@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>DreamAV.OnlineService</RootNamespace>
+    <AssemblyName>dreamav-online</AssemblyName>
+    <Description>本地在线扫描服务：提供完整判定与证据链。只监听 127.0.0.1，不连云端。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Core\DreamAV.Core.csproj" />
+    <ProjectReference Include="..\DreamAV.Engine\DreamAV.Engine.csproj" />
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+  </ItemGroup>
+</Project>

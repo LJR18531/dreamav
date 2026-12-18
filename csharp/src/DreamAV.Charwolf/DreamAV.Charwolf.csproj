@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Charwolf</RootNamespace>
+    <Description>字符狼：可疑字符检测（零宽/双向/同形异义/控制字符），用于识别伪装与混淆。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+  </ItemGroup>
+</Project>

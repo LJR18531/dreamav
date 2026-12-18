@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import wfp_client as wfp
+
+
+def _rules_file(path: Path) -> list[bytes]:
+    values = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(values, list) or not all(isinstance(rule, dict) for rule in values):
+        raise ValueError("Rules must be an array of JSON objects.")
+    if len(values) > wfp.MAX_RULES:
+        raise ValueError(f"At most {wfp.MAX_RULES} rules are allowed.")
+    return [wfp.pack_rule(**rule) for rule in values]
+
+
+def _require_ready(client: wfp.WfpClient) -> dict:
+    version = client.version()
+    if not version["ready"]:
+        raise OSError(f"DreamAVWfp is not ready ({version['engine_status']}).")
+    return version
+
+
+def _loopback_traffic(stop: threading.Event, started: threading.Event, counts: dict[str, int],
+                      errors: list[OSError]) -> None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.settimeout(2)
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            while not stop.is_set():
+                with socket.create_connection(server.getsockname(), timeout=2) as client:
+                    with server.accept()[0] as peer:
+                        peer.settimeout(2)
+                        client.sendall(b"x")
+                        if peer.recv(1) != b"x":
+                            raise OSError("Loopback payload was not received.")
+                counts["connections"] += 1
+                started.set()
+                stop.wait(0.002)
+    except OSError as exc:
+        errors.append(exc)
+        started.set()
+
+
+def _stress(client: wfp.WfpClient, iterations: int) -> dict:
+    if not 2 <= iterations <= 10000:
+        raise ValueError("--iterations must be between 2 and 10000.")
+    before = client.stats()
+    generation = before["generation"]
+    if before["rule_count"]:
+        raise ValueError("Stress testing requires an empty policy on a dedicated VM.")
+    frames = ([wfp.pack_rule(1, action="PERMIT")],
+              [wfp.pack_rule(2, action="PERMIT"), wfp.pack_rule(3, action="PERMIT", enabled=False)])
+    stop, started = threading.Event(), threading.Event()
+    counts = {"connections": 0}
+    errors: list[OSError] = []
+    worker = threading.Thread(target=_loopback_traffic, args=(stop, started, counts, errors))
+    begin = time.monotonic()
+    worker.start()
+    try:
+        if not started.wait(5):
+            raise OSError("Loopback baseline did not complete.")
+        baseline = counts["connections"]
+        for index in range(iterations):
+            if errors:
+                raise errors[0]
+            frame = frames[index % len(frames)]
+            client.set_rules(frame, generation)
+            generation += 1
+            current = client.stats()
+            ids = [row["rule_id"] for row in current["matches"]]
+            if current["generation"] != generation or ids != ([1] if index % 2 == 0 else [2, 3]):
+                raise OSError("The rule snapshot did not match the submitted generation.")
+        if counts["connections"] == baseline:
+            raise OSError("No concurrent loopback connections were observed during updates.")
+    finally:
+        stop.set()
+        worker.join()
+        if generation != before["generation"]:
+            client.clear_rules(generation)
+    if errors:
+        raise errors[0]
+    after = client.stats()
+    if after["generation"] != generation + 1 or after["rule_count"] != 0:
+        raise OSError("The diagnostic policy was not cleared or another writer changed it.")
+    classified = after["classified"] - before["classified"]
+    if classified <= 0:
+        raise OSError("No WFP classifications were observed during stress testing.")
+    return {"updates": iterations, **counts, "classifications": classified,
+            "seconds": round(time.monotonic() - begin, 3), "rule_count": 0}
+
+
+def register(parser: argparse.ArgumentParser) -> None:
+    commands = parser.add_subparsers(dest="wfp_command", required=True)
+    commands.add_parser("status")
+    commands.add_parser("stats")
+    commands.add_parser("clear", help="Clear the current callout policy.")
+    load = commands.add_parser("set-rules", help="Atomically replace the policy from a JSON file.")
+    load.add_argument("path", type=Path)
+    stress = commands.add_parser("stress", help="Replace an empty policy during loopback TCP traffic.")
+    stress.add_argument("--isolated-vm", action="store_true", required=True)
+    stress.add_argument("--iterations", type=int, default=10000)
+    parser.set_defaults(func=run)
+
+
+def run(args: argparse.Namespace) -> int:
+    command = args.wfp_command
+    try:
+        if command == "status":
+            result = wfp.driver_status()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["ready"] else 1
+        rows = _rules_file(args.path) if command == "set-rules" else None
+        with wfp.WfpClient(write=command != "stats") as client:
+            if command == "stats":
+                result = client.stats()
+            elif command == "stress":
+                _require_ready(client)
+                result = _stress(client, args.iterations)
+            else:
+                if rows is not None:
+                    _require_ready(client)
+                generation = client.stats()["generation"]
+                if rows is None:
+                    client.clear_rules(generation)
+                else:
+                    client.set_rules(rows, generation)
+                result = {"generation": generation + 1, "rule_count": len(rows or ())}
+    except (OSError, ValueError, TypeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m dreamav.network.wfp_cli",
+                                     description="Manage the DreamAV WFP callout policy.")
+    register(parser)
+    return run(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

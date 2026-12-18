@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>DreamAV.Cli</RootNamespace>
+    <AssemblyName>dreamav</AssemblyName>
+    <Description>命令行入口：扫描、状态、隔离区管理。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Core\DreamAV.Core.csproj" />
+    <ProjectReference Include="..\DreamAV.Engine\DreamAV.Engine.csproj" />
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+    <ProjectReference Include="..\DreamAV.LogSystem\DreamAV.LogSystem.csproj" />
+    <ProjectReference Include="..\DreamAV.Charwolf\DreamAV.Charwolf.csproj" />
+  </ItemGroup>
+</Project>

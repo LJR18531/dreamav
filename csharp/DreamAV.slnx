@@ -1,0 +1,19 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DreamAV.Charwolf/DreamAV.Charwolf.csproj" />
+    <Project Path="src/DreamAV.Cli/DreamAV.Cli.csproj" />
+    <Project Path="src/DreamAV.Core/DreamAV.Core.csproj" />
+    <Project Path="src/DreamAV.Engine/DreamAV.Engine.csproj" />
+    <Project Path="src/DreamAV.Export/DreamAV.Export.csproj" />
+    <Project Path="src/DreamAV.Feature/DreamAV.Feature.csproj" />
+    <Project Path="src/DreamAV.FeatureExtractor/DreamAV.FeatureExtractor.csproj" />
+    <Project Path="src/DreamAV.Inference/DreamAV.Inference.csproj" />
+    <Project Path="src/DreamAV.InferenceService/DreamAV.InferenceService.csproj" />
+    <Project Path="src/DreamAV.Interface/DreamAV.Interface.csproj" />
+    <Project Path="src/DreamAV.LogSystem/DreamAV.LogSystem.csproj" />
+    <Project Path="src/DreamAV.Native/DreamAV.Native.csproj" />
+    <Project Path="src/DreamAV.OnlineService/DreamAV.OnlineService.csproj" />
+    <Project Path="src/DreamAV.Updater/DreamAV.Updater.csproj" />
+    <Project Path="src/DreamAV.WebHost/DreamAV.WebHost.csproj" />
+  </Folder>
+</Solution>

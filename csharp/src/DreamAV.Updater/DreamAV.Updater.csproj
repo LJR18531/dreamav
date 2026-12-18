@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Updater</RootNamespace>
+    <Description>自动更新：模型/规则包的版本、完整性校验与回滚。纯本地，不访问云端。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.LogSystem\DreamAV.LogSystem.csproj" />
+  </ItemGroup>
+</Project>

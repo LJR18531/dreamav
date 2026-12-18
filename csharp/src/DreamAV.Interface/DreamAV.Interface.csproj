@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Interface</RootNamespace>
+    <Description>公共契约与 DTO：供 CLI、服务、导出层共用，不依赖任何实现。</Description>
+  </PropertyGroup>
+</Project>

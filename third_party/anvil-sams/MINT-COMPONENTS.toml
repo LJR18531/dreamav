@@ -1,0 +1,10 @@
+# MINT component mapping for IceZero Markup Language.
+# Code is MINT + CODE.
+
+[[component]]
+path = "include/"
+license = ["LicenseRef-MINT-1.0", "LicenseRef-MINT-CODE-1.0"]
+
+[[component]]
+path = "src/"
+license = ["LicenseRef-MINT-1.0", "LicenseRef-MINT-CODE-1.0"]

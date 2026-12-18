@@ -1,0 +1,144 @@
+"""扫描排除项：用户明确指定不扫描的目录/文件。
+
+只影响 GUI/计划扫描的文件枚举；不改变 R3 实时监控、不改变引擎本身的判定。
+排除项按绝对路径前缀匹配；目录项包含其全部子项。禁止把磁盘根目录/系统关键目录
+加为排除项，避免用户误操作把整机扫描变成空扫。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Iterable
+
+from ..config import DATA_DIR
+
+EXCLUSIONS_FILE = DATA_DIR / "exclusions.json"
+_MAX = 200
+
+
+def _path(file_path: Path | str | None = None) -> Path:
+    return Path(file_path) if file_path else EXCLUSIONS_FILE
+
+
+def _read(path: Path) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict):
+        data = data.get("items")
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict) and item.get("path")]
+
+
+def _write(path: Path, items: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"version": 1, "items": items[:_MAX]},
+                         ensure_ascii=False, indent=2)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _norm(value: str | Path) -> str:
+    text = os.path.expandvars(str(value or "").strip().strip('"').strip("'"))
+    text = os.path.expanduser(text)
+    if not os.path.isabs(text):
+        text = os.path.abspath(text)
+    return os.path.normcase(os.path.abspath(text)).rstrip("\\/") or "\\"
+
+
+def _forbidden(path: str) -> str:
+    norm = _norm(path)
+    drive, tail = os.path.splitdrive(norm)
+    if not tail or tail == "\\":
+        return "不能排除整个磁盘根目录"
+    system = _norm(os.environ.get("SystemRoot") or r"C:\Windows")
+    if norm == system or system.startswith(norm + "\\"):
+        return "不能排除 Windows 系统目录或其上级"
+    return ""
+
+
+def list_items(file_path: Path | str | None = None) -> list[dict[str, Any]]:
+    return _read(_path(file_path))
+
+
+def add(path: str, *, kind: str = "auto",
+        file_path: Path | str | None = None) -> dict[str, Any]:
+    raw = str(path or "").strip().strip('"').strip("'")
+    if not raw:
+        raise ValueError("路径不能为空")
+    resolved = os.path.abspath(os.path.expandvars(os.path.expanduser(raw)))
+    if not os.path.exists(resolved):
+        raise ValueError("路径不存在（请先创建或选择已有文件/目录）")
+    error = _forbidden(resolved)
+    if error:
+        raise ValueError(error)
+    item = {
+        "id": uuid.uuid4().hex[:10],
+        "path": resolved,
+        "kind": "dir" if os.path.isdir(resolved) else "file",
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    target = _path(file_path)
+    items = _read(target)
+    key = _norm(resolved)
+    if any(_norm(row.get("path") or "") == key for row in items):
+        raise ValueError("该路径已在排除列表中")
+    if len(items) >= _MAX:
+        raise ValueError(f"最多 {_MAX} 个排除项")
+    items.append(item)
+    _write(target, items)
+    return item
+
+
+def remove(item_id: str, file_path: Path | str | None = None) -> bool:
+    target = _path(file_path)
+    items = _read(target)
+    kept = [item for item in items if str(item.get("id")) != str(item_id)]
+    _write(target, kept)
+    return len(kept) != len(items)
+
+
+def clear(file_path: Path | str | None = None) -> int:
+    target = _path(file_path)
+    items = _read(target)
+    _write(target, [])
+    return len(items)
+
+
+def is_excluded(path: str | Path, items: Iterable[dict[str, Any]] | None = None) -> bool:
+    target = _norm(path)
+    for item in (items if items is not None else list_items()):
+        base = _norm(item.get("path") or "")
+        if not base:
+            continue
+        if target == base or target.startswith(base + "\\"):
+            return True
+    return False
+
+
+def status(file_path: Path | str | None = None) -> dict[str, Any]:
+    items = list_items(file_path)
+    return {
+        "ok": True,
+        "items": items,
+        "count": len(items),
+        "note": "排除项只影响 GUI/计划扫描的文件枚举；R3 主动防御不因排除项关闭。",
+    }

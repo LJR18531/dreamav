@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+from dreamav.guard import memory_protect
+from dreamav.guard.core import Guard
+
+
+def _finding(**overrides: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "pid": 4242, "name": "victim.exe", "path": r"C:\Temp\victim.exe",
+        "address": 0x10000000, "size": 4096, "protection": "RWX",
+        "signature": "MZ/PE in private executable memory",
+        "confidence": "high", "note": "test finding",
+    }
+    item.update(overrides)
+    return item
+
+
+def test_memory_policy_normalizes_invalid_values() -> None:
+    policy = memory_protect.MemoryPolicy.from_settings({
+        "memory_protection": "yes",
+        "memory_sensitivity": "HIGH",
+        "memory_action": "bad",
+        "memory_quarantine": "0",
+    })
+    assert policy.enabled is True
+    assert policy.sensitivity == "high"
+    assert policy.action == "record"
+    assert policy.quarantine_backup is False
+    assert policy.deep is True
+    assert policy.interval == 45.0
+
+
+def test_memory_configure_is_exposed_to_web_api() -> None:
+    from dreamav.gui_web import server
+
+    assert "guard_memory_configure" in server._ALLOWED
+    assert "guard_memory_configure" in server._GUARD_WRITES
+
+
+def test_memory_panel_has_all_policy_controls() -> None:
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "dreamav" / "gui_web" / "webui" / "index.html").read_text(encoding="utf-8")
+    for element_id in ("memory-enabled", "memory-sensitivity", "memory-action",
+                       "memory-quarantine", "memory-save", "memory-scan",
+                       "memory-backend"):
+        assert f'id="{element_id}"' in html
+    for text in ("仅记录", "弹窗提示终端自主选择", "自动处理",
+                 "将病毒文件备份至隔离区", "病毒防御 · 内存防护", "内核驱动"):
+        assert text in html
+    js = (root / "dreamav" / "gui_web" / "webui" / "app.js").read_text(encoding="utf-8")
+    assert "guard_memory_configure" in js
+    assert "memory_protection" in js
+
+
+def test_memory_monitor_deduplicates_and_reports() -> None:
+    calls: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+
+    def scan_fn(**_kwargs: Any) -> dict[str, Any]:
+        calls.append(_kwargs)
+        return {"ok": True, "findings": [_finding()], "scanned_processes": 1}
+
+    monitor = memory_protect.MemoryProtectionMonitor(
+        memory_protect.MemoryPolicy(enabled=True, sensitivity="low", action="record"),
+        lambda item, _result: findings.append(item),
+        threading.Event(),
+        scan_fn=scan_fn,
+    )
+    first = monitor.scan_once()
+    second = monitor.scan_once()
+    assert first["ok"] is True
+    assert len(first["findings"]) == 1
+    assert second["findings"] == []
+    assert len(findings) == 1
+    assert calls[0]["deep"] is False
+    assert calls[0]["max_processes"] == 64
+    assert monitor.status()["findings"] == 1
+    assert monitor.status()["scans"] == 2
+
+
+def test_memory_monitor_records_scan_error() -> None:
+    errors: list[str] = []
+
+    def scan_fn(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    monitor = memory_protect.MemoryProtectionMonitor(
+        memory_protect.MemoryPolicy(enabled=True, sensitivity="medium"),
+        lambda _item, _result: None,
+        threading.Event(),
+        scan_fn=scan_fn,
+        on_error=errors.append,
+    )
+    result = monitor.scan_once()
+    assert result["ok"] is False
+    assert "boom" in result["error"]
+    assert errors and "boom" in errors[0]
+
+
+def test_guard_configure_memory_updates_policy(tmp_path: Path) -> None:
+    guard = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+    }, data_dir=tmp_path / "data")
+    result = guard.configure_memory({
+        "enabled": True, "sensitivity": "high", "action": "prompt",
+        "quarantine_backup": False,
+    })
+    assert result["ok"] is True
+    status = guard.memory_status()
+    assert status["enabled"] is True
+    assert status["sensitivity"] == "high"
+    assert status["action"] == "prompt"
+    assert status["quarantine_backup"] is False
+    bad = guard.configure_memory({"sensitivity": "extreme"})
+    assert bad["ok"] is False
+    reloaded = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+    }, data_dir=tmp_path / "data")
+    assert reloaded.memory_policy.enabled is True
+    assert reloaded.memory_policy.sensitivity == "high"
+    assert reloaded.memory_policy.action == "prompt"
+    assert reloaded.memory_policy.quarantine_backup is False
+
+
+def test_guard_memory_record_and_auto_paths(tmp_path: Path, monkeypatch: Any) -> None:
+    guard = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+        "memory_protection": True, "memory_action": "record",
+    }, data_dir=tmp_path / "data")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(guard, "_emit",
+                        lambda *args, **kwargs: events.append({"args": args, **kwargs}) or kwargs)
+    guard._on_memory_finding(_finding())
+    assert events and events[0]["args"][0] == "memory"
+    assert events[0]["args"][1] == "observed"
+    assert guard.memory_status()["counts"]["events"] == 1
+
+    guard.memory_policy = memory_protect.MemoryPolicy(
+        enabled=True, sensitivity="high", action="auto", quarantine_backup=False)
+    cleared: list[dict[str, Any]] = []
+    monkeypatch.setattr(guard, "_clear_memory_threat",
+                        lambda finding, **kwargs: cleared.append({**finding, **kwargs}))
+    guard._on_memory_finding(_finding(pid=5555, address=0x20000000))
+    assert cleared and cleared[0]["pid"] == 5555
+    assert cleared[0]["layer"] == "auto"
+
+
+def test_guard_memory_clear_terminates_and_backs_up(tmp_path: Path, monkeypatch: Any) -> None:
+    from dreamav.guard import core
+
+    victim = tmp_path / "victim.exe"
+    victim.write_bytes(b"MZ" + b"x" * 128)
+    guard = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+    }, data_dir=tmp_path / "data")
+    guard.memory_policy = memory_protect.MemoryPolicy(
+        enabled=True, sensitivity="high", action="auto", quarantine_backup=True)
+    terminated: list[bool] = []
+
+    class FakeProcess:
+        def terminate(self) -> None:
+            terminated.append(True)
+
+        def wait(self, timeout: float | None = None) -> None:
+            return None
+
+    if core.psutil is not None:
+        monkeypatch.setattr(core.psutil, "Process", lambda _pid: FakeProcess())
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(guard, "_emit",
+                        lambda *args, **kwargs: events.append({"args": args, **kwargs}) or kwargs)
+    guard._clear_memory_threat(_finding(path=str(victim)), layer="auto")
+    assert terminated == [True]
+    assert events and events[0]["args"][1] == "cleared"
+    assert events[0]["quarantine"] == "quarantined"
+    assert guard.memory_status()["counts"]["cleared"] == 1
+    assert guard.memory_status()["counts"]["quarantined"] == 1
+

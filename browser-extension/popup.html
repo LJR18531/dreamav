@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DreamAV 网站拦截</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <header>
+      <span class="mark" aria-hidden="true">D</span>
+      <div>
+        <h1>网站访问拦截</h1>
+        <p>本地维护的域名规则</p>
+      </div>
+    </header>
+    <form id="add-form">
+      <label for="domain">域名</label>
+      <div class="entry">
+        <input id="domain" name="domain" autocomplete="off" placeholder="example.com" required>
+        <button type="submit" aria-label="添加域名">添加</button>
+      </div>
+    </form>
+    <p class="notice">添加规则时会请求浏览器的站点访问权限。仅主页面导航会跳转至本地告警页。</p>
+    <div class="bulk">
+      <label for="import-file">从本地恶意网址清单批量导入（JSON/TXT/CSV，最多 5000 条）</label>
+      <input id="import-file" type="file" accept=".json,.txt,.csv,.log" />
+      <p class="notice">批量导入会请求一次「所有网站」的可选访问权限；只用于本地域名拦截，不上传清单。</p>
+    </div>
+    <div class="bridge">
+      <label class="bridge-toggle">
+        <input id="bridge-enabled" type="checkbox" />
+        <span>本地实时查询（DreamAV 运行时）</span>
+      </label>
+      <div class="entry">
+        <input id="bridge-url" autocomplete="off" value="http://127.0.0.1:17890" aria-label="DreamAV 查询地址" />
+        <button type="button" id="bridge-test">测试</button>
+      </div>
+      <p class="notice">用于查询超过 5000 条的本地网址库；只访问本机，不上传浏览记录。</p>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <ul id="domains" aria-label="已拦截域名"></ul>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

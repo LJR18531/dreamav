@@ -1,0 +1,153 @@
+"""DreamAV 发布包启动器。
+
+行为：
+- 不带参数：启动本地 Web 界面（HTTP 服务 + 默认浏览器），等价于开发机的 ``dreamav gui``；
+- 带参数：原样转给 CLI，例如 ``DreamAV.exe scan D:\\some\\file.exe --deep``、``DreamAV.exe status``。
+
+打包后 ``sys.executable`` 是 exe 自己，``data/``（模型、规则、日志、隔离区）就在 exe 旁边，
+靠环境变量 ``DREAMAV_ROOT`` 告诉 ``dreamav.config`` 去哪找。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+
+def app_root() -> Path:
+    """发布包根目录：exe 所在目录；源码运行时是仓库根目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+
+def _ensure_streams(attach_console: bool = False) -> None:
+    """Windowed build has no stdio; attach parent console for CLI/WESP worker."""
+    missing_output = sys.stdout is None or sys.stderr is None
+    missing_input = attach_console and sys.stdin is None
+    if not missing_output and not missing_input:
+        return
+    if attach_console:
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.AttachConsole(-1)
+        except Exception:
+            pass
+    if missing_input:
+        try:
+            sys.stdin = open("CONIN$", "r", encoding="utf-8")
+        except OSError:
+            pass
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is not None:
+            continue
+        try:
+            if attach_console:
+                stream = open("CONOUT$", "w", encoding="utf-8", errors="replace",
+                              buffering=1)
+            else:
+                stream = os.fdopen(1 if name == "stdout" else 2, "w",
+                                   encoding="utf-8", errors="replace",
+                                   closefd=False, buffering=1)
+        except Exception:
+            stream = open(os.devnull, "w", encoding="utf-8")
+        setattr(sys, name, stream)
+
+
+def _ensure_worker_streams() -> None:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    get_std_handle = ctypes.WinDLL("kernel32", use_last_error=True).GetStdHandle
+    get_std_handle.argtypes = [wintypes.DWORD]
+    get_std_handle.restype = wintypes.HANDLE
+    for name, number, mode, access in (("stdin", -10, "r", os.O_RDONLY),
+                                       ("stdout", -11, "w", os.O_WRONLY)):
+        if getattr(sys, name) is not None:
+            continue
+        handle = get_std_handle(number & 0xFFFFFFFF)
+        if handle in (None, 0, ctypes.c_void_p(-1).value):
+            raise OSError(f"WESP worker is missing its {name} pipe")
+        fd = msvcrt.open_osfhandle(handle, access | os.O_BINARY | os.O_NOINHERIT)
+        setattr(sys, name, os.fdopen(fd, mode, encoding="utf-8", errors="replace"))
+
+
+def main() -> int:
+    # 打包后目录扫描会用到 ProcessPoolExecutor，冻结环境必须调这个，否则子进程
+    # 会重新跑整个 exe（表现为无限递归或子进程秒退）。
+    import multiprocessing
+
+    multiprocessing.freeze_support()
+
+    root = app_root()
+    os.environ.setdefault("DREAMAV_ROOT", str(root))
+
+    # 平台常驻引擎：同一份 exe 复制成 DreamAV.BrewTotal.exe 即可按 BrewTotal
+    # 规范通过 stdin/stdout 提供 NDJSON 服务（不需要图形界面/参数）。
+    if getattr(sys, "frozen", False) and "brewtotal" in Path(sys.executable).name.lower():
+        from dreamav.protocol.brewtotal import run_server
+
+        return int(run_server())
+
+    argv = [a for a in sys.argv[1:]]
+    if argv and argv[0] == "--wesp-worker":
+        _ensure_worker_streams()
+        from dreamav.wesp.worker import main as wesp_worker
+
+        return int(wesp_worker(argv[1:]))
+
+    _ensure_streams(attach_console=bool(argv))
+    from dreamav.elevation import is_admin, request_elevation, should_request_elevation
+
+    if argv:
+        # 显式提权：先以管理员重启，再跑原来的命令
+        if "--elevate" in argv:
+            stripped = [a for a in argv if a != "--elevate"]
+            if not is_admin():
+                result = request_elevation(stripped)
+                if result["ok"]:
+                    print("已请求管理员权限，请在新窗口继续。", flush=True)
+                    return 0
+                print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限继续。", flush=True)
+            argv = stripped
+        from dreamav.cli.__main__ import main as cli_main
+
+        return int(cli_main(argv))
+
+    # ---- 图形界面启动时自动申请一次管理员（取消则降级运行）----
+    if should_request_elevation():
+        result = request_elevation([])
+        if result["ok"]:
+            print("已请求管理员权限，请在新出现的 DreamAV 窗口继续（本窗口可关闭）。", flush=True)
+            return 0
+        print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限启动；"
+              "主动防御的 HKLM 自启动处置与部分进程操作不可用。", flush=True)
+
+    # ---- 图形界面：优先原生 WebView2 窗口，宿主要是不在/起不来就退回浏览器 ----
+    from dreamav.gui_web.app import run as run_gui
+
+    banner = f"""
+  DreamAV  {root}
+  ────────────────────────────────────────────────
+  正在启动桌面窗口（找不到 WebView2 宿主时改用浏览器）；关闭窗口即退出。
+"""
+    print(banner, flush=True)
+    try:
+        return int(run_gui())
+    except KeyboardInterrupt:
+        print("\n  已退出。", flush=True)
+        return 0
+    except Exception as exc:
+        print(f"\n[错误] 界面启动失败: {type(exc).__name__}: {exc}", flush=True)
+        print("        可改用命令行: DreamAV.exe scan <文件或目录>", flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

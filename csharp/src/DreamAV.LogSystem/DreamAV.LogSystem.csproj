@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.LogSystem</RootNamespace>
+    <Description>日志系统：分级、结构化、可选落盘。所有子系统的唯一日志出口。</Description>
+  </PropertyGroup>
+</Project>

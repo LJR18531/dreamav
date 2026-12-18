@@ -1,0 +1,298 @@
+r"""安全日志：对齐火绒的日志格式。
+
+为什么单独做一层
+----------------
+引擎已有的 ``data/logs/dreamav.log`` 是**开发日志**（触发点、耗时、异常），
+而用户/运维真正会看的是**安全事件日志**：某时某刻哪个程序触犯了哪条规则、结果是什么。
+火绒的日志格式很成熟，直接对齐它，导出的文本可以复制给任何人看懂。
+
+格式（严格照抄火绒的排版）：
+
+```
+【1】2026-11-14 20:27:15,系统防护,联网控制,PcOptimizationCenter.exe触犯网络防护规则，已允许
+
+协议：TCP
+远程地址：111.7.73.208:80
+本地地址：192.168.0.14:1895
+网络操作：联出
+操作结果：已允许
+
+进程ID：16612
+操作进程：C:\Program Files\Huawei\PCManager\components\PCOptimization\PcOptimizationCenter.exe
+>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+```
+
+要点：
+- ``【N】`` 是全局序号；``时间,类别,功能,主体+动作，结果``
+- 详情按 ``键：值`` 排列（中文全角冒号），空行分段
+- 末尾固定的 ``>`` 分隔线（80 个）
+- **不虚构没有采集到的字段**：我们没有网络过滤驱动，就不会输出"联网控制"事件；
+  真实产出的是「病毒防护 / 文件监控」「病毒防护 / 解包检测」「行为防护 / 进程行为」等
+  我们真的观测到的类别。
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+SEPARATOR = ">" * 80
+
+# 与火绒一致的类别/功能命名
+CAT_SYSTEM = "系统防护"
+CAT_VIRUS = "病毒防护"
+CAT_BEHAVIOR = "行为防护"
+
+FUNC_FILE_MONITOR = "文件监控"
+FUNC_SCAN = "扫描任务"
+FUNC_UNPACK = "解包检测"
+FUNC_QUARANTINE = "隔离操作"
+FUNC_BEHAVIOR = "进程行为"
+FUNC_NETWORK = "联网控制"
+
+
+@dataclass
+class SecurityEvent:
+    """一条安全事件。字段对应火绒日志里的位置。"""
+
+    timestamp: float = field(default_factory=time.time)
+    category: str = CAT_VIRUS
+    function: str = FUNC_FILE_MONITOR
+    subject: str = ""            # 触发对象（通常是文件名）
+    action: str = ""             # 触犯XX规则
+    result: str = "已记录"        # 已允许 / 已隔离 / 已发现
+    details: dict[str, str] = field(default_factory=dict)
+    pid: int = 0
+    process: str = ""
+    source_path: str = ""        # 事件对应文件（供导出后追溯）
+
+    def to_text(self, index: int) -> str:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.timestamp))
+        head = f"【{index}】{ts},{self.category},{self.function},{self.subject}{self.action}，{self.result}"
+        lines: list[str] = [head, ""]
+        for key, value in self.details.items():
+            lines.append(f"{key}：{value}")
+        if self.details:
+            lines.append("")
+        lines.append(f"进程ID：{self.pid}")
+        if self.process:
+            lines.append(f"操作进程：{self.process}")
+        lines.append(SEPARATOR)
+        return "\n".join(lines)
+
+
+def event_from_scan(result: Any, *, source: str = "扫描", quarantined: bool = False,
+                    pid: int | None = None, process: str | None = None) -> SecurityEvent | None:
+    """把一次扫描结果转成安全事件；安全文件不产生事件。"""
+    from ..scan.verdict import Verdict
+
+    verdict = getattr(result, "verdict", None)
+    if verdict not in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+        return None
+
+    path = str(getattr(result, "path", "") or "")
+    name = os.path.basename(path.replace("\\", "/")) or path
+    if verdict is Verdict.MALICIOUS:
+        action = "触犯恶意文件防护规则"
+        result_text = "已隔离" if quarantined else "已发现（待处置）"
+    else:
+        action = "触犯可疑文件防护规则"
+        result_text = "已记录（待复核）"
+
+    engines = getattr(result, "engines", {}) or {}
+    engine_text = "，".join(
+        f"{k}={v:.4f}" for k, v in sorted(engines.items())
+        if isinstance(v, (int, float)) and k != "vision_raw"
+    )
+    details: dict[str, str] = {
+        "检测名": str(getattr(result, "detection", "") or "未命名"),
+        "风险分": f"{float(getattr(result, 'score', 0.0)):.4f}",
+        "判定来源": source,
+    }
+    if engine_text:
+        details["引擎分数"] = engine_text
+    details["文件SHA256"] = str(getattr(result, "sha256", ""))
+    details["文件大小"] = f"{int(getattr(result, 'size', 0))} 字节"
+
+    neighbor = getattr(result, "neighbors", None)
+    if isinstance(neighbor, dict) and neighbor.get("neighbor_families"):
+        fams = "、".join(list(dict.fromkeys(neighbor["neighbor_families"]))[:3])
+        details["相似样本"] = f"{fams}（恶意占比 {neighbor.get('mal_ratio', 0):.0%}）"
+
+    unpacked = getattr(result, "unpacked", None)
+    if isinstance(unpacked, dict):
+        installers = unpacked.get("installers") or []
+        if installers:
+            desc = "；".join(
+                f"{i.get('format')} 解出 {i.get('entries')} 个条目"
+                + (f"（失败：{i.get('reason')}）" if i.get("failed") else "")
+                for i in installers[:2]
+            )
+            details["安装包拆解"] = desc
+
+    packer = getattr(result, "packer", None)
+    if isinstance(packer, dict) and packer.get("name"):
+        details["壳识别"] = str(packer["name"])
+
+    modern = getattr(result, "modern", None)
+    if isinstance(modern, dict) and modern.get("category"):
+        sig = (modern.get("signature") or {}).get("status", "")
+        details["现代威胁"] = f"{modern['category']}（签名状态 {sig or '未知'}）"
+
+    behavior = getattr(result, "behavior", None)
+    if isinstance(behavior, dict) and behavior.get("categories"):
+        cats = "、".join(list(behavior["categories"])[:4])
+        details["行为证据"] = f"{cats}（行为评分 {float(behavior.get('score') or 0):.2f}）"
+
+    if isinstance(unpacked, dict) and unpacked.get("vm_unpack"):
+        vm = unpacked["vm_unpack"]
+        if vm.get("candidates"):
+            details["内存脱壳"] = f"解出 {len(vm['candidates'])} 个候选载荷"
+        elif vm.get("error"):
+            details["内存脱壳"] = f"失败：{str(vm['error'])[:60]}"
+
+    return SecurityEvent(
+        category=CAT_VIRUS,
+        function=FUNC_SCAN if source == "扫描" else FUNC_FILE_MONITOR,
+        subject=name,
+        action=action,
+        result=result_text,
+        details=details,
+        pid=int(pid if pid is not None else os.getpid()),
+        process=str(process or _current_exe()),
+        source_path=path,
+    )
+
+
+def _current_exe() -> str:
+    import sys
+
+    return str(getattr(sys, "executable", "") or "")
+
+
+class SecurityLog:
+    """线程安全的安全事件日志写入器（文本格式 = 火绒格式）。"""
+
+    def __init__(self, path: Path | str, *, max_events: int = 100_000,
+                 max_bytes: int = 8 * 1024 * 1024) -> None:
+        self.path = Path(path)
+        self.max_events = int(max_events)
+        self.max_bytes = max(0, int(max_bytes))
+        self._lock = threading.Lock()
+        self._buffer: list[SecurityEvent] = []
+        self._loaded = False
+        self._index = 0
+
+    # ---------------------------------------------------------- 加载/保存
+    def load(self) -> "SecurityLog":
+        if self._loaded:
+            return self
+        self._loaded = True
+        if not self.path.exists():
+            return self
+        try:
+            text = self.path.read_text(encoding="utf-8")
+        except OSError:
+            return self
+        # 只取序号最大值，事件本身按原文本保留（避免解析器脆弱）
+        for line in text.splitlines():
+            if line.startswith("【"):
+                close = line.find("】")
+                if close > 1:
+                    try:
+                        self._index = max(self._index, int(line[1:close]))
+                    except ValueError:
+                        pass
+        self._existing_text = text
+        return self
+
+    def append(self, event: SecurityEvent) -> int:
+        with self._lock:
+            self._index += 1
+            self._buffer.append(event)
+            if len(self._buffer) > self.max_events:
+                self._buffer = self._buffer[-self.max_events:]
+            return self._index
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._buffer:
+                return
+            events, self._buffer = self._buffer, []
+            base = getattr(self, "_existing_text", "")
+            start = self._index - len(events) + 1
+            chunks = []
+            for offset, event in enumerate(events):
+                chunks.append(event.to_text(start + offset))
+            text = "\n".join(chunks)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # 先按“写入后会不会超过上限”决定轮转，再追加；这样 export() 读当前文件
+            # 一定能看到刚写入的事件，旧日志留在 .1。
+            try:
+                if self.max_bytes > 0 and self.path.exists():
+                    current = self.path.stat().st_size
+                    if current + len(text.encode("utf-8", "replace")) + 1 > self.max_bytes:
+                        backup = self.path.with_suffix(self.path.suffix + ".1")
+                        try:
+                            if backup.exists():
+                                backup.unlink()
+                            os.replace(self.path, backup)
+                        except OSError:
+                            pass
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(text + "\n")
+                self._existing_text = ""
+            except OSError:
+                pass
+
+    # ---------------------------------------------------------- 导出
+    def export(self, limit: int = 200) -> str:
+        """返回最近 N 条事件的火绒格式文本（从磁盘重新编号，便于直接复制）。"""
+        self.flush()
+        if not self.path.exists():
+            return ""
+        try:
+            text = self.path.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        blocks = [b for b in text.split(SEPARATOR) if b.strip()]
+        blocks = blocks[-limit:]
+        out: list[str] = []
+        for i, block in enumerate(blocks, 1):
+            body = block.strip("\n")
+            nl = body.find("\n")
+            first, rest = (body, "") if nl < 0 else (body[:nl], body[nl:])
+            if "【" in first:
+                first = f"【{i}】" + first.split("】", 1)[1]
+            out.append(first + rest)
+        return ("\n" + SEPARATOR + "\n").join(out) + ("\n" + SEPARATOR if out else "")
+
+
+def write_scan_event(log: SecurityLog, result: Any, **kwargs: Any) -> bool:
+    event = event_from_scan(result, **kwargs)
+    if event is None:
+        return False
+    log.append(event)
+    return True
+
+
+__all__ = [
+    "CAT_BEHAVIOR",
+    "CAT_SYSTEM",
+    "CAT_VIRUS",
+    "FUNC_BEHAVIOR",
+    "FUNC_FILE_MONITOR",
+    "FUNC_NETWORK",
+    "FUNC_QUARANTINE",
+    "FUNC_SCAN",
+    "FUNC_UNPACK",
+    "SEPARATOR",
+    "SecurityEvent",
+    "SecurityLog",
+    "event_from_scan",
+    "write_scan_event",
+]

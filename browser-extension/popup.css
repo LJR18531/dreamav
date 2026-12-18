@@ -1,0 +1,64 @@
+* { box-sizing: border-box; }
+body {
+  width: 340px;
+  margin: 0;
+  color: #202a33;
+  background: #f7f9fa;
+  font: 14px/1.45 "Segoe UI", sans-serif;
+}
+main { padding: 18px; }
+header { display: flex; align-items: center; gap: 11px; margin-bottom: 20px; }
+.mark {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  color: white;
+  background: #c52b35;
+  border-radius: 8px;
+  font-weight: 700;
+}
+h1 { margin: 0; font-size: 16px; }
+header p { margin: 2px 0 0; color: #687781; font-size: 12px; }
+label { display: block; margin-bottom: 6px; font-weight: 600; }
+.entry { display: flex; gap: 8px; }
+input {
+  min-width: 0;
+  flex: 1;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid #cbd4d9;
+  border-radius: 6px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+input:focus { border-color: #2878a4; outline: 2px solid #b8d8e8; }
+button {
+  min-width: 58px;
+  border: 0;
+  border-radius: 6px;
+  color: #fff;
+  background: #176b91;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:hover { background: #125877; }
+.notice { margin: 10px 0 0; color: #667680; font-size: 12px; }
+#status { min-height: 20px; margin: 9px 0 0; color: #9b222b; font-size: 12px; }
+#domains { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+#domains li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid #e1e7ea; }
+#domains li span { overflow-wrap: anywhere; }
+#domains li button { min-width: 0; padding: 4px 7px; color: #46545c; background: transparent; font-size: 12px; font-weight: 500; }
+#domains li button:hover { color: #a21f29; background: #f2e6e7; }
+.bulk { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e1e7ea; }
+.bulk label { font-weight: 600; }
+.bulk input[type="file"] { width: 100%; height: auto; padding: 6px; font-size: 12px; }
+.bulk .notice { margin-top: 6px; }
+.bridge { border-top: 1px solid var(--line, #e5e7eb); margin-top: 12px; padding-top: 10px; }
+.bridge-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 6px; }
+.bridge-toggle input { width: auto; }
+.bridge .entry { display: flex; gap: 6px; }
+.bridge .entry input { flex: 1 1 auto; min-width: 0; }
+.bridge .entry button { flex: 0 0 auto; }

@@ -1,0 +1,200 @@
+﻿# DreamAV 一键打包：PyInstaller onedir -> 移动 data/tools 到 exe 旁边 -> 打 zip
+#
+# 用法（在仓库根目录或任意位置）：
+#   powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+#   powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -NoZip
+
+param(
+    [switch]$NoZip,
+    [string]$DeployDir = '',
+    [string]$OutputRoot = '',
+    [string]$DriverOutputRoot = '',
+    [switch]$IncludeDrivers,
+    [switch]$IncludeValidationDrivers
+)
+
+$ErrorActionPreference = 'Stop'
+if (($IncludeDrivers -or $IncludeValidationDrivers) -and (-not $OutputRoot -or -not $DriverOutputRoot)) {
+    throw 'Including driver packages requires both -OutputRoot and -DriverOutputRoot.'
+}
+if ($IncludeValidationDrivers -and ($IncludeDrivers -or $DeployDir)) {
+    throw 'Validation driver builds must be packaged separately and cannot be deployed.'
+}
+$root = Split-Path -Parent $PSScriptRoot
+$output = if ($OutputRoot) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
+} else {
+    $root
+}
+Set-Location $root
+
+$distPath = Join-Path $output 'dist'
+$workPath = Join-Path $output 'build'
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if ($OutputRoot) {
+    Write-Host "[1/4] 使用独立输出：$output" -ForegroundColor Cyan
+    if ((Test-Path $distPath) -or (Test-Path $workPath)) {
+        throw '输出位置已有 dist 或 build；请指定新的 -OutputRoot。'
+    }
+} else {
+    Write-Host '[1/4] 清理旧产物' -ForegroundColor Cyan
+    Get-Process -Name 'DreamAV', 'DreamAV.WebHost' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    $lockedWebView = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains((Join-Path $distPath 'DreamAV')) }
+    foreach ($proc in $lockedWebView) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force $workPath -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $distPath -ErrorAction SilentlyContinue
+    if (Test-Path $distPath) {
+        throw 'dist 仍被占用；关闭 DreamAV GUI/WebView2 后重试，或使用 -OutputRoot。'
+    }
+}
+
+Write-Host '[2/4] PyInstaller 打包' -ForegroundColor Cyan
+& $python -m PyInstaller (Join-Path $root 'packaging\dreamav.spec') `
+    --noconfirm --distpath $distPath --workpath $workPath
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 失败（退出码 $LASTEXITCODE）" }
+
+$app = Join-Path $distPath 'DreamAV'
+if (-not (Test-Path (Join-Path $app 'DreamAV.exe'))) { throw "没有生成 DreamAV.exe" }
+
+Write-Host "[3/4] 把 data/ 与 tools/ 移到 exe 旁边（这样模型和日志用户看得见、可写）" -ForegroundColor Cyan
+foreach ($name in @('data', 'tools', 'rust')) {
+    $src = Join-Path $app "_internal\$name"
+    if (Test-Path $src) {
+        $dst = Join-Path $app $name
+        if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+        Move-Item $src $dst
+    }
+}
+Copy-Item (Join-Path $root 'packaging\使用说明.txt') (Join-Path $app '使用说明.txt') -Force
+$browserExtensionSrc = Join-Path $root 'browser-extension'
+if (Test-Path $browserExtensionSrc) {
+    $browserExtensionDst = Join-Path $app 'browser-extension'
+    if (Test-Path $browserExtensionDst) { Remove-Item -Recurse -Force $browserExtensionDst }
+    Copy-Item $browserExtensionSrc $browserExtensionDst -Recurse -Force
+}
+# 随包文档：平台接入规范/版本说明直接放 exe 旁边（PyInstaller 的 datas 会落到
+# _internal 下，用户翻不到；docs 目录因此在这里复制，和旧发布包保持一致）。
+$docsSrc = Join-Path $root 'docs'
+if (Test-Path $docsSrc) {
+    $docsDst = Join-Path $app 'docs'
+    if (Test-Path $docsDst) { Remove-Item -Recurse -Force $docsDst }
+    Copy-Item $docsSrc $docsDst -Recurse -Force
+}
+# R0 驱动源码随包（构建脚本/源码可审计；不附带未签名 .sys，避免被误当可安装驱动）
+$driverSrc = Join-Path $root 'driver'
+if (Test-Path $driverSrc) {
+    $driverDst = Join-Path $app 'driver'
+    if (Test-Path $driverDst) { Remove-Item -Recurse -Force $driverDst }
+    Copy-Item $driverSrc $driverDst -Recurse -Force
+}
+if ($IncludeDrivers) {
+    if (-not $DriverOutputRoot) { throw '-IncludeDrivers 需要指定 -DriverOutputRoot。' }
+    $driverOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputRoot)
+    $driverRelease = Join-Path $driverOutput 'bin\x64\Release'
+    $kernelDriver = Join-Path $driverRelease 'DreamAVKernel.sys'
+    $kernelPackage = Join-Path $driverRelease 'DreamAVKernelPackage'
+    $filterPackage = Join-Path $driverRelease 'DreamAVFilterPackage'
+    foreach ($required in @($kernelDriver, (Join-Path $driverRelease 'DreamAVKernel.inf'),
+                            (Join-Path $kernelPackage 'DreamAVKernel.sys'),
+                            (Join-Path $kernelPackage 'DreamAVKernel.inf'),
+                            (Join-Path $kernelPackage 'DreamAVKernel.cat'),
+                            (Join-Path $driverRelease 'build-info.json'),
+                            (Join-Path $driverRelease 'filter-build-info.json'),
+                            (Join-Path $filterPackage 'DreamAVFilter.sys'),
+                            (Join-Path $filterPackage 'DreamAVFilter.inf'),
+                            (Join-Path $filterPackage 'DreamAVFilter.cat'))) {
+        if (-not (Test-Path $required -PathType Leaf)) { throw "缺少可选驱动构建产物：$required" }
+    }
+    $driverPayload = Join-Path $app 'bin\x64\Release'
+    New-Item -ItemType Directory -Path $driverPayload -Force | Out-Null
+    Copy-Item $kernelDriver $driverPayload -Force
+    Copy-Item (Join-Path $driverRelease 'DreamAVKernel.inf') $driverPayload -Force
+    Copy-Item $kernelPackage (Join-Path $driverPayload 'DreamAVKernelPackage') -Recurse -Force
+    Copy-Item (Join-Path $driverRelease 'build-info.json') $driverPayload -Force
+    $filterPayload = Join-Path $driverPayload 'DreamAVFilterPackage'
+    Copy-Item $filterPackage $filterPayload -Recurse -Force
+    Copy-Item (Join-Path $driverRelease 'filter-build-info.json') $driverPayload -Force
+}
+if ($IncludeValidationDrivers) {
+    $driverOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputRoot)
+    $validationPayload = Join-Path $app 'validation-drivers'
+    foreach ($name in @('DreamAVWfp', 'DreamAVGuard')) {
+        $package = Join-Path $driverOutput "bin\x64\Release\${name}Package"
+        $manifest = Join-Path $package 'build-info.json'
+        $info = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+        $expected = @("$name.sys", "$name.inf", "$name.cat")
+        if ($info.driver -ne $name -or $info.configuration -ne 'Release' -or
+            $info.signature -notin @('unsigned', 'test-only') -or
+            @($info.files).Count -ne $expected.Count -or (Compare-Object $expected @($info.files.name))) {
+            throw "Invalid validation package manifest: $manifest"
+        }
+        $target = New-Item -ItemType Directory -Path (Join-Path $validationPayload $name) -Force
+        foreach ($file in $info.files) {
+            $path = Join-Path $package $file.name
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $file.sha256) {
+                throw "Validation package hash mismatch: $path"
+            }
+            Copy-Item -LiteralPath $path -Destination $target.FullName
+        }
+        Copy-Item -LiteralPath $manifest -Destination $target.FullName
+    }
+}
+# 默认配置：启用 v20 头字段加固辅助树（删掉 config.json 即回到纯生产模型）
+Copy-Item (Join-Path $root 'packaging\config.highrecall.json') (Join-Path $app 'config.json') -Force
+# BrewTotal 平台常驻引擎：同一份 exe 复制成独立入口，按 exe 名自动进入 NDJSON 服务
+Copy-Item (Join-Path $app 'DreamAV.exe') (Join-Path $app 'DreamAV.BrewTotal.exe') -Force
+
+# 桌面窗口宿主（WebView2）。有 dotnet SDK 就现场发布一份框架依赖版（约 2MB）；
+# 没有就跳过，发布包仍然能用默认浏览器打开界面。
+$hostSrc = if ($OutputRoot) { Join-Path $workPath 'webhost-fd' } else { Join-Path $root 'csharp\dist\webhost-fd' }
+if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+    Write-Host '      发布 WebView2 桌面宿主（需要 .NET 11 桌面运行时）' -ForegroundColor Cyan
+    $hostArgs = @('publish', (Join-Path $root 'csharp\src\DreamAV.WebHost\DreamAV.WebHost.csproj'),
+                  '-c', 'Release', '-o', $hostSrc, '--nologo')
+    if ($OutputRoot) { $hostArgs += '--artifacts-path', (Join-Path $workPath 'dotnet') }
+    & dotnet @hostArgs
+    if ($LASTEXITCODE -ne 0) { throw "WebView2 宿主发布失败（退出码 $LASTEXITCODE）" }
+    if (-not (Test-Path (Join-Path $hostSrc 'DreamAV.WebHost.exe'))) { throw 'WebView2 宿主未生成' }
+}
+if (Test-Path (Join-Path $hostSrc 'DreamAV.WebHost.exe')) {
+    $hostDst = Join-Path $app 'webhost'
+    if (Test-Path $hostDst) { Remove-Item -Recurse -Force $hostDst }
+    New-Item -ItemType Directory -Path $hostDst | Out-Null
+    Get-ChildItem $hostSrc -File | Where-Object { $_.Extension -ne '.pdb' } |
+        Copy-Item -Destination $hostDst
+    $rt = Join-Path $hostSrc 'runtimes'
+    if (Test-Path $rt) { Copy-Item $rt (Join-Path $hostDst 'runtimes') -Recurse }
+} else {
+    Write-Host "      跳过桌面宿主（没装 dotnet SDK）：界面会用默认浏览器打开" -ForegroundColor Yellow
+}
+
+$size = (Get-ChildItem -Recurse $app -File | Measure-Object Length -Sum)
+Write-Host ("      产物：{0} 个文件，{1:N0} MB" -f $size.Count, ($size.Sum / 1MB)) -ForegroundColor Green
+
+if (-not $NoZip) {
+    Write-Host '[4/4] 压缩成 zip' -ForegroundColor Cyan
+    $versionSource = Get-Content (Join-Path $root 'dreamav\__init__.py') -Raw -Encoding UTF8
+    if ($versionSource -notmatch '(?m)^__version__\s*=\s*"(\d+\.\d+\.\d+)"') {
+        throw '无法读取 DreamAV 版本号'
+    }
+    $suffix = if ($IncludeValidationDrivers) { 'win64-driver-validation' } else { 'win64' }
+    $zip = Join-Path $distPath "DreamAV-$($Matches[1])-$suffix.zip"
+    & $python -m zipfile -c $zip $app
+    if ($LASTEXITCODE -ne 0) { throw "ZIP 打包失败（退出码 $LASTEXITCODE）" }
+    $z = Get-Item $zip
+    Write-Host ("      压缩包：{0}（{1:N0} MB）" -f $z.FullName, ($z.Length / 1MB)) -ForegroundColor Green
+} else {
+    Write-Host "[4/4] 跳过压缩" -ForegroundColor Yellow
+}
+
+Write-Host ""
+Write-Host "完成。应用目录：$app" -ForegroundColor Green
+
+if ($DeployDir) {
+    Write-Host "[deploy] 自动替换目标安装目录：$DeployDir" -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'deploy.ps1') -Source $app -Target $DeployDir
+}
+
+exit 0

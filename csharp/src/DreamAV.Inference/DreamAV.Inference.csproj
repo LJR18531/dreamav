@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Inference</RootNamespace>
+    <Description>推理逻辑：模型加载与打分。树模型用扁平化 JSON 自求值，不依赖 LightGBM 原生库。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+    <ProjectReference Include="..\DreamAV.Feature\DreamAV.Feature.csproj" />
+    <ProjectReference Include="..\DreamAV.LogSystem\DreamAV.LogSystem.csproj" />
+  </ItemGroup>
+</Project>

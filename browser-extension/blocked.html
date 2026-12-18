@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>访问已被拦截</title>
+  <link rel="stylesheet" href="blocked.css">
+</head>
+<body>
+  <main>
+    <div class="badge" aria-hidden="true">!</div>
+    <p class="eyebrow">DreamAV 网站防护</p>
+    <h1>访问已被拦截</h1>
+    <p class="lead">此网站与本机维护的拦截规则匹配。</p>
+    <p class="detail">此地址匹配本机维护的域名拦截规则。导航在浏览器本地被阻止，目标页面未加载。若认为这是误报，请在扩展中移除对应域名规则。</p>
+    <p class="detail mono" id="blocked-target"></p>
+  </main>
+  <script src="blocked.js"></script>
+</body>
+</html>

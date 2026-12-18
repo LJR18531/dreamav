@@ -1,0 +1,364 @@
+"""WebView2 宿主用的本地 API 服务。
+
+为什么不用 pywebview 内嵌：
+pywebview 6.x + pythonnet 3.x 在 Windows 上有一个已知问题——桥接层序列化
+``window.native`` 时会无限递归（报 ``maximum recursion depth exceeded``），
+窗口根本起不来。与其赌版本，不如把界面交给真正的 WebView2 宿主：
+
+    Python 本地 HTTP 服务（本文件）  ←→  C# WebView2 窗口（csharp/src/DreamAV.WebHost）
+
+好处：界面与 Python 进程解耦，WebView2 是原生控件；同样的页面用浏览器打开也能用。
+
+接口约定：``POST /api/<方法名>``，请求体 ``{"args": [...]}``，返回方法结果 JSON。
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from ..logging_setup import get_logger
+from .api import WebApi
+
+log = get_logger("webserver")
+
+WEBUI_DIR = Path(__file__).resolve().parent / "webui"
+_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".json": "application/json; charset=utf-8",
+}
+
+_R0_WRITES = {"r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root", "r0_file_stop",
+              "wfp_block", "wfp_unblock", "wfp_clear", "r0_protect_self",
+              "r0_protect_system_processes", "r0_self_protection_set"}
+_R0_READS = {"r0_file_status", "r0_file_events", "wfp_status",
+             "r0_system_protection_status", "r0_self_protection_status"}
+_GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
+                 "guard_clear_events", "guard_decide",
+                 "amsi_start", "amsi_stop",
+                 "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
+                 "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
+                 "guard_protected_add", "guard_protected_remove", "backend_set",
+                 "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength"}
+_SESSION_HEADER = "X-DreamAV-R0-Session"
+
+# 只允许这些方法被 HTTP 调用，避免把整个对象暴露出去
+_ALLOWED = {
+    "get_status", "list_drives", "quick_targets", "pick_folders",
+    "scan_presets", "list_dirs", "scan_categories", "resolve_scan_category",
+    "start_scan", "stop_scan", "poll_events", "scan_running", "scan_set_show_clean",
+    "timeline_events", "timeline_sessions", "timeline_tree", "timeline_clear", "timeline_prune",
+    "incident_evidence", "incident_respond",
+    "mcp_config", "mcp_save_config", "mcp_status", "mcp_tools",
+    "mcp_open_sample", "mcp_start", "mcp_stop",
+    "mcp_ai", "mcp_ai_poll", "mcp_ai_cancel",
+    "deep_capabilities", "deep_start", "deep_poll",
+    "guard_start", "guard_stop", "guard_memory_configure", "guard_status", "guard_events", "guard_clear_events",
+    "amsi_start", "amsi_stop", "amsi_status",
+    "guard_decoys", "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
+    *_R0_READS, *_R0_WRITES,
+    "guard_prompts", "guard_decide", "guard_rules", "guard_rules_search", "guard_rule_add",
+    "guard_rule_pack_export", "guard_rule_pack_preview", "guard_rule_pack_import",
+    "guard_rule_remove", "guard_rule_toggle", "guard_rule_test", "guard_protected_add",
+    "guard_protected_remove", "guard_rule_reload",
+    "startup_items", "startup_disable", "startup_enable",
+    "scan_schedules", "schedule_add", "schedule_remove", "schedule_toggle",
+    "schedule_run_now", "scan_history", "scan_history_clear", "removable_drives",
+    "removable_eject", "removable_auto",
+    "url_library_status", "url_import_text", "url_export", "url_clear",
+    "url_search", "url_lookup", "url_feeds_status", "url_feeds_update",
+    "url_feeds_auto", "memory_scan", "network_connections", "network_terminate", "network_export",
+    "wfp_status", "wfp_block", "wfp_unblock", "wfp_clear",
+    "etw_status", "etw_start", "etw_stop", "etw_events",
+    "exclusions_status", "exclusions_add", "exclusions_remove",
+    "shell_menu_status", "shell_menu_enable", "shell_menu_disable", "security_score",
+    "backend_get", "backend_set", "wesp_status", "wesp_start", "wesp_stop", "wesp_events",
+    "wesp_set_file_events", "wesp_set_scan_strength",
+    "quarantine_add", "quarantine_list", "quarantine_restore", "quarantine_delete",
+    "trust_list", "trust_entries", "trust_add", "trust_remove", "trust_add_file",
+    "log_tail", "clear_log", "export_report", "export_results_csv",
+    "export_quarantine_csv", "export_trust_csv", "security_report", "overview", "open_path",
+    "extract_reported_files",
+}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    api: WebApi
+    r0_authority: str
+    r0_origin: str
+    r0_session: str
+    server_version = "DreamAV/2.0"
+
+    def log_message(self, fmt: str, *args) -> None:  # 静音默认访问日志
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    # ------------------------------------------------------------ 静态文件
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if path in ("/", ""):
+            path = "/index.html"
+        target = (WEBUI_DIR / path.lstrip("/")).resolve()
+        try:
+            target.relative_to(WEBUI_DIR.resolve())
+        except ValueError:
+            self._send(403, b"forbidden", "text/plain")
+            return
+        if not target.is_file():
+            self._send(404, b"not found", "text/plain")
+            return
+        content = target.read_bytes()
+        self._send(200, content, _MIME.get(target.suffix.lower(), "application/octet-stream"))
+
+    # ------------------------------------------------------------ API
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if not parsed.path.startswith("/api/"):
+            self._send(404, b"not found", "text/plain")
+            return
+        name = parsed.path[len("/api/"):].strip("/")
+        if name not in _ALLOWED:
+            self._json(400, {"ok": False, "error": f"未知接口: {name}"})
+            return
+        is_r0 = name in _R0_WRITES or name in _R0_READS
+        writes_policy = name in _R0_WRITES or name in _GUARD_WRITES
+        protected = is_r0 or writes_policy
+        if protected and self.headers.get_all("Host") != [self.r0_authority]:
+            self._json(403, {"ok": False, "error": "防护接口仅接受本地服务地址"})
+            return
+        if writes_policy and not self._authorized_write():
+            self._json(403, {"ok": False, "error": "本地会话无效，请从 DreamAV 重新打开界面"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            limit = 4096 if is_r0 else 64 * 1024
+            if protected and (not 0 < length <= limit or len(self.headers.get_all("Content-Length", [])) != 1 or
+                              self.headers.get_all("Transfer-Encoding") or
+                              self.headers.get_content_type() != "application/json"):
+                raise ValueError("防护接口需要长度有效的 JSON 请求")
+            body = self.rfile.read(length) if length else b"{}"
+            if protected and len(body) != length:
+                raise ValueError("请求体不完整")
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict) or (protected and not isinstance(payload.get("args", []), list)):
+                raise ValueError("需要包含 args 数组的 JSON 对象")
+            args = payload.get("args") or []
+        except (ValueError, RecursionError) as exc:
+            self._json(400, {"ok": False, "error": f"请求格式错误: {exc}"})
+            return
+
+        method = getattr(self.api, name, None)
+        if method is None:
+            self._json(400, {"ok": False, "error": f"接口未实现: {name}"})
+            return
+        try:
+            result = method(*args)
+            self._json(200, result)
+        except Exception as exc:  # 后端的异常不能让服务挂掉
+            log.exception("接口 %s 执行失败", name)
+            self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def _authorized_write(self) -> bool:
+        if self.headers.get_all("Origin") != [self.r0_origin]:
+            return False
+        values = self.headers.get_all(_SESSION_HEADER, [])
+        return len(values) == 1 and values[0].isascii() and hmac.compare_digest(
+            values[0], self.r0_session)
+
+    # ------------------------------------------------------------ helpers
+    def _json(self, status: int, payload) -> None:
+        try:
+            # default=str：即使某个字段是 Path/enum 之类的对象也不会把整个响应搞挂
+            data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        except Exception as exc:  # pragma: no cover - 理论上不会到这里
+            log.exception("响应序列化失败")
+            data = json.dumps({"ok": False, "error": f"序列化失败: {exc}"}, ensure_ascii=False).encode("utf-8")
+            status = 500
+        self._send(status, data, "application/json; charset=utf-8")
+
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+LOOKUP_PORT = 17890
+
+
+class _LookupHandler(BaseHTTPRequestHandler):
+    """浏览器扩展用的只读本地查询桥，固定端口、仅 GET、仅 loopback。"""
+
+    api: WebApi
+    server_version = "DreamAVLookup/1.0"
+
+    def log_message(self, fmt: str, *args) -> None:  # 静音
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    def _cors(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Cache-Control", "no-store")
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._json(200, {"ok": True, "service": "dreamav-url-lookup"})
+            return
+        if parsed.path != "/api/url_lookup":
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        domain = str((parse_qs(parsed.query).get("domain") or [""])[0])
+        try:
+            result = self.api.url_lookup(domain)
+            self._json(200, result)
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+class ApiServer:
+    """在后台线程里跑 HTTP 服务，进程退出时自动停。"""
+
+    def __init__(self, api: WebApi | None = None, host: str = "127.0.0.1", port: int = 0) -> None:
+        address = ip_address(host)
+        if address.version != 4 or not address.is_loopback:
+            raise ValueError("DreamAV 本地服务只允许监听 IPv4 回环地址")
+        self.api = api or WebApi()
+        self._r0_session = secrets.token_urlsafe(32)
+        handler = type("BoundHandler", (_Handler,), {"api": self.api, "r0_session": self._r0_session})
+        self.host = str(address)
+        self._server = ThreadingHTTPServer((self.host, port), handler)
+        self._server.daemon_threads = True
+        self.port = self._server.server_address[1]
+        handler.r0_authority = f"{self.host}:{self.port}"
+        handler.r0_origin = f"http://{handler.r0_authority}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # 固定端口的只读查询桥，供浏览器扩展做 5000 条以外的本地实时查询。
+        self.lookup_port = int(os.environ.get("DREAMAV_LOOKUP_PORT", LOOKUP_PORT) or 0)
+        self.lookup_url = ""
+        self._lookup_server: ThreadingHTTPServer | None = None
+        self._lookup_thread: threading.Thread | None = None
+        if self.lookup_port > 0:
+            try:
+                lookup_handler = type("BoundLookupHandler", (_LookupHandler,), {"api": self.api})
+                self._lookup_server = ThreadingHTTPServer((host, self.lookup_port), lookup_handler)
+                self._lookup_server.daemon_threads = True
+                self._lookup_thread = threading.Thread(
+                    target=self._lookup_server.serve_forever, daemon=True)
+                self.lookup_url = f"http://{host}:{self.lookup_port}"
+            except OSError as exc:
+                log.warning("URL 查询桥端口 %s 不可用: %s", self.lookup_port, exc)
+                self._lookup_server = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}/"
+
+    @property
+    def launch_url(self) -> str:
+        return f"{self.url}#r0-session={self._r0_session}"
+
+    def start(self) -> str:
+        self._thread.start()
+        if self._lookup_thread is not None and self._lookup_server is not None:
+            self._lookup_thread.start()
+            log.info("URL 查询桥已启动: %s", self.lookup_url)
+        try:
+            self.api.start_scheduler()
+        except Exception as exc:  # noqa: BLE001 - 计划失败不影响界面
+            log.warning("扫描计划启动失败: %s", exc)
+        try:
+            self.api.start_removable_watcher()
+        except Exception as exc:  # noqa: BLE001 - 盘符轮询失败不影响界面
+            log.warning("可移动盘监测启动失败: %s", exc)
+        try:
+            from ..config import load_config
+
+            cfg = load_config()
+            if bool(cfg.get("url_feeds.auto_update", True)):
+                self.api.start_url_auto_update(
+                    True, float(cfg.get("url_feeds.interval_hours", 6) or 6))
+        except Exception as exc:  # noqa: BLE001 - 公开源更新失败不影响界面
+            log.warning("公开网址源自动更新启动失败: %s", exc)
+        log.info("WebView2 API 服务已启动: %s", self.url)
+        return self.url
+
+    def stop(self) -> None:
+        try:
+            self.api.shutdown_r0_file()
+        except Exception as exc:
+            log.warning("R0 broker 停止失败: %s", exc)
+        try:
+            self.api.shutdown_cloudmirror()
+        except Exception as exc:
+            log.warning("云镜自动任务停止失败: %s", exc)
+        try:
+            self.api.shutdown_amsi()
+        except Exception as exc:
+            log.warning("AMSI broker 停止失败: %s", exc)
+        try:
+            self.api.stop_scheduler()
+        except Exception:
+            pass
+        try:
+            self.api.stop_removable_watcher()
+        except Exception:
+            pass
+        try:
+            self.api.stop_url_auto_update()
+        except Exception:
+            pass
+        try:
+            result = self.api.guard_stop()
+            if not result["ok"]:
+                log.warning("主动防御清理未完成: %s", result["error"])
+        except Exception as exc:
+            log.warning("主动防御停止失败: %s", exc)
+        try:
+            self._server.shutdown()
+            self._server.server_close()
+        except Exception:
+            pass
+        try:
+            if self._lookup_server is not None:
+                self._lookup_server.shutdown()
+                self._lookup_server.server_close()
+        except Exception:
+            pass

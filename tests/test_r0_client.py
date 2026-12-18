@@ -1,0 +1,516 @@
+"""R0 user-mode protocol/bridge tests. No driver load or admin required."""
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+
+import pytest
+
+from dreamav.r0 import bridge
+from dreamav.r0.client import (
+    DRIVER_HASH_BATCH,
+    DRIVER_HASH_LEGACY_MAX,
+    IOCTL_ADD_DRIVER_HASHES,
+    IOCTL_BEGIN_DRIVER_HASHES,
+    IOCTL_GET_EVENT,
+    IOCTL_GET_MEMORY_STATUS,
+    IOCTL_GET_SELF_PROTECTION,
+    IOCTL_GET_STATUS,
+    IOCTL_SET_DRIVER_HASHES,
+    IOCTL_SCAN_MEMORY,
+    IOCTL_TERMINATE_PROCESS,
+    IOCTL_TERMINATE_THREAD,
+    MAX_DRIVER_HASHES,
+    MEMORY_SIG_MZ,
+    MEMORY_SIG_PE,
+    R0Client,
+    R0Error,
+    _Event,
+    _DriverHashInput,
+    _DriverHashBatchInput,
+    _DriverHashBeginInput,
+    _DriverPolicyStatus,
+    _ImageAuditStatus,
+    _ImageEvent,
+    _KeyInput,
+    _MemoryFinding,
+    _MemoryScanInput,
+    _MemoryScanOutput,
+    _MemoryStatus,
+    _MemoryTerminateInput,
+    _MemoryTerminateOutput,
+    _PathInput,
+    _ProcessIdInput,
+    _ProtectionStatus,
+    _SelfProtectionInput,
+    _SelfProtectionOutput,
+    _Status,
+    _ThreadTerminateInput,
+    _ThreadTerminateOutput,
+    _Version,
+    _event_dict,
+    _filetime_iso,
+    dos_to_native_path,
+    memory_confidence_label,
+    memory_protection_label,
+    memory_signature_text,
+    native_registry_path,
+    probe,
+    split_registry_path,
+)
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.keys: list[tuple[str, bool, str | None]] = []
+        self.processes: list[str] = []
+        self.allow_processes: list[str] = []
+        self.mode: str | None = None
+        self.cleared = False
+
+    def clear_keys(self) -> None:
+        self.cleared = True
+        self.keys.clear()
+
+    def add_key(self, key: str, subtree: bool = True,
+                value: str | None = None) -> None:
+        self.keys.append((key, subtree, value))
+
+    def clear_processes(self) -> None:
+        self.processes.clear()
+
+    def add_process(self, path: str) -> None:
+        self.processes.append(path)
+
+    def add_allow_process(self, path: str) -> None:
+        self.allow_processes.append(path)
+
+    def clear_allow_processes(self) -> None:
+        self.allow_processes.clear()
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+
+
+class FakeTarget:
+    def __init__(self, key: str, kind: str = "hardening",
+                 value_pattern: str | None = None, subtree: bool = True) -> None:
+        self.key = key
+        self.kind = kind
+        self.value_pattern = value_pattern
+        self.subtree = subtree
+
+
+class FakeRule:
+    def __init__(self, target: str, pattern: str, action: str) -> None:
+        self.target = target
+        self.pattern = pattern
+        self.action = action
+        self.enabled = True
+
+
+class FakeRules:
+    def __init__(self, targets=None, user_rules=None) -> None:
+        self._targets = targets or []
+        self.user_rules = user_rules or []
+
+    def enabled_reg_targets(self):
+        return list(self._targets)
+
+
+def test_set_driver_hashes_packs_sha256() -> None:
+    captured: dict[str, object] = {}
+
+    def fake_ioctl(code, input_obj=None, output_size=0):
+        captured["code"] = code
+        captured["input"] = input_obj
+        return bytes(32)
+
+    client = R0Client.__new__(R0Client)
+    client._require_write = lambda _action: None  # type: ignore[method-assign]
+    client._ioctl = fake_ioctl  # type: ignore[method-assign]
+    client.driver_policy = lambda: {}  # type: ignore[method-assign]
+    digest = bytes(range(32))
+    client.set_driver_hashes([digest])
+    assert captured["code"] == IOCTL_SET_DRIVER_HASHES
+    packed = captured["input"]
+    assert isinstance(packed, _DriverHashInput)
+    assert packed.count == 1
+    assert bytes(packed.hashes[0]) == digest
+    with pytest.raises(ValueError):
+        client.set_driver_hashes([b"short"])
+
+
+def test_set_driver_hashes_chunks_lists_above_legacy_limit() -> None:
+    calls: list[tuple[int, object]] = []
+
+    def fake_ioctl(code, input_obj=None, output_size=0):
+        calls.append((code, input_obj))
+        return b""
+
+    client = R0Client.__new__(R0Client)
+    client._require_write = lambda _action: None  # type: ignore[method-assign]
+    client._ioctl = fake_ioctl  # type: ignore[method-assign]
+    client.driver_policy = lambda: {"hash_count": 2050}  # type: ignore[method-assign]
+    digests = [index.to_bytes(32, "little") for index in range(2050)]
+    result = client.set_driver_hashes(digests)
+    assert result["hash_count"] == 2050
+    assert [code for code, _ in calls] == [
+        IOCTL_BEGIN_DRIVER_HASHES,
+        IOCTL_ADD_DRIVER_HASHES,
+        IOCTL_ADD_DRIVER_HASHES,
+        IOCTL_ADD_DRIVER_HASHES,
+    ]
+    begin = calls[0][1]
+    assert isinstance(begin, _DriverHashBeginInput) and begin.total == 2050
+    batches = [obj for _, obj in calls[1:]]
+    assert all(isinstance(batch, _DriverHashBatchInput) for batch in batches)
+    assert [batch.count for batch in batches] == [1016, 1016, 18]
+    assert bytes(batches[0].hashes[0]) == digests[0]
+    assert bytes(batches[-1].hashes[17]) == digests[-1]
+    assert DRIVER_HASH_BATCH == 1016
+
+
+def test_set_driver_hashes_dedupes_and_enforces_capacity() -> None:
+    calls: list[int] = []
+
+    def fake_ioctl(code, input_obj=None, output_size=0):
+        calls.append(code)
+        return b""
+
+    client = R0Client.__new__(R0Client)
+    client._require_write = lambda _action: None  # type: ignore[method-assign]
+    client._ioctl = fake_ioctl  # type: ignore[method-assign]
+    client.driver_policy = lambda: {}  # type: ignore[method-assign]
+    digest = bytes(range(32))
+    client.set_driver_hashes([digest, digest])
+    assert calls == [IOCTL_SET_DRIVER_HASHES]
+    assert DRIVER_HASH_LEGACY_MAX == 1024
+    assert MAX_DRIVER_HASHES == 8192
+    with pytest.raises(ValueError):
+        client.set_driver_hashes(
+            [index.to_bytes(32, "little") for index in range(MAX_DRIVER_HASHES + 1)])
+
+
+def test_protocol_struct_sizes_match_driver() -> None:
+    assert ctypes.sizeof(_Version) == 20
+    assert ctypes.sizeof(_Status) == 40
+    assert ctypes.sizeof(_ProtectionStatus) == 24
+    assert ctypes.sizeof(_ProcessIdInput) == 4
+    assert ctypes.sizeof(_ImageAuditStatus) == 20
+    assert ctypes.sizeof(_ImageEvent) == 2064
+    assert _ImageEvent.image_path.offset == 16
+    assert ctypes.sizeof(_PathInput) == 2056
+    assert ctypes.sizeof(_KeyInput) == 2572
+    assert ctypes.sizeof(_Event) == 4640
+    assert ctypes.sizeof(_MemoryStatus) == 48
+    assert ctypes.sizeof(_MemoryScanInput) == 16
+    assert ctypes.sizeof(_MemoryFinding) == 40
+    assert ctypes.sizeof(_MemoryScanOutput) == 712
+    assert _MemoryScanOutput.findings.offset == 72
+    assert ctypes.sizeof(_MemoryTerminateInput) == 16
+    assert ctypes.sizeof(_MemoryTerminateOutput) == 16
+    assert ctypes.sizeof(_ThreadTerminateInput) == 32
+    assert ctypes.sizeof(_ThreadTerminateOutput) == 16
+    assert ctypes.sizeof(_SelfProtectionInput) == 16
+    assert ctypes.sizeof(_SelfProtectionOutput) == 32
+    assert ctypes.sizeof(_DriverPolicyStatus) == 32
+    assert ctypes.sizeof(_DriverHashInput) == 32776
+    assert _DriverHashInput.hashes.offset == 8
+    assert ctypes.sizeof(_DriverHashBeginInput) == 8
+    assert ctypes.sizeof(_DriverHashBatchInput) == 32520
+    assert _DriverHashBatchInput.hashes.offset == 8
+    assert IOCTL_SET_DRIVER_HASHES != IOCTL_GET_STATUS
+    assert len({IOCTL_SET_DRIVER_HASHES, IOCTL_BEGIN_DRIVER_HASHES,
+                IOCTL_ADD_DRIVER_HASHES}) == 3
+    assert IOCTL_GET_MEMORY_STATUS != IOCTL_SCAN_MEMORY
+    assert IOCTL_SCAN_MEMORY != IOCTL_TERMINATE_PROCESS
+    assert IOCTL_TERMINATE_PROCESS != IOCTL_TERMINATE_THREAD
+    assert IOCTL_GET_SELF_PROTECTION != IOCTL_TERMINATE_THREAD
+
+
+def test_memory_signature_labels() -> None:
+    assert memory_signature_text(MEMORY_SIG_MZ | MEMORY_SIG_PE).startswith("MZ/PE")
+    assert memory_confidence_label(95) == "high"
+    assert memory_confidence_label(40) == "low"
+    assert memory_protection_label(0x40) == "RWX"
+    assert memory_protection_label(0x20) == "RX"
+
+
+def test_scan_process_memory_parses_kernel_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = _MemoryScanOutput()
+    output.process_id = 4321
+    output.scanned_regions = 12
+    output.suspicious_regions = 1
+    output.count = 1
+    output.create_time = 133000000000000000
+    finding = output.findings[0]
+    finding.base_address = 0x10000000
+    finding.region_size = 4096
+    finding.protect = 0x40
+    finding.mem_type = 0x20000
+    finding.signature = MEMORY_SIG_MZ | MEMORY_SIG_PE
+    finding.confidence = 95
+    raw = bytes(output)
+    client = R0Client()
+    client._handle = 123
+    monkeypatch.setattr(client, "_ioctl", lambda *_args, **_kwargs: raw)
+    result = client.scan_process_memory(4321, deep=True)
+    assert result["ok"] is True
+    assert result["scanned_regions"] == 12
+    assert result["findings"][0]["address"] == 0x10000000
+    assert result["findings"][0]["confidence"] == "high"
+    assert result["findings"][0]["backend"] == "kernel"
+
+
+def test_kernel_terminate_parses_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = _MemoryTerminateOutput()
+    output.process_id = 4321
+    output.terminated = 1
+    raw = bytes(output)
+    client = R0Client()
+    client._handle = 123
+    monkeypatch.setattr(client, "_ioctl", lambda *_args, **_kwargs: raw)
+    result = client.terminate_process(4321, create_time=133000000000000000)
+    assert result["ok"] is True
+    assert result["terminated"] is True
+    assert result["process_id"] == 4321
+
+
+def test_kernel_terminate_thread_parses_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = _ThreadTerminateOutput()
+    output.process_id = 4321
+    output.thread_id = 8765
+    output.terminated = 1
+    raw = bytes(output)
+    client = R0Client()
+    client._handle = 123
+    monkeypatch.setattr(client, "_ioctl", lambda *_args, **_kwargs: raw)
+    result = client.terminate_thread(
+        4321, 8765, process_create_time=133000000000000000,
+        thread_create_time=133000000000000001)
+    assert result["ok"] is True
+    assert result["terminated"] is True
+    assert result["thread_id"] == 8765
+
+
+def test_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    status = _SelfProtectionOutput()
+    status.process_id = 4321
+    status.protection = 0x31
+    status.signature_level = 7
+    status.section_signature_level = 7
+    status.applied = 1
+    raw = bytes(status)
+    client = R0Client()
+    client._handle = 123
+    monkeypatch.setattr(client, "_ioctl", lambda *_args, **_kwargs: raw)
+    state = client.self_protection_status()
+    assert state["ok"] is True
+    assert state["protection_hex"] == "0x31"
+    assert state["applied"] is True
+
+    result = client.set_self_protection(True)
+    assert result["ok"] is True
+    assert result["protection"] == 0x31
+
+
+def test_native_registry_path() -> None:
+    sid = "S-1-5-21-1-2-3-1001"
+    assert native_registry_path(r"HKLM\SOFTWARE\Demo") == r"\Registry\Machine\SOFTWARE\Demo"
+    assert native_registry_path(r"HKCU\Software\Demo", sid=sid) == \
+        rf"\Registry\User\{sid}\Software\Demo"
+    assert native_registry_path(r"HKU\S-1-5-18\Software") == r"\Registry\User\S-1-5-18\Software"
+    assert native_registry_path(r"HKCR\*\shell") == r"\Registry\Machine\Software\Classes\*\shell"
+    assert native_registry_path(r"HKCU\Software\Demo|Value", sid=sid) == \
+        rf"\Registry\User\{sid}\Software\Demo"
+    with pytest.raises(ValueError):
+        native_registry_path(r"HKEY_BOGUS\X")
+
+
+def test_value_split_and_dos_native_path() -> None:
+    assert split_registry_path(r"HKCU\Software\Demo|Value") == \
+        (r"HKCU\Software\Demo", "Value")
+    native = dos_to_native_path(r"C:\Windows\System32\notepad.exe")
+    assert native.lower().startswith("\\device\\")
+    assert native.endswith(r"\Windows\System32\notepad.exe")
+    with pytest.raises(ValueError):
+        dos_to_native_path(r"\\server\share\a.exe")
+
+
+def test_path_input_rejects_nul_and_long_paths() -> None:
+    from dreamav.r0.client import _key_input, _path_input
+
+    item = _path_input(r"\Registry\Machine\X")
+    assert item.path_chars == len(r"\Registry\Machine\X")
+    key = _key_input(r"\Registry\Machine\X", "Value")
+    assert key.path_chars == len(r"\Registry\Machine\X")
+    assert key.value_chars == 5
+    path_text = ctypes.wstring_at(
+        ctypes.addressof(key) + _KeyInput.path.offset, key.path_chars)
+    value_text = ctypes.wstring_at(
+        ctypes.addressof(key) + _KeyInput.value_pattern.offset, key.value_chars)
+    assert path_text == r"\Registry\Machine\X"
+    assert value_text == "Value"
+    with pytest.raises(ValueError):
+        _path_input("a\x00b")
+    with pytest.raises(ValueError):
+        _path_input("x" * 1024)
+    with pytest.raises(ValueError):
+        _key_input(r"\Registry\Machine\X", "x" * 256)
+
+
+def test_path_input_counts_utf16_code_units() -> None:
+    from dreamav.r0.client import _key_input, _path_input
+
+    non_bmp = chr(0x20000)
+    path = r"\Registry\Machine\X" + non_bmp
+    assert _path_input(path).path_chars == len(path) + 1
+    assert _key_input(path, non_bmp).value_chars == 2
+    with pytest.raises(ValueError):
+        _path_input(non_bmp * 512)
+    with pytest.raises(ValueError):
+        _key_input(path, non_bmp * 128)
+
+
+def test_event_conversion() -> None:
+    raw = _Event()
+    raw.type = 1
+    raw.action = 2
+    raw.process_id = 123
+    raw.parent_process_id = 4
+    raw.key_path = r"\Registry\Machine\X"
+    raw.value_name = "V"
+    raw.process_path = r"\Device\HarddiskVolume1\x.exe"
+    raw.time = 132000000000000000
+    item = _event_dict(raw)
+    assert item["type"] == "registry" and item["action"] == "blocked"
+    assert item["process_id"] == 123 and item["key_path"].endswith("\\X")
+    assert _filetime_iso(0) == "" and _filetime_iso(132000000000000000).startswith("2019-")
+
+
+def test_client_requires_open() -> None:
+    with pytest.raises(R0Error):
+        R0Client().status()
+    with pytest.raises(ValueError):
+        R0Client().add_key(r"HKCU\Software\Demo", value="Bad*Name")
+    info = probe()
+    assert isinstance(info.get("available"), bool)
+    assert info.get("device")
+    if not info["available"]:
+        assert info.get("error")
+
+
+def test_event_pops_require_write_access() -> None:
+    # access bits live in bits 14-15 of the IOCTL code
+    assert (IOCTL_GET_EVENT >> 14) & 0x3 == 0x3
+    assert (IOCTL_GET_STATUS >> 14) & 0x3 == 0x1
+
+
+def test_read_only_client_rejects_mutations_before_ioctl() -> None:
+    client = R0Client(read_only=True)
+    with pytest.raises(R0Error, match="只读连接"):
+        client.add_key(r"HKCU\Software\Demo")
+    with pytest.raises(R0Error, match="只读连接"):
+        client.add_process(r"C:\Windows\System32\notepad.exe")
+    with pytest.raises(R0Error, match="只读连接"):
+        client.set_mode("block")
+    with pytest.raises(R0Error, match="只读连接"):
+        client.set_protection_mode("enabled")
+    with pytest.raises(R0Error, match="只读连接"):
+        client.add_protected_process(1234)
+    with pytest.raises(R0Error, match="只读连接"):
+        client.read_event()
+    with pytest.raises(R0Error, match="只读连接"):
+        client.drain_events(1)
+    with pytest.raises(R0Error, match="只读连接"):
+        client.drain_image_events(1)
+    with pytest.raises(R0Error, match="只读连接"):
+        client.drain_thread_events(1)
+    with pytest.raises(R0Error, match="只读连接"):
+        client.clear_events()
+    assert client.read_only is True
+
+
+def test_bridge_status_marks_read_only() -> None:
+    class Fake:
+        read_only = True
+
+        def status(self) -> dict:
+            return {"mode": "monitor", "queued_events": 0}
+
+    result = bridge.status(client=Fake())
+    assert result["ok"] is True and result["read_only"] is True
+    assert result["mode"] == "monitor"
+
+
+def test_bridge_adds_hardening_and_value_level() -> None:
+    fake = FakeClient()
+    rules = FakeRules(targets=[
+        FakeTarget(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"),
+        FakeTarget(r"HKLM\SOFTWARE\Microsoft\Windows Defender", value_pattern="DisableAntiSpyware"),
+        FakeTarget(r"HKCU\Software\Demo", kind="browser"),
+    ], user_rules=[
+        FakeRule("registry", r"HKCU\Software\Demo\*", "restore"),
+        FakeRule("registry", r"HKCU\Software\Demo|Value", "restore"),
+        FakeRule("registry", r"HKCU\Software\Demo|Bad*", "restore"),
+        FakeRule("file", r"C:\x.exe", "alert"),
+    ])
+    result = bridge.sync_registry(rules, client=fake, replace=True)
+    assert result["ok"] is True
+    assert fake.cleared is True
+    assert result["allowed"] and fake.allow_processes == result["allowed"]
+    assert (r"\Registry\Machine\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            True, None) in fake.keys
+    assert any(key.endswith(r"\Windows Defender") and value == "DisableAntiSpyware"
+               for key, _subtree, value in fake.keys)
+    assert any("只支持精确值名" in item["reason"] for item in result["skipped"])
+    assert any(key.endswith(r"\Software\Demo") and value == "Value"
+               for key, _subtree, value in fake.keys)
+    assert not any(value == "Bad*" for _key, _subtree, value in fake.keys)
+
+
+def test_bridge_process_only_exact_terminate() -> None:
+    fake = FakeClient()
+    exact = str(Path.cwd() / "bad.exe")
+    rules = FakeRules(user_rules=[
+        FakeRule("process", exact, "terminate"),
+        FakeRule("process", exact, "suspend"),
+        FakeRule("process", r"C:\Temp\*.exe", "terminate"),
+    ])
+    result = bridge.sync_processes(rules, client=fake, replace=True)
+    assert result["ok"] is True
+    assert fake.processes == [str(Path(exact).resolve())]
+    assert len(result["skipped"]) == 2
+
+
+def test_apply_mode() -> None:
+    fake = FakeClient()
+    assert bridge.apply_mode("block", client=fake)["ok"] is True
+    assert fake.mode == "block"
+    with pytest.raises(ValueError):
+        R0Client().set_mode("invalid")
+
+
+def test_cli_r0_probe_degrades_cleanly() -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root)
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sys.executable, "-m", "dreamav", "r0", "probe"],
+        cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=40,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    payload = json.loads(proc.stdout)
+    assert isinstance(payload.get("available"), bool)
+    assert payload.get("device")
+    if not payload["available"]:
+        assert payload.get("error")
+    assert "Traceback" not in (proc.stderr or "")

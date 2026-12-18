@@ -1,0 +1,252 @@
+"""Persistent trust library for user-approved files.
+
+The hash whitelist remains the engine's fast path for compatibility, but this
+store keeps the provenance that a plain 64-character line cannot express:
+which path the hash came from, who added it, when it was last seen, and whether
+it was user-approved. File trust is **content-bound**: a path entry is only
+considered trusted when its current SHA256 still matches the stored hash.
+
+R0 file scanning must still go through the engine. The engine may use the hash
+whitelist as its existing fast path, but the R0 broker does not make allow/block
+decisions from a path or a rule name.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+from ..config import DATA_DIR, MODELS_DIR
+from ..rules.hashes import load_hashes, save_hashes, _normalize
+
+
+def sha256_file(path: str | Path, chunk: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(chunk)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+@dataclass
+class TrustEntry:
+    sha256: str
+    path: str = ""
+    size: int = 0
+    source: str = "user"       # user|quarantine|import|system
+    note: str = ""
+    created: float = field(default_factory=time.time)
+    last_seen: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class TrustStore:
+    """Small, atomic, thread-safe JSON trust store.
+
+    It deliberately does not execute or hash arbitrary paths on read. Callers
+    that have a path must provide the current digest for content-bound checks.
+    """
+
+    VERSION = 1
+    MAX_ENTRIES = 200_000
+
+    def __init__(self, path: Path | str | None = None,
+                 legacy_path: Path | str | None = None) -> None:
+        self.path = Path(path) if path else (Path(DATA_DIR) / "trust" / "trust.json")
+        self.legacy_path = Path(legacy_path) if legacy_path else (Path(MODELS_DIR) / "hash_whitelist.txt")
+        self._lock = threading.RLock()
+        self.entries: dict[str, TrustEntry] = {}
+        self._path_index: dict[str, str] = {}
+        self.load_error = ""
+        self._load()
+        # First run: bring in the legacy engine whitelist so adding one new hash
+        # cannot overwrite existing locally trusted hashes with a one-line file.
+        if not self.entries and self.legacy_path.exists():
+            self.import_legacy()
+
+    # ------------------------------------------------------------ persistence
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            self.load_error = f"{type(exc).__name__}: {exc}"
+            return
+        for raw in data.get("entries", []) if isinstance(data, dict) else []:
+            if not isinstance(raw, dict):
+                continue
+            digest = _normalize(str(raw.get("sha256") or ""))
+            if len(digest) != 64:
+                continue
+            try:
+                entry = TrustEntry(
+                    sha256=digest,
+                    path=str(raw.get("path") or ""),
+                    size=int(raw.get("size") or 0),
+                    source=str(raw.get("source") or "user"),
+                    note=str(raw.get("note") or ""),
+                    created=float(raw.get("created") or time.time()),
+                    last_seen=float(raw.get("last_seen") or time.time()),
+                )
+            except (TypeError, ValueError):
+                continue
+            self.entries[digest] = entry
+            if entry.path:
+                self._path_index[os.path.normcase(os.path.abspath(entry.path))] = digest
+
+    def _save(self) -> tuple[bool, str]:
+        payload = {
+            "version": self.VERSION,
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "entries": [entry.to_dict() for entry in self.entries.values()],
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                           encoding="utf-8")
+            os.replace(tmp, self.path)
+            return True, ""
+        except OSError as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _save_legacy(self) -> tuple[bool, str]:
+        try:
+            save_hashes(self.legacy_path, self.hashes)
+            return True, ""
+        except OSError as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    # ------------------------------------------------------------ queries
+    @property
+    def hashes(self) -> set[str]:
+        with self._lock:
+            return set(self.entries)
+
+    def get(self, digest: str) -> TrustEntry | None:
+        return self.entries.get(_normalize(digest))
+
+    def is_trusted_hash(self, digest: str) -> bool:
+        return self.get(digest) is not None
+
+    def is_trusted_path(self, path: str | Path, current_sha256: str | None = None) -> bool:
+        """Exact path trust, bound to the stored content hash when present."""
+        target = os.path.normcase(os.path.abspath(str(path)))
+        with self._lock:
+            digest = self._path_index.get(target)
+            if digest is None:
+                return False
+            entry = self.entries.get(digest)
+            if entry is None:
+                return False
+            if current_sha256 is None:
+                return True
+            return _normalize(current_sha256) == entry.sha256
+
+    # ------------------------------------------------------------ mutation
+    def add_hash(self, digest: str, path: str = "", size: int = 0,
+                 source: str = "user", note: str = "") -> tuple[TrustEntry | None, str]:
+        digest = _normalize(digest)
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            return None, "SHA256 格式不正确"
+        with self._lock:
+            if len(self.entries) >= self.MAX_ENTRIES and digest not in self.entries:
+                return None, "信任库条目已达上限"
+            old = self.entries.get(digest)
+            if old is not None and old.path:
+                old_key = os.path.normcase(os.path.abspath(old.path))
+                if self._path_index.get(old_key) == digest:
+                    self._path_index.pop(old_key, None)
+            entry = TrustEntry(
+                sha256=digest, path=str(path or (old.path if old else "")),
+                size=int(size or (old.size if old else 0)),
+                source=str(source or (old.source if old else "user")),
+                note=str(note or (old.note if old else "")),
+                created=old.created if old else time.time(),
+                last_seen=time.time(),
+            )
+            self.entries[digest] = entry
+            if entry.path:
+                self._path_index[os.path.normcase(os.path.abspath(entry.path))] = digest
+            ok, error = self._save()
+            legacy_ok, legacy_error = self._save_legacy()
+            if not ok or not legacy_ok:
+                return None, error or legacy_error
+            return entry, ""
+
+    def add_file(self, path: str | Path, source: str = "user",
+                 note: str = "") -> tuple[TrustEntry | None, str]:
+        target = os.path.abspath(str(path))
+        if not os.path.isfile(target):
+            return None, "文件不存在"
+        try:
+            digest = sha256_file(target)
+            size = os.path.getsize(target)
+        except OSError as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+        return self.add_hash(digest, target, size, source=source, note=note)
+
+    def remove_hash(self, digest: str) -> tuple[bool, str]:
+        digest = _normalize(digest)
+        with self._lock:
+            if digest not in self.entries:
+                return False, "条目不存在"
+            entry = self.entries[digest]
+            if entry.path:
+                key = os.path.normcase(os.path.abspath(entry.path))
+                if self._path_index.get(key) == digest:
+                    self._path_index.pop(key, None)
+            del self.entries[digest]
+            ok, error = self._save()
+            legacy_ok, legacy_error = self._save_legacy()
+            return (ok and legacy_ok), error or legacy_error
+
+    def import_legacy(self) -> int:
+        """Import hashes that exist only in the legacy whitelist file."""
+        imported = 0
+        with self._lock:
+            for digest in load_hashes(self.legacy_path):
+                if digest in self.entries:
+                    continue
+                self.entries[digest] = TrustEntry(sha256=digest, source="import",
+                                                   note="legacy hash whitelist")
+                imported += 1
+            if imported:
+                self._save()
+        return imported
+
+    def sync_legacy(self) -> int:
+        """Write the engine's legacy whitelist from this store; return count."""
+        with self._lock:
+            save_hashes(self.legacy_path, self.hashes)
+            return len(self.entries)
+
+    def list_entries(self, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            items = sorted(self.entries.values(), key=lambda item: item.last_seen,
+                           reverse=True)
+            return [entry.to_dict() for entry in items[:max(0, int(limit))]]
+
+    def describe(self) -> dict[str, Any]:
+        with self._lock:
+            return {"count": len(self.entries), "path": str(self.path),
+                    "legacy_path": str(self.legacy_path),
+                    "load_error": self.load_error}
+
+
+def merge_trust_hashes(*stores: Iterable[str]) -> set[str]:
+    out: set[str] = set()
+    for hashes in stores:
+        out.update(_normalize(item) for item in hashes if item)
+    return out

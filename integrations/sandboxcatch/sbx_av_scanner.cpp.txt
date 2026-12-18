@@ -1,0 +1,128 @@
+// ============================================================================
+// SandboxCatch × DreamAV 集成草案（未编译验证）
+// ----------------------------------------------------------------------------
+// 本机没有可用的 cl.exe / qmake，因此这段代码只按 sandboxcatch 源码结构写就，
+// 未经编译。落地时请按工程实际头文件调整 include 与命名。
+//
+// 设计要点：
+//  1. 用 QProcess 调子进程，绝对路径、无 shell、CREATE_NO_WINDOW；
+//  2. 硬超时（默认 8 秒）后 kill，绝不让外部引擎卡住采集线程；
+//  3. 输出必须是可解析 JSON；解析失败时 verdict 记 "error"，**不能记 clean**；
+//  4. 引擎不存在时记 "unavailable"，同样不等于安全；
+//  5. 调用发生在 dataMutex_ 之外，避免阻塞动态采集。
+// ============================================================================
+
+#ifndef SBX_AV_SCANNER_H
+#define SBX_AV_SCANNER_H
+
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+
+struct AvVerdict {
+    QString     verdict = QStringLiteral("unavailable"); // clean/suspicious/malicious/error/unavailable
+    double      score = 0.0;
+    QStringList reasons;
+    QString     error;
+    bool        ran = false;       // 是否真的执行过
+
+    bool isMalicious()  const { return verdict == QLatin1String("malicious"); }
+    bool isSuspicious() const { return verdict == QLatin1String("suspicious"); }
+    bool isTrustworthy() const { return verdict == QLatin1String("clean"); }
+};
+
+class AvScanner : public QObject {
+    Q_OBJECT
+public:
+    explicit AvScanner(QObject *parent = nullptr);
+
+    // 引擎路径与超时可在构造后设置
+    void setEnginePath(const QString &cmdPath) { m_enginePath = cmdPath; }
+    void setTimeoutMs(int ms)                 { m_timeoutMs = ms; }
+    bool isConfigured() const;
+
+    // 同步调用（耗时，务必在工作线程里用）
+    AvVerdict scan(const QString &filePath);
+
+private:
+    AvVerdict parseOutput(const QString &filePath, const QByteArray &stdoutData, int exitCode);
+
+    QString m_enginePath;            // dreamav_scan.cmd 的绝对路径
+    int     m_timeoutMs = 8000;
+};
+
+#endif // SBX_AV_SCANNER_H
+
+// ============================================================================
+// av_scanner.cpp
+// ============================================================================
+#ifdef SBX_AV_SCANNER_IMPL
+
+#include "av_scanner.h"
+
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QProcess>
+#include <QStandardPaths>
+
+AvScanner::AvScanner(QObject *parent) : QObject(parent) {}
+
+bool AvScanner::isConfigured() const {
+    return !m_enginePath.isEmpty() && QFileInfo::exists(m_enginePath);
+}
+
+AvVerdict AvScanner::scan(const QString &filePath) {
+    AvVerdict out;
+    if (!isConfigured()) {
+        out.verdict = QStringLiteral("unavailable");
+        out.error   = QStringLiteral("DreamAV 引擎未配置");
+        return out;
+    }
+
+    QProcess proc;
+    proc.setProgram(m_enginePath);                 // .cmd 由系统 shell 解析，但 QProcess 直接执行仍安全
+    proc.setArguments({ QDir::toNativeSeparators(filePath) });
+    proc.setWorkingDirectory(QFileInfo(m_enginePath).absolutePath());
+    proc.setProcessChannelMode(QProcess::SeparateChannels);
+    proc.start();
+
+    if (!proc.waitForStarted(3000)) {
+        out.verdict = QStringLiteral("error");
+        out.error   = QStringLiteral("引擎启动失败");
+        return out;
+    }
+    if (!proc.waitForFinished(m_timeoutMs)) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        out.verdict = QStringLiteral("error");
+        out.error   = QStringLiteral("扫描超时");
+        return out;
+    }
+
+    out = parseOutput(filePath, proc.readAllStandardOutput(), proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -1);
+    return out;
+}
+
+AvVerdict AvScanner::parseOutput(const QString &filePath, const QByteArray &stdoutData, int exitCode) {
+    AvVerdict out;
+    out.ran = true;
+    QJsonParseError err {};
+    const QJsonDocument doc = QJsonDocument::fromJson(stdoutData, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isArray() || doc.array().isEmpty()) {
+        out.verdict = QStringLiteral("error");
+        out.error   = QStringLiteral("输出解析失败: %1 (exit=%2)").arg(err.errorString()).arg(exitCode);
+        return out;
+    }
+    const QJsonObject obj = doc.array().first().toObject();
+    out.verdict = obj.value("verdict").toString(QStringLiteral("error"));
+    out.score   = obj.value("score").toDouble(0.0);
+    for (const QJsonValue &v : obj.value("reasons").toArray())
+        out.reasons << v.toString();
+    out.error = obj.value("error").toString();
+    Q_UNUSED(filePath);
+    return out;
+}
+
+#endif // SBX_AV_SCANNER_IMPL

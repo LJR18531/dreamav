@@ -1,0 +1,51 @@
+; DreamAV R0 file minifilter (development/test package).
+[Version]
+Signature="$WINDOWS NT$"
+Class=AntiVirus
+ClassGuid={b1d1a169-c54f-4379-81db-bee7d88d7454}
+Provider=%ProviderName%
+DriverVer=11/22/2026,0.15.2.0
+CatalogFile=DreamAVFilter.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+DreamAVFilter.sys = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = DreamAVF_CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = DreamAVFilter,,DreamAVF_Service
+
+[DreamAVF_CopyFiles]
+DreamAVFilter.sys
+
+[DreamAVF_AddRegistry]
+HKR,"Parameters","SupportedFeatures",0x00010001,0x00000003
+HKR,"Parameters\Instances","DefaultInstance",0x00000000,"%Instance1.Name%"
+HKR,"Parameters\Instances\%Instance1.Name%","Altitude",0x00000000,"%Instance1.Altitude%"
+HKR,"Parameters\Instances\%Instance1.Name%","Flags",0x00010001,0x00000000
+
+
+[DreamAVF_Service]
+DisplayName = %ServiceName%
+ServiceType = 2
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = "FSFilter Anti-Virus"
+Dependencies = "FltMgr"
+ServiceBinary = %13%\DreamAVFilter.sys
+AddReg = DreamAVF_AddRegistry
+
+[Strings]
+ProviderName="DreamAV Project"
+DiskName="DreamAV Filter Driver"
+ServiceName="DreamAV File Telemetry Filter"
+Instance1.Name="DreamAVFilter Instance"
+Instance1.Altitude="328800"

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Engine</RootNamespace>
+    <Description>引擎逻辑：扫描编排、判定策略、融合、隔离区。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+    <ProjectReference Include="..\DreamAV.Feature\DreamAV.Feature.csproj" />
+    <ProjectReference Include="..\DreamAV.Inference\DreamAV.Inference.csproj" />
+    <ProjectReference Include="..\DreamAV.LogSystem\DreamAV.LogSystem.csproj" />
+  </ItemGroup>
+</Project>

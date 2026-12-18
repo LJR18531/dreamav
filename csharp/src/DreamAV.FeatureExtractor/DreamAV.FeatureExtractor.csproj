@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>DreamAV.FeatureExtractor</RootNamespace>
+    <AssemblyName>dreamav-features</AssemblyName>
+    <Description>开发者工具：把任意 PE 的特征向量导出为 JSON，用于与 Python 训练端做一致性校验。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Feature\DreamAV.Feature.csproj" />
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+    <ProjectReference Include="..\DreamAV.LogSystem\DreamAV.LogSystem.csproj" />
+  </ItemGroup>
+</Project>

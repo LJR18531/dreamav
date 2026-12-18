@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Export</RootNamespace>
+    <Description>接口导出：把内部类封装成纯静态函数（C 风格契约），供 Native 层导出为 Cdecl。</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Core\DreamAV.Core.csproj" />
+    <ProjectReference Include="..\DreamAV.Interface\DreamAV.Interface.csproj" />
+    <ProjectReference Include="..\DreamAV.Engine\DreamAV.Engine.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,140 @@
+"""敏感动作规则与可选阻断：默认只告警，protect + sensitive_action=block 才终止。"""
+
+from __future__ import annotations
+
+from dreamav.guard import core as guard_core
+from dreamav.guard.core import Guard
+from dreamav.guard.rules import (
+    COMMAND_RULES,
+    SENSITIVE_ACTION_RULES,
+    match_command_rule,
+    match_sensitive_command_rule,
+)
+
+
+SENSITIVE_CASES = {
+    "cmd.bootsect_write": r"bootsect.exe /nt60 SYS /mbr",
+    "cmd.format_drive": r"format C: /q /y",
+    "cmd.diskpart_script": r"diskpart /s C:\Temp\wipe.txt",
+    "cmd.disk_wipe_powershell": (
+        r'powershell -c "Clear-Disk -Number 1 -RemoveData -Confirm:$false"'),
+    "cmd.raw_disk_write": (
+        r"dd.exe if=image.raw of=\\.\PhysicalDrive0 bs=512"),
+    "cmd.physicaldrive_open": (
+        r"powershell -c [IO.File]::Open('\\.\PhysicalDrive0','Open','Write')"),
+    "cmd.mountvol_delete": r"mountvol D: /D",
+    "cmd.volume_dismount": r"Dismount-Volume -DriveLetter D",
+    "cmd.net_user_password": r"net user alice P@ssw0rd",
+    "cmd.net_accounts_policy": r"net accounts /minpwlen:12",
+    "cmd.bypass_password_change": r"net accounts /minpwlen:0",
+    "cmd.reagentc_disable": r"reagentc /disable",
+    "cmd.computerrestore_disable": r'Disable-ComputerRestore -Drive "C:\"',
+}
+
+
+def test_sensitive_rule_ids_exist_and_all_match() -> None:
+    ids = {rule.id for rule in COMMAND_RULES}
+    assert SENSITIVE_ACTION_RULES <= ids
+    for rule_id, command in SENSITIVE_CASES.items():
+        rule = match_command_rule(command)
+        assert rule is not None and rule.id == rule_id, (command, rule and rule.id)
+        sensitive = match_sensitive_command_rule(command)
+        assert sensitive is not None and sensitive.id == rule_id
+
+
+def test_sensitive_rules_have_benign_controls() -> None:
+    for command in (
+        r"bootsect /?", r"Get-Volume", r"net user alice", r"net user alice /active:yes",
+        r"vssadmin list shadows", r"format --help", r"mountvol /?", r"net accounts",
+        r"Get-Partition -DriveLetter D",
+    ):
+        matched = match_command_rule(command)
+        assert matched is None, (command, matched and matched.id)
+
+
+class FakeProcess:
+    def __init__(self, exe: str) -> None:
+        self._exe = exe
+        self.terminated = False
+
+    def exe(self) -> str:
+        return self._exe
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+class FakePsutil:
+    def __init__(self, exe: str) -> None:
+        self.process = FakeProcess(exe)
+
+    def Process(self, pid: int) -> FakeProcess:
+        self.processed_pid = pid
+        return self.process
+
+
+def test_sensitive_action_default_alert_does_not_terminate(tmp_path, monkeypatch) -> None:
+    fake = FakePsutil(r"C:\Tools\format.exe")
+    monkeypatch.setattr(guard_core, "psutil", fake)
+    guard = Guard({"mode": "protect", "watch_process": False}, data_dir=tmp_path)
+    try:
+        guard._on_process(r"C:\Tools\format.exe", 4242, "format.exe", r"format C: /q /y")
+        assert fake.process.terminated is False
+        status = guard.status()["sensitive_action"]
+        assert status["action"] == "alert"
+        assert status["active"] is False
+        assert status["events"] == 1
+        assert status["blocked"] == 0
+        assert any(item.get("rule") == "cmd.format_drive"
+                   and item.get("action") == "observed" for item in guard.events())
+    finally:
+        guard.stop()
+
+
+def test_sensitive_action_block_terminates_caller_in_protect(tmp_path, monkeypatch) -> None:
+    fake = FakePsutil(r"C:\Tools\format.exe")
+    monkeypatch.setattr(guard_core, "psutil", fake)
+    guard = Guard({"mode": "protect", "sensitive_action": "block"}, data_dir=tmp_path)
+    try:
+        guard._on_process(r"C:\Tools\format.exe", 4242, "format.exe", r"format C: /q /y")
+        assert fake.process.terminated is True
+        assert fake.processed_pid == 4242
+        status = guard.status()["sensitive_action"]
+        assert status["active"] is True
+        assert status["events"] == 1
+        assert status["blocked"] == 1
+        events = guard.events()
+        blocked = [item for item in events if item.get("action") == "blocked"]
+        assert len(blocked) == 1
+        assert blocked[0]["rule"] == "cmd.format_drive"
+        assert "不是执行前拦截" in blocked[0]["detail"]
+        assert guard.status()["modules"]["sensitive_action"] is True
+    finally:
+        guard.stop()
+
+
+def test_sensitive_action_block_requires_protect_mode(tmp_path, monkeypatch) -> None:
+    fake = FakePsutil(r"C:\Tools\format.exe")
+    monkeypatch.setattr(guard_core, "psutil", fake)
+    guard = Guard({"mode": "monitor", "sensitive_action": "block"}, data_dir=tmp_path)
+    try:
+        guard._on_process(r"C:\Tools\format.exe", 4242, "format.exe", r"format C: /q /y")
+        assert fake.process.terminated is False
+        assert guard.status()["sensitive_action"]["active"] is False
+    finally:
+        guard.stop()
+
+
+def test_sensitive_action_fails_safe_on_pid_reuse(tmp_path, monkeypatch) -> None:
+    fake = FakePsutil(r"C:\Windows\System32\notepad.exe")
+    monkeypatch.setattr(guard_core, "psutil", fake)
+    guard = Guard({"mode": "protect", "sensitive_action": "block"}, data_dir=tmp_path)
+    try:
+        guard._on_process(r"C:\Tools\format.exe", 4242, "format.exe", r"format C: /q /y")
+        assert fake.process.terminated is False
+        failed = [item for item in guard.events()
+                  if item.get("action") == "failed" and item.get("rule") == "cmd.format_drive"]
+        assert failed and "PID 复用" in failed[0]["detail"]
+        assert guard.status()["sensitive_action"]["blocked"] == 0
+    finally:
+        guard.stop()

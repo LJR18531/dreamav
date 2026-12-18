@@ -1,0 +1,638 @@
+"""PEiD 签名库：解析与匹配。
+
+PEiD 的 userdb.txt 是事实标准格式：
+
+    [名称]
+    signature = 60 E8 00 ?? 00 00 ...
+    ep_only = true
+
+``ep_only = true`` 表示只在程序入口点处匹配（绝大多数壳签名都是这样），
+``false`` 表示在文件任意位置匹配。
+
+为什么要有索引：库里 5000+ 条签名，若逐条对全文件做通配匹配是
+``5000 × 文件大小 × 签名长度``，几 MB 的样本要跑几十秒。按「签名首字节」
+建倒排索引后，每个文件偏移只需要查一次表。
+
+V8 进一步：``PeidMatcher.scan``（全文件签名）是本机 PE 扫描的最大瓶颈。
+旧实现要遍历前 N 字节的**每一个偏移**，每个偏移再试几十条首字节通配签名
+（纯 Python 循环），128KB 文件实测 240ms、最慢 5.8s。现在改成：
+
+1. 只对「非入口点」签名（``ep_only=false``）建一个 ``pyahocorasick`` 自动机；
+   每条签名取「最长的连续精确字节子串」作为锚点（anchor），一次扫过数据就能
+   拿到所有可能命中的 (偏移, 签名) 候选；
+2. 候选偏移再走原逻辑做完整掩码验证（``_verify_plan``，精确段用 C 级
+   ``bytes ==`` 比较），并且**严格按旧实现的顺序**（偏移升序；同偏移先
+   「首字节精确桶」后「首字节通配列表」）产出命中、仍在上限 8 条时提前返回；
+3. 锚点候选过多时回退到旧的逐偏移实现（``_scan_legacy``），宁慢不变；
+4. 签名解析 + 桶/自动机构建按 db 文件 (mtime, size) 做进程内缓存，worker
+   启动时不再重复解析 5591 条签名。
+5. ``len(data) < 4096`` 直接短路（这么小的文件放不下壳 stub）。
+
+一致性证据见 ``tools/test_peid_parity.py`` 与 ``docs/V8_PEID_PERF.md``：
+新旧实现对每个文件逐字段（name/offset/ep_only + 顺序）完全一致。
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..config import RULES_DIR
+
+try:  # 多模式锚点索引；缺失时整条链路自动回退到旧实现（慢但一致）
+    import ahocorasick  # type: ignore[import-untyped]
+except Exception:  # pragma: no cover - 依赖缺失时的安全回退
+    ahocorasick = None  # type: ignore[assignment]
+
+DEFAULT_DB = RULES_DIR / "peid" / "userdb.txt"
+
+# 只关心「打包器/保护器」，忽略编译器指纹
+PACKER_NAME_PATTERN = re.compile(
+    r"upx|aspack|asprotect|aspr|themida|winlicense|vmprotect|vmp|enigma|mpress|pecompact|"
+    r"petite|fsg|nspack|npack|armadillo|obsidium|packman|pex|pelock|mew|neolite|"
+    r"yoda|morphine|kkrunchy|tElock|telock|svkp|sdprotector|crypt|packed|protect|"
+    r"silent|pklite|exestealth|shrink|compress|obfus|molebox|thinstall|boxed",
+    re.IGNORECASE,
+)
+
+_SECTION_RE = re.compile(r"^\[(.+?)\]\s*$")
+_SIG_RE = re.compile(r"^signature\s*=\s*(.+?)\s*$", re.IGNORECASE)
+_EP_RE = re.compile(r"^ep_only\s*=\s*(\w+)\s*$", re.IGNORECASE)
+
+# scan() 的硬上限：命中这么多条就停止（旧实现同样是 8，见 _scan_legacy）
+_SCAN_HIT_LIMIT = 8
+# 小于该长度的文件不可能包含壳 stub（读盘/PE 特征阶段已过滤，这里是二次护栏）
+MIN_SCAN_BYTES = 4096
+# 候选偏移超过该数量说明锚点区分度不够（异常样本/自定义签名），回退旧实现
+_SCAN_CANDIDATE_CAP = 100_000
+# 进程内缓存条目上限（正常只有一个 db 文件 × 一个 name_filter）
+_INDEX_CACHE_MAX = 8
+
+
+@dataclass
+class PackerSignature:
+    name: str
+    pattern: bytes
+    mask: bytes          # 0xFF = 精确匹配，0x00 = 通配
+    ep_only: bool
+    length: int
+
+
+@dataclass
+class PackerHit:
+    name: str
+    offset: int
+    ep_only: bool
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "offset": self.offset, "ep_only": self.ep_only}
+
+
+@dataclass(frozen=True)
+class _SigPlan:
+    """签名的验证计划：连续精确字节段 + 逐字节掩码检查。
+
+    与旧的逐字节循环语义完全一致：先按 0xFF 连续段整段比较，再逐个检查
+    通配（含半字节通配）位置。
+    """
+
+    length: int
+    runs: tuple[tuple[int, int, bytes], ...]      # (start, end, 期望字节)
+    wilds: tuple[tuple[int, int, int], ...]       # (index, mask, pattern)
+
+
+@dataclass(frozen=True)
+class _PeidIndex:
+    """一个 (db, name_filter) 对应的不可变索引，可被多个实例/线程共享。"""
+
+    signatures: tuple[PackerSignature, ...]
+    plans: tuple[_SigPlan, ...]
+
+    # 兼容旧属性（旧实现/外部可能按这些名字取用）
+    by_first_byte: dict[int, tuple[PackerSignature, ...]]
+    wildcard_first: tuple[PackerSignature, ...]
+
+    # match_at：入口点签名（ep_only=true），保持「通配列表 → 精确桶」的旧顺序
+    ep_wildcard_first: tuple[tuple[PackerSignature, _SigPlan], ...]
+    ep_by_first_byte: dict[int, tuple[tuple[PackerSignature, _SigPlan], ...]]
+
+    # scan：非入口点签名（ep_only=false）的 Aho-Corasick 锚点索引
+    automaton: object | None
+    anchor_sigs: int               # 进入自动机的签名数（>0 且 automaton=None 说明依赖缺失）
+    max_scan_sig_len: int
+    # 低熵锚点（整段都是同一个字节，如 12 个 0x00）：这类锚点在零填充里会
+    # 重叠命中成千上万次，进自动机会把候选表撑爆，改用正则一次 C 扫描定位。
+    regex_anchors: tuple[tuple[int, int, re.Pattern[bytes]], ...]  # (sig_idx, bucket, pattern)
+    always_scan: tuple[int, ...]   # 全是通配字节的签名：任何偏移都能匹配
+    # Anvil-SAMS 原生掩码后端（可选）：把「非入口点 + 非全通配」签名整体交给它，
+    # 命中即已验证（位图校验在 DLL 内完成），省掉 Python 候选偏移 + 逐条校验。
+    sams: object | None = None
+    sams_sigs: tuple[int, ...] = ()   # pattern_id -> 签名下标
+
+
+def _parse_tokens(text: str) -> tuple[bytes, bytes] | None:
+    """把 "60 E8 ?? 00" 解析成 (字节, 掩码)。支持 `?` 半字节通配。"""
+    pattern = bytearray()
+    mask = bytearray()
+    for token in text.split():
+        token = token.strip()
+        if not token:
+            continue
+        if len(token) == 1:
+            token = token * 2
+        if len(token) != 2:
+            return None
+        hi, lo = token[0], token[1]
+        try:
+            value = (int(hi, 16) if hi != "?" else 0) << 4 | (int(lo, 16) if lo != "?" else 0)
+        except ValueError:
+            return None
+        pattern.append(value)
+        mask.append((0xF0 if hi != "?" else 0) | (0x0F if lo != "?" else 0))
+    if not pattern:
+        return None
+    return bytes(pattern), bytes(mask)
+
+
+def load_signatures(db_path: Path | str = DEFAULT_DB) -> list[PackerSignature]:
+    path = Path(db_path)
+    if not path.exists():
+        return []
+
+    signatures: list[PackerSignature] = []
+    name: str | None = None
+    signature_text: str | None = None
+    ep_only = True
+
+    def flush() -> None:
+        nonlocal name, signature_text, ep_only
+        if name and signature_text:
+            parsed = _parse_tokens(signature_text)
+            if parsed:
+                pattern, mask = parsed
+                signatures.append(PackerSignature(name, pattern, mask, ep_only, len(pattern)))
+        name = signature_text = None
+        ep_only = True
+
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(";"):
+            continue
+        section = _SECTION_RE.match(line)
+        if section:
+            flush()
+            name = section.group(1).strip()
+            continue
+        sig = _SIG_RE.match(line)
+        if sig:
+            signature_text = sig.group(1)
+            continue
+        ep = _EP_RE.match(line)
+        if ep:
+            ep_only = ep.group(1).lower() in ("true", "1", "yes")
+            continue
+    flush()
+    return signatures
+
+
+def entry_point_offset(data: bytes) -> int | None:
+    """PE 入口点的**文件偏移**（不是 RVA）。签名里的 ep_only 都是在文件偏移处比对的。"""
+    try:
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            return None
+        e_lfanew = int.from_bytes(data[0x3C:0x40], "little")
+        if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+            return None
+        num_sections = int.from_bytes(data[e_lfanew + 6 : e_lfanew + 8], "little")
+        opt_size = int.from_bytes(data[e_lfanew + 20 : e_lfanew + 22], "little")
+        opt_off = e_lfanew + 24
+        if opt_off + opt_size > len(data):
+            return None
+        entry_rva = int.from_bytes(data[opt_off + 16 : opt_off + 20], "little")
+        size_of_headers = int.from_bytes(data[opt_off + 60 : opt_off + 64], "little")
+        if entry_rva == 0:
+            return None
+
+        section_off = opt_off + opt_size
+        for i in range(min(num_sections, 96)):
+            entry = section_off + i * 40
+            if entry + 40 > len(data):
+                break
+            vsize = int.from_bytes(data[entry + 8 : entry + 12], "little")
+            vaddr = int.from_bytes(data[entry + 12 : entry + 16], "little")
+            raw_size = int.from_bytes(data[entry + 16 : entry + 20], "little")
+            raw_ptr = int.from_bytes(data[entry + 20 : entry + 24], "little")
+            if vaddr <= entry_rva < vaddr + max(vsize, raw_size):
+                offset = raw_ptr + (entry_rva - vaddr)
+                return offset if 0 <= offset < len(data) else None
+        if entry_rva < size_of_headers and entry_rva < len(data):
+            return entry_rva
+        return None
+    except (IndexError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------- 索引构建 / 缓存
+_SIG_CACHE: dict[tuple, tuple[PackerSignature, ...]] = {}
+_INDEX_CACHE: dict[tuple, _PeidIndex] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _build_plan(sig: PackerSignature) -> _SigPlan:
+    runs: list[tuple[int, int, bytes]] = []
+    wilds: list[tuple[int, int, int]] = []
+    start: int | None = None
+    for i, mk in enumerate(sig.mask):
+        if mk == 0xFF:
+            if start is None:
+                start = i
+            continue
+        if start is not None:
+            runs.append((start, i, sig.pattern[start:i]))
+            start = None
+        wilds.append((i, mk, sig.pattern[i]))
+    if start is not None:
+        runs.append((start, sig.length, sig.pattern[start:]))
+    return _SigPlan(sig.length, tuple(runs), tuple(wilds))
+
+
+def _compile_scan_regex(sig: PackerSignature) -> re.Pattern[bytes]:
+    """低熵签名的整条正则（lookahead → 允许重叠），语义与逐字节掩码比较一致。"""
+    parts: list[bytes] = []
+    for value, mk in zip(sig.pattern, sig.mask):
+        allowed = bytes(b for b in range(256) if (b & mk) == (value & mk))
+        if len(allowed) == 256:
+            parts.append(b"(?s:.)")
+        elif len(allowed) == 1:
+            parts.append(re.escape(allowed))
+        else:
+            parts.append(b"[" + b"".join(re.escape(bytes((b,))) for b in allowed) + b"]")
+    return re.compile(b"(?=" + b"".join(parts) + b")", re.DOTALL)
+
+
+def _build_index(signatures: tuple[PackerSignature, ...]) -> _PeidIndex:
+    plans = tuple(_build_plan(sig) for sig in signatures)
+
+    by_first_byte: dict[int, list[PackerSignature]] = {}
+    wildcard_first: list[PackerSignature] = []
+    ep_wildcard_first: list[tuple[PackerSignature, _SigPlan]] = []
+    ep_by_first_byte: dict[int, list[tuple[PackerSignature, _SigPlan]]] = {}
+    max_scan_len = 0
+    anchors: dict[bytes, list[tuple[int, int, int, int]]] = {}  # anchor -> [(sig_idx, anchor_pos, anchor_len, bucket)]
+    regex_anchors: list[tuple[int, int, re.Pattern[bytes]]] = []
+    always_scan: list[int] = []
+
+    for idx, sig in enumerate(signatures):
+        plan = plans[idx]
+        if sig.mask[0] == 0xFF:
+            by_first_byte.setdefault(sig.pattern[0], []).append(sig)
+        else:
+            wildcard_first.append(sig)
+        if sig.ep_only:
+            pair = (sig, plan)
+            if sig.mask[0] == 0xFF:
+                ep_by_first_byte.setdefault(sig.pattern[0], []).append(pair)
+            else:
+                ep_wildcard_first.append(pair)
+            continue
+
+        # ---- 非入口点签名：挑一段最「稀有」的连续精确字节段做锚点 ----
+        max_scan_len = max(max_scan_len, sig.length)
+        if not plan.runs:
+            always_scan.append(idx)
+            continue
+        bucket = 0 if sig.mask[0] == 0xFF else 1
+        # 优先字节种类多的（区分度高），同分取更长的
+        anchor_start, anchor_end, anchor_bytes = max(
+            plan.runs, key=lambda r: (len(set(r[2])), r[1] - r[0])
+        )
+        if len(set(anchor_bytes)) >= 2:
+            anchors.setdefault(anchor_bytes, []).append(
+                (idx, anchor_start, len(anchor_bytes), bucket)
+            )
+        else:
+            regex_anchors.append((idx, bucket, _compile_scan_regex(sig)))
+
+    automaton = None
+    if anchors and ahocorasick is not None:
+        try:
+            automaton = ahocorasick.Automaton()
+            # KEY_STRING 只接受 str：latin-1 解码是 1:1 字节映射，命中下标仍是字节偏移
+            for anchor_bytes, payload in anchors.items():
+                automaton.add_word(anchor_bytes.decode("latin-1"), tuple(payload))
+            automaton.make_automaton()
+        except Exception:  # pragma: no cover - 自动机构建失败就回退
+            automaton = None
+
+    # ---- Anvil-SAMS 原生掩码后端（可选；不可用就完全不影响旧路径）----
+    sams_matcher = None
+    sams_sigs: list[int] = []
+    try:
+        from ..scan import sams as sams_mod
+
+        if sams_mod.available():
+            patterns: list[tuple[int, bytes, bytes]] = []
+            for sig_idx, sig in enumerate(signatures):
+                if sig.ep_only or sig_idx in always_scan:
+                    continue
+                patterns.append((sig_idx, sig.pattern, sig.mask))
+            if patterns:
+                sams_matcher = sams_mod.MaskedMatcher(patterns)
+                sams_sigs = [item[0] for item in patterns]
+    except Exception:  # noqa: BLE001 - 原生后端失败一律回退
+        sams_matcher = None
+        sams_sigs = []
+
+    return _PeidIndex(
+        signatures=signatures,
+        plans=plans,
+        by_first_byte={k: tuple(v) for k, v in by_first_byte.items()},
+        wildcard_first=tuple(wildcard_first),
+        ep_wildcard_first=tuple(ep_wildcard_first),
+        ep_by_first_byte={k: tuple(v) for k, v in ep_by_first_byte.items()},
+        automaton=automaton,
+        anchor_sigs=sum(len(v) for v in anchors.values()),
+        max_scan_sig_len=max_scan_len,
+        regex_anchors=tuple(regex_anchors),
+        always_scan=tuple(always_scan),
+        sams=sams_matcher,
+        sams_sigs=tuple(sams_sigs),
+    )
+
+
+def _db_identity(path: Path) -> tuple[str, int, int]:
+    try:
+        st = path.stat()
+        return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (str(path), 0, -1)
+
+
+def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _PeidIndex:
+    """db 文件 (mtime, size) 维度的进程内缓存：worker 启动不再重解析 5591 条签名。"""
+    path = Path(db_path)
+    identity = _db_identity(path)
+    key = (identity, name_filter.pattern if name_filter is not None else None)
+    with _CACHE_LOCK:
+        cached = _INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    with _CACHE_LOCK:
+        all_sigs = _SIG_CACHE.get(identity)
+    if all_sigs is None:
+        all_sigs = tuple(load_signatures(path))
+        with _CACHE_LOCK:
+            if len(_SIG_CACHE) >= _INDEX_CACHE_MAX:
+                _SIG_CACHE.pop(next(iter(_SIG_CACHE)), None)
+            _SIG_CACHE[identity] = all_sigs
+    selected = (
+        tuple(s for s in all_sigs if name_filter.search(s.name))
+        if name_filter is not None
+        else all_sigs
+    )
+    index = _build_index(selected)
+    with _CACHE_LOCK:
+        # 并发构建时后写覆盖前者，内容等价；顺手做容量裁剪
+        if len(_INDEX_CACHE) >= _INDEX_CACHE_MAX and key not in _INDEX_CACHE:
+            _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)), None)
+        _INDEX_CACHE[key] = index
+    return index
+
+
+def clear_index_cache() -> None:
+    """测试/热更新用：清空进程内签名索引缓存。"""
+    with _CACHE_LOCK:
+        _INDEX_CACHE.clear()
+        _SIG_CACHE.clear()
+
+
+class PeidMatcher:
+
+    def __init__(
+        self,
+        signatures: list[PackerSignature] | None = None,
+        db_path: Path | str = DEFAULT_DB,
+        name_filter: re.Pattern[str] | None = None,
+    ) -> None:
+        if signatures is None:
+            # 绝大多数场景（engine / vmunpack / 测试）都从 db 构造：走进程内缓存
+            index = _cached_index(db_path, name_filter)
+        else:
+            # 自定义签名列表不进缓存（调用方可能持有可变对象）
+            selected = (
+                tuple(s for s in signatures if name_filter.search(s.name))
+                if name_filter is not None
+                else tuple(signatures)
+            )
+            index = _build_index(selected)
+        self._index = index
+        self.signatures = list(index.signatures)
+        # 兼容旧实现的属性形态（_scan_legacy 依赖这两个结构）
+        self._by_first_byte: dict[int, list[PackerSignature]] = {
+            k: list(v) for k, v in index.by_first_byte.items()
+        }
+        self._wildcard_first: list[PackerSignature] = list(index.wildcard_first)
+
+    @property
+    def count(self) -> int:
+        return len(self.signatures)
+
+    # ------------------------------------------------------------------ 验证
+    @staticmethod
+    def _matches(data: bytes, offset: int, sig: PackerSignature) -> bool:
+        """旧实现的逐字节掩码比较（保留给外部/兼容调用）。"""
+        end = offset + sig.length
+        if end > len(data):
+            return False
+        chunk = data[offset:end]
+        for i in range(sig.length):
+            if (chunk[i] & sig.mask[i]) != (sig.pattern[i] & sig.mask[i]):
+                return False
+        return True
+
+    @staticmethod
+    def _verify_plan(data: bytes, offset: int, plan: _SigPlan) -> bool:
+        """与 ``_matches`` 逐字节等价，但连续精确段交给 C 级 bytes 比较。"""
+        if offset + plan.length > len(data):
+            return False
+        for run_start, run_end, expected in plan.runs:
+            if data[offset + run_start : offset + run_end] != expected:
+                return False
+        for i, mask, pattern in plan.wilds:
+            if (data[offset + i] & mask) != (pattern & mask):
+                return False
+        return True
+
+    def match_at(self, data: bytes, offset: int) -> list[PackerHit]:
+        """在指定偏移匹配所有「入口点签名」。"""
+        hits: list[PackerHit] = []
+        if offset < 0 or offset >= len(data):
+            return hits
+        index = self._index
+        # 旧顺序：先「首字节通配」列表，再「首字节精确」桶
+        candidates: list[tuple[PackerSignature, _SigPlan]] = list(index.ep_wildcard_first)
+        candidates.extend(index.ep_by_first_byte.get(data[offset], ()))
+        for sig, plan in candidates:
+            if self._verify_plan(data, offset, plan):
+                hits.append(PackerHit(sig.name, offset, True))
+        return hits
+
+    # ------------------------------------------------------------------ 全文件扫描
+    def scan(self, data: bytes, limit: int = 512 * 1024) -> list[PackerHit]:
+        """在文件前 ``limit`` 字节内搜索「非入口点」签名（ep_only=false）。
+
+        语义与旧实现逐项一致（顺序、name、offset、ep_only、8 条上限）。
+        ``len(data) < 4096`` 直接返回空；锚点索引不可用/候选异常时自动回退
+        旧的逐偏移实现 ``_scan_legacy``。
+        """
+        if len(data) < MIN_SCAN_BYTES:
+            return []
+        index = self._index
+        if index.max_scan_sig_len <= 0:
+            return []
+        if index.sams is not None and index.sams_sigs:
+            try:
+                return self._scan_sams(data, limit, index)
+            except Exception:  # noqa: BLE001 - 原生后端异常一律回退，不能影响扫描
+                pass
+        if index.anchor_sigs and index.automaton is None:
+            # 自动机依赖缺失或构建失败：全走旧实现，保证结果一致
+            return self._scan_legacy(data, limit)
+        return self._scan_indexed(data, limit, index)
+
+    def _scan_indexed(self, data: bytes, limit: int, index: _PeidIndex) -> list[PackerHit]:
+        """锚点索引版 scan：候选偏移 + 低熵 find 定位 + 全通配签名，最后按旧顺序合并。"""
+        end = min(len(data), limit)
+        if end <= 0:
+            return []
+        # 签名可能跨过 limit：旧实现按 min(len(data), limit) 决定起点上限，
+        # 但整条签名允许延伸到 limit 之后，所以锚点窗口要多扫 max_sig_len-1 字节。
+        window_end = min(len(data), end + index.max_scan_sig_len - 1)
+
+        ranked: list[tuple[int, int, int]] = []  # (offset, bucket, sig_idx)
+
+        # ---- A 类：区分度足够高的锚点，走 Aho-Corasick 一次扫出候选偏移 ----
+        if index.automaton is not None:
+            candidates: dict[int, dict[int, tuple[int, int]]] = {}
+            try:
+                # KEY_STRING 自动机按 str 匹配；latin-1 是 1:1 字节映射，下标即字节偏移
+                window = data[:window_end].decode("latin-1")
+                for match_end, payload in index.automaton.iter(window):
+                    for sig_idx, anchor_pos, anchor_len, bucket in payload:
+                        # match_end 是锚点最后一个字节的下标，不是锚点起点
+                        start = match_end - anchor_pos - anchor_len + 1
+                        if 0 <= start < end:
+                            slot = candidates.get(start)
+                            if slot is None:
+                                candidates[start] = {sig_idx: (bucket, sig_idx)}
+                            elif sig_idx not in slot:
+                                slot[sig_idx] = (bucket, sig_idx)
+                            if len(candidates) > _SCAN_CANDIDATE_CAP:
+                                return self._scan_legacy(data, limit)
+            except Exception:  # pragma: no cover - 运行期异常一律回退到稳的旧实现
+                return self._scan_legacy(data, limit)
+            a_hits = 0
+            for start in sorted(candidates):
+                for bucket, sig_idx in sorted(candidates[start].values()):
+                    if self._verify_plan(data, start, index.plans[sig_idx]):
+                        ranked.append((start, bucket, sig_idx))
+                        a_hits += 1
+                        if a_hits >= _SCAN_HIT_LIMIT:
+                            break
+                if a_hits >= _SCAN_HIT_LIMIT:
+                    break
+
+        # ---- B 类：低熵锚点（如整段同一个字节）用整条正则做 C 级定位 ----
+        if index.regex_anchors:
+            window = data[:window_end]
+            for sig_idx, bucket, rx in index.regex_anchors:
+                found = 0
+                for match in rx.finditer(window):
+                    start = match.start()
+                    if start >= end:
+                        break
+                    if self._verify_plan(data, start, index.plans[sig_idx]):
+                        ranked.append((start, bucket, sig_idx))
+                        found += 1
+                        if found >= _SCAN_HIT_LIMIT:
+                            break
+
+        # ---- 全通配签名在任意偏移都能命中：旧实现会一直扫到凑满 8 条 ----
+        for sig_idx in index.always_scan:
+            plan = index.plans[sig_idx]
+            bucket = 0 if index.signatures[sig_idx].mask[0] == 0xFF else 1
+            for start in range(min(end, _SCAN_HIT_LIMIT)):
+                if start + plan.length <= len(data):
+                    ranked.append((start, bucket, sig_idx))
+
+        if not ranked:
+            return []
+        # 旧实现的命中顺序：偏移升序；同偏移先「首字节精确桶」后「首字节通配列表」
+        ranked.sort()
+        return [
+            PackerHit(index.signatures[sig_idx].name, start, False)
+            for start, _bucket, sig_idx in ranked[:_SCAN_HIT_LIMIT]
+        ]
+
+    def _scan_sams(self, data: bytes, limit: int, index: _PeidIndex) -> list[PackerHit]:
+        """Anvil-SAMS 掩码后端：命中即已验证，只需排序/截断到旧语义。"""
+        end = min(len(data), limit)
+        if end <= 0:
+            return []
+        window_end = min(len(data), end + index.max_scan_sig_len - 1)
+        matches, _total = index.sams.search(
+            data[:window_end], capacity=max(64, _SCAN_HIT_LIMIT * 32)
+        )
+        ranked: list[tuple[int, int, int]] = []
+        for sig_idx, start in matches:
+            if start < 0 or start >= end:
+                continue
+            bucket = 0 if index.signatures[sig_idx].mask[0] == 0xFF else 1
+            ranked.append((start, bucket, sig_idx))
+        # 全通配签名在任意偏移都命中：旧实现只取前 8 个偏移，这里保持一致
+        for sig_idx in index.always_scan:
+            plan = index.plans[sig_idx]
+            bucket = 0 if index.signatures[sig_idx].mask[0] == 0xFF else 1
+            for start in range(min(end, _SCAN_HIT_LIMIT)):
+                if start + plan.length <= len(data):
+                    ranked.append((start, bucket, sig_idx))
+        if not ranked:
+            return []
+        ranked.sort()
+        hits: list[PackerHit] = []
+        seen: set[tuple[int, int]] = set()
+        for start, _bucket, sig_idx in ranked:
+            key = (start, sig_idx)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(PackerHit(index.signatures[sig_idx].name, start, False))
+            if len(hits) >= _SCAN_HIT_LIMIT:
+                break
+        return hits
+
+    def _scan_legacy(self, data: bytes, limit: int = 512 * 1024) -> list[PackerHit]:
+        """V8 优化前的逐偏移实现（参考实现 + 锚点退化时的安全回退）。
+
+        顺序保证：偏移升序；同一偏移先「首字节精确桶」再「首字节通配列表」。
+        """
+        hits: list[PackerHit] = []
+        end = min(len(data), limit)
+        for offset in range(end):
+            candidates = self._wildcard_first
+            extra = self._by_first_byte.get(data[offset])
+            if extra:
+                for sig in extra:
+                    if not sig.ep_only and self._matches(data, offset, sig):
+                        hits.append(PackerHit(sig.name, offset, False))
+                        if len(hits) >= _SCAN_HIT_LIMIT:
+                            return hits
+            for sig in candidates:
+                if not sig.ep_only and self._matches(data, offset, sig):
+                    hits.append(PackerHit(sig.name, offset, False))
+                    if len(hits) >= _SCAN_HIT_LIMIT:
+                        return hits
+        return hits

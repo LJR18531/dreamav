@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DreamAV.Native</RootNamespace>
+    <OutputType>Library</OutputType>
+    <Description>Native 层：把 Export 的静态函数用 [UnmanagedCallersOnly] 导出为 Cdecl，编译为原生 DLL。
+
+      编译前置条件：需要 MSVC 工具链（cl.exe/link.exe），因为 NativeAOT 要生成
+      原生链接产物。本机 VS 2026 位于 D:\\Program Files\\Visual Stadio，
+      构建脚本 build-native.ps1 会先调用 vcvarsall.bat 再 publish。
+    </Description>
+
+    <!-- 关键：这是唯一需要 NativeAOT 的项目 -->
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StripSymbols>false</StripSymbols>
+    <!-- 导出层手拼 JSON，不需要反射式 JSON；关掉可减小体积并避免 trim 警告 -->
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DreamAV.Export\DreamAV.Export.csproj" />
+  </ItemGroup>
+</Project>

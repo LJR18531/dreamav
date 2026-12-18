@@ -1,0 +1,1256 @@
+"""User-mode client for the optional DreamAV R0 control device.
+
+The wire layout is fixed-size and mirrors driver/DreamAVKernel/Protocol.h.
+Every IOCTL is METHOD_BUFFERED; the driver validates lengths, path characters
+and policy limits. Opening the device requires Administrator/SYSTEM because the
+driver applies an explicit DACL.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import time
+from ctypes import wintypes
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from typing import Any
+
+DEFAULT_DEVICE = r"\\.\DreamAVKernel"
+
+PROTOCOL_VERSION = 1
+DRIVER_VERSION = 0x00000D0D  # 0.13.13
+MAX_PATH_CHARS = 1024
+MAX_VALUE_CHARS = 256
+MAX_PROCESS_CHARS = 1024
+MAX_KEYS = 128
+MAX_PROCESS_RULES = 64
+MAX_ALLOW_PROCESSES = 16
+MAX_PROTECTED_PROCESSES = 64
+MAX_EVENTS = 256
+MAX_IMAGE_EVENTS = 64
+MAX_THREAD_EVENTS = 64
+MAX_DRIVER_RULES = 64
+DRIVER_NAME_CHARS = 64
+MAX_DRIVER_HASHES = 8192
+DRIVER_HASH_LEGACY_MAX = 1024
+DRIVER_HASH_BATCH = 1016
+DRIVER_HASH_BEGIN_INPUT_SIZE = 8
+DRIVER_HASH_BATCH_INPUT_SIZE = 8 + DRIVER_HASH_BATCH * 32
+IMAGE_PATH_TRUNCATED = 1
+MAX_MEMORY_FINDINGS = 16
+MEMORY_MAX_REGIONS = 8192
+MEMORY_MAX_READ = 65536
+MEMORY_SCAN_DEEP = 0x00000001
+MEMORY_SCAN_INCLUDE_MAPPED = 0x00000002
+MEMORY_FLAG_TRUNCATED = 0x00000001
+MEMORY_FLAG_DENIED = 0x00000002
+MEMORY_FLAG_PARTIAL = 0x00000004
+MEMORY_SIG_MZ = 0x00000001
+MEMORY_SIG_PE = 0x00000002
+MEMORY_SIG_SHELLCODE = 0x00000004
+MEMORY_SIG_SLED = 0x00000008
+MEMORY_SIG_HIGH_DIVERSITY = 0x00000010
+
+MODE_MONITOR = 0
+MODE_BLOCK = 1
+PROTECTION_DISABLED = 0
+PROTECTION_ENABLED = 1
+PROTECT_SUBTREE = 1
+EVENT_REGISTRY = 1
+EVENT_PROCESS = 2
+EVENT_THREAD = 3
+EVENT_PROCESS_EXIT = 4
+ACTION_OBSERVED = 1
+ACTION_BLOCKED = 2
+
+FILE_DEVICE_UNKNOWN = 0x22
+METHOD_BUFFERED = 0
+FILE_READ_DATA = 1
+FILE_WRITE_DATA = 2
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+OPEN_EXISTING = 3
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+ERROR_NO_MORE_ITEMS = 259
+ERROR_INSUFFICIENT_BUFFER = 122
+TOKEN_QUERY = 0x0008
+
+
+def _ctl_code(function: int, access: int = FILE_READ_DATA | FILE_WRITE_DATA) -> int:
+    return (FILE_DEVICE_UNKNOWN << 16) | (access << 14) | (function << 2) | METHOD_BUFFERED
+
+
+IOCTL_GET_VERSION = _ctl_code(0x800, FILE_READ_DATA)
+IOCTL_GET_STATUS = _ctl_code(0x801, FILE_READ_DATA)
+IOCTL_ADD_KEY = _ctl_code(0x802)
+IOCTL_CLEAR_KEYS = _ctl_code(0x803, FILE_WRITE_DATA)
+IOCTL_ADD_PROCESS = _ctl_code(0x804)
+IOCTL_CLEAR_PROCESSES = _ctl_code(0x805, FILE_WRITE_DATA)
+IOCTL_SET_MODE = _ctl_code(0x806, FILE_WRITE_DATA)
+IOCTL_GET_EVENT = _ctl_code(0x807)
+IOCTL_CLEAR_EVENTS = _ctl_code(0x808, FILE_WRITE_DATA)
+IOCTL_ADD_ALLOW_PROCESS = _ctl_code(0x809)
+IOCTL_CLEAR_ALLOW_PROCESSES = _ctl_code(0x80A, FILE_WRITE_DATA)
+IOCTL_GET_PROTECTION_STATUS = _ctl_code(0x80B, FILE_READ_DATA)
+IOCTL_ADD_PROTECTED_PROCESS = _ctl_code(0x80C)
+IOCTL_CLEAR_PROTECTED_PROCESSES = _ctl_code(0x80D, FILE_WRITE_DATA)
+IOCTL_SET_PROTECTION_MODE = _ctl_code(0x80E, FILE_WRITE_DATA)
+IOCTL_GET_IMAGE_AUDIT_STATUS = _ctl_code(0x80F, FILE_READ_DATA)
+IOCTL_GET_IMAGE_EVENT = _ctl_code(0x810)
+IOCTL_GET_THREAD_AUDIT_STATUS = _ctl_code(0x811, FILE_READ_DATA)
+IOCTL_GET_THREAD_EVENT = _ctl_code(0x812)
+IOCTL_GET_MEMORY_STATUS = _ctl_code(0x813, FILE_READ_DATA)
+IOCTL_SCAN_MEMORY = _ctl_code(0x814)
+IOCTL_TERMINATE_PROCESS = _ctl_code(0x815, FILE_WRITE_DATA)
+IOCTL_TERMINATE_THREAD = _ctl_code(0x816, FILE_WRITE_DATA)
+IOCTL_GET_SELF_PROTECTION = _ctl_code(0x817, FILE_READ_DATA)
+IOCTL_SET_SELF_PROTECTION = _ctl_code(0x818, FILE_WRITE_DATA)
+IOCTL_SET_DRIVER_POLICY = _ctl_code(0x81A, FILE_WRITE_DATA)
+IOCTL_GET_DRIVER_POLICY = _ctl_code(0x81B, FILE_READ_DATA)
+IOCTL_SET_DRIVER_HASHES = _ctl_code(0x81C, FILE_WRITE_DATA)
+IOCTL_BEGIN_DRIVER_HASHES = _ctl_code(0x81D, FILE_WRITE_DATA)
+IOCTL_ADD_DRIVER_HASHES = _ctl_code(0x81E, FILE_WRITE_DATA)
+SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+_kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+]
+_kernel32.CreateFileW.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.DeviceIoControl.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+    wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+]
+_kernel32.DeviceIoControl.restype = wintypes.BOOL
+_kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+_kernel32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+_kernel32.QueryDosDeviceW.restype = wintypes.DWORD
+_kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+_kernel32.LocalFree.restype = wintypes.HLOCAL
+
+_advapi32.OpenProcessToken.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+]
+_advapi32.OpenProcessToken.restype = wintypes.BOOL
+_advapi32.GetTokenInformation.argtypes = [
+    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_advapi32.GetTokenInformation.restype = wintypes.BOOL
+_advapi32.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
+_advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+
+class _Version(ctypes.Structure):
+    _fields_ = [
+        ("protocol_version", wintypes.ULONG),
+        ("driver_version", wintypes.ULONG),
+        ("max_keys", wintypes.ULONG),
+        ("max_process_rules", wintypes.ULONG),
+        ("max_events", wintypes.ULONG),
+    ]
+
+
+class _Status(ctypes.Structure):
+    _fields_ = [
+        ("protocol_version", wintypes.ULONG),
+        ("driver_version", wintypes.ULONG),
+        ("mode", wintypes.ULONG),
+        ("protected_keys", wintypes.ULONG),
+        ("process_rules", wintypes.ULONG),
+        ("queued_events", wintypes.ULONG),
+        ("dropped_events", wintypes.ULONG),
+        ("registry_blocked", wintypes.ULONG),
+        ("process_blocked", wintypes.ULONG),
+        ("allowed_processes", wintypes.ULONG),
+    ]
+
+
+class _ProtectionStatus(ctypes.Structure):
+    _fields_ = [
+        ("object_callbacks_registered", wintypes.ULONG),
+        ("protection_mode", wintypes.ULONG),
+        ("protected_processes", wintypes.ULONG),
+        ("max_protected_processes", wintypes.ULONG),
+        ("handle_access_reduced", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+    ]
+
+
+class _ProcessIdInput(ctypes.Structure):
+    _fields_ = [("process_id", wintypes.ULONG)]
+
+
+class _DriverPolicyInput(ctypes.Structure):
+    _fields_ = [
+        ("enabled", wintypes.ULONG),
+        ("block_count", wintypes.ULONG),
+        ("allow_count", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("block_names", (wintypes.WCHAR * DRIVER_NAME_CHARS) * MAX_DRIVER_RULES),
+        ("allow_names", (wintypes.WCHAR * DRIVER_NAME_CHARS) * MAX_DRIVER_RULES),
+    ]
+
+
+class _DriverHashInput(ctypes.Structure):
+    _fields_ = [
+        ("count", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("hashes", (ctypes.c_ubyte * 32) * DRIVER_HASH_LEGACY_MAX),
+    ]
+
+
+class _DriverHashBeginInput(ctypes.Structure):
+    _fields_ = [
+        ("total", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _DriverHashBatchInput(ctypes.Structure):
+    _fields_ = [
+        ("count", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("hashes", (ctypes.c_ubyte * 32) * DRIVER_HASH_BATCH),
+    ]
+
+
+class _DriverPolicyStatus(ctypes.Structure):
+    _fields_ = [
+        ("enabled", wintypes.ULONG),
+        ("block_count", wintypes.ULONG),
+        ("allow_count", wintypes.ULONG),
+        ("blocked_loads", wintypes.ULONG),
+        ("max_rules", wintypes.ULONG),
+        ("hash_count", wintypes.ULONG),
+        ("hash_blocked", wintypes.ULONG),
+        ("max_hashes", wintypes.ULONG),
+    ]
+
+
+class _ImageAuditStatus(ctypes.Structure):
+    _fields_ = [
+        ("callback_registered", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+        ("queued_events", wintypes.ULONG),
+        ("dropped_events", wintypes.ULONG),
+        ("max_events", wintypes.ULONG),
+    ]
+
+
+class _ImageEvent(ctypes.Structure):
+    _fields_ = [
+        ("time", ctypes.c_longlong),
+        ("path_chars", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("image_path", ctypes.c_ubyte * (MAX_PATH_CHARS * 2)),
+    ]
+
+
+class _ThreadAuditStatus(ctypes.Structure):
+    _fields_ = [
+        ("callback_registered", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+        ("queued_events", wintypes.ULONG),
+        ("dropped_events", wintypes.ULONG),
+        ("max_events", wintypes.ULONG),
+    ]
+
+
+class _ThreadEvent(ctypes.Structure):
+    _fields_ = [
+        ("time", ctypes.c_longlong),
+        ("process_id", wintypes.ULONG),
+        ("thread_id", wintypes.ULONG),
+        ("created", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _MemoryStatus(ctypes.Structure):
+    _fields_ = [
+        ("available", wintypes.ULONG),
+        ("scanner_version", wintypes.ULONG),
+        ("max_regions", wintypes.ULONG),
+        ("max_read_bytes", wintypes.ULONG),
+        ("scanned_processes", wintypes.ULONG),
+        ("total_findings", wintypes.ULONG),
+        ("denied_processes", wintypes.ULONG),
+        ("last_scan_status", wintypes.ULONG),
+        ("last_scan_process_id", wintypes.ULONG),
+        ("last_scan_regions", wintypes.ULONG),
+        ("last_scan_findings", wintypes.ULONG),
+        ("last_scan_elapsed_ms", wintypes.ULONG),
+    ]
+
+
+class _MemoryScanInput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("max_regions", wintypes.ULONG),
+        ("max_findings", wintypes.ULONG),
+    ]
+
+
+class _MemoryFinding(ctypes.Structure):
+    _fields_ = [
+        ("base_address", ctypes.c_uint64),
+        ("region_size", ctypes.c_uint64),
+        ("protect", wintypes.ULONG),
+        ("mem_type", wintypes.ULONG),
+        ("signature", wintypes.ULONG),
+        ("confidence", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _MemoryScanOutput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("scanned_regions", wintypes.ULONG),
+        ("suspicious_regions", wintypes.ULONG),
+        ("count", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("ntstatus", wintypes.ULONG),
+        ("private_executable_regions", wintypes.ULONG),
+        ("read_failures", wintypes.ULONG),
+        ("create_time", ctypes.c_uint64),
+        ("last_base_address", ctypes.c_uint64),
+        ("last_region_size", ctypes.c_uint64),
+        ("commit_regions", wintypes.ULONG),
+        ("private_regions", wintypes.ULONG),
+        ("executable_regions", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("findings", _MemoryFinding * MAX_MEMORY_FINDINGS),
+    ]
+
+
+class _MemoryTerminateInput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("create_time", ctypes.c_uint64),
+    ]
+
+
+class _MemoryTerminateOutput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("ntstatus", wintypes.ULONG),
+        ("terminated", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _ThreadTerminateInput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("thread_id", wintypes.ULONG),
+        ("process_create_time", ctypes.c_uint64),
+        ("thread_create_time", ctypes.c_uint64),
+        ("flags", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _ThreadTerminateOutput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("thread_id", wintypes.ULONG),
+        ("ntstatus", wintypes.ULONG),
+        ("terminated", wintypes.ULONG),
+    ]
+
+
+class _SelfProtectionInput(ctypes.Structure):
+    _fields_ = [
+        ("enable", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("reserved2", wintypes.ULONG),
+    ]
+
+
+class _SelfProtectionOutput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("protection", wintypes.ULONG),
+        ("signature_level", wintypes.ULONG),
+        ("section_signature_level", wintypes.ULONG),
+        ("applied", wintypes.ULONG),
+        ("ntstatus", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("reserved2", wintypes.ULONG),
+    ]
+
+
+class _ModeInput(ctypes.Structure):
+    _fields_ = [("mode", wintypes.ULONG)]
+
+
+class _PathInput(ctypes.Structure):
+    _fields_ = [
+        ("flags", wintypes.ULONG),
+        ("path_chars", wintypes.ULONG),
+        ("path", wintypes.WCHAR * MAX_PATH_CHARS),
+    ]
+
+
+class _KeyInput(ctypes.Structure):
+    _fields_ = [
+        ("flags", wintypes.ULONG),
+        ("path_chars", wintypes.ULONG),
+        ("value_chars", wintypes.ULONG),
+        ("path", wintypes.WCHAR * MAX_PATH_CHARS),
+        ("value_pattern", wintypes.WCHAR * MAX_VALUE_CHARS),
+    ]
+
+
+class _Event(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.ULONG),
+        ("type", wintypes.ULONG),
+        ("action", wintypes.ULONG),
+        ("process_id", wintypes.ULONG),
+        ("parent_process_id", wintypes.ULONG),
+        ("value_chars", wintypes.ULONG),
+        ("time", ctypes.c_longlong),
+        ("process_path", wintypes.WCHAR * MAX_PROCESS_CHARS),
+        ("key_path", wintypes.WCHAR * MAX_PATH_CHARS),
+        ("value_name", wintypes.WCHAR * MAX_VALUE_CHARS),
+    ]
+
+
+class R0Error(RuntimeError):
+    def __init__(self, message: str, winerror: int | None = None) -> None:
+        super().__init__(message)
+        self.winerror = winerror
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("sid", wintypes.LPVOID), ("attributes", wintypes.DWORD)]
+
+
+class _TOKEN_USER(ctypes.Structure):
+    _fields_ = [("user", _SID_AND_ATTRIBUTES)]
+
+
+def _raise_last_error(action: str) -> None:
+    err = ctypes.get_last_error()
+    raise R0Error(f"{action}失败: {ctypes.FormatError(err)}", err)
+
+
+@lru_cache(maxsize=1)
+def current_user_sid() -> str:
+    """Return the current token SID without a subprocess or pywin32 dependency."""
+    token = wintypes.HANDLE()
+    if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), TOKEN_QUERY,
+                                      ctypes.byref(token)):
+        _raise_last_error("OpenProcessToken")
+    try:
+        size = wintypes.DWORD(0)
+        _advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        if size.value == 0:
+            _raise_last_error("GetTokenInformation(size)")
+        buffer = ctypes.create_string_buffer(size.value)
+        if not _advapi32.GetTokenInformation(token, 1, buffer, size.value,
+                                             ctypes.byref(size)):
+            _raise_last_error("GetTokenInformation")
+        token_user = ctypes.cast(buffer, ctypes.POINTER(_TOKEN_USER)).contents
+        string_sid = wintypes.LPWSTR()
+        if not _advapi32.ConvertSidToStringSidW(token_user.user.sid,
+                                                ctypes.byref(string_sid)):
+            _raise_last_error("ConvertSidToStringSidW")
+        try:
+            return str(string_sid.value or "")
+        finally:
+            _kernel32.LocalFree(string_sid)
+    finally:
+        _kernel32.CloseHandle(token)
+
+
+_HIVES = {
+    "HKLM": r"\Registry\Machine",
+    "HKEY_LOCAL_MACHINE": r"\Registry\Machine",
+    "HKU": r"\Registry\User",
+    "HKEY_USERS": r"\Registry\User",
+    "HKCR": r"\Registry\Machine\Software\Classes",
+    "HKEY_CLASSES_ROOT": r"\Registry\Machine\Software\Classes",
+    "HKCC": r"\Registry\Machine\System\CurrentControlSet\Hardware Profiles\Current",
+    "HKEY_CURRENT_CONFIG": r"\Registry\Machine\System\CurrentControlSet\Hardware Profiles\Current",
+}
+
+
+def split_registry_path(text: str) -> tuple[str, str | None]:
+    """Split ``HIVE\\Key|Value`` but keep value-pattern semantics for callers."""
+    raw = str(text or "").strip().replace("/", "\\")
+    value: str | None = None
+    if "|" in raw:
+        raw, value = raw.split("|", 1)
+        value = value.strip() or None
+    return raw.rstrip("\\"), value
+
+
+def native_registry_path(text: str, sid: str | None = None) -> str:
+    """Convert a Win32 registry path to the kernel native path.
+
+    HKLM/HKCR/HKCC/HKU are static; HKCU needs the current token SID. Value
+    filters (``|Value``) are intentionally dropped; use ``split_registry_path``
+    when the value name must be retained.
+    """
+    key, _value = split_registry_path(text)
+    if not key:
+        raise ValueError("注册表路径为空")
+    if key.lower().startswith("\\registry\\"):
+        return key
+    hive, separator, rest = key.partition("\\")
+    upper = hive.upper()
+    if upper == "HKCU" or upper == "HKEY_CURRENT_USER":
+        user_sid = sid or current_user_sid()
+        base = rf"\Registry\User\{user_sid}"
+        return base + (rf"\{rest}" if separator and rest else "")
+    base = _HIVES.get(upper)
+    if base is None:
+        raise ValueError(f"不支持的注册表根键: {hive}")
+    return base + (rf"\{rest}" if separator and rest else "")
+
+
+def dos_to_native_path(path: str) -> str:
+    """Map a local DOS path to the native ``\\Device\\...`` path.
+
+    The R0 driver compares process names from ``SeLocateProcessImageName``,
+    which are native paths. UNC/network paths are rejected because they cannot
+    be mapped with ``QueryDosDevice`` and should not be trusted as exact.
+    """
+    text = os.path.abspath(str(path or ""))
+    if text.lower().startswith("\\device\\"):
+        return text
+    drive, tail = os.path.splitdrive(text)
+    if len(drive) != 2 or drive[1] != ":":
+        raise ValueError("只支持本地盘符路径（无法映射 UNC/网络路径）")
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = _kernel32.QueryDosDeviceW(drive.upper(), buffer, len(buffer))
+    if not length:
+        _raise_last_error(f"QueryDosDevice({drive})")
+    native = buffer.value.rstrip("\\")
+    if not native.lower().startswith("\\device\\"):
+        raise ValueError(f"盘符映射不是本地设备: {native}")
+    return native + tail
+
+
+def _write_wide_array(base: int, text: str, max_chars: int) -> int:
+    encoded = text.encode("utf-16-le")
+    chars = len(encoded) // 2
+    if chars >= max_chars:
+        raise ValueError(f"字符串过长（最多 {max_chars - 1} 个 UTF-16 代码单元）")
+    ctypes.memmove(base, encoded + b"\x00\x00", len(encoded) + 2)
+    return chars
+
+
+def _path_input(path: str, flags: int = 0) -> _PathInput:
+    text = str(path or "")
+    if not text or "\x00" in text:
+        raise ValueError("路径为空或包含 NUL")
+    item = _PathInput()
+    item.flags = flags
+    item.path_chars = _write_wide_array(ctypes.addressof(item) + _PathInput.path.offset,
+                                       text, MAX_PATH_CHARS)
+    return item
+
+
+def _key_input(path: str, value: str | None, flags: int = 0) -> _KeyInput:
+    key = str(path or "")
+    value_text = str(value or "")
+    if not key or "\x00" in key or "\x00" in value_text:
+        raise ValueError("注册表路径为空或路径/值名包含 NUL")
+    item = _KeyInput()
+    item.flags = flags
+    base = ctypes.addressof(item)
+    item.path_chars = _write_wide_array(base + _KeyInput.path.offset, key, MAX_PATH_CHARS)
+    item.value_chars = _write_wide_array(base + _KeyInput.value_pattern.offset,
+                                        value_text, MAX_VALUE_CHARS)
+    return item
+
+
+def _filetime_iso(value: int) -> str:
+    if not value:
+        return ""
+    try:
+        return (datetime(1601, 1, 1, tzinfo=timezone.utc)
+                + timedelta(microseconds=value / 10)).isoformat()
+    except (OverflowError, ValueError):
+        return ""
+
+
+def _event_dict(raw: _Event) -> dict[str, Any]:
+    return {
+        "type": {
+            EVENT_REGISTRY: "registry",
+            EVENT_PROCESS: "process",
+            EVENT_THREAD: "thread",
+            EVENT_PROCESS_EXIT: "process_exit",
+        }.get(raw.type, "unknown"),
+        "action": {
+            ACTION_OBSERVED: "observed",
+            ACTION_BLOCKED: "blocked",
+        }.get(raw.action, "unknown"),
+        "process_id": int(raw.process_id),
+        "parent_process_id": int(raw.parent_process_id),
+        "process_path": raw.process_path,
+        "key_path": raw.key_path,
+        "value_name": raw.value_name,
+        "time": int(raw.time),
+        "time_iso": _filetime_iso(int(raw.time)),
+    }
+
+
+def memory_protection_label(protect: int) -> str:
+    base = int(protect) & 0xFF
+    return {
+        0x10: "X", 0x20: "RX", 0x40: "RWX", 0x80: "RWX-COW",
+        0x04: "R", 0x08: "RW", 0x02: "R", 0x01: "NOACCESS",
+    }.get(base, f"0x{int(protect):X}")
+
+
+def memory_signature_text(signature: int) -> str:
+    bits = int(signature)
+    if bits & MEMORY_SIG_MZ:
+        return ("MZ/PE in private executable memory" if bits & MEMORY_SIG_PE
+                else "MZ in private executable memory")
+    if bits & MEMORY_SIG_SHELLCODE:
+        return "shellcode marker strings"
+    if bits & MEMORY_SIG_SLED:
+        return "executable sled in private memory"
+    if bits & MEMORY_SIG_HIGH_DIVERSITY:
+        return "high-diversity RWX"
+    return "kernel memory clue"
+
+
+def memory_confidence_label(score: int) -> str:
+    value = int(score)
+    if value >= 90:
+        return "high"
+    if value >= 60:
+        return "medium"
+    return "low"
+
+
+def memory_signature_note(signature: int) -> str:
+    bits = int(signature)
+    if bits & MEMORY_SIG_MZ:
+        if bits & MEMORY_SIG_PE:
+            return ("内核扫描：私有可执行内存区起始为 MZ 且含 PE 头；"
+                    "可能是反射式 DLL/手工映射 PE，需人工复核")
+        return "内核扫描：私有可执行内存区起始为 MZ；可能是反射式载荷，需人工复核"
+    if bits & MEMORY_SIG_SHELLCODE:
+        return ("内核扫描：私有可执行区含多个 shellcode 标记串；"
+                "只作低置信线索，需结合行为取证")
+    if bits & MEMORY_SIG_SLED:
+        return "内核扫描：私有可执行区有长 NOP/INT3 填充；JIT 也可能如此，仅线索"
+    if bits & MEMORY_SIG_HIGH_DIVERSITY:
+        return "内核扫描：RWX 私有区字节多样性高；JIT 也可能如此，仅低置信线索"
+    return "内核扫描返回未知线索"
+
+
+class R0Client:
+    """Synchronous control-device client. Use as a context manager.
+
+    ``read_only=True`` opens ``\\\\.\\DreamAVKernel`` with ``GENERIC_READ`` only.
+    The driver DACL grants that to interactive users so the GUI can show
+    status without elevation; state-changing calls and event-queue pops then
+    fail with an explicit :class:`R0Error` instead of a bare access denial.
+    """
+
+    def __init__(self, device: str = DEFAULT_DEVICE, *, read_only: bool = False) -> None:
+        self.device = device
+        self.read_only = bool(read_only)
+        self._handle: int | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._handle is not None
+
+    def _require_write(self, action: str) -> None:
+        if self.read_only:
+            raise R0Error(f"只读连接不能{action}；请以管理员身份运行")
+
+    def open(self, *, read_only: bool | None = None) -> "R0Client":
+        if read_only is not None:
+            self.read_only = bool(read_only)
+        if self._handle is not None:
+            return self
+        access = GENERIC_READ if self.read_only else GENERIC_READ | GENERIC_WRITE
+        handle = _kernel32.CreateFileW(
+            self.device, access, 0, None, OPEN_EXISTING, 0, None,
+        )
+        if handle == INVALID_HANDLE_VALUE or not handle:
+            _raise_last_error(f"打开 {self.device}")
+        self._handle = handle
+        return self
+
+    def close(self) -> None:
+        if self._handle is not None:
+            _kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "R0Client":
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _ioctl(self, code: int, input_obj: Any | None = None,
+               output_size: int = 0) -> bytes:
+        if self._handle is None:
+            raise R0Error("R0 控制设备未连接")
+        in_ptr = ctypes.byref(input_obj) if input_obj is not None else None
+        in_size = ctypes.sizeof(input_obj) if input_obj is not None else 0
+        out_buffer = ctypes.create_string_buffer(max(1, output_size))
+        returned = wintypes.DWORD(0)
+        ok = _kernel32.DeviceIoControl(
+            self._handle, code, in_ptr, in_size, out_buffer, output_size,
+            ctypes.byref(returned), None,
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            if err == ERROR_NO_MORE_ITEMS and code in (
+                IOCTL_GET_EVENT, IOCTL_GET_IMAGE_EVENT, IOCTL_GET_THREAD_EVENT,
+            ):
+                return b""
+            raise R0Error(f"DeviceIoControl 0x{code:08X} 失败: {ctypes.FormatError(err)}", err)
+        return bytes(out_buffer.raw[:returned.value])
+
+    def version(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_VERSION, output_size=ctypes.sizeof(_Version))
+        value = _Version.from_buffer_copy(raw)
+        return {
+            "protocol_version": int(value.protocol_version),
+            "driver_version": int(value.driver_version),
+            "driver_version_text": f"{value.driver_version >> 16}.{(value.driver_version >> 8) & 0xFF}.{value.driver_version & 0xFF}",
+            "max_keys": int(value.max_keys),
+            "max_process_rules": int(value.max_process_rules),
+            "max_events": int(value.max_events),
+            "memory_scanner": bool(value.driver_version >= 0x00000D08),
+            "thread_terminate": bool(value.driver_version >= 0x00000D09),
+            "self_protection": bool(value.driver_version >= 0x00000D0A),
+            "driver_block": bool(value.driver_version >= 0x00000D0B),
+            "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
+            "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
+        }
+
+    def status(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_STATUS, output_size=ctypes.sizeof(_Status))
+        value = _Status.from_buffer_copy(raw)
+        return {
+            "protocol_version": int(value.protocol_version),
+            "driver_version": int(value.driver_version),
+            "mode": "block" if value.mode == MODE_BLOCK else "monitor",
+            "protected_keys": int(value.protected_keys),
+            "process_rules": int(value.process_rules),
+            "queued_events": int(value.queued_events),
+            "dropped_events": int(value.dropped_events),
+            "registry_blocked": int(value.registry_blocked),
+            "process_blocked": int(value.process_blocked),
+            "allowed_processes": int(value.allowed_processes),
+        }
+
+    def protection_status(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_PROTECTION_STATUS,
+                          output_size=ctypes.sizeof(_ProtectionStatus))
+        value = _ProtectionStatus.from_buffer_copy(raw)
+        return {
+            "available": True,
+            "object_callbacks_registered": bool(value.object_callbacks_registered),
+            "enabled": value.protection_mode == PROTECTION_ENABLED,
+            "protected_processes": int(value.protected_processes),
+            "max_protected_processes": int(value.max_protected_processes),
+            "handle_access_reduced": int(value.handle_access_reduced),
+            "callback_status": int(value.callback_status),
+        }
+
+    def add_protected_process(self, process_id: int) -> None:
+        value = int(process_id)
+        if value <= 0 or value > 0xFFFFFFFF:
+            raise ValueError("PID 必须在 1 到 4294967295 之间")
+        self._require_write("加入句柄保护名单")
+        self._ioctl(IOCTL_ADD_PROTECTED_PROCESS, _ProcessIdInput(value))
+
+    def clear_protected_processes(self) -> None:
+        self._require_write("清空句柄保护名单")
+        self._ioctl(IOCTL_CLEAR_PROTECTED_PROCESSES, _ModeInput(0), 0)
+
+    def set_protection_mode(self, mode: str) -> None:
+        value = {"disabled": PROTECTION_DISABLED,
+                 "enabled": PROTECTION_ENABLED}.get(str(mode).lower())
+        if value is None:
+            raise ValueError("句柄防护模式必须是 disabled 或 enabled")
+        self._require_write("切换句柄防护模式")
+        self._ioctl(IOCTL_SET_PROTECTION_MODE, _ModeInput(value), 0)
+
+    def image_audit_status(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_IMAGE_AUDIT_STATUS,
+                          output_size=ctypes.sizeof(_ImageAuditStatus))
+        value = _ImageAuditStatus.from_buffer_copy(raw)
+        return {
+            "callback_registered": bool(value.callback_registered),
+            "callback_status": int(value.callback_status),
+            "queued_events": int(value.queued_events),
+            "dropped_events": int(value.dropped_events),
+            "max_events": int(value.max_events),
+        }
+
+    def drain_image_events(self, limit: int = MAX_IMAGE_EVENTS) -> list[dict[str, Any]]:
+        self._require_write("读取并移除映像审计事件")
+        items: list[dict[str, Any]] = []
+        for _ in range(max(0, min(int(limit), MAX_IMAGE_EVENTS))):
+            raw = self._ioctl(IOCTL_GET_IMAGE_EVENT, output_size=ctypes.sizeof(_ImageEvent))
+            if not raw:
+                break
+            value = _ImageEvent.from_buffer_copy(raw)
+            if value.path_chars >= MAX_PATH_CHARS:
+                raise R0Error("内核映像事件路径长度无效")
+            items.append({
+                "image_path": bytes(value.image_path[:value.path_chars * 2]).decode(
+                    "utf-16-le", errors="replace"),
+                "path_truncated": bool(value.flags & IMAGE_PATH_TRUNCATED),
+                "time": int(value.time),
+                "time_iso": _filetime_iso(int(value.time)),
+            })
+        return items
+
+    def thread_audit_status(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_THREAD_AUDIT_STATUS,
+                          output_size=ctypes.sizeof(_ThreadAuditStatus))
+        value = _ThreadAuditStatus.from_buffer_copy(raw)
+        return {
+            "callback_registered": bool(value.callback_registered),
+            "callback_status": int(value.callback_status),
+            "queued_events": int(value.queued_events),
+            "dropped_events": int(value.dropped_events),
+            "max_events": int(value.max_events),
+        }
+
+    def drain_thread_events(self, limit: int = MAX_THREAD_EVENTS) -> list[dict[str, Any]]:
+        self._require_write("读取并移除线程审计事件")
+        items: list[dict[str, Any]] = []
+        for _ in range(max(0, min(int(limit), MAX_THREAD_EVENTS))):
+            raw = self._ioctl(IOCTL_GET_THREAD_EVENT,
+                              output_size=ctypes.sizeof(_ThreadEvent))
+            if not raw:
+                break
+            value = _ThreadEvent.from_buffer_copy(raw)
+            items.append({
+                "process_id": int(value.process_id),
+                "thread_id": int(value.thread_id),
+                "event": "created" if value.created else "exited",
+                "time": int(value.time),
+                "time_iso": _filetime_iso(int(value.time)),
+            })
+        return items
+
+    def memory_status(self) -> dict[str, Any]:
+        """Read the kernel scanner counters; safe on a read-only handle."""
+        raw = self._ioctl(IOCTL_GET_MEMORY_STATUS,
+                          output_size=ctypes.sizeof(_MemoryStatus))
+        if len(raw) < ctypes.sizeof(_MemoryStatus):
+            raise R0Error("内核内存状态返回长度无效")
+        value = _MemoryStatus.from_buffer_copy(raw)
+        return {
+            "available": bool(value.available),
+            "scanner_version": int(value.scanner_version),
+            "max_regions": int(value.max_regions),
+            "max_read_bytes": int(value.max_read_bytes),
+            "scanned_processes": int(value.scanned_processes),
+            "total_findings": int(value.total_findings),
+            "denied_processes": int(value.denied_processes),
+            "last_scan_status": int(value.last_scan_status),
+            "last_scan_process_id": int(value.last_scan_process_id),
+            "last_scan_regions": int(value.last_scan_regions),
+            "last_scan_findings": int(value.last_scan_findings),
+            "last_scan_elapsed_ms": int(value.last_scan_elapsed_ms),
+        }
+
+    def scan_process_memory(self, process_id: int, *, deep: bool = False,
+                            include_mapped: bool = False,
+                            max_regions: int = MEMORY_MAX_REGIONS,
+                            max_findings: int = MAX_MEMORY_FINDINGS) -> dict[str, Any]:
+        """Run the kernel scanner against one process.
+
+        The driver enumerates private executable regions and copies their
+        first 64 KiB. It returns findings, counters and a denial status instead
+        of raising for a single inaccessible process. The handle must have
+        write access because ``DREAMAV_IOCTL_SCAN_MEMORY`` is read/write.
+        """
+        pid = int(process_id)
+        if pid <= 0 or pid > 0xFFFFFFFF:
+            raise ValueError("PID 必须在 1 到 4294967295 之间")
+        self._require_write("执行内核内存扫描")
+        flags = MEMORY_SCAN_DEEP if deep else 0
+        if include_mapped:
+            flags |= MEMORY_SCAN_INCLUDE_MAPPED
+        request = _MemoryScanInput(
+            pid, flags,
+            max(1, min(int(max_regions), MEMORY_MAX_REGIONS)),
+            max(1, min(int(max_findings), MAX_MEMORY_FINDINGS)),
+        )
+        raw = self._ioctl(IOCTL_SCAN_MEMORY, request,
+                          output_size=ctypes.sizeof(_MemoryScanOutput))
+        if len(raw) < ctypes.sizeof(_MemoryScanOutput):
+            raise R0Error("内核内存扫描返回长度无效")
+        value = _MemoryScanOutput.from_buffer_copy(raw)
+        items: list[dict[str, Any]] = []
+        for index in range(min(int(value.count), MAX_MEMORY_FINDINGS)):
+            finding = value.findings[index]
+            signature = memory_signature_text(int(finding.signature))
+            score = int(finding.confidence)
+            items.append({
+                "pid": pid,
+                "address": int(finding.base_address),
+                "size": int(finding.region_size),
+                "protection": memory_protection_label(int(finding.protect)),
+                "mem_type": int(finding.mem_type),
+                "signature": signature,
+                "signature_bits": int(finding.signature),
+                "confidence": memory_confidence_label(score),
+                "confidence_score": score,
+                "note": memory_signature_note(int(finding.signature)),
+                "backend": "kernel",
+                "create_time": int(value.create_time),
+                "flags": int(finding.flags),
+            })
+        ntstatus = int(value.ntstatus)
+        denied = bool(value.flags & MEMORY_FLAG_DENIED)
+        return {
+            "ok": not denied,
+            "error": f"内核拒绝访问进程: NTSTATUS 0x{ntstatus:08X}" if denied else "",
+            "process_id": pid,
+            "create_time": int(value.create_time),
+            "scanned_regions": int(value.scanned_regions),
+            "suspicious_regions": int(value.suspicious_regions),
+            "findings": items,
+            "flags": int(value.flags),
+            "truncated": bool(value.flags & MEMORY_FLAG_TRUNCATED),
+            "denied": denied,
+            "partial": bool(value.flags & MEMORY_FLAG_PARTIAL),
+            "private_executable_regions": int(value.private_executable_regions),
+            "read_failures": int(value.read_failures),
+            "last_base_address": int(value.last_base_address),
+            "last_region_size": int(value.last_region_size),
+            "commit_regions": int(value.commit_regions),
+            "private_regions": int(value.private_regions),
+            "executable_regions": int(value.executable_regions),
+            "ntstatus": ntstatus,
+        }
+
+    def terminate_process(self, process_id: int, *, create_time: int = 0) -> dict[str, Any]:
+        """Ask the driver to terminate a process, optionally pinning its create time."""
+        pid = int(process_id)
+        if pid <= 0 or pid > 0xFFFFFFFF:
+            raise ValueError("PID 必须在 1 到 4294967295 之间")
+        self._require_write("通过内核结束进程")
+        request = _MemoryTerminateInput(pid, 0, int(create_time or 0))
+        raw = self._ioctl(IOCTL_TERMINATE_PROCESS, request,
+                          output_size=ctypes.sizeof(_MemoryTerminateOutput))
+        if len(raw) < ctypes.sizeof(_MemoryTerminateOutput):
+            raise R0Error("内核终止进程返回长度无效")
+        value = _MemoryTerminateOutput.from_buffer_copy(raw)
+        return {
+            "ok": bool(value.terminated),
+            "process_id": int(value.process_id),
+            "ntstatus": int(value.ntstatus),
+            "terminated": bool(value.terminated),
+            "error": "" if value.terminated else
+                     f"内核终止失败: NTSTATUS 0x{int(value.ntstatus):08X}",
+        }
+
+    def terminate_thread(self, process_id: int, thread_id: int, *,
+                         process_create_time: int = 0,
+                         thread_create_time: int = 0) -> dict[str, Any]:
+        """Terminate one thread, binding the request to process/thread identity.
+
+        The driver verifies that the thread belongs to the resolved process and
+        optionally checks both creation timestamps. Some Windows builds do not
+        expose a usable private thread-termination routine; the driver then
+        returns ``STATUS_PROCEDURE_NOT_FOUND`` instead of guessing.
+        """
+        pid = int(process_id)
+        tid = int(thread_id)
+        if pid <= 0 or pid > 0xFFFFFFFF:
+            raise ValueError("PID 必须在 1 到 4294967295 之间")
+        if tid <= 0 or tid > 0xFFFFFFFF:
+            raise ValueError("TID 必须在 1 到 4294967295 之间")
+        self._require_write("通过内核结束线程")
+        request = _ThreadTerminateInput(
+            pid, tid, int(process_create_time or 0),
+            int(thread_create_time or 0), 0, 0)
+        raw = self._ioctl(IOCTL_TERMINATE_THREAD, request,
+                          output_size=ctypes.sizeof(_ThreadTerminateOutput))
+        if len(raw) < ctypes.sizeof(_ThreadTerminateOutput):
+            raise R0Error("内核终止线程返回长度无效")
+        value = _ThreadTerminateOutput.from_buffer_copy(raw)
+        return {
+            "ok": bool(value.terminated),
+            "process_id": int(value.process_id),
+            "thread_id": int(value.thread_id),
+            "ntstatus": int(value.ntstatus),
+            "terminated": bool(value.terminated),
+            "error": "" if value.terminated else
+                     f"内核终止线程失败: NTSTATUS 0x{int(value.ntstatus):08X}",
+        }
+
+    def self_protection_status(self) -> dict[str, Any]:
+        """Read the caller process' PPL-like protection bytes."""
+        raw = self._ioctl(IOCTL_GET_SELF_PROTECTION,
+                          output_size=ctypes.sizeof(_SelfProtectionOutput))
+        if len(raw) < ctypes.sizeof(_SelfProtectionOutput):
+            raise R0Error("内核自保护状态返回长度无效")
+        value = _SelfProtectionOutput.from_buffer_copy(raw)
+        return {
+            "ok": int(value.ntstatus) == 0,
+            "process_id": int(value.process_id),
+            "protection": int(value.protection),
+            "protection_hex": f"0x{int(value.protection):02X}",
+            "signature_level": int(value.signature_level),
+            "section_signature_level": int(value.section_signature_level),
+            "applied": bool(value.applied),
+            "ntstatus": int(value.ntstatus),
+            "error": "" if int(value.ntstatus) == 0 else
+                     f"自保护状态读取失败: NTSTATUS 0x{int(value.ntstatus):08X}",
+        }
+
+    def set_self_protection(self, enabled: bool, *,
+                            confirmed: bool = True) -> dict[str, Any]:
+        """Enable/disable experimental PPL-like protection for this process.
+
+        The driver always targets the calling process. This is a direct
+        EPROCESS patch, not an official PPL/ELAM grant.
+        """
+        self._require_write("修改实验性自保护")
+        flags = SELF_PROTECTION_FLAG_CONFIRMED if confirmed else 0
+        request = _SelfProtectionInput(1 if enabled else 0, flags, 0, 0)
+        raw = self._ioctl(IOCTL_SET_SELF_PROTECTION, request,
+                          output_size=ctypes.sizeof(_SelfProtectionOutput))
+        if len(raw) < ctypes.sizeof(_SelfProtectionOutput):
+            raise R0Error("内核自保护返回长度无效")
+        value = _SelfProtectionOutput.from_buffer_copy(raw)
+        success = int(value.ntstatus) == 0 and (
+            bool(value.applied) == bool(enabled) if enabled else not bool(value.applied))
+        return {
+            "ok": bool(success),
+            "process_id": int(value.process_id),
+            "protection": int(value.protection),
+            "protection_hex": f"0x{int(value.protection):02X}",
+            "signature_level": int(value.signature_level),
+            "section_signature_level": int(value.section_signature_level),
+            "applied": bool(value.applied),
+            "ntstatus": int(value.ntstatus),
+            "error": "" if success else
+                     f"自保护设置失败: NTSTATUS 0x{int(value.ntstatus):08X}",
+        }
+
+    def add_key(self, key: str, subtree: bool = True,
+                value: str | None = None) -> None:
+        raw = str(key or "")
+        key_text, inline_value = split_registry_path(raw)
+        value_pattern = value if value is not None else inline_value
+        if value_pattern:
+            value_pattern = str(value_pattern).strip()
+            if any(ch in value_pattern for ch in "*?["):
+                raise ValueError("R0 值级规则暂只支持精确值名，不支持通配符")
+        path = key_text if key_text.lower().startswith("\\registry\\") else \
+            native_registry_path(key_text)
+        self._require_write("添加注册表保护规则")
+        self._ioctl(IOCTL_ADD_KEY,
+                    _key_input(path, value_pattern,
+                               PROTECT_SUBTREE if subtree else 0))
+
+    def clear_keys(self) -> None:
+        self._require_write("清空注册表保护规则")
+        self._ioctl(IOCTL_CLEAR_KEYS, _ModeInput(0), 0)
+
+    def add_process(self, image_path: str) -> None:
+        text = os.path.abspath(str(image_path))
+        if not os.path.isabs(text):
+            raise ValueError("进程规则必须是绝对路径")
+        self._require_write("添加进程阻止规则")
+        self._ioctl(IOCTL_ADD_PROCESS, _path_input(text, 0))
+
+    def clear_processes(self) -> None:
+        self._require_write("清空进程阻止规则")
+        self._ioctl(IOCTL_CLEAR_PROCESSES, _ModeInput(0), 0)
+
+    def add_allow_process(self, image_path: str) -> None:
+        text = str(image_path or "")
+        native = text if text.lower().startswith("\\device\\") else dos_to_native_path(text)
+        self._require_write("添加驱动放行进程")
+        self._ioctl(IOCTL_ADD_ALLOW_PROCESS, _path_input(native, 0))
+
+    def clear_allow_processes(self) -> None:
+        self._require_write("清空驱动放行进程")
+        self._ioctl(IOCTL_CLEAR_ALLOW_PROCESSES, _ModeInput(0), 0)
+
+    def set_mode(self, mode: str) -> None:
+        value = {"monitor": MODE_MONITOR, "block": MODE_BLOCK}.get(str(mode).lower())
+        if value is None:
+            raise ValueError("模式必须是 monitor 或 block")
+        self._require_write("切换 monitor/block 模式")
+        self._ioctl(IOCTL_SET_MODE, _ModeInput(value), 0)
+
+    def set_driver_policy(self, block_names: Any, allow_names: Any = (),
+                          enabled: bool = True) -> dict[str, Any]:
+        """设置 BYOVD 驱动服务 ImagePath 策略（按 basename 匹配）。"""
+        block = [str(item or "").strip() for item in (block_names or ())]
+        allow = [str(item or "").strip() for item in (allow_names or ())]
+        block = [item for item in block if item]
+        allow = [item for item in allow if item]
+        for item in block + allow:
+            if "/" in item or "\\" in item:
+                raise ValueError("驱动拦截名单只接受文件名，不接受路径")
+            if len(item) >= DRIVER_NAME_CHARS:
+                raise ValueError(f"驱动文件名过长（最多 {DRIVER_NAME_CHARS - 1} 字符）")
+        if len(block) > MAX_DRIVER_RULES or len(allow) > MAX_DRIVER_RULES:
+            raise ValueError(f"驱动拦截名单最多 {MAX_DRIVER_RULES} 条")
+        data = _DriverPolicyInput()
+        data.enabled = 1 if enabled else 0
+        data.block_count = len(block)
+        data.allow_count = len(allow)
+        for index, name in enumerate(block):
+            for offset, char in enumerate(name):
+                data.block_names[index][offset] = char
+        for index, name in enumerate(allow):
+            for offset, char in enumerate(name):
+                data.allow_names[index][offset] = char
+        self._require_write("设置驱动加载拦截策略")
+        self._ioctl(IOCTL_SET_DRIVER_POLICY, data, 0)
+        return self.driver_policy()
+
+    def set_driver_hashes(self, hashes: Any) -> dict[str, Any]:
+        """设置 BYOVD SHA-256 哈希名单（每条 32 字节，最多 8192 条）。
+
+        不超过 1024 条时继续走旧 ``0x81C``（兼容旧驱动）；更大的名单用
+        ``0x81D`` 开始暂存、按 1016 条一批用 ``0x81E`` 上传，最后一批到达时
+        内核在独占锁内一次性切换到新表。上传中途失败不会清空旧名单。
+        """
+        digests: list[bytes] = []
+        seen: set[bytes] = set()
+        for digest in hashes or ():
+            value = bytes(digest)
+            if len(value) != 32:
+                raise ValueError("驱动哈希必须是 32 字节 SHA-256")
+            if value not in seen:
+                seen.add(value)
+                digests.append(value)
+        if len(digests) > MAX_DRIVER_HASHES:
+            raise ValueError(f"驱动哈希名单最多 {MAX_DRIVER_HASHES} 条")
+        self._require_write("设置驱动哈希拦截名单")
+        if len(digests) > DRIVER_HASH_LEGACY_MAX:
+            begin = _DriverHashBeginInput()
+            begin.total = len(digests)
+            self._ioctl(IOCTL_BEGIN_DRIVER_HASHES, begin, 0)
+            for offset in range(0, len(digests), DRIVER_HASH_BATCH):
+                chunk = digests[offset:offset + DRIVER_HASH_BATCH]
+                batch = _DriverHashBatchInput()
+                batch.count = len(chunk)
+                for index, value in enumerate(chunk):
+                    for byte_index, byte in enumerate(value):
+                        batch.hashes[index][byte_index] = byte
+                self._ioctl(IOCTL_ADD_DRIVER_HASHES, batch, 0)
+            return self.driver_policy()
+        data = _DriverHashInput()
+        data.count = len(digests)
+        for index, value in enumerate(digests):
+            for offset, byte in enumerate(value):
+                data.hashes[index][offset] = byte
+        self._ioctl(IOCTL_SET_DRIVER_HASHES, data, 0)
+        return self.driver_policy()
+
+    def clear_driver_hashes(self) -> dict[str, Any]:
+        return self.set_driver_hashes([])
+
+    def driver_policy(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_DRIVER_POLICY,
+                          output_size=ctypes.sizeof(_DriverPolicyStatus))
+        value = _DriverPolicyStatus.from_buffer_copy(raw)
+        return {
+            "enabled": bool(value.enabled),
+            "block_count": int(value.block_count),
+            "allow_count": int(value.allow_count),
+            "blocked_loads": int(value.blocked_loads),
+            "max_rules": int(value.max_rules),
+            "hash_count": int(value.hash_count),
+            "hash_blocked": int(value.hash_blocked),
+            "max_hashes": int(value.max_hashes),
+        }
+
+    def read_event(self) -> dict[str, Any] | None:
+        self._require_write("读取并移除驱动事件")
+        raw = self._ioctl(IOCTL_GET_EVENT, output_size=ctypes.sizeof(_Event))
+        if not raw:
+            return None
+        value = _Event.from_buffer_copy(raw)
+        return _event_dict(value)
+
+    def drain_events(self, limit: int = MAX_EVENTS) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for _ in range(max(0, min(int(limit), 4096))):
+            item = self.read_event()
+            if item is None:
+                break
+            items.append(item)
+        return items
+
+    def clear_events(self) -> None:
+        self._require_write("清空驱动事件队列")
+        self._ioctl(IOCTL_CLEAR_EVENTS, _ModeInput(0), 0)
+
+
+def open_control(device: str = DEFAULT_DEVICE) -> R0Client:
+    """Open read-write; fall back to a read-only handle for status queries."""
+    client = R0Client(device)
+    try:
+        return client.open()
+    except R0Error:
+        client.close()
+    return R0Client(device, read_only=True).open()
+
+
+def probe(device: str = DEFAULT_DEVICE) -> dict[str, Any]:
+    """Return availability/version without raising when the driver is absent."""
+    admin_error = ""
+    client = R0Client(device)
+    try:
+        client.open()
+        info = client.version()
+        return {"available": True, "read_only": False, "device": device, **info}
+    except Exception as exc:  # noqa: BLE001 - probe must never break the GUI
+        admin_error = f"{type(exc).__name__}: {exc}"
+    finally:
+        client.close()
+    client = R0Client(device, read_only=True)
+    try:
+        client.open()
+        info = client.version()
+        return {"available": True, "read_only": True, "device": device,
+                "admin_error": admin_error, **info}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "device": device, "read_only": False,
+                "error": f"{type(exc).__name__}: {exc}", "admin_error": admin_error}
+    finally:
+        client.close()
+
+
+def wait_for_device(timeout: float = 2.0, device: str = DEFAULT_DEVICE) -> dict[str, Any]:
+    """Small retry helper for service start, not a security boundary."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    last = probe(device)
+    while not last.get("available") and time.monotonic() < deadline:
+        time.sleep(0.1)
+        last = probe(device)
+    return last

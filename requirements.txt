@@ -1,0 +1,30 @@
+# DreamAV 运行与训练依赖
+# 安装： .venv\Scripts\python.exe -m pip install -r requirements.txt
+# 国内镜像加： -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+numpy>=1.26
+pandas>=2.2
+scikit-learn>=1.5
+lightgbm>=4.3
+matplotlib>=3.9
+tqdm>=4.66
+
+# PE 解析 / 反汇编
+pefile>=2024.8.26
+capstone>=5.0.9
+
+# 规则引擎
+yara-python>=4.5.4
+
+# 云镜 Pro：原生 SCL/1（AES-256-GCM）
+cryptography>=42
+
+# 字节级 CNN
+torch>=2.4
+
+# GUI
+PyQt5>=5.15
+
+# 测试
+pytest>=8.0
+pyahocorasick>=2.1
