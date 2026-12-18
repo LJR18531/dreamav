@@ -25,6 +25,22 @@ def test_library_limit_is_5m() -> None:
     assert url_library.MAX_DOMAINS == 5_000_000
 
 
+def test_lookup_domain_matches_only_label_boundaries(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(url_library, "URL_LIBRARY_FILE", tmp_path / "urls.json")
+    url_library.import_text("bad-example.com\n")
+    assert url_library.lookup_domain("bad-example.com")
+    assert url_library.lookup_domain("a.b.bad-example.com")["domain"] == "bad-example.com"
+    assert url_library.lookup_domain("BAD-EXAMPLE.COM.")["domain"] == "bad-example.com"
+    assert url_library.lookup_domain("notbad-example.com") is None
+    assert url_library.lookup_domain("bad-example.com.evil") is None
+
+
+def test_import_text_merges_existing_feed_sources(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(url_library, "URL_LIBRARY_FILE", tmp_path / "urls.json")
+    url_library.import_text("shared.bad-example.com\n", source="用户导入")
+    assert url_library.lookup("shared.bad-example.com")["sources"] == ["用户导入"]
+
+
 def test_import_export_and_clear(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(url_library, "URL_LIBRARY_FILE", tmp_path / "url_blacklist.json")
     text = "https://one.example-bad.com/x\nhttps://two.example-bad.net/y\none.example-bad.com\n"

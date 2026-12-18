@@ -548,6 +548,18 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"(?:\bwevtutil(?:\.exe)?\s+sl\b[^\n]*\/e:\s*false\b|\b(?:sc(?:\.exe)?\s+(?:stop|config)\b|net(?:\.exe)?\s+stop\b|stop-service\b|set-service\b)[^\n]*\beventlog\b)",
                 severity="high",
                 note="wevtutil sl /e:false、sc stop/config、net stop、Stop-Service/Set-Service 指向 eventlog，可能用于关闭审计/反取证；系统维护也可能短暂重启事件日志。默认只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.winrm_enable", "启用 WinRM 远程管理",
+                r"(?:winrm(?:\.cmd)?\s+quickconfig|enable-psremoting\b|set-item\s+wsman:\\localhost\\client\\trustedhosts)",
+                severity="high",
+                note="启用 WinRM/PowerShell Remoting 会开放远程管理入口；企业部署也常见，只告警并保留命令行。"),
+    CommandRule("cmd.security_center_exclusion", "修改安全中心或防火墙排除策略",
+                r"(?:add-mppreference\b[^\n]*-exclusion|set-netfirewallprofile\b[^\n]*-enabled\s+\$?false|netsh(?:\.exe)?\b[^\n]*advfirewall[^\n]*state\s+off)",
+                severity="high",
+                note="修改安全中心排除或关闭防火墙；可能来自管理工具，保持告警不自动终止。"),
+    CommandRule("cmd.remote_service_create", "通过远程管理创建服务",
+                r"(?:sc(?:\.exe)?\s+\\\\[^\s]+\s+create\b|\\\\[^\s]+\\admin\$[^\n]*\\(?:psexec|paexec))",
+                severity="high",
+                note="通过远程 Service Control/管理共享部署服务，常见于横向移动，也可能是合法运维。"),
     # 通用规则必须排在专用规则之后，否则会用更宽的 /create 命中抢走
     # schtasks 远程/安全任务/临时 XML 等更具体的证据。
     CommandRule("cmd.schtasks_create", "创建计划任务",

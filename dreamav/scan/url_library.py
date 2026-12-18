@@ -230,8 +230,10 @@ def load() -> dict[str, Any]:
                 cats = [str(cat) for cat in (item.get("categories") or []) if str(cat)]
                 sources = [str(src) for src in (item.get("sources") or []) if str(src)]
                 normalized.append({"domain": domain,
-                                   "categories": cats or ["unknown"],
-                                   "sources": sources or [str(data.get("source") or "本地")]})
+                                    "categories": cats or ["unknown"],
+                                    "sources": sources or [str(data.get("source") or "本地")],
+                                    "feed_categories": (item.get("feed_categories")
+                                                       if isinstance(item.get("feed_categories"), dict) else {})})
             if not normalized:
                 domains = data.get("domains")
                 if isinstance(domains, list):
@@ -251,18 +253,45 @@ def load() -> dict[str, Any]:
 def import_text(text: str, *, source: str = "本地导入",
                 source_file: str = "") -> dict[str, Any]:
     domains = extract_domains(text)
+    existing = load()
+    feed_names = {str(item.get("id")): str(item.get("name") or item.get("id"))
+                  for item in existing.get("feeds") or [] if isinstance(item, dict)}
+    entries = {str(item.get("domain")): dict(item)
+               for item in existing.get("entries") or [] if item.get("domain")}
+    source_name = str(source or "本地导入")[:80]
+    for domain in domains:
+        row = entries.setdefault(domain, {"domain": domain, "categories": [], "sources": [],
+                                          "feed_categories": {}})
+        row.setdefault("categories", [])
+        row.setdefault("sources", [])
+        row.setdefault("feed_categories", {})
+        if "unknown" in row["categories"]:
+            row["categories"].remove("unknown")
+        if row["feed_categories"]:
+            feed_categories = set(row["feed_categories"].values())
+            row["categories"] = [cat for cat in row["categories"]
+                                  if cat == "local" or cat in feed_categories]
+            feed_sources = {feed_names.get(feed_id, feed_id)
+                            for feed_id in row["feed_categories"]}
+            row["sources"] = [name for name in row["sources"] if name not in feed_names.values()
+                              or name in feed_sources]
+        if "local" not in row["categories"]:
+            row["categories"].append("local")
+        if source_name not in row["sources"]:
+            row["sources"].append(source_name)
+    rows = list(entries.values())[:MAX_DOMAINS]
+    feeds = existing.get("feeds") if isinstance(existing.get("feeds"), list) else []
     payload = {
         "version": 1,
         "source": str(source or "本地导入")[:120],
         "source_file": str(source_file or "")[:260],
         "imported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "count": len(domains),
-        "truncated": len(domains) >= MAX_DOMAINS,
+        "count": len(rows),
+        "truncated": len(entries) >= MAX_DOMAINS,
         "max_domains": MAX_DOMAINS,
-        "domains": domains,
-        "entries": [{"domain": domain, "categories": ["local"],
-                     "sources": [str(source or "本地导入")[:80]]}
-                    for domain in domains],
+        "domains": [item["domain"] for item in rows],
+        "entries": rows,
+        "feeds": feeds,
         "note": "来源：用户本地导入的网址清单；不抓取第三方私有云，不解密私有数据库。",
     }
     _write(payload)
@@ -335,6 +364,21 @@ def lookup(domain: str) -> dict[str, Any] | None:
             return {"domain": value,
                     "categories": item.get("categories") or [],
                     "sources": item.get("sources") or []}
+    return None
+
+
+def lookup_domain(domain: str) -> dict[str, Any] | None:
+    """Look up exact domain, then parent domains on DNS label boundaries."""
+    value = normalize_domain(domain)
+    if not value:
+        return None
+    labels = value.split(".")
+    for index in range(len(labels) - 1):
+        hit = lookup(".".join(labels[index:]))
+        if hit:
+            hit["matched_domain"] = value
+            hit["match_type"] = "exact" if index == 0 else "suffix"
+            return hit
     return None
 
 

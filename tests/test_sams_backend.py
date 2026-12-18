@@ -56,6 +56,19 @@ def test_empty_input_is_safe() -> None:
     matcher.close()
 
 
+def test_capacity_truncation_and_overlapping_hits() -> None:
+    matcher = _matcher([(4, b"AAA", b"\xff" * 3), (5, b"AA", b"\xff" * 2)])
+    matches, total = matcher.search(b"AAAAA", capacity=1)
+    assert total >= len(matches)
+    assert len(matches) <= 1
+    matcher.close()
+
+
+def test_invalid_pattern_lengths_raise_without_leaking() -> None:
+    with pytest.raises(ValueError):
+        _matcher([(1, b"AB", b"\xff")])
+
+
 def test_describe_reports_available() -> None:
     info = sams.describe()
     assert info["available"] is True

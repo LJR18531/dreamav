@@ -126,25 +126,52 @@ def _merge(feed_domains: list[tuple[str, str, str]],
     """feed_domains: (domain, category, source_name)；按 domain 合并类别。"""
     existing = url_library.load()
     entries: dict[str, dict[str, Any]] = {}
+    successful = {str(item.get("id")) for item in feed_results if item.get("ok")}
+    old_feed_names = {str(item.get("id")): str(item.get("name") or item.get("id"))
+                      for item in existing.get("feeds") or [] if isinstance(item, dict)}
+    prior_feed_results = {str(item.get("id")): item for item in existing.get("feeds") or []
+                          if isinstance(item, dict)}
+    for result in feed_results:
+        prior_feed_results[str(result.get("id"))] = result
+    merged_feed_results = list(prior_feed_results.values())
     for item in existing.get("entries") or []:
         domain = str(item.get("domain") or "")
         if not domain:
             continue
+        feed_categories = dict(item.get("feed_categories") or {})
+        categories = list(item.get("categories") or ["unknown"])
+        sources = list(item.get("sources") or [])
+        for feed_id in successful:
+            old_category = feed_categories.pop(feed_id, None)
+            if old_category in categories and old_category not in feed_categories.values():
+                categories.remove(old_category)
+            old_name = old_feed_names.get(feed_id)
+            remaining_names = {old_feed_names.get(key, key) for key in feed_categories}
+            if old_name in sources and old_name not in remaining_names:
+                sources.remove(old_name)
         entries[domain] = {
             "domain": domain,
-            "categories": list(item.get("categories") or ["unknown"]),
-            "sources": list(item.get("sources") or []),
+            "categories": categories,
+            "sources": sources,
+            "feed_categories": feed_categories,
         }
     for domain, category, source in feed_domains:
         row = entries.setdefault(domain, {"domain": domain, "categories": [],
-                                          "sources": []})
+                                          "sources": [], "feed_categories": {}})
+        feed_id = next((str(item.get("id")) for item in feed_results
+                        if item.get("ok") and item.get("name") == source), "")
         if category and category not in row["categories"]:
             row["categories"].append(category)
+        if feed_id:
+            row.setdefault("feed_categories", {})[feed_id] = category
         if source and source not in row["sources"]:
             row["sources"].append(source)
         if len(entries) >= url_library.MAX_DOMAINS:
             break
-    rows = list(entries.values())[: url_library.MAX_DOMAINS]
+    rows = [row for row in entries.values()
+            if row.get("feed_categories") or row["sources"]
+            or any(category != "unknown" for category in row["categories"])]
+    rows = rows[: url_library.MAX_DOMAINS]
     for row in rows:
         row["categories"] = [cat for cat in row["categories"] if cat] or ["unknown"]
     payload = {
@@ -157,7 +184,7 @@ def _merge(feed_domains: list[tuple[str, str, str]],
         "max_domains": url_library.MAX_DOMAINS,
         "domains": [row["domain"] for row in rows],
         "entries": rows,
-        "feeds": feed_results,
+        "feeds": merged_feed_results,
         "note": "公开源只在本机更新；各源许可证/条款以源站为准，不在发布包内分发。",
     }
     url_library._write(payload)

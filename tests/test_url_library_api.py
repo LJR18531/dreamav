@@ -22,6 +22,9 @@ def test_webapi_url_library_import_export(tmp_path: Path, monkeypatch) -> None:
     assert search["ok"] is True and any(row["domain"] == "bad-one.com" for row in search["items"])
     lookup = api.url_lookup("bad-one.com")
     assert lookup["ok"] is True and lookup["found"] is True
+    nested = api.url_lookup("login.bad-one.com")
+    assert nested["ok"] is True and nested["found"] is True
+    assert nested["item"]["domain"] == "bad-one.com"
     feed_status = api.url_feeds_status()
     assert feed_status["ok"] is True and "auto" in feed_status
     assert api.url_clear()["removed"] == 2

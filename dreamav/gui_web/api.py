@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from ..config import DATA_DIR, PROJECT_ROOT, REPORTS_DIR, load_config
+from ..access_control import AccessControl, AccessError, METHOD_WINDOWS, METHOD_PASSWORD
 from ..elevation import elevation_status
 from ..logging_setup import LOG_FILE, get_logger, tail
 from ..scan import history as scan_history
@@ -25,6 +26,7 @@ from ..scan.engine import ScanEngine
 from ..scan.quarantine import Quarantine
 from ..scan.verdict import ScanResult, Verdict
 from ..sandboxcatch_mcp import McpError, SandboxCatchMcp, load_mcp_config, save_mcp_config
+from ..network_control import NetworkControl, NetworkControlError, default_policy as default_network_policy
 
 log = get_logger("webui")
 
@@ -172,6 +174,8 @@ class WebApi:
         self._guard_starting = False
         self._guard_wesp_stop_error = ""
         self._guard_ruleset: Any = None
+        self._access = AccessControl()
+        self._network_control = NetworkControl()
         self._timeline_store: Any = None
         # R0 可选驱动探测缓存，避免每次刷新界面都打开设备
         self._r0_cache: tuple[float, dict[str, Any]] = (0.0, {})
@@ -1657,7 +1661,7 @@ class WebApi:
         try:
             from ..scan import url_library
 
-            item = url_library.lookup(str(domain or ""))
+            item = url_library.lookup_domain(str(domain or ""))
             return {"ok": True, "found": item is not None, "item": item}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1920,6 +1924,102 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    # ------------------------------------------------------------ 访问保护
+    def access_status(self) -> dict[str, Any]:
+        try:
+            return self._access.status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def access_configure(self, method: str = METHOD_WINDOWS, password: str = "",
+                         enabled: bool = True) -> dict[str, Any]:
+        try:
+            chosen = str(method or METHOD_WINDOWS)
+            password_text = str(password or "")
+            result = self._access.configure(
+                method=chosen,
+                password=password_text if chosen == METHOD_PASSWORD and password_text else None,
+                enabled=bool(enabled),
+            )
+            return {"ok": True, **result}
+        except (AccessError, ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def access_verify_password(self, password: str = "") -> dict[str, Any]:
+        try:
+            return self._access.verify_password(str(password or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def access_verify_windows(self, reason: str = "") -> dict[str, Any]:
+        try:
+            return self._access.verify_windows_secure(str(reason or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def access_verify_token(self, token: str = "") -> bool:
+        try:
+            return bool(self._access.verify_token(token))
+        except Exception:
+            return False
+
+    def access_revoke_tokens(self) -> dict[str, Any]:
+        self._access.revoke_all()
+        return {"ok": True}
+
+    def access_is_enabled(self) -> bool:
+        try:
+            return bool(self._access.is_enabled())
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ 网络控制
+    def network_control_status(self) -> dict[str, Any]:
+        try:
+            return self._network_control.status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def network_control_preview(self, policy: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            target = policy if isinstance(policy, dict) else default_network_policy()
+            return self._network_control.preview(target)
+        except (NetworkControlError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def network_control_apply(self, policy: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not isinstance(policy, dict):
+            return {"ok": False, "error": "需要网络策略对象"}
+        try:
+            return self._network_control.apply(policy)
+        except (NetworkControlError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def network_control_disable(self) -> dict[str, Any]:
+        try:
+            return self._network_control.disable(reason="在界面关闭网络控制")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def network_control_restore(self) -> dict[str, Any]:
+        try:
+            return self._network_control.disable(reason="在界面恢复网络", force=True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def network_control_pick_program(self) -> dict[str, Any]:
+        try:
+            from .folder_picker import pick_files
+
+            paths = pick_files("选择要加入网络控制的程序（可按住 Ctrl 多选）")
+            return {"ok": True, "paths": [str(item) for item in paths]}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
+
     def guard_start(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         """启动用户态主动防御：文件落地 / 自启动项 / 进程启动。"""
         from ..guard import Guard
@@ -2003,6 +2103,14 @@ class WebApi:
             from ..onboarding import record_declined
 
             return {"ok": True, "marker": record_declined(reason="用户在界面首次运行引导中选择暂不")}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def onboarding_guide_complete(self, skipped: bool = False) -> dict[str, Any]:
+        try:
+            from ..onboarding import complete_guide
+
+            return {"ok": True, "marker": complete_guide(skipped=bool(skipped))}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

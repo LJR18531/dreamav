@@ -149,6 +149,19 @@ def test_tls_without_imports() -> None:
     ) is None
 
 
+def test_packed_loader_combo_requires_multiple_structural_clues() -> None:
+    base = {"valid_pe": True, "is_signed": False, "num_imports": 4,
+            "overlay_size": 0, "entry_point": 0x1800,
+            "sections": [{"name": ".text", "va": 0x1000, "virtual_size": 0x2000,
+                          "raw_size": 0x2000, "entropy": 7.6, "executable": True}]}
+    assert heuristics.packed_loader_combo_check(base)
+    assert heuristics.packed_loader_combo_check({**base, "is_signed": True}) is None
+    assert heuristics.packed_loader_combo_check({**base, "num_imports": 40}) is None
+    assert heuristics.packed_loader_combo_check(
+        {**base, "sections": [{**base["sections"][0], "entropy": 6.1}]}
+    ) is None
+
+
 def test_signed_dll_hijack_is_weak_unsigned_is_strong(tmp_path: Path) -> None:
     sample = tmp_path / "version.dll"
     sample.write_bytes(b"MZ")

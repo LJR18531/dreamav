@@ -197,6 +197,37 @@ def writable_executable_section_check(factors: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def packed_loader_combo_check(factors: dict[str, Any]) -> dict[str, Any] | None:
+    """高熵入口载荷组合：要求可执行高熵节区与薄导入/大覆盖层同时出现。"""
+    if not factors.get("valid_pe") or factors.get("is_signed"):
+        return None
+    sections = factors.get("sections") or []
+    suspicious = [s for s in sections if isinstance(s, dict)
+                  and s.get("executable") and float(s.get("entropy") or 0) >= 7.4
+                  and int(s.get("raw_size") or 0) >= 4096]
+    if not suspicious:
+        return None
+    thin_imports = int(factors.get("num_imports") or 0) <= 8
+    large_overlay = int(factors.get("overlay_size") or 0) >= 256 * 1024
+    abnormal_entry = any(
+        int(factors.get("entry_point") or 0) >= int(item.get("va") or 0)
+        and int(factors.get("entry_point") or 0) < int(item.get("va") or 0)
+        + max(int(item.get("virtual_size") or 0), int(item.get("raw_size") or 0))
+        and int(factors.get("entry_point") or 0) - int(item.get("va") or 0)
+        >= max(1, int(item.get("virtual_size") or 0)) * 0.8
+        for item in suspicious
+    )
+    triggers = [name for name, active in (("导入函数≤8", thin_imports),
+                                           ("覆盖层≥256KB", large_overlay),
+                                           ("入口点位于高熵节区尾部", abnormal_entry)) if active]
+    if not triggers:
+        return None
+    names = [str(item.get("name") or "?") for item in suspicious[:3]]
+    return {"kind": "packed_loader_combo", "severity": "weak",
+            "sections": names, "triggers": triggers,
+            "note": f"未签名 PE 含高熵可执行节区 {', '.join(names)}，同时{'、'.join(triggers)}"}
+
+
 def import_combo_check(path: str, factors: dict[str, Any], *, detached: bool = False) -> dict[str, Any] | None:
     """静态导入组合：≥2 个**强**能力组合同时成立才算线索。
 
@@ -271,6 +302,12 @@ def run_all(path: str, factors: dict[str, Any], *, detached: bool = False) -> li
         pass
     try:
         hit = tls_without_imports_check(factors)
+        if hit:
+            hits.append(hit)
+    except Exception:
+        pass
+    try:
+        hit = packed_loader_combo_check(factors)
         if hit:
             hits.append(hit)
     except Exception:

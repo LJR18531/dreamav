@@ -66,6 +66,9 @@ def test_command_rules_cover_high_signal_lolbins() -> None:
         r"netsh interface ipv4 set dns name=Wi-Fi static 8.8.8.8": "cmd.dns_change",
         r"netsh winhttp set proxy 127.0.0.1:8080": "cmd.proxy_set",
         r"schtasks /create /tn X /tr evil.exe /sc onlogon": "cmd.schtasks_logon",
+        r"winrm quickconfig -quiet": "cmd.winrm_enable",
+        r"sc.exe \\host create Updater binPath= C:\\Users\\Public\\x.exe":
+            "cmd.remote_service_create",
     }
     for command, rule_id in samples.items():
         rule = match_command_rule(command)
@@ -88,6 +91,7 @@ def test_benign_commands_do_not_match() -> None:
         r"MpCmdRun.exe -SignatureUpdate",
         r'powershell -c "Get-WmiObject Win32_ShadowCopy"',
         r"schtasks /query /fo LIST",
+        r"winrm enumerate winrm/config/listener",
     ):
         assert match_command_rule(command) is None, command
 
@@ -113,3 +117,30 @@ def test_guard_emits_command_event(tmp_path) -> None:
                    and event.get("action") == "observed" for event in events)
     finally:
         guard.stop()
+
+
+def test_powershell_rule_abbreviations_and_pwsh() -> None:
+    for command in (
+        r"powershell.exe -w hidden -NoP -e SQBFAFgA",
+        r"powershell.exe -w hidden -ec SQBFAFgA",
+        r"powershell.exe -w hidden -encoded SQBFAFgA",
+        r"powershell.exe -w hidden -encodedc SQBFAFgA",
+        r"pwsh.exe -WindowStyle Hidden -Command Get-Process",
+        r"powershell.exe -windowsty Hidden -Command Get-Process",
+        r"powershell.exe -w hi -Command Get-Process",
+        r"ps.exe -w hidden -EncodedCommand SQBFAFgA",
+    ):
+        rule = match_command_rule(command)
+        assert rule is not None, command
+        assert rule.id in ("cmd.powershell_encoded", "cmd.ps_hidden"), (command, rule.id)
+    assert match_command_rule(r"powershell.exe -WindowStyle Normal -Command Get-Process") is None
+
+
+def test_start_process_quoted_encoded_argument_does_not_bypass() -> None:
+    command = (
+        r'''powershell.exe -Command "Start-Process powershell -WindowStyle Hidden '''
+        r'''-ArgumentList '-EncodedCommand',SQBFAFgA"'''
+    )
+    rule = match_command_rule(command)
+    assert rule is not None
+    assert rule.id == "cmd.powershell_encoded"
