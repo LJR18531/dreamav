@@ -66,6 +66,45 @@ def test_off_mode(tmp_path: Path) -> None:
     assert log.status()["log_mode"] == "off"
 
 
+def test_threat_observations_persist_in_important_mode(tmp_path: Path) -> None:
+    path = tmp_path / "guard.jsonl"
+    log = AuditLog(path, persist_mode="important")
+    log.emit({"kind": "threat", "action": "observed", "verdict": "high",
+              "operation": "remote_write", "detail": "跨进程内存写入"})
+    assert _wait(lambda: log.status()["log_lines"] == 1), log.status()
+    log.close()
+    assert _lines(path)[0]["operation"] == "remote_write"
+
+
+def test_reopen_refuses_while_old_writer_is_alive(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import pytest
+
+    path = tmp_path / "guard.jsonl"
+    log = AuditLog(path, persist_mode="all")
+    entered = threading.Event()
+    release = threading.Event()
+    original = log._write_batch
+
+    def blocked(batch):
+        entered.set()
+        release.wait(5)
+        original(batch)
+
+    monkeypatch.setattr(log, "_write_batch", blocked)
+    log.emit({"kind": "system", "action": "started", "verdict": "info"})
+    assert entered.wait(2)
+    assert log.close() is False
+    with pytest.raises(RuntimeError, match="仍在退出"):
+        log.reopen()
+    release.set()
+    assert _wait(lambda: log._thread is None)
+    log.reopen()
+    log.emit({"kind": "system", "action": "started", "verdict": "info", "detail": "again"})
+    assert _wait(lambda: log.status()["log_lines"] == 2), log.status()
+    assert log.close()
+
+
 def test_rotation(tmp_path: Path) -> None:
     path = tmp_path / "guard.jsonl"
     log = AuditLog(path, max_bytes=2048, persist_mode="all")

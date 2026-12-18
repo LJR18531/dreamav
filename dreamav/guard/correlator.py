@@ -75,6 +75,8 @@ class CorrelationHit:
     caller_name: str = ""
     target_name: str = ""
     steps: tuple[str, ...] = field(default_factory=tuple)
+    caller_create_time: str = ""
+    target_create_time: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,7 +85,8 @@ class CorrelationHit:
             "technique": self.technique, "detail": self.detail,
             "caller_pid": self.caller_pid, "target_pid": self.target_pid,
             "caller_name": self.caller_name, "target_name": self.target_name,
-            "steps": list(self.steps),
+            "steps": list(self.steps), "caller_create_time": self.caller_create_time,
+            "target_create_time": self.target_create_time,
         }
 
 
@@ -120,7 +123,7 @@ class BehaviorCorrelator:
         self._ti: dict[tuple[int, str, int, str], dict[str, Any]] = {}
         self._processes: dict[int, dict[str, Any]] = {}
         self._lineage: dict[int, dict[str, Any]] = {}
-        self._dedupe: dict[tuple[str, int, int], float] = {}
+        self._dedupe: dict[tuple[str, int, str, int, str], float] = {}
         self.detections = 0
         self.suppressed = 0
         self._lock = threading.RLock()
@@ -178,7 +181,8 @@ class BehaviorCorrelator:
             }
 
     def _emit(self, hit: CorrelationHit, now: float) -> bool:
-        key = (hit.rule_id, hit.caller_pid, hit.target_pid)
+        key = (hit.rule_id, hit.caller_pid, hit.caller_create_time,
+               hit.target_pid, hit.target_create_time)
         last = self._dedupe.get(key)
         if last is not None and now - last < self._dedupe_window:
             self.suppressed += 1
@@ -195,7 +199,7 @@ class BehaviorCorrelator:
         self._prune(now)
         calling_pid = int(hit.get("calling_pid") or 0)
         target_pid = int(hit.get("target_pid") or 0)
-        if not calling_pid or not target_pid:
+        if not calling_pid or not target_pid or calling_pid == target_pid:
             return False
         caller_time = str(hit.get("calling_create_time") or "")
         target_time = str(hit.get("target_create_time") or "")
@@ -210,7 +214,7 @@ class BehaviorCorrelator:
         session["ops"][stage] = now
         session["last"] = now
         ops: dict[str, float] = session["ops"]
-        steps = tuple(sorted(ops))
+        steps = tuple(sorted(ops, key=ops.get))
         emitted = False
         process = self._processes.get(calling_pid)
         process_note = ""
@@ -221,15 +225,15 @@ class BehaviorCorrelator:
                 process_note = f"；调用方近期命令行命中「{rule_label}」"
         target_base = _base_name(target_name)
 
-        # 1) LSASS 凭据访问：最高优先级，读写/分配/APC 全部按凭据窃取处理。
-        if target_base == "lsass.exe":
-            verb = "读取" if stage == "read" else "访问"
+        # 只有读取才提示凭据访问风险；其他操作按各自的行为证据判断。
+        if target_base == "lsass.exe" and stage == "read":
+            verb = "读取"
             self._emit(CorrelationHit(
                 "corr.lsass_access", f"LSASS 凭据{verb}",
                 "critical", 96.0, "T1003.001",
                 f"ETW-TI 捕获 {caller_name or calling_pid} {verb} LSASS "
                 f"（{target_pid}）{process_note}",
-                calling_pid, target_pid, caller_name, target_name, steps,
+                calling_pid, target_pid, caller_name, target_name, steps, caller_time, target_time,
             ), now)
             return True
 
@@ -241,7 +245,7 @@ class BehaviorCorrelator:
                 "critical", 94.0, "T1055",
                 f"{caller_name or calling_pid} → {target_name or target_pid}："
                 f"{' → '.join(steps)}（{exec_stage} 执行阶段）{process_note}",
-                calling_pid, target_pid, caller_name, target_name, steps,
+                calling_pid, target_pid, caller_name, target_name, steps, caller_time, target_time,
             ), now)
             return True
 
@@ -256,7 +260,7 @@ class BehaviorCorrelator:
                 "high", 86.0, "T1055",
                 f"{caller_name or calling_pid} → {target_name or target_pid}："
                 f"远程分配后写入内存{process_note}",
-                calling_pid, target_pid, caller_name, target_name, steps,
+                calling_pid, target_pid, caller_name, target_name, steps, caller_time, target_time,
             ), now)
             emitted = True
 
@@ -266,9 +270,9 @@ class BehaviorCorrelator:
             technique = "T1055.003" if stage == "context" else "T1055.004"
             self._emit(CorrelationHit(
                 "corr.thread_hijack" if stage == "context" else "corr.apc_injection",
-                label, "high", 84.0, technique,
+                label, "medium", 65.0, technique,
                 f"{caller_name or calling_pid} → {target_name or target_pid}：{label}{process_note}",
-                calling_pid, target_pid, caller_name, target_name, steps,
+                calling_pid, target_pid, caller_name, target_name, steps, caller_time, target_time,
             ), now)
             emitted = True
 
@@ -283,7 +287,7 @@ class BehaviorCorrelator:
                 "high", 85.0, "T1055",
                 f"{caller_name or calling_pid} → {target_name or target_pid}："
                 f"{hit.get('note') or stage}{process_note}",
-                calling_pid, target_pid, caller_name, target_name, steps,
+                calling_pid, target_pid, caller_name, target_name, steps, caller_time, target_time,
             ), now)
             emitted = True
         return emitted

@@ -1,0 +1,13 @@
+{
+  "models": {
+    "tree_aux": "tree_v20_hdr.txt",
+    "tree_aux_meta": "tree_v20_hdr.meta.json",
+    "tree_aux_threshold": 0.85
+  },
+  "verdict": {
+    "malicious_threshold": 0.75
+  },
+  "scan": {
+    "debug_log": false
+  }
+}

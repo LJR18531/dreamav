@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D0Eu /* 0.13.14 */
+#define DREAMAV_DRIVER_VERSION 0x00000D0Fu /* 0.13.15: Win10 RTM+ pool API; self-PPL/thread-terminate stubs */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"

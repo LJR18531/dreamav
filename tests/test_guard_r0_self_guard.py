@@ -249,3 +249,75 @@ def test_r0_self_guard_failure_is_deduplicated(tmp_path) -> None:
     finally:
         guard._r0_client = None
         guard.stop()
+
+
+class _UnsupportedSelfPplR0(FakeR0):
+    """0.13.15 驱动：保留 IOCTL 但 self-PPL/线程终止返回 NOT_SUPPORTED。"""
+
+    def version(self) -> dict:
+        return {"self_protection": False, "thread_terminate": False,
+                "self_protection_ioctl": True, "driver_version_text": "0.13.15"}
+
+    def set_self_protection(self, enable: bool) -> dict:
+        raise AssertionError("0.13.15 驱动不应再调用 set_self_protection")
+
+
+def test_r0_self_guard_skips_self_ppl_when_driver_unsupported(tmp_path, monkeypatch) -> None:
+    from dreamav.r0 import client as r0_client
+    from dreamav.r0 import system_protection
+
+    FakeR0.instances.clear()
+    monkeypatch.setattr(r0_client, "R0Client", _UnsupportedSelfPplR0)
+    monkeypatch.setattr(system_protection, "find_system_processes", _fake_targets(600))
+    guard = Guard({
+        "self_ppl": True, "key_process_protection": True, "r0_block": True,
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+    }, data_dir=tmp_path)
+    try:
+        guard._start_r0()
+        r0 = FakeR0.instances[-1]
+        assert r0.self_applied is False
+        status = guard.self_ppl_status()
+        assert status["requested"] is True
+        assert status["supported"] is False
+        assert status["applied"] is False and status["active"] is False
+        assert "0.13.15" in status["error"]
+        assert any("self-PPL 未启用" in item for item in guard.status()["warnings"])
+        before = guard.status()["r0_self_guard"]["components"]["self_ppl"]["checks"]
+        result = guard._verify_r0_self_protection()
+        assert result["ok"] is True, result
+        after = guard.status()["r0_self_guard"]
+        assert after["components"]["self_ppl"]["checks"] == before
+        assert "self_ppl" not in after["last_reapplied"]
+    finally:
+        guard._r0_client = None
+        guard.stop()
+
+
+def test_r0_self_guard_treats_not_supported_as_disabled(tmp_path) -> None:
+    class StubR0(FakeR0):
+        def set_self_protection(self, enable: bool) -> dict:
+            return {"ok": False, "applied": False, "ntstatus": 0xC00000BB,
+                    "error": "自保护设置失败: NTSTATUS 0xC00000BB"}
+
+        def self_protection_status(self) -> dict:
+            raise AssertionError("STATUS_NOT_SUPPORTED 后不应再查询")
+
+    fake = StubR0()
+    guard = Guard({
+        "self_ppl": True, "key_process_protection": False, "r0_block": False,
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+    }, data_dir=tmp_path)
+    try:
+        guard._r0_client = fake
+        guard._start_self_ppl(fake)
+        status = guard.self_ppl_status()
+        assert status["supported"] is False and status["applied"] is False
+        assert "STATUS_NOT_SUPPORTED" in status["error"]
+        result = guard._verify_r0_self_protection()
+        assert result["ok"] is True and not result["errors"]
+    finally:
+        guard._r0_client = None
+        guard.stop()

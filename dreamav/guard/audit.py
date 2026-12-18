@@ -46,6 +46,7 @@ class AuditLog:
         self.max_bytes = int(max_bytes)
         self._events: deque[dict[str, Any]] = deque(maxlen=max(10, int(max_events)))
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._handle: Any = None
         self._size = 0
         self._closed = False
@@ -76,7 +77,10 @@ class AuditLog:
         # 干净进程的“observed”是噪声；文件/注册表/自启动/服务/任务的观察要留
         if kind == "process" and action in _PROCESS_NOISE and verdict in ("clean", "info", "unknown"):
             return False
-        if kind in ("autostart", "service", "task", "registry", "browser", "self", "file"):
+        # ETW-TI/correlation 的跨进程访问即使处置动作仍为 observed 也必须留盘；
+        # 注入链告警不能因为 verdict 未升级或 action 命名而被 important 模式过滤。
+        if kind in ("threat", "memory", "autostart", "service", "task", "registry",
+                    "browser", "self", "file"):
             return True
         return False
 
@@ -111,6 +115,9 @@ class AuditLog:
             try:
                 first = self._queue.get(timeout=0.5)
             except queue.Empty:
+                with self._lock:
+                    if time.monotonic() - self._last_flush >= 0.5:
+                        self._flush_locked()
                 if self._stop.is_set():
                     break
                 continue
@@ -145,7 +152,7 @@ class AuditLog:
                 try:
                     self._handle.close()
                 except OSError:
-                    pass
+                    self._write_errors += 1
                 self._handle = None
             self._thread = None
 
@@ -170,16 +177,23 @@ class AuditLog:
                 payload = "\n".join(lines) + "\n"
                 self._handle.write(payload)
                 self._size += len(payload.encode("utf-8", "replace"))
-                self._written += len(lines)
                 now = time.monotonic()
                 # 每 0.5s 或 128 条 flush 一次；不是每条都刷盘
                 if len(lines) >= 128 or now - self._last_flush >= 0.5:
                     self._handle.flush()
                     self._last_flush = now
+                self._written += len(lines)
                 if self._size >= self.max_bytes:
                     self._rotate_locked()
-            except OSError:
+            except (OSError, UnicodeError):
                 self._write_errors += 1
+                self._dropped += len(lines)
+                if self._handle is not None:
+                    try:
+                        self._handle.close()
+                    except OSError:
+                        self._write_errors += 1
+                    self._handle = None
 
     def _flush_locked(self) -> None:
         if self._handle is None:
@@ -202,8 +216,6 @@ class AuditLog:
             return
         try:
             backup = self.path.with_suffix(self.path.suffix + ".1")
-            if backup.exists():
-                backup.unlink()
             if self.path.exists():
                 os.replace(self.path, backup)
             # 轮转后保留一个空文件，界面/用户仍能看到当前日志路径
@@ -213,15 +225,24 @@ class AuditLog:
                 pass
             self._size = 0
         except OSError:
-            self._size = 0
+            self._write_errors += 1
 
     def reopen(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
+            if not self._closed:
+                return
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                raise RuntimeError("审计日志写线程仍在退出，不能并发 reopen")
             self._closed = False
             self._stop.clear()
             self._thread = None
 
     def close(self) -> bool:
+        with self._lifecycle_lock:
+            return self._close_writer()
+
+    def _close_writer(self) -> bool:
         with self._lock:
             self._closed = True
             self._stop.set()

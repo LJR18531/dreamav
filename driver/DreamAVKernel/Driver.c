@@ -1,5 +1,9 @@
 /* DreamAV R0 control device, registry policy list and IOCTL entry points. */
 #include "Driver.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
+
 
 /* Status-only telemetry for the interactive user: read access is enough for
  * GET_VERSION/GET_STATUS/GET_PROTECTION_STATUS/audit-status queries. Every
@@ -163,7 +167,7 @@ NTSTATUS DreamAVAddKey(_In_ PCUNICODE_STRING Path, _In_ ULONG Flags,
         }
     }
 
-    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), DREAMAV_TAG);
+    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
     if (entry == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -254,7 +258,7 @@ NTSTATUS DreamAVAddProcessRule(_In_ PCUNICODE_STRING Path)
     buffer[length] = L'\0';
     normalized.Length = (USHORT)(length * sizeof(WCHAR));
 
-    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), DREAMAV_TAG);
+    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
     if (entry == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -331,7 +335,7 @@ NTSTATUS DreamAVAddAllowProcess(_In_ PCUNICODE_STRING Path)
     buffer[length] = L'\0';
     normalized.Length = (USHORT)(length * sizeof(WCHAR));
 
-    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), DREAMAV_TAG);
+    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
     if (entry == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -405,12 +409,13 @@ NTSTATUS DreamAVAddProtectedProcess(_In_ HANDLE ProcessId)
         return STATUS_INVALID_PARAMETER;
     }
 
-    entry = (PDREAMAV_PROTECTED_PROCESS_ENTRY)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(*entry), DREAMAV_TAG);
+    entry = (PDREAMAV_PROTECTED_PROCESS_ENTRY)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
     if (entry == NULL) {
         ObDereferenceObject(process);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(entry, sizeof(*entry));
     entry->Process = process;
 
     DreamAVAcquireExclusiveLock(&g_ProtectedProcessLock);
@@ -780,11 +785,11 @@ static BOOLEAN DreamAVHashFile(_In_ PCUNICODE_STRING Path, _Out_writes_(32) UCHA
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Path == NULL || Digest == NULL) {
         return FALSE;
     }
-    buffer = ExAllocatePool2(POOL_FLAG_PAGED, 65536, DREAMAV_TAG);
+    buffer = ExAllocatePoolWithTag(PagedPool, 65536, DREAMAV_TAG);
     if (buffer == NULL) {
         return FALSE;
     }
-    InitializeObjectAttributes(&attributes, Path,
+    InitializeObjectAttributes(&attributes, (PUNICODE_STRING)Path,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwCreateFile(&file, FILE_READ_DATA | SYNCHRONIZE, &attributes, &statusBlock,
                           NULL, FILE_ATTRIBUTE_NORMAL,
@@ -1067,11 +1072,12 @@ static PDREAMAV_DRIVER_HASH_BLOCK DreamAVAllocateHashBlock(
     if (Count == 0 || Count > DREAMAV_DRIVER_HASH_BATCH) {
         return NULL;
     }
-    block = (PDREAMAV_DRIVER_HASH_BLOCK)ExAllocatePool2(
-        POOL_FLAG_PAGED, sizeof(DREAMAV_DRIVER_HASH_BLOCK), DREAMAV_TAG);
+    block = (PDREAMAV_DRIVER_HASH_BLOCK)ExAllocatePoolWithTag(
+        PagedPool, sizeof(DREAMAV_DRIVER_HASH_BLOCK), DREAMAV_TAG);
     if (block == NULL) {
         return NULL;
     }
+    RtlZeroMemory(block, sizeof(*block));
     block->Count = Count;
     for (index = 0; index < Count; index++) {
         RtlCopyMemory(block->Hashes[index], Hashes + (index * 32), 32);
@@ -1764,7 +1770,11 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         DreamAVUnload(DriverObject);
         return status;
     }
-    (VOID)DreamAVObjectInitialize();
+    status = DreamAVObjectInitialize();
+    if (!NT_SUCCESS(status)) {
+        DreamAVUnload(DriverObject);
+        return status;
+    }
     DreamAVImageAuditInitialize();
     DreamAVThreadAuditInitialize();
     g_DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;

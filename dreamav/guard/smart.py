@@ -1,85 +1,263 @@
-"""隐藏执行 PowerShell 的“智能判断”层。
+"""隐藏执行 PowerShell 的“智能判断”层（v2）。
 
 背景
 ----
 系统加固/命令行规则里，``powershell -w hidden`` 单条命中误报很高：企业运维、
 软件安装器、IDE、计划任务都会用隐藏窗口执行 PowerShell。火绒论坛的长期反馈
-（bbs.huorong.cn/thread-158357）也指出：靠用户逐个反馈误报无法收敛，应该用
+（bbs.huorong.cn/thread-158357）指出：靠用户逐个反馈误报无法收敛，应该用
 **父进程信誉 + 操作进程签名 + 命令安全性 + 目标敏感性** 综合打分，低于阈值
 时放行，而不是“一条规则一律告警”。
 
-本模块只处理 ``cmd.ps_hidden`` 这一条规则，输入是 Guard 已经拿到的进程/
-命令行/父进程信息；不执行任何命令，不联网，只做静态评分。默认通过
-``guard.smart_hidden=true`` 启用；关闭后恢复“命中即告警”的旧行为。
+v2 在 v1 的加减分框架上补了四类证据：
+
+1. **真实文件身份优先**：Guard 传入 ``trust.evaluate`` 的结果；签名无效、系统目录
+   冒牌或位于用户可写目录的 powershell 直接 +4，不再能靠伪造路径字串降分。
+   父进程同样先看签名/路径；名称信任只作为没有路径信息时的弱降权。
+2. **参数归一化**：识别 PowerShell 参数缩写（``-e/-ec/-enc``、``-w/-win/-windowstyle``）
+   与 ``-w h`` 等隐藏窗口写法；反引号/^ 拼接的混淆词先归一化再匹配，避免简单
+   绕字。
+3. **命令语义**：只读 cmdlet 白名单必须覆盖整条管道（任一段不是只读、出现链式
+   分号/换行/子表达式都不再降分）；删除系统目录、卷影、凭据转储、关闭 Defender、
+   写敏感注册表等是硬告警证据，不能靠父进程降分洗白。
+4. **目标敏感性**：按语句解析注册表路径，只有同一语句出现写操作且落到 Run/Winlogon/
+   LSA/Defender/IFEO 等敏感键才加分；单纯读取 Run 键不按持久化处理。
+
+本模块只处理 ``cmd.ps_hidden`` 的智能降误报，不执行命令、不联网、不落盘。
+默认通过 ``guard.smart_hidden=true`` 启用；关闭后恢复“命中即告警”的旧行为。
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
-__all__ = ["SmartDecision", "judge_hidden_powershell"]
+__all__ = [
+    "ENCODED_SWITCH_PATTERN",
+    "SmartDecision",
+    "HIDDEN_POWERSHELL_PATTERN",
+    "is_hidden_powershell",
+    "judge_hidden_powershell",
+]
 
-# 常见、可解释的父进程。这里只做“降权/加权”，不做白名单：
+# PowerShell 参数允许无歧义前缀；实测 5.1 接受 -w/-wi/-win/-wind/-windo/-window/
+# -windowst/-WindowStyle 搭配 Hidden 或 h。这里只识别隐藏窗口值，普通 -WindowStyle
+# Normal / Maximized 不会命中。
+HIDDEN_POWERSHELL_PATTERN = (
+    r"(?<![A-Za-z0-9_])(?:(?:powershell|pwsh)(?:\.exe)?|ps\.exe)\b[^\n]*?\s"
+    r"-(?:windowstyle|windowstyl|windowsty|windowst|windows|window|windo|"
+    r"wind|win|wi|w)\s+"
+    r"[\"']?(?:hidden|hidde|hidd|hid|hi|h)[\"']?(?=\s|$)"
+)
+_HIDDEN_PS_RE = re.compile(HIDDEN_POWERSHELL_PATTERN, re.IGNORECASE)
+
+# Windows PowerShell / pwsh 对 -EncodedCommand、-EncodedArguments 接受无歧义前缀。
+# 覆盖 e/en/enc/encodedc/encodedco... 等全部前缀，同时允许参数被引号/逗号包裹
+# （例如 Start-Process ... -ArgumentList '-EncodedCommand',<base64>）。
+def _switch_prefixes(word: str) -> tuple[str, ...]:
+    return tuple(word[:i] for i in range(1, len(word) + 1))
+
+
+_ENCODED_SWITCH_WORDS = sorted(set(
+    _switch_prefixes("encoded") + _switch_prefixes("encodedcommand")
+    + _switch_prefixes("encodedarguments") + ("ec",)
+), key=len, reverse=True)
+ENCODED_SWITCH_PATTERN = r"-(?:" + "|".join(_ENCODED_SWITCH_WORDS) + r")\b"
+
+THRESHOLD = 4
+MAX_SCORE = 10
+
+# 常见、可解释的运维父进程。这里只决定“降多少”，不做白名单：
 # 即使父进程是 explorer，命令里带下载/编码仍会告警。
 _TRUSTED_PARENTS = frozenset({
     "explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
     "conhost.exe", "code.exe", "devenv.exe", "msiexec.exe", "services.exe",
-    "taskhostw.exe", "wsmprovhost.exe", "wininit.exe", "userinit.exe",
-    "sihost.exe", "dllhost.exe", "rundll32.exe",
+    "taskhostw.exe", "wininit.exe", "userinit.exe", "sihost.exe",
 })
 _HIGH_RISK_PARENTS = frozenset({
     "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "msaccess.exe",
     "mspub.exe", "visio.exe", "onenote.exe", "eqnedt32.exe",
-    "wscript.exe", "cscript.exe", "mshta.exe", "regsvr32.exe",
+    "wscript.exe", "cscript.exe", "mshta.exe", "regsvr32.exe", "rundll32.exe",
+    "dllhost.exe", "wsmprovhost.exe", "installutil.exe", "regasm.exe",
     "chrome.exe", "msedge.exe", "firefox.exe", "iexplore.exe",
     "acrord32.exe", "acrobat.exe", "foxitreader.exe",
 })
-_TRUSTED_PROCESS_MARKERS = (
-    r"\windows\system32\windowspowershell\v1.0\powershell.exe",
-    r"\program files\powershell\7\pwsh.exe",
-    r"\program files\powershell\7-preview\pwsh.exe",
-)
+# 这些签名系统父进程通常代表安装器/计划任务/服务上下文。
+_SERVICE_INSTALLER_PARENTS = frozenset({
+    "msiexec.exe", "taskhostw.exe", "services.exe", "sihost.exe",
+    "wininit.exe", "userinit.exe", "trustedinstaller.exe",
+})
 
-# (id, pattern, weight, reason)
-_RISK_FACTORS: tuple[tuple[str, re.Pattern[str], int, str], ...] = (
-    ("encoded", re.compile(r"-(?:enc|encodedcommand)\b", re.I), 5,
-     "PowerShell -EncodedCommand/Base64 编码命令"),
+_SAFE_READONLY_CMDLETS = frozenset({
+    "get-childitem", "gci", "ls", "dir",
+    "get-item", "gi",
+    "get-content", "gc", "type", "cat",
+    "get-process", "gps", "ps",
+    "get-service", "gsv",
+    "get-winevent", "get-eventlog", "get-event",
+    "get-itemproperty", "gp", "get-itempropertyvalue",
+    "get-ciminstance", "get-wmiobject", "get-computerinfo",
+    "get-date", "get-location", "gl", "pwd",
+    "get-command", "get-help", "help", "get-member", "gm", "get-module", "get-job",
+    "select-string", "sls",
+    "test-path",
+    "select-object", "select", "where-object", "where", "?",
+    "sort-object", "sort", "measure-object", "measure",
+    "format-table", "ft", "format-list", "fl", "format-wide",
+    "out-string", "convertto-json", "convertto-csv", "convertto-xml",
+    "write-output", "write", "echo", "write-host",
+    "start-sleep", "sleep",
+    "resolve-path", "join-path", "split-path",
+})
+
+# (id, pattern, weight, hard_alert, reason)
+_RISK_FACTORS: tuple[tuple[str, re.Pattern[str], int, bool, str], ...] = (
+    ("encoded", re.compile(
+        r"(?:^|[\s'\"])" + ENCODED_SWITCH_PATTERN + r"(?=[\s'\",:]|$)", re.I), 5, True,
+     "PowerShell 编码命令参数（-e/-enc/-EncodedCommand）"),
     ("download", re.compile(
-        r"downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|"
-        r"net\.webclient|invoke-restmethod|start-bitstransfer", re.I), 4,
+        r"downloadstring(?:async)?|downloadfile(?:async)?|downloaddata(?:async)?|"
+        r"invoke-webrequest|\biwr\b|\birm\b|invoke-restmethod|net\.webclient|"
+        r"system\.net\.webclient|start-bitstransfer|httpclient|"
+        r"\bbitsadmin(?:\.exe)?\b|\bcertutil(?:\.exe)?\b[^\n]*-urlcache\b|"
+        r"\b(?:curl|wget)(?:\.exe)?\b[^\n]*(?:https?://|-uri\b)", re.I), 4, True,
      "PowerShell 下载原语"),
-    ("iex", re.compile(r"\biex\b|invoke-expression", re.I), 3,
-     "IEX/Invoke-Expression 动态执行"),
-    ("frombase64", re.compile(r"frombase64string", re.I), 3,
-     "[Convert]::FromBase64String 解码执行"),
-    ("bypass", re.compile(
-        r"-exec(?:utionpolicy)?\s+bypass|-ep\s+bypass|-nop\b|-noprofile\b|"
-        r"-noninteractive\b", re.I), 2,
-     "绕过执行策略/无配置文件参数"),
-    ("defender", re.compile(
-        r"set-mppreference[^\n]*disable|add-mppreference[^\n]*exclusion", re.I), 5,
-     "修改 Defender 防护/排除项"),
+    ("iex", re.compile(
+        r"(?<![\w./\\-])iex\b(?![\w.-])|invoke-expression|\binvoke-command\b|"
+        r"\[(?:scriptblock|system\.management\.automation\.scriptblock)\]"
+        r"\s*::\s*create\b", re.I), 4, True,
+     "IEX/Invoke-Expression 等动态执行"),
+    ("frombase64", re.compile(
+        r"frombase64string|frombase64transform|"
+        r"getstring\s*\(\s*\[(?:system\.)?convert\]::frombase64", re.I), 4, True,
+     "Base64 解码后执行"),
+    ("obfuscated_escapes", re.compile(
+        r"(?:[a-z0-9_][`^]){2,}[a-z0-9_]", re.I), 4, True,
+     "命令关键字用大量反引号/^ 拆分混淆"),
+    ("string_obfuscation", re.compile(
+        r"(?:^|\s)-bxor\b|\[(?:system\.)?char\[\]\]|"
+        r"\[(?:system\.)?char\]\s*0x", re.I), 4, True,
+     "字符编码/异或构造字符串（常见免杀）"),
+    ("tamper_protection", re.compile(
+        r"set-mppreference\b[^\n]*(?:-disable|-exclusion)|"
+        r"(?:add|remove)-mppreference\b[^\n]*(?:exclusion|preference)|"
+        r"mpcmdrun(?:\.exe)?\b[^\n]*-removedefinitions\b|"
+        r"\b(?:sc|net)(?:\.exe)?\s+stop\s+windefend\b|"
+        r"stop-service\b[^\n]*windefend\b|"
+        r"netsh(?:\.exe)?\b[^\n]*advfirewall[^\n]*state\s+off\b|"
+        r"set-netfirewallprofile\b[^\n]*-enabled\s+(?:\$?false|0)\b|"
+        r"wevtutil(?:\.exe)?\b[^\n]*(?:\bcl\b|clear-log)|"
+        r"clear-eventlog\b|auditpol(?:\.exe)?\b[^\n]*\/clear\b|"
+        r"disableantispyware|disablerealtimemonitoring", re.I), 5, True,
+     "关闭/削弱 Defender、防火墙或清理安全日志"),
+    ("destructive_system", re.compile(
+        r"(?:^|[\s;&|])format(?:\.com)?\s+[a-z]:|"
+        r"\bvssadmin(?:\.exe)?\b[^\n]*delete\s+shadows\b|"
+        r"\bwbadmin(?:\.exe)?\b[^\n]*delete\b|"
+        r"\bbcdedit(?:\.exe)?\b[^\n]*(?:/set|/delete)\b|"
+        r"\bcipher(?:\.exe)?\b[^\n]*\s/w\b|"
+        r"\bfsutil(?:\.exe)?\b[^\n]*usn\b[^\n]*deletejournal\b|"
+        r"\bdiskpart(?:\.exe)?\b[^\n]*\bclean\b|"
+        r"\b(?:clear-disk|format-volume|remove-partition)\b", re.I), 5, True,
+     "格式化/擦除磁盘、删除卷影或破坏启动配置"),
+    ("destructive_recursive", re.compile(
+        r"\b(?:remove-item|ri|rm|rmdir|rd|del|erase)(?:\.exe)?\b"
+        r"(?=[^\n;|]*(?:-recurse\b|/s\b))"
+        r"(?=[^\n;|]*(?:[a-z]:\\?(?=[\"'\s]|$)|"
+        r"[a-z]:\\(?:windows|system32|program files|programdata|users)"
+        r"(?=\\|[\"'\s]|$)|"
+        r"\$env:(?:systemroot|windir|programfiles|programdata|userprofile)\b|"
+        r"hk(?:lm|cu|cr|u|cc):\\))[^\n;|]*", re.I), 4, True,
+     "递归删除盘符/系统/用户根目录等大范围路径"),
+    ("credential_access", re.compile(
+        r"\bmimikatz\b|sekurlsa::|procdump(?:\.exe)?\b[^\n]*lsass\b|"
+        r"comsvcs\.dll[^\n]*minidump|"
+        r"\breg(?:\.exe)?\s+save\b[^\n]*hklm\\(?:sam|system|security)\b|"
+        r"\bntdsutil\b", re.I), 5, True,
+     "凭据转储/注册表蜂巢导出"),
     ("persist", re.compile(
-        r"schtasks[^\n]*/create|reg\s+add[^\n]*\\run(?:once)?\b|"
-        r"new-scheduledtask|currentversion\\+run\b", re.I), 4,
-     "计划任务/注册表 Run 持久化"),
+        r"schtasks(?:\.exe)?\b[^\n]*\/create\b|"
+        r"(?:register|new|set)-scheduledtask\b|"
+        r"\b(?:sc|register-service)(?:\.exe)?\b[^\n]*\bcreate\b|"
+        r"\bnew-service\b|"
+        r"(?:copy-item|move-item|set-content|out-file|new-item|add-content)\b[^\n]*"
+        r"(?:startup|start menu)[^\n]*[\\/][^\n]*\.(?:lnk|ps1|exe|bat|cmd|vbs|js|url)\b",
+        re.I),
+     4, True, "计划任务/服务/启动目录持久化"),
+    ("registry_import", re.compile(
+        r"\breg(?:\.exe)?\s+(?:import|restore|load|unload)\b|"
+        r"\bregedit(?:\.exe)?\b[^\n]*(?:\/s\b|-s\b)", re.I), 4, True,
+     "不透明/静默导入注册表文件"),
+    ("bypass", re.compile(
+        r"(?:^|\s)-(?:exec(?:utionpolicy)?|ep|execution)\s+bypass\b|"
+        r"(?:^|\s)-(?:nop|noprofile|noni|noninteractive)\b", re.I), 1, False,
+     "绕过执行策略/无配置文件参数"),
+    ("start_process_user_path", re.compile(
+        r"\bstart-process\b[^\n]*(?:\\appdata\\|\\temp\\|\\users\\public\\|"
+        r"\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\|"
+        r"\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b)"
+        r"[^\n]*\.(?:exe|scr|com|bat|cmd|ps1|vbs|js|hta)\b", re.I), 2, False,
+     "Start-Process 指向用户可写目录中的可执行文件/脚本"),
     ("user_script", re.compile(
-        r"-(?:file|f)\s+\"?[^\n]*(?:\\temp\\|\\appdata\\|\\users\\public\\|"
-        r"\\downloads\\|\\windows\\temp\\)[^\n]*\.(?:ps1|bat|cmd|vbs|js)", re.I), 3,
-     "执行用户可写目录里的脚本"),
-    ("remote_script", re.compile(r"https?://", re.I), 2,
-     "命令行包含远程 URL"),
-)
-_BENIGN_VERBS = re.compile(
-    r"^\s*(?:get|set|test|select|where|foreach|sort|format|measure|write|"
-    r"start-sleep|start-process|stop-process|restart-service|get-service|"
-    r"get-process|get-childitem|get-item|get-content|set-content|out-file)\b",
-    re.I,
+        r"-(?:f|fi|fil|file)\s+[\"']?(?:[^\n]*(?:\\temp\\|\\appdata\\|\\users\\public\\|"
+        r"\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\)|"
+        r"\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b|"
+        r"\\\\[^\\\s]+\\)[^\n]*\.(?:ps1|bat|cmd|vbs|js|hta)\b", re.I), 3, True,
+     "执行用户可写目录/环境变量/UNC 路径里的脚本"),
+    ("stdin_command", re.compile(
+        r"(?:^|[\s'\"])-(?:c|co|com|comm|comma|comman|command)\s+[\"']?-(?=[\s'\"]|$)",
+        re.I), 4, True,
+     "-Command - 从标准输入读取并执行脚本"),
+    ("dynamic_invocation", re.compile(
+        r"(?:^|[\s;|'\"])&\s*(?:[\"']?\$|[\"']?\(|&|\{|\[)|"
+        r"\bstart-process\b[^\n]*\s\$[a-z_]\w*\b", re.I), 4, True,
+     "通过变量/表达式动态调用命令（call operator / 动态 Start-Process）"),
+    ("critical_process_termination", re.compile(
+        r"\b(?:stop-process|taskkill|kill|terminate|pskill)(?:\.exe)?\b[^\n]*"
+        r"(?:lsass|csrss|winlogon|services|smss|wininit|svchost|msmpeng|windefend)\b",
+        re.I), 4, True, "终止 LSASS/CSRSS/Winlogon/Defender 等关键进程"),
+    ("remote_script", re.compile(r"https?://|\\\\[a-z0-9_.-]+\\", re.I), 2, False,
+     "命令行包含远程 URL/UNC 路径"),
+    ("state_change", re.compile(
+        r"(?<![\w-])(?:set|new|remove|stop|restart|start|disable|enable|clear|"
+        r"rename|copy|move|install|uninstall|register|unregister)-"
+        r"(?:itemproperty|item|service|process|content|scheduledtask|"
+        r"mp\w+|netfirewallrule|localuser)\b|"
+        r"\bstart-process\b|\breg(?:\.exe)?\s+(?:add|delete)\b|"
+        r"\bschtasks(?:\.exe)?\b[^\n]*\/create\b|"
+        r"\bsc(?:\.exe)?\s+create\b|\bnet(?:\.exe)?\s+user\b", re.I), 2, False,
+     "对系统/进程/文件做写入或服务变更"),
 )
 
+_SENSITIVE_REG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\\currentversion\\run(?:once|services)?(?:\\|$)", re.I),
+    re.compile(r"\\currentversion\\policies\\explorer\\run(?:\\|$)", re.I),
+    re.compile(r"\\winlogon(?:\\|$)", re.I),
+    re.compile(r"\\(?:currentcontrolset|controlset\d{3})\\control\\lsa(?:\\|$)", re.I),
+    re.compile(r"\\control\\lsa(?:\\|$)", re.I),
+    re.compile(r"\\securityproviders(?:\\|$)", re.I),
+    re.compile(r"\\microsoft\\windows defender(?:\\|$)", re.I),
+    re.compile(r"\\image file execution options(?:\\|$)", re.I),
+    re.compile(r"\\currentversion\\windows(?:\\|$)", re.I),
+    re.compile(r"\\active setup\\installed components(?:\\|$)", re.I),
+    re.compile(r"\\currentversion\\policies\\system(?:\\|$)", re.I),
+    re.compile(r"\\currentversion\\explorer\\(?:user )?shell folders(?:\\|$)", re.I),
+)
 
+_REG_PATH_RE = re.compile(
+    r"(?:registry::)?(?:hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|"
+    r"hkey_current_user|hkey_classes_root|hkey_users|hkey_current_config)"
+    r"(?::|\\)[^\s\"'`;|,)]*", re.I)
+_REG_QUOTED_PATH_RE = re.compile(
+    r"([\"'])((?:registry::)?(?:hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|"
+    r"hkey_current_user|hkey_classes_root|hkey_users|hkey_current_config)"
+    r"(?::|\\)[^\"']+)\1", re.I)
+_REG_WRITE_RE = re.compile(
+    r"(?:(?<![\w-])(?:reg(?:\.exe)?\s+(?:add|delete|import|restore|load|unload)\b|"
+    r"(?:set|new|remove|rename|clear|copy|move)-item(?:property)?\b)|"
+    r"\.(?:setvalue|deletevalue|createvalue|createsubkey|deletesubkey(?:tree)?|delete)\s*\()",
+    re.I)
 @dataclass
 class SmartDecision:
     allow: bool
@@ -93,24 +271,379 @@ class SmartDecision:
             "allow": bool(self.allow),
             "score": int(self.score),
             "verdict": self.verdict,
-            "reasons": self.reasons[:6],
+            "reasons": self.reasons[:8],
             "factors": self.factors,
         }
 
 
+@dataclass(frozen=True)
+class _Trust:
+    level: str = ""
+    signature: str = ""
+    publisher: str = ""
+    reason: str = ""
+    user_writable: bool = False
+    impostor: bool = False
+
+    @property
+    def supplied(self) -> bool:
+        return bool(self.level)
+
+    def summary(self) -> dict[str, Any]:
+        if not self.supplied:
+            return {}
+        return {
+            "level": self.level,
+            "signature": self.signature,
+            "publisher": self.publisher,
+            "reason": self.reason,
+            "user_writable": bool(self.user_writable),
+            "impostor": bool(self.impostor),
+        }
+
+
+def _trust_from(value: Any) -> _Trust:
+    if value is None:
+        return _Trust()
+    if isinstance(value, Mapping):
+        getter = value.get
+    else:
+        def getter(key: str, default: Any = None) -> Any:
+            return getattr(value, key, default)
+    level = str(getter("level", "") or "").strip().lower()
+    return _Trust(
+        level=level,
+        signature=str(getter("signature", "") or "").lower(),
+        publisher=str(getter("publisher", "") or ""),
+        reason=str(getter("reason", "") or ""),
+        user_writable=bool(getter("user_writable", False)),
+        impostor=bool(getter("impostor", False)),
+    )
+
+
+def _norm_win(path: str) -> str:
+    text = str(path or "").strip().strip("\"'")
+    if not text:
+        return ""
+    return ntpath.normcase(ntpath.normpath(text))
+
+
+def _norm_win_raw(path: str) -> str:
+    text = str(path or "").strip().strip("\"'")
+    if not text:
+        return ""
+    return ntpath.normpath(text)
+
+
+def _system_root() -> str:
+    return ntpath.normcase(ntpath.normpath(
+        os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"))
+
+
+def _program_roots() -> tuple[str, ...]:
+    roots: list[str] = []
+    for key, fallback in (("ProgramFiles", r"C:\Program Files"),
+                          ("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+        raw = os.environ.get(key) or fallback
+        roots.append(ntpath.normcase(ntpath.normpath(raw)))
+    return tuple(dict.fromkeys(roots))
+
+
+def _canonical_powershell_paths() -> frozenset[str]:
+    root = _system_root()
+    candidates = {
+        root + r"\system32\windowspowershell\v1.0\powershell.exe",
+        root + r"\syswow64\windowspowershell\v1.0\powershell.exe",
+    }
+    for prog in _program_roots():
+        candidates.add(prog + r"\powershell\7\pwsh.exe")
+        candidates.add(prog + r"\powershell\7-preview\pwsh.exe")
+    return frozenset(candidates)
+
+
+def _canonical_system_parents() -> frozenset[str]:
+    root = _system_root()
+    return frozenset({
+        root + r"\explorer.exe",
+        root + r"\system32\cmd.exe",
+        root + r"\system32\windowspowershell\v1.0\powershell.exe",
+        root + r"\system32\conhost.exe",
+        root + r"\system32\services.exe",
+        root + r"\system32\taskhostw.exe",
+        root + r"\system32\wininit.exe",
+        root + r"\system32\userinit.exe",
+        root + r"\system32\sihost.exe",
+        root + r"\system32\msiexec.exe",
+    })
+
+
 def _is_user_writable(path: str) -> bool:
-    text = str(path or "").replace("/", "\\").lower()
+    text = _norm_win(path)
     if not text:
         return False
     markers = ("\\appdata\\", "\\temp\\", "\\users\\public\\", "\\downloads\\",
-               "\\desktop\\", "\\documents\\")
+               "\\desktop\\", "\\documents\\", "\\programdata\\")
     return any(marker in text for marker in markers)
 
 
-def _command_after_switch(cmdline: str) -> str:
-    """取 -Command/-c 后面的文本，用于判断“只跑本地只读 cmdlet”的场景。"""
-    match = re.search(r"-(?:command|c)\s+(.+)$", cmdline, re.I | re.S)
-    return match.group(1).strip().strip("\"'") if match else ""
+def _is_under_program_roots(path: str) -> bool:
+    text = _norm_win(path)
+    return bool(text) and any(text.startswith(root + "\\") for root in _program_roots())
+
+
+def is_hidden_powershell(cmdline: str) -> bool:
+    return bool(_HIDDEN_PS_RE.search(str(cmdline or "")))
+
+
+def _split_cmdline(text: str) -> list[str]:
+    """按 Windows 命令行习惯粗分 token；只为识别顶层 -Command/-File。"""
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    raw = str(text or "")
+    while i < len(raw):
+        ch = raw[i]
+        if quote:
+            if ch == "\\" and i + 1 < len(raw) and raw[i + 1] == quote and quote == '"':
+                buf.append(quote)
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            else:
+                buf.append(ch)
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _next_arg_span(raw: str, start: int) -> tuple[int, int, str] | None:
+    """返回下一个命令行参数的 (start, end, 去外层引号文本)，保留内部引号。"""
+    n = len(raw)
+    i = start
+    while i < n and raw[i].isspace():
+        i += 1
+    if i >= n:
+        return None
+    token_start = i
+    quote = ""
+    while i < n:
+        ch = raw[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < n and raw[i + 1] == '"':
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            i += 1
+        elif ch.isspace():
+            break
+        else:
+            i += 1
+    token = raw[token_start:i].strip("\"'")
+    return token_start, i, token
+
+
+def _command_body(cmdline: str) -> str:
+    """取 -Command/-c 后的原始脚本文本；保留内部单双引号，遇到 -File 返回空。"""
+    raw = str(cmdline or "")
+    first = _next_arg_span(raw, 0)
+    if first is None:
+        return ""
+    command_switch = re.compile(r"^-(?:c|co|com|comm|comma|comman|command)$", re.I)
+    file_switch = re.compile(r"^-(?:f|fi|fil|file)$", re.I)
+    pos = first[1]
+    while True:
+        item = _next_arg_span(raw, pos)
+        if item is None:
+            return ""
+        _, end, token = item
+        low = token.lower()
+        if file_switch.match(low):
+            return ""
+        if command_switch.match(low):
+            body = raw[end:].strip()
+            if len(body) >= 2 and body[0] == body[-1] and body[0] in ("'", '"'):
+                body = body[1:-1].strip()
+            return body
+        pos = end
+
+
+def _deobfuscate(text: str) -> str:
+    value = str(text or "")
+    # PowerShell 反引号行续接、cmd 的 ^ 行续接会拆开关键字；先合并成空格，再处理
+    # 字母之间插入的反引号/^。这样 `Set-MpPreference ` + 换行 + `-Disable...`
+    # 之类的规则绕过不会漏掉。
+    value = re.sub(r"`[ \t]*\r?\n", " ", value)
+    value = re.sub(r"\^[ \t]*\r?\n", " ", value)
+    for _ in range(4):
+        updated = re.sub(r"(?<=[A-Za-z0-9_])[`^](?=[A-Za-z0-9_])", "", value)
+        if updated == value:
+            break
+        value = updated
+    return value
+
+
+def _split_statements(command: str) -> list[str]:
+    """按顶层语句分隔符切分（跳过引号内部），用于把注册表路径绑定到写操作。"""
+    out: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    text = str(command or "")
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(text) and text[i + 1] == '"':
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch in (";", "|", "\r", "\n"):
+            if ch == "|" and i + 1 < len(text) and text[i + 1] == "|":
+                i += 1
+            if buf:
+                out.append("".join(buf))
+                buf = []
+        elif ch == "&" and i + 1 < len(text) and text[i + 1] == "&":
+            if buf:
+                out.append("".join(buf))
+                buf = []
+            i += 1
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
+def _normalize_registry_path(raw: str) -> str:
+    text = raw.strip().rstrip(".,:")
+    low = text.lower()
+    low = re.sub(r"^registry::", "", low)
+    for long, short in (
+        ("hkey_local_machine", "hklm"), ("hkey_current_user", "hkcu"),
+        ("hkey_classes_root", "hkcr"), ("hkey_users", "hku"),
+        ("hkey_current_config", "hkcc"),
+    ):
+        if low.startswith(long):
+            low = short + low[len(long):]
+            break
+    low = low.replace(":", "\\")
+    low = re.sub(r"\\+", r"\\", low)
+    return low
+
+
+def _registry_targets(command: str) -> list[dict[str, str]]:
+    """提取语句级“写操作 + 注册表目标”，并标注敏感度。只读查询不命中。"""
+    found: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    last_paths: list[str] = []
+
+    def paths_in(clause: str) -> list[str]:
+        quoted_paths: list[str] = []
+        masked = clause
+        for match in _REG_QUOTED_PATH_RE.finditer(clause):
+            quoted_paths.append(match.group(2).rstrip(".,:)"))
+            # 用等长空白遮住带空格的引号路径，避免下面无引号正则只截到
+            # "Windows" 或 "Image File" 等不完整前缀。
+            masked = masked[:match.start()] + (" " * (match.end() - match.start())) + masked[match.end():]
+        return quoted_paths + [
+            match.group(0).rstrip(".,:)") for match in _REG_PATH_RE.finditer(masked)]
+
+    for clause in _split_statements(command):
+        write = _REG_WRITE_RE.search(clause)
+        raw_paths = [path for path in paths_in(clause) if path]
+        if raw_paths:
+            last_paths = list(raw_paths)
+        if not write:
+            continue
+        operation = write.group(0).strip()
+        # 变量引用的注册表对象：$k = Get-Item 'HKCU:\\...\\Run'; $k.Del`ete()
+        # 或 $k = 'HKCU:\\...\\Run'; Set-ItemProperty -Path $k ...。写语句里没有
+        # 字面路径时沿用紧邻上一条语句里的注册表目标（只限 *-ItemProperty/
+        # 注册表对象方法，避免把读 Run 后的普通 Remove-Item 文件误判为写注册表）。
+        if not raw_paths and last_paths and (
+                operation.startswith(".")
+                or re.match(r"(?:set|new|remove|rename|clear|copy|move)-itemproperty\b",
+                            operation, re.I)):
+            raw_paths = list(last_paths)
+        for raw in raw_paths:
+            if not raw:
+                continue
+            normalized = _normalize_registry_path(raw)
+            sensitive = any(pattern.search(normalized) for pattern in _SENSITIVE_REG_PATTERNS)
+            key = (normalized, operation.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append({
+                "path": raw[:240],
+                "operation": operation[:60],
+                "sensitivity": "sensitive" if sensitive else "normal",
+            })
+            if len(found) >= 8:
+                return found
+    return found
+
+
+def _body_kind(body: str) -> str:
+    """返回 safe / mixed / unknown。
+
+    - safe：整条命令只由只读 cmdlet 的简单管道组成，可降分；
+    - mixed：开头看似只读、后面用语句分隔符链入非只读命令（借合法前缀掩护）；
+      普通“只读查询 | 运维变更”管道不按 mixed 处理（由具体风险因子判断）；
+    - unknown：其他/没有脚本文本。
+    """
+    if not body.strip():
+        return "unknown"
+    raw = body.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    blocked = any(token in raw for token in (
+        "`", "$(", "@(", "${", "&", "{", "}", ">", "<"))
+    has_chain = bool(re.search(r"[;\r\n]|&&|\|\|", raw))
+    statements = [part.strip() for part in re.split(r"\r?\n|;|&&|\|\|", raw)
+                  if part.strip()]
+    segments: list[str] = []
+    safe_flags: list[bool] = []
+    for statement in statements:
+        for part in statement.split("|"):
+            segment = part.strip()
+            if not segment:
+                continue
+            segments.append(segment)
+            match = re.match(r"^[\"']?([A-Za-z?][A-Za-z0-9_-]*)\b", segment)
+            verb = match.group(1).lower() if match else ""
+            safe_flags.append(verb in _SAFE_READONLY_CMDLETS and not blocked)
+    if not segments:
+        return "unknown"
+    if all(safe_flags) and not has_chain:
+        return "safe"
+    # 只有语句分隔符（; / 换行 / && / ||）后混入非只读命令才算“借合法前缀掩护”。
+    # Get-Service X | Restart-Service 属于常见运维管道，不在此列。
+    if has_chain and safe_flags and safe_flags[0] and not all(safe_flags):
+        return "mixed"
+    return "unknown"
 
 
 def judge_hidden_powershell(
@@ -120,69 +653,173 @@ def judge_hidden_powershell(
     parent_pid: int = 0,
     parent_name: str = "",
     parent_exe: str = "",
+    process_trust: Any = None,
+    parent_trust: Any = None,
 ) -> SmartDecision:
-    """对“隐藏窗口执行 PowerShell”做综合评分。
+    """对“隐藏窗口执行 PowerShell”做综合评分（v2）。
 
-    评分是**可解释的加减分**，不是黑盒概率：
-    - 基础 3 分（隐藏窗口本身有嫌疑，但远不足以定罪）；
-    - 进程不在受信任 PowerShell 路径：+3；
-    - 父进程高误报场景（Office/浏览器/脚本宿主）：+2；
-    - 父进程是 explorer/终端/安装器：-2；
-    - 下载/编码/IEX/Defender/持久化等强证据：每项 +2~+5；
-    - 阈值 4：低于 4 放行（仍会记录 smart 事件），否则告警。
-
-    任何强证据（编码/下载/IEX/持久化/Defender）都会把分数推过阈值，因此
-    “智能”只过滤掉“隐藏窗口 + 正常本地 cmdlet”的运维误报，不放过真正的
-    下载执行链。
+    评分是可解释的加减分，不是黑盒概率：
+    - 基础 3 分（隐藏窗口本身有嫌疑）；
+    - 进程/父进程优先使用 Guard 的签名与路径信任结论；用户可写/冒牌/无签名
+      进程 +4，签名非 Microsoft 的 powershell +2；
+    - 已验证的系统父进程 -2、已签名父进程 -1；仅名称匹配且无路径时只弱降 -1；
+    - Office/浏览器/脚本宿主父进程始终 +3，不能靠签名洗白；
+    - 下载/编码/动态执行/凭据转储/删除卷影/关闭 Defender 等为硬证据，强制告警；
+    - 整条 -Command 都是只读 cmdlet 时 -1；只读前缀后接副作用命令反而 +3；
+    - 低于 4 且不含硬证据才放行；放行仍写审计事件。
     """
     exe_text = str(exe or "")
     cmd = str(cmdline or "")
-    low_exe = exe_text.replace("/", "\\").lower()
     reasons: list[str] = []
+    contributors: list[dict[str, Any]] = []
+    factors: dict[str, Any] = {"base": 3, "parent": parent_name or "",
+                               "parent_pid": int(parent_pid or 0),
+                               "threshold": THRESHOLD}
+    hard_factors: list[str] = []
     score = 3
-    factors: dict[str, Any] = {"base": 3, "parent": parent_name or "", "parent_pid": parent_pid}
 
-    trusted_process = any(marker in low_exe for marker in _TRUSTED_PROCESS_MARKERS)
-    if trusted_process:
-        score -= 1
-        reasons.append("PowerShell 位于受信任系统/Program Files 路径")
+    def add(delta: int, reason: str, factor_id: str | None = None,
+            *, hard: bool = False) -> None:
+        nonlocal score
+        score += int(delta)
+        contributors.append({"id": factor_id or "context", "delta": int(delta),
+                             "reason": reason})
+        reasons.append(reason)
+        if factor_id is not None:
+            factors.setdefault("matched_factors", []).append(factor_id)
+        if hard and factor_id is not None and factor_id not in hard_factors:
+            hard_factors.append(factor_id)
+
+    # ---------------- 操作进程：文件身份优先于路径字符串
+    proc_trust = _trust_from(process_trust)
+    factors["process_trust"] = proc_trust.summary()
+    trusted_path = _norm_win(exe_text) in _canonical_powershell_paths()
+    factors["canonical_powershell_path"] = bool(trusted_path)
+    if proc_trust.impostor or proc_trust.user_writable or proc_trust.level == "untrusted":
+        why = proc_trust.reason or ("位于用户可写目录" if proc_trust.user_writable else "签名无效/不可信")
+        add(4, f"PowerShell 进程不可信：{why}", "untrusted_process")
+    elif proc_trust.level == "system":
+        add(-1, "PowerShell 是已验证的系统签名映像", "trusted_process_signature")
+    elif proc_trust.level == "publisher":
+        publisher = proc_trust.publisher or "未知发布者"
+        if "microsoft" in publisher.lower() or trusted_path:
+            add(-1, f"PowerShell 具有有效签名（{publisher}）", "trusted_process_signature")
+        else:
+            add(2, f"名为 PowerShell 的进程由非 Microsoft 主体签名（{publisher}）",
+                "signed_non_microsoft_process")
+    elif trusted_path:
+        add(-1, "PowerShell 位于规范系统安装路径（未取得签名结论，按路径弱降权）",
+            "canonical_powershell_path")
     else:
-        score += 3
-        reasons.append("PowerShell 不在受信任路径（可能是复制/重命名的解释器）")
+        add(4, "PowerShell 不在受信任系统/Program Files 路径（可能是复制/重命名的解释器）",
+            "untrusted_process_path")
 
-    parent = os.path.basename(str(parent_name or "").replace("/", "\\")).lower()
-    if parent:
+    # ---------------- 父进程：路径/签名优先，名称只作弱证据
+    parent = ntpath.basename(str(parent_name or "").replace("/", "\\")).lower()
+    parent_exe_text = str(parent_exe or "")
+    parent_exe_base = ntpath.basename(parent_exe_text.replace("/", "\\")).lower()
+    mismatch = bool(parent and parent_exe_base and parent != parent_exe_base)
+    if mismatch:
+        factors["parent_name_path_mismatch"] = True
+        add(1, "父进程名称与可执行文件路径不一致（可能是 PID 复用/伪造父进程）",
+            "parent_identity_mismatch")
+        parent = parent or parent_exe_base
+        parent_exe_base = ""
+        parent_exe_text = ""
+    elif not parent and parent_exe_base:
+        parent = parent_exe_base
+    p_trust = _trust_from(parent_trust)
+    high_risk_parent = parent in _HIGH_RISK_PARENTS
+    factors["parent_exe"] = parent_exe_text
+    factors["parent_trust"] = p_trust.summary()
+    parent_untrusted = bool(
+        parent_exe_base and (
+            p_trust.impostor or p_trust.user_writable or p_trust.level == "untrusted"
+            or _is_user_writable(parent_exe_text)))
+    if high_risk_parent:
+        add(3, f"父进程 {parent} 是 Office/浏览器/脚本宿主/代理执行器（漏洞利用链高发）",
+            "high_risk_parent")
+    if parent_untrusted:
+        add(3, "父进程映像不可信或位于用户可写目录", "untrusted_parent")
+    if parent_exe_text and not high_risk_parent and not parent_untrusted:
+        if p_trust.level == "system":
+            add(-2, f"父进程 {parent} 具有已验证的系统签名", "trusted_parent_signature")
+        elif p_trust.level == "publisher":
+            add(-1, f"父进程 {parent} 具有有效第三方签名", "trusted_parent_publisher")
+        elif _norm_win(parent_exe_text) in _canonical_system_parents():
+            add(-2, f"父进程 {parent} 位于规范系统路径", "canonical_parent_path")
+        elif _is_under_program_roots(parent_exe_text) and parent in _TRUSTED_PARENTS:
+            add(-1, f"父进程 {parent} 位于受保护 Program Files 路径", "parent_program_files")
+        elif not p_trust.supplied and parent in _TRUSTED_PARENTS:
+            add(-1, f"父进程名称 {parent} 属于常见运维场景（路径未验证，弱降权）",
+                "parent_name_only")
+    elif not parent_exe_text and parent and not high_risk_parent:
         if parent in _TRUSTED_PARENTS:
-            score -= 2
-            reasons.append(f"父进程 {parent} 属于常见运维/终端场景")
-        elif parent in _HIGH_RISK_PARENTS:
-            score += 3
-            reasons.append(f"父进程 {parent} 是 Office/浏览器/脚本宿主（漏洞利用链高发）")
-    if parent_exe and _is_user_writable(parent_exe):
-        score += 2
-        reasons.append("父进程映像位于用户可写目录")
+            add(-1, f"父进程名称 {parent} 属于常见运维场景（未验证路径，弱降权）",
+                "parent_name_only")
 
-    for factor_id, pattern, weight, reason in _RISK_FACTORS:
-        if not pattern.search(cmd):
+    # ---------------- 命令归一化与风险证据
+    normalized = _deobfuscate(cmd)
+    factors["deobfuscated"] = normalized != cmd
+    body = _command_body(cmd)
+    kind = _body_kind(body)
+    factors["command_body_kind"] = kind
+    factors["safe_readonly_command"] = kind == "safe"
+    for factor_id, pattern, weight, hard, reason in _RISK_FACTORS:
+        # 整条 -Command 只由只读 cmdlet 组成时，参数里的文本（日志内容、搜索
+        # 关键字、文件名 iex.log / downloadstring.txt、Write-Output 字符串）
+        # 不会被当作执行证据；编码/执行策略等宿主参数仍在正文之外，照常检查。
+        if kind == "safe" and factor_id not in ("encoded", "bypass"):
             continue
-        # 远程 URL 单独出现只加 2；若同时有下载/编码，已经足够高。
-        score += weight
-        reasons.append(reason + f"（+{weight}）")
+        target_text = cmd if factor_id == "obfuscated_escapes" else normalized
+        if not pattern.search(target_text):
+            continue
         factors[factor_id] = True
+        add(weight, f"{reason}（+{weight}）", factor_id, hard=hard)
+    # 注册表写入通常位于 -Command 的脚本文本内；若对整条宿主命令行切分，
+    # 外层双引号会让内部的 `;`/`|` 被误认为引号内文本，导致变量删除/赋值链
+    # （$k = Get-Item '...Run'; $k.Delete()）漏掉。
+    targets = _registry_targets(_deobfuscate(body) if body else normalized)
+    factors["registry_targets"] = targets
+    if any(item["sensitivity"] == "sensitive" for item in targets):
+        factors["sensitive_registry_write"] = True
+        sample = next(item["path"] for item in targets if item["sensitivity"] == "sensitive")
+        add(5, f"写入敏感注册表键（{sample[:120]}；Run/Winlogon/LSA/Defender 等）",
+            "sensitive_registry_write", hard=True)
 
-    body = _command_after_switch(cmd)
-    if body and not any(fid in factors for fid in
-                        ("encoded", "download", "iex", "frombase64", "defender",
-                         "persist", "user_script")):
-        if _BENIGN_VERBS.match(body):
-            score -= 1
-            reasons.append("命令行是本地只读/常规 cmdlet（无下载/编码/持久化）")
+    if kind == "safe":
+        add(-1, "整条 -Command 仅运行本地只读 cmdlet（无下载/编码/写入/持久化）",
+            "safe_readonly_command")
+    elif kind == "mixed":
+        add(3, "只读命令前缀后拼接了非只读命令/脚本块（借正常命令掩护）",
+            "mixed_readonly_prefix")
 
-    score = max(0, min(10, score))
-    allow = score < 4
+    # 已验证的安装器/计划任务/服务父进程执行用户目录脚本，是软件安装/更新的
+    # 常见形态。仅当“user_script”是唯一硬证据、进程和父进程都可信时放宽；
+    # 一旦同时出现编码/下载/持久化/敏感注册表等任何其他硬证据，仍强制告警。
+    if (hard_factors == ["user_script"] and parent in _SERVICE_INSTALLER_PARENTS
+            and not parent_untrusted and parent_exe_text
+            and (p_trust.level in ("system", "publisher")
+                 or _norm_win(parent_exe_text) in _canonical_system_parents())
+            and not proc_trust.impostor and not proc_trust.user_writable
+            and proc_trust.level != "untrusted"
+            and (proc_trust.level in ("system", "publisher") or trusted_path)):
+        hard_factors.remove("user_script")
+        factors["installer_script_exception"] = True
+        add(-1, f"父进程 {parent} 是已验证的安装器/计划任务/服务上下文，脚本位于临时/安装目录",
+            "installer_script_context")
+
+    score = max(0, min(MAX_SCORE, score))
+    allow = score < THRESHOLD and not hard_factors
     factors["score"] = score
+    factors["hard_factors"] = hard_factors
+    factors["contributors"] = contributors
     if allow:
         return SmartDecision(True, score, "allow",
-                             reasons + ["综合评分低于阈值 4：按智能判断放行"], factors)
-    return SmartDecision(False, score, "alert",
-                         reasons + ["综合评分达到阈值 4：保留告警"], factors)
+                             reasons + [f"综合评分 {score}/10 低于阈值 {THRESHOLD} 且无硬证据：按智能判断放行"],
+                             factors)
+    if hard_factors:
+        detail = f"含硬证据 {', '.join(hard_factors[:4])}：强制保留告警"
+    else:
+        detail = f"综合评分 {score}/10 达到阈值 {THRESHOLD}：保留告警"
+    return SmartDecision(False, score, "alert", reasons + [detail], factors)

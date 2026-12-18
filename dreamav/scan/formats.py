@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
+import json
+import posixpath
 import re
 import struct
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -589,6 +593,303 @@ def _scan_ole_structure(data: bytes, label: str) -> FormatFinding | None:
 
 
 # ---------------------------------------------------------------------------
+# OOXML（docx/xlsx/pptx 等 ZIP 容器）内的活动关系 / VBA / 嵌入 OLE
+# ---------------------------------------------------------------------------
+
+_OOXML_ACTIVE_REL_TYPES = frozenset({
+    "attachedtemplate", "subdocument", "afchunk", "vbaproject",
+})
+_OOXML_MAX_MEMBER = 32 * 1024 * 1024
+_OOXML_READ_BUDGET = 64 * 1024 * 1024
+
+
+def _scan_ooxml_structure(data: bytes, label: str = "") -> FormatFinding | None:
+    """检查 OOXML ZIP 关系/嵌入对象。
+
+    非容器拆解链默认跳过 OOXML（避免把正常 Office 文档当普通压缩包大量拆包），
+    但这也让“Excel 内嵌恶意 OLE 对象”“Word 远程模板（attachedTemplate）”
+    “随机文件名的 vbaProject”整类漏报。这里只读 ZIP 中与执行链相关的条目：
+    - 关系类型为 vbaProject 且实际含宏 → 可疑/恶意；
+    - 嵌入对象（*/embeddings/*）是 OLE 且结构异常/内嵌 PE → 可疑/恶意；
+    - attachedTemplate/subDocument/aFChunk 等主动关系指向远程 URL → 可疑。
+
+    正常文档的相对关系、普通外部超链接、正常 Word/Workbook 嵌入对象不报。
+    """
+    if not data.startswith(b"PK\x03\x04") or len(data) > 256 * 1024 * 1024:
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    try:
+        names = zf.namelist()
+        lower_names = {name.lower(): name for name in names if not name.endswith("/")}
+        if "[content_types].xml" not in lower_names:
+            return None
+        if not any(name in lower_names for name in (
+            "word/document.xml", "xl/workbook.xml", "ppt/presentation.xml",
+            "word/globals/document.xml", "xl/workbook.bin", "word/document.bin",
+        )):
+            return None
+
+        remaining = _OOXML_READ_BUDGET
+        findings: list[FormatFinding] = []
+
+        def read_member(member: str, max_size: int = _OOXML_MAX_MEMBER) -> bytes | None:
+            nonlocal remaining
+            actual = lower_names.get(member.lower())
+            if actual is None:
+                return None
+            try:
+                info = zf.getinfo(actual)
+            except KeyError:
+                return None
+            if info.is_dir() or info.file_size <= 0 or info.file_size > max_size:
+                return None
+            if info.file_size > remaining:
+                return None
+            try:
+                raw = zf.read(actual)
+            except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+                return None
+            remaining -= len(raw)
+            return raw
+
+        def resolve_target(owner: str, target: str) -> str:
+            text = str(target or "").replace("\\", "/").strip()
+            if not text or text.startswith("/") or re.match(r"^[a-z][a-z0-9+.-]*:", text, re.I):
+                return ""
+            joined = posixpath.normpath(posixpath.join(owner, text))
+            if joined.startswith("../") or joined == "..":
+                return ""
+            return joined.lstrip("/")
+
+        try:
+            from xml.etree import ElementTree as ET
+        except Exception:
+            ET = None
+
+        for rel_name in names:
+            low_rel = rel_name.lower()
+            if not low_rel.endswith(".rels") or ET is None:
+                continue
+            raw_rel = read_member(rel_name, 2 * 1024 * 1024)
+            if raw_rel is None:
+                continue
+            try:
+                root = ET.fromstring(raw_rel)
+            except Exception:
+                continue
+            rel_dir = posixpath.dirname(rel_name)
+            owner = (posixpath.dirname(rel_dir)
+                     if posixpath.basename(rel_dir).lower() == "_rels" else rel_dir)
+            for element in root.iter():
+                if str(getattr(element, "tag", "")).rsplit("}", 1)[-1] != "Relationship":
+                    continue
+                rel_type = str(element.attrib.get("Type") or "")
+                tail = rel_type.rstrip("/").rsplit("/", 1)[-1].lower()
+                target = str(element.attrib.get("Target") or "").strip()
+                mode = str(element.attrib.get("TargetMode") or "").strip().lower()
+                external = mode == "external" or bool(
+                    re.match(r"^(?:https?:|file:|\\\\|//)", target, re.I))
+                if tail == "vbaproject":
+                    if external:
+                        findings.append(FormatFinding(
+                            "ooxml", "suspicious", 0.8,
+                            [f"OOXML 关系 {rel_name} 的 VBA 工程指向外部地址（{target[:160]}）"],
+                            ["ooxml_external_vba"],
+                        ))
+                        continue
+                    member = resolve_target(owner, target)
+                    raw_vba = read_member(member) if member else None
+                    macro = None
+                    if raw_vba:
+                        try:
+                            from .macro import scan_macro_bytes
+                            macro = scan_macro_bytes(raw_vba, "vbaProject.bin")
+                        except Exception:
+                            macro = None
+                    if macro is not None and macro.verdict == "malicious":
+                        findings.append(FormatFinding(
+                            "ooxml", "malicious", 0.9,
+                            ["OOXML 内嵌 VBA 工程含自动执行入口 + 高危宏 API"
+                             + (f"（{', '.join(macro.autoexec[:2])}）" if macro.autoexec else "")],
+                            ["ooxml_vba_project", "ooxml_vba_malicious"],
+                        ))
+                    elif macro is not None and (macro.has_macro or macro.verdict == "suspicious"):
+                        findings.append(FormatFinding(
+                            "ooxml", "suspicious", 0.68,
+                            [f"OOXML 引用 VBA 宏工程（{member or target}）"
+                             + ("；宏解析器不可用" if macro.kind == "unavailable" else "")],
+                            ["ooxml_vba_project", "ooxml_vba_macro"],
+                        ))
+                    elif raw_vba and raw_vba.startswith(_OLE_MAGIC):
+                        findings.append(FormatFinding(
+                            "ooxml", "suspicious", 0.62,
+                            [f"OOXML 声明 VBA 工程 {member or target}，但宏解析未得到明确结论"],
+                            ["ooxml_vba_project", "ooxml_vba_project_unparsed"],
+                        ))
+                elif external and tail in _OOXML_ACTIVE_REL_TYPES and re.match(
+                        r"^(?:https?://|\\\\|//)", target, re.I):
+                    findings.append(FormatFinding(
+                        "ooxml", "suspicious", 0.78,
+                        [f"OOXML 主动关系 {tail} 指向远程地址：{target[:180]}"],
+                        [f"ooxml_external_{tail}"],
+                    ))
+
+        for name in names:
+            low = name.lower()
+            if "/embeddings/" not in "/" + low or low.endswith("/"):
+                continue
+            raw_embed = read_member(name)
+            if not raw_embed or not raw_embed.startswith(_OLE_MAGIC):
+                continue
+            try:
+                embedded = analyze(raw_embed, posixpath.basename(name))
+            except Exception:
+                embedded = None
+            if embedded is None or embedded.verdict not in ("suspicious", "malicious"):
+                continue
+            base_reason = embedded.reasons[0] if embedded.reasons else "嵌入 OLE 结构异常"
+            if embedded.verdict == "malicious":
+                findings.append(FormatFinding(
+                    "ooxml", "malicious", 0.9,
+                    [f"OOXML 嵌入 OLE 对象 {posixpath.basename(name)}：{base_reason}"],
+                    ["ooxml_embedded_ole", *embedded.signals[:3]],
+                ))
+            else:
+                findings.append(FormatFinding(
+                    "ooxml", "suspicious", max(0.66, min(0.76, float(embedded.score))),
+                    [f"OOXML 嵌入 OLE 对象 {posixpath.basename(name)}：{base_reason}"],
+                    ["ooxml_embedded_ole", *embedded.signals[:3]],
+                ))
+        if not findings:
+            return None
+        return max(findings, key=lambda item: (item.verdict == "malicious", item.score))
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# MSIX / PSF（Microsoft PsfRuntime 脚本宿主）包内的释放执行链
+# ---------------------------------------------------------------------------
+
+
+def _scan_msix_psf_structure(data: bytes, label: str = "") -> FormatFinding | None:
+    """识别 MSIX/PSF 包：配置里的启动脚本把归档解压到用户可写目录再启动 exe。
+
+    MSIX/PSF 本身是正常打包技术；只有“包内脚本 + 解包(尤其带密码) + 从
+    C:\\Users\\Public/AppData/Temp 等可写位置 Start-Process”组合才告警。
+    """
+    if not data.startswith(b"PK\x03\x04") or len(data) > 256 * 1024 * 1024:
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    try:
+        names = zf.namelist()
+        lower_names = {name.lower(): name for name in names if not name.endswith("/")}
+        if "appxmanifest.xml" not in lower_names or "config.json" not in lower_names:
+            return None
+
+        def read_member(member: str, cap: int) -> bytes | None:
+            actual = lower_names.get(member.lower())
+            if actual is None:
+                return None
+            try:
+                info = zf.getinfo(actual)
+            except KeyError:
+                return None
+            if info.is_dir() or info.file_size <= 0 or info.file_size > cap:
+                return None
+            try:
+                return zf.read(actual)
+            except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+                return None
+
+        raw_cfg = read_member("config.json", 2 * 1024 * 1024)
+        if not raw_cfg:
+            return None
+        try:
+            cfg = json.loads(raw_cfg.decode("utf-8-sig", "replace"))
+        except (ValueError, TypeError):
+            return None
+        scripts: list[str] = []
+        hidden = False
+
+        def walk(node: Any) -> None:
+            nonlocal hidden
+            if isinstance(node, dict):
+                if isinstance(node.get("scriptPath"), str) and node["scriptPath"].strip():
+                    scripts.append(node["scriptPath"].strip())
+                for key, value in node.items():
+                    if str(key).lower() == "showwindow" and value is False:
+                        hidden = True
+                    walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(cfg)
+        if not scripts:
+            return None
+        try:
+            from .scripts import analyze as script_analyze
+        except Exception:
+            script_analyze = None
+        for script_path in scripts[:8]:
+            member = posixpath.normpath(str(script_path).replace("\\", "/")).lstrip("/")
+            if member.startswith("../") or member == "..":
+                continue
+            raw_script = read_member(member, 4 * 1024 * 1024)
+            if not raw_script:
+                continue
+            text = raw_script.decode("utf-8-sig", "replace")
+            low = text.lower()
+            has_start = bool(re.search(
+                r"\bstart-process\b|wscript\.shell|\.\s*run\s*\(|"
+                r"\bcmd(?:\.exe)?\s+/c\b[^\n]*\.(?:exe|bat|cmd|ps1)\b", low))
+            user_exe = bool(re.search(
+                r"(?:users[\\/]+public|appdata|programdata|"
+                r"\$env:(?:temp|tmp|public|appdata|programdata|localappdata)|"
+                r"[\\/]temp[\\/])[^\n\"']*\.(?:exe|scr|com|dll|bat|cmd|ps1|vbs|js|hta)\b",
+                low))
+            archive_extract = bool(re.search(
+                r"\b(?:7z(?:a(?:\.exe)?|\.exe)?|7za\.exe|unzip|winrar|expand(?:\.exe)?|tar)\b"
+                r"[^\n]*(?:\s(?:e|x)\s|\bextract\b|\s-x\b)[^\n]*", low)) and bool(
+                    re.search(r"\s-p\S+|users[\\/]+public|appdata|programdata|[\\/]temp[\\/]", low))
+            script_score = 0.0
+            if script_analyze is not None:
+                try:
+                    result = script_analyze(raw_script, str(script_path))
+                    script_score = float(getattr(result, "score", 0.0) or 0.0)
+                except Exception:
+                    script_score = 0.0
+            if has_start and user_exe and (archive_extract or script_score >= 0.35):
+                signals = ["msix_psf_script_drop", "msix_psf_user_writable_exec"]
+                if archive_extract:
+                    signals.append("msix_psf_archive_extract")
+                if hidden:
+                    signals.append("msix_psf_hidden_script")
+                return FormatFinding(
+                    "msix", "suspicious", 0.82,
+                    [f"MSIX/PSF 包内嵌脚本 {script_path} 在"
+                     f"{'隐藏窗口' if hidden else '脚本宿主'}中解包/释放并从用户可写目录启动可执行文件"],
+                    signals,
+                )
+        return None
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Linux ELF（Mirai/Gafgyt 等 IoT 僵尸网络）
 # ---------------------------------------------------------------------------
 
@@ -601,6 +902,11 @@ _ELF_STRONG = (
     b"mirai", b"gafgyt", b"tsunami", b"kaiten", b"bashlite", b"qbot", b"mozi",
     b"hajime", b"echhi", b"httpflood", b"udpflood", b"tcpflood", b"stratum+tcp",
     b"xmrig", b"cryptonight",
+    # Mirai/Gafgyt 家族在 x86/x64 变种里的高区分度行为字符串（不是通用网络库文本）
+    b"[http flood]", b"[attack] killing all ongoing attacks",
+    b"http_conn_queue_restart", b"[huawei] scanner process initiated",
+    b"post /ctrlt/deviceupgrade_1", b"$(/bin/busybox wget",
+    b"wanpppconnection", b"snquery: 127.0.0.1:aaaaaa:xsvr",
 )
 _ELF_LOADER = (b"/bin/busybox", b"busybox", b"watchdog", b"wget ", b"chmod ", b"telnet")
 
@@ -626,19 +932,110 @@ def _elf_header(data: bytes) -> tuple[int, int, int, int, int] | None:
         return None
 
 
+def _elf_section_names(data: bytes) -> list[str]:
+    """尽力读取 ELF 节名；只用于 x86 小型样本的结构判断，失败返回空。"""
+    if len(data) < 64 or not data.startswith(b"\x7fELF"):
+        return []
+    cls, endian = data[4], data[5]
+    if cls not in (1, 2) or endian not in (1, 2):
+        return []
+    fmt = "<" if endian == 1 else ">"
+    try:
+        if cls == 1:
+            e_shoff = struct.unpack_from(fmt + "I", data, 0x20)[0]
+            e_shentsize = struct.unpack_from(fmt + "H", data, 0x2E)[0]
+            e_shnum = struct.unpack_from(fmt + "H", data, 0x30)[0]
+            e_shstrndx = struct.unpack_from(fmt + "H", data, 0x32)[0]
+            if not e_shoff or not e_shnum or e_shstrndx >= e_shnum:
+                return []
+            headers = [struct.unpack_from(fmt + "IIIIIIIIII", data, e_shoff + i * e_shentsize)
+                       for i in range(e_shnum)]
+            name_index, str_offset_index, str_size_index = 0, 4, 5
+        else:
+            e_shoff = struct.unpack_from(fmt + "Q", data, 0x28)[0]
+            e_shentsize = struct.unpack_from(fmt + "H", data, 0x3A)[0]
+            e_shnum = struct.unpack_from(fmt + "H", data, 0x3C)[0]
+            e_shstrndx = struct.unpack_from(fmt + "H", data, 0x3E)[0]
+            if not e_shoff or not e_shnum or e_shstrndx >= e_shnum:
+                return []
+            headers = [struct.unpack_from(fmt + "IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+                       for i in range(e_shnum)]
+            name_index, str_offset_index, str_size_index = 0, 4, 5
+        string_header = headers[e_shstrndx]
+        str_offset = string_header[str_offset_index]
+        str_size = string_header[str_size_index]
+        table = data[str_offset:str_offset + str_size]
+        names: list[str] = []
+        for header in headers:
+            name_offset = header[name_index]
+            if name_offset >= len(table):
+                names.append("")
+                continue
+            end = table.find(b"\0", name_offset)
+            names.append(table[name_offset:end if end >= 0 else len(table)].decode("latin1", "ignore"))
+        return names
+    except (struct.error, ValueError, IndexError):
+        return []
+
+
+def _elf_is_pie_executable(data: bytes) -> bool:
+    """ET_DYN 只有在带 PT_INTERP 时才按 PIE 可执行文件处理，不碰共享库。"""
+    if len(data) < 64 or not data.startswith(b"\x7fELF"):
+        return False
+    cls, endian = data[4], data[5]
+    if cls not in (1, 2) or endian not in (1, 2):
+        return False
+    fmt = "<" if endian == 1 else ">"
+    try:
+        if cls == 1:
+            phoff = struct.unpack_from(fmt + "I", data, 0x1C)[0]
+            phentsize = struct.unpack_from(fmt + "H", data, 0x2A)[0]
+            phnum = struct.unpack_from(fmt + "H", data, 0x2C)[0]
+            if not phoff or not phnum or phentsize < 32:
+                return False
+            types = [struct.unpack_from(fmt + "IIIIIIII", data, phoff + i * phentsize)[0]
+                     for i in range(min(phnum, 128))]
+        else:
+            phoff = struct.unpack_from(fmt + "Q", data, 0x20)[0]
+            phentsize = struct.unpack_from(fmt + "H", data, 0x36)[0]
+            phnum = struct.unpack_from(fmt + "H", data, 0x38)[0]
+            if not phoff or not phnum or phentsize < 56:
+                return False
+            types = [struct.unpack_from(fmt + "IIQQQQQQ", data, phoff + i * phentsize)[0]
+                     for i in range(min(phnum, 128))]
+        return 3 in types  # PT_INTERP
+    except struct.error:
+        return False
+
+
 def _scan_elf(data: bytes, label: str) -> FormatFinding | None:
     header = _elf_header(data)
     if header is None:
         return None
     bits, e_type, machine, e_shoff, e_shnum = header
-    # 只处理 ET_EXEC；共享库（ET_DYN）是正常的跨平台依赖，不能作为恶意证据。
-    if e_type != 2:
+    # 处理 ET_EXEC 与“带 PT_INTERP 的 ET_DYN PIE 可执行文件”；共享库（ET_DYN
+    # 无解释器）是正常的跨平台依赖，不能作为恶意证据。
+    if e_type == 3:
+        if not _elf_is_pie_executable(data):
+            return None
+    elif e_type != 2:
         return None
     arch = _ELF_MACHINES.get(machine, f"machine-{machine}")
     low = data[: 4 * 1024 * 1024].lower()
     markers = [m.decode() for m in _ELF_STRONG if m in low]
     stripped = int(e_shoff) == 0 or int(e_shnum) == 0
     loader = sum(1 for m in _ELF_LOADER if m in low)
+    combo_markers: list[str] = []
+    if b"/tmp/encoder" in low and b"/proc/%d/exe" in low and b"/proc/%d/stat" in low:
+        combo_markers.append("mirai_proc_encoder")
+    if (b"your files are encrypted" in low and b"torproject.org" in low
+            and (b"rsa_public_encrypt" in low or b"encrypting [%s]" in low)):
+        combo_markers.append("ransomware_note_encryptor")
+    if (b"wget http://" in low and b"chmod 777" in low
+            and (b"tftp1.sh" in low or b"bins.sh" in low) and b"ftpget" in low):
+        combo_markers.append("gafgyt_wget_tftp_loader")
+    if b"/usr/bin/lsbexec" in low and b"/bin/lsbexec" in low:
+        combo_markers.append("linux_agent_lsbexec")
 
     if machine not in (3, 62):
         # Windows 主机上出现 ARM/MIPS/SPARC/SuperH/PowerPC 的 Linux 可执行文件，
@@ -654,6 +1051,43 @@ def _scan_elf(data: bytes, label: str) -> FormatFinding | None:
             "elf", "malicious", 0.88,
             [f"Linux ELF 可执行文件含僵尸网络/挖矿特征字符串：{', '.join(markers[:4])}"],
             ["elf_botnet_strings"],
+        )
+    if combo_markers:
+        descriptions = {
+            "mirai_proc_encoder": "Mirai 进程保护/编码器路径组合",
+            "ransomware_note_encryptor": "勒索信文案 + TOR 恢复指引 + 加密 API",
+            "gafgyt_wget_tftp_loader": "Gafgyt 常见 wget/tftp/chmod 下载器脚本组合",
+            "linux_agent_lsbexec": "Linux Agent 的 /usr/bin/lsbexec 与 /bin/lsbexec 持久化路径组合",
+        }
+        return FormatFinding(
+            "elf", "malicious", 0.88,
+            ["Linux ELF 可执行文件含高置信恶意家族行为组合："
+             + "；".join(descriptions[item] for item in combo_markers[:3])],
+            [f"elf_{item}" for item in combo_markers[:4]],
+        )
+    # 小型 x86/x64 ET_EXEC 只有极小节表（无 .dynamic/.interp/.symtab），却内嵌
+    # HTTP 攻击/回连模板：典型的手工链接 Mirai 变种。普通静态/动态链接程序的
+    # 节表远多于此，或至少包含 .interp/.dynamic/.symtab 之一。
+    section_names = {name.lower() for name in _elf_section_names(data) if name}
+    minimal_sections = (
+        int(e_shnum) <= 10 and len(data) < 128 * 1024
+        and ".text" in section_names and ".rodata" in section_names
+        and not any(name in section_names for name in (
+            ".dynamic", ".interp", ".symtab", ".note", ".plt", ".got", ".note.gnu.build-id",
+        ))
+    )
+    http_templates = (
+        b"http/1.1" in low and sum(1 for item in (
+            b"user-agent:", b"cookie:", b"post /", b"m-search * http/1.1")
+            if item in low) >= 2
+    )
+    if minimal_sections and http_templates and (
+            b"/dev/null" in low or b"user-agent:" in low):
+        return FormatFinding(
+            "elf", "suspicious", 0.7,
+            [f"小型 {arch} ELF 只有极简节表（无动态链接/符号表），却内嵌 HTTP 请求模板"
+             "（疑似 Mirai 类僵尸网络变种，需复核）"],
+            ["elf_minimal_http_templates"],
         )
     if stripped and loader >= 2:
         return FormatFinding(
@@ -741,6 +1175,13 @@ def analyze(data: bytes, label: str = "", *, allow_elf: bool = True) -> FormatFi
                 findings.append(finding)
         if data.startswith(_OLE_MAGIC):
             finding = _scan_ole_structure(data, label)
+            if finding:
+                findings.append(finding)
+        if data.startswith(b"PK\x03\x04"):
+            finding = _scan_ooxml_structure(data, label)
+            if finding:
+                findings.append(finding)
+            finding = _scan_msix_psf_structure(data, label)
             if finding:
                 findings.append(finding)
         # 编码载荷与后缀无关，但只对文本做

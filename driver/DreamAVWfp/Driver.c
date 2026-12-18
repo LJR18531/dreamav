@@ -4,10 +4,15 @@
 #include <initguid.h>
 #include <fwpmk.h>
 #include "dreamav_wfp_abi.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
+
 
 #define WFP_TAG 'pfWD'
 #define TABLE_BYTES(Count, Type) (sizeof(DREAMAV_WFP_TABLE_HEADER) + (Count) * sizeof(Type))
-#define RULE_FLAGS (DREAMAV_WFP_ENABLED | DREAMAV_WFP_LOCAL_ADDRESS | DREAMAV_WFP_REMOTE_ADDRESS)
+#define RULE_FLAGS (DREAMAV_WFP_ENABLED | DREAMAV_WFP_LOCAL_ADDRESS | DREAMAV_WFP_REMOTE_ADDRESS | \
+                    DREAMAV_WFP_MATCH_ALL | DREAMAV_WFP_PREFIXED | DREAMAV_WFP_NETWORK_POLICY)
 
 C_ASSERT(sizeof(DREAMAV_WFP_RULE) == 1240);
 C_ASSERT(FIELD_OFFSET(DREAMAV_WFP_RULE, AppId) == 72);
@@ -37,7 +42,7 @@ typedef struct _ALE_LAYER {
     UINT16 Id;
     UINT8 Family;
     UINT8 Direction;
-    UINT16 Protocol, LocalAddress, RemoteAddress, LocalPort, RemotePort, AppId;
+    UINT16 Protocol, LocalAddress, RemoteAddress, LocalPort, RemotePort, AppId, Flags;
 } ALE_LAYER;
 
 #define ALE(Name, GuidByte, Family, Direction) { \
@@ -45,7 +50,7 @@ typedef struct _ALE_LAYER {
     FWPS_LAYER_##Name, Family, Direction, FWPS_FIELD_##Name##_IP_PROTOCOL, \
     FWPS_FIELD_##Name##_IP_LOCAL_ADDRESS, FWPS_FIELD_##Name##_IP_REMOTE_ADDRESS, \
     FWPS_FIELD_##Name##_IP_LOCAL_PORT, FWPS_FIELD_##Name##_IP_REMOTE_PORT, \
-    FWPS_FIELD_##Name##_ALE_APP_ID }
+    FWPS_FIELD_##Name##_ALE_APP_ID, FWPS_FIELD_##Name##_FLAGS }
 
 static const ALE_LAYER g_Layers[] = {
     ALE(ALE_AUTH_CONNECT_V4, 1, 4, DREAMAV_WFP_OUTBOUND),
@@ -117,14 +122,22 @@ static BOOLEAN ValidName(_In_ const DREAMAV_WFP_RULE *rule)
 static BOOLEAN ValidRule(_In_ const DREAMAV_WFP_RULE *rule)
 {
     const ULONG addresses = rule->Flags & (DREAMAV_WFP_LOCAL_ADDRESS | DREAMAV_WFP_REMOTE_ADDRESS);
+    const BOOLEAN panel = (rule->Flags & DREAMAV_WFP_NETWORK_POLICY) != 0;
+    const BOOLEAN ports = rule->LocalPort != 0 || rule->RemotePort != 0;
+    const BOOLEAN selected = addresses != 0 || ports || rule->ProcessId != 0 || rule->AppIdBytes != 0;
     const SIZE_T addressBytes = rule->Family == 4 ? 4 : 16;
-    if (rule->Size != sizeof(*rule) || rule->RuleId == 0 || rule->Reserved != 0 ||
+    const UINT8 maxPrefix = rule->Family == 4 ? 32 : (rule->Family == 6 ? 128 : 0);
+    const UINT8 localPrefix = (UINT8)(rule->Reserved & 0xffu);
+    const UINT8 remotePrefix = (UINT8)((rule->Reserved >> 8) & 0xffu);
+    if (rule->Size != sizeof(*rule) || rule->RuleId == 0 ||
         (rule->Flags & ~RULE_FLAGS) != 0 || rule->Direction > DREAMAV_WFP_INBOUND ||
         (rule->Action != DREAMAV_WFP_PERMIT && rule->Action != DREAMAV_WFP_BLOCK) ||
         (rule->Family != 0 && rule->Family != 4 && rule->Family != 6) ||
         (rule->Family == 0 && addresses != 0) ||
         (rule->Protocol != 0 && rule->Protocol != 6 && rule->Protocol != 17) ||
-        rule->AppIdBytes > sizeof(rule->AppId)) {
+        rule->AppIdBytes > sizeof(rule->AppId) ||
+        (panel && (rule->RuleId < DREAMAV_WFP_NETWORK_ID_START ||
+                   rule->RuleId >= DREAMAV_WFP_NETWORK_ID_LIMIT || (ports && !rule->Protocol)))) {
         return FALSE;
     }
     if (!AllZero(rule->LocalAddress + addressBytes, sizeof(rule->LocalAddress) - addressBytes) ||
@@ -133,19 +146,42 @@ static BOOLEAN ValidRule(_In_ const DREAMAV_WFP_RULE *rule)
         (!(addresses & DREAMAV_WFP_REMOTE_ADDRESS) && !AllZero(rule->RemoteAddress, addressBytes))) {
         return FALSE;
     }
-    if (rule->Action == DREAMAV_WFP_BLOCK && !addresses && !rule->LocalPort &&
-        !rule->RemotePort && !rule->ProcessId && !rule->AppIdBytes) {
+    if (rule->Flags & DREAMAV_WFP_MATCH_ALL) {
+        if (!panel || rule->Action != DREAMAV_WFP_BLOCK || selected || rule->Reserved != 0) {
+            return FALSE;
+        }
+    } else if ((panel || rule->Action == DREAMAV_WFP_BLOCK) && !selected) {
+        return FALSE;
+    }
+    if (rule->Flags & DREAMAV_WFP_PREFIXED) {
+        if (rule->Flags & DREAMAV_WFP_MATCH_ALL) return FALSE;
+        if ((rule->Reserved & ~0xffffu) != 0 || maxPrefix == 0 || !addresses) return FALSE;
+        if ((rule->Flags & DREAMAV_WFP_LOCAL_ADDRESS) && localPrefix > maxPrefix) return FALSE;
+        if ((rule->Flags & DREAMAV_WFP_REMOTE_ADDRESS) && remotePrefix > maxPrefix) return FALSE;
+        if (!(rule->Flags & DREAMAV_WFP_LOCAL_ADDRESS) && localPrefix != 0) return FALSE;
+        if (!(rule->Flags & DREAMAV_WFP_REMOTE_ADDRESS) && remotePrefix != 0) return FALSE;
+    } else if (rule->Reserved != 0) {
         return FALSE;
     }
     return ValidName(rule) &&
         AllZero(rule->AppId + rule->AppIdBytes, sizeof(rule->AppId) - rule->AppIdBytes);
 }
 
+static UINT32 RuleGroup(_In_ const DREAMAV_WFP_RULE *rule)
+{
+    if (rule->Action == DREAMAV_WFP_BLOCK) {
+        return (rule->Flags & DREAMAV_WFP_MATCH_ALL) ? 2u : 0u;
+    }
+    return (rule->Flags & DREAMAV_WFP_NETWORK_POLICY) ? 1u : 3u;
+}
+
 static BOOLEAN Precedes(_In_ const RULE_TABLE *table, UINT32 i, UINT32 j)
 {
     const DREAMAV_WFP_RULE *a = &table->Entries[i].Rule;
     const DREAMAV_WFP_RULE *b = &table->Entries[j].Rule;
-    if (a->Action != b->Action) return a->Action == DREAMAV_WFP_BLOCK;
+    const UINT32 groupA = RuleGroup(a);
+    const UINT32 groupB = RuleGroup(b);
+    if (groupA != groupB) return groupA < groupB;
     if (a->Priority != b->Priority) return a->Priority > b->Priority;
     return i < j;
 }
@@ -156,18 +192,20 @@ static NTSTATUS ReplaceRules(_In_ const DREAMAV_WFP_TABLE_HEADER *header,
     RULE_TABLE *table, *old;
     KIRQL irql;
     UINT32 i, j;
+    SIZE_T tableSize;
     NTSTATUS status = STATUS_SUCCESS;
     KeWaitForSingleObject(&g_UpdateLock, Executive, KernelMode, FALSE, NULL);
     if (header->Generation != DREAMAV_WFP_ANY_GENERATION && header->Generation != g_Table->Generation) {
         status = STATUS_REVISION_MISMATCH;
         goto exit;
     }
-    table = ExAllocatePool2(POOL_FLAG_NON_PAGED, FIELD_OFFSET(RULE_TABLE, Entries) +
-                           header->Count * sizeof(RULE_ENTRY), WFP_TAG);
+    tableSize = FIELD_OFFSET(RULE_TABLE, Entries) + (SIZE_T)header->Count * sizeof(RULE_ENTRY);
+    table = ExAllocatePoolWithTag(NonPagedPoolNx, tableSize, WFP_TAG);
     if (table == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto exit;
     }
+    RtlZeroMemory(table, tableSize);
     ExInitializeRundownProtection(&table->References);
     table->Generation = g_Table->Generation + 1;
     table->Count = header->Count;
@@ -206,28 +244,66 @@ exit:
     return status;
 }
 
-static BOOLEAN AddressMatches(UINT8 family, const UCHAR *address, const FWP_VALUE0 *value)
+static BOOLEAN IsV4Mapped(_In_ const FWP_VALUE0 *value)
 {
-    if (family == 4 && value->type == FWP_UINT32) {
-        const UINT32 wanted = ((UINT32)address[0] << 24) | ((UINT32)address[1] << 16) |
-                              ((UINT32)address[2] << 8) | address[3];
-        return wanted == value->uint32;
+    const UCHAR *bytes;
+    if (value->type != FWP_BYTE_ARRAY16_TYPE || value->byteArray16 == NULL) return FALSE;
+    bytes = value->byteArray16->byteArray16;
+    return AllZero(bytes, 10) && bytes[10] == 0xff && bytes[11] == 0xff;
+}
+
+static UINT32 V4HostOrder(_In_reads_(4) const UCHAR *address)
+{
+    return ((UINT32)address[0] << 24) | ((UINT32)address[1] << 16) |
+           ((UINT32)address[2] << 8) | address[3];
+}
+
+static BOOLEAN AddressMatches(UINT8 family, _In_reads_(16) const UCHAR *address,
+                              UINT8 prefix, BOOLEAN prefixed, BOOLEAN mapped,
+                              _In_ const FWP_VALUE0 *value)
+{
+    if (family == 4) {
+        UINT32 actual;
+        const UINT32 wanted = V4HostOrder(address);
+        if (!mapped && value->type == FWP_UINT32) actual = value->uint32;
+        else if (mapped && IsV4Mapped(value)) actual = V4HostOrder(value->byteArray16->byteArray16 + 12);
+        else return FALSE;
+        if (!prefixed) return wanted == actual;
+        return prefix == 0 || ((wanted ^ actual) & (0xffffffffu << (32 - prefix))) == 0;
     }
-    return family == 6 && value->type == FWP_BYTE_ARRAY16_TYPE && value->byteArray16 != NULL &&
-           RtlCompareMemory(address, value->byteArray16->byteArray16, 16) == 16;
+    if (family == 6 && value->type == FWP_BYTE_ARRAY16_TYPE && value->byteArray16 != NULL) {
+        const UCHAR *actual = value->byteArray16->byteArray16;
+        if (!prefixed) return RtlCompareMemory(address, actual, 16) == 16;
+        if (prefix != 0) {
+            const UINT8 fullBytes = (UINT8)(prefix / 8);
+            const UINT8 remainingBits = (UINT8)(prefix % 8);
+            if (fullBytes && RtlCompareMemory(address, actual, fullBytes) != fullBytes) return FALSE;
+            if (remainingBits) {
+                const UCHAR mask = (UCHAR)(0xffu << (8 - remainingBits));
+                if ((address[fullBytes] & mask) != (actual[fullBytes] & mask)) return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static BOOLEAN MatchesRule(const DREAMAV_WFP_RULE *rule, const ALE_LAYER *layer,
-                           const FWPS_INCOMING_VALUES0 *fixed, const FWPS_INCOMING_METADATA_VALUES0 *meta)
+                           const FWPS_INCOMING_VALUE0 *values, const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                           UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped)
 {
-    const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
-    const FWP_VALUE0 *protocol = &values[layer->Protocol].value;
     const FWP_VALUE0 *localPort = &values[layer->LocalPort].value;
     const FWP_VALUE0 *remotePort = &values[layer->RemotePort].value;
     const FWP_VALUE0 *app = &values[layer->AppId].value;
+    const BOOLEAN panel = (rule->Flags & DREAMAV_WFP_NETWORK_POLICY) != 0;
+    const BOOLEAN useMapped = panel && rule->Family == 4 && mapped;
+    const BOOLEAN prefixed = (rule->Flags & DREAMAV_WFP_PREFIXED) != 0;
+    const UINT8 localPrefix = prefixed ? (UINT8)(rule->Reserved & 0xffu) : 0;
+    const UINT8 remotePrefix = prefixed ? (UINT8)((rule->Reserved >> 8) & 0xffu) : 0;
     if (!(rule->Flags & DREAMAV_WFP_ENABLED) || rule->Direction != layer->Direction ||
-        (rule->Family != 0 && rule->Family != layer->Family) ||
-        (rule->Protocol && rule->Protocol != protocol->uint8) ||
+        (panel && loopback) || (!panel && protocol != 6 && protocol != 17) ||
+        (rule->Family != 0 && rule->Family != layer->Family && !useMapped) ||
+        (rule->Protocol && rule->Protocol != protocol) ||
         (rule->ProcessId && (!(meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ||
                              meta->processId != rule->ProcessId)) ||
         (rule->LocalPort && (localPort->type != FWP_UINT16 || localPort->uint16 != rule->LocalPort)) ||
@@ -235,9 +311,11 @@ static BOOLEAN MatchesRule(const DREAMAV_WFP_RULE *rule, const ALE_LAYER *layer,
         return FALSE;
     }
     if ((rule->Flags & DREAMAV_WFP_LOCAL_ADDRESS) &&
-        !AddressMatches(layer->Family, rule->LocalAddress, &values[layer->LocalAddress].value)) return FALSE;
+        !AddressMatches(rule->Family, rule->LocalAddress, localPrefix, prefixed, useMapped,
+                        &values[layer->LocalAddress].value)) return FALSE;
     if ((rule->Flags & DREAMAV_WFP_REMOTE_ADDRESS) &&
-        !AddressMatches(layer->Family, rule->RemoteAddress, &values[layer->RemoteAddress].value)) return FALSE;
+        !AddressMatches(rule->Family, rule->RemoteAddress, remotePrefix, prefixed, useMapped,
+                        &values[layer->RemoteAddress].value)) return FALSE;
     return rule->AppIdBytes == 0 || (app->type == FWP_BYTE_BLOB_TYPE && app->byteBlob != NULL &&
         app->byteBlob->data != NULL && app->byteBlob->size == rule->AppIdBytes &&
         RtlCompareMemory(app->byteBlob->data, rule->AppId, rule->AppIdBytes) == rule->AppIdBytes);
@@ -269,14 +347,21 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
             break;
         }
     }
-    if (layer != NULL && fixed->valueCount > layer->AppId && fixed->valueCount > layer->RemotePort) {
-        const FWP_VALUE0 *protocol = &fixed->incomingValue[layer->Protocol].value;
-        if (protocol->type == FWP_UINT8 && (protocol->uint8 == 6 || protocol->uint8 == 17)) {
+    if (layer != NULL && fixed->valueCount > layer->Flags && fixed->valueCount > layer->AppId) {
+        const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+        const FWP_VALUE0 *protocol = &values[layer->Protocol].value;
+        const FWP_VALUE0 *flags = &values[layer->Flags].value;
+        const BOOLEAN loopback = flags->type == FWP_UINT32 &&
+                                 (flags->uint32 & FWP_CONDITION_FLAG_IS_LOOPBACK) != 0;
+        const BOOLEAN mapped = layer->Family == 6 && IsV4Mapped(&values[layer->RemoteAddress].value);
+        /* ALE layer identifies original authorization direction; a reauth
+         * packet's direction need not be the same as the connection's. */
+        if (protocol->type == FWP_UINT8) {
             table = ReferenceTable();
             if (table != NULL) {
                 for (i = 0; i < table->Count; ++i) {
                     RULE_ENTRY *entry = &table->Entries[table->Order[i]];
-                    if (MatchesRule(&entry->Rule, layer, fixed, meta)) {
+                    if (MatchesRule(&entry->Rule, layer, values, meta, protocol->uint8, loopback, mapped)) {
                         LARGE_INTEGER now;
                         KeQuerySystemTime(&now);
                         InterlockedIncrement64(&g_Matched);
@@ -328,6 +413,7 @@ static NTSTATUS StartEngine(VOID)
     sublayer.subLayerKey = g_Sublayer;
     sublayer.providerKey = &g_Provider;
     sublayer.displayData.name = L"DreamAV rules";
+    /* Respect the universal sublayer. A DreamAV allow is just CONTINUE. */
     sublayer.weight = 0x8000;
     status = FwpmSubLayerAdd0(g_Engine, &sublayer, NULL);
     if (!NT_SUCCESS(status)) goto abort;
@@ -484,7 +570,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->DriverVersion = DREAMAV_WFP_DRIVER_VERSION;
         version->MaxRules = DREAMAV_WFP_MAX_RULES;
         version->EngineStatus = EngineStatus();
-        version->Flags = NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0;
+        version->Flags = DREAMAV_WFP_CAP_POLICY | (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
     } else if (code == DREAMAV_WFP_GET_VERSION) {
@@ -535,8 +621,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     KeInitializeMutex(&g_UpdateLock, 0);
     ExInitializeRundownProtection(&g_ClassifyRundown);
     ExInitializeRundownProtection(&g_IoRundown);
-    g_Table = ExAllocatePool2(POOL_FLAG_NON_PAGED, FIELD_OFFSET(RULE_TABLE, Entries), WFP_TAG);
+    g_Table = ExAllocatePoolWithTag(NonPagedPoolNx, FIELD_OFFSET(RULE_TABLE, Entries), WFP_TAG);
     if (g_Table == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(g_Table, FIELD_OFFSET(RULE_TABLE, Entries));
     ExInitializeRundownProtection(&g_Table->References);
     driver->MajorFunction[IRP_MJ_CREATE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = Dispatch;

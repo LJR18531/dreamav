@@ -122,13 +122,18 @@ def probe_setup(project_root: Path | str | None = None) -> dict[str, Any]:
         from .network import wfp_client
 
         wfp = wfp_client.driver_status()
+        capabilities = wfp.get("capabilities") if isinstance(wfp.get("capabilities"), dict) else {}
+        capable = bool(capabilities.get("default_deny"))
         components["wfp"] = {
             "installed": bool(wfp.get("loaded")),
-            "ready": bool(wfp.get("ready")),
+            "ready": bool(wfp.get("ready") and capable),
             "loaded": wfp.get("loaded"),
             "version": wfp.get("version"),
             "abi": wfp.get("abi"),
-            "error": str(wfp.get("error") or ""),
+            "capabilities": dict(capabilities),
+            "requires": "1.2.0+ (ABI 2, 默认拒绝)",
+            "error": str(wfp.get("error") or ("" if capable or not wfp.get("ready") else
+                                             "DreamAVWfp 版本过旧，需要 1.2.0 或更高版本")),
         }
     except Exception as exc:  # noqa: BLE001
         components["wfp"] = {"installed": False, "ready": False, "loaded": False,
@@ -161,11 +166,28 @@ def first_run_state(project_root: Path | str | None = None,
     declined = bool(marker.get("declined_at"))
     return {
         "needs_prompt": bool(not status["ready"] and not declined),
+        "guide_completed": bool(marker.get("guide_completed_at") or marker.get("guide_skipped_at")),
+        "guide_skipped": bool(marker.get("guide_skipped_at")),
+        "needs_guide": bool(not (marker.get("guide_completed_at") or marker.get("guide_skipped_at"))),
         "declined": declined,
         "status": status,
         "marker": marker,
         "marker_path": str(marker_path(data_dir)),
     }
+
+
+def complete_guide(data_dir: Path | str | None = None, *, skipped: bool = False) -> dict[str, Any]:
+    """记录首次使用向导已看过/已跳过；之后不再每次启动自动弹出。"""
+    document = load_marker(data_dir)
+    now = int(time.time())
+    if skipped:
+        document.setdefault("guide_skipped_at", now)
+    else:
+        document["guide_completed_at"] = now
+        document["guide_version"] = 2
+        document.pop("guide_skipped_at", None)
+    _write_marker(document, data_dir)
+    return document
 
 
 def _default_runner(command: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:

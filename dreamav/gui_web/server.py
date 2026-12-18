@@ -53,11 +53,40 @@ _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
                  "guard_protected_add", "guard_protected_remove", "backend_set",
                  "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength"}
+_ACCESS_WRITES = {"access_configure", "access_verify_password", "access_verify_windows",
+                  "access_revoke_tokens"}
+_NETWORK_WRITES = {"network_control_apply", "network_control_disable",
+                   "network_control_restore"}
+_ACCESS_PROTECTED = {
+    "guard_start", "guard_stop", "guard_memory_configure",
+    "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
+    "guard_clear_events", "guard_decide",
+    "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
+    "guard_protected_add", "guard_protected_remove", "guard_rule_pack_import",
+    "onboarding_apply", "amsi_start", "amsi_stop", "wesp_start", "wesp_stop",
+    "wesp_set_file_events", "wesp_set_scan_strength", "backend_set", "etw_start", "etw_stop",
+    "r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root", "r0_file_stop",
+    "r0_protect_self", "r0_protect_system_processes", "r0_self_protection_set",
+    "wfp_block", "wfp_unblock", "wfp_clear",
+    "network_control_apply", "network_control_disable", "network_control_restore",
+    "quarantine_add", "quarantine_restore", "quarantine_delete",
+    "trust_add", "trust_add_file", "trust_remove",
+    "exclusions_add", "exclusions_remove", "url_import_text", "url_clear", "url_feeds_update",
+    "startup_disable", "startup_enable", "schedule_add", "schedule_remove",
+    "schedule_toggle", "schedule_run_now", "clear_log",
+    "shell_menu_enable", "shell_menu_disable", "network_terminate",
+    "mcp_save_config", "mcp_start", "mcp_stop", "mcp_ai", "mcp_ai_cancel",
+}
 _SESSION_HEADER = "X-DreamAV-R0-Session"
+_ACCESS_HEADER = "X-DreamAV-Auth"
 
 # 只允许这些方法被 HTTP 调用，避免把整个对象暴露出去
 _ALLOWED = {
     "get_status", "list_drives", "quick_targets", "pick_folders",
+    "access_status", "access_configure", "access_verify_password", "access_verify_windows",
+    "access_revoke_tokens",
+    "network_control_status", "network_control_preview", "network_control_apply",
+    "network_control_disable", "network_control_restore", "network_control_pick_program",
     "scan_presets", "list_dirs", "scan_categories", "resolve_scan_category",
     "start_scan", "stop_scan", "poll_events", "scan_running", "scan_set_show_clean",
     "timeline_events", "timeline_sessions", "timeline_tree", "timeline_clear", "timeline_prune",
@@ -67,7 +96,7 @@ _ALLOWED = {
     "mcp_ai", "mcp_ai_poll", "mcp_ai_cancel",
     "deep_capabilities", "deep_start", "deep_poll",
     "guard_start", "guard_stop", "guard_memory_configure", "guard_status", "guard_events", "guard_clear_events",
-    "onboarding_status", "onboarding_apply", "onboarding_decline",
+    "onboarding_status", "onboarding_apply", "onboarding_decline", "onboarding_guide_complete",
     "amsi_start", "amsi_stop", "amsi_status",
     "guard_decoys", "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
     *_R0_READS, *_R0_WRITES,
@@ -135,7 +164,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": f"未知接口: {name}"})
             return
         is_r0 = name in _R0_WRITES or name in _R0_READS
-        writes_policy = name in _R0_WRITES or name in _GUARD_WRITES
+        writes_policy = (name in _R0_WRITES or name in _GUARD_WRITES
+                         or name in _ACCESS_WRITES or name in _NETWORK_WRITES)
         protected = is_r0 or writes_policy
         if protected and self.headers.get_all("Host") != [self.r0_authority]:
             self._json(403, {"ok": False, "error": "防护接口仅接受本地服务地址"})
@@ -143,6 +173,18 @@ class _Handler(BaseHTTPRequestHandler):
         if writes_policy and not self._authorized_write():
             self._json(403, {"ok": False, "error": "本地会话无效，请从 DreamAV 重新打开界面"})
             return
+        if name in _ACCESS_WRITES or name in _NETWORK_WRITES or name in _ACCESS_PROTECTED:
+            # 首次设置访问保护（尚未启用）不需要旧密码；启用后修改方式、关闭保护、
+            # 停止防护、改网络控制、装驱动、删隔离/信任等都必须先通过访问验证。
+            required = name in _ACCESS_PROTECTED or self.api.access_is_enabled()
+            if name in ("access_verify_password", "access_verify_windows"):
+                required = False
+            if name == "access_configure" and not self.api.access_is_enabled():
+                required = False
+            if required and not self._authorized_access():
+                self._json(403, {"ok": False, "needs_auth": True,
+                                 "error": "此操作需要先验证访问密码"})
+                return
         try:
             length = int(self.headers.get("Content-Length") or 0)
             limit = 4096 if is_r0 else 64 * 1024
@@ -178,6 +220,17 @@ class _Handler(BaseHTTPRequestHandler):
         values = self.headers.get_all(_SESSION_HEADER, [])
         return len(values) == 1 and values[0].isascii() and hmac.compare_digest(
             values[0], self.r0_session)
+
+    def _authorized_access(self) -> bool:
+        if not self.api.access_is_enabled():
+            return True
+        values = self.headers.get_all(_ACCESS_HEADER, [])
+        if len(values) != 1:
+            return False
+        try:
+            return bool(self.api.access_verify_token(values[0]))
+        except Exception:
+            return False
 
     # ------------------------------------------------------------ helpers
     def _json(self, status: int, payload) -> None:
@@ -310,6 +363,17 @@ class ApiServer:
             self.api.start_removable_watcher()
         except Exception as exc:  # noqa: BLE001 - 盘符轮询失败不影响界面
             log.warning("可移动盘监测启动失败: %s", exc)
+        try:
+            # 上次进程异常退出或系统重启后，WFP 的易失规则表可能为空。
+            # 状态文件仍为 active 时按已保存策略重新下发；规则已一致则不做修改。
+            reconcile = getattr(getattr(self.api, "_network_control", None), "reconcile", None)
+            if callable(reconcile):
+                restored = reconcile()
+                if isinstance(restored, dict) and not restored.get("ok", True):
+                    log.warning("网络控制 WFP 规则启动恢复未完成: %s",
+                                restored.get("error") or restored.get("warnings"))
+        except Exception as exc:  # noqa: BLE001 - 恢复失败不影响界面启动，状态面板会显示降级
+            log.warning("网络控制 WFP 规则启动恢复异常: %s", exc)
         try:
             from ..config import load_config
 

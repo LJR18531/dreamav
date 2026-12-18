@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from . import wfp_client as wfp
+from .wfp_policy import split_owned
 
 
 def _rules_file(path: Path) -> list[bytes]:
@@ -17,7 +18,10 @@ def _rules_file(path: Path) -> list[bytes]:
         raise ValueError("Rules must be an array of JSON objects.")
     if len(values) > wfp.MAX_RULES:
         raise ValueError(f"At most {wfp.MAX_RULES} rules are allowed.")
-    return [wfp.pack_rule(**rule) for rule in values]
+    rows = [wfp.pack_rule(**rule) for rule in values]
+    if any(wfp.NETWORK_ID_START <= wfp.RULE.unpack(row)[1] < wfp.NETWORK_ID_LIMIT for row in rows):
+        raise ValueError("Network control rule IDs are reserved; use network-control to manage them.")
+    return rows
 
 
 def _require_ready(client: wfp.WfpClient) -> dict:
@@ -101,8 +105,8 @@ def register(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="wfp_command", required=True)
     commands.add_parser("status")
     commands.add_parser("stats")
-    commands.add_parser("clear", help="Clear the current callout policy.")
-    load = commands.add_parser("set-rules", help="Atomically replace the policy from a JSON file.")
+    commands.add_parser("clear", help="Clear non-panel callout rules.")
+    load = commands.add_parser("set-rules", help="Replace non-panel callout rules from a JSON file.")
     load.add_argument("path", type=Path)
     stress = commands.add_parser("stress", help="Replace an empty policy during loopback TCP traffic.")
     stress.add_argument("--isolated-vm", action="store_true", required=True)
@@ -127,12 +131,16 @@ def run(args: argparse.Namespace) -> int:
             else:
                 if rows is not None:
                     _require_ready(client)
-                generation = client.stats()["generation"]
-                if rows is None:
-                    client.clear_rules(generation)
-                else:
-                    client.set_rules(rows, generation)
-                result = {"generation": generation + 1, "rule_count": len(rows or ())}
+                generation, existing = client.rules()
+                owned, retained = split_owned(existing)
+                # Replacing diagnostics retains only panel-owned rows; clear removes
+                # diagnostics and leaves the panel policy untouched.
+                merged = [*rows, *owned] if rows is not None else owned
+                if merged != existing:
+                    client.set_rules(merged, generation)
+                    generation += 1
+                result = {"generation": generation, "rule_count": len(merged),
+                          "preserved_network_control": len(owned)}
     except (OSError, ValueError, TypeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

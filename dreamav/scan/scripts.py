@@ -191,6 +191,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.36, "download", "primary",
         "Shell 脚本用 wget/curl 下载远程载荷并 chmod/管道执行（Linux dropper）",
     ),
+    "shell_masscan_bruteforce": _SignalDef(
+        0.42, "recon", "primary",
+        "Shell 脚本用 masscan 批量扫描网段并衔接 banner 抓取/brute 暴力破解",
+    ),
     # ---- 下载链 ----
     "certutil_download": _SignalDef(
         0.24, "download", "primary",
@@ -1553,6 +1557,12 @@ def _collect_shell(ctx: _Ctx) -> list[dict[str, Any]]:
             low,
         ):
             hits.append(_signal("shell_remote_pipe"))
+    if ("masscan" in low and re.search(
+            r"masscan\b[^\n]*(?:--range|--ports|--max-rate)|\./masscan\b", low)
+            and re.search(r"\b(?:brute(?:-?force)?|banner|hydra|medusa|patator|sshpass|found\.ssh)\b",
+                          low)
+            and re.search(r"\b(?:ssh|22|banner|brute|found\.ssh)\b", low)):
+        hits.append(_signal("shell_masscan_bruteforce"))
     return hits
 
 

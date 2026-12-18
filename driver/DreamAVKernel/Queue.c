@@ -1,5 +1,9 @@
 ﻿/* Bounded, non-blocking event queue used by registry and process callbacks. */
-#include "Driver.h"
+#include "Driver.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
+
 
 typedef struct _DREAMAV_EVENT_ENTRY {
     LIST_ENTRY List;
@@ -39,7 +43,7 @@ VOID DreamAVQueueEvent(_In_ ULONG Type, _In_ ULONG Action, _In_ ULONG ProcessId,
     PDREAMAV_EVENT_ENTRY entry;
     KIRQL oldIrql;
 
-    entry = (PDREAMAV_EVENT_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*entry), DREAMAV_TAG);
+    entry = (PDREAMAV_EVENT_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
     if (entry == NULL) {
         InterlockedIncrement(&g_DroppedEvents);
         return;

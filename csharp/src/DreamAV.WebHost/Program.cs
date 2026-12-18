@@ -48,11 +48,12 @@ internal static class Program
             ? parsed
             : new Uri("http://127.0.0.1:18083/");
         _baseUrl = url;
+        AccessGate.Configure(url);
 
         var dark = HostTheme.IsDark;
         var form = new Form
         {
-            Text = "DreamAV · 机器学习杀毒引擎",
+            Text = "DreamAV",
             Width = 1360,
             Height = 880,
             MinimumSize = new Size(1100, 700),
@@ -99,9 +100,9 @@ internal static class Program
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
+                SecurePrompt.Message(
                     $"WebView2 初始化失败：{ex.Message}\n\n请确认已安装 Microsoft Edge WebView2 运行时。",
-                    "DreamAV", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    "DreamAV", warning: true);
                 form.Close();
             }
         };

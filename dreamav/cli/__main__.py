@@ -1011,12 +1011,16 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"], help="日志级别")
     sub = parser.add_subparsers(dest="command", required=True)
     from ..guard.driver_cli import register as register_guard_driver
+    from ..access_cli import register as register_access_control
     from ..network.app_monitor import register as register_capture_analysis
+    from ..network.control_cli import register as register_network_control
     from ..network.wfp_cli import register as register_wfp_driver
 
     register_wfp_driver(sub.add_parser("wfp-driver", help="WFP 内核网络策略与统计"))
     register_guard_driver(sub.add_parser("guard-driver", help="Guard 内核状态、策略与文件事务"))
     register_capture_analysis(sub.add_parser("net-analyze", help="离线分析抓包内的 HTTP、DNS 和 TLS"))
+    register_network_control(sub.add_parser("network-control", help="网络控制：按程序/单向/白名单/断网"))
+    register_access_control(sub.add_parser("access", help="访问密码与 Windows 安全桌面验证"))
 
     if not getattr(sys, "frozen", False):
         from .etf_backtest import register as register_etf_backtest

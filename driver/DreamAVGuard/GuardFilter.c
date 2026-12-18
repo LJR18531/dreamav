@@ -1,6 +1,10 @@
 #include <ntifs.h>
 #include <fltkernel.h>
 #include "GuardPolicy.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
+
 
 #define GUARD_PATH_CHARS 1024u
 
@@ -208,8 +212,9 @@ static NTSTATUS FLTAPI Connect(PFLT_PORT ClientPort, PVOID ServerCookie, PVOID C
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(ContextBytes);
     *Cookie = NULL;
-    connection = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*connection), 'uAvD');
+    connection = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*connection), 'uAvD');
     if (connection == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(connection, sizeof(*connection));
     connection->Port = ClientPort;
     connection->Control = ServerCookie == &g_ControlPort;
     Lock();
@@ -269,8 +274,9 @@ static NTSTATUS FLTAPI Message(PVOID Cookie, PVOID Input, ULONG InputBytes,
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     *Written = 0;
     if (Input == NULL || InputBytes != sizeof(*control)) return STATUS_INVALID_PARAMETER;
-    control = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*control), 'uAvD');
+    control = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*control), 'uAvD');
     if (control == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(control, sizeof(*control));
     __try { RtlCopyMemory(control, Input, sizeof(*control)); }
     __except (MessageExceptionFilter(GetExceptionCode())) { status = GetExceptionCode(); goto done; }
     if (control->Size != sizeof(*control) || control->Version != GUARD_POLICY_VERSION) {

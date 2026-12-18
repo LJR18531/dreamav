@@ -37,9 +37,7 @@ internal static class TrayIcon
         var exitItem = new ToolStripMenuItem("退出 DreamAV");
         exitItem.Click += (_, _) =>
         {
-            if (!SecurePrompt.Confirm("退出 DreamAV",
-                    "退出后主动防御、后台监控和托盘图标都会停止。确认退出？",
-                    "退出", true))
+            if (!AccessGate.AuthorizeExit())
             {
                 return;
             }

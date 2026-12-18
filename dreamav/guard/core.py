@@ -290,7 +290,7 @@ class Guard:
         # 不是官方 PPL/ELAM，不能保护其他进程。
         self.self_ppl = bool(cfg.get("self_ppl", True))
         self._self_ppl_status: dict[str, Any] = {
-            "requested": bool(self.self_ppl), "applied": False, "error": ""}
+            "requested": bool(self.self_ppl), "supported": True, "applied": False, "error": ""}
         # R0 自保护/策略状态复核：被外部清除或改回 monitor 时自动重新施加，
         # 防止“启动时生一次效，之后被人关掉”的失效窗口。
         try:
@@ -678,7 +678,7 @@ class Guard:
                     self._r0_client.clear_keys()
                 except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
                     self._note_error("R0 注册表策略", f"{type(exc).__name__}: {exc}")
-            if self.self_ppl:
+            if self.self_ppl and self._self_ppl_status.get("supported") is not False:
                 try:
                     self._r0_client.set_self_protection(False)
                 except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
@@ -1012,14 +1012,50 @@ class Guard:
         except (TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _self_ppl_driver_support(client: Any) -> tuple[bool, str]:
+        """0.13.15 起驱动不再修改 EPROCESS 私有字段，self-PPL 能力应停用。"""
+        version = getattr(client, "version", None)
+        if callable(version):
+            try:
+                info = version()
+            except Exception:  # noqa: BLE001 - 读版本失败时由 IOCTL 返回码判断
+                info = None
+            if isinstance(info, dict) and "self_protection" in info and not info["self_protection"]:
+                return False, (
+                    "当前内核驱动不再提供 self-PPL（0.13.15 已移除对 EPROCESS "
+                    "私有字段的修改，避免 Win10 各版本偏移差异与 PatchGuard 风险）")
+        return True, ""
+
     def _start_self_ppl(self, client: Any, *, reapply: bool = False) -> None:
         """对当前 Guard 进程启用 self-only PPL-like 自保护并查询真实 applied。"""
+        supported, reason = self._self_ppl_driver_support(client)
+        if not supported:
+            self._self_ppl_status = {
+                "requested": True, "supported": False, "enabled": False,
+                "applied": False, "status": {}, "error": reason,
+            }
+            if not reapply:
+                self._startup_warnings.append(f"self-PPL 未启用：{reason}")
+            return
         try:
             enabled = client.set_self_protection(True)
+            if int(enabled.get("ntstatus") or 0) == 0xC00000BB:
+                reason = (
+                    "内核驱动返回 STATUS_NOT_SUPPORTED：0.13.15 已移除对 EPROCESS "
+                    "私有字段的修改，self-PPL 不再可用")
+                self._self_ppl_status = {
+                    "requested": True, "supported": False, "enabled": False,
+                    "applied": False, "status": {}, "error": reason,
+                }
+                if not reapply:
+                    self._startup_warnings.append(f"self-PPL 未启用：{reason}")
+                return
             state = client.self_protection_status()
             applied = self._self_ppl_state_ok(state)
             self._self_ppl_status = {
-                "requested": True, "enabled": bool(enabled.get("ok")),
+                "requested": True, "supported": True,
+                "enabled": bool(enabled.get("ok")),
                 "applied": applied, "status": state,
                 "error": "" if applied else (
                     "驱动未报告 applied" if not state.get("applied")
@@ -1042,7 +1078,8 @@ class Guard:
                 if not reapply:
                     self._startup_warnings.append(message)
         except Exception as exc:  # noqa: BLE001 - 旧驱动/无权限只报告
-            self._self_ppl_status = {"requested": True, "applied": False, "error":
+            self._self_ppl_status = {"requested": True, "supported": True,
+                                     "applied": False, "error":
                                      f"{type(exc).__name__}: {exc}"}
             if not reapply:
                 self._startup_warnings.append(
@@ -1051,6 +1088,7 @@ class Guard:
     def self_ppl_status(self) -> dict[str, Any]:
         status = dict(self._self_ppl_status)
         status["enabled"] = bool(self.self_ppl)
+        status["supported"] = bool(status.get("supported", True))
         status["active"] = bool(self.self_ppl and status.get("applied"))
         status.setdefault("error", "")
         return status
@@ -1086,7 +1124,9 @@ class Guard:
         seen: dict[str, bool] = {}
 
         # 1) self-only PPL-like：被外部恢复保护字节后重新施加，并验证真实字节。
-        if self.self_ppl and callable(getattr(client, "self_protection_status", None)):
+        #    0.13.15+ 驱动已移除该私有字段补丁，状态为 supported=False 时不再重试。
+        if (self.self_ppl and self._self_ppl_status.get("supported") is not False
+                and callable(getattr(client, "self_protection_status", None))):
             seen["self_ppl"] = True
             try:
                 state = client.self_protection_status()
@@ -3845,9 +3885,17 @@ class Guard:
                 stamp for stamp in self._threat_alert_times if now - stamp < 60.0]
             if len(self._threat_alert_times) >= 60:
                 self._threat_suppressed += 1
-                return
-            self._threat_alert_times.append(now)
-            self._counts["threat_events"] += 1
+                suppressed = self._threat_suppressed
+            else:
+                suppressed = 0
+                self._threat_alert_times.append(now)
+                self._counts["threat_events"] += 1
+        if suppressed:
+            if suppressed == 1 or suppressed % 25 == 0:
+                self._emit("threat", "overflow", "", "info",
+                           detail=f"本次运行累计限流 {suppressed} 条 ETW-TI 单项事件",
+                           source="etw-ti", suppressed_total=suppressed)
+            return
         caller = hit.get("calling_process") or f"PID {calling_pid}"
         target = hit.get("target_process") or f"PID {target_pid}"
         detail = (f"ETW-TI：{hit.get('note') or operation}；"
@@ -3857,6 +3905,11 @@ class Guard:
             score=float(hit.get("score") or 0.0), detail=detail,
             pid=calling_pid, target_pid=target_pid, operation=operation,
             event_id=str(hit.get("event_id") or ""), source="etw-ti",
+            calling_process=str(hit.get("calling_process") or ""),
+            target_process=str(hit.get("target_process") or ""),
+            calling_create_time=str(hit.get("calling_create_time") or ""),
+            target_create_time=str(hit.get("target_create_time") or ""),
+            confidence="observed-operation",
         )
 
     @staticmethod
@@ -3905,9 +3958,34 @@ class Guard:
             detail=hit.detail, pid=hit.caller_pid, target_pid=hit.target_pid,
             technique=hit.technique, correlation=hit.rule_id,
             source="correlator", steps=list(hit.steps),
+            calling_process=hit.caller_name, target_process=hit.target_name,
+            calling_create_time=hit.caller_create_time,
+            target_create_time=hit.target_create_time,
         )
+        if hit.rule_id.startswith(("corr.injection", "corr.lsass", "corr.thread", "corr.apc", "corr.ti_")):
+            if hit.rule_id != "corr.injection_chain":
+                return
+            if not self._correlation_identity_matches(hit):
+                self._emit("threat", "cancelled", "", "info",
+                           detail="无法核对注入关联的源进程与目标进程身份，未自动处置",
+                           pid=hit.caller_pid, target_pid=hit.target_pid,
+                           correlation=hit.rule_id, source="correlator")
+                return
         self._maybe_r0_block(hit)
         self._act_on_correlation(hit)
+
+    def _correlation_identity_matches(self, hit: CorrelationHit) -> bool:
+        if psutil is None or not hit.caller_pid or not hit.target_pid:
+            return False
+        try:
+            for pid, stamp in ((hit.caller_pid, hit.caller_create_time),
+                               (hit.target_pid, hit.target_create_time)):
+                expected = self._parse_ti_time(stamp)
+                if expected is None or abs(psutil.Process(pid).create_time() - expected) > 0.001:
+                    return False
+            return True
+        except Exception:  # 进程已退出或无法读取身份
+            return False
 
     def _maybe_r0_block(self, hit: CorrelationHit) -> None:
         """高置信判定 + 不可信调用方 → 交给 R0 阻止后续启动（与处置开关无关）。"""
@@ -3921,7 +3999,8 @@ class Guard:
             return
         if self._allow_target(exe):
             return
-        if evaluate_caller(exe).may_dispose:
+        if evaluate_caller(exe).may_dispose and (
+                hit.rule_id != "corr.injection_chain" or self._correlation_identity_matches(hit)):
             self._r0_block_image(exe)
 
     def _act_on_correlation(self, hit: CorrelationHit) -> None:
@@ -3937,6 +4016,13 @@ class Guard:
         try:
             process = psutil.Process(int(hit.caller_pid))
             exe = process.exe()
+            expected_time = self._parse_ti_time(hit.caller_create_time)
+            if expected_time is not None and abs(process.create_time() - expected_time) > 2.0:
+                self._emit("threat", "cancelled", exe, hit.severity,
+                           detail="调用方 PID 已复用，跳过过期的注入关联处置",
+                           pid=hit.caller_pid, correlation=hit.rule_id,
+                           source="correlator", silent=True)
+                return
         except Exception:  # noqa: BLE001
             return
         if self._allow_target(exe):
@@ -3948,6 +4034,8 @@ class Guard:
                 detail=f"{hit.label}：调用方为{trust.label}（{trust.reason}），未自动处置",
                 pid=hit.caller_pid, correlation=hit.rule_id, trust=trust.level,
                 trust_reason=trust.reason, signature=trust.signature, silent=True)
+            return
+        if hit.rule_id == "corr.injection_chain" and not self._correlation_identity_matches(hit):
             return
         try:
             if self.behavior_action == "suspend":
@@ -4226,7 +4314,14 @@ class Guard:
             return False
         action = rule.action
         label = "挂起进程" if action == "suspend" else "终止进程"
-        key = hashlib.sha256(f"process-rule|{rule.id}|{pid}|{exe}".encode(
+        try:
+            original_process = psutil.Process(int(pid))
+            create_time = original_process.create_time()
+            if os.path.normcase(original_process.exe()) != os.path.normcase(exe):
+                return False
+        except Exception:
+            return False
+        key = hashlib.sha256(f"process-rule|{rule.id}|{pid}|{create_time}|{exe}".encode(
             "utf-8", "replace")).hexdigest()
         generation = self.rules.snapshot[0]
 
@@ -4248,6 +4343,11 @@ class Guard:
                     return
                 try:
                     process = psutil.Process(int(pid))
+                    if process.create_time() != create_time or not process.is_running():
+                        self._emit("process", "cancelled", exe, "info",
+                                   detail="原进程已退出或 PID 已复用，未执行询问决定",
+                                   pid=pid, name=name, rule=rule.id, layer="prompt")
+                        return
                     if decision == "suspend":
                         process.suspend()
                     else:

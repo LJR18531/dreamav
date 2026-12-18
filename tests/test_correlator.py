@@ -109,3 +109,17 @@ def test_dedupe_suppresses_repeated_chain() -> None:
     assert correlator.observe_ti(_ti("remote_write")) is True
     assert len(hits) == first
     assert correlator.status()["suppressed"] >= 1
+
+
+def test_injection_evidence_does_not_cross_target_or_pid_instance() -> None:
+    hits: list[object] = []
+    correlator = BehaviorCorrelator(hits.append)
+    alloc = _ti("remote_alloc", calling_create_time="100", target_create_time="200")
+    assert correlator.observe_ti(alloc) is False
+    assert correlator.observe_ti(_ti("remote_write", calling_create_time="100",
+                                     target_create_time="201")) is False
+    assert hits == []
+    # A recycled caller PID with a different creation time starts a new session.
+    assert correlator.observe_ti(_ti("remote_write", calling_create_time="101",
+                                     target_create_time="200")) is False
+    assert hits == []

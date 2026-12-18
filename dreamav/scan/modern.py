@@ -987,10 +987,58 @@ _PROTECTED_SYSTEM_NAMES = {
 }
 
 
+_HASH_STEM_RE = re.compile(
+    r"^(?:[0-9a-f]{16,64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+)
+_TEMP_STEM_RE = re.compile(r"^(?:tmp|temp|download|dl|unknown|未确认|新建)[-_0-9a-z]*$")
+# 隔离区/查杀记录的常见命名：q_<hash>、quarantine-<id>、<hash>_<时间戳>、{GUID}
+_QUARANTINE_STEM_RE = re.compile(
+    r"^(?:q|quar|quarantine|av|virus|infected|malware|bad)[-_][0-9a-z_-]{6,}$"
+    r"|^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$"
+    r"|^[0-9a-f]{12,64}[-_]\d{6,}$"
+)
+_SYSTEM_DIR_HINTS = (
+    "/windows/system32/", "/windows/syswow64/", "/windows/winsxs/", "/windows/servicing/",
+)
+
+
+def _looks_like_opaque_filename(path: str) -> bool:
+    """文件名是哈希/UUID/下载临时名 → 不能据此认定「伪装系统组件」。
+
+    平台侧的重命名（SHA256 命名、隔离区、浏览器下载临时名）会让正常系统组件出现
+    「版本信息与文件名不一致」——这是命名环境造成的，不是恶意特征。
+    """
+    stem = Path(str(path or "").replace("\\", "/")).stem.lower().strip()
+    if not stem:
+        return False
+    stem = re.sub(r"\s*\(\d+\)$", "", stem)  # "download (1)" 这类重复下载名
+    if _HASH_STEM_RE.match(stem) or _TEMP_STEM_RE.match(stem) or _QUARANTINE_STEM_RE.match(stem):
+        return True
+    # 形如 "<sha256> (1)" 的重复下载名
+    return bool(re.match(r"^(?:[0-9a-f]{12,64})(?:[ _-]?\(?\d+\)?)?$", stem))
+
+
+def _in_system_directory(path: str) -> bool:
+    low = str(path or "").replace("\\", "/").lower()
+    return any(h in low for h in _SYSTEM_DIR_HINTS)
+
+
+def _masquerade_exempt(filename: str, sig_status: str) -> bool:
+    """系统目录**只在有效签名时**才豁免「伪装系统组件」判定。
+
+    仅凭路径在 System32 不豁免：恶意软件也能把文件放进/伪装到系统目录。
+    """
+    return _in_system_directory(filename) and str(sig_status) == "ok"
+
+
 def _system_component_masquerade(
     filename: str, version_info: dict[str, str]
 ) -> tuple[bool, str | None]:
-    """未签名文件自称是 Windows 系统组件、实际文件名却不同 → 伪装。"""
+    """未签名文件自称是 Windows 系统组件、实际文件名却不同 → 伪装（弱证据）。
+
+    文件名不参与硬判定：位于系统目录的文件、以及文件名为哈希/UUID/临时下载名的
+    文件（被平台重命名、隔离、下载中）一律不算伪装。
+    """
     original = ""
     for key in ("OriginalFilename", "OriginalFileName"):
         if version_info.get(key):
@@ -1002,7 +1050,12 @@ def _system_component_masquerade(
     if declared not in _PROTECTED_SYSTEM_NAMES:
         return False, None
     actual = Path(filename).name.lower()
-    return actual != declared, original
+    if actual == declared:
+        return False, None
+    if _looks_like_opaque_filename(filename):
+        return False, None
+    # 系统目录不单独豁免（恶意也能放进 System32）；analyze() 里仅「系统目录 + 有效签名」才豁免。
+    return True, original
 
 
 def _normalize_company(value: str) -> str:
@@ -1411,6 +1464,9 @@ def _original_filename_mismatch(filename: str, version_info: dict[str, str]) -> 
             break
     if not original or not filename:
         return False, None
+    # 平台/隔离区重命名（哈希、UUID、下载临时名）不算「改名伪装」
+    if _looks_like_opaque_filename(filename):
+        return False, original
     actual_stem = Path(filename).stem.lower()
     original_stem = Path(original).stem.lower()
     if not actual_stem or not original_stem:
@@ -1474,7 +1530,12 @@ def analyze(
     strong_scored = [c for c in scored_mismatched if c.strength == "strong"]
     sys_masq, sys_declared = _system_component_masquerade(filename, version_info)
     signed_by_microsoft = sig.has_signer and _brand_signer_matches("Microsoft", _signer_text(sig))
-    sys_masq_scored = bool(sys_masq) and not signed_by_microsoft and sig.status != "mismatch"
+    sys_masq_scored = (
+        bool(sys_masq)
+        and not signed_by_microsoft
+        and sig.status != "mismatch"
+        and not _masquerade_exempt(filename, sig.status)
+    )
     mutated_ms = _mutated_microsoft_company(version_info)
     mutated_ms_scored = bool(mutated_ms) and not signed_by_microsoft and sig.status != "mismatch"
     brand["scored_brands"] = sorted({c.brand for c in scored_mismatched})
@@ -1573,12 +1634,14 @@ def analyze(
                 components["installer_context"] = 0.05
 
     # ---- 2.5) 伪装 Windows 系统组件（未签名 + 实际文件名不是自称的系统组件） ----
+    # 弱证据：单条「版本信息与文件名不一致」最多把现代层推到可疑（<0.75），
+    # 不能独立判恶意；需与占位符版本信息/伪造公司名/品牌仿冒等其它分项叠加。
     if sys_masq_scored:
-        add = 0.80 if sig.status in ("unsigned", "unparsable") else 0.55
+        add = 0.45 if sig.status in ("unsigned", "unparsable") else 0.30
         score += add
         components["system_component_masquerade"] = add
         reasons.append(
-            f"伪装系统组件：版本信息自称 {sys_declared}（Windows 受保护组件名），"
+            f"伪装系统组件（弱证据）：版本信息自称 {sys_declared}（Windows 受保护组件名），"
             f"实际文件名为 {Path(filename).name if filename else '未知'}"
             + ("，且没有任何有效嵌入签名" if sig.status in ("unsigned", "unparsable") else "")
         )

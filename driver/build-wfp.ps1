@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 [CmdletBinding()]
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
@@ -103,8 +103,9 @@ $evidence = Join-Path $root "evidence\$Configuration\$Driver"
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 foreach ($report in $reports) { Copy-Item -LiteralPath $report.FullName -Destination $evidence -Force }
 $limits = if ($Driver -eq 'DreamAVWfp') {
-    @('ALE TCP/UDP authorization, not packet inspection', 'Existing flows are not forcibly reauthorized',
-      'Volatile policy; filters are not restored after BFE restart')
+    @('Panel default deny and CIDR at four IPv4/IPv6 ALE authorization layers, not packet inspection',
+      'Existing flows are not forcibly reauthorized',
+      'Volatile table; no boot-time enforcement and filters are not restored after BFE restart')
 } else {
     @('Dedicated local NTFS directory and registry subtree only', 'Path-only process selection',
       'Content rollback for explicit broker operations; not a general backup filter',

@@ -33,6 +33,9 @@ class FakeProcess:
     def exe(self) -> str:
         return self._exe
 
+    def create_time(self) -> float:
+        return 100.0
+
     def terminate(self) -> None:
         pass
 
@@ -40,11 +43,13 @@ class FakeProcess:
         pass
 
 
-def _hit(caller_pid: int = 4242) -> CorrelationHit:
+def _hit(caller_pid: int = 4242, *, rule_id: str = "corr.injection_chain",
+         caller_time: str = "1970-01-01T00:01:40Z") -> CorrelationHit:
     return CorrelationHit(
-        rule_id="corr.injection_stage", label="跨进程注入准备", severity="high",
-        score=86.0, technique="T1055", detail="远程分配后写入",
-        caller_pid=caller_pid, target_pid=1234, steps=("alloc", "write"),
+        rule_id=rule_id, label="跨进程注入执行链", severity="critical",
+        score=94.0, technique="T1055", detail="写入与执行信号关联",
+        caller_pid=caller_pid, target_pid=1234, steps=("write", "apc"),
+        caller_create_time=caller_time, target_create_time="1970-01-01T00:01:40Z",
     )
 
 
@@ -60,6 +65,10 @@ def test_correlation_blocks_untrusted_caller_via_r0(tmp_path, monkeypatch) -> No
     guard = Guard({"mode": "protect", "r0_block": True}, data_dir=tmp_path)
     guard._r0_client = fake_r0
     try:
+        guard._on_correlation(_hit(rule_id="corr.injection_stage"))
+        guard._on_correlation(_hit(caller_time="1970-01-01T00:01:39Z"))
+        guard._on_correlation(_hit(caller_time=""))
+        assert fake_r0.added == []
         guard._on_correlation(_hit())
         assert fake_r0.added == [exe]
         assert guard.status()["r0_block"]["count"] == 1

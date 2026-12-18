@@ -51,6 +51,7 @@ def fuse(
     vision_score: float | None = None,
     vision_weight: float = 0.0,
     escalation_min_tree: float = 0.3,
+    disagreement_lift: bool = True,
 ) -> FusionOutcome:
     """融合各引擎的 0-1 分数，返回最终分数与说明。
 
@@ -101,11 +102,18 @@ def fuse(
         top = max(scores.values())
         # 树模型明确判清白（<0.3）时，不接受其他引擎把它抬到"可疑"：
         # 实测合法系统/第三方 DLL 会被 CNN 打到 0.99，这种抬分是纯误报。
-        if top >= 0.9 and (tree_value is None or tree_value >= escalation_min_tree):
+        if disagreement_lift and top >= 0.9 and (tree_value is None or tree_value >= escalation_min_tree):
             final = max(blended, 0.5 * top + 0.5 * blended)
             note = (
                 f"引擎分歧 {disagreement:.2f}"
                 f"（tree={scores.get('tree')}, cnn={scores.get('cnn')}），建议人工复核"
+            )
+        elif top >= 0.9 and (tree_value is None or tree_value >= escalation_min_tree):
+            # disagreement_lift=False（默认）：树高/CNN 低是安装器、带壳正常软件的常见形态，
+            # 分歧大时不得单独抬到恶意；保持加权分并提示人工复核。
+            note = (
+                f"引擎分歧 {disagreement:.2f}"
+                f"（tree={scores.get('tree')}, cnn={scores.get('cnn')}），分歧抬分已关闭，按加权处理，建议人工复核"
             )
         elif top >= 0.9:
             note = (

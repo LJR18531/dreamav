@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Drawing;
 using System.Media;
 using System.Text.Json;
@@ -14,6 +15,8 @@ namespace DreamAV.WebHost;
 /// </summary>
 internal static class AlertWindows
 {
+    private const string IconWarning = "\uE7BA";
+
     private static ToastForm? _toast;
     private static UrgentForm? _urgent;
     private static bool _dark = HostTheme.IsDark;
@@ -74,48 +77,92 @@ internal static class AlertWindows
         }
     }
 
+    private static bool IsDangerAction(string action)
+    {
+        var name = (action ?? string.Empty).ToLowerInvariant();
+        return name.Contains("block") || name.Contains("quarantine") || name.Contains("deny") ||
+               name.Contains("kill") || name.Contains("terminate") || name.Contains("delete") ||
+               name.Contains("remove") || name.Contains("disable");
+    }
+
     private static void ShowToast(Form owner, string title, string message)
     {
         _toast?.Close();
-        var toast = new ToastForm();
-        toast.BackColor = _dark ? Color.FromArgb(21, 29, 41) : Color.White;
-        var titleFont = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        var c = new PromptColors(_dark);
+        var toast = new ToastForm { BackColor = c.Surface, BorderColor = c.Line };
+        var kickerFont = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold);
+        var titleFont = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         var bodyFont = new Font("Microsoft YaHei UI", 9F);
-        const int width = 400;
-        const int textWidth = 316;
+        const int width = 416;
+        const int textLeft = 62;
+        const int textWidth = width - textLeft - 42;
         var titleSize = TextRenderer.MeasureText(title, titleFont, new Size(textWidth, 0),
             TextFormatFlags.WordBreak);
         var body = Trim(message, 220);
         var bodySize = TextRenderer.MeasureText(body, bodyFont, new Size(textWidth, 0),
             TextFormatFlags.WordBreak);
         var bodyHeight = Math.Min(bodySize.Height, 96);
-        var height = 20 + titleSize.Height + 6 + bodyHeight + 16;
+        var height = Math.Max(80, 28 + titleSize.Height + 3 + bodyHeight + 16);
 
         var accent = new Panel
         {
             Dock = DockStyle.Left,
-            Width = 6,
-            BackColor = _dark ? Color.FromArgb(245, 158, 11) : Color.FromArgb(217, 119, 6),
+            Width = 5,
+            BackColor = c.WarningSolid,
         };
-        var icon = new Label
+        var badge = new PromptBadge
         {
-            Text = "!",
-            Bounds = new Rectangle(18, 16, 24, 24),
-            TextAlign = ContentAlignment.MiddleCenter,
-            Font = new Font("Segoe UI", 12F, FontStyle.Bold),
-            ForeColor = Color.White,
-            BackColor = _dark ? Color.FromArgb(245, 158, 11) : Color.FromArgb(217, 119, 6),
+            Bounds = new Rectangle(16, 16, 34, 34),
+            BackColor = c.Surface,
+            FillColor = c.WarningSoft,
+            GlyphColor = c.Warning,
+            Glyph = IconWarning,
         };
-        var close = new Button
+        var kickerLabel = new Label
+        {
+            Text = "主动防御提醒",
+            Font = kickerFont,
+            AutoSize = false,
+            Bounds = new Rectangle(textLeft, 12, textWidth, 14),
+            ForeColor = c.Warning,
+            BackColor = c.Surface,
+        };
+        var titleLabel = new Label
+        {
+            Text = title,
+            Font = titleFont,
+            AutoSize = false,
+            Bounds = new Rectangle(textLeft, 27, textWidth, titleSize.Height),
+            ForeColor = c.Ink,
+            BackColor = c.Surface,
+        };
+        var bodyLabel = new Label
+        {
+            Text = body,
+            Font = bodyFont,
+            AutoSize = false,
+            Bounds = new Rectangle(textLeft, 27 + titleSize.Height + 3, textWidth, bodyHeight),
+            ForeColor = c.Ink2,
+            BackColor = c.Surface,
+        };
+        var close = new PromptButton
         {
             Text = "×",
-            FlatStyle = FlatStyle.Flat,
-            Bounds = new Rectangle(width - 34, 8, 26, 26),
-            ForeColor = _dark ? Color.FromArgb(148, 163, 184) : Color.FromArgb(100, 116, 139),
-            BackColor = Color.Transparent,
+            Colors = c,
+            Kind = PromptButtonKind.Ghost,
+            Font = new Font("Segoe UI", 11F, FontStyle.Regular),
+            Bounds = new Rectangle(width - 16 - 28 - 5, 10, 28, 28),
             TabStop = false,
         };
-        close.FlatAppearance.BorderSize = 0;
+        var timerBar = new Panel
+        {
+            Height = 3,
+            Width = width - 5,
+            Left = 5,
+            Top = height - 3,
+            BackColor = c.WarningSolid,
+        };
+
         var toastClosing = false;
         void CloseToast()
         {
@@ -124,42 +171,39 @@ internal static class AlertWindows
             WindowAnimations.FadeOut(toast, toast.Close);
         }
         close.Click += (_, _) => CloseToast();
-        var titleLabel = new Label
-        {
-            Text = title,
-            Font = titleFont,
-            AutoSize = false,
-            Bounds = new Rectangle(50, 14, textWidth, titleSize.Height),
-            ForeColor = _dark ? Color.FromArgb(232, 238, 247) : Color.FromArgb(32, 32, 32),
-        };
-        var bodyLabel = new Label
-        {
-            Text = body,
-            Font = bodyFont,
-            AutoSize = false,
-            Bounds = new Rectangle(50, 14 + titleSize.Height + 6, textWidth, bodyHeight),
-            ForeColor = _dark ? Color.FromArgb(194, 204, 218) : Color.FromArgb(70, 70, 70),
-        };
+
+        toast.Controls.Add(timerBar);
         toast.Controls.Add(accent);
-        toast.Controls.Add(icon);
-        toast.Controls.Add(close);
+        toast.Controls.Add(badge);
+        toast.Controls.Add(kickerLabel);
         toast.Controls.Add(titleLabel);
         toast.Controls.Add(bodyLabel);
+        toast.Controls.Add(close);
         toast.Size = new Size(width, height);
-        WindowChrome.ApplyRounded(toast, 14,
-            _dark ? Color.FromArgb(45, 58, 76) : Color.FromArgb(226, 232, 240));
+        WindowChrome.ApplyRounded(toast, 14, c.Line);
 
         var working = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
         toast.Location = new Point(working.Right - toast.Width - 16, working.Bottom - toast.Height - 16);
         toast.Click += (_, _) => FocusOwner(owner);
+        badge.Click += (_, _) => FocusOwner(owner);
+        kickerLabel.Click += (_, _) => FocusOwner(owner);
         titleLabel.Click += (_, _) => FocusOwner(owner);
         bodyLabel.Click += (_, _) => FocusOwner(owner);
 
-        var timer = new System.Windows.Forms.Timer { Interval = 8000 };
+        const int lifetimeMs = 8000;
+        var started = Environment.TickCount64;
+        var timer = new System.Windows.Forms.Timer { Interval = 50 };
         timer.Tick += (_, _) =>
         {
-            timer.Stop();
-            CloseToast();
+            var elapsed = Environment.TickCount64 - started;
+            if (elapsed >= lifetimeMs)
+            {
+                timer.Stop();
+                CloseToast();
+                return;
+            }
+            var remaining = 1d - (double)elapsed / lifetimeMs;
+            timerBar.Width = Math.Max(0, (int)Math.Round((width - 5) * remaining));
         };
         toast.FormClosed += (_, _) => timer.Dispose();
         timer.Start();
@@ -173,98 +217,127 @@ internal static class AlertWindows
     {
         _urgent?.Close();
         _toast?.Close();
-        var dialog = new UrgentForm();
-        dialog.BackColor = _dark ? Color.FromArgb(20, 27, 38) : Color.White;
-        const int width = 580;
-        const int textWidth = 528;
+        var c = new PromptColors(_dark);
+        var dialog = new UrgentForm { BackColor = c.Surface };
+        const int width = 600;
+        const int pad = 26;
+        const int cardWidth = width - pad * 2;
+        const int cardInner = cardWidth - 28;
 
-        var header = new Panel
+        var kickerFont = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
+        var titleFont = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold);
+        var messageFont = new Font("Microsoft YaHei UI", 10F);
+        var bodyText = string.IsNullOrWhiteSpace(message) ? "发现需要立即处理的安全事件。" : message;
+        var messageSize = TextRenderer.MeasureText(bodyText, messageFont,
+            new Size(cardInner, 0), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+        var messageHeight = Math.Clamp(messageSize.Height + 4, 30, 240);
+        var cardHeight = messageHeight + 28;
+        var clientHeight = 88 + cardHeight + 18 + 64;
+
+        var accent = new PromptAccentBar
         {
-            Dock = DockStyle.Top,
-            Height = 68,
-            BackColor = _dark ? Color.FromArgb(30, 41, 56) : Color.FromArgb(15, 23, 42),
+            StartColor = c.DangerSolid,
+            EndColor = Color.FromArgb(249, 115, 22),
         };
-        var headerText = new Label
+        var badge = new PromptBadge
         {
-            Text = "安全提醒  ·  " + title,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(22, 0, 22, 0),
-            Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold),
-            ForeColor = Color.White,
+            Bounds = new Rectangle(pad, 24, 46, 46),
+            BackColor = c.Surface,
+            FillColor = c.DangerSoft,
+            GlyphColor = c.Danger,
+            Glyph = IconWarning,
         };
-        header.Controls.Add(headerText);
-        var headerClose = new Button
+        var kickerLabel = new Label
+        {
+            Text = "紧急提醒 · 需要你处置",
+            AutoSize = true,
+            Font = kickerFont,
+            ForeColor = c.Danger,
+            Location = new Point(86, 23),
+            BackColor = c.Surface,
+        };
+        var titleLabel = new Label
+        {
+            Text = title,
+            Bounds = new Rectangle(86, 40, width - 86 - 64, 30),
+            Font = titleFont,
+            ForeColor = c.Ink,
+            AutoEllipsis = true,
+            UseMnemonic = false,
+            BackColor = c.Surface,
+        };
+        var close = new PromptButton
         {
             Text = "×",
-            Width = 34,
-            Height = 34,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.Transparent,
-            ForeColor = Color.FromArgb(203, 213, 225),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Colors = c,
+            Kind = PromptButtonKind.Ghost,
+            Font = new Font("Segoe UI", 11F, FontStyle.Regular),
+            Bounds = new Rectangle(width - 14 - 30, 14, 30, 30),
             TabStop = false,
         };
-        headerClose.FlatAppearance.BorderSize = 0;
-        headerClose.Location = new Point(width - 48, 17);
-        headerClose.Click += (_, _) => dialog.Close();
-        header.Controls.Add(headerClose);
-        headerClose.BringToFront();
-        WindowChrome.EnableDrag(header, dialog);
-        WindowChrome.EnableDrag(headerText, dialog);
+        close.Click += (_, _) => dialog.Close();
 
-        var messageFont = new Font("Microsoft YaHei UI", 9.5F);
+        var messageCard = new PromptCard
+        {
+            Bounds = new Rectangle(pad, 88, cardWidth, cardHeight),
+            BackColor = c.Surface,
+            FillColor = c.DangerSoft,
+            BorderColor = c.DangerLine,
+            Radius = 12,
+        };
         var messageLabel = new Label
         {
-            Text = string.IsNullOrWhiteSpace(message) ? "发现需要立即处理的安全事件。" : message,
+            Text = bodyText,
             AutoSize = false,
             Font = messageFont,
-            ForeColor = _dark ? Color.FromArgb(226, 232, 240) : Color.FromArgb(30, 41, 59),
-            Bounds = new Rectangle(26, 84, textWidth, 90),
+            ForeColor = c.Ink2,
+            BackColor = c.DangerSoft,
+            Bounds = new Rectangle(14, 14, cardInner, messageHeight),
+            UseMnemonic = false,
         };
-        var messageSize = TextRenderer.MeasureText(messageLabel.Text, messageFont,
-            new Size(textWidth, 0), TextFormatFlags.WordBreak);
-        var messageHeight = Math.Min(Math.Max(messageSize.Height, 44), 240);
-        messageLabel.Height = messageHeight;
+        messageCard.Controls.Add(messageLabel);
 
         var buttonPanel = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 62,
-            BackColor = _dark ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252),
-            Padding = new Padding(18, 12, 18, 12),
+            Height = 64,
+            BackColor = c.Surface2,
         };
         var flow = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false,
-            BackColor = Color.Transparent,
+            BackColor = c.Surface2,
+            Padding = new Padding(18, 13, 18, 13),
         };
-        var closeButton = new Button
+        var divider = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 1,
+            BackColor = c.LineSoft,
+        };
+
+        var closeButton = new PromptButton
         {
             Text = "关闭",
-            Width = 86,
-            Height = 34,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = _dark ? Color.FromArgb(51, 65, 85) : Color.White,
-            ForeColor = _dark ? Color.FromArgb(226, 232, 240) : Color.FromArgb(51, 65, 85),
+            Colors = c,
+            Kind = PromptButtonKind.Secondary,
+            Width = 88,
+            Height = 36,
+            Margin = new Padding(6, 0, 0, 0),
         };
-        closeButton.FlatAppearance.BorderColor = _dark ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
-        closeButton.FlatAppearance.BorderSize = 1;
         closeButton.Click += (_, _) => dialog.Close();
         flow.Controls.Add(closeButton);
-        var detailsButton = new Button
+        var detailsButton = new PromptButton
         {
             Text = "查看详情",
-            Width = 104,
-            Height = 34,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = _dark ? Color.FromArgb(51, 65, 85) : Color.White,
-            ForeColor = _dark ? Color.FromArgb(226, 232, 240) : Color.FromArgb(51, 65, 85),
+            Colors = c,
+            Kind = PromptButtonKind.Secondary,
+            Width = 100,
+            Height = 36,
+            Margin = new Padding(6, 0, 0, 0),
         };
-        detailsButton.FlatAppearance.BorderColor = _dark ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
-        detailsButton.FlatAppearance.BorderSize = 1;
         detailsButton.Click += (_, _) =>
         {
             FocusOwner(owner);
@@ -280,25 +353,24 @@ internal static class AlertWindows
             {
                 Text = "记住选择",
                 AutoSize = true,
-                Margin = new Padding(0, 8, 12, 0),
-                ForeColor = _dark ? Color.FromArgb(254, 226, 226) : Color.FromArgb(80, 20, 20),
+                Margin = new Padding(8, 9, 10, 0),
+                ForeColor = c.Ink2,
+                BackColor = c.Surface2,
             };
             flow.Controls.Add(rememberBox);
         }
 
         foreach (var (action, label) in Enumerable.Reverse(actions))
         {
-            var button = new Button
+            var button = new PromptButton
             {
                 Text = label,
-                Width = 116,
-                Height = 34,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = _dark ? Color.FromArgb(79, 70, 229) : Color.FromArgb(67, 56, 202),
-                ForeColor = Color.White,
-                Margin = new Padding(0, 0, 8, 0),
+                Colors = c,
+                Kind = IsDangerAction(action) ? PromptButtonKind.Danger : PromptButtonKind.Primary,
+                Width = 112,
+                Height = 36,
+                Margin = new Padding(8, 0, 0, 0),
             };
-            button.FlatAppearance.BorderSize = 0;
             var captured = action;
             button.Click += (_, _) =>
             {
@@ -317,13 +389,24 @@ internal static class AlertWindows
             flow.Controls.Add(button);
         }
         buttonPanel.Controls.Add(flow);
+        buttonPanel.Controls.Add(divider);
 
-        dialog.Controls.Add(messageLabel);
+        dialog.Controls.Add(messageCard);
         dialog.Controls.Add(buttonPanel);
-        dialog.Controls.Add(header);
-        dialog.ClientSize = new Size(width, 84 + messageHeight + 24 + 62);
+        dialog.Controls.Add(accent);
+        dialog.Controls.Add(badge);
+        dialog.Controls.Add(kickerLabel);
+        dialog.Controls.Add(titleLabel);
+        dialog.Controls.Add(close);
+        dialog.ClientSize = new Size(width, clientHeight);
         WindowChrome.ApplyRounded(dialog, 16,
             _dark ? Color.FromArgb(45, 58, 76) : Color.FromArgb(226, 232, 240));
+        WindowChrome.EnableDrag(dialog, dialog);
+        WindowChrome.EnableDrag(badge, dialog);
+        WindowChrome.EnableDrag(kickerLabel, dialog);
+        WindowChrome.EnableDrag(titleLabel, dialog);
+        WindowChrome.EnableDrag(messageCard, dialog);
+
         var working = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
         dialog.Location = new Point(
             working.Left + Math.Max(0, (working.Width - dialog.Width) / 2),
@@ -382,6 +465,9 @@ internal static class AlertWindows
     /// <summary>右下角提示：置顶、不抢焦点、点击回到主窗口。</summary>
     private sealed class ToastForm : Form
     {
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public Color BorderColor { get; set; } = Color.FromArgb(226, 232, 240);
+
         public ToastForm()
         {
             FormBorderStyle = FormBorderStyle.None;
@@ -398,7 +484,7 @@ internal static class AlertWindows
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using var pen = new Pen(Color.FromArgb(226, 232, 240));
+            using var pen = new Pen(BorderColor);
             e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         }
 
@@ -414,7 +500,7 @@ internal static class AlertWindows
         }
     }
 
-    /// <summary>屏幕正中紧急弹窗：红色标题、置顶、固定大小。</summary>
+    /// <summary>屏幕正中紧急弹窗：红色强调条、置顶、固定大小。</summary>
     private sealed class UrgentForm : Form
     {
         protected override CreateParams CreateParams

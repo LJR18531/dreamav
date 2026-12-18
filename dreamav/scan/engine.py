@@ -1334,6 +1334,7 @@ class ScanEngine:
             vision_score=engines.get("vision"),
             vision_weight=float(getattr(self, "_vision_weight", 0.0)),
             escalation_min_tree=float(self.config.get("fusion.escalation_min_tree", 0.3)),
+            disagreement_lift=bool(self.config.get("fusion.disagreement_lift", False)),
         )
         score = outcome.score
         if outcome.short_circuit:
@@ -1868,8 +1869,30 @@ class ScanEngine:
                                 kind=str(top.get("kind") or "pe"),
                             )
                             # 内层证据优先：取比外层更高的分（恶意脚本/载荷都算）
-                            if inner_best.score > score and inner_verdict in (
-                                    Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+                            # 单个内层 Suspicious 不得抬升整包（正常安装器常有一个组件被判可疑），
+                            # 需 >=2 个 Suspicious 或内层 Malicious 才允许覆盖。
+                            inner_suspicious_n = int(pe_hist.get("suspicious", 0)) + int(
+                                script_hist.get("suspicious", 0))
+                            inner_scored_n = max(1, len(pool))
+                            inner_susp_ratio = inner_suspicious_n / inner_scored_n
+                            try:
+                                outer_signed = str(
+                                    ((modern_info or {}).get("signature") or {}).get("status") or ""
+                                ).lower() == "ok"
+                            except Exception:
+                                outer_signed = False
+                            # 联合判断（数量 + 比例 + 外层签名）：单个 Suspicious 不抬整包；
+                            # 2 个及以上且占已扫内层比例 >=25% 才采信；未签名包 3 个及以上也采信。
+                            # 外层有有效签名时更保守（签名安装器里的少量可疑更可能是打包噪声）。
+                            inner_lift_ok = inner_verdict is Verdict.MALICIOUS or (
+                                inner_verdict is Verdict.SUSPICIOUS
+                                and (
+                                    (inner_suspicious_n >= 2 and inner_susp_ratio >= 0.25)
+                                    or (not outer_signed and inner_suspicious_n >= 3
+                                        and inner_susp_ratio >= 0.15)
+                                )
+                            )
+                            if inner_lift_ok and inner_best.score > score:
                                 enzyme_overrode = True
                                 inner_evidence = True
                                 score = inner_best.score
@@ -1934,11 +1957,28 @@ class ScanEngine:
                             "input_truncated": bool(truncated),
                         }
                     if best is not None and best.score > score:
-                        enzyme_overrode = True
-                        score = best.score
-                        verdict = best.verdict
-                        engines = dict(best.engines)
-                        reasons = [f"去壳后判定（{best_kind}）"] + list(best.reasons)
+                        margin = float(self.config.get("unpack.malicious_margin", 0.05))
+                        near_threshold = (
+                            best.verdict is Verdict.MALICIOUS
+                            and best.score < self.config.malicious_threshold + margin
+                        )
+                        if near_threshold:
+                            # 阈值 margin 内需要第二证据：去壳结果单独不能把外层判成恶意
+                            enzyme_overrode = True
+                            score = max(score, min(best.score, self.config.suspicious_threshold))
+                            if verdict is Verdict.CLEAN:
+                                verdict = Verdict.SUSPICIOUS
+                            engines = dict(best.engines)
+                            reasons = [
+                                f"去壳后判定（{best_kind}，{best.score:.3f} 距阈值 "
+                                f"{self.config.malicious_threshold:.2f} 不足 {margin:.2f}，需第二证据 → 按可疑处理）"
+                            ] + list(best.reasons)
+                        else:
+                            enzyme_overrode = True
+                            score = best.score
+                            verdict = best.verdict
+                            engines = dict(best.engines)
+                            reasons = [f"去壳后判定（{best_kind}）"] + list(best.reasons)
                 except Exception as exc:
                     unpacked_info = {"attempted": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -2076,6 +2116,29 @@ class ScanEngine:
             if _UNINSTALLER_RE.match(_base) and not signed_evidence:
                 reasons.append(
                     f"已签名的卸载程序 {_base}：结构与自解压器相似，降级为可疑待复核"
+                )
+                verdict = Verdict.SUSPICIOUS
+                score = min(score, self.config.malicious_threshold - 0.01)
+
+        # ---- 6.8 安装器上下文封顶：有效签名的安装器、且内层无 Malware → 整包最高可疑 ----
+        # 安装器外壳结构分高是常态（自解压 + 覆盖层 + 提权 API）。有有效签名、内层
+        # 也扫过且没有恶意载荷时，不凭外壳分判恶意；保留可疑让人能看见，但不自动定罪。
+        if (
+            verdict is Verdict.MALICIOUS
+            and installer_hit
+            and not detached
+            and str(((modern_info or {}).get("signature") or {}).get("status") or "").lower() == "ok"
+            and not engines.get("yara")
+            and not (engines.get("hash") is not None and float(engines.get("hash") or 0.0) >= 0.9)
+            and not self._modern_deterministic_evidence(modern_info)
+        ):
+            _inner_items = (unpacked_info or {}).get("inner_scan") or []
+            inner_has_malware = any(
+                str(item.get("verdict") or "").lower() == "malicious" for item in _inner_items
+            ) or (inner_best is not None and inner_best.verdict is Verdict.MALICIOUS)
+            if not inner_has_malware:
+                reasons.append(
+                    "安装器上下文：外壳有有效数字签名、内层未发现恶意载荷 → 整包最高判可疑待复核"
                 )
                 verdict = Verdict.SUSPICIOUS
                 score = min(score, self.config.malicious_threshold - 0.01)

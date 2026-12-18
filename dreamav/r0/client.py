@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D0E  # 0.13.14
+DRIVER_VERSION = 0x00000D0F  # 0.13.15
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -740,8 +740,11 @@ class R0Client:
             "max_process_rules": int(value.max_process_rules),
             "max_events": int(value.max_events),
             "memory_scanner": bool(value.driver_version >= 0x00000D08),
-            "thread_terminate": bool(value.driver_version >= 0x00000D09),
-            "self_protection": bool(value.driver_version >= 0x00000D0A),
+            # 0.13.15 起内核不再修改 EPROCESS 私有字段/调用未公开内核例程：
+            # 这两个 IOCTL 保留 ABI 但始终返回 STATUS_NOT_SUPPORTED（0xC00000BB）。
+            "thread_terminate": bool(0x00000D09 <= value.driver_version < 0x00000D0F),
+            "self_protection": bool(0x00000D0A <= value.driver_version < 0x00000D0F),
+            "self_protection_ioctl": bool(value.driver_version >= 0x00000D0A),
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
             "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
@@ -979,9 +982,11 @@ class R0Client:
         """Terminate one thread, binding the request to process/thread identity.
 
         The driver verifies that the thread belongs to the resolved process and
-        optionally checks both creation timestamps. Some Windows builds do not
-        expose a usable private thread-termination routine; the driver then
-        returns ``STATUS_PROCEDURE_NOT_FOUND`` instead of guessing.
+        optionally checks both creation timestamps. 0.13.9–0.13.14 could return
+        ``STATUS_PROCEDURE_NOT_FOUND`` on builds without a usable private
+        thread-termination routine; since 0.13.15 the kernel no longer
+        terminates threads at all and always returns ``STATUS_NOT_SUPPORTED``
+        (0xC00000BB).
         """
         pid = int(process_id)
         tid = int(thread_id)
@@ -1032,8 +1037,10 @@ class R0Client:
                             confirmed: bool = True) -> dict[str, Any]:
         """Enable/disable experimental PPL-like protection for this process.
 
-        The driver always targets the calling process. This is a direct
-        EPROCESS patch, not an official PPL/ELAM grant.
+        The driver always targets the calling process. Up to 0.13.14 this was a
+        direct EPROCESS patch (not an official PPL/ELAM grant); since 0.13.15
+        the IOCTL is kept only for ABI compatibility and returns
+        ``STATUS_NOT_SUPPORTED`` (0xC00000BB).
         """
         self._require_write("修改实验性自保护")
         flags = SELF_PROTECTION_FLAG_CONFIRMED if confirmed else 0

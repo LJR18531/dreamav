@@ -65,10 +65,32 @@ def test_capacity_truncation_and_overlapping_hits() -> None:
 
 
 def test_invalid_pattern_lengths_raise_without_leaking() -> None:
+    for patterns in (
+        [(1, b"AB", b"\xff")],
+        [(1, b"", b"")],
+        [(1.5, b"AB", b"\xff\xff")],
+        [(1, b"AB", b"\xff\xff"), (1, b"CD", b"\xff\xff")],
+        [(-1, b"AB", b"\xff\xff")],
+    ):
+        with pytest.raises(ValueError):
+            _matcher(patterns)
+
+
+def test_search_capacity_has_a_hard_bound() -> None:
+    matcher = _matcher([(6, b"MZ", b"\xff\xff")])
     with pytest.raises(ValueError):
-        _matcher([(1, b"AB", b"\xff")])
+        matcher.search(b"MZ", capacity=sams._MAX_SEARCH_CAPACITY + 1)
+    matcher.close()
 
 
 def test_describe_reports_available() -> None:
     info = sams.describe()
     assert info["available"] is True
+
+
+def test_arbitrary_mask_ignores_only_unselected_bits() -> None:
+    matcher = _matcher([(8, b"\xa5Z", b"\xa5\xff")])
+    try:
+        assert matcher.search(b"\xffZ\x25Z\xa5Z") == ([(8, 0), (8, 4)], 2)
+    finally:
+        matcher.close()

@@ -1,16 +1,38 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010100u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010200u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_ANY_GENERATION ((UINT64)-1)
 #define DREAMAV_WFP_DEVICE L"\\\\.\\Global\\DreamAVWfp"
 #define DREAMAV_WFP_READY 1u
+/* GET_VERSION.Flags capability bits. Older clients reject unknown bits, so an
+ * old user-mode tool will ask the administrator to upgrade instead of
+ * silently misreading default-deny rules. */
+#define DREAMAV_WFP_CAP_POLICY 2u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
 #define DREAMAV_WFP_REMOTE_ADDRESS 0x04u
+/*
+ * MATCH_ALL marks a rule with no address, port, PID or AppId selector. It is
+ * only valid for network-policy BLOCK rules and provides their default deny.
+ * Family (0/4/6) and Protocol (0/TCP/UDP) may narrow the catch-all scope.
+ *
+ * PREFIXED interprets Reserved as two address prefix lengths (bits 0..7:
+ * LocalAddress, bits 8..15: RemoteAddress). For a present address 0 denotes
+ * /0 and an exact match uses 32 (IPv4) or 128 (IPv6). An unused field is zero.
+ *
+ * Specific BLOCK rules (including Guard) precede network-policy PERMIT,
+ * network-policy MATCH_ALL BLOCK, then legacy PERMIT. PERMIT only ends this
+ * driver's scan and returns CONTINUE; it never bypasses another provider.
+ */
+#define DREAMAV_WFP_MATCH_ALL 0x08u
+#define DREAMAV_WFP_PREFIXED 0x10u
+#define DREAMAV_WFP_NETWORK_POLICY 0x20u
+#define DREAMAV_WFP_NETWORK_ID_START 0x4e430000u
+#define DREAMAV_WFP_NETWORK_ID_LIMIT 0x4e431000u
 #define DREAMAV_WFP_OUTBOUND 0u
 #define DREAMAV_WFP_INBOUND 1u
 #define DREAMAV_WFP_PERMIT 1u

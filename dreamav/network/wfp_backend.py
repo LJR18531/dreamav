@@ -4,25 +4,35 @@ import ipaddress
 import uuid
 
 from . import wfp, wfp_client as abi
+from .wfp_policy import is_netctl_row, split_owned
 
 _DRIVER = "dreamav-wfp-callout"
 _FIREWALL = "windows-firewall/wfp"
 
 
 def _display(row: bytes) -> dict:
-    _, rid, _, flags, pid, local, remote, lp, rp, family, protocol, direction, action, size, _, _, label = abi.RULE.unpack(row)
+    _, rid, _, flags, pid, local, remote, lp, rp, family, protocol, direction, action, size, reserved, _, label = abi.RULE.unpack(row)
     endpoints = []
-    for address, port, flag in ((local, lp, abi.LOCAL_ADDRESS), (remote, rp, abi.REMOTE_ADDRESS)):
-        host = str(ipaddress.ip_address(address[:4] if family == 4 else address)) if flags & flag else "*"
+    for address, port, flag, shift in ((local, lp, abi.LOCAL_ADDRESS, 0),
+                                       (remote, rp, abi.REMOTE_ADDRESS, 8)):
+        if not flags & flag:
+            host = "*"
+        else:
+            parsed = ipaddress.ip_address(address[:4] if family == 4 else address)
+            if flags & abi.PREFIXED:
+                prefix = (reserved >> shift) & 0xff
+                host = str(ipaddress.ip_network(f"{parsed}/{prefix}", strict=False))
+            else:
+                host = str(parsed)
         endpoints.append(f"[{host}]:{port or '*'}")
     name = label.decode("utf-16-le", errors="replace").rstrip("\x00")
-    endpoints_text = f"#{rid} {endpoints[0]} → {endpoints[1]}"
+    endpoints_text = f"#{rid} {endpoints[0]} → {endpoints[1]}" + ("（全匹配）" if flags & abi.MATCH_ALL else "")
     return {"key": f"callout:{rid}", "DisplayName": (f"{name} {endpoints_text}" if name else endpoints_text)
             + (f" PID {pid}" if pid else "") + ("（指定应用）" if size else ""),
             "Direction": "Inbound" if direction else "Outbound", "Enabled": bool(flags & abi.ENABLED),
             "Action": "Block" if action == abi.ACTIONS["BLOCK"] else "Permit",
             "Protocol": next((name for name, code in abi.PROTOCOLS.items() if code == protocol), str(protocol)),
-            "backend": _DRIVER}
+            "backend": _DRIVER, "managed_by": "network-control" if is_netctl_row(row) else "wfp-guard"}
 
 
 def status() -> dict:
@@ -64,7 +74,7 @@ def block(remote_address: str = "", remote_port: int | str = "", protocol: str =
         generation, rows = client.rules()
         existing = {abi.RULE.unpack(row)[1] for row in rows}
         rule_id = uuid.uuid4().int & 0xffffffff
-        while not rule_id or rule_id in existing:
+        while not rule_id or rule_id in existing or abi.NETWORK_ID_START <= rule_id < abi.NETWORK_ID_LIMIT:
             rule_id = uuid.uuid4().int & 0xffffffff
         rule = abi.pack_rule(rule_id, direction=checked["direction"], protocol=checked["protocol"],
                              remote_address=checked["address"], remote_port=checked["port"],
@@ -79,9 +89,12 @@ def unblock(key: str) -> dict:
     rid = int(key.removeprefix("callout:"))
     with abi.WfpClient(write=True) as client:
         generation, rows = client.rules()
-        retained = [row for row in rows if abi.RULE.unpack(row)[1] != rid]
-        if len(retained) == len(rows):
+        target = next((row for row in rows if abi.RULE.unpack(row)[1] == rid), None)
+        if target is None:
             return {"ok": False, "error": "规则不存在或已更改"}
+        if is_netctl_row(target):
+            return {"ok": False, "error": "该规则由网络控制管理，请到网络控制面板修改策略"}
+        retained = [row for row in rows if abi.RULE.unpack(row)[1] != rid]
         client.set_rules(retained, generation)
         return {"ok": True, "backend": _DRIVER, "removed": key}
 
@@ -92,5 +105,17 @@ def clear(backend: str) -> dict:
     if backend != _DRIVER:
         return {"ok": False, "error": "请先刷新并确认要清理的网络后端"}
     with abi.WfpClient(write=True) as client:
-        client.clear_rules(client.stats()["generation"])
-        return {"ok": True, "backend": _DRIVER}
+        generation, rows = client.rules()
+        owned, retained = split_owned(rows)
+        if retained:
+            for attempt in range(3):
+                try:
+                    client.set_rules(owned, generation)
+                    break
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != abi.ERROR_REVISION_MISMATCH or attempt == 2:
+                        raise
+                    generation, rows = client.rules()
+                    owned, retained = split_owned(rows)
+        return {"ok": True, "backend": _DRIVER, "removed": len(retained),
+                "preserved_network_control": len(owned)}

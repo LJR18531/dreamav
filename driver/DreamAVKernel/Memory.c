@@ -13,6 +13,10 @@
  * record / prompt / terminate policy.
  */
 #include "Driver.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
+
 
 /* The scanner reads target user memory by attaching to the target address
  * space at PASSIVE_LEVEL and probing the range. This avoids depending on the
@@ -390,8 +394,8 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
     }
 
     Output->CreateTime = (ULONG64)PsGetProcessCreateTimeQuadPart(process);
-    buffer = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                     DREAMAV_MEMORY_MAX_READ, DREAMAV_TAG);
+    buffer = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx,
+                                           DREAMAV_MEMORY_MAX_READ, DREAMAV_TAG);
     if (buffer == NULL) {
         Output->NtStatus = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
         scanStatus = STATUS_INSUFFICIENT_RESOURCES;

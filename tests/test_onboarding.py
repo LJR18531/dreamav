@@ -28,7 +28,8 @@ def test_probe_setup_combines_kernel_wfp_and_filter(monkeypatch) -> None:
         "available": True, "driver_version": 0xD0E, "driver_version_text": "0.13.14",
         "driver_hash_unlimited": True, "self_protection": True})
     monkeypatch.setattr(wfp_client, "driver_status", lambda: {
-        "loaded": True, "ready": True, "version": "1.1.0", "abi": 2})
+        "loaded": True, "ready": True, "version": "1.2.0", "abi": 2,
+        "capabilities": {"default_deny": True, "cidr": True}})
     monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {
         "available": True, "port": r"\DreamAVFilterPort"})
     status = onboarding.probe_setup()
@@ -54,6 +55,22 @@ def test_probe_setup_reports_missing_without_raising(monkeypatch) -> None:
     assert status["ready"] is False
     assert status["missing"] == ["kernel", "wfp", "filter"]
     assert "file not found" in status["components"]["kernel"]["error"]
+
+
+def test_probe_setup_rejects_legacy_wfp_driver(monkeypatch) -> None:
+    from dreamav.network import wfp_client
+    from dreamav.r0 import client as r0_client
+    from dreamav.r0 import filter_client
+
+    monkeypatch.setattr(r0_client, "probe", lambda *a, **k: {"available": True})
+    monkeypatch.setattr(wfp_client, "driver_status", lambda: {
+        "loaded": True, "ready": True, "version": "1.1.0", "abi": 2,
+        "capabilities": {"default_deny": False}})
+    monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {"available": True})
+    status = onboarding.probe_setup()
+    assert status["components"]["wfp"]["ready"] is False
+    assert "1.2.0" in status["components"]["wfp"]["error"]
+    assert "wfp" in status["missing"]
 
 
 def test_first_run_state_prompt_and_decline(tmp_path, monkeypatch) -> None:
@@ -159,3 +176,28 @@ def test_gui_exposes_onboarding_endpoints() -> None:
 
     assert {"onboarding_status", "onboarding_apply", "onboarding_decline"} <= server._ALLOWED
     assert {"onboarding_apply", "onboarding_decline"} <= server._GUARD_WRITES
+
+
+def test_guide_marker_prevents_repeated_wizard(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(onboarding, "probe_setup", lambda root=None: _components(wfp=True, filter=True))
+    initial = onboarding.first_run_state(data_dir=tmp_path)
+    assert initial["needs_guide"] is True
+    onboarding.complete_guide(data_dir=tmp_path)
+    done = onboarding.first_run_state(data_dir=tmp_path)
+    assert done["needs_guide"] is False
+    assert done["guide_completed"] is True
+    assert done["guide_skipped"] is False
+
+
+def test_guide_skip_also_marks_seen(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(onboarding, "probe_setup", lambda root=None: _components(wfp=True, filter=True))
+    onboarding.complete_guide(data_dir=tmp_path, skipped=True)
+    state = onboarding.first_run_state(data_dir=tmp_path)
+    assert state["needs_guide"] is False
+    assert state["guide_skipped"] is True
+
+
+def test_gui_exposes_guide_completion_endpoint() -> None:
+    from dreamav.gui_web import server
+
+    assert "onboarding_guide_complete" in server._ALLOWED

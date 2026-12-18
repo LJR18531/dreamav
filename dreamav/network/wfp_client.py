@@ -13,6 +13,11 @@ MAX_RULES = 4096
 ANY_GENERATION = (1 << 64) - 1
 DEVICE = r"\\.\Global\DreamAVWfp"
 ENABLED, LOCAL_ADDRESS, REMOTE_ADDRESS = 1, 2, 4
+MATCH_ALL, PREFIXED, NETWORK_POLICY = 8, 16, 32
+NETWORK_ID_START, NETWORK_ID_LIMIT = 0x4E430000, 0x4E431000
+READY, CAP_POLICY = 1, 2
+POLICY_DRIVER_VERSION = "1.2.0"
+ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
 PROTOCOLS = {"ANY": 0, "TCP": 6, "UDP": 17}
 ACTIONS = {"PERMIT": 1, "BLOCK": 2}
@@ -72,10 +77,22 @@ def _uint(value: int | str, bits: int, field: str) -> int:
     return number
 
 
+def _address(text: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address | None, int | None]:
+    if not text:
+        return None, None
+    if "%" in text:
+        raise ValueError("地址必须是无 zone 的 IPv4/IPv6 地址")
+    if "/" in text:
+        net = ipaddress.ip_network(text, strict=False)
+        return net.network_address, net.prefixlen
+    return ipaddress.ip_address(text), None
+
+
 def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str = "ANY",
               local_address: str = "", remote_address: str = "", local_port: int = 0,
               remote_port: int = 0, process_id: int = 0, program: str = "", priority: int = 0,
-              action: str = "BLOCK", enabled: bool = True, family: int = 0, name: str = "") -> bytes:
+              action: str = "BLOCK", enabled: bool = True, family: int = 0, name: str = "",
+              match_all: bool = False, network_policy: bool = False) -> bytes:
     if not isinstance(name, str) or any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise ValueError("规则名不能包含控制字符")
     label = name.encode("utf-16-le")
@@ -86,32 +103,53 @@ def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str = "ANY
     pid = _uint(process_id, 64, "PID")
     lp = _uint(local_port, 16, "本地端口")
     rp = _uint(remote_port, 16, "远端端口")
-    if (not rid or type(enabled) is not bool or type(family) is not int or family not in (0, 4, 6) or
+    if (not rid or type(enabled) is not bool or type(match_all) is not bool or type(network_policy) is not bool or
+            type(family) is not int or family not in (0, 4, 6) or
             not all(isinstance(field, str) for field in (direction, protocol, action, program,
                                                          local_address, remote_address)) or
             direction.lower() not in DIRECTIONS or protocol.upper() not in PROTOCOLS or
             action.upper() not in ACTIONS):
         raise ValueError("规则编号、动作、方向、协议、启用状态或地址族无效")
     flags = ENABLED if enabled else 0
-    addresses = []
-    for text, flag in ((local_address, LOCAL_ADDRESS), (remote_address, REMOTE_ADDRESS)):
-        if not text:
+    if network_policy:
+        if not NETWORK_ID_START <= rid < NETWORK_ID_LIMIT:
+            raise ValueError("网络控制规则编号不在保留段")
+        flags |= NETWORK_POLICY
+    action = action.upper()
+    protocol = protocol.upper()
+    if network_policy and (lp or rp) and protocol == "ANY":
+        raise ValueError("网络控制的端口规则须指定 TCP 或 UDP")
+    if match_all:
+        if not network_policy or action != "BLOCK" or any((local_address, remote_address, lp, rp, pid, program)):
+            raise ValueError("默认阻止只适用于没有地址、端口、PID 或程序条件的网络控制规则")
+        return RULE.pack(RULE.size, rid, priority, flags | MATCH_ALL, 0, b"", b"", 0, 0,
+                         family, PROTOCOLS[protocol], DIRECTIONS[direction.lower()],
+                         ACTIONS["BLOCK"], 0, 0, b"", label)
+
+    local_ip, local_bits = _address(local_address)
+    remote_ip, remote_bits = _address(remote_address)
+    addresses: list[bytes] = []
+    reserved = 0
+    if local_bits is not None or remote_bits is not None:
+        flags |= PREFIXED
+    for address, bits, flag, shift in ((local_ip, local_bits, LOCAL_ADDRESS, 0),
+                                      (remote_ip, remote_bits, REMOTE_ADDRESS, 8)):
+        if address is None:
             addresses.append(b"")
             continue
-        if not isinstance(text, str) or "%" in text:
-            raise ValueError("地址必须是无 zone 的 IPv4/IPv6 地址")
-        address = ipaddress.ip_address(text)
         if family and family != address.version:
             raise ValueError("本地和远端地址必须属于同一地址族")
         family = address.version
         flags |= flag
         addresses.append(address.packed)
+        if flags & PREFIXED:
+            reserved |= (address.max_prefixlen if bits is None else bits) << shift
     app = application_id(program) if program else b""
-    if action.upper() == "BLOCK" and not (any(addresses) or lp or rp or pid or app):
-        raise ValueError("阻断规则必须指定至少一个地址、端口、PID 或程序")
+    if (action == "BLOCK" or network_policy) and not (flags & (LOCAL_ADDRESS | REMOTE_ADDRESS) or lp or rp or pid or app):
+        raise ValueError("特定规则必须指定至少一个地址、端口、PID 或程序")
     return RULE.pack(RULE.size, rid, priority, flags, pid, *addresses, lp, rp, family,
-                     PROTOCOLS[protocol.upper()], DIRECTIONS[direction.lower()], ACTIONS[action.upper()],
-                     len(app), 0, app, label)
+                     PROTOCOLS[protocol], DIRECTIONS[direction.lower()], ACTIONS[action],
+                     len(app), reserved, app, label)
 
 
 def table_request(rows: Iterable[bytes], generation: int = ANY_GENERATION) -> bytes:
@@ -169,11 +207,13 @@ class WfpClient:
         if len(raw) != VERSION.size:
             raise OSError("驱动版本响应长度错误")
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
-        if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or flags & ~1:
+        if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or flags & ~(READY | CAP_POLICY):
             raise OSError("不兼容的 DreamAVWfp ABI")
-        return {"loaded": True, "ready": bool(flags & 1), "abi": abi,
+        capability = bool(flags & CAP_POLICY)
+        return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
-                "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}"}
+                "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
+                "capabilities": {"default_deny": capability, "cidr": capability}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)

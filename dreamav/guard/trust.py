@@ -46,6 +46,7 @@ __all__ = [
     "LEVEL_UNKNOWN",
     "evaluate",
     "is_under_windows",
+    "peek",
     "system_root",
     "trust_report",
 ]
@@ -308,6 +309,24 @@ def evaluate(path: str | os.PathLike[str]) -> CallerTrust:
         while len(_CACHE) > MAX_CACHE:
             _CACHE.popitem(last=False)
     return trust
+
+
+def peek(path: str | os.PathLike[str]) -> CallerTrust | None:
+    """只读内存缓存的信任结论；未命中返回 None，不在调用线程做签名/哈希 I/O。
+
+    供 Guard 的进程事件回调使用：回调里做 WinVerifyTrust 或整文件哈希会阻塞
+    进程监控；后台线程用 ``evaluate`` 预热缓存，后续事件再从 ``peek`` 命中。
+    """
+    text = _norm(path)
+    if not text:
+        return None
+    try:
+        info = os.stat(text)
+    except OSError:
+        return None
+    key = (text, int(info.st_size), int(getattr(info, "st_mtime_ns", 0)))
+    with _CACHE_LOCK:
+        return _CACHE.get(key)
 
 
 def trust_report(path: str | os.PathLike[str]) -> dict[str, Any]:

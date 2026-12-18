@@ -457,6 +457,27 @@ class BrewTotalEngine:
             result = self._scan_blob(
                 data, label, size_hint=size, sha=real_sha, heuristics=heuristics,
             )
+            # 内容嗅探为 MSIX/PSF 的扩展名缺失样本：整体宏/格式链之外，仍单独
+            # 扫描包内脚本成员（与 _KNOWN_CONTAINER_SUFFIXES 分支保持一致）。
+            if data.startswith(_ZIP_MAGIC):
+                try:
+                    import zipfile
+                    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                        is_msix = any(
+                            name.replace("\\", "/").lower() == "appxmanifest.xml"
+                            for name in zf.namelist()[:64]
+                        )
+                except Exception:
+                    is_msix = False
+                if is_msix:
+                    supplement = self._scan_zip_script_members(
+                        data, label, max_bytes, heuristics,
+                    )
+                    if supplement:
+                        result = {
+                            "result": None, "details": supplement,
+                            "archive_errors": [], "kind": "archive",
+                        }
         result["elapsed_ms"] = (time.perf_counter() - started) * 1000.0
         result["file_size"] = size
         result["sha256_calculated"] = real_sha
@@ -570,6 +591,7 @@ class BrewTotalEngine:
         if (
             "[content_types].xml" in joined
             or "androidmanifest.xml" in joined
+            or "appxmanifest.xml" in joined
             or "meta-inf/manifest.mf" in joined
             or names[:1] == ["mimetype"]
             or joined.startswith("word/")

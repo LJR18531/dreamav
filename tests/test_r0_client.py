@@ -320,6 +320,34 @@ def test_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) -> None
     assert result["protection"] == 0x31
 
 
+def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = R0Client()
+    client._handle = 123
+
+    def _version(value: int) -> bytes:
+        raw = _Version()
+        raw.protocol_version = 1
+        raw.driver_version = value
+        raw.max_keys = 128
+        raw.max_process_rules = 64
+        raw.max_events = 512
+        return bytes(raw)
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D0F))
+    latest = client.version()
+    assert latest["driver_version_text"] == "0.13.15"
+    assert latest["self_protection"] is False
+    assert latest["thread_terminate"] is False
+    assert latest["self_protection_ioctl"] is True
+    assert latest["driver_hash_unlimited"] is True
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D0E))
+    legacy = client.version()
+    assert legacy["self_protection"] is True
+    assert legacy["thread_terminate"] is True
+    assert legacy["self_protection_ioctl"] is True
+
+
 def test_native_registry_path() -> None:
     sid = "S-1-5-21-1-2-3-1001"
     assert native_registry_path(r"HKLM\SOFTWARE\Demo") == r"\Registry\Machine\SOFTWARE\Demo"

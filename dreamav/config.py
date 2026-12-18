@@ -127,6 +127,10 @@ def _default_config() -> dict[str, Any]:
             "cnn_short_circuit": 1.01,
             # "引擎分歧抬分"要求树模型至少到这个分，否则以结构模型为准
             "escalation_min_tree": 0.3,
+            # 引擎分歧抬分（旧行为，默认关闭）：tree 0.92 / cnn 0.07 这种「树高 CNN 低」
+            # 是安装器、带壳正常软件的常见形态（WinRAR、Progress 组件），无条件抬到
+            # 0.5*top+0.5*blended 会制造误报。默认只按加权，并提示人工复核。
+            "disagreement_lift": False,
         },
         "models": {
             # 树模型文件名（相对 MODELS_DIR）
@@ -267,6 +271,8 @@ def _default_config() -> dict[str, Any]:
             "max_depth": 2,
             # 单文件最多产出多少个拆解结果
             "max_candidates": 4,
+            # 去壳结果距恶意阈值不足该 margin 时按可疑处理（需第二证据才判恶意）
+            "malicious_margin": 0.05,
             # UPX 官方可执行文件（用于真实去壳）
             "upx_path": "tools/upx/upx-5.3.0-win64/upx.exe",
             "timeout_seconds": 60,

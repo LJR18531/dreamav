@@ -70,6 +70,22 @@ _loaded: Any = None
 _load_error = ""
 _probed = False
 _variant = ""
+_cpu_avx2: bool | None = None
+_cpu_lock = threading.Lock()
+_MAX_SAMS_PATTERNS = 100_000
+_MAX_SAMS_TOKENS = 8_000_000
+_MAX_SEARCH_CAPACITY = 1_000_000
+
+
+def _cpu_has_avx2_cached() -> bool:
+    """Probe AVX2 once; candidate enumeration must not issue repeated API calls."""
+    global _cpu_avx2
+    if _cpu_avx2 is not None:
+        return _cpu_avx2
+    with _cpu_lock:
+        if _cpu_avx2 is None:
+            _cpu_avx2 = cpu_has_avx2()
+        return _cpu_avx2
 
 
 def _candidates() -> list[tuple[Path, str]]:
@@ -79,7 +95,7 @@ def _candidates() -> list[tuple[Path, str]]:
     if env:
         paths.append((Path(env), "env"))
     # AVX2 版优先，但只在 CPU 真支持时尝试（否则非法指令会直接崩进程）
-    if cpu_has_avx2():
+    if _cpu_has_avx2_cached():
         paths.append((base / SAMS_AVX2_NAME, "avx2"))
     paths.append((base / SAMS_DLL_NAME, "portable"))
     paths.append((_ROOT / "artifacts" / "anvil" / "build" / SAMS_DLL_NAME, "dev"))
@@ -126,7 +142,8 @@ def _load() -> Any:
                 _variant = variant
                 _load_error = ""
                 return _loaded
-            except OSError as exc:
+            except (OSError, AttributeError) as exc:
+                # 缺导出符号（旧版/异架构 DLL）也必须降级，不能让首次探测抛异常。
                 _load_error = f"{path.name}: {exc}"
                 continue
         if not _load_error:
@@ -143,38 +160,67 @@ def describe() -> dict[str, Any]:
     return {
         "available": lib is not None,
         "variant": _variant,
-        "cpu_avx2": cpu_has_avx2(),
+        "cpu_avx2": _cpu_has_avx2_cached(),
         "error": _load_error,
         "candidates": [f"{path} ({variant})" for path, variant in _candidates()],
     }
+
+
+def _masked_words(value: int, mask: int) -> tuple[int, int, int, int]:
+    """Enumerate only subsets of the don't-care bits."""
+    words = [0, 0, 0, 0]
+    free = mask ^ 0xFF
+    fixed = value & mask
+    subset = free
+    while True:
+        byte = fixed | subset
+        words[byte >> 6] |= 1 << (byte & 63)
+        if not subset:
+            return words[0], words[1], words[2], words[3]
+        subset = (subset - 1) & free
 
 
 class MaskedMatcher:
     """把一组「字节+掩码」模式交给 SAMS 原生掩码自动机。"""
 
     def __init__(self, patterns: Sequence[tuple[int, bytes, bytes]]) -> None:
-        """``patterns``: ``(pattern_id, values, masks)``，masks 每字节 0xFF/0x0F/0x00。"""
+        """``patterns``: ``(pattern_id, values, masks)``，每字节 mask 指定要比较的位。"""
+        self._handle: int | None = None
+        self._handle_lock = threading.Lock()
         lib = _load()
         if lib is None:
             raise RuntimeError("anvil-sams 不可用：" + _load_error)
         self._lib = lib
         self._pattern_count = 0
-        self._handle: int | None = None
         count = len(patterns)
+        if count > _MAX_SAMS_PATTERNS:
+            raise ValueError(f"pattern 数超过安全上限 {_MAX_SAMS_PATTERNS}")
         if count == 0:
             return
         lengths = (ctypes.c_uint64 * count)()
         ids = (ctypes.c_uint32 * count)()
         tokens = 0
-        for index, (_pid, values, masks) in enumerate(patterns):
+        seen_ids: set[int] = set()
+        for index, (pattern_id, values, masks) in enumerate(patterns):
             if len(values) != len(masks):
                 raise ValueError("pattern values/masks 长度不一致")
+            if (type(pattern_id) is not int or not 0 <= pattern_id <= 0xFFFFFFFF
+                    or pattern_id in seen_ids):
+                raise ValueError("pattern_id 必须是唯一的 uint32")
+            seen_ids.add(pattern_id)
+            if not values:
+                raise ValueError("不接受零长度 pattern")
+            if not isinstance(values, bytes) or not isinstance(masks, bytes):
+                raise ValueError("pattern values 和 masks 必须是 bytes")
             lengths[index] = len(values)
-            ids[index] = int(patterns[index][0])
+            ids[index] = pattern_id
             tokens += len(values)
+            if tokens > _MAX_SAMS_TOKENS:
+                raise ValueError(f"pattern tokens 超过安全上限 {_MAX_SAMS_TOKENS}")
         if tokens <= 0:
             return
         mask_words = (ctypes.c_uint64 * (tokens * 4))()
+        partial_words: dict[tuple[int, int], tuple[int, int, int, int]] = {}
         cursor = 0
         for _pid, values, masks in patterns:
             for value, mask in zip(values, masks):
@@ -185,9 +231,11 @@ class MaskedMatcher:
                     for word in range(4):
                         mask_words[base + word] = 0xFFFFFFFFFFFFFFFF
                 else:
-                    for byte in range(256):
-                        if (byte & mask) == (value & mask):
-                            mask_words[base + (byte >> 6)] |= 1 << (byte & 63)
+                    key = (value & mask, mask)
+                    words = partial_words.get(key)
+                    if words is None:
+                        words = partial_words[key] = _masked_words(*key)
+                    mask_words[base:base + 4] = words
                 cursor += 1
         handle = lib.AnvilSamsCreateMasked(
             mask_words, lengths, ids, count, 0, None, 0, 0
@@ -213,29 +261,38 @@ class MaskedMatcher:
 
     def search(self, data: bytes, capacity: int = 512) -> tuple[list[tuple[int, int]], int]:
         """返回 ``([(pattern_id, position)], total)``；position 是命中起点。"""
-        if self._handle is None or not data:
+        if not data:
             return [], 0
         capacity = max(1, int(capacity))
-        matches = (_SamsMatch * capacity)()
-        total = int(self._lib.AnvilSamsSearch(
-            ctypes.c_void_p(self._handle),
-            data,
-            len(data),
-            matches,
-            capacity,
-        ))
+        if capacity > _MAX_SEARCH_CAPACITY:
+            raise ValueError(f"capacity 超过安全上限 {_MAX_SEARCH_CAPACITY}")
+        with self._handle_lock:
+            if self._handle is None:
+                return [], 0
+            matches = (_SamsMatch * capacity)()
+            total = int(self._lib.AnvilSamsSearch(
+                ctypes.c_void_p(self._handle), data, len(data), matches, capacity,
+            ))
+        if total < 0:
+            raise RuntimeError(f"AnvilSamsSearch failed ({total})")
         out: list[tuple[int, int]] = []
         limit = min(capacity, max(0, total))
         for index in range(limit):
             item = matches[index]
             # DLL 的 position 是**命中最后一个字节的下标**（含），换成起点
             start = int(item.position) - int(item.length) + 1
-            out.append((int(item.pattern_id), max(0, start)))
+            if not item.length or start < 0 or item.position >= len(data):
+                raise RuntimeError("AnvilSamsSearch returned an invalid match")
+            out.append((int(item.pattern_id), start))
         return out, total
 
     def close(self) -> None:
-        handle = self._handle
-        self._handle = None
+        lock = getattr(self, "_handle_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handle = self._handle
+            self._handle = None
         if handle:
             try:
                 self._lib.AnvilSamsDestroy(ctypes.c_void_p(handle))

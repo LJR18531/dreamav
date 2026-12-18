@@ -202,6 +202,7 @@
 
   const PANELS = {
     guard: { title: '主动防御', topbar: '主动防御（R3）' },
+    network: { title: '网络控制', topbar: '网络控制' },
     startup: { title: '启动项', topbar: '启动项管理' },
     schedule: { title: '计划与历史', topbar: '计划扫描与历史' },
     quarantine: { title: '隔离区', topbar: '隔离区' },
@@ -268,8 +269,14 @@
     'wfp_block', 'wfp_unblock', 'wfp_clear', 'guard_start', 'guard_stop', 'guard_memory_configure', 'guard_clear_events', 'guard_decide',
     'guard_decoys_enable', 'guard_decoys_disable', 'guard_decoys_repair', 'guard_rule_add', 'guard_rule_remove',
     'guard_rule_toggle', 'guard_rule_reload', 'guard_protected_add', 'guard_protected_remove', 'backend_set',
-    'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength']);
+    'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength',
+    'access_configure', 'access_verify_password', 'access_verify_windows', 'access_revoke_tokens',
+    'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program']);
   const r0Session = readR0Session();
+  const ACCESS_TOKEN_KEY = 'dreamav.access.token';
+  let accessToken = readAccessToken();
+  let accessGatePromise = null;
+  let accessGateResolve = null;
 
   function readR0Session() {
     if (!HTTP_MODE) return '';
@@ -285,37 +292,190 @@
     try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
   }
 
+  function readAccessToken() {
+    if (!HTTP_MODE) return '';
+    try { return sessionStorage.getItem(ACCESS_TOKEN_KEY) || ''; } catch { return ''; }
+  }
+
+  function saveAccessToken(token) {
+    accessToken = String(token || '');
+    try {
+      if (accessToken) sessionStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
+      else sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+    } catch { /* 存储不可用时只保留在当前页面内存 */ }
+  }
+
+  async function fetchApi(name, args) {
+    if (!r0Session) throw new Error('请从 DreamAV 启动界面打开这个页面');
+    const headers = { 'Content-Type': 'application/json', 'X-DreamAV-R0-Session': r0Session };
+    if (accessToken) headers['X-DreamAV-Auth'] = accessToken;
+    return fetch(`/api/${name}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ args }),
+    });
+  }
+
+  function closeAccessGate(ok) {
+    const gate = $('#access-gate');
+    if (gate) gate.hidden = true;
+    const resolve = accessGateResolve;
+    accessGateResolve = null;
+    accessGatePromise = null;
+    if (resolve) resolve(Boolean(ok));
+  }
+
+  function ensureAccessToken(message) {
+    if (!HTTP_MODE) return Promise.resolve(false);
+    if (accessGatePromise) return accessGatePromise;
+    accessGatePromise = new Promise((resolve) => {
+      accessGateResolve = resolve;
+    });
+    (async () => {
+      let status = { ok: true, enabled: false, method: 'windows_secure' };
+      try {
+        const response = await fetchApi('access_status', []);
+        status = await response.json();
+      } catch { /* 状态读不到时交给验证请求报错 */ }
+      if (!status || status.ok === false) {
+        toast((status && status.error) || '无法读取访问保护状态');
+        closeAccessGate(false);
+        return;
+      }
+      if (!status.enabled) {
+        closeAccessGate(true);
+        return;
+      }
+      const method = status.method || 'windows_secure';
+      const gate = $('#access-gate');
+      const msg = $('#access-gate-message');
+      const win = $('#access-gate-windows');
+      const pwd = $('#access-gate-password');
+      const err = $('#access-gate-error');
+      const input = $('#access-gate-input');
+      const submit = $('#access-gate-submit');
+      const winBtn = $('#access-gate-win');
+      if (!gate) { closeAccessGate(false); return; }
+      if (msg) msg.textContent = message || '这一步需要验证。';
+      if (err) err.textContent = '';
+      if (input) input.value = '';
+      win.hidden = method !== 'windows_secure';
+      pwd.hidden = method !== 'app_password';
+      gate.hidden = false;
+      const fail = (text) => {
+        if (!err) return;
+        const value = text || '验证未通过';
+        err.textContent = value;
+        err.dataset.tone = value.startsWith('请在弹出的') ? 'info' : 'error';
+      };
+      const finishOk = (result) => {
+        if (!result || !result.ok || !result.token) {
+          fail((result && result.error) || '验证未通过');
+          return;
+        }
+        saveAccessToken(result.token);
+        closeAccessGate(true);
+      };
+      const runWindows = async () => {
+        if (winBtn) winBtn.disabled = true;
+        fail('请在弹出的 Windows 安全桌面中输入当前 Windows 账户密码…');
+        try {
+          const response = await fetchApi('access_verify_windows', ['验证后继续']);
+          const result = await response.json().catch(() => null);
+          if (!result || !result.ok) {
+            fail((result && result.error) || 'Windows 安全桌面验证未通过');
+            return;
+          }
+          finishOk(result);
+        } catch (error) {
+          fail(error.message || 'Windows 安全桌面验证失败');
+        } finally {
+          if (winBtn) winBtn.disabled = false;
+        }
+      };
+      const runPassword = async () => {
+        const password = (input && input.value) || '';
+        if (!password) { fail('请输入访问密码'); return; }
+        if (submit) submit.disabled = true;
+        try {
+          const response = await fetchApi('access_verify_password', [password]);
+          const result = await response.json().catch(() => null);
+          if (!result || !result.ok) {
+            fail((result && result.error) || '访问密码不正确');
+            return;
+          }
+          finishOk(result);
+        } catch (error) {
+          fail(error.message || '验证失败');
+        } finally {
+          if (submit) submit.disabled = false;
+        }
+      };
+      if (winBtn) winBtn.onclick = runWindows;
+      if (submit) submit.onclick = runPassword;
+      if (input) {
+        input.onkeydown = (event) => { if (event.key === 'Enter') { event.preventDefault(); runPassword(); } };
+        setTimeout(() => input.focus(), 30);
+      }
+      if (method === 'windows_secure') setTimeout(() => runWindows(), 30);
+    })();
+    return accessGatePromise;
+  }
+
   async function callApi(name, ...args) {
     const writesPolicy = SESSION_WRITES.has(name);
     if (!writesPolicy && window.pywebview && window.pywebview.api && typeof window.pywebview.api[name] === 'function') {
       return window.pywebview.api[name](...args);
     }
     if (!HTTP_MODE) throw new Error('请通过 DreamAV 本地服务打开界面');
-    const headers = { 'Content-Type': 'application/json' };
-    if (writesPolicy) {
-      if (!r0Session) throw new Error('请从 DreamAV 启动界面后再修改防护配置');
-      headers['X-DreamAV-R0-Session'] = r0Session;
+    let response = await fetchApi(name, args);
+    let data = await response.json().catch(() => null);
+    if (response.status === 403 && data && data.needs_auth) {
+      saveAccessToken('');
+      const verified = await ensureAccessToken(data.error || '这一步需要验证访问密码。');
+      if (!verified) throw new Error('已取消验证');
+      response = await fetchApi(name, args);
+      data = await response.json().catch(() => null);
     }
-    const response = await fetch(`/api/${name}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ args }),
-    });
     if (!response.ok) {
-      const error = writesPolicy ? await response.json().catch(() => null) : null;
-      throw new Error((error && error.error) || `${name} 返回 HTTP ${response.status}`);
+      throw new Error((data && data.error) || `${name} 返回 HTTP ${response.status}`);
     }
-    return response.json();
+    return data;
   }
 
   /* ---------------------------------------------------------------- 提示 */
   let toastTimer = null;
-  function toast(message) {
+  const TOAST_ICONS = {
+    success: 'i-check-circle',
+    error: 'i-alert',
+    warn: 'i-alert',
+    info: 'i-info',
+  };
+
+  function inferToastTone(message) {
+    const text = String(message || '');
+    if (/失败|出错|错误|无法|异常|拒绝|未通过|不存在/.test(text)) return 'error';
+    if (/已(完成|启动|停止|保存|启用|禁用|删除|清空|隔离|导出|复制|添加|恢复|应用|生成|打开|提交|更新|修复|拒绝)|完成|成功/.test(text)) return 'success';
+    if (/请先|不能|注意|警告|跳过|未选择|没有可|还没有|尚未|未就绪|不可用/.test(text)) return 'warn';
+    return 'info';
+  }
+
+  function toast(message, tone) {
     const box = $('#toast');
-    box.textContent = message;
+    if (!box) return;
+    const kind = TOAST_ICONS[tone] ? tone : inferToastTone(message);
+    const icon = $('#toast-icon');
+    const text = $('#toast-text');
+    box.dataset.tone = kind;
+    if (icon) icon.innerHTML = ICON(TOAST_ICONS[kind] || 'i-info', 'icon icon-12');
+    if (text) text.textContent = message;
+    else box.textContent = message;
+    box.classList.remove('is-visible');
+    // 连续提示时强制重排，让弹入动画重新播放。
+    void box.offsetWidth;
     box.classList.add('is-visible');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => box.classList.remove('is-visible'), 2600);
+    toastTimer = setTimeout(() => box.classList.remove('is-visible'), 2800);
   }
 
   /* ---------------------------------------------------------------- 顶部引擎胶囊 */
@@ -1827,10 +1987,9 @@
     const results = state.results.filter((item) => item.verdict === 'malicious' && item.sha256);
     const hashes = [...new Set(results.map((item) => item.sha256))];
     if (!hashes.length) { toast('本次扫描没有可隔离的恶意文件'); return; }
-    if (!window.confirm(
-      `隔离本次扫描发现的 ${hashes.length} 个恶意文件？\n` +
-      '文件会移入隔离区，可在隔离区恢复；不会自动删除。请确认不是误报。'
-    )) return;
+    if (!await uiConfirm('隔离恶意文件',
+      `本次扫描发现 ${hashes.length} 个恶意文件。\n文件会移入隔离区，可在隔离区恢复；不会自动删除。请确认不是误报。`,
+      '移入隔离区', true)) return;
     const button = $('#btn-quarantine-all');
     if (button) button.disabled = true;
     try {
@@ -2100,37 +2259,69 @@
     quarantine: "quarantine",
   };
 
-  function webSecureConfirm(title, message, confirmText = "继续", danger = true) {
+  let confirmSeq = 0;
+
+  function webSecureConfirm(title, message, confirmText = "继续", danger = true, options = {}) {
     return new Promise((resolve) => {
+      const uid = `confirm-${++confirmSeq}`;
       const overlay = document.createElement("div");
-      overlay.className = "confirm-overlay";
+      overlay.className = "confirm-overlay" + (danger ? " is-danger" : "");
       const card = document.createElement("div");
       card.className = "confirm-card";
+      card.setAttribute("role", "alertdialog");
+      card.setAttribute("aria-modal", "true");
+      card.setAttribute("aria-labelledby", `${uid}-title`);
+      card.setAttribute("aria-describedby", `${uid}-body`);
+
+      const head = document.createElement("div");
+      head.className = "confirm-head";
+      const icon = document.createElement("span");
+      icon.className = "confirm-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = ICON(danger ? "i-shield-alert" : "i-shield", "icon");
+      const headCopy = document.createElement("div");
+      headCopy.className = "confirm-head-copy";
       const heading = document.createElement("div");
       heading.className = "confirm-heading";
-      heading.textContent = "安全确认";
+      heading.textContent = options.heading || (danger ? "安全确认 · 需要你确认" : "操作确认");
       const titleEl = document.createElement("div");
       titleEl.className = "confirm-title";
+      titleEl.id = `${uid}-title`;
       titleEl.textContent = title;
+      headCopy.append(heading, titleEl);
+      head.append(icon, headCopy);
+
       const body = document.createElement("p");
       body.className = "confirm-body";
+      body.id = `${uid}-body`;
       body.textContent = message;
+
+      const foot = document.createElement("div");
+      foot.className = "confirm-foot";
+      const hint = document.createElement("span");
+      hint.className = "confirm-keyhint";
+      hint.textContent = "Enter 确认 · Esc 取消";
       const actions = document.createElement("div");
       actions.className = "confirm-actions";
       const cancel = document.createElement("button");
       cancel.type = "button";
       cancel.className = "btn btn-ghost";
-      cancel.textContent = "取消";
+      cancel.textContent = options.cancelText || "取消";
       const ok = document.createElement("button");
       ok.type = "button";
       ok.className = "btn btn-primary" + (danger ? " is-danger" : "");
       ok.textContent = confirmText;
       actions.append(cancel, ok);
-      card.append(heading, titleEl, body, actions);
+      foot.append(hint, actions);
+
+      card.append(head, body, foot);
       overlay.appendChild(card);
       document.body.appendChild(overlay);
       requestAnimationFrame(() => overlay.classList.add("is-open"));
+      let settled = false;
       const finish = (value) => {
+        if (settled) return;
+        settled = true;
         document.removeEventListener("keydown", onKey);
         overlay.classList.add("is-closing");
         overlay.style.pointerEvents = "none";
@@ -2138,8 +2329,8 @@
         resolve(value);
       };
       const onKey = (event) => {
-        if (event.key === "Escape") finish(false);
-        if (event.key === "Enter") finish(true);
+        if (event.key === "Escape") { event.preventDefault(); finish(false); }
+        if (event.key === "Enter") { event.preventDefault(); finish(true); }
       };
       cancel.addEventListener("click", () => finish(false));
       ok.addEventListener("click", () => finish(true));
@@ -2147,6 +2338,11 @@
       document.addEventListener("keydown", onKey);
       setTimeout(() => ok.focus(), 30);
     });
+  }
+
+  /** 页面内操作确认框：始终使用统一样式的弹窗，不走系统桌面切换，适合普通确认。 */
+  function uiConfirm(title, message, confirmText = "确认", danger = false) {
+    return webSecureConfirm(title, message, confirmText, Boolean(danger));
   }
 
   function secureConfirm(title, message, confirmText = "继续", danger = true) {
@@ -2243,11 +2439,12 @@
 
   async function loadPanel(name) {
     if (name === 'guard') {
-      await Promise.all([loadGuard(), loadOnboarding(true), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
+      await Promise.all([loadGuard(), loadOnboarding(false), loadAccess(), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
       try { setGuardTab(localStorage.getItem('dreamav.guardTab.v1') || 'overview'); } catch { setGuardTab('overview'); }
       startGuardPolling();
       startR0FilePolling();
-    } else if (name === 'startup') await loadStartup();
+    } else if (name === 'network') await loadNetworkControl();
+    else if (name === 'startup') await loadStartup();
     else if (name === 'schedule') await loadSchedule();
     else if (name === 'quarantine') await loadQuarantine();
     else if (name === 'trust') await loadTrust();
@@ -2414,8 +2611,9 @@
         const item = startupItems.find((entry) => entry.id === button.dataset.startupToggle);
         if (!item) return;
         if (item.enabled) {
-          const ok = window.confirm(
-            `禁用启动项「${item.name}」？\n\n会先备份原注册表值，可在本面板重新启用。`);
+          const ok = await uiConfirm('禁用启动项',
+            `将禁用启动项「${item.name}」。\n\n会先备份原注册表值，可在本面板重新启用。`,
+            '禁用', false);
           if (!ok) return;
         }
         try {
@@ -2578,7 +2776,9 @@
     box.querySelectorAll('[data-removable-eject]').forEach((button) => {
       button.addEventListener('click', async () => {
         const drive = button.dataset.removableEject;
-        if (!window.confirm(`安全弹出 ${drive}？请先保存盘内文件；有程序占用时系统会拒绝。`)) return;
+        if (!await uiConfirm(`安全弹出 ${drive}`,
+          '请先保存盘内文件；有程序占用时系统会拒绝。',
+          '安全弹出', false)) return;
         try {
           const response = await callApi('removable_eject', drive);
           if (!response || response.ok === false) throw new Error((response && response.error) || '弹出失败');
@@ -2713,7 +2913,7 @@
   async function removeSchedule(id) {
     const item = scheduleItems.find((row) => row.id === id);
     if (!item) return;
-    if (!window.confirm(`删除计划「${item.name}」？`)) return;
+    if (!await uiConfirm('删除计划', `删除计划「${item.name}」？`, '删除', true)) return;
     try {
       const response = await callApi('schedule_remove', id);
       if (!response || response.ok === false) throw new Error((response && response.error) || '删除失败');
@@ -2737,7 +2937,7 @@
   }
 
   async function clearHistory() {
-    if (!window.confirm('清空全部扫描历史摘要？扫描日志文件不会被删除。')) return;
+    if (!await uiConfirm('清空扫描历史', '清空全部扫描历史摘要？扫描日志文件不会被删除。', '清空', true)) return;
     try {
       const response = await callApi('scan_history_clear');
       if (!response || response.ok === false) throw new Error((response && response.error) || '清空失败');
@@ -2837,9 +3037,9 @@
     const severity = String(event.severity || '').toLowerCase();
     const verdict = String(event.verdict || '');
     if (event.kind === 'prompt' || GUARD_URGENT_ACTIONS.has(action)) return 'urgent';
-    if (severity === 'critical' || severity === 'high') return 'urgent';
     if (verdict === 'malicious') return 'urgent';
-    if (severity === 'medium') return 'warning';
+    if (event.action === 'detected' && severity === 'critical') return 'urgent';
+    if (['critical', 'high', 'medium'].includes(severity)) return 'warning';
     if (verdict === 'suspicious' && action !== 'allowed') return 'warning';
     if (action === 'error') return 'warning';
     return '';
@@ -2850,6 +3050,8 @@
     const action = GUARD_ACTION_LABELS[event.action] || event.action || '发生';
     const parts = [];
     if (event.rule) parts.push(`规则：${event.rule}`);
+    if (event.correlation) parts.push(`关联：${event.correlation}`);
+    if (event.pid) parts.push(`进程 PID：${event.pid}${event.target_pid ? ` → ${event.target_pid}` : ''}`);
     if (event.path) parts.push(String(event.path));
     if (event.detail) parts.push(String(event.detail));
     return {
@@ -2861,27 +3063,47 @@
   function showInPageAlert(packet) {
     const host = $('#desktop-alerts');
     if (!host) return;
+    const urgent = packet.level === 'urgent';
     const box = document.createElement('div');
-    box.className = `desktop-alert ${packet.level === 'urgent' ? 'urgent' : 'warning'}`;
-    box.setAttribute('role', packet.level === 'urgent' ? 'alertdialog' : 'status');
+    box.className = `desktop-alert ${urgent ? 'urgent' : 'warning'}`;
+    box.setAttribute('role', urgent ? 'alertdialog' : 'status');
+    box.setAttribute('aria-live', urgent ? 'assertive' : 'polite');
+
+    const kicker = document.createElement('div');
+    kicker.className = 'desktop-alert-kicker';
+    kicker.textContent = urgent ? '紧急提醒 · 需要你处置' : '主动防御提醒';
+
+    const icon = document.createElement('span');
+    icon.className = 'desktop-alert-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = ICON(urgent ? 'i-shield-alert' : 'i-alert', 'icon');
+
+    const main = document.createElement('div');
+    main.className = 'desktop-alert-main';
     const title = document.createElement('div');
     title.className = 'desktop-alert-title';
     title.textContent = packet.title || 'DreamAV 主动防御';
+    const body = document.createElement('div');
+    body.className = 'desktop-alert-body';
+    body.textContent = packet.message || '';
+    main.append(kicker, title, body);
+
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'desktop-alert-close';
-    close.textContent = '×';
     close.setAttribute('aria-label', '关闭提醒');
+    close.innerHTML = ICON('i-close', 'icon icon-12');
     close.addEventListener('click', (event) => {
       event.stopPropagation();
       box.remove();
     });
-    const body = document.createElement('div');
-    body.className = 'desktop-alert-body';
-    body.textContent = packet.message || '';
-    box.append(title, close, body);
 
-    if (packet.level === 'urgent') {
+    const content = document.createElement('div');
+    content.className = 'desktop-alert-content';
+    content.append(icon, main);
+    box.append(content, close);
+
+    if (urgent) {
       const actions = document.createElement('div');
       actions.className = 'desktop-alert-actions';
       const dismiss = document.createElement('button');
@@ -2902,7 +3124,7 @@
       for (const item of packet.actions || []) {
         const button = document.createElement('button');
         button.type = 'button';
-        button.className = 'btn btn-primary btn-sm';
+        button.className = 'btn btn-primary btn-sm' + (item.action === 'block' || item.action === 'quarantine' || item.action === 'deny' ? ' is-danger' : '');
         button.textContent = item.label || item.action;
         button.addEventListener('click', async () => {
           box.remove();
@@ -2912,6 +3134,10 @@
       }
       box.appendChild(actions);
     } else {
+      const timerBar = document.createElement('span');
+      timerBar.className = 'desktop-alert-timer';
+      timerBar.setAttribute('aria-hidden', 'true');
+      box.appendChild(timerBar);
       setTimeout(() => box.remove(), 8000);
     }
     host.appendChild(box);
@@ -3449,7 +3675,9 @@
           const pid = Number(button.dataset.netKill);
           const processName = button.dataset.netName || '该进程';
           if (!pid) return;
-          if (!window.confirm(`结束 ${processName}（PID ${pid}）？\n这会中断该进程的所有工作，且不会自动恢复。请确认不是系统关键进程。`)) return;
+          if (!await uiConfirm('结束进程',
+            `结束 ${processName}（PID ${pid}）？\n这会中断该进程的所有工作，且不会自动恢复。请确认不是系统关键进程。`,
+            '结束进程', true)) return;
           button.disabled = true;
           try {
             const response = await callApi('network_terminate', pid, processName, button.dataset.netExe || '');
@@ -3693,18 +3921,23 @@
       const severityText = { critical: '严重', high: '高危', medium: '中危', low: '低危' }[severity] || '';
       let cls = verdict === 'malicious' || verdict === 'error' ? 'malicious'
         : verdict === 'suspicious' ? 'suspicious' : 'info';
-      if (severity === 'critical' || severity === 'high') cls = 'malicious';
-      else if (severity === 'medium') cls = 'suspicious';
       const kind = GUARD_KIND_LABELS[event.kind] || event.kind || '—';
       const action = GUARD_ACTION_LABELS[event.action] || event.action || '';
-      const pathText = event.path || event.detail || '';
-      const detail = event.path ? (event.detail || '') : '';
+      const subject = [event.path, event.name && `进程 ${event.name}${event.pid ? ` (PID ${event.pid})` : ''}`,
+        event.target_pid && `目标 PID ${event.target_pid}`].filter(Boolean).join(' · ');
+      const pathText = subject || event.detail || '';
+      const details = [event.detail, event.rule && `规则 ${event.rule}`, event.correlation && `关联 ${event.correlation}`,
+        event.operation && `操作 ${event.operation}`, event.technique && `ATT&CK ${event.technique}`,
+        event.source && `来源 ${event.source}`, Array.isArray(event.steps) && event.steps.length && `步骤 ${event.steps.join(' → ')}`]
+        .filter(Boolean).join(' · ');
       const score = event.score ? ` · ${Number(event.score).toFixed(2)}` : '';
+      const confidenceText = verdict === 'malicious' ? '恶意判定' : verdict === 'suspicious' ? '可疑判定'
+        : verdict === 'error' ? '错误' : '观察';
       return `<div class="guard-event">` +
         `<span class="g-time">${escapeHtml((event.time || '').slice(11) || '—')}</span>` +
-        `<span class="g-badge ${cls}">${escapeHtml(`${kind} ${action}${severityText ? ' · ' + severityText : ''}`)}</span>` +
+        `<span class="g-badge ${cls}">${escapeHtml(`${kind} ${action} · ${confidenceText}${severityText ? ' · 严重度 ' + severityText : ''}`)}</span>` +
         `<span class="g-body"><div class="g-path">${escapeHtml(pathText)}</div>` +
-        (detail ? `<div class="g-detail">${escapeHtml(detail + score)}</div>` : '') +
+        (details ? `<div class="g-detail">${escapeHtml(details + score)}</div>` : '') +
         `</span></div>`;
     }).join('');
   }
@@ -4100,7 +4333,7 @@
         ? rules.map((item, index) => `<div class="guard-item"><div class="guard-item-head">
             <span class="guard-tag">${escapeHtml(wfpBackendLabels[item.backend] || '')}</span>
             <span class="grow">${escapeHtml(item.DisplayName || '')}</span>
-            <button class="btn btn-ghost btn-sm" type="button" data-wfp-remove="${index}" ${r0Session ? '' : 'disabled'}>删除</button>
+            ${item.managed_by === 'network-control' ? '<span class="guard-tag">由网络面板管理</span>' : `<button class="btn btn-ghost btn-sm" type="button" data-wfp-remove="${index}" ${r0Session ? '' : 'disabled'}>删除</button>`}
           </div></div>`).join('')
         : '<p class="panel-note">当前没有 DreamAV 网络规则。</p>';
       box.querySelectorAll('[data-wfp-remove]').forEach((button) => {
@@ -4223,7 +4456,7 @@
       if (!badge || !text) return data;
       if (!data?.ok) {
         badge.textContent = '检查失败';
-        text.textContent = data?.error || '无法探测主动防御驱动。';
+        text.textContent = data?.error || '无法检查防护组件。';
         return data;
       }
       const status = data.status || {};
@@ -4231,20 +4464,16 @@
       if (status.ready) {
         badge.textContent = '已就绪';
         const kernel = components.kernel || {};
-        text.textContent = `DreamAVKernel ${kernel.driver_version_text || ''}、DreamAVWfp、DreamAVFilter 均已就绪；`
-          + '主动防御启动后会自动启用 self-PPL 与关键进程句柄保护。';
+        text.textContent = `内核组件已经装好并加载（DreamAVKernel ${kernel.driver_version_text || ''}）。启动主动防御后，自我保护、关键进程保护和网络过滤会一起生效。`;
       } else {
-        badge.textContent = '缺少驱动';
+        badge.textContent = '未就绪';
         const missing = (status.missing || []).join('、') || '未知';
-        text.textContent = `未就绪：${missing}${data.declined ? '（已选择暂不，可随时手动安装）' : ''}。`
-          + '点击“安装并加载驱动”将请求 UAC 安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter；'
-          + '测试签名驱动仅适用于已开启 test signing 的隔离/测试机。';
+        text.textContent = `还缺：${missing}${data.declined ? '（已选择暂不，可随时手动安装）' : ''}。点“安装并加载驱动”会请求管理员权限，把缺少的组件装上。测试签名驱动只适合已开启 test signing 的测试机或隔离环境。`;
       }
       if (allowPrompt && data.needs_prompt && !onboardingPrompted) {
         onboardingPrompted = true;
-        const yes = await secureConfirm('首次运行：安装主动防御驱动',
-          '检测到主动防御驱动未全部就绪。是否现在以管理员身份安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并启用 self-PPL 与关键进程保护？',
-          '安装并加载', true);
+        const yes = await secureConfirm('安装防护组件',
+          '还有组件没装好。要用管理员权限安装并加载吗？', '安装并加载', true);
         if (yes) await installOnboarding();
         else {
           await callApi('onboarding_decline');
@@ -4830,7 +5059,7 @@
   }
 
   async function clearUrlLibrary() {
-    if (!window.confirm('清空本地网址库？')) return;
+    if (!await uiConfirm('清空网址库', '清空本地网址库？已导入和手动添加的域名都会被移除。', '清空', true)) return;
     try {
       const response = await callApi('url_clear');
       if (!response || response.ok === false) throw new Error((response && response.error) || '清空失败');
@@ -5970,7 +6199,7 @@
       }
     });
     $('#guard-decoy-disable')?.addEventListener('click', async () => {
-      if (!window.confirm('关闭勒索诱饵并删除 DreamAV 创建的诱饵文件？不会动其它文件。')) return;
+      if (!await uiConfirm('关闭勒索诱饵', '关闭勒索诱饵并删除 DreamAV 创建的诱饵文件？不会动其它文件。', '关闭诱饵', true)) return;
       try {
         const response = await callApi('guard_decoys_disable');
         if (!response || response.ok === false) throw new Error((response && response.error) || '关闭失败');
@@ -6418,9 +6647,1133 @@
     } catch { /* 本地服务不可用时忽略 */ }
   }
 
+  /* ---------------------------------------------------------------- 访问保护 */
+  const NET_MODE_LABELS = {
+    normal: '正常上网', outbound_only: '只允许出站', inbound_only: '只允许入站',
+    lan_only: '仅局域网', whitelist: '仅白名单', blocked: '完全断网',
+  };
+  let accessStatusCache = { ok: true, enabled: false, method: 'windows_secure', method_label: 'Windows 安全桌面验证' };
+
+  function renderAccess(data) {
+    const badge = $('#access-badge');
+    const method = $('#access-method');
+    const password = $('#access-password');
+    const save = $('#access-save');
+    const disable = $('#access-disable');
+    const note = $('#access-note');
+    if (!badge) return;
+    if (!data || data.ok === false) {
+      badge.textContent = '读取失败';
+      if (note) note.textContent = (data && data.error) || '无法读取访问保护状态。';
+      return;
+    }
+    accessStatusCache = data;
+    badge.textContent = data.enabled ? (data.method === 'windows_secure' ? '已启用 · 安全桌面' : '已启用 · 访问密码') : '未启用';
+    badge.classList.toggle('is-warn', !data.enabled);
+    if (method) method.value = data.method || 'windows_secure';
+    if (password) {
+      password.disabled = !method || method.value !== 'app_password';
+      password.value = '';
+      password.placeholder = password.disabled
+        ? 'Windows 安全桌面验证不需要在这里设置应用密码'
+        : '访问密码（至少 6 位）';
+    }
+    if (save) save.textContent = data.enabled ? '更新访问保护' : '启用访问保护';
+    if (disable) disable.disabled = !data.enabled;
+    if (note) {
+      note.textContent = data.enabled
+        ? `当前使用${data.method_label || '访问验证'}。验证一次后 ${Math.round((data.token_ttl_seconds || 300) / 60)} 分钟内不用重复输入；重启后会重新要求验证。`
+        : '现在未启用。启用后，停止防护、修改网络、安装驱动、清理隔离/信任项和退出时都会先验证。';
+    }
+  }
+
+  async function loadAccess() {
+    try {
+      const data = await callApi('access_status');
+      renderAccess(data);
+      return data;
+    } catch (error) {
+      renderAccess({ ok: false, error: error.message });
+      return { ok: false, error: error.message };
+    }
+  }
+
+  function syncAccessPasswordField() {
+    const method = $('#access-method');
+    const password = $('#access-password');
+    if (!method || !password) return;
+    password.disabled = method.value !== 'app_password';
+    password.value = '';
+    password.placeholder = password.disabled
+      ? 'Windows 安全桌面验证不需要在这里设置应用密码'
+      : '访问密码（至少 6 位）';
+  }
+
+  async function saveAccess() {
+    const method = $('#access-method')?.value || 'windows_secure';
+    const password = ($('#access-password')?.value || '').trim();
+    if (method === 'app_password') {
+      const hasExisting = Boolean(accessStatusCache.enabled && accessStatusCache.method === 'app_password');
+      if (!password && !hasExisting) {
+        toast('请先填写至少 6 位访问密码');
+        return;
+      }
+    }
+    try {
+      const result = await callApi('access_configure', method, method === 'app_password' ? password : '', true);
+      if (!result || !result.ok) throw new Error((result && result.error) || '设置失败');
+      saveAccessToken('');
+      const fresh = await callApi('access_status');
+      renderAccess(fresh);
+      toast('访问保护已启用');
+    } catch (error) {
+      toast(`访问保护设置失败：${error.message}`);
+    }
+  }
+
+  async function disableAccess() {
+    const ok = await secureConfirm('关闭访问保护',
+      '关闭后，停止防护、修改网络、安装驱动和退出程序都不再要求验证。确定关闭？', '关闭保护', true);
+    if (!ok) return;
+    try {
+      const result = await callApi('access_configure', accessStatusCache.method || 'windows_secure', '', false);
+      if (!result || !result.ok) throw new Error((result && result.error) || '关闭失败');
+      saveAccessToken('');
+      renderAccess(await callApi('access_status'));
+      toast('访问保护已关闭');
+    } catch (error) {
+      toast(`关闭访问保护失败：${error.message}`);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 网络控制 */
+  function splitLines(value) {
+    return String(value || '').split(/[\r\n]+/).map((item) => item.trim()).filter(Boolean);
+  }
+
+  function collectNetworkPolicy() {
+    const mode = ($('input[name="net-mode"]:checked') || {}).value || 'normal';
+    return {
+      mode,
+      allow_programs: splitLines($('#net-allow-programs')?.value || ''),
+      block_programs: splitLines($('#net-block-programs')?.value || ''),
+      allow_addresses: splitLines($('#net-allow-addresses')?.value || '').flatMap((item) => item.split(/[,;]+/).map((v) => v.trim()).filter(Boolean)),
+      allow_ports: splitLines($('#net-allow-ports')?.value || '').flatMap((item) => item.split(/[,;]+/).map((v) => v.trim()).filter(Boolean)),
+      allow_dns: Boolean($('#net-allow-dns')?.checked),
+      allow_dhcp: Boolean($('#net-allow-dhcp')?.checked),
+    };
+  }
+
+  function fillNetworkForm(policy) {
+    const p = policy || {};
+    const mode = p.mode || 'normal';
+    $$('input[name="net-mode"]').forEach((input) => { input.checked = input.value === mode; });
+    if ($('#net-allow-programs')) $('#net-allow-programs').value = (p.allow_programs || []).join('\n');
+    if ($('#net-block-programs')) $('#net-block-programs').value = (p.block_programs || []).join('\n');
+    if ($('#net-allow-addresses')) $('#net-allow-addresses').value = (p.allow_addresses || []).join('\n');
+    if ($('#net-allow-ports')) $('#net-allow-ports').value = (p.allow_ports || []).join('\n');
+    if ($('#net-allow-dns')) $('#net-allow-dns').checked = p.allow_dns !== false;
+    if ($('#net-allow-dhcp')) $('#net-allow-dhcp').checked = p.allow_dhcp !== false;
+  }
+
+  function renderNetworkStatus(data) {
+    const badge = $('#net-control-badge');
+    const text = $('#net-control-state');
+    if (!badge) return;
+    if (!data || data.ok === false) {
+      badge.textContent = '读取失败';
+      if (text) text.textContent = (data && data.error) || '无法读取网络控制状态。';
+      return;
+    }
+    const active = Boolean(data.active);
+    const label = active ? (NET_MODE_LABELS[data.policy?.mode] || data.policy?.mode || '已启用') : '未启用';
+    const wfp = data.wfp || {};
+    const enforced = Boolean(wfp.enforced);
+    badge.textContent = label;
+    badge.classList.toggle('is-warn', active && (data.policy?.mode !== 'normal' || !enforced));
+    const fw = data.firewall || {};
+    const fwCount = fw.rules_ok ? (fw.rules || []).length : null;
+    const wfpCount = wfp.network_rule_count ?? wfp.owned_rule_count ?? 0;
+    if (text) {
+      if (data.legacy_firewall) {
+        text.textContent = '检测到旧版防火墙策略。请先恢复网络，再应用 WFP 策略。';
+      } else if (active && enforced) {
+        text.textContent = wfpCount ? `当前策略：${label}。驱动规则已核验（${wfpCount} 条），不依赖 Windows 防火墙开关。` : '当前没有新增网络限制。';
+      } else if (active) {
+        text.textContent = `当前策略：${label}，但 WFP 内核强制未生效（${wfp.error || '规则不一致或驱动不可用'}）。此时可能被关闭防火墙绕过，请重新应用策略或检查驱动。`;
+      } else {
+        text.textContent = wfp.available ? '当前没有启用网络控制。' : (wfp.error || '请先安装或升级 DreamAVWfp 驱动。');
+      }
+    }
+    if ($('#net-state-active')) $('#net-state-active').textContent = active ? label : '未启用';
+    if ($('#net-wfp-state')) {
+      $('#net-wfp-state').textContent = active
+        ? (enforced ? (wfpCount ? '已下发并核验' : '无阻断规则') : '未生效')
+        : (wfp.available ? '驱动就绪，策略未启用' : '驱动不可用，策略未启用');
+    }
+    if ($('#net-wfp-driver')) {
+      const version = wfp.version ? `v${wfp.version}` : '版本未知';
+      $('#net-wfp-driver').textContent = wfp.ready
+        ? `${version}（ABI ${wfp.abi ?? '—'}${wfp.capable ? '，支持默认拒绝' : '，不支持默认拒绝'}）`
+        : `${version}（${wfp.loaded ? '未就绪' : '未加载'}）`;
+    }
+    if ($('#net-wfp-rules')) {
+      $('#net-wfp-rules').textContent = wfp.owned_rule_count == null ? '—' : `${wfpCount} 条`;
+    }
+    if ($('#net-fw-service')) $('#net-fw-service').textContent = fw.ok ? (fw.service === 'Running' ? '运行中' : (fw.service || '未知')) : '读取失败';
+    const profiles = fw.profiles || [];
+    if ($('#net-fw-profiles')) {
+      $('#net-fw-profiles').textContent = profiles.length
+        ? profiles.map((p) => `${p.name}:${p.enabled ? '开' : '关'}`).join(' / ')
+        : '—';
+    }
+    if ($('#net-fw-rules')) $('#net-fw-rules').textContent = fwCount == null ? '—' : `${fwCount} 条`;
+    if ($('#net-fw-warnings')) $('#net-fw-warnings').textContent = (data.warnings || []).join('；');
+  }
+
+  async function loadNetworkControl() {
+    try {
+      const data = await callApi('network_control_status');
+      renderNetworkStatus(data);
+      if (data && data.ok) {
+        const source = data.active ? data.policy : (data.last_saved_policy && data.last_saved_policy.mode ? data.last_saved_policy : data.policy);
+        if (source && !state.networkDirty) fillNetworkForm(source);
+      }
+      return data;
+    } catch (error) {
+      renderNetworkStatus({ ok: false, error: error.message });
+      return { ok: false, error: error.message };
+    }
+  }
+
+  function renderNetworkPlan(plan) {
+    const box = $('#net-plan-preview');
+    if (!box) return;
+    if (!plan) { box.textContent = '没有可预览的规则。'; return; }
+    const lines = [];
+    if (plan.resolved_addresses?.length) lines.push(`解析后的地址：${plan.resolved_addresses.join(', ')}`);
+    if (plan.wfp) {
+      const wfpPlan = plan.wfp;
+      lines.push('');
+      if (wfpPlan.ok) {
+        lines.push(`DreamAVWfp 内核规则：${wfpPlan.rule_count ?? (wfpPlan.rules || []).length} 条`);
+        (wfpPlan.rules || []).forEach((rule, index) => {
+          const extra = [];
+          if (rule.match_all) extra.push('所有地址/端口/程序');
+          if (rule.program) extra.push(`程序=${rule.program}`);
+          if (rule.remote_address) extra.push(`远端=${rule.remote_address}`);
+          if (rule.protocol) extra.push(`协议=${rule.protocol}`);
+          if (rule.remote_port) extra.push(`远端端口=${rule.remote_port}`);
+          if (rule.local_port) extra.push(`本地端口=${rule.local_port}`);
+          lines.push(`  W${index + 1}. ${rule.direction} ${rule.action} ${extra.join(' ')}`);
+        });
+      } else {
+        lines.push(`DreamAVWfp 内核规则生成失败：${wfpPlan.error || '未知错误'}`);
+      }
+    }
+    if (plan.warnings?.length) lines.push('', '注意：', ...plan.warnings);
+    box.textContent = lines.join('\n') || '这个策略不产生额外规则。';
+  }
+
+  async function previewNetworkControl() {
+    try {
+      const result = await callApi('network_control_preview', collectNetworkPolicy());
+      if (!result || !result.ok) throw new Error((result && result.error) || '预览失败');
+      renderNetworkPlan(result.plan);
+      const details = $('#net-plan-details');
+      if (details) details.open = true;
+      toast('已生成 WFP 规则预览，未修改网络规则');
+    } catch (error) {
+      toast(`预览失败：${error.message}`);
+    }
+  }
+
+  async function applyNetworkControl() {
+    const policy = collectNetworkPolicy();
+    if (policy.mode === 'whitelist' && !(policy.allow_programs.length || policy.allow_addresses.length || policy.allow_ports.length)) {
+      toast('仅白名单模式至少要允许一个程序、地址或端口');
+      return;
+    }
+    const label = NET_MODE_LABELS[policy.mode] || policy.mode;
+    const warning = policy.mode === 'normal'
+      ? `将更新 ${policy.block_programs.length} 个程序的 WFP 阻断规则。继续？`
+      : `将通过 WFP 启用「${label}」。新建或重连的远程会话可能被拒绝；退出 DreamAV 不会撤销规则。确定应用？`;
+    const ok = await secureConfirm('应用网络策略', warning, '应用', policy.mode !== 'normal');
+    if (!ok) return;
+    try {
+      const result = await callApi('network_control_apply', policy);
+      if (!result || !result.ok) throw new Error((result && result.error) || '应用失败');
+      state.networkDirty = false;
+      renderNetworkStatus(result);
+      if (result.plan) renderNetworkPlan(result.plan);
+      fillNetworkForm(result.policy || policy);
+      toast(`网络控制已应用：${label}`);
+    } catch (error) {
+      toast(`应用网络策略失败：${error.message}`);
+    }
+  }
+
+  async function disableNetworkControl() {
+    const ok = await secureConfirm('关闭网络控制', '将移除网络面板的 WFP 规则，并恢复已保存的旧版防火墙配置（如有）。Guard 的封禁不受影响。继续？', '恢复网络', true);
+    if (!ok) return;
+    try {
+      const result = await callApi('network_control_disable');
+      if (!result || !result.ok) throw new Error((result && result.error) || '恢复失败');
+      state.networkDirty = false;
+      renderNetworkStatus(result);
+      fillNetworkForm(result.last_saved_policy || { mode: 'normal' });
+      toast('已关闭网络控制');
+    } catch (error) {
+      toast(`恢复网络失败：${error.message}`);
+    }
+  }
+
+  async function pickNetworkProgram(targetId) {
+    try {
+      const result = await callApi('network_control_pick_program');
+      if (!result || !result.ok) throw new Error((result && result.error) || '选择失败');
+      const paths = result.paths || [];
+      const area = $(`#${targetId}`);
+      if (!paths.length || !area) return;
+      const existing = splitLines(area.value);
+      for (const path of paths) { if (!existing.includes(path)) existing.push(path); }
+      area.value = existing.join('\n');
+      state.networkDirty = true;
+    } catch (error) {
+      toast(`选择程序失败：${error.message}`);
+    }
+  }
+
+  function initAccessAndNetwork() {
+    $('#access-method')?.addEventListener('change', syncAccessPasswordField);
+    $('#access-save')?.addEventListener('click', saveAccess);
+    $('#access-disable')?.addEventListener('click', disableAccess);
+    $('#access-gate-cancel')?.addEventListener('click', () => closeAccessGate(false));
+    $('#access-gate')?.addEventListener('click', (event) => {
+      if (event.target === $('#access-gate')) closeAccessGate(false);
+    });
+    $('#net-control-refresh')?.addEventListener('click', loadNetworkControl);
+    $('#net-preview')?.addEventListener('click', previewNetworkControl);
+    $('#net-apply')?.addEventListener('click', applyNetworkControl);
+    $('#net-disable')?.addEventListener('click', disableNetworkControl);
+    $('#net-pick-allow')?.addEventListener('click', () => pickNetworkProgram('net-allow-programs'));
+    $('#net-pick-block')?.addEventListener('click', () => pickNetworkProgram('net-block-programs'));
+    $$('#network-control-card textarea, #network-control-card input, #network-control-card select')
+      .forEach((node) => node.addEventListener('input', () => { state.networkDirty = true; }));
+    $$('input[name="net-mode"]').forEach((node) => node.addEventListener('change', () => { state.networkDirty = true; }));
+    $('#wizard-close')?.addEventListener('click', () => finishSetupWizard(true));
+    $('#wizard-skip')?.addEventListener('click', () => finishSetupWizard(true));
+    $('#wizard-back')?.addEventListener('click', () => { wizardState.step = Math.max(0, wizardState.step - 1); renderSetupWizard(); });
+    $('#wizard-next')?.addEventListener('click', () => advanceSetupWizard());
+    $('#reopen-guide')?.addEventListener('click', () => openSetupWizard());
+    $('#reopen-tour')?.addEventListener('click', () => {
+      closePanel();
+      setTimeout(() => startUiTour(), 140);
+    });
+  }
+
+  /* ---------------------------------------------------------------- 首次使用向导 */
+  const WIZARD_STEPS = [
+    { key: 'welcome', title: '认识 DreamAV', short: '功能总览' },
+    { key: 'access', title: '访问保护', short: '验证身份' },
+    { key: 'network', title: '网络控制', short: '联网策略' },
+    { key: 'drivers', title: '防护组件', short: '内核驱动' },
+    { key: 'done', title: '完成与上手', short: '开始使用' },
+  ];
+  const WIZARD_SUBTITLES = {
+    welcome: '先用一分钟了解 DreamAV 能做什么，再按需完成 4 项设置。',
+    access: '决定在进行敏感操作前，如何确认是你本人。',
+    network: '按这台电脑的用途选择联网策略；不确定就先不限制。',
+    drivers: '检查内核驱动组件是否就绪；不安装驱动也能正常查杀文件。',
+    done: '设置已完成。下面是这次的选择摘要和几条快速上手入口。',
+  };
+  const TOUR_SEEN_KEY = 'dreamav.tour.seen.v1';
+  const wizardState = {
+    step: 0, total: WIZARD_STEPS.length, busy: false, installing: false,
+    error: '', driverMessage: null,
+  };
+
+  async function maybeShowSetupWizard() {
+    try {
+      const data = await callApi('onboarding_status');
+      state.onboardingStatus = data;
+      if (data && data.needs_guide) {
+        await openSetupWizard();
+      }
+    } catch { /* 无法读取时不影响正常使用 */ }
+  }
+
+  async function openSetupWizard() {
+    wizardState.step = 0;
+    wizardState.error = '';
+    wizardState.busy = false;
+    wizardState.installing = false;
+    wizardState.driverMessage = null;
+    const wizard = $('#setup-wizard');
+    if (!wizard) return;
+    wizard.hidden = false;
+    try { state.onboardingStatus = await callApi('onboarding_status'); } catch { state.onboardingStatus = null; }
+    try { accessStatusCache = await callApi('access_status'); } catch { accessStatusCache = { ok: false, enabled: false, method: 'windows_secure' }; }
+    try { state.networkStatus = await callApi('network_control_status'); } catch { state.networkStatus = state.networkStatus || null; }
+    renderSetupWizard();
+  }
+
+  async function finishSetupWizard(skipped = false) {
+    const wizard = $('#setup-wizard');
+    if (wizard) wizard.hidden = true;
+    try { await callApi('onboarding_guide_complete', Boolean(skipped)); } catch { /* 标记失败不阻断关闭 */ }
+  }
+
+  function renderWizardSteps() {
+    const box = $('#wizard-steps');
+    if (!box) return;
+    box.innerHTML = WIZARD_STEPS.map((item, index) => {
+      const status = index < wizardState.step ? 'is-done' : index === wizardState.step ? 'is-current' : 'is-todo';
+      const marker = index < wizardState.step ? ICON('i-check', 'icon icon-12') : String(index + 1);
+      return `<li class="wizard-step-item ${status}">
+        <button type="button" class="wizard-step-btn" data-wizard-step="${index}"
+          ${index > wizardState.step ? 'disabled' : ''}
+          ${index === wizardState.step ? 'aria-current="step"' : ''}>
+          <span class="wizard-step-num">${marker}</span>
+          <span class="wizard-step-copy"><b>${escapeHtml(item.title)}</b><small>${escapeHtml(item.short)}</small></span>
+        </button>
+      </li>`;
+    }).join('');
+    $$('.wizard-step-btn', box).forEach((button) => {
+      button.addEventListener('click', () => {
+        const target = Number(button.dataset.wizardStep);
+        if (!Number.isFinite(target) || target >= wizardState.step || wizardState.busy) return;
+        wizardState.step = target;
+        wizardState.error = '';
+        renderSetupWizard();
+      });
+    });
+    const progress = $('#wizard-progress-bar');
+    if (progress) {
+      const ratio = wizardState.total > 1 ? wizardState.step / (wizardState.total - 1) : 1;
+      progress.style.width = `${Math.round(ratio * 100)}%`;
+    }
+  }
+
+  function wizardAccessMethod() {
+    return ($('input[name="wizard-access-method"]:checked') || {}).value || (accessStatusCache.method || 'windows_secure');
+  }
+
+  function wizardNetworkMode() {
+    return ($('input[name="wizard-network-mode"]:checked') || {}).value || 'normal';
+  }
+
+  function setWizardError(message) {
+    wizardState.error = message || '';
+    $$('#wizard-error').forEach((node) => { node.textContent = message || ''; });
+  }
+
+  function passwordStrength(value) {
+    const text = String(value || '');
+    if (!text) return { level: 0, label: '输入密码后显示强度' };
+    if (text.length < 6) return { level: 1, label: `还差 ${6 - text.length} 位（至少 6 位）` };
+    let score = 1;
+    if (text.length >= 10) score += 1;
+    if (/[A-Za-z]/.test(text) && /\d/.test(text)) score += 1;
+    if (/[^A-Za-z0-9]/.test(text)) score += 1;
+    const level = Math.min(3, score);
+    return { level, label: level >= 3 ? '强度：强' : level === 2 ? '强度：中' : '强度：弱，建议混合字母和数字' };
+  }
+
+  function bindWizardPasswordFields() {
+    const box = $('#wizard-password-box');
+    const input = $('#wizard-password');
+    const input2 = $('#wizard-password2');
+    const strength = $('#wizard-strength');
+    const strengthText = $('#wizard-strength-text');
+    const match = $('#wizard-match-text');
+    const updateStrength = () => {
+      const result = passwordStrength(input ? input.value : '');
+      if (strength) strength.dataset.level = String(result.level);
+      if (strengthText) strengthText.textContent = result.label;
+    };
+    const updateMatch = () => {
+      if (!match || !input || !input2) return;
+      if (!input2.value) { match.textContent = ''; match.dataset.tone = ''; return; }
+      const same = input.value === input2.value;
+      match.textContent = same ? '两次输入一致' : '两次输入不一致';
+      match.dataset.tone = same ? 'ok' : 'error';
+    };
+    if (input) input.addEventListener('input', () => { updateStrength(); updateMatch(); });
+    if (input2) input2.addEventListener('input', updateMatch);
+    $$('[data-wizard-eye]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const field = $(`#${button.dataset.wizardEye}`);
+        if (!field) return;
+        const reveal = field.type === 'password';
+        field.type = reveal ? 'text' : 'password';
+        button.innerHTML = ICON(reveal ? 'i-eye-off' : 'i-eye', 'icon');
+        button.setAttribute('aria-label', reveal ? '隐藏密码' : '显示密码');
+      });
+    });
+    updateStrength();
+    if (box) box.hidden = wizardAccessMethod() !== 'app_password';
+  }
+
+  function wizardAccessEnabledBody() {
+    const label = accessStatusCache && accessStatusCache.method_label || '已启用';
+    return `
+      <div class="wizard-status-banner is-ok">
+        <span class="wizard-status-icon">${ICON('i-check-circle', 'icon')}</span>
+        <div><b>访问保护已启用</b><span>当前验证方式：${escapeHtml(label)}</span></div>
+      </div>
+      <p class="wizard-lead">保护已经生效：下面这些操作会先确认是你本人，再继续执行。</p>
+      <ul class="wizard-guard-list">
+        <li>${ICON('i-shield', 'icon icon-12')}<span>停止或关闭主动防御、清空防护事件</span></li>
+        <li>${ICON('i-download', 'icon icon-12')}<span>安装或加载内核驱动、切换防护后端</span></li>
+        <li>${ICON('i-network', 'icon icon-12')}<span>修改、关闭或恢复网络控制策略</span></li>
+        <li>${ICON('i-quarantine', 'icon icon-12')}<span>清理隔离区 / 信任区、修改防护规则</span></li>
+        <li>${ICON('i-lock', 'icon icon-12')}<span>从托盘菜单真正退出 DreamAV</span></li>
+      </ul>
+      <p class="wizard-note">${ICON('i-info', 'icon icon-12')}之后可以在「主动防御 → 访问保护」里修改验证方式或关闭访问保护。</p>`;
+  }
+
+  function wizardAccessFormBody() {
+    const method = (accessStatusCache && accessStatusCache.method) || 'windows_secure';
+    return `
+      <p class="wizard-lead">启用后，下面这些敏感操作会先验证是你本人，再继续执行：</p>
+      <ul class="wizard-guard-list">
+        <li>${ICON('i-shield', 'icon icon-12')}<span>停止或关闭主动防御、清空防护事件</span></li>
+        <li>${ICON('i-download', 'icon icon-12')}<span>安装或加载内核驱动、切换防护后端</span></li>
+        <li>${ICON('i-network', 'icon icon-12')}<span>修改、关闭或恢复网络控制策略</span></li>
+        <li>${ICON('i-quarantine', 'icon icon-12')}<span>清理隔离区 / 信任区、修改防护规则</span></li>
+        <li>${ICON('i-lock', 'icon icon-12')}<span>从托盘菜单真正退出 DreamAV</span></li>
+      </ul>
+      <p class="wizard-section-label">选择一种验证方式</p>
+      <div class="wizard-method-grid">
+        <label class="wizard-method ${method === 'windows_secure' ? 'is-checked' : ''}">
+          <input type="radio" name="wizard-access-method" id="wizard-access-method" value="windows_secure" ${method === 'windows_secure' ? 'checked' : ''} />
+          <span class="wizard-method-icon">${ICON('i-monitor', 'icon')}</span>
+          <span class="wizard-method-body">
+            <span class="wizard-method-title"><b>Windows 安全桌面</b><em class="wizard-tag">推荐</em></span>
+            <span class="wizard-method-desc">验证时切换到 Windows 自己的安全桌面，输入当前 Windows 账户密码。</span>
+            <span class="wizard-method-notes">无需另记密码 · 独立桌面不易被伪造 · 使用系统账户凭据</span>
+          </span>
+        </label>
+        <label class="wizard-method ${method === 'app_password' ? 'is-checked' : ''}">
+          <input type="radio" name="wizard-access-method" id="wizard-access-method-app" value="app_password" ${method === 'app_password' ? 'checked' : ''} />
+          <span class="wizard-method-icon">${ICON('i-key', 'icon')}</span>
+          <span class="wizard-method-body">
+            <span class="wizard-method-title"><b>DreamAV 访问密码</b><em class="wizard-tag is-soft">仅本机</em></span>
+            <span class="wizard-method-desc">单独设置一个访问密码，只在本机保存加盐哈希，不保存明文。</span>
+            <span class="wizard-method-notes">至少 6 位 · 不依赖 Windows 密码 · 更适合个人设备</span>
+          </span>
+        </label>
+      </div>
+      <div class="wizard-password-box" id="wizard-password-box" hidden>
+        <div class="wizard-field">
+          <input class="path-input" id="wizard-password" type="password" autocomplete="new-password" maxlength="128" placeholder="设置访问密码（至少 6 位）" />
+          <button class="wizard-eye" type="button" data-wizard-eye="wizard-password" aria-label="显示密码">${ICON('i-eye', 'icon')}</button>
+        </div>
+        <div class="wizard-field">
+          <input class="path-input" id="wizard-password2" type="password" autocomplete="new-password" maxlength="128" placeholder="再输入一次确认" />
+          <button class="wizard-eye" type="button" data-wizard-eye="wizard-password2" aria-label="显示密码">${ICON('i-eye', 'icon')}</button>
+        </div>
+        <div class="wizard-password-meta">
+          <div class="wizard-strength" id="wizard-strength" data-level="0">
+            <span class="wizard-strength-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span id="wizard-strength-text">输入密码后显示强度</span>
+          </div>
+          <span class="wizard-match" id="wizard-match-text"></span>
+        </div>
+      </div>
+      <p class="wizard-inline-error" id="wizard-error" role="alert"></p>`;
+  }
+
+  function wizardNetworkBody() {
+    const status = state.networkStatus || {};
+    const canApply = Boolean(status.wfp?.available && !status.legacy_firewall);
+    const activeMode = canApply && status.active ? (status.policy?.mode || 'normal') : 'normal';
+    const activeLabel = NET_MODE_LABELS[activeMode] || activeMode;
+    const modes = [
+      ['normal', '先不限制', 'i-monitor', '推荐先选', '保持现在的网络设置，不做任何改动。', '适合：第一次使用、不确定选什么。'],
+      ['outbound_only', '只允许出站', 'i-upload', '普通客户端', '这台电脑可以访问外面，外面不能主动连进来。', '适合：日常上网、办公电脑、客户端软件。'],
+      ['inbound_only', '只允许入站', 'i-download', '服务器', '只接受外部连接，默认不允许主动访问外面。', '适合：只对外提供服务的服务器。'],
+      ['lan_only', '仅局域网', 'i-network', '内网设备', '只能和同一局域网内的设备通信，不能访问互联网。', '适合：只在家庭或办公室内网使用。'],
+      ['blocked', '拒绝外部连接', 'i-lock', '隔离排障', '拒绝新的外部入站和出站连接；保留本机回环。', '适合：离线取证、隔离排障。'],
+    ];
+    const banner = canApply
+      ? `<div class="wizard-status-banner is-ok">
+           <span class="wizard-status-icon">${ICON('i-check-circle', 'icon')}</span>
+           <div><b>DreamAVWfp 网络过滤驱动已就绪</b><span>由内核驱动在系统网络栈执行规则${status.active ? `；当前已启用「${escapeHtml(activeLabel)}」` : '；当前未启用任何限制'}。</span></div>
+         </div>`
+      : `<div class="wizard-status-banner is-warn">
+           <span class="wizard-status-icon">${ICON('i-alert', 'icon')}</span>
+           <div><b>网络限制暂不可用</b><span>${status.legacy_firewall ? '检测到旧版防火墙配置，请先到「网络控制」面板恢复后再设置。' : '还没检测到可用的 DreamAVWfp 驱动。可以到下一步检查防护组件，稍后在「网络控制」面板设置。'}</span></div>
+         </div>`;
+    return `
+      ${banner}
+      <p class="wizard-lead">按这台电脑的用途，选择联网方式：</p>
+      <div class="wizard-mode-grid">
+        ${modes.map(([value, label, icon, tag, desc, fit]) => `
+          <label class="wizard-mode ${value === activeMode ? 'is-checked' : ''}">
+            <input type="radio" name="wizard-network-mode" value="${value}" ${value === activeMode ? 'checked' : ''} ${!canApply && value !== 'normal' ? 'disabled' : ''} />
+            <span class="wizard-mode-icon">${ICON(icon, 'icon')}</span>
+            <span class="wizard-mode-body">
+              <span class="wizard-mode-title"><b>${label}</b><em class="wizard-tag is-soft">${tag}</em></span>
+              <span class="wizard-mode-desc">${desc}</span>
+              <span class="wizard-mode-fit">${fit}</span>
+            </span>
+          </label>`).join('')}
+        <div class="wizard-mode wizard-mode-tip">
+          <span class="wizard-mode-icon">${ICON('i-sliders', 'icon')}</span>
+          <span class="wizard-mode-body">
+            <span class="wizard-mode-title"><b>按程序放行 / 封禁</b><em class="wizard-tag is-soft">之后设置</em></span>
+            <span class="wizard-mode-desc">应用后可在「网络控制」面板里为单个程序放行或封禁，并查看当前活动连接。</span>
+            <span class="wizard-mode-fit">适合：需要精细控制某个软件联网时。</span>
+          </span>
+        </div>
+      </div>
+      <div class="wizard-callout is-warn">
+        <span class="wizard-callout-icon">${ICON('i-alert', 'icon')}</span>
+        <div><b>远程管理提醒</b><p>应用限制后，新建或重连的远程桌面可能被拒绝。如果正在通过远程桌面操作，建议先选「先不限制」，之后在本机控制台再设置。</p></div>
+      </div>
+      <p class="wizard-note">${ICON('i-info', 'icon icon-12')}点击「下一步」应用非默认策略时还会再确认一次；之后可在「网络控制」面板改回，或按程序放行。</p>
+      <p class="wizard-inline-error" id="wizard-error" role="alert"></p>`;
+  }
+
+  function wizardDriversBody() {
+    const status = state.onboardingStatus?.status || {};
+    const components = status.components || {};
+    const comps = [
+      { key: 'kernel', icon: 'i-engines', name: 'DreamAVKernel', role: '内核控制驱动',
+        desc: '进程 / 注册表阻断、BYOVD 哈希拦截、self-PPL 自保护与关键进程句柄保护。' },
+      { key: 'wfp', icon: 'i-network', name: 'DreamAVWfp', role: '网络过滤驱动',
+        desc: 'WFP ALE callout，默认拒绝网络策略；需要 1.2.0+（ABI 2，默认拒绝能力）。' },
+      { key: 'filter', icon: 'i-file', name: 'DreamAVFilter', role: '文件微过滤器',
+        desc: '文件执行门控与文件事件，配合 R0 broker 在程序运行前做检查。' },
+    ];
+    const missing = Array.isArray(status.missing) ? status.missing : comps.map((item) => item.key);
+    const readyCount = comps.filter((item) => components[item.key]?.ready).length;
+    const rows = comps.map((item) => {
+      const detail = components[item.key] || {};
+      const ready = Boolean(detail.ready);
+      return `<div class="wizard-comp ${ready ? 'is-ok' : 'is-warn'}">
+        <span class="wizard-comp-icon">${ICON(item.icon, 'icon')}</span>
+        <div class="wizard-comp-copy">
+          <div class="wizard-comp-title"><b>${item.name}</b><span class="wizard-comp-role">${item.role}</span></div>
+          <p>${item.desc}</p>
+          ${detail.error ? `<p class="wizard-comp-error">${escapeHtml(detail.error)}</p>` : ''}
+        </div>
+        <span class="wizard-pill ${ready ? 'is-ok' : 'is-warn'}">${ready ? '已就绪' : '未就绪'}</span>
+      </div>`;
+    }).join('');
+    const banner = status.ready
+      ? `<div class="wizard-status-banner is-ok">
+           <span class="wizard-status-icon">${ICON('i-check-circle', 'icon')}</span>
+           <div><b>三个防护组件都已就绪</b><span>内核阻断、网络控制与文件执行门控都可以直接使用。</span></div>
+         </div>`
+      : `<div class="wizard-status-banner is-warn">
+           <span class="wizard-status-icon">${ICON('i-alert', 'icon')}</span>
+           <div><b>${missing.length} 个组件未就绪</b><span>可以点下方按钮安装并加载；也可以先跳过，普通文件扫描不依赖这些驱动。</span></div>
+         </div>`;
+    const message = wizardState.driverMessage
+      ? `<div class="wizard-callout is-${wizardState.driverMessage.tone}">
+           <span class="wizard-callout-icon">${ICON(wizardState.driverMessage.tone === 'error' ? 'i-alert' : wizardState.driverMessage.tone === 'ok' ? 'i-check-circle' : 'i-info', 'icon')}</span>
+           <div><p>${escapeHtml(wizardState.driverMessage.text)}</p></div>
+         </div>`
+      : '';
+    const progress = wizardState.installing
+      ? `<div class="wizard-install-progress"><span class="wizard-spinner" aria-hidden="true"></span><span>正在请求管理员权限并安装 / 加载驱动，可能会弹出 UAC 窗口，请稍候…</span></div>`
+      : '';
+    return `
+      ${banner}
+      <div class="wizard-comp-list">${rows}</div>
+      <div class="wizard-compare">
+        <div class="wizard-compare-col">
+          <div class="wizard-compare-title">不装驱动也能用</div>
+          <ul>
+            <li>双引擎 / YARA / 哈希文件查杀</li>
+            <li>隔离区、信任区与扫描报告</li>
+            <li>安全时间线与日志</li>
+          </ul>
+        </div>
+        <div class="wizard-compare-col is-accent">
+          <div class="wizard-compare-title">安装驱动后新增</div>
+          <ul>
+            <li>内核级进程 / 注册表阻断与自保护</li>
+            <li>WFP 网络控制（出站 / 入站 / 按程序放行）</li>
+            <li>文件执行门控与实时文件事件</li>
+          </ul>
+        </div>
+      </div>
+      <div class="wizard-driver-actions">
+        <button class="btn btn-primary btn-sm" type="button" id="wizard-install-drivers" ${status.ready || wizardState.installing ? 'disabled' : ''}>${ICON('i-download', 'icon icon-12')}${status.ready ? `已全部就绪（${readyCount}/3）` : '安装并加载驱动'}</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="wizard-refresh-drivers" ${wizardState.installing ? 'disabled' : ''}>${ICON('i-refresh', 'icon icon-12')}重新检查</button>
+      </div>
+      ${progress}
+      ${message}
+      <p class="wizard-note">${ICON('i-info', 'icon icon-12')}这些驱动是测试签名版本，只适合已开启 test signing 的测试机或隔离环境；安装失败不影响文件查杀。</p>
+      <p class="wizard-inline-error" id="wizard-error" role="alert"></p>`;
+  }
+
+  function wizardDoneBody() {
+    const a = accessStatusCache || {};
+    const n = state.networkStatus || {};
+    const o = state.onboardingStatus || {};
+    const accessLabel = a.enabled ? (a.method_label || '已启用') : '未启用';
+    const netLabel = n.active ? (NET_MODE_LABELS[n.policy?.mode] || '已启用') : '正常上网（未限制）';
+    const compMissing = Array.isArray(o.status?.missing) ? o.status.missing.length : 3;
+    const compLabel = o.status?.ready ? '三个组件已就绪' : `已就绪 ${3 - compMissing}/3`;
+    const rows = [
+      ['i-lock', '访问保护', '停止防护、改网络或退出前验证身份', accessLabel, a.enabled, 1],
+      ['i-network', '网络控制', '由 WFP 驱动在网络栈执行联网限制', netLabel, !n.active || Boolean(n.policy?.mode && n.policy.mode !== 'normal'), 2],
+      ['i-shield', '防护组件', '内核阻断、网络过滤与文件执行门控', compLabel, Boolean(o.status?.ready), 3],
+    ].map(([icon, title, desc, value, ok, step]) => `
+      <div class="wizard-summary-row">
+        <span class="wizard-summary-icon">${ICON(icon, 'icon')}</span>
+        <div class="wizard-summary-copy"><b>${title}</b><small>${desc}</small></div>
+        <span class="wizard-summary-value ${ok ? 'is-ok' : 'is-warn'}">${escapeHtml(value)}</span>
+        <button type="button" class="wizard-edit" data-wizard-goto="${step}">修改</button>
+      </div>`).join('');
+    return `
+      <div class="wizard-done-hero">
+        <span class="wizard-done-mark">${ICON('i-check-circle', 'icon')}</span>
+        <div>
+          <p class="wizard-lead">设置完成，可以开始用了。</p>
+          <p>下面是这次的选择摘要，点「修改」可以回到对应步骤；以后也能在界面里随时改。</p>
+        </div>
+      </div>
+      <div class="wizard-summary">${rows}</div>
+      <p class="wizard-section-label">接下来可以</p>
+      <div class="wizard-next-grid">
+        <button type="button" class="wizard-next-card" id="wizard-action-scan">
+          <span class="wizard-next-icon">${ICON('i-scan', 'icon')}</span>
+          <b>快速扫描一次</b>
+          <span>扫描临时目录、启动项、下载与桌面，通常几分钟出结果。</span>
+        </button>
+        <button type="button" class="wizard-next-card" id="wizard-action-tour">
+          <span class="wizard-next-icon">${ICON('i-compass', 'icon')}</span>
+          <b>观看界面导览</b>
+          <span>用高亮提示走一遍主界面：导航、引擎、扫描方式、结果与防护入口。</span>
+        </button>
+        <button type="button" class="wizard-next-card" id="wizard-action-guard">
+          <span class="wizard-next-icon">${ICON('i-shield', 'icon')}</span>
+          <b>打开主动防御</b>
+          <span>启动实时防护，管理规则、勒索诱饵与事件处置记录。</span>
+        </button>
+      </div>
+      <p class="wizard-note">${ICON('i-info', 'icon icon-12')}窗口右上角关闭只是收进托盘，真正退出在托盘图标右键菜单里（退出也要验证）。想再看这份引导：左侧「更多工具 → 关于」→「重新打开首次使用向导」。</p>`;
+  }
+
+  function bindWizardStepHandlers(step) {
+    if (step === 1) {
+      bindWizardPasswordFields();
+      $$('input[name="wizard-access-method"]').forEach((input) => input.addEventListener('change', () => {
+        $$('.wizard-method').forEach((card) => card.classList.toggle('is-checked', Boolean(card.querySelector('input:checked'))));
+        const box = $('#wizard-password-box');
+        if (box) box.hidden = wizardAccessMethod() !== 'app_password';
+        setWizardError('');
+      }));
+    } else if (step === 2) {
+      $$('input[name="wizard-network-mode"]').forEach((input) => input.addEventListener('change', () => {
+        $$('.wizard-mode').forEach((card) => card.classList.toggle('is-checked', Boolean(card.querySelector('input:checked'))));
+        setWizardError('');
+      }));
+    } else if (step === 3) {
+      $('#wizard-install-drivers')?.addEventListener('click', async () => {
+        if (wizardState.busy || wizardState.installing) return;
+        wizardState.busy = true;
+        wizardState.installing = true;
+        wizardState.driverMessage = null;
+        setWizardError('');
+        await renderSetupWizard();
+        try {
+          const result = await callApi('onboarding_apply');
+          if (result && result.ok) {
+            wizardState.driverMessage = { tone: 'ok', text: '驱动已安装并加载完成。' };
+          } else if (result && result.elevation_requested) {
+            wizardState.driverMessage = { tone: 'info',
+              text: result.message || '已请求管理员权限（UAC）。请在弹窗中确认，完成后点「重新检查」。' };
+          } else {
+            wizardState.driverMessage = { tone: 'error',
+              text: (result && (result.error || result.message)) || '安装未完成，请查看组件状态或稍后重试。' };
+          }
+        } catch (error) {
+          wizardState.driverMessage = { tone: 'error', text: `安装失败：${error.message || '未知错误'}` };
+        }
+        wizardState.busy = false;
+        wizardState.installing = false;
+        try { state.onboardingStatus = await callApi('onboarding_status'); } catch { /* ignore */ }
+        await renderSetupWizard();
+      });
+      $('#wizard-refresh-drivers')?.addEventListener('click', async () => {
+        try {
+          state.onboardingStatus = await callApi('onboarding_status');
+          wizardState.driverMessage = { tone: 'info', text: '已重新检查组件状态。' };
+          await renderSetupWizard();
+        } catch (error) {
+          setWizardError(error.message || '检查失败');
+        }
+      });
+    } else if (step === 4) {
+      $$('[data-wizard-goto]').forEach((button) => button.addEventListener('click', () => {
+        const target = Number(button.dataset.wizardGoto);
+        if (!Number.isFinite(target)) return;
+        wizardState.step = Math.max(0, Math.min(wizardState.total - 1, target));
+        wizardState.error = '';
+        renderSetupWizard();
+      }));
+      const closeAndRun = async (action) => {
+        await finishSetupWizard(false);
+        await Promise.all([loadAccess(), loadOnboarding(false)]);
+        try { action?.(); } catch { /* 动作失败不影响关闭 */ }
+      };
+      $('#wizard-action-scan')?.addEventListener('click', () => closeAndRun(() => {
+        if (typeof window.__dreamavQuickScan === 'function') window.__dreamavQuickScan();
+      }));
+      $('#wizard-action-tour')?.addEventListener('click', () => closeAndRun(() => startUiTour()));
+      $('#wizard-action-guard')?.addEventListener('click', () => closeAndRun(() => {
+        if (state.panel !== 'guard') openPanel('guard');
+      }));
+    }
+  }
+
+  async function renderSetupWizard() {
+    renderWizardSteps();
+    const body = $('#wizard-body');
+    const title = $('#wizard-title');
+    const subtitle = $('#wizard-subtitle');
+    const kicker = $('#wizard-kicker');
+    const back = $('#wizard-back');
+    const next = $('#wizard-next');
+    const skip = $('#wizard-skip');
+    if (!body || !title) return;
+    const step = Math.max(0, Math.min(wizardState.total - 1, wizardState.step));
+    const meta = WIZARD_STEPS[step];
+    if (back) back.hidden = step === 0;
+    if (skip) skip.hidden = step === wizardState.total - 1;
+    if (kicker) kicker.textContent = `第 ${step + 1} 步，共 ${wizardState.total} 步 · ${meta.short}`;
+    if (subtitle) subtitle.textContent = WIZARD_SUBTITLES[meta.key] || '';
+    title.textContent = meta.title;
+    if (next) {
+      next.disabled = wizardState.busy || wizardState.installing;
+      next.textContent = step === wizardState.total - 1 ? '完成，开始使用' : '下一步';
+    }
+    if (step === 0) {
+      const features = [
+        ['i-engines', '本地双引擎查杀', '静态特征模型 + 字节级 CNN，配合 YARA 规则与哈希名单，覆盖可执行文件、安装包与恶意脚本。'],
+        ['i-shield', '主动防御 R3', '监控文件落地、启动项、进程创建与注册表写入；发现可疑行为时询问你，或按规则自动隔离、终止。'],
+        ['i-network', '网络控制', '基于 WFP 驱动的默认拒绝策略：只允许出站、仅入站、仅局域网，或按程序放行与封禁。'],
+        ['i-quarantine', '隔离区与信任区', '报毒文件可移入隔离区并随时恢复；确认无害的文件可加入信任区，避免重复误报。'],
+        ['i-history', '安全时间线与报告', '把扫描、防护与处置串成时间线，一键生成 HTML 报告与安全体检评分。'],
+        ['i-sandbox', '沙箱与 AI 分析', '可选接入 SandboxCatch 与 AI 辅助分析可疑样本行为；是否使用完全由你决定。'],
+      ].map(([icon, name, desc]) => `
+        <div class="wizard-feature">
+          <span class="wizard-feature-icon">${ICON(icon, 'icon')}</span>
+          <div><b>${name}</b><span>${desc}</span></div>
+        </div>`).join('');
+      body.innerHTML = `
+        <div class="wizard-hero">
+          <span class="wizard-hero-mark">${ICON('i-shield', 'icon')}</span>
+          <div>
+            <p class="wizard-lead">欢迎使用 DreamAV —— 本地扫描与主动防护工具，扫描、判定都在本机完成，不会上传文件。</p>
+            <p class="wizard-hero-sub">接下来帮你完成 4 项设置，每一步都可以跳过，之后随时能改。</p>
+          </div>
+        </div>
+        <div class="wizard-feature-grid">${features}</div>
+        <div class="wizard-agenda">
+          <span class="wizard-agenda-title">本向导会带你完成</span>
+          <ol>
+            <li><b>1</b>访问保护</li>
+            <li><b>2</b>网络控制</li>
+            <li><b>3</b>防护组件</li>
+            <li><b>4</b>完成与上手</li>
+          </ol>
+          <span class="wizard-agenda-time">约 1 分钟</span>
+        </div>`;
+    } else if (step === 1) {
+      const enabled = Boolean(accessStatusCache && accessStatusCache.enabled);
+      body.innerHTML = enabled ? wizardAccessEnabledBody() : wizardAccessFormBody();
+    } else if (step === 2) {
+      body.innerHTML = wizardNetworkBody();
+    } else if (step === 3) {
+      body.innerHTML = wizardDriversBody();
+    } else {
+      body.innerHTML = wizardDoneBody();
+    }
+    bindWizardStepHandlers(step);
+  }
+
+  async function advanceSetupWizard() {
+    if (wizardState.busy || wizardState.installing) return;
+    setWizardError('');
+    const step = wizardState.step;
+    if (step === 1) {
+      if (!accessStatusCache || !accessStatusCache.enabled) {
+        const method = wizardAccessMethod();
+        const p1 = ($('#wizard-password')?.value || '');
+        const p2 = ($('#wizard-password2')?.value || '');
+        if (method === 'app_password') {
+          if (p1.length < 6) { setWizardError('访问密码至少 6 位'); return; }
+          if (p1 !== p2) { setWizardError('两次输入的密码不一样'); return; }
+        }
+        wizardState.busy = true;
+        const next = $('#wizard-next');
+        if (next) next.disabled = true;
+        try {
+          const result = await callApi('access_configure', method, method === 'app_password' ? p1 : '', true);
+          if (!result || !result.ok) throw new Error((result && result.error) || '设置访问保护失败');
+          saveAccessToken('');
+          accessStatusCache = await callApi('access_status');
+        } catch (error) {
+          wizardState.busy = false;
+          if (next) next.disabled = false;
+          setWizardError(error.message || '设置访问保护失败');
+          return;
+        }
+        wizardState.busy = false;
+        if (next) next.disabled = false;
+      }
+    } else if (step === 2) {
+      const mode = wizardNetworkMode();
+      if (mode !== 'normal') {
+        const label = NET_MODE_LABELS[mode] || mode;
+        const ok = await uiConfirm('应用网络策略',
+          `将通过 WFP 启用「${label}」。\n新建或重连的远程会话可能被拒绝，确定现在应用？`,
+          '应用', true);
+        if (!ok) return;
+        wizardState.busy = true;
+        if ($('#wizard-next')) $('#wizard-next').disabled = true;
+        try {
+          const result = await callApi('network_control_apply', { mode });
+          if (!result || !result.ok) throw new Error((result && result.error) || '应用网络策略失败');
+          state.networkStatus = result;
+        } catch (error) {
+          wizardState.busy = false;
+          if ($('#wizard-next')) $('#wizard-next').disabled = false;
+          setWizardError(error.message || '应用网络策略失败');
+          return;
+        }
+        wizardState.busy = false;
+        if ($('#wizard-next')) $('#wizard-next').disabled = false;
+      }
+    }
+    if (wizardState.step >= wizardState.total - 1) {
+      await finishSetupWizard(false);
+      await Promise.all([loadAccess(), loadOnboarding(false)]);
+      toast('设置完成，欢迎使用 DreamAV');
+      return;
+    }
+    wizardState.step += 1;
+    wizardState.error = '';
+    wizardState.driverMessage = null;
+    if (wizardState.step === 2) {
+      try { state.networkStatus = await callApi('network_control_status'); } catch { state.networkStatus = null; }
+    } else if (wizardState.step === 3) {
+      try { state.onboardingStatus = await callApi('onboarding_status'); } catch { /* ignore */ }
+    }
+    await renderSetupWizard();
+  }
+
+  /* ---------------------------------------------------------------- 界面导览（聚光灯） */
+  const UI_TOUR_STEPS = [
+    { target: '.rail', placement: 'right', icon: 'i-compass',
+      title: '左侧导航：所有功能都在这里',
+      body: '「安全扫描」是主页；盾牌「主动防御」、地球「网络控制」、隔离区、日志、时间线和报告都在这一列。带 ··· 的按钮会展开启动项、计划、信任区、网址库、引擎详情、SandboxCatch 和关于等更多工具，悬停图标可看到名称。' },
+    { target: '#engine-pills', placement: 'bottom', icon: 'i-engines',
+      title: '顶部：引擎状态一览',
+      body: '这里显示当前可用引擎数量（深度特征、天眼、YARA、哈希、容器拆解等）。点一下可以打开引擎详情面板，查看每个引擎的加载状态和模型文件。' },
+    { target: '#security-overview', placement: 'bottom', icon: 'i-shield',
+      title: '安全概览：四张卡片看全局',
+      body: '主动防御是否开启、上次扫描的时间与结果、历史威胁数量、白签名库规模。卡片都可以点击，直接跳到对应面板查看细节。' },
+    { target: '#modes', placement: 'bottom', icon: 'i-scan',
+      title: '选择扫描方式',
+      body: '「快速扫描」检查临时目录、启动项、下载与桌面，适合日常；「全盘扫描」检查所有本地磁盘，耗时较长；「自定义扫描」可以精确指定文件或文件夹，并自动切到更深的引擎组合。' },
+    { target: '#target-bar', placement: 'bottom', icon: 'i-folder',
+      title: '扫描目标与开始按钮',
+      body: '这里显示将要扫描的位置：可以添加或移除目标，也支持把文件/文件夹直接拖进窗口。右侧依次是「安全文件」开关（显示或隐藏判为安全的文件）、「引擎/深度」选项和「开始扫描」。' },
+    { target: '#results', placement: 'top', icon: 'i-report',
+      title: '扫描结果与证据链',
+      body: '扫描完成后，每个文件的判定、引擎来源和耗时都会列在表格里。点击任意一行打开详情：可以看到 SHAP 特征解释、YARA 命中、哈希与签名信息，并在那里执行隔离或加入信任区。' },
+    { target: '.rail-btn[data-panel="guard"]', placement: 'right', icon: 'i-shield',
+      title: '主动防御：实时监控与处置',
+      body: '打开主动防御面板，可以启动实时防护，管理文件 / 进程 / 注册表规则、勒索诱饵、内存防护与内核驱动后端；可疑事件也会在这里询问你怎么处置。' },
+    { target: '.rail-btn[data-panel="network"]', placement: 'right', icon: 'i-network',
+      title: '网络控制：按程序管理联网',
+      body: '基于 DreamAVWfp 驱动执行网络策略：默认拒绝、按程序放行或封禁、查看活动连接。修改前会要求访问验证，并提示可能断开远程桌面的风险。' },
+  ];
+  let uiTourState = null;
+
+  function stopUiTour() {
+    if (!uiTourState) return;
+    const { root, onKey, onReposition } = uiTourState;
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', onReposition);
+    window.removeEventListener('scroll', onReposition, true);
+    root?.remove();
+    uiTourState = null;
+    try { localStorage.setItem(TOUR_SEEN_KEY, '1'); } catch { /* ignore */ }
+  }
+
+  function startUiTour() {
+    stopUiTour();
+    if (state.panel) closePanel();
+    const steps = UI_TOUR_STEPS.filter((item) => document.querySelector(item.target));
+    if (!steps.length) { toast('当前页面没有可以导览的内容'); return; }
+    const root = document.createElement('div');
+    root.className = 'ui-tour';
+    root.id = 'ui-tour';
+    const spot = document.createElement('div');
+    spot.className = 'tour-spot';
+    const card = document.createElement('div');
+    card.className = 'tour-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', '界面导览');
+    root.append(spot, card);
+    document.body.appendChild(root);
+
+    const stateObj = { root, spot, card, steps, index: 0, onKey: null, onReposition: null };
+    uiTourState = stateObj;
+
+    const position = () => {
+      const st = uiTourState;
+      if (!st) return;
+      const step = st.steps[st.index];
+      const el = step && document.querySelector(step.target);
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const pad = 6;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const top = Math.max(6, rect.top - pad);
+      const left = Math.max(6, rect.left - pad);
+      const width = Math.min(vw - 12, rect.width + pad * 2);
+      const height = Math.min(vh - 12, rect.height + pad * 2);
+      spot.style.top = `${top}px`;
+      spot.style.left = `${left}px`;
+      spot.style.width = `${width}px`;
+      spot.style.height = `${height}px`;
+
+      const cw = Math.min(370, vw - 28);
+      card.style.width = `${cw}px`;
+      const ch = card.offsetHeight || 200;
+      const gap = 16;
+      const spaceBelow = vh - (top + height);
+      const spaceAbove = top;
+      const spaceRight = vw - (left + width);
+      const spaceLeft = left;
+      let cLeft = 0;
+      let cTop = 0;
+      const placeVertical = (below) => {
+        cLeft = left + width / 2 - cw / 2;
+        cTop = below ? top + height + gap : top - ch - gap;
+      };
+      const placeSide = (right) => {
+        cTop = top + height / 2 - ch / 2;
+        cLeft = right ? left + width + gap : left - cw - gap;
+      };
+      const wanted = step.placement || 'bottom';
+      if (wanted === 'right' && spaceRight >= cw + gap) placeSide(true);
+      else if (wanted === 'left' && spaceLeft >= cw + gap) placeSide(false);
+      else if (wanted === 'top' && spaceAbove >= ch + gap) placeVertical(false);
+      else if (wanted === 'bottom' && spaceBelow >= ch + gap) placeVertical(true);
+      else if (spaceBelow >= ch + gap) placeVertical(true);
+      else if (spaceAbove >= ch + gap) placeVertical(false);
+      else if (spaceRight >= cw + gap) placeSide(true);
+      else if (spaceLeft >= cw + gap) placeSide(false);
+      else { cLeft = (vw - cw) / 2; cTop = vh - ch - 16; }
+      cLeft = Math.min(Math.max(12, cLeft), vw - cw - 12);
+      cTop = Math.min(Math.max(12, cTop), vh - ch - 12);
+      card.style.left = `${Math.round(cLeft)}px`;
+      card.style.top = `${Math.round(cTop)}px`;
+      card.dataset.placement = wanted;
+    };
+
+    let raf = 0;
+    stateObj.onReposition = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => { raf = 0; position(); });
+    };
+
+    const render = () => {
+      const st = uiTourState;
+      if (!st) return;
+      const step = st.steps[st.index];
+      const el = document.querySelector(step.target);
+      if (!el) { nextStep(1); return; }
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 12 || rect.bottom > window.innerHeight - 12 || rect.left < 12 || rect.right > window.innerWidth - 12) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      }
+      const isLast = st.index === st.steps.length - 1;
+      card.innerHTML = `
+        <div class="tour-card-head">
+          <span class="tour-card-icon">${ICON(step.icon || 'i-compass', 'icon')}</span>
+          <div class="tour-card-copy">
+            <div class="tour-card-kicker">界面导览 · ${st.index + 1} / ${st.steps.length}</div>
+            <h3 class="tour-card-title">${escapeHtml(step.title)}</h3>
+          </div>
+          <button class="tour-close" type="button" data-tour="skip" aria-label="结束导览">${ICON('i-close', 'icon icon-12')}</button>
+        </div>
+        <p class="tour-card-body">${escapeHtml(step.body)}</p>
+        <div class="tour-card-foot">
+          <div class="tour-dots" aria-hidden="true">${st.steps.map((_, i) => `<span class="${i === st.index ? 'is-current' : i < st.index ? 'is-done' : ''}"></span>`).join('')}</div>
+          <div class="tour-actions">
+            ${st.index > 0 ? '<button class="btn btn-ghost btn-sm" type="button" data-tour="prev">上一步</button>' : ''}
+            ${!isLast ? '<button class="btn btn-ghost btn-sm" type="button" data-tour="skip">跳过</button>' : ''}
+            <button class="btn btn-primary btn-sm" type="button" data-tour="next">${isLast ? '完成导览' : '下一步'}</button>
+          </div>
+        </div>`;
+      card.querySelector('[data-tour="prev"]')?.addEventListener('click', () => { stateObj.index = Math.max(0, stateObj.index - 1); render(); });
+      card.querySelectorAll('[data-tour="skip"]').forEach((button) => button.addEventListener('click', () => {
+        stopUiTour();
+        toast('已退出界面导览，可在「关于」里重新查看', 'info');
+      }));
+      card.querySelector('[data-tour="next"]')?.addEventListener('click', () => {
+        if (isLast) {
+          stopUiTour();
+          toast('界面导览结束，开始使用吧', 'success');
+          return;
+        }
+        stateObj.index += 1;
+        render();
+      });
+      requestAnimationFrame(position);
+    };
+
+    const nextStep = (delta) => {
+      const st = uiTourState;
+      if (!st) return;
+      const next = st.index + delta;
+      if (next < 0) return;
+      if (next >= st.steps.length) { stopUiTour(); return; }
+      st.index = next;
+      render();
+    };
+
+    stateObj.onKey = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); stopUiTour(); }
+      else if (event.key === 'ArrowRight') { event.preventDefault(); nextStep(1); }
+      else if (event.key === 'ArrowLeft') { event.preventDefault(); nextStep(-1); }
+    };
+    document.addEventListener('keydown', stateObj.onKey, true);
+    window.addEventListener('resize', stateObj.onReposition);
+    window.addEventListener('scroll', stateObj.onReposition, true);
+    render();
+  }
+
+  window.__dreamavStartTour = () => startUiTour();
+  window.__dreamavStopTour = () => stopUiTour();
+  window.__dreamavWizardGo = (step) => {
+    wizardState.step = Math.max(0, Math.min(wizardState.total - 1, Number(step) || 0));
+    wizardState.error = '';
+    wizardState.driverMessage = null;
+    return renderSetupWizard();
+  };
+  window.__dreamavUiConfirm = (title, message, confirmText = '确认', danger = true) =>
+    uiConfirm(title, message, confirmText, Boolean(danger));
+  window.__dreamavToast = (message, tone) => toast(message, tone);
+
   async function boot() {
     document.documentElement.dataset.ready = 'false';
     initTheme();
+    initAccessAndNetwork();
     bindEvents();
     setOptionsOpen(false);
     bindResultTable();
@@ -6450,6 +7803,7 @@
       await probeRunningScan();
       updateReportCount();
       await refreshOverview();
+      await maybeShowSetupWizard();
       setEmptyIdle();
       startGuardAlertMonitor();
       // 后台自动扫描（U 盘插入等）没有经过 startScan，仍要接入界面。

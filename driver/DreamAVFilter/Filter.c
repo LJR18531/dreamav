@@ -1,6 +1,10 @@
 #include <ntifs.h>
 #include <fltkernel.h>
-#include "FilterProtocol.h"
+#include "FilterProtocol.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
+
 
 #define DREAMAV_FILTER_TAG 'lADm'
 #define DREAMAV_MAX_PENDING 8
@@ -329,11 +333,12 @@ static PDREAMAV_FILE_MESSAGE DreamAVBuildMessage(
         *Status = STATUS_NAME_TOO_LONG;
         goto cleanup;
     }
-    message = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*message), DREAMAV_FILTER_TAG);
+    message = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*message), DREAMAV_FILTER_TAG);
     if (message == NULL) {
         *Status = STATUS_INSUFFICIENT_RESOURCES;
         goto cleanup;
     }
+    RtlZeroMemory(message, sizeof(*message));
     message->Size = sizeof(*message);
     message->Version = DREAMAV_FILTER_PROTOCOL_VERSION;
     message->MessageType = Type;
@@ -619,10 +624,11 @@ static NTSTATUS FLTAPI DreamAVConnect(
     UNREFERENCED_PARAMETER(SizeOfContext);
     *ConnectionCookie = NULL;
 
-    connection = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*connection), DREAMAV_FILTER_TAG);
+    connection = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*connection), DREAMAV_FILTER_TAG);
     if (connection == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(connection, sizeof(*connection));
     connection->Port = ClientPort;
     ExInitializeRundownProtection(&connection->Rundown);
     connection->StatusOnly = ServerPortCookie == &g_StatusPort;

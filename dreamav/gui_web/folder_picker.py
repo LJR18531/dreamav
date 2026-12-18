@@ -103,11 +103,14 @@ def _create_dialog(ole32) -> tuple[int | None, int]:
     return dialog.value, int(hr)
 
 
-def _configure_dialog(dialog: int, title: str, *, multiple: bool = True) -> None:
+def _configure_dialog(dialog: int, title: str, *, multiple: bool = True,
+                      folders: bool = True) -> None:
     options = wintypes.DWORD(0)
     _method(dialog, _VT_GET_OPTIONS, _HRESULT, ctypes.POINTER(wintypes.DWORD))(
         dialog, ctypes.byref(options))
-    flags = options.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM | _FOS_PATHMUSTEXIST
+    flags = options.value | _FOS_FORCEFILESYSTEM | _FOS_PATHMUSTEXIST
+    if folders:
+        flags |= _FOS_PICKFOLDERS
     flags = flags | _FOS_ALLOWMULTISELECT if multiple else flags & ~_FOS_ALLOWMULTISELECT
     _method(dialog, _VT_SET_OPTIONS, _HRESULT, wintypes.DWORD)(dialog, flags)
     _method(dialog, _VT_SET_TITLE, _HRESULT, wintypes.LPCWSTR)(dialog, title)
@@ -120,17 +123,14 @@ def _current_options(dialog: int) -> int:
     return int(options.value)
 
 
-def pick_folders(
-    title: str = "选择要扫描的文件夹（可按住 Ctrl 多选）",
-    *, multiple: bool = True,
-) -> list[str]:
-    """弹出目录选择框并返回绝对路径；取消时返回空列表。"""
+def _pick_dialog(title: str, *, multiple: bool = True, folders: bool = True) -> list[str]:
+    """弹出 Vista+ 文件/目录选择框；取消或失败时返回空列表。"""
     ole32 = _ole32()
     hr = ole32.CoInitialize(None)
     initialized = hr in (0, 1)  # S_OK / S_FALSE
     if hr < 0 and (hr & 0xFFFFFFFF) != _RPC_E_CHANGED_MODE:
         log.warning("CoInitialize 失败: 0x%08X", hr & 0xFFFFFFFF)
-        return _pick_single(title)
+        return _pick_single(title) if folders else []
     if (hr & 0xFFFFFFFF) == _RPC_E_CHANGED_MODE:
         initialized = False  # 线程已是其它单元模型，不能 Uninitialize
 
@@ -140,9 +140,9 @@ def pick_folders(
         dialog, create_hr = _create_dialog(ole32)
         if not dialog:
             log.warning("IFileOpenDialog 创建失败: 0x%08X", create_hr & 0xFFFFFFFF)
-            return _pick_single(title)
+            return _pick_single(title) if folders else []
 
-        _configure_dialog(dialog, title, multiple=multiple)
+        _configure_dialog(dialog, title, multiple=multiple, folders=folders)
 
         owner = ctypes.windll.user32.GetForegroundWindow()
         show_hr = int(_method(dialog, _VT_SHOW, _HRESULT, wintypes.HWND)(dialog, owner))
@@ -187,13 +187,29 @@ def pick_folders(
                 _release(item.value)
         return paths
     except Exception as exc:  # noqa: BLE001 - 原生对话框失败时退回单选
-        log.warning("多选目录对话框失败: %s", exc)
-        return _pick_single(title)
+        log.warning("多选对话框失败: %s", exc)
+        return _pick_single(title) if folders else []
     finally:
         _release(results.value if results is not None else None)
         _release(dialog)
         if initialized:
             ole32.CoUninitialize()
+
+
+def pick_folders(
+    title: str = "选择要扫描的文件夹（可按住 Ctrl 多选）",
+    *, multiple: bool = True,
+) -> list[str]:
+    """弹出目录选择框并返回绝对路径；取消时返回空列表。"""
+    return _pick_dialog(title, multiple=multiple, folders=True)
+
+
+def pick_files(
+    title: str = "选择程序（可按住 Ctrl 多选）",
+    *, multiple: bool = True,
+) -> list[str]:
+    """弹出文件选择框并返回绝对路径；用于网络控制按程序放行。"""
+    return _pick_dialog(title, multiple=multiple, folders=False)
 
 
 # ---------------------------------------------------------------- 单选兜底
