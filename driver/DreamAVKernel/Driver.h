@@ -51,7 +51,6 @@ extern ULONG g_DriverHashCount;
 extern EX_PUSH_LOCK g_DriverPolicyLock;
 extern WCHAR g_DriverBlockNames[DREAMAV_MAX_DRIVER_RULES][DREAMAV_DRIVER_NAME_CHARS];
 extern WCHAR g_DriverAllowNames[DREAMAV_MAX_DRIVER_RULES][DREAMAV_DRIVER_NAME_CHARS];
-extern UCHAR g_DriverBlockHashes[DREAMAV_MAX_DRIVER_HASHES][32];
 extern EX_PUSH_LOCK g_KeyLock;
 extern EX_PUSH_LOCK g_ProcessLock;
 extern EX_PUSH_LOCK g_AllowLock;
@@ -117,6 +116,8 @@ NTSTATUS DreamAVBeginDriverHashes(_In_ const DREAMAV_DRIVER_HASH_BEGIN_INPUT *In
                                   _In_ ULONG InputLength);
 NTSTATUS DreamAVAddDriverHashes(_In_ const DREAMAV_DRIVER_HASH_BATCH_INPUT *Input,
                                 _In_ ULONG InputLength);
+NTSTATUS DreamAVCommitDriverHashes(VOID);
+VOID DreamAVClearDriverHashes(VOID);
 VOID DreamAVGetDriverPolicyStatus(_Out_ PDREAMAV_DRIVER_POLICY_STATUS Status);
 BOOLEAN DreamAVPathMatches(_In_ PCUNICODE_STRING Path, _In_ PCUNICODE_STRING Protected,
                            _In_ ULONG Flags);

@@ -17,6 +17,7 @@ class FakeR0:
         self.protection_mode = False
         self.protected: list[int] = []
         self.cleared = False
+        self.self_protection_applied = False
         FakeR0.instances.append(self)
 
     def open(self) -> "FakeR0":
@@ -48,6 +49,14 @@ class FakeR0:
             "callback_status": 0,
         }
 
+    def set_self_protection(self, enable: bool) -> dict:
+        self.self_protection_applied = bool(enable)
+        return {"ok": True}
+
+    def self_protection_status(self) -> dict:
+        return {"applied": self.self_protection_applied, "process_id": os.getpid(),
+                "protection_hex": "0x31", "signature_level": 7}
+
     def close(self) -> None:
         self.closed = True
 
@@ -69,7 +78,8 @@ def test_key_process_protection_registers_lsass_and_self(tmp_path, monkeypatch) 
         guard._start_r0()
         r0 = FakeR0.instances[-1]
         assert r0.opened is True
-        assert r0.mode == "block"
+        assert r0.mode == ""
+        assert r0.self_protection_applied is True
         assert 600 in r0.protected
         assert os.getpid() in r0.protected
         assert r0.protection_mode is True
@@ -81,6 +91,8 @@ def test_key_process_protection_registers_lsass_and_self(tmp_path, monkeypatch) 
         assert status["self_protection"] is True
         assert len(status["registered"]) == 1
         assert guard.status()["modules"]["key_process"] is True
+        assert guard.status()["self_ppl"]["active"] is True
+        assert guard.status()["modules"]["self_ppl"] is True
         event = next(item for item in guard.events()
                      if item.get("action") == "key_process_protection")
         assert event["self_protected"] is True
@@ -88,6 +100,7 @@ def test_key_process_protection_registers_lsass_and_self(tmp_path, monkeypatch) 
         result = guard._shutdown()
         assert result == ""
         assert r0.protection_mode is False
+        assert r0.self_protection_applied is False
         assert r0.cleared is True
         assert r0.protected == []
         assert r0.mode == "monitor"

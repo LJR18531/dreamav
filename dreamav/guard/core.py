@@ -50,7 +50,12 @@ from .audit import AuditLog
 from .behavior import BEHAVIOR_RULES, match_process_behaviors
 from .correlator import BehaviorCorrelator, CorrelationHit
 from .threat_intel import ThreatIntelWatcher
-from .trust import LEVEL_UNTRUSTED, evaluate as evaluate_caller, is_under_windows
+from .trust import (
+    LEVEL_UNTRUSTED,
+    evaluate as evaluate_caller,
+    is_under_windows,
+    peek as peek_caller_trust,
+)
 from .vulnerable_driver import (
     BUILTIN_BLOCKED_DRIVERS,
     DEFAULT_ALLOWED_DRIVERS,
@@ -71,7 +76,12 @@ from .protect import (
     read_task_command,
 )
 from .rules import RegTarget, Rule, RuleSet, SENSITIVE_ACTION_RULES, match_file_pattern
-from .smart import SmartDecision, judge_hidden_powershell
+from .smart import (
+    HIDDEN_POWERSHELL_PATTERN,
+    SmartDecision,
+    is_hidden_powershell,
+    judge_hidden_powershell,
+)
 from .scanner import ScanService, ScanTask
 from .selfprotect import (
     SelfProtectionConfig,
@@ -164,10 +174,15 @@ def _ext(path: str) -> str:
     return os.path.splitext(str(path))[1].lower()
 
 
-_HIDDEN_PS_RE = re.compile(
-    r"powershell(?:\.exe)?\b[^\n]*\s-(?:windowstyle\s+hidden|w\s+hidden)\b",
-    re.IGNORECASE,
-)
+# 保留模块级别名，兼容旧测试/诊断代码；新逻辑统一调用 is_hidden_powershell()。
+_HIDDEN_PS_RE = re.compile(HIDDEN_POWERSHELL_PATTERN, re.IGNORECASE)
+
+
+def _smart_digest(exe: str, cmdline: str) -> str:
+    """PID 复用/乱序防护：智能结论只绑定到同一映像与完整命令行。"""
+    return hashlib.sha256(
+        (str(exe or "") + "\0" + str(cmdline or "")).encode("utf-8", "replace")
+    ).hexdigest()
 
 
 @dataclass
@@ -229,7 +244,8 @@ class Guard:
         # 低于阈值时只记录 smart 事件、不按加固规则告警。默认开启；
         # 关闭后恢复“命中即告警”的旧行为。
         self.smart_hidden = bool(cfg.get("smart_hidden", True))
-        self._smart_hidden: dict[int, tuple[float, SmartDecision]] = {}
+        self._smart_hidden: dict[int, tuple[float, SmartDecision, str]] = {}
+        self._smart_delivered: dict[int, tuple[float, str]] = {}
         # 漏洞驱动拦截（BYOVD）：名单下发到 DreamAVKernel 注册表回调。
         self.vulnerable_driver = bool(cfg.get("vulnerable_driver", False))
         extra = [str(item).strip().lower()
@@ -242,6 +258,7 @@ class Guard:
             [*DEFAULT_ALLOWED_DRIVERS, *allow]))
         self._driver_guard: VulnerableDriverGuard | None = None
         self._driver_blocklist: dict[str, Any] = {}
+        self._driver_guard_ready = False
         # 高置信判定联动 R0：把不可信调用方加入精确镜像阻止名单，后续
         # 进程创建在 PsSetCreateProcessNotifyRoutineEx 里直接被拒。
         self.r0_block = bool(cfg.get("r0_block", False))
@@ -269,6 +286,30 @@ class Guard:
                 self.key_process_protection = False
         self._key_process_status: dict[str, Any] = {}
         self._key_process_active = False
+        # 加载 R0 驱动后自动对当前 Guard 进程启用 self-only PPL-like 自保护；
+        # 不是官方 PPL/ELAM，不能保护其他进程。
+        self.self_ppl = bool(cfg.get("self_ppl", True))
+        self._self_ppl_status: dict[str, Any] = {
+            "requested": bool(self.self_ppl), "applied": False, "error": ""}
+        # R0 自保护/策略状态复核：被外部清除或改回 monitor 时自动重新施加，
+        # 防止“启动时生一次效，之后被人关掉”的失效窗口。
+        try:
+            guard_interval = float(cfg.get("self_guard_interval", 5.0))
+        except (TypeError, ValueError):
+            guard_interval = 5.0
+        if guard_interval != guard_interval:
+            guard_interval = 5.0
+        self.self_guard_interval = max(1.0, min(300.0, guard_interval))
+        self._self_guard_lock = threading.RLock()
+        self._r0_self_guard: dict[str, Any] = {
+            "checks": 0, "reapplied": 0, "last_check": 0.0,
+            "last_error": "", "last_reapplied": [],
+            "components": {
+                name: {"checks": 0, "reapplied": 0, "last_error": ""}
+                for name in ("self_ppl", "key_process", "driver_policy", "r0_mode", "r0_registry")
+            },
+        }
+        self._self_guard_error_reported = ""
         # 横向渗透/暴破防护：读安全日志做关联，按需临时封禁来源 IP。
         self.lateral_defense = bool(cfg.get("lateral_defense", False))
         self.lateral_block = bool(cfg.get("lateral_block", False))
@@ -282,7 +323,7 @@ class Guard:
                                    or ("C$", "ADMIN$", "IPC$")) if str(item).strip())
         self.lateral_alert_admin = bool(cfg.get("lateral_alert_admin_shares", True))
         self._lateral_monitor: Any = None
-        self._ip_blocks: dict[str, tuple[float, str]] = {}
+        self._ip_blocks: dict[str, tuple[float, str, str]] = {}
         # 暴破攻击防护：读 4625 失败登录，按 IP 计数并临时封禁。
         self.bruteforce_defense = bool(cfg.get("bruteforce_defense", False))
         self.bruteforce_block = bool(cfg.get("bruteforce_block", False))
@@ -349,6 +390,8 @@ class Guard:
         self._threat_suppressed = 0
         self._proc_name_cache: dict[tuple[int, str], tuple[float, str]] = {}
         self._trust_pool: ThreadPoolExecutor | None = None
+        self._smart_trust_pool: ThreadPoolExecutor | None = None
+        self._smart_trust_pending: set[str] = set()
         self._impostor_reported: dict[str, float] = {}
         self._correlator = BehaviorCorrelator(
             self._on_correlation, name_resolver=self._resolve_process_name)
@@ -474,6 +517,8 @@ class Guard:
             warmup.start()
             self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="guard-action")
             self._trust_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guard-trust")
+            self._smart_trust_pool = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="guard-smart-trust")
             self._prompts = PromptManager(
                 self.data_dir / "guard" / "decisions.json",
                 timeout=self.prompt_timeout,
@@ -515,7 +560,8 @@ class Guard:
                     include_system=self.include_system,
                     exclude_paths=[str(self.data_dir)],
                     on_error=lambda msg: self._note_error("进程监控", msg),
-                    on_behavior=self._on_process_behavior if self.behavior_rules else None,
+                    on_behavior=(self._on_process_behavior
+                                 if (self.behavior_rules or self.smart_hidden) else None),
                     etw_mode=self.etw_process,
                     etw_executable=self.etw_sidecar_path,
                 )
@@ -533,7 +579,8 @@ class Guard:
                         f"ETW-TI 行为源未启用：{watcher.error or 'sidecar 启动失败'}")
             if self.vulnerable_driver:
                 self._start_driver_block()
-            if self.r0_block or self.r0_registry_block or self.key_process_protection:
+            if (self.r0_block or self.r0_registry_block or self.key_process_protection
+                    or self.self_ppl):
                 self._start_r0()
             if self.lateral_defense:
                 self._start_lateral()
@@ -631,6 +678,12 @@ class Guard:
                     self._r0_client.clear_keys()
                 except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
                     self._note_error("R0 注册表策略", f"{type(exc).__name__}: {exc}")
+            if self.self_ppl:
+                try:
+                    self._r0_client.set_self_protection(False)
+                except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
+                    self._note_error("self-PPL", f"{type(exc).__name__}: {exc}")
+                self._self_ppl_status["applied"] = False
             if self.key_process_protection:
                 try:
                     protect_system_processes(self._r0_client, enable=False, clear=True)
@@ -692,6 +745,9 @@ class Guard:
         if self._trust_pool is not None:
             self._trust_pool.shutdown(wait=False, cancel_futures=True)
             self._trust_pool = None
+        if self._smart_trust_pool is not None:
+            self._smart_trust_pool.shutdown(wait=False, cancel_futures=True)
+            self._smart_trust_pool = None
         if pending:
             return "尚未停止：" + "、".join(pending)
         self._scan = self._prompts = self._executor = None
@@ -750,6 +806,7 @@ class Guard:
             "r0_block": self._r0_client is not None,
             "r0_registry": bool(self.r0_registry_block and self._r0_client is not None),
             "key_process": bool(self.key_process_protection and self._key_process_active),
+            "self_ppl": bool(self.self_ppl and self._self_ppl_status.get("applied")),
             "sensitive_action": bool(self.sensitive_action == "block" and self.mode == "protect"),
             "lateral": self._lateral_monitor is not None,
             "bruteforce": self._bruteforce_monitor is not None,
@@ -804,6 +861,9 @@ class Guard:
             allow_names=self._driver_allow_names, hashes=tuple(digest_list))
         status = guard.apply()
         self._driver_guard = guard
+        self._driver_guard_ready = bool(
+            status.get("enabled") and not status.get("error") and not status.get("hash_error")
+            and int(status.get("hash_count") or 0) == len(digest_list))
         self._driver_blocklist["delivered"] = int(status.get("hash_count") or 0)
         if status.get("hash_error"):
             self._startup_warnings.append(
@@ -826,13 +886,22 @@ class Guard:
             hash_count=status.get("hash_count"), blocklist_count=self._driver_blocklist["count"])
 
     # ------------------------------------------------------------ R0 精确阻止
-    def _start_key_process_protection(self, client: Any) -> None:
+    def _start_key_process_protection(self, client: Any, *, reapply: bool = False) -> None:
         """通过 R0 对象回调保护 System32 关键进程（LSASS 等）与自身进程。"""
         self._key_process_errors = []
+        if reapply and callable(getattr(client, "clear_protected_processes", None)):
+            # 重新登记前清掉可能已退出的旧 PID（例如 LSASS 重启后的旧实例），
+            # 避免失效条目长期占用 64 个保护槽。
+            try:
+                client.clear_protected_processes()
+            except Exception as exc:  # noqa: BLE001 - 清不掉也继续重新登记当前目标
+                self._key_process_errors.append(
+                    f"清空失效保护名单失败：{type(exc).__name__}: {exc}")
         result = protect_system_processes(
             client, names=self.key_process_names, enable=True)
         self._key_process_status = dict(result)
-        errors = [str(item) for item in (result.get("errors") or []) if item]
+        errors = list(self._key_process_errors)
+        errors.extend(str(item) for item in (result.get("errors") or []) if item)
         if result.get("error"):
             errors.append(str(result["error"]))
         if self.key_process_self and result.get("enabled"):
@@ -843,19 +912,23 @@ class Guard:
         self._key_process_active = bool(result.get("enabled"))
         self._key_process_errors = errors
         if errors:
-            self._startup_warnings.append(
-                f"关键进程保护不完整：{'；'.join(errors)[:300]}")
-            self._emit("system", "failed", "", "medium",
-                       detail=f"关键进程保护不完整：{'；'.join(errors)[:300]}")
+            if not reapply:
+                self._startup_warnings.append(
+                    f"关键进程保护不完整：{'；'.join(errors)[:300]}")
+                self._emit("system", "failed", "", "medium",
+                           detail=f"关键进程保护不完整：{'；'.join(errors)[:300]}")
         if self._key_process_active:
             registered = result.get("registered") or []
             names = "、".join(str(item.get("name") or "") for item in registered)
+            prefix = ("关键进程句柄保护状态被外部清除/目标变化，已重新登记："
+                      if reapply else "关键进程句柄保护已启用：")
             self._emit(
                 "system", "key_process_protection", "", "info",
-                detail=(f"关键进程句柄保护已启用：{len(registered)} 个进程"
+                detail=(f"{prefix}{len(registered)} 个进程"
                         f"（{names}），自身保护={'开' if self.key_process_self else '关'}；"
                         "R0 对象回调仅削减部分句柄权限，不是 PPL"),
-                processes=registered, self_protected=bool(self.key_process_self))
+                processes=registered, self_protected=bool(self.key_process_self),
+                reapplied=bool(reapply))
 
     def key_process_status(self) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -889,11 +962,15 @@ class Guard:
             from ..r0.client import R0Client
 
             client = R0Client().open()
-            client.set_mode("block")
+            if self.r0_block or self.r0_registry_block:
+                client.set_mode("block")
             self._r0_client = client
             self._r0_error = ""
-            self._emit("system", "r0_block", "", "info",
-                       detail="R0 精确阻止已启用：高置信判定会把不可信调用方加入进程阻止名单")
+            if self.r0_block:
+                self._emit("system", "r0_block", "", "info",
+                           detail="R0 精确阻止已启用：高置信判定会把不可信调用方加入进程阻止名单")
+            if self.self_ppl:
+                self._start_self_ppl(client)
             if self.key_process_protection:
                 self._start_key_process_protection(client)
             if self.r0_registry_block:
@@ -916,7 +993,284 @@ class Guard:
                         f"R0 注册表写前阻断不完整：{self._r0_error}")
         except Exception as exc:  # noqa: BLE001 - 驱动不可用时只告警
             self._r0_error = f"{type(exc).__name__}: {exc}"
-            self._startup_warnings.append(f"R0 精确阻止未启用：{self._r0_error}")
+            self._startup_warnings.append(f"R0 内核保护未启用：{self._r0_error}")
+
+    @staticmethod
+    def _self_ppl_state_ok(state: dict[str, Any]) -> bool:
+        """校验 self-PPL 的实际保护结果，而不仅相信调用返回 ok。"""
+        try:
+            if not bool(state.get("applied")):
+                return False
+            if str(state.get("protection_hex") or "").lower() != "0x31":
+                return False
+            if int(state.get("signature_level") or 0) != 7:
+                return False
+            if ("section_signature_level" in state
+                    and int(state.get("section_signature_level") or 0) != 7):
+                return False
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def _start_self_ppl(self, client: Any, *, reapply: bool = False) -> None:
+        """对当前 Guard 进程启用 self-only PPL-like 自保护并查询真实 applied。"""
+        try:
+            enabled = client.set_self_protection(True)
+            state = client.self_protection_status()
+            applied = self._self_ppl_state_ok(state)
+            self._self_ppl_status = {
+                "requested": True, "enabled": bool(enabled.get("ok")),
+                "applied": applied, "status": state,
+                "error": "" if applied else (
+                    "驱动未报告 applied" if not state.get("applied")
+                    else "保护字节/签名级别不符合 0x31/7/7 预期"),
+            }
+            if applied:
+                prefix = ("self-only PPL-like 自保护被外部清除/失效，已重新施加并生效："
+                          if reapply else "self-only PPL-like 自保护已生效：")
+                self._emit(
+                    "system", "self_ppl", "", "high" if reapply else "info",
+                    detail=(f"{prefix}PID {state.get('process_id') or os.getpid()}"
+                            "（0x31/7/7 近似，非 Microsoft 官方 PPL/ELAM）"),
+                    protection_hex=state.get("protection_hex"),
+                    signature_level=state.get("signature_level"),
+                    reapplied=bool(reapply))
+            else:
+                message = "self-PPL 已调用但驱动未报告生效"
+                if reapply:
+                    message = "self-PPL 重新施加后仍未生效：" + str(self._self_ppl_status["error"])
+                if not reapply:
+                    self._startup_warnings.append(message)
+        except Exception as exc:  # noqa: BLE001 - 旧驱动/无权限只报告
+            self._self_ppl_status = {"requested": True, "applied": False, "error":
+                                     f"{type(exc).__name__}: {exc}"}
+            if not reapply:
+                self._startup_warnings.append(
+                    f"self-PPL 未启用：{self._self_ppl_status['error']}")
+
+    def self_ppl_status(self) -> dict[str, Any]:
+        status = dict(self._self_ppl_status)
+        status["enabled"] = bool(self.self_ppl)
+        status["active"] = bool(self.self_ppl and status.get("applied"))
+        status.setdefault("error", "")
+        return status
+
+    def r0_self_guard_status(self) -> dict[str, Any]:
+        """R0 自保护/策略复核状态；计数与最近一次错误，不改动策略。"""
+        with self._self_guard_lock:
+            state = dict(self._r0_self_guard)
+            state["components"] = {
+                name: dict(value) for name, value in self._r0_self_guard["components"].items()}
+            state["last_reapplied"] = list(self._r0_self_guard.get("last_reapplied") or [])
+        state["enabled"] = bool(
+            self._r0_client is not None and (
+                self.self_ppl or self.key_process_protection or self._driver_guard_ready
+                or self.r0_block or self.r0_registry_block))
+        state["interval_s"] = self.self_guard_interval
+        state["error"] = str(state.get("last_error") or "")
+        return state
+
+    def _verify_r0_self_protection(self) -> dict[str, Any]:
+        """复核由内核支撑的自保护与策略状态；被清除/改回时自动重新施加。
+
+        仅处理 Guard 本次启动已经成功启用的能力，避免在旧驱动/部分失败时反复
+        重试。该函数只由 watchdog 周期调用（或测试直接调用），不会修改文件策略。
+        """
+        result: dict[str, Any] = {"ok": True, "reapplied": [], "errors": []}
+        client = self._r0_client
+        if client is None or self._stop.is_set():
+            return result
+        reapplied: list[str] = []
+        errors: list[str] = []
+        comp_errors: dict[str, str] = {}
+        seen: dict[str, bool] = {}
+
+        # 1) self-only PPL-like：被外部恢复保护字节后重新施加，并验证真实字节。
+        if self.self_ppl and callable(getattr(client, "self_protection_status", None)):
+            seen["self_ppl"] = True
+            try:
+                state = client.self_protection_status()
+                if not self._self_ppl_state_ok(state):
+                    self._start_self_ppl(client, reapply=True)
+                    after = client.self_protection_status()
+                    if self._self_ppl_state_ok(after):
+                        reapplied.append("self_ppl")
+                    else:
+                        message = "self-PPL 重新施加后仍未生效（0x31/7/7 校验失败）"
+                        errors.append(message)
+                        comp_errors["self_ppl"] = message
+            except Exception as exc:  # noqa: BLE001 - 驱动可能被卸载
+                message = f"self-PPL 自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["self_ppl"] = message
+
+        # 2) 关键进程句柄保护：检查实时模式/回调/保护数量以及目标 PID 是否变化
+        #    （LSASS 重启后旧 PID 失效，必须登记新的 System32 进程）。
+        if self.key_process_protection and callable(getattr(client, "protection_status", None)):
+            seen["key_process"] = True
+            try:
+                from ..r0.system_protection import find_system_processes
+
+                live = client.protection_status()
+                targets = find_system_processes(self.key_process_names)
+                needed = {int(item.get("pid") or 0) for item in targets if int(item.get("pid") or 0) > 0}
+                if self.key_process_self:
+                    needed.add(os.getpid())
+                recorded = {int(item.get("pid") or 0)
+                            for item in (self._key_process_status.get("registered") or [])}
+                if self.key_process_self:
+                    recorded.add(os.getpid())
+                live_ok = bool(
+                    self._key_process_active and bool(live.get("enabled"))
+                    and bool(live.get("object_callbacks_registered", True))
+                    and int(live.get("protected_processes") or 0) >= len(needed)
+                    and needed <= recorded)
+                if not live_ok:
+                    self._start_key_process_protection(client, reapply=True)
+                    after = client.protection_status()
+                    recorded_after = {int(item.get("pid") or 0)
+                                      for item in (self._key_process_status.get("registered") or [])}
+                    if self.key_process_self:
+                        recorded_after.add(os.getpid())
+                    if (self._key_process_active and bool(after.get("enabled"))
+                            and needed <= recorded_after
+                            and int(after.get("protected_processes") or 0) >= len(needed)):
+                        reapplied.append("key_process")
+                    else:
+                        detail = str(self._key_process_status.get("error") or "驱动状态未恢复")
+                        message = f"关键进程保护重新登记后仍未生效：{detail}"
+                        errors.append(message)
+                        comp_errors["key_process"] = message
+            except Exception as exc:  # noqa: BLE001
+                message = f"关键进程保护自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["key_process"] = message
+
+        # 3) 漏洞驱动策略：被关闭或哈希/名单数量被改回时重新下发完整名单。
+        if (self.vulnerable_driver and self._driver_guard is not None
+                and self._driver_guard_ready
+                and callable(getattr(client, "driver_policy", None))):
+            seen["driver_policy"] = True
+            try:
+                driver_guard = self._driver_guard
+                expected_hashes = len(driver_guard.hashes)
+                expected_blocks = len(driver_guard.block_names)
+
+                def _policy_ok(policy: dict[str, Any]) -> bool:
+                    return (bool(policy.get("enabled")) == bool(driver_guard.enabled)
+                            and int(policy.get("hash_count") or 0) == expected_hashes
+                            and int(policy.get("block_count") or 0) == expected_blocks)
+
+                policy = client.driver_policy()
+                if not _policy_ok(policy):
+                    driver_guard.apply()
+                    after = client.driver_policy()
+                    if _policy_ok(after):
+                        self._driver_blocklist["delivered"] = int(after.get("hash_count") or 0)
+                        reapplied.append("driver_policy")
+                        self._emit(
+                            "system", "driver_block", "", "high",
+                            detail=(f"检测到漏洞驱动拦截策略被外部关闭/修改，已自动重新下发："
+                                    f"{int(after.get('hash_count') or 0)} 条 SHA-256、"
+                                    f"{int(after.get('block_count') or 0)} 条名单"),
+                            reapplied=True, hash_count=after.get("hash_count"),
+                            block_count=after.get("block_count"))
+                    else:
+                        message = (f"漏洞驱动拦截策略重新下发后不一致："
+                                   f"enabled={after.get('enabled')}, "
+                                   f"hash_count={after.get('hash_count')}/{expected_hashes}, "
+                                   f"block_count={after.get('block_count')}/{expected_blocks}")
+                        errors.append(message)
+                        comp_errors["driver_policy"] = message
+            except Exception as exc:  # noqa: BLE001
+                message = f"驱动拦截策略自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["driver_policy"] = message
+
+        # 4) R0 阻止模式：被切换为 monitor 时恢复 block。
+        if ((self.r0_block or self.r0_registry_block)
+                and callable(getattr(client, "status", None))
+                and callable(getattr(client, "set_mode", None))):
+            seen["r0_mode"] = True
+            try:
+                status = client.status()
+                if str(status.get("mode") or "") != "block":
+                    client.set_mode("block")
+                    after = client.status()
+                    if str(after.get("mode") or "") == "block":
+                        reapplied.append("r0_mode")
+                        self._emit(
+                            "system", "r0_block", "", "high",
+                            detail="检测到 R0 阻止模式被外部切换为 monitor，已自动恢复 block",
+                            reapplied=True)
+                    else:
+                        message = "R0 阻止模式重新开启后仍未生效"
+                        errors.append(message)
+                        comp_errors["r0_mode"] = message
+            except Exception as exc:  # noqa: BLE001
+                message = f"R0 阻止模式自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["r0_mode"] = message
+
+        # 5) R0 注册表写前规则：被整体清空（protected_keys=0）时重新同步。
+        if (self.r0_registry_block and (self._r0_registry.get("added") or [])
+                and callable(getattr(client, "status", None))
+                and callable(getattr(client, "clear_keys", None))):
+            seen["r0_registry"] = True
+            try:
+                status = client.status()
+                if int(status.get("protected_keys") or 0) == 0:
+                    from ..r0.bridge import sync_registry
+
+                    report = sync_registry(self.rules, client=client, replace=True, allow_self=True)
+                    self._r0_registry = dict(report)
+                    if report.get("ok"):
+                        reapplied.append("r0_registry")
+                        self._emit(
+                            "system", "r0_registry", "", "high",
+                            detail=(f"检测到 R0 注册表写前规则被外部清空，已自动重新下发："
+                                    f"{len(report.get('added') or [])} 条规则"),
+                            reapplied=True, added=len(report.get("added") or []))
+                    else:
+                        message = ("R0 注册表写前规则重新下发失败："
+                                   + "；".join(report.get("errors") or [])[:300])
+                        errors.append(message)
+                        comp_errors["r0_registry"] = message
+            except Exception as exc:  # noqa: BLE001
+                message = f"R0 注册表写前规则自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["r0_registry"] = message
+
+        with self._self_guard_lock:
+            state = self._r0_self_guard
+            state["checks"] = int(state.get("checks") or 0) + 1
+            state["last_check"] = time.time()
+            if reapplied:
+                state["reapplied"] = int(state.get("reapplied") or 0) + 1
+                state["last_reapplied"] = list(reapplied)
+            for name, attempted in seen.items():
+                if not attempted:
+                    continue
+                comp = state["components"].setdefault(
+                    name, {"checks": 0, "reapplied": 0, "last_error": ""})
+                comp["checks"] = int(comp.get("checks") or 0) + 1
+                if name in reapplied:
+                    comp["reapplied"] = int(comp.get("reapplied") or 0) + 1
+                comp["last_error"] = comp_errors.get(name, "")
+            if errors:
+                combined = "；".join(errors)
+                state["last_error"] = combined
+                new_error = combined != self._self_guard_error_reported
+                self._self_guard_error_reported = combined
+            else:
+                state["last_error"] = ""
+                new_error = False
+                self._self_guard_error_reported = ""
+        if errors and new_error:
+            self._emit("system", "failed", "", "high",
+                       detail=f"R0 自保护状态复核/恢复失败：{'；'.join(errors)[:500]}")
+        result.update({"ok": not errors, "reapplied": reapplied, "errors": errors})
+        return result
 
     def _r0_block_image(self, exe: str) -> bool:
         """把不可信映像加入 R0 精确阻止名单；后续创建直接被内核拒绝。"""
@@ -1021,22 +1375,25 @@ class Guard:
         )
 
     def _block_remote_ip(self, ip: str, ttl: float | None = None) -> dict[str, Any]:
-        """临时封禁来源 IP（Windows 防火墙/WFP 后端），到期自动解封。"""
-        from ..network import wfp
+        """临时封禁来源 IP：DreamAVWfp 就绪时走内核 callout，否则回退防火墙。"""
+        from ..network import wfp_backend
 
         try:
-            result = wfp.block(remote_address=ip, direction="Inbound",
-                               name=f"Lateral-{ip}-{int(time.time())}")
+            result = wfp_backend.block(remote_address=ip, direction="Inbound",
+                                       name=f"Lateral-{ip}-{int(time.time())}")
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        display = str((result.get("rule") or {}).get("DisplayName") or "")
+        rule = result.get("rule") or {}
+        key = str(rule.get("key") or rule.get("DisplayName") or "")
+        backend = str(result.get("backend") or "")
         seconds = float(ttl if ttl is not None else self.lateral_block_s)
-        if result.get("ok") and display:
+        if result.get("ok") and key:
             with self._lock:
-                self._ip_blocks[ip] = (time.monotonic() + seconds, display)
+                self._ip_blocks[ip] = (time.monotonic() + seconds, key, backend)
             self._emit("network", "blocked", ip, "critical",
-                       detail=f"已临时封禁来源 IP {ip}（{int(seconds)} 秒后自动解封）",
-                       rule="lateral.block_ip")
+                       detail=(f"已临时封禁来源 IP {ip}（{int(seconds)} 秒后自动解封，"
+                               f"后端 {backend or 'unknown'}）"),
+                       rule="lateral.block_ip", backend=backend, block_key=key)
         else:
             self._emit("network", "failed", ip, "high",
                        detail=f"封禁来源 IP {ip} 失败：{result.get('error')}",
@@ -1044,26 +1401,36 @@ class Guard:
         return result
 
     def _release_ip_blocks(self, *, force: bool = False) -> list[str]:
-        from ..network import wfp
+        from ..network import wfp_backend
 
         now = time.monotonic()
         released: list[str] = []
         with self._lock:
-            expired = [(ip, stamp, display) for ip, (stamp, display) in self._ip_blocks.items()
+            expired = [(ip, key, backend)
+                       for ip, entry in self._ip_blocks.items()
+                       for stamp, key, backend in [self._normalize_ip_block(entry)]
                        if force or stamp <= now]
-            for ip, _stamp, _display in expired:
+            for ip, _key, _backend in expired:
                 self._ip_blocks.pop(ip, None)
-        for ip, _stamp, display in expired:
+        for ip, key, backend in expired:
             try:
-                result = wfp.unblock(display)
+                result = wfp_backend.unblock(key)
             except Exception as exc:  # noqa: BLE001
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             if result.get("ok"):
                 released.append(ip)
                 self._emit("network", "unblocked", ip, "info",
-                           detail=f"临时封禁已到期，已解封来源 IP {ip}",
-                           rule="lateral.block_ip")
+                           detail=(f"临时封禁已到期，已解封来源 IP {ip}"
+                                   f"（后端 {backend or 'unknown'}）"),
+                           rule="lateral.block_ip", backend=backend)
         return released
+
+    @staticmethod
+    def _normalize_ip_block(entry: Any) -> tuple[float, str, str]:
+        """兼容旧持久形态 (deadline, key) 与新的 (deadline, key, backend)。"""
+        if len(entry) >= 3:
+            return float(entry[0]), str(entry[1]), str(entry[2] or "")
+        return float(entry[0]), str(entry[1]), ""
 
     def lateral_status(self) -> dict[str, Any]:
         monitor = self._lateral_monitor
@@ -1144,21 +1511,23 @@ class Guard:
         )
 
     def _unblock_remote_ip(self, ip: str) -> dict[str, Any]:
-        """暴破监控器到期解封回调：按 IP 找到规则名并删除。"""
-        from ..network import wfp
+        """暴破监控器到期解封回调：按存储的 key 走后端（callout/防火墙）解封。"""
+        from ..network import wfp_backend
 
         with self._lock:
             entry = self._ip_blocks.pop(ip, None)
         if entry is None:
             return {"ok": True, "skipped": True}
+        _stamp, key, backend = self._normalize_ip_block(entry)
         try:
-            result = wfp.unblock(entry[1])
+            result = wfp_backend.unblock(key)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         if result.get("ok"):
             self._emit("network", "unblocked", ip, "info",
-                       detail=f"暴破封禁到期，已解封来源 IP {ip}",
-                       rule="bruteforce.block_ip")
+                       detail=(f"暴破封禁到期，已解封来源 IP {ip}"
+                               f"（后端 {backend or 'unknown'}）"),
+                       rule="bruteforce.block_ip", backend=backend)
         return result
 
     def bruteforce_status(self) -> dict[str, Any]:
@@ -1664,6 +2033,8 @@ class Guard:
             "r0_block": self.r0_block_status(),
             "r0_registry": self.r0_registry_status(),
             "key_process_protection": self.key_process_status(),
+            "self_ppl": self.self_ppl_status(),
+            "r0_self_guard": self.r0_self_guard_status(),
             "lateral": self.lateral_status(),
             "bruteforce": self.bruteforce_status(),
             "memory": memory_status,
@@ -3256,14 +3627,19 @@ class Guard:
             if self._prompt_process_rule(exe, pid, name, rule):
                 return
         # 命令行行为规则：即使 exe 本身是系统 LOLBin，也按启动参数告警。
-        command_rule = self.rules.match_command(cmdline)
-        sensitive_rule = self.rules.match_sensitive_command(cmdline)
-        if sensitive_rule is not None:
-            # 敏感动作优先于更早的通用/隐藏窗口规则；智能放行不得覆盖。
-            command_rule = sensitive_rule
-        hidden_ps = _HIDDEN_PS_RE.search(cmdline or "") is not None
-        smart = self._take_smart_hidden(pid) if hidden_ps else None
-        smart_allowed = bool(smart is not None and smart.allow and sensitive_rule is None)
+        hidden_ps = is_hidden_powershell(cmdline or "")
+        command_rule, hidden_rule, other_rule, sensitive_rule = \
+            self._command_rule_context(cmdline)
+        # 默认不扫描 System32，所以隐藏 PowerShell 的智能结论由行为回调直接发出；
+        # 若调用方随后仍手工/别路触发 _on_process，避免重复事件。
+        if hidden_ps and self._take_smart_delivery(pid, exe, cmdline):
+            return
+        smart = self._take_smart_hidden(pid, exe, cmdline) if hidden_ps else None
+        # 智能层只为 cmd.ps_hidden 降误报；任何其它命令规则（编码/下载/删卷影/
+        # 改防火墙/加管理员/证书解码等）仍必须告警，不能被隐藏窗口规则吞掉。
+        smart_allowed = bool(
+            smart is not None and smart.allow and hidden_rule is not None and other_rule is None
+        )
         self._correlator.observe_process(
             pid, name, exe, cmdline,
             "" if smart_allowed else (command_rule.id if command_rule is not None else ""),
@@ -3280,6 +3656,8 @@ class Guard:
             )
         elif command_rule is not None:
             extra_smart = smart.to_dict() if smart is not None else None
+            if extra_smart is not None and command_rule.id != "cmd.ps_hidden":
+                extra_smart["overridden_by_rule"] = command_rule.id
             detail = f"命令行命中「{command_rule.label}」"
             if extra_smart is not None:
                 detail += f"；智能评分 {extra_smart['score']}/10"
@@ -3292,7 +3670,7 @@ class Guard:
                 if self._maybe_block_sensitive_action(
                         command_rule, exe, pid, name, cmdline):
                     return
-        elif hidden_ps and smart is not None:
+        elif hidden_ps and smart is not None and hidden_rule is not None:
             # match_command 可能被更高优先级的规则先命中；智能层仍要留下记录。
             self._emit(
                 "process", "observed", exe, "high",
@@ -3593,53 +3971,186 @@ class Guard:
             trust=trust.level, trust_reason=trust.reason, signature=trust.signature,
         )
 
-    def _remember_smart_hidden(self, exe: str, pid: int, name: str, cmdline: str,
-                               parent_pid: int, parent_name: str) -> None:
-        """在行为回调里先算好隐藏 PowerShell 的智能分，供 _on_process 使用。"""
-        if not self.smart_hidden or not pid:
+    def _process_callback_will_run(self, exe: str) -> bool:
+        """预览 ProcessWatcher 在行为回调后是否还会调用 _on_process。"""
+        if not self.watch_process or self._stop.is_set():
+            return False
+        if not self.include_system and is_under_windows(exe):
+            # 默认跳过 System32 扫描；但行为链回调仍会看到 powershell.exe。
+            return False
+        if _within(exe, str(self.data_dir)):
+            return False
+        return True
+
+    def _command_rule_context(
+        self, cmdline: str
+    ) -> tuple[Any, Any, Any, Any]:
+        """返回 (展示/处置规则, cmd.ps_hidden, 其它规则, 敏感动作规则)。
+
+        ``match_command`` 只返回第一条命中；这里检查全部命中，确保隐藏窗口的
+        智能放行不会覆盖排在它后面的关键规则（如 cmd.security_service_disable、
+        cmd.credential_hive_dump、cmd.localgroup_admin）。
+        """
+        matched = self.rules.match_commands(str(cmdline or ""))
+        hidden_rule = next((item for item in matched if item.id == "cmd.ps_hidden"), None)
+        other_rule = next((item for item in matched if item.id != "cmd.ps_hidden"), None)
+        sensitive_rule = self.rules.match_sensitive_command(str(cmdline or ""))
+        command_rule = sensitive_rule or other_rule or hidden_rule
+        return command_rule, hidden_rule, other_rule, sensitive_rule
+
+    def _warm_smart_trust(self, path: str) -> None:
+        """后台预热 trust.evaluate 缓存；绝不在进程事件回调线程做签名/整文件哈希。"""
+        if not path:
             return
-        hidden = _HIDDEN_PS_RE.search(cmdline or "") is not None
-        if not hidden:
+        pool = self._smart_trust_pool
+        if pool is None:
             return
         try:
-            rule = self.rules.match_command(cmdline)
+            key = os.path.normcase(os.path.abspath(path))
         except Exception:
-            return
-        if rule is None:
-            return
+            key = str(path)
+        with self._lock:
+            if key in self._smart_trust_pending or len(self._smart_trust_pending) >= 64:
+                return
+            self._smart_trust_pending.add(key)
+
+        def run() -> None:
+            try:
+                evaluate_caller(path)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._smart_trust_pending.discard(key)
+
+        try:
+            pool.submit(run)
+        except RuntimeError:
+            with self._lock:
+                self._smart_trust_pending.discard(key)
+
+    def _remember_smart_hidden(self, exe: str, pid: int, name: str, cmdline: str,
+                               parent_pid: int, parent_name: str) -> SmartDecision | None:
+        """在行为回调里算隐藏 PowerShell 的智能分，并暂存给 _on_process 使用。
+
+        回调线程只做快速路径判定，并从 trust 的内存缓存 ``peek`` 读取已有签名
+        结论；缓存未命中时把 evaluate（WinVerifyTrust/整文件哈希）提交给独立
+        后台线程预热，**不在回调里同步签名 I/O**。``_smart_hidden`` 同时保存
+        (exe, cmdline) 摘要，消费时不一致就丢弃，避免 PID 复用/事件乱序把另一次
+        正常命令的“放行”套到恶意命令上。
+        """
+        if not self.smart_hidden or not pid:
+            return None
+        if not is_hidden_powershell(cmdline or ""):
+            return None
         parent_exe = ""
         if parent_pid and psutil is not None:
             try:
                 parent_exe = str(psutil.Process(int(parent_pid)).exe())
             except Exception:
                 parent_exe = ""
+        process_trust = peek_caller_trust(exe)
+        if process_trust is None:
+            self._warm_smart_trust(exe)
+        parent_trust = peek_caller_trust(parent_exe) if parent_exe else None
+        if parent_exe:
+            if parent_trust is None:
+                self._warm_smart_trust(parent_exe)
         try:
             decision = judge_hidden_powershell(
                 exe, cmdline, parent_pid=int(parent_pid),
                 parent_name=parent_name, parent_exe=parent_exe,
+                process_trust=process_trust, parent_trust=parent_trust,
             )
         except Exception:
-            return
+            return None
         now = time.monotonic()
+        digest = _smart_digest(exe, cmdline)
         with self._lock:
-            self._smart_hidden[int(pid)] = (now, decision)
+            self._smart_hidden[int(pid)] = (now, decision, digest)
             if len(self._smart_hidden) > 256:
                 self._smart_hidden = {
                     key: value for key, value in self._smart_hidden.items()
                     if now - value[0] < 30.0
                 }
+        return decision
 
-    def _take_smart_hidden(self, pid: int) -> SmartDecision | None:
+    def _take_smart_hidden(self, pid: int, exe: str = "",
+                            cmdline: str = "") -> SmartDecision | None:
         if not pid:
             return None
         with self._lock:
             item = self._smart_hidden.pop(int(pid), None)
         if item is None:
             return None
-        stamp, decision = item
+        stamp, decision, digest = item
         if time.monotonic() - stamp > 30.0:
             return None
+        if digest != _smart_digest(exe, cmdline):
+            return None
         return decision
+
+    def _mark_smart_delivery(self, exe: str, pid: int, cmdline: str) -> None:
+        if not pid:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._smart_delivered[int(pid)] = (now, _smart_digest(exe, cmdline))
+            if len(self._smart_delivered) > 256:
+                self._smart_delivered = {
+                    key: value for key, value in self._smart_delivered.items()
+                    if now - value[0] < 30.0
+                }
+
+    def _take_smart_delivery(self, pid: int, exe: str, cmdline: str) -> bool:
+        if not pid:
+            return False
+        with self._lock:
+            item = self._smart_delivered.pop(int(pid), None)
+        if item is None:
+            return False
+        stamp, digest = item
+        return time.monotonic() - stamp <= 30.0 and digest == _smart_digest(exe, cmdline)
+
+    def _emit_smart_hidden(self, exe: str, pid: int, name: str, cmdline: str,
+                           smart: SmartDecision) -> None:
+        """发出隐藏 PowerShell 的智能结论（用于默认不进入 _on_process 的系统映像）。"""
+        command_rule, hidden_rule, other_rule, sensitive_rule = \
+            self._command_rule_context(cmdline)
+        smart_allowed = bool(
+            smart.allow and hidden_rule is not None and other_rule is None
+        )
+        rule_id = command_rule.id if command_rule is not None else "cmd.ps_hidden"
+        label = command_rule.label if command_rule is not None else "PowerShell 隐藏窗口执行"
+        severity = command_rule.severity if command_rule is not None else "high"
+        self._correlator.observe_process(
+            pid, name, exe, cmdline,
+            "" if smart_allowed else rule_id,
+            "" if smart_allowed else label,
+            "" if smart_allowed else severity,
+        )
+        if smart_allowed:
+            self._emit(
+                "process", "allowed", exe, "info",
+                detail=f"智能判断放行隐藏 PowerShell：{'; '.join(smart.reasons[:3])}",
+                pid=pid, name=name, rule="cmd.ps_hidden",
+                command=str(cmdline or "")[:600],
+                smart=smart.to_dict(), silent=True,
+            )
+            return
+        extra_smart = smart.to_dict()
+        if command_rule is not None and command_rule.id != "cmd.ps_hidden":
+            extra_smart["overridden_by_rule"] = command_rule.id
+        detail = (f"命令行命中「{label}」；智能评分 {extra_smart['score']}/10"
+                  if command_rule is not None else
+                  f"隐藏 PowerShell；智能评分 {extra_smart['score']}/10")
+        self._emit("process", "observed", exe, severity, detail=detail,
+                   pid=pid, name=name, rule=rule_id,
+                   command=str(cmdline or "")[:600], smart=extra_smart)
+        if command_rule is not None and command_rule.id in SENSITIVE_ACTION_RULES:
+            with self._lock:
+                self._counts["sensitive_events"] += 1
+            self._maybe_block_sensitive_action(command_rule, exe, pid, name, cmdline)
 
     def _on_process_behavior(self, exe: str, pid: int, name: str, cmdline: str = "",
                              parent_pid: int = 0, parent_name: str = "") -> None:
@@ -3651,7 +4162,17 @@ class Guard:
         """
         if self._stop.is_set():
             return
-        self._remember_smart_hidden(exe, pid, name, cmdline, parent_pid, parent_name)
+        smart = self._remember_smart_hidden(
+            exe, pid, name, cmdline, parent_pid, parent_name)
+        if (smart is not None and self.smart_hidden
+                and not self._process_callback_will_run(exe)):
+            # 默认 Guard 不扫描 System32；若不在行为回调里发，系统 powershell.exe
+            # 的隐藏执行永远到不了 _on_process，智能判断等于只对复制到用户目录的
+            # 解释器生效。先消费已算好的结论并发事件，再登记“已交付”防御重复。
+            taken = self._take_smart_hidden(pid, exe, cmdline)
+            if taken is not None:
+                self._mark_smart_delivery(exe, pid, cmdline)
+                self._emit_smart_hidden(exe, pid, name, cmdline, taken)
         if not self.behavior_rules:
             return
         hits = match_process_behaviors(parent_name, name, child_path=exe)
@@ -4037,7 +4558,7 @@ class Guard:
 
     # ------------------------------------------------------------ 看门狗
     def _watchdog_loop(self) -> None:
-        last_health = last_verify = last_exe_verify = last_self_verify = 0.0
+        last_health = last_verify = last_exe_verify = last_self_verify = last_r0_self_guard = 0.0
         while not self._stop.wait(1.0):
             now = time.monotonic()
             with self._reconfig_lock:
@@ -4070,6 +4591,13 @@ class Guard:
                         self._verify_self_protection()
                     except Exception as exc:  # noqa: BLE001 - 自保护校验失败不能拖垮监控
                         self._note_error("自我保护校验", f"{type(exc).__name__}: {exc}")
+                if (self._r0_client is not None
+                        and now - last_r0_self_guard >= self.self_guard_interval):
+                    last_r0_self_guard = now
+                    try:
+                        self._verify_r0_self_protection()
+                    except Exception as exc:  # noqa: BLE001 - 驱动可能被卸载/重启
+                        self._note_error("R0 自保护复核", f"{type(exc).__name__}: {exc}")
 
     def _verify_protected_files(self, *, small: bool) -> None:
         for target in self.vault.targets:

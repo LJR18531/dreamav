@@ -1963,6 +1963,49 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001 - 启动失败要回给界面
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    def onboarding_status(self) -> dict[str, Any]:
+        """首次运行引导：只读探测三个驱动与标记。"""
+        try:
+            from ..onboarding import first_run_state
+
+            return {"ok": True, **first_run_state()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def onboarding_apply(self) -> dict[str, Any]:
+        """安装并加载驱动；非管理员时请求 UAC 打开提权安装进程。"""
+        try:
+            from ..elevation import is_admin, request_elevation
+            from ..onboarding import clear_declined, enable_runtime_protection, install_drivers
+
+            clear_declined()
+            if not is_admin():
+                launched = request_elevation(["onboard", "apply", "--components",
+                                              "kernel", "wfp", "filter"])
+                return {
+                    "ok": False, "elevation_requested": bool(launched.get("ok")),
+                    "error": ("" if launched.get("ok") else
+                              f"UAC 请求失败：{launched.get('error')}"),
+                    "message": ("已请求管理员权限（UAC）；请在提权窗口完成安装后刷新。"
+                                if launched.get("ok") else ""),
+                }
+            installed = install_drivers(trust_test_certificate=True)
+            if installed.get("ok") and (installed.get("status") or {}).get(
+                    "components", {}).get("kernel", {}).get("ready"):
+                installed["runtime"] = enable_runtime_protection(
+                    None, names=("lsass.exe",), protect_self=True)
+            return installed
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def onboarding_decline(self) -> dict[str, Any]:
+        try:
+            from ..onboarding import record_declined
+
+            return {"ok": True, "marker": record_declined(reason="用户在界面首次运行引导中选择暂不")}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def _guard_engine(self) -> Any:
         # 复用界面已加载的引擎；没有就用默认配置建一个（守护线程里只建一次）
         if self.engine is None:

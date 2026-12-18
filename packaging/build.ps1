@@ -96,6 +96,7 @@ if ($IncludeDrivers) {
     $kernelDriver = Join-Path $driverRelease 'DreamAVKernel.sys'
     $kernelPackage = Join-Path $driverRelease 'DreamAVKernelPackage'
     $filterPackage = Join-Path $driverRelease 'DreamAVFilterPackage'
+    $wfpPackage = Join-Path $driverRelease 'DreamAVWfpPackage'
     foreach ($required in @($kernelDriver, (Join-Path $driverRelease 'DreamAVKernel.inf'),
                             (Join-Path $kernelPackage 'DreamAVKernel.sys'),
                             (Join-Path $kernelPackage 'DreamAVKernel.inf'),
@@ -104,7 +105,10 @@ if ($IncludeDrivers) {
                             (Join-Path $driverRelease 'filter-build-info.json'),
                             (Join-Path $filterPackage 'DreamAVFilter.sys'),
                             (Join-Path $filterPackage 'DreamAVFilter.inf'),
-                            (Join-Path $filterPackage 'DreamAVFilter.cat'))) {
+                            (Join-Path $filterPackage 'DreamAVFilter.cat'),
+                            (Join-Path $wfpPackage 'DreamAVWfp.sys'),
+                            (Join-Path $wfpPackage 'DreamAVWfp.inf'),
+                            (Join-Path $wfpPackage 'dreamavwfp.cat'))) {
         if (-not (Test-Path $required -PathType Leaf)) { throw "缺少可选驱动构建产物：$required" }
     }
     $driverPayload = Join-Path $app 'bin\x64\Release'
@@ -115,6 +119,7 @@ if ($IncludeDrivers) {
     Copy-Item (Join-Path $driverRelease 'build-info.json') $driverPayload -Force
     $filterPayload = Join-Path $driverPayload 'DreamAVFilterPackage'
     Copy-Item $filterPackage $filterPayload -Recurse -Force
+    Copy-Item $wfpPackage (Join-Path $driverPayload 'DreamAVWfpPackage') -Recurse -Force
     Copy-Item (Join-Path $driverRelease 'filter-build-info.json') $driverPayload -Force
 }
 if ($IncludeValidationDrivers) {

@@ -98,7 +98,16 @@ function Uninstall-DreamAVFilterPackage {
     param([Parameter(Mandatory)][string]$DriverStoreInf)
 
     $publishedInf = Get-DreamAVFilterPublishedInf -DriverStoreInf $DriverStoreInf
-    $removal = Uninstall-DreamAVFilterPackagePath -InfPath $publishedInf
+    # DiUninstallDriver 需要已发布 INF 的完整路径；SetupGetInfPublishedName 只返回
+    # 文件名（如 oem193.inf），直接传入会得到 Win32 2（找不到文件）。
+    $publishedPath = $publishedInf
+    if (-not [IO.Path]::IsPathRooted($publishedPath)) {
+        $publishedPath = Join-Path $env:SystemRoot "INF\$publishedInf"
+    }
+    if (-not (Test-Path -LiteralPath $publishedPath -PathType Leaf)) {
+        throw "找不到已发布 INF：$publishedPath"
+    }
+    $removal = Uninstall-DreamAVFilterPackagePath -InfPath $publishedPath
     return [pscustomobject]@{
         PublishedInf = $publishedInf
         NeedReboot = $removal.NeedReboot

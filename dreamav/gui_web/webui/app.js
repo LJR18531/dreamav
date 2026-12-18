@@ -2243,7 +2243,7 @@
 
   async function loadPanel(name) {
     if (name === 'guard') {
-      await Promise.all([loadGuard(), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
+      await Promise.all([loadGuard(), loadOnboarding(true), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
       try { setGuardTab(localStorage.getItem('dreamav.guardTab.v1') || 'overview'); } catch { setGuardTab('overview'); }
       startGuardPolling();
       startR0FilePolling();
@@ -3210,7 +3210,7 @@
     const labels = {
       file: '文件', autostart: '自启动', process: '进程', memory: '内存', registry: '注册表',
       services: '服务', tasks: '计划任务', hardening: '加固', browser: '浏览器',
-      self: '自我保护', etw_ti: 'ETW-TI', correlation: '行为关联',
+      self: '自我保护', self_ppl: 'self-PPL', etw_ti: 'ETW-TI', correlation: '行为关联',
       vulnerable_driver: '漏洞驱动拦截', r0_block: 'R0 阻止',
       r0_registry: 'R0 注册表写前阻断',
       key_process: '关键进程句柄保护', sensitive_action: '敏感动作阻断',
@@ -3658,6 +3658,7 @@
     check('#guard-ask', status && status.ask);
     check('#guard-system', status && status.include_system_processes);
     check('#guard-behavior', !status?.behavior || status.behavior.enabled);
+    check('#guard-self-ppl', !status?.self_ppl || status.self_ppl.enabled);
     check('#guard-etw-ti', !status?.threat_intel || status.threat_intel.enabled);
     check('#guard-vulnerable-driver', !!status?.vulnerable_driver?.enabled);
     check('#guard-r0-block', !!status?.r0_block?.enabled);
@@ -4212,6 +4213,79 @@
     }
   }
 
+  let onboardingPrompted = false;
+
+  async function loadOnboarding(allowPrompt = false) {
+    try {
+      const data = await callApi('onboarding_status');
+      const badge = $('#onboarding-badge');
+      const text = $('#onboarding-text');
+      if (!badge || !text) return data;
+      if (!data?.ok) {
+        badge.textContent = '检查失败';
+        text.textContent = data?.error || '无法探测主动防御驱动。';
+        return data;
+      }
+      const status = data.status || {};
+      const components = status.components || {};
+      if (status.ready) {
+        badge.textContent = '已就绪';
+        const kernel = components.kernel || {};
+        text.textContent = `DreamAVKernel ${kernel.driver_version_text || ''}、DreamAVWfp、DreamAVFilter 均已就绪；`
+          + '主动防御启动后会自动启用 self-PPL 与关键进程句柄保护。';
+      } else {
+        badge.textContent = '缺少驱动';
+        const missing = (status.missing || []).join('、') || '未知';
+        text.textContent = `未就绪：${missing}${data.declined ? '（已选择暂不，可随时手动安装）' : ''}。`
+          + '点击“安装并加载驱动”将请求 UAC 安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter；'
+          + '测试签名驱动仅适用于已开启 test signing 的隔离/测试机。';
+      }
+      if (allowPrompt && data.needs_prompt && !onboardingPrompted) {
+        onboardingPrompted = true;
+        const yes = await secureConfirm('首次运行：安装主动防御驱动',
+          '检测到主动防御驱动未全部就绪。是否现在以管理员身份安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并启用 self-PPL 与关键进程保护？',
+          '安装并加载', true);
+        if (yes) await installOnboarding();
+        else {
+          await callApi('onboarding_decline');
+          await loadOnboarding(false);
+        }
+      }
+      return data;
+    } catch (error) {
+      const badge = $('#onboarding-badge');
+      if (badge) badge.textContent = '检查失败';
+      return { ok: false, error: error.message };
+    }
+  }
+
+  async function installOnboarding() {
+    const button = $('#onboarding-install');
+    if (button) button.disabled = true;
+    try {
+      toast('正在安装/加载主动防御驱动（可能需要 UAC 确认）');
+      const result = await callApi('onboarding_apply');
+      if (result?.ok) {
+        const runtime = result.runtime || {};
+        if (runtime.ok === false) {
+          toast(`驱动已安装，但运行时保护不完整：${(runtime.errors || []).join('；') || '未知原因'}`);
+        } else {
+          toast('驱动已加载；self-PPL 与关键进程句柄保护已启用');
+        }
+      } else if (result?.elevation_requested) {
+        toast(result.message || '已请求管理员权限（UAC）；完成安装后请点击刷新');
+      } else {
+        toast(`安装未完成：${result?.error || '未知错误'}`);
+      }
+    } catch (error) {
+      toast(`安装请求失败：${error.message}`);
+    } finally {
+      if (button) button.disabled = false;
+      await loadOnboarding(false);
+      await loadGuard();
+    }
+  }
+
   async function loadGuard() {
     const refreshId = ++guardRefreshId;
     guardLoading = true;
@@ -4311,6 +4385,7 @@
       hardening_enabled: ($('#guard-hardening') && $('#guard-hardening').value) !== 'off',
       include_system_processes: Boolean($('#guard-system') && $('#guard-system').checked),
       behavior_rules: Boolean($('#guard-behavior') && $('#guard-behavior').checked),
+      self_ppl: Boolean($('#guard-self-ppl') && $('#guard-self-ppl').checked),
       behavior_action: ($('#guard-behavior-action') && $('#guard-behavior-action').value) || 'alert',
       sensitive_action: ($('#guard-sensitive-action') && $('#guard-sensitive-action').value) || 'alert',
       etw_ti: Boolean($('#guard-etw-ti') && $('#guard-etw-ti').checked) ? 'auto' : 'off',
@@ -5776,6 +5851,17 @@
     $('#self-ppl-enable')?.addEventListener('click', () => setSelfProtection(true));
     $('#self-ppl-disable')?.addEventListener('click', () => setSelfProtection(false));
     $('#guard-refresh').addEventListener('click', loadGuard);
+    $('#onboarding-install')?.addEventListener('click', installOnboarding);
+    $('#onboarding-decline')?.addEventListener('click', async () => {
+      try {
+        await callApi('onboarding_decline');
+        toast('已跳过首次安装；可随时点击“安装并加载驱动”');
+      } catch (error) {
+        toast(`保存选择失败：${error.message}`);
+      }
+      await loadOnboarding(false);
+    });
+    $('#onboarding-refresh')?.addEventListener('click', () => loadOnboarding(false));
     $('#amsi-start').addEventListener('click', () => changeAmsi('start'));
     $('#amsi-stop').addEventListener('click', () => changeAmsi('stop'));
     $('#amsi-refresh').addEventListener('click', loadAmsiStatus);

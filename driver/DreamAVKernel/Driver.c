@@ -37,6 +37,15 @@ C_ASSERT(sizeof(DREAMAV_DRIVER_HASH_BEGIN_INPUT) == 8);
 C_ASSERT(sizeof(DREAMAV_DRIVER_HASH_BATCH_INPUT) == 32520);
 C_ASSERT(sizeof(DREAMAV_DRIVER_POLICY_STATUS) == 32);
 
+/* One paged-pool block holds up to 1016 SHA-256 entries. The active and
+ * staging lists have no fixed number of blocks: capacity is bounded only by
+ * available paged pool and the ULONG HashCount. */
+typedef struct _DREAMAV_DRIVER_HASH_BLOCK {
+    LIST_ENTRY List;
+    ULONG Count;
+    UCHAR Hashes[DREAMAV_DRIVER_HASH_BATCH][32];
+} DREAMAV_DRIVER_HASH_BLOCK, *PDREAMAV_DRIVER_HASH_BLOCK;
+
 PDEVICE_OBJECT g_DeviceObject = NULL;
 LARGE_INTEGER g_CmCookie;
 BOOLEAN g_CmRegistered = FALSE;
@@ -64,11 +73,12 @@ ULONG g_DriverHashCount = 0;
 EX_PUSH_LOCK g_DriverPolicyLock;
 WCHAR g_DriverBlockNames[DREAMAV_MAX_DRIVER_RULES][DREAMAV_DRIVER_NAME_CHARS];
 WCHAR g_DriverAllowNames[DREAMAV_MAX_DRIVER_RULES][DREAMAV_DRIVER_NAME_CHARS];
-UCHAR g_DriverBlockHashes[DREAMAV_MAX_DRIVER_HASHES][32];
-static UCHAR g_DriverStagingHashes[DREAMAV_MAX_DRIVER_HASHES][32];
+static LIST_ENTRY g_DriverHashListHeadA;
+static LIST_ENTRY g_DriverHashListHeadB;
+static PLIST_ENTRY g_DriverHashList = &g_DriverHashListHeadA;
+static PLIST_ENTRY g_DriverStagingList = &g_DriverHashListHeadB;
 static ULONG g_DriverStagingCount = 0;
-static ULONG g_DriverStagingTotal = 0;
-static BOOLEAN g_DriverStagingActive = FALSE;
+static BOOLEAN g_DriverHashStagingActive = FALSE;
 EX_PUSH_LOCK g_KeyLock;
 EX_PUSH_LOCK g_ProcessLock;
 EX_PUSH_LOCK g_AllowLock;
@@ -739,10 +749,16 @@ static BOOLEAN DreamAVBuildDriverNtPath(_In_reads_(Chars) PCWSTR Text, _In_ ULON
 
 static BOOLEAN DreamAVHashInTable(_In_ const UCHAR *Digest)
 {
-    ULONG index;
-    for (index = 0; index < g_DriverHashCount; index++) {
-        if (RtlEqualMemory(g_DriverBlockHashes[index], Digest, 32)) {
-            return TRUE;
+    PLIST_ENTRY cursor;
+    for (cursor = g_DriverHashList->Flink; cursor != g_DriverHashList;
+         cursor = cursor->Flink) {
+        PDREAMAV_DRIVER_HASH_BLOCK block =
+            CONTAINING_RECORD(cursor, DREAMAV_DRIVER_HASH_BLOCK, List);
+        ULONG index;
+        for (index = 0; index < block->Count; index++) {
+            if (RtlEqualMemory(block->Hashes[index], Digest, 32)) {
+                return TRUE;
+            }
         }
     }
     return FALSE;
@@ -1027,96 +1043,197 @@ VOID DreamAVGetDriverPolicyStatus(_Out_ PDREAMAV_DRIVER_POLICY_STATUS Status)
     Status->HashBlocked = (ULONG)InterlockedCompareExchange(
         (volatile LONG *)&g_DriverHashBlocked, 0, 0);
     Status->MaxRules = DREAMAV_MAX_DRIVER_RULES;
-    Status->MaxHashes = DREAMAV_MAX_DRIVER_HASHES;
+    /* 0 means no fixed capacity limit: the hash table is a paged-pool linked
+     * list bounded only by available memory. */
+    Status->MaxHashes = 0;
+}
+
+static VOID DreamAVFreeHashChain(_In_ PLIST_ENTRY First, _In_ PLIST_ENTRY Stop)
+{
+    PLIST_ENTRY cursor = First;
+    while (cursor != Stop) {
+        PLIST_ENTRY next = cursor->Flink;
+        ExFreePoolWithTag(CONTAINING_RECORD(cursor, DREAMAV_DRIVER_HASH_BLOCK, List),
+                          DREAMAV_TAG);
+        cursor = next;
+    }
+}
+
+static PDREAMAV_DRIVER_HASH_BLOCK DreamAVAllocateHashBlock(
+    _In_ ULONG Count, _In_reads_(Count * 32) const UCHAR *Hashes)
+{
+    PDREAMAV_DRIVER_HASH_BLOCK block;
+    ULONG index;
+    if (Count == 0 || Count > DREAMAV_DRIVER_HASH_BATCH) {
+        return NULL;
+    }
+    block = (PDREAMAV_DRIVER_HASH_BLOCK)ExAllocatePool2(
+        POOL_FLAG_PAGED, sizeof(DREAMAV_DRIVER_HASH_BLOCK), DREAMAV_TAG);
+    if (block == NULL) {
+        return NULL;
+    }
+    block->Count = Count;
+    for (index = 0; index < Count; index++) {
+        RtlCopyMemory(block->Hashes[index], Hashes + (index * 32), 32);
+    }
+    return block;
 }
 
 NTSTATUS DreamAVSetDriverHashes(_In_ const DREAMAV_DRIVER_HASH_INPUT *Input,
                                 _In_ ULONG InputLength)
 {
-    ULONG index;
+    LIST_ENTRY fresh;
+    ULONG remaining;
+    ULONG copied = 0;
+    PLIST_ENTRY oldActiveFirst;
+    PLIST_ENTRY oldActiveStop;
+    PLIST_ENTRY oldStagingFirst;
+    PLIST_ENTRY oldStagingStop;
+
     if (Input == NULL || InputLength < sizeof(DREAMAV_DRIVER_HASH_INPUT)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Input->Count > DREAMAV_DRIVER_HASH_LEGACY_MAX) {
         return STATUS_INVALID_PARAMETER;
     }
+    InitializeListHead(&fresh);
+    remaining = Input->Count;
+    while (remaining > 0) {
+        ULONG chunk = remaining > DREAMAV_DRIVER_HASH_BATCH
+                          ? DREAMAV_DRIVER_HASH_BATCH : remaining;
+        PDREAMAV_DRIVER_HASH_BLOCK block =
+            DreamAVAllocateHashBlock(chunk, &Input->Hashes[copied][0]);
+        if (block == NULL) {
+            DreamAVFreeHashChain(fresh.Flink, &fresh);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        InsertTailList(&fresh, &block->List);
+        copied += chunk;
+        remaining -= chunk;
+    }
     DreamAVAcquireExclusiveLock(&g_DriverPolicyLock);
-    RtlZeroMemory(g_DriverBlockHashes, sizeof(g_DriverBlockHashes));
-    for (index = 0; index < Input->Count; index++) {
-        RtlCopyMemory(g_DriverBlockHashes[index], Input->Hashes[index], 32);
+    oldActiveFirst = g_DriverHashList->Flink;
+    oldActiveStop = g_DriverHashList;
+    oldStagingFirst = g_DriverStagingList->Flink;
+    oldStagingStop = g_DriverStagingList;
+    InitializeListHead(g_DriverHashList);
+    InitializeListHead(g_DriverStagingList);
+    while (!IsListEmpty(&fresh)) {
+        InsertTailList(g_DriverHashList, RemoveHeadList(&fresh));
     }
     g_DriverHashCount = Input->Count;
-    g_DriverStagingActive = FALSE;
-    g_DriverStagingTotal = 0;
+    g_DriverHashStagingActive = FALSE;
     g_DriverStagingCount = 0;
     DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+    DreamAVFreeHashChain(oldActiveFirst, oldActiveStop);
+    DreamAVFreeHashChain(oldStagingFirst, oldStagingStop);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS DreamAVBeginDriverHashes(_In_ const DREAMAV_DRIVER_HASH_BEGIN_INPUT *Input,
                                   _In_ ULONG InputLength)
 {
+    PLIST_ENTRY oldFirst;
+    PLIST_ENTRY oldStop;
+
     if (Input == NULL || InputLength < sizeof(DREAMAV_DRIVER_HASH_BEGIN_INPUT)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if (Input->Total > DREAMAV_MAX_DRIVER_HASHES) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    /* Input->Total is an informational hint only. Capacity is unbounded. */
+    UNREFERENCED_PARAMETER(Input);
     DreamAVAcquireExclusiveLock(&g_DriverPolicyLock);
-    if (Input->Total == 0) {
-        /* Zero-hash upload is also an atomic clear; it retires an in-flight
-         * staging buffer without touching active entries in any other case. */
-        g_DriverHashCount = 0;
-        g_DriverStagingActive = FALSE;
-        g_DriverStagingTotal = 0;
-        g_DriverStagingCount = 0;
-    } else {
-        /* Starting a new upload resets only the staging table. The active
-         * table keeps blocking with the previous complete list until commit. */
-        g_DriverStagingTotal = Input->Total;
-        g_DriverStagingCount = 0;
-        g_DriverStagingActive = TRUE;
-    }
+    /* Starting a new upload discards any incomplete staging list. The active
+     * table keeps blocking with the previous complete list until commit. */
+    oldFirst = g_DriverStagingList->Flink;
+    oldStop = g_DriverStagingList;
+    InitializeListHead(g_DriverStagingList);
+    g_DriverStagingCount = 0;
+    g_DriverHashStagingActive = TRUE;
     DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+    DreamAVFreeHashChain(oldFirst, oldStop);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS DreamAVAddDriverHashes(_In_ const DREAMAV_DRIVER_HASH_BATCH_INPUT *Input,
                                 _In_ ULONG InputLength)
 {
-    ULONG index;
+    PDREAMAV_DRIVER_HASH_BLOCK block;
+
     if (Input == NULL || InputLength < sizeof(DREAMAV_DRIVER_HASH_BATCH_INPUT)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Input->Count == 0 || Input->Count > DREAMAV_DRIVER_HASH_BATCH) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* Allocate outside the policy lock; paged pool is safe at PASSIVE_LEVEL. */
+    block = DreamAVAllocateHashBlock(Input->Count, &Input->Hashes[0][0]);
+    if (block == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     DreamAVAcquireExclusiveLock(&g_DriverPolicyLock);
-    if (!g_DriverStagingActive) {
+    if (!g_DriverHashStagingActive) {
+        DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+        ExFreePoolWithTag(block, DREAMAV_TAG);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (g_DriverStagingCount > MAXULONG - Input->Count) {
+        DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+        ExFreePoolWithTag(block, DREAMAV_TAG);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    InsertTailList(g_DriverStagingList, &block->List);
+    g_DriverStagingCount += Input->Count;
+    DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DreamAVCommitDriverHashes(VOID)
+{
+    PLIST_ENTRY oldActive;
+    PLIST_ENTRY oldStaging;
+    PLIST_ENTRY oldFirst;
+
+    DreamAVAcquireExclusiveLock(&g_DriverPolicyLock);
+    if (!g_DriverHashStagingActive) {
         DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
         return STATUS_INVALID_DEVICE_STATE;
     }
-    if (Input->Count > g_DriverStagingTotal - g_DriverStagingCount) {
-        DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
-        return STATUS_INVALID_PARAMETER;
-    }
-    for (index = 0; index < Input->Count; index++) {
-        RtlCopyMemory(g_DriverStagingHashes[g_DriverStagingCount + index],
-                      Input->Hashes[index], 32);
-    }
-    g_DriverStagingCount += Input->Count;
-    if (g_DriverStagingCount == g_DriverStagingTotal) {
-        /* Commit under the exclusive push lock: readers either see the old
-         * complete table or the new complete table, never a partial upload. */
-        RtlCopyMemory(g_DriverBlockHashes, g_DriverStagingHashes,
-                      g_DriverStagingTotal * 32);
-        g_DriverHashCount = g_DriverStagingTotal;
-        g_DriverStagingActive = FALSE;
-        g_DriverStagingTotal = 0;
-        g_DriverStagingCount = 0;
-    }
+    /* Both list heads are persistent sentinels. Swapping the pointers (not
+     * copying LIST_ENTRY contents) keeps every staged block's links valid. */
+    oldActive = g_DriverHashList;
+    oldStaging = g_DriverStagingList;
+    oldFirst = oldActive->Flink;
+    g_DriverHashList = oldStaging;
+    g_DriverStagingList = oldActive;
+    InitializeListHead(g_DriverStagingList);
+    g_DriverHashCount = g_DriverStagingCount;
+    g_DriverStagingCount = 0;
+    g_DriverHashStagingActive = FALSE;
     DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+    DreamAVFreeHashChain(oldFirst, oldActive);
     return STATUS_SUCCESS;
+}
+
+VOID DreamAVClearDriverHashes(VOID)
+{
+    PLIST_ENTRY oldActiveFirst;
+    PLIST_ENTRY oldActiveStop;
+    PLIST_ENTRY oldStagingFirst;
+    PLIST_ENTRY oldStagingStop;
+
+    DreamAVAcquireExclusiveLock(&g_DriverPolicyLock);
+    oldActiveFirst = g_DriverHashList->Flink;
+    oldActiveStop = g_DriverHashList;
+    oldStagingFirst = g_DriverStagingList->Flink;
+    oldStagingStop = g_DriverStagingList;
+    InitializeListHead(g_DriverHashList);
+    InitializeListHead(g_DriverStagingList);
+    g_DriverHashCount = 0;
+    g_DriverStagingCount = 0;
+    g_DriverHashStagingActive = FALSE;
+    DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+    DreamAVFreeHashChain(oldActiveFirst, oldActiveStop);
+    DreamAVFreeHashChain(oldStagingFirst, oldStagingStop);
 }
 
 VOID DreamAVGetCurrentProcessPath(_Out_writes_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
@@ -1539,6 +1656,10 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
             (const DREAMAV_DRIVER_HASH_BATCH_INPUT *)input, inputLength);
         break;
 
+    case DREAMAV_IOCTL_COMMIT_DRIVER_HASHES:
+        status = DreamAVCommitDriverHashes();
+        break;
+
     case DREAMAV_IOCTL_GET_DRIVER_POLICY:
         if (output == NULL || outputLength < sizeof(DREAMAV_DRIVER_POLICY_STATUS)) {
             status = STATUS_BUFFER_TOO_SMALL;
@@ -1569,6 +1690,7 @@ static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
     DreamAVClearProcessRules();
     DreamAVClearAllowProcesses();
     DreamAVClearKeys();
+    DreamAVClearDriverHashes();
     DreamAVQueueDrain();
 
     if (g_DeviceObject != NULL) {
@@ -1588,6 +1710,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     ExInitializePushLock(&g_ProcessLock);
     ExInitializePushLock(&g_AllowLock);
     ExInitializePushLock(&g_ProtectedProcessLock);
+    ExInitializePushLock(&g_DriverPolicyLock);
+    InitializeListHead(&g_DriverHashListHeadA);
+    InitializeListHead(&g_DriverHashListHeadB);
     InitializeListHead(&g_KeyList);
     InitializeListHead(&g_ProcessList);
     InitializeListHead(&g_AllowList);

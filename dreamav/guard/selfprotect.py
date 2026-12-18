@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -28,11 +29,13 @@ from typing import Any
 
 from . import winapi
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 DEFAULT_INTERVAL = 30.0
 MIN_INTERVAL = 1.0
 MAX_INTERVAL = 3600.0
 MAX_SNAPSHOT_RECORDS = 1024
+MAX_HASH_BYTES = 64 * 1024 * 1024
+HASH_CHUNK = 1024 * 1024
 
 PROGRAM_EXT = {".exe", ".dll"}
 DATA_EXT = {".exe", ".dll", ".sys"}
@@ -83,11 +86,13 @@ class SelfProtectionConfig:
     protect_keys: list[SelfProtectKey] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     interval: float = DEFAULT_INTERVAL
+    hash_files: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
             "interval": self.interval,
+            "hash_files": self.hash_files,
             "protect_dirs": [
                 {"path": item.path, "kind": item.kind, "mode": item.mode,
                  "source": item.source, "severity": item.severity}
@@ -178,6 +183,17 @@ def default_self_protection(project_root: Path, data_dir: Path) -> tuple[list[Se
         SelfProtectPath(str(project_root), "dir", "program", "install", "critical"),
         SelfProtectPath(str(data_dir), "dir", "data", "data", "high"),
     ]
+    # 安全关键配置/数据文件：Guard 自身不改写它们，但被篡改会削弱保护策略。
+    # 仅在文件真实存在时加入，避免在测试/新部署目录中制造缺失告警。
+    for candidate, source, severity in (
+        (project_root / "config.json", "install", "high"),
+        (data_dir / "guard" / "vulnerable_drivers.json", "data", "critical"),
+    ):
+        try:
+            if candidate.is_file():
+                dirs.append(SelfProtectPath(str(candidate), "file", "data", source, severity))
+        except OSError:
+            continue
     keys: list[SelfProtectKey] = []
     for name in SERVICE_CANDIDATES:
         key = f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{name}"
@@ -207,6 +223,7 @@ def load_self_protection_config(raw: Any, *, project_root: Path,
     explicit_dirs: Any = None
     explicit_keys: Any = None
     interval = DEFAULT_INTERVAL
+    hash_files = True
 
     if isinstance(raw, dict):
         value = raw.get("enabled", True)
@@ -223,6 +240,11 @@ def load_self_protection_config(raw: Any, *, project_root: Path,
             warnings.append("self_protection.protect_keys 必须为列表，已改用默认清单")
             explicit_keys = None
         interval = _parse_interval(raw.get("interval"), warnings)
+        raw_hash = raw.get("hash_files", True)
+        if isinstance(raw_hash, bool):
+            hash_files = raw_hash
+        else:
+            warnings.append(f"self_protection.hash_files 不是布尔值（{raw_hash!r}），按开启处理")
     elif isinstance(raw, bool):
         enabled = raw
     elif raw is None:
@@ -231,7 +253,8 @@ def load_self_protection_config(raw: Any, *, project_root: Path,
         warnings.append(f"self_protection 配置类型无效（{type(raw).__name__}），按默认开启处理")
 
     if not enabled:
-        return SelfProtectionConfig(enabled=False, warnings=warnings, interval=interval)
+        return SelfProtectionConfig(enabled=False, warnings=warnings, interval=interval,
+                                    hash_files=hash_files)
 
     default_dirs, default_keys = default_self_protection(project_root, data_dir)
     paths: list[SelfProtectPath] = []
@@ -276,7 +299,7 @@ def load_self_protection_config(raw: Any, *, project_root: Path,
                 continue
             seen_keys.add(marker)
             keys.append(SelfProtectKey(key, value, "config", "high", "用户配置的受保护注册表"))
-    return SelfProtectionConfig(True, paths, keys, warnings, interval)
+    return SelfProtectionConfig(True, paths, keys, warnings, interval, hash_files)
 
 
 # ---------------------------------------------------------------- 基线/校验
@@ -322,6 +345,9 @@ class SelfProtectionMonitor:
                 "files": files,
                 "keys": keys,
                 "interval_s": float(self.config.interval),
+                "hash_files": bool(self.config.hash_files),
+                "hashed_files": sum(1 for item in records if item.get("sha256")),
+                "hash_limit_bytes": MAX_HASH_BYTES,
                 "last_check": self._last_check,
                 "checks": self._checks,
                 "issues": self._issues,
@@ -512,8 +538,7 @@ class SelfProtectionMonitor:
             return self._snapshot_registry(target)
         return self._snapshot_file(target)
 
-    @staticmethod
-    def _snapshot_file(target: dict[str, Any]) -> dict[str, Any]:
+    def _snapshot_file(self, target: dict[str, Any]) -> dict[str, Any]:
         record = {
             "kind": target.get("kind") or "file",
             "path": str(target.get("path") or ""),
@@ -522,6 +547,8 @@ class SelfProtectionMonitor:
             "exists": False,
             "size": 0,
             "mtime_ns": 0,
+            "sha256": "",
+            "hash_error": "",
             "error": "",
         }
         try:
@@ -535,6 +562,20 @@ class SelfProtectionMonitor:
         if record["kind"] == "file":
             record["size"] = int(info.st_size)
             record["mtime_ns"] = int(info.st_mtime_ns)
+            # 内容哈希用于识别“大小与 mtime 被恢复”的篡改；大文件跳过并在
+            # 状态/文档中明示只有 size/mtime 保护，不假装已做内容绑定。
+            if self.config.hash_files and record["size"] <= MAX_HASH_BYTES:
+                try:
+                    digest = hashlib.sha256()
+                    with open(record["path"], "rb") as handle:
+                        while True:
+                            chunk = handle.read(HASH_CHUNK)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                    record["sha256"] = digest.hexdigest()
+                except OSError as exc:
+                    record["hash_error"] = str(exc)
         return record
 
     @staticmethod
@@ -581,6 +622,14 @@ class SelfProtectionMonitor:
                     return "文件被修改（大小变化）"
                 if int(baseline.get("mtime_ns") or 0) != int(current.get("mtime_ns") or 0):
                     return "文件被修改（修改时间变化）"
+                baseline_hash = str(baseline.get("sha256") or "")
+                current_hash = str(current.get("sha256") or "")
+                if baseline_hash:
+                    if not current_hash:
+                        return "无法校验文件内容：" + str(
+                            current.get("hash_error") or "未取得 SHA-256")
+                    if baseline_hash.lower() != current_hash.lower():
+                        return "文件内容被修改（SHA-256 变化）"
         return ""
 
     @staticmethod
@@ -609,6 +658,9 @@ class SelfProtectionMonitor:
             issue["value_type"] = baseline.get("value_type")
             issue["value_text"] = str(baseline.get("value_text") or "")
             issue["key_exists"] = bool(current.get("key_exists"))
+        elif kind == "file":
+            issue["sha256_baseline"] = str(baseline.get("sha256") or "")
+            issue["sha256_current"] = str(current.get("sha256") or "")
         return issue
 
     # ------------------------------------------------------------ 持久化
@@ -657,6 +709,8 @@ class SelfProtectionMonitor:
                         "exists": bool(item.get("exists")),
                         "size": int(item.get("size") or 0),
                         "mtime_ns": int(item.get("mtime_ns") or 0),
+                        "sha256": str(item.get("sha256") or ""),
+                        "hash_error": "",
                         "error": "",
                     }
                 except (TypeError, ValueError):

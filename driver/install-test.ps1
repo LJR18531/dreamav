@@ -121,6 +121,7 @@ if ((Get-AuthenticodeSignature $cat).Status -ne 'Valid') {
     throw 'catalog 签名无效；控制驱动包未安装。请显式使用 -Sign -TrustTestCertificate。'
 }
 
+$expectedPackageId = 'DreamAVKernel-0.13.14'
 $alreadyRunning = $false
 if (Test-Path $serviceKey) {
     $serviceItem = Get-ItemProperty -LiteralPath $serviceKey -ErrorAction Stop
@@ -134,16 +135,57 @@ if (Test-Path $serviceKey) {
         throw "现有 $service 服务镜像路径无效；未修改服务。"
     }
     $imagePath = [IO.Path]::GetFullPath($imagePath)
-    if ((Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash -ne $packageHash) {
-        throw "服务名 $service 已被不同镜像占用；为避免覆盖其他驱动，未修改服务。"
+    $existingParameters = Get-ItemProperty -LiteralPath (Join-Path $serviceKey 'Parameters') -ErrorAction SilentlyContinue
+    $existingPackageId = [string]$existingParameters.DreamAVPackageId
+    $managedByDreamAV = (
+        $imagePath -eq [IO.Path]::GetFullPath($targetSys) -and
+        [int]$serviceItem.Type -eq 1 -and
+        [int]$serviceItem.Start -eq 3 -and
+        $existingPackageId -match '^DreamAVKernel-0\.13\.[0-9]+$'
+    )
+    if (-not $managedByDreamAV) {
+        throw "服务名 $service 已被非 DreamAV 管理的映像占用；为避免覆盖其他驱动，未修改服务。"
     }
-    $existing = Get-Service -Name $service
-    if ($existing.Status -eq 'Running' -and -not $Start) {
-        throw "$service 已运行；本脚本不停止或替换已加载驱动。"
-    }
-    if ($existing.Status -eq 'Running') {
+    $existing = Get-Service -Name $service -ErrorAction Stop
+    $installedHash = (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash
+    if ($installedHash -ne $packageHash) {
+        if (-not $Start) {
+            throw "$service 已安装但二进制与当前包不同；升级/替换已安装驱动必须显式加 -Start。"
+        }
+        if ($existing.Status -eq 'Running') {
+            Write-Host "停止现有 DreamAV 管理的 $service 以升级 $existingPackageId -> $expectedPackageId"
+            & $sc stop $service | Out-Host
+            $stopped = $false
+            for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Milliseconds 500
+                $stateText = (& $sc query $service 2>&1 | Out-String)
+                if ($stateText -match 'STATE\s*:\s*1\s+STOPPED') { $stopped = $true; break }
+            }
+            if (-not $stopped) { throw "无法在 15 秒内停止 $service；未覆盖驱动文件。" }
+        }
+        # 旧驱动的文件 ACL 只授予 TrustedInstaller/SYSTEM；升级时先取得所有权并
+        # 授予 Administrators 写权限，再覆盖为我们刚验证过签名和哈希的包内镜像。
+        & takeown.exe /F $targetSys /A | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "takeown 失败：$LASTEXITCODE；未覆盖驱动文件。" }
+        & icacls.exe $targetSys /grant '*S-1-5-32-544:(F)' | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "icacls 授权失败：$LASTEXITCODE；未覆盖驱动文件。" }
+        Copy-Item -LiteralPath $sys -Destination $targetSys -Force
+        if ((Get-FileHash -LiteralPath $targetSys -Algorithm SHA256).Hash -ne $packageHash) {
+            throw "升级后 $targetSys 哈希与包不一致。"
+        }
+        Set-ItemProperty -LiteralPath (Join-Path $serviceKey 'Parameters') -Name 'DreamAVPackageId' -Value $expectedPackageId
+        $serviceItem = Get-ItemProperty -LiteralPath $serviceKey -ErrorAction Stop
+        $existingPackageId = $expectedPackageId
+        $imagePath = [IO.Path]::GetFullPath($targetSys)
+        Write-Host "已替换 DreamAV 管理的 $service 驱动文件并更新包标记为 $expectedPackageId；旧服务 $((Get-Service -Name $service).Status)。"
+    } elseif ($existing.Status -eq 'Running') {
+        if (-not $Start) {
+            throw "$service 已运行；本脚本不停止或替换已加载驱动。"
+        }
         $alreadyRunning = $true
         Write-Host "$service 已运行；保持运行，未重复安装。"
+    } else {
+        Write-Host "$service 已安装相同二进制但处于停止状态；将按当前包配置验证。"
     }
 } else {
     $rundll = Join-Path $env:SystemRoot 'System32\rundll32.exe'
@@ -159,7 +201,7 @@ $serviceItem = Get-ItemProperty -LiteralPath $serviceKey -ErrorAction Stop
 if ([int]$serviceItem.Type -ne 1) { throw 'INF 安装后的服务不是内核驱动类型；拒绝继续。' }
 if ([int]$serviceItem.Start -ne 3) { throw 'INF 安装后的服务不是 demand-start；拒绝启动。' }
 $serviceParameters = Get-ItemProperty -LiteralPath (Join-Path $serviceKey 'Parameters') -ErrorAction Stop
-if ([string]$serviceParameters.DreamAVPackageId -ne 'DreamAVKernel-0.13.10') {
+if ([string]$serviceParameters.DreamAVPackageId -ne $expectedPackageId) {
     throw '服务缺少匹配的 DreamAV INF 包标记；拒绝继续。'
 }
 $imagePath = [Environment]::ExpandEnvironmentVariables([string]$serviceItem.ImagePath).Trim('"')

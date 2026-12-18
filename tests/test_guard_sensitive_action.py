@@ -29,6 +29,22 @@ SENSITIVE_CASES = {
     "cmd.bypass_password_change": r"net accounts /minpwlen:0",
     "cmd.reagentc_disable": r"reagentc /disable",
     "cmd.computerrestore_disable": r'Disable-ComputerRestore -Drive "C:\"',
+    # 0.36.0 提升为敏感动作的破坏/反取证规则
+    "cmd.wevtutil_clear": r"wevtutil.exe cl Security",
+    "cmd.fsutil_usn_delete": r"fsutil usn deletejournal /d C:",
+    "cmd.cipher_wipe": r"cipher /w:C:\Temp\wipe",
+    "cmd.icacls_system_acl": r"icacls C:\Windows\System32\drivers /deny Everyone:F",
+    "cmd.takeown_system": r"takeown /f C:\Windows\System32\drivers\foo.sys",
+    "cmd.auditpol_clear": r"auditpol /clear /y",
+    "cmd.schtasks_security_task": (
+        r'schtasks /delete /tn "\Microsoft\Windows\Windows Defender\Windows Defender Scheduled Scan" /f'),
+    "cmd.vssadmin_shadowstorage_shrink": (
+        r"vssadmin resize shadowstorage /for=C: /on=C: /maxsize=1%"),
+    # 0.36.0 新增规则
+    "cmd.bitlocker_protector_delete": r"manage-bde -protectors -delete C: -RecoveryPassword",
+    "cmd.bitlocker_disable": r"manage-bde.exe -off C:",
+    "cmd.fsutil_setzerodata": r"fsutil file setzerodata offset=0 length=4096 C:\secret.bin",
+    "cmd.eventlog_disable": r"wevtutil sl Security /e:false",
 }
 
 
@@ -47,6 +63,12 @@ def test_sensitive_rules_have_benign_controls() -> None:
         r"bootsect /?", r"Get-Volume", r"net user alice", r"net user alice /active:yes",
         r"vssadmin list shadows", r"format --help", r"mountvol /?", r"net accounts",
         r"Get-Partition -DriveLetter D",
+        r"manage-bde -status C:", r"manage-bde -protectors -get C:",
+        r"fsutil usn queryjournal C:", r"fsutil file queryextents C:\x",
+        r"cipher /?", r"wevtutil qe Security /c:1 /f:text",
+        r"wevtutil sl Security /e:true", r"sc query eventlog",
+        r"auditpol /get /category:*", r"takeown /?", r"icacls C:\Temp /grant Users:F",
+        r"schtasks /query /tn \Microsoft\Windows\Windows Defender",
     ):
         matched = match_command_rule(command)
         assert matched is None, (command, matched and matched.id)

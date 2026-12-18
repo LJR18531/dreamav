@@ -155,7 +155,7 @@ def workdir() -> Iterator[Path]:
 # ---------------------------------------------------------------- 常量与解析
 def test_defaults_match_spec() -> None:
     assert DEFAULT_URL == "https://aka.ms/VulnerableDriverBlockList"
-    assert MAX_HASHES == 8192
+    assert MAX_HASHES is None  # 无固定条数上限
     assert USER_AGENT == "DreamAV-blocklist/0.35"
     normalized = str(DEFAULT_PATH).replace("\\", "/")
     assert normalized.endswith("data/guard/vulnerable_drivers.json")
@@ -600,15 +600,15 @@ def test_hashes_returns_32_byte_digests(workdir: Path) -> None:
     assert all(isinstance(item, bytes) and len(item) == 32 for item in result)
 
 
-def test_hashes_is_capped_at_max_hashes(workdir: Path) -> None:
-    rows = [{"name": f"driver{i}.sys", "sha256": f"{i:064x}"} for i in range(MAX_HASHES + 10)]
+def test_hashes_returns_full_list_without_fixed_cap(workdir: Path) -> None:
+    rows = [{"name": f"driver{i}.sys", "sha256": f"{i:064x}"} for i in range(9000)]
     target = _write_doc(workdir / "list.json", _base_doc_with(rows))
 
     result = hashes(target)
 
-    assert len(result) == MAX_HASHES
+    assert len(result) == 9000
     assert result[0] == bytes.fromhex(f"{0:064x}")
-    assert result[-1] == bytes.fromhex(f"{MAX_HASHES - 1:064x}")
+    assert result[-1] == bytes.fromhex(f"{8999:064x}")
 
 
 def test_hashes_and_names_return_empty_for_missing_file(workdir: Path) -> None:

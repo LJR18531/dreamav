@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -465,11 +466,55 @@ def cmd_r0(args: argparse.Namespace) -> int:
     return EXIT_OK if (not isinstance(result, dict) or result.get("ok", True)) else EXIT_ERROR
 
 
+# ------------------------------------------------------------------ onboard
+def cmd_onboard(args: argparse.Namespace) -> int:
+    """首次运行指引：探测/安装 DreamAVKernel、DreamAVWfp、DreamAVFilter。"""
+    from ..elevation import is_admin, request_elevation
+    from ..onboarding import COMPONENTS, first_run_state, install_drivers
+
+    action = getattr(args, "action", "status")
+    if action == "status":
+        state = first_run_state()
+        print(json.dumps({
+            "ok": bool(state["status"]["ready"]),
+            "needs_prompt": state["needs_prompt"],
+            "declined": state["declined"],
+            "admin": state["status"]["admin"],
+            "ready": state["status"]["ready"],
+            "missing": state["status"]["missing"],
+            "components": state["status"]["components"],
+            "marker": state["marker"],
+            "hint": ("主动防御驱动未全部就绪；运行 python -m dreamav onboard apply 安装/加载"
+                     if not state["status"]["ready"] else "主动防御驱动已就绪"),
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if action == "apply":
+        components = list(getattr(args, "components", None) or COMPONENTS)
+        trust = not bool(getattr(args, "no_trust_test_certificate", False))
+        if not is_admin() and not bool(getattr(args, "no_elevate", False)):
+            os.environ["DREAMAV_SETUP_ACCEPTED"] = "1"
+            extra = ["onboard", "apply", "--components", *components]
+            if not trust:
+                extra.append("--no-trust-test-certificate")
+            result = request_elevation(extra)
+            payload = {"ok": bool(result["ok"]), "elevation_requested": bool(result["ok"]),
+                       "error": result.get("error", ""),
+                       "message": "已请求管理员权限，请在弹出的窗口中完成驱动安装；随后运行 python -m dreamav onboard status 检查。"}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return EXIT_OK if payload["ok"] else EXIT_ERROR
+        result = install_drivers(components=components, trust_test_certificate=trust)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return EXIT_OK if result.get("ok") else EXIT_ERROR
+    print(json.dumps({"ok": False, "error": f"未知 onboard 子命令: {action}"}, ensure_ascii=False))
+    return EXIT_ERROR
+
+
 # ------------------------------------------------------------------ guard
 def cmd_guard(args: argparse.Namespace) -> int:
     """主动防御（R3 用户态）：文件落地 / 自启动项 / 进程启动 监控。"""
     from ..elevation import is_admin, request_elevation
     from ..guard import Guard
+    from ..onboarding import first_run_state, install_drivers, record_declined
 
     if getattr(args, "elevate", False) and not is_admin():
         stripped = [item for item in sys.argv[1:] if item != "--elevate"]
@@ -477,12 +522,82 @@ def cmd_guard(args: argparse.Namespace) -> int:
         if result["ok"]:
             _log("[提示] 已请求管理员权限，请在新窗口继续。")
             return EXIT_OK
+            _log(f"[错误] 管理员权限请求失败或被取消：{result['error']}")
+            return EXIT_ERROR
+
+    # 首次运行安装指引：检测驱动缺失时自动询问；同意后经 UAC 重新启动本命令，
+    # 提权后的子进程完成安装并继续启动主动防御。用户拒绝只记录一次，后续可
+    # 用 `python -m dreamav onboard apply` 或 `guard --install-drivers` 重试。
+    fresh_install = False
+    state = first_run_state()
+    accepted = bool(getattr(args, "install_drivers", False))
+    auto_prompt = (not accepted and not bool(getattr(args, "no_onboard", False))
+                   and bool(state["needs_prompt"]))
+    try:
+        interactive = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    except Exception:
+        interactive = False
+    if auto_prompt:
+        if os.environ.get("DREAMAV_SETUP_ACCEPTED") == "1":
+            accepted = True
+        elif bool(getattr(args, "yes", False)):
+            accepted = True
+        elif interactive:
+            missing_labels = "、".join(state["status"]["missing"])
+            _log(f"[首次运行] 主动防御驱动未全部就绪：{missing_labels}")
+            _log("将安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并启用 self-PPL、"
+                 "关键进程句柄保护、漏洞驱动拦截、R0 高置信阻止与网络/暴破告警。")
+            try:
+                answer = input("是否以管理员身份继续首次安装？[Y/n] ").strip().lower()
+            except EOFError:
+                answer = "n"
+            if answer in ("n", "no"):
+                record_declined(reason="用户在 guard 首次运行提示中选择跳过")
+                _log("[首次运行] 已跳过驱动安装；可稍后运行 python -m dreamav onboard apply。")
+            else:
+                os.environ["DREAMAV_SETUP_ACCEPTED"] = "1"
+                accepted = True
+        else:
+            _log(f"[首次运行] 主动防御驱动未全部就绪：{'、'.join(state['status']['missing'])}；"
+                 "当前非交互环境，未自动安装。可运行 python -m dreamav onboard apply。")
+    if accepted and not is_admin():
+        extra = [item for item in sys.argv[1:] if item not in ("--elevate",)]
+        if "--install-drivers" not in extra:
+            extra.append("--install-drivers")
+        os.environ["DREAMAV_SETUP_ACCEPTED"] = "1"
+        result = request_elevation(extra)
+        if result["ok"]:
+            _log("[首次运行] 已请求管理员权限；请在提权后的窗口完成安装并保持主动防御运行。")
+            return EXIT_OK
         _log(f"[错误] 管理员权限请求失败或被取消：{result['error']}")
-        return EXIT_ERROR
+        if bool(getattr(args, "install_drivers", False)):
+            return EXIT_ERROR
+        accepted = False
+    if accepted and is_admin():
+        _log("[首次运行] 正在安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter…")
+        installed = install_drivers(trust_test_certificate=not bool(
+            getattr(args, "no_trust_test_certificate", False)))
+        for name in ("kernel", "wfp", "filter"):
+            item = (installed.get("results") or {}).get(name) or {}
+            status_item = (installed.get("status", {}).get("components") or {}).get(name) or {}
+            _log(f"[首次运行] {name}: {'就绪' if status_item.get('ready') else '未就绪'}"
+                 f"（安装退出码 {item.get('returncode', 'n/a')}）"
+                 + (f" {status_item.get('error')}" if status_item.get("error") else ""))
+        if installed.get("ok"):
+            fresh_install = True
+            _log("[首次运行] 驱动已全部就绪；自动启用实用防护预设。")
+        else:
+            for name, item in (installed.get("results") or {}).items():
+                if not item.get("ok"):
+                    tail = str(item.get("error") or item.get("output") or "")[-600:]
+                    _log(f"[首次运行] {name} 安装未完成：{tail}")
+            if installed.get("error"):
+                _log(f"[首次运行] {installed['error']}；主动防御将在可用范围内继续启动。")
     if not is_admin():
         _log("[提示] 当前不是管理员：HKLM 自启动删除、部分进程挂起会被系统拒绝；"
              "需要时加 --elevate 重新启动。")
 
+    practical = bool(fresh_install or getattr(args, "practical", False))
     settings = {
         "mode": args.mode,
         "dirs": args.dirs or None,
@@ -504,16 +619,18 @@ def cmd_guard(args: argparse.Namespace) -> int:
         "behavior_rules": not bool(args.no_behavior),
         "behavior_action": str(args.behavior_action),
         "sensitive_action": str(args.sensitive_action),
-        "vulnerable_driver": bool(args.vulnerable_driver),
+        "self_ppl": not bool(args.no_self_ppl),
+        "self_guard_interval": float(args.self_guard_interval),
+        "vulnerable_driver": bool(args.vulnerable_driver or practical),
         "vulnerable_driver_allow": list(args.vulnerable_driver_allow or []),
-        "r0_block": bool(args.r0_block),
+        "r0_block": bool(args.r0_block or practical),
         "r0_registry_block": bool(args.r0_registry_block),
-        "key_process_protection": bool(args.key_process_protection),
+        "key_process_protection": bool(args.key_process_protection or practical),
         "key_process_names": list(args.key_process_name or []) or None,
         "key_process_self": not bool(args.no_key_process_self),
-        "lateral_defense": bool(args.lateral),
+        "lateral_defense": bool(args.lateral or practical),
         "lateral_block": bool(args.lateral_block),
-        "bruteforce_defense": bool(args.bruteforce),
+        "bruteforce_defense": bool(args.bruteforce or practical),
         "bruteforce_block": bool(args.bruteforce_block),
         "bruteforce_threshold": int(args.bruteforce_threshold),
         "memory_protection": bool(args.memory_protect),
@@ -1098,6 +1215,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-tasks", action="store_true", help="关闭计划任务监控")
     p.add_argument("--no-browser", action="store_true", help="关闭浏览器主页/代理保护")
     p.add_argument("--no-self", action="store_true", help="关闭 DreamAV 自我保护")
+    p.add_argument("--no-self-ppl", action="store_true",
+                   help="不启用 R0 self-only PPL-like 自保护（默认加载 DreamAVKernel 后自动启用）")
+    p.add_argument("--self-guard-interval", type=float, default=5.0, metavar="SECONDS",
+                   help="R0 自保护/策略状态复核周期（秒，1-300，默认 5）；被清除时自动重新施加")
     p.add_argument("--no-hardening", action="store_true", help="关闭系统加固监控")
     p.add_argument("--hardening", choices=["off", "alert", "restore"], default="alert",
                    help="加固策略：off=不监控；alert=只告警（默认）；restore=自动回滚")
@@ -1123,7 +1244,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="行为链处置：默认只告警；protect 模式下可选挂起/结束子进程")
     p.add_argument("--sensitive-action", choices=["alert", "block"], default="alert",
                    help="敏感动作防护：默认只告警；protect 模式下 block 才终止命中规则"
-                        "（引导区/磁盘/挂载点/口令/卷影备份等）的调用进程")
+                        "（引导区/磁盘/挂载点/口令/卷影备份/BitLocker/事件日志等）的调用进程")
     p.add_argument("--vulnerable-driver", action="store_true",
                    help="漏洞驱动拦截（BYOVD）：把驱动名单下发到 DreamAVKernel 注册表回调")
     p.add_argument("--vulnerable-driver-allow", action="append", default=[], metavar="NAME",
@@ -1154,7 +1275,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="事件按 JSON 行输出")
     p.add_argument("--jsonl", default=None, help="事件另存 JSONL（默认 data/logs/guard.jsonl）")
     p.add_argument("--elevate", action="store_true", help="以管理员权限重新启动（HKLM 自启动/高完整性进程需要）")
+    p.add_argument("--install-drivers", action="store_true",
+                   help="首次运行：安装并加载 DreamAVKernel / DreamAVWfp / DreamAVFilter")
+    p.add_argument("--yes", action="store_true", help="首次运行询问自动确认（用于脚本/自动化）")
+    p.add_argument("--no-onboard", action="store_true", help="跳过首次运行驱动安装询问")
+    p.add_argument("--no-trust-test-certificate", action="store_true",
+                   help="首次安装不把 DreamAV 测试签名证书加入本机受信任存储")
+    p.add_argument("--practical", action="store_true",
+                   help="启用实用防护预设：漏洞驱动拦截、关键进程保护、R0 高置信阻止、横向/暴破告警")
     p.set_defaults(func=cmd_guard)
+
+    # onboard：首次运行指引（驱动安装/加载与状态）
+    p = sub.add_parser("onboard", help="首次运行指引：安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter")
+    osub = p.add_subparsers(dest="action", required=True)
+    osub.add_parser("status", help="探测驱动是否已加载，输出缺失项（只读）")
+    o = osub.add_parser("apply", help="经 UAC 提权安装并加载全部主动防御驱动")
+    o.add_argument("--components", nargs="+", choices=("kernel", "wfp", "filter"),
+                   default=["kernel", "wfp", "filter"], help="要安装的组件（默认全部）")
+    o.add_argument("--no-trust-test-certificate", action="store_true",
+                   help="不把 DreamAV 测试签名证书加入本机受信任存储")
+    o.add_argument("--no-elevate", action="store_true", help="不请求 UAC，仅尝试当前权限")
+    p.set_defaults(func=cmd_onboard)
 
     # driver-blocklist：在线漏洞驱动 SHA-256 名单
     p = sub.add_parser("driver-blocklist", help="漏洞驱动 SHA-256 名单：更新或查看")

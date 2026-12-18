@@ -12,6 +12,7 @@ from dreamav.r0.client import (
     DRIVER_HASH_LEGACY_MAX,
     IOCTL_ADD_DRIVER_HASHES,
     IOCTL_BEGIN_DRIVER_HASHES,
+    IOCTL_COMMIT_DRIVER_HASHES,
     IOCTL_GET_EVENT,
     IOCTL_GET_MEMORY_STATUS,
     IOCTL_GET_SELF_PROTECTION,
@@ -20,7 +21,6 @@ from dreamav.r0.client import (
     IOCTL_SCAN_MEMORY,
     IOCTL_TERMINATE_PROCESS,
     IOCTL_TERMINATE_THREAD,
-    MAX_DRIVER_HASHES,
     MEMORY_SIG_MZ,
     MEMORY_SIG_PE,
     R0Client,
@@ -160,10 +160,11 @@ def test_set_driver_hashes_chunks_lists_above_legacy_limit() -> None:
         IOCTL_ADD_DRIVER_HASHES,
         IOCTL_ADD_DRIVER_HASHES,
         IOCTL_ADD_DRIVER_HASHES,
+        IOCTL_COMMIT_DRIVER_HASHES,
     ]
     begin = calls[0][1]
     assert isinstance(begin, _DriverHashBeginInput) and begin.total == 2050
-    batches = [obj for _, obj in calls[1:]]
+    batches = [obj for _, obj in calls[1:-1]]
     assert all(isinstance(batch, _DriverHashBatchInput) for batch in batches)
     assert [batch.count for batch in batches] == [1016, 1016, 18]
     assert bytes(batches[0].hashes[0]) == digests[0]
@@ -171,7 +172,7 @@ def test_set_driver_hashes_chunks_lists_above_legacy_limit() -> None:
     assert DRIVER_HASH_BATCH == 1016
 
 
-def test_set_driver_hashes_dedupes_and_enforces_capacity() -> None:
+def test_set_driver_hashes_dedupes_and_has_no_fixed_capacity() -> None:
     calls: list[int] = []
 
     def fake_ioctl(code, input_obj=None, output_size=0):
@@ -186,10 +187,14 @@ def test_set_driver_hashes_dedupes_and_enforces_capacity() -> None:
     client.set_driver_hashes([digest, digest])
     assert calls == [IOCTL_SET_DRIVER_HASHES]
     assert DRIVER_HASH_LEGACY_MAX == 1024
-    assert MAX_DRIVER_HASHES == 8192
-    with pytest.raises(ValueError):
-        client.set_driver_hashes(
-            [index.to_bytes(32, "little") for index in range(MAX_DRIVER_HASHES + 1)])
+    # 超过旧 8192 槽的名单也必须能上传（无固定上限）。
+    calls.clear()
+    many = [index.to_bytes(32, "little") for index in range(9000)]
+    client.set_driver_hashes(many)
+    add_calls = [code for code in calls if code == IOCTL_ADD_DRIVER_HASHES]
+    assert len(add_calls) == 9  # 8*1016 + 872
+    assert calls[0] == IOCTL_BEGIN_DRIVER_HASHES
+    assert calls[-1] == IOCTL_COMMIT_DRIVER_HASHES
 
 
 def test_protocol_struct_sizes_match_driver() -> None:
@@ -222,7 +227,7 @@ def test_protocol_struct_sizes_match_driver() -> None:
     assert _DriverHashBatchInput.hashes.offset == 8
     assert IOCTL_SET_DRIVER_HASHES != IOCTL_GET_STATUS
     assert len({IOCTL_SET_DRIVER_HASHES, IOCTL_BEGIN_DRIVER_HASHES,
-                IOCTL_ADD_DRIVER_HASHES}) == 3
+                IOCTL_ADD_DRIVER_HASHES, IOCTL_COMMIT_DRIVER_HASHES}) == 4
     assert IOCTL_GET_MEMORY_STATUS != IOCTL_SCAN_MEMORY
     assert IOCTL_SCAN_MEMORY != IOCTL_TERMINATE_PROCESS
     assert IOCTL_TERMINATE_PROCESS != IOCTL_TERMINATE_THREAD

@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D0D  # 0.13.13
+DRIVER_VERSION = 0x00000D0E  # 0.13.14
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -31,7 +31,8 @@ MAX_IMAGE_EVENTS = 64
 MAX_THREAD_EVENTS = 64
 MAX_DRIVER_RULES = 64
 DRIVER_NAME_CHARS = 64
-MAX_DRIVER_HASHES = 8192
+# 0.13.14 起驱动哈希表为无固定上限的分页池链表（0x81D begin / 0x81E add /
+# 0x81F commit）。旧 0x81C 仍保留 1024 条上限以兼容 METHOD_BUFFERED 64 KiB 限制。
 DRIVER_HASH_LEGACY_MAX = 1024
 DRIVER_HASH_BATCH = 1016
 DRIVER_HASH_BEGIN_INPUT_SIZE = 8
@@ -110,6 +111,7 @@ IOCTL_GET_DRIVER_POLICY = _ctl_code(0x81B, FILE_READ_DATA)
 IOCTL_SET_DRIVER_HASHES = _ctl_code(0x81C, FILE_WRITE_DATA)
 IOCTL_BEGIN_DRIVER_HASHES = _ctl_code(0x81D, FILE_WRITE_DATA)
 IOCTL_ADD_DRIVER_HASHES = _ctl_code(0x81E, FILE_WRITE_DATA)
+IOCTL_COMMIT_DRIVER_HASHES = _ctl_code(0x81F, FILE_WRITE_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -743,6 +745,7 @@ class R0Client:
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
             "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
+            "driver_hash_unlimited": bool(value.driver_version >= 0x00000D0E),
         }
 
     def status(self) -> dict[str, Any]:
@@ -1132,11 +1135,12 @@ class R0Client:
         return self.driver_policy()
 
     def set_driver_hashes(self, hashes: Any) -> dict[str, Any]:
-        """设置 BYOVD SHA-256 哈希名单（每条 32 字节，最多 8192 条）。
+        """设置 BYOVD SHA-256 哈希名单（每条 32 字节，无固定条数上限）。
 
         不超过 1024 条时继续走旧 ``0x81C``（兼容旧驱动）；更大的名单用
-        ``0x81D`` 开始暂存、按 1016 条一批用 ``0x81E`` 上传，最后一批到达时
-        内核在独占锁内一次性切换到新表。上传中途失败不会清空旧名单。
+        ``0x81D`` 开始暂存、按 1016 条一批用 ``0x81E`` 追加到驱动分页池链表，
+        最后用 ``0x81F`` 提交；提交时内核在独占锁内一次性切换到新表。上传
+        中途失败不会清空旧名单。容量只受内核分页池/内存约束。
         """
         digests: list[bytes] = []
         seen: set[bytes] = set()
@@ -1147,12 +1151,10 @@ class R0Client:
             if value not in seen:
                 seen.add(value)
                 digests.append(value)
-        if len(digests) > MAX_DRIVER_HASHES:
-            raise ValueError(f"驱动哈希名单最多 {MAX_DRIVER_HASHES} 条")
         self._require_write("设置驱动哈希拦截名单")
         if len(digests) > DRIVER_HASH_LEGACY_MAX:
             begin = _DriverHashBeginInput()
-            begin.total = len(digests)
+            begin.total = len(digests)  # informational hint only
             self._ioctl(IOCTL_BEGIN_DRIVER_HASHES, begin, 0)
             for offset in range(0, len(digests), DRIVER_HASH_BATCH):
                 chunk = digests[offset:offset + DRIVER_HASH_BATCH]
@@ -1162,6 +1164,7 @@ class R0Client:
                     for byte_index, byte in enumerate(value):
                         batch.hashes[index][byte_index] = byte
                 self._ioctl(IOCTL_ADD_DRIVER_HASHES, batch, 0)
+            self._ioctl(IOCTL_COMMIT_DRIVER_HASHES, None, 0)
             return self.driver_policy()
         data = _DriverHashInput()
         data.count = len(digests)

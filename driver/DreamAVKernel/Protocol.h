@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D0Du /* 0.13.13 */
+#define DREAMAV_DRIVER_VERSION 0x00000D0Eu /* 0.13.14 */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -18,11 +18,11 @@
 #define DREAMAV_MAX_EVENTS 512u
 #define DREAMAV_MAX_DRIVER_RULES 64u
 #define DREAMAV_DRIVER_NAME_CHARS 64u
-#define DREAMAV_MAX_DRIVER_HASHES 8192u
-/* 0x81C is METHOD_BUFFERED and must stay below the 64 KiB I/O limit. It carries
- * at most 1024 hashes for backwards compatibility. Larger lists are staged in
- * 1016-entry batches via 0x81D (begin) + 0x81E (add); the active table is only
- * replaced when the final batch arrives. */
+/* There is NO fixed capacity for the SHA-256 table. 0x81C is METHOD_BUFFERED
+ * and must stay below the 64 KiB I/O limit, so it carries at most 1024 hashes
+ * for backwards compatibility. Larger (or unbounded) lists are staged as a
+ * paged-pool linked list in 1016-entry batches via 0x81D (begin) + 0x81E
+ * (add) + 0x81F (commit); commit atomically swaps the active list. */
 #define DREAMAV_DRIVER_HASH_LEGACY_MAX 1024u
 #define DREAMAV_DRIVER_HASH_BATCH 1016u
 
@@ -109,6 +109,8 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81D, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_ADD_DRIVER_HASHES \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81E, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_COMMIT_DRIVER_HASHES \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81F, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #define DREAMAV_MAX_IMAGE_EVENTS 512u
 #define DREAMAV_MAX_THREAD_EVENTS 512u
@@ -331,7 +333,7 @@ typedef struct _DREAMAV_DRIVER_HASH_INPUT {
 } DREAMAV_DRIVER_HASH_INPUT, *PDREAMAV_DRIVER_HASH_INPUT;
 
 typedef struct _DREAMAV_DRIVER_HASH_BEGIN_INPUT {
-    ULONG Total;
+    ULONG Total;       /* compatibility hint; kernel no longer enforces a cap */
     ULONG Reserved;
 } DREAMAV_DRIVER_HASH_BEGIN_INPUT, *PDREAMAV_DRIVER_HASH_BEGIN_INPUT;
 
@@ -349,7 +351,7 @@ typedef struct _DREAMAV_DRIVER_POLICY_STATUS {
     ULONG MaxRules;
     ULONG HashCount;
     ULONG HashBlocked;
-    ULONG MaxHashes;
+    ULONG MaxHashes;   /* 0 = no fixed limit (bounded only by paged pool) */
 } DREAMAV_DRIVER_POLICY_STATUS, *PDREAMAV_DRIVER_POLICY_STATUS;
 
 typedef struct _DREAMAV_PATH_INPUT {

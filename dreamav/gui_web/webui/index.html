@@ -870,6 +870,21 @@
             <div class="guard-events" id="r0-file-events"><p class="panel-note">还没有事件。</p></div>
           </div>
 
+          <div class="panel-card" id="onboarding-card">
+            <div class="card-title">首次运行安装指引
+              <span class="startup-badge" id="onboarding-badge">未检查</span>
+            </div>
+            <p class="panel-note" id="onboarding-text">
+              将探测 DreamAVKernel、DreamAVWfp 与 DreamAVFilter；缺失时经 UAC 安装/加载，并自动启用
+              self-only PPL-like 自保护与关键进程句柄保护。测试签名驱动仅适用于已开启 test signing 的隔离/测试机。
+            </p>
+            <div class="sandbox-actions">
+              <button class="btn btn-primary btn-sm" type="button" id="onboarding-install">安装并加载驱动</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="onboarding-decline">暂不（本次跳过）</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="onboarding-refresh">刷新</button>
+            </div>
+          </div>
+
           <div class="panel-card" id="self-ppl-card">
             <div class="card-title">实验性 PPL 近似自保护
               <span class="startup-badge" id="self-ppl-badge">未读取</span>
@@ -928,6 +943,7 @@
             </div>
             <label class="check"><input type="checkbox" id="guard-system" /><span>进程监控包含系统目录（噪声大）</span></label>
             <label class="check"><input type="checkbox" id="guard-behavior" checked /><span>父子链行为规则（Office/浏览器/脚本宿主拉起 shell 等）</span></label>
+            <label class="check"><input type="checkbox" id="guard-self-ppl" checked /><span>self-only PPL-like 自保护（加载 DreamAVKernel 后自动启用当前 Guard 进程；实验性，非官方 PPL/ELAM）</span></label>
             <label class="check"><input type="checkbox" id="guard-etw-ti" checked /><span>ETW-TI 内核行为源（需 DreamAVKernel；告警远程内存/线程操作，实验性）</span></label>
             <label class="check"><input type="checkbox" id="guard-vulnerable-driver" /><span>漏洞驱动拦截（BYOVD；需 DreamAVKernel 0.13.11+，按名单与路径拒绝驱动服务加载）</span></label>
             <label class="check"><input type="checkbox" id="guard-r0-block" /><span>高置信判定联动 R0 精确阻止（需 DreamAVKernel；把不可信调用方加入进程阻止名单）</span></label>

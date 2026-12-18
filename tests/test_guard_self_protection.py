@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 import uuid
 import winreg
@@ -213,3 +214,64 @@ def test_invalid_self_protection_config_does_not_crash(tmp_path: Path) -> None:
     warnings = guard.status()["warnings"]
     assert any("自我保护" in message for message in warnings), warnings
     assert guard.status()["self_protection"]["config"]["protect_dirs"]
+
+
+def test_self_protection_detects_same_size_mtime_sha256_tamper(tmp_path: Path) -> None:
+    target = tmp_path / "install" / "rules.json"
+    target.parent.mkdir()
+    target.write_bytes(b"good-content")
+    guard = _make_guard(tmp_path, {
+        "protect_dirs": [str(target)], "protect_keys": [],
+    }, hardening="alert")
+    assert guard.start()["ok"]
+    try:
+        status = guard.status()["self_protection"]
+        assert status["hash_files"] is True
+        assert status["hashed_files"] == 1
+        original = target.stat()
+        target.write_bytes(b"evil-content")  # 相同长度
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+        issues = guard._verify_self_protection()
+        assert issues, "相同大小与 mtime 的内容替换必须被 SHA-256 发现"
+        assert "SHA-256" in issues[0]["reason"]
+        assert issues[0]["sha256_baseline"] != issues[0]["sha256_current"]
+        event = _self_events(guard)[-1]
+        assert event["action"] == "observed"
+        assert "SHA-256" in event["detail"]
+    finally:
+        guard.stop()
+
+
+def test_self_protection_hash_files_can_be_disabled(tmp_path: Path) -> None:
+    target = tmp_path / "install" / "rules.json"
+    target.parent.mkdir()
+    target.write_bytes(b"good-content")
+    guard = _make_guard(tmp_path, {
+        "protect_dirs": [str(target)], "protect_keys": [], "hash_files": False,
+    }, hardening="alert")
+    assert guard.start()["ok"]
+    try:
+        status = guard.status()["self_protection"]
+        assert status["hash_files"] is False
+        assert status["hashed_files"] == 0
+        original = target.stat()
+        target.write_bytes(b"evil-content")
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert guard._verify_self_protection() == []
+    finally:
+        guard.stop()
+
+
+def test_default_self_protection_includes_existing_security_files(tmp_path: Path) -> None:
+    config = tmp_path / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    blocklist = tmp_path / "data" / "guard" / "vulnerable_drivers.json"
+    blocklist.parent.mkdir(parents=True)
+    blocklist.write_text("{}", encoding="utf-8")
+    loaded = load_self_protection_config(True, project_root=tmp_path,
+                                         data_dir=tmp_path / "data")
+    paths = {item.path for item in loaded.protect_dirs}
+    assert str(config) in paths
+    assert str(blocklist) in paths
+    assert len(loaded.protect_dirs) == 4
+    assert loaded.hash_files is True

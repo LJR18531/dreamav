@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from dreamav.guard.core import Guard
-from dreamav.network import wfp
+from dreamav.network import wfp_backend
 
 
 def test_bruteforce_detection_becomes_network_event(tmp_path) -> None:
@@ -36,15 +36,15 @@ def test_unblock_remote_ip_uses_stored_rule(tmp_path, monkeypatch) -> None:
         removed.append(name)
         return {"ok": True}
 
-    monkeypatch.setattr(wfp, "unblock", fake_unblock)
+    monkeypatch.setattr(wfp_backend, "unblock", fake_unblock)
     guard = Guard({"bruteforce_defense": True, "bruteforce_block": True},
                   data_dir=tmp_path)
     try:
         guard._ip_blocks["198.51.100.7"] = (time.monotonic() + 60,
-                                            "DreamAV-WFP-Lateral-198.51.100.7-1")
+                                            "callout:77", "dreamav-wfp-callout")
         result = guard._unblock_remote_ip("198.51.100.7")
         assert result["ok"] is True
-        assert removed == ["DreamAV-WFP-Lateral-198.51.100.7-1"]
+        assert removed == ["callout:77"]
         assert "198.51.100.7" not in guard._ip_blocks
         # 重复解封是幂等的
         assert guard._unblock_remote_ip("198.51.100.7")["skipped"] is True

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, NamedTuple
 
 from ..policy_reload import MAX_POLICY_RULES, ReloadablePolicy
+from .smart import ENCODED_SWITCH_PATTERN, HIDDEN_POWERSHELL_PATTERN
 
 # ---------------------------------------------------------------- 内置注册表目标
 # values=() 表示该键下所有值；subkeys=True 表示还要快照子键名。
@@ -75,9 +76,14 @@ class CommandRule:
 
 COMMAND_RULES: tuple[CommandRule, ...] = (
     CommandRule("cmd.powershell_encoded", "PowerShell 编码命令",
-                r"powershell(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand)\b"),
+                r"(?:powershell|pwsh)(?:\.exe)?\b[^\n]*[\s'\"]"
+                + ENCODED_SWITCH_PATTERN),
     CommandRule("cmd.powershell_download", "PowerShell 下载/内存执行",
-                r"powershell(?:\.exe)?\b[^\n]*(?:invoke-webrequest|\biwr\b|downloadstring|net\.webclient|invoke-expression|\biex\b)",
+                r"(?:powershell|pwsh)(?:\.exe)?\b[^\n]*(?:"
+                r"invoke-webrequest|\biwr\b|\birm\b|invoke-restmethod|"
+                r"downloadstring|downloadfile|downloaddata|net\.webclient|"
+                r"start-bitstransfer|invoke-expression|\biex\b|"
+                r"invoke-command|\[scriptblock\]::create)",
                 severity="high"),
     CommandRule("cmd.certutil_urlcache", "certutil 下载缓存",
                 r"certutil(?:\.exe)?\b[^\n]*-urlcache\b"),
@@ -193,7 +199,7 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 severity="high",
                 note="fsutil usn deletejournal 删除 USN 日志，常用于反取证；管理员维护也可能使用，只告警。"),
     CommandRule("cmd.cipher_wipe", "擦除磁盘空闲空间",
-                r"cipher(?:\.exe)?\b[^\n]*\s\/w(?:\s|$)",
+                r"cipher(?:\.exe)?\b[^\n]*\s\/w(?::|\s|$)",
                 severity="high",
                 note="cipher /w 覆写空闲空间，可能销毁已删除证据；也可能是合规清理，只告警。"),
     CommandRule("cmd.icacls_system_acl", "改写系统目录 ACL",
@@ -222,7 +228,7 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 note="net localgroup administrators /add 提升本地账户权限；安装器/运维也可能使用，只告警。"),
     # ---------------- 敏感动作/横向移动/持久化（参考系统加固清单）
     CommandRule("cmd.ps_hidden", "PowerShell 隐藏窗口执行",
-                r"powershell(?:\.exe)?\b[^\n]*\s-(?:windowstyle\s+hidden|w\s+hidden)\b",
+                HIDDEN_POWERSHELL_PATTERN,
                 severity="high",
                 note="隐藏窗口执行 PowerShell 常用于规避可见性；运维脚本也可能使用，只告警。"),
     CommandRule("cmd.ps_startup_write", "PowerShell 写启动项",
@@ -526,6 +532,22 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"\bdisable-computerrestore\b",
                 severity="high",
                 note="PowerShell Disable-ComputerRestore 关闭系统还原；可能被勒索软件用于阻止回滚。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.bitlocker_protector_delete", "删除 BitLocker 密钥保护器",
+                r"\bmanage-bde(?:\.exe)?\b[^\n]*\s-protectors?\b[^\n]*\s-(?:delete|deleteall)\b",
+                severity="critical",
+                note="manage-bde -protectors -delete/-deleteall 删除恢复口令、TPM 等保护器，可能导致加密卷无法恢复；企业重新封装加密时也可能使用。默认只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.bitlocker_disable", "关闭 BitLocker 加密",
+                r"\bmanage-bde(?:\.exe)?\b[^\n]*\s-off\b",
+                severity="critical",
+                note="manage-bde -off 解密并关闭卷的 BitLocker 保护；可能为破坏/数据窃取铺路，管理员维护也可能使用。默认只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.fsutil_setzerodata", "零化文件数据",
+                r"\bfsutil(?:\.exe)?\b[^\n]*\bsetzerodata\b",
+                severity="high",
+                note="fsutil file setzerodata 把文件指定范围清零/标记为零数据，可能用于销毁证据或破坏文件；存储/虚拟化工具也可能使用。默认只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.eventlog_disable", "停用/禁用事件日志服务或通道",
+                r"(?:\bwevtutil(?:\.exe)?\s+sl\b[^\n]*\/e:\s*false\b|\b(?:sc(?:\.exe)?\s+(?:stop|config)\b|net(?:\.exe)?\s+stop\b|stop-service\b|set-service\b)[^\n]*\beventlog\b)",
+                severity="high",
+                note="wevtutil sl /e:false、sc stop/config、net stop、Stop-Service/Set-Service 指向 eventlog，可能用于关闭审计/反取证；系统维护也可能短暂重启事件日志。默认只告警，显式开启敏感动作阻断后才终止调用进程。"),
     # 通用规则必须排在专用规则之后，否则会用更宽的 /create 命中抢走
     # schtasks 远程/安全任务/临时 XML 等更具体的证据。
     CommandRule("cmd.schtasks_create", "创建计划任务",
@@ -542,6 +564,11 @@ SENSITIVE_ACTION_RULES: frozenset[str] = frozenset({
     "cmd.wbadmin_delete", "cmd.wbadmin_delete_backup", "cmd.wmic_shadowcopy_delete",
     "cmd.ps_shadowcopy_delete", "cmd.bcdedit_modify", "cmd.safe_mode",
     "cmd.recovery_disable",
+    "cmd.wevtutil_clear", "cmd.fsutil_usn_delete", "cmd.cipher_wipe",
+    "cmd.icacls_system_acl", "cmd.takeown_system", "cmd.auditpol_clear",
+    "cmd.schtasks_security_task", "cmd.vssadmin_shadowstorage_shrink",
+    "cmd.bitlocker_protector_delete", "cmd.bitlocker_disable",
+    "cmd.fsutil_setzerodata", "cmd.eventlog_disable",
 })
 _COMMAND_RE = tuple(
     (rule, re.compile(rule.pattern, re.IGNORECASE | re.DOTALL)) for rule in COMMAND_RULES
@@ -575,6 +602,22 @@ def match_sensitive_command_rule(
         if rule.id not in disabled and pattern.search(text):
             return rule
     return None
+
+
+def match_command_rules(
+    command: str, disabled: AbstractSet[str] = frozenset()
+) -> tuple[CommandRule, ...]:
+    """返回全部命中的已启用命令行规则（按定义顺序）。
+
+    智能判断只允许放行 ``cmd.ps_hidden`` 自身；只要还有任何其它命令规则命中
+    （编码、下载、防火墙关闭、注册表外导、管理员组变更……），就必须保留告警，
+    不能被更宽/更早的隐藏窗口规则或智能评分吞掉。
+    """
+    text = str(command or "")
+    if not text:
+        return ()
+    return tuple(rule for rule, pattern in _COMMAND_RE
+                 if rule.id not in disabled and pattern.search(text))
 
 
 REG_TARGETS = (
@@ -1340,6 +1383,9 @@ class RuleSet:
 
     def match_command(self, command: str) -> CommandRule | None:
         return match_command_rule(command, self.disabled)
+
+    def match_commands(self, command: str) -> tuple[CommandRule, ...]:
+        return match_command_rules(command, self.disabled)
 
     def match_sensitive_command(self, command: str) -> CommandRule | None:
         return match_sensitive_command_rule(command, self.disabled)
