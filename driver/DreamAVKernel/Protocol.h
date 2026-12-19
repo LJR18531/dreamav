@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D11u /* 0.13.17: per-process remove from handle-protection list */
+#define DREAMAV_DRIVER_VERSION 0x00000D12u /* 0.13.18: experimental per-process PPL-like protection */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -122,6 +122,13 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_REMOVE_PROTECTED_PROCESS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x822, METHOD_BUFFERED, FILE_WRITE_DATA)
+/* 0.13.18 experimental PPL-like protection (writes EPROCESS protection bytes
+ * only for explicitly confirmed, bounded, non-system targets; not a Microsoft
+ * PPL/ELAM grant). 0x823 = set/clear, 0x824 = query. */
+#define DREAMAV_IOCTL_SET_PROCESS_PPL \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x823, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_GET_PROCESS_PPL \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x824, METHOD_BUFFERED, FILE_READ_DATA)
 
 #define DREAMAV_MAX_IMAGE_EVENTS 512u
 #define DREAMAV_MAX_THREAD_EVENTS 512u
@@ -282,6 +289,47 @@ typedef struct _DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT {
     ULONG ProtectedProcesses;
     ULONG Reserved;
 } DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT, *PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT;
+
+/* 0.13.18 process PPL-like (experimental EPROCESS approximation). Not an
+ * official PPL/ELAM grant: requires an explicit CONFIRMED flag, refuses
+ * critical system images and already-protected processes, keeps original
+ * bytes and reverts them on clear/exit/driver unload. */
+#define DREAMAV_MAX_PPL_PROCESSES 16u
+#define DREAMAV_PPL_FLAG_CONFIRMED 0x00000001u
+#define DREAMAV_PPL_LEVEL_ANTIMALWARE 1u
+#define DREAMAV_PPL_PROTECTION_ANTIMALWARE 0x31u
+#define DREAMAV_PPL_SIGNATURE_ANTIMALWARE 0x07u
+#define DREAMAV_PPL_SECTION_ANTIMALWARE 0x07u
+#define DREAMAV_PPL_REASON_NONE 0u
+#define DREAMAV_PPL_REASON_UNSUPPORTED 1u
+#define DREAMAV_PPL_REASON_INVALID 2u
+#define DREAMAV_PPL_REASON_FORBIDDEN 3u
+#define DREAMAV_PPL_REASON_ALREADY_PROTECTED 4u
+#define DREAMAV_PPL_REASON_QUOTA 5u
+#define DREAMAV_PPL_REASON_BUSY 6u
+
+typedef struct _DREAMAV_PROCESS_PPL_INPUT {
+    ULONG ProcessId;
+    ULONG Enable;
+    ULONG Level;
+    ULONG Flags;
+} DREAMAV_PROCESS_PPL_INPUT, *PDREAMAV_PROCESS_PPL_INPUT;
+
+typedef struct _DREAMAV_PROCESS_PPL_OUTPUT {
+    ULONG ProcessId;
+    ULONG Supported;
+    ULONG Applied;
+    ULONG Tracked;
+    ULONG Protection;
+    ULONG SignatureLevel;
+    ULONG SectionSignatureLevel;
+    ULONG OriginalProtection;
+    ULONG OriginalSignatureLevel;
+    ULONG OriginalSectionSignatureLevel;
+    ULONG NtStatus;
+    ULONG Reason;
+    ULONG Reserved;
+} DREAMAV_PROCESS_PPL_OUTPUT, *PDREAMAV_PROCESS_PPL_OUTPUT;
 
 typedef struct _DREAMAV_IMAGE_AUDIT_STATUS {
     ULONG CallbackRegistered;

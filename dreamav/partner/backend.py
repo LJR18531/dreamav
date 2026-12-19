@@ -95,6 +95,10 @@ class MockBackend:
         self.max_protected_processes = 64
         self.fail_protect = False
         self.fail_terminate = False
+        self.ppl_supported = True
+        self.fail_ppl = False
+        self.max_ppl_processes = 16
+        self.ppl_entries: dict[int, dict[str, Any]] = {}
         self.available = True
         self.info_calls = 0
 
@@ -105,6 +109,7 @@ class MockBackend:
                     "driver_version_text": "mock", "protocol_version": 1,
                     "mode": "block" if self.applied_process_blocks else "monitor",
                     "self_protection": self.self_protection,
+                    "ppl_supported": bool(self.ppl_supported),
                     "note": "MockBackend does not touch a kernel driver."}
 
     def status(self) -> dict[str, Any]:
@@ -206,6 +211,124 @@ class MockBackend:
                 "error": "",
             }
 
+    def ppl_capability(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "available": bool(self.available),
+                "backend": "mock",
+                "supported": bool(self.ppl_supported and self.available),
+                "driver_version": 0,
+                "driver_version_text": "mock",
+                "max_ppl_processes": self.max_ppl_processes,
+                "note": "MockBackend PPL-like state is in memory only.",
+                "error": "" if self.ppl_supported else "mock PPL unsupported",
+            }
+
+    def _mock_ppl_result(self, pid: int, *, applied: bool, tracked: bool = False,
+                         already_present: bool = False) -> dict[str, Any]:
+        entry = self.ppl_entries.get(pid)
+        if entry is not None:
+            protection = 0x31 if entry["level"] == "antimalware" else 0
+            signature = 7 if entry["level"] == "antimalware" else 0
+            section = signature
+            original = (0, 0, 0)
+        elif applied:
+            protection, signature, section = 0x31, 7, 7
+            original = (0, 0, 0)
+        else:
+            protection = signature = section = 0
+            original = (0, 0, 0)
+        return {
+            "ok": True, "backend": "mock", "process_id": pid,
+            "supported": True, "applied": bool(applied), "tracked": bool(tracked),
+            "already_present": bool(already_present),
+            "protection": protection, "protection_hex": f"0x{protection:02X}",
+            "signature_level": signature, "section_signature_level": section,
+            "original_protection": original[0],
+            "original_signature_level": original[1],
+            "original_section_signature_level": original[2],
+            "ntstatus": 0, "reason_code": 0, "reason": "none", "error": "",
+        }
+
+    def set_process_ppl(self, process_id: int, level: str = "antimalware",
+                        confirmed: bool = True) -> dict[str, Any]:
+        pid = int(process_id)
+        with self._lock:
+            if not self.available:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": False, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000009A, "reason_code": 0,
+                        "reason": "unavailable", "error": "mock backend unavailable"}
+            if not self.ppl_supported:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": False, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000007A, "reason_code": 1,
+                        "reason": "unsupported", "error": "mock PPL unsupported"}
+            if not confirmed:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": True, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000000D, "reason_code": 2,
+                        "reason": "invalid", "error": "PPL confirmation required"}
+            if level != "antimalware":
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": True, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000000D, "reason_code": 2,
+                        "reason": "invalid", "error": "unsupported PPL level"}
+            if self.fail_ppl:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": True, "applied": False, "tracked": False,
+                        "ntstatus": 0xC0000001, "reason_code": 6,
+                        "reason": "busy", "error": "mock PPL failure"}
+            if pid in self.ppl_entries:
+                result = self._mock_ppl_result(pid, applied=True, tracked=True,
+                                               already_present=True)
+                return result
+            if len(self.ppl_entries) >= self.max_ppl_processes:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": True, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000009A, "reason_code": 5,
+                        "reason": "quota", "error": "PPL process quota reached"}
+            self.ppl_entries[pid] = {"level": level}
+            return self._mock_ppl_result(pid, applied=True, tracked=True)
+
+    def clear_process_ppl(self, process_id: int) -> dict[str, Any]:
+        pid = int(process_id)
+        with self._lock:
+            if not self.available:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": False, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000009A, "reason_code": 0,
+                        "reason": "unavailable", "error": "mock backend unavailable"}
+            if not self.ppl_supported:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": False, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000007A, "reason_code": 1,
+                        "reason": "unsupported", "error": "mock PPL unsupported"}
+            if pid in self.ppl_entries:
+                self.ppl_entries.pop(pid, None)
+                return self._mock_ppl_result(pid, applied=False, tracked=False)
+            result = self._mock_ppl_result(pid, applied=False, tracked=False)
+            result["already_clear"] = True
+            return result
+
+    def get_process_ppl(self, process_id: int) -> dict[str, Any]:
+        pid = int(process_id)
+        with self._lock:
+            if not self.available:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": False, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000009A, "reason_code": 0,
+                        "reason": "unavailable", "error": "mock backend unavailable"}
+            if not self.ppl_supported:
+                return {"ok": False, "backend": "mock", "process_id": pid,
+                        "supported": False, "applied": False, "tracked": False,
+                        "ntstatus": 0xC000007A, "reason_code": 1,
+                        "reason": "unsupported", "error": "mock PPL unsupported"}
+            tracked = pid in self.ppl_entries
+            result = self._mock_ppl_result(pid, applied=tracked, tracked=tracked)
+            result["already_present"] = tracked
+            return result
+
 
 class R0Backend:
     """Real ``DreamAVKernel`` adapter using the existing ``R0Client`` ABI."""
@@ -284,6 +407,7 @@ class R0Backend:
                     "process_rules": int(status.get("process_rules", 0)),
                     "protected_keys": int(status.get("protected_keys", 0)),
                     "self_protection": bool(self_info.get("active", False)),
+                    "ppl_supported": bool(version.get("process_ppl", False)),
                     "error": "",
                 }
         except BackendError as exc:
@@ -382,6 +506,66 @@ class R0Backend:
                 return {"ok": True, "backend": "r0", "process_id": pid,
                         "removed": False, "note": "process was not in the driver list"}
             return {"ok": False, "backend": "r0", "process_id": pid, "error": str(exc)}
+
+    def ppl_capability(self) -> dict[str, Any]:
+        try:
+            with self._lock:
+                client = self._ensure_client()
+                version = client.version()
+            supported = bool(version.get("process_ppl", False))
+            return {
+                "available": True, "backend": "r0", "supported": supported,
+                "driver_version": int(version.get("driver_version", 0)),
+                "driver_version_text": str(version.get("driver_version_text", "")),
+                "max_ppl_processes": 16,
+                "note": "PPL-like is an experimental EPROCESS approximation, "
+                        "not a Microsoft PPL/ELAM grant.",
+                "error": "" if supported else
+                         "driver does not expose process PPL IOCTL (requires 0.13.18+)",
+            }
+        except BackendError as exc:
+            return {"available": False, "backend": "r0", "supported": False,
+                    "driver_version": 0, "driver_version_text": "",
+                    "max_ppl_processes": 16, "error": str(exc)}
+
+    def set_process_ppl(self, process_id: int, level: str = "antimalware",
+                        confirmed: bool = True) -> dict[str, Any]:
+        pid = int(process_id)
+        try:
+            result = dict(self._call("set_process_ppl", pid, True, level=level,
+                                     confirmed=bool(confirmed)))
+            result.setdefault("backend", "r0")
+            return result
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "process_id": pid,
+                    "supported": False, "applied": False, "tracked": False,
+                    "ntstatus": 0xC000009A, "reason_code": 0,
+                    "reason": "unavailable", "error": str(exc)}
+
+    def clear_process_ppl(self, process_id: int) -> dict[str, Any]:
+        pid = int(process_id)
+        try:
+            result = dict(self._call("set_process_ppl", pid, False,
+                                     level="antimalware", confirmed=True))
+            result.setdefault("backend", "r0")
+            return result
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "process_id": pid,
+                    "supported": False, "applied": False, "tracked": False,
+                    "ntstatus": 0xC000009A, "reason_code": 0,
+                    "reason": "unavailable", "error": str(exc)}
+
+    def get_process_ppl(self, process_id: int) -> dict[str, Any]:
+        pid = int(process_id)
+        try:
+            result = dict(self._call("get_process_ppl", pid))
+            result.setdefault("backend", "r0")
+            return result
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "process_id": pid,
+                    "supported": False, "applied": False, "tracked": False,
+                    "ntstatus": 0xC000009A, "reason_code": 0,
+                    "reason": "unavailable", "error": str(exc)}
 
     def protection_status(self) -> dict[str, Any]:
         try:

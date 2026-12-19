@@ -385,10 +385,21 @@ class LoaderService:
                     result = self.protection.add_builtin(
                         row.get("process_id"), image=row.get("image"),
                         create_time=row.get("create_time", 0),
-                        label=row.get("label", ""), owner="builtin")
-                    report["builtin_protection"].append({
+                        label=row.get("label", ""), owner="builtin",
+                        ppl=row.get("ppl"))
+                    row_report = {
                         "index": index, "entry": result.get("entry"),
-                        "already_protected": result.get("already_protected")})
+                        "already_protected": result.get("already_protected"),
+                    }
+                    if result.get("ppl") is not None:
+                        row_report["ppl"] = result.get("ppl")
+                    if result.get("ppl_error"):
+                        row_report["ppl_error"] = result.get("ppl_error")
+                        report["errors"].append({
+                            "stage": "builtin_ppl", "index": index,
+                            "process_id": row.get("process_id"),
+                            "error": result.get("ppl_error")})
+                    report["builtin_protection"].append(row_report)
                 except p.ProtocolError as exc:
                     report["errors"].append({
                         "stage": "builtin_protection", "index": index,
@@ -502,6 +513,8 @@ class LoaderService:
                     "events.publish", "alerts.list", "response.request",
                     "rules.builtins", "protection.status", "protection.list",
                     "protection.protect_process", "protection.unprotect_process",
+                    "protection.ppl_status", "protection.set_ppl",
+                    "protection.clear_ppl",
                     "file_protect.status", "file_protect.add_path",
                     "file_protect.remove_path", "file_protect.grant",
                     "file_protect.revoke", "file_protect.set_enabled",
@@ -525,6 +538,10 @@ class LoaderService:
                                     "items are isolated and merged by union",
                     "network": "differing non-normal default-deny modes are rejected "
                                "with ERR_CONFLICT; block lists always win over allow lists",
+                    "ppl_like": "experimental EPROCESS approximation (not Microsoft "
+                                "PPL/ELAM); partner declarations are reference-counted, "
+                                "builtin/loader declarations are immutable, system-critical "
+                                "or already-protected processes are refused, max 16 PIDs",
                 },
                 "event_categories": sorted(MAX_EVENT_CATEGORIES),
                 "permissions": sorted(peer.permissions),
@@ -535,6 +552,7 @@ class LoaderService:
                     "self_protection_declarations": True,
                     "file_protection": True,
                     "network_control": True,
+                    "ppl_like_protection": True,
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),
@@ -711,6 +729,25 @@ class LoaderService:
         if method == "protection.unprotect_process":
             self._require_permission(peer, "protection.write")
             return self.protection.unprotect(peer.peer_id, params.get("process_id")), "ok"
+
+        if method == "protection.ppl_status":
+            self._require_permission(peer, "ppl.read")
+            return self.protection.ppl_status(peer.peer_id), "ok"
+
+        if method == "protection.set_ppl":
+            self._require_permission(peer, "ppl.write")
+            result = self.protection.set_ppl(
+                peer.peer_id, params.get("process_id"),
+                level=params.get("level", "antimalware"),
+                image=params.get("image"),
+                create_time=params.get("create_time"),
+                label=params.get("label", ""))
+            return result, "ok"
+
+        if method == "protection.clear_ppl":
+            self._require_permission(peer, "ppl.write")
+            return self.protection.clear_ppl(
+                peer.peer_id, params.get("process_id")), "ok"
 
         if method == "file_protect.status":
             self._require_permission(peer, "file_protect.read")

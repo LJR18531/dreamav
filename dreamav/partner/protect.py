@@ -28,6 +28,8 @@ from .security import process_create_time, process_image_path
 
 PROTECTION_SCHEMA = "dreamav.partner.protection.v1"
 MAX_PROTECTED_PROCESSES = 64
+MAX_PPL_PROCESSES = 16
+VALID_PPL_LEVELS = ("antimalware",)
 VALID_OWNER_KINDS = ("partner", "builtin", "loader")
 
 
@@ -74,6 +76,7 @@ class ProcessProtectionManager:
             image = row.get("image")
             create_time = row.get("create_time", 0)
             label = row.get("label", "")
+            ppl = row.get("ppl", "")
             if isinstance(pid, bool) or not isinstance(pid, int) or not 1 <= pid <= 0xFFFFFFFF:
                 continue
             if not isinstance(owner, str) or not owner:
@@ -84,10 +87,13 @@ class ProcessProtectionManager:
                 create_time = 0
             if not isinstance(label, str):
                 label = ""
+            if ppl not in VALID_PPL_LEVELS:
+                ppl = ""
             entries.append({
                 "process_id": pid, "image": image, "create_time": create_time,
                 "label": label[:128], "owner": owner,
                 "added_at": str(row.get("added_at") or _now()),
+                "ppl": ppl,
             })
         return entries
 
@@ -128,6 +134,7 @@ class ProcessProtectionManager:
             "owner": "self" if entry["owner"] == peer_id else kind,
             "owner_kind": "partner" if entry["owner"] == peer_id else kind,
             "added_at": str(entry.get("added_at") or ""),
+            "ppl": str(entry.get("ppl") or ""),
         }
 
     def _live_matches(self, entry: dict[str, Any]) -> bool:
@@ -228,7 +235,8 @@ class ProcessProtectionManager:
                                   retryable=True)
         shared = pid in unique_pids
         entry = {"process_id": pid, "image": live_image, "create_time": stored_ct,
-                 "label": clean_label, "owner": owner, "added_at": _now()}
+                 "label": clean_label, "owner": owner, "added_at": _now(),
+                 "ppl": ""}
         self._entries.append(entry)
         self._save_locked()
         return {
@@ -237,6 +245,189 @@ class ProcessProtectionManager:
             "shared": shared,
             "backend": result,
         }
+
+    @staticmethod
+    def _validate_ppl_level(value: Any) -> str:
+        if value is None or value == "":
+            return "antimalware"
+        if not isinstance(value, str) or value.strip().lower() not in VALID_PPL_LEVELS:
+            raise p.ProtocolError(
+                p.ERR_INVALID_PARAMS,
+                "level must be one of: " + ", ".join(VALID_PPL_LEVELS))
+        return value.strip().lower()
+
+    @staticmethod
+    def _ppl_error(result: Any, pid: int) -> p.ProtocolError:
+        data = result if isinstance(result, dict) else {}
+        reason = str(data.get("reason") or "")
+        code = data.get("reason_code")
+        error = str(data.get("error") or "backend rejected PPL operation")
+        details = {"process_id": pid, "reason": reason or "backend_unavailable",
+                   "backend": data}
+        if reason == "unsupported" or code == 1:
+            return p.ProtocolError(
+                p.ERR_BACKEND_UNAVAILABLE,
+                f"PPL-like protection is not supported by this driver/backend: {error}",
+                retryable=False, details={**details, "reason": "ppl_unsupported"})
+        if reason == "forbidden" or code == 3:
+            return p.ProtocolError(
+                p.ERR_FORBIDDEN,
+                f"refusing PPL-like protection for this process: {error}",
+                details=details)
+        if reason == "already_protected" or code == 4:
+            return p.ProtocolError(
+                p.ERR_CONFLICT,
+                f"target process is already protected or cannot be reverted: {error}",
+                details={**details, "reason": "target_already_protected"})
+        if reason == "quota" or code == 5:
+            return p.ProtocolError(
+                p.ERR_PAYLOAD_TOO_LARGE,
+                f"PPL-like process quota reached ({MAX_PPL_PROCESSES}): {error}",
+                details={**details, "max_ppl_processes": MAX_PPL_PROCESSES})
+        if reason == "invalid" or code == 2:
+            return p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                   f"invalid PPL-like request: {error}", details=details)
+        return p.ProtocolError(
+            p.ERR_BACKEND_UNAVAILABLE,
+            f"PPL-like backend call failed: {error}", retryable=True, details=details)
+
+    def _entry_for_owner_locked(self, owner: str, pid: int) -> dict[str, Any] | None:
+        for entry in self._entries:
+            if entry["owner"] == owner and int(entry["process_id"]) == pid:
+                return entry
+        return None
+
+    def _set_process_ppl_backend(self, pid: int, level: str) -> dict[str, Any]:
+        setter = getattr(self.backend, "set_process_ppl", None)
+        if not callable(setter):
+            raise self._ppl_error(
+                {"reason": "unsupported",
+                 "error": "backend does not expose set_process_ppl"}, pid)
+        try:
+            result = setter(pid, level=level, confirmed=True)
+        except BackendError as exc:
+            raise p.ProtocolError(p.ERR_BACKEND_UNAVAILABLE, str(exc),
+                                  retryable=True) from exc
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise self._ppl_error(result, pid)
+        return result
+
+    def _clear_process_ppl_backend(self, pid: int) -> dict[str, Any]:
+        clearer = getattr(self.backend, "clear_process_ppl", None)
+        if not callable(clearer):
+            raise self._ppl_error(
+                {"reason": "unsupported",
+                 "error": "backend does not expose clear_process_ppl"}, pid)
+        try:
+            result = clearer(pid)
+        except BackendError as exc:
+            raise p.ProtocolError(p.ERR_BACKEND_UNAVAILABLE, str(exc),
+                                  retryable=True) from exc
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise self._ppl_error(result, pid)
+        return result
+
+    def _apply_ppl_locked(self, owner: str, pid: int, level: str) -> dict[str, Any]:
+        entry = self._entry_for_owner_locked(owner, pid)
+        if entry is None:
+            raise p.ProtocolError(p.ERR_NOT_FOUND,
+                                  "process is not declared by this owner",
+                                  details={"process_id": pid})
+        shared = any(
+            other is not entry and int(other["process_id"]) == pid
+            and other.get("ppl") == level
+            for other in self._entries)
+        if entry.get("ppl") == level:
+            driver = self._set_process_ppl_backend(pid, level)
+            return {"level": level, "already_present": True,
+                    "shared": shared or bool(driver.get("already_present")),
+                    "backend": driver}
+        if shared:
+            entry["ppl"] = level
+            self._save_locked()
+            return {"level": level, "already_present": True, "shared": True,
+                    "backend": {"ok": True, "backend": "shared",
+                                "already_present": True}}
+        unique_ppl = {int(item["process_id"]) for item in self._entries
+                      if item.get("ppl")}
+        if pid not in unique_ppl and len(unique_ppl) >= MAX_PPL_PROCESSES:
+            raise p.ProtocolError(
+                p.ERR_PAYLOAD_TOO_LARGE,
+                f"PPL-like process quota exceeded ({MAX_PPL_PROCESSES})",
+                details={"max_ppl_processes": MAX_PPL_PROCESSES})
+        driver = self._set_process_ppl_backend(pid, level)
+        entry["ppl"] = level
+        self._save_locked()
+        return {"level": level,
+                "already_present": bool(driver.get("already_present", False)),
+                "shared": False, "backend": driver}
+
+    def set_ppl(self, peer_id: str, process_id: Any, *, level: Any = "antimalware",
+                image: Any = None, create_time: Any = None,
+                label: Any = "") -> dict[str, Any]:
+        clean_level = self._validate_ppl_level(level)
+        with self._lock:
+            base = self._protect_locked(peer_id, process_id, image=image,
+                                        create_time=create_time, label=label,
+                                        require_partner=True)
+            pid = int(base["entry"]["process_id"])
+            try:
+                ppl_result = self._apply_ppl_locked(peer_id, pid, clean_level)
+            except Exception:
+                if not base.get("already_protected"):
+                    try:
+                        self.unprotect(peer_id, pid)
+                    except Exception:  # noqa: BLE001 - keep original failure
+                        pass
+                raise
+            entry = self._entry_for_owner_locked(peer_id, pid)
+            return {
+                "entry": self._public_entry(entry, peer_id),
+                "already_protected": bool(base.get("already_protected")),
+                "shared": bool(base.get("shared")),
+                "ppl": ppl_result,
+                "backend": ppl_result.get("backend", {}),
+            }
+
+    def clear_ppl(self, peer_id: str, process_id: Any) -> dict[str, Any]:
+        pid = self._validate_pid(process_id)
+        with self._lock:
+            own = self._entry_for_owner_locked(peer_id, pid)
+            if own is None:
+                if any(int(entry["process_id"]) == pid
+                       and entry["owner"] in ("builtin", "loader")
+                       and entry.get("ppl")
+                       for entry in self._entries):
+                    raise p.ProtocolError(
+                        p.ERR_FORBIDDEN,
+                        "builtin/loader PPL declaration cannot be removed")
+                raise p.ProtocolError(p.ERR_NOT_FOUND,
+                                      "process PPL is not declared by this peer",
+                                      details={"process_id": pid})
+            if not own.get("ppl"):
+                others = any(other is not own and int(other["process_id"]) == pid
+                             and other.get("ppl") for other in self._entries)
+                return {
+                    "process_id": pid, "cleared": False, "already_clear": True,
+                    "driver_cleared": False, "shared_with_other_owners": others,
+                    "entry": self._public_entry(own, peer_id),
+                }
+            others = any(other is not own and int(other["process_id"]) == pid
+                         and other.get("ppl") for other in self._entries)
+            driver_result: dict[str, Any] | None = None
+            if not others:
+                driver_result = self._clear_process_ppl_backend(pid)
+            own["ppl"] = ""
+            self._save_locked()
+            return {
+                "process_id": pid, "cleared": True,
+                "driver_cleared": bool(
+                    driver_result is not None and driver_result.get("ok")
+                    and not driver_result.get("applied")),
+                "shared_with_other_owners": others,
+                "ppl": driver_result,
+                "entry": self._public_entry(own, peer_id),
+            }
 
     def protect(self, peer_id: str, process_id: Any, *, image: Any = None,
                 create_time: Any = None, label: Any = "") -> dict[str, Any]:
@@ -247,13 +438,31 @@ class ProcessProtectionManager:
 
     def add_builtin(self, process_id: Any, *, image: Any = None,
                     create_time: Any = None, label: Any = "",
-                    owner: str = "builtin") -> dict[str, Any]:
+                    owner: str = "builtin", ppl: Any = None) -> dict[str, Any]:
         if owner not in ("builtin", "loader"):
             raise ValueError("builtin owner must be builtin or loader")
+        clean_level = None
+        if ppl not in (None, ""):
+            clean_level = self._validate_ppl_level(ppl)
         with self._lock:
-            return self._protect_locked(owner, process_id, image=image,
-                                        create_time=create_time, label=label,
-                                        require_partner=False)
+            result = self._protect_locked(owner, process_id, image=image,
+                                          create_time=create_time, label=label,
+                                          require_partner=False)
+            if clean_level is None:
+                return result
+            pid = int(result["entry"]["process_id"])
+            try:
+                ppl_result = self._apply_ppl_locked(owner, pid, clean_level)
+            except p.ProtocolError as exc:
+                payload = dict(result)
+                payload["ppl"] = None
+                payload["ppl_error"] = exc.message
+                return payload
+            entry = self._entry_for_owner_locked(owner, pid)
+            payload = dict(result)
+            payload["entry"] = self._public_entry(entry, "__builtin__")
+            payload["ppl"] = ppl_result
+            return payload
 
     def unprotect(self, peer_id: str, process_id: Any) -> dict[str, Any]:
         pid = self._validate_pid(process_id)
@@ -271,6 +480,19 @@ class ProcessProtectionManager:
                                       details={"process_id": pid})
             remaining = [entry for entry in self._entries
                          if not (entry["owner"] == peer_id and int(entry["process_id"]) == pid)]
+            removed_had_ppl = any(entry.get("ppl") for entry in own)
+            remaining_ppl = any(int(entry["process_id"]) == pid and entry.get("ppl")
+                                for entry in remaining)
+            ppl_clear_result: dict[str, Any] | None = None
+            if removed_had_ppl and not remaining_ppl:
+                try:
+                    ppl_clear_result = self._clear_process_ppl_backend(pid)
+                except p.ProtocolError as exc:
+                    # A backend that cannot do PPL never applied it; keep normal
+                    # unprotect usable in that case.
+                    if exc.details.get("reason") != "ppl_unsupported":
+                        raise
+                    ppl_clear_result = None
             still_declared = any(int(entry["process_id"]) == pid for entry in remaining)
             backend_result: dict[str, Any] = {"ok": True, "removed": False,
                                               "skipped": still_declared}
@@ -295,6 +517,9 @@ class ProcessProtectionManager:
                     int(entry["process_id"]) == pid and entry["owner"] in ("builtin", "loader")
                     for entry in remaining),
                 "shared_with_other_owners": still_declared,
+                "ppl_cleared": bool(
+                    ppl_clear_result is not None and ppl_clear_result.get("ok")
+                    and not ppl_clear_result.get("applied")),
                 "backend": backend_result,
             }
 
@@ -306,6 +531,71 @@ class ProcessProtectionManager:
                 if entry["owner"] == peer_id or entry["owner"] in ("builtin", "loader"):
                     visible.append(self._public_entry(entry, peer_id))
             return visible
+
+    def ppl_status(self, peer_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._prune_locked()
+            cap_fn = getattr(self.backend, "ppl_capability", None)
+            if callable(cap_fn):
+                try:
+                    capability = dict(cap_fn())
+                except BackendError as exc:
+                    capability = {"available": False, "supported": False,
+                                  "backend": "unknown", "error": str(exc)}
+                except Exception as exc:  # noqa: BLE001 - status must not kill service
+                    capability = {"available": False, "supported": False,
+                                  "backend": "unknown",
+                                  "error": f"{type(exc).__name__}: {exc}"}
+            else:
+                capability = {"available": False, "supported": False,
+                              "backend": "unknown",
+                              "error": "backend does not expose PPL capability"}
+            capability.pop("protected_pids", None)
+            getter = getattr(self.backend, "get_process_ppl", None)
+            cache: dict[int, dict[str, Any]] = {}
+            rows: list[dict[str, Any]] = []
+            for entry in self._entries:
+                if not (entry["owner"] == peer_id or entry["owner"] in ("builtin", "loader")):
+                    continue
+                pub = self._public_entry(entry, peer_id)
+                pid = int(entry["process_id"])
+                if pid not in cache:
+                    if callable(getter):
+                        try:
+                            cache[pid] = dict(getter(pid))
+                        except BackendError as exc:
+                            cache[pid] = {"ok": False, "error": str(exc)}
+                        except Exception as exc:  # noqa: BLE001
+                            cache[pid] = {"ok": False,
+                                          "error": f"{type(exc).__name__}: {exc}"}
+                    else:
+                        cache[pid] = {"ok": False,
+                                      "error": "backend does not expose process PPL query"}
+                driver = cache[pid]
+                pub.update({
+                    "ppl_supported": bool(driver.get(
+                        "supported", capability.get("supported", False))),
+                    "ppl_applied": bool(driver.get("applied", False)),
+                    "ppl_tracked": bool(driver.get("tracked", False)),
+                    "protection_hex": str(driver.get("protection_hex") or "0x00"),
+                    "signature_level": int(driver.get("signature_level") or 0),
+                    "section_signature_level": int(
+                        driver.get("section_signature_level") or 0),
+                    "ppl_error": str(driver.get("error") or ""),
+                })
+                rows.append(pub)
+            return {
+                "peer_id": peer_id,
+                "backend": capability,
+                "supported": bool(capability.get("supported", False)),
+                "entries": rows,
+                "count": len(rows),
+                "max_ppl_processes": MAX_PPL_PROCESSES,
+                "levels": list(VALID_PPL_LEVELS),
+                "note": "PPL-like (experimental EPROCESS approximation) is not a "
+                        "Microsoft PPL/ELAM grant; only non-system, currently "
+                        "unprotected processes can be declared by a partner.",
+            }
 
     def status(self, peer_id: str) -> dict[str, Any]:
         with self._lock:
@@ -326,6 +616,7 @@ class ProcessProtectionManager:
                 "own_count": own_count,
                 "visible_count": len(entries),
                 "max_protected_processes": MAX_PROTECTED_PROCESSES,
+                "max_ppl_processes": MAX_PPL_PROCESSES,
                 "note": "builtin/loader declarations are immutable; shared PIDs remain "
                         "protected until the last owner removes its declaration",
             }
@@ -335,7 +626,8 @@ class ProcessProtectionManager:
         with self._lock:
             removed = self._prune_locked()
             report: dict[str, Any] = {"ok": True, "applied": [], "already": [],
-                                      "failed": [], "pruned": removed}
+                                      "failed": [], "pruned": removed,
+                                      "ppl_applied": [], "ppl_failed": []}
             seen: set[int] = set()
             for entry in list(self._entries):
                 pid = int(entry["process_id"])
@@ -356,7 +648,29 @@ class ProcessProtectionManager:
                         "process_id": pid,
                         "error": str(result.get("error") if isinstance(result, dict)
                                      else "backend rejected")})
-            report["ok"] = not report["failed"]
+            wanted_ppl: dict[int, str] = {}
+            for entry in self._entries:
+                if entry.get("ppl"):
+                    wanted_ppl[int(entry["process_id"])] = str(entry["ppl"])
+            setter = getattr(self.backend, "set_process_ppl", None)
+            for pid, level in sorted(wanted_ppl.items()):
+                if not callable(setter):
+                    report["ppl_failed"].append({
+                        "process_id": pid,
+                        "error": "backend does not expose set_process_ppl"})
+                    continue
+                try:
+                    result = setter(pid, level=level, confirmed=True)
+                except BackendError as exc:
+                    result = {"ok": False, "error": str(exc)}
+                if isinstance(result, dict) and result.get("ok"):
+                    report["ppl_applied"].append(pid)
+                else:
+                    report["ppl_failed"].append({
+                        "process_id": pid,
+                        "error": str(result.get("error") if isinstance(result, dict)
+                                     else "backend rejected")})
+            report["ok"] = not report["failed"] and not report["ppl_failed"]
             return report
 
     def snapshot(self) -> list[dict[str, Any]]:

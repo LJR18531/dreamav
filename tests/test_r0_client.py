@@ -16,10 +16,12 @@ from dreamav.r0.client import (
     IOCTL_GET_EVENT,
     IOCTL_GET_KERNEL_SELF_PROTECTION,
     IOCTL_GET_MEMORY_STATUS,
+    IOCTL_GET_PROCESS_PPL,
     IOCTL_GET_SELF_PROTECTION,
     IOCTL_GET_STATUS,
     IOCTL_SET_DRIVER_HASHES,
     IOCTL_SET_KERNEL_SELF_PROTECTION,
+    IOCTL_SET_PROCESS_PPL,
     IOCTL_SCAN_MEMORY,
     IOCTL_TERMINATE_PROCESS,
     IOCTL_TERMINATE_THREAD,
@@ -45,6 +47,8 @@ from dreamav.r0.client import (
     _MemoryTerminateOutput,
     _PathInput,
     _ProcessIdInput,
+    _ProcessPplInput,
+    _ProcessPplOutput,
     _ProtectionStatus,
     _SelfProtectionInput,
     _SelfProtectionOutput,
@@ -225,6 +229,11 @@ def test_protocol_struct_sizes_match_driver() -> None:
     assert ctypes.sizeof(_SelfProtectionOutput) == 32
     assert ctypes.sizeof(_KernelSelfProtectionInput) == 8
     assert ctypes.sizeof(_KernelSelfProtectionOutput) == 48
+    assert ctypes.sizeof(_ProcessPplInput) == 16
+    assert ctypes.sizeof(_ProcessPplOutput) == 52
+    assert IOCTL_SET_PROCESS_PPL != IOCTL_GET_PROCESS_PPL
+    assert IOCTL_SET_PROCESS_PPL not in {
+        IOCTL_SET_KERNEL_SELF_PROTECTION, IOCTL_GET_KERNEL_SELF_PROTECTION}
     assert IOCTL_GET_KERNEL_SELF_PROTECTION != IOCTL_SET_KERNEL_SELF_PROTECTION
     assert IOCTL_GET_KERNEL_SELF_PROTECTION not in {
         IOCTL_GET_SELF_PROTECTION, IOCTL_GET_STATUS, IOCTL_COMMIT_DRIVER_HASHES}
@@ -403,6 +412,106 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
     assert legacy["self_protection"] is True
     assert legacy["thread_terminate"] is True
     assert legacy["self_protection_ioctl"] is True
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D11))
+    before_ppl = client.version()
+    assert before_ppl["driver_version_text"] == "0.13.17"
+    assert before_ppl["process_ppl"] is False
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D12))
+    with_ppl = client.version()
+    assert with_ppl["driver_version_text"] == "0.13.18"
+    assert with_ppl["process_ppl"] is True
+
+
+def test_process_ppl_decode_and_request_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = R0Client()
+    seen: list[tuple[int, object]] = []
+
+    def _output(**overrides):
+        out = _ProcessPplOutput()
+        out.process_id = 4321
+        out.supported = 1
+        out.applied = 1
+        out.tracked = 1
+        out.protection = 0x31
+        out.signature_level = 7
+        out.section_signature_level = 7
+        out.original_protection = 0
+        out.original_signature_level = 0
+        out.original_section_signature_level = 0
+        out.ntstatus = 0
+        out.reason = 0
+        for key, value in overrides.items():
+            setattr(out, key, value)
+        return bytes(out)
+
+    def _fake_ioctl(code, request, *_args, **_kwargs):
+        seen.append((code, request))
+        return _output()
+
+    monkeypatch.setattr(client, "_ioctl", _fake_ioctl)
+    result = client.set_process_ppl(4321, True, level="antimalware", confirmed=True)
+    assert result["ok"] is True
+    assert result["process_id"] == 4321
+    assert result["applied"] is True and result["tracked"] is True
+    assert result["protection"] == 0x31 and result["protection_hex"] == "0x31"
+    assert result["signature_level"] == 7
+    assert result["section_signature_level"] == 7
+    assert result["reason"] == "none" and result["reason_code"] == 0
+    code, request = seen[-1]
+    assert code == IOCTL_SET_PROCESS_PPL
+    assert isinstance(request, _ProcessPplInput)
+    assert request.process_id == 4321 and request.enable == 1
+    assert request.level == 1
+    assert request.flags == 1  # DREAMAV_PPL_FLAG_CONFIRMED
+
+    # Clear sends Enable=0, Level=0, Flags=0 and expects Applied=0.
+    captured: list[tuple[int, object]] = []
+
+    def _clear_ioctl(code, request, *a, **k):
+        captured.append((code, request))
+        return _output(applied=0, tracked=0, protection=0, signature_level=0,
+                       section_signature_level=0, original_protection=0x31)
+
+    monkeypatch.setattr(client, "_ioctl", _clear_ioctl)
+    clear = client.set_process_ppl(4321, False)
+    assert clear["ok"] is True and clear["applied"] is False
+    assert clear["original_protection"] == 0x31
+    code, request = captured[-1]
+    assert code == IOCTL_SET_PROCESS_PPL
+    assert request.enable == 0 and request.level == 0
+    assert request.flags == 0
+
+    # Missing confirmation is sent without the confirmed flag and thus rejected.
+    sent: list[_ProcessPplInput] = []
+    def _reject(code, request, *a, **k):
+        sent.append(request)
+        return _output(applied=0, tracked=0, ntstatus=0xC000000D, reason=2)
+    monkeypatch.setattr(client, "_ioctl", _reject)
+    rejected = client.set_process_ppl(4321, True, confirmed=False)
+    assert rejected["ok"] is False and rejected["reason"] == "invalid"
+    assert rejected["reason_code"] == 2 and "0xC000000D" in rejected["error"]
+    assert sent[0].flags == 0
+
+    # GET decodes unsupported responses without hiding the reason.
+    monkeypatch.setattr(client, "_ioctl", lambda *a, **k: _output(
+        supported=0, applied=0, tracked=0, protection=0, signature_level=0,
+        section_signature_level=0, ntstatus=0xC000007A, reason=1))
+    status = client.get_process_ppl(4321)
+    assert status["ok"] is False and status["supported"] is False
+    assert status["reason"] == "unsupported"
+
+    # A success response whose applied state disagrees with the request fails.
+    monkeypatch.setattr(client, "_ioctl", lambda *a, **k: _output(applied=0, tracked=0))
+    mismatch = client.set_process_ppl(4321, True)
+    assert mismatch["ok"] is False and "applied=False expected=True" in mismatch["error"]
+
+    for bad_pid in (0, -1, True, "123", None):
+        with pytest.raises(ValueError):
+            client.get_process_ppl(bad_pid)
+    with pytest.raises(ValueError):
+        client.set_process_ppl(4321, True, level="light")
 
 
 def test_native_registry_path() -> None:

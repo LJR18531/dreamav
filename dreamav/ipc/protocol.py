@@ -95,6 +95,8 @@ PERMISSIONS = (
     "response.request",
     "protection.read",
     "protection.write",
+    "ppl.read",
+    "ppl.write",
     "file_protect.read",
     "file_protect.write",
     "network.read",

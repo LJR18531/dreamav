@@ -177,3 +177,12 @@ NTSTATUS DreamAVGetKernelSelfProtection(_Out_ PDREAMAV_KERNEL_SELF_PROTECTION_OU
 NTSTATUS DreamAVSetKernelSelfProtection(
     _In_ const DREAMAV_KERNEL_SELF_PROTECTION_INPUT *Input,
     _Out_ PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT Output);
+
+/* Ppl.c */
+NTSTATUS DreamAVProcessPplInitialize(VOID);
+VOID DreamAVProcessPplShutdown(VOID);
+VOID DreamAVProcessPplProcessExit(_In_ PEPROCESS Process);
+NTSTATUS DreamAVGetProcessPpl(_In_ const DREAMAV_PROCESS_ID_INPUT *Input,
+                              _Out_ PDREAMAV_PROCESS_PPL_OUTPUT Output);
+NTSTATUS DreamAVSetProcessPpl(_In_ const DREAMAV_PROCESS_PPL_INPUT *Input,
+                              _Out_ PDREAMAV_PROCESS_PPL_OUTPUT Output);

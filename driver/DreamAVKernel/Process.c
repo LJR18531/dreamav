@@ -197,6 +197,7 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
                           (ULONG)(ULONG_PTR)ProcessId, 0, NULL, NULL, NULL);
         DreamAVRemoveProtectedProcess(Process);
         DreamAVKernelSelfProtectionProcessExit(Process);
+        DreamAVProcessPplProcessExit(Process);
         return;
     }
 

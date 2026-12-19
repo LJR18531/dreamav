@@ -133,6 +133,8 @@ def load_builtin_policy(path: str | os.PathLike[str] | None) -> dict[str, Any]:
     for row in protected:
         if not isinstance(row, dict):
             raise ValueError("builtin protected_processes entries must be objects")
+        if "ppl" in row and row.get("ppl") != "antimalware":
+            raise ValueError("builtin protected_processes[].ppl only supports \"antimalware\"")
     doc["protected_processes"] = copy.deepcopy(protected)
     return doc
 

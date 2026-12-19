@@ -25,6 +25,7 @@ PEER_B = "partner.beta"
 ALL_FEATURE_PERMISSIONS = [
     "system.read", "events.read", "events.publish", "rules.read", "rules.simulate",
     "rules.write", "response.request", "protection.read", "protection.write",
+    "ppl.read", "ppl.write",
     "file_protect.read", "file_protect.write", "network.read", "network.write",
 ]
 
@@ -649,17 +650,22 @@ def test_network_permissions_and_degraded_apply(tmp_path):
 
 
 def test_capabilities_permissions_and_default_least_privilege(tmp_path):
-    for permission in ("protection.read", "protection.write", "file_protect.read",
-                       "file_protect.write", "network.read", "network.write"):
+    for permission in ("protection.read", "protection.write", "ppl.read", "ppl.write",
+                       "file_protect.read", "file_protect.write", "network.read",
+                       "network.write"):
         assert permission in p.PERMISSIONS
     service, registry, backend = _make_service(tmp_path)
     peer_a = registry.get(PEER_A)
     caps = service.handle_request(peer_a, "system.capabilities", {})
     for method in ("rules.builtins", "protection.protect_process",
+                   "protection.ppl_status", "protection.set_ppl",
+                   "protection.clear_ppl",
                    "file_protect.add_path", "network.set_policy", "network.clear"):
         assert method in caps["methods"]
     assert caps["builtin_rules"]["count"] == len(builtin_rules_mod.builtin_rules())
     assert caps["features"]["builtin_plus_custom_rules"] is True
+    assert caps["features"]["ppl_like_protection"] is True
+    assert "ppl_like" in caps["conflict_policy"]
     assert caps["conflict_policy"]["rule_id_namespace"].startswith("builtin.")
     # Default permissions (peers.json without permissions) stay conservative.
     from dreamav.partner.config import DEFAULT_PERMISSIONS
@@ -669,8 +675,8 @@ def test_capabilities_permissions_and_default_least_privilege(tmp_path):
     default_peer = PeerRegistry(default_cfg).get("partner.default")
     assert default_peer is not None
     assert default_peer.permissions == frozenset(DEFAULT_PERMISSIONS)
-    for permission in ("protection.write", "file_protect.write", "network.write",
-                       "rules.write", "response.request"):
+    for permission in ("protection.write", "ppl.read", "ppl.write", "file_protect.write",
+                       "network.write", "rules.write", "response.request"):
         assert permission not in default_peer.permissions
 
 
@@ -699,3 +705,240 @@ def test_file_protection_permissions_and_validation(tmp_path):
         service.handle_request(peer_b, "file_protect.add_path", {
             "path": str(tmp_path / "does-not-exist")})
     assert excinfo.value.code == p.ERR_INVALID_PARAMS
+
+
+# ---------------------------------------------------------------------------
+# Experimental PPL-like process protection (partner layered)
+# ---------------------------------------------------------------------------
+def test_ppl_set_shared_clear_unprotect_and_status(tmp_path):
+    backend = MockBackend()
+    lookups = _FakeLookups({222: r"C:\Apps\ppl.exe", 333: r"C:\Apps\other.exe"},
+                           {222: 10, 333: 20})
+    manager = _protection_manager(tmp_path, backend, lookups)
+    service, registry, _ = _make_service(
+        tmp_path, backend=backend, protection_manager=manager)
+    peer_a = registry.get(PEER_A)
+    peer_b = registry.get(PEER_B)
+
+    result = service.handle_request(peer_a, "protection.set_ppl", {
+        "process_id": 222, "image": r"C:\Apps\ppl.exe", "create_time": 10,
+        "label": "alpha ppl"})
+    assert result["entry"]["ppl"] == "antimalware"
+    assert result["entry"]["owner"] == "self"
+    assert result["ppl"]["already_present"] is False
+    assert result["ppl"]["shared"] is False
+    assert result["ppl"]["backend"]["protection_hex"] == "0x31"
+    assert 222 in backend.protected_pids and 222 in backend.ppl_entries
+
+    # Idempotent repeat by the same peer keeps one declaration and one driver slot.
+    repeat = service.handle_request(peer_a, "protection.set_ppl", {"process_id": 222})
+    assert repeat["ppl"]["already_present"] is True
+    assert len(backend.ppl_entries) == 1
+
+    status_a = service.handle_request(peer_a, "protection.ppl_status", {})
+    assert status_a["supported"] is True
+    assert status_a["levels"] == ["antimalware"]
+    assert status_a["max_ppl_processes"] == 16
+    assert "not a Microsoft PPL/ELAM" in status_a["note"]
+    row = status_a["entries"][0]
+    assert row["process_id"] == 222 and row["ppl"] == "antimalware"
+    assert row["ppl_supported"] is True and row["ppl_applied"] is True
+    assert row["ppl_tracked"] is True
+    assert row["protection_hex"] == "0x31"
+    assert row["signature_level"] == 7 and row["section_signature_level"] == 7
+
+    # Peer B shares the same PID: declaration and PPL reference are both shared.
+    shared = service.handle_request(peer_b, "protection.set_ppl", {
+        "process_id": 222, "image": r"C:\Apps\ppl.exe", "create_time": 10})
+    assert shared["shared"] is True
+    assert shared["ppl"]["already_present"] is True
+    assert shared["ppl"]["shared"] is True
+    status_b = service.handle_request(peer_b, "protection.ppl_status", {})
+    assert status_b["count"] == 1 and status_b["entries"][0]["owner"] == "self"
+
+    # A revokes its PPL declaration; B still holds it so driver state stays applied.
+    cleared_a = service.handle_request(peer_a, "protection.clear_ppl",
+                                       {"process_id": 222})
+    assert cleared_a["cleared"] is True
+    assert cleared_a["driver_cleared"] is False
+    assert cleared_a["shared_with_other_owners"] is True
+    assert cleared_a["entry"]["ppl"] == ""
+    assert 222 in backend.ppl_entries
+    assert 222 in backend.protected_pids  # normal protection declaration remains
+
+    # B revokes the last PPL declaration; driver bytes are restored, normal stays.
+    cleared_b = service.handle_request(peer_b, "protection.clear_ppl",
+                                       {"process_id": 222})
+    assert cleared_b["cleared"] is True
+    assert cleared_b["driver_cleared"] is True
+    assert 222 not in backend.ppl_entries
+    assert 222 in backend.protected_pids
+    again = service.handle_request(peer_b, "protection.clear_ppl",
+                                   {"process_id": 222})
+    assert again["cleared"] is False and again["already_clear"] is True
+
+    # Setting PPL again and unprotecting B clears B's PPL layer; A still holds
+    # the shared normal protection until A also unprotects.
+    service.handle_request(peer_b, "protection.set_ppl", {"process_id": 222})
+    removed = service.handle_request(peer_b, "protection.unprotect_process",
+                                     {"process_id": 222})
+    assert removed["removed"] is True and removed["ppl_cleared"] is True
+    assert removed["shared_with_other_owners"] is True
+    assert 222 not in backend.ppl_entries and 222 in backend.protected_pids
+    removed_a = service.handle_request(peer_a, "protection.unprotect_process",
+                                       {"process_id": 222})
+    assert removed_a["removed"] is True and removed_a["shared_with_other_owners"] is False
+    assert 222 not in backend.ppl_entries and 222 not in backend.protected_pids
+
+    # Clearing an unknown declaration is ERR_NOT_FOUND.
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_b, "protection.clear_ppl", {"process_id": 333})
+    assert excinfo.value.code == p.ERR_NOT_FOUND
+
+
+def test_ppl_permissions_validation_and_error_mapping(tmp_path, monkeypatch):
+    backend = MockBackend()
+    lookups = _FakeLookups({444: r"C:\Apps\tool.exe"}, {444: 30})
+    manager = _protection_manager(tmp_path, backend, lookups)
+    service, registry, _ = _make_service(
+        tmp_path, backend=backend, protection_manager=manager,
+        a_permissions=["ppl.read"], b_permissions=["ppl.read", "ppl.write",
+                                                   "protection.read"])
+    peer_a = registry.get(PEER_A)
+    peer_b = registry.get(PEER_B)
+
+    # Read permission cannot write; write permission can read ppl_status.
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_a, "protection.set_ppl", {"process_id": 444})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+    assert service.handle_request(peer_a, "protection.ppl_status", {})["count"] == 0
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_a, "protection.clear_ppl", {"process_id": 444})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+
+    # Invalid parameters are rejected before any backend state is created.
+    for params in ({"process_id": 444, "level": "light"},
+                   {"process_id": 0}, {"process_id": True}):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            service.handle_request(peer_b, "protection.set_ppl", params)
+        assert excinfo.value.code == p.ERR_INVALID_PARAMS
+    assert backend.protected_pids == [] and backend.ppl_entries == {}
+
+    # Unsupported driver/backend surfaces a non-retryable ppl_unsupported error.
+    backend.ppl_supported = False
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_b, "protection.set_ppl", {"process_id": 444})
+    assert excinfo.value.code == p.ERR_BACKEND_UNAVAILABLE
+    assert excinfo.value.retryable is False
+    assert excinfo.value.details["reason"] == "ppl_unsupported"
+    assert service.handle_request(peer_b, "protection.ppl_status", {})["supported"] is False
+    # Rollback removed the newly-created normal declaration on failure.
+    assert backend.protected_pids == []
+    backend.ppl_supported = True
+
+    original_set = backend.set_process_ppl
+    for reason, code, expected in (
+        ("forbidden", 3, p.ERR_FORBIDDEN),
+        ("already_protected", 4, p.ERR_CONFLICT),
+        ("quota", 5, p.ERR_PAYLOAD_TOO_LARGE),
+        ("invalid", 2, p.ERR_INVALID_PARAMS),
+        ("busy", 6, p.ERR_BACKEND_UNAVAILABLE),
+    ):
+        def fake_set(pid, level="antimalware", confirmed=True, *,
+                     _reason=reason, _code=code):
+            return {"ok": False, "backend": "mock", "process_id": pid,
+                    "supported": True, "applied": False, "tracked": False,
+                    "ntstatus": 0xC0000001, "reason_code": _code,
+                    "reason": _reason, "error": f"mock {_reason}"}
+        monkeypatch.setattr(backend, "set_process_ppl", fake_set)
+        with pytest.raises(p.ProtocolError) as excinfo:
+            service.handle_request(peer_b, "protection.set_ppl", {"process_id": 444})
+        assert excinfo.value.code == expected
+        assert backend.protected_pids == [] and backend.ppl_entries == {}
+    monkeypatch.setattr(backend, "set_process_ppl", original_set)
+
+    # Manager-side quota: 16 unique PPL PIDs; the 17th is rejected and rolled back.
+    backend.max_ppl_processes = 64
+    many = {pid: rf"C:\Apps\ppl{pid}.exe" for pid in range(1001, 1018)}
+    manager._image_lookup = lambda pid: many.get(pid)
+    manager._create_time_lookup = lambda pid: pid if pid in many else None
+    for pid in range(1001, 1017):
+        service.handle_request(peer_b, "protection.set_ppl", {"process_id": pid})
+    assert len(backend.ppl_entries) == 16
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_b, "protection.set_ppl", {"process_id": 1017})
+    assert excinfo.value.code == p.ERR_PAYLOAD_TOO_LARGE
+    assert 1017 not in backend.ppl_entries and 1017 not in backend.protected_pids
+
+
+def test_ppl_builtin_policy_restore_and_immutability(tmp_path):
+    backend = MockBackend()
+    lookups = _FakeLookups({555: r"C:\Apps\agent.exe", 556: r"C:\Apps\other.exe"},
+                           {555: 40, 556: 50})
+    manager = _protection_manager(tmp_path, backend, lookups)
+    policy = {**builtin_policy_skeleton(), "protected_processes": [
+        {"process_id": 555, "image": r"C:\Apps\agent.exe", "create_time": 40,
+         "label": "builtin ppl", "ppl": "antimalware"}]}
+    service, registry, _ = _make_service(
+        tmp_path, backend=backend, protection_manager=manager, builtin_policy=policy)
+    peer_a = registry.get(PEER_A)
+    report = service.start_features(background_poll_interval=None)
+    assert report["ok"] is True
+    assert report["builtin_protection"][0]["ppl"]["level"] == "antimalware"
+    assert report["builtin_protection"][0]["entry"]["ppl"] == "antimalware"
+    assert 555 in backend.protected_pids and 555 in backend.ppl_entries
+    status = service.handle_request(peer_a, "protection.ppl_status", {})
+    assert status["entries"][0]["owner_kind"] == "builtin"
+    assert status["entries"][0]["ppl"] == "antimalware"
+    # Built-in PPL declaration cannot be removed by a partner.
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_a, "protection.clear_ppl", {"process_id": 555})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_a, "protection.unprotect_process", {"process_id": 555})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+
+    # Restart simulation: driver state lost, manager restore re-applies builtin PPL.
+    backend.ppl_entries.clear()
+    restore = manager.restore()
+    assert restore["ok"] is True and restore["ppl_applied"] == [555]
+    assert 555 in backend.ppl_entries
+
+    # Restore reports failure and marks report not ok when backend rejects PPL.
+    backend.ppl_entries.clear()
+    backend.ppl_supported = False
+    failed = manager.restore()
+    assert failed["ok"] is False and failed["ppl_failed"][0]["process_id"] == 555
+
+    # Startup surfaces a builtin PPL failure without dropping normal protection.
+    backend2 = MockBackend()
+    backend2.fail_ppl = True
+    (tmp_path / "second").mkdir()
+    lookups2 = _FakeLookups({556: r"C:\Apps\other.exe"}, {556: 50})
+    manager2 = _protection_manager(tmp_path / "second", backend2, lookups2)
+    policy2 = {**builtin_policy_skeleton(), "protected_processes": [
+        {"process_id": 556, "image": r"C:\Apps\other.exe", "create_time": 50,
+         "ppl": "antimalware"}]}
+    service2, _, _ = _make_service(
+        tmp_path / "second", backend=backend2, protection_manager=manager2,
+        builtin_policy=policy2)
+    report2 = service2.start_features(background_poll_interval=None)
+    assert report2["ok"] is False
+    assert any(err["stage"] == "builtin_ppl" for err in report2["errors"])
+    assert report2["builtin_protection"][0]["entry"]["ppl"] == ""
+    assert 556 in backend2.protected_pids and 556 not in backend2.ppl_entries
+
+    # Invalid builtin PPL level is rejected at policy load time.
+    bad = tmp_path / "bad_builtin_ppl.json"
+    bad.write_text(json.dumps({
+        "schema": "dreamav.partner.builtin.v1",
+        "protected_processes": [{"process_id": 1, "image": "x.exe", "ppl": "light"}],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_builtin_policy(bad)
+    good = tmp_path / "good_builtin_ppl.json"
+    good.write_text(json.dumps({
+        "schema": "dreamav.partner.builtin.v1",
+        "protected_processes": [{"process_id": 1, "image": "x.exe", "ppl": "antimalware"}],
+    }), encoding="utf-8")
+    assert load_builtin_policy(good)["protected_processes"][0]["ppl"] == "antimalware"

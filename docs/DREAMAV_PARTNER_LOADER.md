@@ -10,6 +10,7 @@
 > - 拦截/处置：`response.request` + 规则 `enforcement=block/terminate`（经加载器调用 DreamAVKernel）；
 > - 规则自管理：`rules.create/update/delete/set_enabled`（每个合作方只能改自己的规则，且始终与不可变内置规则同时生效）；
 > - 自保护声明：`protection.protect_process/unprotect_process/status/list`（声明需要内核保护的合作方进程，阻止任务管理器结束、注入/写内存等危险访问）；
+> - 实验性 PPL-like 进程保护：`protection.ppl_status/set_ppl/clear_ppl`（经 DreamAVKernel `0x823/0x824` 将非系统、当前未受保护的目标进程标记为 PPL-like 反恶意软件签名者；**不是微软官方 PPL/ELAM**，详见 5.4.1）；
 > - 高级文件保护：`file_protect.*`（内置文件保护层 + 合作方独立层的无冲突合并，经 DreamAVFilter 访问控制端口执行）；
 > - 网络控制：`network.*`（内置网络层 + 合作方独立层的无冲突合并，经 DreamAVWfp 过滤器执行）。
 >
@@ -109,6 +110,8 @@ python -m dreamav.partner.loader load-driver
         "response.request",
         "protection.read",
         "protection.write",
+        "ppl.read",
+        "ppl.write",
         "file_protect.read",
         "file_protect.write",
         "network.read",
@@ -128,6 +131,7 @@ python -m dreamav.partner.loader load-driver
   - `rules.write`：允许创建/更新/删除/启停**本合作方自己的**规则；
   - `response.request`：允许 `response.request` 方法，并且是规则 `enforcement=block/terminate` 主动拦截/终止的必要条件（两者缺一不可）；
   - `protection.read/write`：查询/声明需要内核自保护的进程（只有 `write` 才能 `protect_process/unprotect_process`）；
+  - `ppl.read/write`：查询/声明/撤销实验性 PPL-like 进程保护（`ppl.read` 用于 `protection.ppl_status`，`ppl.write` 用于 `protection.set_ppl/clear_ppl`；需要驱动 `0.13.18+`，默认不授予）；
   - `file_protect.read/write`：查看/管理本合作方文件保护层（`write` 才能增删路径、授权、启停、重应用）；
   - `network.read/write`：查看/预演/设置本合作方网络控制层（`write` 才能 `set_policy/set_enabled/clear/reapply`）；
   - 权限被撤销后立即生效：正在排空事件时若已无 `response.request`，原 `block/terminate` 规则降级为告警（`action=alerted`）；无对应特性权限时相关方法返回 `ERR_FORBIDDEN (4003)`。
@@ -300,7 +304,10 @@ client.bye()
 | `protection.status` | `protection.read` | `{}` | `{"peer_id","backend":{...},"entries":[可见声明],"own_count","visible_count","max_protected_processes","note"}`；`backend` 不返回完整 `protected_pids` |
 | `protection.list` | `protection.read` | `{}` | `{"peer_id","count","entries":[{"process_id","image","create_time","label","owner_kind","owned_by_peer","live"}],"max_protected_processes"}` |
 | `protection.protect_process` | `protection.write` | `{"process_id":int,"image"?:str,"create_time"?:int≥0,"label"?:str≤128}` | `{"entry":{...},"already_protected":bool,"shared":bool,"backend":{...}}`；校验活进程镜像/创建时间，拒绝 PID 4 与加载器 PID |
-| `protection.unprotect_process` | `protection.write` | `{"process_id":int}` | `{"process_id","removed":true,"driver_removed":bool,"still_protected_by_builtin":bool,"shared_with_other_owners":bool,"backend":{...}}`；只能撤销自己的声明，内置/加载器声明不可移除 |
+| `protection.unprotect_process` | `protection.write` | `{"process_id":int}` | `{"process_id","removed":true,"driver_removed":bool,"still_protected_by_builtin":bool,"shared_with_other_owners":bool,"ppl_cleared":bool,"backend":{...}}`；只能撤销自己的声明，内置/加载器声明不可移除；若撤销者持有该 PID 的最后一个 PPL 声明，会先清理驱动 PPL-like 状态 |
+| `protection.ppl_status` | `ppl.read` | `{}` | `{"peer_id","backend":{...},"supported":bool,"entries":[可见声明+ppl应用/驱动字节字段],"count","max_ppl_processes":16,"levels":["antimalware"],"note"}`；`note` 明确非 Microsoft PPL/ELAM |
+| `protection.set_ppl` | `ppl.write` | `{"process_id":int,"level"?:"antimalware","image"?:str,"create_time"?:int≥0,"label"?:str≤128}` | `{"entry":{...,"ppl":"antimalware"},"already_protected":bool,"shared":bool,"ppl":{"level","already_present","shared","backend":{...}},"backend":{...}}`；同时建立/复用普通自保护声明，详见 5.4.1 |
+| `protection.clear_ppl` | `ppl.write` | `{"process_id":int}` | `{"process_id","cleared":bool,"already_clear"?bool,"driver_cleared":bool,"shared_with_other_owners":bool,"ppl":{...},"entry":{...}}`；只撤销 PPL 声明，保留普通自保护声明；内置/加载器 PPL 声明返回 `ERR_FORBIDDEN` |
 | `file_protect.status` | `file_protect.read` | `{}` | `{"peer_id","builtin":{"enabled","items":[...]},"peer_layer":{"enabled","items":[...],"error"},"effective_rule_count","effective_error","applied","applied_rule_count","adapter":{...},"limits":{...}}`；不暴露其他合作方原始层 |
 | `file_protect.add_path` | `file_protect.write` | `{"path":str,"kind"?:"file"\|"directory","label"?:str≤128}` | `{"item":{"id":"fp-...","path","native_path","kind","label","processes":[],"owner"},"apply":{...}}` |
 | `file_protect.remove_path` | `file_protect.write` | `{"item_id":"fp-..."}` | `{"deleted":true,"item_id","item","apply":{...}}` |
@@ -393,6 +400,74 @@ client.bye()
 
   返回 `entry`、`already_protected`、`shared` 与驱动 `backend` 结果；驱动不可用返回 `ERR_BACKEND_UNAVAILABLE (5030)`/`retryable=true`，不会虚假记录成功。
 
+#### 5.4.1 实验性 PPL-like 进程保护（`protection.*_ppl`，驱动 0.13.18+）
+
+> **重要边界（必须向接入方说明）**：这是 KSword/PPLcontrol 风格的 **EPROCESS 近似保护（PPL-like）**，不是 Microsoft 官方 Protected Process Light / ELAM 授权，也不具备微软反恶意软件签名。它把目标进程的 `Protection`/`SignatureLevel`/`SectionSignatureLevel` 三个字节写成 `0x31 / 7 / 7`（`antimalware` 等级），在目标机实测中可让非 PPL 助手以 `PROCESS_TERMINATE` 打开目标时失败；但该做法依赖 EPROCESS 私有布局，可能受 Windows 版本/补丁与 PatchGuard 影响，也可能导致目标进程后续无法加载未签名 DLL 或被系统组件按 PPL 语义对待。正式发行前必须在目标 Windows 10 实机加载已签名驱动验证。驱动每次加载时通过导出函数 `PsGetProcessProtection` / `PsGetProcessSignatureLevel` 的指令偏移动态解析字段并校验活体字节，解析失败时 fail-closed（`supported=false`，`set_ppl` 返回不支持）。
+
+- **调用链与权限**：合作方只调用加载器方法；加载器经 `R0Backend` 调 `R0Client` 的 `set_process_ppl/get_process_ppl`，驱动侧 IOCTL 为 `0x823`（`DREAMAV_IOCTL_SET_PROCESS_PPL`，需要读写）与 `0x824`（`DREAMAV_IOCTL_GET_PROCESS_PPL`，只读）；`0x823` 受内核自保护控制面保护（加载器自身锚点启用时被保护）。`protection.ppl_status` 需 `ppl.read`，`protection.set_ppl/clear_ppl` 需 `ppl.write`；无权限返回 `ERR_FORBIDDEN (4003)`。建议同时授予 `protection.read/write`，因为 `set_ppl` 会建立普通自保护声明。
+- **`protection.set_ppl` 参数**：
+  - `process_id`：必填整数 `1..4294967295`（拒绝 bool、0、负数）；PID 4/System 及系统关键映像（`system`、`registry`、`memcompression`、`secure system`、`idle`、`smss.exe`、`csrss.exe`、`wininit.exe`、`winlogon.exe`、`services.exe`、`lsass.exe`、`lsaiso.exe`、`svchost.exe`、`fontdrvhost.exe`、`dwm.exe`）被驱动拒绝并返回 `ERR_FORBIDDEN`（`details.reason="forbidden_process"`）。
+  - `level`：可选，默认且**仅支持** `"antimalware"`（`0x31/7/7`）；其他值在加载器侧立即返回 `ERR_INVALID_PARAMS (-32602)`，不会触达驱动。
+  - `image`/`create_time`/`label`：可选，与 `protection.protect_process` 相同，用于绑定活进程镜像与创建时间（不符返回 `ERR_CONFLICT`），防 PID 复用。
+  - 加载器调用后端时会自动带上 `confirmed=true`（即驱动要求的 `DREAMAV_PPL_FLAG_CONFIRMED`）；协议不开放“未确认设置”。
+- **执行语义**：
+  1. 先按普通自保护声明建立/复用该 PID 的 `owner=peer_id` 普通保护声明（因此 `set_ppl` 成功同时意味着普通自保护已生效）；
+  2. 若其他所有者（其他合作方、`builtin` 或 `loader`）已对该 PID 声明 `ppl="antimalware"`，只增加本合作方的 PPL 声明，不重复写驱动；返回 `ppl.already_present=true`、`ppl.shared=true`；
+  3. 否则检查加载器侧唯一 PPL PID 配额（16）与驱动侧跟踪配额（`DREAMAV_MAX_PPL_PROCESSES=16`），再调用驱动；驱动要求目标当前 `Protection==0`（已受外部保护或已被本驱动跟踪的进程：本驱动跟踪则幂等成功，外部保护则 `ERR_CONFLICT`，绝不覆盖别家已有保护）；
+  4. 若本次新建了普通声明但 PPL 应用失败，加载器回滚本次新建的普通声明并返回错误（已有普通声明不受影响）。
+- **`protection.ppl_status`**：返回 `backend`（可用性/驱动版本/`max_ppl_processes`/`note`）、`supported`（驱动 `process_ppl` 能力，需 `0.13.18+`/`0x00000D12`）、可见条目（本人声明 + `builtin`/`loader` 声明，不泄露其他合作方声明）以及每个条目的实时驱动字段：`ppl`（声明的等级，`""` 表示仅普通自保护）、`ppl_supported`、`ppl_applied`、`ppl_tracked`、`protection_hex`、`signature_level`、`section_signature_level`、`ppl_error`。驱动不支持时 `supported=false`，查询各条目的 `ppl_error` 说明原因。
+- **`protection.clear_ppl`**：只撤销本合作方的 PPL 声明，**不会删除普通自保护声明**（需另调 `protection.unprotect_process`）。若同一 PID 仍有其他所有者声明 PPL，驱动状态保持不变（`driver_cleared=false`、`shared_with_other_owners=true`）；只有最后一个 PPL 声明撤销时才调用驱动恢复原三字节并回读校验（`driver_cleared=true`）。本合作方对该 PID 没有普通声明时返回 `ERR_NOT_FOUND (4104)`；`builtin`/`loader` 的 PPL 声明不可被合作方清除（`ERR_FORBIDDEN`）；清除幂等，已无 PPL 声明时返回 `cleared=false, already_clear=true`。
+- **`protection.unprotect_process` 与 PPL 的交互**：撤销自己的普通声明时，若被移除条目持有该 PID 的 PPL 声明且没有其他所有者声明 PPL，会先调用驱动清除 PPL-like 字节（返回 `ppl_cleared=true`），再按共享规则决定是否移除普通保护；若还有其他所有者持有普通声明，仅清理 PPL 而保留普通保护；若其他所有者仍持有 PPL 声明，则 PPL 状态保持。驱动在目标进程退出、加载器重启恢复失败清理、驱动卸载时也会恢复/释放自己跟踪的 PPL 状态。
+- **内置策略**：`builtin_policy.json` 的 `protected_processes[]` 可增加可选字段 `"ppl": "antimalware"`（缺省或空表示仅普通自保护）；`load_builtin_policy` 只接受 `"antimalware"`，其他值阻止加载器启动（`ValueError`）；启动应用失败时 `start_features()` 在 `errors` 记录 `stage="builtin_ppl"`、对应 `builtin_protection` 条目带 `ppl_error`，普通保护仍保留，且 `report.ok=false`。重启恢复 `restore()` 会重新应用所有带 `ppl` 的存活声明，失败记入 `ppl_failed` 并使 `ok=false`。
+- **错误映射**：
+
+  | 场景 | 协议错误码 | 细节 |
+  | --- | --- | --- |
+  | `level` 非 `antimalware`、PID 非法、驱动报 `invalid` | `ERR_INVALID_PARAMS (-32602)` | 参数校验/驱动 `reason="invalid"` |
+  | 驱动/后端不支持 `0x823`/`0x824`（版本低于 `0.13.18` 或偏移解析失败） | `ERR_BACKEND_UNAVAILABLE (5030)`，`retryable=false` | `details.reason="ppl_unsupported"`；`ppl_status.supported=false` |
+  | 拒绝的目标（PID 4、系统关键映像、驱动 `forbidden`） | `ERR_FORBIDDEN (4003)` | `details.reason="forbidden_process"` |
+  | 目标已被外部保护，或清除时驱动未跟踪但字节仍受保护 | `ERR_CONFLICT (4090)` | `details.reason="target_already_protected"`，不修改已有保护 |
+  | 驱动/加载器 PPL 配额（16 个唯一 PID）已满 | `ERR_PAYLOAD_TOO_LARGE (4130)` | `details.max_ppl_processes=16` |
+  | 驱动 `busy`、IOCTL 失败、设备不可用等 | `ERR_BACKEND_UNAVAILABLE (5030)`，`retryable=true` | 检查 `details.backend`/`error` 后重试 |
+  | `clear_ppl` 时本合作方无该 PID 声明 | `ERR_NOT_FOUND (4104)` | 不泄露其他合作方声明 |
+
+- **典型调用与响应（节选）**：
+
+  ```json
+  // 请求
+  {"method": "protection.set_ppl",
+   "params": {"process_id": 4321, "level": "antimalware",
+              "image": "C:\\Program Files\\Vendor\\agent.exe",
+              "create_time": 1766083200, "label": "vendor agent"}}
+
+  // 成功 result（节选）
+  {
+    "entry": {"process_id": 4321, "image": "C:\\Program Files\\Vendor\\agent.exe",
+              "owner": "self", "owner_kind": "partner", "ppl": "antimalware"},
+    "already_protected": false, "shared": false,
+    "ppl": {"level": "antimalware", "already_present": false, "shared": false,
+            "backend": {"ok": true, "backend": "r0", "supported": true,
+                        "applied": true, "tracked": true,
+                        "protection": 49, "protection_hex": "0x31",
+                        "signature_level": 7, "section_signature_level": 7,
+                        "original_protection": 0, "original_signature_level": 0,
+                        "original_section_signature_level": 0,
+                        "ntstatus": 0, "reason_code": 0, "reason": "none", "error": ""}},
+    "backend": {"ok": true, "supported": true, "applied": true, "tracked": true}
+  }
+
+  // 查询
+  {"method": "protection.ppl_status", "params": {}}
+  // 返回（节选）
+  {"supported": true, "max_ppl_processes": 16, "levels": ["antimalware"],
+   "entries": [{"process_id": 4321, "ppl": "antimalware",
+                "ppl_supported": true, "ppl_applied": true, "ppl_tracked": true,
+                "protection_hex": "0x31", "signature_level": 7,
+                "section_signature_level": 7, "ppl_error": ""}]}
+  ```
+
+> 注：以上 `protection 49 / 0x31` 为十进制/十六进制对照；Mock 后端只模拟上述字段，不修改真实 EPROCESS。真实驱动输出以目标机返回为准；`protection.clear_ppl` 成功返回中的 `entry.ppl` 为空字符串。
+
 ### 5.5 高级文件保护（`file_protect.*`）
 
 采用**分层策略模型**，内置层（管理员文件，不可通过协议修改）和每个合作方独立层（`<feature-dir>/file_layers/<peer_id>.json`，schema `dreamav.partner.file_layer.v1`）同时存在并合并：
@@ -452,12 +527,13 @@ client.bye()
   },
   "protected_processes": [
     {"process_id": 1234, "image": "C:\\Program Files\\Vendor\\agent.exe",
-     "create_time": 1766083200, "label": "vendor main service"}
+     "create_time": 1766083200, "label": "vendor main service",
+     "ppl": "antimalware"}
   ]
 }
 ```
 
-- `file_protect.enabled` 控制整个内置层是否参与编译；`network.enabled=true` 时必须提供 `network.policy` 且通过策略校验；`protected_processes` 每项在启动时校验活进程（镜像/创建时间匹配）并注册为 `owner="builtin"`，不满足时记录到 `start_features()` 报告的 `errors`，不影响其余层。
+- `file_protect.enabled` 控制整个内置层是否参与编译；`network.enabled=true` 时必须提供 `network.policy` 且通过策略校验；`protected_processes` 每项在启动时校验活进程（镜像/创建时间匹配）并注册为 `owner="builtin"`，不满足时记录到 `start_features()` 报告的 `errors`，不影响其余层。可选的 `"ppl": "antimalware"` 会同时应用实验性 PPL-like 保护（仅支持该值；失败记录 `stage="builtin_ppl"`、普通保护保留、`report.ok=false`；详见 5.4.1）。
 - 内置策略仅管理员可改文件（建议 ACL 限制为 SYSTEM/Administrators）；修改后重启加载器生效。协议层没有任何修改内置层/内置事件规则的写方法。
 
 ---
@@ -473,7 +549,7 @@ client.bye()
   原子写入；`peer_id` 与文件不匹配、schema 不符或规则被篡改都会拒绝加载。
 - 每个合作方最多 `max_rules`（默认 256，可配 1..4096）条；超限返回 `ERR_PAYLOAD_TOO_LARGE (4130)`；重复 ID 返回 `ERR_CONFLICT (4090)`。
 - 特性层持久化目录（默认 `<rules-dir>/../features`，可用 `--feature-dir` 修改）：
-  - `protection.json`（schema `dreamav.partner.protection.v1`）：自保护进程声明，含 `process_id/image/create_time/label/owner/added_at`；
+  - `protection.json`（schema `dreamav.partner.protection.v1`）：自保护进程声明，含 `process_id/image/create_time/label/owner/added_at/ppl`（`ppl` 为 `""` 或 `"antimalware"`）；
   - `file_layers/<peer_id>.json`（schema `dreamav.partner.file_layer.v1`）：每个合作方自己的文件保护层，含 `enabled` 与 `items`（`path/native_path/kind/label/processes`）；
   - `network_layers/<peer_id>.json`（schema `dreamav.partner.network_layer.v1`）：每个合作方自己的网络控制层；
   - `file_applied.json` / `network_applied.json`：加载器最近一次成功应用到驱动/Filters 的签名与状态（用于判断是否需要 clear/reapply，不是策略来源）；
@@ -491,10 +567,11 @@ client.bye()
 2. **合作方隔离**：规则文件按 `peer_id` 隔离；`rules.get/update/delete/set_enabled` 只能操作自己的规则。一个合作方的规则命中不会写入另一个合作方的事件队列。
 3. **权限不可绕过**：`rules.write` 与 `response.request` 均在每次请求时校验；配置撤销后立即生效（已启用规则降级为告警）。
 4. **规则安全**：只接受 `dreamav.rule.v1` 声明式谓词；节点数 ≤256、深度 ≤16、规则 ≤64 KiB、正则长度 ≤512 且禁止回溯引用/环视/命名分组；`rules.validate`/`simulate` 无副作用。
-5. **驱动/过滤器边界**：加载器调用 `R0Client` 的 `add_process`、`add_key`、`terminate_process`、`protect_process`/`remove_protected_process`（新增 IOCTL `0x822`，驱动版本 `0.13.17` / `0x00000D11`）、事件/状态读取与显式 `--self-protect`；不关闭自保护、不修改全局模式、不删除 DreamAV 内置规则。内核块名单是附加的，删除合作方规则不会移除已写入驱动的条目。文件保护/网络控制仅调用 DreamAVFilter 访问控制端口和既有 `NetworkControl`（DreamAVWfp），并在主程序网络策略 active 时拒绝抢占。
+5. **驱动/过滤器边界**：加载器调用 `R0Client` 的 `add_process`、`add_key`、`terminate_process`、`protect_process`/`remove_protected_process`（新增 IOCTL `0x822`，驱动版本 `0.13.17` / `0x00000D11`）、`set_process_ppl`/`get_process_ppl`（新增 IOCTL `0x823`/`0x824`，驱动版本 `0.13.18` / `0x00000D12`）、事件/状态读取与显式 `--self-protect`；不关闭自保护、不修改全局模式、不删除 DreamAV 内置规则。内核块名单是附加的，删除合作方规则不会移除已写入驱动的条目。文件保护/网络控制仅调用 DreamAVFilter 访问控制端口和既有 `NetworkControl`（DreamAVWfp），并在主程序网络策略 active 时拒绝抢占。
 6. **自保护**：`--self-protect` 同时把加载器设为内核自保护锚点（驱动单锚点）并在声明管理器登记 `owner="loader"`；若启动时已有其他锚点，锚点设置会失败并在日志中体现，但合作方通过 `protection.protect_process` 声明的进程仍可经 `set_protection_mode`/保护名单生效（取决于驱动当前模式与权限）。合作方不能撤销内置/加载器声明，也不能通过协议关闭自保护模式。
 7. **特性层冲突约束**：文件保护内置层路径不可被合作方重定义；网络控制只允许一种非 `normal` 模式（不同则 `ERR_CONFLICT` 且不改变现网策略）；allow/block 冲突一律 block 优先并报告。所有“已应用”均以适配器实际返回为准，失败时层仍持久化但 `applied=false`，需 `reapply`，不会虚报生效。
 8. **未覆盖/如实说明**：事件规则的内核同步仍只支持简单单叶进程/注册表原语；其他规则在用户态评估（`file_*`/网络/句柄事件不会经 `rules.create` 自动变成内核拦截，需改用 `file_protect.*`/`network.*` 策略层或由合作方观察事件后调用 `response.request`）；`response.request` 目前只实现 `terminate_process`，`quarantine_file`、`block_sha256` 等动作尚未实现，会返回 `ERR_INVALID_PARAMS`。真实文件/网络适配器和驱动 `0x822` 的端到端行为需要管理员在目标 Windows 10 环境加载已签名驱动后验证（当前单元测试使用 Mock 适配器/后端）。
+9. **PPL-like 的诚实边界**：`protection.set_ppl` 只是实验性 EPROCESS 近似（`0x31/7/7`，仅 `antimalware`），**不能**冒充或获得 Microsoft 官方 PPL/ELAM 授权；仅接受当前未受保护的非系统关键进程，最多跟踪 16 个 PID，绝不覆盖其他安全产品已设置的保护。它依赖 `PsGetProcessProtection`/`PsGetProcessSignatureLevel` 导出函数的运行期偏移解析与活体字节校验，解析失败时整体不支持（fail-closed）；可能影响目标进程后续加载未签名 DLL，也可能随 Windows 版本/补丁失效或触发系统完整性检查，必须在实际目标系统上验证后再用于生产。错误权限/清除失败时加载器保留声明并报错，不会伪报已恢复。
 
 ---
 
@@ -511,9 +588,10 @@ client.bye()
 6. 自保护使用 protection.protect_process（提供准确的 image/create_time 绑定），撤销用 protection.unprotect_process；不要声明 PID 4 或加载器 PID，不要尝试移除内置/加载器声明。
 7. 高级文件保护通过 file_protect.add_path/grant/revoke/remove_path/set_enabled/reapply 管理自己的层；受保护路径默认全部拒绝，授权权限仅 read/write/delete/rename；不要尝试保护系统关键根，也不要尝试覆盖内置层路径（会 ERR_CONFLICT）。
 8. 网络控制通过 network.preview 预演后再 network.set_policy/set_enabled/clear/reapply；遵守“非 normal 模式唯一”规则，遇到 ERR_CONFLICT 不要重试覆盖，应先 clear/set_enabled 消除冲突；block 列表优先于 allow。
-9. 不要实现关闭自保护、清空驱动块名单、修改其他合作方/内置规则或内置策略文件、远程网络监听或下发代码。
-10. 所有日志不得打印密钥、proof、MAC；退出时 session.bye。
-输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明（Mock 后端即可跑通规则/事件/自保护/文件/网络方法）。
+9. PPL-like 保护（可选）需额外授予 ppl.read/ppl.write，并在确认驱动版本 >= 0.13.18 后调用 protection.set_ppl（level 只能 "antimalware"，建议同时提供 image/create_time）；撤销用 protection.clear_ppl，普通自保护声明需另用 protection.unprotect_process。必须向最终用户说明这不是 Microsoft 官方 PPL/ELAM、可能影响目标 DLL 加载且需目标机验证；不要尝试声明 PID 4/系统关键进程，不要伪造驱动返回或把 supported=false 当作成功。
+10. 不要实现关闭自保护、清空驱动块名单、修改其他合作方/内置规则或内置策略文件、远程网络监听或下发代码。
+11. 所有日志不得打印密钥、proof、MAC；退出时 session.bye。
+输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明（Mock 后端即可跑通规则/事件/自保护/文件/网络/PPL-like 方法）。
 ```
 
 ### 8.1 接入检查表
@@ -524,6 +602,7 @@ client.bye()
 - [ ] 主动规则同时具备 `rules.write` + `response.request`；理解内核块名单是加法、不会随删除回滚。
 - [ ] 已调用 `rules.builtins` 确认内置规则，并知道 `builtin.` 命名空间不可写；理解内置+自定义同时评估、多合作方共享一次处置。
 - [ ] 若使用自保护：已授予 `protection.read/write`，验证 `protection.protect_process` 返回后任务管理器无法结束目标进程，并用 `protection.status/list` 确认共享/归属正确。
+- [ ] 若使用 PPL-like：已授予 `ppl.read/ppl.write` 且驱动版本 ≥ 0.13.18；先 `protection.ppl_status` 确认 `supported=true`，再 `set_ppl`（`level="antimalware"`）并核对 `ppl.backend.applied=true`、`protection_hex="0x31"`；理解它不是微软官方 PPL/ELAM，目标进程可能无法再加载未签名 DLL；验证 `clear_ppl` 后普通声明仍在、`unprotect_process` 后 PPL 与普通保护按共享规则清理；不要把 `ERR_FORBIDDEN/ERR_CONFLICT` 当作可重试错误。
 - [ ] 若使用文件保护：已授予 `file_protect.read/write`，先 `file_protect.status` 查看内置层，再 `add_path`/`grant`；确认 `apply.ok=true`，失败时检查 `apply_error`/`conflict` 并调用 `file_protect.reapply`。
 - [ ] 若使用网络控制：已授予 `network.read/write`，先 `network.preview`；设置冲突模式时正确处理 `ERR_CONFLICT`；理解 `block` 优先并检查 `effective.conflicts`。
 - [ ] 已处理 `events.poll` 的 `backend_poll.ok=false`、`ERR_BACKEND_UNAVAILABLE`、`ERR_FORBIDDEN`、`ERR_RULE_INVALID`、`ERR_NOT_FOUND`、`ERR_CONFLICT`、`ERR_PAYLOAD_TOO_LARGE`。
@@ -539,7 +618,7 @@ client.bye()
 | `dreamav/partner/builtins.py` | 不可变内置事件规则（`builtin.*`） |
 | `dreamav/partner/engine.py` | `dreamav.rule.v1` 扩展校验、条件求值、内核原语提取 |
 | `dreamav/partner/rules.py` | 每合作方独立规则持久化存储 |
-| `dreamav/partner/protect.py` | 自保护进程声明管理器（持久化、归属隔离、共享引用、恢复） |
+| `dreamav/partner/protect.py` | 自保护进程声明管理器（持久化、归属隔离、共享引用、PPL-like 声明与应用/清除、重启恢复） |
 | `dreamav/partner/features.py` | 文件保护/网络控制分层策略管理器、内置策略加载与 Mock/真实适配器 |
 | `dreamav/partner/backend.py` | `R0Backend`（真实驱动）与 `MockBackend` |
 | `dreamav/partner/service.py` | 加载器请求处理、事件队列、拦截、特性生命周期、审计 |
@@ -547,10 +626,10 @@ client.bye()
 | `dreamav/partner/client.py` | 合作方参考客户端 `PartnerClient` |
 | `dreamav/partner/pipe_server.py` | Windows 命名管道 ACL/监听 |
 | `dreamav/partner/loader.py` | `python -m dreamav.partner.loader` CLI |
-| `dreamav/r0/client.py` | R0 IOCTL 封装（含 `remove_protected_process` / `0x822`） |
-| `driver/DreamAVKernel/` | DreamAVKernel 驱动（`Protocol.h` 0.13.17 / `0x00000D11`，含 `0x822`） |
+| `dreamav/r0/client.py` | R0 IOCTL 封装（含 `remove_protected_process` / `0x822`、`set_process_ppl`/`get_process_ppl` / `0x823`/`0x824`） |
+| `driver/DreamAVKernel/` | DreamAVKernel 驱动（`Protocol.h` 0.13.18 / `0x00000D12`，含 `0x822`、`0x823`、`0x824`；PPL-like 实现在 `Ppl.c`） |
 | `tests/test_partner_loader.py` | 规则/服务/握手/隔离/真实管道测试 |
-| `tests/test_partner_features.py` | 内置规则、自保护声明、文件保护/网络控制分层与冲突测试 |
+| `tests/test_partner_features.py` | 内置规则、自保护声明、PPL-like 声明/共享/错误映射、文件保护/网络控制分层与冲突测试 |
 
 验证命令：
 

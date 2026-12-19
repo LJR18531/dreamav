@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D10  # 0.13.16
+DRIVER_VERSION = 0x00000D12  # 0.13.18
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -115,8 +115,21 @@ IOCTL_COMMIT_DRIVER_HASHES = _ctl_code(0x81F, FILE_WRITE_DATA)
 IOCTL_GET_KERNEL_SELF_PROTECTION = _ctl_code(0x820, FILE_READ_DATA)
 IOCTL_SET_KERNEL_SELF_PROTECTION = _ctl_code(0x821, FILE_WRITE_DATA)
 IOCTL_REMOVE_PROTECTED_PROCESS = _ctl_code(0x822, FILE_WRITE_DATA)
+IOCTL_SET_PROCESS_PPL = _ctl_code(0x823)
+IOCTL_GET_PROCESS_PPL = _ctl_code(0x824, FILE_READ_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
+PROCESS_PPL_FLAG_CONFIRMED = 0x00000001
+PROCESS_PPL_LEVEL_ANTIMALWARE = 1
+PROCESS_PPL_LEVELS = {"antimalware": PROCESS_PPL_LEVEL_ANTIMALWARE}
+PROCESS_PPL_PROTECTION_ANTIMALWARE = 0x31
+PROCESS_PPL_SIGNATURE_ANTIMALWARE = 7
+PROCESS_PPL_SECTION_ANTIMALWARE = 7
+MAX_PPL_PROCESSES = 16
+PROCESS_PPL_REASON_NAMES = {
+    0: "none", 1: "unsupported", 2: "invalid", 3: "forbidden",
+    4: "already_protected", 5: "quota", 6: "busy",
+}
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -417,6 +430,33 @@ class _KernelSelfProtectionOutput(ctypes.Structure):
         ("handle_access_reduced", wintypes.ULONG),
         ("callback_status", wintypes.ULONG),
         ("protected_processes", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _ProcessPplInput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("enable", wintypes.ULONG),
+        ("level", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+    ]
+
+
+class _ProcessPplOutput(ctypes.Structure):
+    _fields_ = [
+        ("process_id", wintypes.ULONG),
+        ("supported", wintypes.ULONG),
+        ("applied", wintypes.ULONG),
+        ("tracked", wintypes.ULONG),
+        ("protection", wintypes.ULONG),
+        ("signature_level", wintypes.ULONG),
+        ("section_signature_level", wintypes.ULONG),
+        ("original_protection", wintypes.ULONG),
+        ("original_signature_level", wintypes.ULONG),
+        ("original_section_signature_level", wintypes.ULONG),
+        ("ntstatus", wintypes.ULONG),
+        ("reason", wintypes.ULONG),
         ("reserved", wintypes.ULONG),
     ]
 
@@ -775,6 +815,9 @@ class R0Client:
             # 0.13.16: 内核级自保护（锚定调用进程 + 回调粘性剥离句柄权限 +
             # 控制面锁定 + 卸载锁定），不修改 EPROCESS、不伪造 PPL 字段。
             "kernel_self_protection": bool(value.driver_version >= 0x00000D10),
+            # 0.13.18: experimental per-process PPL-like protection (EPROCESS
+            # approximation, not a Microsoft PPL/ELAM grant).
+            "process_ppl": bool(value.driver_version >= 0x00000D12),
             "self_protection_ioctl": bool(value.driver_version >= 0x00000D0A),
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
@@ -1151,6 +1194,81 @@ class R0Client:
             "error": "" if success else
                      f"自保护设置失败: NTSTATUS 0x{int(value.ntstatus):08X}",
         }
+
+    def _decode_process_ppl(self, raw: bytes) -> dict[str, Any]:
+        if len(raw) < ctypes.sizeof(_ProcessPplOutput):
+            raise R0Error("进程 PPL 状态返回长度无效")
+        value = _ProcessPplOutput.from_buffer_copy(raw)
+        ntstatus = int(value.ntstatus)
+        reason_code = int(value.reason)
+        reason = PROCESS_PPL_REASON_NAMES.get(reason_code, f"unknown_{reason_code}")
+        result = {
+            "ok": ntstatus == 0,
+            "process_id": int(value.process_id),
+            "supported": bool(value.supported),
+            "applied": bool(value.applied),
+            "tracked": bool(value.tracked),
+            "protection": int(value.protection),
+            "protection_hex": f"0x{int(value.protection):02X}",
+            "signature_level": int(value.signature_level),
+            "section_signature_level": int(value.section_signature_level),
+            "original_protection": int(value.original_protection),
+            "original_signature_level": int(value.original_signature_level),
+            "original_section_signature_level": int(
+                value.original_section_signature_level),
+            "ntstatus": ntstatus,
+            "reason_code": reason_code,
+            "reason": reason,
+            "error": "" if ntstatus == 0 else
+                     f"进程 PPL 操作失败: NTSTATUS 0x{ntstatus:08X} ({reason})",
+        }
+        return result
+
+    def get_process_ppl(self, process_id: int) -> dict[str, Any]:
+        """Query the PPL-like protection bytes/tracking state of one process."""
+        pid = self._validate_pid(process_id)
+        raw = self._ioctl(IOCTL_GET_PROCESS_PPL, _ProcessIdInput(pid),
+                          output_size=ctypes.sizeof(_ProcessPplOutput))
+        result = self._decode_process_ppl(raw)
+        if not result["ok"]:
+            result["error"] = f"进程 PPL 状态读取失败: NTSTATUS 0x{result['ntstatus']:08X} ({result['reason']})"
+        return result
+
+    def set_process_ppl(self, process_id: int, enabled: bool = True, *,
+                        level: str = "antimalware",
+                        confirmed: bool = True) -> dict[str, Any]:
+        """Enable/disable experimental PPL-like protection for one process.
+
+        Requires driver 0.13.18+ (IOCTL 0x823). This is a PPLcontrol-style
+        EPROCESS approximation (Protection=0x31, SignatureLevel/Section=7 for
+        level ``antimalware``), NOT a Microsoft PPL/ELAM grant. Only
+        non-system, currently-unprotected processes are accepted; clear with
+        ``enabled=False`` to restore the saved original bytes.
+        """
+        pid = self._validate_pid(process_id)
+        level_text = str(level or "antimalware").strip().lower()
+        if level_text not in PROCESS_PPL_LEVELS:
+            raise ValueError("PPL 等级仅支持 antimalware（PPL-like 反恶意软件签名者）")
+        level_value = PROCESS_PPL_LEVELS[level_text] if enabled else 0
+        self._require_write("设置进程 PPL 近似保护")
+        flags = PROCESS_PPL_FLAG_CONFIRMED if (enabled and confirmed) else 0
+        request = _ProcessPplInput(pid, 1 if enabled else 0, level_value, flags)
+        raw = self._ioctl(IOCTL_SET_PROCESS_PPL, request,
+                          output_size=ctypes.sizeof(_ProcessPplOutput))
+        result = self._decode_process_ppl(raw)
+        if result["ok"] and result["applied"] != bool(enabled):
+            result["ok"] = False
+            result["error"] = (
+                "进程 PPL 状态校验失败: "
+                f"applied={result['applied']} expected={bool(enabled)}")
+        if not result["ok"] and not result["error"]:
+            result["error"] = "进程 PPL 设置失败"
+        return result
+
+    def _validate_pid(self, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 0xFFFFFFFF:
+            raise ValueError("PID 必须在 1 到 4294967295 之间")
+        return value
 
     def add_key(self, key: str, subtree: bool = True,
                 value: str | None = None) -> None:

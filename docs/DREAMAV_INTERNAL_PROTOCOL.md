@@ -47,12 +47,14 @@
 | `response.request` | 请求终止进程/隔离文件等处置（可能触发本地确认） | 否 |
 | `protection.read` | 查询自保护声明与驱动保护状态（仅可见自己的及内置/加载器声明） | 否 |
 | `protection.write` | 声明/撤销需要内核自保护的合作方进程（受镜像/创建时间绑定与归属隔离约束） | 否 |
+| `ppl.read` | 查询实验性 PPL-like 进程保护声明与驱动实时状态（仅可见自己的及内置/加载器声明） | 否 |
+| `ppl.write` | 声明/撤销合作方自己的实验性 PPL-like 进程保护（仅 `antimalware` 等级，需驱动 0.13.18+，不是 Microsoft 官方 PPL/ELAM） | 否 |
 | `file_protect.read` | 查询高级文件保护的内置层/合作方层与生效摘要 | 否 |
 | `file_protect.write` | 管理合作方自己的文件保护路径、进程授权与层启停（不能修改内置层） | 否 |
 | `network.read` | 查询/预演网络控制合并策略（不泄露其他合作方的原始层） | 否 |
 | `network.write` | 设置/清除合作方自己的网络控制层并应用到 DreamAVWfp 过滤器 | 否 |
 
-在旧版 DreamAV 主服务端中，`rules.write`、`policy.write`、自保护/驱动策略修改不通过本协议开放；只能由 DreamAV 管理员在本机管理界面或专用管理 CLI 操作。**合作加载器模式**（见 `docs/DREAMAV_PARTNER_LOADER.md`）中，DreamAV 合作加载器是合作方调用自研驱动的唯一入口，`rules.write` 只授予该合作方自己的规则文件，不能读取或修改其他合作方及 DreamAV 内置规则；`block`/`terminate` 主动执行还要求同时具备 `response.request`。自保护、高级文件保护与网络控制同样采用“内置层不可变 + 合作方独立层按规则合并”的方式开放：合作方只能声明/修改自己的条目，内置层由管理员配置的 `builtin_policy.json` 提供且不能通过协议修改；冲突按本文/合作加载器文档规定的确定性规则处理或返回 `ERR_CONFLICT (4090)`。
+在旧版 DreamAV 主服务端中，`rules.write`、`policy.write`、自保护/驱动策略修改不通过本协议开放；只能由 DreamAV 管理员在本机管理界面或专用管理 CLI 操作。**合作加载器模式**（见 `docs/DREAMAV_PARTNER_LOADER.md`）中，DreamAV 合作加载器是合作方调用自研驱动的唯一入口，`rules.write` 只授予该合作方自己的规则文件，不能读取或修改其他合作方及 DreamAV 内置规则；`block`/`terminate` 主动执行还要求同时具备 `response.request`。自保护、高级文件保护与网络控制同样采用“内置层不可变 + 合作方独立层按规则合并”的方式开放：合作方只能声明/修改自己的条目，内置层由管理员配置的 `builtin_policy.json` 提供且不能通过协议修改；冲突按本文/合作加载器文档规定的确定性规则处理或返回 `ERR_CONFLICT (4090)`。PPL-like 进程保护是自保护声明的可选扩展：它通过 `protection.set_ppl/clear_ppl/ppl_status` 经合作加载器调用 DreamAVKernel `0x823/0x824`，受 `ppl.read/ppl.write` 权限约束，采用引用计数合并，内置层可在 `protected_processes[].ppl` 中声明且不可被合作方撤销；它只是实验性 EPROCESS 近似（`0x31/7/7`），**不是微软官方 PPL/ELAM 授权**。
 
 ### 1.3 合作方登记文件
 
@@ -241,13 +243,16 @@ assert msg["type"] == "response" and msg["reply_to"] == request_id
 | `response.request` | `response.request` | 当前支持 `action:"terminate_process"`，经加载器调用驱动终止进程 |
 | `protection.status` / `protection.list` | `protection.read` | 查看自保护模式摘要及声明列表；合作方只能看到自己的条目及 `builtin`/`loader` 声明，`status` 不返回完整受保护 PID 列表 |
 | `protection.protect_process` | `protection.write` | 声明保护一个进程（`process_id`，可选 `image`/`create_time`/`label`）；驱动会阻止结束该进程及写入其内存等危险访问；拒绝 PID 4 与加载器自身 PID |
-| `protection.unprotect_process` | `protection.write` | 撤销本合作方对该 PID 的声明；同一 PID 被多合作方/内置层共享时，只有最后一个声明移除才会真正调用驱动移除保护 |
+| `protection.unprotect_process` | `protection.write` | 撤销本合作方对该 PID 的声明；同一 PID 被多合作方/内置层共享时，只有最后一个声明移除才会真正调用驱动移除保护；若撤销者持有最后一个 PPL 声明，会一并清理驱动 PPL-like 状态并返回 `ppl_cleared` |
+| `protection.ppl_status` | `ppl.read` | 查看驱动是否支持实验性 PPL-like（需 0.13.18+）、可见声明的 `ppl` 归属及驱动实时字节/应用状态（`ppl_applied`/`ppl_tracked`/`protection_hex`/`signature_level`/`section_signature_level`），不泄露其他合作方声明；`note` 明确非官方 Microsoft PPL/ELAM |
+| `protection.set_ppl` | `ppl.write` | 为 `process_id` 声明 PPL-like（`level` 只能 `"antimalware"`，默认值；可选 `image`/`create_time`/`label`）；先建立/复用普通自保护声明再经驱动 `0x823` 写 `Protection=0x31 / Signature=7 / Section=7`，多所有者共享、最多 16 个唯一 PID；仅接受非系统关键且当前未受保护的进程；不支持/拒绝/已保护/配额错误分别映射为 `ERR_BACKEND_UNAVAILABLE(retryable=false)/ERR_FORBIDDEN/ERR_CONFLICT/ERR_PAYLOAD_TOO_LARGE`，新普通声明在失败时回滚 |
+| `protection.clear_ppl` | `ppl.write` | 仅撤销本合作方对该 PID 的 PPL 声明（保留普通自保护声明）；仍有其他所有者声明 PPL 时驱动保持不变，最后一个 PPL 声明撤销才经驱动 `0x823(Enable=0)` 恢复原三字节；无声明返回 `ERR_NOT_FOUND`，内置/加载器 PPL 声明返回 `ERR_FORBIDDEN` |
 | `file_protect.status` | `file_protect.read` | 查看内置层、本人层与生效/应用摘要（不暴露其他合作方原始层） |
 | `file_protect.add_path` / `remove_path` / `grant` / `revoke` / `set_enabled` / `reapply` | `file_protect.write` | 管理本合作方的文件保护层：路径项（`file`/`directory`，禁止系统关键路径、符号链接、ADS）、进程授权权限 `read/write/delete/rename`；与内置层按路径合并，同一路径不得与内置项重复（`ERR_CONFLICT`） |
 | `network.status` / `network.preview` | `network.read` | 查看内置层/本人层/合并生效摘要，或对候选策略干跑（无副作用） |
 | `network.set_policy` / `network.set_enabled` / `network.clear` / `network.reapply` | `network.write` | 设置本合作方网络层（模式、地址/端口/程序 allow/block、`allow_dns`/`allow_dhcp`）并应用到 DreamAVWfp；非 `normal` 模式与其他层不同则 `ERR_CONFLICT`，`block` 永远覆盖 `allow` |
 
-`rules.validate`、`rules.simulate`、`rules.list`、`rules.get`、`system.info`、`system.capabilities` 与主协议同名语义一致，但在合作加载器中只读写本合作方的规则。加载器模式的事件拉取优先使用 `events.poll`，不要求实现 `events.subscribe` 推送。内置事件规则（`rules.builtins` 只读，`builtin.` 为保留前缀）始终与合作方规则同时评估；自保护进程声明、文件保护与网络控制的完整参数、合并/冲突语义和 `builtin_policy.json`（schema `dreamav.partner.builtin.v1`）示例见 `docs/DREAMAV_PARTNER_LOADER.md` 第 4–5 节。以上均为 v1.1 会话上的新增方法与权限位，不改动帧格式、握手、KDF 或已有方法的线格式，旧合作方无需修改即可继续工作。
+`rules.validate`、`rules.simulate`、`rules.list`、`rules.get`、`system.info`、`system.capabilities` 与主协议同名语义一致，但在合作加载器中只读写本合作方的规则。加载器模式的事件拉取优先使用 `events.poll`，不要求实现 `events.subscribe` 推送。内置事件规则（`rules.builtins` 只读，`builtin.` 为保留前缀）始终与合作方规则同时评估；自保护进程声明、PPL-like 进程保护（权限 `ppl.read/ppl.write`，驱动 `0.13.18+` 的 IOCTL `0x823/0x824`，独立的 `DREAMAV_PROCESS_PPL_INPUT`/`DREAMAV_PROCESS_PPL_OUTPUT` 结构，详见 `docs/DREAMAV_PARTNER_LOADER.md` 5.4.1 与 `Protocol.h`）、文件保护与网络控制的完整参数、合并/冲突语义和 `builtin_policy.json`（schema `dreamav.partner.builtin.v1`）示例见 `docs/DREAMAV_PARTNER_LOADER.md` 第 4–5 节。以上均为 v1.1 会话上的新增方法与权限位，不改动帧格式、握手、KDF 或已有方法的线格式，旧合作方无需修改即可继续工作。
 
 所有请求 10 秒内必须收到 `response` 或 `error`（长任务以 `accepted` 立即返回并通过事件推送结果）。请求可通过 `deadline_ms`（1–600000）声明更短/更长的截止时间，服务端与 `PendingTable` 取其与默认超时的较小值；超时返回 `ERR_TIMEOUT (4080)` 并释放待决槽位。未识别方法返回 `ERR_METHOD_NOT_FOUND (-32601)`；同一连接并发请求上限 64，超过返回 `ERR_BUSY (4291)` 且 `retryable=true`。
 

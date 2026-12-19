@@ -113,6 +113,7 @@
     <ClCompile Include="Registry.c" />
     <ClCompile Include="Process.c" />
     <ClCompile Include="Thread.c" />
+    <ClCompile Include="Ppl.c" />
     <ClCompile Include="SelfProtection.c" />
   </ItemGroup>
   <ItemGroup>

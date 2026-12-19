@@ -1398,6 +1398,7 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     case DREAMAV_IOCTL_CLEAR_ALLOW_PROCESSES:
     case DREAMAV_IOCTL_ADD_PROTECTED_PROCESS:
     case DREAMAV_IOCTL_REMOVE_PROTECTED_PROCESS:
+    case DREAMAV_IOCTL_SET_PROCESS_PPL:
     case DREAMAV_IOCTL_CLEAR_PROTECTED_PROCESSES:
     case DREAMAV_IOCTL_SET_PROTECTION_MODE:
     case DREAMAV_IOCTL_TERMINATE_PROCESS:
@@ -1632,6 +1633,38 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
         }
         break;
 
+    case DREAMAV_IOCTL_GET_PROCESS_PPL: {
+        DREAMAV_PROCESS_ID_INPUT pplIdInput;
+        if (input == NULL || inputLength < sizeof(pplIdInput) ||
+            output == NULL || outputLength < sizeof(DREAMAV_PROCESS_PPL_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(&pplIdInput, input, sizeof(pplIdInput));
+            status = DreamAVGetProcessPpl(
+                &pplIdInput, (PDREAMAV_PROCESS_PPL_OUTPUT)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_PROCESS_PPL_OUTPUT);
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_IOCTL_SET_PROCESS_PPL: {
+        DREAMAV_PROCESS_PPL_INPUT pplInput;
+        if (input == NULL || inputLength < sizeof(pplInput) ||
+            output == NULL || outputLength < sizeof(DREAMAV_PROCESS_PPL_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(&pplInput, input, sizeof(pplInput));
+            status = DreamAVSetProcessPpl(
+                &pplInput, (PDREAMAV_PROCESS_PPL_OUTPUT)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_PROCESS_PPL_OUTPUT);
+            }
+        }
+        break;
+    }
+
     case DREAMAV_IOCTL_CLEAR_PROTECTED_PROCESSES:
         DreamAVClearProtectedProcesses();
         break;
@@ -1807,6 +1840,7 @@ static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
     DreamAVObjectShutdown();
     DreamAVProcessShutdown();
     DreamAVKernelSelfProtectionShutdown();
+    DreamAVProcessPplShutdown();
     DreamAVClearProtectedProcesses();
     DreamAVRegistryShutdown();
     DreamAVClearProcessRules();
@@ -1858,6 +1892,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DreamAVDeviceControl;
     DriverObject->DriverUnload = DreamAVUnload;
     DreamAVKernelSelfProtectionInitialize(DriverObject);
+    DreamAVProcessPplInitialize();
 
     status = IoCreateDeviceSecure(DriverObject, 0, &g_DeviceName, FILE_DEVICE_UNKNOWN,
                                   FILE_DEVICE_SECURE_OPEN, FALSE,
