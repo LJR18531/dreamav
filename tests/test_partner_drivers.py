@@ -68,18 +68,19 @@ def _expect(exc_info, code):
     return exc_info.value
 
 
-def test_drivers_catalog_and_status_report_all_four_drivers(tmp_path):
+def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     service, registry, backend = _make_service(tmp_path)
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 2
-    assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard"]
-    assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard"}
+    assert catalog["catalog_version"] == 3
+    assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard", "wesp"]
+    assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
     assert catalog["permissions"] == {
         "read": "driver.read", "write": "driver.write", "events": "events.read",
         "protection": "protection.read / protection.write",
         "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
+        "wesp": "driver.read / driver.write",
     }
     kernel_actions = catalog["drivers"]["kernel"]["actions"]
     for action in ("status", "version", "driver_status", "protection_status",
@@ -110,10 +111,17 @@ def test_drivers_catalog_and_status_report_all_four_drivers(tmp_path):
     assert set(guard_actions) == {"status", "set_policy", "reset"}
     assert guard_actions["status"]["permission"] == "driver.read"
     assert guard_actions["set_policy"]["permission"] == "driver.write"
+    wesp_actions = catalog["drivers"]["wesp"]["actions"]
+    assert set(wesp_actions) == {
+        "status", "probe", "exports", "tagging_status", "rules", "native_rules",
+        "rules_evaluate", "start", "stop", "events", "clear_events", "metrics"}
+    assert wesp_actions["start"]["permission"] == "driver.write"
+    assert wesp_actions["rules_evaluate"]["permission"] == "driver.read"
+    assert wesp_actions["clear_events"]["permission"] == "driver.write"
 
     status = service.handle_request(peer, "drivers.status", {})
     assert status["all_available"] is True
-    assert status["available"] == ["kernel", "filter", "wfp", "guard"]
+    assert status["available"] == ["kernel", "filter", "wfp", "guard", "wesp"]
     drivers = status["drivers"]
     assert drivers["kernel"]["available"] is True
     assert drivers["kernel"]["component"] == "dreamav-kernel"
@@ -123,6 +131,8 @@ def test_drivers_catalog_and_status_report_all_four_drivers(tmp_path):
     assert drivers["guard"]["available"] is True
     assert drivers["guard"]["file_mode"] == "allow"
     assert drivers["guard"]["owner"] is False
+    assert drivers["wesp"]["available"] is True
+    assert drivers["wesp"]["backend"] == "dreamav-wesp"
 
     # Unavailable drivers are reported per driver instead of failing the request.
     service.drivers.filter_available = False
@@ -131,10 +141,11 @@ def test_drivers_catalog_and_status_report_all_four_drivers(tmp_path):
     backend.available = False
     degraded = service.handle_request(peer, "drivers.status", {})
     assert degraded["all_available"] is False
-    assert degraded["available"] == []
+    assert degraded["available"] == ["wesp"]
     for name in ("kernel", "filter", "wfp", "guard"):
         assert degraded["drivers"][name]["available"] is False
         assert degraded["drivers"][name]["error"]
+    assert degraded["drivers"]["wesp"]["available"] is True
 
 
 def test_drivers_invoke_kernel_actions_and_validation(tmp_path):
@@ -383,7 +394,7 @@ def test_wfp_rule_decoder_and_real_gateway_is_importable():
     # The real gateway must be importable/constructible and never throw from status().
     gateway = RealDriverGateway(MockBackend())
     status = gateway.status()
-    assert set(status["drivers"]) == {"kernel", "filter", "wfp", "guard"}
+    assert set(status["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
     assert status["drivers"]["kernel"]["available"] is True
     gateway.close()
 
@@ -679,6 +690,121 @@ def test_loader_self_protection_lifecycle_and_background_poll(tmp_path):
                                       background_poll_interval=None)
     assert any(err["stage"] == "loader_ppl" for err in report2["errors"])
     service2.close()
+
+
+def test_wesp_driver_full_surface_events_and_partner_rules(tmp_path):
+    service, registry, backend = _make_service(
+        tmp_path, b_permissions=["system.read", "events.read", "driver.read"])
+    peer = registry.get(PEER_A)
+    read_only_peer = registry.get(PEER_B)
+
+    status = _invoke(service, peer, "wesp", "status")["result"]
+    assert status["ok"] is True and status["mock"] is True
+    assert status["running"] is False and status["state"] == "stopped"
+    probe = _invoke(service, peer, "wesp", "probe")["result"]
+    assert probe["ok"] is True and probe["installed"] is True and probe["loadable"] is True
+    exports = _invoke(service, peer, "wesp", "exports")["result"]
+    assert exports["ok"] is True and exports["missing"] == []
+    tagging = _invoke(service, peer, "wesp", "tagging_status", {
+        "image_path": r"C:\Apps\agent.exe"})["result"]
+    assert tagging["ok"] is True and tagging["ready"] is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wesp", "tagging_status", {"image_path": ""})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+    rules = _invoke(service, peer, "wesp", "rules")["result"]
+    assert rules["ok"] is True and rules["rule_count"] > 0
+    assert any(row["id"].startswith("wesp.process.") for row in rules["rules"])
+    assert "events_covered" in rules["summary"]
+    native = _invoke(service, peer, "wesp", "native_rules")["result"]
+    assert native["ok"] is True and native["count"] > 0
+    filtered = _invoke(service, peer, "wesp", "native_rules", {
+        "event_type": 1000})["result"]
+    assert filtered["count"] == native["count"]
+    assert all(row["event_type"] == 1000 for row in filtered["rules"])
+    empty_native = _invoke(service, peer, "wesp", "native_rules", {
+        "event_type": 9999})["result"]
+    assert empty_native["count"] == 0
+
+    evaluated = _invoke(service, peer, "wesp", "rules_evaluate", {"event": {
+        "event": "process_create", "event_type": 1000, "pid": 123,
+        "image": r"C:\Users\Public\svchost.exe",
+        "command_line": "svchost.exe -k netsvcs"}})["result"]
+    assert evaluated["ok"] is True and evaluated["count"] >= 1
+    assert evaluated["primary_match"]["id"].startswith("wesp.process.")
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wesp", "rules_evaluate", {"event": {"event": ""}})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+    # Write actions require driver.write.
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, read_only_peer, "wesp", "start")
+    forbidden = _expect(excinfo, p.ERR_FORBIDDEN)
+    assert forbidden.details["required_permission"] == "driver.write"
+
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wesp", "start", {"scan_strength": "quick"})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    started = _invoke(service, peer, "wesp", "start", {
+        "defense_rules": True, "active_block": True, "file_events": True,
+        "all_events": True, "dedupe_seconds": 1, "scan_strength": "all"})
+    assert started["ok"] is True and started["result"]["running"] is True
+    assert started["result"]["state"] == "monitoring"
+    again = _invoke(service, peer, "wesp", "start")
+    assert again["ok"] is True and again["result"]["already_running"] is True
+
+    # Partner dreamav.rule.v1 rules receive normalized WESP events.
+    rule = {
+        "schema": "dreamav.rule.v1", "id": "partner.wesp.matched",
+        "title": "WESP event rule", "severity": "high", "action_hint": "alert",
+        "events": ["process_create"], "enforcement": "alert", "enabled": True,
+        "condition": {"field": "subject.image", "op": "iequals",
+                      "value": r"C:\Users\Public\wesp-bad.exe"},
+    }
+    service.rules.create_rule(PEER_A, rule)
+    runtime = service.drivers._wesp
+    seq = runtime.inject_event({
+        "event": "process_create", "event_type": 1000, "pid": 4321,
+        "parent_pid": 100, "image": r"C:\Users\Public\wesp-bad.exe",
+        "command_line": r"C:\Users\Public\wesp-bad.exe --run"})
+    assert seq >= 1
+    polled = service.handle_request(peer, "events.poll", {"since_seq": 0})
+    assert len(polled["events"]) == 1
+    matched = polled["events"][0]["event"]
+    assert "partner.wesp.matched" in matched["object"]["matched_rules"]
+    assert "source:wesp" in matched["labels"]
+    assert matched["subject"]["image"] == r"C:\Users\Public\wesp-bad.exe"
+
+    events = _invoke(service, peer, "wesp", "events", {"limit": 10})["result"]
+    assert events["ok"] is True and events["count"] == 1
+    assert events["events"][0]["event"]["event"] == "process_create"
+    drained = _invoke(service, peer, "wesp", "events", {
+        "limit": 10, "drain": True})["result"]
+    assert drained["count"] == 1 and drained["remaining"] == 0
+    runtime.inject_event({"event": "thread_create", "event_type": 1, "pid": 4321})
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wesp", "clear_events")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    cleared = _invoke(service, peer, "wesp", "clear_events", {"confirm": True})
+    assert cleared["result"]["cleared"] == 1
+
+    metrics = _invoke(service, peer, "wesp", "metrics")["result"]
+    assert metrics["ok"] is True and metrics["events"] == 0
+    stopped = _invoke(service, peer, "wesp", "stop")
+    assert stopped["ok"] is True and stopped["result"]["state"] == "stopped"
+    assert _invoke(service, peer, "wesp", "status")["result"]["running"] is False
+
+    # Normalized context shape is stable for rule matching.
+    from dreamav.partner.wesp_runtime import wesp_event_context
+    ctx = wesp_event_context({
+        "event": "reg_set_value", "event_type": 7003, "pid": 9,
+        "path": r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        "value_name": "evil"})
+    assert ctx["category"] == "registry" and ctx["source"] == "wesp"
+    assert ctx["object"]["registry_path"].endswith("Run")
+    assert ctx["object"]["value_name"] == "evil"
+    service.close()
+    assert service.drivers._wesp.mock is True
 
 
 def test_rule_store_enabled_rules_cache_invalidation(tmp_path):

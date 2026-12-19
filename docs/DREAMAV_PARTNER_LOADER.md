@@ -13,7 +13,7 @@
 > - 实验性 PPL-like 进程保护：`protection.ppl_status/set_ppl/clear_ppl`（经 DreamAVKernel `0x823/0x824` 将非系统、当前未受保护的目标进程标记为 PPL-like 反恶意软件签名者；**不是微软官方 PPL/ELAM**，详见 5.4.1）；
 > - 高级文件保护：`file_protect.*`（内置文件保护层 + 合作方独立层的无冲突合并，经 DreamAVFilter 访问控制端口执行）；
 > - 网络控制：`network.*`（内置网络层 + 合作方独立层的无冲突合并，经 DreamAVWfp 过滤器执行）；
-> - 全驱动全功能调用：`drivers.catalog / drivers.status / drivers.invoke`（经加载器统一查询并调用 `DreamAVKernel`、`DreamAVFilter`、`DreamAVWfp`、`DreamAVGuard` 四个自研驱动的**全部运行时能力**：内核状态/版本/扫描/事件/终止/名单/策略/保护声明/PPL，Filter 状态与访问控制重应用/受控清理，WFP 查询及合作方专属保留编号段的原始规则读写，Guard 策略/重置；加载器仍是唯一设备/单连接端口持有者，详见 5.8）。
+> - 全驱动全功能调用：`drivers.catalog / drivers.status / drivers.invoke`（经加载器统一查询并调用四个自研驱动 `DreamAVKernel`、`DreamAVFilter`、`DreamAVWfp`、`DreamAVGuard` 以及 Windows 平台 **WESP（Windows Endpoint Security Platform）** 的**全部运行时能力**：内核状态/版本/扫描/事件/终止/名单/策略/保护声明/PPL，Filter 状态与访问控制重应用/受控清理，WFP 查询及合作方专属保留编号段的原始规则读写，Guard 策略/重置，WESP 探测/导出/调试标记、主动防御规则目录与离线评估、原生 BLOCK 规则目录、托管监控启停、事件缓冲与指标；加载器仍是唯一设备/单连接端口持有者，详见 5.8）。
 >
 > 加载器默认开启自保护（`--self-protect` 默认开），启动时先激活内核自保护锚点再声明保护自身（可选 `--self-protect-ppl`），任一步失败即 fail-closed 拒绝启动；退出时按固定顺序释放连接、撤销 loader 声明并关闭锚点（详见 2.1）。
 >
@@ -34,13 +34,13 @@
                                                                +------------+------------+
                                                                             | 唯一持有
                                                                             v
-                                                               +-------------------------+
-                                                               | DreamAVKernel 驱动       |
-                                                               | 阻止/事件/终止/自保护    |
-                                                               +-------------------------+
+                                              +-------------------------+   +-------------------------+
+                                              | 自研驱动: Kernel/Filter |   | WESP 平台（微软）        |
+                                              | Wfp/Guard（设备/端口）   |   | espclient.dll + wesp.sys|
+                                              +-------------------------+   +-------------------------+
 ```
 
-- **加载器 = 特权边界**：只有加载器进程打开 `\\.\DreamAVKernel`、DreamAVFilter 访问控制保护端口并调用 DreamAVWfp 网络控制后端。合作方不需要、也不应直接操作驱动设备或 WFP。
+- **加载器 = 特权边界**：只有加载器进程打开 `\\.\DreamAVKernel`、DreamAVFilter 访问控制保护端口、调用 DreamAVWfp 网络控制后端并持有唯一 WESP 监控 worker（`WespMonitor`）。合作方不需要、也不应直接操作驱动设备、WFP 或 WESP 句柄。
 - **传输协议**：完全复用 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 的帧格式、4 帧握手、`Session`、防重放、错误码；本文件只补充“合作加载器 Profile”的方法和规则语义。
 - **加载器管道**：默认 `\\.\pipe\DreamAV.Internal.v1`（`protocol.PIPE_NAME`，可用 `--pipe` 修改）；SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`，只允许 SYSTEM 与 Administrators 连接。
 - **合作方认证**：`peers.json` 中的 `secret_hex`（至少 16 字节，推荐 32 字节随机数）+ 可选 `binary_sha256`（按连接客户端 PID 查询可执行文件哈希）。认证失败连续 5 次锁定 60 秒，对外只返回 `ERR_UNAUTHENTICATED (4001)`。
@@ -102,7 +102,7 @@ python -m dreamav.partner.loader load-driver
 **启动前检查：**
 1. 以管理员或 SYSTEM 运行加载器；合作方也需属于 Administrators（管道 SDDL 仅允许 `SY`/`BA`）。
 2. 准备好 `peers.json`、规则目录、`feature-dir` 和（可选）`builtin_policy.json`，确保加载器对这些路径有读写权限；`builtin_policy.json` 只允许管理员修改。
-3. 驱动需已安装并加载（驱动运行时能力由 `drivers.status` 反映；安装/加载不在协议内）。`serve --load-driver` 只负责 `kernel,filter,wfp`；`DreamAVGuard` 必须按 `driver/build-wfp.ps1 -Driver DreamAVGuard` 单独安装/加载。测试签名环境要求 `testsigning=Yes` 且 Secure Boot=Off，否则驱动无法加载。启动前确认没有其他进程占用单连接端口（`\DreamAVFilterProtectPort`、`\DreamAVGuardControl`），否则对应动作会返回 `ERR_CONFLICT`/`ERR_BACKEND_UNAVAILABLE`（加载器不会抢占）。
+3. 驱动需已安装并加载（驱动运行时能力由 `drivers.status` 反映；安装/加载不在协议内）。`serve --load-driver` 只负责 `kernel,filter,wfp`；`DreamAVGuard` 必须按 `driver/build-wfp.ps1 -Driver DreamAVGuard` 单独安装/加载。测试签名环境要求 `testsigning=Yes` 且 Secure Boot=Off，否则驱动无法加载。**WESP 不是 DreamAV 自研驱动，不需要 `--load-driver` 安装**：它由 Windows 11 25H2/26H2 预览版（build 26200.9818/26300.9818+）自带 `espclient.dll` + `wesp.sys` 提供，加载器在调用 `wesp.probe/start` 时按需探测；未安装预览平台时 `drivers.status` 的 `wesp.available=false`，`wesp.start` 返回 `ERR_BACKEND_UNAVAILABLE(reason="wesp_unavailable", retryable=true)`；缺少管理员权限时 `wesp.start` 返回 `ERR_FORBIDDEN(reason="wesp_requires_admin")`；`rules`/`native_rules`/`rules_evaluate` 离线目录与评估在任意 Windows 上可用。启动前确认没有其他进程占用单连接端口（`\DreamAVFilterProtectPort`、`\DreamAVGuardControl`），否则对应动作会返回 `ERR_CONFLICT`/`ERR_BACKEND_UNAVAILABLE`（加载器不会抢占）。
 4. 确认没有其他进程持有 DreamAVKernel 自保护锚点；已有锚点时 `enable_self_protection()` 只有幂等成功才可继续，否则 fail-closed。
 
 **启动顺序（`serve` 内部）：**
@@ -124,14 +124,15 @@ python -m dreamav.partner.loader load-driver
    1. 置 `_closed=true` 并停止后台轮询线程（此后任何新请求返回 `ERR_BACKEND_UNAVAILABLE`，`message="loader is shutting down"`，`retryable=true`）；
    2. 撤销加载器保护声明 `protection.unprotect("loader", loader_pid)`（若带 PPL 一并清除）；
    3. 关闭内核自保护锚点（真实后端 `set_kernel_self_protection(false, confirmed=true)`；Mock 移除 anchor）；
-   4. `drivers.close()`：释放 Guard 控制端口连接（驱动自动恢复 allow/allow/allow）并关闭状态查询线程池；
+   4. `drivers.close()`：关闭 WESP 监控（若已由合作方通过 `wesp.start` 启动：真实模式调用 `WespMonitor.stop()` 优雅停止 worker；Mock 置为 stopped）并清空 WESP 事件缓冲、释放 Guard 控制端口连接（驱动自动恢复 allow/allow/allow）并关闭状态查询线程池；
    5. `file_protect.close()`：释放 Filter Protect 端口（驱动自动清空运行时访问规则，持久层文件保留到下次启动 reapply）；
    6. `network.close()`：WFP 网络控制规则按既有设计保留在驱动中（下次启动 `network.reapply()` 校验/恢复）；
    7. `backend.close()`：关闭内核等设备句柄。
+   > 关闭顺序说明：`service.close()` 先在锁内完成 `_closed=true`、撤销 loader 声明、关闭锚点并捕获各管理器，再**释放锁**逐个关闭 `drivers/file_protect/network/backend`。这样 `WespMonitor.stop()` 等待 reader 线程退出时，即使仍有 WESP 回调触发也会看到 `_closed=true` 并立即返回，不会与 `service._lock` 形成死锁；WESP 事件缓冲由 `drivers.close()` 内的 `WespRuntime.close()` 清空。
 4. 进程返回退出码 0（正常退出）；加载器不删除持久化规则/策略/声明/审计。
 
 **崩溃/断电场景（未走正常退出）：**
-- 内核自保护锚点随加载器进程对象销毁自动释放；Guard 控制端口断开 → 驱动自动 `GuardPolicyReset` 恢复 allow；Filter Protect 端口断开 → 驱动清空运行时访问规则（持久层保留，下次启动恢复）；WFP 中网络控制/合作方规则持久保留，下次启动 `network.reapply()` 核验。
+- 内核自保护锚点随加载器进程对象销毁自动释放；Guard 控制端口断开 → 驱动自动 `GuardPolicyReset` 恢复 allow；Filter Protect 端口断开 → 驱动清空运行时访问规则（持久层保留，下次启动恢复）；WFP 中网络控制/合作方规则持久保留，下次启动 `network.reapply()` 核验；WESP 监控 worker 随加载器进程退出而终止，WESP 侧不会残留跨进程句柄（重启后合作方需重新调用 `wesp.start`）。
 - 崩溃时加载器自身的保护声明可能留在驱动保护列表与 `protection.json` 中（下一次启动时因新 PID/镜像/创建时间不匹配被 `protection.restore()` 清理）；合作方 `partner`/`builtin` 保护声明保留并在下次启动恢复。
 - 若重启时旧加载器仍存活（PID 复用/双实例），新实例的锚点激活或 loader 声明可能失败 → 按 fail-closed 拒绝启动；**不要通过删除保护声明或关闭自保护来绕过**，应先停止旧实例。
 
@@ -182,7 +183,7 @@ python -m dreamav.partner.loader load-driver
   - `ppl.read/write`：查询/声明/撤销实验性 PPL-like 进程保护（`ppl.read` 用于 `protection.ppl_status`，`ppl.write` 用于 `protection.set_ppl/clear_ppl`；需要驱动 `0.13.18+`，默认不授予）；
   - `file_protect.read/write`：查看/管理本合作方文件保护层（`write` 才能增删路径、授权、启停、重应用）；
   - `network.read/write`：查看/预演/设置本合作方网络控制层（`write` 才能 `set_policy/set_enabled/clear/reapply`）；
-  - `driver.read/write`：经 `drivers.catalog/status/invoke` 调用全部四个自研驱动的只读动作（`driver.read`）和有状态的策略动作（`driver.write`，当前仅 `DreamAVGuard.set_policy/reset`）；`DreamAVKernel.drain_thread_events` 另需 `events.read`。默认均不授予；Filter/WFP 的写操作仍由 `file_protect.write`/`network.write` 经各自专用方法控制；
+  - `driver.read/write`：经 `drivers.catalog/status/invoke` 调用全部四个自研驱动及 WESP 的只读动作（`driver.read`）和有状态的控制动作（`driver.write`，包括 `DreamAVGuard.set_policy/reset` 与 WESP `start/stop/clear_events`）；`DreamAVKernel.drain_thread_events` 另需 `events.read`。默认均不授予；Filter/WFP 的写操作仍由 `file_protect.write`/`network.write` 经各自专用方法控制；
   - 权限被撤销后立即生效：正在排空事件时若已无 `response.request`，原 `block/terminate` 规则降级为告警（`action=alerted`）；无对应特性权限时相关方法返回 `ERR_FORBIDDEN (4003)`。
 - `binary_sha256`（可选）：非空时加载器按管道客户端 PID 读取可执行文件 SHA-256，必须命中列表才允许认证。
 - 文件按 mtime 自动重载；损坏的编辑保留上一次有效登记。轮换密钥/禁用合作方不需要重启监听。
@@ -370,9 +371,9 @@ client.bye()
 | `network.set_enabled` | `network.write` | `{"enabled":bool}` | `{"enabled":bool,"apply":{...}}` |
 | `network.clear` | `network.write` | `{}` | `{"cleared":bool,"apply":{...}}`；仅清除本合作方层，内置层与其他合作方层继续生效 |
 | `network.reapply` | `network.write` | `{}` | `{"ok","applied","active","effective",...}` |
-| `drivers.catalog` | `driver.read` | `{}` | `{"catalog_version":1,"driver_order":["kernel","filter","wfp","guard"],"drivers":{每个驱动的名称/类型/设备/端口/动作与参数说明},"permissions":{"read":"driver.read","write":"driver.write","events":"events.read"},"note"}`；只读，不访问驱动 |
-| `drivers.status` | `driver.read` | `{}` | `{"ok":true,"catalog_version":1,"drivers":{"kernel":{...},"filter":{...},"wfp":{...},"guard":{...}},"available":[...],"all_available":bool,"checked_at"}`；单驱动不可用只在其条目返回 `available:false`/`error`/`reason`，不使整个请求失败；此方法不写审计 |
-| `drivers.invoke` | 按动作决定：`driver.read`（只读）、`driver.write`（Guard 策略）、`events.read`（Kernel `drain_thread_events`） | `{"driver":"kernel\|filter\|wfp\|guard","action":"...","params"?:{...}}` | `{"driver","action","permission","ok":bool,"result":{...}}`；动作与参数见 5.8 |
+| `drivers.catalog` | `driver.read` | `{}` | `{"catalog_version":3,"driver_order":["kernel","filter","wfp","guard","wesp"],"drivers":{每个驱动的名称/类型/设备/端口/动作与参数说明},"permissions":{"read":"driver.read","write":"driver.write","events":"events.read","...":"..."},"note"}`；只读，不访问驱动 |
+| `drivers.status` | `driver.read` | `{}` | `{"ok":true,"catalog_version":3,"drivers":{"kernel":{...},"filter":{...},"wfp":{...},"guard":{...},"wesp":{...}},"available":[...],"all_available":bool,"checked_at"}`；单驱动不可用只在其条目返回 `available:false`/`error`/`reason`，不使整个请求失败；此方法不写审计 |
+| `drivers.invoke` | 按动作决定：`driver.read`（只读）、`driver.write`（Guard 策略、WESP 启停/清缓冲）、`events.read`（Kernel `drain_thread_events`） | `{"driver":"kernel\|filter\|wfp\|guard\|wesp","action":"...","params"?:{...}}` | `{"driver","action","permission","ok":bool,"result":{...}}`；动作与参数见 5.8 |
 
 ### 5.1 `sync` 报告格式
 
@@ -590,14 +591,15 @@ client.bye()
 
 ### 5.8 全驱动调用网关（`drivers.*`）
 
-合作方进程仍然**不直接打开任何驱动设备或过滤端口**；加载器通过 `drivers.catalog / drivers.status / drivers.invoke` 暴露仓库全部四个自研驱动的**全部运行时能力**。加载器独占所有设备句柄和单连接端口，并负责参数校验、权限校验、冲突保护、审计与生命周期绑定。目录版本 `catalog_version=2`。
+合作方进程仍然**不直接打开任何驱动设备或过滤端口，也不直接持有 WESP 客户端句柄**；加载器通过 `drivers.catalog / drivers.status / drivers.invoke` 暴露仓库全部四个自研驱动以及 Windows 平台 WESP 的**全部运行时能力**。加载器独占所有设备句柄、单连接端口和唯一的 WESP 监控 worker，并负责参数校验、权限校验、冲突保护、审计与生命周期绑定。目录版本 `catalog_version=3`（`driver_order=["kernel","filter","wfp","guard","wesp"]`，其中 `wesp` 是系统平台而非自研驱动）。
 
-| driver | 自研驱动 | 加载器调用路径 | 全部动作概览 |
+| driver | 驱动/平台 | 加载器调用路径 | 全部动作概览 |
 | --- | --- | --- | --- |
-| `kernel` | `DreamAVKernel` | `R0Backend`/`R0Client`（`\\.\DreamAVKernel`，驱动 ≥ 0.13.18） | 只读：`status`、`version`、`driver_status`、`protection_status`、`self_protection_status`、`legacy_self_protection_status`、`get_process_ppl`、`driver_policy`、`memory_status`、`scan_memory`、`image_audit_status`、`thread_audit_status`；事件：`drain_thread_events`、`drain_events`、`drain_image_events`（均需 `events.read`，会消费队列）；写/控制：`clear_events`、`terminate_process`、`terminate_thread`、`add_process`、`clear_processes`、`add_key`、`clear_keys`、`add_allow_process`、`clear_allow_processes`、`set_mode`、`set_protection_mode`、`set_kernel_self_protection`、`set_self_protection`、`set_driver_policy`、`set_driver_hashes`、`clear_driver_hashes`；保护声明（与 `protection.*` 共用管理器）：`protect_process`、`unprotect_process`、`set_ppl`、`clear_ppl`、`ppl_status` |
-| `filter` | `DreamAVFilter` | `dreamav.r0.filter_client` + 加载器 `FileProtectManager` | 只读：`status`、`access_status`；访问控制：`access_reapply`、`access_clear`（均需 `file_protect.write`） |
-| `wfp` | `DreamAVWfp` | `dreamav.network.wfp_client`（`\\.\Global\DreamAVWfp`，ABI 2） | 只读：`status`、`version`、`stats`、`rules`；合作方分区写（`driver.write`）：`rule_add`、`rule_delete`、`rules_apply`、`rules_clear`、`clear_rules`（需 `confirm=true`） |
-| `guard` | `DreamAVGuard` | `dreamav.guard.driver_client`（状态端口 `\DreamAVGuardStatus`，控制端口 `\DreamAVGuardControl`） | 只读：`status`；写（`driver.write`）：`set_policy`、`reset`。策略绑定加载器持有的 Guard 控制端口单连接；加载器退出/崩溃/断开连接时驱动自动恢复 allow/allow/allow |
+| `kernel` | `DreamAVKernel`（自研） | `R0Backend`/`R0Client`（`\\.\DreamAVKernel`，驱动 ≥ 0.13.18） | 只读：`status`、`version`、`driver_status`、`protection_status`、`self_protection_status`、`legacy_self_protection_status`、`get_process_ppl`、`driver_policy`、`memory_status`、`scan_memory`、`image_audit_status`、`thread_audit_status`；事件：`drain_thread_events`、`drain_events`、`drain_image_events`（均需 `events.read`，会消费队列）；写/控制：`clear_events`、`terminate_process`、`terminate_thread`、`add_process`、`clear_processes`、`add_key`、`clear_keys`、`add_allow_process`、`clear_allow_processes`、`set_mode`、`set_protection_mode`、`set_kernel_self_protection`、`set_self_protection`、`set_driver_policy`、`set_driver_hashes`、`clear_driver_hashes`；保护声明（与 `protection.*` 共用管理器）：`protect_process`、`unprotect_process`、`set_ppl`、`clear_ppl`、`ppl_status` |
+| `filter` | `DreamAVFilter`（自研） | `dreamav.r0.filter_client` + 加载器 `FileProtectManager` | 只读：`status`、`access_status`；访问控制：`access_reapply`、`access_clear`（均需 `file_protect.write`） |
+| `wfp` | `DreamAVWfp`（自研） | `dreamav.network.wfp_client`（`\\.\Global\DreamAVWfp`，ABI 2） | 只读：`status`、`version`、`stats`、`rules`；合作方分区写（`driver.write`）：`rule_add`、`rule_delete`、`rules_apply`、`rules_clear`、`clear_rules`（需 `confirm=true`） |
+| `guard` | `DreamAVGuard`（自研） | `dreamav.guard.driver_client`（状态端口 `\DreamAVGuardStatus`，控制端口 `\DreamAVGuardControl`） | 只读：`status`；写（`driver.write`）：`set_policy`、`reset`。策略绑定加载器持有的 Guard 控制端口单连接；加载器退出/崩溃/断开连接时驱动自动恢复 allow/allow/allow |
+| `wesp` | WESP（Windows Endpoint Security Platform，微软平台，非自研驱动） | `dreamav.partner.wesp_runtime.WespRuntime` + `dreamav.wesp`（`espclient.dll` + `wesp.sys`，仅 Windows 11 25H2/26H2 预览版） | 只读：`status`、`probe`、`exports`、`tagging_status`、`rules`、`native_rules`、`rules_evaluate`、`events`、`metrics`；控制（`driver.write`）：`start`、`stop`、`clear_events`（需 `confirm=true`）。托管单实例 `WespMonitor`，WESP 事件自动归一化并进入内置+合作方 `dreamav.rule.v1` 规则引擎 |
 
 **权限映射（`drivers.catalog` 的 `permissions` 字段）：**
 
@@ -609,6 +611,7 @@ client.bye()
 | `protection` | `protection.write`（`protect_process`/`unprotect_process`）；`ppl.write`（`set_ppl`/`clear_ppl`）；`ppl.read`（`ppl_status`）；`protection_status`/`self_protection_status` 仍为 `driver.read` |
 | `ppl` | `ppl.read` / `ppl.write` |
 | `file_protect` | `file_protect.write`；`access_status` 用 `driver.read` |
+| `wesp` | `driver.read`（只读动作）/ `driver.write`（`start`/`stop`/`clear_events`） |
 
 **通用调用与返回：**
 
@@ -635,13 +638,16 @@ client.bye()
   - `kernel.protect_process/unprotect_process/set_ppl/clear_ppl/ppl_status` 与 `protection.*` **共用同一个 `ProcessProtectionManager`**：持久化、引用计数、内置/loader 不可撤销、系统关键 PID 拒绝、PPL 16 个 PID 配额与失败回滚完全一致；通过 `drivers.invoke` 调用不能绕过任何声明规则。
   - `wfp` 原始写只操作**合作方专属保留编号段** `0x4E440000..0x4E440FFF`（最多 4096 条，`NETWORK_POLICY` 标志由加载器强制为 false）。`rules_apply` 原子替换合作方分区，`rule_add`（可显式 `rule_id` 或自动分配空闲段内 ID，重复 `ERR_CONFLICT`）、`rule_delete`、`rules_clear` 只影响合作方分区；网络控制保留段 `0x4E430000..0x4E430FFF`、Guard 规则与主程序诊断规则始终保留。`clear_rules(confirm=true)` 仅当规则表中**不存在任何非合作方规则**时才允许清空，否则返回 `ERR_CONFLICT`、`details.reason="external_wfp_rules_active"`。真实写入使用 `GET_RULES` generation 做 CAS（遇到 `ERROR_REVISION_MISMATCH=1306` 自动重读重试 3 次，仍冲突返回 `ERR_CONFLICT`、`reason="revision_mismatch"`、`retryable=true`）。
   - `filter.access_clear` 仅当 `file_protect` 没有任何有效规则（内置+合作方合并后为空）时允许清空 Protect 端口访问控制；否则返回 `ERR_CONFLICT`、`details.reason="file_protect_rules_active"`。Filter broker 端口 `\DreamAVFilterPort` 为单连接且连接/断开会触发 `DreamAVResetPolicy`，**不对外开放**。
+  - `wesp` 由加载器持有唯一单实例 `WespMonitor` / WESP worker，多个合作方共享同一订阅与事件缓冲：`start` 在已运行时不会重复订阅，返回 `already_running:true` 并更新当前启动选项（后调用者覆盖监控选项，需要协调时由合作方自行串行化）；新启动（非 already_running）会清空加载器侧 WESP 事件缓冲并把 `seq` 归零。`stop` 停止 worker 并等待清理（真实模式 `ok:false` 表示尚未完成，可重试）；`clear_events` 必须显式 `confirm=true`，只清空**加载器侧缓冲**，不影响 WESP 内部队列，且不会清空其他合作方已入队的事件/审计；WESP 事件缓冲容量 5000，溢出丢弃最旧记录并累计 `buffer_dropped`。
+  - WESP 事件经 `wesp_event_context` 归一化后自动调用加载器规则引擎（内置 `builtin.*` + 所有启用合作方的 `dreamav.rule.v1` 规则；命中的告警进入该合作方事件队列，可在事件 `labels` 中看到 `source:wesp`，且 `subject/object` 使用标准字段名，可按普通规则匹配/处置）。`wesp.start` 的 `active_block` 可启用 WESP 原生 BLOCK 规则；合作方规则 `enforcement=block/terminate` 仍按既有约束执行。WESP 平台/预览版/OOBE/权限相关限制见 5.8.5 与第 7 节。
 - 常见错误映射：
-  - 参数非法（PID/布尔/范围/Guard 策略/镜像名/摘要/WFP 规则字段等）：`ERR_INVALID_PARAMS (-32602)`；Guard 真实策略校验 `ValueError` 映射为 `ERR_INVALID_PARAMS`（`details.reason="invalid_guard_policy"`）。
+  - 参数非法（PID/布尔/范围/Guard 策略/镜像名/摘要/WFP 规则字段/WESP 事件对象等）：`ERR_INVALID_PARAMS (-32602)`；Guard 真实策略校验 `ValueError` 映射为 `ERR_INVALID_PARAMS`（`details.reason="invalid_guard_policy"`）。
   - 缺少权限：`ERR_FORBIDDEN (4003)`，`details.required_permission` 为所需权限位。
   - 驱动未加载、设备/端口不可用、内核写动作后端返回 `ok:false`：`ERR_BACKEND_UNAVAILABLE (5104)`，`details={"driver","action","reason":"driver_unavailable"}`。
+  - WESP：`wesp.start` 缺少管理员返回 `ERR_FORBIDDEN (4003)`、`details={"driver":"wesp","action":"start","reason":"wesp_requires_admin"}`；WESP 未安装/预览版不支持/启动失败返回 `ERR_BACKEND_UNAVAILABLE (5104)`、`details={"driver":"wesp","action":"start","reason":"wesp_unavailable"}`（`retryable=true`）；`exports`/`tagging_status` 底层异常同样映射为 `ERR_BACKEND_UNAVAILABLE`（`reason="wesp_unavailable"`）；`rules_evaluate` 事件非法或超过 64 KiB 返回 `ERR_INVALID_PARAMS`。
   - 保护进程拒绝终止：`ERR_FORBIDDEN` + `reason="protected_process"`；受管块名单冲突：`ERR_CONFLICT` + `reason="managed_kernel_blocks"`；外部 WFP 规则存在：`ERR_CONFLICT` + `reason="external_wfp_rules_active"`；有效文件保护规则存在：`ERR_CONFLICT` + `reason="file_protect_rules_active"`；Guard 控制端口被占用：`ERR_CONFLICT` + `reason="driver_busy"`。
-- `drivers.status` 是聚合健康检查：并行查询四个独立驱动（互不阻塞），单个驱动不可用时该条目返回 `available:false, error, reason`，其它驱动继续返回；`available` 只列出可用驱动名，`all_available` 表示四个都可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容）。
-- `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=2`、四个驱动的全部动作、参数说明、`related_methods` 与权限映射），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`，不要把 `available:false` 当作成功。
+- `drivers.status` 是聚合健康检查：并行查询五个独立驱动/平台（互不阻塞），单个不可用时该条目返回 `available:false, error, reason`，其它条目继续返回；`available` 只列出可用项，`all_available` 表示五个都可用。WESP 条目 `available` 取决于探测结果 `loadable`（未安装 `espclient.dll`/`wesp.sys` 或非预览版时为 `false`）；Mock 后端下 `wesp` 始终可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容/WESP 原始事件）。
+- `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=3`、五个驱动的全部动作、参数说明、`related_methods` 与权限映射），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`（WESP `start` 视原因可能为 `ERR_FORBIDDEN`），不要把 `available:false` 当作成功。
 
 #### 5.8.1 `kernel`（DreamAVKernel）
 
@@ -724,16 +730,50 @@ client.bye()
 - `reset`（`driver.write`）：参数 `{}`。若加载器持有 Guard 控制连接，则下发 `policy(0,0,0)` 并关闭连接，返回 `ok:true`、`applied:true`、`changed:true`、`owner:false`、`status`；若加载器未持有连接（`changed:false`），**不会抢占或修改其他进程持有的 Guard 策略**，仍返回 `status` 供调用方判断当前实际模式。
 - **连接绑定与自动恢复**：Guard 策略归属于 `\DreamAVGuardControl` 的单连接所有者（即加载器）。加载器进程退出、崩溃或连接断开时，驱动自动执行 `GuardPolicyReset` 恢复 `allow/allow/allow`，不会留下无人持有的阻止策略；`drivers.status` 的 `guard.owner` 表示加载器当前是否持有该连接。多合作方共享同一加载器连接，后调用的 `set_policy` 会覆盖前一次策略，需要协调时由合作方自行串行化或约定策略所有权；`reset` 只释放加载器自己持有的策略。
 
-#### 5.8.5 驱动安装/加载边界与示例
+#### 5.8.5 `wesp`（Windows Endpoint Security Platform，Windows 平台，非 DreamAV 自研驱动）
 
-- `drivers.*` **只负责运行时调用，不负责安装、加载、卸载或重载驱动**；协议不新增 `drivers.install` 等方法。安装/启动仍由管理员执行：`python -m dreamav.partner.loader load-driver`（或 `serve --load-driver --components kernel,filter,wfp`，默认仅这三个组件，需要管理员、有效签名包；测试签名环境另需 `testsigning=Yes` 且 Secure Boot=Off）；`DreamAVGuard` 不在 `onboarding.COMPONENTS` 中，需按 `driver/build-wfp.ps1 -Driver DreamAVGuard` 产物和对应安装流程单独安装/加载。加载器启动后，四个已加载的驱动都可以通过 `drivers.catalog/status/invoke` 调用；未加载的驱动在 `drivers.status` 中显示 `available:false`，调用返回 `ERR_BACKEND_UNAVAILABLE`。
+`driver="wesp"` 是第五个网关入口，封装仓库已有的 `dreamav.wesp`（`api.py/probe.py/defense.py/monitor.py/worker.py/tagging.py/constants.py`）。它**不是 DreamAV 自研内核驱动**，不需要也不能通过 `load-driver`/`drivers.invoke` 安装、加载或卸载；它依赖 Windows 11 25H2/26H2 预览版（build 26200.9818/26300.9818+）自带的 `espclient.dll` + `wesp.sys` 与管理员权限。加载器独占唯一的 `WespMonitor` 实例，合作方只通过以下动作使用 WESP 全部能力：
+
+| action | 权限 | params | 行为 / 返回摘要 |
+| --- | --- | --- | --- |
+| `status` | `driver.read` | `{}` | 聚合 `probe` + 监控状态：`ok:true, backend:"dreamav-wesp", mock(仅 mock), installed, loadable, preview_build_supported, admin, test_mode, dll, driver, windows, build, registered_clients, exports, debug_tagging, state, running, started_at, events(mock), buffer_events, buffer_dropped, last_event, subscriptions, metrics, callback_errors, callback_error, defense`；真实模式监控未启动时仅做探测（`check_registry=true`），已启动时合并 `WespMonitor.status()`；`drivers.status` 的 `available` 取 `loadable`。 |
+| `probe` | `driver.read` | `{}` | 只读环境探测（不写注册表）：返回 `ok, backend, installed, loadable, preview_build_supported, admin, test_mode, dll, driver, windows, build, registered_clients, error, exports{required,available,missing}, debug_tagging` 等；底层探测异常返回 `ok:false`（仍为成功帧）。 |
+| `exports` | `driver.read` | `{}` | `espclient.dll` 导出覆盖查询（`WespApi().export_coverage()`）：`ok, backend, required, available, missing`；底层失败返回 `ERR_BACKEND_UNAVAILABLE(reason=wesp_unavailable)`。 |
+| `tagging_status` | `driver.read` | `{"image_path"?: str≤1024 非空无 NUL}` | WESP 调试进程标记/权限状态（`debug_tagging_status(image_path)`）：`ok, backend, ready, integrity_check, token_claim_found, effective_debug_permission, ...`；`image_path` 非法返回 `ERR_INVALID_PARAMS`；底层失败返回 `ERR_BACKEND_UNAVAILABLE(reason=wesp_unavailable)`。 |
+| `rules` | `driver.read` | `{}` | 内置 WESP 主动防御规则目录：`ok, backend, rule_count, summary{...}, rules[{id,label,events,severity,verdict,description,mitre,action_hint}]`；只读缓存，不访问 WESP 运行时。 |
+| `native_rules` | `driver.read` | `{"event_type"?: int 1..100000}` | WESP 原生 BLOCK 规则目录；可选 `event_type` 精确过滤；返回 `ok, backend, event_type, count, rules[{id,event_type,property_id,pattern,reason,case_sensitive,order_group,description}]`；`event_type` 非法返回 `ERR_INVALID_PARAMS`。 |
+| `rules_evaluate` | `driver.read` | `{"event": {...}}` | 用内置 WESP 防御规则离线评估一条事件。`event.event` 必须是非空字符串 ≤128；整个 `event` 必须可 JSON 序列化且 ≤64 KiB；返回 `ok, backend, event, count, matches, primary_match`（无命中时 `primary_match:null`）；`event` 非对象/缺 `event`/超限/底层评估异常均映射 `ERR_INVALID_PARAMS`。无副作用、不落盘。 |
+| `start` | `driver.write` | `duration` 可选 0..86400 秒（默认 0=持续运行）；`defense_rules` bool 默认 `true`；`active_block` bool 默认 `false`（启用 WESP 原生 BLOCK 规则）；`file_events` bool 默认 `false`；`all_events` bool 默认 `true`；`dedupe_seconds` 0..60 默认 2；`scan_strength` ∈ `fast\|balanced\|deep\|all` 默认 `deep` | 启动加载器持有的 WESP 监控 worker（`WespMonitor.start(...)`，使用传入参数覆盖全局配置，不修改配置文件）。返回 `ok:true, backend, state, running, started_at, already_running, client, options, ...`（已运行时 `already_running:true` 不重复订阅；新启动会清空加载器侧事件缓冲并把 `seq` 归零）。**单实例**：多合作方共享同一 worker，后调用者更新监控选项。失败映射：缺管理员 → `ERR_FORBIDDEN(reason="wesp_requires_admin")`；WESP 未安装/预览版不支持/启动失败 → `ERR_BACKEND_UNAVAILABLE(reason="wesp_unavailable", retryable=true)`；参数非法 → `ERR_INVALID_PARAMS`。 |
+| `stop` | `driver.write` | `{}` | 停止 WESP worker 并等待队列清理；未启动时返回 `ok:true, state:"stopped", already_stopped:true`；真实模式返回 `WespMonitor.stop()` 结果（`ok:false` 表示尚未完成，可重试）；Mock 返回 `stopped` 表示之前是否在运行。 |
+| `events` | `driver.read` | `{"limit"?: int 1..1000 默认 100, "drain"?: bool 默认 false}` | 读取加载器缓冲的 WESP 事件：`ok, backend, events[{seq,received_at,event}], count, remaining, drained, dropped`；`drain=false` 只读最近 `limit` 条快照（不消费），`drain=true` 按先进先出消费至多 `limit` 条；缓冲上限 5000，满时丢弃最旧记录并累计 `dropped`；`limit`/`drain` 类型或范围非法返回 `ERR_INVALID_PARAMS`。 |
+| `clear_events` | `driver.write` | `{"confirm": true}` | 必须显式 `confirm=true`（否则 `ERR_INVALID_PARAMS`）；清空加载器侧 WESP 事件缓冲，返回 `ok, backend, cleared, remaining:0`；不影响 WESP 内部队列/其他合作方队列/审计。 |
+| `metrics` | `driver.read` | `{}` | 返回 `ok, backend, events`（当前缓冲条数）、`dropped`、`metrics`、`subscriptions`、`callback_errors`、`callback_error`、`policy`、`defense`；不消费事件、不修改状态。 |
+
+**WESP 事件进入合作方规则引擎：**
+- `WespMonitor` 的每个事件经 `WespRuntime._on_event` 复制并缓冲，同时由 `wesp_event_context(item)` 归一化为 `dreamav.rule.v1` 规则上下文：
+  - `event` = WESP 事件名（如 `process_create`/`reg_set_value`/`file_create`），`source="wesp"`，`category` 取 `constants.EVENT_CATEGORY[event_type]`（缺失时按事件名前缀推导为 `process/thread/registry/file_object/file_system/volume/pipe/mailslot/object_manager/wesp`），`action="observed"`；
+  - `subject`：`pid`、`parent_pid`、`image`、`command_line`、`user`、`sha256`、`signer`（存在时 `parent_image`）；
+  - `object`：`type`（=category）、`path`，并按 WESP 事件字段映射 `registry_path`（category 为 registry 时 = path）、`value_name`、`target_pid`、`target_image`、`desired_access`、`remote`、`flags`、`device_type`、`pipe_name`、`service_name`；`raw` 保存原始事件副本供内置 WESP 规则评估使用。
+- 归一化后调用 `LoaderService.ingest_wesp_event(context)`，与驱动事件走完全相同的流程：先评估不可变内置事件规则（`builtin.*`），再评估所有启用合作方的规则；命中后按规则 `enforcement`（`alert/record/block/terminate`）处置并把告警写入所属合作方的事件队列，可通过 `events.poll` 获取（`source` 字段为 `dreamav-partner-loader/<peer_id>`，`labels` 含 `source:wesp`、`partner:<peer_id>`、`rule:<id>` 等；`object.source_event` 为 WESP 事件名）。
+- 若回调内评估异常，只累计 `callback_errors`/`callback_error`，不会杀掉 WESP reader 线程；`events` 缓冲（最多 5000 条）独立于合作方事件队列（512 条/合作方）。
+- 合作方规则可直接按上述标准字段匹配 WESP 事件，例如 `subject.image`、`object.registry_path`、`object.value_name`、`object.target_pid`；`rules_evaluate` 只是离线用**内置 WESP 防御规则**评估原始 WESP 事件，不会评估合作方规则，也不会写入事件队列。
+- `native_rules` 仅返回目录（供合作方了解 WESP 原生 BLOCK 规则或与 `start.active_block` 配合），协议不提供增删 WESP 原生规则的接口；修改原生规则需使用 WESP 官方工具并重启监控。
+
+**WESP 运行边界与注意事项：**
+- 仅 Windows 11 25H2/26H2 预览版（build 26200.9818/26300.9818+）支持 WESP；Windows 10/正式版 Windows 11 上 `probe`/`status` 会给出 `installed/loadable:false`，`drivers.status` 的 `wesp.available=false`，`start` 返回 `ERR_BACKEND_UNAVAILABLE(reason="wesp_unavailable")`；离线目录/评估（`rules`/`native_rules`/`rules_evaluate`）与 Mock 后端可在任意平台使用。
+- Mock 后端（`--backend mock`）使用确定性的内存 WESP runtime：`probe/status/exports/tagging_status/rules/native_rules/rules_evaluate/start/stop/events/clear_events/metrics` 全部可用，返回 `mock:true`，不会加载 `espclient.dll` 或调用 WESP API；用于合作方离线联调。真实模式下 `drivers.status` 的 `wesp.available` 为探测结果，不能用 mock 成功推断真机成功。
+- `start` 需要加载器进程具备管理员权限（真实 WESP 客户端要求）；返回 `ERR_FORBIDDEN(reason="wesp_requires_admin")` 时不要重试，应提示管理员以管理员/SYSTEM 运行加载器。加载器退出时 `WespRuntime.close()` 会优雅停止 worker 并清空缓冲（见 2.1.1）。
+
+#### 5.8.6 驱动安装/加载边界与示例
+
+- `drivers.*` **只负责运行时调用，不负责安装、加载、卸载或重载驱动**；协议不新增 `drivers.install` 等方法。安装/启动仍由管理员执行：`python -m dreamav.partner.loader load-driver`（或 `serve --load-driver --components kernel,filter,wfp`，默认仅这三个组件，需要管理员、有效签名包；测试签名环境另需 `testsigning=Yes` 且 Secure Boot=Off）；`DreamAVGuard` 不在 `onboarding.COMPONENTS` 中，需按 `driver/build-wfp.ps1 -Driver DreamAVGuard` 产物和对应安装流程单独安装/加载；WESP 是 Windows 11 25H2/26H2 预览版系统平台，不需要也无法由 DreamAV 安装/加载，只需系统已启用 WESP 且加载器以管理员运行。加载器启动后，四个已加载的自研驱动与 WESP（如平台可用）都可以通过 `drivers.catalog/status/invoke` 调用；未加载的驱动/平台在 `drivers.status` 中显示 `available:false`，调用返回 `ERR_BACKEND_UNAVAILABLE`（WESP 缺管理员启动时为 `ERR_FORBIDDEN`）。
 - 完整调用示例：
 
 ```json
 // 1) 发现动作目录
 {"method":"drivers.catalog","params":{}}
 
-// 2) 聚合查看四个驱动状态（单个不可用不报错）
+// 2) 聚合查看五个驱动/平台状态（单个不可用不报错）
 {"method":"drivers.status","params":{}}
 
 // 3) 只读内核内存扫描
@@ -786,9 +826,29 @@ client.bye()
 {"method":"drivers.invoke","params":{"driver":"wfp","action":"rule_delete","params":{"rule_id":1179648000}}}
 {"method":"drivers.invoke","params":{"driver":"wfp","action":"rules_clear","params":{}}}
 {"method":"drivers.invoke","params":{"driver":"wfp","action":"clear_rules","params":{"confirm":true}}}
+
+// 11) WESP 平台能力（读写动作分别需要 driver.read / driver.write）
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"status","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"probe","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"exports","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"tagging_status",
+ "params":{"image_path":"C:\\Apps\\agent.exe"}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"rules","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"native_rules","params":{"event_type":1000}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"rules_evaluate",
+ "params":{"event":{"event":"process_create","event_type":1000,"pid":123,
+                   "image":"C:\\Users\\Public\\svchost.exe",
+                   "command_line":"svchost.exe -k netsvcs"}}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"start",
+ "params":{"defense_rules":true,"active_block":true,"file_events":true,
+           "all_events":true,"dedupe_seconds":1,"scan_strength":"all"}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"events","params":{"limit":100,"drain":true}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"metrics","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"stop","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wesp","action":"clear_events","params":{"confirm":true}}}
 ```
 
-> 说明：Mock 后端下四个驱动都可调用，用于合作方离线联调；真实后端下 `drivers.status`/`drivers.invoke` 的实际结果取决于目标机已安装/加载的驱动版本与单连接端口占用情况，`drivers.status` 的 `available:false`/`error` 与 `drivers.invoke` 的 `ERR_BACKEND_UNAVAILABLE`/`ERR_CONFLICT` 必须按真实返回处理，不得假设 mock 成功即真机成功。WFP 示例中十进制 `1179648000` 即 `0x4E440000`。
+> 说明：Mock 后端下五个入口（kernel/filter/wfp/guard/wesp）都可调用，用于合作方离线联调；真实后端下 `drivers.status`/`drivers.invoke` 的实际结果取决于目标机已安装/加载的驱动版本、单连接端口占用情况以及 WESP 预览平台是否可用，`drivers.status` 的 `available:false`/`error` 与 `drivers.invoke` 的 `ERR_BACKEND_UNAVAILABLE`/`ERR_CONFLICT`/`ERR_FORBIDDEN` 必须按真实返回处理，不得假设 mock 成功即真机成功。WFP 示例中十进制 `1179648000` 即 `0x4E440000`。WESP `events` 返回的是加载器侧原始 WESP 事件缓冲（用于诊断/取证）；要获取经过内置+合作方规则评估后的告警，仍使用 `events.poll`（命中告警 `labels` 含 `source:wesp`）。
 
 ---
 
@@ -826,8 +886,9 @@ client.bye()
 7. **特性层冲突约束**：文件保护内置层路径不可被合作方重定义；网络控制只允许一种非 `normal` 模式（不同则 `ERR_CONFLICT` 且不改变现网策略）；allow/block 冲突一律 block 优先并报告。所有“已应用”均以适配器实际返回为准，失败时层仍持久化但 `applied=false`，需 `reapply`，不会虚报生效。
 8. **未覆盖/如实说明**：事件规则的内核同步仍只支持简单单叶进程/注册表原语；其他规则在用户态评估（`file_*`/网络/句柄事件不会经 `rules.create` 自动变成内核拦截，需改用 `file_protect.*`/`network.*` 策略层或由合作方观察事件后调用 `response.request`）；`response.request` 目前只实现 `terminate_process`，`quarantine_file`、`block_sha256` 等动作尚未实现，会返回 `ERR_INVALID_PARAMS`。真实文件/网络适配器和驱动 `0x822` 的端到端行为需要管理员在目标 Windows 10 环境加载已签名驱动后验证（当前单元测试使用 Mock 适配器/后端）。
 9. **PPL-like 的诚实边界**：`protection.set_ppl` 只是实验性 EPROCESS 近似（`0x31/7/7`，仅 `antimalware`），**不能**冒充或获得 Microsoft 官方 PPL/ELAM 授权；仅接受当前未受保护的非系统关键进程，最多跟踪 16 个 PID，绝不覆盖其他安全产品已设置的保护。它依赖 `PsGetProcessProtection`/`PsGetProcessSignatureLevel` 导出函数的运行期偏移解析与活体字节校验，解析失败时整体不支持（fail-closed）；可能影响目标进程后续加载未签名 DLL，也可能随 Windows 版本/补丁失效或触发系统完整性检查，必须在实际目标系统上验证后再用于生产。错误权限/清除失败时加载器保留声明并报错，不会伪报已恢复。
-10. **全驱动调用边界**：`drivers.*` 开放全部运行时动作，但加载器仍是所有设备/单连接端口的唯一持有者。强制边界：`set_kernel_self_protection(false)` 永远 `ERR_FORBIDDEN`；`set_protection_mode("disabled")` 在存在保护声明/自保护时 `ERR_CONFLICT`；`clear_processes`/`clear_keys` 在仍有 loader 规则同步块时 `ERR_CONFLICT`；`terminate_process`/`terminate_thread` 拒绝系统/loader/已声明保护进程；`protect_process/set_ppl` 等必须经保护管理器（引用计数、持久化、不可撤销内置/loader 声明）；WFP 原始写限定合作方保留编号段并 CAS 重试，`clear_rules` 遇到任何外部规则返回 `ERR_CONFLICT`；Filter 写必须走 `file_protect.*` 或受控 `access_reapply/access_clear`，broker 不开放；Guard 策略绑定加载器连接并在加载器断开时自动恢复 allow。`drivers.invoke` 权限先于参数校验；`scan_memory`/`terminate_*`/`get_process_ppl` 的动作级拒绝/不支持用 `result.ok=false` 表达，不抛协议错误；`drain_events`/`drain_image_events`/`drain_thread_events` 会消费队列并需要 `events.read`。安装/加载/卸载驱动不在协议范围内，需管理员 CLI/独立安装流程（`DreamAVGuard` 需单独安装）。
-11. **性能与争分夺秒**：后台轮询默认 0.05s 且启动立即抓取；单次轮询满 256 条事件时连续追批（最多 8 批）后再等待，减少突发恶意事件排队；规则存储按文件 mtime/size 缓存不变元组（`enabled_rules` 零拷贝、写入失效）、正则表达式 `lru_cache` 编译缓存、内置规则启动预过滤、审计日志单次 `os.open/write` 追加；`drivers.status` 并行查询四驱动；`R0Backend.status/info` 复用单次自保护状态 IOCTL。所有优化不改变规则语义与安全约束。
+10. **全驱动调用边界**：`drivers.*` 开放全部运行时动作，但加载器仍是所有设备/单连接端口和 WESP 监控 worker 的唯一持有者。强制边界：`set_kernel_self_protection(false)` 永远 `ERR_FORBIDDEN`；`set_protection_mode("disabled")` 在存在保护声明/自保护时 `ERR_CONFLICT`；`clear_processes`/`clear_keys` 在仍有 loader 规则同步块时 `ERR_CONFLICT`；`terminate_process`/`terminate_thread` 拒绝系统/loader/已声明保护进程；`protect_process/set_ppl` 等必须经保护管理器（引用计数、持久化、不可撤销内置/loader 声明）；WFP 原始写限定合作方保留编号段并 CAS 重试，`clear_rules` 遇到任何外部规则返回 `ERR_CONFLICT`；Filter 写必须走 `file_protect.*` 或受控 `access_reapply/access_clear`，broker 不开放；Guard 策略绑定加载器连接并在加载器断开时自动恢复 allow；WESP 由加载器单实例托管（多合作方共享 worker/事件缓冲，`start` 已运行时不会重复订阅，`clear_events` 仅清加载器侧缓冲且需 `confirm=true`，不提供安装/加载/卸载或修改原生规则接口，缺管理员 `ERR_FORBIDDEN(wesp_requires_admin)`，平台不可用 `ERR_BACKEND_UNAVAILABLE(wesp_unavailable)`）。`drivers.invoke` 权限先于参数校验；`scan_memory`/`terminate_*`/`get_process_ppl` 的动作级拒绝/不支持用 `result.ok=false` 表达，不抛协议错误；`drain_events`/`drain_image_events`/`drain_thread_events` 会消费队列并需要 `events.read`。安装/加载/卸载驱动不在协议范围内，需管理员 CLI/独立安装流程（`DreamAVGuard` 需单独安装；WESP 随 Windows 11 预览版提供）。
+11. **性能与争分夺秒**：后台轮询默认 0.05s 且启动立即抓取；单次轮询满 256 条事件时连续追批（最多 8 批）后再等待，减少突发恶意事件排队；规则存储按文件 mtime/size 缓存不变元组（`enabled_rules` 零拷贝、写入失效）、正则表达式 `lru_cache` 编译缓存、内置规则启动预过滤、审计日志单次 `os.open/write` 追加；`drivers.status` 并行查询五驱动/平台；`R0Backend.status/info` 复用单次自保护状态 IOCTL；WESP 规则目录与原生规则目录 `lru_cache` 缓存、事件缓冲 `deque(maxlen=5000)` O(1) 追加。所有优化不改变规则语义与安全约束。
+12. **WESP 平台边界**：`wesp` 资源来自微软 Windows 11 25H2/26H2 预览版（`espclient.dll` + `wesp.sys`），**不是 DreamAV 自研驱动，也不提供内核级保障**。Windows 10/正式版 Windows 11 上只能使用离线目录/评估（`rules`/`native_rules`/`rules_evaluate`）和 Mock；真实监控需要预览版系统、管理员加载器并满足 WESP 的 OOBE/调试标记/导出要求。`tagging_status` 和 `probe` 仅反映本机探测结果，不代表 WESP 已授权或监控已启动；合作方必须按 `drivers.status.wesp.available`、`wesp.status.loadable/running/state` 和错误码分支处理。WESP 事件到合作方规则的字段映射是 DreamAV 的归一化约定（见 5.8.5），不保证覆盖 WESP 全部原始字段，需要完整原始数据时使用 `wesp.events` 缓冲。
 
 ---
 
@@ -847,8 +908,8 @@ client.bye()
 9. PPL-like 保护（可选）需额外授予 ppl.read/ppl.write，并在确认驱动版本 >= 0.13.18 后调用 protection.set_ppl（level 只能 "antimalware"，建议同时提供 image/create_time）；撤销用 protection.clear_ppl，普通自保护声明需另用 protection.unprotect_process。必须向最终用户说明这不是 Microsoft 官方 PPL/ELAM、可能影响目标 DLL 加载且需目标机验证；不要尝试声明 PID 4/系统关键进程，不要伪造驱动返回或把 supported=false 当作成功。
 10. 不要实现关闭自保护、清空驱动块名单、修改其他合作方/内置规则或内置策略文件、远程网络监听或下发代码。
 11. 所有日志不得打印密钥、proof、MAC；退出时 session.bye。
-12. 需要调用自研驱动时，先以 drivers.catalog（catalog_version=2）动态读取全部动作/权限/参数并用 drivers.status 检查可用性，再调用 drivers.invoke；不要直接打开 \\.\DreamAVKernel、Filter/Guard 端口或 WFP 设备。kernel 全部动作可用：只读状态/版本/扫描/审计、事件排空（drain_events/drain_image_events/drain_thread_events 需 events.read 且消费队列）、clear_events/terminate_process/terminate_thread、add_process/clear_processes/add_key/clear_keys/add_allow_process/clear_allow_processes/set_mode/set_protection_mode/set_kernel_self_protection/set_self_protection/set_driver_policy/set_driver_hashes/clear_driver_hashes、protect_process/unprotect_process/set_ppl/clear_ppl/ppl_status（后五项与 protection.* 共用管理器，权限分别 protection.write/ppl.write/ppl.read）；所有销毁性动作需显式 confirm=true；不要尝试 set_kernel_self_protection(false) 或对受管块名单/保护进程/自保护做绕过；动作级结果要检查 result.ok/result.denied/ntstatus；filter 用 status/access_status/access_reapply/access_clear（清理仅在无有效文件保护规则时成功），文件保护规则写继续走 file_protect.*；wfp 除 status/version/stats/rules 外可用 rule_add/rule_delete/rules_apply/rules_clear 管理 0x4E440000..0x4E440FFF 合作方分区，clear_rules 需 confirm=true 且在存在外部/network-control 规则时返回 ERR_CONFLICT，不要尝试删除其他所有者规则，网络控制语义仍走 network.*；guard 用 set_policy/reset 需要 driver.write，ERR_CONFLICT(driver_busy) 不抢占，加载器退出自动恢复 allow；drivers.* 不提供安装/加载驱动，启动/退出顺序见 2.1.1。
-输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明（Mock 后端即可跑通规则/事件/自保护/文件/网络/PPL-like/四驱动方法）。
+12. 需要调用驱动/平台能力时，先以 drivers.catalog（catalog_version=3，driver_order=[kernel,filter,wfp,guard,wesp]）动态读取全部动作/权限/参数并用 drivers.status 检查可用性，再调用 drivers.invoke；不要直接打开 \\.\DreamAVKernel、Filter/Guard 端口、WFP 设备或 WESP 句柄。kernel 全部动作可用：只读状态/版本/扫描/审计、事件排空（drain_events/drain_image_events/drain_thread_events 需 events.read 且消费队列）、clear_events/terminate_process/terminate_thread、add_process/clear_processes/add_key/clear_keys/add_allow_process/clear_allow_processes/set_mode/set_protection_mode/set_kernel_self_protection/set_self_protection/set_driver_policy/set_driver_hashes/clear_driver_hashes、protect_process/unprotect_process/set_ppl/clear_ppl/ppl_status（后五项与 protection.* 共用管理器，权限分别 protection.write/ppl.write/ppl.read）；所有销毁性动作需显式 confirm=true；不要尝试 set_kernel_self_protection(false) 或对受管块名单/保护进程/自保护做绕过；动作级结果要检查 result.ok/result.denied/ntstatus；filter 用 status/access_status/access_reapply/access_clear（清理仅在无有效文件保护规则时成功），文件保护规则写继续走 file_protect.*；wfp 除 status/version/stats/rules 外可用 rule_add/rule_delete/rules_apply/rules_clear 管理 0x4E440000..0x4E440FFF 合作方分区，clear_rules 需 confirm=true 且在存在外部/network-control 规则时返回 ERR_CONFLICT，不要尝试删除其他所有者规则，网络控制语义仍走 network.*；guard 用 set_policy/reset 需要 driver.write，ERR_CONFLICT(driver_busy) 不抢占，加载器退出自动恢复 allow；wesp 用 status/probe/exports/tagging_status/rules/native_rules/rules_evaluate/events/metrics（driver.read）与 start/stop/clear_events（driver.write，clear_events 需 confirm=true），start 参数 duration/defense_rules/active_block/file_events/all_events/dedupe_seconds/scan_strength；WESP 仅 Windows 11 25H2/26H2 预览版真实可用，缺管理员 ERR_FORBIDDEN(wesp_requires_admin)、平台不可用 ERR_BACKEND_UNAVAILABLE(wesp_unavailable)，不要重试不可重试错误；WESP 事件经归一化进入内置+合作方规则引擎（告警 labels 含 source:wesp，可按 subject.image/object.path/object.registry_path/value_name/target_pid 匹配），原始事件用 wesp.events 读取；drivers.* 不提供安装/加载驱动（WESP 随预览版系统提供），启动/退出顺序见 2.1.1。
+输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明（Mock 后端即可跑通规则/事件/自保护/文件/网络/PPL-like/五驱动含 WESP 方法）。
 ```
 
 ### 8.1 接入检查表
@@ -862,7 +923,7 @@ client.bye()
 - [ ] 若使用 PPL-like：已授予 `ppl.read/ppl.write` 且驱动版本 ≥ 0.13.18；先 `protection.ppl_status` 确认 `supported=true`，再 `set_ppl`（`level="antimalware"`）并核对 `ppl.backend.applied=true`、`protection_hex="0x31"`；理解它不是微软官方 PPL/ELAM，目标进程可能无法再加载未签名 DLL；验证 `clear_ppl` 后普通声明仍在、`unprotect_process` 后 PPL 与普通保护按共享规则清理；不要把 `ERR_FORBIDDEN/ERR_CONFLICT` 当作可重试错误。
 - [ ] 若使用文件保护：已授予 `file_protect.read/write`，先 `file_protect.status` 查看内置层，再 `add_path`/`grant`；确认 `apply.ok=true`，失败时检查 `apply_error`/`conflict` 并调用 `file_protect.reapply`。
 - [ ] 若使用网络控制：已授予 `network.read/write`，先 `network.preview`；设置冲突模式时正确处理 `ERR_CONFLICT`；理解 `block` 优先并检查 `effective.conflicts`。
-- [ ] 若使用全驱动调用：已授予 `driver.read`（以及需要时的 `driver.write`、`events.read`、`protection.write`、`ppl.read/ppl.write`、`file_protect.write`）；先 `drivers.catalog` 动态读取动作并 `drivers.status` 检查四个驱动可用性；调用 `drivers.invoke` 时正确处理 `ERR_INVALID_PARAMS/ERR_FORBIDDEN/ERR_BACKEND_UNAVAILABLE/ERR_CONFLICT` 各 `details.reason`；所有销毁性动作传 `confirm=true`；`scan_memory`/`terminate_*`/`get_process_ppl` 检查 `result.ok` 与 `result.denied/error/ntstatus`；`drain_*` 确认可消费队列且需要 `events.read`；kernel 保护/PPL 动作遵守与 `protection.*` 相同的声明/引用计数/不可撤销约束；`clear_processes/clear_keys` 与 `set_protection_mode("disabled")` 遇 `ERR_CONFLICT` 不重试绕过；WFP `rules_apply/rule_add/rule_delete/rules_clear` 仅操作合作方保留段，`clear_rules` 遇 `external_wfp_rules_active` 应改用 `rules_clear`/`network.*`；Filter 写走 `file_protect.*` 或 `access_reapply/access_clear`（`file_protect_rules_active` 时不能清理）；guard `set_policy` 遵守镜像/摘要参数约束并在结束时 `reset`（或理解加载器退出自动恢复 allow）；知道 `drivers.*` 不负责驱动安装/加载且 `DreamAVGuard` 需单独安装；验证加载器默认自保护启动失败 fail-closed 与退出清理。
+- [ ] 若使用全驱动调用：已授予 `driver.read`（以及需要时的 `driver.write`、`events.read`、`protection.write`、`ppl.read/ppl.write`、`file_protect.write`）；先 `drivers.catalog` 动态读取动作并 `drivers.status` 检查五个驱动/平台可用性；调用 `drivers.invoke` 时正确处理 `ERR_INVALID_PARAMS/ERR_FORBIDDEN/ERR_BACKEND_UNAVAILABLE/ERR_CONFLICT` 各 `details.reason`；所有销毁性动作传 `confirm=true`；`scan_memory`/`terminate_*`/`get_process_ppl` 检查 `result.ok` 与 `result.denied/error/ntstatus`；`drain_*` 确认可消费队列且需要 `events.read`；kernel 保护/PPL 动作遵守与 `protection.*` 相同的声明/引用计数/不可撤销约束；`clear_processes/clear_keys` 与 `set_protection_mode("disabled")` 遇 `ERR_CONFLICT` 不重试绕过；WFP `rules_apply/rule_add/rule_delete/rules_clear` 仅操作合作方保留段，`clear_rules` 遇 `external_wfp_rules_active` 应改用 `rules_clear`/`network.*`；Filter 写走 `file_protect.*` 或 `access_reapply/access_clear`（`file_protect_rules_active` 时不能清理）；guard `set_policy` 遵守镜像/摘要参数约束并在结束时 `reset`（或理解加载器退出自动恢复 allow）；wesp 先 `probe`/`status` 确认 `loadable`/`available`，`start` 按 `driver.write` 权限并处理 `ERR_FORBIDDEN(wesp_requires_admin)`/`ERR_BACKEND_UNAVAILABLE(wesp_unavailable, retryable=true)`，`events` 读取原始事件（`drain=true` 消费）、`clear_events` 传 `confirm=true`、`rules_evaluate` 事件 ≤64 KiB，理解 WESP 事件命中告警走 `events.poll`（`labels` 含 `source:wesp`）；知道 `drivers.*` 不负责驱动安装/加载、`DreamAVGuard` 需单独安装、WESP 需 Windows 11 预览版；验证加载器默认自保护启动失败 fail-closed 与退出清理（含 WESP 停止）。
 - [ ] 已处理 `events.poll` 的 `backend_poll.ok=false`、`ERR_BACKEND_UNAVAILABLE`、`ERR_FORBIDDEN`、`ERR_RULE_INVALID`、`ERR_NOT_FOUND`、`ERR_CONFLICT`、`ERR_PAYLOAD_TOO_LARGE`。
 - [ ] 日志无密钥/proof/MAC；退出发送 `session.bye` 并关闭连接。
 
@@ -878,7 +939,9 @@ client.bye()
 | `dreamav/partner/rules.py` | 每合作方独立规则持久化存储（mtime/size 缓存、`enabled_rules` 零拷贝） |
 | `dreamav/partner/protect.py` | 自保护进程声明管理器（持久化、归属隔离、共享引用、PPL-like 声明与应用/清除、重启恢复） |
 | `dreamav/partner/features.py` | 文件保护/网络控制分层策略管理器、内置策略加载与 Mock/真实适配器 |
-| `dreamav/partner/drivers.py` | 全驱动全功能网关（`catalog_version=2`、`drivers.catalog/status/invoke`、Kernel/Filter/WFP/Guard 全部动作、WFP 合作方保留段与 CAS、冲突保护、并行状态查询） |
+| `dreamav/partner/drivers.py` | 全驱动全功能网关（`catalog_version=3`、`drivers.catalog/status/invoke`、Kernel/Filter/WFP/Guard/WESP 全部动作、WFP 合作方保留段与 CAS、冲突保护、并行状态查询） |
+| `dreamav/partner/wesp_runtime.py` | 加载器托管的 WESP 运行时（探测/导出/调试标记、防御规则目录与离线评估、原生 BLOCK 规则目录、Mock/真实监控启停、事件缓冲与归一化入规则引擎、指标与优雅关闭） |
+| `dreamav/wesp/` | WESP 平台绑定与主动防御实现（`api.py/probe.py/defense.py/monitor.py/worker.py/tagging.py/constants.py`） |
 | `dreamav/partner/backend.py` | `R0Backend`（真实驱动，含全部 Kernel 动作、单次自保护 IOCTL 查询）与 `MockBackend` |
 | `dreamav/partner/service.py` | 加载器请求处理、事件队列、拦截、特性生命周期、驱动网关桥接、自保护启动/退出清理、审计、预过滤规则缓存与后台追批轮询 |
 | `dreamav/partner/server.py` | 握手与会话服务循环 |
@@ -889,7 +952,7 @@ client.bye()
 | `driver/DreamAVKernel/` | DreamAVKernel 驱动（`Protocol.h` 0.13.18 / `0x00000D12`，含 `0x822`、`0x823`、`0x824`；PPL-like 实现在 `Ppl.c`） |
 | `tests/test_partner_loader.py` | 规则/服务/握手/隔离/真实管道测试 |
 | `tests/test_partner_features.py` | 内置规则、自保护声明、PPL-like 声明/共享/错误映射、文件保护/网络控制分层与冲突测试 |
-| `tests/test_partner_drivers.py` | 全驱动目录/聚合状态/四驱动调用/权限与参数校验/WFP 规则解码/真实网关可构造测试 |
+| `tests/test_partner_drivers.py` | 全驱动目录/聚合状态/五驱动调用（含 WESP 全动作面、事件归一化入合作方规则、权限与参数校验）/WFP 规则解码/真实网关可构造测试 |
 
 验证命令：
 

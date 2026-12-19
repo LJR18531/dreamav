@@ -72,11 +72,22 @@ class WespMonitor:
         with self._lock:
             return list(self._events[-max(1, min(1000, int(limit))):])
 
-    def start(self, duration: float = 0.0, event_callback: Any = None) -> dict[str, Any]:
+    def start(self, duration: float = 0.0, event_callback: Any = None, *,
+              defense_rules: bool | None = None, active_block: bool | None = None,
+              file_events: bool | None = None, all_events: bool | None = None,
+              dedupe_seconds: float | None = None,
+              scan_strength: str | None = None) -> dict[str, Any]:
         with self._lifecycle_lock:
-            return self._start(duration, event_callback)
+            return self._start(duration, event_callback, defense_rules=defense_rules,
+                               active_block=active_block, file_events=file_events,
+                               all_events=all_events, dedupe_seconds=dedupe_seconds,
+                               scan_strength=scan_strength)
 
-    def _start(self, duration: float, event_callback: Any) -> dict[str, Any]:
+    def _start(self, duration: float, event_callback: Any, *,
+               defense_rules: bool | None = None, active_block: bool | None = None,
+               file_events: bool | None = None, all_events: bool | None = None,
+               dedupe_seconds: float | None = None,
+               scan_strength: str | None = None) -> dict[str, Any]:
         if not is_admin():
             return {"ok": False, "error": "WESP 需要管理员权限；当前为普通用户"}
         with self._lock:
@@ -104,20 +115,32 @@ class WespMonitor:
                 changed = True
             if changed:
                 cfg.save()
-            dedupe_seconds = max(0.0, min(60.0, float(cfg.get("wesp.dedupe_seconds", 2))))
+            if dedupe_seconds is None:
+                dedupe_seconds = min(60.0, max(0.0, float(cfg.get("wesp.dedupe_seconds", 2))))
+            else:
+                dedupe_seconds = min(60.0, max(0.0, float(dedupe_seconds)))
+            strength = str(scan_strength or cfg.get("wesp.scan_strength", "deep")).strip().lower()
+            if strength not in ("fast", "balanced", "deep", "all"):
+                strength = "deep"
+            if all_events is None:
+                all_events = bool(cfg.get("wesp.all_events", True))
+            if file_events is None:
+                file_events = bool(cfg.get("wesp.file_events", False))
             args = ["--client-guid", client_guid,
                     "--name", "DreamAV Endpoint Client",
                     "--altitude", altitude,
                     "--duration", str(max(0.0, float(duration or 0.0))),
                     "--control-stdin",
                     "--dedupe-seconds", str(dedupe_seconds),
-                    "--scan-strength", str(cfg.get("wesp.scan_strength", "deep"))]
-            if bool(cfg.get("wesp.all_events", True)):
+                    "--scan-strength", strength]
+            if all_events:
                 args.append("--all-events")
-            if bool(cfg.get("wesp.file_events", False)):
+            if file_events:
                 args.append("--file-events")
-            defense_rules = bool(cfg.get("wesp.defense_rules", True))
-            active_block = bool(cfg.get("wesp.active_block", False))
+            if defense_rules is None:
+                defense_rules = bool(cfg.get("wesp.defense_rules", True))
+            if active_block is None:
+                active_block = bool(cfg.get("wesp.active_block", False))
             if not defense_rules:
                 args.append("--no-defense-rules")
             if active_block:

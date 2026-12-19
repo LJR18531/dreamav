@@ -29,7 +29,7 @@ from typing import Any
 
 from ..ipc import protocol as p
 
-CATALOG_VERSION = 2
+CATALOG_VERSION = 3
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
@@ -367,11 +367,78 @@ DRIVER_CATALOG["kernel"]["related_methods"].extend([
     "protection.clear_ppl",
 ])
 
-DRIVER_NAMES = ("kernel", "filter", "wfp", "guard")
+DRIVER_CATALOG["wesp"] = {
+    "name": "WESP (Windows Endpoint Security Platform)",
+    "kind": "os-endpoint-security-platform",
+    "device": "espclient.dll + wesp.sys（用户态 API，非独立自研驱动）",
+    "backend": "dreamav.wesp / dreamav.partner.wesp_runtime",
+    "requires": "Windows 11 25H2/26H2 预览版（build 26200.9818/26300.9818+）、espclient.dll/wesp.sys、管理员权限",
+    "related_methods": ["drivers.invoke(driver=wesp,action=start/stop/events)"],
+    "actions": {
+        "status": {
+            "permission": "driver.read", "params": {},
+            "description": "WESP 探测 + loader 持有的监控状态/队列/指标/回调错误/防御规则摘要",
+        },
+        "probe": {
+            "permission": "driver.read", "params": {},
+            "description": "只读环境探测：dll/sys 是否安装、系统 build、预览支持、管理员、测试模式、导出缺失、调试标记",
+        },
+        "exports": {
+            "permission": "driver.read", "params": {},
+            "description": "espclient.dll 导出覆盖：required/available/missing",
+        },
+        "tagging_status": {
+            "permission": "driver.read", "params": {"image_path": "可选 string <=1024"},
+            "description": "WESP 调试进程标记/权限状态（PE integrity check、IFEO、token claim）",
+        },
+        "rules": {
+            "permission": "driver.read", "params": {},
+            "description": "内置 WESP 主动防御规则目录（id/label/events/severity/verdict/mitre/action_hint/description）与覆盖摘要",
+        },
+        "native_rules": {
+            "permission": "driver.read", "params": {"event_type": "可选 int 1..100000"},
+            "description": "WESP 原生 BLOCK 规则目录（默认按 event_type 过滤或返回全部）",
+        },
+        "rules_evaluate": {
+            "permission": "driver.read", "params": {"event": "必填 WESP 事件对象（含 event 名称，<=64KiB）"},
+            "description": "用内置 WESP 防御规则离线评估一条事件，返回 matches/primary_match",
+        },
+        "start": {
+            "permission": "driver.write",
+            "params": {"duration": "可选 0..86400 秒，0=持续运行",
+                       "defense_rules": "可选 bool 默认 true",
+                       "active_block": "可选 bool 默认 false（启用 WESP 原生 BLOCK 规则）",
+                       "file_events": "可选 bool 默认 false",
+                       "all_events": "可选 bool 默认 true",
+                       "dedupe_seconds": "可选 0..60 默认 2",
+                       "scan_strength": "可选 fast|balanced|deep|all 默认 deep"},
+            "description": "启动 loader 持有的 WESP 监控 worker（单实例；事件自动归一化并送入内置+合作方规则引擎）",
+        },
+        "stop": {
+            "permission": "driver.write", "params": {},
+            "description": "停止 WESP worker 并等待队列清理（ok=false 表示尚未完成，可重试）",
+        },
+        "events": {
+            "permission": "driver.read",
+            "params": {"limit": "可选 1..1000 默认 100", "drain": "可选 bool 默认 false"},
+            "description": "读取 loader 缓冲的 WESP 事件（seq/received_at/event；drain=true 消费队列）",
+        },
+        "clear_events": {
+            "permission": "driver.write", "params": {"confirm": "必填 true"},
+            "description": "清空 loader 的 WESP 事件缓冲（不影响驱动/WESP 内部队列）",
+        },
+        "metrics": {
+            "permission": "driver.read", "params": {},
+            "description": "WESP 指标、订阅列表、回调错误与策略摘要",
+        },
+    },
+}
+DRIVER_NAMES = ("kernel", "filter", "wfp", "guard", "wesp")
 DRIVER_CATALOG["permissions"] = {
     "read": "driver.read", "write": "driver.write", "events": "events.read",
     "protection": "protection.read / protection.write",
     "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
+    "wesp": "driver.read / driver.write",
 }
 
 
@@ -673,14 +740,20 @@ def _decode_wfp_rule(row: bytes) -> dict[str, Any]:
 class DriverGateway:
     """Common catalog/status/invoke validation and DreamAVKernel actions."""
 
+    WESP_MOCK = False
+
     def __init__(self, backend: Any):
         self.backend = backend
         self._lock = threading.RLock()
         self._service: Any | None = None
+        self._wesp: Any | None = None
 
     def attach_service(self, service: Any) -> None:
         """Attach the owning LoaderService for manager/conflict-aware actions."""
         self._service = service
+        if self._wesp is None:
+            from .wesp_runtime import WespRuntime
+            self._wesp = WespRuntime(service, mock=bool(self.WESP_MOCK))
 
     # --------------------------------------------------------------- catalog
     def catalog(self) -> dict[str, Any]:
@@ -690,10 +763,10 @@ class DriverGateway:
             "drivers": copy.deepcopy(catalog_drivers),
             "permissions": copy.deepcopy(DRIVER_CATALOG["permissions"]),
             "driver_order": list(DRIVER_NAMES),
-            "note": "Partners call drivers only through the loader; the loader "
-                    "owns device handles and single-connection filter/Guard ports. "
-                    "All runtime capabilities are exposed; destructive global "
-                    "operations are guarded against conflicting managed state.",
+            "note": "Partners call drivers only through the loader; the loader owns device "
+                    "handles, single-connection filter/Guard ports and the WESP "
+                    "monitor/worker. All runtime capabilities are exposed; destructive "
+                    "or global operations are guarded against conflicting managed state.",
         }
 
     @staticmethod
@@ -724,7 +797,7 @@ class DriverGateway:
         results: dict[str, Any] = {}
         try:
             with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(4, len(names)),
+                    max_workers=len(names),
                     thread_name_prefix="dreamav-driver-status") as pool:
                 futures = {name: pool.submit(self._driver_status, name) for name in names}
                 for name, future in futures.items():
@@ -778,6 +851,8 @@ class DriverGateway:
                     result = self._wfp_action(action_id, params)
                 elif driver_id == "guard":
                     result = self._guard_action(action_id, params)
+                elif driver_id == "wesp":
+                    result = self._wesp_action(action_id, params)
                 else:  # pragma: no cover - guarded by action_permission
                     raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown driver")
             finally:
@@ -793,7 +868,12 @@ class DriverGateway:
         }
 
     def close(self) -> None:
-        return None
+        wesp = getattr(self, "_wesp", None)
+        if wesp is not None:
+            try:
+                wesp.close()
+            except Exception:  # noqa: BLE001 - shutdown cleanup is best effort
+                pass
 
     def _service_call(self, driver: str, action: str, method: str,
                       *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -820,6 +900,8 @@ class DriverGateway:
             return self._wfp_status()
         if driver == "guard":
             return self._guard_status()
+        if driver == "wesp":
+            return self._wesp_status()
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown driver")
 
     def _backend_result(self, method: str, *args: Any, allow_not_ok: bool = False,
@@ -1072,9 +1154,48 @@ class DriverGateway:
             return self._guard_status()
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown guard action")
 
+    def _wesp_runtime(self) -> Any:
+        if self._wesp is None:
+            raise _err("wesp", "status",
+                       "WESP runtime is not attached to the loader gateway")
+        return self._wesp
+
+    def _wesp_status(self) -> dict[str, Any]:
+        return self._wesp_runtime().driver_status()
+
+    def _wesp_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        runtime = self._wesp_runtime()
+        if action == "status":
+            return runtime.status()
+        if action == "probe":
+            return runtime.probe()
+        if action == "exports":
+            return runtime.exports()
+        if action == "tagging_status":
+            return runtime.tagging_status(params)
+        if action == "rules":
+            return runtime.rules()
+        if action == "native_rules":
+            return runtime.native_rules(params)
+        if action == "rules_evaluate":
+            return runtime.rules_evaluate(params)
+        if action == "start":
+            return runtime.start(params)
+        if action == "stop":
+            return runtime.stop()
+        if action == "events":
+            return runtime.events(params)
+        if action == "clear_events":
+            return runtime.clear_events(params)
+        if action == "metrics":
+            return runtime.metrics()
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown wesp action")
+
 
 class MockDriverGateway(DriverGateway):
     """Deterministic in-memory gateway used when the loader runs with MockBackend."""
+
+    WESP_MOCK = True
 
     def __init__(self, backend: Any):
         super().__init__(backend)

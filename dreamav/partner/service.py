@@ -187,6 +187,8 @@ class LoaderService:
                        f"enforcement:{enforcement}", "dreamav-partner-loader"])
         if builtin_matched:
             labels.append("dreamav-builtin")
+        if str(context.get("source") or "").lower() == "wesp":
+            labels.append("source:wesp")
         subject = dict(context.get("subject") or {})
         obj = dict(context.get("object") or {})
         obj["matched_rules"] = [str(rule.get("id") or "") for rule in matches]
@@ -533,16 +535,28 @@ class LoaderService:
                         disable()
                     except Exception:  # noqa: BLE001
                         pass
-            for manager in (self.drivers, self.file_protect, self.network):
-                try:
-                    manager.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            if hasattr(self.backend, "close"):
-                try:
-                    self.backend.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            managers = (self.drivers, self.file_protect, self.network)
+            backend = self.backend
+        # Release connections outside ``self._lock`` so a WESP monitor reader
+        # thread delivering an event can finish cleanly (it sees _closed and
+        # returns immediately instead of deadlocking with close()).
+        for manager in managers:
+            try:
+                manager.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(backend, "close"):
+            try:
+                backend.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def ingest_wesp_event(self, context: dict[str, Any]) -> None:
+        """Feed a normalized WESP event through built-in + partner rules."""
+        with self._lock:
+            if self._closed:
+                return
+            self._process_context_locked(context, response_cache={})
 
     # ---------------------------------------------------- driver gateway bridge
     def driver_drain_events(self, action: str, limit: int) -> dict[str, Any]:
