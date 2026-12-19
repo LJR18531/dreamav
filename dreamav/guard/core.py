@@ -236,6 +236,12 @@ class Guard:
         self.behavior_rules = bool(cfg.get("behavior_rules", True))
         action = str(cfg.get("behavior_action") or "alert").lower()
         self.behavior_action = action if action in ("alert", "suspend", "terminate") else "alert"
+        # 多阶段场景（System Watcher 式跨源攻击链）默认只告警；protect 模式
+        # 且显式 scenario_action=suspend/terminate 时才对场景命中调用方处置。
+        scenario_action = str(cfg.get("scenario_action") or "alert").lower()
+        self.scenario_action = (
+            scenario_action if scenario_action in ("alert", "suspend", "terminate") else "alert"
+        )
         # 敏感动作（引导区/磁盘/挂载点/账户口令/卷影备份）：默认只告警；
         # 只有 protect 模式且显式 sensitive_action=block 才终止调用进程。
         sensitive = str(cfg.get("sensitive_action") or "alert").lower()
@@ -1766,6 +1772,12 @@ class Guard:
             service=detection.get("service") or "", image=detection.get("image") or "",
             blocked=bool(detection.get("blocked")),
         )
+        remote_ip = str(detection.get("ip") or "").strip()
+        if remote_ip:
+            self._correlator.observe_signal(
+                "lateral", str(detection.get("rule") or "lateral.detected"),
+                remote=remote_ip, detail=str(detection.get("detail") or ""),
+                severity=str(detection.get("verdict") or "high"))
 
     def _block_remote_ip(self, ip: str, ttl: float | None = None) -> dict[str, Any]:
         """临时封禁来源 IP：DreamAVWfp 就绪时走内核 callout，否则回退防火墙。"""
@@ -1902,6 +1914,11 @@ class Guard:
             blocked=bool(detection.get("blocked")),
             block_error=str(detection.get("block_error") or ""),
         )
+        if ip:
+            self._correlator.observe_signal(
+                "bruteforce", str(detection.get("rule") or "bruteforce.detected"),
+                remote=ip, detail=str(detection.get("detail") or ""),
+                severity=str(detection.get("severity") or "high"))
 
     def _unblock_remote_ip(self, ip: str) -> dict[str, Any]:
         """暴破监控器到期解封回调：按存储的 key 走后端（callout/防火墙）解封。"""
@@ -2419,6 +2436,7 @@ class Guard:
             "etw_process": self.etw_process,
             "include_system_processes": self.include_system,
             "behavior": self.behavior_status(),
+            "scenario_action": self.scenario_action,
             "sensitive_action": self.sensitive_action_status(),
             "threat_intel": threat_status,
             "correlation": self._correlator.status(),
@@ -3055,6 +3073,10 @@ class Guard:
                           f"疑似勒索软件批量加密；当前为只告警，未自动处置",
                    rule="ransomware.burst", count=count,
                    window_s=round(self.ransomware_window, 1))
+        self._correlator.observe_signal(
+            "ransomware", "ransomware.burst", path=key,
+            detail=f"短时间内 {count} 个数据文件被改写",
+            severity="critical")
 
     def _file_scan_root(self, path: str) -> str | None:
         if not self.watch_file:
@@ -3094,6 +3116,11 @@ class Guard:
                         rule="ransomware.decoy", change_action=change.action, root=change.root,
                         decoy_state=decoy_state,
                     )
+                    if decoy_state in ("changed", "missing"):
+                        self._correlator.observe_signal(
+                            "ransomware", "ransomware.decoy", path=path,
+                            detail=f"勒索诱饵被触碰：{Path(path).name}（{change.action}）",
+                            severity="critical")
                     return
             if self._handle_protected_change(path, change.action):
                 return
@@ -3871,6 +3898,11 @@ class Guard:
                 detail += f"（{'，'.join(ctx.reasons[:2])}）"
         self._emit("autostart", "observed", target_path or command, verdict,
                    detail=detail, entry=entry, rule=spec.rule_id, severity=severity)
+        if severity in ("high", "critical") and allow is None:
+            self._correlator.observe_signal(
+                "persistence", "autostart", exe=target_path or "",
+                path=target_path or command, detail=f"自启动项{action}：{name}",
+                severity=severity)
         # 可信签名只影响严重度，不跳过引擎：签名文件也可能被滥用/带恶意参数
         if target_path:
             self._submit_scan(target_path, "autostart", {"entry": entry, "rule": spec.rule_id})
@@ -3911,6 +3943,12 @@ class Guard:
             self._emit("service", "observed", image or name, verdict, detail=detail, **extra)
             with self._lock:
                 self._counts["services"] += 1
+            if severity in ("high", "critical") and allow is None:
+                self._correlator.observe_signal(
+                    "persistence", "service", exe=image or "",
+                    path=image or name,
+                    detail=f"新增{kind_text}：{name} → {image or name}",
+                    severity=severity)
             if image and allow is None:
                 self._submit_scan(image, "service", {"service": name, "image": image,
                                                      "command": raw_image})
@@ -3976,6 +4014,12 @@ class Guard:
             self._emit("task", "observed", target or task_name, verdict, detail=detail, **extra)
             with self._lock:
                 self._counts["tasks"] += 1
+            if severity in ("high", "critical") and allow is None:
+                self._correlator.observe_signal(
+                    "persistence", "task", exe=target or "",
+                    path=target or task_name or guid,
+                    detail=f"新增计划任务：{task_name or guid} → {command}",
+                    severity=severity)
             if target and allow is None:
                 self._submit_scan(target, "task", {"task": task_name, "command": command,
                                                    "arguments": arguments})
@@ -4058,6 +4102,10 @@ class Guard:
             self._emit("process", "observed", exe, command_rule.severity,
                        detail=detail, pid=pid, name=name, rule=command_rule.id,
                        command=str(cmdline or "")[:600], smart=extra_smart)
+            self._correlator.observe_signal(
+                "command", command_rule.id, pid=pid, exe=exe, name=name,
+                detail=f"{command_rule.label}：{str(cmdline or '')[:300]}",
+                severity=command_rule.severity)
             if command_rule.id in SENSITIVE_ACTION_RULES:
                 with self._lock:
                     self._counts["sensitive_events"] += 1
@@ -4301,17 +4349,34 @@ class Guard:
         self._proc_name_cache[key] = (now, name)
         return name
 
+    def observe_external_signal(self, channel: str, signal: str, **payload: Any) -> bool:
+        """供 AMSI、WESP 等外部安全源把遥测喂入主动防御场景关联引擎。"""
+        if self._stop.is_set():
+            return False
+        try:
+            return self._correlator.observe_signal(channel, signal, **payload)
+        except Exception as exc:  # noqa: BLE001 - 外部遥测不能中断监控
+            self._note_error("场景信号", f"{type(exc).__name__}: {exc}")
+            return False
+
     def _on_correlation(self, hit: CorrelationHit) -> None:
-        """复合行为判定：先审计，再按显式策略决定是否处置调用方。"""
+        """复合行为/多阶段场景判定：先审计，再按显式策略决定是否处置调用方。"""
         if self._stop.is_set():
             return
         with self._lock:
             self._counts["correlation_events"] += 1
+        if not hit.rule_id.startswith("scenario."):
+            # 关联命中（LSASS 访问、注入链等）继续作为场景引擎的输入信号。
+            self._correlator.observe_signal(
+                "correlation", hit.rule_id, pid=hit.caller_pid,
+                exe=hit.caller_path, name=hit.caller_name,
+                create_time=hit.caller_create_time,
+                detail=f"{hit.label}：{hit.detail}", severity=hit.severity)
         self._emit(
             "threat", "detected", "", hit.severity, score=hit.score,
             detail=hit.detail, pid=hit.caller_pid, target_pid=hit.target_pid,
             technique=hit.technique, correlation=hit.rule_id,
-            source="correlator", steps=list(hit.steps),
+            source=hit.source or "correlator", steps=list(hit.steps),
             calling_process=hit.caller_name, target_process=hit.target_name,
             calling_create_time=hit.caller_create_time,
             target_create_time=hit.target_create_time,
@@ -4342,14 +4407,23 @@ class Guard:
             return False
 
     def _maybe_r0_block(self, hit: CorrelationHit) -> None:
-        """高置信判定 + 不可信调用方 → 交给 R0 阻止后续启动（与处置开关无关）。"""
+        """高置信判定 + 不可信调用方 → 交给 R0 阻止后续启动（与处置开关无关）。
+
+        进程已退出时仍可按场景证据携带的 ``caller_path`` 拉黑映像，阻止攻击者
+        再次启动同一恶意载荷。
+        """
         if (not self.r0_block or self._r0_client is None
-                or hit.severity not in ("critical", "high")
-                or not hit.caller_pid or hit.caller_pid <= 4 or psutil is None):
+                or hit.severity not in ("critical", "high")):
             return
-        try:
-            exe = psutil.Process(int(hit.caller_pid)).exe()
-        except Exception:  # noqa: BLE001 - 进程已退出
+        exe = str(hit.caller_path or "").strip()
+        if not exe:
+            if not hit.caller_pid or hit.caller_pid <= 4 or psutil is None:
+                return
+            try:
+                exe = psutil.Process(int(hit.caller_pid)).exe()
+            except Exception:  # noqa: BLE001 - 进程已退出
+                return
+        if not exe:
             return
         if self._allow_target(exe):
             return
@@ -4364,7 +4438,9 @@ class Guard:
         下的调用方一刀切放行：把样本复制进系统目录不会因此获得信任；系统目录
         内未通过 catalog/嵌入式签名校验、或改名伪装的可执行文件按不可信处置。
         """
-        if (self.mode != "protect" or self.behavior_action not in ("suspend", "terminate")
+        action = (self.scenario_action if hit.rule_id.startswith("scenario.")
+                  else self.behavior_action)
+        if (self.mode != "protect" or action not in ("suspend", "terminate")
                 or not hit.caller_pid or hit.caller_pid <= 4 or psutil is None):
             return
         try:
@@ -4392,7 +4468,7 @@ class Guard:
         if hit.rule_id == "corr.injection_chain" and not self._correlation_identity_matches(hit):
             return
         try:
-            if self.behavior_action == "suspend":
+            if action == "suspend":
                 process.suspend()
                 verb = "suspended"
             else:
@@ -4636,6 +4712,10 @@ class Guard:
                 command=str(cmdline or "")[:600],
                 trusted=bool(trusted),
             )
+            self._correlator.observe_signal(
+                "behavior", hit.id, pid=pid, exe=exe, name=name,
+                detail=f"{parent_name or '未知父进程'} → {name or Path(exe).name}：{hit.label}",
+                severity=hit.severity)
             if (acted or trusted is not None or self.mode != "protect"
                     or self.behavior_action not in ("suspend", "terminate")
                     or not pid or psutil is None):
@@ -4786,6 +4866,12 @@ class Guard:
                            detail=f"扫描失败：{result.error or '未知错误'}",
                            sha256=result.sha256, **event_extra)
                 return
+            if result.verdict is Verdict.MALICIOUS:
+                self._correlator.observe_signal(
+                    "file", "malicious",
+                    exe=path if kind == "process" else "", path=path,
+                    detail=f"{kind} 扫描判恶意：{'; '.join(str(x) for x in result.reasons[:2])}",
+                    severity="critical")
             if result.verdict is Verdict.CLEAN:
                 if kind == "process":
                     self._emit(event_kind, "observed", path, result.verdict.value,

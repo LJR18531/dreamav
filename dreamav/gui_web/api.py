@@ -1340,6 +1340,19 @@ class WebApi:
             action_hint=event.get("action_hint"),
             rule_label=label,
         )
+        observe = getattr(guard, "observe_external_signal", None)
+        rule_id = str(event.get("rule") or "")
+        if callable(observe) and rule_id.startswith("wesp."):
+            try:
+                observe(
+                    "wesp", rule_id, pid=int(event.get("pid") or 0),
+                    exe=image, name=str(event.get("image_name") or ""),
+                    path=path,
+                    detail=f"{label}：{command_line[:240]}" if command_line else label,
+                    severity=severity,
+                )
+            except Exception:  # noqa: BLE001
+                log.debug("WESP 信号接入主动防御场景失败", exc_info=True)
 
     def _on_wesp_event(self, guard: Any, event: dict[str, Any]) -> None:
         if guard is None or not guard.running:
@@ -2629,6 +2642,12 @@ class WebApi:
                     "process", "amsi_blocked", name, "malicious", score,
                     f"AMSI 脚本检测阻断{cached}：{reason}",
                     backend="amsi", severity="high", rule="amsi.script_behavior")
+                observe = getattr(guard, "observe_external_signal", None)
+                if callable(observe):
+                    observe(
+                        "amsi", "detected", name=name, path=name,
+                        detail=f"AMSI 脚本检测阻断{cached}：{reason}",
+                        severity="critical")
             elif status == 2:
                 guard.record_external_event(
                     "process", "amsi_error", name, "error", score,

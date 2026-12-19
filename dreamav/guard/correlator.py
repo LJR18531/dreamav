@@ -37,6 +37,260 @@ _SELF_JIT_IMAGES = {
     "java.exe", "javaw.exe", "node.exe", "dotnet.exe", "devenv.exe", "code.exe",
 }
 
+# ---------------------------------------------------------------------------
+# 跨源多阶段场景规则（Kaspersky System Watcher 式行为链）
+#
+# Guard 把命令规则、父子链、勒索诱饵/批量改写、持久化写入、文件扫描、暴破、
+# 横向移动和 ETW-TI 关联命中统一归一化为 ``channel:signal``。这里在短时间窗
+# 内按阶段聚合；只有同一场景的全部阶段都出现才升级为复合判定。多数规则用
+# global 作用域（跨进程），横向移动按来源 IP 聚合；状态有上限并按窗口过期。
+# ---------------------------------------------------------------------------
+_RECOVERY_OR_DESTRUCTIVE = frozenset({
+    "command:cmd.vssadmin_shadow_delete",
+    "command:cmd.vssadmin_shadowstorage_shrink",
+    "command:cmd.wbadmin_delete",
+    "command:cmd.wbadmin_delete_backup",
+    "command:cmd.wmic_shadowcopy_delete",
+    "command:cmd.ps_shadowcopy_delete",
+    "command:cmd.recovery_disable",
+    "command:cmd.reagentc_disable",
+    "command:cmd.computerrestore_disable",
+    "command:cmd.bcdedit_modify",
+    "command:cmd.bootsect_write",
+    "command:cmd.raw_disk_write",
+    "command:cmd.diskpart_script",
+    "command:cmd.disk_wipe_powershell",
+    "command:cmd.format_drive",
+    "command:cmd.physicaldrive_open",
+    "command:cmd.fsutil_setzerodata",
+    "command:cmd.fsutil_usn_delete",
+    "command:cmd.cipher_wipe",
+    "command:cmd.mountvol_delete",
+    "command:cmd.volume_dismount",
+    "command:cmd.bitlocker_protector_delete",
+    "command:cmd.bitlocker_disable",
+    # R0 WESP 直接观察到恢复/安全组件篡改与备份相关高信号。
+    "wesp:wesp.process.recovery_or_defender_tamper",
+})
+_RANSOMWARE_EVIDENCE = frozenset({
+    "ransomware:ransomware.burst",
+    "ransomware:ransomware.decoy",
+})
+_CREDENTIAL_ACCESS = frozenset({
+    "correlation:corr.lsass_access",
+    "command:cmd.lsass_dump",
+    "command:cmd.credential_hive_dump",
+    "wesp:wesp.handle.lsass_dangerous_access",
+    "wesp:wesp.reg.hive_save",
+})
+_CREDENTIAL_COLLECTION = frozenset({
+    "command:cmd.lsass_dump",
+    "command:cmd.credential_hive_dump",
+    "command:cmd.ntlm_dump",
+    "command:cmd.wlan_key_export",
+    "wesp:wesp.handle.lsass_dangerous_access",
+    "wesp:wesp.file.sensitive_credential_access",
+    "wesp:wesp.fs.credential_store_query",
+    "wesp:wesp.reg.credential_hive_access",
+    "wesp:wesp.reg.hive_save",
+})
+_DEFENSE_SABOTAGE = frozenset({
+    "command:cmd.defender_disable",
+    "command:cmd.defender_exclusion",
+    "command:cmd.defender_reg_tamper",
+    "command:cmd.defender_reg_delete",
+    "command:cmd.security_service_stop",
+    "command:cmd.security_service_disable",
+    "command:cmd.firewall_off",
+    "command:cmd.firewall_policy_disable",
+    "command:cmd.eventlog_disable",
+    "command:cmd.wevtutil_clear",
+    "command:cmd.auditpol_clear",
+    "command:cmd.forensic_clean",
+    "command:cmd.amsi_bypass",
+    "command:cmd.etw_patch",
+    "command:cmd.uac_disable",
+    "command:cmd.uac_bypass_registry",
+    "command:cmd.dism_disable_defender",
+    "command:cmd.mpcmdrun_remove_defs",
+    "command:cmd.security_center_exclusion",
+    "command:cmd.wuauserv_disable",
+    "wesp:wesp.process.recovery_or_defender_tamper",
+    "wesp:wesp.reg.security_tamper",
+    "wesp:wesp.process.terminate_security_process",
+})
+_PERSISTENCE_SIGNALS = frozenset({
+    "command:cmd.schtasks_create",
+    "command:cmd.schtasks_logon",
+    "command:cmd.schtasks_security_task",
+    "command:cmd.schtasks_temp_xml",
+    "command:cmd.ps_register_scheduled_task",
+    "command:cmd.sc_create_temp",
+    "command:cmd.remote_service_create",
+    "command:cmd.ps_new_service",
+    "command:cmd.reg_run_add",
+    "command:cmd.winlogon_persist",
+    "command:cmd.appinit_persist",
+    "command:cmd.ifeo_debugger",
+    "command:cmd.com_clsid_hijack",
+    "command:cmd.wmi_subscription",
+    "command:cmd.ps_startup_write",
+    "persistence:autostart",
+    "persistence:service",
+    "persistence:task",
+    "wesp:wesp.reg.persistence_write",
+    "wesp:wesp.reg.service_imagepath",
+    "wesp:wesp.reg.ifeo_hijack",
+    "wesp:wesp.file.startup_drop",
+})
+_DOWNLOAD_COMMANDS = frozenset({
+    "command:cmd.powershell_download",
+    "command:cmd.certutil_urlcache",
+    "command:cmd.bitsadmin_transfer",
+    "command:cmd.curl_download",
+    "command:cmd.curl_pipe_shell",
+    "command:cmd.curl_temp",
+    "command:cmd.mshta_remote",
+    "command:cmd.regsvr32_remote",
+    "command:cmd.installutil_remote",
+    "command:cmd.msiexec_remote",
+    "command:cmd.remote_script",
+    "command:cmd.ftp_script",
+    "command:cmd.powershell_temp_file",
+    "command:cmd.wmic_xsl",
+})
+_PAYLOAD_EVIDENCE = frozenset({
+    "file:malicious",
+    "behavior:behavior.office_shell",
+    "behavior:behavior.browser_shell",
+    "behavior:behavior.archive_shell",
+    "behavior:behavior.script_host_shell",
+    "behavior:behavior.system_host_shell",
+    "behavior:behavior.lsass_shell",
+    "behavior:behavior.winlogon_shell",
+    "behavior:behavior.reader_shell",
+    "behavior:behavior.installer_shell",
+    "behavior:behavior.userdir_child",
+}) | _DOWNLOAD_COMMANDS
+_EXECUTION_EVIDENCE = frozenset({
+    "file:malicious",
+    "behavior:behavior.office_shell",
+    "behavior:behavior.browser_shell",
+    "behavior:behavior.archive_shell",
+    "behavior:behavior.script_host_shell",
+    "behavior:behavior.system_host_shell",
+    "behavior:behavior.lsass_shell",
+    "behavior:behavior.winlogon_shell",
+    "behavior:behavior.reader_shell",
+    "behavior:behavior.installer_shell",
+    "behavior:behavior.userdir_child",
+    "wesp:wesp.process.powershell_download",
+    "wesp:wesp.process.lolbin_download_execute",
+    "wesp:wesp.process.encoded_powershell",
+    "wesp:wesp.thread.remote_create",
+    "wesp:wesp.thread.start_user_writable_image",
+})
+_HIGH_RISK_BEHAVIOR = frozenset({
+    "behavior:behavior.office_shell",
+    "behavior:behavior.browser_shell",
+    "behavior:behavior.archive_shell",
+    "behavior:behavior.script_host_shell",
+    "behavior:behavior.system_host_shell",
+    "behavior:behavior.lsass_shell",
+    "behavior:behavior.winlogon_shell",
+    "behavior:behavior.reader_shell",
+    "behavior:behavior.userdir_child",
+})
+_SCRIPT_DETECTION_EVIDENCE = frozenset({
+    "amsi:detected",
+    "file:malicious",
+    "wesp:wesp.file.startup_drop",
+    "wesp:wesp.file.double_extension",
+})
+_BRUTEFORCE_SIGNALS = frozenset({"bruteforce:bruteforce.detected"})
+_LATERAL_SIGNALS = frozenset({
+    "lateral:lateral.remote_service_install",
+    "lateral:lateral.remote_task_create",
+    "lateral:lateral.admin_share_access",
+    "lateral:lateral.service_userdir",
+})
+
+
+@dataclass(frozen=True)
+class ScenarioRule:
+    """跨源多阶段规则：每个 stage 是信号集合，全部阶段在 window 内命中才触发。"""
+
+    rule_id: str
+    label: str
+    severity: str
+    score: float
+    technique: str
+    stages: tuple[frozenset[str], ...]
+    window: float = 90.0
+    scope: str = "global"  # global | ip | path
+    distinct: bool = False
+    description: str = ""
+
+
+SCENARIO_RULES: tuple[ScenarioRule, ...] = (
+    ScenarioRule(
+        "scenario.ransomware_chain",
+        "勒索软件攻击链（破坏恢复/备份 + 批量改写或诱饵触发）",
+        "critical", 98.0, "T1486",
+        (_RECOVERY_OR_DESTRUCTIVE, _RANSOMWARE_EVIDENCE),
+        window=180.0,
+        description="先破坏卷影/备份/恢复环境，随后出现大量数据文件改写或勒索诱饵异常",
+    ),
+    ScenarioRule(
+        "scenario.credential_theft_chain",
+        "凭据窃取攻击链（LSASS/凭据转储 + 凭据存储收集）",
+        "critical", 97.0, "T1003",
+        (_CREDENTIAL_ACCESS, _CREDENTIAL_COLLECTION),
+        window=120.0, distinct=True,
+        description="出现 LSASS 访问/转储与其他本地凭据收集行为",
+    ),
+    ScenarioRule(
+        "scenario.defense_evasion_chain",
+        "防御规避攻击链（连续关闭/清空安全防护）",
+        "critical", 95.0, "T1562",
+        (_DEFENSE_SABOTAGE, _DEFENSE_SABOTAGE),
+        window=90.0, distinct=True,
+        description="短时间内出现两种不同的关闭 Defender/防火墙/日志/AMSI 等行为",
+    ),
+    ScenarioRule(
+        "scenario.persistence_payload_chain",
+        "持久化投放攻击链（自启动/服务/计划任务 + 高危载荷）",
+        "high", 90.0, "T1547",
+        (_PERSISTENCE_SIGNALS, _PAYLOAD_EVIDENCE),
+        window=180.0,
+        description="注册自启动/服务/计划任务前后，又出现恶意文件、可疑父子链或下载执行命令",
+    ),
+    ScenarioRule(
+        "scenario.download_execution_chain",
+        "下载执行攻击链（远程下载命令 + 恶意落地/高危执行）",
+        "high", 92.0, "T1204",
+        (_DOWNLOAD_COMMANDS, _EXECUTION_EVIDENCE),
+        window=300.0,
+        description="LOLBin/PowerShell 等执行下载命令后，短时间内出现恶意文件或漏洞利用链",
+    ),
+    ScenarioRule(
+        "scenario.lateral_movement_chain",
+        "横向移动攻击链（同源 IP 暴破后出现远程服务/任务/共享操作）",
+        "critical", 96.0, "T1021",
+        (_BRUTEFORCE_SIGNALS, _LATERAL_SIGNALS),
+        window=1800.0, scope="ip",
+        description="同一来源 IP 在暴力破解后被观察到远程服务安装、计划任务或管理共享访问",
+    ),
+    ScenarioRule(
+        "scenario.exploit_execution_chain",
+        "漏洞利用执行链（高危父子链 + AMSI/恶意文件/脚本落地）",
+        "critical", 94.0, "T1204",
+        (_HIGH_RISK_BEHAVIOR, _SCRIPT_DETECTION_EVIDENCE),
+        window=120.0,
+        description="Office/浏览器/阅读器/脚本宿主等异常拉起子进程后，又出现 AMSI 恶意脚本或恶意文件",
+    ),
+)
+
 
 def _stage(operation: str) -> str:
     text = str(operation or "")
@@ -77,6 +331,8 @@ class CorrelationHit:
     steps: tuple[str, ...] = field(default_factory=tuple)
     caller_create_time: str = ""
     target_create_time: str = ""
+    caller_path: str = ""
+    source: str = "correlator"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +343,7 @@ class CorrelationHit:
             "caller_name": self.caller_name, "target_name": self.target_name,
             "steps": list(self.steps), "caller_create_time": self.caller_create_time,
             "target_create_time": self.target_create_time,
+            "caller_path": self.caller_path, "source": self.source,
         }
 
 
@@ -101,6 +358,7 @@ class BehaviorCorrelator:
     MAX_TI_SESSIONS = 4096
     MAX_PROCESSES = 2048
     MAX_DEDUPE = 4096
+    MAX_SCENARIO_STATES = 4096
 
     def __init__(
         self,
@@ -111,6 +369,7 @@ class BehaviorCorrelator:
         process_window: float = 30.0,
         lineage_window: float = 10.0,
         dedupe_window: float = 120.0,
+        scenario_dedupe_window: float = 180.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._on_detection = on_detection
@@ -119,13 +378,19 @@ class BehaviorCorrelator:
         self._process_window = max(5.0, float(process_window))
         self._lineage_window = max(2.0, float(lineage_window))
         self._dedupe_window = max(10.0, float(dedupe_window))
+        self._scenario_dedupe_window = max(30.0, float(scenario_dedupe_window))
         self._clock = clock
         self._ti: dict[tuple[int, str, int, str], dict[str, Any]] = {}
         self._processes: dict[int, dict[str, Any]] = {}
         self._lineage: dict[int, dict[str, Any]] = {}
         self._dedupe: dict[tuple[str, int, str, int, str], float] = {}
+        self._scenarios: dict[tuple[str, str], dict[str, Any]] = {}
+        self._scenario_last: dict[tuple[str, str], float] = {}
+        self._scenario_counts: dict[str, int] = {}
         self.detections = 0
         self.suppressed = 0
+        self.scenario_detections = 0
+        self.scenario_suppressed = 0
         self._lock = threading.RLock()
 
     def observe_ti(self, hit: dict[str, Any]) -> bool:
@@ -144,6 +409,21 @@ class BehaviorCorrelator:
         with self._lock:
             self._observe_process(pid, name, exe, cmdline, command_rule_id,
                                   command_label, command_severity)
+
+    def observe_signal(self, channel: str, signal: str, *,
+                       pid: int = 0, exe: str = "", name: str = "",
+                       path: str = "", remote: str = "", detail: str = "",
+                       severity: str = "", create_time: str = "") -> bool:
+        """喂入一条任意来源的归一化安全信号；返回是否产生了场景复合判定。"""
+        with self._lock:
+            return self._observe_signal(channel, signal, {
+                "pid": int(pid or 0), "exe": str(exe or "")[:520],
+                "name": str(name or "")[:120], "path": str(path or "")[:520],
+                "remote": str(remote or "").strip()[:120],
+                "detail": str(detail or "")[:420],
+                "severity": str(severity or "").lower()[:20],
+                "create_time": str(create_time or "")[:80],
+            })
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -179,6 +459,21 @@ class BehaviorCorrelator:
                 key: stamp for key, stamp in self._dedupe.items()
                 if now - stamp <= self._dedupe_window
             }
+        if len(self._scenario_last) > self.MAX_DEDUPE:
+            self._scenario_last = {
+                key: stamp for key, stamp in self._scenario_last.items()
+                if now - stamp <= self._scenario_dedupe_window
+            }
+        if len(self._scenarios) > self.MAX_SCENARIO_STATES:
+            max_window = max((rule.window for rule in SCENARIO_RULES), default=180.0)
+            kept = {
+                key: state for key, state in self._scenarios.items()
+                if now - float(state.get("last") or 0.0) <= max_window
+            }
+            if len(kept) > self.MAX_SCENARIO_STATES:
+                ordered = sorted(kept.items(), key=lambda item: float(item[1].get("last") or 0.0))
+                kept = dict(ordered[-self.MAX_SCENARIO_STATES // 2:])
+            self._scenarios = kept
 
     def _emit(self, hit: CorrelationHit, now: float) -> bool:
         key = (hit.rule_id, hit.caller_pid, hit.caller_create_time,
@@ -336,6 +631,116 @@ class BehaviorCorrelator:
             int(pid), 0, child, parent, (str(lineage.get("rule_id")), command_rule_id),
         ), now)
 
+    # ------------------------------------------------------------ 场景关联
+    @staticmethod
+    def _scenario_scope(rule: ScenarioRule, payload: dict[str, Any]) -> str:
+        if rule.scope == "ip":
+            return str(payload.get("remote") or "").strip().lower() or "*"
+        if rule.scope == "path":
+            return str(payload.get("path") or "").strip().lower() or "*"
+        return "*"
+
+    @staticmethod
+    def _scenario_actor(payloads: list[dict[str, Any]]) -> dict[str, Any]:
+        # 优先取最近一条带进程身份（PID/映像）的证据作为可处置调用方；
+        # 文件路径/诱饵证据没有 PID，不能拿来当“进程调用方”。
+        for payload in reversed(payloads):
+            if payload.get("exe") or payload.get("pid"):
+                return payload
+        return payloads[0] if payloads else {}
+
+    def _build_scenario_hit(self, rule: ScenarioRule, matched: list[dict[str, Any]],
+                            scope: str) -> CorrelationHit:
+        payloads = [slot.get("payload") or {} for slot in matched]
+        actor = self._scenario_actor(payloads)
+        target: dict[str, Any] = {}
+        for payload in payloads:
+            if payload is actor:
+                continue
+            if payload.get("name") or payload.get("path") or payload.get("remote"):
+                target = payload
+                break
+        caller_pid = int(actor.get("pid") or 0)
+        caller_path = str(actor.get("exe") or "")
+        caller_name = (str(actor.get("name") or "")
+                       or _base_name(caller_path)
+                       or str(actor.get("remote") or ""))
+        target_name = str(target.get("name") or target.get("path")
+                          or target.get("remote") or "")
+        parts: list[str] = []
+        for slot in matched:
+            payload = slot.get("payload") or {}
+            text = str(payload.get("detail") or "").strip()
+            if not text:
+                text = str(payload.get("name") or payload.get("path")
+                           or payload.get("remote") or slot.get("sid") or "")
+            if text and text not in parts:
+                parts.append(text)
+        detail = f"{rule.label}：" + " → ".join(parts)
+        if rule.scope == "ip" and scope and scope != "*":
+            detail += f"（来源 IP {scope}）"
+        if rule.description:
+            detail += f"（{rule.description}）"
+        if len(detail) > 900:
+            detail = detail[:897] + "…"
+        steps = tuple(str(slot.get("sid") or "") for slot in matched)
+        return CorrelationHit(
+            rule.rule_id, rule.label, rule.severity, rule.score, rule.technique,
+            detail, caller_pid, 0, caller_name, target_name, steps,
+            str(actor.get("create_time") or ""), "", caller_path, "scenarios",
+        )
+
+    def _observe_signal(self, channel: str, signal: str,
+                        payload: dict[str, Any]) -> bool:
+        channel = str(channel or "").strip().lower()
+        signal = str(signal or "").strip()
+        if not channel or not signal:
+            return False
+        sid = f"{channel}:{signal}"
+        now = self._clock()
+        self._prune(now)
+        emitted = False
+        for rule in SCENARIO_RULES:
+            if not any(sid in stage for stage in rule.stages):
+                continue
+            scope_key = self._scenario_scope(rule, payload)
+            key = (rule.rule_id, scope_key)
+            state = self._scenarios.get(key)
+            if state is None:
+                state = {"slots": [None] * len(rule.stages), "last": now}
+                self._scenarios[key] = state
+            slots: list[dict[str, Any] | None] = state["slots"]
+            for index, slot in enumerate(slots):
+                if slot is not None and now - float(slot.get("ts") or 0.0) > rule.window:
+                    slots[index] = None
+            state["last"] = now
+            if rule.distinct and any(
+                    slot is not None and slot.get("sid") == sid for slot in slots):
+                continue
+            placed = False
+            for index, stage in enumerate(rule.stages):
+                if slots[index] is None and sid in stage:
+                    slots[index] = {"sid": sid, "ts": now, "payload": payload}
+                    placed = True
+                    break
+            if not placed or not all(slots):
+                continue
+            matched = [slot for slot in slots if slot is not None]
+            self._scenarios.pop(key, None)
+            last = self._scenario_last.get(key)
+            if last is not None and now - last < self._scenario_dedupe_window:
+                self.scenario_suppressed += 1
+                continue
+            self._scenario_last[key] = now
+            hit = self._build_scenario_hit(rule, matched, scope_key)
+            self.scenario_detections += 1
+            self.detections += 1
+            self._scenario_counts[rule.rule_id] = (
+                self._scenario_counts.get(rule.rule_id, 0) + 1)
+            self._on_detection(hit)
+            emitted = True
+        return emitted
+
     # ------------------------------------------------------------ 状态
     def _status(self) -> dict[str, Any]:
         now = self._clock()
@@ -347,4 +752,9 @@ class BehaviorCorrelator:
             "ti_sessions": len(self._ti),
             "tracked_processes": len(self._processes),
             "lineage": len(self._lineage),
+            "scenario_rules": len(SCENARIO_RULES),
+            "scenario_detections": self.scenario_detections,
+            "scenario_suppressed": self.scenario_suppressed,
+            "scenario_states": len(self._scenarios),
+            "scenario_hits": dict(self._scenario_counts),
         }
