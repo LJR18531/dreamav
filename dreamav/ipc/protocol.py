@@ -97,6 +97,8 @@ PERMISSIONS = (
     "protection.write",
     "ppl.read",
     "ppl.write",
+    "driver.read",
+    "driver.write",
     "file_protect.read",
     "file_protect.write",
     "network.read",

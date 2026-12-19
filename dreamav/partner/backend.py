@@ -99,6 +99,7 @@ class MockBackend:
         self.fail_ppl = False
         self.max_ppl_processes = 16
         self.ppl_entries: dict[int, dict[str, Any]] = {}
+        self.mock_thread_events: list[dict[str, Any]] = []
         self.available = True
         self.info_calls = 0
 
@@ -328,6 +329,76 @@ class MockBackend:
             result = self._mock_ppl_result(pid, applied=tracked, tracked=tracked)
             result["already_present"] = tracked
             return result
+
+    # -- direct DreamAVKernel introspection/scanning actions (DriverGateway) --
+    def kernel_driver_policy(self) -> dict[str, Any]:
+        return {"ok": True, "backend": "mock", "enabled": True, "block_count": 0,
+                "allow_count": 0, "blocked_loads": 0, "max_rules": 64,
+                "hash_count": 0, "hash_blocked": 0, "max_hashes": 1024}
+
+    def kernel_memory_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        return {"ok": True, "backend": "mock", "available": True, "scanner_version": 1,
+                "max_regions": 8192, "max_read_bytes": 65536,
+                "scanned_processes": 0, "total_findings": 0, "denied_processes": 0,
+                "last_scan_status": 0, "last_scan_process_id": 0,
+                "last_scan_regions": 0, "last_scan_findings": 0,
+                "last_scan_elapsed_ms": 0}
+
+    def kernel_scan_memory(self, process_id: int, *, deep: bool = False,
+                           include_mapped: bool = False, max_regions: int = 8192,
+                           max_findings: int = 16) -> dict[str, Any]:
+        pid = int(process_id)
+        if not self.available:
+            return {"ok": False, "backend": "mock", "process_id": pid,
+                    "error": "mock backend unavailable"}
+        return {"ok": True, "backend": "mock", "process_id": pid, "create_time": 0,
+                "scanned_regions": 0, "suspicious_regions": 0, "findings": [],
+                "flags": 0, "truncated": False, "denied": False, "partial": False,
+                "private_executable_regions": 0, "read_failures": 0,
+                "last_base_address": 0, "last_region_size": 0, "commit_regions": 0,
+                "private_regions": 0, "executable_regions": 0, "ntstatus": 0,
+                "deep": bool(deep), "include_mapped": bool(include_mapped),
+                "max_regions": int(max_regions), "max_findings": int(max_findings),
+                "error": ""}
+
+    def kernel_image_audit_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        return {"ok": True, "backend": "mock", "callback_registered": True,
+                "callback_status": 0, "queued_events": 0, "dropped_events": 0,
+                "max_events": 64}
+
+    def kernel_thread_audit_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        return {"ok": True, "backend": "mock", "callback_registered": True,
+                "callback_status": 0, "queued_events": len(self.mock_thread_events),
+                "dropped_events": 0, "max_events": 64}
+
+    def kernel_thread_events(self, limit: int = 256) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "events": [], "count": 0,
+                    "error": "mock backend unavailable"}
+        count = max(0, min(int(limit), 64))
+        with self._lock:
+            events = self.mock_thread_events[:count]
+            del self.mock_thread_events[:len(events)]
+        return {"ok": True, "backend": "mock", "events": events,
+                "count": len(events), "error": ""}
+
+    def kernel_self_protection_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        active = bool(self.self_protection)
+        return {"ok": True, "backend": "mock", "active": active, "process_id": 0,
+                "self_protected": active, "protection_mode": 1 if active else 0,
+                "protection_enabled": active, "control_locked": active,
+                "unload_locked": active, "control_rejected": 0, "enable_rejected": 0,
+                "handle_access_reduced": 0, "callback_status": 0,
+                "protected_processes": len(self.protected_pids), "ntstatus": 0,
+                "error": ""}
 
 
 class R0Backend:
@@ -580,3 +651,45 @@ class R0Backend:
             return {"available": False, "enabled": False, "backend": "r0",
                     "protected_processes": 0, "max_protected_processes": 64,
                     "error": str(exc)}
+
+    # -- direct DreamAVKernel introspection/scanning actions (DriverGateway) --
+    def _kernel_result(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            result = self._call(method, *args, **kwargs)
+            if isinstance(result, dict):
+                payload = {"ok": True, "backend": "r0", **result}
+            elif isinstance(result, list):
+                payload = {"ok": True, "backend": "r0", "events": result,
+                           "count": len(result), "error": ""}
+            else:
+                payload = {"ok": True, "backend": "r0", "value": result, "error": ""}
+            payload.setdefault("error", "")
+            return payload
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "error": str(exc)}
+
+    def kernel_driver_policy(self) -> dict[str, Any]:
+        return self._kernel_result("driver_policy")
+
+    def kernel_memory_status(self) -> dict[str, Any]:
+        return self._kernel_result("memory_status")
+
+    def kernel_scan_memory(self, process_id: int, *, deep: bool = False,
+                           include_mapped: bool = False, max_regions: int = 8192,
+                           max_findings: int = 16) -> dict[str, Any]:
+        return self._kernel_result("scan_process_memory", int(process_id),
+                                   deep=bool(deep), include_mapped=bool(include_mapped),
+                                   max_regions=int(max_regions),
+                                   max_findings=int(max_findings))
+
+    def kernel_image_audit_status(self) -> dict[str, Any]:
+        return self._kernel_result("image_audit_status")
+
+    def kernel_thread_audit_status(self) -> dict[str, Any]:
+        return self._kernel_result("thread_audit_status")
+
+    def kernel_thread_events(self, limit: int = 256) -> dict[str, Any]:
+        return self._kernel_result("drain_thread_events", int(limit))
+
+    def kernel_self_protection_status(self) -> dict[str, Any]:
+        return self._kernel_result("kernel_self_protection_status")

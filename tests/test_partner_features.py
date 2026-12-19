@@ -26,6 +26,7 @@ ALL_FEATURE_PERMISSIONS = [
     "system.read", "events.read", "events.publish", "rules.read", "rules.simulate",
     "rules.write", "response.request", "protection.read", "protection.write",
     "ppl.read", "ppl.write",
+    "driver.read", "driver.write",
     "file_protect.read", "file_protect.write", "network.read", "network.write",
 ]
 
@@ -651,6 +652,7 @@ def test_network_permissions_and_degraded_apply(tmp_path):
 
 def test_capabilities_permissions_and_default_least_privilege(tmp_path):
     for permission in ("protection.read", "protection.write", "ppl.read", "ppl.write",
+                       "driver.read", "driver.write",
                        "file_protect.read", "file_protect.write", "network.read",
                        "network.write"):
         assert permission in p.PERMISSIONS
@@ -659,13 +661,17 @@ def test_capabilities_permissions_and_default_least_privilege(tmp_path):
     caps = service.handle_request(peer_a, "system.capabilities", {})
     for method in ("rules.builtins", "protection.protect_process",
                    "protection.ppl_status", "protection.set_ppl",
-                   "protection.clear_ppl",
+                   "protection.clear_ppl", "drivers.catalog", "drivers.status",
+                   "drivers.invoke",
                    "file_protect.add_path", "network.set_policy", "network.clear"):
         assert method in caps["methods"]
     assert caps["builtin_rules"]["count"] == len(builtin_rules_mod.builtin_rules())
     assert caps["features"]["builtin_plus_custom_rules"] is True
     assert caps["features"]["ppl_like_protection"] is True
+    assert caps["features"]["all_drivers_callable"] is True
+    assert caps["features"]["drivers"] == ["kernel", "filter", "wfp", "guard"]
     assert "ppl_like" in caps["conflict_policy"]
+    assert "drivers" in caps["conflict_policy"]
     assert caps["conflict_policy"]["rule_id_namespace"].startswith("builtin.")
     # Default permissions (peers.json without permissions) stay conservative.
     from dreamav.partner.config import DEFAULT_PERMISSIONS
@@ -675,8 +681,9 @@ def test_capabilities_permissions_and_default_least_privilege(tmp_path):
     default_peer = PeerRegistry(default_cfg).get("partner.default")
     assert default_peer is not None
     assert default_peer.permissions == frozenset(DEFAULT_PERMISSIONS)
-    for permission in ("protection.write", "ppl.read", "ppl.write", "file_protect.write",
-                       "network.write", "rules.write", "response.request"):
+    for permission in ("protection.write", "ppl.read", "ppl.write", "driver.read",
+                       "driver.write", "file_protect.write", "network.write",
+                       "rules.write", "response.request"):
         assert permission not in default_peer.permissions
 
 

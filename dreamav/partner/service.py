@@ -16,6 +16,7 @@ from ..ipc import protocol as p
 from .backend import BackendError, MockBackend
 from .builtins import BUILTIN_PREFIX, builtin_rules, public_builtin_rules
 from .config import Peer, PeerRegistry
+from .drivers import MockDriverGateway, RealDriverGateway
 from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, evaluate_rule,
                      extract_kernel_block_hints, rule_enforcement, rule_enabled,
                      strongest_enforcement, validate_event_context,
@@ -56,7 +57,7 @@ class LoaderService:
                  builtin_policy_path: str | os.PathLike[str] | None = None,
                  builtin_policy: dict[str, Any] | None = None,
                  file_adapter: Any = None, network_adapter: Any = None,
-                 protection_manager: Any = None) -> None:
+                 protection_manager: Any = None, driver_gateway: Any = None) -> None:
         self.registry = registry
         self.rules = rule_store
         self.backend = backend
@@ -101,6 +102,8 @@ class LoaderService:
                 MockNetworkAdapter() if is_mock else RealNetworkAdapter(
                     self.feature_dir / "network_control.json")),
             builtin_section=self.builtin_policy_document.get("network"))
+        self.drivers = driver_gateway or (
+            MockDriverGateway(backend) if is_mock else RealDriverGateway(backend))
 
     # ------------------------------------------------------------------ audit
     def _audit(self, peer_id: str, method: str, outcome: str, **details: Any) -> None:
@@ -450,7 +453,7 @@ class LoaderService:
         self._closed = True
         self.stop_background_poll()
         with self._lock:
-            for manager in (self.file_protect, self.network):
+            for manager in (self.file_protect, self.network, self.drivers):
                 try:
                     manager.close()
                 except Exception:  # noqa: BLE001
@@ -479,7 +482,7 @@ class LoaderService:
             except Exception as exc:  # noqa: BLE001 - never leak stack traces to peers
                 self._audit(peer.peer_id, method, "error", message=f"{type(exc).__name__}: {exc}")
                 raise p.ProtocolError(p.ERR_INTERNAL, f"internal loader error: {type(exc).__name__}") from exc
-            if method not in ("system.info", "driver.status", "events.poll", "alerts.list"):
+            if method not in ("system.info", "driver.status", "drivers.status", "events.poll", "alerts.list"):
                 self._audit(peer.peer_id, method, outcome or "ok")
             return result
 
@@ -515,6 +518,7 @@ class LoaderService:
                     "protection.protect_process", "protection.unprotect_process",
                     "protection.ppl_status", "protection.set_ppl",
                     "protection.clear_ppl",
+                    "drivers.catalog", "drivers.status", "drivers.invoke",
                     "file_protect.status", "file_protect.add_path",
                     "file_protect.remove_path", "file_protect.grant",
                     "file_protect.revoke", "file_protect.set_enabled",
@@ -542,6 +546,9 @@ class LoaderService:
                                 "PPL/ELAM); partner declarations are reference-counted, "
                                 "builtin/loader declarations are immutable, system-critical "
                                 "or already-protected processes are refused, max 16 PIDs",
+                    "drivers": "loader is the sole caller of all four drivers; Filter "
+                               "writes use file_protect.*, WFP writes use network.*, "
+                               "Guard policy is loader-connection-bound and resets on exit",
                 },
                 "event_categories": sorted(MAX_EVENT_CATEGORIES),
                 "permissions": sorted(peer.permissions),
@@ -553,6 +560,8 @@ class LoaderService:
                     "file_protection": True,
                     "network_control": True,
                     "ppl_like_protection": True,
+                    "all_drivers_callable": True,
+                    "drivers": ["kernel", "filter", "wfp", "guard"],
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),
@@ -748,6 +757,22 @@ class LoaderService:
             self._require_permission(peer, "ppl.write")
             return self.protection.clear_ppl(
                 peer.peer_id, params.get("process_id")), "ok"
+
+        if method == "drivers.catalog":
+            self._require_permission(peer, "driver.read")
+            return self.drivers.catalog(), "ok"
+
+        if method == "drivers.status":
+            self._require_permission(peer, "driver.read")
+            return self.drivers.status(), "ok"
+
+        if method == "drivers.invoke":
+            driver = params.get("driver")
+            action = params.get("action")
+            permission = self.drivers.action_permission(driver, action)
+            self._require_permission(peer, permission)
+            return self.drivers.invoke(
+                driver, action, params.get("params", {})), "ok"
 
         if method == "file_protect.status":
             self._require_permission(peer, "file_protect.read")
