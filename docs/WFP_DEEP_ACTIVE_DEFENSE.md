@@ -8,7 +8,7 @@
 4. **Guard 闭环**：Guard 后台轮询 WFP 阻断事件，默认拒绝/防火墙规则与 Guard 主动封禁/租约阻断区分；出站非网络控制阻断与恶意落地/AMSI 命中组成 `scenario.network_c2_chain`，同源 IP 的入站阻断与暴力破解组成横向移动链。高频重复阻断按 15 秒窗口聚合，避免写爆审计日志。
 5. **CLI 可操作性**：`python -m dreamav.network.wfp_cli` 提供 `events`、`clear-events`、`contain`、`leases`、`release-lease`、`renew-lease`。
 
-> 边界保持不变：驱动工作于 WFP **ALE 连接授权层**（TCP/UDP 新连接），不是逐包内容检测；不会强制重新授权已经建立的连接；规则表、租约表与事件环都是易失的，驱动/BFE 重启后需由 Guard/网络控制重新下发策略。事件环不是持久化日志，被覆盖会由 Guard 记录 `wfp_events_lost`。
+> 边界说明：驱动工作于 WFP **ALE 连接授权层**（TCP/UDP 新连接）；1.3.0 只裁决新连接，1.4.0 起对**已建立的 TCP 流**引入流感知隔离租约（见第 5 节），但仍不是逐包内容检测/IPS，不解析应用层负载。规则表、租约表与事件环都是易失的，驱动/BFE 重启后需由 Guard/网络控制重新下发策略。事件环不是持久化日志，被覆盖会由 Guard 记录 `wfp_events_lost`。
 
 ## 1. 驱动 ABI 增量（ABI 2 兼容）
 
@@ -89,3 +89,35 @@ python -m dreamav.network.wfp_cli release-lease --id 1313144832
 - `tests/test_wfp_deep.py` / `tests/test_wfp_events.py` 覆盖：结构布局、IPv4/IPv6/AppId 解码、损坏响应拒绝、游标/丢失/驱动重载、窗口聚合、场景触发、租约请求编码/响应校验、租约列表/续约/释放/`lease:` 键解锁、TTL 旧驱动拒绝对永久规则降级、租约事件 Guard 审计标记。
 - `driver/build-wfp.ps1 -Driver DreamAVWfp`（WDK 10.0.26100.0 Release + MSVC `/analyze`）通过：`Driver.c` 无新增源码级诊断，InfVerif/Inf2Cat 成功。
 - 注意：构建产物为测试/未签名构建时需按 `docs/DRIVER_SIGNING.md` 在隔离 VM 测试签名后验证；本机驱动更新前请先停止运行中的 `DreamAVWfp` 服务。本轮未在真实内核加载 1.3.0 驱动，进程退出/TTL 回收逻辑以编译、静态分析和单元测试验证。
+## 5. 1.4.0 流感知隔离租约与已建立 TCP 流追断（2026-12-19）
+
+1.4.0 把“隔离”从“阻断后续新连接”推进到“阻断已经建立的 TCP 连接”，并保持 1.3.0 的 ABI 2 与控制码兼容。
+
+### 5.1 驱动改动
+
+- 驱动版本 `DREAMAV_WFP_DRIVER_VERSION = 0x00010400`（1.4.0）；`GET_VERSION.Flags` 新增 `DREAMAV_WFP_CAP_FLOW_EVICT (16)`。旧 Python 客户端不识别该能力位会拒绝新版本，已同步拒绝未知位逻辑与测试。
+- 在 `FWPM_LAYER_ALE_FLOW_ESTABLISHED_V4` / `_V6` 注册独立 callout/filter（`FWP_ACTION_CALLOUT_UNKNOWN` + `PERMIT_IF_CALLOUT_UNREGISTERED`），按租约表匹配已建立 TCP 流的五元组/PID/AppId/方向。同一流按 FlowHandle 只关联一次上下文，上限 `DREAMAV_WFP_MAX_TRACKED_FLOWS = 256`，超限不分配、记 `Dropped`。
+- **两条追断路径**：
+  - **新建租约主动追断**：`CreateLease` 发布租约后快照当前链表，对匹配租约的流调用 `FwpsFlowAbort0` 立即断开；成功记 `Evicted` 并发 `FLOW_EVICTED` 事件，失败记 `Failed`。
+  - **新流分类追断**：`FlowClassify` 对 TCP 流先匹配租约，命中直接 `FwpsFlowAbort0`；未命中则关联上下文跟踪，供后续“创建租约”追断使用。
+- 流上下文通过 `flowDeleteFn`（`FwpsFlowRemoveContext0` 同步/异步回调）与 rundown 引用计数安全回收；卸载顺序先停进程通知、等租约 rundown、关 WFP 引擎、等待 classify rundown 排空、移除全部 flow context、等 flow rundown、注销 callout。分类热路径使用自旋锁 + 固定池，不分配内存。
+- 新增查询控制码 `DREAMAV_WFP_GET_FLOW_STATS`（`0x80B`，`FILE_READ_DATA`），返回 `DREAMAV_WFP_FLOW_STATS`（56 字节，ABI 2）：`Size/Version/Capacity(256)/Tracked` + `Observed/TrackedTotal/Evicted/Failed/Dropped`。
+- 事件结构新增标志 `DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED (4)`：由追断触发的阻断事件可被精确识别，`RuleId` 指向命中的隔离租约。
+
+### 5.2 用户态与 Guard 联动
+
+- `dreamav.network.wfp_client`：`WfpClient.flow_stats()` 校验布局（56B、ABI 2、capacity=256、tracked<=capacity）并返回统计；`decode_event` 输出 `flow_evicted`；`version()` 能力新增 `flow_eviction`、`flow_capacity=256`。
+- `dreamav.network.wfp_backend`：`contain_process` 成功结果带 `flow_eviction`（1.4.0+ 为 true）；`flow_stats()` 在旧驱动上返回 `unsupported=true` 并提示需要 1.4.0+。
+- `dreamav.network.wfp_cli`：新增 `flow-stats` 子命令：
+
+```powershell
+python -m dreamav.network.wfp_cli flow-stats
+```
+
+- `dreamav.guard.wfp_events`：追断事件的审计 `detail` 标明“隔离租约追断已建立连接”，`extra` 增加 `flow_evicted=true`，信号负载同步携带 `flow_evicted=true`；信号名与既有场景规则（`network.wfp_outbound_blocked` 等）保持不变，不新增冲突规则。
+
+### 5.3 验证与边界
+
+- `driver/build-wfp.ps1 -Driver DreamAVWfp -Configuration Release` 通过（含 MSVC `/analyze` 与 InfVerif/Inf2Cat）；分析器曾检出 `TrackFlow` 泄漏（C6014）与方向未初始化（C6101），已修正。
+- `tests/test_wfp_deep.py`、`tests/test_wfp_events.py` 补充 `GET_FLOW_STATS` 布局校验、`flow_evicted` 解码/审计/信号标记、能力位与旧驱动降级测试；本轮 WFP/R0/Guard 回归 164 passed。
+- 限制：流上下文关联基于 TCP `FWPS_METADATA_FIELD_FLOW_HANDLE`；UDP 与 ICMP 仍只在新连接层按租约/规则阻断，不追断“已存在”的无连接会话。真实内核加载/断流/卸载无 BSOD 仍需在隔离 VM 签名后实测。

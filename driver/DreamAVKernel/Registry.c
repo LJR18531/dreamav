@@ -166,6 +166,19 @@ NTSTATUS DreamAVRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument
     }
 
     keyNameStorage = *keyName;
+    /* Kernel self-protection shield: while the anchor is active, only the
+     * anchor itself may mutate DreamAV driver service keys or DreamAV
+     * software configuration keys. This applies regardless of the generic
+     * allow-process list and registry mode, closing the "edit the allow list,
+     * disable the service, replace the driver" bypass. */
+    if (DreamAVKernelSelfProtectionActive() &&
+        !DreamAVKernelSelfProtectionCurrentAnchor() &&
+        DreamAVSelfServiceKey(&keyNameStorage)) {
+        DreamAVKernelSelfProtectionNoteRegistryBlock();
+        DreamAVQueueRegistryEvent(DREAMAV_ACTION_BLOCKED, &keyNameStorage, valueName);
+        CmCallbackReleaseKeyObjectIDEx(keyName);
+        return STATUS_ACCESS_DENIED;
+    }
     if (DreamAVCurrentProcessAllowed()) {
         CmCallbackReleaseKeyObjectIDEx(keyName);
         return STATUS_SUCCESS;

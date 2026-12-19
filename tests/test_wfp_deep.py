@@ -41,6 +41,11 @@ def test_event_struct_layout_matches_driver_abi() -> None:
     assert abi.GET_LEASES == 0x126020
     assert abi.RELEASE_LEASE == 0x12A024
     assert abi.RENEW_LEASE == 0x12A028
+    assert abi.GET_FLOW_STATS == 0x12602C
+    assert abi.FLOW_STATS.size == 56
+    assert abi.MAX_TRACKED_FLOWS == 256
+    assert abi.CAP_FLOW_EVICT == 16
+    assert abi.EVENT_FLAG_FLOW_EVICTED == 4
     assert abi.MAX_LEASES == 32
     assert abi.LEASE_TTL_MAX == 86400
     assert abi.RULE_FLAG_LEASE == 0x40
@@ -83,6 +88,13 @@ def test_decode_event_formats_ipv4_ipv6_appid_and_time() -> None:
         rule_flags=abi.ENABLED | abi.RULE_FLAG_LEASE, rule_id=abi.LEASE_ID_START))
     assert lease_event["rule_lease"] is True
     assert lease_event["rule_network_policy"] is False
+    assert lease_event["flow_evicted"] is False
+
+    evicted_event = abi.decode_event(_event_row(
+        rule_flags=abi.ENABLED | abi.RULE_FLAG_LEASE, rule_id=abi.LEASE_ID_START,
+        flags=abi.EVENT_FLAG_FLOW_EVICTED))
+    assert evicted_event["flow_evicted"] is True
+    assert evicted_event["rule_lease"] is True
 
 
 def test_decode_event_rejects_corrupt_record() -> None:
@@ -156,17 +168,24 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
         "default_deny": True, "cidr": True, "events": True,
         "event_capacity": abi.MAX_EVENTS, "leases": False,
         "lease_capacity": 0, "lease_ttl_max": 0,
+        "flow_eviction": False, "flow_capacity": 0,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 16).version()
+        VersionClient(abi.READY | 32).version()
 
     lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
     lease_version = lease_client.version()
     assert lease_version["capabilities"]["leases"] is True
     assert lease_version["capabilities"]["lease_capacity"] == abi.MAX_LEASES
     assert lease_version["capabilities"]["lease_ttl_max"] == abi.LEASE_TTL_MAX
+
+    flow_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS |
+                                abi.CAP_LEASES | abi.CAP_FLOW_EVICT)
+    flow_version = flow_client.version()
+    assert flow_version["capabilities"]["flow_eviction"] is True
+    assert flow_version["capabilities"]["flow_capacity"] == abi.MAX_TRACKED_FLOWS
 
 
 class _MemoryClient:
@@ -377,6 +396,30 @@ def test_decode_lease_and_client_list_renew_release() -> None:
         abi.WfpClient.renew_lease(mismatch, abi.LEASE_ID_START, 20)
 
 
+def test_client_flow_stats_validates_layout_and_bounds() -> None:
+    raw = abi.FLOW_STATS.pack(
+        abi.FLOW_STATS.size, abi.ABI, abi.MAX_TRACKED_FLOWS, 7,
+        100, 20, 3, 1, 2)
+    device = _FakeDevice(raw)
+    stats = abi.WfpClient.flow_stats(device)
+    code, data, capacity = device.calls[0]
+    assert code == abi.GET_FLOW_STATS
+    assert data == abi.REQUEST.pack(abi.REQUEST.size, abi.ABI)
+    assert capacity == abi.FLOW_STATS.size
+    assert stats == {"capacity": abi.MAX_TRACKED_FLOWS, "tracked": 7,
+                     "observed": 100, "tracked_total": 20, "evicted": 3,
+                     "failed": 1, "dropped": 2}
+    bad_tracked = abi.FLOW_STATS.pack(
+        abi.FLOW_STATS.size, abi.ABI, abi.MAX_TRACKED_FLOWS,
+        abi.MAX_TRACKED_FLOWS + 1, 0, 0, 0, 0, 0)
+    with pytest.raises(OSError):
+        abi.WfpClient.flow_stats(_FakeDevice(bad_tracked))
+    bad_capacity = abi.FLOW_STATS.pack(
+        abi.FLOW_STATS.size, abi.ABI, abi.MAX_TRACKED_FLOWS - 1, 0, 0, 0, 0, 0, 0)
+    with pytest.raises(OSError):
+        abi.WfpClient.flow_stats(_FakeDevice(bad_capacity))
+
+
 class _LeaseMemoryClient:
     leases_by_id: dict[int, dict] = {}
     next_id = abi.LEASE_ID_START
@@ -391,10 +434,12 @@ class _LeaseMemoryClient:
         return None
 
     def version(self) -> dict:
-        return {"ready": True, "engine_status": "0x00000000", "version": "1.3.0",
+        return {"ready": True, "engine_status": "0x00000000", "version": "1.4.0",
                 "capabilities": {"default_deny": True, "cidr": True, "events": True,
                                  "leases": True, "lease_capacity": abi.MAX_LEASES,
-                                 "lease_ttl_max": abi.LEASE_TTL_MAX}}
+                                 "lease_ttl_max": abi.LEASE_TTL_MAX,
+                                 "flow_eviction": True,
+                                 "flow_capacity": abi.MAX_TRACKED_FLOWS}}
 
     def contain_lease(self, process_id: int = 0, app_id: bytes = b"", flags: int = 3,
                       ttl_seconds: int = 0, name: str = "") -> dict:
@@ -440,6 +485,7 @@ def test_backend_contain_process_uses_kernel_lease_and_lifecycle(monkeypatch) ->
     result = wfp_backend.contain_process(process_id=4321, direction="both",
                                           name="Contain-PID", ttl_seconds=60)
     assert result["ok"] is True and result["mode"] == "lease"
+    assert result["flow_eviction"] is True
     lease_id = result["lease"]["lease_id"]
     assert result["keys"] == [f"lease:{lease_id}"]
     assert result["rules"][0]["lease"] is True and result["rules"][0]["ttl_seconds"] == 60
@@ -485,3 +531,4 @@ def test_backend_ttl_contain_refuses_legacy_driver_without_installing_permanent_
     assert wfp_backend.leases()["unsupported"] is True
     assert wfp_backend.release_lease(abi.LEASE_ID_START)["unsupported"] is True
     assert wfp_backend.renew_lease(abi.LEASE_ID_START, 10)["unsupported"] is True
+    assert wfp_backend.flow_stats()["unsupported"] is True

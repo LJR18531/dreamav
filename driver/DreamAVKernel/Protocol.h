@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D12u /* 0.13.18: experimental per-process PPL-like protection */
+#define DREAMAV_DRIVER_VERSION 0x00000D13u /* 0.13.19: active registry shield for DreamAV self-protection */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -287,7 +287,7 @@ typedef struct _DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT {
     ULONG HandleAccessReduced;
     ULONG CallbackStatus;
     ULONG ProtectedProcesses;
-    ULONG Reserved;
+    ULONG RegistryBlocked;
 } DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT, *PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT;
 
 /* 0.13.18 process PPL-like (experimental EPROCESS approximation). Not an

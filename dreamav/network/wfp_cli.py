@@ -123,6 +123,7 @@ def register(parser: argparse.ArgumentParser) -> None:
     contain.add_argument("--priority", type=int, default=0x7FFFFFFF)
     contain.add_argument("--ttl", type=int, default=0, help="Lease TTL seconds (0 = until release/process exit).")
     commands.add_parser("leases", help="List active kernel-managed containment leases.")
+    commands.add_parser("flow-stats", help="Show TCP flow tracking and lease flow-eviction statistics.")
     release = commands.add_parser("release-lease", help="Release a kernel-managed containment lease.")
     release.add_argument("--id", type=int, required=True)
     renew = commands.add_parser("renew-lease", help="Renew a kernel-managed containment lease.")
@@ -153,6 +154,10 @@ def run(args: argparse.Namespace) -> int:
             return 0 if result.get("ok") else 1
         if command == "leases":
             result = wfp_backend.leases()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "flow-stats":
+            result = wfp_backend.flow_stats()
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
         if command == "release-lease":

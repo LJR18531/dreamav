@@ -173,6 +173,10 @@ VOID DreamAVKernelSelfProtectionShutdown(VOID);
 BOOLEAN DreamAVIsKernelSelfProtectedProcess(_In_opt_ PEPROCESS Process);
 VOID DreamAVKernelSelfProtectionProcessExit(_In_ PEPROCESS Process);
 BOOLEAN DreamAVKernelSelfProtectionDenied(VOID);
+BOOLEAN DreamAVKernelSelfProtectionActive(VOID);
+BOOLEAN DreamAVKernelSelfProtectionCurrentAnchor(VOID);
+VOID DreamAVKernelSelfProtectionNoteRegistryBlock(VOID);
+BOOLEAN DreamAVSelfServiceKey(_In_ PCUNICODE_STRING Key);
 NTSTATUS DreamAVGetKernelSelfProtection(_Out_ PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT Output);
 NTSTATUS DreamAVSetKernelSelfProtection(
     _In_ const DREAMAV_KERNEL_SELF_PROTECTION_INPUT *Input,

@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D12  # 0.13.18
+DRIVER_VERSION = 0x00000D13  # 0.13.19
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -430,7 +430,7 @@ class _KernelSelfProtectionOutput(ctypes.Structure):
         ("handle_access_reduced", wintypes.ULONG),
         ("callback_status", wintypes.ULONG),
         ("protected_processes", wintypes.ULONG),
-        ("reserved", wintypes.ULONG),
+        ("registry_blocked", wintypes.ULONG),
     ]
 
 
@@ -818,6 +818,9 @@ class R0Client:
             # 0.13.18: experimental per-process PPL-like protection (EPROCESS
             # approximation, not a Microsoft PPL/ELAM grant).
             "process_ppl": bool(value.driver_version >= 0x00000D12),
+            # 0.13.19: anchor self-protection also shields DreamAV service and
+            # software registry keys from non-anchor writers.
+            "registry_shield": bool(value.driver_version >= 0x00000D13),
             "self_protection_ioctl": bool(value.driver_version >= 0x00000D0A),
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
@@ -1112,6 +1115,7 @@ class R0Client:
             "handle_access_reduced": int(value.handle_access_reduced),
             "callback_status": int(value.callback_status),
             "protected_processes": int(value.protected_processes),
+            "registry_blocked": int(value.registry_blocked),
             "ntstatus": 0,
             "error": "",
         }

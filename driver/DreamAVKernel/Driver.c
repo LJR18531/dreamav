@@ -927,6 +927,17 @@ BOOLEAN DreamAVIsServiceKey(_In_ PCUNICODE_STRING Key)
            DreamAVContainsText(Key, L"\\services\\");
 }
 
+BOOLEAN DreamAVSelfServiceKey(_In_ PCUNICODE_STRING Key)
+{
+    if (Key == NULL || Key->Buffer == NULL || Key->Length == 0) {
+        return FALSE;
+    }
+    /* While kernel self-protection is active, no non-anchor process may mutate
+     * DreamAV driver services or the DreamAV software configuration tree. */
+    return DreamAVContainsText(Key, L"\\services\\dreamav") ||
+           DreamAVContainsText(Key, L"\\software\\dreamav");
+}
+
 BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
 {
     WCHAR buffer[DREAMAV_MAX_PATH_CHARS];

@@ -97,6 +97,7 @@ class WfpEventTracker:
         direction = str(event.get("direction") or "outbound")
         policy = bool(event.get("rule_network_policy"))
         lease = bool(event.get("rule_lease") or (int(event.get("rule_flags") or 0) & 0x40))
+        flow_evicted = bool(event.get("flow_evicted") or (int(event.get("flags") or 0) & 0x04))
         if not policy:
             verdict = "high"
         elif direction == "outbound":
@@ -117,7 +118,9 @@ class WfpEventTracker:
         direction_text = _DIRECTION_TEXT.get(direction, direction)
         pid = int(event.get("process_id") or 0)
         rule_id = int(event.get("rule_id") or 0)
-        if lease:
+        if lease and flow_evicted:
+            detail = f"DreamAVWfp 隔离租约追断已建立连接{direction_text} {protocol} {local} → {remote}"
+        elif lease:
             detail = f"DreamAVWfp 隔离租约阻断{direction_text} {protocol} {local} → {remote}"
         else:
             detail = f"DreamAVWfp 内核阻断{direction_text} {protocol} {local} → {remote}"
@@ -133,6 +136,7 @@ class WfpEventTracker:
             "network_policy": policy,
             "containment_lease": lease,
             "lease_id": rule_id if lease else 0,
+            "flow_evicted": flow_evicted,
             "match_all": bool(event.get("rule_match_all")),
             "direction": direction,
             "protocol": protocol,
@@ -158,6 +162,8 @@ class WfpEventTracker:
         }
         if lease:
             signal_payload["lease_id"] = rule_id
+        if flow_evicted:
+            signal_payload["flow_evicted"] = True
         return {
             "kind": "network",
             "action": "wfp_blocked",

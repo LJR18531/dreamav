@@ -31,7 +31,9 @@ C_ASSERT(sizeof(DREAMAV_WFP_LEASE_CONTROL) == 16);
 C_ASSERT(sizeof(DREAMAV_WFP_LEASE_RESPONSE) == 32);
 C_ASSERT(sizeof(DREAMAV_WFP_LEASE_HEADER) == 24);
 C_ASSERT(sizeof(DREAMAV_WFP_LEASE_INFO) == 320);
+C_ASSERT(sizeof(DREAMAV_WFP_FLOW_STATS) == 56);
 C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
+C_ASSERT((DREAMAV_WFP_MAX_TRACKED_FLOWS & (DREAMAV_WFP_MAX_TRACKED_FLOWS - 1)) == 0);
 
 typedef struct _RULE_ENTRY {
     DREAMAV_WFP_RULE Rule;
@@ -77,11 +79,62 @@ typedef struct _ALE_LAYER {
     FWPS_FIELD_##Name##_IP_LOCAL_PORT, FWPS_FIELD_##Name##_IP_REMOTE_PORT, \
     FWPS_FIELD_##Name##_ALE_APP_ID, FWPS_FIELD_##Name##_FLAGS }
 
+typedef struct _FLOW_LAYER {
+    const GUID *Key;
+    GUID CalloutKey;
+    UINT16 Id;
+    UINT8 Family;
+    UINT16 Protocol, LocalAddress, RemoteAddress, LocalPort, RemotePort, AppId, Direction, Flags;
+} FLOW_LAYER;
+
+typedef struct _FLOW_CONTEXT {
+    LIST_ENTRY List;
+    UINT64 FlowId;
+    UINT64 ProcessId;
+    UINT64 CreatedAt;
+    UINT16 LayerId;
+    UINT8 Family;
+    UINT8 Direction;
+    UINT8 Protocol;
+    UINT8 Mapped;
+    UINT8 Loopback;
+    UINT8 Reserved;
+    UINT16 LocalPort;
+    UINT16 RemotePort;
+    UINT32 AppIdBytes;
+    UINT8 LocalAddress[16];
+    UINT8 RemoteAddress[16];
+    volatile LONG Refs;
+    volatile LONG Deleted;
+    UINT8 AppId[ANYSIZE_ARRAY];
+} FLOW_CONTEXT;
+
+typedef struct _LEASE_MATCH_SPEC {
+    UINT32 Flags;
+    UINT32 AppIdBytes;
+    UINT64 ProcessId;
+    const UINT8 *AppId;
+} LEASE_MATCH_SPEC;
+
 static const ALE_LAYER g_Layers[] = {
     ALE(ALE_AUTH_CONNECT_V4, 1, 4, DREAMAV_WFP_OUTBOUND),
     ALE(ALE_AUTH_CONNECT_V6, 2, 6, DREAMAV_WFP_OUTBOUND),
     ALE(ALE_AUTH_RECV_ACCEPT_V4, 3, 4, DREAMAV_WFP_INBOUND),
     ALE(ALE_AUTH_RECV_ACCEPT_V6, 4, 6, DREAMAV_WFP_INBOUND)
+};
+
+#define FLOW_LAYER_DEF(Name, GuidByte, Family) { \
+    &FWPM_LAYER_##Name, \
+    {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,GuidByte}}, \
+    FWPS_LAYER_##Name, Family, \
+    FWPS_FIELD_##Name##_IP_PROTOCOL, FWPS_FIELD_##Name##_IP_LOCAL_ADDRESS, \
+    FWPS_FIELD_##Name##_IP_REMOTE_ADDRESS, FWPS_FIELD_##Name##_IP_LOCAL_PORT, \
+    FWPS_FIELD_##Name##_IP_REMOTE_PORT, FWPS_FIELD_##Name##_ALE_APP_ID, \
+    FWPS_FIELD_##Name##_DIRECTION, FWPS_FIELD_##Name##_FLAGS }
+
+static const FLOW_LAYER g_FlowLayers[] = {
+    FLOW_LAYER_DEF(ALE_FLOW_ESTABLISHED_V4, 7, 4),
+    FLOW_LAYER_DEF(ALE_FLOW_ESTABLISHED_V6, 8, 6)
 };
 static GUID g_Provider = {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,5}};
 static GUID g_Sublayer = {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,6}};
@@ -92,6 +145,8 @@ static PDEVICE_OBJECT g_Device;
 static HANDLE g_Engine;
 static UINT32 g_CalloutIds[RTL_NUMBER_OF(g_Layers)];
 static UINT64 g_FilterIds[RTL_NUMBER_OF(g_Layers)];
+static UINT32 g_FlowCalloutIds[RTL_NUMBER_OF(g_FlowLayers)];
+static UINT64 g_FlowFilterIds[RTL_NUMBER_OF(g_FlowLayers)];
 static BOOLEAN g_LinkCreated;
 static KSPIN_LOCK g_TableLock;
 static KMUTEX g_UpdateLock;
@@ -111,6 +166,12 @@ static UINT32 g_LeaseNextId;
 static LONG g_LeaseActive;
 static BOOLEAN g_ProcessNotifyRegistered;
 static EX_RUNDOWN_REF g_LeaseRundown;
+static KSPIN_LOCK g_FlowLock;
+static LIST_ENTRY g_FlowList;
+static LONG g_FlowCount;
+static EX_RUNDOWN_REF g_FlowRundown;
+static volatile LONG64 g_FlowsObserved, g_FlowsTracked, g_FlowsEvicted, g_FlowsFailed;
+static volatile LONG64 g_FlowsDropped;
 
 static RULE_TABLE *ReferenceTable(VOID)
 {
@@ -383,6 +444,59 @@ static VOID CaptureAddress(UINT8 family, BOOLEAN mapped, _In_opt_ const FWP_VALU
     }
 }
 
+static VOID PushEvent(_Inout_ DREAMAV_WFP_EVENT *event)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_EventLock, &irql);
+    event->Sequence = g_EventNextSequence;
+    g_EventNextSequence += 1;
+    g_Events[g_EventHead & (DREAMAV_WFP_MAX_EVENTS - 1)] = *event;
+    g_EventHead = (g_EventHead + 1) & (DREAMAV_WFP_MAX_EVENTS - 1);
+    if (g_EventCount < DREAMAV_WFP_MAX_EVENTS) {
+        g_EventCount += 1;
+    } else {
+        g_EventDropped += 1;
+    }
+    KeReleaseSpinLock(&g_EventLock, irql);
+}
+
+static VOID RecordFlowTupleEvent(UINT32 leaseId, UINT64 processId, UINT8 direction,
+                                 UINT8 family, UINT8 protocol,
+                                 _In_reads_(16) const UINT8 *localAddress,
+                                 _In_reads_(16) const UINT8 *remoteAddress,
+                                 UINT16 localPort, UINT16 remotePort,
+                                 _In_reads_bytes_opt_(appIdBytes) const UINT8 *appId,
+                                 UINT32 appIdBytes, BOOLEAN loopback, BOOLEAN mapped,
+                                 UINT32 extraFlags, UINT64 now)
+{
+    DREAMAV_WFP_EVENT event;
+    UINT32 copied = appIdBytes;
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.RuleId = leaseId;
+    event.RuleFlags = DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE;
+    event.Flags = extraFlags |
+                  (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+    event.Direction = direction;
+    event.Action = DREAMAV_WFP_BLOCK;
+    event.Family = family;
+    event.Protocol = protocol;
+    event.Time = now;
+    event.ProcessId = processId;
+    RtlCopyMemory(event.LocalAddress, localAddress, 16);
+    RtlCopyMemory(event.RemoteAddress, remoteAddress, 16);
+    event.LocalPort = localPort;
+    event.RemotePort = remotePort;
+    if (appId != NULL && appIdBytes != 0) {
+        event.AppIdTotal = appIdBytes;
+        if (copied > DREAMAV_WFP_EVENT_APP_ID_BYTES) copied = DREAMAV_WFP_EVENT_APP_ID_BYTES;
+        if (copied != 0) RtlCopyMemory(event.AppId, appId, copied);
+        event.AppIdBytes = copied;
+    }
+    PushEvent(&event);
+}
+
 static VOID RecordBlockEvent(UINT32 ruleId, UINT32 ruleFlags, UINT8 action,
                              _In_ const ALE_LAYER *layer,
                              _In_ const FWPS_INCOMING_VALUE0 *values,
@@ -391,7 +505,6 @@ static VOID RecordBlockEvent(UINT32 ruleId, UINT32 ruleFlags, UINT8 action,
 {
     DREAMAV_WFP_EVENT event;
     const FWP_VALUE0 *app = &values[layer->AppId].value;
-    KIRQL irql;
 
     RtlZeroMemory(&event, sizeof(event));
     event.Size = sizeof(event);
@@ -421,18 +534,7 @@ static VOID RecordBlockEvent(UINT32 ruleId, UINT32 ruleFlags, UINT8 action,
         if (copied != 0) RtlCopyMemory(event.AppId, app->byteBlob->data, copied);
         event.AppIdBytes = copied;
     }
-
-    KeAcquireSpinLock(&g_EventLock, &irql);
-    event.Sequence = g_EventNextSequence;
-    g_EventNextSequence += 1;
-    g_Events[g_EventHead & (DREAMAV_WFP_MAX_EVENTS - 1)] = event;
-    g_EventHead = (g_EventHead + 1) & (DREAMAV_WFP_MAX_EVENTS - 1);
-    if (g_EventCount < DREAMAV_WFP_MAX_EVENTS) {
-        g_EventCount += 1;
-    } else {
-        g_EventDropped += 1;
-    }
-    KeReleaseSpinLock(&g_EventLock, irql);
+    PushEvent(&event);
 }
 
 static BOOLEAN LeaseExpired(_In_ const LEASE_ENTRY *entry, UINT64 now)
@@ -476,14 +578,11 @@ static LEASE_ENTRY *FindLeaseLocked(UINT32 leaseId)
     return NULL;
 }
 
-static BOOLEAN MatchLease(_In_ const ALE_LAYER *layer, _In_ const FWPS_INCOMING_VALUE0 *values,
-                          _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta, UINT64 now,
-                          _Out_ UINT32 *leaseId)
+static BOOLEAN MatchLeaseData(UINT64 pid, _In_reads_bytes_opt_(appBytes) const UINT8 *appData,
+                              UINT32 appBytes, UINT8 direction, UINT64 now,
+                              _Out_ UINT32 *leaseId)
 {
-    const FWP_VALUE0 *app = &values[layer->AppId].value;
-    const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
-                       meta->processId : 0;
-    const UINT32 directionBit = layer->Direction == DREAMAV_WFP_OUTBOUND ?
+    const UINT32 directionBit = direction == DREAMAV_WFP_OUTBOUND ?
                                 DREAMAV_WFP_LEASE_OUTBOUND : DREAMAV_WFP_LEASE_INBOUND;
     KIRQL irql;
     UINT32 i;
@@ -502,9 +601,8 @@ static BOOLEAN MatchLease(_In_ const ALE_LAYER *layer, _In_ const FWPS_INCOMING_
         if (!(entry->Flags & directionBit)) continue;
         if (entry->ProcessId != 0 && entry->ProcessId != pid) continue;
         if (entry->AppIdBytes != 0) {
-            if (app->type != FWP_BYTE_BLOB_TYPE || app->byteBlob == NULL ||
-                app->byteBlob->data == NULL || app->byteBlob->size != entry->AppIdBytes ||
-                RtlCompareMemory(app->byteBlob->data, entry->AppId, entry->AppIdBytes) != entry->AppIdBytes) {
+            if (appData == NULL || appBytes != entry->AppIdBytes ||
+                RtlCompareMemory(appData, entry->AppId, entry->AppIdBytes) != entry->AppIdBytes) {
                 continue;
             }
         }
@@ -516,6 +614,213 @@ static BOOLEAN MatchLease(_In_ const ALE_LAYER *layer, _In_ const FWPS_INCOMING_
     }
     KeReleaseSpinLock(&g_LeaseLock, irql);
     return matched;
+}
+
+static BOOLEAN MatchLease(_In_ const ALE_LAYER *layer, _In_ const FWPS_INCOMING_VALUE0 *values,
+                          _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta, UINT64 now,
+                          _Out_ UINT32 *leaseId)
+{
+    const FWP_VALUE0 *app = &values[layer->AppId].value;
+    const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                       meta->processId : 0;
+    const UINT8 *appData = NULL;
+    UINT32 appBytes = 0;
+
+    if (app->type == FWP_BYTE_BLOB_TYPE && app->byteBlob != NULL &&
+        app->byteBlob->data != NULL) {
+        appData = app->byteBlob->data;
+        appBytes = app->byteBlob->size;
+    }
+    return MatchLeaseData(pid, appData, appBytes, layer->Direction, now, leaseId);
+}
+
+static UINT32 FlowCalloutIdForLayer(UINT16 layerId)
+{
+    UINT32 i;
+    for (i = 0; i < RTL_NUMBER_OF(g_FlowLayers); ++i) {
+        if (g_FlowLayers[i].Id == layerId) return g_FlowCalloutIds[i];
+    }
+    return 0;
+}
+
+static VOID ReleaseFlow(_In_ FLOW_CONTEXT *flow)
+{
+    if (flow != NULL && InterlockedDecrement(&flow->Refs) == 0) {
+        ExFreePoolWithTag(flow, WFP_TAG);
+    }
+}
+
+static BOOLEAN LeaseSpecMatches(const LEASE_MATCH_SPEC *spec, const FLOW_CONTEXT *flow)
+{
+    const UINT32 directionBit = flow->Direction == DREAMAV_WFP_OUTBOUND ?
+                                DREAMAV_WFP_LEASE_OUTBOUND : DREAMAV_WFP_LEASE_INBOUND;
+    if (!(spec->Flags & directionBit)) return FALSE;
+    if (spec->ProcessId != 0 && spec->ProcessId != flow->ProcessId) return FALSE;
+    if (spec->AppIdBytes != 0) {
+        if (spec->AppId == NULL || flow->AppIdBytes != spec->AppIdBytes ||
+            RtlCompareMemory(flow->AppId, spec->AppId, spec->AppIdBytes) != spec->AppIdBytes) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static VOID NTAPI FlowDelete(UINT16 layerId, UINT32 calloutId, UINT64 flowContext)
+{
+    FLOW_CONTEXT *flow;
+    KIRQL irql;
+    UNREFERENCED_PARAMETER(layerId);
+    UNREFERENCED_PARAMETER(calloutId);
+    if (flowContext == 0) return;
+    if (!ExAcquireRundownProtection(&g_FlowRundown)) return;
+    flow = (FLOW_CONTEXT *)(ULONG_PTR)flowContext;
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    if (!flow->Deleted) {
+        flow->Deleted = 1;
+        RemoveEntryList(&flow->List);
+        if (g_FlowCount > 0) g_FlowCount -= 1;
+        KeReleaseSpinLock(&g_FlowLock, irql);
+        ReleaseFlow(flow);
+    } else {
+        KeReleaseSpinLock(&g_FlowLock, irql);
+    }
+    ExReleaseRundownProtection(&g_FlowRundown);
+}
+
+static VOID EvictFlowsForLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request, UINT32 leaseId)
+{
+    LEASE_MATCH_SPEC spec;
+    FLOW_CONTEXT **batch;
+    UINT32 count = 0, i;
+    LARGE_INTEGER now;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+
+    if (InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
+    if (batch == NULL) return;
+    spec.Flags = request->Flags;
+    spec.AppIdBytes = request->AppIdBytes;
+    spec.ProcessId = request->ProcessId;
+    spec.AppId = request->AppId;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        if (flow->Deleted || !LeaseSpecMatches(&spec, flow)) continue;
+        if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
+        InterlockedIncrement(&flow->Refs);
+        batch[count++] = flow;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+
+    for (i = 0; i < count; ++i) {
+        FLOW_CONTEXT *flow = batch[i];
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+            NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
+            if (NT_SUCCESS(status)) {
+                InterlockedIncrement64(&g_FlowsEvicted);
+                RecordFlowTupleEvent(leaseId, flow->ProcessId, flow->Direction,
+                                     flow->Family, flow->Protocol,
+                                     flow->LocalAddress, flow->RemoteAddress,
+                                     flow->LocalPort, flow->RemotePort,
+                                     flow->AppId, flow->AppIdBytes,
+                                     flow->Loopback != 0, flow->Mapped != 0,
+                                     DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED,
+                                     (UINT64)now.QuadPart);
+            } else {
+                InterlockedIncrement64(&g_FlowsFailed);
+            }
+        }
+        ReleaseFlow(flow);
+    }
+    ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 protocol,
+                      UINT64 flowId, UINT64 pid,
+                      _In_reads_(16) const UINT8 *localAddress,
+                      _In_reads_(16) const UINT8 *remoteAddress,
+                      UINT16 localPort, UINT16 remotePort,
+                      _In_reads_bytes_opt_(appBytes) const UINT8 *appId, UINT32 appBytes,
+                      BOOLEAN loopback, BOOLEAN mapped)
+{
+    FLOW_CONTEXT *flow;
+    SIZE_T size;
+    UINT32 calloutId;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+    BOOLEAN duplicate = FALSE;
+    BOOLEAN dropped = FALSE;
+    LARGE_INTEGER now;
+    NTSTATUS status;
+
+    calloutId = FlowCalloutIdForLayer(layerId);
+    if (calloutId == 0) return;
+    if (appId == NULL || appBytes > DREAMAV_WFP_MAX_APP_ID_BYTES) appBytes = 0;
+    size = FIELD_OFFSET(FLOW_CONTEXT, AppId) + appBytes;
+    flow = ExAllocatePoolWithTag(NonPagedPoolNx, size, WFP_TAG);
+    if (flow == NULL) {
+        InterlockedIncrement64(&g_FlowsDropped);
+        return;
+    }
+    RtlZeroMemory(flow, size);
+    KeQuerySystemTime(&now);
+    flow->FlowId = flowId;
+    flow->ProcessId = pid;
+    flow->CreatedAt = (UINT64)now.QuadPart;
+    flow->LayerId = layerId;
+    flow->Family = family;
+    flow->Direction = direction;
+    flow->Protocol = protocol;
+    flow->Mapped = mapped ? 1u : 0u;
+    flow->Loopback = loopback ? 1u : 0u;
+    flow->LocalPort = localPort;
+    flow->RemotePort = remotePort;
+    flow->AppIdBytes = appBytes;
+    RtlCopyMemory(flow->LocalAddress, localAddress, 16);
+    RtlCopyMemory(flow->RemoteAddress, remoteAddress, 16);
+    if (appBytes != 0) RtlCopyMemory(flow->AppId, appId, appBytes);
+    flow->Refs = 1;
+    flow->Deleted = 0;
+
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        const FLOW_CONTEXT *existing = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        if (existing->FlowId == flowId) {
+            duplicate = TRUE;
+            break;
+        }
+    }
+    if (!duplicate && g_FlowCount < (LONG)DREAMAV_WFP_MAX_TRACKED_FLOWS) {
+        InsertTailList(&g_FlowList, &flow->List);
+        g_FlowCount += 1;
+    } else {
+        dropped = TRUE;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    if (dropped) {
+        ExFreePoolWithTag(flow, WFP_TAG);
+        if (!duplicate) InterlockedIncrement64(&g_FlowsDropped);
+        return;
+    }
+
+    status = FwpsFlowAssociateContext0(flowId, layerId, calloutId,
+                                       (UINT64)(ULONG_PTR)flow);
+    if (!NT_SUCCESS(status)) {
+        KeAcquireSpinLock(&g_FlowLock, &irql);
+        if (!flow->Deleted) {
+            flow->Deleted = 1;
+            RemoveEntryList(&flow->List);
+            if (g_FlowCount > 0) g_FlowCount -= 1;
+        }
+        KeReleaseSpinLock(&g_FlowLock, irql);
+        ExFreePoolWithTag(flow, WFP_TAG);
+        InterlockedIncrement64(&g_FlowsDropped);
+        return;
+    }
+    InterlockedIncrement64(&g_FlowsTracked);
 }
 
 static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
@@ -603,6 +908,7 @@ static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
     response->CreatedAt = entry->CreatedAt;
     response->ExpiresAt = entry->ExpiresAt;
     KeReleaseSpinLock(&g_LeaseLock, irql);
+    EvictFlowsForLease(request, candidate);
     return STATUS_SUCCESS;
 }
 
@@ -811,6 +1117,115 @@ done:
     ExReleaseRundownProtection(&g_ClassifyRundown);
 }
 
+static BOOLEAN ReadFlowDirection(_In_ const FWP_VALUE0 *value, _Out_ UINT8 *direction)
+{
+    UINT32 raw;
+    *direction = DREAMAV_WFP_OUTBOUND;
+    if (value->type == FWP_UINT32) {
+        raw = value->uint32;
+    } else if (value->type == FWP_UINT8) {
+        raw = value->uint8;
+    } else {
+        return FALSE;
+    }
+    if (raw != (UINT32)FWP_DIRECTION_OUTBOUND && raw != (UINT32)FWP_DIRECTION_INBOUND) {
+        return FALSE;
+    }
+    *direction = raw == (UINT32)FWP_DIRECTION_INBOUND ?
+                 DREAMAV_WFP_INBOUND : DREAMAV_WFP_OUTBOUND;
+    return TRUE;
+}
+
+static VOID NTAPI FlowClassify(const FWPS_INCOMING_VALUES0 *fixed,
+                               const FWPS_INCOMING_METADATA_VALUES0 *meta, VOID *layerData,
+                               const FWPS_FILTER0 *filter, UINT64 flowContext,
+                               FWPS_CLASSIFY_OUT0 *out)
+{
+    const FLOW_LAYER *layer = NULL;
+    UINT32 i;
+    UNREFERENCED_PARAMETER(layerData);
+    UNREFERENCED_PARAMETER(filter);
+    UNREFERENCED_PARAMETER(flowContext);
+    if (out->rights & FWPS_RIGHT_ACTION_WRITE) out->actionType = FWP_ACTION_CONTINUE;
+    if (!ExAcquireRundownProtection(&g_ClassifyRundown)) return;
+    InterlockedIncrement64(&g_FlowsObserved);
+    for (i = 0; i < RTL_NUMBER_OF(g_FlowLayers); ++i) {
+        if (g_FlowLayers[i].Id == fixed->layerId) {
+            layer = &g_FlowLayers[i];
+            break;
+        }
+    }
+    if (layer != NULL && fixed->valueCount > layer->Flags &&
+        fixed->valueCount > layer->AppId && fixed->valueCount > layer->Direction &&
+        fixed->valueCount > layer->RemotePort) {
+        const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+        const FWP_VALUE0 *protocol = &values[layer->Protocol].value;
+        const FWP_VALUE0 *flags = &values[layer->Flags].value;
+        const FWP_VALUE0 *app = &values[layer->AppId].value;
+        const BOOLEAN loopback = flags->type == FWP_UINT32 &&
+                                 (flags->uint32 & FWP_CONDITION_FLAG_IS_LOOPBACK) != 0;
+        const BOOLEAN mapped = layer->Family == 6 &&
+                               IsV4Mapped(&values[layer->RemoteAddress].value);
+        UINT8 direction;
+        /* Flow-established tracking is TCP-only: leases are connection
+         * containment, so stateless UDP/ICMP packets are enforced at the ALE
+         * authorization layers without flow context overhead. */
+        if (protocol->type == FWP_UINT8 && protocol->uint8 == 6 &&
+            ReadFlowDirection(&values[layer->Direction].value, &direction) &&
+            (meta->currentMetadataValues & FWPS_METADATA_FIELD_FLOW_HANDLE) != 0 &&
+            meta->flowHandle != 0) {
+            const UINT64 flowId = meta->flowHandle;
+            const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                               meta->processId : 0;
+            const UINT8 *appData = NULL;
+            UINT32 appBytes = 0;
+            UINT8 localAddress[16];
+            UINT8 remoteAddress[16];
+            UINT16 localPort = 0;
+            UINT16 remotePort = 0;
+            LARGE_INTEGER now;
+            UINT32 leaseId = 0;
+            if (app->type == FWP_BYTE_BLOB_TYPE && app->byteBlob != NULL &&
+                app->byteBlob->data != NULL) {
+                appData = app->byteBlob->data;
+                appBytes = app->byteBlob->size;
+            }
+            CaptureAddress(layer->Family, mapped, &values[layer->LocalAddress].value,
+                           localAddress);
+            CaptureAddress(layer->Family, mapped, &values[layer->RemoteAddress].value,
+                           remoteAddress);
+            if (values[layer->LocalPort].value.type == FWP_UINT16) {
+                localPort = values[layer->LocalPort].value.uint16;
+            }
+            if (values[layer->RemotePort].value.type == FWP_UINT16) {
+                remotePort = values[layer->RemotePort].value.uint16;
+            }
+            KeQuerySystemTime(&now);
+            if (MatchLeaseData(pid, appData, appBytes, direction, (UINT64)now.QuadPart,
+                               &leaseId)) {
+                NTSTATUS abortStatus = FwpsFlowAbort0(flowId);
+                InterlockedIncrement64(&g_Matched);
+                if (NT_SUCCESS(abortStatus)) {
+                    InterlockedIncrement64(&g_FlowsEvicted);
+                    RecordFlowTupleEvent(leaseId, pid, direction, layer->Family,
+                                         protocol->uint8, localAddress, remoteAddress,
+                                         localPort, remotePort, appData, appBytes,
+                                         loopback, mapped,
+                                         DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED,
+                                         (UINT64)now.QuadPart);
+                } else {
+                    InterlockedIncrement64(&g_FlowsFailed);
+                }
+            } else {
+                TrackFlow(layer->Id, layer->Family, direction, protocol->uint8,
+                          flowId, pid, localAddress, remoteAddress, localPort,
+                          remotePort, appData, appBytes, loopback, mapped);
+            }
+        }
+    }
+    ExReleaseRundownProtection(&g_ClassifyRundown);
+}
+
 static NTSTATUS NTAPI Notify(FWPS_CALLOUT_NOTIFY_TYPE type, const GUID *key, FWPS_FILTER0 *filter)
 {
     UNREFERENCED_PARAMETER(type);
@@ -870,6 +1285,33 @@ static NTSTATUS StartEngine(VOID)
         status = FwpmFilterAdd0(g_Engine, &filter, NULL, &g_FilterIds[i]);
         if (!NT_SUCCESS(status)) goto abort;
     }
+    for (i = 0; i < RTL_NUMBER_OF(g_FlowLayers); ++i) {
+        FWPS_CALLOUT0 runtime = {0};
+        FWPM_CALLOUT0 callout = {0};
+        FWPM_FILTER0 filter = {0};
+        runtime.calloutKey = g_FlowLayers[i].CalloutKey;
+        runtime.classifyFn = FlowClassify;
+        runtime.notifyFn = Notify;
+        runtime.flowDeleteFn = FlowDelete;
+        status = FwpsCalloutRegister0(g_Device, &runtime, &g_FlowCalloutIds[i]);
+        if (!NT_SUCCESS(status)) goto abort;
+        callout.calloutKey = runtime.calloutKey;
+        callout.applicableLayer = *g_FlowLayers[i].Key;
+        callout.providerKey = &g_Provider;
+        callout.displayData.name = L"DreamAV flow containment callout";
+        status = FwpmCalloutAdd0(g_Engine, &callout, NULL, NULL);
+        if (!NT_SUCCESS(status)) goto abort;
+        filter.providerKey = &g_Provider;
+        filter.layerKey = callout.applicableLayer;
+        filter.subLayerKey = g_Sublayer;
+        filter.displayData.name = L"DreamAV flow-established tracker";
+        filter.action.type = FWP_ACTION_CALLOUT_UNKNOWN;
+        filter.action.calloutKey = runtime.calloutKey;
+        filter.flags = FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED;
+        filter.weight.type = FWP_EMPTY;
+        status = FwpmFilterAdd0(g_Engine, &filter, NULL, &g_FlowFilterIds[i]);
+        if (!NT_SUCCESS(status)) goto abort;
+    }
     status = FwpmTransactionCommit0(g_Engine);
     if (NT_SUCCESS(status)) return status;
 abort:
@@ -888,6 +1330,34 @@ static NTSTATUS EngineStatus(VOID)
         FwpmFreeMemory0((VOID **)&filter);
         if (!NT_SUCCESS(status)) return status;
     }
+    for (i = 0; i < RTL_NUMBER_OF(g_FlowLayers); ++i) {
+        FWPM_FILTER0 *filter = NULL;
+        NTSTATUS status = FwpmFilterGetById0(g_Engine, g_FlowFilterIds[i], &filter);
+        if (!NT_SUCCESS(status)) return status;
+        status = (filter->flags & FWPM_FILTER_FLAG_DISABLED) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+        FwpmFreeMemory0((VOID **)&filter);
+        if (!NT_SUCCESS(status)) return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QueryFlowStats(_Out_writes_bytes_(capacity) VOID *buffer, UINT32 capacity,
+                               ULONG_PTR *written)
+{
+    DREAMAV_WFP_FLOW_STATS *stats = buffer;
+    *written = 0;
+    if (capacity < sizeof(*stats)) return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(stats, sizeof(*stats));
+    stats->Size = sizeof(*stats);
+    stats->Version = DREAMAV_WFP_ABI_VERSION;
+    stats->Capacity = DREAMAV_WFP_MAX_TRACKED_FLOWS;
+    stats->Tracked = (UINT32)InterlockedCompareExchange(&g_FlowCount, 0, 0);
+    stats->Observed = ReadNoFence64(&g_FlowsObserved);
+    stats->TrackedTotal = ReadNoFence64(&g_FlowsTracked);
+    stats->Evicted = ReadNoFence64(&g_FlowsEvicted);
+    stats->Failed = ReadNoFence64(&g_FlowsFailed);
+    stats->Dropped = (UINT64)ReadNoFence64(&g_FlowsDropped);
+    *written = sizeof(*stats);
     return STATUS_SUCCESS;
 }
 
@@ -1078,6 +1548,12 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         } else {
             status = QueryLeases(irp->AssociatedIrp.SystemBuffer, out, &bytes);
         }
+    } else if (code == DREAMAV_WFP_GET_FLOW_STATS) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryFlowStats(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -1100,6 +1576,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->MaxRules = DREAMAV_WFP_MAX_RULES;
         version->EngineStatus = EngineStatus();
         version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS | DREAMAV_WFP_CAP_LEASES |
+                         DREAMAV_WFP_CAP_FLOW_EVICT |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -1115,6 +1592,53 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
     return Complete(irp, status, bytes);
 }
 
+static VOID RemoveAllFlowContexts(VOID)
+{
+    FLOW_CONTEXT **batch;
+    UINT32 count = 0, i;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+
+    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
+    if (batch == NULL) return;
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        if (flow->Deleted) continue;
+        if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
+        InterlockedIncrement(&flow->Refs);
+        batch[count++] = flow;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    for (i = 0; i < count; ++i) {
+        FLOW_CONTEXT *flow = batch[i];
+        UINT32 calloutId = FlowCalloutIdForLayer(flow->LayerId);
+        if (calloutId != 0) {
+            (VOID)FwpsFlowRemoveContext0(flow->FlowId, flow->LayerId, calloutId);
+        }
+    }
+    for (i = 0; i < count; ++i) ReleaseFlow(batch[i]);
+    ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static VOID FlushRemainingFlows(VOID)
+{
+    for (;;) {
+        FLOW_CONTEXT *flow = NULL;
+        KIRQL irql;
+        KeAcquireSpinLock(&g_FlowLock, &irql);
+        if (!IsListEmpty(&g_FlowList)) {
+            flow = CONTAINING_RECORD(RemoveHeadList(&g_FlowList), FLOW_CONTEXT, List);
+            flow->Deleted = 1;
+            if (g_FlowCount > 0) g_FlowCount -= 1;
+        }
+        KeReleaseSpinLock(&g_FlowLock, irql);
+        if (flow == NULL) break;
+        ReleaseFlow(flow);
+    }
+}
+
 _Use_decl_annotations_
 static VOID Unload(PDRIVER_OBJECT driver)
 {
@@ -1127,7 +1651,18 @@ static VOID Unload(PDRIVER_OBJECT driver)
     ExWaitForRundownProtectionRelease(&g_LeaseRundown);
     if (g_LinkCreated) IoDeleteSymbolicLink(&g_DosName);
     ExWaitForRundownProtectionRelease(&g_IoRundown);
-    if (g_Engine != NULL) (VOID)FwpmEngineClose0(g_Engine);
+    if (g_Engine != NULL) {
+        (VOID)FwpmEngineClose0(g_Engine);
+        g_Engine = NULL;
+    }
+    /* Closing the dynamic engine removed every filter. Block new classify
+     * entries and drain in-flight ones before touching flow contexts. */
+    ExWaitForRundownProtectionRelease(&g_ClassifyRundown);
+    RemoveAllFlowContexts();
+    /* FlowDelete callbacks take g_FlowRundown; drain them (later callbacks
+     * fail the acquisition and leave cleanup to FlushRemainingFlows). */
+    ExWaitForRundownProtectionRelease(&g_FlowRundown);
+    FlushRemainingFlows();
     for (i = 0; i < RTL_NUMBER_OF(g_CalloutIds); ++i) {
         if (g_CalloutIds[i] != 0) {
             NTSTATUS status;
@@ -1141,7 +1676,18 @@ static VOID Unload(PDRIVER_OBJECT driver)
             } while (TRUE);
         }
     }
-    ExWaitForRundownProtectionRelease(&g_ClassifyRundown);
+    for (i = 0; i < RTL_NUMBER_OF(g_FlowCalloutIds); ++i) {
+        if (g_FlowCalloutIds[i] != 0) {
+            NTSTATUS status;
+            do {
+                LARGE_INTEGER retry;
+                status = FwpsCalloutUnregisterById0(g_FlowCalloutIds[i]);
+                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
+                retry.QuadPart = -1000000;
+                KeDelayExecutionThread(KernelMode, FALSE, &retry);
+            } while (TRUE);
+        }
+    }
     FreeTable(g_Table);
     g_Table = NULL;
     if (g_Leases != NULL) {
@@ -1159,7 +1705,10 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     KeInitializeSpinLock(&g_TableLock);
     KeInitializeSpinLock(&g_EventLock);
     KeInitializeSpinLock(&g_LeaseLock);
+    KeInitializeSpinLock(&g_FlowLock);
+    InitializeListHead(&g_FlowList);
     ExInitializeRundownProtection(&g_LeaseRundown);
+    ExInitializeRundownProtection(&g_FlowRundown);
     KeInitializeMutex(&g_UpdateLock, 0);
     g_EventNextSequence = 1;
     g_LeaseNextId = DREAMAV_WFP_LEASE_ID_START;

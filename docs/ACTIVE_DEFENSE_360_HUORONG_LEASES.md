@@ -55,3 +55,11 @@ DreamAV 的原创落点不是复制上述任何驱动或规则，而是针对“
 - 单元测试覆盖租约结构布局、IOCTL 编码、列表/续约/释放/解锁、旧驱动 TTL 拒绝、事件解码与 Guard 审计标记。
 - 尚未在真实内核加载 1.3.0 驱动做进程退出/TTL 回收实机验证；构建产物为未签名测试构建，正式分发仍需适用签名与隔离 VM 验证。
 - 只读分析观察不代表对 360/火绒内部实现的完整还原，也不构成对其代码或规则的复用授权。
+## 6. 1.4.0 流感知隔离与 0.13.19 注册表键护盾（2026-12-19 续）
+
+在参考审计之后继续落地的两个 DreamAV 原创扩展：
+
+- **DreamAVWfp 1.4.0：流感知隔离租约**：在 `ALE_FLOW_ESTABLISHED_V4/V6` 跟踪已建立 TCP 流，创建租约时用 `FwpsFlowAbort0` 追断匹配流；`GET_FLOW_STATS` 暴露容量/命中/驱逐/失败/丢弃计数；事件 `FLOW_EVICTED` 标志让 Guard 审计区分“新连接阻断”与“已建立连接追断”。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 5 节。
+- **DreamAVKernel 0.13.19：自保护注册表键护盾**：原自保护只护进程句柄/控制权，现在自保护激活期（anchor 在线）任何非 anchor 进程对 DreamAV 服务键（`\services\dreamav*`，覆盖 DreamAVKernel/Filter/Guard/Wfp 等）和 DreamAV 软件配置键（`\software\dreamav*`）的写/删除/重命名/改 ACL 操作都会被 `CmRegisterCallbackEx` 注册表回调拒绝并返回 `STATUS_ACCESS_DENIED`，同时把 `RegistryBlocked` 计数累加并通过 `DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT.RegistryBlocked`（原保留字段复用，结构仍 48 字节）回报用户态。anchor 自身豁免，anchor 退出后自动解除护盾。
+
+与商业产品的差异继续坚持：不复制第三方规则/代码，不新增旁路设备；注册表护盾和流追断都实现于自研驱动与自研 ABI，旧客户端通过能力位 `registry_shield` / `flow_eviction` 做显式版本判定，未升级时 fail-closed 明确提示。

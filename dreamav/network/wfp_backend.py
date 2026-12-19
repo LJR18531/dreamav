@@ -163,6 +163,7 @@ def contain_process(process_id: int = 0, program: str = "", direction: str = "bo
                 key = f"lease:{lease['lease_id']}"
                 return {"ok": True, "backend": _DRIVER, "mode": "lease", "keys": [key],
                         "lease": lease,
+                        "flow_eviction": bool((version.get("capabilities") or {}).get("flow_eviction")),
                         "rules": [_lease_display(lease, process_id=process_id, program=program,
                                                  label=label, ttl_seconds=ttl_seconds)]}
             if ttl_seconds:
@@ -209,6 +210,22 @@ def leases() -> dict:
                 return {"ok": False, "unsupported": True,
                         "error": "DreamAVWfp 驱动过旧，不支持内核隔离租约（需要 1.3.0 或更高版本）"}
             data = client.leases()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, **data}
+
+
+def flow_stats() -> dict:
+    """读取 DreamAVWfp TCP 流跟踪与租约追断统计（需要 1.4.0+）。"""
+    try:
+        with abi.WfpClient() as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("flow_eviction"):
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持流感知租约追断（需要 1.4.0 或更高版本）"}
+            data = client.flow_stats()
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     return {"ok": True, "backend": _DRIVER, **data}

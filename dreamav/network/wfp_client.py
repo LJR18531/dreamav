@@ -24,8 +24,9 @@ NETWORK_ID_START, NETWORK_ID_LIMIT = 0x4E430000, 0x4E431000
 LEASE_ID_START, LEASE_ID_LIMIT = 0x4E450000, 0x4E451000
 RULE_FLAG_LEASE = 0x40
 LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
-READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES = 1, 2, 4, 8
-EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED = 1, 2
+MAX_TRACKED_FLOWS = 256
+READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT = 1, 2, 4, 8, 16
+EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED = 1, 2, 4
 POLICY_DRIVER_VERSION = "1.2.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
@@ -48,6 +49,7 @@ LEASE_CONTROL = struct.Struct("<IIII")
 LEASE_RESPONSE = struct.Struct("<IIIIQQ")
 LEASE_HEADER = struct.Struct("<IIIIQ")
 LEASE_INFO = struct.Struct("<IIIIQQQQQII128s128s")
+FLOW_STATS = struct.Struct("<IIIIQQQQQ")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -66,6 +68,7 @@ CONTAIN_LEASE = _code(0x807, 2)
 GET_LEASES = _code(0x808, 1)
 RELEASE_LEASE = _code(0x809, 2)
 RENEW_LEASE = _code(0x80A, 2)
+GET_FLOW_STATS = _code(0x80B, 1)
 
 
 class _Blob(ct.Structure):
@@ -290,6 +293,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "size": size, "sequence": sequence, "rule_id": rule_id,
         "flags": flags, "loopback": bool(flags & EVENT_FLAG_LOOPBACK),
         "ipv4_mapped": bool(flags & EVENT_FLAG_V4_MAPPED),
+        "flow_evicted": bool(flags & EVENT_FLAG_FLOW_EVICTED),
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
@@ -347,11 +351,12 @@ class WfpClient:
             raise OSError("驱动版本响应长度错误")
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
-                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES):
+                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
         leases = bool(flags & CAP_LEASES)
+        flow_evict = bool(flags & CAP_FLOW_EVICT)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
@@ -360,7 +365,9 @@ class WfpClient:
                                  "event_capacity": MAX_EVENTS if events else 0,
                                  "leases": leases,
                                  "lease_capacity": MAX_LEASES if leases else 0,
-                                 "lease_ttl_max": LEASE_TTL_MAX if leases else 0}}
+                                 "lease_ttl_max": LEASE_TTL_MAX if leases else 0,
+                                 "flow_eviction": flow_evict,
+                                 "flow_capacity": MAX_TRACKED_FLOWS if flow_evict else 0}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -486,6 +493,21 @@ class WfpClient:
         if response["lease_id"] != lid:
             raise OSError("WFP 续约响应编号不一致")
         return response
+
+    def flow_stats(self) -> dict:
+        raw = self.ioctl(GET_FLOW_STATS, REQUEST.pack(REQUEST.size, ABI), FLOW_STATS.size)
+        if len(raw) != FLOW_STATS.size:
+            raise OSError("WFP 流跟踪统计响应长度错误")
+        (size, abi, capacity, tracked, observed, tracked_total,
+         evicted, failed, dropped) = FLOW_STATS.unpack(raw)
+        if (size, abi, capacity) != (FLOW_STATS.size, ABI, MAX_TRACKED_FLOWS) or \
+                tracked > capacity:
+            raise OSError("WFP 流跟踪统计响应不符合 ABI")
+        return {
+            "capacity": capacity, "tracked": tracked, "observed": observed,
+            "tracked_total": tracked_total, "evicted": evicted,
+            "failed": failed, "dropped": dropped,
+        }
 
 
 def driver_status() -> dict:

@@ -131,6 +131,14 @@ def test_format_audit_marks_kernel_containment_lease_blocks() -> None:
     assert "隔离租约" in lease["detail"] and f"#{0x4E450001}" in lease["detail"]
     assert lease["signal_payload"]["source"] == "wfp_lease"
     assert lease["signal_payload"]["lease_id"] == 0x4E450001
+    assert lease["extra"]["flow_evicted"] is False
+    raw = _event(15, rule_id=0x4E450002, lease=True, remote="198.51.100.9")
+    raw["flow_evicted"] = True
+    raw["flags"] = 4
+    evicted = WfpEventTracker.format_audit(raw, 1)
+    assert evicted["extra"]["flow_evicted"] is True
+    assert evicted["signal_payload"]["flow_evicted"] is True
+    assert "追断已建立连接" in evicted["detail"]
     normal = WfpEventTracker.format_audit(_event(13, rule_id=77))
     assert normal["extra"]["containment_lease"] is False
     assert normal["signal_payload"]["source"] == "wfp_rule"

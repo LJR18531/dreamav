@@ -350,6 +350,7 @@ def test_kernel_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) 
     output.enable_rejected = 1
     output.handle_access_reduced = 7
     output.protected_processes = 1
+    output.registry_blocked = 3
     raw = bytes(output)
     client = R0Client()
     client._handle = 123
@@ -367,6 +368,7 @@ def test_kernel_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) 
     assert state["control_locked"] is True and state["unload_locked"] is True
     assert state["control_rejected"] == 2 and state["enable_rejected"] == 1
     assert state["handle_access_reduced"] == 7
+    assert state["registry_blocked"] == 3
     assert calls[-1][0] == IOCTL_GET_KERNEL_SELF_PROTECTION
     assert calls[-1][2] == 48
 
@@ -422,6 +424,13 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
     with_ppl = client.version()
     assert with_ppl["driver_version_text"] == "0.13.18"
     assert with_ppl["process_ppl"] is True
+    assert with_ppl["registry_shield"] is False
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D13))
+    with_shield = client.version()
+    assert with_shield["driver_version_text"] == "0.13.19"
+    assert with_shield["process_ppl"] is True
+    assert with_shield["registry_shield"] is True
 
 
 def test_process_ppl_decode_and_request_flags(monkeypatch: pytest.MonkeyPatch) -> None:

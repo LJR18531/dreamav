@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010300u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010400u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -9,6 +9,7 @@
 #define DREAMAV_WFP_MAX_LEASES 32u
 #define DREAMAV_WFP_LEASE_APP_ID_BYTES 128u
 #define DREAMAV_WFP_LEASE_TTL_MAX 86400u
+#define DREAMAV_WFP_MAX_TRACKED_FLOWS 256u
 #define DREAMAV_WFP_ANY_GENERATION ((UINT64)-1)
 #define DREAMAV_WFP_DEVICE L"\\\\.\\Global\\DreamAVWfp"
 #define DREAMAV_WFP_READY 1u
@@ -18,8 +19,12 @@
 #define DREAMAV_WFP_CAP_POLICY 2u
 #define DREAMAV_WFP_CAP_EVENTS 4u
 #define DREAMAV_WFP_CAP_LEASES 8u
+#define DREAMAV_WFP_CAP_FLOW_EVICT 16u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
+/* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
+ * containment lease started matching it. RuleId is the lease ID. */
+#define DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED 4u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -67,6 +72,7 @@
 #define DREAMAV_WFP_GET_LEASES CTL_CODE(FILE_DEVICE_NETWORK, 0x808, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_RELEASE_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x809, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_RENEW_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x80A, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_FLOW_STATS CTL_CODE(FILE_DEVICE_NETWORK, 0x80B, METHOD_BUFFERED, FILE_READ_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -215,6 +221,22 @@ typedef struct _DREAMAV_WFP_LEASE_HEADER {
     UINT32 Capacity;
     UINT64 NextLeaseId;
 } DREAMAV_WFP_LEASE_HEADER;
+
+/* Flow-aware containment telemetry (1.4.0). The driver tracks passive TCP
+ * flows on the ALE_FLOW_ESTABLISHED layers up to Capacity entries. Creating
+ * a lease aborts already-established matching flows and emits a BLOCK event
+ * carrying DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED. */
+typedef struct _DREAMAV_WFP_FLOW_STATS {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Capacity;
+    UINT32 Tracked;
+    UINT64 Observed;
+    UINT64 TrackedTotal;
+    UINT64 Evicted;
+    UINT64 Failed;
+    UINT64 Dropped;
+} DREAMAV_WFP_FLOW_STATS;
 
 typedef struct _DREAMAV_WFP_LEASE_INFO {
     UINT32 Size;

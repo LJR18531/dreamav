@@ -27,6 +27,7 @@ static HANDLE g_KernelSelfProcessId = NULL;
 static volatile LONG g_KernelSelfActive = 0;
 static volatile LONG g_KernelSelfControlRejected = 0;
 static volatile LONG g_KernelSelfEnableRejected = 0;
+static volatile LONG g_KernelSelfRegistryBlocked = 0;
 static PDRIVER_OBJECT g_KernelSelfDriverObject = NULL;
 static PDRIVER_UNLOAD g_KernelSelfOriginalUnload = NULL;
 static BOOLEAN g_KernelSelfUnloadLocked = FALSE;
@@ -63,6 +64,7 @@ VOID DreamAVKernelSelfProtectionInitialize(_In_ PDRIVER_OBJECT DriverObject)
     InterlockedExchange(&g_KernelSelfActive, 0);
     InterlockedExchange(&g_KernelSelfControlRejected, 0);
     InterlockedExchange(&g_KernelSelfEnableRejected, 0);
+    InterlockedExchange(&g_KernelSelfRegistryBlocked, 0);
     g_KernelSelfDriverObject = DriverObject;
     g_KernelSelfOriginalUnload = NULL;
     g_KernelSelfUnloadLocked = FALSE;
@@ -102,6 +104,32 @@ BOOLEAN DreamAVIsKernelSelfProtectedProcess(_In_opt_ PEPROCESS Process)
     }
     DreamAVReleaseSharedLock(&g_KernelSelfLock);
     return isProtected;
+}
+
+BOOLEAN DreamAVKernelSelfProtectionActive(VOID)
+{
+    return InterlockedCompareExchange(&g_KernelSelfActive, 0, 0) != 0;
+}
+
+BOOLEAN DreamAVKernelSelfProtectionCurrentAnchor(VOID)
+{
+    BOOLEAN anchor = FALSE;
+    if (!DreamAVKernelSelfProtectionActive()) {
+        return FALSE;
+    }
+    DreamAVAcquireSharedLock(&g_KernelSelfLock);
+    if (InterlockedCompareExchange(&g_KernelSelfActive, 0, 0) != 0 &&
+        g_KernelSelfProcess != NULL &&
+        g_KernelSelfProcess == PsGetCurrentProcess()) {
+        anchor = TRUE;
+    }
+    DreamAVReleaseSharedLock(&g_KernelSelfLock);
+    return anchor;
+}
+
+VOID DreamAVKernelSelfProtectionNoteRegistryBlock(VOID)
+{
+    InterlockedIncrement(&g_KernelSelfRegistryBlocked);
 }
 
 BOOLEAN DreamAVKernelSelfProtectionDenied(VOID)
@@ -166,6 +194,8 @@ NTSTATUS DreamAVGetKernelSelfProtection(
         (ULONG)InterlockedCompareExchange(&g_KernelSelfControlRejected, 0, 0);
     Output->EnableRejected =
         (ULONG)InterlockedCompareExchange(&g_KernelSelfEnableRejected, 0, 0);
+    Output->RegistryBlocked =
+        (ULONG)InterlockedCompareExchange(&g_KernelSelfRegistryBlocked, 0, 0);
     Output->ProtectionMode =
         (ULONG)InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0);
 
