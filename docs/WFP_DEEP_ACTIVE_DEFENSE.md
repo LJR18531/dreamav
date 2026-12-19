@@ -151,3 +151,56 @@ python -m dreamav.network.wfp_cli flow-stats
 - Guard 联动：`dreamav.guard.wfp_events.WfpEventTracker.format_audit` 识别 `lockdown`/`rule_lockdown`，审计 `detail` 标明“应急网络锁定阻断/追断已建立连接”，`extra` 增加 `network_lockdown=true`、`lockdown_id`，信号负载 `source="wfp_lockdown"`、`network_lockdown=true`；严重级别为 `info`（锁定是管理员主动隔离，阻断属预期）并继续复用方向信号进入既有场景关联与去重聚合。仅读取事件远不足以解除锁定，解除必须显式调用 `CLEAR_LOCKDOWN`（合作方网关还要求 `confirm=true`）。
 - 合作方网关：`drivers.catalog` 的 `wfp` 动作新增 `lockdown_status`（`driver.read`）、`lockdown_enable`（`driver.write`，参数 `ttl_seconds/allow_process_ids/name`，严格校验）、`lockdown_release`（`driver.write`，需 `confirm=true`）；目录版本升级为 `catalog_version=5`。合作方不能关闭锁定后再绕过其他防护，加载器退出时按生命周期文档执行清理。
 - 边界：应急锁定是“全流量阻断 + 白名单 + 追断既有 TCP”的应急控制，不解析应用层负载，也不阻断回环；真实内核加载、断流与卸载需在隔离 VM 签名后实测。
+
+## 7. 1.6.0 内核出口速度守卫（Egress Velocity Guard，2026-12-20）
+
+1.6.0 在 WFP ALE 授权连接热路径上增加“按 PID 的出口连接速度/目标分散度”检测：由内核固定表统计，达到阈值后可选进入临时刹车并追断既有出站 TCP 流。它面向短时间大量外联/多目标探测/扫描型恶意软件，不依赖用户态轮询或规则表匹配；监控与刹车均无需把每个连接送到 R3 决策。
+
+### 7.1 版本、ABI 与开关
+
+- 驱动版本：`DREAMAV_WFP_DRIVER_VERSION = 0x00010600`；`GET_VERSION.Flags` 新增 `DREAMAV_WFP_CAP_EGRESS_GUARD (64)`。旧驱动未置位时 `egress_guard_status/egress_guard_enable/egress_guard_clear`（用户态客户端/后端/合作方网关）返回 `ok=false, unsupported=true`（合作方为 `ERR_BACKEND_UNAVAILABLE(reason="unsupported_driver")`），不静默降级为规则表操作。
+- 新增控制码：
+
+| 控制码 | IOCTL | 访问 | 作用 |
+| --- | --- | --- | --- |
+| `0x80F` | `DREAMAV_WFP_SET_EGRESS_GUARD` | `FILE_WRITE_DATA` | 配置并重置守卫（`Mode=0` 等价于清空，仍校验参数一致） |
+| `0x810` | `DREAMAV_WFP_GET_EGRESS_GUARD` | `FILE_READ_DATA` | 查询配置、固定表活跃进程/刹车数、累计计数与计数时间 |
+| `0x811` | `DREAMAV_WFP_CLEAR_EGRESS_GUARD` | `FILE_WRITE_DATA` | 关闭并清空配置/固定表/累计计数（幂等） |
+
+- 结构（均 `C_ASSERT` 固定布局）：
+  - `DREAMAV_WFP_EGRESS_GUARD_CONFIG`（424 字节）：10 个 `UINT32`（`Size, Version, Mode, Flags, WindowSeconds, ConnectionThreshold, TargetThreshold, CooldownSeconds, AllowCount, Reserved`）+ `AllowProcessIds[32]` + `Name[64]`。
+  - `DREAMAV_WFP_EGRESS_GUARD_STATUS`（512 字节）：12 个 `UINT32`（配置字段 + `TrackedProcesses, ActiveBrakes, TripEvents`）+ 9 个 `UINT64`（`CreatedAt, UpdatedAt, ObservedOutbound, Trips, Brakes, Blocked, Evicted, Failed, Dropped`）+ `AllowProcessIds[32]` + `Name[64]` + `Reserved/Reserved2`。
+- 参数校验：`Mode` 仅 `0=off/1=monitor/2=brake`；`WindowSeconds` 1..60；`ConnectionThreshold` 1..4096；`TargetThreshold` 1..16；`CooldownSeconds` 0..3600（`brake` 模式至少 1）；`AllowCount<=32`，PID 必须为 `1..0xffffffff` 且不重复、尾部槽位为 0；`Flags` 仅 bit0 `EVICT`；`Name` 最多 63 个 UTF-16 单元、无控制字符/孤立代理；`Reserved` 必须为 0。非法参数返回 `STATUS_INVALID_PARAMETER`，不会部分生效。
+- 常量：`EVENT_FLAG_VELOCITY=16`、`RULE_FLAG_VELOCITY=0x100`、`VELOCITY_ID=0x4E480000`；不与网络控制保留段 `0x4E430000..0x4E430FFF`、合作方段 `0x4E440000..0x4E440FFF`、租约 `0x4E450000..`、锁定 `0x4E470000` 冲突。
+
+### 7.2 内核行为与性能
+
+- **固定 64 桶、热路径零分配**：`g_EgressBuckets[64]` 为静态数组，每桶保存 PID、最近时间、窗口起点、刹车截止/最近事件时间、16 个目标哈希与尝试/目标计数；`g_EgressLock` 为自旋锁保护。分类热路径先做一次 `g_EgressActive` 原子读，未启用时零锁开销；启用后仅接受出口非回环连接的一次短临界区（无内存分配、无用户态等待），查询/配置路径除外。
+- **评估范围**：仅 `Direction==OUTBOUND`、非回环、PID > 4（系统 PID 0..4 永不评估）、不在允许 PID 列表的 ALE 连接尝试；每窗口按 PID 统计“尝试次数”与“不同远端地址哈希数（FNV-1a，忽略端口）”。
+- **窗口与触发**：窗口自该 PID 首条有效出口连接开始计 `WindowSeconds`；当 `Attempts >= ConnectionThreshold` 或 `Targets >= TargetThreshold` 时判定触发。每个窗口最多发射一次触发事件；`brake` 模式下触发连接本身即被阻断，并在 `CooldownSeconds` 内阻断该 PID 后续出口连接（刹车事件在 Cooldown 内最多每秒一条，避免刷爆事件环，但每次阻断都计入 `Blocked`）。刹车到期后惰性重置该桶窗口/计数；进程退出回调会移除其允许 PID 与桶（避免 PID 复用继承刹车或白名单）。
+- **模式**：
+  - `monitor`（默认建议）：只统计并每窗口发一次 `VELOCITY` 事件（`Action=PERMIT`、`Flags=EVENT_FLAG_VELOCITY`、`RuleFlags=ENABLED|RULE_FLAG_VELOCITY`），不阻断、不追断；
+  - `brake`：触发后阻断该 PID 出口连接 `CooldownSeconds` 秒（`Action=BLOCK`）；若 `Flags & EGRESS_FLAG_EVICT`，在刹车开始时遍历流跟踪表，对该 PID 的既有出站 TCP 流调用 `FwpsFlowAbort0` 追断，并为每条成功追断的流发出带 `FLOW_EVICTED|VELOCITY` 的事件；`Evicted/Failed` 分别计数成功/失败。
+- **裁决优先级**：**回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫 → 静态规则表 → 默认动作**。因此静态 `PERMIT` 规则不能绕过生效中的刹车；锁定/租约先命中时不再进入速度统计。`monitor` 模式发射监测事件后仍继续评估静态规则（若静态规则同时阻断，会各记录一条事件，分别代表监测触发与实际阻断）。
+- **固定表防绕过/安全细节**：新 PID 需要桶时优先空桶，其次淘汰最久未见的**非活跃刹车**桶；任何生效中的刹车桶都不会被挤出。若 64 桶全部处于活跃刹车，新 PID 本次只做放行 + `Dropped++`（有界 fail-open，不破坏既有刹车），不会出现越界访问。查询接口只读统计，不会清除刹车；`CLEAR`/重新 `SET` 会原子清空固定表与累计计数。支持允许 PID 上限 32，退出自动移除。
+
+### 7.3 用户态、Guard 与合作方接口
+
+- `dreamav.network.wfp_client`：
+  - `version().capabilities` 新增 `egress_guard`、`egress_guard_buckets=64`、`egress_guard_allow_pids=32`、`egress_guard_evict`；
+  - `WfpClient.set_egress_guard(mode="monitor", window_seconds=10, connection_threshold=64, target_threshold=12, cooldown_seconds=30, allow_process_ids=(), evict=False, name="")`、`egress_guard()`、`clear_egress_guard()`；`mode="off"` 走 `CLEAR` 并返回关闭状态；
+  - 事件解码新增 `velocity`、`rule_velocity` 布尔字段。
+- `dreamav.network.wfp_backend`：`enable_egress_guard(...)`、`egress_guard_status()`、`release_egress_guard()`；统一返回 `{"ok", "backend", "egress_guard": {...}}`，启用附带 `mode="kernel_egress_guard"`；严格校验参数类型/范围，旧驱动返回 `unsupported=true`。
+- CLI：`python -m dreamav.network.wfp_cli egress-guard --mode monitor|brake|off --window 10 --connections 64 --targets 12 --cooldown 30 --pid 4 --evict --name EgressGuard`、`egress-guard-status`、`clear-egress-guard`。
+- Guard：`WfpEventTracker.format_audit` 识别速度事件：
+  - `monitor`：`action="wfp_velocity"`、`verdict="suspicious"`、信号 `network.wfp_egress_velocity`、`source="wfp_velocity"`，`detail` 明确“仅告警，未阻断”；场景关联新增 `scenario.egress_velocity_chain`（该信号 + 恶意文件/AMSI/高危脚本证据）；
+  - `brake`/追断：`action="wfp_blocked"`、`verdict="high"`、复用 `network.wfp_outbound_blocked` 进入 `scenario.network_c2_chain`，`extra` 标记 `egress_velocity=true`、`velocity_monitor=false`、`velocity_id`，追断时同时 `flow_evicted=true`。事件按既有五元组/规则/方向 15 秒窗口聚合去重。
+  - 场景关联器 `BehaviorCorrelator.observe_signal` 接收并忽略额外元数据字段，避免 WFP 信号负载中的附加标记导致遥测被静默丢弃。
+- 合作方加载器：`drivers.catalog` 的 `wfp` 动作新增 `egress_guard_status`（`driver.read`）、`egress_guard_enable`（`driver.write`，参数 `mode/window_seconds/connection_threshold/target_threshold/cooldown_seconds/allow_process_ids/evict/name`）、`egress_guard_clear`（`driver.write`，需 `confirm=true`）；Mock 后端实现同等状态机与参数校验；旧驱动/未就绪语义与锁定一致。
+
+### 7.4 误报控制与边界
+
+- 默认推荐 `monitor` 观察后调阈值；`brake` 是显式启用策略，不会默默开启。`PID 0..4`、回环与最多 32 个允许 PID 豁免，避免系统网络栈/已知业务进程被刹车。
+- 目标分散度用远端地址哈希（不带端口）计数，上限 16；哈希碰撞可能略增目标数，属于保守方向（更容易触发而非漏报）；阈值可调高降低误报。
+- 刹车是时间换空间的“减损”控制：只阻断触发 PID 的**新** ALE 出口连接与可选追断其已跟踪出站 TCP 流，不改写已有静态规则、不解析 TLS/应用层负载、不覆盖锁定/租约的更高优先级；无法追断 UDP/ICMP 已有会话（与 1.4.0 流追踪边界一致）。
+- 真实内核加载后的窗口计时、刹车到期、64 桶淘汰、`FwpsFlowAbort0` 追断与卸载无 BSOD 仍需在隔离 VM 使用测试签名包实测；本机 Release 构建通过 MSVC `/analyze` 与 InfVerif/Inf2Cat，构建产物不入库。

@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000E00  # 0.14.0
+DRIVER_VERSION = 0x00000F00  # 0.15.0
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -71,6 +71,7 @@ HANDLE_OP_DUPLICATE = 2
 HANDLE_FLAG_SELF_PROTECTED = 0x00000001
 HANDLE_FLAG_PROTECTED_LIST = 0x00000002
 HANDLE_FLAG_REMOTE_THREAD_GUARD = 0x00000004
+HANDLE_FLAG_THREAD_HANDLE_GUARD = 0x00000008
 THREAD_FLAG_REMOTE_CREATE = 0x00000001
 THREAD_FLAG_SYSTEM_CREATOR = 0x00000002
 THREAD_GUARD_DISABLED = 0
@@ -901,6 +902,7 @@ class R0Client:
             "thread_event_v2": bool(value.driver_version >= 0x00000E00),
             "handle_audit": bool(value.driver_version >= 0x00000E00),
             "remote_thread_guard": bool(value.driver_version >= 0x00000E00),
+            "thread_guard_thread_handles": bool(value.driver_version >= 0x00000F00),
             "self_protection_ioctl": bool(value.driver_version >= 0x00000D0A),
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
@@ -1134,6 +1136,7 @@ class R0Client:
                 "self_protected": bool(flags & HANDLE_FLAG_SELF_PROTECTED),
                 "protected_list": bool(flags & HANDLE_FLAG_PROTECTED_LIST),
                 "remote_thread_guard": bool(flags & HANDLE_FLAG_REMOTE_THREAD_GUARD),
+                "thread_handle_guard": bool(flags & HANDLE_FLAG_THREAD_HANDLE_GUARD),
             })
         return items
 
@@ -1155,16 +1158,20 @@ class R0Client:
             "enabled": bool(value.enabled),
             "remote_threads_observed": int(value.remote_threads_observed),
             "cross_process_handle_reduced": int(value.cross_process_handle_reduced),
+            "thread_handles_reduced": int(value.reserved[0]),
             "callback_status": int(value.callback_status),
         }
 
     def set_thread_guard(self, enabled: bool = True) -> dict[str, Any]:
-        """Enable/disable per-handle PROCESS_CREATE_THREAD stripping.
+        """Enable/disable cross-process remote-execution handle stripping.
 
-        When enabled, any cross-process process handle open/duplicate loses
-        ``PROCESS_CREATE_THREAD`` (0x0002), preventing NtCreateThreadEx-style
-        remote thread creation through newly acquired handles. Already open
-        handles are not revoked. Disabled by default; requires driver 0.14.0+.
+        Since 0.15.0, when enabled, any cross-process process handle open/duplicate
+        loses ``PROCESS_CREATE_THREAD`` (0x0002), and any cross-process thread handle
+        open/duplicate loses control-write rights (terminate, suspend/resume,
+        set-context, set-information, impersonation and related bits), blocking both
+        NtCreateThreadEx and APC/context hijacking through newly acquired handles.
+        Already open handles are not revoked. Disabled by default; requires driver
+        0.14.0+ (thread-handle coverage requires 0.15.0+).
         """
         self._require_write("设置远程线程防护策略")
         request = _ThreadGuardInput(

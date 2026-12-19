@@ -179,11 +179,13 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
         "lease_capacity": 0, "lease_ttl_max": 0,
         "flow_eviction": False, "flow_capacity": 0,
         "lockdown": False, "lockdown_allow_pids": 0,
+        "egress_guard": False, "egress_guard_buckets": 0,
+        "egress_guard_allow_pids": 0, "egress_guard_evict": False,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 64).version()
+        VersionClient(abi.READY | 128).version()
 
     lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
     lease_version = lease_client.version()
@@ -588,9 +590,9 @@ def test_client_lockdown_abi_and_validation() -> None:
             self.calls.append((code, data, capacity))
             if code == abi.GET_VERSION:
                 return abi.VERSION.pack(
-                    abi.VERSION.size, abi.ABI, 0x00010500, abi.MAX_RULES,
+                    abi.VERSION.size, abi.ABI, 0x00010600, abi.MAX_RULES,
                     abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES |
-                    abi.CAP_FLOW_EVICT | abi.CAP_LOCKDOWN, 0)
+                    abi.CAP_FLOW_EVICT | abi.CAP_LOCKDOWN | abi.CAP_EGRESS_GUARD, 0)
             if code == abi.SET_LOCKDOWN:
                 size, abi_ver, ttl, count = struct.unpack_from("<IIII", data, 0)
                 assert (size, abi_ver, ttl, count) == (208, abi.ABI, 30, 2)

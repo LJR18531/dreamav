@@ -134,6 +134,24 @@ def register(parser: argparse.ArgumentParser) -> None:
                           help="Allowlisted process PID (repeat up to 8 times).")
     lockdown.add_argument("--name", default="", help="Lockdown label (max 63 chars).")
     commands.add_parser("release-lockdown", help="Release kernel emergency network lockdown.")
+    commands.add_parser("egress-guard-status", help="Show kernel egress velocity guard state.")
+    guard = commands.add_parser(
+        "egress-guard",
+        help="Configure kernel egress velocity/diversity guard (monitor or temporary brake).")
+    guard.add_argument("--mode", choices=("monitor", "brake", "off"), default="monitor")
+    guard.add_argument("--window", type=int, default=10, help="Window seconds (1..60).")
+    guard.add_argument("--connections", type=int, default=64,
+                       help="Outbound attempt threshold per window (1..4096).")
+    guard.add_argument("--targets", type=int, default=12,
+                       help="Distinct remote target threshold per window (1..16).")
+    guard.add_argument("--cooldown", type=int, default=30,
+                       help="Brake cooldown seconds (brake mode 1..3600, monitor 0..3600).")
+    guard.add_argument("--pid", type=int, action="append", default=[],
+                       help="Allowlisted process PID (repeat up to 32 times).")
+    guard.add_argument("--evict", action="store_true",
+                       help="Abort the braked PID's established outbound TCP flows.")
+    guard.add_argument("--name", default="", help="Guard label (max 63 chars).")
+    commands.add_parser("clear-egress-guard", help="Disable and clear kernel egress velocity guard.")
     release = commands.add_parser("release-lease", help="Release a kernel-managed containment lease.")
     release.add_argument("--id", type=int, required=True)
     renew = commands.add_parser("renew-lease", help="Renew a kernel-managed containment lease.")
@@ -180,6 +198,22 @@ def run(args: argparse.Namespace) -> int:
             return 0 if result.get("ok") else 1
         if command == "release-lockdown":
             result = wfp_backend.release_lockdown()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "egress-guard-status":
+            result = wfp_backend.egress_guard_status()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "egress-guard":
+            result = wfp_backend.enable_egress_guard(
+                mode=args.mode, window_seconds=args.window,
+                connection_threshold=args.connections,
+                target_threshold=args.targets, cooldown_seconds=args.cooldown,
+                allow_process_ids=args.pid, evict=args.evict, name=args.name)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "clear-egress-guard":
+            result = wfp_backend.release_egress_guard()
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
         if command == "release-lease":

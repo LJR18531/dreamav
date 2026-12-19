@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010500u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010600u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -21,6 +21,7 @@
 #define DREAMAV_WFP_CAP_LEASES 8u
 #define DREAMAV_WFP_CAP_FLOW_EVICT 16u
 #define DREAMAV_WFP_CAP_LOCKDOWN 32u
+#define DREAMAV_WFP_CAP_EGRESS_GUARD 64u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 /* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
@@ -28,6 +29,8 @@
 #define DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED 4u
 /* A network lockdown record; RuleId is DREAMAV_WFP_LOCKDOWN_ID. */
 #define DREAMAV_WFP_EVENT_FLAG_LOCKDOWN 8u
+/* An egress velocity guard trip/brake record; RuleId is DREAMAV_WFP_VELOCITY_ID. */
+#define DREAMAV_WFP_EVENT_FLAG_VELOCITY 16u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -57,7 +60,19 @@
 #define DREAMAV_WFP_LEASE_ID_LIMIT 0x4e451000u
 #define DREAMAV_WFP_RULE_FLAG_LEASE 0x40u
 #define DREAMAV_WFP_RULE_FLAG_LOCKDOWN 0x80u
+#define DREAMAV_WFP_RULE_FLAG_VELOCITY 0x100u
 #define DREAMAV_WFP_LOCKDOWN_ID 0x4e470000u
+#define DREAMAV_WFP_VELOCITY_ID 0x4e480000u
+#define DREAMAV_WFP_MAX_EGRESS_PROCESSES 64u
+#define DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS 32u
+#define DREAMAV_WFP_MAX_EGRESS_TARGETS 16u
+#define DREAMAV_WFP_EGRESS_WINDOW_MAX 60u
+#define DREAMAV_WFP_EGRESS_CONNECTIONS_MAX 4096u
+#define DREAMAV_WFP_EGRESS_COOLDOWN_MAX 3600u
+#define DREAMAV_WFP_EGRESS_MODE_OFF 0u
+#define DREAMAV_WFP_EGRESS_MODE_MONITOR 1u
+#define DREAMAV_WFP_EGRESS_MODE_BRAKE 2u
+#define DREAMAV_WFP_EGRESS_FLAG_EVICT 1u
 #define DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS 8u
 #define DREAMAV_WFP_LEASE_OUTBOUND 1u
 #define DREAMAV_WFP_LEASE_INBOUND 2u
@@ -82,6 +97,9 @@
 #define DREAMAV_WFP_SET_LOCKDOWN CTL_CODE(FILE_DEVICE_NETWORK, 0x80C, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_GET_LOCKDOWN CTL_CODE(FILE_DEVICE_NETWORK, 0x80D, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_CLEAR_LOCKDOWN CTL_CODE(FILE_DEVICE_NETWORK, 0x80E, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_SET_EGRESS_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x80F, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_EGRESS_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x810, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_CLEAR_EGRESS_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x811, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -290,4 +308,59 @@ typedef struct _DREAMAV_WFP_LOCKDOWN_STATUS {
     UINT64 AllowProcessIds[DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS];
     WCHAR Name[64];
 } DREAMAV_WFP_LOCKDOWN_STATUS;
+
+/* Kernel egress velocity guard (1.6.0). The driver keeps a fixed 64-bucket
+ * table (zero allocations on the classify path) keyed by PID. Each bucket
+ * counts outbound non-loopback ALE connect attempts and distinct remote-address
+ * hashes in a WindowSeconds window. Active brakes are never evicted to admit a
+ * new PID; a full table fails open for the new PID and increments Dropped.
+ * Monitor mode only emits a VELOCITY event once per tripped window; Brake mode
+ * blocks that PID's outbound connects for CooldownSeconds and, when
+ * EGRESS_FLAG_EVICT is set, aborts its already-established outbound TCP flows.
+ * PID 0..4, allowlisted PIDs and loopback traffic are never evaluated. A
+ * tripped connection is blocked in Brake mode; static PERMIT rules do not
+ * override an active brake, while lockdown/lease still take precedence.
+ * Counters reset when the guard is reconfigured or cleared. */
+typedef struct _DREAMAV_WFP_EGRESS_GUARD_CONFIG {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Mode;              /* 0=off, 1=monitor, 2=brake */
+    UINT32 Flags;             /* bit0: DREAMAV_WFP_EGRESS_FLAG_EVICT */
+    UINT32 WindowSeconds;     /* 1..60 */
+    UINT32 ConnectionThreshold; /* 1..4096 attempts per window per PID */
+    UINT32 TargetThreshold;   /* 1..16 distinct remote addresses per window per PID */
+    UINT32 CooldownSeconds;   /* 0..3600; Brake mode requires >= 1 */
+    UINT32 AllowCount;        /* 0..32 */
+    UINT32 Reserved;          /* must be 0 */
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS];
+    WCHAR Name[64];
+} DREAMAV_WFP_EGRESS_GUARD_CONFIG;
+
+typedef struct _DREAMAV_WFP_EGRESS_GUARD_STATUS {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Mode;
+    UINT32 Flags;
+    UINT32 WindowSeconds;
+    UINT32 ConnectionThreshold;
+    UINT32 TargetThreshold;
+    UINT32 CooldownSeconds;
+    UINT32 AllowCount;
+    UINT32 TrackedProcesses;
+    UINT32 ActiveBrakes;
+    UINT32 TripEvents;
+    UINT64 CreatedAt;
+    UINT64 UpdatedAt;
+    UINT64 ObservedOutbound;
+    UINT64 Trips;
+    UINT64 Brakes;
+    UINT64 Blocked;
+    UINT64 Evicted;
+    UINT64 Failed;
+    UINT64 Dropped;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS];
+    WCHAR Name[64];
+    UINT32 Reserved;
+    UINT32 Reserved2;
+} DREAMAV_WFP_EGRESS_GUARD_STATUS;
 #pragma pack(pop)

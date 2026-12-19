@@ -448,6 +448,7 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
     assert with_shield["thread_event_v2"] is False
     assert with_shield["handle_audit"] is False
     assert with_shield["remote_thread_guard"] is False
+    assert with_shield["thread_guard_thread_handles"] is False
 
     monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000E00))
     audit = client.version()
@@ -455,6 +456,13 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
     assert audit["thread_event_v2"] is True
     assert audit["handle_audit"] is True
     assert audit["remote_thread_guard"] is True
+    assert audit["thread_guard_thread_handles"] is False
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000F00))
+    guard = client.version()
+    assert guard["driver_version_text"] == "0.15.0"
+    assert guard["remote_thread_guard"] is True
+    assert guard["thread_guard_thread_handles"] is True
 
 
 def test_process_ppl_decode_and_request_flags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -844,7 +852,7 @@ def test_handle_audit_events_clear_and_thread_guard(monkeypatch: pytest.MonkeyPa
     first.operation = 1
     first.original_access = 0x1FFFFF
     first.result_access = 0x1000
-    first.flags = 0x1 | 0x4
+    first.flags = 0x1 | 0x4 | 0x8
     second = _HandleEvent()
     second.time = 133000000000000001
     second.caller_process_id = 11
@@ -878,11 +886,12 @@ def test_handle_audit_events_clear_and_thread_guard(monkeypatch: pytest.MonkeyPa
     assert items[0]["self_protected"] is True
     assert items[0]["protected_list"] is False
     assert items[0]["remote_thread_guard"] is True
+    assert items[0]["thread_handle_guard"] is True
     assert items[1]["target_type"] == "thread" and items[1]["operation"] == "duplicate"
-    assert items[1]["protected_list"] is True
+    assert items[1]["protected_list"] is True and items[1]["thread_handle_guard"] is False
     client.clear_handle_events()
 
-    guard_state = {"enabled": 0, "remote": 5, "reduced": 7}
+    guard_state = {"enabled": 0, "remote": 5, "reduced": 7, "threads": 11}
     seen: list[tuple[int, object]] = []
 
     def fake_guard(code: int, input_obj=None, output_size: int = 0) -> bytes:
@@ -896,6 +905,7 @@ def test_handle_audit_events_clear_and_thread_guard(monkeypatch: pytest.MonkeyPa
             raw.enabled = guard_state["enabled"]
             raw.remote_threads_observed = guard_state["remote"]
             raw.cross_process_handle_reduced = guard_state["reduced"]
+            raw.reserved[0] = guard_state["threads"]
             raw.callback_status = 0
             return bytes(raw)
         raise AssertionError(code)
@@ -906,6 +916,7 @@ def test_handle_audit_events_clear_and_thread_guard(monkeypatch: pytest.MonkeyPa
     assert enabled["ok"] is True and enabled["enabled"] is True
     assert enabled["remote_threads_observed"] == 5
     assert enabled["cross_process_handle_reduced"] == 7
+    assert enabled["thread_handles_reduced"] == 11
     assert isinstance(seen[1][1], _ThreadGuardInput) and seen[1][1].enabled == 1
     disabled = client.set_thread_guard(False)
     assert disabled["ok"] is True and disabled["enabled"] is False

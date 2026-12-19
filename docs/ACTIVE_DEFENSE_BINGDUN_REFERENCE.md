@@ -52,3 +52,9 @@
 
 - 新增 `tests/test_partner_rulecraft.py`：覆盖 `path_match` 边界语义、协议校验（非法变量/长度/控制字符、`velocity` 各字段边界、`priority`）、双窗去重/计数/冷却/过期/主体隔离/有界桶、7 个模板与参数组实例化、模板行为、服务层 `rules.templates`/`rules.instantiate`/`rules.evaluate`/`rules.velocity_stats` 与线上轮询频率触发。
 - 回归：`tests/test_partner_rulecraft.py`（7 项）以及合作加载器/协议/Guard/WFP 回归共 161 passed。
+
+## 5. 2026-12-20 补充：真实安装版二进制只读审计
+
+- 核实本机没有 Deep Freeze/Faronics “冰点还原”安装；实际对应的是 **冰盾 iDefender 5.4.1.0**（`D:\Program Files\iDefender`），内核驱动为 `iMonitor64.sys`（2,004 函数 / 103,288 指令 / 286 导入）与 `iMonitor.sys`（1,246 函数 / 129,797 指令 / 290 导入）。
+- 对 `iMonitor64.sys` 做了全函数静态反汇编与导入/字符串复核：确认其为 FLTMGR 微过滤 + WFP callout + Ob/Ps/Cm 回调 + 关机通知的单驱动多域结构，具备 `enable_file_monitor`/`enable_process_monitor`/`enable_wfp_monitor`/`enable_self_protect` 等独立开关、进程/线程打开与 APC/上下文/远程创建相关事件字段、以及 `FwpsRedirectHandleCreate0`/`FwpsStreamInjectAsync0`/`FwpsCloneStreamData0` 等 WFP 重定向/流注入能力；仅作架构参考，未复制其代码、结构布局、规则或字符串。
+- 基于该审计产生的 DreamAV 自主原创落点：`DreamAVKernel 0.15.0` 线程防护 2.0（跨进程线程句柄控制写权限剥离，封堵 APC/上下文劫持）与 `DreamAVWfp 1.6.0` 内核出口速度守卫（固定 64 桶零分配 + monitor/brake + 可选流追断）。详见 `docs/ACTIVE_DEFENSE_REFERENCE_AUDIT.md` 第 5 节与 `docs/ACTIVE_DEFENSE_DRIVER_STACK.md`。

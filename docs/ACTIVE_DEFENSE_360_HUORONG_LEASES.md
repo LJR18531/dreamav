@@ -75,3 +75,18 @@ DreamAV 的原创落点不是复制上述任何驱动或规则，而是针对“
   - 启用瞬间对所有未放行的既有 TCP 流调用 `FwpsFlowAbort0` 追断，并发出带 `EVENT_FLAG_LOCKDOWN` / `RULE_FLAG_LOCKDOWN` 的事件；状态查询暴露 `blocked/evicted/failed` 计数；控制码 `0x80C..0x80E`，能力位 `CAP_LOCKDOWN (32)`。
   - 用户态、Guard（`source=wfp_lockdown`/`network_lockdown=true`，严重级别 `info` 以避免应急阻断刷爆告警）与合作方网关（`catalog_version=5`：`lockdown_status/lockdown_enable/lockdown_release`）全链路接入。
 - 边界继续坚持：两扩展都位于自研驱动与自研 ABI，不复制第三方实现、不新增旁路设备；句柄防护不修改 EPROCESS，不伪造 PPL；网络锁定不解析应用层、不阻断回环；真实内核加载与断流/卸载效果仍需隔离 VM 签名后实测。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 6 节与 `docs/ACTIVE_DEFENSE_DRIVER_STACK.md`。
+
+## 8. 0.15.0 线程防护 2.0 与 1.6.0 内核出口速度守卫（2026-12-20 续）
+
+在补充只读审计冰盾 iDefender（`iMonitor64.sys`/`iMonitor.sys`）、360（`360Camera64.sys`/`360lanprotect_x64.sys`/`EfiMon.sys`）与火绒（`hrndis51.sys` 等）之后，继续以“借鉴架构思想、全部自研实现”的方式落地两项能力；审计记录见 `docs/ACTIVE_DEFENSE_REFERENCE_AUDIT.md` 第 5 节。
+
+- **DreamAVKernel 0.15.0：线程防护 2.0**：
+  - 借鉴冰盾把“进程/线程打开 + APC/上下文 + 远程创建”视为同一注入面的观察，在 0.14.0 仅剥离进程句柄 `PROCESS_CREATE_THREAD (0x0002)` 的基础上，guard 开启时对跨进程**线程句柄**的新建/复制剥离控制写权限：`TERMINATE (0x0001)`、`SUSPEND_RESUME (0x0002)`、`SET_CONTEXT (0x0010)`、`SET_INFORMATION (0x0020)`、`SET_THREAD_TOKEN (0x0080)`、`IMPERSONATE (0x0100)`、`DIRECT_IMPERSONATION (0x0200)`、`SET_LIMITED_INFORMATION (0x0400)`，阻断经线程句柄执行 `NtSetContextThread`/`NtQueueApcThread(Ex)` 等 APC/上下文劫持通路。
+  - 新增 `DREAMAV_HANDLE_FLAG_THREAD_HANDLE_GUARD (0x8)` 审计标志、`DreamAVThreadGuardNoteThreadReduced()` 独立计数，线程防护状态结构最后一个保留 `UINT32` 复用为 `thread_handles_reduced`（ABI 结构体大小不变）；默认关闭、显式启用，只影响新打开/复制句柄，不追溯旧句柄、不修改 EPROCESS。
+  - Python 客户端 `thread_handle_guard` 事件解码、`thread_guard_status.thread_handles_reduced`、合作方 Mock 后端与防御目录 `thread_handle_guard` 覆盖项同步接入。
+- **DreamAVWfp 1.6.0：内核出口速度守卫（Egress Velocity Guard）**：
+  - 借鉴商业 WFP/主动防御的“频率 + 目标分散度策略 + 流级观察”思想，自研内核固定 64 桶（按 PID，每桶 16 个远端地址哈希槽、最多 32 个允许 PID）零分配热路径表，在 ALE 出口连接尝试上统计窗口内连接次数与不同目标数。
+  - `monitor` 模式每 PID 每窗口最多发一条 `EVENT_FLAG_VELOCITY` 事件（`Action=PERMIT`，仅告警）；`brake` 模式阈值触发即阻断该 PID 后续出口连接 `cooldown_seconds`，可选 `EGRESS_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断既有出站 TCP 流；活跃刹车桶不被新 PID 挤出，满表时新 PID 失败放行并 `Dropped++`；进程退出自动清桶/白名单；PID 0..4、回环与白名单豁免。
+  - 优先级：**回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫 → 静态规则 → 默认动作**；控制码 `0x80F..0x811`，能力位 `CAP_EGRESS_GUARD (64)`，事件/规则标志 `VELOCITY=16/0x100`，速度 ID `0x4E480000`。
+  - 用户态客户端/后端/CLI、Guard 速度事件审计（monitor：`wfp_velocity`/suspicious，进入 `scenario.egress_velocity_chain`；brake/追断：`wfp_blocked`/high，复用 `network.wfp_outbound_blocked` 并标记 `egress_velocity=true`）、合作方网关动作（`egress_guard_status/egress_guard_enable/egress_guard_clear`，后二者 `driver.write`、clear 需 `confirm=true`）与 Mock 后端全链路接入，旧驱动 `unsupported_driver` fail-closed。
+- 边界继续坚持：两项能力均实现于自研驱动/ABI，不复制第三方代码、规则、字符串或二进制；真实内核加载、刹车追断、线程句柄缩减与卸载无 BSOD 仍需隔离 VM 签名后实测。

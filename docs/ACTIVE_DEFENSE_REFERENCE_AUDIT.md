@@ -50,3 +50,38 @@
 - 审计仅做静态读取与函数/导入/字符串统计，不反编译复制业务逻辑，不提取规则数据用于 DreamAV。
 - DreamAV 未包含任何来自 360/火绒的代码、二进制、规则表、字符串或签名；所有实现均由自研源码构建。
 - 第三方参考审计脚本与中间报告位于系统临时目录，未纳入仓库。
+
+## 5. 2026-12-20 补充只读审计（冰盾 iDefender + 360/火绒驱动栈）
+
+本轮在继续“先读完再写”的约束下，对上一轮未覆盖的 6 个二进制与 4 个关键参考文件做了全函数静态反汇编/导入/字符串复核；同时核实本机未安装 Deep Freeze/Faronics “冰点还原”，实际存在的是 **冰盾主动防御系统（iDefender）5.4.1.0**（`D:\Program Files\iDefender`），其内核驱动为 `iMonitor64.sys` 与 `iMonitor.sys`。仍仅做只读分析，不运行、不复制第三方实现。
+
+### 5.1 新增对象与统计
+
+| 文件 | 来源 | 分析函数数 | 指令数 | 导入数 | 大小(B) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `iMonitor64.sys` | 冰盾 iDefender | 2,004 | 103,288 | 286 | 611,416 |
+| `iMonitor.sys` | 冰盾 iDefender | 1,246 | 129,797 | 290 | 465,920 |
+| `360Camera64.sys` | 360 驱动 | 43 | 5,292 | 60 | — |
+| `360lanprotect_x64.sys` | 360 防 ARP | 66 | 5,326 | 94 | — |
+| `EfiMon.sys` | 360 EFI 监控 | 36 | 4,660 | 38 | — |
+| `hrndis51.sys` | 火绒 NDIS 5.1 | 93 | 7,244 | 71 | — |
+
+同时对既有 `sysdiag.sys`（1,894 函数 / 100,732 指令）、`hrwfpdrv.sys`（461 / 31,727）、`hrfwdrv.sys`（475 / 29,420）、`ZhuDongFangYu.exe`（855 / 57,880）的导入与事件/模块边界做了交叉复核。
+
+### 5.2 架构级观察（只借鉴原则，不复制）
+
+1. **冰盾单驱动多域监控**：`iMonitor64.sys` 同时导入 `FltRegisterFilter`/`FltCreateCommunicationPort`（文件微过滤）、`FwpmEngineOpen0`/`FwpmCalloutAdd0`/`FwpmFilterAdd0`/`FwpsCalloutRegister1`（WFP）、`ObRegisterCallbacks`、`PsSetCreateProcessNotifyRoutineEx`/`PsSetCreateThreadNotifyRoutine`/`PsSetLoadImageNotifyRoutine`、`CmRegisterCallbackEx` 与关机通知。其字符串/配置面可见 `enable_file_monitor`、`enable_process_monitor`、`enable_wfp_monitor`、`enable_self_protect`、`enable_self_open_protect` 等独立开关，以及进程名/路径/文件名/路径黑名单分域。
+2. **冰盾事件模型与注入关注点**：事件类别覆盖 `ProcessCreate/ProcessStart/ProcessOpen`、`ThreadCreate/ThreadStart/ThreadOpen`、`DriverLoad`、`FileCreate/FilePostCreate/FileQueryOpen/FileCleanup/FileCreateSection`；相关字段/逻辑涉及 `RemoteThread`、`InjectPath`、`CurrentProcessCommandline`、`NtSetContextThread`、`NtQueueApcThread/NtQueueApcThreadEx`、`NtProtectVirtualMemory`、`NtSetInformationThread` 与 APC 地址保护。说明商业方案把“进程/线程打开 + APC/上下文 + 远程创建”作为同一注入面处理，而不是只看 `CreateRemoteThread`。
+3. **冰盾网络面具备重定向/流注入能力**：`iMonitor64.sys` 导入 `FwpsRedirectHandleCreate0`、`FwpsAllocateCloneNetBufferList0`、`FwpsCloneStreamData0`、`FwpsInjectTransportReceiveAsync0`/`SendAsync1`、`FwpsStreamInjectAsync0` 等；`hrwfpdrv.sys` 同样导入流注入、流上下文、重定向句柄、可写层修改与大量内存规则特征。二者体现“WFP 新连接裁决 → 流级上下文/内容检查/可选重定向”的纵深方向。
+4. **火绒分层驱动 + 安全设备 ACL**：`sysdiag.sys` 综合文件微过滤、注册表/对象/进程/线程回调、ETW 与多设备（`\Device\HR::Base`、`\Device\SysDiag::*` 等），使用 `IoCreateDeviceSecure` / `IoValidateDeviceIoControlAccess`，并把自身服务/驱动/键纳入自保护；`ZhuDongFangYu.exe` 负责 R3 RPC 编排、服务控制与 `\\.\360SelfProtection` 自保护设备交互。
+5. **360 网络/外设自保护面**：`360Camera64.sys`、`360lanprotect_x64.sys`、`EfiMon.sys` 均把功能设备与自保护设备/服务键关联；`360lanprotect_x64.sys` 结合 NDIS 轻量过滤与 `fwpkclnt`。
+
+### 5.3 本轮 DreamAV 原创落点（对应实现）
+
+| 参考观察 | 借鉴的架构原则 | DreamAV 原创实现 |
+| --- | --- | --- |
+| 冰盾把进程句柄、线程句柄、APC/上下文视为同一注入面 | 远程执行防护需覆盖“进程句柄创建线程”和“线程句柄改上下文/APC”两条通路 | **DreamAVKernel 0.15.0 线程防护 2.0**：原有进程句柄剥离 `PROCESS_CREATE_THREAD (0x0002)` 保留，新增跨进程线程句柄控制写权限剥离（`TERMINATE/SUSPEND_RESUME/SET_CONTEXT/SET_INFORMATION/SET_THREAD_TOKEN/IMPERSONATE/DIRECT_IMPERSONATION/SET_LIMITED_INFORMATION`），不改变对象回调架构、不修改 EPROCESS、不追溯旧句柄；新增 `THREAD_HANDLE_GUARD` 审计标志与 `thread_handles_reduced` 统计 |
+| 冰盾频率/黑名单规则与火绒 WFP 流级跟踪 | 高频外联/多目标探测应在内核热路径低开销发现，并可选择升级为临时刹车 | **DreamAVWfp 1.6.0 内核出口速度守卫**：固定 64 桶（每桶 PID 键 + 窗口计数 + 16 个目标哈希 + 可选刹车状态）、热路径零分配；支持 `monitor`（每窗口一次事件）与 `brake`（阻断触发 PID 出口连接 `cooldown` 秒，可追断既有出站 TCP 流）；跳过 PID 0..4/回环/白名单，活跃刹车桶不被新 PID 挤出；事件统一带 `VELOCITY` 标志进入 Guard 审计与场景关联 |
+| 冰盾 `enable_*` 独立开关与能力探测、商业驱动多域分工 | 能力显式协商、旧驱动 fail-closed、内核状态由内核托管 | 新增 `CAP_EGRESS_GUARD (64)`、IOCTL `0x80F..0x811`；用户态客户端/后端/CLI/Guard/合作加载器网关全部按能力位探测，旧驱动返回 `unsupported_driver`，不静默降级 |
+
+上述实现全部为本仓库自研源码；未提取或复用第三方代码、规则数据、字符串或二进制。

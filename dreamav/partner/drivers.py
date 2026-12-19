@@ -40,6 +40,11 @@ _KERNEL_MAX_HANDLE_EVENTS = 64
 _KERNEL_MAX_EVENT_BATCH = 256
 _WFP_LOCKDOWN_MAX_TTL = 86400
 _WFP_LOCKDOWN_MAX_PIDS = 8
+_WFP_EGRESS_MAX_WINDOW = 60
+_WFP_EGRESS_MAX_CONNECTIONS = 4096
+_WFP_EGRESS_MAX_TARGETS = 16
+_WFP_EGRESS_MAX_COOLDOWN = 3600
+_WFP_EGRESS_MAX_PIDS = 32
 _WFP_PARTNER_ID_START = 0x4E440000
 _WFP_PARTNER_ID_LIMIT = 0x4E441000
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
@@ -191,6 +196,28 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
             "lockdown_release": {
                 "permission": "driver.write", "params": {"confirm": "必填 true"},
                 "description": "解除内核应急网络锁定（幂等；保留累计阻断/追断计数）",
+            },
+            "egress_guard_status": {
+                "permission": "driver.read", "params": {},
+                "description": "内核出口连接速度/目标分散度守卫状态（需 DreamAVWfp 1.6.0+）",
+            },
+            "egress_guard_enable": {
+                "permission": "driver.write",
+                "params": {
+                    "mode": "可选 monitor|brake|off，默认 monitor；brake 会临时阻断触发的 PID 出口连接",
+                    "window_seconds": f"可选 int 1..{_WFP_EGRESS_MAX_WINDOW}，默认 10",
+                    "connection_threshold": f"可选 int 1..{_WFP_EGRESS_MAX_CONNECTIONS}，默认 64",
+                    "target_threshold": f"可选 int 1..{_WFP_EGRESS_MAX_TARGETS}，默认 12",
+                    "cooldown_seconds": f"可选 int（brake 模式 1..{_WFP_EGRESS_MAX_COOLDOWN}，monitor 0..{_WFP_EGRESS_MAX_COOLDOWN}），默认 30",
+                    "allow_process_ids": f"可选 PID 列表（最多 {_WFP_EGRESS_MAX_PIDS} 个，进程退出内核自动移除）",
+                    "evict": "可选 bool，默认 false；刹车时追断该 PID 既有出站 TCP 流",
+                    "name": "可选标签，最多 63 字符",
+                },
+                "description": "配置内核出口速度守卫（固定 64 桶、零分类热路径分配；PID 0..4/回环/白名单不参与评估）",
+            },
+            "egress_guard_clear": {
+                "permission": "driver.write", "params": {"confirm": "必填 true"},
+                "description": "关闭并清空内核出口速度守卫与累计计数（幂等）",
             },
         },
     },
@@ -639,6 +666,69 @@ def _wfp_lockdown_spec(params: dict[str, Any]) -> tuple[int, list[int], str]:
         raise p.ProtocolError(p.ERR_INVALID_PARAMS,
                               "name must be at most 63 characters without control characters")
     return ttl, pids, name
+
+
+def _wfp_egress_spec(params: dict[str, Any]) -> dict[str, Any]:
+    raw_mode = params.get("mode", "monitor")
+    if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("off", "monitor", "brake"):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "mode must be one of off, monitor, brake")
+    mode = raw_mode.strip().lower()
+    window = _optional_int(params.get("window_seconds", 10), "window_seconds",
+                           1, _WFP_EGRESS_MAX_WINDOW)
+    connections = _optional_int(params.get("connection_threshold", 64),
+                                "connection_threshold", 1, _WFP_EGRESS_MAX_CONNECTIONS)
+    targets = _optional_int(params.get("target_threshold", 12), "target_threshold",
+                            1, _WFP_EGRESS_MAX_TARGETS)
+    cooldown_min = 1 if mode == "brake" else 0
+    cooldown = _optional_int(params.get("cooldown_seconds", 30), "cooldown_seconds",
+                             cooldown_min, _WFP_EGRESS_MAX_COOLDOWN)
+    evict = params.get("evict", False)
+    if not isinstance(evict, bool):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "evict must be a boolean")
+    raw_pids = params.get("allow_process_ids", [])
+    if raw_pids is None:
+        raw_pids = []
+    if not isinstance(raw_pids, list):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "allow_process_ids must be a list")
+    if len(raw_pids) > _WFP_EGRESS_MAX_PIDS:
+        raise p.ProtocolError(
+            p.ERR_INVALID_PARAMS,
+            f"allow_process_ids supports at most {_WFP_EGRESS_MAX_PIDS} process ids")
+    pids: list[int] = []
+    for value in raw_pids:
+        pid = _require_pid(value)
+        if pid in pids:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  "allow_process_ids must not contain duplicates")
+        pids.append(pid)
+    raw_name = params.get("name", "")
+    if not isinstance(raw_name, str):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "name must be a string")
+    name = raw_name.strip()
+    if len(name) > 63 or "\x00" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "name must be at most 63 characters without control characters")
+    return {
+        "mode": mode, "window_seconds": window,
+        "connection_threshold": connections, "target_threshold": targets,
+        "cooldown_seconds": cooldown, "allow_process_ids": pids,
+        "evict": evict, "name": name,
+    }
+
+
+def _empty_egress_state() -> dict[str, Any]:
+    return {
+        "size": 512, "active": False, "mode": "off", "mode_value": 0,
+        "flags": 0, "evict": False, "window_seconds": 0,
+        "connection_threshold": 0, "target_threshold": 0, "cooldown_seconds": 0,
+        "allow_count": 0, "allow_process_ids": [], "tracked_processes": 0,
+        "active_brakes": 0, "trip_events": 0,
+        "created_filetime": 0, "created_unix": 0.0, "created": "",
+        "updated_filetime": 0, "updated_unix": 0.0, "updated": "",
+        "observed_outbound": 0, "trips": 0, "brakes": 0, "blocked": 0,
+        "evicted": 0, "failed": 0, "dropped": 0, "name": "",
+    }
 
 
 def _pack_partner_wfp_rule(rule_id: int, spec: dict[str, Any]) -> bytes:
@@ -1322,6 +1412,7 @@ class MockDriverGateway(DriverGateway):
             "blocked": 0, "evicted": 0, "failed": 0, "name": "",
             "ttl_seconds": 0, "remaining_seconds": 0,
         }
+        self.mock_wfp_egress: dict[str, Any] = _empty_egress_state()
         self.guard_policy: dict[str, Any] = {
             "file_mode": "allow", "registry_mode": "allow",
             "process_mode": "allow", "image": "",
@@ -1347,9 +1438,12 @@ class MockDriverGateway(DriverGateway):
         return {
             "available": True, "backend": "dreamav-wfp", "mock": True,
             "loaded": True, "ready": bool(self.wfp_ready), "abi": 2,
-            "version": "1.5.0", "limit": 4096, "rule_count": len(self.mock_wfp_rules),
+            "version": "1.6.0", "limit": 4096, "rule_count": len(self.mock_wfp_rules),
             "engine_status": "0x00000000" if self.wfp_ready else "0x00000001",
-            "capabilities": {"default_deny": True, "cidr": True, "lockdown": True},
+            "capabilities": {"default_deny": True, "cidr": True, "lockdown": True,
+                             "egress_guard": True, "egress_guard_buckets": 64,
+                             "egress_guard_allow_pids": _WFP_EGRESS_MAX_PIDS,
+                             "egress_guard_evict": True},
             "error": "" if self.wfp_ready else "mock WFP engine is not ready",
         }
 
@@ -1365,9 +1459,12 @@ class MockDriverGateway(DriverGateway):
         self._require_mock_wfp()
         if action == "version":
             return {"ok": True, "backend": "dreamav-wfp", "available": True, "mock": True,
-                    "ready": True, "loaded": True, "abi": 2, "version": "1.5.0",
+                    "ready": True, "loaded": True, "abi": 2, "version": "1.6.0",
                     "limit": 4096,
-                    "capabilities": {"default_deny": True, "cidr": True, "lockdown": True},
+                    "capabilities": {"default_deny": True, "cidr": True, "lockdown": True,
+                                     "egress_guard": True, "egress_guard_buckets": 64,
+                                     "egress_guard_allow_pids": _WFP_EGRESS_MAX_PIDS,
+                                     "egress_guard_evict": True},
                     "error": ""}
         if action == "lockdown_status":
             state = copy.deepcopy(self.mock_wfp_lockdown)
@@ -1412,6 +1509,43 @@ class MockDriverGateway(DriverGateway):
             })
             return {"ok": True, "backend": "dreamav-wfp", "mock": True,
                     "released": True, "lockdown": copy.deepcopy(self.mock_wfp_lockdown)}
+        if action == "egress_guard_status":
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "egress_guard": copy.deepcopy(self.mock_wfp_egress)}
+        if action == "egress_guard_enable":
+            spec = _wfp_egress_spec(params)
+            if spec["mode"] == "off":
+                self.mock_wfp_egress = _empty_egress_state()
+                return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                        "released": True,
+                        "egress_guard": copy.deepcopy(self.mock_wfp_egress)}
+            now = time.time()
+            stamp = int(now * 10_000_000) + 116444736000000000
+            label = spec["name"] or "Egress-Velocity-Guard"
+            state = _empty_egress_state()
+            state.update({
+                "active": True, "mode": spec["mode"],
+                "mode_value": {"monitor": 1, "brake": 2}[spec["mode"]],
+                "flags": 1 if spec["evict"] else 0, "evict": spec["evict"],
+                "window_seconds": spec["window_seconds"],
+                "connection_threshold": spec["connection_threshold"],
+                "target_threshold": spec["target_threshold"],
+                "cooldown_seconds": spec["cooldown_seconds"],
+                "allow_count": len(spec["allow_process_ids"]),
+                "allow_process_ids": list(spec["allow_process_ids"]),
+                "created_filetime": stamp, "created_unix": now, "created": _utc_now(),
+                "updated_filetime": stamp, "updated_unix": now, "updated": _utc_now(),
+                "name": label,
+            })
+            self.mock_wfp_egress = state
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "mode": "kernel_egress_guard", "key": "egress_guard",
+                    "egress_guard": copy.deepcopy(self.mock_wfp_egress)}
+        if action == "egress_guard_clear":
+            _require_confirm(params)
+            self.mock_wfp_egress = _empty_egress_state()
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "released": True, "egress_guard": copy.deepcopy(self.mock_wfp_egress)}
         if action == "stats":
             stats = copy.deepcopy(self.mock_wfp_stats)
             stats.update({"ok": True, "backend": "dreamav-wfp", "mock": True,
@@ -1626,6 +1760,10 @@ class RealDriverGateway(DriverGateway):
             prepared = _wfp_lockdown_spec(params)
         elif action == "lockdown_release":
             _require_confirm(params)
+        elif action == "egress_guard_enable":
+            prepared = _wfp_egress_spec(params)
+        elif action == "egress_guard_clear":
+            _require_confirm(params)
         elif action == "rule_delete":
             rid = params.get("rule_id")
             if isinstance(rid, bool) or not isinstance(rid, int) \
@@ -1648,7 +1786,8 @@ class RealDriverGateway(DriverGateway):
         try:
             from ..network import wfp_client
             with wfp_client.WfpClient(
-                    write=action not in ("version", "stats", "rules", "lockdown_status")) as client:
+                    write=action not in ("version", "stats", "rules", "lockdown_status",
+                                         "egress_guard_status")) as client:
                 version = client.version()
                 if action == "version":
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
@@ -1683,6 +1822,25 @@ class RealDriverGateway(DriverGateway):
                     client.clear_lockdown()
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
                             "released": True, "lockdown": client.lockdown(), "error": ""}
+                if action in ("egress_guard_status", "egress_guard_enable", "egress_guard_clear"):
+                    if not (version.get("capabilities") or {}).get("egress_guard"):
+                        raise _err("wfp", action,
+                                   "DreamAVWfp driver is too old for egress velocity guard "
+                                   "(requires 1.6.0 or newer)",
+                                   reason="unsupported_driver")
+                    if action == "egress_guard_status":
+                        return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                                "egress_guard": client.egress_guard(), "error": ""}
+                    if action == "egress_guard_enable":
+                        spec = prepared
+                        return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                                "mode": "kernel_egress_guard", "key": "egress_guard",
+                                "egress_guard": client.set_egress_guard(**spec),
+                                "error": ""}
+                    client.clear_egress_guard()
+                    return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                            "released": True, "egress_guard": client.egress_guard(),
+                            "error": ""}
                 return self._wfp_write_action(client, action, prepared)
         except p.ProtocolError:
             raise

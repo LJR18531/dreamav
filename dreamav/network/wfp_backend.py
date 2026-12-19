@@ -305,6 +305,104 @@ def release_lockdown() -> dict:
     return {"ok": True, "backend": _DRIVER, "released": True, "lockdown": data}
 
 
+def _unsupported_egress_guard() -> dict:
+    return {"ok": False, "unsupported": True,
+            "error": "DreamAVWfp 驱动过旧，不支持内核出口速度守卫（需要 1.6.0 或更高版本）"}
+
+
+def egress_guard_status() -> dict:
+    """读取 DreamAVWfp 内核出口速度守卫状态（需要 1.6.0+）。"""
+    try:
+        with abi.WfpClient() as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("egress_guard"):
+                return _unsupported_egress_guard()
+            data = client.egress_guard()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "egress_guard": data}
+
+
+def enable_egress_guard(*, mode: str = "monitor", window_seconds: int = 10,
+                        connection_threshold: int = 64, target_threshold: int = 12,
+                        cooldown_seconds: int = 30, allow_process_ids: object = (),
+                        evict: bool = False, name: str = "") -> dict:
+    """配置内核出口连接频率/目标分散度守卫（需要 1.6.0+）。
+
+    ``mode=monitor`` 仅做窗口内遥测并发射一次 VELOCITY 事件；``mode=brake``
+    还会阻断该 PID 的出口连接 ``cooldown_seconds`` 秒，并在 ``evict=True``
+    时追断其既有出站 TCP 流。PID 0..4、回环与 allow_process_ids 不参与评估。
+    """
+    if not isinstance(mode, str) or mode.strip().lower() not in abi.EGRESS_MODES:
+        return {"ok": False, "error": "mode 必须是 off/monitor/brake"}
+    mode_name = mode.strip().lower()
+    if mode_name == "off":
+        return release_egress_guard()
+    ranges = (
+        ("window_seconds", window_seconds, 1, abi.EGRESS_WINDOW_MAX),
+        ("connection_threshold", connection_threshold, 1, abi.EGRESS_CONNECTIONS_MAX),
+        ("target_threshold", target_threshold, 1, abi.MAX_EGRESS_TARGETS),
+    )
+    for field, value, low, high in ranges:
+        if type(value) is bool or not isinstance(value, int) or not low <= value <= high:
+            return {"ok": False, "error": f"{field} 必须是 {low}..{high} 的整数"}
+    low = 1 if mode_name == "brake" else 0
+    if type(cooldown_seconds) is bool or not isinstance(cooldown_seconds, int) or \
+            not low <= cooldown_seconds <= abi.EGRESS_COOLDOWN_MAX:
+        return {"ok": False, "error":
+                f"cooldown_seconds 必须是 {low}..{abi.EGRESS_COOLDOWN_MAX} 的整数"}
+    if not isinstance(evict, bool):
+        return {"ok": False, "error": "evict 必须是布尔值"}
+    if isinstance(allow_process_ids, (int, str, bytes)) or allow_process_ids is None:
+        return {"ok": False, "error": "allow_process_ids 必须是 PID 列表"}
+    pids: list[int] = []
+    try:
+        values = list(allow_process_ids)
+    except TypeError:
+        return {"ok": False, "error": "allow_process_ids 必须是 PID 列表"}
+    for value in values:
+        if type(value) is bool or not isinstance(value, int) or not 0 < value < (1 << 32):
+            return {"ok": False, "error": "allow_process_ids 必须是 1..2**32-1 的 PID"}
+        if value in pids:
+            return {"ok": False, "error": "allow_process_ids 不能重复"}
+        pids.append(value)
+    if len(pids) > abi.MAX_EGRESS_ALLOW_PIDS:
+        return {"ok": False, "error": f"allow_process_ids 最多 {abi.MAX_EGRESS_ALLOW_PIDS} 个"}
+    label = str(name or "").strip() or "Egress-Velocity-Guard"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in label) or len(label.encode("utf-16-le")) >= 128:
+        return {"ok": False, "error": "规则名不能包含控制字符且最多 63 个字符"}
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = _require_ready(client)
+            if not (version.get("capabilities") or {}).get("egress_guard"):
+                return _unsupported_egress_guard()
+            data = client.set_egress_guard(
+                mode=mode_name, window_seconds=window_seconds,
+                connection_threshold=connection_threshold, target_threshold=target_threshold,
+                cooldown_seconds=cooldown_seconds, allow_process_ids=pids,
+                evict=evict, name=label)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"启用出口速度守卫失败：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "mode": "kernel_egress_guard",
+            "key": "egress_guard", "egress_guard": data}
+
+
+def release_egress_guard() -> dict:
+    """关闭并清空内核出口速度守卫（幂等）。"""
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = _require_ready(client)
+            if not (version.get("capabilities") or {}).get("egress_guard"):
+                return _unsupported_egress_guard()
+            client.clear_egress_guard()
+            data = client.egress_guard()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"关闭出口速度守卫失败：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "released": True, "egress_guard": data}
+
+
 def release_lease(lease_id: int) -> dict:
     if type(lease_id) is bool or not isinstance(lease_id, int) or not 0 < lease_id < (1 << 32):
         return {"ok": False, "error": "lease_id 必须是 0..2**32-1 的整数"}

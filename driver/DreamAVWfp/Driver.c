@@ -34,6 +34,8 @@ C_ASSERT(sizeof(DREAMAV_WFP_LEASE_INFO) == 320);
 C_ASSERT(sizeof(DREAMAV_WFP_FLOW_STATS) == 56);
 C_ASSERT(sizeof(DREAMAV_WFP_LOCKDOWN_CREATE) == 208);
 C_ASSERT(sizeof(DREAMAV_WFP_LOCKDOWN_STATUS) == 256);
+C_ASSERT(sizeof(DREAMAV_WFP_EGRESS_GUARD_CONFIG) == 424);
+C_ASSERT(sizeof(DREAMAV_WFP_EGRESS_GUARD_STATUS) == 512);
 C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
 C_ASSERT((DREAMAV_WFP_MAX_TRACKED_FLOWS & (DREAMAV_WFP_MAX_TRACKED_FLOWS - 1)) == 0);
 
@@ -127,6 +129,42 @@ typedef struct _LOCKDOWN_STATE {
     WCHAR Name[64];
 } LOCKDOWN_STATE;
 
+typedef struct _EGRESS_BUCKET {
+    UINT64 Pid;
+    UINT64 LastSeen;
+    UINT64 WindowStart;
+    UINT64 BrakeUntil;
+    UINT64 LastBrakeEvent;
+    UINT64 TargetHash[DREAMAV_WFP_MAX_EGRESS_TARGETS];
+    UINT32 Attempts;
+    UINT32 Targets;
+    UINT32 TripEmitted;
+    UINT32 Reserved;
+} EGRESS_BUCKET;
+
+typedef struct _EGRESS_GUARD_STATE {
+    UINT32 Mode;
+    UINT32 Flags;
+    UINT32 WindowSeconds;
+    UINT32 ConnectionThreshold;
+    UINT32 TargetThreshold;
+    UINT32 CooldownSeconds;
+    UINT32 AllowCount;
+    UINT64 CreatedAt;
+    UINT64 UpdatedAt;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS];
+    WCHAR Name[64];
+} EGRESS_GUARD_STATE;
+
+typedef struct _EGRESS_DECISION {
+    BOOLEAN Evaluated;
+    BOOLEAN Block;
+    BOOLEAN Emit;
+    BOOLEAN Evict;
+    UINT32 Attempts;
+    UINT32 Targets;
+} EGRESS_DECISION;
+
 static const ALE_LAYER g_Layers[] = {
     ALE(ALE_AUTH_CONNECT_V4, 1, 4, DREAMAV_WFP_OUTBOUND),
     ALE(ALE_AUTH_CONNECT_V6, 2, 6, DREAMAV_WFP_OUTBOUND),
@@ -187,10 +225,21 @@ static LOCKDOWN_STATE g_Lockdown;
 static KSPIN_LOCK g_LockdownLock;
 static volatile LONG g_LockdownActive;
 static volatile LONG64 g_LockdownBlocked, g_LockdownEvicted, g_LockdownFailed;
+static KSPIN_LOCK g_EgressLock;
+static EGRESS_GUARD_STATE g_Egress;
+static EGRESS_BUCKET g_EgressBuckets[DREAMAV_WFP_MAX_EGRESS_PROCESSES];
+static volatile LONG g_EgressActive;
+static volatile LONG64 g_EgressObserved, g_EgressTrips, g_EgressBrakes, g_EgressBlocked;
+static volatile LONG64 g_EgressEvicted, g_EgressFailed, g_EgressDropped, g_EgressTripEvents;
 
 static BOOLEAN LockdownIsActive(VOID)
 {
     return InterlockedCompareExchange(&g_LockdownActive, 0, 0) != 0;
+}
+
+static BOOLEAN EgressGuardIsActive(VOID)
+{
+    return InterlockedCompareExchange(&g_EgressActive, 0, 0) != 0;
 }
 
 static RULE_TABLE *ReferenceTable(VOID)
@@ -940,6 +989,419 @@ static VOID ClearLockdown(VOID)
     KeReleaseSpinLock(&g_LockdownLock, irql);
 }
 
+static UINT64 EgressAddressHash(UINT8 family, _In_reads_(16) const UINT8 *address)
+{
+    UINT64 hash = 1469598103934665603ULL;
+    const UINT32 length = family == 4 ? 4u : 16u;
+    UINT32 i;
+    hash ^= (UINT64)family;
+    hash *= 1099511628211ULL;
+    for (i = 0; i < length; ++i) {
+        hash ^= (UINT64)address[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static VOID EgressGuardResetCounters(VOID)
+{
+    InterlockedExchange64(&g_EgressObserved, 0);
+    InterlockedExchange64(&g_EgressTrips, 0);
+    InterlockedExchange64(&g_EgressBrakes, 0);
+    InterlockedExchange64(&g_EgressBlocked, 0);
+    InterlockedExchange64(&g_EgressEvicted, 0);
+    InterlockedExchange64(&g_EgressFailed, 0);
+    InterlockedExchange64(&g_EgressDropped, 0);
+    InterlockedExchange64(&g_EgressTripEvents, 0);
+}
+
+static VOID EgressGuardClearLocked(VOID)
+{
+    InterlockedExchange(&g_EgressActive, 0);
+    RtlZeroMemory(&g_Egress, sizeof(g_Egress));
+    RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
+}
+
+static VOID ClearEgressGuard(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_EgressLock, &irql);
+    EgressGuardClearLocked();
+    EgressGuardResetCounters();
+    KeReleaseSpinLock(&g_EgressLock, irql);
+}
+
+static VOID EgressRemovePid(UINT64 pid)
+{
+    KIRQL irql;
+    UINT32 i, j;
+    LARGE_INTEGER now;
+
+    if (pid == 0) return;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_EgressLock, &irql);
+    if (EgressGuardIsActive()) {
+        for (i = 0; i < g_Egress.AllowCount; ++i) {
+            if (g_Egress.AllowProcessIds[i] == pid) {
+                for (j = i + 1; j < g_Egress.AllowCount; ++j) {
+                    g_Egress.AllowProcessIds[j - 1] = g_Egress.AllowProcessIds[j];
+                }
+                g_Egress.AllowCount -= 1;
+                g_Egress.AllowProcessIds[g_Egress.AllowCount] = 0;
+                break;
+            }
+        }
+        for (i = 0; i < DREAMAV_WFP_MAX_EGRESS_PROCESSES; ++i) {
+            if (g_EgressBuckets[i].Pid == pid) {
+                RtlZeroMemory(&g_EgressBuckets[i], sizeof(g_EgressBuckets[i]));
+                break;
+            }
+        }
+        g_Egress.UpdatedAt = (UINT64)now.QuadPart;
+    }
+    KeReleaseSpinLock(&g_EgressLock, irql);
+}
+
+static VOID RecordEgressEvent(_In_ const ALE_LAYER *layer,
+                              _In_ const FWPS_INCOMING_VALUE0 *values,
+                              _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                              UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped,
+                              BOOLEAN blocked, UINT64 now)
+{
+    DREAMAV_WFP_EVENT event;
+    const FWP_VALUE0 *app = &values[layer->AppId].value;
+
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.RuleId = DREAMAV_WFP_VELOCITY_ID;
+    event.RuleFlags = DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_VELOCITY;
+    event.Flags = DREAMAV_WFP_EVENT_FLAG_VELOCITY |
+                  (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+    event.Direction = layer->Direction;
+    event.Action = blocked ? DREAMAV_WFP_BLOCK : DREAMAV_WFP_PERMIT;
+    event.Family = layer->Family;
+    event.Protocol = protocol;
+    event.Time = now;
+    event.ProcessId = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                      meta->processId : 0;
+    CaptureAddress(layer->Family, mapped, &values[layer->LocalAddress].value, event.LocalAddress);
+    CaptureAddress(layer->Family, mapped, &values[layer->RemoteAddress].value, event.RemoteAddress);
+    if (values[layer->LocalPort].value.type == FWP_UINT16) {
+        event.LocalPort = values[layer->LocalPort].value.uint16;
+    }
+    if (values[layer->RemotePort].value.type == FWP_UINT16) {
+        event.RemotePort = values[layer->RemotePort].value.uint16;
+    }
+    if (app->type == FWP_BYTE_BLOB_TYPE && app->byteBlob != NULL && app->byteBlob->data != NULL) {
+        UINT32 copied = app->byteBlob->size;
+        event.AppIdTotal = copied;
+        if (copied > DREAMAV_WFP_EVENT_APP_ID_BYTES) copied = DREAMAV_WFP_EVENT_APP_ID_BYTES;
+        if (copied != 0) RtlCopyMemory(event.AppId, app->byteBlob->data, copied);
+        event.AppIdBytes = copied;
+    }
+    PushEvent(&event);
+}
+
+static VOID EvictFlowsForPid(UINT64 pid)
+{
+    FLOW_CONTEXT **batch;
+    UINT32 count = 0, i;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+    LARGE_INTEGER now;
+
+    if (pid == 0 || InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
+    if (batch == NULL) {
+        InterlockedIncrement64(&g_EgressFailed);
+        return;
+    }
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        if (flow->Deleted || flow->ProcessId != pid ||
+            flow->Direction != DREAMAV_WFP_OUTBOUND) {
+            continue;
+        }
+        if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
+        InterlockedIncrement(&flow->Refs);
+        batch[count++] = flow;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    KeQuerySystemTime(&now);
+    for (i = 0; i < count; ++i) {
+        FLOW_CONTEXT *flow = batch[i];
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+            NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
+            if (NT_SUCCESS(status)) {
+                InterlockedIncrement64(&g_FlowsEvicted);
+                InterlockedIncrement64(&g_EgressEvicted);
+                RecordFlowTupleEvent(DREAMAV_WFP_VELOCITY_ID,
+                                     DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_VELOCITY,
+                                     flow->ProcessId, flow->Direction,
+                                     flow->Family, flow->Protocol,
+                                     flow->LocalAddress, flow->RemoteAddress,
+                                     flow->LocalPort, flow->RemotePort,
+                                     flow->AppId, flow->AppIdBytes,
+                                     flow->Loopback != 0, flow->Mapped != 0,
+                                     DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED |
+                                     DREAMAV_WFP_EVENT_FLAG_VELOCITY,
+                                     (UINT64)now.QuadPart);
+            } else {
+                InterlockedIncrement64(&g_FlowsFailed);
+                InterlockedIncrement64(&g_EgressFailed);
+            }
+        }
+        ReleaseFlow(flow);
+    }
+    ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static VOID EgressGuardEvaluate(UINT64 pid, UINT8 family,
+                                _In_reads_(16) const UINT8 *remoteAddress,
+                                UINT64 now, _Out_ EGRESS_DECISION *decision)
+{
+    KIRQL irql;
+    UINT32 i, j, mode;
+    EGRESS_BUCKET *slot = NULL;
+    UINT64 windowTicks, cooldownTicks, hash;
+
+    RtlZeroMemory(decision, sizeof(*decision));
+    if (pid <= 4 || remoteAddress == NULL || !EgressGuardIsActive()) return;
+    KeAcquireSpinLock(&g_EgressLock, &irql);
+    if (!EgressGuardIsActive()) {
+        KeReleaseSpinLock(&g_EgressLock, irql);
+        return;
+    }
+    mode = g_Egress.Mode;
+    if (mode != DREAMAV_WFP_EGRESS_MODE_MONITOR && mode != DREAMAV_WFP_EGRESS_MODE_BRAKE) {
+        KeReleaseSpinLock(&g_EgressLock, irql);
+        return;
+    }
+    for (i = 0; i < g_Egress.AllowCount; ++i) {
+        if (g_Egress.AllowProcessIds[i] == pid) {
+            KeReleaseSpinLock(&g_EgressLock, irql);
+            return;
+        }
+    }
+    for (i = 0; i < DREAMAV_WFP_MAX_EGRESS_PROCESSES; ++i) {
+        if (g_EgressBuckets[i].Pid == pid) {
+            slot = &g_EgressBuckets[i];
+            break;
+        }
+    }
+    if (slot == NULL) {
+        /* Prefer an empty slot, then the least-recently-seen non-braked slot.
+         * Active brakes are never evicted to make room for another PID. */
+        EGRESS_BUCKET *candidate = NULL;
+        for (i = 0; i < DREAMAV_WFP_MAX_EGRESS_PROCESSES; ++i) {
+            EGRESS_BUCKET *entry = &g_EgressBuckets[i];
+            if (entry->Pid == 0) {
+                candidate = entry;
+                break;
+            }
+            /* Never evict a bucket whose brake is still active. */
+            if (entry->BrakeUntil != 0 && now < entry->BrakeUntil) continue;
+            if (candidate == NULL || entry->LastSeen < candidate->LastSeen) {
+                candidate = entry;
+            }
+        }
+        if (candidate == NULL) {
+            InterlockedIncrement64(&g_EgressDropped);
+            KeReleaseSpinLock(&g_EgressLock, irql);
+            return;
+        }
+        RtlZeroMemory(candidate, sizeof(*candidate));
+        candidate->Pid = pid;
+        candidate->WindowStart = now;
+        candidate->LastSeen = now;
+        slot = candidate;
+    }
+    slot->LastSeen = now;
+    if (slot->BrakeUntil != 0 && now >= slot->BrakeUntil) {
+        slot->BrakeUntil = 0;
+        slot->LastBrakeEvent = 0;
+        slot->WindowStart = now;
+        slot->Attempts = 0;
+        slot->Targets = 0;
+        slot->TripEmitted = 0;
+        RtlZeroMemory(slot->TargetHash, sizeof(slot->TargetHash));
+    }
+    windowTicks = (UINT64)g_Egress.WindowSeconds * 10000000ULL;
+    if (slot->WindowStart == 0 || now < slot->WindowStart ||
+        now - slot->WindowStart >= windowTicks) {
+        slot->WindowStart = now;
+        slot->Attempts = 0;
+        slot->Targets = 0;
+        slot->TripEmitted = 0;
+        RtlZeroMemory(slot->TargetHash, sizeof(slot->TargetHash));
+    }
+    if (slot->Attempts != 0xffffffffu) slot->Attempts += 1;
+    hash = EgressAddressHash(family, remoteAddress);
+    for (j = 0; j < slot->Targets; ++j) {
+        if (slot->TargetHash[j] == hash) break;
+    }
+    if (j == slot->Targets && slot->Targets < DREAMAV_WFP_MAX_EGRESS_TARGETS) {
+        slot->TargetHash[slot->Targets++] = hash;
+    }
+    InterlockedIncrement64(&g_EgressObserved);
+    decision->Evaluated = TRUE;
+    decision->Attempts = slot->Attempts;
+    decision->Targets = slot->Targets;
+    cooldownTicks = (UINT64)g_Egress.CooldownSeconds * 10000000ULL;
+    if (slot->BrakeUntil != 0 && now < slot->BrakeUntil) {
+        if (mode == DREAMAV_WFP_EGRESS_MODE_BRAKE) {
+            decision->Block = TRUE;
+            InterlockedIncrement64(&g_EgressBlocked);
+            if (slot->LastBrakeEvent == 0 || now - slot->LastBrakeEvent >= 10000000ULL) {
+                slot->LastBrakeEvent = now;
+                decision->Emit = TRUE;
+                InterlockedIncrement64(&g_EgressTripEvents);
+            }
+        }
+    } else if (!slot->TripEmitted &&
+               (slot->Attempts >= g_Egress.ConnectionThreshold ||
+                slot->Targets >= g_Egress.TargetThreshold)) {
+        slot->TripEmitted = 1;
+        decision->Emit = TRUE;
+        InterlockedIncrement64(&g_EgressTrips);
+        InterlockedIncrement64(&g_EgressTripEvents);
+        if (mode == DREAMAV_WFP_EGRESS_MODE_BRAKE) {
+            slot->BrakeUntil = now + cooldownTicks;
+            slot->LastBrakeEvent = now;
+            decision->Block = TRUE;
+            decision->Evict = (g_Egress.Flags & DREAMAV_WFP_EGRESS_FLAG_EVICT) != 0;
+            InterlockedIncrement64(&g_EgressBrakes);
+            InterlockedIncrement64(&g_EgressBlocked);
+        }
+    }
+    KeReleaseSpinLock(&g_EgressLock, irql);
+}
+
+static NTSTATUS CreateEgressGuard(_In_ const DREAMAV_WFP_EGRESS_GUARD_CONFIG *request)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    UINT32 i, j;
+
+    if (request->Size != sizeof(*request) ||
+        (request->Flags & ~DREAMAV_WFP_EGRESS_FLAG_EVICT) != 0 ||
+        request->Reserved != 0 || !ValidNameText(request->Name) ||
+        request->AllowCount > DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS ||
+        request->Mode > DREAMAV_WFP_EGRESS_MODE_BRAKE ||
+        !AllZero((const UCHAR *)(request->AllowProcessIds + request->AllowCount),
+                 (DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS - request->AllowCount) * sizeof(UINT64))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < request->AllowCount; ++i) {
+        if (request->AllowProcessIds[i] == 0 ||
+            request->AllowProcessIds[i] > 0xffffffffULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        for (j = 0; j < i; ++j) {
+            if (request->AllowProcessIds[j] == request->AllowProcessIds[i]) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+    }
+    if (request->Mode == DREAMAV_WFP_EGRESS_MODE_OFF) {
+        if (request->Flags != 0 || request->WindowSeconds != 0 ||
+            request->ConnectionThreshold != 0 || request->TargetThreshold != 0 ||
+            request->CooldownSeconds != 0 || request->AllowCount != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ClearEgressGuard();
+        return STATUS_SUCCESS;
+    }
+    if (request->WindowSeconds < 1 ||
+        request->WindowSeconds > DREAMAV_WFP_EGRESS_WINDOW_MAX ||
+        request->ConnectionThreshold < 1 ||
+        request->ConnectionThreshold > DREAMAV_WFP_EGRESS_CONNECTIONS_MAX ||
+        request->TargetThreshold < 1 ||
+        request->TargetThreshold > DREAMAV_WFP_MAX_EGRESS_TARGETS ||
+        request->CooldownSeconds > DREAMAV_WFP_EGRESS_COOLDOWN_MAX ||
+        (request->Mode == DREAMAV_WFP_EGRESS_MODE_BRAKE && request->CooldownSeconds < 1)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_EgressLock, &irql);
+    RtlZeroMemory(&g_Egress, sizeof(g_Egress));
+    g_Egress.Mode = request->Mode;
+    g_Egress.Flags = request->Flags;
+    g_Egress.WindowSeconds = request->WindowSeconds;
+    g_Egress.ConnectionThreshold = request->ConnectionThreshold;
+    g_Egress.TargetThreshold = request->TargetThreshold;
+    g_Egress.CooldownSeconds = request->CooldownSeconds;
+    g_Egress.AllowCount = request->AllowCount;
+    g_Egress.CreatedAt = (UINT64)now.QuadPart;
+    g_Egress.UpdatedAt = (UINT64)now.QuadPart;
+    for (i = 0; i < request->AllowCount; ++i) {
+        g_Egress.AllowProcessIds[i] = request->AllowProcessIds[i];
+    }
+    RtlCopyMemory(g_Egress.Name, request->Name, sizeof(g_Egress.Name));
+    RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
+    EgressGuardResetCounters();
+    InterlockedExchange(&g_EgressActive, 1);
+    KeReleaseSpinLock(&g_EgressLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QueryEgressGuardToBuffer(_Out_writes_bytes_(capacity) VOID *buffer,
+                                         UINT32 capacity, ULONG_PTR *written)
+{
+    DREAMAV_WFP_EGRESS_GUARD_STATUS *status = buffer;
+    KIRQL irql;
+    UINT32 i, tracked = 0, brakes = 0;
+    UINT64 tripEvents;
+
+    *written = 0;
+    if (capacity < sizeof(*status)) return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(status, sizeof(*status));
+    status->Size = sizeof(*status);
+    status->Version = DREAMAV_WFP_ABI_VERSION;
+    KeAcquireSpinLock(&g_EgressLock, &irql);
+    status->Mode = g_Egress.Mode;
+    status->Flags = g_Egress.Flags;
+    status->WindowSeconds = g_Egress.WindowSeconds;
+    status->ConnectionThreshold = g_Egress.ConnectionThreshold;
+    status->TargetThreshold = g_Egress.TargetThreshold;
+    status->CooldownSeconds = g_Egress.CooldownSeconds;
+    status->AllowCount = g_Egress.AllowCount;
+    status->CreatedAt = g_Egress.CreatedAt;
+    status->UpdatedAt = g_Egress.UpdatedAt;
+    for (i = 0; i < g_Egress.AllowCount; ++i) {
+        status->AllowProcessIds[i] = g_Egress.AllowProcessIds[i];
+    }
+    RtlCopyMemory(status->Name, g_Egress.Name, sizeof(status->Name));
+    if (EgressGuardIsActive()) {
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        for (i = 0; i < DREAMAV_WFP_MAX_EGRESS_PROCESSES; ++i) {
+            if (g_EgressBuckets[i].Pid != 0) tracked += 1;
+            if (g_EgressBuckets[i].BrakeUntil != 0 &&
+                (UINT64)now.QuadPart < g_EgressBuckets[i].BrakeUntil) {
+                brakes += 1;
+            }
+        }
+    }
+    status->TrackedProcesses = tracked;
+    status->ActiveBrakes = brakes;
+    tripEvents = ReadNoFence64(&g_EgressTripEvents);
+    status->TripEvents = tripEvents > 0xffffffffULL ? 0xffffffffu : (UINT32)tripEvents;
+    status->ObservedOutbound = ReadNoFence64(&g_EgressObserved);
+    status->Trips = ReadNoFence64(&g_EgressTrips);
+    status->Brakes = ReadNoFence64(&g_EgressBrakes);
+    status->Blocked = ReadNoFence64(&g_EgressBlocked);
+    status->Evicted = ReadNoFence64(&g_EgressEvicted);
+    status->Failed = ReadNoFence64(&g_EgressFailed);
+    status->Dropped = ReadNoFence64(&g_EgressDropped);
+    KeReleaseSpinLock(&g_EgressLock, irql);
+    *written = sizeof(*status);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS QueryLockdownToBuffer(_Out_writes_bytes_(capacity) VOID *buffer,
                                       UINT32 capacity, ULONG_PTR *written)
 {
@@ -1275,6 +1737,7 @@ static VOID LeaseProcessNotify(_In_ HANDLE ParentId, _In_ HANDLE ProcessId, _In_
         KeReleaseSpinLock(&g_LeaseLock, irql);
     }
     LockdownRemovePid(pid);
+    EgressRemovePid(pid);
     ExReleaseRundownProtection(&g_LeaseRundown);
 }
 
@@ -1319,11 +1782,11 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
             UINT64 nowPart;
             BOOLEAN lockdownActive = FALSE;
             BOOLEAN lockdownAllowed = TRUE;
+            const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                               meta->processId : 0;
             KeQuerySystemTime(&now);
             nowPart = (UINT64)now.QuadPart;
             if (!loopback) {
-                const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
-                                   meta->processId : 0;
                 LockdownQueryDecision(pid, nowPart, &lockdownActive, &lockdownAllowed);
             }
             /* Emergency network lockdown outranks leases and the static table. */
@@ -1344,25 +1807,48 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                                  DREAMAV_WFP_BLOCK, layer, values, meta,
                                  protocol->uint8, loopback, mapped, nowPart);
             } else {
-                table = ReferenceTable();
-                if (table != NULL) {
-                    for (i = 0; i < table->Count; ++i) {
-                        RULE_ENTRY *entry = &table->Entries[table->Order[i]];
-                        if (MatchesRule(&entry->Rule, layer, values, meta, protocol->uint8, loopback, mapped)) {
+                BOOLEAN egressBlocked = FALSE;
+                if (layer->Direction == DREAMAV_WFP_OUTBOUND && !loopback) {
+                    EGRESS_DECISION decision;
+                    UINT8 remoteAddress[16];
+                    CaptureAddress(layer->Family, mapped, &values[layer->RemoteAddress].value,
+                                   remoteAddress);
+                    EgressGuardEvaluate(pid, layer->Family, remoteAddress, nowPart, &decision);
+                    if (decision.Evaluated) {
+                        if (decision.Evict) EvictFlowsForPid(pid);
+                        if (decision.Emit) {
+                            RecordEgressEvent(layer, values, meta, protocol->uint8,
+                                              loopback, mapped, decision.Block, nowPart);
+                        }
+                        if (decision.Block) {
                             InterlockedIncrement64(&g_Matched);
-                            InterlockedIncrement64(&entry->Matches);
-                            InterlockedExchange64(&entry->LastMatch, now.QuadPart);
-                            if (entry->Rule.Action == DREAMAV_WFP_BLOCK) {
-                                out->actionType = FWP_ACTION_BLOCK;
-                                out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
-                                RecordBlockEvent(entry->Rule.RuleId, entry->Rule.Flags, entry->Rule.Action,
-                                                 layer, values, meta, protocol->uint8, loopback, mapped,
-                                                 (UINT64)now.QuadPart);
-                            }
-                            break;
+                            out->actionType = FWP_ACTION_BLOCK;
+                            out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                            egressBlocked = TRUE;
                         }
                     }
-                    ExReleaseRundownProtection(&table->References);
+                }
+                if (!egressBlocked) {
+                    table = ReferenceTable();
+                    if (table != NULL) {
+                        for (i = 0; i < table->Count; ++i) {
+                            RULE_ENTRY *entry = &table->Entries[table->Order[i]];
+                            if (MatchesRule(&entry->Rule, layer, values, meta, protocol->uint8, loopback, mapped)) {
+                                InterlockedIncrement64(&g_Matched);
+                                InterlockedIncrement64(&entry->Matches);
+                                InterlockedExchange64(&entry->LastMatch, now.QuadPart);
+                                if (entry->Rule.Action == DREAMAV_WFP_BLOCK) {
+                                    out->actionType = FWP_ACTION_BLOCK;
+                                    out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                                    RecordBlockEvent(entry->Rule.RuleId, entry->Rule.Flags, entry->Rule.Action,
+                                                     layer, values, meta, protocol->uint8, loopback, mapped,
+                                                     (UINT64)now.QuadPart);
+                                }
+                                break;
+                            }
+                        }
+                        ExReleaseRundownProtection(&table->References);
+                    }
                 }
             }
         }
@@ -1858,6 +2344,33 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
             ClearLockdown();
             status = STATUS_SUCCESS;
         }
+    } else if (code == DREAMAV_WFP_GET_EGRESS_GUARD) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryEgressGuardToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
+    } else if (code == DREAMAV_WFP_SET_EGRESS_GUARD) {
+        const DREAMAV_WFP_EGRESS_GUARD_CONFIG *create =
+            (const DREAMAV_WFP_EGRESS_GUARD_CONFIG *)request;
+        if (in != sizeof(*create) || create->Size != sizeof(*create)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_EGRESS_GUARD_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            const DREAMAV_WFP_EGRESS_GUARD_CONFIG config = *create;
+            status = CreateEgressGuard(&config);
+            if (NT_SUCCESS(status)) {
+                status = QueryEgressGuardToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+            }
+        }
+    } else if (code == DREAMAV_WFP_CLEAR_EGRESS_GUARD) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request) || out != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            ClearEgressGuard();
+            status = STATUS_SUCCESS;
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -1881,6 +2394,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->EngineStatus = EngineStatus();
         version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS | DREAMAV_WFP_CAP_LEASES |
                          DREAMAV_WFP_CAP_FLOW_EVICT | DREAMAV_WFP_CAP_LOCKDOWN |
+                         DREAMAV_WFP_CAP_EGRESS_GUARD |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -2011,8 +2525,13 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     KeInitializeSpinLock(&g_LeaseLock);
     KeInitializeSpinLock(&g_FlowLock);
     KeInitializeSpinLock(&g_LockdownLock);
+    KeInitializeSpinLock(&g_EgressLock);
     RtlZeroMemory(&g_Lockdown, sizeof(g_Lockdown));
     InterlockedExchange(&g_LockdownActive, 0);
+    RtlZeroMemory(&g_Egress, sizeof(g_Egress));
+    RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
+    InterlockedExchange(&g_EgressActive, 0);
+    EgressGuardResetCounters();
     InitializeListHead(&g_FlowList);
     ExInitializeRundownProtection(&g_LeaseRundown);
     ExInitializeRundownProtection(&g_FlowRundown);

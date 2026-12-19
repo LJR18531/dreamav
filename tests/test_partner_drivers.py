@@ -115,11 +115,15 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     assert set(catalog["drivers"]["wfp"]["actions"]) == {
         "status", "stats", "rules", "version", "rule_add", "rule_delete",
         "rules_apply", "rules_clear", "clear_rules",
-        "lockdown_status", "lockdown_enable", "lockdown_release"}
+        "lockdown_status", "lockdown_enable", "lockdown_release",
+        "egress_guard_status", "egress_guard_enable", "egress_guard_clear"}
     assert catalog["drivers"]["wfp"]["actions"]["rule_add"]["permission"] == "driver.write"
     assert catalog["drivers"]["wfp"]["actions"]["lockdown_status"]["permission"] == "driver.read"
     assert catalog["drivers"]["wfp"]["actions"]["lockdown_enable"]["permission"] == "driver.write"
     assert catalog["drivers"]["wfp"]["actions"]["lockdown_release"]["permission"] == "driver.write"
+    assert catalog["drivers"]["wfp"]["actions"]["egress_guard_status"]["permission"] == "driver.read"
+    assert catalog["drivers"]["wfp"]["actions"]["egress_guard_enable"]["permission"] == "driver.write"
+    assert catalog["drivers"]["wfp"]["actions"]["egress_guard_clear"]["permission"] == "driver.write"
     guard_actions = catalog["drivers"]["guard"]["actions"]
     assert set(guard_actions) == {"status", "set_policy", "reset"}
     assert guard_actions["status"]["permission"] == "driver.read"
@@ -1085,8 +1089,9 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
     _expect(excinfo, p.ERR_INVALID_PARAMS)
 
     wfp_version = _invoke(service, peer, "wfp", "version")["result"]
-    assert wfp_version["version"] == "1.5.0"
+    assert wfp_version["version"] == "1.6.0"
     assert wfp_version["capabilities"]["lockdown"] is True
+    assert wfp_version["capabilities"]["egress_guard"] is True
     status = _invoke(service, peer, "wfp", "lockdown_status")["result"]
     assert status["ok"] is True and status["lockdown"]["active"] is False
     locked = _invoke(service, peer, "wfp", "lockdown_enable", {
@@ -1112,9 +1117,52 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
             _invoke(service, peer, "wfp", "lockdown_enable", bad)
         _expect(excinfo, p.ERR_INVALID_PARAMS)
 
+    egress_off = _invoke(service, peer, "wfp", "egress_guard_status")["result"]
+    assert egress_off["ok"] is True and egress_off["egress_guard"]["active"] is False
+    egress = _invoke(service, peer, "wfp", "egress_guard_enable", {
+        "mode": "monitor", "window_seconds": 5, "connection_threshold": 8,
+        "target_threshold": 4, "cooldown_seconds": 0,
+        "allow_process_ids": [4, 100], "name": "出口守卫"})["result"]
+    state = egress["egress_guard"]
+    assert state["active"] is True and state["mode"] == "monitor"
+    assert state["window_seconds"] == 5 and state["connection_threshold"] == 8
+    assert state["target_threshold"] == 4 and state["allow_process_ids"] == [4, 100]
+    assert state["name"] == "出口守卫"
+    brake = _invoke(service, peer, "wfp", "egress_guard_enable", {
+        "mode": "brake", "window_seconds": 20, "cooldown_seconds": 45,
+        "evict": True})["result"]["egress_guard"]
+    assert brake["mode"] == "brake" and brake["evict"] is True
+    assert brake["cooldown_seconds"] == 45 and brake["flags"] == 1
+    assert _invoke(service, peer, "wfp", "egress_guard_status")[
+        "result"]["egress_guard"]["mode"] == "brake"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "egress_guard_clear")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    cleared = _invoke(service, peer, "wfp", "egress_guard_clear",
+                      {"confirm": True})["result"]
+    assert cleared["released"] is True and cleared["egress_guard"]["active"] is False
+    off = _invoke(service, peer, "wfp", "egress_guard_enable",
+                  {"mode": "off"})["result"]
+    assert off["released"] is True and off["egress_guard"]["active"] is False
+    for bad in (
+        {"mode": "deny"}, {"mode": 1}, {"window_seconds": 0},
+        {"window_seconds": 61}, {"connection_threshold": 0},
+        {"connection_threshold": 4097}, {"target_threshold": 0},
+        {"target_threshold": 17}, {"mode": "brake", "cooldown_seconds": 0},
+        {"cooldown_seconds": 3601}, {"evict": 1}, {"allow_process_ids": "4"},
+        {"allow_process_ids": [0]}, {"allow_process_ids": [4, 4]},
+        {"allow_process_ids": list(range(1, 34))}, {"name": "bad\x00name"},
+        {"name": "x" * 64}, {"name": 5},
+    ):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            _invoke(service, peer, "wfp", "egress_guard_enable", bad)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+
     service.drivers.wfp_ready = False
     for action, params in (("lockdown_status", {}), ("lockdown_enable", {}),
-                           ("lockdown_release", {"confirm": True})):
+                           ("lockdown_release", {"confirm": True}),
+                           ("egress_guard_status", {}), ("egress_guard_enable", {}),
+                           ("egress_guard_clear", {"confirm": True})):
         with pytest.raises(p.ProtocolError) as excinfo:
             _invoke(service, peer, "wfp", action, params)
         _expect(excinfo, p.ERR_BACKEND_UNAVAILABLE)
@@ -1129,6 +1177,13 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
     assert _invoke(ro_service, readonly_peer, "kernel", "handle_audit_status")["ok"] is True
     assert _invoke(ro_service, readonly_peer, "kernel", "thread_guard_status")["ok"] is True
     assert _invoke(ro_service, readonly_peer, "wfp", "lockdown_status")["ok"] is True
+    assert _invoke(ro_service, readonly_peer, "wfp", "egress_guard_status")["ok"] is True
     with pytest.raises(p.ProtocolError) as excinfo:
         _invoke(ro_service, readonly_peer, "wfp", "lockdown_enable", {})
+    _expect(excinfo, p.ERR_FORBIDDEN)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(ro_service, readonly_peer, "wfp", "egress_guard_enable", {})
+    _expect(excinfo, p.ERR_FORBIDDEN)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(ro_service, readonly_peer, "wfp", "egress_guard_clear", {"confirm": True})
     _expect(excinfo, p.ERR_FORBIDDEN)

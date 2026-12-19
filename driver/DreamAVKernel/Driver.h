@@ -145,6 +145,7 @@ NTSTATUS DreamAVThreadQueuePop(_Out_ PDREAMAV_THREAD_EVENT Event);
 NTSTATUS DreamAVThreadQueuePopV2(_Out_ PDREAMAV_THREAD_EVENT_V2 Event);
 BOOLEAN DreamAVThreadGuardActive(VOID);
 VOID DreamAVThreadGuardNoteReduced(VOID);
+VOID DreamAVThreadGuardNoteThreadReduced(VOID);
 NTSTATUS DreamAVSetThreadGuard(_In_ const DREAMAV_THREAD_GUARD_INPUT *Input);
 VOID DreamAVGetThreadGuardStatus(_Out_ PDREAMAV_THREAD_GUARD_STATUS Status);
 

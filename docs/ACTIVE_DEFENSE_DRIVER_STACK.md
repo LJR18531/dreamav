@@ -1,4 +1,4 @@
-# DreamAV 主动防御驱动栈总览（全面搭建，2026-12-19）
+# DreamAV 主动防御驱动栈总览（全面搭建，2026-12-20 更新）
 
 本文记录 DreamAV 自研 R0 驱动栈的分工、关键防护路径、跨组件联动与安全边界，作为 `docs/ACTIVE_DEFENSE_360_HUORONG_LEASES.md`、`docs/WFP_DEEP_ACTIVE_DEFENSE.md`、`docs/DREAMAV_INTERNAL_PROTOCOL.md` 与 `docs/DREAMAV_PARTNER_LOADER.md` 的总体索引。
 
@@ -16,10 +16,10 @@
                 │ DeviceIoControl / 单连接端口 / 回调 / WESP API
 ┌───────────────▼───┐ ┌─────────▼─────────┐ ┌───▼──────────────┐ ┌▼─────┐
 │ DreamAVKernel     │ │ DreamAVFilter     │ │ DreamAVWfp       │ │DreamAV│
-│ 0.14.0            │ │ 文件微过滤/访问控制│ │ 1.5.0            │ │ Guard│
+│ 0.15.0            │ │ 文件微过滤/访问控制│ │ 1.6.0            │ │ Guard│
 │ 进程/线程/映像/注册表│ │ 高级文件保护       │ │ WFP ALE + 流跟踪  │ │ 文件/ │
-│ 句柄剥离与审计、自保护│ │                   │ │ 租约/应急锁定     │ │注册表/│
-│ 内存扫描、BYOVD 策略 │ │                   │ │ 事件环/追断       │ │进程  │
+│ 句柄剥离与审计、自保护│ │                   │ │ 租约/锁定/出口速度 │ │注册表/│
+│ 内存扫描、BYOVD 策略 │ │                   │ │ 事件环/追断/刹车  │ │进程  │
 └───────────────────┘ └───────────────────┘ └──────────────────┘ └──────┘
                      Windows 平台：WESP（Windows 11 25H2/26H2 预览版提供）
 ```
@@ -30,12 +30,12 @@
 
 ## 2. 各驱动职责
 
-### 2.1 DreamAVKernel 0.14.0
+### 2.1 DreamAVKernel 0.15.0
 
 - **进程/线程防护**：`ObRegisterCallbacks` 对自保护锚点进程、保护名单进程及受保护线程剥离危险访问权限（含 `PROCESS_VM_READ/WRITE`、`PROCESS_CREATE_THREAD`、`THREAD_SET_CONTEXT` 等），阻止跨进程内存读写、句柄复制滥用和远程线程注入。
 - **句柄剥离审计环（0.14.0）**：每次权限缩减写入 256 条定长非分页环（`DREAMAV_HANDLE_EVENT`：调用方/目标 PID、目标类型、create/duplicate、原始/结果访问掩码、自保护/保护名单/远程线程防护标志），环满只增加 `DroppedEvents`；`total_reduced` 持续累计。IOCTL `0x825..0x827` 提供状态、排空与清空；旧驱动不支持时调用方得到明确错误。
 - **线程审计 V2（0.14.0）**：线程创建/退出事件携带创建者 PID/TID、`REMOTE_CREATE`（创建者 PID != 目标 PID）与 `SYSTEM_CREATOR` 标志；旧 24 字节事件兼容（flags 复用保留字段），客户端通过 `GET_THREAD_EVENT_V2` 与回退逻辑适配 0.13.19 及更早驱动。
-- **远程线程防护（0.14.0，可选）**：`set_thread_guard(true)` 后，跨进程打开/复制进程句柄会移除 `PROCESS_CREATE_THREAD (0x0002)`，从源头阻止经新句柄创建远程线程；默认关闭，状态暴露 `remote_threads_observed` / `cross_process_handle_reduced`。**边界**：不追溯已打开的旧句柄；不修改 EPROCESS。
+- **远程线程防护 2.0（0.15.0，可选）**：`set_thread_guard(true)` 后，跨进程打开/复制**进程句柄**移除 `PROCESS_CREATE_THREAD (0x0002)`，同时跨进程打开/复制**线程句柄**移除控制写权限：`TERMINATE (0x0001)`、`SUSPEND_RESUME (0x0002)`、`SET_CONTEXT (0x0010)`、`SET_INFORMATION (0x0020)`、`SET_THREAD_TOKEN (0x0080)`、`IMPERSONATE (0x0100)`、`DIRECT_IMPERSONATION (0x0200)`、`SET_LIMITED_INFORMATION (0x0400)`，同时封堵“进程句柄创建远程线程”和“线程句柄改上下文/队列 APC”两条注入通路（借鉴冰盾对 APC/上下文注入面的关注，自研实现）。默认关闭；状态暴露 `remote_threads_observed` / `cross_process_handle_reduced` / `thread_handles_reduced`；句柄事件 `HANDLE_FLAG_THREAD_HANDLE_GUARD (0x8)` 区分线程句柄缩减，客户端 `thread_handle_guard` 解码并在合作方 `kernel_thread_guard_status` 返回 `thread_handles_reduced`。**边界**：不追溯已打开的旧句柄；不修改 EPROCESS；不改对象回调/结构体大小。
 - **映像审计与 BYOVD 驱动拦截**：映像加载通知记录事件；驱动加载策略按阻止/放行文件名与 SHA-256 哈希拦截易受攻击驱动（哈希名单支持分块/原子提交，无固定 1024 上限约束）。
 - **内核内存扫描**：按 PID 只读扫描私有可执行/映射区，识别 MZ/PE 头、shellcode 标记、长 NOP/INT3 填充、高字节多样性等低置信线索；拒绝访问时返回动作级 `denied=true` 而非崩溃。
 - **注册表键保护 / 护盾**：`CmRegisterCallbackEx` 保护系统关键键、自保护激活期的 DreamAV 服务与软件键（0.13.19+），拦截非授权写入/删除/重命名/改 ACL。
@@ -48,14 +48,15 @@
 - 状态端口只读查询不抢占单连接 broker 端口；broker 端口不对外开放给合作方，写策略必须经 `file_protect.*` 或受控 `access_reapply/access_clear`。
 - Filter 连接/断开触发策略重置语义，避免孤儿策略长期驻留。
 
-### 2.3 DreamAVWfp 1.5.0
+### 2.3 DreamAVWfp 1.6.0
 
 - **WFP ALE 连接授权层**：对 TCP/UDP 出入站新连接做规则裁决（静态规则表上限 4096，支持地址/CIDR、端口、PID、程序 AppId、优先级、方向、协议、地址族），网络控制保留编号段 `0x4E430000..0x4E430FFF`，合作方保留段 `0x4E440000..0x4E440FFF`。
 - **内核阻断事件环**：所有最终 BLOCK 的新连接命中写入 256 条非分页环（序列号单调、不重置），用户态按游标拉取；只记 BLOCK，不记 PERMIT，避免正常流量刷屏。
 - **内核隔离租约（1.3.0+）**：上限 32 条，优先级高于静态规则表；支持 PID/AppId/方向/TTL（0 或 1..86400 秒）；进程退出自动撤销同 PID 租约防复用；TTL 惰性回收；专用 ID 段 `0x4E450000..0x4E4501FF`（`RULE_FLAG_LEASE=0x40`）。
 - **流感知追断（1.4.0+）**：在 `ALE_FLOW_ESTABLISHED_V4/V6` 跟踪 TCP 流（上限 256），创建租约时对匹配既有流调用 `FwpsFlowAbort0` 追断；`GET_FLOW_STATS` 暴露容量/跟踪/驱逐/失败/丢弃计数；事件 `FLOW_EVICTED=4` 区分“新连接阻断”与“已建立连接追断”。
-- **应急网络锁定（1.5.0）**：优先级为 **回环放行 → 应急锁定 → 隔离租约 → 静态规则 → 默认动作**。非白名单 PID 的所有非回环流量直接阻断；最多 8 个白名单 PID，进程退出自动移除；`ttl_seconds=0` 持续到显式释放，最大 86400 秒；启用瞬间追断所有未放行的既有 TCP 流；状态暴露 `blocked/evicted/failed`；控制码 `0x80C..0x80E`，能力位 `CAP_LOCKDOWN=32`，事件/规则标志 `LOCKDOWN=8/0x80`，锁定 ID `0x4E470000`。
-- **性能**：分类热路径使用自旋锁 + 固定池/固定数组，不分配内存、不等待；锁定状态以原子交换发布；租约/锁定匹配最多 8..32 槽位线性比较。
+- **应急网络锁定（1.5.0）**：优先级为 **回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫 → 静态规则 → 默认动作**。非白名单 PID 的所有非回环流量直接阻断；最多 8 个白名单 PID，进程退出自动移除；`ttl_seconds=0` 持续到显式释放，最大 86400 秒；启用瞬间追断所有未放行的既有 TCP 流；状态暴露 `blocked/evicted/failed`；控制码 `0x80C..0x80E`，能力位 `CAP_LOCKDOWN=32`，事件/规则标志 `LOCKDOWN=8/0x80`，锁定 ID `0x4E470000`。
+- **内核出口速度守卫（1.6.0）**：借鉴商业方案“频率/分散度策略 + WFP 流级观察”的架构思想，自研固定 64 桶（按 PID，每桶 16 个远端地址哈希槽、最多 32 个允许 PID）零分配热路径表，统计窗口内出口连接数与目标分散度。`monitor` 模式每窗口最多一条 `VELOCITY` 告警事件（`Action=PERMIT`，仅审计）；`brake` 模式触发即阻断该 PID 后续出口连接 `CooldownSeconds`，可选 `EGRESS_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断既有出站 TCP 流；活跃刹车桶不被新 PID 挤出，满表时新 PID 失败放行并 `Dropped++`；进程退出自动清桶与白名单。控制码 `0x80F..0x811`，能力位 `CAP_EGRESS_GUARD=64`，事件/规则标志 `VELOCITY=16/0x100`，速度 ID `0x4E480000`。Guard 对 monitor 命中记 `wfp_velocity`/`suspicious` 并接入 `scenario.egress_velocity_chain`（与脚本/恶意文件证据关联）；brake/追断复用 `network.wfp_outbound_blocked` 并标 `egress_velocity=true`。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 7 节。
+- **性能**：分类热路径使用自旋锁 + 固定池/固定数组，不分配内存、不等待；锁定/速度守卫状态以原子标志/状态发布；租约/锁定/速度桶匹配全部是固定上限线性/哈希槽比较。
 
 ### 2.4 DreamAVGuard
 
@@ -72,11 +73,11 @@
 | 攻击阶段 | 拦截/观测点 | 联动 |
 | --- | --- | --- |
 | 恶意驱动加载（BYOVD） | Kernel 驱动加载通知 + 名称/哈希策略 | 事件审计、阻断计数、Guard 告警 |
-| 进程/线程注入 | Kernel 句柄权限剥离、远程线程防护、线程事件 V2、远程线程审计 | 句柄审计环 → Guard 场景/告警 |
+| 进程/线程注入 | Kernel 句柄权限剥离（进程句柄 `PROCESS_CREATE_THREAD` + 0.15.0 线程句柄控制写权限）、远程线程防护 2.0、线程事件 V2、远程线程审计 | 句柄审计环（含 `THREAD_HANDLE_GUARD` 标志）→ Guard 场景/告警 |
 | 反射式载荷/无文件内存 | Kernel 内存扫描、映像审计 | 低置信线索交 Guard/人工复核，不单凭启发式终止 |
 | 文件落地/篡改 | Filter 微过滤与访问控制、Guard 文件策略 | 规则引擎、隔离/处置 |
 | 注册表持久化/自保护篡改 | Kernel 注册表回调/护盾、Guard 注册表策略 | 审计、阻断、自保护告警 |
-| C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain` |
+| C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定/出口速度守卫、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain`，速度 monitor 链 `scenario.egress_velocity_chain` |
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
 
@@ -84,7 +85,8 @@
 - WFP 事件在 Guard 中按五元组/规则/方向做 15 秒窗口聚合，附带 `occurrences`，不重复刷审计；
 - 应急锁定阻断为管理员主动隔离，Guard 审计级别设为 `info` 并显式标注 `network_lockdown=true`，避免与恶意告警混淆；
 - 默认拒绝/网络控制策略阻断与 Guard 主动封禁/租约/锁定阻断在事件标志与 `source` 字段上严格区分；
-- 内核内存启发式仅作线索，不单独触发不可逆处置。
+- 内核内存启发式仅作线索，不单独触发不可逆处置；
+- WFP 出口速度守卫默认推荐 `monitor` 观测后调阈值；`brake` 为显式启用，允许最多 32 个 PID 白名单并跳过系统 PID 0..4/回环，每 PID 每窗口触发事件最多一条、刹车期事件每秒最多一条，避免告警风暴；触发事件带 `velocity` 标志，Guard 区分 monitor（`wfp_velocity`/suspicious）与 brake（`wfp_blocked`/high）。
 
 ## 4. 自保护与生命周期
 
@@ -96,12 +98,19 @@
 ## 5. 通信与对外集成
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
-- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=5` 开放全部驱动运行时动作（含 Kernel 0.14.0 句柄审计/线程防护与 WFP 1.5.0 应急锁定）。
+- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=5` 开放全部驱动运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.6.0 出口速度守卫、应急锁定）。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
 ## 6. 兼容性与验证边界
 
 - Windows 10/11 内核构建目标；Kernel Release 构建（`driver/build.ps1 -Configuration Release -SkipSign`）与 WFP Release 构建（`driver/build-wfp.ps1 -Driver DreamAVWfp -Configuration Release`，含 MSVC `/analyze` 与 InfVerif/Inf2Cat）均已通过。
-- Python 回归覆盖客户端协议解码/回退、句柄审计/线程防护、WFP 锁定 ABI/校验/后端/CLI、Guard 事件适配、合作方网关动作/权限/冲突与 Mock 后端。
-- **未完成实机验证的部分**：真实内核加载 0.14.0 / 1.5.0 驱动后的句柄剥离行为、远程线程拦截、既有 TCP 流追断、锁定过期/卸载无 BSOD 仍需在隔离 VM 使用测试签名包验证；本机测试产物为未签名 Release 构建，不随仓库提交。
+- Python 回归覆盖客户端协议解码/回退、句柄审计/线程防护 2.0、WFP 锁定/出口速度守卫 ABI/校验/后端/CLI、Guard 速度事件审计/场景关联、合作方网关动作/权限/冲突与 Mock 后端。
+- **未完成实机验证的部分**：真实内核加载 0.15.0 / 1.6.0 驱动后的句柄剥离行为（含线程句柄控制权限缩减）、远程线程/APC 通路拦截、既有 TCP 流追断、出口速度刹车/追断、锁定过期/卸载无 BSOD 仍需在隔离 VM 使用测试签名包验证；本机测试产物为未签名 Release 构建，不随仓库提交。
 - WESP 仅在 Windows 11 25H2/26H2 预览版且具备 `espclient.dll`/`wesp.sys` 与管理员权限时可用；低于 Windows 11 明确提示不可用。
+
+## 7. 2026-12-20 升级摘要（0.15.0 / 1.6.0）
+
+1. **DreamAVKernel 0.15.0（Thread Guard 2.0）**：`DREAMAV_DRIVER_VERSION=0x00000F00`，新增 `DREAMAV_HANDLE_FLAG_THREAD_HANDLE_GUARD=0x8`；`DreamAVThreadGuardNoteThreadReduced` 独立计数，线程防护状态 `Reserved[0]` 复用为 `thread_handles_reduced`，ABI 结构体大小不变。Python 客户端/防御目录/合作方 Mock 同步。
+2. **DreamAVWfp 1.6.0（Egress Velocity Guard）**：`DREAMAV_WFP_DRIVER_VERSION=0x00010600`，能力位 64、IOCTL `0x80F..0x811`、配置 424B/状态 512B；客户端/后端/CLI/Guard 事件/场景/合作方网关全链路接入，旧驱动 fail-closed 为 `unsupported_driver`。
+3. **参考审计续篇**：新增对冰盾 iMonitor64/iMonitor、360Camera64/360lanprotect/EfiMon、hrndis51 的只读函数级审计与既有驱动交叉复核，见 `docs/ACTIVE_DEFENSE_REFERENCE_AUDIT.md` 第 5 节；仍严禁复制第三方代码/规则/字符串。
+4. **构建与验证**：Kernel 0.15.0 与 WFP 1.6.0 的 Release 构建（`-SkipSign`，含 `/analyze`、InfVerif、Inf2Cat）均通过；INF `DriverVer` 使用 `12/19/2026,0.15.0.0` 与 `12/19/2026,1.6.0.0` 以规避 Inf2Cat 将本机本地日期 12/20 判为未来日期。Python 回归与定向用例见最终验证记录；实机加载仍需管理员 + 测试签名/隔离 VM。

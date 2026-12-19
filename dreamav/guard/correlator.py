@@ -236,6 +236,9 @@ _LATERAL_SIGNALS = frozenset({
 _NETWORK_OUTBOUND_BLOCK = frozenset({
     "network:network.wfp_outbound_blocked",
 })
+_NETWORK_EGRESS_VELOCITY = frozenset({
+    "network:network.wfp_egress_velocity",
+})
 
 
 @dataclass(frozen=True)
@@ -318,6 +321,14 @@ SCENARIO_RULES: tuple[ScenarioRule, ...] = (
         (_NETWORK_OUTBOUND_BLOCK, _SCRIPT_DETECTION_EVIDENCE),
         window=300.0,
         description="DreamAVWfp 以非网络控制规则阻断进程出站后，短时间内出现恶意文件、AMSI 命中或高危落地信号",
+    ),
+    ScenarioRule(
+        "scenario.egress_velocity_chain",
+        "出口速度异常外联攻击链（内核出口连接频率/目标分散度异常 + 恶意载荷/脚本）",
+        "high", 90.0, "T1071",
+        (_NETWORK_EGRESS_VELOCITY, _SCRIPT_DETECTION_EVIDENCE),
+        window=300.0,
+        description="DreamAVWfp 出口速度守卫在监测模式命中进程出口连接频率或目标分散度阈值后，短时间内出现恶意文件、AMSI 命中或高危脚本落地",
     ),
 )
 
@@ -443,7 +454,8 @@ class BehaviorCorrelator:
     def observe_signal(self, channel: str, signal: str, *,
                        pid: int = 0, exe: str = "", name: str = "",
                        path: str = "", remote: str = "", detail: str = "",
-                       severity: str = "", create_time: str = "") -> bool:
+                       severity: str = "", create_time: str = "",
+                       **_extra: Any) -> bool:
         """喂入一条任意来源的归一化安全信号；返回是否产生了场景复合判定。"""
         with self._lock:
             return self._observe_signal(channel, signal, {

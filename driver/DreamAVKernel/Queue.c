@@ -220,6 +220,7 @@ static ULONG g_ThreadDropped;
 static NTSTATUS g_ThreadCallbackStatus = STATUS_DEVICE_NOT_READY;
 static BOOLEAN g_ThreadCallbackRegistered;
 static volatile LONG g_ThreadGuardEnabled = DREAMAV_THREAD_GUARD_DISABLED;
+static volatile LONG g_ThreadHandlesReduced;
 static volatile LONG g_RemoteThreadsObserved = 0;
 static volatile LONG g_CrossProcessHandleReduced = 0;
 
@@ -339,6 +340,11 @@ VOID DreamAVThreadGuardNoteReduced(VOID)
     InterlockedIncrement(&g_CrossProcessHandleReduced);
 }
 
+VOID DreamAVThreadGuardNoteThreadReduced(VOID)
+{
+    InterlockedIncrement(&g_ThreadHandlesReduced);
+}
+
 NTSTATUS DreamAVSetThreadGuard(_In_ const DREAMAV_THREAD_GUARD_INPUT *Input)
 {
     if (Input == NULL || Input->Flags != 0 ||
@@ -358,5 +364,8 @@ VOID DreamAVGetThreadGuardStatus(_Out_ PDREAMAV_THREAD_GUARD_STATUS Status)
     Status->CrossProcessHandleReduced =
         (ULONG)InterlockedCompareExchange(&g_CrossProcessHandleReduced, 0, 0);
     Status->CallbackStatus = (ULONG)g_ThreadCallbackStatus;
+    /* 0.15.0 reuses the first reserved slot without changing the structure
+     * size: cross-process thread-handle control bits stripped by the guard. */
+    Status->Reserved[0] = (ULONG)InterlockedCompareExchange(&g_ThreadHandlesReduced, 0, 0);
 }
 

@@ -115,6 +115,7 @@ class MockBackend:
         self.mock_handle_total_reduced = 0
         self.mock_remote_threads_observed = 0
         self.mock_cross_process_handle_reduced = 0
+        self.mock_thread_handles_reduced = 0
         self.mode = "monitor"
         self.self_protection_anchor: int | None = None
         self.legacy_self_protection = False
@@ -464,6 +465,7 @@ class MockBackend:
             return {"ok": True, "backend": "mock", "enabled": bool(self.mock_thread_guard),
                     "remote_threads_observed": self.mock_remote_threads_observed,
                     "cross_process_handle_reduced": self.mock_cross_process_handle_reduced,
+                    "thread_handles_reduced": self.mock_thread_handles_reduced,
                     "callback_status": 0, "error": ""}
 
     def kernel_set_thread_guard(self, enabled: bool) -> dict[str, Any]:

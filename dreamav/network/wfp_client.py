@@ -24,12 +24,23 @@ NETWORK_ID_START, NETWORK_ID_LIMIT = 0x4E430000, 0x4E431000
 LEASE_ID_START, LEASE_ID_LIMIT = 0x4E450000, 0x4E451000
 RULE_FLAG_LEASE = 0x40
 RULE_FLAG_LOCKDOWN = 0x80
+RULE_FLAG_VELOCITY = 0x100
 LOCKDOWN_ID = 0x4E470000
+VELOCITY_ID = 0x4E480000
 MAX_LOCKDOWN_ALLOW_PIDS = 8
+MAX_EGRESS_PROCESSES = 64
+MAX_EGRESS_ALLOW_PIDS = 32
+MAX_EGRESS_TARGETS = 16
+EGRESS_WINDOW_MAX = 60
+EGRESS_CONNECTIONS_MAX = 4096
+EGRESS_COOLDOWN_MAX = 3600
+EGRESS_FLAG_EVICT = 1
+EGRESS_MODE_OFF, EGRESS_MODE_MONITOR, EGRESS_MODE_BRAKE = 0, 1, 2
+EGRESS_MODES = {"off": EGRESS_MODE_OFF, "monitor": EGRESS_MODE_MONITOR, "brake": EGRESS_MODE_BRAKE}
 LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
 MAX_TRACKED_FLOWS = 256
-READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN = 1, 2, 4, 8, 16, 32
-EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN = 1, 2, 4, 8
+READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN, CAP_EGRESS_GUARD = 1, 2, 4, 8, 16, 32, 64
+EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN, EVENT_FLAG_VELOCITY = 1, 2, 4, 8, 16
 POLICY_DRIVER_VERSION = "1.2.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
@@ -55,6 +66,8 @@ LEASE_INFO = struct.Struct("<IIIIQQQQQII128s128s")
 FLOW_STATS = struct.Struct("<IIIIQQQQQ")
 LOCKDOWN_CREATE = struct.Struct("<IIII8Q128s")
 LOCKDOWN_STATUS = struct.Struct("<IIIII4xQQQQQ8Q128s")
+EGRESS_CONFIG = struct.Struct("<10I32Q128s")
+EGRESS_STATUS = struct.Struct("<12I9Q32Q128sII")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -77,6 +90,9 @@ GET_FLOW_STATS = _code(0x80B, 1)
 SET_LOCKDOWN = _code(0x80C, 2)
 GET_LOCKDOWN = _code(0x80D, 1)
 CLEAR_LOCKDOWN = _code(0x80E, 2)
+SET_EGRESS_GUARD = _code(0x80F, 2)
+GET_EGRESS_GUARD = _code(0x810, 1)
+CLEAR_EGRESS_GUARD = _code(0x811, 2)
 
 
 class _Blob(ct.Structure):
@@ -303,6 +319,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "ipv4_mapped": bool(flags & EVENT_FLAG_V4_MAPPED),
         "flow_evicted": bool(flags & EVENT_FLAG_FLOW_EVICTED),
         "lockdown": bool(flags & EVENT_FLAG_LOCKDOWN),
+        "velocity": bool(flags & EVENT_FLAG_VELOCITY),
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
@@ -314,6 +331,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "rule_network_policy": bool(rule_flags & NETWORK_POLICY),
         "rule_lease": bool(rule_flags & RULE_FLAG_LEASE),
         "rule_lockdown": bool(rule_flags & RULE_FLAG_LOCKDOWN),
+        "rule_velocity": bool(rule_flags & RULE_FLAG_VELOCITY),
         "rule_match_all": bool(rule_flags & MATCH_ALL),
         "rule_prefixed": bool(rule_flags & PREFIXED),
         "rule_enabled": bool(rule_flags & ENABLED),
@@ -349,6 +367,64 @@ def _decode_lockdown_status(raw: bytes) -> dict:
         "expires": expires_iso if active else "",
         "blocked": blocked, "evicted": evicted, "failed": failed,
         "name": name if active else "",
+    }
+
+
+_EGRESS_MODE_NAMES = {EGRESS_MODE_OFF: "off", EGRESS_MODE_MONITOR: "monitor",
+                      EGRESS_MODE_BRAKE: "brake"}
+
+
+def _decode_egress_status(raw: bytes) -> dict:
+    if len(raw) != EGRESS_STATUS.size:
+        raise OSError("WFP 出口速度守卫响应长度错误")
+    parts = EGRESS_STATUS.unpack(raw)
+    (size, abi, mode, flags, window, conn, target, cooldown, allow_count,
+     tracked, active_brakes, trip_events) = parts[:12]
+    (created, updated, observed, trips, brakes, blocked, evicted, failed,
+     dropped) = parts[12:21]
+    pids = list(parts[21:53])
+    name_raw = parts[53]
+    reserved, reserved2 = parts[54:56]
+    if (size, abi, reserved, reserved2) != (EGRESS_STATUS.size, ABI, 0, 0) or \
+            mode not in _EGRESS_MODE_NAMES or flags & ~EGRESS_FLAG_EVICT or \
+            allow_count > MAX_EGRESS_ALLOW_PIDS or tracked > MAX_EGRESS_PROCESSES or \
+            active_brakes > tracked or any(pids[allow_count:]):
+        raise OSError("WFP 出口速度守卫响应不符合 ABI")
+    if mode == EGRESS_MODE_OFF:
+        if flags or window or conn or target or cooldown or allow_count or tracked or \
+                active_brakes or trip_events or created or updated or observed or trips or \
+                brakes or blocked or evicted or failed or dropped:
+            raise OSError("WFP 出口速度守卫关闭状态不干净")
+        created_unix, created_iso = 0.0, ""
+        updated_unix, updated_iso = 0.0, ""
+        name = ""
+    else:
+        if window < 1 or window > EGRESS_WINDOW_MAX or conn < 1 or \
+                conn > EGRESS_CONNECTIONS_MAX or target < 1 or target > MAX_EGRESS_TARGETS or \
+                cooldown > EGRESS_COOLDOWN_MAX or (mode == EGRESS_MODE_BRAKE and cooldown < 1):
+            raise OSError("WFP 出口速度守卫阈值不符合 ABI")
+        if not created or updated < created:
+            raise OSError("WFP 出口速度守卫时间无效")
+        if any(pid == 0 or pid > 0xffffffff for pid in pids[:allow_count]) or \
+                len(set(pids[:allow_count])) != allow_count:
+            raise OSError("WFP 出口速度守卫白名单无效")
+        created_unix, created_iso = _filetime_to_iso(created)
+        updated_unix, updated_iso = _filetime_to_iso(updated)
+        name = name_raw.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    return {
+        "size": size, "active": mode != EGRESS_MODE_OFF,
+        "mode": _EGRESS_MODE_NAMES[mode], "mode_value": mode, "flags": flags,
+        "evict": bool(flags & EGRESS_FLAG_EVICT),
+        "window_seconds": window, "connection_threshold": conn,
+        "target_threshold": target, "cooldown_seconds": cooldown,
+        "allow_count": allow_count, "allow_process_ids": pids[:allow_count],
+        "tracked_processes": tracked, "active_brakes": active_brakes,
+        "trip_events": trip_events,
+        "created_filetime": created, "created_unix": created_unix, "created": created_iso,
+        "updated_filetime": updated, "updated_unix": updated_unix, "updated": updated_iso,
+        "observed_outbound": observed, "trips": trips, "brakes": brakes,
+        "blocked": blocked, "evicted": evicted, "failed": failed, "dropped": dropped,
+        "name": name,
     }
 
 
@@ -392,13 +468,15 @@ class WfpClient:
             raise OSError("驱动版本响应长度错误")
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
-                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT | CAP_LOCKDOWN):
+                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT |
+                          CAP_LOCKDOWN | CAP_EGRESS_GUARD):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
         leases = bool(flags & CAP_LEASES)
         flow_evict = bool(flags & CAP_FLOW_EVICT)
         lockdown = bool(flags & CAP_LOCKDOWN)
+        egress_guard = bool(flags & CAP_EGRESS_GUARD)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
@@ -412,7 +490,13 @@ class WfpClient:
                                  "flow_capacity": MAX_TRACKED_FLOWS if flow_evict else 0,
                                  "lockdown": lockdown,
                                  "lockdown_allow_pids": (
-                                     MAX_LOCKDOWN_ALLOW_PIDS if lockdown else 0)}}
+                                     MAX_LOCKDOWN_ALLOW_PIDS if lockdown else 0),
+                                 "egress_guard": egress_guard,
+                                 "egress_guard_buckets": (
+                                     MAX_EGRESS_PROCESSES if egress_guard else 0),
+                                 "egress_guard_allow_pids": (
+                                     MAX_EGRESS_ALLOW_PIDS if egress_guard else 0),
+                                 "egress_guard_evict": egress_guard}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -595,6 +679,76 @@ class WfpClient:
 
     def clear_lockdown(self) -> None:
         self.ioctl(CLEAR_LOCKDOWN, REQUEST.pack(REQUEST.size, ABI))
+
+    def set_egress_guard(self, *, mode: str = "monitor", window_seconds: int = 10,
+                         connection_threshold: int = 64, target_threshold: int = 12,
+                         cooldown_seconds: int = 30,
+                         allow_process_ids: Iterable[int] = (), evict: bool = False,
+                         name: str = "") -> dict:
+        """Configure the kernel egress velocity guard (monitor or brake mode)."""
+        if not isinstance(mode, str):
+            raise ValueError("mode 必须是 off/monitor/brake")
+        mode_name = mode.strip().lower()
+        if mode_name not in EGRESS_MODES:
+            raise ValueError("mode 必须是 off/monitor/brake")
+        if mode_name == "off":
+            self.clear_egress_guard()
+            return self.egress_guard()
+        mode_value = EGRESS_MODES[mode_name]
+        window = _uint(window_seconds, 32, "WindowSeconds")
+        if not 1 <= window <= EGRESS_WINDOW_MAX:
+            raise ValueError(f"WindowSeconds 必须在 1..{EGRESS_WINDOW_MAX}")
+        conn = _uint(connection_threshold, 32, "ConnectionThreshold")
+        if not 1 <= conn <= EGRESS_CONNECTIONS_MAX:
+            raise ValueError(f"ConnectionThreshold 必须在 1..{EGRESS_CONNECTIONS_MAX}")
+        target = _uint(target_threshold, 32, "TargetThreshold")
+        if not 1 <= target <= MAX_EGRESS_TARGETS:
+            raise ValueError(f"TargetThreshold 必须在 1..{MAX_EGRESS_TARGETS}")
+        cooldown = _uint(cooldown_seconds, 32, "CooldownSeconds")
+        if cooldown > EGRESS_COOLDOWN_MAX or (mode_value == EGRESS_MODE_BRAKE and cooldown < 1):
+            raise ValueError(f"CooldownSeconds 必须在 0..{EGRESS_COOLDOWN_MAX}，brake 模式至少 1")
+        if not isinstance(evict, bool):
+            raise ValueError("evict 必须是布尔值")
+        if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise ValueError("出口守卫名不能包含控制字符")
+        label = name.encode("utf-16-le")
+        if len(label) >= 128:
+            raise ValueError("出口守卫名最多 63 个 UTF-16 代码单元")
+        if isinstance(allow_process_ids, (str, bytes, int)):
+            raise ValueError("允许进程 PID 列表格式错误")
+        pids: list[int] = []
+        for raw_pid in allow_process_ids:
+            pid = _uint(raw_pid, 32, "允许进程 PID")
+            if not pid:
+                raise ValueError("允许进程 PID 不能为 0")
+            if pid in pids:
+                raise ValueError("允许进程 PID 不能重复")
+            pids.append(pid)
+        if len(pids) > MAX_EGRESS_ALLOW_PIDS:
+            raise ValueError(f"允许进程最多 {MAX_EGRESS_ALLOW_PIDS} 个")
+        padded = pids + [0] * (MAX_EGRESS_ALLOW_PIDS - len(pids))
+        flags = EGRESS_FLAG_EVICT if evict else 0
+        request = EGRESS_CONFIG.pack(
+            EGRESS_CONFIG.size, ABI, mode_value, flags, window, conn, target, cooldown,
+            len(pids), 0, *padded, label.ljust(128, b"\x00"))
+        response = _decode_egress_status(
+            self.ioctl(SET_EGRESS_GUARD, request, EGRESS_STATUS.size))
+        if (not response["active"] or response["mode"] != mode_name or
+                response["flags"] != flags or response["window_seconds"] != window or
+                response["connection_threshold"] != conn or
+                response["target_threshold"] != target or
+                response["cooldown_seconds"] != cooldown or
+                response["allow_process_ids"] != pids):
+            raise OSError("WFP 出口速度守卫响应与请求不一致")
+        return response
+
+    def egress_guard(self) -> dict:
+        raw = self.ioctl(GET_EGRESS_GUARD, REQUEST.pack(REQUEST.size, ABI),
+                         EGRESS_STATUS.size)
+        return _decode_egress_status(raw)
+
+    def clear_egress_guard(self) -> None:
+        self.ioctl(CLEAR_EGRESS_GUARD, REQUEST.pack(REQUEST.size, ABI))
 
 
 def driver_status() -> dict:

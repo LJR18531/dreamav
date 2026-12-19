@@ -53,8 +53,11 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     ACCESS_MASK appliedMask = 0;
     BOOLEAN selfProtected;
     BOOLEAN listedProtected = FALSE;
-    BOOLEAN threadGuardEligible;
+    BOOLEAN threadGuardActive;
+    BOOLEAN processGuardEligible;
+    BOOLEAN threadHandleGuardEligible;
     BOOLEAN remoteThreadStripped = FALSE;
+    BOOLEAN threadHandleStripped = FALSE;
     ULONG targetType;
     ULONG operation;
     ULONG targetPid;
@@ -76,9 +79,10 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
         return OB_PREOP_SUCCESS;
     }
     selfProtected = DreamAVIsKernelSelfProtectedProcess(targetProcess);
-    threadGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_PROCESS) &&
-                          DreamAVThreadGuardActive();
-    if (!selfProtected && !threadGuardEligible &&
+    threadGuardActive = DreamAVThreadGuardActive();
+    processGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_PROCESS) && threadGuardActive;
+    threadHandleGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_THREAD) && threadGuardActive;
+    if (!selfProtected && !processGuardEligible && !threadHandleGuardEligible &&
         InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0) !=
             DREAMAV_PROTECTION_ENABLED) {
         return OB_PREOP_SUCCESS;
@@ -112,15 +116,27 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
         *desiredAccess &= ~stripMask;
         InterlockedIncrement(&g_HandleAccessReduced);
     }
-    /* Opt-in remote-thread guard: cross-process process handles lose
-     * PROCESS_CREATE_THREAD even for otherwise unprotected targets. Already
-     * opened handles are unaffected; this is a policy boundary, not a
+    /* Opt-in remote-thread guard 2.0 (0.15.0):
+     * - cross-process process handles lose PROCESS_CREATE_THREAD (0x0002);
+     * - cross-process thread handles lose control-write rights (context,
+     *   suspend, terminate, impersonation, set-information) so APC/context
+     *   hijacking cannot be reached through newly opened or duplicated handles.
+     * Already opened handles are unaffected; this is a policy boundary, not a
      * retroactive revocation. */
-    if (threadGuardEligible && (*desiredAccess & 0x0002u) != 0) {
+    if (processGuardEligible && (*desiredAccess & 0x0002u) != 0) {
         appliedMask |= 0x0002u;
         *desiredAccess &= ~0x0002u;
         remoteThreadStripped = TRUE;
         DreamAVThreadGuardNoteReduced();
+    }
+    if (threadHandleGuardEligible) {
+        ACCESS_MASK guardBits = *desiredAccess & DREAMAV_THREAD_HANDLE_STRIP_MASK;
+        if (guardBits != 0) {
+            appliedMask |= guardBits;
+            *desiredAccess &= ~guardBits;
+            threadHandleStripped = TRUE;
+            DreamAVThreadGuardNoteThreadReduced();
+        }
     }
     if (appliedMask != 0) {
         targetPid = (ULONG)(ULONG_PTR)PsGetProcessId(targetProcess);
@@ -128,7 +144,8 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
             targetType, operation, targetPid, originalAccess, *desiredAccess,
             (selfProtected ? DREAMAV_HANDLE_FLAG_SELF_PROTECTED : 0u) |
             (listedProtected ? DREAMAV_HANDLE_FLAG_PROTECTED_LIST : 0u) |
-            (remoteThreadStripped ? DREAMAV_HANDLE_FLAG_REMOTE_THREAD_GUARD : 0u));
+            (remoteThreadStripped ? DREAMAV_HANDLE_FLAG_REMOTE_THREAD_GUARD : 0u) |
+            (threadHandleStripped ? DREAMAV_HANDLE_FLAG_THREAD_HANDLE_GUARD : 0u));
     }
     return OB_PREOP_SUCCESS;
 }
