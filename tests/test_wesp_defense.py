@@ -244,9 +244,24 @@ def test_guard_routes_labeled_wesp_events_by_category() -> None:
 
         def record_external_event(self, kind, action, path="", verdict="info",
                                   score=0.0, detail="", **extra):
-            seen.append({"kind": kind, "action": action, "path": path, "verdict": verdict, **extra})
+            seen.append({"kind": kind, "action": action, "path": path, "verdict": verdict,
+                         "detail": detail, **extra})
 
     api._guard = FakeGuard()
+    api._on_wesp_event(api._guard, {
+        "event": "process_load_image", "image": r"C:\Users\x\Downloads\evil.dll",
+        "rule": "wesp.image.user_writable_load", "rule_label": "WESP 用户可写目录镜像加载",
+        "severity": "medium", "defense_matches": [{"id": "wesp.image.user_writable_load"}], "pid": 3,
+    })
+    api._on_wesp_event(api._guard, {
+        "event": "file_open", "path": r"C:\Windows\System32\config\SAM",
+        "rule": "wesp.file.sensitive_credential_access", "rule_label": "WESP 敏感凭据存储访问",
+        "severity": "high", "defense_matches": [{"id": "wesp.file.sensitive_credential_access"}], "pid": 4,
+    })
+    assert seen[0]["kind"] == "process" and seen[0]["action"] == "wesp_load_image_rule"
+    assert seen[0]["verdict"] == "suspicious" and "主动防御规则命中" in seen[0]["detail"]
+    assert seen[1]["kind"] == "file" and seen[1]["action"] == "wesp_file_rule"
+    assert seen[1]["verdict"] == "suspicious"
     api._on_wesp_event(api._guard, {
         "event": "ob_create_handle", "rule": "wesp.handle.lsass_dangerous_access",
         "rule_label": "WESP LSASS 危险句柄访问", "severity": "critical",
@@ -262,11 +277,63 @@ def test_guard_routes_labeled_wesp_events_by_category() -> None:
         "rule": "wesp.fs.security_descriptor_change", "rule_label": "WESP 敏感文件 ACL 修改",
         "severity": "high",
     })
-    assert seen[0]["kind"] == "process" and seen[0]["action"] == "wesp_handle"
-    assert seen[0]["verdict"] == "malicious"
-    assert seen[1]["kind"] == "registry" and seen[1]["action"] == "wesp_registry_rule"
-    assert seen[2]["kind"] == "file" and seen[2]["action"] == "wesp_file_rule"
-    assert seen[2]["verdict"] == "suspicious"
+    assert seen[2]["kind"] == "process" and seen[2]["action"] == "wesp_handle"
+    assert seen[2]["verdict"] == "malicious"
+    assert seen[3]["kind"] == "registry" and seen[3]["action"] == "wesp_registry_rule"
+    assert seen[4]["kind"] == "file" and seen[4]["action"] == "wesp_file_rule"
+    assert seen[4]["verdict"] == "suspicious"
+
+
+def test_r0_driver_events_evaluate_through_shared_rules_and_guard_emit() -> None:
+    from dreamav.guard.core import Guard
+    from dreamav.r0.defense import evaluate_client_batch
+
+    class FakeR0Client:
+        def drain_events(self, limit=128):
+            return [
+                {"type": "process", "action": "observed", "process_id": 10,
+                 "process_path": r"C:\Users\Public\lsass.exe", "parent_process_id": 1},
+                {"type": "registry", "action": "blocked", "process_id": 5,
+                 "process_path": r"C:\Users\Public\dropper.exe",
+                 "key_path": r"\Registry\Machine\Software\Microsoft\Windows\CurrentVersion\Run",
+                 "value_name": "Updater"},
+                {"type": "process", "action": "blocked", "process_id": 11,
+                 "process_path": r"C:\Program Files\App\ok.exe", "parent_process_id": 1},
+            ]
+
+        def drain_image_events(self, limit=64):
+            return [{"image_path": r"C:\Users\x\AppData\Local\Temp\evil.dll"}]
+
+        def drain_thread_events(self, limit=32):
+            return [{"event": "created", "process_id": 1, "thread_id": 2},
+                    {"event": "exited", "process_id": 1, "thread_id": 2}]
+
+    rows = evaluate_client_batch(FakeR0Client())
+    normalized = [row["normalized"]["event"] for row in rows]
+    assert normalized == ["process_create", "reg_set_value", "process_create", "process_load_image"]
+    assert rows[0]["matches"][0]["id"] in ("wesp.process.masquerade_system_name",
+                                           "wesp.process.user_writable_image")
+    assert rows[1]["blocked"] is True and rows[1]["matches"][0]["id"] in (
+        "wesp.reg.persistence_write", "wesp.file.user_writable_drop")
+    assert any(m["id"] == "wesp.reg.persistence_write" for m in rows[1]["matches"])
+    assert rows[2]["blocked"] is True and rows[2]["matches"] == []
+    assert rows[3]["matches"][0]["id"] == "wesp.image.user_writable_load"
+
+    emitted: list[dict] = []
+
+    class Sink:
+        def _emit(self, kind, action, path="", verdict="info", score=0.0, detail="", **extra):
+            emitted.append({"kind": kind, "action": action, "path": path,
+                            "verdict": verdict, "detail": detail, **extra})
+
+    Guard._record_r0_telemetry(Sink(), rows[0])
+    Guard._record_r0_telemetry(Sink(), rows[1])
+    Guard._record_r0_telemetry(Sink(), rows[2])
+    assert emitted[0]["action"] == "r0_process_rule" and emitted[0]["backend"] == "r0"
+    assert emitted[0]["rule"] in ("wesp.process.masquerade_system_name",
+                                  "wesp.process.user_writable_image")
+    assert emitted[1]["kind"] == "registry" and emitted[1]["action"] == "r0_registry_rule"
+    assert emitted[2]["action"] == "r0_blocked" and emitted[2]["verdict"] == "suspicious"
 
 
 def test_worker_drops_unmatched_high_volume_events(monkeypatch: pytest.MonkeyPatch) -> None:

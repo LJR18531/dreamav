@@ -30,6 +30,7 @@ matches = evaluate_driver_event({
 ```
 
 - 归一化事件名与 WESP 相同：`process_create`、`process_load_image`、`thread_create`、`reg_set_value`/`reg_create_key`。
+- **运行时接入**：`Guard._start_r0()` 打开控制设备后启动 `DreamAV-R0-Telemetry` 后台线程（0.5 秒轮询），调用 `evaluate_client_batch()` 读取并清空驱动进程/注册表事件队列、映像审计队列与线程审计队列，经共享 `evaluate_event()` 评估后通过 `Guard._emit()` 写入审计（动作 `r0_process_rule` / `r0_registry_rule` / `r0_image_rule` / `r0_terminate` / `r0_thread` / `r0_rule`）；驱动原生 `blocked` 事件即使未命中共享规则也会以 `r0_blocked` 记录。`Guard._shutdown()` 先停止并等待轮询线程退出，再关闭驱动句柄，避免轮询访问已关闭句柄。无规则命中且非阻断的驱动事件会被丢弃以保证审计可读性；线程/终止事件在驱动队列中会被消费（不会溢出），但当前没有匹配规则。
 - 受驱动事件字段限制的规则（LOLBin/编码 PowerShell/文件落地等）不会误命中；仅评估存在字段的谓词。
 - 原生阻断仍由 R0 自身策略（`wesp.active_block` 无关）控制：注册表键保护、驱动服务策略、自保护和 `r0_block` 开关；WESP 的 BLOCK 规则是独立可选开关。
 

@@ -64,6 +64,64 @@ def evaluate_driver_event(event: dict[str, Any], *,
     return evaluate_event(normalized, **kwargs)
 
 
+def evaluate_client_batch(client: Any, *, event_limit: int = 128,
+                          image_limit: int = 64, thread_limit: int = 32) -> list[dict[str, Any]]:
+    """Drain the R0 control device queues and evaluate shared WESP defence rules.
+
+    Each returned row is ``{"normalized": ..., "matches": [...], "blocked": bool}``.
+    Events with neither a rule match nor a native block are dropped to keep the
+    Guard audit readable.  Missing/unsupported drain methods are ignored so the
+    poller also tolerates older or mocked clients.
+    """
+    rows: list[dict[str, Any]] = []
+    drain_events = getattr(client, "drain_events", None)
+    if callable(drain_events):
+        try:
+            raw_events = drain_events(event_limit) or []
+        except Exception:  # noqa: BLE001 - 队列读取失败由下一轮重试
+            raw_events = []
+        for raw in raw_events:
+            if not isinstance(raw, dict):
+                continue
+            normalized = normalize_driver_event(raw)
+            if normalized is None:
+                continue
+            blocked = str(raw.get("action") or "").lower() == "blocked"
+            matches = evaluate_event(normalized)
+            if matches or blocked:
+                rows.append({"normalized": normalized, "matches": matches, "blocked": blocked})
+    drain_images = getattr(client, "drain_image_events", None)
+    if callable(drain_images):
+        try:
+            raw_images = drain_images(image_limit) or []
+        except Exception:  # noqa: BLE001
+            raw_images = []
+        for raw in raw_images:
+            if not isinstance(raw, dict):
+                continue
+            normalized = normalize_image_event(raw)
+            matches = evaluate_event(normalized)
+            if matches:
+                rows.append({"normalized": normalized, "matches": matches, "blocked": False})
+    drain_threads = getattr(client, "drain_thread_events", None)
+    if callable(drain_threads):
+        try:
+            raw_threads = drain_threads(thread_limit) or []
+        except Exception:  # noqa: BLE001
+            raw_threads = []
+        for raw in raw_threads:
+            if not isinstance(raw, dict) or str(raw.get("event") or "") != "created":
+                continue
+            normalized = {"event": "thread_create", "source": "r0",
+                          "pid": int(raw.get("process_id") or 0),
+                          "thread_id": int(raw.get("thread_id") or 0),
+                          "remote": False, "flags": 0}
+            matches = evaluate_event(normalized)
+            if matches:
+                rows.append({"normalized": normalized, "matches": matches, "blocked": False})
+    return rows
+
+
 def primary_driver_match(event: dict[str, Any], *,
                          rules: tuple[DefenseRule, ...] | None = None) -> dict[str, Any] | None:
     matches = evaluate_driver_event(event, rules=rules)

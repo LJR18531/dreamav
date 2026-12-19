@@ -125,6 +125,8 @@ python -m dreamav.wesp.worker --client-guid <GUID> --unregister-client
 
 worker 默认自动注册仅用于开发便利；正式安装/卸载应显式调用上述命令。`--no-defense-rules`、`--active-block` 由 `WespMonitor` 根据配置传入。进程创建事件仍优先匹配 Guard 命令行规则；未命中时使用 WESP 主动防御规则，命中结果写入 Guard 审计并按事件类别路由到 `process/file/registry` 等 kind（`ob_*`/`thread_*`/`boot_*`/`pipe_*` 等带独立 action 标签）。
 
+**主动防御闭环（修复）**：`WebApi._on_wesp_event()` 对带 `defense_matches` 或 `rule` 以 `wesp.` 开头的事件优先调用 `_record_wesp_rule_event()`，再进入旧的镜像仅记录/文件扫描/注册表敏感分支；因此 `process_load_image`、`file_open/file_read`、凭据注册表访问等规则命中不会被提前吞掉。审计动作按类别映射为 `wesp_rule`、`wesp_handle`、`wesp_thread`、`wesp_driver`、`wesp_pipe`、`wesp_registry_rule`、`wesp_file_rule`、`wesp_load_image_rule`、`wesp_terminate`，附带 `rule/rule_label/severity/mitre/action_hint/backend=wesp`。R0 侧由 `Guard._start_r0_telemetry()` 轮询驱动事件并走同一套规则与审计（详见 `docs/R0_WESP_PARITY.md`）。
+
 ## 6. 验证与边界
 
 - 本机 `espclient.dll` 导出检查 120/120；`probe()` 返回真实 build `26200.9974`、`preview_build_supported=true`、`exports_missing=[]`、`loadable=true`。

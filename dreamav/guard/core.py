@@ -265,6 +265,9 @@ class Guard:
         # 系统加固注册表写前阻断：把 hardening 目标同步到 R0 注册表回调。
         self.r0_registry_block = bool(cfg.get("r0_registry_block", False))
         self._r0_client: Any = None
+        # R0 驱动事件轮询：把驱动进程/注册表/映像/线程事件接入共享主动防御规则。
+        self._r0_telemetry_stop = threading.Event()
+        self._r0_telemetry_thread: Any = None
         self._r0_blocked: set[str] = set()
         self._r0_error = ""
         self._r0_registry: dict[str, Any] = {}
@@ -682,6 +685,10 @@ class Guard:
             except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
                 self._note_error("驱动拦截策略", f"{type(exc).__name__}: {exc}")
             self._driver_guard = None
+        if self._r0_telemetry_thread is not None:
+            self._r0_telemetry_stop.set()
+            self._r0_telemetry_thread.join(timeout=2.0)
+            self._r0_telemetry_thread = None
         if self._r0_client is not None:
             if self.r0_registry_block:
                 try:
@@ -991,6 +998,7 @@ class Guard:
                 client.set_mode("block")
             self._r0_client = client
             self._r0_error = ""
+            self._start_r0_telemetry(client)
             if self.r0_block:
                 self._emit("system", "r0_block", "", "info",
                            detail="R0 精确阻止已启用：高置信判定会把不可信调用方加入进程阻止名单")
@@ -1019,6 +1027,62 @@ class Guard:
         except Exception as exc:  # noqa: BLE001 - 驱动不可用时只告警
             self._r0_error = f"{type(exc).__name__}: {exc}"
             self._startup_warnings.append(f"R0 内核保护未启用：{self._r0_error}")
+
+    def _start_r0_telemetry(self, client: Any) -> None:
+        """启动 R0 遥测轮询线程，把驱动事件按共享 WESP 规则输出到 Guard 审计。"""
+        if self._r0_telemetry_thread is not None and self._r0_telemetry_thread.is_alive():
+            return
+        stop = threading.Event()
+        self._r0_telemetry_stop = stop
+
+        def _loop() -> None:
+            from ..r0.defense import evaluate_client_batch
+
+            while not stop.wait(0.5):
+                try:
+                    batch = evaluate_client_batch(client)
+                except Exception:  # noqa: BLE001 - 驱动卸载/瞬态错误时重试
+                    if stop.is_set():
+                        return
+                    stop.wait(1.0)
+                    continue
+                for item in batch:
+                    try:
+                        self._record_r0_telemetry(item)
+                    except Exception:  # noqa: BLE001 - 单条审计失败不影响轮询
+                        continue
+
+        thread = threading.Thread(target=_loop, name="DreamAV-R0-Telemetry", daemon=True)
+        self._r0_telemetry_thread = thread
+        thread.start()
+
+    def _record_r0_telemetry(self, item: dict[str, Any]) -> None:
+        event = item.get("normalized") or {}
+        name = str(event.get("event") or "")
+        kind = "registry" if name.startswith("reg_") else "process"
+        matches = list(item.get("matches") or [])
+        if matches:
+            top = matches[0]
+            action = {
+                "process_create": "r0_process_rule",
+                "process_terminate": "r0_terminate",
+                "process_load_image": "r0_image_rule",
+                "thread_create": "r0_thread",
+                "reg_set_value": "r0_registry_rule",
+                "reg_create_key": "r0_registry_rule",
+            }.get(name, "r0_rule")
+            path = event.get("path") or event.get("image") or ""
+            detail = f"R0 主动防御规则命中：{top['label']}（{top['description']}）"
+            self._emit(kind, action, path, top["verdict"], 0.0, detail,
+                       rule=top["id"], rule_label=top["label"], severity=top["severity"],
+                       mitre=top["mitre"], action_hint=top["action_hint"], backend="r0",
+                       pid=event.get("pid"))
+            return
+        if item.get("blocked"):
+            path = event.get("path") or event.get("image") or ""
+            self._emit(kind, "r0_blocked", path, "suspicious", 0.0,
+                       f"R0 驱动已阻断事件：{name}（未命中共享规则）",
+                       backend="r0", pid=event.get("pid"))
 
     @staticmethod
     def _self_ppl_state_ok(state: dict[str, Any]) -> bool:

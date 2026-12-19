@@ -1274,10 +1274,82 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    def _record_wesp_rule_event(self, guard: Any, event: dict[str, Any]) -> None:
+        """把命中规则（命令行规则或 WESP 主动防御规则）的事件写入 Guard 审计。"""
+        event_name = str(event.get("event") or "")
+        label = str(event.get("rule_label") or event.get("rule") or "")
+        if not label:
+            return
+        severity = str(event.get("severity") or "medium").lower()
+        verdict = "malicious" if severity == "critical" else (
+            "suspicious" if severity in ("high", "medium") else "info")
+        command_line = str(event.get("command_line") or "")
+        path = str(event.get("path") or "")
+        image = str(event.get("image") or "")
+        if event_name.startswith("reg_"):
+            kind = "registry"
+        elif event_name.startswith(("file_", "fs_")):
+            kind = "file"
+        else:
+            kind = "process"
+        if event_name.startswith("ob_"):
+            action = "wesp_handle"
+            path = str(event.get("target_image") or event.get("path") or image)
+        elif event_name.startswith("thread_"):
+            action = "wesp_thread"
+            path = image or path
+        elif event_name == "boot_load_driver":
+            action = "wesp_driver"
+            path = path or image
+        elif event_name in ("pipe_create", "mailslot_create"):
+            action = "wesp_pipe"
+            path = path or image
+        elif event_name.startswith("fs_"):
+            action = "wesp_file_rule"
+            path = path or image
+        elif event_name.startswith("file_"):
+            action = "wesp_file_rule"
+            path = path or image
+        elif event_name == "process_terminate":
+            action = "wesp_terminate"
+            path = image or path
+        elif kind == "registry":
+            action = "wesp_registry_rule"
+        elif event_name == "process_load_image":
+            action = "wesp_load_image_rule"
+            path = image or path
+        else:
+            action = "wesp_rule"
+            path = image or path
+        detail = f"WESP 命令行规则命中：{label}"
+        if event.get("rule_description"):
+            detail += f"（{event['rule_description']}）"
+        if command_line:
+            detail += f"；命令行：{command_line[:300]}"
+        if str(event.get("rule") or "").startswith("wesp."):
+            detail = f"WESP 主动防御规则命中：{label}"
+            if event.get("rule_description"):
+                detail += f"（{event['rule_description']}）"
+        guard.record_external_event(
+            kind, action, path,
+            verdict, 0.0, detail,
+            pid=event.get("pid"), rule=str(event.get("rule") or ""),
+            policy_generation=event.get("policy_generation"),
+            command_line=command_line, backend="wesp",
+            severity=severity, mitre=event.get("mitre"),
+            action_hint=event.get("action_hint"),
+            rule_label=label,
+        )
+
     def _on_wesp_event(self, guard: Any, event: dict[str, Any]) -> None:
         if guard is None or not guard.running:
             return
         event_name = str(event.get("event") or "")
+        rule_id = str(event.get("rule") or "")
+        if event.get("defense_matches") or rule_id.startswith("wesp."):
+            # 主动防御规则命中优先于旧的文件/注册表/镜像噪声过滤，必须进入 Guard 审计。
+            self._record_wesp_rule_event(guard, event)
+            return
         if event_name == "process_load_image":
             path = str(event.get("image") or "")
             if path:
@@ -1346,55 +1418,8 @@ class WebApi:
                     "file", "wesp_file", path, "suspicious", 0.55,
                     f"WESP {reason}（{event_name}，仅告警）", backend="wesp")
                 return
-        label = str(event.get("rule_label") or event.get("rule") or "")
-        if not label:
-            return
-        severity = str(event.get("severity") or "medium").lower()
-        verdict = "malicious" if severity == "critical" else (
-            "suspicious" if severity in ("high", "medium") else "info")
-        command_line = str(event.get("command_line") or "")
-        path = str(event.get("path") or "")
-        image = str(event.get("image") or "")
-        if event_name.startswith("reg_"):
-            kind = "registry"
-        elif event_name.startswith(("file_", "fs_")):
-            kind = "file"
-        else:
-            kind = "process"
-        if event_name.startswith("ob_"):
-            action = "wesp_handle"
-            path = str(event.get("target_image") or event.get("path") or image)
-        elif event_name.startswith("thread_"):
-            action = "wesp_thread"
-            path = image or path
-        elif event_name == "boot_load_driver":
-            action = "wesp_driver"
-            path = path or image
-        elif event_name in ("pipe_create", "mailslot_create"):
-            action = "wesp_pipe"
-            path = path or image
-        elif event_name.startswith("fs_"):
-            action = "wesp_file_rule"
-            path = path or image
-        elif kind == "registry":
-            action = "wesp_registry_rule"
-        else:
-            action = "wesp_rule"
-            path = image or path
-        detail = f"WESP 命令行规则命中：{label}"
-        if command_line:
-            detail += f"；命令行：{command_line[:300]}"
-        if event.get("rule_description"):
-            detail += f"（{event['rule_description']}）"
-        guard.record_external_event(
-            kind, action, path,
-            verdict, 0.0, detail,
-            pid=event.get("pid"), rule=str(event.get("rule") or ""),
-            policy_generation=event.get("policy_generation"),
-            command_line=command_line, backend="wesp",
-            severity=severity, mitre=event.get("mitre"),
-            action_hint=event.get("action_hint"),
-        )
+        if str(event.get("rule_label") or event.get("rule") or ""):
+            self._record_wesp_rule_event(guard, event)
 
     def wesp_set_scan_strength(self, strength: str = "deep") -> dict[str, Any]:
         value = str(strength or "").lower()
