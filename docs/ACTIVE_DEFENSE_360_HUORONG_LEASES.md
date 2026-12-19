@@ -90,3 +90,13 @@ DreamAV 的原创落点不是复制上述任何驱动或规则，而是针对“
   - 优先级：**回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫 → 静态规则 → 默认动作**；控制码 `0x80F..0x811`，能力位 `CAP_EGRESS_GUARD (64)`，事件/规则标志 `VELOCITY=16/0x100`，速度 ID `0x4E480000`。
   - 用户态客户端/后端/CLI、Guard 速度事件审计（monitor：`wfp_velocity`/suspicious，进入 `scenario.egress_velocity_chain`；brake/追断：`wfp_blocked`/high，复用 `network.wfp_outbound_blocked` 并标记 `egress_velocity=true`）、合作方网关动作（`egress_guard_status/egress_guard_enable/egress_guard_clear`，后二者 `driver.write`、clear 需 `confirm=true`）与 Mock 后端全链路接入，旧驱动 `unsupported_driver` fail-closed。
 - 边界继续坚持：两项能力均实现于自研驱动/ABI，不复制第三方代码、规则、字符串或二进制；真实内核加载、刹车追断、线程句柄缩减与卸载无 BSOD 仍需隔离 VM 签名后实测。
+
+## 9. DreamAVWfp 1.7.0 内核入站扫描守卫（2026-12-20 续）
+
+延续“频率/分散度检测 + 内核固定表裁决 + 流级处置”的自研路线，不复制任何第三方驱动代码、规则表或字符串，新增面向入站方向的端口扫描/服务探测守卫：
+
+- **检测模型**：在 WFP ALE 入站接受热路径按规范化来源 IP 地址统计窗口内入站连接尝试数与不同本地端口数（每桶 16 个端口、固定 64 桶、最多 8 个允许来源）；IPv4-mapped IPv6 折叠为 IPv4；回环、未指定、组播、广播与允许来源豁免；启用后仍为零内存分配热路径。
+- **处置**：`monitor` 仅发 `EVENT_FLAG_SWEEP` 事件（每来源每窗口最多一条），继续评估静态规则；`brake` 触发即阻断该来源后续入站连接 `cooldown_seconds`，可选 `SWEEP_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断该来源既有入站 TCP 流；活跃刹车桶不被新来源挤出，满表新来源失败放行并 `Dropped++`；`clear`/重新配置原子清表并保留只读 GET。
+- **优先级与 ABI**：**回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫/入站扫描守卫 → 静态规则 → 默认动作**；控制码 `0x812..0x814`，能力位 `CAP_SWEEP_GUARD (128)`，事件/规则标志 `SWEEP=32/0x200`，守卫 ID `0x4E490000`，配置 360B/状态 448B/来源 24B。
+- **全链路**：客户端/后端/CLI、Guard 事件（monitor：`wfp_inbound_sweep`/suspicious，进入 `scenario.inbound_sweep_chain`；brake/追断：`wfp_blocked`/high，复用 `network.wfp_inbound_blocked` 并标记 `inbound_sweep=true`）、合作方网关（`sweep_guard_status/sweep_guard_enable/sweep_guard_clear`，后二者 `driver.write`、clear 需 `confirm=true`，旧驱动 `unsupported_driver`）与 Mock 1.7.0 全部接入。
+- **边界**：不解析应用层负载、不追溯未被流跟踪的既有入站连接、不覆盖更高优先级的应急锁定/隔离租约；真实内核加载、刹车阻断/追断与卸载无 BSOD 仍需隔离 VM 管理员 + 测试签名包实测。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 8 节。

@@ -403,6 +403,106 @@ def release_egress_guard() -> dict:
     return {"ok": True, "backend": _DRIVER, "released": True, "egress_guard": data}
 
 
+def _unsupported_sweep_guard() -> dict:
+    return {"ok": False, "unsupported": True,
+            "error": "DreamAVWfp 驱动过旧，不支持内核入站扫描守卫（需要 1.7.0 或更高版本）"}
+
+
+def sweep_guard_status() -> dict:
+    """读取 DreamAVWfp 内核入站扫描守卫状态（需要 1.7.0+）。"""
+    try:
+        with abi.WfpClient() as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("sweep_guard"):
+                return _unsupported_sweep_guard()
+            data = client.sweep_guard()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "sweep_guard": data}
+
+
+def enable_sweep_guard(*, mode: str = "monitor", window_seconds: int = 10,
+                       connection_threshold: int = 64, port_threshold: int = 12,
+                       cooldown_seconds: int = 60, allow_sources: object = (),
+                       evict: bool = False, name: str = "") -> dict:
+    """配置内核入站扫描/端口探测守卫（需要 1.7.0+）。
+
+    ``mode=monitor`` 仅按来源地址窗口统计并发射一次 SWEEP 事件；``mode=brake``
+    阻断该来源地址后续入站连接 ``cooldown_seconds`` 秒，``evict=True`` 时追断其
+    既有入站 TCP 流。回环、未指定/组播来源与 allow_sources 不评估。
+    """
+    if not isinstance(mode, str) or mode.strip().lower() not in abi.SWEEP_MODES:
+        return {"ok": False, "error": "mode 必须是 off/monitor/brake"}
+    mode_name = mode.strip().lower()
+    if mode_name == "off":
+        return release_sweep_guard()
+    ranges = (
+        ("window_seconds", window_seconds, 1, abi.SWEEP_WINDOW_MAX),
+        ("connection_threshold", connection_threshold, 1, abi.SWEEP_CONNECTIONS_MAX),
+        ("port_threshold", port_threshold, 1, abi.MAX_SWEEP_PORTS),
+    )
+    for field, value, low, high in ranges:
+        if type(value) is bool or not isinstance(value, int) or not low <= value <= high:
+            return {"ok": False, "error": f"{field} 必须是 {low}..{high} 的整数"}
+    low = 1 if mode_name == "brake" else 0
+    if type(cooldown_seconds) is bool or not isinstance(cooldown_seconds, int) or \
+            not low <= cooldown_seconds <= abi.SWEEP_COOLDOWN_MAX:
+        return {"ok": False, "error":
+                f"cooldown_seconds 必须是 {low}..{abi.SWEEP_COOLDOWN_MAX} 的整数"}
+    if not isinstance(evict, bool):
+        return {"ok": False, "error": "evict 必须是布尔值"}
+    if isinstance(allow_sources, (int, str, bytes)) or allow_sources is None:
+        return {"ok": False, "error": "allow_sources 必须是 IP 地址列表"}
+    try:
+        values = list(allow_sources)
+    except TypeError:
+        return {"ok": False, "error": "allow_sources 必须是 IP 地址列表"}
+    sources: list[str] = []
+    for value in values:
+        try:
+            _, _, _, canonical = abi._sweep_source_parts(value)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if canonical in sources:
+            return {"ok": False, "error": "allow_sources 不能重复"}
+        sources.append(canonical)
+    if len(sources) > abi.MAX_SWEEP_ALLOW_SOURCES:
+        return {"ok": False, "error": f"allow_sources 最多 {abi.MAX_SWEEP_ALLOW_SOURCES} 个"}
+    label = str(name or "").strip() or "Inbound-Sweep-Guard"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in label) or len(label.encode("utf-16-le")) >= 128:
+        return {"ok": False, "error": "规则名不能包含控制字符且最多 63 个字符"}
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = _require_ready(client)
+            if not (version.get("capabilities") or {}).get("sweep_guard"):
+                return _unsupported_sweep_guard()
+            data = client.set_sweep_guard(
+                mode=mode_name, window_seconds=window_seconds,
+                connection_threshold=connection_threshold, port_threshold=port_threshold,
+                cooldown_seconds=cooldown_seconds, allow_sources=sources,
+                evict=evict, name=label)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"启用入站扫描守卫失败：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "mode": "kernel_sweep_guard",
+            "key": "sweep_guard", "sweep_guard": data}
+
+
+def release_sweep_guard() -> dict:
+    """关闭并清空内核入站扫描守卫（幂等）。"""
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = _require_ready(client)
+            if not (version.get("capabilities") or {}).get("sweep_guard"):
+                return _unsupported_sweep_guard()
+            client.clear_sweep_guard()
+            data = client.sweep_guard()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"关闭入站扫描守卫失败：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "released": True, "sweep_guard": data}
+
+
 def release_lease(lease_id: int) -> dict:
     if type(lease_id) is bool or not isinstance(lease_id, int) or not 0 < lease_id < (1 << 32):
         return {"ok": False, "error": "lease_id 必须是 0..2**32-1 的整数"}

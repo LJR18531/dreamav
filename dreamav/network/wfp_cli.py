@@ -152,6 +152,24 @@ def register(parser: argparse.ArgumentParser) -> None:
                        help="Abort the braked PID's established outbound TCP flows.")
     guard.add_argument("--name", default="", help="Guard label (max 63 chars).")
     commands.add_parser("clear-egress-guard", help="Disable and clear kernel egress velocity guard.")
+    commands.add_parser("sweep-guard-status", help="Show kernel inbound sweep guard state.")
+    sweep = commands.add_parser(
+        "sweep-guard",
+        help="Configure kernel inbound sweep/port-probe guard (monitor or temporary brake).")
+    sweep.add_argument("--mode", choices=("monitor", "brake", "off"), default="monitor")
+    sweep.add_argument("--window", type=int, default=10, help="Window seconds (1..60).")
+    sweep.add_argument("--connections", type=int, default=64,
+                       help="Inbound attempt threshold per source per window (1..4096).")
+    sweep.add_argument("--ports", type=int, default=12,
+                       help="Distinct local port threshold per source per window (1..16).")
+    sweep.add_argument("--cooldown", type=int, default=60,
+                       help="Brake cooldown seconds (brake mode 1..3600, monitor 0..3600).")
+    sweep.add_argument("--allow-source", action="append", default=[],
+                       help="Allowlisted source IPv4/IPv6 address (repeat up to 8 times).")
+    sweep.add_argument("--evict", action="store_true",
+                       help="Abort the braked source's established inbound TCP flows.")
+    sweep.add_argument("--name", default="", help="Guard label (max 63 chars).")
+    commands.add_parser("clear-sweep-guard", help="Disable and clear kernel inbound sweep guard.")
     release = commands.add_parser("release-lease", help="Release a kernel-managed containment lease.")
     release.add_argument("--id", type=int, required=True)
     renew = commands.add_parser("renew-lease", help="Renew a kernel-managed containment lease.")
@@ -214,6 +232,22 @@ def run(args: argparse.Namespace) -> int:
             return 0 if result.get("ok") else 1
         if command == "clear-egress-guard":
             result = wfp_backend.release_egress_guard()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "sweep-guard-status":
+            result = wfp_backend.sweep_guard_status()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "sweep-guard":
+            result = wfp_backend.enable_sweep_guard(
+                mode=args.mode, window_seconds=args.window,
+                connection_threshold=args.connections,
+                port_threshold=args.ports, cooldown_seconds=args.cooldown,
+                allow_sources=args.allow_source, evict=args.evict, name=args.name)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "clear-sweep-guard":
+            result = wfp_backend.release_sweep_guard()
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
         if command == "release-lease":

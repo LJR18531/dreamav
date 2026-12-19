@@ -58,6 +58,14 @@ def test_event_struct_layout_matches_driver_abi() -> None:
     assert abi.GET_LOCKDOWN == 0x126034
     assert abi.CLEAR_LOCKDOWN == 0x12A038
     assert abi.MAX_LOCKDOWN_ALLOW_PIDS == 8
+    assert abi.CAP_EGRESS_GUARD == 64
+    assert abi.CAP_SWEEP_GUARD == 128
+    assert abi.EVENT_FLAG_VELOCITY == 16
+    assert abi.EVENT_FLAG_SWEEP == 32
+    assert abi.RULE_FLAG_VELOCITY == 0x100
+    assert abi.RULE_FLAG_SWEEP == 0x200
+    assert abi.VELOCITY_ID == 0x4E480000
+    assert abi.SWEEP_ID == 0x4E490000
 
 
 def test_decode_event_formats_ipv4_ipv6_appid_and_time() -> None:
@@ -181,11 +189,14 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
         "lockdown": False, "lockdown_allow_pids": 0,
         "egress_guard": False, "egress_guard_buckets": 0,
         "egress_guard_allow_pids": 0, "egress_guard_evict": False,
+        "sweep_guard": False, "sweep_guard_sources": 0,
+        "sweep_guard_allow_sources": 0, "sweep_guard_ports": 0,
+        "sweep_guard_evict": False,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 128).version()
+        VersionClient(abi.READY | 256).version()
 
     lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
     lease_version = lease_client.version()
@@ -590,9 +601,10 @@ def test_client_lockdown_abi_and_validation() -> None:
             self.calls.append((code, data, capacity))
             if code == abi.GET_VERSION:
                 return abi.VERSION.pack(
-                    abi.VERSION.size, abi.ABI, 0x00010600, abi.MAX_RULES,
+                    abi.VERSION.size, abi.ABI, 0x00010700, abi.MAX_RULES,
                     abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES |
-                    abi.CAP_FLOW_EVICT | abi.CAP_LOCKDOWN | abi.CAP_EGRESS_GUARD, 0)
+                    abi.CAP_FLOW_EVICT | abi.CAP_LOCKDOWN | abi.CAP_EGRESS_GUARD |
+                    abi.CAP_SWEEP_GUARD, 0)
             if code == abi.SET_LOCKDOWN:
                 size, abi_ver, ttl, count = struct.unpack_from("<IIII", data, 0)
                 assert (size, abi_ver, ttl, count) == (208, abi.ABI, 30, 2)

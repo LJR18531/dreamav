@@ -104,9 +104,18 @@ class WfpEventTracker:
         velocity = bool(event.get("velocity") or event.get("rule_velocity") or
                         (int(event.get("flags") or 0) & 0x10) or
                         (int(event.get("rule_flags") or 0) & 0x100))
+        sweep = bool(event.get("sweep") or event.get("rule_sweep") or
+                     (int(event.get("flags") or 0) & 0x20) or
+                     (int(event.get("rule_flags") or 0) & 0x200))
         action = str(event.get("action") or "block").strip().lower()
-        velocity_monitor = velocity and action in ("permit", "continue", "allow")
-        if velocity_monitor:
+        monitor_action = action in ("permit", "continue", "allow")
+        velocity_monitor = velocity and monitor_action
+        sweep_monitor = sweep and monitor_action
+        if sweep_monitor:
+            verdict = "suspicious"
+        elif sweep:
+            verdict = "high"
+        elif velocity_monitor:
             verdict = "suspicious"
         elif velocity:
             verdict = "high"
@@ -118,7 +127,12 @@ class WfpEventTracker:
             verdict = "suspicious"
         else:
             verdict = "info"
-        if velocity_monitor:
+        if sweep_monitor:
+            signal = "network.wfp_inbound_sweep"
+        elif sweep:
+            signal = ("network.wfp_policy_inbound_blocked" if policy
+                      else "network.wfp_inbound_blocked")
+        elif velocity_monitor:
             signal = "network.wfp_egress_velocity"
         elif policy:
             signal = ("network.wfp_policy_outbound_blocked" if direction == "outbound"
@@ -134,7 +148,14 @@ class WfpEventTracker:
         direction_text = _DIRECTION_TEXT.get(direction, direction)
         pid = int(event.get("process_id") or 0)
         rule_id = int(event.get("rule_id") or 0)
-        if velocity and flow_evicted:
+        if sweep and flow_evicted:
+            detail = f"DreamAVWfp 入站扫描守卫刹车追断已建立连接{direction_text} {protocol} {local} → {remote}"
+        elif sweep_monitor:
+            detail = (f"DreamAVWfp 入站扫描守卫监测到入站扫描/端口探测异常（仅告警，未阻断）"
+                      f"{direction_text} {protocol} {local} → {remote}")
+        elif sweep:
+            detail = f"DreamAVWfp 入站扫描守卫刹车阻断{direction_text} {protocol} {local} → {remote}"
+        elif velocity and flow_evicted:
             detail = f"DreamAVWfp 出口速度守卫刹车追断已建立连接{direction_text} {protocol} {local} → {remote}"
         elif velocity_monitor:
             detail = (f"DreamAVWfp 出口速度守卫监测到出口连接频率/目标分散度异常（仅告警，未阻断）"
@@ -153,13 +174,15 @@ class WfpEventTracker:
             detail = f"DreamAVWfp 内核阻断{direction_text} {protocol} {local} → {remote}"
         if pid:
             detail += f"（PID {pid}）"
-        detail += (f" 出口守卫 #{rule_id}" if velocity else
-                   (f" 网络锁定 #{rule_id}" if lockdown else
-                    (f" 租约 #{rule_id}" if lease else f" 规则 #{rule_id}")))
+        detail += (f" 入站守卫 #{rule_id}" if sweep else
+                   (f" 出口守卫 #{rule_id}" if velocity else
+                    (f" 网络锁定 #{rule_id}" if lockdown else
+                     (f" 租约 #{rule_id}" if lease else f" 规则 #{rule_id}"))))
         if occurrences > 1:
             detail += f"（{occurrences} 次）"
         extra = {
-            "rule": (f"wfp.velocity.{rule_id}" if velocity else f"wfp.rule.{rule_id}"),
+            "rule": (f"wfp.sweep.{rule_id}" if sweep else
+                     (f"wfp.velocity.{rule_id}" if velocity else f"wfp.rule.{rule_id}")),
             "rule_id": rule_id,
             "rule_flags": int(event.get("rule_flags") or 0),
             "network_policy": policy,
@@ -167,6 +190,9 @@ class WfpEventTracker:
             "lease_id": rule_id if lease else 0,
             "network_lockdown": lockdown,
             "lockdown_id": rule_id if lockdown else 0,
+            "inbound_sweep": sweep,
+            "sweep_monitor": sweep_monitor,
+            "sweep_id": rule_id if sweep else 0,
             "egress_velocity": velocity,
             "velocity_monitor": velocity_monitor,
             "velocity_id": rule_id if velocity else 0,
@@ -192,10 +218,15 @@ class WfpEventTracker:
             "remote": str(event.get("remote_address") or ""),
             "detail": detail,
             "severity": verdict,
-            "source": ("wfp_velocity" if velocity else
-                       ("wfp_lockdown" if lockdown else
-                        ("wfp_lease" if lease else "wfp_rule"))),
+            "source": ("wfp_sweep" if sweep else
+                       ("wfp_velocity" if velocity else
+                        ("wfp_lockdown" if lockdown else
+                         ("wfp_lease" if lease else "wfp_rule")))),
         }
+        if sweep:
+            signal_payload["inbound_sweep"] = True
+            signal_payload["sweep_id"] = rule_id
+            signal_payload["sweep_monitor"] = sweep_monitor
         if velocity:
             signal_payload["egress_velocity"] = True
             signal_payload["velocity_id"] = rule_id
@@ -209,7 +240,8 @@ class WfpEventTracker:
             signal_payload["flow_evicted"] = True
         return {
             "kind": "network",
-            "action": "wfp_velocity" if velocity_monitor else "wfp_blocked",
+            "action": ("wfp_inbound_sweep" if sweep_monitor else
+                       ("wfp_velocity" if velocity_monitor else "wfp_blocked")),
             "path": path,
             "verdict": verdict,
             "detail": detail,

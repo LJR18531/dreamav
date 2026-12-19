@@ -25,8 +25,10 @@ LEASE_ID_START, LEASE_ID_LIMIT = 0x4E450000, 0x4E451000
 RULE_FLAG_LEASE = 0x40
 RULE_FLAG_LOCKDOWN = 0x80
 RULE_FLAG_VELOCITY = 0x100
+RULE_FLAG_SWEEP = 0x200
 LOCKDOWN_ID = 0x4E470000
 VELOCITY_ID = 0x4E480000
+SWEEP_ID = 0x4E490000
 MAX_LOCKDOWN_ALLOW_PIDS = 8
 MAX_EGRESS_PROCESSES = 64
 MAX_EGRESS_ALLOW_PIDS = 32
@@ -37,10 +39,19 @@ EGRESS_COOLDOWN_MAX = 3600
 EGRESS_FLAG_EVICT = 1
 EGRESS_MODE_OFF, EGRESS_MODE_MONITOR, EGRESS_MODE_BRAKE = 0, 1, 2
 EGRESS_MODES = {"off": EGRESS_MODE_OFF, "monitor": EGRESS_MODE_MONITOR, "brake": EGRESS_MODE_BRAKE}
+MAX_SWEEP_SOURCES = 64
+MAX_SWEEP_ALLOW_SOURCES = 8
+MAX_SWEEP_PORTS = 16
+SWEEP_WINDOW_MAX = 60
+SWEEP_CONNECTIONS_MAX = 4096
+SWEEP_COOLDOWN_MAX = 3600
+SWEEP_FLAG_EVICT = 1
+SWEEP_MODE_OFF, SWEEP_MODE_MONITOR, SWEEP_MODE_BRAKE = 0, 1, 2
+SWEEP_MODES = {"off": SWEEP_MODE_OFF, "monitor": SWEEP_MODE_MONITOR, "brake": SWEEP_MODE_BRAKE}
 LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
 MAX_TRACKED_FLOWS = 256
-READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN, CAP_EGRESS_GUARD = 1, 2, 4, 8, 16, 32, 64
-EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN, EVENT_FLAG_VELOCITY = 1, 2, 4, 8, 16
+READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN, CAP_EGRESS_GUARD, CAP_SWEEP_GUARD = 1, 2, 4, 8, 16, 32, 64, 128
+EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN, EVENT_FLAG_VELOCITY, EVENT_FLAG_SWEEP = 1, 2, 4, 8, 16, 32
 POLICY_DRIVER_VERSION = "1.2.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
@@ -68,6 +79,9 @@ LOCKDOWN_CREATE = struct.Struct("<IIII8Q128s")
 LOCKDOWN_STATUS = struct.Struct("<IIIII4xQQQQQ8Q128s")
 EGRESS_CONFIG = struct.Struct("<10I32Q128s")
 EGRESS_STATUS = struct.Struct("<12I9Q32Q128sII")
+SWEEP_SOURCE = struct.Struct("<I16sI")
+SWEEP_CONFIG = struct.Struct("<10I" + "I16sI" * 8 + "128s")
+SWEEP_STATUS = struct.Struct("<12I9Q" + "I16sI" * 8 + "128sII")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -93,6 +107,9 @@ CLEAR_LOCKDOWN = _code(0x80E, 2)
 SET_EGRESS_GUARD = _code(0x80F, 2)
 GET_EGRESS_GUARD = _code(0x810, 1)
 CLEAR_EGRESS_GUARD = _code(0x811, 2)
+SET_SWEEP_GUARD = _code(0x812, 2)
+GET_SWEEP_GUARD = _code(0x813, 1)
+CLEAR_SWEEP_GUARD = _code(0x814, 2)
 
 
 class _Blob(ct.Structure):
@@ -320,6 +337,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "flow_evicted": bool(flags & EVENT_FLAG_FLOW_EVICTED),
         "lockdown": bool(flags & EVENT_FLAG_LOCKDOWN),
         "velocity": bool(flags & EVENT_FLAG_VELOCITY),
+        "sweep": bool(flags & EVENT_FLAG_SWEEP),
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
@@ -332,6 +350,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "rule_lease": bool(rule_flags & RULE_FLAG_LEASE),
         "rule_lockdown": bool(rule_flags & RULE_FLAG_LOCKDOWN),
         "rule_velocity": bool(rule_flags & RULE_FLAG_VELOCITY),
+        "rule_sweep": bool(rule_flags & RULE_FLAG_SWEEP),
         "rule_match_all": bool(rule_flags & MATCH_ALL),
         "rule_prefixed": bool(rule_flags & PREFIXED),
         "rule_enabled": bool(rule_flags & ENABLED),
@@ -428,6 +447,103 @@ def _decode_egress_status(raw: bytes) -> dict:
     }
 
 
+_SWEEP_MODE_NAMES = {SWEEP_MODE_OFF: "off", SWEEP_MODE_MONITOR: "monitor",
+                     SWEEP_MODE_BRAKE: "brake"}
+
+
+def _sweep_source_text(family: int, address: bytes, reserved: int) -> str:
+    if reserved != 0 or family not in (4, 6):
+        raise OSError("WFP 入站扫描守卫允许来源无效")
+    if family == 4:
+        if address[4:] != b"\x00" * 12 or address[:4] == b"\x00" * 4:
+            raise OSError("WFP 入站扫描守卫允许来源无效")
+        return str(ipaddress.IPv4Address(address[:4]))
+    if address == b"\x00" * 16:
+        raise OSError("WFP 入站扫描守卫允许来源无效")
+    return str(ipaddress.IPv6Address(address))
+
+
+def _decode_sweep_status(raw: bytes) -> dict:
+    if len(raw) != SWEEP_STATUS.size:
+        raise OSError("WFP 入站扫描守卫响应长度错误")
+    parts = SWEEP_STATUS.unpack(raw)
+    (size, abi, mode, flags, window, conn, ports, cooldown, allow_count,
+     tracked, active_brakes, trip_events) = parts[:12]
+    (created, updated, observed, trips, brakes, blocked, evicted, failed,
+     dropped) = parts[12:21]
+    index = 21
+    slots: list[tuple[int, bytes, int]] = []
+    for _ in range(MAX_SWEEP_ALLOW_SOURCES):
+        slots.append((parts[index], parts[index + 1], parts[index + 2]))
+        index += 3
+    name_raw = parts[index]
+    reserved, reserved2 = parts[index + 1:index + 3]
+    if (size, abi, reserved, reserved2) != (SWEEP_STATUS.size, ABI, 0, 0) or \
+            mode not in _SWEEP_MODE_NAMES or flags & ~SWEEP_FLAG_EVICT or \
+            allow_count > MAX_SWEEP_ALLOW_SOURCES or tracked > MAX_SWEEP_SOURCES or \
+            active_brakes > tracked:
+        raise OSError("WFP 入站扫描守卫响应不符合 ABI")
+    sources: list[str] = []
+    for slot_index, (family, address, slot_reserved) in enumerate(slots):
+        if slot_index >= allow_count:
+            if family != 0 or slot_reserved != 0 or address != b"\x00" * 16:
+                raise OSError("WFP 入站扫描守卫未使用来源槽位不干净")
+            continue
+        source = _sweep_source_text(family, address, slot_reserved)
+        if source in sources:
+            raise OSError("WFP 入站扫描守卫允许来源重复")
+        sources.append(source)
+    if mode == SWEEP_MODE_OFF:
+        if flags or window or conn or ports or cooldown or allow_count or tracked or \
+                active_brakes or trip_events or created or updated or observed or trips or \
+                brakes or blocked or evicted or failed or dropped:
+            raise OSError("WFP 入站扫描守卫关闭状态不干净")
+        created_unix, created_iso = 0.0, ""
+        updated_unix, updated_iso = 0.0, ""
+        name = ""
+    else:
+        if window < 1 or window > SWEEP_WINDOW_MAX or conn < 1 or \
+                conn > SWEEP_CONNECTIONS_MAX or ports < 1 or ports > MAX_SWEEP_PORTS or \
+                cooldown > SWEEP_COOLDOWN_MAX or (mode == SWEEP_MODE_BRAKE and cooldown < 1):
+            raise OSError("WFP 入站扫描守卫阈值不符合 ABI")
+        if not created or updated < created:
+            raise OSError("WFP 入站扫描守卫时间无效")
+        created_unix, created_iso = _filetime_to_iso(created)
+        updated_unix, updated_iso = _filetime_to_iso(updated)
+        name = name_raw.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    return {
+        "size": size, "active": mode != SWEEP_MODE_OFF,
+        "mode": _SWEEP_MODE_NAMES[mode], "mode_value": mode, "flags": flags,
+        "evict": bool(flags & SWEEP_FLAG_EVICT),
+        "window_seconds": window, "connection_threshold": conn,
+        "port_threshold": ports, "cooldown_seconds": cooldown,
+        "allow_count": allow_count, "allow_sources": sources,
+        "tracked_sources": tracked, "active_brakes": active_brakes,
+        "trip_events": trip_events,
+        "created_filetime": created, "created_unix": created_unix, "created": created_iso,
+        "updated_filetime": updated, "updated_unix": updated_unix, "updated": updated_iso,
+        "observed_inbound": observed, "trips": trips, "brakes": brakes,
+        "blocked": blocked, "evicted": evicted, "failed": failed, "dropped": dropped,
+        "name": name,
+    }
+
+
+def _sweep_source_parts(value: object) -> tuple[int, bytes, int, str]:
+    if not isinstance(value, str) or not value or "%" in value or "/" in value:
+        raise ValueError("允许来源必须是单个不带 zone 的 IPv4/IPv6 地址")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError(f"无效的允许来源地址：{value}") from exc
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_unspecified:
+        raise ValueError("允许来源地址不能是未指定地址")
+    if isinstance(address, ipaddress.IPv4Address):
+        return 4, address.packed.ljust(16, b"\x00"), 0, str(address)
+    return 6, address.packed, 0, str(address)
+
+
 class WfpClient:
     def __init__(self, *, write: bool = False) -> None:
         self.write = write
@@ -469,7 +585,7 @@ class WfpClient:
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
                 flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT |
-                          CAP_LOCKDOWN | CAP_EGRESS_GUARD):
+                          CAP_LOCKDOWN | CAP_EGRESS_GUARD | CAP_SWEEP_GUARD):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
@@ -477,6 +593,7 @@ class WfpClient:
         flow_evict = bool(flags & CAP_FLOW_EVICT)
         lockdown = bool(flags & CAP_LOCKDOWN)
         egress_guard = bool(flags & CAP_EGRESS_GUARD)
+        sweep_guard = bool(flags & CAP_SWEEP_GUARD)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
@@ -496,7 +613,15 @@ class WfpClient:
                                      MAX_EGRESS_PROCESSES if egress_guard else 0),
                                  "egress_guard_allow_pids": (
                                      MAX_EGRESS_ALLOW_PIDS if egress_guard else 0),
-                                 "egress_guard_evict": egress_guard}}
+                                 "egress_guard_evict": egress_guard,
+                                 "sweep_guard": sweep_guard,
+                                 "sweep_guard_sources": (
+                                     MAX_SWEEP_SOURCES if sweep_guard else 0),
+                                 "sweep_guard_allow_sources": (
+                                     MAX_SWEEP_ALLOW_SOURCES if sweep_guard else 0),
+                                 "sweep_guard_ports": (
+                                     MAX_SWEEP_PORTS if sweep_guard else 0),
+                                 "sweep_guard_evict": sweep_guard}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -749,6 +874,80 @@ class WfpClient:
 
     def clear_egress_guard(self) -> None:
         self.ioctl(CLEAR_EGRESS_GUARD, REQUEST.pack(REQUEST.size, ABI))
+
+    def set_sweep_guard(self, *, mode: str = "monitor", window_seconds: int = 10,
+                        connection_threshold: int = 64, port_threshold: int = 12,
+                        cooldown_seconds: int = 60,
+                        allow_sources: Iterable[str] = (), evict: bool = False,
+                        name: str = "") -> dict:
+        """Configure the kernel inbound sweep/port-probe guard (1.7.0+)."""
+        if not isinstance(mode, str):
+            raise ValueError("mode 必须是 off/monitor/brake")
+        mode_name = mode.strip().lower()
+        if mode_name not in SWEEP_MODES:
+            raise ValueError("mode 必须是 off/monitor/brake")
+        if mode_name == "off":
+            self.clear_sweep_guard()
+            return self.sweep_guard()
+        mode_value = SWEEP_MODES[mode_name]
+        window = _uint(window_seconds, 32, "WindowSeconds")
+        if not 1 <= window <= SWEEP_WINDOW_MAX:
+            raise ValueError(f"WindowSeconds 必须在 1..{SWEEP_WINDOW_MAX}")
+        conn = _uint(connection_threshold, 32, "ConnectionThreshold")
+        if not 1 <= conn <= SWEEP_CONNECTIONS_MAX:
+            raise ValueError(f"ConnectionThreshold 必须在 1..{SWEEP_CONNECTIONS_MAX}")
+        ports = _uint(port_threshold, 32, "PortThreshold")
+        if not 1 <= ports <= MAX_SWEEP_PORTS:
+            raise ValueError(f"PortThreshold 必须在 1..{MAX_SWEEP_PORTS}")
+        cooldown = _uint(cooldown_seconds, 32, "CooldownSeconds")
+        if cooldown > SWEEP_COOLDOWN_MAX or (mode_value == SWEEP_MODE_BRAKE and cooldown < 1):
+            raise ValueError(f"CooldownSeconds 必须在 0..{SWEEP_COOLDOWN_MAX}，brake 模式至少 1")
+        if not isinstance(evict, bool):
+            raise ValueError("evict 必须是布尔值")
+        if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise ValueError("入站扫描守卫名不能包含控制字符")
+        label = name.encode("utf-16-le")
+        if len(label) >= 128:
+            raise ValueError("入站扫描守卫名最多 63 个 UTF-16 代码单元")
+        if isinstance(allow_sources, (str, bytes, int)):
+            raise ValueError("允许来源列表格式错误")
+        sources: list[str] = []
+        slots: list[tuple[int, bytes, int]] = []
+        for raw_source in allow_sources:
+            family, packed, reserved, canonical = _sweep_source_parts(raw_source)
+            if canonical in sources:
+                raise ValueError("允许来源不能重复")
+            sources.append(canonical)
+            slots.append((family, packed, reserved))
+        if len(sources) > MAX_SWEEP_ALLOW_SOURCES:
+            raise ValueError(f"允许来源最多 {MAX_SWEEP_ALLOW_SOURCES} 个")
+        while len(slots) < MAX_SWEEP_ALLOW_SOURCES:
+            slots.append((0, b"\x00" * 16, 0))
+        flat: list[object] = []
+        for slot in slots:
+            flat.extend(slot)
+        flags = SWEEP_FLAG_EVICT if evict else 0
+        request = SWEEP_CONFIG.pack(
+            SWEEP_CONFIG.size, ABI, mode_value, flags, window, conn, ports, cooldown,
+            len(sources), 0, *flat, label.ljust(128, b"\x00"))
+        response = _decode_sweep_status(
+            self.ioctl(SET_SWEEP_GUARD, request, SWEEP_STATUS.size))
+        if (not response["active"] or response["mode"] != mode_name or
+                response["flags"] != flags or response["window_seconds"] != window or
+                response["connection_threshold"] != conn or
+                response["port_threshold"] != ports or
+                response["cooldown_seconds"] != cooldown or
+                response["allow_sources"] != sources):
+            raise OSError("WFP 入站扫描守卫响应与请求不一致")
+        return response
+
+    def sweep_guard(self) -> dict:
+        raw = self.ioctl(GET_SWEEP_GUARD, REQUEST.pack(REQUEST.size, ABI),
+                         SWEEP_STATUS.size)
+        return _decode_sweep_status(raw)
+
+    def clear_sweep_guard(self) -> None:
+        self.ioctl(CLEAR_SWEEP_GUARD, REQUEST.pack(REQUEST.size, ABI))
 
 
 def driver_status() -> dict:

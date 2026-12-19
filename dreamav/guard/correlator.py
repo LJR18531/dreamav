@@ -239,6 +239,10 @@ _NETWORK_OUTBOUND_BLOCK = frozenset({
 _NETWORK_EGRESS_VELOCITY = frozenset({
     "network:network.wfp_egress_velocity",
 })
+_NETWORK_INBOUND_SWEEP = frozenset({
+    "network:network.wfp_inbound_sweep",
+    "network:network.wfp_inbound_blocked",
+})
 
 
 @dataclass(frozen=True)
@@ -329,6 +333,14 @@ SCENARIO_RULES: tuple[ScenarioRule, ...] = (
         (_NETWORK_EGRESS_VELOCITY, _SCRIPT_DETECTION_EVIDENCE),
         window=300.0,
         description="DreamAVWfp 出口速度守卫在监测模式命中进程出口连接频率或目标分散度阈值后，短时间内出现恶意文件、AMSI 命中或高危脚本落地",
+    ),
+    ScenarioRule(
+        "scenario.inbound_sweep_chain",
+        "入站扫描探测攻击链（内核入站扫描守卫告警/刹车 + 恶意载荷/脚本）",
+        "high", 90.0, "T1595",
+        (_NETWORK_INBOUND_SWEEP, _SCRIPT_DETECTION_EVIDENCE),
+        window=300.0,
+        description="DreamAVWfp 入站扫描守卫发现来源地址入站扫描/端口探测告警或刹车阻断后，短时间内出现恶意文件、AMSI 命中或高危脚本落地",
     ),
 )
 

@@ -165,6 +165,42 @@ typedef struct _EGRESS_DECISION {
     UINT32 Targets;
 } EGRESS_DECISION;
 
+typedef struct _SWEEP_BUCKET {
+    UINT32 Family;
+    UINT32 Attempts;
+    UINT32 Ports;
+    UINT32 TripEmitted;
+    UINT8 Address[16];
+    UINT64 LastSeen;
+    UINT64 WindowStart;
+    UINT64 BrakeUntil;
+    UINT64 LastBrakeEvent;
+    UINT32 LocalPorts[DREAMAV_WFP_MAX_SWEEP_PORTS];
+} SWEEP_BUCKET;
+
+typedef struct _SWEEP_GUARD_STATE {
+    UINT32 Mode;
+    UINT32 Flags;
+    UINT32 WindowSeconds;
+    UINT32 ConnectionThreshold;
+    UINT32 PortThreshold;
+    UINT32 CooldownSeconds;
+    UINT32 AllowCount;
+    UINT64 CreatedAt;
+    UINT64 UpdatedAt;
+    DREAMAV_WFP_SWEEP_SOURCE AllowSources[DREAMAV_WFP_MAX_SWEEP_ALLOW_SOURCES];
+    WCHAR Name[64];
+} SWEEP_GUARD_STATE;
+
+typedef struct _SWEEP_DECISION {
+    BOOLEAN Evaluated;
+    BOOLEAN Block;
+    BOOLEAN Emit;
+    BOOLEAN Evict;
+    UINT32 Attempts;
+    UINT32 Ports;
+} SWEEP_DECISION;
+
 static const ALE_LAYER g_Layers[] = {
     ALE(ALE_AUTH_CONNECT_V4, 1, 4, DREAMAV_WFP_OUTBOUND),
     ALE(ALE_AUTH_CONNECT_V6, 2, 6, DREAMAV_WFP_OUTBOUND),
@@ -231,6 +267,12 @@ static EGRESS_BUCKET g_EgressBuckets[DREAMAV_WFP_MAX_EGRESS_PROCESSES];
 static volatile LONG g_EgressActive;
 static volatile LONG64 g_EgressObserved, g_EgressTrips, g_EgressBrakes, g_EgressBlocked;
 static volatile LONG64 g_EgressEvicted, g_EgressFailed, g_EgressDropped, g_EgressTripEvents;
+static KSPIN_LOCK g_SweepLock;
+static SWEEP_GUARD_STATE g_Sweep;
+static SWEEP_BUCKET g_SweepBuckets[DREAMAV_WFP_MAX_SWEEP_SOURCES];
+static volatile LONG g_SweepActive;
+static volatile LONG64 g_SweepObserved, g_SweepTrips, g_SweepBrakes, g_SweepBlocked;
+static volatile LONG64 g_SweepEvicted, g_SweepFailed, g_SweepDropped, g_SweepTripEvents;
 
 static BOOLEAN LockdownIsActive(VOID)
 {
@@ -240,6 +282,11 @@ static BOOLEAN LockdownIsActive(VOID)
 static BOOLEAN EgressGuardIsActive(VOID)
 {
     return InterlockedCompareExchange(&g_EgressActive, 0, 0) != 0;
+}
+
+static BOOLEAN SweepGuardIsActive(VOID)
+{
+    return InterlockedCompareExchange(&g_SweepActive, 0, 0) != 0;
 }
 
 static RULE_TABLE *ReferenceTable(VOID)
@@ -1062,20 +1109,21 @@ static VOID EgressRemovePid(UINT64 pid)
     KeReleaseSpinLock(&g_EgressLock, irql);
 }
 
-static VOID RecordEgressEvent(_In_ const ALE_LAYER *layer,
-                              _In_ const FWPS_INCOMING_VALUE0 *values,
-                              _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
-                              UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped,
-                              BOOLEAN blocked, UINT64 now)
+static VOID RecordGuardEvent(_In_ const ALE_LAYER *layer,
+                             _In_ const FWPS_INCOMING_VALUE0 *values,
+                             _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                             UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped,
+                             UINT32 ruleId, UINT32 ruleFlag, UINT32 eventFlag,
+                             BOOLEAN blocked, UINT64 now)
 {
     DREAMAV_WFP_EVENT event;
     const FWP_VALUE0 *app = &values[layer->AppId].value;
 
     RtlZeroMemory(&event, sizeof(event));
     event.Size = sizeof(event);
-    event.RuleId = DREAMAV_WFP_VELOCITY_ID;
-    event.RuleFlags = DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_VELOCITY;
-    event.Flags = DREAMAV_WFP_EVENT_FLAG_VELOCITY |
+    event.RuleId = ruleId;
+    event.RuleFlags = DREAMAV_WFP_ENABLED | ruleFlag;
+    event.Flags = eventFlag |
                   (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
                   (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
     event.Direction = layer->Direction;
@@ -1101,6 +1149,28 @@ static VOID RecordEgressEvent(_In_ const ALE_LAYER *layer,
         event.AppIdBytes = copied;
     }
     PushEvent(&event);
+}
+
+static VOID RecordEgressEvent(_In_ const ALE_LAYER *layer,
+                              _In_ const FWPS_INCOMING_VALUE0 *values,
+                              _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                              UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped,
+                              BOOLEAN blocked, UINT64 now)
+{
+    RecordGuardEvent(layer, values, meta, protocol, loopback, mapped,
+                     DREAMAV_WFP_VELOCITY_ID, DREAMAV_WFP_RULE_FLAG_VELOCITY,
+                     DREAMAV_WFP_EVENT_FLAG_VELOCITY, blocked, now);
+}
+
+static VOID RecordSweepEvent(_In_ const ALE_LAYER *layer,
+                             _In_ const FWPS_INCOMING_VALUE0 *values,
+                             _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                             UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped,
+                             BOOLEAN blocked, UINT64 now)
+{
+    RecordGuardEvent(layer, values, meta, protocol, loopback, mapped,
+                     DREAMAV_WFP_SWEEP_ID, DREAMAV_WFP_RULE_FLAG_SWEEP,
+                     DREAMAV_WFP_EVENT_FLAG_SWEEP, blocked, now);
 }
 
 static VOID EvictFlowsForPid(UINT64 pid)
@@ -1157,6 +1227,257 @@ static VOID EvictFlowsForPid(UINT64 pid)
         ReleaseFlow(flow);
     }
     ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static BOOLEAN SweepSourceMatches(UINT32 familyA, _In_reads_(16) const UINT8 *addressA,
+                                  UINT32 familyB, _In_reads_(16) const UINT8 *addressB)
+{
+    if (familyA != familyB) return FALSE;
+    if (familyA == 4) return RtlCompareMemory(addressA, addressB, 4) == 4;
+    if (familyA == 6) return RtlCompareMemory(addressA, addressB, 16) == 16;
+    return FALSE;
+}
+
+static BOOLEAN SweepAddressIgnorable(UINT32 family, _In_reads_(16) const UINT8 *address)
+{
+    if (family == 4) {
+        if (AllZero(address, 4)) return TRUE;
+        if (address[0] == 0xff && address[1] == 0xff &&
+            address[2] == 0xff && address[3] == 0xff) return TRUE;
+        if ((address[0] & 0xf0u) == 0xe0u) return TRUE;
+        return FALSE;
+    }
+    if (family == 6) {
+        if (AllZero(address, 16)) return TRUE;
+        if (address[0] == 0xff) return TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN CaptureSweepAddress(UINT8 layerFamily, BOOLEAN mapped,
+                                   _In_ const FWP_VALUE0 *value,
+                                   _Out_ UINT32 *family,
+                                   _Out_writes_(16) UINT8 *address)
+{
+    RtlZeroMemory(address, 16);
+    *family = 0;
+    if (layerFamily == 4) {
+        if (value == NULL || value->type != FWP_UINT32) return FALSE;
+        CaptureAddress(4, FALSE, value, address);
+        *family = 4;
+        return TRUE;
+    }
+    if (layerFamily == 6) {
+        if (value == NULL || value->type != FWP_BYTE_ARRAY16_TYPE ||
+            value->byteArray16 == NULL) return FALSE;
+        if (mapped && IsV4Mapped(value)) {
+            RtlCopyMemory(address, value->byteArray16->byteArray16 + 12, 4);
+            *family = 4;
+        } else {
+            RtlCopyMemory(address, value->byteArray16->byteArray16, 16);
+            *family = 6;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID EvictFlowsForRemote(UINT32 sourceFamily,
+                                _In_reads_(16) const UINT8 *sourceAddress)
+{
+    FLOW_CONTEXT **batch;
+    UINT32 count = 0, i;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+    LARGE_INTEGER now;
+
+    if (sourceAddress == NULL ||
+        InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
+    if (batch == NULL) {
+        InterlockedIncrement64(&g_SweepFailed);
+        return;
+    }
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        UINT32 flowFamily;
+        const UINT8 *flowAddress;
+        if (flow->Deleted || flow->Direction != DREAMAV_WFP_INBOUND) continue;
+        if (flow->Mapped) {
+            flowFamily = 4;
+            flowAddress = flow->RemoteAddress + 12;
+        } else {
+            flowFamily = flow->Family;
+            flowAddress = flow->RemoteAddress;
+        }
+        if (!SweepSourceMatches(flowFamily, flowAddress, sourceFamily, sourceAddress)) continue;
+        if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
+        InterlockedIncrement(&flow->Refs);
+        batch[count++] = flow;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    KeQuerySystemTime(&now);
+    for (i = 0; i < count; ++i) {
+        FLOW_CONTEXT *flow = batch[i];
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+            NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
+            if (NT_SUCCESS(status)) {
+                InterlockedIncrement64(&g_FlowsEvicted);
+                InterlockedIncrement64(&g_SweepEvicted);
+                RecordFlowTupleEvent(DREAMAV_WFP_SWEEP_ID,
+                                     DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_SWEEP,
+                                     flow->ProcessId, flow->Direction,
+                                     flow->Family, flow->Protocol,
+                                     flow->LocalAddress, flow->RemoteAddress,
+                                     flow->LocalPort, flow->RemotePort,
+                                     flow->AppId, flow->AppIdBytes,
+                                     flow->Loopback != 0, flow->Mapped != 0,
+                                     DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED |
+                                     DREAMAV_WFP_EVENT_FLAG_SWEEP,
+                                     (UINT64)now.QuadPart);
+            } else {
+                InterlockedIncrement64(&g_FlowsFailed);
+                InterlockedIncrement64(&g_SweepFailed);
+            }
+        }
+        ReleaseFlow(flow);
+    }
+    ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static VOID SweepGuardEvaluate(UINT32 sourceFamily,
+                               _In_reads_(16) const UINT8 *sourceAddress,
+                               UINT16 localPort, UINT64 now,
+                               _Out_ SWEEP_DECISION *decision)
+{
+    KIRQL irql;
+    UINT32 i, mode, ports;
+    SWEEP_BUCKET *slot = NULL, *oldest = NULL;
+    UINT64 windowTicks, cooldownTicks;
+
+    RtlZeroMemory(decision, sizeof(*decision));
+    if (sourceAddress == NULL || (sourceFamily != 4 && sourceFamily != 6) ||
+        !SweepGuardIsActive()) return;
+    if (SweepAddressIgnorable(sourceFamily, sourceAddress)) return;
+    KeAcquireSpinLock(&g_SweepLock, &irql);
+    if (!SweepGuardIsActive()) {
+        KeReleaseSpinLock(&g_SweepLock, irql);
+        return;
+    }
+    mode = g_Sweep.Mode;
+    if (mode != DREAMAV_WFP_SWEEP_MODE_MONITOR && mode != DREAMAV_WFP_SWEEP_MODE_BRAKE) {
+        KeReleaseSpinLock(&g_SweepLock, irql);
+        return;
+    }
+    for (i = 0; i < g_Sweep.AllowCount; ++i) {
+        if (SweepSourceMatches(g_Sweep.AllowSources[i].Family,
+                               g_Sweep.AllowSources[i].Address,
+                               sourceFamily, sourceAddress)) {
+            KeReleaseSpinLock(&g_SweepLock, irql);
+            return;
+        }
+    }
+    windowTicks = (UINT64)g_Sweep.WindowSeconds * 10000000ULL;
+    cooldownTicks = (UINT64)g_Sweep.CooldownSeconds * 10000000ULL;
+    for (i = 0; i < DREAMAV_WFP_MAX_SWEEP_SOURCES; ++i) {
+        SWEEP_BUCKET *candidate = &g_SweepBuckets[i];
+        if (candidate->Family == sourceFamily &&
+            SweepSourceMatches(candidate->Family, candidate->Address,
+                               sourceFamily, sourceAddress)) {
+            slot = candidate;
+            break;
+        }
+        if (candidate->Family == 0) {
+            if (oldest == NULL || oldest->Family != 0) oldest = candidate;
+            continue;
+        }
+        if ((candidate->BrakeUntil == 0 || now >= candidate->BrakeUntil) &&
+            (oldest == NULL || oldest->Family != 0 ||
+             candidate->LastSeen < oldest->LastSeen)) {
+            oldest = candidate;
+        }
+    }
+    if (slot == NULL) {
+        if (oldest == NULL) {
+            InterlockedIncrement64(&g_SweepDropped);
+            KeReleaseSpinLock(&g_SweepLock, irql);
+            return;
+        }
+        slot = oldest;
+        RtlZeroMemory(slot, sizeof(*slot));
+        slot->Family = sourceFamily;
+        RtlCopyMemory(slot->Address, sourceAddress, 16);
+        slot->WindowStart = now;
+    }
+    slot->LastSeen = now;
+    if (slot->BrakeUntil != 0 && now >= slot->BrakeUntil) {
+        slot->BrakeUntil = 0;
+        slot->LastBrakeEvent = 0;
+        slot->WindowStart = now;
+        slot->Attempts = 0;
+        slot->Ports = 0;
+        slot->TripEmitted = 0;
+        RtlZeroMemory(slot->LocalPorts, sizeof(slot->LocalPorts));
+    }
+    if (slot->WindowStart == 0 || now < slot->WindowStart ||
+        now - slot->WindowStart >= windowTicks) {
+        slot->WindowStart = now;
+        slot->Attempts = 0;
+        slot->Ports = 0;
+        slot->TripEmitted = 0;
+        RtlZeroMemory(slot->LocalPorts, sizeof(slot->LocalPorts));
+    }
+    if (slot->Attempts != 0xffffffffu) slot->Attempts += 1;
+    if (localPort != 0) {
+        BOOLEAN seen = FALSE;
+        for (i = 0; i < slot->Ports; ++i) {
+            if (slot->LocalPorts[i] == localPort) {
+                seen = TRUE;
+                break;
+            }
+        }
+        if (!seen && slot->Ports < DREAMAV_WFP_MAX_SWEEP_PORTS) {
+            slot->LocalPorts[slot->Ports++] = localPort;
+        }
+    }
+    ports = slot->Ports;
+    decision->Evaluated = TRUE;
+    decision->Attempts = slot->Attempts;
+    decision->Ports = ports;
+    InterlockedIncrement64(&g_SweepObserved);
+    if (slot->BrakeUntil != 0 && now < slot->BrakeUntil) {
+        if (mode == DREAMAV_WFP_SWEEP_MODE_BRAKE) {
+            decision->Block = TRUE;
+            InterlockedIncrement64(&g_SweepBlocked);
+            if (slot->LastBrakeEvent == 0 || now - slot->LastBrakeEvent >= 10000000ULL) {
+                slot->LastBrakeEvent = now;
+                decision->Emit = TRUE;
+                InterlockedIncrement64(&g_SweepTripEvents);
+            }
+        }
+        KeReleaseSpinLock(&g_SweepLock, irql);
+        return;
+    }
+    if (!slot->TripEmitted &&
+        (slot->Attempts >= g_Sweep.ConnectionThreshold ||
+         ports >= g_Sweep.PortThreshold)) {
+        slot->TripEmitted = 1;
+        decision->Emit = TRUE;
+        InterlockedIncrement64(&g_SweepTrips);
+        InterlockedIncrement64(&g_SweepTripEvents);
+        if (mode == DREAMAV_WFP_SWEEP_MODE_BRAKE) {
+            slot->BrakeUntil = now + cooldownTicks;
+            slot->LastBrakeEvent = now;
+            decision->Block = TRUE;
+            decision->Evict = (g_Sweep.Flags & DREAMAV_WFP_SWEEP_FLAG_EVICT) != 0;
+            InterlockedIncrement64(&g_SweepBrakes);
+            InterlockedIncrement64(&g_SweepBlocked);
+        }
+    }
+    KeReleaseSpinLock(&g_SweepLock, irql);
 }
 
 static VOID EgressGuardEvaluate(UINT64 pid, UINT8 family,
@@ -1398,6 +1719,169 @@ static NTSTATUS QueryEgressGuardToBuffer(_Out_writes_bytes_(capacity) VOID *buff
     status->Failed = ReadNoFence64(&g_EgressFailed);
     status->Dropped = ReadNoFence64(&g_EgressDropped);
     KeReleaseSpinLock(&g_EgressLock, irql);
+    *written = sizeof(*status);
+    return STATUS_SUCCESS;
+}
+
+static VOID SweepGuardResetCounters(VOID)
+{
+    InterlockedExchange64(&g_SweepObserved, 0);
+    InterlockedExchange64(&g_SweepTrips, 0);
+    InterlockedExchange64(&g_SweepBrakes, 0);
+    InterlockedExchange64(&g_SweepBlocked, 0);
+    InterlockedExchange64(&g_SweepEvicted, 0);
+    InterlockedExchange64(&g_SweepFailed, 0);
+    InterlockedExchange64(&g_SweepDropped, 0);
+    InterlockedExchange64(&g_SweepTripEvents, 0);
+}
+
+static VOID SweepGuardClearLocked(VOID)
+{
+    InterlockedExchange(&g_SweepActive, 0);
+    RtlZeroMemory(&g_Sweep, sizeof(g_Sweep));
+    RtlZeroMemory(g_SweepBuckets, sizeof(g_SweepBuckets));
+}
+
+static VOID ClearSweepGuard(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_SweepLock, &irql);
+    SweepGuardClearLocked();
+    SweepGuardResetCounters();
+    KeReleaseSpinLock(&g_SweepLock, irql);
+}
+
+static BOOLEAN ValidSweepSource(_In_ const DREAMAV_WFP_SWEEP_SOURCE *source)
+{
+    if (source->Reserved != 0 || (source->Family != 4 && source->Family != 6)) return FALSE;
+    if (source->Family == 4) {
+        if (!AllZero(source->Address + 4, 12) || AllZero(source->Address, 4)) return FALSE;
+    } else if (AllZero(source->Address, 16)) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static NTSTATUS CreateSweepGuard(_In_ const DREAMAV_WFP_SWEEP_GUARD_CONFIG *request)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    UINT32 i, j;
+
+    if (request->Size != sizeof(*request) ||
+        (request->Flags & ~DREAMAV_WFP_SWEEP_FLAG_EVICT) != 0 ||
+        request->Reserved != 0 || !ValidNameText(request->Name) ||
+        request->AllowCount > DREAMAV_WFP_MAX_SWEEP_ALLOW_SOURCES ||
+        request->Mode > DREAMAV_WFP_SWEEP_MODE_BRAKE ||
+        !AllZero((const UCHAR *)(request->AllowSources + request->AllowCount),
+                 (DREAMAV_WFP_MAX_SWEEP_ALLOW_SOURCES - request->AllowCount) *
+                 sizeof(DREAMAV_WFP_SWEEP_SOURCE))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < request->AllowCount; ++i) {
+        if (!ValidSweepSource(&request->AllowSources[i])) return STATUS_INVALID_PARAMETER;
+        for (j = 0; j < i; ++j) {
+            if (SweepSourceMatches(request->AllowSources[j].Family,
+                                   request->AllowSources[j].Address,
+                                   request->AllowSources[i].Family,
+                                   request->AllowSources[i].Address)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+    }
+    if (request->Mode == DREAMAV_WFP_SWEEP_MODE_OFF) {
+        if (request->Flags != 0 || request->WindowSeconds != 0 ||
+            request->ConnectionThreshold != 0 || request->PortThreshold != 0 ||
+            request->CooldownSeconds != 0 || request->AllowCount != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ClearSweepGuard();
+        return STATUS_SUCCESS;
+    }
+    if (request->WindowSeconds < 1 ||
+        request->WindowSeconds > DREAMAV_WFP_SWEEP_WINDOW_MAX ||
+        request->ConnectionThreshold < 1 ||
+        request->ConnectionThreshold > DREAMAV_WFP_SWEEP_CONNECTIONS_MAX ||
+        request->PortThreshold < 1 ||
+        request->PortThreshold > DREAMAV_WFP_MAX_SWEEP_PORTS ||
+        request->CooldownSeconds > DREAMAV_WFP_SWEEP_COOLDOWN_MAX ||
+        (request->Mode == DREAMAV_WFP_SWEEP_MODE_BRAKE && request->CooldownSeconds < 1)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_SweepLock, &irql);
+    RtlZeroMemory(&g_Sweep, sizeof(g_Sweep));
+    g_Sweep.Mode = request->Mode;
+    g_Sweep.Flags = request->Flags;
+    g_Sweep.WindowSeconds = request->WindowSeconds;
+    g_Sweep.ConnectionThreshold = request->ConnectionThreshold;
+    g_Sweep.PortThreshold = request->PortThreshold;
+    g_Sweep.CooldownSeconds = request->CooldownSeconds;
+    g_Sweep.AllowCount = request->AllowCount;
+    g_Sweep.CreatedAt = (UINT64)now.QuadPart;
+    g_Sweep.UpdatedAt = (UINT64)now.QuadPart;
+    for (i = 0; i < request->AllowCount; ++i) {
+        g_Sweep.AllowSources[i] = request->AllowSources[i];
+    }
+    RtlCopyMemory(g_Sweep.Name, request->Name, sizeof(g_Sweep.Name));
+    RtlZeroMemory(g_SweepBuckets, sizeof(g_SweepBuckets));
+    SweepGuardResetCounters();
+    InterlockedExchange(&g_SweepActive, 1);
+    KeReleaseSpinLock(&g_SweepLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QuerySweepGuardToBuffer(_Out_writes_bytes_(capacity) VOID *buffer,
+                                        UINT32 capacity, ULONG_PTR *written)
+{
+    DREAMAV_WFP_SWEEP_GUARD_STATUS *status = buffer;
+    KIRQL irql;
+    UINT32 i, tracked = 0, brakes = 0;
+    UINT64 tripEvents, nowTicks = 0;
+
+    *written = 0;
+    if (capacity < sizeof(*status)) return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(status, sizeof(*status));
+    status->Size = sizeof(*status);
+    status->Version = DREAMAV_WFP_ABI_VERSION;
+    KeAcquireSpinLock(&g_SweepLock, &irql);
+    if (SweepGuardIsActive()) {
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        nowTicks = (UINT64)now.QuadPart;
+        status->Mode = g_Sweep.Mode;
+        status->Flags = g_Sweep.Flags;
+        status->WindowSeconds = g_Sweep.WindowSeconds;
+        status->ConnectionThreshold = g_Sweep.ConnectionThreshold;
+        status->PortThreshold = g_Sweep.PortThreshold;
+        status->CooldownSeconds = g_Sweep.CooldownSeconds;
+        status->AllowCount = g_Sweep.AllowCount;
+        status->CreatedAt = g_Sweep.CreatedAt;
+        status->UpdatedAt = g_Sweep.UpdatedAt;
+        for (i = 0; i < g_Sweep.AllowCount; ++i) {
+            status->AllowSources[i] = g_Sweep.AllowSources[i];
+        }
+        RtlCopyMemory(status->Name, g_Sweep.Name, sizeof(status->Name));
+        for (i = 0; i < DREAMAV_WFP_MAX_SWEEP_SOURCES; ++i) {
+            if (g_SweepBuckets[i].Family != 0) tracked += 1;
+            if (g_SweepBuckets[i].Family != 0 && g_SweepBuckets[i].BrakeUntil != 0 &&
+                nowTicks < g_SweepBuckets[i].BrakeUntil) {
+                brakes += 1;
+            }
+        }
+    }
+    status->TrackedSources = tracked;
+    status->ActiveBrakes = brakes;
+    tripEvents = ReadNoFence64(&g_SweepTripEvents);
+    status->TripEvents = tripEvents > 0xffffffffULL ? 0xffffffffu : (UINT32)tripEvents;
+    status->ObservedInbound = ReadNoFence64(&g_SweepObserved);
+    status->Trips = ReadNoFence64(&g_SweepTrips);
+    status->Brakes = ReadNoFence64(&g_SweepBrakes);
+    status->Blocked = ReadNoFence64(&g_SweepBlocked);
+    status->Evicted = ReadNoFence64(&g_SweepEvicted);
+    status->Failed = ReadNoFence64(&g_SweepFailed);
+    status->Dropped = ReadNoFence64(&g_SweepDropped);
+    KeReleaseSpinLock(&g_SweepLock, irql);
     *written = sizeof(*status);
     return STATUS_SUCCESS;
 }
@@ -1807,7 +2291,7 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                                  DREAMAV_WFP_BLOCK, layer, values, meta,
                                  protocol->uint8, loopback, mapped, nowPart);
             } else {
-                BOOLEAN egressBlocked = FALSE;
+                BOOLEAN guardBlocked = FALSE;
                 if (layer->Direction == DREAMAV_WFP_OUTBOUND && !loopback) {
                     EGRESS_DECISION decision;
                     UINT8 remoteAddress[16];
@@ -1824,11 +2308,38 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                             InterlockedIncrement64(&g_Matched);
                             out->actionType = FWP_ACTION_BLOCK;
                             out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
-                            egressBlocked = TRUE;
+                            guardBlocked = TRUE;
                         }
                     }
                 }
-                if (!egressBlocked) {
+                if (!guardBlocked && layer->Direction == DREAMAV_WFP_INBOUND && !loopback &&
+                    SweepGuardIsActive()) {
+                    SWEEP_DECISION sweep;
+                    UINT32 sourceFamily = 0;
+                    UINT8 sourceAddress[16];
+                    if (CaptureSweepAddress(layer->Family, mapped,
+                                            &values[layer->RemoteAddress].value,
+                                            &sourceFamily, sourceAddress)) {
+                        UINT16 localPort = values[layer->LocalPort].value.type == FWP_UINT16 ?
+                                           values[layer->LocalPort].value.uint16 : 0;
+                        SweepGuardEvaluate(sourceFamily, sourceAddress, localPort,
+                                           nowPart, &sweep);
+                        if (sweep.Evaluated) {
+                            if (sweep.Evict) EvictFlowsForRemote(sourceFamily, sourceAddress);
+                            if (sweep.Emit) {
+                                RecordSweepEvent(layer, values, meta, protocol->uint8,
+                                                 loopback, mapped, sweep.Block, nowPart);
+                            }
+                            if (sweep.Block) {
+                                InterlockedIncrement64(&g_Matched);
+                                out->actionType = FWP_ACTION_BLOCK;
+                                out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                                guardBlocked = TRUE;
+                            }
+                        }
+                    }
+                }
+                if (!guardBlocked) {
                     table = ReferenceTable();
                     if (table != NULL) {
                         for (i = 0; i < table->Count; ++i) {
@@ -2371,6 +2882,33 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
             ClearEgressGuard();
             status = STATUS_SUCCESS;
         }
+    } else if (code == DREAMAV_WFP_GET_SWEEP_GUARD) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QuerySweepGuardToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
+    } else if (code == DREAMAV_WFP_SET_SWEEP_GUARD) {
+        const DREAMAV_WFP_SWEEP_GUARD_CONFIG *create =
+            (const DREAMAV_WFP_SWEEP_GUARD_CONFIG *)request;
+        if (in != sizeof(*create) || create->Size != sizeof(*create)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_SWEEP_GUARD_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            const DREAMAV_WFP_SWEEP_GUARD_CONFIG config = *create;
+            status = CreateSweepGuard(&config);
+            if (NT_SUCCESS(status)) {
+                status = QuerySweepGuardToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+            }
+        }
+    } else if (code == DREAMAV_WFP_CLEAR_SWEEP_GUARD) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request) || out != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            ClearSweepGuard();
+            status = STATUS_SUCCESS;
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -2394,7 +2932,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->EngineStatus = EngineStatus();
         version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS | DREAMAV_WFP_CAP_LEASES |
                          DREAMAV_WFP_CAP_FLOW_EVICT | DREAMAV_WFP_CAP_LOCKDOWN |
-                         DREAMAV_WFP_CAP_EGRESS_GUARD |
+                         DREAMAV_WFP_CAP_EGRESS_GUARD | DREAMAV_WFP_CAP_SWEEP_GUARD |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -2526,12 +3064,17 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     KeInitializeSpinLock(&g_FlowLock);
     KeInitializeSpinLock(&g_LockdownLock);
     KeInitializeSpinLock(&g_EgressLock);
+    KeInitializeSpinLock(&g_SweepLock);
     RtlZeroMemory(&g_Lockdown, sizeof(g_Lockdown));
     InterlockedExchange(&g_LockdownActive, 0);
     RtlZeroMemory(&g_Egress, sizeof(g_Egress));
     RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
     InterlockedExchange(&g_EgressActive, 0);
     EgressGuardResetCounters();
+    RtlZeroMemory(&g_Sweep, sizeof(g_Sweep));
+    RtlZeroMemory(g_SweepBuckets, sizeof(g_SweepBuckets));
+    InterlockedExchange(&g_SweepActive, 0);
+    SweepGuardResetCounters();
     InitializeListHead(&g_FlowList);
     ExInitializeRundownProtection(&g_LeaseRundown);
     ExInitializeRundownProtection(&g_FlowRundown);

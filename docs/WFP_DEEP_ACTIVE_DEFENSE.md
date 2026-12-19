@@ -204,3 +204,61 @@ python -m dreamav.network.wfp_cli flow-stats
 - 目标分散度用远端地址哈希（不带端口）计数，上限 16；哈希碰撞可能略增目标数，属于保守方向（更容易触发而非漏报）；阈值可调高降低误报。
 - 刹车是时间换空间的“减损”控制：只阻断触发 PID 的**新** ALE 出口连接与可选追断其已跟踪出站 TCP 流，不改写已有静态规则、不解析 TLS/应用层负载、不覆盖锁定/租约的更高优先级；无法追断 UDP/ICMP 已有会话（与 1.4.0 流追踪边界一致）。
 - 真实内核加载后的窗口计时、刹车到期、64 桶淘汰、`FwpsFlowAbort0` 追断与卸载无 BSOD 仍需在隔离 VM 使用测试签名包实测；本机 Release 构建通过 MSVC `/analyze` 与 InfVerif/Inf2Cat，构建产物不入库。
+
+## 8. 1.7.0 内核入站扫描守卫（Inbound Sweep Guard，2026-12-20）
+
+1.7.0 把内核侧频率/分散度检测扩展到**入站方向**：在 WFP ALE 入站接受连接热路径上按**来源 IP 地址**统计窗口内入站连接尝试数与本机不同本地端口数，识别端口扫描/服务探测/入站连接泛洪；达到阈值后可选临时刹车该来源地址，并可追断其既有入站 TCP 流。它保护本机监听服务面（RDP/SMB/Web/自定义端口），与 1.6.0 出口速度守卫互补，仍由内核固定表完成裁决，不依赖用户态轮询。
+
+### 8.1 版本、ABI 与控制接口
+
+- 驱动版本：`DREAMAV_WFP_DRIVER_VERSION = 0x00010700`；`GET_VERSION.Flags` 新增 `DREAMAV_WFP_CAP_SWEEP_GUARD (128)`。旧驱动未置位时 `sweep_guard_status/sweep_guard_enable/sweep_guard_clear`（客户端/后端/CLI/合作方网关）返回 `ok=false, unsupported=true`（合作为 `ERR_BACKEND_UNAVAILABLE(reason="unsupported_driver")`），不静默降级。
+- 新增控制码：
+
+| 控制码 | IOCTL | 访问 | 作用 |
+| --- | --- | --- | --- |
+| `0x812` | `DREAMAV_WFP_SET_SWEEP_GUARD` | `FILE_WRITE_DATA` | 校验并配置守卫（`Mode=0` 等价清空，仍校验参数一致） |
+| `0x813` | `DREAMAV_WFP_GET_SWEEP_GUARD` | `FILE_READ_DATA` | 查询配置、固定表跟踪来源/活跃刹车数、累计计数与时间 |
+| `0x814` | `DREAMAV_WFP_CLEAR_SWEEP_GUARD` | `FILE_WRITE_DATA` | 关闭并清空配置/固定表/累计计数（幂等） |
+
+- 结构（`pragma pack(8)`，客户端 `struct.Struct` 对齐验证）：
+
+| 结构 | 大小 | 布局 |
+| --- | ---: | --- |
+| `DREAMAV_WFP_SWEEP_SOURCE` | 24B | `Family(4/6)` + `Address[16]`（IPv4 仅前 4 字节，其余必须为 0）+ `Reserved(必须 0)` |
+| `DREAMAV_WFP_SWEEP_GUARD_CONFIG` | 360B | 10 个 `UINT32`：`Size, Version, Mode, Flags, WindowSeconds, ConnectionThreshold, PortThreshold, CooldownSeconds, AllowCount, Reserved` + `AllowSources[8]`（8×24B）+ `Name[64]`（128B） |
+| `DREAMAV_WFP_SWEEP_GUARD_STATUS` | 448B | 12 个 `UINT32`（配置字段 + `TrackedSources, ActiveBrakes, TripEvents`）+ 9 个 `UINT64`（`CreatedAt, UpdatedAt, ObservedInbound, Trips, Brakes, Blocked, Evicted, Failed, Dropped`）+ `AllowSources[8]` + `Name[64]` + `Reserved/Reserved2` |
+
+- 参数校验：`Mode` 仅 `0=off/1=monitor/2=brake`；`WindowSeconds` 1..60；`ConnectionThreshold` 1..4096；`PortThreshold` 1..16；`CooldownSeconds` 0..3600（`brake` 至少 1）；`Flags` 仅 bit0 `SWEEP_FLAG_EVICT`；`AllowCount<=8`，允许来源为合法非未指定单播 IPv4/IPv6 地址（IPv4 后 12 字节为 0、IPv4/IPv6 地址不能全零）、`Reserved=0`、不重复，尾部槽位全零；`Name` 最多 63 个 UTF-16 单元，无控制字符/孤立代理；off 模式要求其余配置字段全 0。非法参数整体返回 `STATUS_INVALID_PARAMETER`，不会部分生效。
+- 常量与事件标识：`EVENT_FLAG_SWEEP=32`、`RULE_FLAG_SWEEP=0x200`、`SWEEP_ID=0x4E490000`；与网络控制/合作方/租约/锁定/速度 ID 段无冲突。
+- IPv4-mapped IPv6（`::ffff:a.b.c.d`）在进入内核表前统一折叠为 IPv4，使同一来源在 IPv4 与 IPv6 双栈监听端口上命中同一个桶；客户端与合作方网关对 `allow_sources` 也做同一归一化并去重。
+
+### 8.2 内核行为与性能
+
+- **固定 64 桶、热路径零分配**：`g_SweepBuckets[64]` 静态数组，每桶存规范化来源地址（family+16B）、`LastSeen/WindowStart/BrakeUntil/LastBrakeEvent`、`Attempts`、`Ports` 与最多 16 个本地端口 `LocalPorts[16]`；`g_SweepLock` 自旋锁保护。分类热路径先做一次 `g_SweepActive` 原子读，未启用零锁开销；启用后仅对入站非回环连接做短临界区操作（无内存分配、不等待用户态）。
+- **评估范围**：仅 `Direction==INBOUND`、非回环、来源地址有效且非未指定/组播/广播、且不在 8 个允许来源中的 ALE 接受连接尝试；跳过来源 `0.0.0.0`、`255.255.255.255`、`224.0.0.0/4`、`::`、`ff00::/8`。来源按连接尝试计数，`localPort` 非 0 时加入去重本地端口集合。
+- **窗口、阈值与刹车**：窗口自该来源首条有效入站尝试开始计 `WindowSeconds`；`Attempts >= ConnectionThreshold` 或 `Ports >= PortThreshold` 判定触发。每窗口每来源最多发一条触发事件。
+  - `monitor`：只发 `SWEEP` 事件（`Action=PERMIT`、仅告警），不阻断、不追断，继续评估静态规则。
+  - `brake`：触发连接本身即阻断，并在 `CooldownSeconds` 内阻断该来源后续所有入站连接（每次阻断计入 `Blocked`；刹车期事件每秒最多一条，避免告警风暴）；若 `Flags & SWEEP_FLAG_EVICT`，刹车开始时遍历流跟踪表，对 Direction=INBOUND 且来源匹配（含 IPv4-mapped 折叠）的既有 TCP 流调用 `FwpsFlowAbort0` 追断，每条成功追断的流发一条带 `FLOW_EVICTED|SWEEP` 的事件；`Evicted/Failed` 分别计数成功/失败。刹车到期后惰性重置该来源窗口/计数/端口集。
+- **固定表防绕过/安全细节**：新来源优先使用空桶，其次淘汰最久未见的**非活跃刹车**桶；活跃刹车桶不被挤出。64 桶全部为活跃刹车时新来源本次放行并 `Dropped++`（有界 fail-open，不破坏既有刹车），不做越界访问。`GET` 仅只读统计、不清刹车；`CLEAR`/重新 `SET` 原子清空固定表与累计计数。无 PID 生命周期依赖（按来源地址而非进程键）。
+- **裁决优先级**：**回环放行 → 应急锁定 → 隔离租约 → 出站出口速度守卫（outbound）/入站扫描守卫（inbound） → 静态规则表 → 默认动作**。入站扫描守卫与应急锁定/租约仍由更高优先级先裁决；静态 `PERMIT` 规则不能绕过生效中的入站刹车；monitor 发射监测事件后仍继续走静态规则。
+
+### 8.3 用户态、Guard 与合作方接口
+
+- `dreamav.network.wfp_client`：
+  - `version().capabilities` 新增 `sweep_guard`、`sweep_guard_sources=64`、`sweep_guard_allow_sources=8`、`sweep_guard_ports=16`、`sweep_guard_evict`；
+  - `WfpClient.set_sweep_guard(mode="monitor", window_seconds=10, connection_threshold=64, port_threshold=12, cooldown_seconds=60, allow_sources=(), evict=False, name="")`、`sweep_guard()`、`clear_sweep_guard()`；`mode="off"` 走 CLEAR 后 GET；`allow_sources` 只接受单个无 zone 无 CIDR 的 IPv4/IPv6 地址，IPv4-mapped IPv6 归一为 IPv4，拒绝未指定地址/重复/超过 8 个；
+  - 事件解码新增 `sweep`、`rule_sweep`。
+- `dreamav.network.wfp_backend`：`enable_sweep_guard(...)`、`sweep_guard_status()`、`release_sweep_guard()`；返回 `{"ok", "backend", "sweep_guard": {...}}`，启用附带 `mode="kernel_sweep_guard"`、`key="sweep_guard"`；严格校验类型/范围/来源；旧驱动返回 `unsupported=true` 且提示需要 1.7.0。
+- CLI：`python -m dreamav.network.wfp_cli sweep-guard --mode monitor|brake|off --window 10 --connections 64 --ports 12 --cooldown 60 --allow-source 203.0.113.5 --evict --name SweepGuard`、`sweep-guard-status`、`clear-sweep-guard`。
+- Guard：`WfpEventTracker.format_audit` 识别扫描事件：
+  - `monitor`：`action="wfp_inbound_sweep"`、`verdict="suspicious"`、信号 `network.wfp_inbound_sweep`、`source="wfp_sweep"`，`detail` 标明“仅告警，未阻断”；
+  - `brake`/追断：`action="wfp_blocked"`、`verdict="high"`，方向为 inbound 时复用 `network.wfp_inbound_blocked`（网络控制规则阻断时用 `network.wfp_policy_inbound_blocked`），`extra` 标记 `inbound_sweep=true`、`sweep_monitor=false`、`sweep_id`、`rule="wfp.sweep.<id>"`，追断时 `flow_evicted=true` 且事件带 `FLOW_EVICTED|SWEEP`；
+  - 场景关联新增 `scenario.inbound_sweep_chain`（T1595，90 分，300s 窗口）：入站扫描告警/阻断信号 + 恶意文件/AMSI/高危脚本证据；原有 `scenario.lateral_movement_chain` 仍可因 `network.wfp_inbound_blocked` 与其他横向信号组合触发。
+- 合作方加载器：`drivers.catalog` 的 `wfp` 动作新增 `sweep_guard_status`（`driver.read`）、`sweep_guard_enable`（`driver.write`，参数 `mode/window_seconds/connection_threshold/port_threshold/cooldown_seconds/allow_sources/evict/name`）、`sweep_guard_clear`（`driver.write`，需 `confirm=true`）；Mock 后端实现同等状态机与校验；旧驱动/未就绪语义与出站守卫一致。
+
+### 8.4 误报控制与边界
+
+- 默认推荐 `monitor` 观测后调阈值；`brake` 为显式启用策略。回环、未指定/组播/广播来源与最多 8 个允许来源（如授权扫描器/NAT 网关/负载均衡器）豁免。
+- 按来源地址聚合，不依赖进程 PID（入站连接由本机服务进程处理，PID 不能代表攻击源）；同一来源访问大量不同本地端口时 `PortThreshold` 可提前触发，单端口高频连接由 `ConnectionThreshold` 覆盖。
+- 刹车是减损控制：只阻断新 ALE 入站连接与可选追断已跟踪的入站 TCP 流，不改写静态规则、不解析应用层负载、不覆盖应急锁定/隔离租约的更高优先级；已建立但未被流跟踪的入站连接无法追断，需要后续流生命周期覆盖时保留边界说明。
+- 真实内核加载后的窗口计时、来源桶淘汰、入站阻断、`FwpsFlowAbort0` 追断与卸载无 BSOD 仍需在隔离 VM 使用测试签名包实测；本机 Release 构建通过 MSVC `/analyze` 与 InfVerif/Inf2Cat，构建产物不入库。

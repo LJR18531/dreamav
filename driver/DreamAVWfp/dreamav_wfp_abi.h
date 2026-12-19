@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010600u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010700u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -22,6 +22,7 @@
 #define DREAMAV_WFP_CAP_FLOW_EVICT 16u
 #define DREAMAV_WFP_CAP_LOCKDOWN 32u
 #define DREAMAV_WFP_CAP_EGRESS_GUARD 64u
+#define DREAMAV_WFP_CAP_SWEEP_GUARD 128u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 /* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
@@ -31,6 +32,8 @@
 #define DREAMAV_WFP_EVENT_FLAG_LOCKDOWN 8u
 /* An egress velocity guard trip/brake record; RuleId is DREAMAV_WFP_VELOCITY_ID. */
 #define DREAMAV_WFP_EVENT_FLAG_VELOCITY 16u
+/* An inbound sweep guard trip/brake record; RuleId is DREAMAV_WFP_SWEEP_ID. */
+#define DREAMAV_WFP_EVENT_FLAG_SWEEP 32u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -61,8 +64,10 @@
 #define DREAMAV_WFP_RULE_FLAG_LEASE 0x40u
 #define DREAMAV_WFP_RULE_FLAG_LOCKDOWN 0x80u
 #define DREAMAV_WFP_RULE_FLAG_VELOCITY 0x100u
+#define DREAMAV_WFP_RULE_FLAG_SWEEP 0x200u
 #define DREAMAV_WFP_LOCKDOWN_ID 0x4e470000u
 #define DREAMAV_WFP_VELOCITY_ID 0x4e480000u
+#define DREAMAV_WFP_SWEEP_ID 0x4e490000u
 #define DREAMAV_WFP_MAX_EGRESS_PROCESSES 64u
 #define DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS 32u
 #define DREAMAV_WFP_MAX_EGRESS_TARGETS 16u
@@ -73,6 +78,16 @@
 #define DREAMAV_WFP_EGRESS_MODE_MONITOR 1u
 #define DREAMAV_WFP_EGRESS_MODE_BRAKE 2u
 #define DREAMAV_WFP_EGRESS_FLAG_EVICT 1u
+#define DREAMAV_WFP_MAX_SWEEP_SOURCES 64u
+#define DREAMAV_WFP_MAX_SWEEP_ALLOW_SOURCES 8u
+#define DREAMAV_WFP_MAX_SWEEP_PORTS 16u
+#define DREAMAV_WFP_SWEEP_WINDOW_MAX 60u
+#define DREAMAV_WFP_SWEEP_CONNECTIONS_MAX 4096u
+#define DREAMAV_WFP_SWEEP_COOLDOWN_MAX 3600u
+#define DREAMAV_WFP_SWEEP_MODE_OFF 0u
+#define DREAMAV_WFP_SWEEP_MODE_MONITOR 1u
+#define DREAMAV_WFP_SWEEP_MODE_BRAKE 2u
+#define DREAMAV_WFP_SWEEP_FLAG_EVICT 1u
 #define DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS 8u
 #define DREAMAV_WFP_LEASE_OUTBOUND 1u
 #define DREAMAV_WFP_LEASE_INBOUND 2u
@@ -100,6 +115,9 @@
 #define DREAMAV_WFP_SET_EGRESS_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x80F, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_GET_EGRESS_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x810, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_CLEAR_EGRESS_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x811, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_SET_SWEEP_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x812, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_SWEEP_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x813, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_CLEAR_SWEEP_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x814, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -363,4 +381,65 @@ typedef struct _DREAMAV_WFP_EGRESS_GUARD_STATUS {
     UINT32 Reserved;
     UINT32 Reserved2;
 } DREAMAV_WFP_EGRESS_GUARD_STATUS;
+
+/* Kernel inbound sweep guard (1.7.0). Detects a remote source address making
+ * many inbound non-loopback ALE accept attempts or hitting many distinct local
+ * ports in a WindowSeconds window. The driver keeps a fixed 64-bucket table
+ * keyed by normalized source address (IPv4-mapped IPv6 is folded to IPv4) with
+ * zero allocations on the classify path. Monitor mode emits one SWEEP event per
+ * tripped window and never blocks. Brake mode blocks further inbound attempts
+ * from that remote source for CooldownSeconds and, when SWEEP_FLAG_EVICT is
+ * set, aborts existing inbound TCP flows from that source. Active brakes are
+ * never evicted; a full table fails open for a new source and increments
+ * Dropped. Loopback, unspecified/multicast sources, and at most 8 explicitly
+ * allowlisted source addresses are never evaluated. Priority: loopback ->
+ * lockdown -> lease -> sweep guard -> static rules -> default action. */
+typedef struct _DREAMAV_WFP_SWEEP_SOURCE {
+    UINT32 Family; /* 4 or 6 */
+    UINT8 Address[16]; /* network-order; IPv4 uses first 4 bytes, rest zero */
+    UINT32 Reserved; /* must be 0 */
+} DREAMAV_WFP_SWEEP_SOURCE;
+
+typedef struct _DREAMAV_WFP_SWEEP_GUARD_CONFIG {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Mode;                /* 0=off, 1=monitor, 2=brake */
+    UINT32 Flags;               /* bit0: DREAMAV_WFP_SWEEP_FLAG_EVICT */
+    UINT32 WindowSeconds;       /* 1..60 */
+    UINT32 ConnectionThreshold; /* 1..4096 inbound attempts per window per source */
+    UINT32 PortThreshold;       /* 1..16 distinct local ports per window per source */
+    UINT32 CooldownSeconds;     /* 0..3600; Brake mode requires >= 1 */
+    UINT32 AllowCount;          /* 0..8 */
+    UINT32 Reserved;            /* must be 0 */
+    DREAMAV_WFP_SWEEP_SOURCE AllowSources[DREAMAV_WFP_MAX_SWEEP_ALLOW_SOURCES];
+    WCHAR Name[64];
+} DREAMAV_WFP_SWEEP_GUARD_CONFIG;
+
+typedef struct _DREAMAV_WFP_SWEEP_GUARD_STATUS {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Mode;
+    UINT32 Flags;
+    UINT32 WindowSeconds;
+    UINT32 ConnectionThreshold;
+    UINT32 PortThreshold;
+    UINT32 CooldownSeconds;
+    UINT32 AllowCount;
+    UINT32 TrackedSources;
+    UINT32 ActiveBrakes;
+    UINT32 TripEvents;
+    UINT64 CreatedAt;
+    UINT64 UpdatedAt;
+    UINT64 ObservedInbound;
+    UINT64 Trips;
+    UINT64 Brakes;
+    UINT64 Blocked;
+    UINT64 Evicted;
+    UINT64 Failed;
+    UINT64 Dropped;
+    DREAMAV_WFP_SWEEP_SOURCE AllowSources[DREAMAV_WFP_MAX_SWEEP_ALLOW_SOURCES];
+    WCHAR Name[64];
+    UINT32 Reserved;
+    UINT32 Reserved2;
+} DREAMAV_WFP_SWEEP_GUARD_STATUS;
 #pragma pack(pop)
