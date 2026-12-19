@@ -43,9 +43,10 @@
 | `scan.request` | 请求文件/进程内存扫描 | 否 |
 | `rules.read` | 读取规则目录/规则说明 | 是 |
 | `rules.simulate` | 在给定事件上干跑规则匹配 | 是 |
+| `rules.write` | 修改**本合作方自己的**规则（仅合作加载器模式开放） | 否 |
 | `response.request` | 请求终止进程/隔离文件等处置（可能触发本地确认） | 否 |
 
-`rules.write`、`policy.write`、自保护/驱动策略修改不通过本协议开放；只能由 DreamAV 管理员在本机管理界面或专用管理 CLI 操作。
+在旧版 DreamAV 主服务端中，`rules.write`、`policy.write`、自保护/驱动策略修改不通过本协议开放；只能由 DreamAV 管理员在本机管理界面或专用管理 CLI 操作。**合作加载器模式**（见 `docs/DREAMAV_PARTNER_LOADER.md`）中，DreamAV 合作加载器是合作方调用自研驱动的唯一入口，`rules.write` 只授予该合作方自己的规则文件，不能读取或修改其他合作方及 DreamAV 内置规则；`block`/`terminate` 主动执行还要求同时具备 `response.request`。
 
 ### 1.3 合作方登记文件
 
@@ -218,6 +219,22 @@ assert msg["type"] == "response" and msg["reply_to"] == request_id
 | 告警 | `alerts.list` | C→S | `events.read` | 查询近期告警/事件摘要（分页） |
 | | `alerts.ack` | C→S | `events.read` | 确认告警（仅影响通知游标，不删除审计） |
 
+### 3.1 合作加载器扩展方法（Partner Loader Profile）
+
+合作方进程不再直接打开 `\\.\DreamAVKernel`，而是连接独立的 DreamAV 合作加载器，通过同一套内部协议调用以下扩展方法（详见 `docs/DREAMAV_PARTNER_LOADER.md`，服务端参考实现 `dreamav/partner/`）：
+
+| 方法 | 所需权限 | 说明 |
+| --- | --- | --- |
+| `rules.create` / `rules.update` / `rules.delete` / `rules.set_enabled` | `rules.write`；`enforcement=block/terminate` 还需 `response.request` | 管理本合作方自己的规则；自动持久化并同步可确定的内核阻断原语 |
+| `rules.evaluate` | `rules.simulate` | 用当前已启用规则批量评估事件 |
+| `events.poll` / `alerts.list` | `events.read` | 拉取本合作方的告警事件（`since_seq` 续传），`events.poll` 同时排空驱动事件并评估规则 |
+| `driver.status` | `system.read` | 查看加载器后端驱动连接/版本/模式/自保护状态 |
+| `events.ack` | `events.read` | 记录本合作方已处理事件序号（不删审计） |
+| `events.publish` | `events.publish` | 提交规范事件，按 `event_id` 去重 |
+| `response.request` | `response.request` | 当前支持 `action:"terminate_process"`，经加载器调用驱动终止进程 |
+
+`rules.validate`、`rules.simulate`、`rules.list`、`rules.get`、`system.info`、`system.capabilities` 与主协议同名语义一致，但在合作加载器中只读写本合作方的规则。加载器模式的事件拉取优先使用 `events.poll`，不要求实现 `events.subscribe` 推送。
+
 所有请求 10 秒内必须收到 `response` 或 `error`（长任务以 `accepted` 立即返回并通过事件推送结果）。请求可通过 `deadline_ms`（1–600000）声明更短/更长的截止时间，服务端与 `PendingTable` 取其与默认超时的较小值；超时返回 `ERR_TIMEOUT (4080)` 并释放待决槽位。未识别方法返回 `ERR_METHOD_NOT_FOUND (-32601)`；同一连接并发请求上限 64，超过返回 `ERR_BUSY (4291)` 且 `retryable=true`。
 
 ### 3.1 请求/响应与事件示例
@@ -382,7 +399,7 @@ DreamAV 侧统一用 `dreamav/wesp/defense.py::evaluate_event()` 对归一化事
 
 - `id`：`[A-Za-z0-9._:-]{1,128}`，建议以 `<vendor>.<product>.` 前缀；不可覆盖内置规则 ID（`wesp.*`、`r0.*`、`guard.*` 前缀保留）。
 - `title`：非空字符串 ≤ 256 字符；可选 `description` ≤ 2048 字符；可选 `verdict_hint` 必须属于 `benign/info/suspicious/malicious/unknown`；可选 `mitre` 为 ≤ 32 个字符串；整条规则 canonical JSON ≤ 64 KiB。
-- `severity`：`info/low/medium/high/critical`；`action_hint`：`record/alert/block_candidate`（合作方规则不得直接要求 `block`；是否阻断由 DreamAV 本地策略/管理员决定）。
+- `severity`：`info/low/medium/high/critical`；`action_hint`：`record/alert/block_candidate`（`action_hint` 只是提示，不直接要求 `block`）。合作加载器模式额外支持可选顶层字段 `enforcement`：`record/alert/block/terminate`（缺省按 `action_hint` 推导为 `record/alert`，`block_candidate` 仍只推导为 `alert`）和可选 `enabled` 布尔值（缺省 `true`）；只有显式 `enforcement` 为 `block/terminate` 且已授予 `response.request` 才会执行主动拦截/终止。
 - `events`：触发事件名或规范 category 列表；1–128 项，每项 1–128 字符。
 - `condition`：递归深度 ≤ 16，总节点数 ≤ 256；节点只能是 `{"all":[...]}`、`{"any":[...]}`、`{"not":{...}}`（这三种组合节点不得混入其他键）或叶子 `{"field","op","value"}`。
 - 允许字段（`RULE_FIELD_PATHS`）：`event`、`source`、`category`、`action`、`subject.pid/parent_pid/image/command_line/user/sha256/signer/integrity_level`、`object.type/path/value_name/registry_path/target_pid/target_image/desired_access/remote/flags/device_type/pipe_name/service_name`、`partner.confidence`、`labels`。
@@ -582,14 +599,14 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 3. **防重放**：每方向 `seq` 严格递增（`ReplayWindow`）+ 随机 nonce 握手 + `id`/`idempotency_key` 幂等缓存；不得关闭校验。v1.1 会话密钥绑定 `nonce_c`/`nonce_s` 且启用 `server_proof` 双向认证；`session.ready.server_proof` 校验失败必须断开。
 4. **资源限制**：单帧 1 MiB、握手帧 64 KiB、JSON 嵌套 ≤ 32；每连接最多 8 订阅、64 个在途请求（`PendingTable` 满返回 `ERR_BUSY`）、100 req/s（突发 200，`TokenBucket`）；事件发布 200/s；超限 `ERR_RATE_LIMITED` 并附 `retry_after_ms`，持续滥用可断开连接。
 5. **内容边界**：不传输可执行文件、脚本、shellcode、内存转储、凭据/令牌、完整注册表 hive 或未脱敏个人数据；路径/命令行按字段上限截断并在 `raw_ref` 标注 `truncated: true`。
-6. **处置确认**：`terminate_process`/`quarantine_file` 等敏感动作遵循 DreamAV 现有本地安全确认和自保护策略；合作方无法通过任何协议方法禁用自保护、修改防护规则、清空审计或修改 WESP/R0 配置。
+6. **处置确认与权限隔离**：`terminate_process`/`quarantine_file` 等敏感动作遵循 DreamAV 现有本地安全确认和自保护策略；合作方无法通过任何协议方法禁用自保护、修改 DreamAV 内置规则、清空审计或修改 WESP/R0 全局配置。合作加载器模式下，`rules.write` 只能管理本合作方规则；`block/terminate` 需同时具备 `response.request`，且内核驱动块名单是加载器管理的附加条目，不能删除其他来源的条目。
 7. **审计**：连接/认证成功失败、版本协商、`server_proof` 校验失败、订阅创建/删除、`events.publish`、`intel.put`、`scan.request`、`response.request` 均写入本地持久审计（建议字段：`ts, peer_id, remote_pid, method, request_id, protocol, result/error_code, duration_ms`）；不记录密钥/MAC/proof。日志轮转与保留遵循 DreamAV 现有审计策略。
 8. **威胁模型**：
    - 本地非管理员恶意进程：被管道 ACL + 管理员校验阻断；
    - 被攻陷的合作方进程或伪造服务端：v1.1 双向证明 + 方向密钥阻止冒充，只能在其权限内提交事件/IOC/扫描请求；无法直接执行处置或修改规则；所有动作可审计并受审批/速率限制；
    - 重放/篡改网络帧：MAC + 序列窗口 + 帧长度校验 + 严格 JSON 解码阻断；
    - 畸形/超大/嵌套 JSON 资源耗尽：长度预检、嵌套深度上限、节点数上限阻断；
-   - 恶意规则：JSON 谓词白名单 + 禁止脚本/正则回溯特性 + 规则大小/节点数限制 + 仅 `rules.simulate` 或告警候选，不直接阻断。
+   - 恶意规则：JSON 谓词白名单 + 禁止脚本/正则回溯特性 + 规则大小/节点数限制 + 合作方规则隔离；显式 `block/terminate` 还必须具备 `response.request`，复合条件不会被内核过度近似，所有命中/拒绝写入加载器审计。
 
 ---
 

@@ -91,6 +91,7 @@ PERMISSIONS = (
     "scan.request",
     "rules.read",
     "rules.simulate",
+    "rules.write",
     "response.request",
 )
 
@@ -725,6 +726,7 @@ RULE_OPS = {"equals", "not_equals", "iequals", "contains", "icontains", "startsw
             "endswith", "glob", "regex", "iregex", "in", "not_in", "exists", "gt", "gte",
             "lt", "lte", "bitmask_any", "bitmask_all"}
 RULE_ACTION_HINTS = {"record", "alert", "block_candidate"}
+RULE_ENFORCEMENTS = {"record", "alert", "block", "terminate"}
 RULE_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:")
 _RULE_STRING_OPS = {"equals", "not_equals", "iequals", "contains", "icontains",
                     "startswith", "endswith", "glob", "regex", "iregex"}
@@ -809,6 +811,15 @@ def validate_rule(rule: Any) -> dict[str, Any]:
         raise ProtocolError(ERR_RULE_INVALID, "invalid rule severity")
     if rule.get("action_hint", "alert") not in RULE_ACTION_HINTS:
         raise ProtocolError(ERR_RULE_INVALID, "action_hint must be record/alert/block_candidate")
+    # Optional Partner Loader fields.  They stay additive so existing
+    # dreamav.rule.v1 documents remain valid; the loader enforces the pairing
+    # between block/terminate enforcement and the peer's response.request
+    # permission.
+    if "enforcement" in rule and rule["enforcement"] not in RULE_ENFORCEMENTS:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            "enforcement must be record/alert/block/terminate")
+    if "enabled" in rule and not isinstance(rule["enabled"], bool):
+        raise ProtocolError(ERR_RULE_INVALID, "enabled must be a boolean when provided")
     if "verdict_hint" in rule and rule["verdict_hint"] not in VERDICTS:
         raise ProtocolError(ERR_RULE_INVALID, "invalid verdict_hint")
     if "description" in rule and (not isinstance(rule["description"], str)

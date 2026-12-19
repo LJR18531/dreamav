@@ -1,0 +1,296 @@
+"""Driver backends used by the Partner Loader.
+
+The loader owns the only handle to ``\\\\.\\DreamAVKernel``; partner processes
+talk to the loader over the internal protocol.  ``R0Backend`` is the real
+driver adapter, while ``MockBackend`` keeps unit tests and offline evaluation
+deterministic without loading a kernel driver.
+"""
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+
+class BackendError(RuntimeError):
+    pass
+
+
+def normalize_raw_event(raw: Any) -> dict[str, Any] | None:
+    """Convert an ``R0Client`` event dict into the rule-evaluation context."""
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("type") or "").lower()
+    action = str(raw.get("action") or "observed").lower()
+    pid = int(raw.get("process_id") or 0)
+    ppid = int(raw.get("parent_process_id") or 0)
+    image = str(raw.get("process_path") or "")
+    if kind == "process":
+        return {
+            "event": "process_create", "source": "r0", "category": "process",
+            "action": action,
+            "subject": {"pid": pid, "parent_pid": ppid, "image": image},
+            "object": {}, "time": int(raw.get("time") or 0),
+            "time_iso": str(raw.get("time_iso") or ""),
+        }
+    if kind == "process_exit":
+        return {
+            "event": "process_terminate", "source": "r0", "category": "process",
+            "action": action,
+            "subject": {"pid": pid, "parent_pid": ppid, "image": image},
+            "object": {}, "time": int(raw.get("time") or 0),
+            "time_iso": str(raw.get("time_iso") or ""),
+        }
+    if kind == "registry":
+        key_path = str(raw.get("key_path") or "")
+        value_name = str(raw.get("value_name") or "")
+        event_name = "reg_set_value" if value_name else "reg_create_key"
+        return {
+            "event": event_name, "source": "r0", "category": "registry",
+            "action": action,
+            "subject": {"pid": pid, "image": image},
+            "object": {"path": key_path, "registry_path": key_path,
+                       "value_name": value_name},
+            "time": int(raw.get("time") or 0),
+            "time_iso": str(raw.get("time_iso") or ""),
+        }
+    if kind in ("thread", "thread_created"):
+        return {
+            "event": "thread_create", "source": "r0", "category": "thread",
+            "action": action,
+            "subject": {"pid": pid, "image": image},
+            "object": {"thread_id": int(raw.get("thread_id") or 0)},
+            "time": int(raw.get("time") or 0),
+        }
+    return None
+
+
+def normalize_image_event(raw: Any, process_id: int = 0) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    image = str(raw.get("image_path") or raw.get("image") or "")
+    if not image:
+        return None
+    return {
+        "event": "process_load_image", "source": "r0", "category": "image",
+        "action": "observed",
+        "subject": {"pid": int(process_id or 0), "image": image},
+        "object": {"path": image},
+        "time": int(raw.get("time") or 0),
+    }
+
+
+class MockBackend:
+    """In-memory backend for tests and deterministic demos."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.events: list[dict[str, Any]] = []
+        self.applied_process_blocks: list[str] = []
+        self.applied_registry_blocks: list[tuple[str, bool]] = []
+        self.terminated: list[dict[str, Any]] = []
+        self.self_protection = False
+        self.fail_terminate = False
+        self.available = True
+        self.info_calls = 0
+
+    def info(self) -> dict[str, Any]:
+        with self._lock:
+            self.info_calls += 1
+            return {"available": self.available, "backend": "mock", "device": "",
+                    "driver_version_text": "mock", "protocol_version": 1,
+                    "mode": "block" if self.applied_process_blocks else "monitor",
+                    "self_protection": self.self_protection,
+                    "note": "MockBackend does not touch a kernel driver."}
+
+    def status(self) -> dict[str, Any]:
+        return self.info()
+
+    def push_event(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            self.events.append(event)
+
+    def drain_events(self, limit: int = 256) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self.available:
+                raise BackendError("mock backend unavailable")
+            count = max(0, min(int(limit), 4096))
+            events = self.events[:count]
+            del self.events[:count]
+            return events
+
+    def ensure_process_block(self, path: str) -> dict[str, Any]:
+        with self._lock:
+            if path not in self.applied_process_blocks:
+                self.applied_process_blocks.append(path)
+            return {"ok": True, "backend": "mock", "path": path, "added": True}
+
+    def ensure_registry_block(self, key: str, subtree: bool = False) -> dict[str, Any]:
+        with self._lock:
+            item = (key, bool(subtree))
+            if item not in self.applied_registry_blocks:
+                self.applied_registry_blocks.append(item)
+            return {"ok": True, "backend": "mock", "key": key, "subtree": bool(subtree),
+                    "added": True}
+
+    def terminate_process(self, process_id: int, create_time: int = 0) -> dict[str, Any]:
+        with self._lock:
+            if not self.available:
+                raise BackendError("mock backend unavailable")
+            if self.fail_terminate:
+                return {"ok": False, "terminated": False, "process_id": int(process_id),
+                        "error": "mock terminate failure"}
+            self.terminated.append({"process_id": int(process_id),
+                                    "create_time": int(create_time or 0)})
+            return {"ok": True, "terminated": True, "process_id": int(process_id),
+                    "ntstatus": 0, "error": ""}
+
+    def enable_self_protection(self) -> dict[str, Any]:
+        with self._lock:
+            self.self_protection = True
+        return {"ok": True, "active": True, "backend": "mock"}
+
+
+class R0Backend:
+    """Real ``DreamAVKernel`` adapter using the existing ``R0Client`` ABI."""
+
+    def __init__(self, device: str | None = None) -> None:
+        self.device = device
+        self._client: Any | None = None
+        self._last_error = ""
+        self._lock = threading.Lock()
+
+    def _ensure_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        try:
+            from ..r0.client import DEFAULT_DEVICE, R0Client
+            client = R0Client(self.device or DEFAULT_DEVICE)
+            client.open()
+            self._client = client
+            self._last_error = ""
+            return client
+        except Exception as exc:  # noqa: BLE001 - backend unavailability is reported
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            raise BackendError(self._last_error) from exc
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._client = None
+
+    def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            for attempt in (1, 2):
+                try:
+                    client = self._ensure_client()
+                    return getattr(client, method)(*args, **kwargs)
+                except BackendError:
+                    if attempt == 2:
+                        raise
+                except Exception as exc:  # noqa: BLE001
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    # A stopped/reloaded driver invalidates the old handle.
+                    if self._client is not None:
+                        try:
+                            self._client.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._client = None
+                    if attempt == 2:
+                        raise BackendError(self._last_error) from exc
+            raise BackendError(self._last_error or "backend call failed")
+
+    def info(self) -> dict[str, Any]:
+        try:
+            with self._lock:
+                client = self._ensure_client()
+                version = client.version()
+                status = client.status()
+                self_info: dict[str, Any] = {}
+                try:
+                    self_info = client.kernel_self_protection_status()
+                except Exception:  # noqa: BLE001 - older driver ABI
+                    self_info = {}
+                return {
+                    "available": True,
+                    "backend": "r0",
+                    "device": getattr(client, "device", self.device or ""),
+                    "driver_version": int(version.get("driver_version", 0)),
+                    "driver_version_text": str(version.get("driver_version_text", "")),
+                    "protocol_version": int(version.get("protocol_version", 0)),
+                    "mode": str(status.get("mode", "monitor")),
+                    "queued_events": int(status.get("queued_events", 0)),
+                    "process_rules": int(status.get("process_rules", 0)),
+                    "protected_keys": int(status.get("protected_keys", 0)),
+                    "self_protection": bool(self_info.get("active", False)),
+                    "error": "",
+                }
+        except BackendError as exc:
+            return {"available": False, "backend": "r0",
+                    "device": self.device or r"\\.\DreamAVKernel",
+                    "driver_version_text": "", "error": str(exc)}
+
+    def status(self) -> dict[str, Any]:
+        info = self.info()
+        info["self_protection_detail"] = {}
+        if info.get("available"):
+            try:
+                info["self_protection_detail"] = self._call("kernel_self_protection_status")
+            except BackendError as exc:
+                info["self_protection_error"] = str(exc)
+        return info
+
+    def drain_events(self, limit: int = 256) -> list[dict[str, Any]]:
+        raw_events = self._call("drain_events", int(limit))
+        result: list[dict[str, Any]] = []
+        for raw in raw_events or []:
+            normalized = normalize_raw_event(raw)
+            if normalized is not None:
+                result.append(normalized)
+        remaining = max(0, int(limit) - len(result))
+        if remaining:
+            try:
+                image_events = self._call("drain_image_events", remaining)
+            except BackendError:
+                image_events = []
+            for raw in image_events or []:
+                normalized = normalize_image_event(raw)
+                if normalized is not None:
+                    result.append(normalized)
+        return result[:int(limit)]
+
+    def ensure_process_block(self, path: str) -> dict[str, Any]:
+        try:
+            self._call("add_process", path)
+            return {"ok": True, "backend": "r0", "path": path, "added": True}
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "path": path, "added": False,
+                    "error": str(exc)}
+
+    def ensure_registry_block(self, key: str, subtree: bool = False) -> dict[str, Any]:
+        try:
+            self._call("add_key", key, subtree=bool(subtree))
+            return {"ok": True, "backend": "r0", "key": key,
+                    "subtree": bool(subtree), "added": True}
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "key": key,
+                    "subtree": bool(subtree), "added": False, "error": str(exc)}
+
+    def terminate_process(self, process_id: int, create_time: int = 0) -> dict[str, Any]:
+        try:
+            return self._call("terminate_process", int(process_id),
+                              create_time=int(create_time or 0))
+        except BackendError as exc:
+            return {"ok": False, "terminated": False, "process_id": int(process_id),
+                    "error": str(exc)}
+
+    def enable_self_protection(self) -> dict[str, Any]:
+        try:
+            result = self._call("set_kernel_self_protection", True, confirmed=True)
+            return dict(result)
+        except BackendError as exc:
+            return {"ok": False, "active": False, "error": str(exc)}
