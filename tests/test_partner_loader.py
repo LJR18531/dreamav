@@ -548,9 +548,9 @@ def test_loader_cli_startup_warns_below_windows_11(tmp_path, monkeypatch, capsys
             pass
 
         def serve_forever(self):
-            raise KeyboardInterrupt
+            return None
 
-        def stop(self):
+        def stop(self, close_clients=True):
             pass
 
         def join(self, timeout=None):
@@ -579,3 +579,88 @@ def test_loader_cli_startup_warns_below_windows_11(tmp_path, monkeypatch, capsys
                and row.get("code") == "wesp_requires_windows_11"
                and "低于 Windows 11" in row.get("message", "")
                for row in stderr_lines)
+
+
+def test_system_shutdown_requires_permission_and_explicit_confirm(tmp_path):
+    service, registry, store, backend = _service(tmp_path)
+    peer = _peer(registry, PEER_A)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "system.shutdown", {"confirm": True})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+    assert service.shutdown_requested is False
+
+    perms = ["system.read", "system.shutdown", "events.read", "rules.read", "rules.simulate"]
+    (tmp_path / "with-shutdown").mkdir()
+    service2, registry2, store2, backend2 = _service(
+        tmp_path / "with-shutdown", extra_a={"permissions": perms})
+    peer2 = _peer(registry2, PEER_A)
+    for bad in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": True, "reason": 5},
+                {"confirm": True, "reason": "x" * 257}):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            service2.handle_request(peer2, "system.shutdown", bad)
+        assert excinfo.value.code == p.ERR_INVALID_PARAMS
+        assert service2.shutdown_requested is False
+    assert service2.shutdown_event.is_set() is False
+
+    result = service2.handle_request(peer2, "system.shutdown",
+                                     {"confirm": True, "reason": " maintenance "})
+    assert result["accepted"] is True and result["shutting_down"] is True
+    assert result["already_requested"] is False
+    assert result["request"]["peer_id"] == PEER_A
+    assert result["request"]["reason"] == "maintenance"
+    assert service2.shutdown_requested is True
+    assert service2.shutdown_event.is_set() is True
+    again = service2.handle_request(peer2, "system.shutdown", {"confirm": True})
+    assert again["already_requested"] is True
+    service.close()
+    service2.close()
+
+
+def test_system_shutdown_response_flushed_before_session_closes(tmp_path):
+    perms = ["system.read", "system.shutdown", "events.read", "rules.read", "rules.simulate"]
+    service, registry, store, backend = _service(
+        tmp_path, extra_a={"permissions": perms})
+    server_sock, client_sock = socket.socketpair()
+    server_stream = _SocketStream(server_sock)
+    result: dict = {}
+
+    def run_server():
+        try:
+            result.update(serve_stream(server_stream, service, registry, AuthLimiter()))
+        finally:
+            server_stream.close()
+
+    thread = threading.Thread(target=run_server, daemon=True)
+    thread.start()
+    client = PartnerClient(_SocketStream(client_sock), PEER_A, SECRET_A)
+    try:
+        client.handshake()
+        caps = client.request("system.capabilities", {})
+        assert "system.shutdown" in caps["methods"]
+        assert caps["features"]["authenticated_shutdown"] is True
+        reply = client.request("system.shutdown", {"confirm": True, "reason": "test"})
+        assert reply["accepted"] is True and reply["shutting_down"] is True
+        # Listener closes the session right after flushing this response.
+        with pytest.raises((EOFError, OSError, p.ProtocolError)):
+            client.request("system.info", {})
+    finally:
+        client.close()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert result.get("authenticated") is True
+    assert service.shutdown_requested is True
+    assert service.wait_shutdown_response(0.1) is True
+    service.close()
+
+
+def test_console_control_handler_installs_and_parser_has_shutdown():
+    from dreamav.partner import loader
+    from dreamav.partner.console import install_ignore_console_control_events
+
+    installed = install_ignore_console_control_events()
+    assert installed == (os.name == "nt")
+    assert install_ignore_console_control_events() == installed
+    parsed = loader.build_parser().parse_args(
+        ["shutdown", "--peer-id", PEER_A, "--reason", "maintenance"])
+    assert parsed.func is loader._cmd_shutdown
+    assert parsed.peer_id == PEER_A and parsed.reason == "maintenance"

@@ -85,6 +85,7 @@ ERR_REPLAY_DETECTED = 5105
 
 PERMISSIONS = (
     "system.read",
+    "system.shutdown",
     "events.read",
     "events.publish",
     "intel.write",

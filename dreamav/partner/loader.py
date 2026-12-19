@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from ..ipc import protocol as p
 from ..onboarding import COMPONENTS as DRIVER_COMPONENTS
 from .backend import MockBackend, R0Backend
 from .config import DEFAULT_LOG_DIR, DEFAULT_PEERS_PATH, DEFAULT_RULES_DIR, AuthLimiter, PeerRegistry
+from .console import install_ignore_console_control_events
 from .engine import evaluate_rule, validate_event_context, validate_rule_for_loader
 from .pipe_server import WindowsPipeServer
 from .rules import RuleStore
@@ -73,7 +75,49 @@ def _cmd_load_driver(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_shutdown(args: argparse.Namespace) -> int:
+    from .client import PartnerClient
+
+    registry = PeerRegistry(args.config)
+    peer = registry.get(args.peer_id)
+    if peer is None:
+        raise ValueError(f"unknown peer: {args.peer_id}")
+    if not peer.enabled:
+        raise ValueError(f"peer is disabled: {args.peer_id}")
+    if not peer.has("system.shutdown"):
+        raise p.ProtocolError(
+            p.ERR_FORBIDDEN,
+            "peer lacks system.shutdown permission",
+            details={"required_permission": "system.shutdown"})
+    if float(args.timeout) <= 0:
+        raise ValueError("--timeout must be > 0")
+    client = PartnerClient.connect_pipe(args.pipe, peer.peer_id, peer.secret,
+                                        timeout=float(args.timeout))
+    try:
+        client.handshake()
+        result = client.request("system.shutdown", {
+            "confirm": True,
+            "reason": str(args.reason or "")[:256],
+        })
+    finally:
+        client.close()
+    print(json.dumps({"ok": True, "result": result}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _watch_for_shutdown(pipe: WindowsPipeServer, service: LoaderService) -> None:
+    """Wake the blocking accept loop when a peer requests ``system.shutdown``."""
+    service.shutdown_event.wait()
+    try:
+        # Keep existing client streams open for a moment so the session thread
+        # can flush the system.shutdown response before final teardown.
+        pipe.stop(close_clients=False)
+    except Exception:  # noqa: BLE001 - shutdown watcher is best effort
+        pass
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    console_control_ignored = install_ignore_console_control_events()
     if args.load_driver:
         from ..onboarding import install_drivers
 
@@ -140,18 +184,27 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         "backend": backend_info,
         "wesp": wesp_summary,
         "warnings": [wesp_warning] if wesp_warning else [],
+        "console_control": {
+            "ctrl_c_ignored": bool(console_control_ignored),
+            "ctrl_break_ignored": bool(console_control_ignored),
+            "shutdown_method": "system.shutdown",
+            "shutdown_cli": "shutdown --config <peers.json> --peer-id <peer>",
+        },
         "builtin_rules": len(service._builtin_rules),
         "features": feature_report,
         "rules_dir": str(args.rules_dir),
         "feature_dir": str(service.feature_dir),
         "audit_log": str(audit_path),
     }, ensure_ascii=False), flush=True)
+    threading.Thread(target=_watch_for_shutdown, args=(pipe, service),
+                     daemon=True, name="dreamav-shutdown-watch").start()
     try:
         pipe.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
-        pipe.stop()
+        pipe.stop(close_clients=False)
+        if service.shutdown_requested:
+            service.wait_shutdown_response(0.5)
+        pipe.stop(close_clients=True)
         pipe.join(timeout=1.0)
         service.close()
     return 0
@@ -206,6 +259,16 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--components", default=",".join(DRIVER_COMPONENTS),
                       help="驱动组件集合（默认 kernel,filter,wfp）")
     load.set_defaults(func=_cmd_load_driver)
+
+    shutdown = sub.add_parser(
+        "shutdown", help="向运行中的加载器发送已认证 system.shutdown 指令（需 peer 有 system.shutdown 权限）")
+    shutdown.add_argument("--config", default=str(DEFAULT_PEERS_PATH),
+                          help="peers.json 路径（用于读取该 peer 的密钥）")
+    shutdown.add_argument("--peer-id", required=True)
+    shutdown.add_argument("--pipe", default=p.PIPE_NAME)
+    shutdown.add_argument("--reason", default="operator shutdown")
+    shutdown.add_argument("--timeout", type=float, default=5.0)
+    shutdown.set_defaults(func=_cmd_shutdown)
     return parser
 
 

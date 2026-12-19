@@ -75,6 +75,10 @@ python -m dreamav.partner.loader serve --backend mock --config .\peers.json
 
 # 单独安装/启动驱动
 python -m dreamav.partner.loader load-driver
+
+# 向运行中的加载器发送已认证 system.shutdown（读取 peers.json 中该 peer 的密钥，需该 peer 有 system.shutdown 权限）
+python -m dreamav.partner.loader shutdown --config "C:\ProgramData\DreamAV\peers\peers.json" `
+  --peer-id partner.acme.av --reason "maintenance"
 ```
 
 | 参数 | 说明 |
@@ -95,7 +99,7 @@ python -m dreamav.partner.loader load-driver
 | `--no-background-poll` | 禁用后台轮询（仅由客户端 `events.poll` 触发排空） |
 | `--project-root` | 可选，配合 `--load-driver` |
 
-> 启动日志只打印加载器版本（当前 `1.1.0`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要。
+> 启动日志只打印加载器版本（当前 `1.1.1`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要；`console_control` 字段标明 `ctrl_c_ignored`/`ctrl_break_ignored` 与 `shutdown_method="system.shutdown"`。
 
 #### 2.1.1 启动前检查、启动顺序与退出顺序（必须遵守）
 
@@ -106,6 +110,7 @@ python -m dreamav.partner.loader load-driver
 4. 确认没有其他进程持有 DreamAVKernel 自保护锚点；已有锚点时 `enable_self_protection()` 只有幂等成功才可继续，否则 fail-closed。
 
 **启动顺序（`serve` 内部）：**
+0. **控制台信号免疫（最先执行）**：`serve` 调用 `SetConsoleCtrlHandler` 注册忽略回调，返回 `TRUE` 处理 `CTRL_C_EVENT`、`CTRL_BREAK_EVENT`、`CTRL_CLOSE_EVENT`、`CTRL_LOGOFF_EVENT`、`CTRL_SHUTDOWN_EVENT`。因此在控制台按 Ctrl+C、恶意进程 `AttachConsole + GenerateConsoleCtrlEvent` 模拟 Ctrl+C/Ctrl+Break 都不会停止加载器或撤销主动防御；`Ctrl+C` 不再走 `KeyboardInterrupt` 正常退出路径；关闭控制台窗口事件同样被拦截（系统级关机/注销最终由操作系统终止所有进程，不属于恶意软件可单方面触发的普通信号）。若注册失败则启动失败退出码 2（绝不带着可被信号打断的状态开放管道）。停止加载器只能通过已认证的 `system.shutdown` 协议请求或本地管理员 `shutdown` 子命令；硬终止 `TerminateProcess` 由内核自保护声明拦截，实现“只有授权通道能优雅退出”。
 1. 解析参数；需要时先执行 `--load-driver`（失败立即退出码 1）。
 2. 加载 `peers.json`、`RuleStore`、创建后端（`R0Backend` 或 `MockBackend`），构造 `LoaderService`（加载并校验内置策略，创建保护/文件/网络管理器并挂接驱动网关；此时尚未开放任何管道）。
 3. 调用 `start_features(loader_pid=本进程, self_protect=True, self_protect_ppl=..., background_poll_interval=...)`：
@@ -117,9 +122,9 @@ python -m dreamav.partner.loader load-driver
    - 打印 `dreamav.partner_loader.started` 事件（含 `features` 报告、`wesp` 平台摘要与 `warnings` 列表）；若当前系统低于 Windows 11（WESP 不可用），启动时会额外向 stderr 输出一条 `dreamav.partner_loader.warning` JSON（`code="wesp_requires_windows_11"`、含“当前系统低于 Windows 11，WESP 不可用”与改用 R0/R3 的提示），并在 started 事件的 `warnings` 中保留同一提示。
 4. 最后创建并进入 `WindowsPipeServer.serve_forever()` 监听管道。管道在保护/策略/轮询全部就绪后才出现，合作方一旦能连接即可获得完整防护。
 
-**退出顺序（Ctrl+C、SIGTERM 或异常退出 finally）：**
-1. `pipe.stop()`：停止接受新连接，**关闭所有活跃客户端流**以唤醒阻塞读线程；并用哑连接唤醒阻塞的 `ConnectNamedPipe`。
-2. `pipe.join(timeout=1.0)`：等待连接处理线程退出（最多 1 秒）。
+**退出顺序（仅由已认证 `system.shutdown`、本地管理员 `shutdown` CLI（同样走协议）或异常退出 finally 触发）：**
+1. 具备 `system.shutdown` 权限的已认证调用方发送 `system.shutdown {"confirm":true,"reason":"..."}`；服务端在会话线程中**先发送成功响应**并调用 `note_shutdown_response_sent()`，然后断开该会话；`shutdown` 监听线程随即调用 `pipe.stop(close_clients=False)` 唤醒阻塞的 `ConnectNamedPipe` 并停止接受新连接（不立即切断正在发送响应的流）。
+2. 主线程在 `finally` 中等待 `wait_shutdown_response(0.5)`（最多 0.5 秒让 ack 发出；即使调用方已断开也不会卡住），再 `pipe.stop(close_clients=True)` 关闭所有活跃客户端流，`pipe.join(timeout=1.0)` 等待连接处理线程退出。
 3. `service.close()`（幂等）：
    1. 置 `_closed=true` 并停止后台轮询线程（此后任何新请求返回 `ERR_BACKEND_UNAVAILABLE`，`message="loader is shutting down"`，`retryable=true`）；
    2. 撤销加载器保护声明 `protection.unprotect("loader", loader_pid)`（若带 PPL 一并清除）；
@@ -149,6 +154,7 @@ python -m dreamav.partner.loader load-driver
       "enabled": true,
       "permissions": [
         "system.read",
+        "system.shutdown",
         "events.read",
         "events.publish",
         "rules.read",
@@ -176,6 +182,7 @@ python -m dreamav.partner.loader load-driver
 
 - `peer_id`：`[A-Za-z0-9._:-]{1,80}`，同时决定规则文件 `rules/<peer_id>.json`；不得重复。
 - 省略 `permissions` 时默认仅：`system.read`、`events.read`、`events.publish`、`rules.read`、`rules.simulate`。
+- `system.shutdown` 默认不授予；仅应授予受信管理员控制进程。具备该权限的 peer 发送 `system.shutdown {"confirm":true}` 可使整个加载器优雅退出（先返回响应，再停管道、撤销 loader 自保护声明、关闭内核锚点并释放驱动）；`session.bye` 只关闭当前连接。恶意软件模拟 Ctrl+C/Ctrl+Break 或关闭控制台不会触发退出。为避免管理员把自己锁死，部署时至少保留一个可信 peer 拥有该权限并保管好 `peers.json` 写权限。
 - `rules.write` 和 `response.request` 必须显式授予：
   - `rules.write`：允许创建/更新/删除/启停**本合作方自己的**规则；
   - `response.request`：允许 `response.request` 方法，并且是规则 `enforcement=block/terminate` 主动拦截/终止的必要条件（两者缺一不可）；
@@ -334,7 +341,8 @@ client.bye()
 | `session.ping` | 已认证 | `{}` 或 `{"nonce":"..."}` | `{"pong":true,"ts","peer_id"}` |
 | `session.bye` | 已认证 | `{}` | `{"pong":true,...}` 后服务端关闭连接 |
 | `system.info` | `system.read` | `{}` | `{"name":"DreamAV Partner Loader","loader_version","protocol_version","protocol_supported","peer":{...},"backend":{...},"wesp":{available,installed,loadable,os_supported,os_below_windows_11,requires_windows_11,reason,error,...},"warnings":[...]}`；Windows 10 或更早系统上 `warnings` 含 `code="wesp_requires_windows_11"` 的明确不可用提示（含 `message`/`hint`） |
-| `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`rule_enforcements`、`rule_limits`、`event_categories`、`permissions`、`kernel_sync`、`backend`、`warnings`（低于 Windows 11 时含 WESP 不可用告警） |
+| `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`rule_enforcements`、`rule_limits`、`event_categories`、`permissions`、`kernel_sync`、`backend`、`features`（含 `authenticated_shutdown:true`）、`warnings`（低于 Windows 11 时含 WESP 不可用告警） |
+| `system.shutdown` | `system.shutdown` | `{"confirm":true,"reason"?:str≤256}` | `{"accepted":true,"shutting_down":true,"already_requested":false,"loader_version":"1.1.1","request":{"peer_id","reason","requested_at"}}`；响应发出后加载器按退出顺序停止（停管道/关流→撤销 loader 声明→关闭锚点→释放驱动）；缺 `confirm=true` 返回 `ERR_INVALID_PARAMS`，无权限返回 `ERR_FORBIDDEN`；重复请求 `already_requested:true` |
 | `driver.status` | `system.read` | `{}` | `{"backend":{...},"last_poll":{...}}` |
 | `rules.list` | `rules.read` | `{"enabled"?: bool}` | `{"peer_id","count","rules":[...],"quota":{"used","max"}}` |
 | `rules.get` | `rules.read` | `{"rule_id":"..."}` | `{"rule":{...}}` |
@@ -953,7 +961,7 @@ client.bye()
 | `dreamav/partner/server.py` | 握手与会话服务循环 |
 | `dreamav/partner/client.py` | 合作方参考客户端 `PartnerClient` |
 | `dreamav/partner/pipe_server.py` | Windows 命名管道 ACL/监听（跟踪并关闭活跃流、join） |
-| `dreamav/partner/loader.py` | `python -m dreamav.partner.loader` CLI（默认自保护、fail-closed、退出顺序） |
+| `dreamav/partner/loader.py` | `python -m dreamav.partner.loader` CLI（默认自保护、控制台信号免疫、`shutdown` 子命令、fail-closed、退出顺序） |
 | `dreamav/r0/client.py` | R0 IOCTL 封装（含 `remove_protected_process` / `0x822`、`set_process_ppl`/`get_process_ppl` / `0x823`/`0x824`） |
 | `driver/DreamAVKernel/` | DreamAVKernel 驱动（`Protocol.h` 0.13.18 / `0x00000D12`，含 `0x822`、`0x823`、`0x824`；PPL-like 实现在 `Ppl.c`） |
 | `tests/test_partner_loader.py` | 规则/服务/握手/隔离/真实管道测试 |

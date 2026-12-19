@@ -17,7 +17,7 @@ from .config import AuthLimiter, Peer, PeerRegistry
 from .service import LOADER_VERSION, LoaderService
 
 SIDE_EFFECT_METHODS = {"rules.create", "rules.update", "rules.delete",
-                       "rules.set_enabled", "response.request"}
+                       "rules.set_enabled", "response.request", "system.shutdown"}
 
 
 def _utc_now() -> str:
@@ -235,6 +235,9 @@ def serve_stream(stream: Any, service: LoaderService, registry: PeerRegistry,
                         session.send(stream, p.make_response(
                             request_id, cached.get("value") or {},
                             version=session.version, trace_id=trace_id))
+                        if method == "system.shutdown":
+                            service.note_shutdown_response_sent()
+                            break
                         if method == "session.bye":
                             break
                         continue
@@ -255,6 +258,11 @@ def serve_stream(stream: Any, service: LoaderService, registry: PeerRegistry,
                 session.send(stream, response)
                 if method in SIDE_EFFECT_METHODS:
                     session.idempotency.put(cache_key, {"kind": "result", "value": result})
+                if method == "system.shutdown":
+                    # Response is already on the wire; now let the listener tear
+                    # down gracefully without cutting off this acknowledgement.
+                    service.note_shutdown_response_sent()
+                    break
                 if method == "session.bye":
                     break
             except p.ProtocolError as exc:

@@ -15,6 +15,8 @@ ROOT = Path(SPECPATH).resolve().parent
 
 hiddenimports = [
     "dreamav.partner.loader",
+    "dreamav.partner.client",
+    "dreamav.partner.console",
     "dreamav.partner.wesp_runtime",
     "dreamav.onboarding",
     "dreamav.r0.client",

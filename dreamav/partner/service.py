@@ -28,7 +28,7 @@ from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.1.0"
+LOADER_VERSION = "1.1.1"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -79,6 +79,9 @@ class LoaderService:
         self._background_stop = threading.Event()
         self._background_interval = 0.05
         self._background_last: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
+        self._shutdown_event = threading.Event()
+        self._shutdown_response_sent = threading.Event()
+        self._shutdown_request: dict[str, Any] | None = None
         self._builtin_rules = builtin_rules()
         self._builtin_enabled_rules = tuple(
             rule for rule in self._builtin_rules if rule_enabled(rule))
@@ -117,6 +120,28 @@ class LoaderService:
         attach = getattr(self.drivers, "attach_service", None)
         if callable(attach):
             attach(self)
+
+    # ------------------------------------------------------------- shutdown
+    @property
+    def shutdown_event(self) -> threading.Event:
+        """Set when an authorized peer has accepted a ``system.shutdown`` request."""
+        return self._shutdown_event
+
+    @property
+    def shutdown_requested(self) -> bool:
+        return self._shutdown_event.is_set()
+
+    @property
+    def shutdown_request(self) -> dict[str, Any] | None:
+        request = self._shutdown_request
+        return copy.deepcopy(request) if request is not None else None
+
+    def note_shutdown_response_sent(self) -> None:
+        """Called by the session loop after the shutdown response was flushed."""
+        self._shutdown_response_sent.set()
+
+    def wait_shutdown_response(self, timeout: float = 0.5) -> bool:
+        return self._shutdown_response_sent.wait(timeout=max(0.0, float(timeout)))
 
     # ------------------------------------------------------------------ audit
     def _audit(self, peer_id: str, method: str, outcome: str, **details: Any) -> None:
@@ -709,6 +734,40 @@ class LoaderService:
         if method in ("session.ping", "session.bye"):
             return {"pong": True, "ts": _utc_now(), "peer_id": peer.peer_id}, "ok"
 
+        if method == "system.shutdown":
+            self._require_permission(peer, "system.shutdown")
+            if params.get("confirm") is not True:
+                raise p.ProtocolError(
+                    p.ERR_INVALID_PARAMS,
+                    "system.shutdown requires confirm=true",
+                    details={"confirm": True})
+            reason = params.get("reason", "")
+            if reason is None:
+                reason = ""
+            if not isinstance(reason, str) or len(reason) > 256:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "reason must be a string of at most 256 characters")
+            reason = reason.strip()
+            if self._shutdown_event.is_set():
+                return {
+                    "accepted": True,
+                    "shutting_down": True,
+                    "already_requested": True,
+                    "loader_version": LOADER_VERSION,
+                    "request": copy.deepcopy(self._shutdown_request),
+                }, "ok"
+            request = {"peer_id": peer.peer_id, "reason": reason,
+                       "requested_at": _utc_now()}
+            self._shutdown_request = request
+            self._shutdown_event.set()
+            return {
+                "accepted": True,
+                "shutting_down": True,
+                "already_requested": False,
+                "loader_version": LOADER_VERSION,
+                "request": copy.deepcopy(request),
+            }, "ok"
+
         if method in ("system.info", "loader.info"):
             self._require_permission(peer, "system.read")
             info = {
@@ -730,6 +789,7 @@ class LoaderService:
             return {
                 "methods": [
                     "session.ping", "session.bye", "system.info", "system.capabilities",
+                    "system.shutdown",
                     "driver.status", "rules.list", "rules.get", "rules.validate",
                     "rules.simulate", "rules.evaluate", "rules.create", "rules.update",
                     "rules.delete", "rules.set_enabled", "events.poll", "events.ack",
@@ -785,6 +845,8 @@ class LoaderService:
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),
+                    "authenticated_shutdown": True,
+                    "console_control_events_ignored": True,
                 },
                 "backend": self.backend.info(),
                 "warnings": copy.deepcopy(self._wesp_warnings),
