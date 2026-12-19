@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from ..logging_setup import get_logger
 from .api import WebApi
+from .sensitive_confirm import InteractiveConfirmer, confirmation_required
 
 log = get_logger("webserver")
 
@@ -131,6 +132,7 @@ class _Handler(BaseHTTPRequestHandler):
     r0_authority: str
     r0_origin: str
     r0_session: str
+    confirmer: object
     server_version = "DreamAV/2.0"
 
     def log_message(self, fmt: str, *args) -> None:  # 静音默认访问日志
@@ -174,18 +176,6 @@ class _Handler(BaseHTTPRequestHandler):
         if writes_policy and not self._authorized_write():
             self._json(403, {"ok": False, "error": "本地会话无效，请从 DreamAV 重新打开界面"})
             return
-        if name in _ACCESS_WRITES or name in _NETWORK_WRITES or name in _ACCESS_PROTECTED:
-            # 首次设置访问保护（尚未启用）不需要旧密码；启用后修改方式、关闭保护、
-            # 停止防护、改网络控制、装驱动、删隔离/信任等都必须先通过访问验证。
-            required = name in _ACCESS_PROTECTED or self.api.access_is_enabled()
-            if name in ("access_verify_password", "access_verify_windows"):
-                required = False
-            if name == "access_configure" and not self.api.access_is_enabled():
-                required = False
-            if required and not self._authorized_access():
-                self._json(403, {"ok": False, "needs_auth": True,
-                                 "error": "此操作需要先验证访问密码"})
-                return
         try:
             length = int(self.headers.get("Content-Length") or 0)
             limit = 4096 if is_r0 else 64 * 1024
@@ -203,6 +193,48 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError) as exc:
             self._json(400, {"ok": False, "error": f"请求格式错误: {exc}"})
             return
+
+        needs_confirm, confirm_reason = confirmation_required(name, args)
+        if needs_confirm:
+            # 敏感操作由核心进程独立弹安全桌面确认，不依赖界面进程已经确认过；
+            # 访问保护密码也在这次确认里重新校验，所以这里不再只凭可缓存的页面令牌放行。
+            log.warning("收到敏感操作请求: api=%s peer=%s:%s session_ok=True",
+                        name, self.client_address[0], self.client_address[1])
+        if name in _ACCESS_WRITES or name in _NETWORK_WRITES or name in _ACCESS_PROTECTED:
+            # 首次设置访问保护（尚未启用）不需要旧密码；启用后修改方式、关闭保护、
+            # 停止防护、改网络控制、装驱动、删隔离/信任等都必须先通过访问验证。
+            # request_exit 例外：托盘退出不依赖页面令牌，访问保护改由核心侧
+            # 独立安全桌面的确认器重新校验密码，避免界面进程缓存令牌绕过确认。
+            required = name in _ACCESS_PROTECTED or self.api.access_is_enabled()
+            if name in ("access_verify_password", "access_verify_windows"):
+                required = False
+            if name == "access_configure" and not self.api.access_is_enabled():
+                required = False
+            bypass_access_precheck = needs_confirm and name == "request_exit"
+            if required and not bypass_access_precheck and not self._authorized_access():
+                self._json(403, {"ok": False, "needs_auth": True,
+                                 "error": "此操作需要先验证访问密码"})
+                return
+        if needs_confirm:
+            confirmer = getattr(self, "confirmer", None)
+            if confirmer is None:
+                confirmer = InteractiveConfirmer()
+            try:
+                decision = confirmer.confirm(self.api, name, args, confirm_reason)
+            except Exception as exc:  # noqa: BLE001 - 确认器异常按拒绝处理
+                log.exception("敏感操作确认器异常: api=%s", name)
+                decision = {"ok": False, "cancelled": False,
+                            "error": f"安全确认失败: {type(exc).__name__}: {exc}",
+                            "status": 503}
+            if not isinstance(decision, dict) or not decision.get("ok"):
+                decision = decision if isinstance(decision, dict) else {}
+                cancelled = bool(decision.get("cancelled"))
+                error = str(decision.get("error") or "敏感操作未获核心安全确认")
+                log.warning("敏感操作被拒绝: api=%s cancelled=%s reason=%s",
+                            name, cancelled, error)
+                self._json(int(decision.get("status") or 403),
+                           {"ok": False, "cancelled": cancelled, "error": error})
+                return
 
         method = getattr(self.api, name, None)
         if method is None:
@@ -312,13 +344,19 @@ class _LookupHandler(BaseHTTPRequestHandler):
 class ApiServer:
     """在后台线程里跑 HTTP 服务，进程退出时自动停。"""
 
-    def __init__(self, api: WebApi | None = None, host: str = "127.0.0.1", port: int = 0) -> None:
+    def __init__(self, api: WebApi | None = None, host: str = "127.0.0.1", port: int = 0,
+                 confirmer: object | None = None) -> None:
         address = ip_address(host)
         if address.version != 4 or not address.is_loopback:
             raise ValueError("DreamAV 本地服务只允许监听 IPv4 回环地址")
         self.api = api or WebApi()
         self._r0_session = secrets.token_urlsafe(32)
-        handler = type("BoundHandler", (_Handler,), {"api": self.api, "r0_session": self._r0_session})
+        self._confirmer = confirmer if confirmer is not None else InteractiveConfirmer()
+        handler = type("BoundHandler", (_Handler,), {
+            "api": self.api,
+            "r0_session": self._r0_session,
+            "confirmer": self._confirmer,
+        })
         self.host = str(address)
         self._server = ThreadingHTTPServer((self.host, port), handler)
         self._server.daemon_threads = True
@@ -346,6 +384,10 @@ class ApiServer:
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}/"
+
+    @property
+    def session_token(self) -> str:
+        return self._r0_session
 
     @property
     def launch_url(self) -> str:

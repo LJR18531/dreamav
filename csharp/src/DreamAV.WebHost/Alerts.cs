@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Media;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -8,17 +9,15 @@ using Microsoft.Web.WebView2.WinForms;
 namespace DreamAV.WebHost;
 
 /// <summary>
-/// R3 弹窗：
+/// R3 原生弹窗：
 /// - 低级别警告 → 屏幕右下角、无焦点小窗，8 秒自动消失；
-/// - 紧急事件 / 待处置询问 → 屏幕正中、红色标题的置顶对话框，可直接选择处置动作。
+/// - 紧急事件 / 待处置询问 → 屏幕正中、红色主题的置顶对话框，可直接选择处置动作。
 /// 处置按钮通过 ExecuteScript 回调页面里的 window.__dreamavGuardDecide。
 /// </summary>
 internal static class AlertWindows
 {
-    private const string IconWarning = "\uE7BA";
-
     private static ToastForm? _toast;
-    private static UrgentForm? _urgent;
+    private static PromptDialogForm? _urgent;
     private static bool _dark = HostTheme.IsDark;
 
     public static void SetDark(bool dark)
@@ -89,106 +88,28 @@ internal static class AlertWindows
     {
         _toast?.Close();
         var c = new PromptColors(_dark);
-        var toast = new ToastForm { BackColor = c.Surface, BorderColor = c.Line };
-        var kickerFont = new Font("Microsoft YaHei UI", 8F, FontStyle.Bold);
-        var titleFont = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
-        var bodyFont = new Font("Microsoft YaHei UI", 9F);
-        const int width = 416;
-        const int textLeft = 62;
-        const int textWidth = width - textLeft - 42;
-        var titleSize = TextRenderer.MeasureText(title, titleFont, new Size(textWidth, 0),
-            TextFormatFlags.WordBreak);
-        var body = Trim(message, 220);
-        var bodySize = TextRenderer.MeasureText(body, bodyFont, new Size(textWidth, 0),
-            TextFormatFlags.WordBreak);
-        var bodyHeight = Math.Min(bodySize.Height, 96);
-        var height = Math.Max(80, 28 + titleSize.Height + 3 + bodyHeight + 16);
+        var s = PromptScale.Get();
 
-        var accent = new Panel
-        {
-            Dock = DockStyle.Left,
-            Width = 5,
-            BackColor = c.WarningSolid,
-        };
-        var badge = new PromptBadge
-        {
-            Bounds = new Rectangle(16, 16, 34, 34),
-            BackColor = c.Surface,
-            FillColor = c.WarningSoft,
-            GlyphColor = c.Warning,
-            Glyph = IconWarning,
-        };
-        var kickerLabel = new Label
-        {
-            Text = "主动防御提醒",
-            Font = kickerFont,
-            AutoSize = false,
-            Bounds = new Rectangle(textLeft, 12, textWidth, 14),
-            ForeColor = c.Warning,
-            BackColor = c.Surface,
-        };
-        var titleLabel = new Label
-        {
-            Text = title,
-            Font = titleFont,
-            AutoSize = false,
-            Bounds = new Rectangle(textLeft, 27, textWidth, titleSize.Height),
-            ForeColor = c.Ink,
-            BackColor = c.Surface,
-        };
-        var bodyLabel = new Label
-        {
-            Text = body,
-            Font = bodyFont,
-            AutoSize = false,
-            Bounds = new Rectangle(textLeft, 27 + titleSize.Height + 3, textWidth, bodyHeight),
-            ForeColor = c.Ink2,
-            BackColor = c.Surface,
-        };
-        var close = new PromptButton
-        {
-            Text = "×",
-            Colors = c,
-            Kind = PromptButtonKind.Ghost,
-            Font = new Font("Segoe UI", 11F, FontStyle.Regular),
-            Bounds = new Rectangle(width - 16 - 28 - 5, 10, 28, 28),
-            TabStop = false,
-        };
-        var timerBar = new Panel
-        {
-            Height = 3,
-            Width = width - 5,
-            Left = 5,
-            Top = height - 3,
-            BackColor = c.WarningSolid,
-        };
-
-        var toastClosing = false;
+        var toast = new ToastForm(c, s, title, message);
+        var closing = false;
         void CloseToast()
         {
-            if (toastClosing) return;
-            toastClosing = true;
+            if (closing)
+            {
+                return;
+            }
+            closing = true;
             WindowAnimations.FadeOut(toast, toast.Close);
         }
-        close.Click += (_, _) => CloseToast();
-
-        toast.Controls.Add(timerBar);
-        toast.Controls.Add(accent);
-        toast.Controls.Add(badge);
-        toast.Controls.Add(kickerLabel);
-        toast.Controls.Add(titleLabel);
-        toast.Controls.Add(bodyLabel);
-        toast.Controls.Add(close);
-        toast.Size = new Size(width, height);
-        WindowChrome.ApplyRounded(toast, 14, c.Line);
+        toast.CloseAction = CloseToast;
+        toast.ActivateAction = () =>
+        {
+            FocusOwner(owner);
+            CloseToast();
+        };
 
         var working = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
         toast.Location = new Point(working.Right - toast.Width - 16, working.Bottom - toast.Height - 16);
-        toast.Click += (_, _) => FocusOwner(owner);
-        badge.Click += (_, _) => FocusOwner(owner);
-        kickerLabel.Click += (_, _) => FocusOwner(owner);
-        titleLabel.Click += (_, _) => FocusOwner(owner);
-        bodyLabel.Click += (_, _) => FocusOwner(owner);
 
         const int lifetimeMs = 8000;
         var started = Environment.TickCount64;
@@ -202,14 +123,21 @@ internal static class AlertWindows
                 CloseToast();
                 return;
             }
-            var remaining = 1d - (double)elapsed / lifetimeMs;
-            timerBar.Width = Math.Max(0, (int)Math.Round((width - 5) * remaining));
+            toast.SetProgress(1d - (double)elapsed / lifetimeMs);
         };
-        toast.FormClosed += (_, _) => timer.Dispose();
+        toast.FormClosed += (_, _) =>
+        {
+            timer.Stop();
+            timer.Dispose();
+            if (ReferenceEquals(_toast, toast))
+            {
+                _toast = null;
+            }
+        };
         timer.Start();
         _toast = toast;
         // 不设置 owner：主窗口最小化时提示仍要出现在桌面右下角。
-        WindowAnimations.SlideFadeIn(toast, 220, 12);
+        WindowAnimations.SlideFadeIn(toast, 240, 14);
     }
 
     private static void ShowUrgent(WebView2 webView, Form owner, string title, string message,
@@ -217,161 +145,181 @@ internal static class AlertWindows
     {
         _urgent?.Close();
         _toast?.Close();
+
         var c = new PromptColors(_dark);
-        var dialog = new UrgentForm { BackColor = c.Surface };
-        const int width = 600;
-        const int pad = 26;
-        const int cardWidth = width - pad * 2;
-        const int cardInner = cardWidth - 28;
-
-        var kickerFont = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
-        var titleFont = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold);
-        var messageFont = new Font("Microsoft YaHei UI", 10F);
+        var s = PromptScale.Get();
+        var mg = PromptText.Measurer;
+        const int logicalWidth = 620;
+        var tone = PromptTone.Danger;
+        var palette = PromptTones.Of(c, tone);
         var bodyText = string.IsNullOrWhiteSpace(message) ? "发现需要立即处理的安全事件。" : message;
-        var messageSize = TextRenderer.MeasureText(bodyText, messageFont,
-            new Size(cardInner, 0), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-        var messageHeight = Math.Clamp(messageSize.Height + 4, 30, 240);
-        var cardHeight = messageHeight + 28;
-        var clientHeight = 88 + cardHeight + 18 + 64;
 
-        var accent = new PromptAccentBar
+        var dialog = new PromptDialogForm(c, tone, s)
         {
-            StartColor = c.DangerSolid,
-            EndColor = Color.FromArgb(249, 115, 22),
+            KickerText = "紧急提醒 · 需要你处置",
+            HeadingText = string.IsNullOrWhiteSpace(title) ? "DreamAV 主动防御" : title.Trim(),
+            Icon = PromptIconKind.Alert,
+            DrawBodyText = false,
+            PulseEnabled = true,
         };
-        var badge = new PromptBadge
-        {
-            Bounds = new Rectangle(pad, 24, 46, 46),
-            BackColor = c.Surface,
-            FillColor = c.DangerSoft,
-            GlyphColor = c.Danger,
-            Glyph = IconWarning,
-        };
-        var kickerLabel = new Label
-        {
-            Text = "紧急提醒 · 需要你处置",
-            AutoSize = true,
-            Font = kickerFont,
-            ForeColor = c.Danger,
-            Location = new Point(86, 23),
-            BackColor = c.Surface,
-        };
-        var titleLabel = new Label
-        {
-            Text = title,
-            Bounds = new Rectangle(86, 40, width - 86 - 64, 30),
-            Font = titleFont,
-            ForeColor = c.Ink,
-            AutoEllipsis = true,
-            UseMnemonic = false,
-            BackColor = c.Surface,
-        };
-        var close = new PromptButton
-        {
-            Text = "×",
-            Colors = c,
-            Kind = PromptButtonKind.Ghost,
-            Font = new Font("Segoe UI", 11F, FontStyle.Regular),
-            Bounds = new Rectangle(width - 14 - 30, 14, 30, 30),
-            TabStop = false,
-        };
-        close.Click += (_, _) => dialog.Close();
+        var pad = dialog.Pad;
+        var widthPx = logicalWidth * s;
+        var bodyWidth = widthPx - pad * 2f;
+        var bodyTop = 132f * s;
+        var messageLineHeight = 23f * s;
+        var messageWidth = bodyWidth - 38f * s;
+        var messageLines = PromptText.WrapLines(mg, bodyText, dialog.BodyFont, messageWidth);
+        var messageHeight = messageLines.Count * messageLineHeight;
+        var cardHeight = messageHeight + 32f * s;
+        var cardRect = new RectangleF(pad, bodyTop, bodyWidth, cardHeight);
+        var cardBottom = cardRect.Bottom;
 
-        var messageCard = new PromptCard
-        {
-            Bounds = new Rectangle(pad, 88, cardWidth, cardHeight),
-            BackColor = c.Surface,
-            FillColor = c.DangerSoft,
-            BorderColor = c.DangerLine,
-            Radius = 12,
-        };
-        var messageLabel = new Label
-        {
-            Text = bodyText,
-            AutoSize = false,
-            Font = messageFont,
-            ForeColor = c.Ink2,
-            BackColor = c.DangerSoft,
-            Bounds = new Rectangle(14, 14, cardInner, messageHeight),
-            UseMnemonic = false,
-        };
-        messageCard.Controls.Add(messageLabel);
+        var gap = 8f * s;
+        var groupGap = 16f * s;
+        float MeasureButton(string label, float min)
+            => Math.Max(min * s, PromptText.MeasureWidth(mg, label, dialog.ButtonFont) + 44f * s);
 
-        var buttonPanel = new Panel
+        var actionSpecs = new List<(string Action, string Label, float Width, PromptButtonKind Kind)>();
+        foreach (var (action, label) in actions)
         {
-            Dock = DockStyle.Bottom,
-            Height = 64,
-            BackColor = c.Surface2,
-        };
-        var flow = new FlowLayoutPanel
+            actionSpecs.Add((action, label, MeasureButton(label, 108f),
+                IsDangerAction(action) ? PromptButtonKind.Danger : PromptButtonKind.Primary));
+        }
+        var detailsW = MeasureButton("查看详情", 92f);
+        var closeW = MeasureButton("关闭", 84f);
+        var checkboxW = string.IsNullOrWhiteSpace(promptId) ? 0f : 96f * s;
+
+        var actionsTotal = 0f;
+        for (var i = 0; i < actionSpecs.Count; i++)
         {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
-            BackColor = c.Surface2,
-            Padding = new Padding(18, 13, 18, 13),
-        };
-        var divider = new Panel
+            actionsTotal += actionSpecs[i].Width + (i > 0 ? gap : 0f);
+        }
+        var clusterWidth = detailsW + gap + closeW +
+                           (actionSpecs.Count > 0 ? groupGap + actionsTotal : 0f);
+        var singleRow = pad + checkboxW + (checkboxW > 0 ? 16f * s : 0f) + clusterWidth <= widthPx - pad;
+
+        var buttonTop = 0f;
+        var footerY = 0f;
+        var actionsRowTop = 0f;
+        float detailsX, closeX;
+        var actionX = new float[actionSpecs.Count];
+        float checkboxX, checkboxY;
+        var heightLogical = 0;
+
+        if (singleRow)
         {
-            Dock = DockStyle.Top,
-            Height = 1,
-            BackColor = c.LineSoft,
+            footerY = cardBottom + 20f * s;
+            buttonTop = footerY + 16f * s;
+            heightLogical = (int)Math.Ceiling((buttonTop + 40f * s + 22f * s) / s);
+            var clusterX = widthPx - pad - clusterWidth;
+            detailsX = clusterX;
+            closeX = detailsX + detailsW + gap;
+            var ax = closeX + closeW + (actionSpecs.Count > 0 ? groupGap : 0f);
+            for (var i = 0; i < actionSpecs.Count; i++)
+            {
+                actionX[i] = ax;
+                ax += actionSpecs[i].Width + gap;
+            }
+            checkboxX = pad;
+            checkboxY = buttonTop + 5f * s;
+        }
+        else
+        {
+            actionsRowTop = cardBottom + 18f * s;
+            var ax = widthPx - pad - actionsTotal;
+            for (var i = 0; i < actionSpecs.Count; i++)
+            {
+                actionX[i] = ax;
+                ax += actionSpecs[i].Width + gap;
+            }
+            checkboxX = pad;
+            checkboxY = actionsRowTop + 5f * s;
+            footerY = actionsRowTop + 40f * s + 18f * s;
+            buttonTop = footerY + 16f * s;
+            heightLogical = (int)Math.Ceiling((buttonTop + 40f * s + 22f * s) / s);
+            closeX = widthPx - pad - closeW;
+            detailsX = closeX - gap - detailsW;
+        }
+
+        dialog.ApplyLogicalSize(logicalWidth, heightLogical);
+        dialog.BodyTop = bodyTop;
+        dialog.BodyLineHeight = messageLineHeight;
+        dialog.BodyWidth = dialog.ClientSize.Width - pad * 2f;
+        dialog.FooterY = footerY;
+        dialog.ButtonTop = buttonTop;
+        if (checkboxW <= 0 && singleRow)
+        {
+            dialog.KeyHints = new[] { ("Esc", "关闭") };
+            dialog.HintRightLimit = detailsX - 14f * s;
+        }
+
+        dialog.PaintBodyExtra = g =>
+        {
+            PromptDraw.FillRounded(g, cardRect, 14f * s, c.DangerSoft);
+            var stripe = new RectangleF(cardRect.X, cardRect.Y + 13f * s, 3.5f * s,
+                Math.Max(4f, cardRect.Height - 26f * s));
+            PromptDraw.FillRoundedGradient(g, stripe, 1.75f * s, c.DangerSolid, c.DangerLight, 90f);
+            PromptDraw.StrokeRounded(g, cardRect, 14f * s, c.DangerLine, 1f * s);
+            PromptText.DrawBlock(g, bodyText, dialog.BodyFont, c.Ink,
+                cardRect.X + 20f * s, cardRect.Y + 16f * s, cardRect.Width - 38f * s, messageLineHeight);
         };
 
-        var closeButton = new PromptButton
+        PromptButton MakeButton(string text, PromptButtonKind kind, float x, float width, float top)
         {
-            Text = "关闭",
-            Colors = c,
-            Kind = PromptButtonKind.Secondary,
-            Width = 88,
-            Height = 36,
-            Margin = new Padding(6, 0, 0, 0),
-        };
+            var font = PromptText.CreateFont(13.4f, FontStyle.Regular, s);
+            return new PromptButton
+            {
+                Text = text,
+                Kind = kind,
+                Colors = c,
+                UiScale = s,
+                Font = font,
+                Bounds = new Rectangle(
+                    (int)Math.Round(x - 3f * s),
+                    (int)Math.Round(top - 3f * s),
+                    (int)Math.Round(width + 6f * s),
+                    (int)Math.Round(46f * s)),
+            };
+        }
+
+        PromptCheckBox? rememberBox = null;
+        if (checkboxW > 0)
+        {
+            rememberBox = new PromptCheckBox
+            {
+                Colors = c,
+                UiScale = s,
+                Font = PromptText.CreateFont(12.4f, FontStyle.Regular, s),
+                BackColor = c.Surface,
+                Text = "记住选择",
+                Bounds = new Rectangle(
+                    (int)Math.Round(checkboxX),
+                    (int)Math.Round(checkboxY),
+                    (int)Math.Round(checkboxW),
+                    (int)Math.Round(30f * s)),
+            };
+            dialog.Controls.Add(rememberBox);
+        }
+
+        var closeButton = MakeButton("关闭", PromptButtonKind.Secondary, closeX, closeW, buttonTop);
         closeButton.Click += (_, _) => dialog.Close();
-        flow.Controls.Add(closeButton);
-        var detailsButton = new PromptButton
-        {
-            Text = "查看详情",
-            Colors = c,
-            Kind = PromptButtonKind.Secondary,
-            Width = 100,
-            Height = 36,
-            Margin = new Padding(6, 0, 0, 0),
-        };
+        dialog.Controls.Add(closeButton);
+
+        var detailsButton = MakeButton("查看详情", PromptButtonKind.Ghost, detailsX, detailsW, buttonTop);
         detailsButton.Click += (_, _) =>
         {
             FocusOwner(owner);
             Execute(webView, "window.__dreamavOpenGuard && window.__dreamavOpenGuard();");
             dialog.Close();
         };
-        flow.Controls.Add(detailsButton);
+        dialog.Controls.Add(detailsButton);
 
-        CheckBox? rememberBox = null;
-        if (!string.IsNullOrWhiteSpace(promptId))
+        for (var i = 0; i < actionSpecs.Count; i++)
         {
-            rememberBox = new CheckBox
-            {
-                Text = "记住选择",
-                AutoSize = true,
-                Margin = new Padding(8, 9, 10, 0),
-                ForeColor = c.Ink2,
-                BackColor = c.Surface2,
-            };
-            flow.Controls.Add(rememberBox);
-        }
-
-        foreach (var (action, label) in Enumerable.Reverse(actions))
-        {
-            var button = new PromptButton
-            {
-                Text = label,
-                Colors = c,
-                Kind = IsDangerAction(action) ? PromptButtonKind.Danger : PromptButtonKind.Primary,
-                Width = 112,
-                Height = 36,
-                Margin = new Padding(8, 0, 0, 0),
-            };
-            var captured = action;
+            var spec = actionSpecs[i];
+            var top = singleRow ? buttonTop : actionsRowTop;
+            var button = MakeButton(spec.Label, spec.Kind, actionX[i], spec.Width, top);
+            var captured = spec.Action;
             button.Click += (_, _) =>
             {
                 if (!string.IsNullOrWhiteSpace(promptId))
@@ -386,28 +334,15 @@ internal static class AlertWindows
                 FocusOwner(owner);
                 dialog.Close();
             };
-            flow.Controls.Add(button);
+            dialog.Controls.Add(button);
         }
-        buttonPanel.Controls.Add(flow);
-        buttonPanel.Controls.Add(divider);
 
-        dialog.Controls.Add(messageCard);
-        dialog.Controls.Add(buttonPanel);
-        dialog.Controls.Add(accent);
-        dialog.Controls.Add(badge);
-        dialog.Controls.Add(kickerLabel);
-        dialog.Controls.Add(titleLabel);
-        dialog.Controls.Add(close);
-        dialog.ClientSize = new Size(width, clientHeight);
-        WindowChrome.ApplyRounded(dialog, 16,
-            _dark ? Color.FromArgb(45, 58, 76) : Color.FromArgb(226, 232, 240));
-        WindowChrome.EnableDrag(dialog, dialog);
-        WindowChrome.EnableDrag(badge, dialog);
-        WindowChrome.EnableDrag(kickerLabel, dialog);
-        WindowChrome.EnableDrag(titleLabel, dialog);
-        WindowChrome.EnableDrag(messageCard, dialog);
+        dialog.CancelButton = closeButton;
+        dialog.CloseRequested += () => dialog.Close();
 
+        WindowChrome.ApplyRounded(dialog, (int)Math.Round(12f * s), palette.Border);
         var working = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
+        dialog.StartPosition = FormStartPosition.Manual;
         dialog.Location = new Point(
             working.Left + Math.Max(0, (working.Width - dialog.Width) / 2),
             working.Top + Math.Max(0, (working.Height - dialog.Height) / 2));
@@ -419,8 +354,9 @@ internal static class AlertWindows
                 _urgent = null;
             }
         };
+        dialog.ShowInTaskbar = true;
+        dialog.Shown += (_, _) => closeButton.Focus();
         WindowAnimations.FadeIn(dialog, 200, 10);
-        HostTheme.ApplyTitleBar(dialog, _dark);
         dialog.Activate();
         SystemSounds.Exclamation.Play();
     }
@@ -439,6 +375,10 @@ internal static class AlertWindows
     {
         try
         {
+            if (webView?.CoreWebView2 is null)
+            {
+                return;
+            }
             _ = webView.CoreWebView2.ExecuteScriptAsync(script);
         }
         catch (InvalidOperationException)
@@ -462,31 +402,146 @@ internal static class AlertWindows
         return text.Length <= max ? text : text[..(max - 1)] + "…";
     }
 
-    /// <summary>右下角提示：置顶、不抢焦点、点击回到主窗口。</summary>
+    /// <summary>DreamAV 自研竖版通知卡片：靛蓝-紫罗兰品牌视觉、居中大图标 + 标题/正文 + 底部操作按钮与倒计时。</summary>
     private sealed class ToastForm : Form
     {
-        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-        public Color BorderColor { get; set; } = Color.FromArgb(226, 232, 240);
+        private readonly PromptColors _c;
+        private readonly PromptTonePalette _p;
+        private readonly float _s;
+        private readonly Font _brandFont;
+        private readonly Font _kickerFont;
+        private readonly Font _titleFont;
+        private readonly Font _bodyFont;
+        private readonly Font _hintFont;
+        private readonly Font _buttonFont;
+        private readonly string _title;
+        private readonly string _body;
+        private readonly List<string> _titleLines;
+        private readonly List<string> _bodyLines;
+        private readonly bool _bodyTruncated;
+        private readonly RectangleF _tileRect;
+        private readonly RectangleF _closeRect;
+        private readonly RectangleF _kickerRect;
+        private readonly RectangleF _titleRect;
+        private readonly RectangleF _dividerRect;
+        private readonly RectangleF _bodyRect;
+        private readonly RectangleF _buttonRect;
+        private readonly RectangleF _hintRect;
+        private readonly float _titleLineHeight;
+        private readonly float _bodyLineHeight;
+        private double _progress = 1.0;
+        private int _remainingSeconds = 8;
+        private bool _hoverClose;
+        private bool _closeDown;
+        private bool _hoverAction;
+        private bool _actionDown;
 
-        public ToastForm()
+        public Action? CloseAction;
+        public Action? ActivateAction;
+
+        public ToastForm(PromptColors colors, float scale, string title, string message)
         {
+            _c = colors;
+            _p = PromptTones.Of(colors, PromptTone.Accent);
+            _s = scale;
+            _title = string.IsNullOrWhiteSpace(title) ? "DreamAV 主动防御提醒" : title.Trim();
+            _body = Trim(message, 260);
+
+            _brandFont = PromptText.CreateFont(11.8f, FontStyle.Bold, scale);
+            _kickerFont = PromptText.CreateFont(10.8f, FontStyle.Bold, scale);
+            _titleFont = PromptText.CreateFont(19.5f, FontStyle.Bold, scale);
+            _bodyFont = PromptText.CreateFont(12.8f, FontStyle.Regular, scale);
+            _hintFont = PromptText.CreateFont(10.6f, FontStyle.Regular, scale);
+            _buttonFont = PromptText.CreateFont(13.6f, FontStyle.Bold, scale);
+
+            const int logicalWidth = 340;
+            var widthPx = logicalWidth * scale;
+            var pad = 24f * scale;
+            var contentW = widthPx - pad * 2f;
+
+            _closeRect = new RectangleF(widthPx - 14f * scale - 28f * scale, 13f * scale,
+                28f * scale, 28f * scale);
+            _tileRect = new RectangleF((widthPx - 66f * scale) / 2f, 62f * scale,
+                66f * scale, 66f * scale);
+
+            var mg = PromptText.Measurer;
+            _titleLines = PromptText.WrapLines(mg, _title, _titleFont, contentW);
+            if (_titleLines.Count == 0)
+            {
+                _titleLines.Add(_title);
+            }
+            if (_titleLines.Count > 3)
+            {
+                _titleLines.RemoveRange(3, _titleLines.Count - 3);
+            }
+            _titleLineHeight = 27.5f * scale;
+            var titleTop = 178f * scale;
+            _titleRect = new RectangleF(pad, titleTop, contentW,
+                _titleLines.Count * _titleLineHeight);
+
+            _kickerRect = new RectangleF(pad, 143f * scale, contentW, 24f * scale);
+
+            var dividerY = _titleRect.Bottom + 15f * scale;
+            _dividerRect = new RectangleF((widthPx - 38f * scale) / 2f, dividerY,
+                38f * scale, 3f * scale);
+
+            _bodyLineHeight = 21.5f * scale;
+            _bodyLines = _body.Length == 0
+                ? new List<string>()
+                : PromptText.WrapLines(mg, _body, _bodyFont, contentW);
+            _bodyTruncated = _bodyLines.Count > 6;
+            if (_bodyTruncated)
+            {
+                _bodyLines.RemoveRange(6, _bodyLines.Count - 6);
+            }
+            var bodyTop = _dividerRect.Bottom + 14f * scale;
+            _bodyRect = new RectangleF(pad, bodyTop, contentW,
+                _bodyLines.Count * _bodyLineHeight);
+
+            var buttonH = 46f * scale;
+            var hintH = 15f * scale;
+            var naturalHeight = _bodyRect.Bottom + 18f * scale + buttonH + 9f * scale +
+                                hintH + 22f * scale;
+            var heightPx = Math.Max(472f * scale, naturalHeight);
+            var hintY = heightPx - 4f * scale - 14f * scale - hintH;
+            var buttonTop = hintY - 9f * scale - buttonH;
+            _buttonRect = new RectangleF(pad, buttonTop, contentW, buttonH);
+            _hintRect = new RectangleF(pad, hintY, contentW, hintH);
+
+            Text = "DreamAV 主动防御";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
             TopMost = true;
-            BackColor = Color.White;
-            Margin = Padding.Empty;
-            Padding = Padding.Empty;
+            BackColor = _c.Surface;
+            ClientSize = new Size((int)Math.Round(widthPx), (int)Math.Round(heightPx));
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            DoubleBuffered = true;
+            WindowChrome.ApplyRounded(this, (int)Math.Round(14f * scale), _p.Border);
+        }
+
+        public void SetProgress(double progress)
+        {
+            var next = Math.Clamp(progress, 0d, 1d);
+            var seconds = Math.Max(0, (int)Math.Ceiling(next * 8d));
+            var changed = Math.Abs(next - _progress) >= 0.0005;
+            var secondsChanged = seconds != _remainingSeconds;
+            if (!changed && !secondsChanged)
+            {
+                return;
+            }
+            _progress = next;
+            _remainingSeconds = seconds;
+            Invalidate(new Rectangle(0, Height - (int)Math.Ceiling(4f * _s), Width,
+                (int)Math.Ceiling(4f * _s)));
+            if (secondsChanged)
+            {
+                Invalidate(Rectangle.Round(RectangleF.Inflate(_hintRect, 4f * _s, 4f * _s)));
+            }
         }
 
         protected override bool ShowWithoutActivation => true;
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            using var pen = new Pen(BorderColor);
-            e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-        }
 
         protected override CreateParams CreateParams
         {
@@ -498,31 +553,255 @@ internal static class AlertWindows
                 return parameters;
             }
         }
-    }
 
-    /// <summary>屏幕正中紧急弹窗：红色强调条、置顶、固定大小。</summary>
-    private sealed class UrgentForm : Form
-    {
-        protected override CreateParams CreateParams
+        protected override void OnPaintBackground(PaintEventArgs e)
         {
-            get
+            // 自绘背景，减少闪烁。
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var s = _s;
+            var c = _c;
+            var p = _p;
+            var w = ClientSize.Width;
+            var h = ClientSize.Height;
+            PromptChrome.SetupGraphics(g);
+            g.Clear(c.Surface);
+
+            var washHeight = Math.Min(h, 330f * s);
+            using (var wash = new LinearGradientBrush(new RectangleF(-1, -1, w + 2, washHeight + 2),
+                       p.WashTop, c.Surface, 90f))
             {
-                var parameters = base.CreateParams;
-                parameters.ClassStyle |= 0x00020000; // CS_DROPSHADOW
-                return parameters;
+                g.FillRectangle(wash, 0, 0, w, washHeight);
+            }
+            // 品牌靛蓝柔光晕 + 顶部渐变细条，形成 DreamAV 统一的居中层次。
+            PromptDraw.FillCircle(g, w / 2f, 96f * s, 126f * s,
+                Color.FromArgb(c.Dark ? 34 : 15, p.Solid));
+            PromptDraw.FillCircle(g, w / 2f, 96f * s, 84f * s,
+                Color.FromArgb(c.Dark ? 32 : 20, p.Light));
+
+            var barHeight = 4f * s;
+            var bar = new RectangleF(0, 0, w, barHeight);
+            using (var barBrush = new LinearGradientBrush(
+                       new RectangleF(0, 0, Math.Max(2, w), barHeight + 1),
+                       p.Solid, p.Light, 0f))
+            {
+                g.FillRectangle(barBrush, bar);
+            }
+
+            // 品牌栏：DreamAV 自有品牌标 + 关闭按钮
+            var logo = new RectangleF(24f * s, 15.5f * s, 20f * s, 20f * s);
+            TrayIcon.DrawBrandMark(g, logo);
+            PromptText.DrawString(g, "DreamAV", _brandFont, c.Ink2,
+                new RectangleF(logo.Right + 7f * s, 14f * s, 78f * s, 24f * s),
+                StringAlignment.Near, StringAlignment.Center);
+            var brandW = PromptText.MeasureWidth(g, "DreamAV", _brandFont);
+            PromptText.DrawString(g, "· 主动防御", _hintFont, c.Ink3,
+                new RectangleF(logo.Right + 7f * s + brandW + 4f * s, 15f * s, 86f * s, 22f * s),
+                StringAlignment.Near, StringAlignment.Center);
+
+            if (_hoverClose)
+            {
+                PromptDraw.FillRounded(g, RectangleF.Inflate(_closeRect, -1f * s, -1f * s),
+                    9f * s, PromptDraw.Alpha(p.Solid, c.Dark ? 46 : 20));
+            }
+            PromptIcons.DrawClose(g,
+                new RectangleF(_closeRect.X + 8.5f * s, _closeRect.Y + 8.5f * s, 13f * s, 13f * s),
+                _hoverClose ? c.Ink : c.Ink3, 1.7f * s);
+
+            // 大图标与胶囊提示
+            PromptChrome.PaintTile(g, _tileRect, c, p, PromptIconKind.Alert, s);
+            const string kicker = "安全提醒 · 请留意";
+            var kickerW = PromptText.MeasureWidth(g, kicker, _kickerFont);
+            var pillW = (10f + 5f + 6f + kickerW + 11f) * s;
+            var pill = new RectangleF((w - pillW) / 2f, _kickerRect.Y, pillW, _kickerRect.Height);
+            PromptDraw.FillRounded(g, pill, pill.Height / 2f, p.Soft);
+            PromptDraw.StrokeRounded(g, pill, pill.Height / 2f, p.Line, 1f * s);
+            PromptDraw.FillCircle(g, pill.X + 12.5f * s, pill.Y + pill.Height / 2f,
+                2.6f * s, p.Solid);
+            PromptText.DrawString(g, kicker, _kickerFont, p.Ink,
+                new RectangleF(pill.X + 20f * s, pill.Y, pill.Width - 24f * s, pill.Height),
+                StringAlignment.Near, StringAlignment.Center);
+
+            // 居中大标题
+            for (var i = 0; i < _titleLines.Count; i++)
+            {
+                PromptText.DrawString(g, _titleLines[i], _titleFont, c.Ink,
+                    new RectangleF(_titleRect.X, _titleRect.Y + i * _titleLineHeight,
+                        _titleRect.Width, _titleLineHeight),
+                    StringAlignment.Center, StringAlignment.Center);
+            }
+
+            PromptDraw.FillRounded(g, _dividerRect, _dividerRect.Height / 2f,
+                PromptDraw.Alpha(p.Solid, c.Dark ? 96 : 62));
+
+            // 居中正文（最多 6 行，末行省略）
+            if (_bodyLines.Count > 0)
+            {
+                for (var i = 0; i < _bodyLines.Count; i++)
+                {
+                    var line = _bodyLines[i];
+                    if (_bodyTruncated && i == _bodyLines.Count - 1)
+                    {
+                        line = Ellipsize(g, line, _bodyFont, _bodyRect.Width);
+                    }
+                    PromptText.DrawString(g, line, _bodyFont, c.Ink2,
+                        new RectangleF(_bodyRect.X, _bodyRect.Y + i * _bodyLineHeight,
+                            _bodyRect.Width, _bodyLineHeight),
+                        StringAlignment.Center, StringAlignment.Center);
+                }
+            }
+
+            // 底部主按钮（悬停/按下状态）
+            var pressed = _actionDown && _hoverAction;
+            var hovered = _hoverAction && !_actionDown;
+            var button = _buttonRect;
+            if (pressed)
+            {
+                button.Y += 1f * s;
+            }
+            PromptDraw.FillRounded(g, new RectangleF(_buttonRect.X, _buttonRect.Y + 3f * s,
+                _buttonRect.Width, _buttonRect.Height), 13f * s,
+                Color.FromArgb(c.Dark ? 44 : 24, p.Solid));
+            var from = pressed ? p.Pressed : hovered ? p.Hover : p.Solid;
+            var to = pressed ? p.Hover : hovered ? p.Solid : p.Light;
+            PromptDraw.FillRoundedGradient(g, button, 13f * s, from, to, 0f);
+            PromptDraw.StrokeRounded(g, RectangleF.Inflate(button, -1f * s, -1f * s),
+                12f * s, Color.FromArgb(46, 255, 255, 255), 1.1f * s);
+            PromptText.DrawString(g, "查看详情", _buttonFont, Color.White, button,
+                StringAlignment.Center, StringAlignment.Center);
+
+            var hintText = _remainingSeconds > 0
+                ? $"{_remainingSeconds} 秒后自动收起"
+                : "即将自动收起";
+            PromptText.DrawString(g, hintText, _hintFont, c.Ink3, _hintRect,
+                StringAlignment.Center, StringAlignment.Center);
+
+            // 底部倒计时进度条
+            var progressH = 4f * s;
+            var track = new RectangleF(0, h - progressH, w, progressH);
+            using (var trackBrush = new SolidBrush(c.LineSoft))
+            {
+                g.FillRectangle(trackBrush, track);
+            }
+            var progressWidth = (float)Math.Clamp(_progress, 0d, 1d) * w;
+            if (progressWidth > 0.5f)
+            {
+                using var barBrush = new LinearGradientBrush(
+                    new RectangleF(0, h - progressH, Math.Max(2f, w), progressH + 1),
+                    p.Solid, p.Light, 0f);
+                g.FillRectangle(barBrush, 0, h - progressH, progressWidth, progressH);
             }
         }
 
-        public UrgentForm()
+        private static string Ellipsize(Graphics g, string line, Font font, float maxWidth)
         {
-            Text = "DreamAV 紧急提醒";
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = true;
-            TopMost = true;
-            MaximizeBox = false;
-            MinimizeBox = false;
-            BackColor = Color.FromArgb(254, 242, 242);
+            var text = line.TrimEnd();
+            if (PromptText.MeasureWidth(g, text + "…", font) <= maxWidth)
+            {
+                return text + "…";
+            }
+            while (text.Length > 1)
+            {
+                text = text[..^1];
+                if (PromptText.MeasureWidth(g, text.TrimEnd() + "…", font) <= maxWidth)
+                {
+                    return text.TrimEnd() + "…";
+                }
+            }
+            return "…";
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            var hoverClose = _closeRect.Contains(e.Location);
+            var hoverAction = _buttonRect.Contains(e.Location);
+            if (hoverClose != _hoverClose || hoverAction != _hoverAction)
+            {
+                _hoverClose = hoverClose;
+                _hoverAction = hoverAction;
+                Invalidate(Rectangle.Round(RectangleF.Inflate(_closeRect, 6f * _s, 6f * _s)));
+                Invalidate(Rectangle.Round(RectangleF.Inflate(_buttonRect, 8f * _s, 10f * _s)));
+            }
+            Cursor = hoverClose || hoverAction ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _closeDown = false;
+            _actionDown = false;
+            if (_hoverClose || _hoverAction)
+            {
+                _hoverClose = false;
+                _hoverAction = false;
+                Cursor = Cursors.Default;
+                Invalidate(Rectangle.Round(RectangleF.Inflate(_closeRect, 6f * _s, 6f * _s)));
+                Invalidate(Rectangle.Round(RectangleF.Inflate(_buttonRect, 8f * _s, 10f * _s)));
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                _closeDown = _closeRect.Contains(e.Location);
+                _actionDown = _buttonRect.Contains(e.Location);
+                if (_actionDown)
+                {
+                    Invalidate(Rectangle.Round(RectangleF.Inflate(_buttonRect, 8f * _s, 10f * _s)));
+                }
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left)
+            {
+                return;
+            }
+            var wasClose = _closeDown;
+            var wasAction = _actionDown;
+            _closeDown = false;
+            _actionDown = false;
+            Invalidate(Rectangle.Round(RectangleF.Inflate(_buttonRect, 8f * _s, 10f * _s)));
+            if (wasClose && _closeRect.Contains(e.Location))
+            {
+                CloseAction?.Invoke();
+                return;
+            }
+            if (_closeRect.Contains(e.Location))
+            {
+                return;
+            }
+            if (wasAction && _buttonRect.Contains(e.Location))
+            {
+                ActivateAction?.Invoke();
+                return;
+            }
+            if (!_buttonRect.Contains(e.Location))
+            {
+                ActivateAction?.Invoke();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _brandFont.Dispose();
+                _kickerFont.Dispose();
+                _titleFont.Dispose();
+                _bodyFont.Dispose();
+                _hintFont.Dispose();
+                _buttonFont.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }

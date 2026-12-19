@@ -30,6 +30,42 @@ from ..network_control import NetworkControl, NetworkControlError, default_polic
 
 log = get_logger("webui")
 
+# open_path 只允许交给默认程序打开的纯文档扩展名；exe/lnk/脚本一律只在资源管理器定位。
+_OPEN_DOC_SUFFIXES = {
+    ".html", ".htm", ".json", ".csv", ".txt", ".log", ".md",
+    ".pdf", ".png", ".jpg", ".jpeg", ".svg",
+}
+
+
+def _unsafe_export_target_reason(path: Path) -> str:
+    """拒绝把导出的报毒样本复制到系统目录或开机自启动目录（防止被用作持久化投放）。"""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    parts = [part.lower() for part in resolved.parts]
+    for index in range(max(0, len(parts) - 2)):
+        if parts[index] == "start menu" and parts[index + 1] == "programs" \
+                and parts[index + 2] == "startup":
+            return "不能导出到「启动」开机自启动目录"
+    if "start menu" in parts and "programs" in parts:
+        return "不能导出到「开始菜单」系统目录"
+    blocked_roots: list[Path] = []
+    for env_name in ("WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        value = os.environ.get(env_name)
+        if value:
+            blocked_roots.append(Path(value))
+    if not blocked_roots:
+        blocked_roots = [Path(r"C:\Windows"), Path(r"C:\Program Files"), Path(r"C:\ProgramData")]
+    for root in blocked_roots:
+        try:
+            resolved.relative_to(root.resolve())
+            return f"不能导出到受保护的系统目录（{root}）"
+        except (ValueError, OSError):
+            continue
+    return ""
+
+
 # 「快速扫描」只覆盖恶意软件真正落地/自启的位置。**刻意不递归进几万个文件的缓存目录**：
 # 实测 %LOCALAPPDATA% 有 50 万+ 文件、%APPDATA% 49 万、%TEMP% 4.4 万、Documents 8.5 万，
 # 全递归进去会让界面长时间停在「正在枚举文件」（用户看到的就是"卡住"）。
@@ -382,28 +418,16 @@ class WebApi:
         return resolve(str(category or ""))
 
     def _pick_folder_win32(self) -> list[str]:
-        """原生目录选择：IFileOpenDialog，支持一次选中多个目录。
+        """核心进程不再创建原生选择框（避免核心进程暴露 GUI 注入面）。
 
-        旧实现用 SHBrowseForFolderW，一次只能选一个；现在 WebView2 宿主下
-        直接调 COM 的多选目录对话框（实现与兜底见 ``folder_picker.py``）。
+        选择文件/目录统一由降权后的 WebView2 宿主窗口通过桥接消息完成；
+        核心进程直接返回空，确保被伪造的本地 API 请求无法在核心进程里弹窗。
         """
-        from .folder_picker import pick_folders
-
-        return pick_folders()
+        log.warning("核心进程拒绝创建原生目录选择框；请通过桌面宿主界面选择")
+        return []
 
     def pick_folders(self) -> list[str]:
-        """原生目录选择：pywebview 可用时走它，否则退回 shell32 对话框。"""
-        if self.window is not None:
-            try:
-                import webview
-
-                selected = self.window.create_file_dialog(
-                    webview.FileDialog.FOLDER, allow_multiple=True
-                )
-                if selected:
-                    return list(selected)
-            except Exception as exc:
-                log.warning("pywebview 选择目录失败，改用 Win32 对话框: %s", exc)
+        """兼容旧接口：不再在核心进程内弹系统对话框，始终返回空列表。"""
         return self._pick_folder_win32()
 
     # ------------------------------------------------------------ 扫描
@@ -2015,13 +2039,8 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def network_control_pick_program(self) -> dict[str, Any]:
-        try:
-            from .folder_picker import pick_files
-
-            paths = pick_files("选择要加入网络控制的程序（可按住 Ctrl 多选）")
-            return {"ok": True, "paths": [str(item) for item in paths]}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
+        return {"ok": False, "paths": [],
+                "error": "系统选择框只由桌面宿主提供；核心进程不创建界面"}
 
     def guard_start(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         """启动用户态主动防御：文件落地 / 自启动项 / 进程启动。"""
@@ -2438,18 +2457,9 @@ class WebApi:
         return self.cloudmirror_batch(paths[:50])
 
     def pick_files(self) -> list[str]:
-        """打开多选文件对话框，供云镜批量送检使用。"""
-        if self.window is None:
-            return []
-        try:
-            import webview
-
-            chosen = self.window.create_file_dialog(
-                webview.FileDialog.OPEN, allow_multiple=True)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("选择文件失败: %s", exc)
-            return []
-        return [str(item) for item in (chosen or [])]
+        """兼容旧接口：核心进程不再创建文件选择框，始终返回空列表。"""
+        log.warning("核心进程拒绝创建原生文件选择框；请通过桌面宿主界面选择")
+        return []
 
     def cloudmirror_autopilot_status(self) -> dict[str, Any]:
         try:
@@ -2690,9 +2700,8 @@ class WebApi:
         result = broker.set_gate(enabled)
         return {**result, "status": self.r0_file_status()}
 
-    def r0_file_set_protected_root(self, enabled: bool) -> dict[str, Any]:
-        if not isinstance(enabled, bool):
-            return {"ok": False, "error": "目录保护开关应为布尔值"}
+    def r0_file_set_protected_root(self, enabled: bool | str) -> dict[str, Any]:
+        """启用目录保护时由界面传入已选目录路径；核心进程绝不自行弹选择框。"""
         with self._r0_file_lock:
             if self._r0_file_closing or self._r0_file_starting or self._r0_file_stopping:
                 return {"ok": False, "error": "R0 broker 正在启停"}
@@ -2701,14 +2710,27 @@ class WebApi:
             return {"ok": False, "error": "请先启动并连接 R0 broker"}
 
         def choose_path() -> str:
-            from .folder_picker import pick_folders
+            raw = str(enabled or "").strip().strip('"')
+            if not raw:
+                return ""
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                return ""
+            try:
+                path = path.resolve()
+            except OSError:
+                return ""
+            return str(path) if path.is_dir() else ""
 
-            paths = pick_folders("选择要保护的目录（确定后立即启用）", multiple=False)
-            if len(paths) > 1:
-                raise ValueError("一次只能保护一个目录")
-            return paths[0] if paths else ""
-
-        return broker.set_protected_root(choose_path if enabled else None)
+        if enabled is True or str(enabled).strip().lower() in ("true", "1", "enable"):
+            return {"ok": False,
+                    "error": "核心进程不提供目录选择框；请从桌面界面选择受保护目录"}
+        if enabled and not isinstance(enabled, bool):
+            selected = choose_path()
+            if not selected:
+                return {"ok": False, "error": "受保护目录不存在或不是有效路径"}
+            return broker.set_protected_root(selected)
+        return broker.set_protected_root(None)
 
     def shutdown_r0_file(self) -> None:
         with self._r0_file_lock:
@@ -3053,21 +3075,25 @@ class WebApi:
                 pass
         return {"ok": not errors, "count": len(store.hashes), "errors": errors}
 
-    def trust_add_file(self) -> dict[str, Any]:
-        if self.window is None:
-            return {"ok": False, "error": "无窗口"}
+    def trust_add_file(self, path: str = "") -> dict[str, Any]:
+        """信任指定文件；路径由降权桌面宿主的选择框传入，核心进程不创建界面。"""
+        raw = str(path or "").strip().strip('"')
+        if not raw:
+            return {"ok": False,
+                    "error": "系统选择框只由桌面宿主提供；请从桌面界面选择要信任的文件"}
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            return {"ok": False, "error": "请传入完整的文件路径"}
         try:
-            import webview
-
-            chosen = self.window.create_file_dialog(webview.FileDialog.OPEN)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        if not chosen:
-            return {"ok": False, "error": "未选择文件"}
+            chosen = str(candidate.resolve(strict=True))
+        except OSError:
+            return {"ok": False, "error": "文件不存在"}
+        if not Path(chosen).is_file():
+            return {"ok": False, "error": "请选择单个文件"}
         from ..trust.store import TrustStore
 
         store = TrustStore()
-        entry, error = store.add_file(chosen[0], source="user")
+        entry, error = store.add_file(chosen, source="user")
         if entry is None:
             return {"ok": False, "error": error}
         from ..rules.hashes import HashFilter
@@ -3080,7 +3106,7 @@ class WebApi:
                 self.engine.reload_hashes()
             except Exception:
                 pass
-        return {"ok": True, "sha256": entry.sha256, "path": chosen[0],
+        return {"ok": True, "sha256": entry.sha256, "path": chosen,
                 "entry": entry.to_dict()}
 
     # ------------------------------------------------------------ 日志 / 报告
@@ -3339,6 +3365,9 @@ class WebApi:
             target = Path(raw).expanduser()
             if not target.is_absolute():
                 target = (PROJECT_ROOT / target).resolve()
+            unsafe = _unsafe_export_target_reason(target)
+            if unsafe:
+                return {"ok": False, "error": unsafe}
             target.mkdir(parents=True, exist_ok=True)
             if not target.is_dir():
                 return {"ok": False, "error": "目标路径不是文件夹"}
@@ -3486,10 +3515,30 @@ class WebApi:
         return {"ok": True, "html": str(html_path), "json": str(json_path)}
 
     def open_path(self, target: str) -> dict[str, Any]:
+        """用普通权限资源管理器打开/定位路径；绝不在提权核心进程里执行目标文件。"""
         try:
-            import os
+            import subprocess
 
-            os.startfile(target)  # noqa: S606 - 用户主动点击
+            raw = str(target or "").strip().strip('"')
+            if not raw or "\x00" in raw or "://" in raw or raw.startswith(("\\\\", "//")):
+                return {"ok": False, "error": "只允许打开本机文件或文件夹路径"}
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
+            try:
+                path = path.resolve(strict=True)
+            except OSError:
+                return {"ok": False, "error": "路径不存在"}
+            if not (path.is_dir() or path.is_file()):
+                return {"ok": False, "error": "路径不存在"}
+            if path.is_file() and path.suffix.lower() in _OPEN_DOC_SUFFIXES:
+                # 文档交给已运行的 explorer（medium 完整性）按默认程序打开，
+                # 避免提权核心通过 os.startfile 拉起高完整性子进程。
+                command = ["explorer.exe", str(path)]
+            else:
+                # exe/lnk/脚本等一律只“定位”到资源管理器，不执行。
+                command = ["explorer.exe", "/select,", str(path)]
+            subprocess.Popen(command, close_fds=True)
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

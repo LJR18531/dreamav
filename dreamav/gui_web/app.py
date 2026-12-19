@@ -12,14 +12,14 @@
 
 from __future__ import annotations
 
-import subprocess
+import os
 import sys
 import time
-import webbrowser
 from pathlib import Path
 
 from ..config import PROJECT_ROOT
 from ..logging_setup import get_logger, setup_logging
+from ..win_isolation import SESSION_ENV, open_url_unprivileged, spawn_unprivileged
 from .api import WebApi
 from .server import ApiServer
 
@@ -56,7 +56,15 @@ def run(initial_path: str | None = None) -> int:
         if host is not None:
             print(f"正在启动桌面窗口: {host.name}")
             try:
-                process = subprocess.Popen([str(host), url])
+                # 非核心界面进程不继承管理员令牌；会话令牌放在仅子进程可见的环境变量里，
+                # 不再出现在可被其它进程枚举的命令行中。页面地址在宿主内再拼回 fragment。
+                child_env = os.environ.copy()
+                child_env[SESSION_ENV] = server.session_token
+                process = spawn_unprivileged(
+                    [str(host), server.url],
+                    cwd=str(host.parent),
+                    env=child_env,
+                )
                 code = process.wait()
             except OSError as exc:
                 print(f"宿主启动失败（{exc}），改用默认浏览器")
@@ -70,7 +78,7 @@ def run(initial_path: str | None = None) -> int:
                 print(f"宿主进程异常退出（返回码 {code}），改用默认浏览器打开")
         else:
             print("未找到桌面宿主（WebView2），改用默认浏览器")
-        webbrowser.open(url)
+        open_url_unprivileged(url)
         print("按 Ctrl+C 退出")
         while True:
             time.sleep(1)

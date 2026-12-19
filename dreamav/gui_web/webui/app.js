@@ -422,12 +422,97 @@
     return accessGatePromise;
   }
 
+  const HOST_PICKER_CALLS = {
+    pick_folders: { kind: 'folders', multiple: true, title: '选择文件夹', shape: 'list' },
+    pick_files: { kind: 'files', multiple: true, title: '选择文件', shape: 'list' },
+    network_control_pick_program: {
+      kind: 'files', multiple: true, title: '选择要加入网络控制的程序', shape: 'object',
+      filter: '程序 (*.exe;*.com;*.scr)|*.exe;*.com;*.scr|所有文件 (*.*)|*.*',
+    },
+    file_protect_pick_file: { kind: 'files', multiple: true, title: '选择要保护的文件', shape: 'object' },
+    file_protect_pick_folder: { kind: 'folders', multiple: true, title: '选择要保护的文件夹', shape: 'object' },
+    file_protect_pick_program: {
+      kind: 'files', multiple: false, title: '选择要授权的程序', shape: 'object',
+      filter: '程序 (*.exe;*.com;*.scr)|*.exe;*.com;*.scr',
+    },
+  };
+
+  function hostPickerFromWebHost(spec) {
+    const bridge = window.chrome && window.chrome.webview;
+    if (!bridge || typeof bridge.postMessage !== 'function' || typeof bridge.addEventListener !== 'function') {
+      return Promise.resolve({
+        ok: false, cancelled: false, paths: [],
+        error: '当前不在 DreamAV 桌面窗口内，无法打开系统选择框；请手动输入完整路径',
+      });
+    }
+    const requestId = `pick-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        try { bridge.removeEventListener('message', listener); } catch { /* ignore */ }
+        resolve(result || { ok: false, cancelled: true, paths: [], error: '' });
+      };
+      const listener = (event) => {
+        const data = event && event.data;
+        if (!data || data.type !== 'dreamav.pick.result' || data.requestId !== requestId) return;
+        finish({
+          ok: Boolean(data.ok), cancelled: Boolean(data.cancelled),
+          paths: Array.isArray(data.paths) ? data.paths : [], error: data.error || '',
+        });
+      };
+      bridge.addEventListener('message', listener);
+      try {
+        bridge.postMessage({
+          type: 'dreamav.pick', requestId, kind: spec.kind || 'files',
+          multiple: Boolean(spec.multiple), title: spec.title || '',
+          filter: spec.filter || '',
+        });
+      } catch {
+        finish({ ok: false, cancelled: false, paths: [], error: '无法打开系统选择框' });
+      }
+    });
+  }
+
   async function callApi(name, ...args) {
     const writesPolicy = SESSION_WRITES.has(name);
     if (!writesPolicy && window.pywebview && window.pywebview.api && typeof window.pywebview.api[name] === 'function') {
       return window.pywebview.api[name](...args);
     }
     if (!HTTP_MODE) throw new Error('请通过 DreamAV 本地服务打开界面');
+    const pickerSpec = HOST_PICKER_CALLS[name];
+    if (pickerSpec) {
+      // 选择框由降权后的 WebView2 宿主进程显示，核心 Python 进程不再创建任何窗口。
+      const picked = await hostPickerFromWebHost(pickerSpec);
+      if (!picked.ok) {
+        if (pickerSpec.shape === 'list') {
+          if (picked.error && typeof toast === 'function') toast(picked.error, 'warn');
+          return [];
+        }
+        return { ok: false, paths: [], cancelled: picked.cancelled, error: picked.error || '' };
+      }
+      if (pickerSpec.shape === 'list') return picked.paths;
+      return { ok: true, paths: picked.paths, error: '' };
+    }
+    if (name === 'r0_file_set_protected_root' && args[0] && Boolean(window.chrome && window.chrome.webview)) {
+      const picked = await hostPickerFromWebHost({
+        kind: 'folders', multiple: false, title: '选择要保护的目录',
+      });
+      if (!picked.ok || !picked.paths.length) {
+        return { ok: false, cancelled: true, error: picked.error || '已取消选择目录' };
+      }
+      args = [picked.paths[0]];
+    }
+    if (name === 'trust_add_file' && Boolean(window.chrome && window.chrome.webview)) {
+      const picked = await hostPickerFromWebHost({
+        kind: 'files', multiple: false, title: '选择要加入信任的文件',
+      });
+      if (!picked.ok || !picked.paths.length) {
+        return { ok: false, cancelled: true, error: picked.error || '未选择文件' };
+      }
+      args = [picked.paths[0]];
+    }
     let response = await fetchApi(name, args);
     let data = await response.json().catch(() => null);
     if (response.status === 403 && data && data.needs_auth) {

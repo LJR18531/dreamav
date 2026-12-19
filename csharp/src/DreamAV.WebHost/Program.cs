@@ -36,24 +36,40 @@ internal static class Program
     private const string ScanType = "dreamav.scan";
     private const string WindowType = "dreamav.window";
     private const string ConfirmType = "dreamav.confirm";
+    private const string AccessVerifyType = "dreamav.access.verify";
+    private const string AccessVerifyResultType = "dreamav.access.verify.result";
+    private const string PickType = "dreamav.pick";
+    private const string PickResultType = "dreamav.pick.result";
     private static Uri? _baseUrl;
 
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Length > 0 && string.Equals(args[0], "--sensitive-confirm", StringComparison.Ordinal))
+        {
+            // 由核心防护进程拉起的独立安全桌面确认子进程；不初始化 WebView2/主窗口。
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            ApplicationConfiguration.Initialize();
+            Environment.ExitCode = SensitivePrompt.Run();
+            return;
+        }
+        ProcessHardening.Apply();
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         ApplicationConfiguration.Initialize();
 
         var url = args.Length > 0 && Uri.TryCreate(args[0], UriKind.Absolute, out var parsed)
             ? parsed
             : new Uri("http://127.0.0.1:18083/");
-        _baseUrl = url;
         AccessGate.Configure(url);
+        // 页面需要 #r0-session fragment 才能调用本地 API；命令行只拿到不带的地址，
+        // 真正的令牌由核心通过 DREAMAV_R0_SESSION 环境变量交给本进程。
+        _baseUrl = AccessGate.NavigationUri(url);
 
         var dark = HostTheme.IsDark;
         var form = new Form
         {
             Text = "DreamAV",
+            Icon = TrayIcon.CreateWindowIcon(),
             Width = 1360,
             Height = 880,
             MinimumSize = new Size(1100, 700),
@@ -96,7 +112,7 @@ internal static class Program
                 webView.CoreWebView2.Settings.IsWebMessageEnabled = true;
                 webView.CoreWebView2.WebMessageReceived += (_, e) => OnWebMessageReceived(webView, form, e);
                 HostTheme.Apply(form, webView, HostTheme.IsDark);
-                webView.CoreWebView2.Navigate(url.ToString());
+                webView.CoreWebView2.Navigate(_baseUrl.ToString());
             }
             catch (Exception ex)
             {
@@ -214,6 +230,48 @@ internal static class Program
                 }
                 return;
             }
+            if (string.Equals(type, AccessVerifyType, StringComparison.Ordinal))
+            {
+                var verifyId = root.TryGetProperty("requestId", out var requestElement)
+                    ? requestElement.GetString() ?? ""
+                    : "";
+                var verifyReason = root.TryGetProperty("reason", out var reasonElement)
+                    ? reasonElement.GetString() ?? ""
+                    : "";
+                // Windows 安全桌面凭据界面会阻塞等待用户输入，不能卡住 WebView2 的 UI 线程。
+                Task.Run(() =>
+                {
+                    var result = AccessGate.VerifyInteractive(verifyReason);
+                    var response = JsonSerializer.Serialize(new
+                    {
+                        type = AccessVerifyResultType,
+                        requestId = verifyId,
+                        ok = result.Ok,
+                        cancelled = result.Cancelled,
+                        token = result.Token,
+                        error = result.Error,
+                    });
+                    try
+                    {
+                        owner.BeginInvoke(() =>
+                        {
+                            try
+                            {
+                                webView.CoreWebView2.PostWebMessageAsJson(response);
+                            }
+                            catch (InvalidOperationException)
+                            {
+                                // 页面已关闭。
+                            }
+                        });
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // 主窗口已关闭。
+                    }
+                });
+                return;
+            }
             if (string.Equals(type, WindowType, StringComparison.Ordinal))
             {
                 var kind = root.TryGetProperty("window", out var windowElement)
@@ -223,6 +281,11 @@ internal static class Program
                 {
                     AuxWindowHost.Open(kind, _baseUrl);
                 }
+                return;
+            }
+            if (string.Equals(type, PickType, StringComparison.Ordinal))
+            {
+                HandlePickRequest(webView, owner, root);
                 return;
             }
             if (!string.Equals(type, DropRequestType, StringComparison.Ordinal))
@@ -278,6 +341,56 @@ internal static class Program
         finally
         {
             document?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 在降权的界面进程内显示系统文件/目录选择框，结果通过 WebMessage 返回页面；
+    /// 核心 Python 进程因此不需要创建任何 GUI 窗口。
+    /// </summary>
+    private static void HandlePickRequest(WebView2 webView, Form owner, JsonElement root)
+    {
+        var requestId = root.TryGetProperty("requestId", out var idElement)
+            ? idElement.GetString() ?? ""
+            : "";
+        var kind = root.TryGetProperty("kind", out var kindElement)
+            ? kindElement.GetString() ?? "files"
+            : "files";
+        var multiple = root.TryGetProperty("multiple", out var multipleElement)
+                       && multipleElement.ValueKind == JsonValueKind.True;
+        var title = root.TryGetProperty("title", out var titleElement)
+            ? titleElement.GetString() ?? ""
+            : "";
+        var filter = root.TryGetProperty("filter", out var filterElement)
+            ? filterElement.GetString()
+            : null;
+        var folders = string.Equals(kind, "folders", StringComparison.OrdinalIgnoreCase);
+        var paths = Array.Empty<string>();
+        string? error = null;
+        try
+        {
+            paths = NativePicker.Pick(owner.IsHandleCreated ? owner.Handle : IntPtr.Zero,
+                folders, multiple, title, filter);
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+        }
+        var response = JsonSerializer.Serialize(new
+        {
+            type = PickResultType,
+            requestId,
+            ok = error is null,
+            paths,
+            error,
+        });
+        try
+        {
+            webView.CoreWebView2.PostWebMessageAsJson(response);
+        }
+        catch (InvalidOperationException)
+        {
+            // 页面已关闭。
         }
     }
 }

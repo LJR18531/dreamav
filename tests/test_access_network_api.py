@@ -56,12 +56,19 @@ class Http:
             return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
 
 
+class ApproveConfirmer:
+    """测试网络控制业务逻辑时模拟核心安全确认已通过。"""
+
+    def confirm(self, api, action, args, reason):
+        return {"ok": True, "cancelled": False, "error": ""}
+
+
 def _make(tmp_path):
     api = WebApi()
     api._access = AccessControl(tmp_path / "access.json")
     fake_net = FakeNetworkControl()
     api._network_control = fake_net
-    server = ApiServer(api)
+    server = ApiServer(api, confirmer=ApproveConfirmer())
     server.start()
     return api, fake_net, server, Http(server, api)
 
@@ -130,5 +137,22 @@ def test_access_disabled_allows_protected_actions_without_token(tmp_path) -> Non
         code, data = http.post("network_control_apply", {"mode": "blocked"})
         assert code == 200 and data["ok"] is True
         assert fake_net.calls == ["apply"]
+    finally:
+        server.stop()
+
+
+def test_network_control_pick_program_does_not_create_core_dialog(tmp_path, monkeypatch) -> None:
+    api, fake_net, server, http = _make(tmp_path)
+    try:
+        import dreamav.gui_web.folder_picker as folder_picker
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("核心进程不能再打开原生选择框")
+
+        monkeypatch.setattr(folder_picker, "pick_files", forbidden)
+        code, data = http.post("network_control_pick_program")
+        assert code == 200 and data["ok"] is False
+        assert data["paths"] == []
+        assert "桌面宿主" in data["error"]
     finally:
         server.stop()

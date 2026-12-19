@@ -5,30 +5,35 @@ using System.Windows.Forms;
 namespace DreamAV.WebHost;
 
 /// <summary>
-/// 独立安全桌面确认框：切换到临时桌面后再显示确认窗口，避免普通窗口被误点。
-/// 这是应用自己的安全桌面，不等同于 Windows UAC 的 Winlogon 安全桌面。
+/// DreamAV 原生提示框与 Windows 安全桌面验证。
+///
+/// 安全桌面不再自建临时桌面（自建桌面只有黑屏，且不是 Windows 的 Winlogon 安全桌面）：
+/// 访问验证调用 Windows 自带的 <c>CredUIPromptForWindowsCredentialsW</c> 并传入
+/// <c>CREDUIWIN_SECURE_PROMPT</c>，由系统把凭据界面切到 Windows 安全桌面显示；
+/// 用户输入的密码再交回 DreamAV 校验自己的访问密码哈希，不要求 Windows 账户密码。
+/// 普通确认框仍在当前桌面以 DreamAV 顶层自绘窗口显示，不再切换黑屏。
 /// </summary>
 internal static class SecurePrompt
 {
-    private const uint GenericAll = 0x10000000;
-    private const int DesktopSwitchDesktop = 0x0100;
-    private const string IconWarning = "\uE7BA";
-    private const string IconLock = "\uE72E";
-    private const string IconInfo = "\uE946";
+    private const uint CredUiWinGeneric = 0x00000001;
+    private const uint CredUiWinSecurePrompt = 0x00001000;
+    private const uint CredPackProtectedCredentials = 0x00000001;
+    private const uint CredPackGenericCredentials = 0x00000004;
+    private const int ErrorSuccess = 0;
+    private const int ErrorCancelled = 1223;
+    private const int DialogLogicalWidth = 600;
 
     public static bool Confirm(string title, string message,
                                string confirmText = "继续", bool danger = true)
     {
-        var result = false;
-        var thread = new Thread(() => result = ShowOnSecureDesktop(title, message, confirmText, danger))
-        {
-            IsBackground = true,
-            Name = "DreamAV-SecurePrompt",
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
-        return result;
+        return ConfirmEx(title, message, confirmText, danger).Accepted;
+    }
+
+    /// <summary>DreamAV 顶层确认框；返回是否确认。不再切换自建桌面。</summary>
+    public static (bool Accepted, bool Secure) ConfirmEx(string title, string message,
+                               string confirmText = "继续", bool danger = true)
+    {
+        return (ShowNormal(title, message, confirmText, danger), false);
     }
 
     /// <summary>在普通桌面显示统一样式的提示 / 错误窗口（替代系统 MessageBox）。</summary>
@@ -53,62 +58,189 @@ internal static class SecurePrompt
     }
 
     /// <summary>
-    /// 在应用隔离桌面输入 DreamAV 访问密码（app_password 模式）。
-    /// windows_secure 模式由 Python 调用微软 CredUI 安全桌面，不走这里。
+    /// 在 Windows 自带安全桌面中收集密码（由本地后端校验 DreamAV 自己的密码哈希）。
+    /// 优先调用 <c>CredUIPromptForWindowsCredentialsW(CREDUIWIN_GENERIC | CREDUIWIN_SECURE_PROMPT)</c>；
+    /// 系统安全桌面不可用时退回当前桌面的应用内密码框，并返回 Secure=false。
+    /// 返回 null 表示用户取消。
     /// </summary>
-    public static string? PromptPassword(string title, string message, string confirmText = "验证")
+    public static string? PromptPassword(string title, string message, string confirmText = "验证",
+                                         int authError = 0)
     {
-        string? result = null;
-        var thread = new Thread(() => result = ShowPasswordOnSecureDesktop(title, message, confirmText))
-        {
-            IsBackground = true,
-            Name = "DreamAV-PasswordPrompt",
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
-        return result;
+        return PromptPasswordEx(title, message, confirmText, authError).Value;
     }
 
-    private static string? ShowPasswordOnSecureDesktop(string title, string message, string confirmText)
+    /// <summary>收集 DreamAV 访问密码；返回值与是否确实由 Windows 安全桌面收集。</summary>
+    public static (string? Value, bool Secure) PromptPasswordEx(
+        string title, string message, string confirmText = "验证", int authError = 0)
     {
-        var desktopName = "DreamAV-Secure-" + Guid.NewGuid().ToString("N");
-        var desktop = CreateDesktopW(desktopName, IntPtr.Zero, IntPtr.Zero, 0,
-                                     GenericAll, IntPtr.Zero);
-        if (desktop == IntPtr.Zero)
+        if (OperatingSystem.IsWindows())
         {
-            return ShowNormalPassword(title, message, confirmText);
+            var (handled, value) = TryWindowsSecurePrompt(title, message, authError);
+            if (handled)
+            {
+                return (value, true);
+            }
+        }
+        return (ShowNormalPassword(title, message, confirmText), false);
+    }
+
+    private static string Clip(string? text, int maxChars)
+    {
+        var value = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        return value.Length <= maxChars ? value : value[..maxChars];
+    }
+
+    /// <summary>
+    /// 调用 Windows 自带的安全桌面凭据界面收集 DreamAV 密码。
+    /// Handled=true 表示系统界面已处理（包括用户取消）；Handled=false 表示系统安全桌面不可用。
+    /// </summary>
+    private static (bool Handled, string? Value) TryWindowsSecurePrompt(string title, string message, int authError)
+    {
+        var caption = Clip(title, 120);
+        if (caption.Length == 0)
+        {
+            caption = "DreamAV 访问验证";
+        }
+        var text = Clip(message, 900);
+        if (text.Length == 0)
+        {
+            text = "请输入 DreamAV 访问密码（不是 Windows 账户密码）。";
         }
 
-        var original = GetThreadDesktop(GetCurrentThreadId());
+        var info = new CredUiInfo
+        {
+            cbSize = Marshal.SizeOf<CredUiInfo>(),
+            hwndParent = IntPtr.Zero,
+            pszMessageText = text,
+            pszCaptionText = caption,
+            hbmBanner = IntPtr.Zero,
+        };
+
+        var packedUser = IntPtr.Zero;
+        var outBuffer = IntPtr.Zero;
         try
         {
-            if (!SetThreadDesktop(desktop) || !SwitchDesktop(desktop))
+            var inSize = 0u;
+            uint outBufferSize = 0;
+            var inBuffer = PackUserName("DreamAV", out inSize);
+            packedUser = inBuffer;
+            var status = ShowCredUi(ref info, authError, inBuffer, inSize, out outBuffer, out outBufferSize);
+            if (status != ErrorSuccess && status != ErrorCancelled && inBuffer != IntPtr.Zero)
             {
-                return ShowNormalPassword(title, message, confirmText);
+                // 个别系统不接受预填凭据缓冲；退回空输入，仍由 Windows 安全桌面收集密码。
+                if (outBuffer != IntPtr.Zero)
+                {
+                    CredFree(outBuffer);
+                    outBuffer = IntPtr.Zero;
+                }
+                status = ShowCredUi(ref info, authError, IntPtr.Zero, 0, out outBuffer, out outBufferSize);
             }
-            using var form = BuildPasswordForm(title, message, confirmText);
-            return form.ShowDialog() == DialogResult.OK ? form.Tag as string : null;
+            if (status == ErrorCancelled)
+            {
+                return (true, null);
+            }
+            if (status == ErrorSuccess && outBuffer != IntPtr.Zero)
+            {
+                var password = UnpackPassword(outBuffer, outBufferSize);
+                return (true, password ?? string.Empty);
+            }
+            return (false, null);
         }
         catch
         {
-            return ShowNormalPassword(title, message, confirmText);
+            return (false, null);
         }
         finally
         {
+            if (outBuffer != IntPtr.Zero)
+            {
+                CredFree(outBuffer);
+            }
+            if (packedUser != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(packedUser);
+            }
+        }
+    }
+
+    private static uint ShowCredUi(ref CredUiInfo info, int authError, IntPtr inBuffer, uint inSize,
+                                   out IntPtr outBuffer, out uint outSize)
+    {
+        uint authPackage = 0;
+        var save = false;
+        outBuffer = IntPtr.Zero;
+        outSize = 0;
+        var flags = CredUiWinGeneric | CredUiWinSecurePrompt;
+        return CredUIPromptForWindowsCredentialsW(
+            ref info,
+            (uint)Math.Max(0, authError),
+            ref authPackage,
+            inBuffer,
+            inSize,
+            out outBuffer,
+            out outSize,
+            ref save,
+            flags);
+    }
+
+    private static IntPtr PackUserName(string userName, out uint packedSize)
+    {
+        packedSize = 0;
+        var flags = CredPackGenericCredentials;
+        CredPackAuthenticationBufferW(flags, userName, "", IntPtr.Zero, ref packedSize);
+        if (packedSize == 0)
+        {
+            flags = 0;
+            CredPackAuthenticationBufferW(flags, userName, "", IntPtr.Zero, ref packedSize);
+        }
+        if (packedSize == 0)
+        {
+            return IntPtr.Zero;
+        }
+        var buffer = Marshal.AllocHGlobal((int)packedSize);
+        if (CredPackAuthenticationBufferW(flags, userName, "", buffer, ref packedSize))
+        {
+            return buffer;
+        }
+        Marshal.FreeHGlobal(buffer);
+        packedSize = 0;
+        return IntPtr.Zero;
+    }
+
+    private static string? UnpackPassword(IntPtr buffer, uint size)
+    {
+        // Windows 不同版本返回的凭据缓冲可能带保护标志或通用标志，依次尝试。
+        foreach (var flags in new[] { 0u, CredPackProtectedCredentials, CredPackGenericCredentials })
+        {
+            const int capacity = 1024;
+            var user = new char[capacity];
+            var domain = new char[capacity];
+            var password = new char[capacity];
+            var userLen = (uint)capacity;
+            var domainLen = (uint)capacity;
+            var passwordLen = (uint)capacity;
             try
             {
-                if (original != IntPtr.Zero)
+                var ok = CredUnPackAuthenticationBufferW(flags, buffer, size,
+                    user, ref userLen, domain, ref domainLen, password, ref passwordLen);
+                if (ok)
                 {
-                    SetThreadDesktop(original);
-                    SwitchDesktop(original);
+                    var length = (int)Math.Min(passwordLen, (uint)capacity);
+                    if (length > 0 && password[length - 1] == '\0')
+                    {
+                        length--;
+                    }
+                    return new string(password, 0, length);
                 }
             }
             finally
             {
-                CloseDesktop(desktop);
+                Array.Clear(user, 0, user.Length);
+                Array.Clear(domain, 0, domain.Length);
+                Array.Clear(password, 0, password.Length);
             }
         }
+        return null;
     }
 
     private static string? ShowNormalPassword(string title, string message, string confirmText)
@@ -118,289 +250,305 @@ internal static class SecurePrompt
         return form.ShowDialog() == DialogResult.OK ? form.Tag as string : null;
     }
 
-    private static int MeasureBodyHeight(string text, Font font, int innerWidth, int maxHeight)
+    private static PromptButton MakeButton(PromptDialogForm form, string text, PromptButtonKind kind,
+        float x, float width, float top, float s)
     {
-        var sample = string.IsNullOrEmpty(text) ? " " : text;
-        var size = TextRenderer.MeasureText(sample, font, new Size(innerWidth, 0),
-            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-        return Math.Clamp(size.Height + 4, 22, maxHeight);
-    }
-
-    private static Form CreateShell(PromptColors c, int width, int height, string text)
-    {
-        return new Form
+        var font = PromptText.CreateFont(13.4f,
+            kind == PromptButtonKind.Primary || kind == PromptButtonKind.Danger
+                ? FontStyle.Regular
+                : FontStyle.Regular, s);
+        return new PromptButton
         {
             Text = text,
-            FormBorderStyle = FormBorderStyle.None,
-            StartPosition = FormStartPosition.CenterScreen,
-            ClientSize = new Size(width, height),
-            BackColor = c.Surface,
-            ShowInTaskbar = false,
-            TopMost = true,
-        };
-    }
-
-    private static Label MakeKicker(string text, Font font, Color color, Point location)
-    {
-        return new Label
-        {
-            Text = text,
-            AutoSize = true,
+            Kind = kind,
+            Colors = form.Colors,
+            UiScale = s,
             Font = font,
-            ForeColor = color,
-            Location = location,
+            Bounds = new Rectangle(
+                (int)Math.Round(x - 3f * s),
+                (int)Math.Round(top - 3f * s),
+                (int)Math.Round(width + 6f * s),
+                (int)Math.Round(46f * s)),
         };
+    }
+
+    private static float ButtonWidth(Graphics mg, string text, Font font, float minWidth, float s)
+        => Math.Max(minWidth * s, PromptText.MeasureWidth(mg, text, font) + 46f * s);
+
+    private static void FinishCommonForm(PromptDialogForm form, PromptTone tone, float s)
+    {
+        WindowChrome.ApplyRounded(form, (int)Math.Round(12f * s),
+            PromptTones.Of(form.Colors, tone).Border);
+        WindowAnimations.FadeInOnShown(form, 170);
+    }
+
+    private static Form BuildStandardDialog(string title, string message, string kicker,
+        string confirmText, PromptTone tone, PromptIconKind icon, bool dangerButton, bool dualButtons)
+    {
+        var c = new PromptColors(HostTheme.IsDark);
+        var s = PromptScale.Get();
+        var mg = PromptText.Measurer;
+        var confirmLabel = string.IsNullOrWhiteSpace(confirmText) ? "继续" : confirmText.Trim();
+        var heading = string.IsNullOrWhiteSpace(title) ? "请确认" : title.Trim();
+        var body = (message ?? string.Empty).Trim();
+
+        var form = new PromptDialogForm(c, tone, s)
+        {
+            KickerText = kicker,
+            HeadingText = heading,
+            BodyText = body,
+            Icon = icon,
+        };
+        var pad = form.Pad;
+        var widthPx = DialogLogicalWidth * s;
+        var bodyWidth = widthPx - pad * 2f;
+        var bodyTop = 132f * s;
+        var lineHeight = 22.5f * s;
+        var lines = PromptText.WrapLines(mg, body, form.BodyFont, bodyWidth);
+        var bodyHeight = lines.Count * lineHeight;
+        var footerY = bodyTop + bodyHeight + 20f * s;
+        var buttonTop = footerY + 16f * s;
+        var heightLogical = (int)Math.Ceiling((buttonTop + 40f * s + 22f * s) / s);
+
+        form.ApplyLogicalSize(DialogLogicalWidth, heightLogical);
+        form.BodyTop = bodyTop;
+        form.BodyLineHeight = lineHeight;
+        form.BodyWidth = form.ClientSize.Width - pad * 2f;
+        form.FooterY = footerY;
+        form.ButtonTop = buttonTop;
+
+        var clientW = form.ClientSize.Width;
+        var primaryW = ButtonWidth(mg, confirmLabel, form.ButtonFont, 108f, s);
+        var primaryX = clientW - pad - primaryW;
+        var confirm = MakeButton(form, confirmLabel, dangerButton ? PromptButtonKind.Danger : PromptButtonKind.Primary,
+            primaryX, primaryW, buttonTop, s);
+        confirm.DialogResult = DialogResult.OK;
+        form.Controls.Add(confirm);
+        form.AcceptButton = confirm;
+        form.KeyHints = new[] { ("Enter", confirmLabel) };
+
+        if (dualButtons)
+        {
+            var cancelW = ButtonWidth(mg, "取消", form.ButtonFont, 88f, s);
+            var cancelX = primaryX - 10f * s - cancelW;
+            var cancel = MakeButton(form, "取消", PromptButtonKind.Secondary, cancelX, cancelW, buttonTop, s);
+            cancel.DialogResult = DialogResult.Cancel;
+            form.Controls.Add(cancel);
+            form.CancelButton = cancel;
+            form.KeyHints = new[] { ("Esc", "取消"), ("Enter", confirmLabel) };
+            form.HintRightLimit = cancelX - 14f * s;
+        }
+        else
+        {
+            form.CancelButton = confirm;
+            form.HintRightLimit = primaryX - 14f * s;
+        }
+
+        form.CloseRequested += () =>
+        {
+            form.DialogResult = dualButtons ? DialogResult.Cancel : DialogResult.OK;
+            form.Close();
+        };
+        form.Shown += (_, _) => confirm.Focus();
+        FinishCommonForm(form, tone, s);
+        return form;
     }
 
     private static Form BuildForm(string title, string message, string confirmText, bool danger)
     {
-        var c = new PromptColors(HostTheme.IsDark);
-        const int width = 580;
-        const int pad = 26;
-        const int cardWidth = width - pad * 2;
-        const int cardInner = cardWidth - 30;
+        return BuildStandardDialog(
+            title,
+            message,
+            danger ? "安全确认 · 请确认操作" : "操作确认 · 请确认",
+            confirmText,
+            danger ? PromptTone.Danger : PromptTone.Accent,
+            danger ? PromptIconKind.Alert : PromptIconKind.ShieldCheck,
+            danger,
+            dualButtons: true);
+    }
 
-        var titleFont = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold);
-        var kickerFont = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
-        var bodyFont = new Font("Microsoft YaHei UI", 10F);
-        var hintFont = new Font("Microsoft YaHei UI", 8.5F);
-        var headingText = string.IsNullOrWhiteSpace(title) ? "请确认" : title.Trim();
-        var bodyText = (message ?? string.Empty).Trim();
-
-        var bodyHeight = MeasureBodyHeight(bodyText, bodyFont, cardInner, 264);
-        var cardHeight = bodyHeight + 26;
-        var footerY = 90 + cardHeight + 18;
-        var height = Math.Max(footerY + 38 + 20, 238);
-        footerY = height - 58;
-
-        var form = CreateShell(c, width, height, "DreamAV 安全确认");
-        var accent = new PromptAccentBar
-        {
-            StartColor = danger ? c.DangerSolid : c.AccentSolid,
-            EndColor = danger ? Color.FromArgb(249, 115, 22) : Color.FromArgb(124, 140, 248),
-        };
-        var badge = new PromptBadge
-        {
-            Bounds = new Rectangle(pad, 26, 46, 46),
-            BackColor = c.Surface,
-            FillColor = danger ? c.DangerSoft : c.AccentSoft,
-            GlyphColor = danger ? c.Danger : c.Accent,
-            Glyph = danger ? IconWarning : IconLock,
-        };
-        var kicker = MakeKicker(danger ? "安全确认 · 需要你确认" : "操作确认", kickerFont,
-            danger ? c.Danger : c.Accent, new Point(88, 25));
-        var heading = new Label
-        {
-            Text = headingText,
-            Bounds = new Rectangle(86, 43, width - 86 - 22, 30),
-            Font = titleFont,
-            ForeColor = c.Ink,
-            AutoEllipsis = true,
-            UseMnemonic = false,
-        };
-        var card = new PromptCard
-        {
-            Bounds = new Rectangle(pad, 90, cardWidth, cardHeight),
-            BackColor = c.Surface,
-            FillColor = c.Subtle,
-            BorderColor = c.LineSoft,
-            Radius = 12,
-        };
-        var bodyLabel = new Label
-        {
-            Text = bodyText,
-            Bounds = new Rectangle(15, 13, cardInner, bodyHeight),
-            Font = bodyFont,
-            ForeColor = c.Ink2,
-            BackColor = c.Subtle,
-            UseMnemonic = false,
-        };
-        card.Controls.Add(bodyLabel);
-
-        var hint = new Label
-        {
-            Text = "Enter 确认 · Esc 取消",
-            AutoSize = true,
-            Font = hintFont,
-            ForeColor = c.Ink3,
-            Location = new Point(pad, footerY + 11),
-        };
-        var cancel = new PromptButton
-        {
-            Text = "取消",
-            DialogResult = DialogResult.Cancel,
-            Colors = c,
-            Kind = PromptButtonKind.Secondary,
-            Bounds = new Rectangle(width - pad - 112 - 8 - 92, footerY, 92, 38),
-        };
-        var confirm = new PromptButton
-        {
-            Text = string.IsNullOrWhiteSpace(confirmText) ? "继续" : confirmText,
-            DialogResult = DialogResult.OK,
-            Colors = c,
-            Kind = danger ? PromptButtonKind.Danger : PromptButtonKind.Primary,
-            Bounds = new Rectangle(width - pad - 112, footerY, 112, 38),
-        };
-
-        form.Controls.Add(accent);
-        form.Controls.Add(badge);
-        form.Controls.Add(kicker);
-        form.Controls.Add(heading);
-        form.Controls.Add(card);
-        form.Controls.Add(hint);
-        form.Controls.Add(cancel);
-        form.Controls.Add(confirm);
-        form.AcceptButton = confirm;
-        form.CancelButton = cancel;
-        form.Shown += (_, _) => confirm.Focus();
-        WindowChrome.EnableDrag(form, form);
-        WindowChrome.EnableDrag(badge, form);
-        WindowChrome.EnableDrag(heading, form);
-        WindowAnimations.FadeInOnShown(form, 180);
-        WindowChrome.ApplyRounded(form, 16,
-            c.Dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(203, 213, 225));
-        return form;
+    private static Form BuildMessageForm(string title, string message, bool warning)
+    {
+        return BuildStandardDialog(
+            title,
+            message,
+            warning ? "DreamAV · 安全提醒" : "DreamAV · 提示",
+            "知道了",
+            warning ? PromptTone.Warning : PromptTone.Info,
+            warning ? PromptIconKind.Alert : PromptIconKind.Info,
+            dangerButton: false,
+            dualButtons: false);
     }
 
     private static Form BuildPasswordForm(string title, string message, string confirmText)
     {
         var c = new PromptColors(HostTheme.IsDark);
-        const int width = 580;
-        const int pad = 26;
-        const int cardWidth = width - pad * 2;
-        const int cardInner = cardWidth - 30;
+        var s = PromptScale.Get();
+        var mg = PromptText.Measurer;
+        var heading = string.IsNullOrWhiteSpace(title) ? "需要验证" : title.Trim();
+        var body = (message ?? string.Empty).Trim();
+        var confirmLabel = string.IsNullOrWhiteSpace(confirmText) ? "验证" : confirmText.Trim();
 
-        var titleFont = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold);
-        var kickerFont = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
-        var bodyFont = new Font("Microsoft YaHei UI", 10F);
-        var hintFont = new Font("Microsoft YaHei UI", 8.5F);
-        var headingText = string.IsNullOrWhiteSpace(title) ? "需要验证" : title.Trim();
-        var bodyText = (message ?? string.Empty).Trim();
+        var tone = PromptTone.Accent;
+        var form = new PromptDialogForm(c, tone, s)
+        {
+            KickerText = "访问保护 · 身份验证",
+            HeadingText = heading,
+            BodyText = body,
+            Icon = PromptIconKind.Lock,
+        };
+        var pad = form.Pad;
+        var widthPx = DialogLogicalWidth * s;
+        var bodyWidth = widthPx - pad * 2f;
+        var bodyTop = 132f * s;
+        var lineHeight = 22.5f * s;
+        var lines = PromptText.WrapLines(mg, body, form.BodyFont, bodyWidth);
+        var bodyHeight = lines.Count * lineHeight;
+        var fieldTop = bodyTop + bodyHeight + 16f * s;
+        var fieldHeight = 52f * s;
+        var fieldRect = new RectangleF(pad, fieldTop, widthPx - pad * 2f, fieldHeight);
+        var hintTop = fieldRect.Bottom + 11f * s;
+        var footerY = hintTop + 16f * s + 22f * s;
+        var buttonTop = footerY + 16f * s;
+        var heightLogical = (int)Math.Ceiling((buttonTop + 40f * s + 22f * s) / s);
 
-        var bodyHeight = MeasureBodyHeight(bodyText, bodyFont, cardInner, 180);
-        var cardHeight = bodyHeight + 26;
-        var shellY = 90 + cardHeight + 16;
-        const int shellHeight = 48;
-        var metaY = shellY + shellHeight + 9;
-        var footerY = Math.Max(metaY + 30, 0);
-        var height = footerY + 38 + 20;
+        form.ApplyLogicalSize(DialogLogicalWidth, heightLogical);
+        form.BodyTop = bodyTop;
+        form.BodyLineHeight = lineHeight;
+        form.BodyWidth = form.ClientSize.Width - pad * 2f;
+        form.FooterY = footerY;
+        form.ButtonTop = buttonTop;
 
-        var form = CreateShell(c, width, height, "DreamAV 访问验证");
-        var accent = new PromptAccentBar
+        var fieldFocused = false;
+        var capsOn = false;
+        var lineFont = PromptText.CreateFont(15.2f, FontStyle.Regular, s);
+        void InvalidateFieldArea()
         {
-            StartColor = c.AccentSolid,
-            EndColor = Color.FromArgb(124, 140, 248),
-        };
-        var badge = new PromptBadge
-        {
-            Bounds = new Rectangle(pad, 26, 46, 46),
-            BackColor = c.Surface,
-            FillColor = c.AccentSoft,
-            GlyphColor = c.Accent,
-            Glyph = IconLock,
-        };
-        var kickerText = MakeKicker("访问保护 · 需要验证", kickerFont, c.Accent, new Point(88, 25));
-        var heading = new Label
-        {
-            Text = headingText,
-            Bounds = new Rectangle(86, 43, width - 86 - 22, 30),
-            Font = titleFont,
-            ForeColor = c.Ink,
-            AutoEllipsis = true,
-            UseMnemonic = false,
-        };
-        var card = new PromptCard
-        {
-            Bounds = new Rectangle(pad, 90, cardWidth, cardHeight),
-            BackColor = c.Surface,
-            FillColor = c.Subtle,
-            BorderColor = c.LineSoft,
-            Radius = 12,
-        };
-        var body = new Label
-        {
-            Text = bodyText,
-            Bounds = new Rectangle(15, 13, cardInner, bodyHeight),
-            Font = bodyFont,
-            ForeColor = c.Ink2,
-            BackColor = c.Subtle,
-            UseMnemonic = false,
-        };
-        card.Controls.Add(body);
+            form.Invalidate(Rectangle.Round(new RectangleF(fieldRect.X - 8f * s, fieldRect.Y - 8f * s,
+                fieldRect.Width + 16f * s, fieldRect.Height + 16f * s + 24f * s)));
+        }
 
-        var shell = new PromptCard
+        TextBox? inputRef = null;
+        form.PaintBodyExtra = g =>
         {
-            Bounds = new Rectangle(pad, shellY, cardWidth, shellHeight),
-            BackColor = c.Surface,
-            FillColor = c.Subtle,
-            BorderColor = c.Line,
-            Radius = 10,
-            BorderWidth = 1.4f,
+            var radius = 13f * s;
+            if (fieldFocused)
+            {
+                var halo = RectangleF.Inflate(fieldRect, 3.5f * s, 3.5f * s);
+                PromptDraw.FillRounded(g, halo, radius + 3.5f * s,
+                    PromptDraw.Alpha(c.Accent, c.Dark ? 50 : 26));
+                PromptDraw.FillRounded(g, fieldRect, radius, c.Subtle);
+                PromptDraw.StrokeRounded(g, fieldRect, radius, c.Accent, 1.7f * s);
+            }
+            else
+            {
+                PromptDraw.FillRounded(g, fieldRect, radius, c.Subtle);
+                PromptDraw.StrokeRounded(g, fieldRect, radius, c.Line, 1.2f * s);
+            }
+            var centerY = fieldRect.Y + fieldRect.Height / 2f;
+            PromptIcons.Draw(g, PromptIconKind.Lock,
+                new RectangleF(fieldRect.X + 16f * s, centerY - 9.5f * s, 19f * s, 19f * s),
+                fieldFocused ? c.Accent : c.Ink3, 1.8f * s);
+            string hint;
+            var hintColor = c.Ink3;
+            if (capsOn)
+            {
+                hint = "大写锁定已开启 · 验证通过后继续";
+                hintColor = c.Warning;
+            }
+            else if (inputRef is null || inputRef.TextLength == 0)
+            {
+                hint = "输入 DreamAV 访问密码后按 Enter；右侧可切换显示。";
+            }
+            else
+            {
+                hint = "验证通过后继续；取消不会退出。";
+            }
+            PromptText.DrawString(g, hint, form.SmallFont, hintColor,
+                new RectangleF(pad + 2f * s, hintTop, fieldRect.Width - 4f * s, 16f * s),
+                StringAlignment.Near, StringAlignment.Center);
         };
+
+        var clientW = form.ClientSize.Width;
+        var primaryW = ButtonWidth(mg, confirmLabel, form.ButtonFont, 108f, s);
+        var primaryX = clientW - pad - primaryW;
+        var cancelW = ButtonWidth(mg, "取消", form.ButtonFont, 88f, s);
+        var cancelX = primaryX - 10f * s - cancelW;
+        form.HintRightLimit = cancelX - 14f * s;
+
+        var cancel = MakeButton(form, "取消", PromptButtonKind.Secondary, cancelX, cancelW, buttonTop, s);
+        cancel.DialogResult = DialogResult.Cancel;
+        var confirm = MakeButton(form, confirmLabel, PromptButtonKind.Primary, primaryX, primaryW, buttonTop, s);
+        confirm.Enabled = false;
+
         var input = new TextBox
         {
             UseSystemPasswordChar = true,
             BorderStyle = BorderStyle.None,
             BackColor = c.Subtle,
             ForeColor = c.Ink,
-            Font = new Font("Microsoft YaHei UI", 11.5F),
-            Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top,
+            Font = lineFont,
+            ShortcutsEnabled = true,
+            AccessibleName = "DreamAV 访问密码",
+            TabIndex = 0,
         };
+        inputRef = input;
         var inputHeight = input.PreferredHeight;
-        input.Bounds = new Rectangle(15, (shellHeight - inputHeight) / 2, cardWidth - 30, inputHeight);
+        var inputX = (int)Math.Round(fieldRect.X + 46f * s);
+        var inputW = Math.Max(40, (int)Math.Round(fieldRect.Width - 46f * s - 90f * s));
+        var inputY = (int)Math.Round(fieldRect.Y + (fieldRect.Height - inputHeight) / 2f);
+        input.Bounds = new Rectangle(inputX, inputY, inputW, inputHeight);
+
+        var reveal = new PromptLink
+        {
+            Colors = c,
+            UiScale = s,
+            Font = PromptText.CreateFont(11.8f, FontStyle.Regular, s),
+            BackColor = c.Subtle,
+            Text = "显示",
+            Bounds = new Rectangle(
+                (int)Math.Round(fieldRect.Right - 6f * s - 78f * s),
+                (int)Math.Round(fieldRect.Y + (fieldRect.Height - 30f * s) / 2f),
+                (int)Math.Round(76f * s),
+                (int)Math.Round(30f * s)),
+            TabIndex = 1,
+        };
+
+        void UpdateCaps()
+        {
+            var on = Control.IsKeyLocked(Keys.CapsLock);
+            if (on == capsOn)
+            {
+                return;
+            }
+            capsOn = on;
+            InvalidateFieldArea();
+        }
+
         input.GotFocus += (_, _) =>
         {
-            shell.BorderColor = c.Accent;
+            fieldFocused = true;
+            InvalidateFieldArea();
         };
         input.LostFocus += (_, _) =>
         {
-            shell.BorderColor = c.Line;
+            fieldFocused = false;
+            InvalidateFieldArea();
         };
-        shell.Controls.Add(input);
-
-        var hint = new Label
+        input.KeyDown += (_, _) => UpdateCaps();
+        input.KeyUp += (_, _) => UpdateCaps();
+        input.TextChanged += (_, _) =>
         {
-            Text = "验证通过后继续；取消不会退出。",
-            AutoSize = true,
-            Font = hintFont,
-            ForeColor = c.Ink3,
-            Location = new Point(pad, metaY + 2),
+            confirm.Enabled = input.TextLength > 0;
+            InvalidateFieldArea();
         };
-        var toggle = new LinkLabel
-        {
-            Text = "显示密码",
-            AutoSize = true,
-            Font = hintFont,
-            LinkColor = c.Accent,
-            ActiveLinkColor = c.AccentHover,
-            VisitedLinkColor = c.Accent,
-            LinkBehavior = LinkBehavior.HoverUnderline,
-            BackColor = c.Surface,
-        };
-        toggle.Location = new Point(width - pad - toggle.PreferredWidth, metaY);
-        toggle.LinkClicked += (_, _) =>
+        reveal.Click += (_, _) =>
         {
             input.UseSystemPasswordChar = !input.UseSystemPasswordChar;
-            toggle.Text = input.UseSystemPasswordChar ? "显示密码" : "隐藏密码";
-            toggle.Location = new Point(width - pad - toggle.PreferredWidth, metaY);
+            reveal.Text = input.UseSystemPasswordChar ? "显示" : "隐藏";
+            reveal.Crossed = !input.UseSystemPasswordChar;
+            reveal.Invalidate();
             input.Focus();
-        };
-
-        var cancel = new PromptButton
-        {
-            Text = "取消",
-            DialogResult = DialogResult.Cancel,
-            Colors = c,
-            Kind = PromptButtonKind.Secondary,
-            Bounds = new Rectangle(width - pad - 112 - 8 - 92, footerY, 92, 38),
-        };
-        var confirm = new PromptButton
-        {
-            Text = string.IsNullOrWhiteSpace(confirmText) ? "验证" : confirmText,
-            Colors = c,
-            Kind = PromptButtonKind.Primary,
-            Bounds = new Rectangle(width - pad - 112, footerY, 112, 38),
-            Enabled = false,
         };
         confirm.Click += (_, _) =>
         {
@@ -412,159 +560,23 @@ internal static class SecurePrompt
             form.DialogResult = DialogResult.OK;
             form.Close();
         };
-        input.TextChanged += (_, _) => confirm.Enabled = input.TextLength > 0;
 
-        form.Controls.Add(accent);
-        form.Controls.Add(badge);
-        form.Controls.Add(kickerText);
-        form.Controls.Add(heading);
-        form.Controls.Add(card);
-        form.Controls.Add(shell);
-        form.Controls.Add(hint);
-        form.Controls.Add(toggle);
+        form.Controls.Add(input);
+        form.Controls.Add(reveal);
         form.Controls.Add(cancel);
         form.Controls.Add(confirm);
         form.AcceptButton = confirm;
         form.CancelButton = cancel;
+        form.KeyHints = new[] { ("Esc", "取消"), ("Enter", confirmLabel) };
+        form.CloseRequested += () =>
+        {
+            form.DialogResult = DialogResult.Cancel;
+            form.Close();
+        };
         form.Shown += (_, _) => input.Focus();
-        WindowChrome.EnableDrag(form, form);
-        WindowChrome.EnableDrag(badge, form);
-        WindowChrome.EnableDrag(heading, form);
-        WindowAnimations.FadeInOnShown(form, 180);
-        WindowChrome.ApplyRounded(form, 16,
-            c.Dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(203, 213, 225));
+        form.Activated += (_, _) => UpdateCaps();
+        FinishCommonForm(form, tone, s);
         return form;
-    }
-
-    private static Form BuildMessageForm(string title, string message, bool warning)
-    {
-        var c = new PromptColors(HostTheme.IsDark);
-        const int width = 560;
-        const int pad = 26;
-        const int cardWidth = width - pad * 2;
-        const int cardInner = cardWidth - 30;
-
-        var titleFont = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold);
-        var kickerFont = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold);
-        var bodyFont = new Font("Microsoft YaHei UI", 10F);
-        var headingText = string.IsNullOrWhiteSpace(title) ? "DreamAV" : title.Trim();
-        var bodyText = (message ?? string.Empty).Trim();
-
-        var bodyHeight = MeasureBodyHeight(bodyText, bodyFont, cardInner, 260);
-        var cardHeight = bodyHeight + 26;
-        var footerY = 90 + cardHeight + 18;
-        var height = footerY + 38 + 20;
-
-        var form = CreateShell(c, width, height, "DreamAV");
-        var accent = new PromptAccentBar
-        {
-            StartColor = warning ? c.WarningSolid : c.AccentSolid,
-            EndColor = warning ? Color.FromArgb(249, 115, 22) : Color.FromArgb(124, 140, 248),
-        };
-        var badge = new PromptBadge
-        {
-            Bounds = new Rectangle(pad, 26, 46, 46),
-            BackColor = c.Surface,
-            FillColor = warning ? c.WarningSoft : c.AccentSoft,
-            GlyphColor = warning ? c.Warning : c.Accent,
-            Glyph = warning ? IconWarning : IconInfo,
-        };
-        var kicker = MakeKicker(warning ? "DreamAV · 提醒" : "DreamAV · 提示", kickerFont,
-            warning ? c.Warning : c.Accent, new Point(88, 25));
-        var heading = new Label
-        {
-            Text = headingText,
-            Bounds = new Rectangle(86, 43, width - 86 - 22, 30),
-            Font = titleFont,
-            ForeColor = c.Ink,
-            AutoEllipsis = true,
-            UseMnemonic = false,
-        };
-        var card = new PromptCard
-        {
-            Bounds = new Rectangle(pad, 90, cardWidth, cardHeight),
-            BackColor = c.Surface,
-            FillColor = c.Subtle,
-            BorderColor = c.LineSoft,
-            Radius = 12,
-        };
-        var bodyLabel = new Label
-        {
-            Text = bodyText,
-            Bounds = new Rectangle(15, 13, cardInner, bodyHeight),
-            Font = bodyFont,
-            ForeColor = c.Ink2,
-            BackColor = c.Subtle,
-            UseMnemonic = false,
-        };
-        card.Controls.Add(bodyLabel);
-        var ok = new PromptButton
-        {
-            Text = "知道了",
-            DialogResult = DialogResult.OK,
-            Colors = c,
-            Kind = PromptButtonKind.Primary,
-            Bounds = new Rectangle(width - pad - 112, footerY, 112, 38),
-        };
-
-        form.Controls.Add(accent);
-        form.Controls.Add(badge);
-        form.Controls.Add(kicker);
-        form.Controls.Add(heading);
-        form.Controls.Add(card);
-        form.Controls.Add(ok);
-        form.AcceptButton = ok;
-        form.CancelButton = ok;
-        form.Shown += (_, _) => ok.Focus();
-        WindowChrome.EnableDrag(form, form);
-        WindowChrome.EnableDrag(badge, form);
-        WindowChrome.EnableDrag(heading, form);
-        WindowAnimations.FadeInOnShown(form, 180);
-        WindowChrome.ApplyRounded(form, 16,
-            c.Dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(203, 213, 225));
-        return form;
-    }
-
-    private static bool ShowOnSecureDesktop(string title, string message,
-                                            string confirmText, bool danger)
-    {
-        var desktopName = "DreamAV-Secure-" + Guid.NewGuid().ToString("N");
-        var desktop = CreateDesktopW(desktopName, IntPtr.Zero, IntPtr.Zero, 0,
-                                     GenericAll, IntPtr.Zero);
-        if (desktop == IntPtr.Zero)
-        {
-            return ShowNormal(title, message, confirmText, danger);
-        }
-
-        var original = GetThreadDesktop(GetCurrentThreadId());
-        try
-        {
-            if (!SetThreadDesktop(desktop) || !SwitchDesktop(desktop))
-            {
-                return ShowNormal(title, message, confirmText, danger);
-            }
-            using var form = BuildForm(title, message, confirmText, danger);
-            return form.ShowDialog() == DialogResult.OK;
-        }
-        catch
-        {
-            return ShowNormal(title, message, confirmText, danger);
-        }
-        finally
-        {
-            try
-            {
-                if (original != IntPtr.Zero)
-                {
-                    SetThreadDesktop(original);
-                    SwitchDesktop(original);
-                }
-            }
-            finally
-            {
-                CloseDesktop(desktop);
-            }
-        }
     }
 
     private static bool ShowNormal(string title, string message, string confirmText, bool danger)
@@ -574,23 +586,48 @@ internal static class SecurePrompt
         return form.ShowDialog() == DialogResult.OK;
     }
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateDesktopW(string lpszDesktop, IntPtr lpszDevice,
-                                                IntPtr pDevmode, int dwFlags,
-                                                uint dwDesiredAccess, IntPtr lpsa);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CredUiInfo
+    {
+        public int cbSize;
+        public IntPtr hwndParent;
+        public string pszMessageText;
+        public string pszCaptionText;
+        public IntPtr hbmBanner;
+    }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool CloseDesktop(IntPtr hDesktop);
+    [DllImport("credui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint CredUIPromptForWindowsCredentialsW(
+        ref CredUiInfo pUiInfo,
+        uint dwAuthError,
+        ref uint pulAuthPackage,
+        IntPtr pvInAuthBuffer,
+        uint ulInAuthBufferSize,
+        out IntPtr ppvOutAuthBuffer,
+        out uint pulOutAuthBufferSize,
+        ref bool pfSave,
+        uint dwFlags);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SwitchDesktop(IntPtr hDesktop);
+    [DllImport("credui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredPackAuthenticationBufferW(
+        uint dwFlags,
+        string pszUserName,
+        string pszPassword,
+        IntPtr pPackedCredentials,
+        ref uint pcbPackedCredentials);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetThreadDesktop(IntPtr hDesktop);
+    [DllImport("credui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredUnPackAuthenticationBufferW(
+        uint dwFlags,
+        IntPtr pAuthBuffer,
+        uint cbAuthBuffer,
+        [Out] char[] pszUserName,
+        ref uint pcchMaxUserName,
+        [Out] char[] pszDomainName,
+        ref uint pcchMaxDomainName,
+        [Out] char[] pszPassword,
+        ref uint pcchMaxPassword);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetThreadDesktop(int dwThreadId);
-
-    [DllImport("kernel32.dll")]
-    private static extern int GetCurrentThreadId();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern void CredFree(IntPtr buffer);
 }
