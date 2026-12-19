@@ -96,6 +96,7 @@ class WfpEventTracker:
     def format_audit(event: dict[str, Any], occurrences: int = 1) -> dict[str, Any]:
         direction = str(event.get("direction") or "outbound")
         policy = bool(event.get("rule_network_policy"))
+        lease = bool(event.get("rule_lease") or (int(event.get("rule_flags") or 0) & 0x40))
         if not policy:
             verdict = "high"
         elif direction == "outbound":
@@ -115,18 +116,23 @@ class WfpEventTracker:
         remote = f"{event.get('remote_address') or '*'}:{event.get('remote_port') or 0}"
         direction_text = _DIRECTION_TEXT.get(direction, direction)
         pid = int(event.get("process_id") or 0)
-        detail = f"DreamAVWfp 内核阻断{direction_text} {protocol} {local} → {remote}"
+        rule_id = int(event.get("rule_id") or 0)
+        if lease:
+            detail = f"DreamAVWfp 隔离租约阻断{direction_text} {protocol} {local} → {remote}"
+        else:
+            detail = f"DreamAVWfp 内核阻断{direction_text} {protocol} {local} → {remote}"
         if pid:
             detail += f"（PID {pid}）"
-        detail += f" 规则 #{int(event.get('rule_id') or 0)}"
+        detail += f" 租约 #{rule_id}" if lease else f" 规则 #{rule_id}"
         if occurrences > 1:
             detail += f"（{occurrences} 次）"
-        rule_id = int(event.get("rule_id") or 0)
         extra = {
             "rule": f"wfp.rule.{rule_id}",
             "rule_id": rule_id,
             "rule_flags": int(event.get("rule_flags") or 0),
             "network_policy": policy,
+            "containment_lease": lease,
+            "lease_id": rule_id if lease else 0,
             "match_all": bool(event.get("rule_match_all")),
             "direction": direction,
             "protocol": protocol,
@@ -148,7 +154,10 @@ class WfpEventTracker:
             "remote": str(event.get("remote_address") or ""),
             "detail": detail,
             "severity": verdict,
+            "source": "wfp_lease" if lease else "wfp_rule",
         }
+        if lease:
+            signal_payload["lease_id"] = rule_id
         return {
             "kind": "network",
             "action": "wfp_blocked",

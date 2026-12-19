@@ -6,14 +6,16 @@ from dreamav.guard.wfp_events import WfpEventTracker
 def _event(sequence: int = 1, *, rule_id: int = 42, direction: str = "outbound",
            process_id: int = 100, remote: str = "203.0.113.9",
            remote_port: int = 443, policy: bool = False,
-           app_id: str = r"C:\Temp\bad.exe", rule_flags: int = 0) -> dict:
+           app_id: str = r"C:\Temp\bad.exe", rule_flags: int = 0,
+           lease: bool = False) -> dict:
     return {
         "sequence": sequence, "rule_id": rule_id, "direction": direction,
         "action": "BLOCK", "family": 4, "protocol": "TCP",
         "local_address": "127.0.0.1", "local_port": 50000,
         "remote_address": remote, "remote_port": remote_port,
         "process_id": process_id, "app_id": app_id,
-        "rule_flags": rule_flags, "rule_network_policy": policy,
+        "rule_flags": rule_flags | (0x40 if lease else 0), "rule_network_policy": policy,
+        "rule_lease": lease,
         "rule_match_all": policy, "rule_prefixed": False,
     }
 
@@ -117,6 +119,21 @@ def test_format_audit_maps_policy_verdicts_and_scenario_signals() -> None:
     policy_out = WfpEventTracker.format_audit(_event(10, policy=True))
     assert policy_out["verdict"] == "suspicious"
     assert policy_out["signal"] == "network.wfp_policy_outbound_blocked"
+
+
+def test_format_audit_marks_kernel_containment_lease_blocks() -> None:
+    lease = WfpEventTracker.format_audit(
+        _event(12, rule_id=0x4E450001, lease=True, remote="198.51.100.8"), 1)
+    assert lease["verdict"] == "high"
+    assert lease["signal"] == "network.wfp_outbound_blocked"
+    assert lease["extra"]["containment_lease"] is True
+    assert lease["extra"]["lease_id"] == 0x4E450001
+    assert "隔离租约" in lease["detail"] and f"#{0x4E450001}" in lease["detail"]
+    assert lease["signal_payload"]["source"] == "wfp_lease"
+    assert lease["signal_payload"]["lease_id"] == 0x4E450001
+    normal = WfpEventTracker.format_audit(_event(13, rule_id=77))
+    assert normal["extra"]["containment_lease"] is False
+    assert normal["signal_payload"]["source"] == "wfp_rule"
 
 
 def test_guard_record_wfp_event_emits_audit_and_scenario_signal() -> None:

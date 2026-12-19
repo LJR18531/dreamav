@@ -1,0 +1,57 @@
+# 360 / 火绒主动防御驱动只读观察与 DreamAV 原创隔离租约（2026-12-19）
+
+## 1. 调研边界
+
+- 仅在本机对已安装的 360 安全卫士与火绒安全软件做**只读静态观察**：PE 版本信息、导入表、可见设备/符号字符串、服务注册状态。
+- **不反编译复制第三方代码，不提取或导入第三方规则表达式/私有规则库，不嵌入任何第三方二进制，不尝试绕过或关闭其自保护。**
+- 本文件只记录架构层面的借鉴与 DreamAV 的原创落点；没有复制 360/火绒的实现。
+
+## 2. 360 主动防御组件观察
+
+运行状态：`ZhuDongFangYu` 为 Auto 启动的常驻服务，进程名为 `zhudongfangyu.exe`。
+
+| 组件 | 只读观察到的特征 | 架构层面借鉴 |
+| --- | --- | --- |
+| `ZhuDongFangYu.exe` | 导入服务控制（`StartServiceCtrlDispatcherW`、`ChangeServiceConfig2W`）、RPC 服务端（`RpcServerUseProtseqEpW`/`RpcServerListen`）、令牌/SID/ACL 操作、进程/线程操作、`DeviceIoControl`；导出含 `StartHook`/`StopHook`/`RemoveAllProtectedFile` | 用户态常驻服务负责策略协调、自我保护与 RPC 编排；事件/拦截下沉到内核驱动 |
+| `360FsFlt.sys` | `FltRegisterFilter`/`FltCreateCommunicationPort`、进程通知、文件/注册表相关导入；字符串出现 `\Device\360SelfProtection`、`\Device\qutmipc`、`\Device\360Hvm` | 文件过滤用通信端口与用户态协作；自保护有独立设备/通道边界 |
+| `qutmdrv*.sys` / `dsark*.sys` | 文件过滤/映像加载/注册表回调（`Flt*`、`PsSetLoadImageNotifyRoutine`、`CmRegisterCallback`、`IoCreateDevice`、`\DosDevices\qutmdrv`、`\DosDevices\DsArk`） | 按拦截域拆成多个驱动与设备，控制面与事件面分开 |
+| `BAPIDRV*.sys` | 字符串可见 `\Device\BypassFS`、`\Device\BypassReg`、`\Device\BAPI` 等旁路路径与 `IoCreateFile`/注册表导入 | **不借鉴旁路设备**：DreamAV 不新增任何免检文件/注册表旁路通道，避免形成可被滥用的后门面 |
+
+## 3. 火绒主动防御组件观察
+
+| 组件 | 只读观察到的特征 | 架构层面借鉴 |
+| --- | --- | --- |
+| `sysdiag.sys` | `Flt*` 微过滤、`ObRegisterCallbacks`、`CmRegisterCallbackEx`、多个设备 `\Device\HR::Base` / `HR::ActMon` / `HR::DTrampo` / `HR::DevMon` / `SysDiag::IOKit`；配置可见 `ProtectDirs` / `ProtectKeys` / `ProtectProcs` | 文件/注册表/进程对象回调协同；声明式自保护清单；按功能拆分设备通道 |
+| `hrwfpdrv.sys` | 导入 `fwpkclnt.sys`、`FwpsStreamInjectAsync0`、`FwpsApplyModifiedLayerData0`、`FwpsFlowAssociateContext0` 等，设备 `\Device\HrWfpFlt` | WFP 可以做到流层上下文与策略协同；DreamAV 当前聚焦 ALE 连接授权层，不盲目增加注入/重定向复杂度 |
+| `hrfwdrv.sys` / `hrndis6.sys` / `hrdevmon.sys` / `hrelam.sys` | 分别可见 TDI 旧式过滤、NDIS 轻量过滤、设备监控、ELAM 类驱动 | 网络/设备/启动分层监控思路；DreamAV 不复制旧式 TDI/NDIS 路线，ELAM 受微软证书约束 |
+
+## 4. 借鉴与原创的边界
+
+借鉴的是**架构原则**：R0 执行、R3 编排；控制设备最小权限；声明式自保护；多域事件联动；拦截点前移。
+
+DreamAV 的原创落点不是复制上述任何驱动或规则，而是针对“商业驱动规则表由用户态维护、进程隔离规则长期驻留”的痛点，在自研 `DreamAVWfp` 中引入**内核托管瞬时隔离租约（Kernel Containment Lease）**：
+
+| 维度 | 传统静态规则表模式（360/火绒常见形态） | DreamAV 原创内核隔离租约（1.3.0） |
+| --- | --- | --- |
+| 生命周期归属 | 规则驻留内核，撤销/过期通常依赖用户态服务 | 租约由内核直接持有并管理生命周期 |
+| 进程退出/PID 复用 | PID 条件规则不会随目标退出自动消失，PID 复用可能误封新进程 | `PsSetCreateProcessNotifyRoutine` 在进程退出时自动撤销同 PID 租约 |
+| 临时隔离 | 需用户态定时清理，服务崩溃可能留下永久规则 | 可选 TTL（1..86400 秒）在内核惰性到期；到期自动失效，不依赖定时线程/用户态存活 |
+| 优先级 | 依赖规则优先级/分表约定 | 租约匹配先于整个静态规则表，网络控制 PERMIT/默认拒绝不能覆盖 |
+| 可观测性 | 规则命中与手动操作混在一起 | 专用租约 ID 段 `0x4E450000..` + 事件 `RULE_FLAG_LEASE`，Guard 审计区分 `containment_lease` |
+| 旧驱动语义 | 无法降级验证 | `ttl_seconds>0` 在旧驱动上 fail-closed 返回 unsupported，不会静默装成永久规则 |
+| 旁路设备 | 360 `BAPIDRV` 存在旁路设备字符串 | DreamAV 不新增任何旁路设备，所有控制仍走受限设备 `\\.\Global\DreamAVWfp`（SDDL 限定 SYSTEM/Administrators） |
+
+### 租约设计摘要
+
+- 上限 32 条，非分页池静态槽位；租约段 ID 与网络控制保留段、合作方保留段互不重叠。
+- 支持 PID、程序 AppId 或两者组合；方向 `outbound` / `inbound` / `both`；`ttl_seconds=0` 明确表示仅显式释放。
+- IOCTL：`CONTAIN_LEASE`、`GET_LEASES`、`RELEASE_LEASE`、`RENEW_LEASE`；能力位 `CAP_LEASES (8)`。
+- 命中事件携带租约 ID 与 `RULE_FLAG_LEASE`；Guard `WfpEventTracker.format_audit` 输出 `containment_lease=true`、`lease_id`、`source=wfp_lease`，并继续走 `network.wfp_outbound_blocked` / `network.wfp_inbound_blocked` 场景链路。
+- 用户态 `wfp_backend.contain_process(..., ttl_seconds=...)` 在 1.3.0+ 使用租约，返回 `mode="lease"` 与 `keys=["lease:<id>"]`；旧驱动无租约能力时只有 `ttl_seconds=0` 才回退静态规则。
+
+## 5. 验证与限制
+
+- WDK 10.0.26100.0 Release + MSVC `/analyze` 构建通过，`Driver.c` 无新增源码级诊断；InfVerif/Inf2Cat 通过。
+- 单元测试覆盖租约结构布局、IOCTL 编码、列表/续约/释放/解锁、旧驱动 TTL 拒绝、事件解码与 Guard 审计标记。
+- 尚未在真实内核加载 1.3.0 驱动做进程退出/TTL 回收实机验证；构建产物为未签名测试构建，正式分发仍需适用签名与隔离 VM 验证。
+- 只读分析观察不代表对 360/火绒内部实现的完整还原，也不构成对其代码或规则的复用授权。

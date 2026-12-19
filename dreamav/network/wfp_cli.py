@@ -115,12 +115,19 @@ def register(parser: argparse.ArgumentParser) -> None:
     events.add_argument("--after", type=int, default=0)
     events.add_argument("--max-count", type=int, default=0)
     commands.add_parser("clear-events", help="Clear DreamAVWfp block-event ring.")
-    contain = commands.add_parser("contain", help="Immediately contain a process network via WFP.")
+    contain = commands.add_parser("contain", help="Immediately contain a process network via WFP lease.")
     contain.add_argument("--pid", type=int, default=0)
     contain.add_argument("--program", default="")
     contain.add_argument("--direction", choices=("both", "outbound", "inbound"), default="both")
     contain.add_argument("--name", default="")
     contain.add_argument("--priority", type=int, default=0x7FFFFFFF)
+    contain.add_argument("--ttl", type=int, default=0, help="Lease TTL seconds (0 = until release/process exit).")
+    commands.add_parser("leases", help="List active kernel-managed containment leases.")
+    release = commands.add_parser("release-lease", help="Release a kernel-managed containment lease.")
+    release.add_argument("--id", type=int, required=True)
+    renew = commands.add_parser("renew-lease", help="Renew a kernel-managed containment lease.")
+    renew.add_argument("--id", type=int, required=True)
+    renew.add_argument("--ttl", type=int, required=True)
     parser.set_defaults(func=run)
 
 
@@ -141,7 +148,19 @@ def run(args: argparse.Namespace) -> int:
             return 0 if result.get("ok") else 1
         if command == "contain":
             result = wfp_backend.contain_process(
-                args.pid, args.program, args.direction, args.name, args.priority)
+                args.pid, args.program, args.direction, args.name, args.priority, args.ttl)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "leases":
+            result = wfp_backend.leases()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "release-lease":
+            result = wfp_backend.release_lease(args.id)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "renew-lease":
+            result = wfp_backend.renew_lease(args.id, args.ttl)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
         rows = _rules_file(args.path) if command == "set-rules" else None

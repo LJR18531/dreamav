@@ -32,6 +32,18 @@ def test_event_struct_layout_matches_driver_abi() -> None:
     assert abi.EVENT_QUERY.size == 24
     assert abi.GET_EVENTS == 0x126014
     assert abi.CLEAR_EVENTS == 0x12A018
+    assert abi.LEASE_CREATE.size == 1200
+    assert abi.LEASE_CONTROL.size == 16
+    assert abi.LEASE_RESPONSE.size == 32
+    assert abi.LEASE_HEADER.size == 24
+    assert abi.LEASE_INFO.size == 320
+    assert abi.CONTAIN_LEASE == 0x12A01C
+    assert abi.GET_LEASES == 0x126020
+    assert abi.RELEASE_LEASE == 0x12A024
+    assert abi.RENEW_LEASE == 0x12A028
+    assert abi.MAX_LEASES == 32
+    assert abi.LEASE_TTL_MAX == 86400
+    assert abi.RULE_FLAG_LEASE == 0x40
 
 
 def test_decode_event_formats_ipv4_ipv6_appid_and_time() -> None:
@@ -65,6 +77,12 @@ def test_decode_event_formats_ipv4_ipv6_appid_and_time() -> None:
     assert event6["remote_address"] == "2001:db8::2"
     assert event6["ipv4_mapped"] is True
     assert event6["app_id"].startswith("0x0001fffe")
+    assert event6["rule_lease"] is False
+
+    lease_event = abi.decode_event(_event_row(
+        rule_flags=abi.ENABLED | abi.RULE_FLAG_LEASE, rule_id=abi.LEASE_ID_START))
+    assert lease_event["rule_lease"] is True
+    assert lease_event["rule_network_policy"] is False
 
 
 def test_decode_event_rejects_corrupt_record() -> None:
@@ -136,12 +154,19 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
     assert version["version"] == "1.2.1"
     assert version["capabilities"] == {
         "default_deny": True, "cidr": True, "events": True,
-        "event_capacity": abi.MAX_EVENTS,
+        "event_capacity": abi.MAX_EVENTS, "leases": False,
+        "lease_capacity": 0, "lease_ttl_max": 0,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 8).version()
+        VersionClient(abi.READY | 16).version()
+
+    lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
+    lease_version = lease_client.version()
+    assert lease_version["capabilities"]["leases"] is True
+    assert lease_version["capabilities"]["lease_capacity"] == abi.MAX_LEASES
+    assert lease_version["capabilities"]["lease_ttl_max"] == abi.LEASE_TTL_MAX
 
 
 class _MemoryClient:
@@ -248,3 +273,215 @@ def test_backend_events_reports_old_driver_and_success(monkeypatch) -> None:
     assert result["backend"] == "dreamav-wfp-callout"
     assert result["events"] == []
     assert wfp_backend.clear_events()["ok"] is True
+
+
+def _lease_info_row(*, lease_id: int = abi.LEASE_ID_START, flags: int = abi.LEASE_BOTH,
+                    pid: int = 4321, app: bytes = b"", name: str = "Contain-PID",
+                    created: int = 133000000000000000,
+                    expires: int = 133000000010000000,
+                    matches: int = 3) -> bytes:
+    app_prefix = app[:abi.LEASE_APP_ID_BYTES].ljust(abi.LEASE_APP_ID_BYTES, b"\x00")
+    label = name.encode("utf-16-le").ljust(128, b"\x00")
+    return abi.LEASE_INFO.pack(
+        abi.LEASE_INFO.size, lease_id, flags, len(app[:abi.LEASE_APP_ID_BYTES]), pid,
+        created, expires, matches, created, len(app), 0, app_prefix, label)
+
+
+def test_client_contain_lease_packs_request_and_validates_response() -> None:
+    response = abi.LEASE_RESPONSE.pack(
+        abi.LEASE_RESPONSE.size, abi.ABI, abi.LEASE_ID_START, abi.LEASE_BOTH,
+        133000000000000000, 133000000000100000)
+    device = _FakeDevice(response)
+    result = abi.WfpClient.contain_lease(
+        device, process_id=4321, app_id=b"APPID", flags=abi.LEASE_BOTH,
+        ttl_seconds=10, name="Contain")
+    code, data, capacity = device.calls[0]
+    assert code == abi.CONTAIN_LEASE and capacity == abi.LEASE_RESPONSE.size
+    size, version, pid, flags, ttl, app_len, reserved, app_raw, name_raw = \
+        abi.LEASE_CREATE.unpack(data)
+    assert (size, version, pid, flags, ttl, app_len, reserved) == (
+        abi.LEASE_CREATE.size, abi.ABI, 4321, abi.LEASE_BOTH, 10, 5, 0)
+    assert app_raw[:5] == b"APPID" and set(app_raw[5:]) == {0}
+    assert name_raw.decode("utf-16-le").rstrip("\x00") == "Contain"
+    assert result["lease_id"] == abi.LEASE_ID_START
+    assert result["direction"] == "both" and result["outbound"] and result["inbound"]
+
+    with pytest.raises(ValueError):
+        abi.WfpClient.contain_lease(device)
+    with pytest.raises(ValueError):
+        abi.WfpClient.contain_lease(device, process_id=1, ttl_seconds=abi.LEASE_TTL_MAX + 1)
+    with pytest.raises(ValueError):
+        abi.WfpClient.contain_lease(device, process_id=1, name="x" * 64)
+    with pytest.raises(ValueError):
+        abi.WfpClient.contain_lease(device, process_id=1, flags=9)
+    bad = _FakeDevice(abi.LEASE_RESPONSE.pack(
+        abi.LEASE_RESPONSE.size, abi.ABI, abi.LEASE_ID_START, abi.LEASE_OUTBOUND,
+        133000000000000000, 0))
+    with pytest.raises(OSError):
+        abi.WfpClient.contain_lease(bad, process_id=1, flags=abi.LEASE_BOTH)
+
+
+def test_decode_lease_and_client_list_renew_release() -> None:
+    row = _lease_info_row(app=b"APPID", pid=0)
+    lease = abi.decode_lease(row)
+    assert lease["lease_id"] == abi.LEASE_ID_START
+    assert lease["direction"] == "both" and lease["process_id"] == 0
+    assert lease["app_id"] == "0x4150504944"
+    assert lease["app_id_bytes"] == 5 and lease["app_id_total"] == 5
+    assert lease["matches"] == 3 and lease["name"] == "Contain-PID"
+    assert lease["expires_filetime"] == 133000000010000000
+
+    header = abi.LEASE_HEADER.pack(
+        abi.LEASE_HEADER.size, abi.ABI, 1, abi.MAX_LEASES, abi.LEASE_ID_START + 1)
+    client = _FakeDevice(header + row)
+    listed = abi.WfpClient.leases(client)
+    code, data, capacity = client.calls[0]
+    assert code == abi.GET_LEASES and capacity == abi.LEASE_HEADER.size + abi.MAX_LEASES * abi.LEASE_INFO.size
+    assert data == abi.REQUEST.pack(abi.REQUEST.size, abi.ABI)
+    assert listed["count"] == 1 and listed["leases"][0]["lease_id"] == abi.LEASE_ID_START
+
+    duplicate = _FakeDevice(abi.LEASE_HEADER.pack(
+        abi.LEASE_HEADER.size, abi.ABI, 2, abi.MAX_LEASES, abi.LEASE_ID_START + 2) + row + row)
+    with pytest.raises(OSError):
+        abi.WfpClient.leases(duplicate)
+
+    bad = bytearray(row)
+    struct.pack_into("<I", bad, 8, 9)  # invalid direction mask
+    with pytest.raises(OSError):
+        abi.decode_lease(bytes(bad))
+    struct.pack_into("<I", bad, 8, abi.LEASE_BOTH)
+    struct.pack_into("<I", bad, 12, abi.LEASE_APP_ID_BYTES + 1)
+    with pytest.raises(OSError):
+        abi.decode_lease(bytes(bad))
+
+    release_device = _FakeDevice(b"")
+    abi.WfpClient.release_lease(release_device, abi.LEASE_ID_START)
+    assert release_device.calls[0][0] == abi.RELEASE_LEASE
+    assert release_device.calls[0][1] == abi.LEASE_CONTROL.pack(
+        abi.LEASE_CONTROL.size, abi.ABI, abi.LEASE_ID_START, 0)
+
+    renewed_row = _lease_info_row(expires=133000000020000000, matches=1)
+    assert abi.decode_lease(renewed_row)["expires_filetime"] == 133000000020000000
+    renew_device = _FakeDevice(abi.LEASE_RESPONSE.pack(
+        abi.LEASE_RESPONSE.size, abi.ABI, abi.LEASE_ID_START, abi.LEASE_BOTH,
+        133000000000000000, 133000000020000000))
+    renewed = abi.WfpClient.renew_lease(renew_device, abi.LEASE_ID_START, 20)
+    assert renew_device.calls[0][0] == abi.RENEW_LEASE
+    assert renewed["expires_filetime"] == 133000000020000000
+    with pytest.raises(ValueError):
+        abi.WfpClient.renew_lease(renew_device, abi.LEASE_ID_START, 0)
+    mismatch = _FakeDevice(abi.LEASE_RESPONSE.pack(
+        abi.LEASE_RESPONSE.size, abi.ABI, abi.LEASE_ID_START + 1, abi.LEASE_BOTH,
+        133000000000000000, 133000000020000000))
+    with pytest.raises(OSError):
+        abi.WfpClient.renew_lease(mismatch, abi.LEASE_ID_START, 20)
+
+
+class _LeaseMemoryClient:
+    leases_by_id: dict[int, dict] = {}
+    next_id = abi.LEASE_ID_START
+
+    def __init__(self, *, write: bool = False) -> None:
+        self.write = write
+
+    def __enter__(self) -> _LeaseMemoryClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def version(self) -> dict:
+        return {"ready": True, "engine_status": "0x00000000", "version": "1.3.0",
+                "capabilities": {"default_deny": True, "cidr": True, "events": True,
+                                 "leases": True, "lease_capacity": abi.MAX_LEASES,
+                                 "lease_ttl_max": abi.LEASE_TTL_MAX}}
+
+    def contain_lease(self, process_id: int = 0, app_id: bytes = b"", flags: int = 3,
+                      ttl_seconds: int = 0, name: str = "") -> dict:
+        lease_id = type(self).next_id
+        type(self).next_id += 1
+        record = {"lease_id": lease_id, "flags": flags, "direction": "both" if flags == 3 else
+                  ("outbound" if flags == 1 else "inbound"),
+                  "outbound": bool(flags & 1), "inbound": bool(flags & 2),
+                  "process_id": process_id, "app_id": app_id.hex(), "name": name,
+                  "ttl_seconds": ttl_seconds, "matches": 0,
+                  "created_filetime": 133000000000000000,
+                  "expires_filetime": 133000000010000000 if ttl_seconds else 0,
+                  "expires": "2026-12-19T00:00:01+00:00" if ttl_seconds else ""}
+        type(self).leases_by_id[lease_id] = record
+        return record
+
+    def leases(self) -> dict:
+        rows = list(type(self).leases_by_id.values())
+        return {"leases": rows, "count": len(rows), "capacity": abi.MAX_LEASES,
+                "next_lease_id": type(self).next_id}
+
+    def release_lease(self, lease_id: int) -> None:
+        if lease_id not in type(self).leases_by_id:
+            raise OSError("lease not found")
+        del type(self).leases_by_id[lease_id]
+
+    def renew_lease(self, lease_id: int, ttl_seconds: int) -> dict:
+        if lease_id not in type(self).leases_by_id:
+            raise OSError("lease not found")
+        record = type(self).leases_by_id[lease_id]
+        record["expires_filetime"] = 133000000000000000 + ttl_seconds * 10_000_000
+        record["expires"] = "2026-12-19T00:00:10+00:00"
+        return dict(record)
+
+
+def test_backend_contain_process_uses_kernel_lease_and_lifecycle(monkeypatch) -> None:
+    _LeaseMemoryClient.leases_by_id = {}
+    _LeaseMemoryClient.next_id = abi.LEASE_ID_START
+    monkeypatch.setattr(wfp_backend.abi, "WfpClient", _LeaseMemoryClient)
+    monkeypatch.setattr(wfp_backend.abi, "driver_status", lambda: {"ready": True})
+    monkeypatch.setattr(wfp_backend.abi, "application_id", lambda _path: b"APPID")
+
+    result = wfp_backend.contain_process(process_id=4321, direction="both",
+                                          name="Contain-PID", ttl_seconds=60)
+    assert result["ok"] is True and result["mode"] == "lease"
+    lease_id = result["lease"]["lease_id"]
+    assert result["keys"] == [f"lease:{lease_id}"]
+    assert result["rules"][0]["lease"] is True and result["rules"][0]["ttl_seconds"] == 60
+    assert result["rules"][0]["managed_by"] == "wfp-guard"
+    assert _LeaseMemoryClient.leases_by_id[lease_id]["ttl_seconds"] == 60
+
+    listed = wfp_backend.leases()
+    assert listed["ok"] is True and listed["count"] == 1
+    assert listed["leases"][0]["lease_id"] == lease_id
+
+    renewed = wfp_backend.renew_lease(lease_id, 120)
+    assert renewed["ok"] is True
+    assert renewed["lease"]["expires_filetime"] == 133000000000000000 + 120 * 10_000_000
+
+    released = wfp_backend.unblock(f"lease:{lease_id}")
+    assert released["ok"] is True and released["removed"] == f"lease:{lease_id}"
+    assert wfp_backend.leases()["count"] == 0
+    assert wfp_backend.release_lease(lease_id)["ok"] is False
+    assert wfp_backend.contain_process(process_id=1, ttl_seconds=-1)["ok"] is False
+    assert wfp_backend.renew_lease(lease_id, 0)["ok"] is False
+
+    app_lease = wfp_backend.contain_process(program=r"C:\Temp\bad.exe", direction="inbound")
+    assert app_lease["ok"] is True and app_lease["lease"]["flags"] == abi.LEASE_INBOUND
+    assert _LeaseMemoryClient.leases_by_id[app_lease["lease"]["lease_id"]]["app_id"] == b"APPID".hex()
+
+
+def test_backend_ttl_contain_refuses_legacy_driver_without_installing_permanent_rule(monkeypatch) -> None:
+    _MemoryClient.rows = []
+    _MemoryClient.generations = 10
+    monkeypatch.setattr(wfp_backend.abi, "WfpClient", _MemoryClient)
+    monkeypatch.setattr(wfp_backend.abi, "driver_status", lambda: {"ready": True})
+    result = wfp_backend.contain_process(process_id=9, ttl_seconds=30)
+    assert result["ok"] is False and result.get("unsupported") is True
+    assert _MemoryClient.rows == []
+
+    class OldClient(_MemoryClient):
+        def version(self) -> dict:
+            return {"ready": True, "engine_status": "0x00000000", "version": "1.2.1",
+                    "capabilities": {"default_deny": True, "cidr": True, "events": True,
+                                     "leases": False}}
+
+    monkeypatch.setattr(wfp_backend.abi, "WfpClient", OldClient)
+    assert wfp_backend.leases()["unsupported"] is True
+    assert wfp_backend.release_lease(abi.LEASE_ID_START)["unsupported"] is True
+    assert wfp_backend.renew_lease(abi.LEASE_ID_START, 10)["unsupported"] is True

@@ -53,10 +53,29 @@ def status() -> dict:
             "error": warning, "rules": rows}
 
 
-def _require_ready(client: abi.WfpClient) -> None:
+def _require_ready(client: abi.WfpClient) -> dict:
     version = client.version()
     if not version["ready"]:
         raise OSError(f"DreamAVWfp 未就绪：{version['engine_status']}")
+    return version
+
+
+def _lease_display(lease: dict, *, process_id: int = 0, program: str = "",
+                   label: str = "", ttl_seconds: int = 0) -> dict:
+    direction = str(lease.get("direction") or "both")
+    direction_text = {"both": "出/入站", "outbound": "出站", "inbound": "入站"}.get(direction, direction)
+    target = f"PID {process_id}" if process_id else (program.replace("/", "\\").rsplit("\\", 1)[-1] or "AppId")
+    title = f"隔离租约 #{lease['lease_id']} {label}".strip()
+    if ttl_seconds:
+        title += f" TTL {ttl_seconds}s"
+    return {
+        "key": f"lease:{lease['lease_id']}", "DisplayName": f"{title} {direction_text} {target}",
+        "Direction": {"both": "Both", "outbound": "Outbound", "inbound": "Inbound"}.get(direction, direction),
+        "Enabled": True, "Action": "Block", "Protocol": "ANY", "backend": _DRIVER,
+        "managed_by": "wfp-guard", "lease": True, "lease_id": lease["lease_id"],
+        "ttl_seconds": ttl_seconds, "expires": lease.get("expires", ""),
+        "process_id": process_id, "app_id": program, "matches": lease.get("matches", 0),
+    }
 
 
 def events(after_sequence: int = 0, max_count: int = 0) -> dict:
@@ -98,15 +117,19 @@ def _next_rule_id(existing: set[int]) -> int:
 
 
 def contain_process(process_id: int = 0, program: str = "", direction: str = "both",
-                    name: str = "", priority: int = 0x7FFFFFFF) -> dict:
+                    name: str = "", priority: int = 0x7FFFFFFF, ttl_seconds: int = 0) -> dict:
     """按 PID 和/或程序 AppId 在 DreamAVWfp 中立即隔离进程网络（出/入站阻断）。
 
-    返回 ``keys`` 列表，释放时逐个调用 :func:`unblock`。规则不占用网络控制保留
-    编号段，也不修改网络控制规则；驱动未就绪时明确失败，不静默回退到仅按 IP
-    的 Windows 防火墙路径。
+    DreamAVWfp 1.3.0+ 使用内核托管的**瞬时隔离租约**：优先级高于静态规则表，
+    按 PID 绑定的租约在该进程退出时由内核自动回收，可选 TTL 到点自动失效。
+    旧驱动回退为静态规则表（``mode="static"``），但不能接受非零 TTL。
+    返回 ``keys`` 列表（``lease:<id>`` 或 ``callout:<id>``），释放时调用 :func:`unblock`。
+    驱动未就绪时明确失败，不静默回退到仅按 IP 的 Windows 防火墙路径。
     """
     if type(process_id) is bool or not isinstance(process_id, int) or not 0 <= process_id < (1 << 64):
         return {"ok": False, "error": "process_id 必须是 0..2**64-1 的整数"}
+    if type(ttl_seconds) is bool or not isinstance(ttl_seconds, int) or not 0 <= ttl_seconds <= abi.LEASE_TTL_MAX:
+        return {"ok": False, "error": f"ttl_seconds 必须是 0..{abi.LEASE_TTL_MAX} 的整数"}
     program = str(program or "").strip()
     if not process_id and not program:
         return {"ok": False, "error": "必须提供 process_id 或 program 至少一项"}
@@ -117,6 +140,8 @@ def contain_process(process_id: int = 0, program: str = "", direction: str = "bo
         directions = (direction,)
     else:
         return {"ok": False, "error": "direction 只能是 both/outbound/inbound"}
+    lease_flags = abi.LEASE_BOTH if direction == "both" else (
+        abi.LEASE_OUTBOUND if direction == "outbound" else abi.LEASE_INBOUND)
     label = str(name or "").strip()
     if not label:
         if process_id:
@@ -131,7 +156,19 @@ def contain_process(process_id: int = 0, program: str = "", direction: str = "bo
         return {"ok": False, "error": "按进程网络隔离需要 DreamAVWfp 驱动就绪，未回退到仅按 IP 的防火墙"}
     try:
         with abi.WfpClient(write=True) as client:
-            _require_ready(client)
+            version = _require_ready(client)
+            if (version.get("capabilities") or {}).get("leases"):
+                app = abi.application_id(program) if program else b""
+                lease = client.contain_lease(process_id, app, lease_flags, ttl_seconds, label)
+                key = f"lease:{lease['lease_id']}"
+                return {"ok": True, "backend": _DRIVER, "mode": "lease", "keys": [key],
+                        "lease": lease,
+                        "rules": [_lease_display(lease, process_id=process_id, program=program,
+                                                 label=label, ttl_seconds=ttl_seconds)]}
+            if ttl_seconds:
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持内核隔离租约（需要 1.3.0 或更高版本），"
+                                 "无法安全执行带 TTL 的进程隔离"}
             for attempt in range(3):
                 generation, rows = client.rules()
                 if len(rows) + len(directions) > abi.MAX_RULES:
@@ -153,12 +190,64 @@ def contain_process(process_id: int = 0, program: str = "", direction: str = "bo
                         raise
                     continue
                 displayed = [_display(row) for row in new_rows]
-                return {"ok": True, "backend": _DRIVER,
+                return {"ok": True, "backend": _DRIVER, "mode": "static",
                         "keys": [item["key"] for item in displayed],
                         "rules": displayed}
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"进程网络隔离失败：{type(exc).__name__}: {exc}"}
     return {"ok": False, "error": "进程网络隔离失败：规则并发修改，重试后仍冲突"}
+
+
+def leases() -> dict:
+    """读取 DreamAVWfp 内核托管的活动隔离租约（不包含静态规则表）。"""
+    try:
+        with abi.WfpClient() as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("leases"):
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持内核隔离租约（需要 1.3.0 或更高版本）"}
+            data = client.leases()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, **data}
+
+
+def release_lease(lease_id: int) -> dict:
+    if type(lease_id) is bool or not isinstance(lease_id, int) or not 0 < lease_id < (1 << 32):
+        return {"ok": False, "error": "lease_id 必须是 0..2**32-1 的整数"}
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("leases"):
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持内核隔离租约（需要 1.3.0 或更高版本）"}
+            client.release_lease(lease_id)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"释放隔离租约失败：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "released": lease_id, "lease_id": lease_id}
+
+
+def renew_lease(lease_id: int, ttl_seconds: int) -> dict:
+    if type(lease_id) is bool or not isinstance(lease_id, int) or not 0 < lease_id < (1 << 32):
+        return {"ok": False, "error": "lease_id 必须是 0..2**32-1 的整数"}
+    if type(ttl_seconds) is bool or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= abi.LEASE_TTL_MAX:
+        return {"ok": False, "error": f"ttl_seconds 必须是 1..{abi.LEASE_TTL_MAX} 的整数"}
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("leases"):
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持内核隔离租约（需要 1.3.0 或更高版本）"}
+            lease = client.renew_lease(lease_id, ttl_seconds)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"续约隔离租约失败：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, "lease": lease}
 
 
 def block(remote_address: str = "", remote_port: int | str = "", protocol: str = "TCP",
@@ -184,6 +273,16 @@ def block(remote_address: str = "", remote_port: int | str = "", protocol: str =
 
 
 def unblock(key: str) -> dict:
+    if key.startswith("lease:"):
+        try:
+            lease_id = int(key.removeprefix("lease:"))
+        except ValueError:
+            return {"ok": False, "error": "无效的隔离租约键"}
+        result = release_lease(lease_id)
+        if result.get("ok"):
+            return {"ok": True, "backend": _DRIVER, "removed": key, "mode": "lease",
+                    "lease_id": lease_id}
+        return result
     if not key.startswith("callout:"):
         return wfp.unblock(key)
     rid = int(key.removeprefix("callout:"))

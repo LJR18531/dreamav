@@ -13,12 +13,18 @@ ABI = 2
 MAX_RULES = 4096
 MAX_EVENTS = 256
 EVENT_APP_ID_BYTES = 128
+MAX_LEASES = 32
+LEASE_APP_ID_BYTES = 128
+LEASE_TTL_MAX = 86400
 ANY_GENERATION = (1 << 64) - 1
 DEVICE = r"\\.\Global\DreamAVWfp"
 ENABLED, LOCAL_ADDRESS, REMOTE_ADDRESS = 1, 2, 4
 MATCH_ALL, PREFIXED, NETWORK_POLICY = 8, 16, 32
 NETWORK_ID_START, NETWORK_ID_LIMIT = 0x4E430000, 0x4E431000
-READY, CAP_POLICY, CAP_EVENTS = 1, 2, 4
+LEASE_ID_START, LEASE_ID_LIMIT = 0x4E450000, 0x4E451000
+RULE_FLAG_LEASE = 0x40
+LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
+READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES = 1, 2, 4, 8
 EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED = 1, 2
 POLICY_DRIVER_VERSION = "1.2.0"
 ERROR_REVISION_MISMATCH = 1306
@@ -37,6 +43,11 @@ RULE_STATS = struct.Struct("<IIQQ")
 EVENT_QUERY = struct.Struct("<IIQII")
 EVENT_HEADER = struct.Struct("<IIIIQQQQ")
 EVENT = struct.Struct("<IIIBBBBQQQ16s16sHHII128sI")
+LEASE_CREATE = struct.Struct("<IIQIIII1040s128s")
+LEASE_CONTROL = struct.Struct("<IIII")
+LEASE_RESPONSE = struct.Struct("<IIIIQQ")
+LEASE_HEADER = struct.Struct("<IIIIQ")
+LEASE_INFO = struct.Struct("<IIIIQQQQQII128s128s")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -51,6 +62,10 @@ GET_VERSION = _code(0x803, 1)
 GET_RULES = _code(0x804, 1)
 GET_EVENTS = _code(0x805, 1)
 CLEAR_EVENTS = _code(0x806, 2)
+CONTAIN_LEASE = _code(0x807, 2)
+GET_LEASES = _code(0x808, 1)
+RELEASE_LEASE = _code(0x809, 2)
+RENEW_LEASE = _code(0x80A, 2)
 
 
 class _Blob(ct.Structure):
@@ -195,6 +210,63 @@ def _decode_app_id(raw: bytes) -> str:
     return "0x" + raw.hex()
 
 
+def _filetime_to_iso(value: int) -> tuple[float, str]:
+    if not value:
+        return 0.0, ""
+    seconds = (value - FILETIME_EPOCH_DELTA) / 10_000_000
+    try:
+        return seconds, datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return seconds, ""
+
+
+def _lease_direction(flags: int) -> str:
+    return {LEASE_BOTH: "both", LEASE_OUTBOUND: "outbound", LEASE_INBOUND: "inbound"}.get(flags, "")
+
+
+def _decode_lease_response(raw: bytes) -> dict:
+    if len(raw) != LEASE_RESPONSE.size:
+        raise OSError("WFP 租约响应长度错误")
+    size, abi, lease_id, flags, created, expires = LEASE_RESPONSE.unpack(raw)
+    if (size, abi) != (LEASE_RESPONSE.size, ABI) or flags not in (LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH):
+        raise OSError("WFP 租约响应不符合 ABI")
+    if not LEASE_ID_START <= lease_id < LEASE_ID_LIMIT or not created or (expires and expires < created):
+        raise OSError("WFP 租约编号或时间无效")
+    created_unix, created_iso = _filetime_to_iso(created)
+    expires_unix, expires_iso = _filetime_to_iso(expires)
+    return {
+        "lease_id": lease_id, "flags": flags, "direction": _lease_direction(flags),
+        "outbound": bool(flags & LEASE_OUTBOUND), "inbound": bool(flags & LEASE_INBOUND),
+        "created_filetime": created, "created_unix": created_unix, "created": created_iso,
+        "expires_filetime": expires, "expires_unix": expires_unix, "expires": expires_iso,
+    }
+
+
+def decode_lease(raw: bytes, offset: int = 0) -> dict:
+    if len(raw) - offset < LEASE_INFO.size:
+        raise OSError("WFP 租约记录过短")
+    (size, lease_id, flags, app_bytes, process_id, created, expires, matches,
+     last_match, app_total, reserved, app_raw, name_raw) = LEASE_INFO.unpack_from(raw, offset)
+    if (size != LEASE_INFO.size or flags not in (LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH) or
+            app_bytes > LEASE_APP_ID_BYTES or not LEASE_ID_START <= lease_id < LEASE_ID_LIMIT or
+            not created or (expires and expires < created) or reserved != 0):
+        raise OSError("WFP 租约记录不符合 ABI")
+    created_unix, created_iso = _filetime_to_iso(created)
+    expires_unix, expires_iso = _filetime_to_iso(expires)
+    _, last_match_iso = _filetime_to_iso(last_match)
+    name = name_raw.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    return {
+        "size": size, "lease_id": lease_id, "flags": flags, "direction": _lease_direction(flags),
+        "outbound": bool(flags & LEASE_OUTBOUND), "inbound": bool(flags & LEASE_INBOUND),
+        "process_id": process_id, "app_id": _decode_app_id(app_raw[:app_bytes]),
+        "app_id_bytes": app_bytes, "app_id_total": app_total,
+        "created_filetime": created, "created_unix": created_unix, "created": created_iso,
+        "expires_filetime": expires, "expires_unix": expires_unix, "expires": expires_iso,
+        "matches": matches, "last_match_filetime": last_match, "last_match": last_match_iso,
+        "name": name,
+    }
+
+
 def decode_event(raw: bytes, offset: int = 0) -> dict:
     if len(raw) - offset < EVENT.size:
         raise OSError("WFP 事件响应过短")
@@ -212,15 +284,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
     else:
         local_address = local_raw.hex()
         remote_address = remote_raw.hex()
-    if time_filetime:
-        seconds = (time_filetime - FILETIME_EPOCH_DELTA) / 10_000_000
-        try:
-            time_iso = datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
-        except (OverflowError, OSError, ValueError):
-            time_iso = ""
-    else:
-        seconds = 0.0
-        time_iso = ""
+    seconds, time_iso = _filetime_to_iso(time_filetime)
     app_bytes = app_raw[:app_id_bytes]
     return {
         "size": size, "sequence": sequence, "rule_id": rule_id,
@@ -235,6 +299,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "app_id_bytes": app_id_bytes, "app_id_total": app_id_total,
         "rule_flags": rule_flags,
         "rule_network_policy": bool(rule_flags & NETWORK_POLICY),
+        "rule_lease": bool(rule_flags & RULE_FLAG_LEASE),
         "rule_match_all": bool(rule_flags & MATCH_ALL),
         "rule_prefixed": bool(rule_flags & PREFIXED),
         "rule_enabled": bool(rule_flags & ENABLED),
@@ -281,16 +346,21 @@ class WfpClient:
         if len(raw) != VERSION.size:
             raise OSError("驱动版本响应长度错误")
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
-        if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or flags & ~(READY | CAP_POLICY | CAP_EVENTS):
+        if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
+                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
+        leases = bool(flags & CAP_LEASES)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
                 "capabilities": {"default_deny": capability, "cidr": capability,
                                  "events": events,
-                                 "event_capacity": MAX_EVENTS if events else 0}}
+                                 "event_capacity": MAX_EVENTS if events else 0,
+                                 "leases": leases,
+                                 "lease_capacity": MAX_LEASES if leases else 0,
+                                 "lease_ttl_max": LEASE_TTL_MAX if leases else 0}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -352,6 +422,70 @@ class WfpClient:
 
     def clear_events(self) -> None:
         self.ioctl(CLEAR_EVENTS, REQUEST.pack(REQUEST.size, ABI))
+
+    def contain_lease(self, process_id: int = 0, app_id: bytes = b"",
+                      flags: int = LEASE_BOTH, ttl_seconds: int = 0,
+                      name: str = "") -> dict:
+        pid = _uint(process_id, 64, "ProcessId")
+        if type(flags) is not int or flags not in (LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH):
+            raise ValueError("Flags 必须是 outbound/inbound/both 掩码")
+        ttl = _uint(ttl_seconds, 32, "TtlSeconds")
+        if ttl > LEASE_TTL_MAX:
+            raise ValueError(f"TtlSeconds 不能超过 {LEASE_TTL_MAX}")
+        if not isinstance(app_id, (bytes, bytearray)):
+            raise ValueError("AppId 必须是 bytes")
+        app = bytes(app_id)
+        if len(app) > 1040:
+            raise ValueError("AppId 超过 1040 字节上限")
+        if not pid and not app:
+            raise ValueError("ProcessId 与 AppId 至少提供一项")
+        if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise ValueError("租约名不能包含控制字符")
+        label = name.encode("utf-16-le")
+        if len(label) >= 128:
+            raise ValueError("租约名最多 63 个 UTF-16 代码单元")
+        request = LEASE_CREATE.pack(LEASE_CREATE.size, ABI, pid, flags, ttl, len(app), 0,
+                                    app.ljust(1040, b"\x00"), label.ljust(128, b"\x00"))
+        raw = self.ioctl(CONTAIN_LEASE, request, LEASE_RESPONSE.size)
+        response = _decode_lease_response(raw)
+        if response["flags"] != flags:
+            raise OSError("WFP 租约响应与请求标志不一致")
+        return response
+
+    def leases(self) -> dict:
+        raw = self.ioctl(GET_LEASES, REQUEST.pack(REQUEST.size, ABI),
+                         LEASE_HEADER.size + MAX_LEASES * LEASE_INFO.size)
+        if len(raw) < LEASE_HEADER.size:
+            raise OSError("WFP 租约列表响应过短")
+        size, abi, count, capacity, next_lease_id = LEASE_HEADER.unpack_from(raw)
+        if (size, abi) != (LEASE_HEADER.size, ABI) or capacity != MAX_LEASES or count > capacity or \
+                len(raw) != size + count * LEASE_INFO.size:
+            raise OSError("WFP 租约列表响应不符合 ABI")
+        leases = [decode_lease(raw, size + index * LEASE_INFO.size) for index in range(count)]
+        if len({item["lease_id"] for item in leases}) != len(leases):
+            raise OSError("WFP 租约编号重复")
+        return {"leases": leases, "count": count, "capacity": capacity,
+                "next_lease_id": next_lease_id}
+
+    def release_lease(self, lease_id: int) -> None:
+        lid = _uint(lease_id, 32, "LeaseId")
+        if not lid:
+            raise ValueError("LeaseId 不能为 0")
+        self.ioctl(RELEASE_LEASE, LEASE_CONTROL.pack(LEASE_CONTROL.size, ABI, lid, 0))
+
+    def renew_lease(self, lease_id: int, ttl_seconds: int) -> dict:
+        lid = _uint(lease_id, 32, "LeaseId")
+        ttl = _uint(ttl_seconds, 32, "TtlSeconds")
+        if not lid:
+            raise ValueError("LeaseId 不能为 0")
+        if not 1 <= ttl <= LEASE_TTL_MAX:
+            raise ValueError(f"TtlSeconds 必须在 1..{LEASE_TTL_MAX}")
+        raw = self.ioctl(RENEW_LEASE, LEASE_CONTROL.pack(LEASE_CONTROL.size, ABI, lid, ttl),
+                         LEASE_RESPONSE.size)
+        response = _decode_lease_response(raw)
+        if response["lease_id"] != lid:
+            raise OSError("WFP 续约响应编号不一致")
+        return response
 
 
 def driver_status() -> dict:

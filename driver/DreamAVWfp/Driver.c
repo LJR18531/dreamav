@@ -24,6 +24,13 @@ C_ASSERT(sizeof(DREAMAV_WFP_VERSION) == 24);
 C_ASSERT(sizeof(DREAMAV_WFP_EVENT_QUERY) == 24);
 C_ASSERT(sizeof(DREAMAV_WFP_EVENT_HEADER) == 48);
 C_ASSERT(sizeof(DREAMAV_WFP_EVENT) == 216);
+C_ASSERT(sizeof(DREAMAV_WFP_LEASE_CREATE) == 1200);
+C_ASSERT(FIELD_OFFSET(DREAMAV_WFP_LEASE_CREATE, AppId) == 32);
+C_ASSERT(FIELD_OFFSET(DREAMAV_WFP_LEASE_CREATE, Name) == 1072);
+C_ASSERT(sizeof(DREAMAV_WFP_LEASE_CONTROL) == 16);
+C_ASSERT(sizeof(DREAMAV_WFP_LEASE_RESPONSE) == 32);
+C_ASSERT(sizeof(DREAMAV_WFP_LEASE_HEADER) == 24);
+C_ASSERT(sizeof(DREAMAV_WFP_LEASE_INFO) == 320);
 C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
 
 typedef struct _RULE_ENTRY {
@@ -31,6 +38,20 @@ typedef struct _RULE_ENTRY {
     volatile LONG64 Matches;
     volatile LONG64 LastMatch;
 } RULE_ENTRY;
+
+typedef struct _LEASE_ENTRY {
+    BOOLEAN Active;
+    UINT32 LeaseId;
+    UINT32 Flags;
+    UINT32 AppIdBytes;
+    UINT64 ProcessId;
+    UINT64 CreatedAt;
+    UINT64 ExpiresAt;
+    UINT64 Matches;
+    UINT64 LastMatch;
+    UINT8 AppId[DREAMAV_WFP_MAX_APP_ID_BYTES];
+    WCHAR Name[64];
+} LEASE_ENTRY;
 
 typedef struct _RULE_TABLE {
     EX_RUNDOWN_REF References;
@@ -84,6 +105,12 @@ static UINT32 g_EventHead;
 static UINT32 g_EventCount;
 static UINT64 g_EventNextSequence;
 static UINT64 g_EventDropped;
+static KSPIN_LOCK g_LeaseLock;
+static LEASE_ENTRY *g_Leases;
+static UINT32 g_LeaseNextId;
+static LONG g_LeaseActive;
+static BOOLEAN g_ProcessNotifyRegistered;
+static EX_RUNDOWN_REF g_LeaseRundown;
 
 static RULE_TABLE *ReferenceTable(VOID)
 {
@@ -115,18 +142,23 @@ static BOOLEAN AllZero(_In_reads_bytes_(length) const UCHAR *data, SIZE_T length
     return TRUE;
 }
 
-static BOOLEAN ValidName(_In_ const DREAMAV_WFP_RULE *rule)
+static BOOLEAN ValidNameText(_In_reads_(64) const WCHAR *name)
 {
     UINT32 i;
-    for (i = 0; i < RTL_NUMBER_OF(rule->Name); ++i) {
-        WCHAR unit = rule->Name[i];
-        if (unit == 0) return AllZero((const UCHAR *)&rule->Name[i], sizeof(rule->Name) - i * sizeof(unit));
+    for (i = 0; i < 64; ++i) {
+        WCHAR unit = name[i];
+        if (unit == 0) return AllZero((const UCHAR *)&name[i], 64 * sizeof(unit) - i * sizeof(unit));
         if (unit < 0x20 || unit == 0x7f) return FALSE;
         if (unit >= 0xd800 && unit <= 0xdbff) {
-            if (++i == RTL_NUMBER_OF(rule->Name) || rule->Name[i] < 0xdc00 || rule->Name[i] > 0xdfff) return FALSE;
+            if (++i == 64 || name[i] < 0xdc00 || name[i] > 0xdfff) return FALSE;
         } else if (unit >= 0xdc00 && unit <= 0xdfff) return FALSE;
     }
     return FALSE;
+}
+
+static BOOLEAN ValidName(_In_ const DREAMAV_WFP_RULE *rule)
+{
+    return ValidNameText(rule->Name);
 }
 
 static BOOLEAN ValidRule(_In_ const DREAMAV_WFP_RULE *rule)
@@ -351,7 +383,8 @@ static VOID CaptureAddress(UINT8 family, BOOLEAN mapped, _In_opt_ const FWP_VALU
     }
 }
 
-static VOID RecordBlockEvent(_In_ const DREAMAV_WFP_RULE *rule, _In_ const ALE_LAYER *layer,
+static VOID RecordBlockEvent(UINT32 ruleId, UINT32 ruleFlags, UINT8 action,
+                             _In_ const ALE_LAYER *layer,
                              _In_ const FWPS_INCOMING_VALUE0 *values,
                              _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
                              UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped, UINT64 now)
@@ -362,12 +395,12 @@ static VOID RecordBlockEvent(_In_ const DREAMAV_WFP_RULE *rule, _In_ const ALE_L
 
     RtlZeroMemory(&event, sizeof(event));
     event.Size = sizeof(event);
-    event.RuleId = rule->RuleId;
-    event.RuleFlags = rule->Flags;
+    event.RuleId = ruleId;
+    event.RuleFlags = ruleFlags;
     event.Flags = (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
                   (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
     event.Direction = layer->Direction;
-    event.Action = rule->Action;
+    event.Action = action;
     event.Family = layer->Family;
     event.Protocol = protocol;
     event.Time = now;
@@ -400,6 +433,305 @@ static VOID RecordBlockEvent(_In_ const DREAMAV_WFP_RULE *rule, _In_ const ALE_L
         g_EventDropped += 1;
     }
     KeReleaseSpinLock(&g_EventLock, irql);
+}
+
+static BOOLEAN LeaseExpired(_In_ const LEASE_ENTRY *entry, UINT64 now)
+{
+    return entry->Active && entry->ExpiresAt != 0 && now >= entry->ExpiresAt;
+}
+
+static VOID DeactivateLeaseLocked(_Inout_ LEASE_ENTRY *entry)
+{
+    if (!entry->Active) return;
+    entry->Active = FALSE;
+    entry->LeaseId = 0;
+    entry->Flags = 0;
+    entry->AppIdBytes = 0;
+    entry->ProcessId = 0;
+    entry->CreatedAt = 0;
+    entry->ExpiresAt = 0;
+    entry->Matches = 0;
+    entry->LastMatch = 0;
+    RtlZeroMemory(entry->AppId, sizeof(entry->AppId));
+    RtlZeroMemory(entry->Name, sizeof(entry->Name));
+    if (g_LeaseActive > 0) g_LeaseActive -= 1;
+}
+
+static VOID PurgeExpiredLeasesLocked(UINT64 now)
+{
+    UINT32 i;
+    if (g_Leases == NULL) return;
+    for (i = 0; i < DREAMAV_WFP_MAX_LEASES; ++i) {
+        if (LeaseExpired(&g_Leases[i], now)) DeactivateLeaseLocked(&g_Leases[i]);
+    }
+}
+
+static LEASE_ENTRY *FindLeaseLocked(UINT32 leaseId)
+{
+    UINT32 i;
+    if (g_Leases == NULL) return NULL;
+    for (i = 0; i < DREAMAV_WFP_MAX_LEASES; ++i) {
+        if (g_Leases[i].Active && g_Leases[i].LeaseId == leaseId) return &g_Leases[i];
+    }
+    return NULL;
+}
+
+static BOOLEAN MatchLease(_In_ const ALE_LAYER *layer, _In_ const FWPS_INCOMING_VALUE0 *values,
+                          _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta, UINT64 now,
+                          _Out_ UINT32 *leaseId)
+{
+    const FWP_VALUE0 *app = &values[layer->AppId].value;
+    const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                       meta->processId : 0;
+    const UINT32 directionBit = layer->Direction == DREAMAV_WFP_OUTBOUND ?
+                                DREAMAV_WFP_LEASE_OUTBOUND : DREAMAV_WFP_LEASE_INBOUND;
+    KIRQL irql;
+    UINT32 i;
+    BOOLEAN matched = FALSE;
+
+    *leaseId = 0;
+    if (g_Leases == NULL) return FALSE;
+    KeAcquireSpinLock(&g_LeaseLock, &irql);
+    for (i = 0; i < DREAMAV_WFP_MAX_LEASES; ++i) {
+        LEASE_ENTRY *entry = &g_Leases[i];
+        if (!entry->Active) continue;
+        if (LeaseExpired(entry, now)) {
+            DeactivateLeaseLocked(entry);
+            continue;
+        }
+        if (!(entry->Flags & directionBit)) continue;
+        if (entry->ProcessId != 0 && entry->ProcessId != pid) continue;
+        if (entry->AppIdBytes != 0) {
+            if (app->type != FWP_BYTE_BLOB_TYPE || app->byteBlob == NULL ||
+                app->byteBlob->data == NULL || app->byteBlob->size != entry->AppIdBytes ||
+                RtlCompareMemory(app->byteBlob->data, entry->AppId, entry->AppIdBytes) != entry->AppIdBytes) {
+                continue;
+            }
+        }
+        *leaseId = entry->LeaseId;
+        entry->Matches += 1;
+        entry->LastMatch = now;
+        matched = TRUE;
+        break;
+    }
+    KeReleaseSpinLock(&g_LeaseLock, irql);
+    return matched;
+}
+
+static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
+                            _Out_ DREAMAV_WFP_LEASE_RESPONSE *response)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    LEASE_ENTRY *entry = NULL;
+    UINT32 i, j, slot, candidate, attempt;
+
+    if (request->Size != sizeof(*request) || request->Reserved != 0 ||
+        (request->Flags != DREAMAV_WFP_LEASE_OUTBOUND &&
+         request->Flags != DREAMAV_WFP_LEASE_INBOUND &&
+         request->Flags != DREAMAV_WFP_LEASE_BOTH) ||
+        request->TtlSeconds > DREAMAV_WFP_LEASE_TTL_MAX ||
+        request->AppIdBytes > sizeof(request->AppId) ||
+        (request->ProcessId == 0 && request->AppIdBytes == 0) ||
+        !ValidNameText(request->Name) ||
+        !AllZero(request->AppId + request->AppIdBytes, sizeof(request->AppId) - request->AppIdBytes)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (g_Leases == NULL) return STATUS_DEVICE_NOT_READY;
+
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_LeaseLock, &irql);
+    PurgeExpiredLeasesLocked((UINT64)now.QuadPart);
+    slot = DREAMAV_WFP_MAX_LEASES;
+    for (i = 0; i < DREAMAV_WFP_MAX_LEASES; ++i) {
+        if (!g_Leases[i].Active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == DREAMAV_WFP_MAX_LEASES) {
+        KeReleaseSpinLock(&g_LeaseLock, irql);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    candidate = g_LeaseNextId;
+    if (candidate < DREAMAV_WFP_LEASE_ID_START || candidate >= DREAMAV_WFP_LEASE_ID_LIMIT) {
+        candidate = DREAMAV_WFP_LEASE_ID_START;
+    }
+    for (attempt = 0; attempt < (DREAMAV_WFP_LEASE_ID_LIMIT - DREAMAV_WFP_LEASE_ID_START); ++attempt) {
+        BOOLEAN used = FALSE;
+        for (j = 0; j < DREAMAV_WFP_MAX_LEASES; ++j) {
+            if (g_Leases[j].Active && g_Leases[j].LeaseId == candidate) {
+                used = TRUE;
+                break;
+            }
+        }
+        if (!used) break;
+        candidate += 1;
+        if (candidate >= DREAMAV_WFP_LEASE_ID_LIMIT || candidate < DREAMAV_WFP_LEASE_ID_START) {
+            candidate = DREAMAV_WFP_LEASE_ID_START;
+        }
+    }
+    if (attempt == (DREAMAV_WFP_LEASE_ID_LIMIT - DREAMAV_WFP_LEASE_ID_START)) {
+        KeReleaseSpinLock(&g_LeaseLock, irql);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    entry = &g_Leases[slot];
+    RtlZeroMemory(entry, sizeof(*entry));
+    entry->Active = TRUE;
+    entry->LeaseId = candidate;
+    entry->Flags = request->Flags;
+    entry->AppIdBytes = request->AppIdBytes;
+    entry->ProcessId = request->ProcessId;
+    entry->CreatedAt = (UINT64)now.QuadPart;
+    entry->ExpiresAt = request->TtlSeconds ?
+        (UINT64)now.QuadPart + (UINT64)request->TtlSeconds * 10000000ULL : 0;
+    if (request->AppIdBytes != 0) {
+        RtlCopyMemory(entry->AppId, request->AppId, request->AppIdBytes);
+    }
+    RtlCopyMemory(entry->Name, request->Name, sizeof(entry->Name));
+    g_LeaseNextId = candidate + 1;
+    if (g_LeaseNextId >= DREAMAV_WFP_LEASE_ID_LIMIT || g_LeaseNextId < DREAMAV_WFP_LEASE_ID_START) {
+        g_LeaseNextId = DREAMAV_WFP_LEASE_ID_START;
+    }
+    g_LeaseActive += 1;
+
+    response->Size = sizeof(*response);
+    response->Version = DREAMAV_WFP_ABI_VERSION;
+    response->LeaseId = entry->LeaseId;
+    response->Flags = entry->Flags;
+    response->CreatedAt = entry->CreatedAt;
+    response->ExpiresAt = entry->ExpiresAt;
+    KeReleaseSpinLock(&g_LeaseLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QueryLeases(_Out_writes_bytes_(capacity) VOID *buffer, UINT32 capacity,
+                            ULONG_PTR *written)
+{
+    DREAMAV_WFP_LEASE_HEADER *header = buffer;
+    DREAMAV_WFP_LEASE_INFO *infos = (DREAMAV_WFP_LEASE_INFO *)(header + 1);
+    KIRQL irql;
+    LARGE_INTEGER now;
+    UINT32 i, fit, count = 0;
+
+    *written = 0;
+    if (capacity < sizeof(*header)) return STATUS_BUFFER_TOO_SMALL;
+    if (g_Leases == NULL) return STATUS_DEVICE_NOT_READY;
+    RtlZeroMemory(header, sizeof(*header));
+    fit = (capacity - (UINT32)sizeof(*header)) / (UINT32)sizeof(*infos);
+    if (fit > DREAMAV_WFP_MAX_LEASES) fit = DREAMAV_WFP_MAX_LEASES;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_LeaseLock, &irql);
+    PurgeExpiredLeasesLocked((UINT64)now.QuadPart);
+    header->Size = sizeof(*header);
+    header->Version = DREAMAV_WFP_ABI_VERSION;
+    header->Capacity = DREAMAV_WFP_MAX_LEASES;
+    header->NextLeaseId = g_LeaseNextId;
+    for (i = 0; i < DREAMAV_WFP_MAX_LEASES && count < fit; ++i) {
+        const LEASE_ENTRY *entry = &g_Leases[i];
+        DREAMAV_WFP_LEASE_INFO *row = &infos[count];
+        UINT32 copied;
+        if (!entry->Active) continue;
+        RtlZeroMemory(row, sizeof(*row));
+        copied = entry->AppIdBytes > DREAMAV_WFP_LEASE_APP_ID_BYTES ?
+                 DREAMAV_WFP_LEASE_APP_ID_BYTES : entry->AppIdBytes;
+        row->Size = sizeof(*row);
+        row->LeaseId = entry->LeaseId;
+        row->Flags = entry->Flags;
+        row->AppIdBytes = copied;
+        row->ProcessId = entry->ProcessId;
+        row->CreatedAt = entry->CreatedAt;
+        row->ExpiresAt = entry->ExpiresAt;
+        row->Matches = entry->Matches;
+        row->LastMatch = entry->LastMatch;
+        row->AppIdTotal = entry->AppIdBytes;
+        if (copied != 0) RtlCopyMemory(row->AppId, entry->AppId, copied);
+        RtlCopyMemory(row->Name, entry->Name, sizeof(row->Name));
+        count += 1;
+    }
+    header->Count = count;
+    *written = sizeof(*header) + (ULONG_PTR)count * sizeof(*infos);
+    KeReleaseSpinLock(&g_LeaseLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ReleaseLease(_In_ const DREAMAV_WFP_LEASE_CONTROL *control)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    LEASE_ENTRY *entry;
+    NTSTATUS status;
+
+    if (control->Size != sizeof(*control) || control->TtlSeconds != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (g_Leases == NULL) return STATUS_DEVICE_NOT_READY;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_LeaseLock, &irql);
+    PurgeExpiredLeasesLocked((UINT64)now.QuadPart);
+    entry = FindLeaseLocked(control->LeaseId);
+    if (entry == NULL) {
+        status = STATUS_NOT_FOUND;
+    } else {
+        DeactivateLeaseLocked(entry);
+        status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&g_LeaseLock, irql);
+    return status;
+}
+
+static NTSTATUS RenewLease(_In_ const DREAMAV_WFP_LEASE_CONTROL *control,
+                           _Out_ DREAMAV_WFP_LEASE_RESPONSE *response)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    LEASE_ENTRY *entry;
+
+    if (control->Size != sizeof(*control) || control->TtlSeconds == 0 ||
+        control->TtlSeconds > DREAMAV_WFP_LEASE_TTL_MAX) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (g_Leases == NULL) return STATUS_DEVICE_NOT_READY;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_LeaseLock, &irql);
+    PurgeExpiredLeasesLocked((UINT64)now.QuadPart);
+    entry = FindLeaseLocked(control->LeaseId);
+    if (entry == NULL) {
+        KeReleaseSpinLock(&g_LeaseLock, irql);
+        return STATUS_NOT_FOUND;
+    }
+    entry->ExpiresAt = (UINT64)now.QuadPart + (UINT64)control->TtlSeconds * 10000000ULL;
+    response->Size = sizeof(*response);
+    response->Version = DREAMAV_WFP_ABI_VERSION;
+    response->LeaseId = entry->LeaseId;
+    response->Flags = entry->Flags;
+    response->CreatedAt = entry->CreatedAt;
+    response->ExpiresAt = entry->ExpiresAt;
+    KeReleaseSpinLock(&g_LeaseLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static VOID LeaseProcessNotify(_In_ HANDLE ParentId, _In_ HANDLE ProcessId, _In_ BOOLEAN Create)
+{
+    KIRQL irql;
+    UINT32 i;
+    UINT64 pid;
+
+    UNREFERENCED_PARAMETER(ParentId);
+    if (Create || ProcessId == NULL) return;
+    if (!ExAcquireRundownProtection(&g_LeaseRundown)) return;
+    if (g_Leases != NULL) {
+        pid = (UINT64)(ULONG_PTR)ProcessId;
+        KeAcquireSpinLock(&g_LeaseLock, &irql);
+        for (i = 0; i < DREAMAV_WFP_MAX_LEASES; ++i) {
+            if (g_Leases[i].Active && g_Leases[i].ProcessId == pid) {
+                DeactivateLeaseLocked(&g_Leases[i]);
+            }
+        }
+        KeReleaseSpinLock(&g_LeaseLock, irql);
+    }
+    ExReleaseRundownProtection(&g_LeaseRundown);
 }
 
 static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
@@ -438,27 +770,38 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
         /* ALE layer identifies original authorization direction; a reauth
          * packet's direction need not be the same as the connection's. */
         if (protocol->type == FWP_UINT8) {
-            table = ReferenceTable();
-            if (table != NULL) {
-                for (i = 0; i < table->Count; ++i) {
-                    RULE_ENTRY *entry = &table->Entries[table->Order[i]];
-                    if (MatchesRule(&entry->Rule, layer, values, meta, protocol->uint8, loopback, mapped)) {
-                        LARGE_INTEGER now;
-                        KeQuerySystemTime(&now);
-                        InterlockedIncrement64(&g_Matched);
-                        InterlockedIncrement64(&entry->Matches);
-                        InterlockedExchange64(&entry->LastMatch, now.QuadPart);
-                        if (entry->Rule.Action == DREAMAV_WFP_BLOCK) {
-                            out->actionType = FWP_ACTION_BLOCK;
-                            out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
-                            RecordBlockEvent(&entry->Rule, layer, values, meta,
-                                             protocol->uint8, loopback, mapped,
-                                             (UINT64)now.QuadPart);
+            LARGE_INTEGER now;
+            UINT32 leaseId = 0;
+            KeQuerySystemTime(&now);
+            /* Ephemeral containment leases outrank the entire static table. */
+            if (MatchLease(layer, values, meta, (UINT64)now.QuadPart, &leaseId)) {
+                InterlockedIncrement64(&g_Matched);
+                out->actionType = FWP_ACTION_BLOCK;
+                out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                RecordBlockEvent(leaseId, DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE,
+                                 DREAMAV_WFP_BLOCK, layer, values, meta,
+                                 protocol->uint8, loopback, mapped, (UINT64)now.QuadPart);
+            } else {
+                table = ReferenceTable();
+                if (table != NULL) {
+                    for (i = 0; i < table->Count; ++i) {
+                        RULE_ENTRY *entry = &table->Entries[table->Order[i]];
+                        if (MatchesRule(&entry->Rule, layer, values, meta, protocol->uint8, loopback, mapped)) {
+                            InterlockedIncrement64(&g_Matched);
+                            InterlockedIncrement64(&entry->Matches);
+                            InterlockedExchange64(&entry->LastMatch, now.QuadPart);
+                            if (entry->Rule.Action == DREAMAV_WFP_BLOCK) {
+                                out->actionType = FWP_ACTION_BLOCK;
+                                out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                                RecordBlockEvent(entry->Rule.RuleId, entry->Rule.Flags, entry->Rule.Action,
+                                                 layer, values, meta, protocol->uint8, loopback, mapped,
+                                                 (UINT64)now.QuadPart);
+                            }
+                            break;
                         }
-                        break;
                     }
+                    ExReleaseRundownProtection(&table->References);
                 }
-                ExReleaseRundownProtection(&table->References);
             }
         }
     }
@@ -702,6 +1045,39 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
             status = QueryEvents((const DREAMAV_WFP_EVENT_QUERY *)request,
                                  irp->AssociatedIrp.SystemBuffer, out, &bytes);
         }
+    } else if (code == DREAMAV_WFP_CONTAIN_LEASE) {
+        const DREAMAV_WFP_LEASE_CREATE *create = (const DREAMAV_WFP_LEASE_CREATE *)request;
+        if (in != sizeof(*create) || create->Size != sizeof(*create)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_LEASE_RESPONSE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = CreateLease(create, irp->AssociatedIrp.SystemBuffer);
+            if (NT_SUCCESS(status)) bytes = sizeof(DREAMAV_WFP_LEASE_RESPONSE);
+        }
+    } else if (code == DREAMAV_WFP_RELEASE_LEASE) {
+        const DREAMAV_WFP_LEASE_CONTROL *control = (const DREAMAV_WFP_LEASE_CONTROL *)request;
+        if (in != sizeof(*control) || control->Size != sizeof(*control) || out != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = ReleaseLease(control);
+        }
+    } else if (code == DREAMAV_WFP_RENEW_LEASE) {
+        const DREAMAV_WFP_LEASE_CONTROL *control = (const DREAMAV_WFP_LEASE_CONTROL *)request;
+        if (in != sizeof(*control) || control->Size != sizeof(*control)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_LEASE_RESPONSE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = RenewLease(control, irp->AssociatedIrp.SystemBuffer);
+            if (NT_SUCCESS(status)) bytes = sizeof(DREAMAV_WFP_LEASE_RESPONSE);
+        }
+    } else if (code == DREAMAV_WFP_GET_LEASES) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryLeases(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -723,7 +1099,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->DriverVersion = DREAMAV_WFP_DRIVER_VERSION;
         version->MaxRules = DREAMAV_WFP_MAX_RULES;
         version->EngineStatus = EngineStatus();
-        version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS |
+        version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS | DREAMAV_WFP_CAP_LEASES |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -744,6 +1120,11 @@ static VOID Unload(PDRIVER_OBJECT driver)
 {
     UINT32 i;
     UNREFERENCED_PARAMETER(driver);
+    if (g_ProcessNotifyRegistered) {
+        (VOID)PsSetCreateProcessNotifyRoutine(LeaseProcessNotify, TRUE);
+        g_ProcessNotifyRegistered = FALSE;
+    }
+    ExWaitForRundownProtectionRelease(&g_LeaseRundown);
     if (g_LinkCreated) IoDeleteSymbolicLink(&g_DosName);
     ExWaitForRundownProtectionRelease(&g_IoRundown);
     if (g_Engine != NULL) (VOID)FwpmEngineClose0(g_Engine);
@@ -763,6 +1144,10 @@ static VOID Unload(PDRIVER_OBJECT driver)
     ExWaitForRundownProtectionRelease(&g_ClassifyRundown);
     FreeTable(g_Table);
     g_Table = NULL;
+    if (g_Leases != NULL) {
+        ExFreePoolWithTag(g_Leases, WFP_TAG);
+        g_Leases = NULL;
+    }
     if (g_Device != NULL) IoDeleteDevice(g_Device);
 }
 
@@ -773,14 +1158,25 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     UNREFERENCED_PARAMETER(registryPath);
     KeInitializeSpinLock(&g_TableLock);
     KeInitializeSpinLock(&g_EventLock);
+    KeInitializeSpinLock(&g_LeaseLock);
+    ExInitializeRundownProtection(&g_LeaseRundown);
     KeInitializeMutex(&g_UpdateLock, 0);
     g_EventNextSequence = 1;
+    g_LeaseNextId = DREAMAV_WFP_LEASE_ID_START;
     ExInitializeRundownProtection(&g_ClassifyRundown);
     ExInitializeRundownProtection(&g_IoRundown);
     g_Table = ExAllocatePoolWithTag(NonPagedPoolNx, FIELD_OFFSET(RULE_TABLE, Entries), WFP_TAG);
     if (g_Table == NULL) return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(g_Table, FIELD_OFFSET(RULE_TABLE, Entries));
     ExInitializeRundownProtection(&g_Table->References);
+    g_Leases = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                     DREAMAV_WFP_MAX_LEASES * sizeof(LEASE_ENTRY), WFP_TAG);
+    if (g_Leases == NULL) {
+        FreeTable(g_Table);
+        g_Table = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(g_Leases, DREAMAV_WFP_MAX_LEASES * sizeof(LEASE_ENTRY));
     driver->MajorFunction[IRP_MJ_CREATE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLEANUP] = Dispatch;
@@ -792,6 +1188,10 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     if (NT_SUCCESS(status)) {
         status = IoCreateSymbolicLink(&g_DosName, &g_DeviceName);
         g_LinkCreated = NT_SUCCESS(status);
+    }
+    if (NT_SUCCESS(status)) {
+        status = PsSetCreateProcessNotifyRoutine(LeaseProcessNotify, FALSE);
+        if (NT_SUCCESS(status)) g_ProcessNotifyRegistered = TRUE;
     }
     if (!NT_SUCCESS(status)) {
         Unload(driver);

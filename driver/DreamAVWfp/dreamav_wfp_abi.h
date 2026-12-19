@@ -1,11 +1,14 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010201u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010300u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
 #define DREAMAV_WFP_EVENT_APP_ID_BYTES 128u
+#define DREAMAV_WFP_MAX_LEASES 32u
+#define DREAMAV_WFP_LEASE_APP_ID_BYTES 128u
+#define DREAMAV_WFP_LEASE_TTL_MAX 86400u
 #define DREAMAV_WFP_ANY_GENERATION ((UINT64)-1)
 #define DREAMAV_WFP_DEVICE L"\\\\.\\Global\\DreamAVWfp"
 #define DREAMAV_WFP_READY 1u
@@ -14,6 +17,7 @@
  * silently misreading default-deny rules. */
 #define DREAMAV_WFP_CAP_POLICY 2u
 #define DREAMAV_WFP_CAP_EVENTS 4u
+#define DREAMAV_WFP_CAP_LEASES 8u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 
@@ -38,6 +42,15 @@
 #define DREAMAV_WFP_NETWORK_POLICY 0x20u
 #define DREAMAV_WFP_NETWORK_ID_START 0x4e430000u
 #define DREAMAV_WFP_NETWORK_ID_LIMIT 0x4e431000u
+/* Kernel-managed ephemeral containment leases. Lease IDs live in a dedicated
+ * range and events mark them with RULE_FLAG_LEASE so user-mode can tell them
+ * apart from persistent rule-table entries. */
+#define DREAMAV_WFP_LEASE_ID_START 0x4e450000u
+#define DREAMAV_WFP_LEASE_ID_LIMIT 0x4e451000u
+#define DREAMAV_WFP_RULE_FLAG_LEASE 0x40u
+#define DREAMAV_WFP_LEASE_OUTBOUND 1u
+#define DREAMAV_WFP_LEASE_INBOUND 2u
+#define DREAMAV_WFP_LEASE_BOTH 3u
 #define DREAMAV_WFP_OUTBOUND 0u
 #define DREAMAV_WFP_INBOUND 1u
 #define DREAMAV_WFP_PERMIT 1u
@@ -50,6 +63,10 @@
 #define DREAMAV_WFP_GET_RULES CTL_CODE(FILE_DEVICE_NETWORK, 0x804, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_GET_EVENTS CTL_CODE(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_CLEAR_EVENTS CTL_CODE(FILE_DEVICE_NETWORK, 0x806, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_CONTAIN_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x807, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_LEASES CTL_CODE(FILE_DEVICE_NETWORK, 0x808, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_RELEASE_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x809, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_RENEW_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x80A, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -158,4 +175,60 @@ typedef struct _DREAMAV_WFP_EVENT {
     UINT8 AppId[DREAMAV_WFP_EVENT_APP_ID_BYTES];
     UINT32 RuleFlags;
 } DREAMAV_WFP_EVENT;
+
+/* Ephemeral containment lease. A lease is enforced in kernel before the static
+ * rule table, automatically released when a PID-bound target exits, and
+ * expires at ExpiresAt (0 means explicit release only). Flags use the
+ * DREAMAV_WFP_LEASE_* direction mask. */
+typedef struct _DREAMAV_WFP_LEASE_CREATE {
+    UINT32 Size;
+    UINT32 Version;
+    UINT64 ProcessId;
+    UINT32 Flags;
+    UINT32 TtlSeconds;
+    UINT32 AppIdBytes;
+    UINT32 Reserved;
+    UINT8 AppId[DREAMAV_WFP_MAX_APP_ID_BYTES];
+    WCHAR Name[64];
+} DREAMAV_WFP_LEASE_CREATE;
+
+typedef struct _DREAMAV_WFP_LEASE_CONTROL {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 LeaseId;
+    UINT32 TtlSeconds;
+} DREAMAV_WFP_LEASE_CONTROL;
+
+typedef struct _DREAMAV_WFP_LEASE_RESPONSE {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 LeaseId;
+    UINT32 Flags;
+    UINT64 CreatedAt;
+    UINT64 ExpiresAt;
+} DREAMAV_WFP_LEASE_RESPONSE;
+
+typedef struct _DREAMAV_WFP_LEASE_HEADER {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Count;
+    UINT32 Capacity;
+    UINT64 NextLeaseId;
+} DREAMAV_WFP_LEASE_HEADER;
+
+typedef struct _DREAMAV_WFP_LEASE_INFO {
+    UINT32 Size;
+    UINT32 LeaseId;
+    UINT32 Flags;
+    UINT32 AppIdBytes;
+    UINT64 ProcessId;
+    UINT64 CreatedAt;
+    UINT64 ExpiresAt;
+    UINT64 Matches;
+    UINT64 LastMatch;
+    UINT32 AppIdTotal;
+    UINT32 Reserved;
+    UINT8 AppId[DREAMAV_WFP_LEASE_APP_ID_BYTES];
+    WCHAR Name[64];
+} DREAMAV_WFP_LEASE_INFO;
 #pragma pack(pop)
