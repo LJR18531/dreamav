@@ -21,6 +21,10 @@ C_ASSERT(sizeof(DREAMAV_WFP_TABLE_HEADER) == 24);
 C_ASSERT(sizeof(DREAMAV_WFP_STATS) == 64);
 C_ASSERT(sizeof(DREAMAV_WFP_RULE_STATS) == 24);
 C_ASSERT(sizeof(DREAMAV_WFP_VERSION) == 24);
+C_ASSERT(sizeof(DREAMAV_WFP_EVENT_QUERY) == 24);
+C_ASSERT(sizeof(DREAMAV_WFP_EVENT_HEADER) == 48);
+C_ASSERT(sizeof(DREAMAV_WFP_EVENT) == 216);
+C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
 
 typedef struct _RULE_ENTRY {
     DREAMAV_WFP_RULE Rule;
@@ -74,6 +78,12 @@ static EX_RUNDOWN_REF g_ClassifyRundown, g_IoRundown;
 static RULE_TABLE *g_Table;
 static volatile LONG64 g_Classified, g_Continued, g_Blocked, g_NoActionRight, g_Matched;
 static volatile LONG g_LastSetStatus;
+static KSPIN_LOCK g_EventLock;
+static DREAMAV_WFP_EVENT g_Events[DREAMAV_WFP_MAX_EVENTS];
+static UINT32 g_EventHead;
+static UINT32 g_EventCount;
+static UINT64 g_EventNextSequence;
+static UINT64 g_EventDropped;
 
 static RULE_TABLE *ReferenceTable(VOID)
 {
@@ -321,6 +331,77 @@ static BOOLEAN MatchesRule(const DREAMAV_WFP_RULE *rule, const ALE_LAYER *layer,
         RtlCompareMemory(app->byteBlob->data, rule->AppId, rule->AppIdBytes) == rule->AppIdBytes);
 }
 
+static VOID CaptureAddress(UINT8 family, BOOLEAN mapped, _In_opt_ const FWP_VALUE0 *value,
+                           _Out_writes_bytes_(16) UINT8 *output)
+{
+    RtlZeroMemory(output, 16);
+    if (value == NULL) return;
+    if (family == 4) {
+        if (!mapped && value->type == FWP_UINT32) {
+            const UINT32 actual = value->uint32;
+            output[0] = (UINT8)(actual >> 24);
+            output[1] = (UINT8)(actual >> 16);
+            output[2] = (UINT8)(actual >> 8);
+            output[3] = (UINT8)actual;
+        } else if (mapped && IsV4Mapped(value)) {
+            RtlCopyMemory(output, value->byteArray16->byteArray16 + 12, 4);
+        }
+    } else if (family == 6 && value->type == FWP_BYTE_ARRAY16_TYPE && value->byteArray16 != NULL) {
+        RtlCopyMemory(output, value->byteArray16->byteArray16, 16);
+    }
+}
+
+static VOID RecordBlockEvent(_In_ const DREAMAV_WFP_RULE *rule, _In_ const ALE_LAYER *layer,
+                             _In_ const FWPS_INCOMING_VALUE0 *values,
+                             _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                             UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped, UINT64 now)
+{
+    DREAMAV_WFP_EVENT event;
+    const FWP_VALUE0 *app = &values[layer->AppId].value;
+    KIRQL irql;
+
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.RuleId = rule->RuleId;
+    event.RuleFlags = rule->Flags;
+    event.Flags = (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+    event.Direction = layer->Direction;
+    event.Action = rule->Action;
+    event.Family = layer->Family;
+    event.Protocol = protocol;
+    event.Time = now;
+    event.ProcessId = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                      meta->processId : 0;
+    CaptureAddress(layer->Family, mapped, &values[layer->LocalAddress].value, event.LocalAddress);
+    CaptureAddress(layer->Family, mapped, &values[layer->RemoteAddress].value, event.RemoteAddress);
+    if (values[layer->LocalPort].value.type == FWP_UINT16) {
+        event.LocalPort = values[layer->LocalPort].value.uint16;
+    }
+    if (values[layer->RemotePort].value.type == FWP_UINT16) {
+        event.RemotePort = values[layer->RemotePort].value.uint16;
+    }
+    if (app->type == FWP_BYTE_BLOB_TYPE && app->byteBlob != NULL && app->byteBlob->data != NULL) {
+        UINT32 copied = app->byteBlob->size;
+        event.AppIdTotal = copied;
+        if (copied > DREAMAV_WFP_EVENT_APP_ID_BYTES) copied = DREAMAV_WFP_EVENT_APP_ID_BYTES;
+        if (copied != 0) RtlCopyMemory(event.AppId, app->byteBlob->data, copied);
+        event.AppIdBytes = copied;
+    }
+
+    KeAcquireSpinLock(&g_EventLock, &irql);
+    event.Sequence = g_EventNextSequence;
+    g_EventNextSequence += 1;
+    g_Events[g_EventHead & (DREAMAV_WFP_MAX_EVENTS - 1)] = event;
+    g_EventHead = (g_EventHead + 1) & (DREAMAV_WFP_MAX_EVENTS - 1);
+    if (g_EventCount < DREAMAV_WFP_MAX_EVENTS) {
+        g_EventCount += 1;
+    } else {
+        g_EventDropped += 1;
+    }
+    KeReleaseSpinLock(&g_EventLock, irql);
+}
+
 static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                            const FWPS_INCOMING_METADATA_VALUES0 *meta, VOID *layerData,
                            const FWPS_FILTER0 *filter, UINT64 flowContext, FWPS_CLASSIFY_OUT0 *out)
@@ -370,6 +451,9 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                         if (entry->Rule.Action == DREAMAV_WFP_BLOCK) {
                             out->actionType = FWP_ACTION_BLOCK;
                             out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                            RecordBlockEvent(&entry->Rule, layer, values, meta,
+                                             protocol->uint8, loopback, mapped,
+                                             (UINT64)now.QuadPart);
                         }
                         break;
                     }
@@ -508,6 +592,61 @@ static NTSTATUS QueryTable(UINT32 code, VOID *buffer, UINT32 capacity, ULONG_PTR
     return status;
 }
 
+static NTSTATUS QueryEvents(_In_ const DREAMAV_WFP_EVENT_QUERY *query,
+                            _Out_writes_bytes_(capacity) VOID *buffer, UINT32 capacity,
+                            ULONG_PTR *written)
+{
+    const DREAMAV_WFP_EVENT_QUERY local = *query;
+    DREAMAV_WFP_EVENT_HEADER *header = buffer;
+    DREAMAV_WFP_EVENT *events = (DREAMAV_WFP_EVENT *)(header + 1);
+    UINT32 i, start, fit, limit;
+    KIRQL irql;
+
+    *written = 0;
+    if (local.Size != sizeof(local) || local.Version != DREAMAV_WFP_ABI_VERSION ||
+        local.Reserved != 0 || local.MaxCount > DREAMAV_WFP_MAX_EVENTS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (capacity < sizeof(*header)) return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(header, sizeof(*header));
+    header->Size = sizeof(*header);
+    header->Version = DREAMAV_WFP_ABI_VERSION;
+    header->Capacity = DREAMAV_WFP_MAX_EVENTS;
+    fit = (capacity - (UINT32)sizeof(*header)) / (UINT32)sizeof(*events);
+    limit = local.MaxCount == 0 ? fit : (local.MaxCount < fit ? local.MaxCount : fit);
+
+    KeAcquireSpinLock(&g_EventLock, &irql);
+    header->NextSequence = g_EventNextSequence;
+    if (g_EventCount == 0) {
+        header->OldestSequence = g_EventNextSequence;
+    } else {
+        start = (g_EventHead + DREAMAV_WFP_MAX_EVENTS - g_EventCount) &
+                (DREAMAV_WFP_MAX_EVENTS - 1);
+        header->OldestSequence = g_Events[start].Sequence;
+        for (i = 0; i < g_EventCount && header->Count < limit; ++i) {
+            const UINT32 index = (start + i) & (DREAMAV_WFP_MAX_EVENTS - 1);
+            if (g_Events[index].Sequence <= local.AfterSequence) continue;
+            events[header->Count] = g_Events[index];
+            if (header->Count == 0) header->FirstSequence = events[0].Sequence;
+            header->Count += 1;
+        }
+    }
+    header->Dropped = g_EventDropped;
+    *written = sizeof(*header) + (ULONG_PTR)header->Count * sizeof(DREAMAV_WFP_EVENT);
+    KeReleaseSpinLock(&g_EventLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static VOID ClearEvents(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_EventLock, &irql);
+    g_EventHead = 0;
+    g_EventCount = 0;
+    g_EventDropped = 0;
+    KeReleaseSpinLock(&g_EventLock, irql);
+}
+
 static NTSTATUS Complete(_Inout_ PIRP irp, NTSTATUS status, ULONG_PTR bytes)
 {
     irp->IoStatus.Status = status;
@@ -549,6 +688,20 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         status = STATUS_INVALID_PARAMETER;
     } else if (request->Version != DREAMAV_WFP_ABI_VERSION) {
         status = STATUS_REVISION_MISMATCH;
+    } else if (code == DREAMAV_WFP_CLEAR_EVENTS) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request) || out != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            ClearEvents();
+            status = STATUS_SUCCESS;
+        }
+    } else if (code == DREAMAV_WFP_GET_EVENTS) {
+        if (in != sizeof(DREAMAV_WFP_EVENT_QUERY)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryEvents((const DREAMAV_WFP_EVENT_QUERY *)request,
+                                 irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -570,7 +723,8 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->DriverVersion = DREAMAV_WFP_DRIVER_VERSION;
         version->MaxRules = DREAMAV_WFP_MAX_RULES;
         version->EngineStatus = EngineStatus();
-        version->Flags = DREAMAV_WFP_CAP_POLICY | (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
+        version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS |
+                         (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
     } else if (code == DREAMAV_WFP_GET_VERSION) {
@@ -618,7 +772,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     NTSTATUS status;
     UNREFERENCED_PARAMETER(registryPath);
     KeInitializeSpinLock(&g_TableLock);
+    KeInitializeSpinLock(&g_EventLock);
     KeInitializeMutex(&g_UpdateLock, 0);
+    g_EventNextSequence = 1;
     ExInitializeRundownProtection(&g_ClassifyRundown);
     ExInitializeRundownProtection(&g_IoRundown);
     g_Table = ExAllocatePoolWithTag(NonPagedPoolNx, FIELD_OFFSET(RULE_TABLE, Entries), WFP_TAG);

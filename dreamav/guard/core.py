@@ -274,6 +274,17 @@ class Guard:
         # R0 驱动事件轮询：把驱动进程/注册表/映像/线程事件接入共享主动防御规则。
         self._r0_telemetry_stop = threading.Event()
         self._r0_telemetry_thread: Any = None
+        # DreamAVWfp 内核阻断事件轮询：把内核网络阻断接入审计与场景关联。
+        self.wfp_telemetry = bool(cfg.get("wfp_telemetry", True))
+        try:
+            self.wfp_poll = max(0.2, min(30.0, float(cfg.get("wfp_poll_s", 0.5))))
+        except (TypeError, ValueError):
+            self.wfp_poll = 0.5
+        self._wfp_telemetry_stop = threading.Event()
+        self._wfp_telemetry_thread: Any = None
+        self._wfp_tracker: Any = None
+        self._wfp_last_error = ""
+        self._wfp_last_lost = 0
         self._r0_blocked: set[str] = set()
         self._r0_error = ""
         self._r0_registry: dict[str, Any] = {}
@@ -605,6 +616,8 @@ class Guard:
                 self._start_lateral()
             if self.bruteforce_defense:
                 self._start_bruteforce()
+            if self.wfp_telemetry:
+                self._start_wfp_telemetry()
             threads = [
                 threading.Thread(target=self._file_loop, name="guard-file-dispatch", daemon=True),
                 threading.Thread(target=self._registry_loop, name="guard-registry-dispatch", daemon=True),
@@ -695,6 +708,10 @@ class Guard:
             self._r0_telemetry_stop.set()
             self._r0_telemetry_thread.join(timeout=2.0)
             self._r0_telemetry_thread = None
+        if self._wfp_telemetry_thread is not None:
+            self._wfp_telemetry_stop.set()
+            self._wfp_telemetry_thread.join(timeout=2.0)
+            self._wfp_telemetry_thread = None
         if self._r0_client is not None:
             if self.r0_registry_block:
                 try:
@@ -1089,6 +1106,59 @@ class Guard:
             self._emit(kind, "r0_blocked", path, "suspicious", 0.0,
                        f"R0 驱动已阻断事件：{name}（未命中共享规则）",
                        backend="r0", pid=event.get("pid"))
+
+    def _start_wfp_telemetry(self) -> None:
+        """启动 DreamAVWfp 阻断事件轮询，把内核网络阻断输出到 Guard 审计与场景关联。"""
+        if self._wfp_telemetry_thread is not None and self._wfp_telemetry_thread.is_alive():
+            return
+        from .wfp_events import WfpEventTracker
+
+        stop = threading.Event()
+        self._wfp_telemetry_stop = stop
+        self._wfp_tracker = WfpEventTracker()
+
+        def _loop() -> None:
+            from ..network import wfp_backend
+
+            delay = self.wfp_poll
+            while not stop.wait(delay):
+                try:
+                    result = wfp_backend.events(self._wfp_tracker.cursor, 256)
+                except Exception as exc:  # noqa: BLE001 - 驱动卸载/瞬态错误时重试
+                    self._wfp_last_error = f"{type(exc).__name__}: {exc}"
+                    delay = min(5.0, max(1.0, self.wfp_poll * 2))
+                    continue
+                if not result.get("ok"):
+                    self._wfp_last_error = str(result.get("error") or "")
+                    delay = min(5.0, max(1.0, self.wfp_poll * 2))
+                    continue
+                self._wfp_last_error = ""
+                delay = self.wfp_poll
+                emitted, lost = self._wfp_tracker.accept_batch(result, time.monotonic())
+                if lost:
+                    self._wfp_last_lost += lost
+                    self._emit("system", "wfp_events_lost", "", "info",
+                               detail=(f"DreamAVWfp 阻断事件环形缓冲已覆盖 {lost} 条旧事件，"
+                                       "请确认 Guard 轮询是否被阻塞"),
+                               lost=lost, backend="dreamav-wfp")
+                for event, occurrences in emitted:
+                    try:
+                        self._record_wfp_event(event, occurrences)
+                    except Exception:  # noqa: BLE001 - 单条审计失败不影响轮询
+                        continue
+
+        thread = threading.Thread(target=_loop, name="DreamAV-WFP-Telemetry", daemon=True)
+        self._wfp_telemetry_thread = thread
+        thread.start()
+
+    def _record_wfp_event(self, event: dict[str, Any], occurrences: int = 1) -> None:
+        from .wfp_events import WfpEventTracker
+
+        record = WfpEventTracker.format_audit(event, occurrences)
+        self._emit(record["kind"], record["action"], record["path"], record["verdict"],
+                   0.0, record["detail"], **record["extra"])
+        self.observe_external_signal("network", record["signal"],
+                                     **record["signal_payload"])
 
     @staticmethod
     def _self_ppl_state_ok(state: dict[str, Any]) -> bool:

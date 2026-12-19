@@ -59,6 +59,108 @@ def _require_ready(client: abi.WfpClient) -> None:
         raise OSError(f"DreamAVWfp 未就绪：{version['engine_status']}")
 
 
+def events(after_sequence: int = 0, max_count: int = 0) -> dict:
+    """读取 DreamAVWfp 内核阻断事件环形队列（仅 BLOCK 命中）。"""
+    try:
+        with abi.WfpClient() as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("events"):
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持阻断事件遥测（需要 1.2.1 或更高版本）"}
+            data = client.events(after_sequence, max_count)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER, **data}
+
+
+def clear_events() -> dict:
+    try:
+        with abi.WfpClient(write=True) as client:
+            version = client.version()
+            if not version["ready"]:
+                return {"ok": False, "error": f"DreamAVWfp 未就绪：{version['engine_status']}"}
+            if not (version.get("capabilities") or {}).get("events"):
+                return {"ok": False, "unsupported": True,
+                        "error": "DreamAVWfp 驱动过旧，不支持阻断事件遥测（需要 1.2.1 或更高版本）"}
+            client.clear_events()
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "backend": _DRIVER}
+
+
+def _next_rule_id(existing: set[int]) -> int:
+    rule_id = uuid.uuid4().int & 0xffffffff
+    while not rule_id or rule_id in existing or abi.NETWORK_ID_START <= rule_id < abi.NETWORK_ID_LIMIT:
+        rule_id = uuid.uuid4().int & 0xffffffff
+    return rule_id
+
+
+def contain_process(process_id: int = 0, program: str = "", direction: str = "both",
+                    name: str = "", priority: int = 0x7FFFFFFF) -> dict:
+    """按 PID 和/或程序 AppId 在 DreamAVWfp 中立即隔离进程网络（出/入站阻断）。
+
+    返回 ``keys`` 列表，释放时逐个调用 :func:`unblock`。规则不占用网络控制保留
+    编号段，也不修改网络控制规则；驱动未就绪时明确失败，不静默回退到仅按 IP
+    的 Windows 防火墙路径。
+    """
+    if type(process_id) is bool or not isinstance(process_id, int) or not 0 <= process_id < (1 << 64):
+        return {"ok": False, "error": "process_id 必须是 0..2**64-1 的整数"}
+    program = str(program or "").strip()
+    if not process_id and not program:
+        return {"ok": False, "error": "必须提供 process_id 或 program 至少一项"}
+    direction = str(direction or "both").strip().lower()
+    if direction == "both":
+        directions = ("outbound", "inbound")
+    elif direction in ("outbound", "inbound"):
+        directions = (direction,)
+    else:
+        return {"ok": False, "error": "direction 只能是 both/outbound/inbound"}
+    label = str(name or "").strip()
+    if not label:
+        if process_id:
+            label = f"Contain-PID-{process_id}"
+        else:
+            basename = program.replace("/", "\\").rsplit("\\", 1)[-1]
+            label = f"Contain-{basename}"[:63]
+    if len(label) > 63:
+        return {"ok": False, "error": "规则名最多 63 个字符"}
+    selected = _DRIVER if abi.driver_status()["ready"] else _FIREWALL
+    if selected != _DRIVER:
+        return {"ok": False, "error": "按进程网络隔离需要 DreamAVWfp 驱动就绪，未回退到仅按 IP 的防火墙"}
+    try:
+        with abi.WfpClient(write=True) as client:
+            _require_ready(client)
+            for attempt in range(3):
+                generation, rows = client.rules()
+                if len(rows) + len(directions) > abi.MAX_RULES:
+                    return {"ok": False, "error": f"WFP 规则总数将超过上限 {abi.MAX_RULES}"}
+                existing = {abi.RULE.unpack(row)[1] for row in rows}
+                new_rows: list[bytes] = []
+                for item_direction in directions:
+                    rule_id = _next_rule_id(existing)
+                    existing.add(rule_id)
+                    new_rows.append(abi.pack_rule(
+                        rule_id, direction=item_direction, action="BLOCK",
+                        process_id=process_id, program=program,
+                        priority=priority, name=label,
+                    ))
+                try:
+                    client.set_rules([*rows, *new_rows], generation)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != abi.ERROR_REVISION_MISMATCH or attempt == 2:
+                        raise
+                    continue
+                displayed = [_display(row) for row in new_rows]
+                return {"ok": True, "backend": _DRIVER,
+                        "keys": [item["key"] for item in displayed],
+                        "rules": displayed}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"进程网络隔离失败：{type(exc).__name__}: {exc}"}
+    return {"ok": False, "error": "进程网络隔离失败：规则并发修改，重试后仍冲突"}
+
+
 def block(remote_address: str = "", remote_port: int | str = "", protocol: str = "TCP",
           direction: str = "Outbound", program: str = "", name: str = "", backend: str = "") -> dict:
     checked = wfp.validate_rule(remote_address, remote_port, protocol, direction, program)
@@ -73,9 +175,7 @@ def block(remote_address: str = "", remote_port: int | str = "", protocol: str =
         _require_ready(client)
         generation, rows = client.rules()
         existing = {abi.RULE.unpack(row)[1] for row in rows}
-        rule_id = uuid.uuid4().int & 0xffffffff
-        while not rule_id or rule_id in existing or abi.NETWORK_ID_START <= rule_id < abi.NETWORK_ID_LIMIT:
-            rule_id = uuid.uuid4().int & 0xffffffff
+        rule_id = _next_rule_id(existing)
         rule = abi.pack_rule(rule_id, direction=checked["direction"], protocol=checked["protocol"],
                              remote_address=checked["address"], remote_port=checked["port"],
                              program=checked["program"], name=name)

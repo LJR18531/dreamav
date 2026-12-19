@@ -1,9 +1,11 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010200u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010201u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
+#define DREAMAV_WFP_MAX_EVENTS 256u
+#define DREAMAV_WFP_EVENT_APP_ID_BYTES 128u
 #define DREAMAV_WFP_ANY_GENERATION ((UINT64)-1)
 #define DREAMAV_WFP_DEVICE L"\\\\.\\Global\\DreamAVWfp"
 #define DREAMAV_WFP_READY 1u
@@ -11,6 +13,9 @@
  * old user-mode tool will ask the administrator to upgrade instead of
  * silently misreading default-deny rules. */
 #define DREAMAV_WFP_CAP_POLICY 2u
+#define DREAMAV_WFP_CAP_EVENTS 4u
+#define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
+#define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -43,6 +48,8 @@
 #define DREAMAV_WFP_GET_STATS CTL_CODE(FILE_DEVICE_NETWORK, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_GET_VERSION CTL_CODE(FILE_DEVICE_NETWORK, 0x803, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_GET_RULES CTL_CODE(FILE_DEVICE_NETWORK, 0x804, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_GET_EVENTS CTL_CODE(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_CLEAR_EVENTS CTL_CODE(FILE_DEVICE_NETWORK, 0x806, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -107,4 +114,48 @@ typedef struct _DREAMAV_WFP_RULE_STATS {
     UINT64 Matches;
     UINT64 LastMatchFileTime;
 } DREAMAV_WFP_RULE_STATS;
+
+/* Block-only telemetry ring. Events are returned in sequence order; clients pass
+ * AfterSequence (exclusive, 0 = oldest available) and advance to the last event
+ * sequence they processed. Sequence numbers start at 1 and are never reused
+ * within one driver load. */
+typedef struct _DREAMAV_WFP_EVENT_QUERY {
+    UINT32 Size;
+    UINT32 Version;
+    UINT64 AfterSequence;
+    UINT32 MaxCount;
+    UINT32 Reserved;
+} DREAMAV_WFP_EVENT_QUERY;
+
+typedef struct _DREAMAV_WFP_EVENT_HEADER {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Count;
+    UINT32 Capacity;
+    UINT64 FirstSequence;
+    UINT64 NextSequence;
+    UINT64 OldestSequence;
+    UINT64 Dropped;
+} DREAMAV_WFP_EVENT_HEADER;
+
+typedef struct _DREAMAV_WFP_EVENT {
+    UINT32 Size;
+    UINT32 RuleId;
+    UINT32 Flags;
+    UINT8 Direction;
+    UINT8 Action;
+    UINT8 Family;
+    UINT8 Protocol;
+    UINT64 Sequence;
+    UINT64 Time;
+    UINT64 ProcessId;
+    UINT8 LocalAddress[16];
+    UINT8 RemoteAddress[16];
+    UINT16 LocalPort;
+    UINT16 RemotePort;
+    UINT32 AppIdBytes;
+    UINT32 AppIdTotal;
+    UINT8 AppId[DREAMAV_WFP_EVENT_APP_ID_BYTES];
+    UINT32 RuleFlags;
+} DREAMAV_WFP_EVENT;
 #pragma pack(pop)

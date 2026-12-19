@@ -244,6 +244,28 @@ def test_new_wesp_process_rules_feed_guard_scenarios() -> None:
     assert hits[-1].rule_id == "scenario.persistence_payload_chain"
 
 
+def test_wfp_kernel_block_signals_feed_network_and_lateral_scenarios() -> None:
+    actor = dict(pid=909, exe=r"C:\Users\x\AppData\Local\Temp\dropper.exe",
+                 name="dropper.exe")
+    correlate, hits = _correlator()
+    assert correlate.observe_signal(
+        "network", "network.wfp_outbound_blocked", remote="203.0.113.9",
+        detail="DreamAVWfp 内核阻断出站 TCP 443", **actor) is False
+    assert correlate.observe_signal(
+        "file", "malicious", path=r"C:\Users\x\AppData\Local\Temp\dropper.exe",
+        detail="扫描判恶意") is True
+    assert hits[-1].rule_id == "scenario.network_c2_chain"
+
+    correlate, hits = _correlator()
+    assert correlate.observe_signal(
+        "bruteforce", "bruteforce.detected", remote="198.51.100.7",
+        detail="短时间失败登录") is False
+    assert correlate.observe_signal(
+        "network", "network.wfp_inbound_blocked", remote="198.51.100.7",
+        detail="DreamAVWfp 内核阻断入站") is True
+    assert hits[-1].rule_id == "scenario.lateral_movement_chain"
+
+
 def _guard(tmp_path: Path, **options) -> Guard:
     return Guard({
         "mode": "monitor", "file": False, "autostart": False, "process": False,

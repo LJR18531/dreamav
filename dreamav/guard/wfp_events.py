@@ -1,0 +1,161 @@
+"""DreamAVWfp 内核阻断事件 -> Guard 审计/场景信号的纯逻辑适配。
+
+驱动环形队列只记录 BLOCK 命中；本模块负责游标推进、驱动重载复位、
+丢失事件检测与短窗口聚合，避免默认拒绝/高频封禁把 Guard 日志刷爆。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+_DIRECTION_TEXT = {"outbound": "出站", "inbound": "入站"}
+
+
+class WfpEventTracker:
+    """维护 WFP 事件读取游标与去重窗口（线程安全由调用方保证）。"""
+
+    def __init__(self, *, dedupe_window: float = 15.0, max_entries: int = 1024) -> None:
+        self.dedupe_window = max(1.0, float(dedupe_window))
+        self.max_entries = max(64, int(max_entries))
+        self.cursor = 0
+        self._recent: dict[tuple[Any, ...], list[Any]] = {}
+
+    def reset(self) -> None:
+        self.cursor = 0
+        self._recent.clear()
+
+    @staticmethod
+    def _key(event: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            event.get("rule_id"), event.get("direction"), event.get("process_id"),
+            event.get("family"), event.get("protocol"),
+            event.get("local_address"), event.get("local_port"),
+            event.get("remote_address"), event.get("remote_port"),
+        )
+
+    def _prune(self, now: float) -> None:
+        if len(self._recent) <= self.max_entries:
+            return
+        kept = {
+            key: value for key, value in self._recent.items()
+            if now - float(value[0]) <= self.dedupe_window
+        }
+        if len(kept) > self.max_entries:
+            ordered = sorted(kept.items(), key=lambda item: float(item[1][0]))
+            kept = dict(ordered[-self.max_entries // 2:])
+        self._recent = kept
+
+    def accept_batch(self, batch: dict[str, Any], now: float) -> tuple[list[tuple[dict[str, Any], int]], int]:
+        """消费 ``wfp_backend.events()`` 返回值。
+
+        返回 ``(需要上报的 [(event, occurrences)], 丢失事件数)``；所有游标与
+        去重状态更新均在此完成。``batch`` 必须带有 ``events``/``next_sequence``。
+        """
+        events = list(batch.get("events") or [])
+        next_sequence = int(batch.get("next_sequence") or 0)
+        oldest = int(batch.get("oldest_sequence") or 0)
+        # 驱动重载后序列从 1 重新开始；旧游标会导致永久跳过新事件。
+        if next_sequence and next_sequence <= self.cursor:
+            self.cursor = 0
+            self._recent.clear()
+        fresh = self.cursor == 0
+        lost = 0
+        emitted: list[tuple[dict[str, Any], int]] = []
+        if events:
+            expected = self.cursor + 1
+            if not fresh and oldest > expected:
+                lost += oldest - expected
+            for event in events:
+                sequence = int(event.get("sequence") or 0)
+                if sequence <= self.cursor:
+                    continue
+                if not fresh and sequence > self.cursor + 1 and not lost:
+                    lost += sequence - self.cursor - 1
+                self.cursor = sequence
+                key = self._key(event)
+                recent = self._recent.get(key)
+                if recent is not None and now - float(recent[0]) < self.dedupe_window:
+                    recent[1] = int(recent[1]) + 1
+                    continue
+                occurrences = (int(recent[1]) if recent is not None else 0) + 1
+                self._recent[key] = [now, 0]
+                emitted.append((event, occurrences))
+        elif next_sequence > self.cursor + 1:
+            # 有事件产生但已被后续阻断覆盖，无法恢复明细，只能记录丢失数量。
+            # 首次启动（cursor=0）时把既有序列视为历史起点，不误报丢失。
+            if not fresh:
+                lost += next_sequence - self.cursor - 1
+            self.cursor = next_sequence - 1
+        if lost:
+            # dropped 是驱动累计覆盖计数；调用方只需要知道本轮存在缺口，
+            # 具体丢失数量由 lost 给出。
+            _ = int(batch.get("dropped") or 0)
+        self._prune(now)
+        return emitted, lost
+
+    @staticmethod
+    def format_audit(event: dict[str, Any], occurrences: int = 1) -> dict[str, Any]:
+        direction = str(event.get("direction") or "outbound")
+        policy = bool(event.get("rule_network_policy"))
+        if not policy:
+            verdict = "high"
+        elif direction == "outbound":
+            verdict = "suspicious"
+        else:
+            verdict = "info"
+        if policy:
+            signal = ("network.wfp_policy_outbound_blocked" if direction == "outbound"
+                      else "network.wfp_policy_inbound_blocked")
+        else:
+            signal = ("network.wfp_outbound_blocked" if direction == "outbound"
+                      else "network.wfp_inbound_blocked")
+        app_id = str(event.get("app_id") or "")
+        path = app_id if "\\" in app_id else ""
+        protocol = str(event.get("protocol") or "")
+        local = f"{event.get('local_address') or '*'}:{event.get('local_port') or 0}"
+        remote = f"{event.get('remote_address') or '*'}:{event.get('remote_port') or 0}"
+        direction_text = _DIRECTION_TEXT.get(direction, direction)
+        pid = int(event.get("process_id") or 0)
+        detail = f"DreamAVWfp 内核阻断{direction_text} {protocol} {local} → {remote}"
+        if pid:
+            detail += f"（PID {pid}）"
+        detail += f" 规则 #{int(event.get('rule_id') or 0)}"
+        if occurrences > 1:
+            detail += f"（{occurrences} 次）"
+        rule_id = int(event.get("rule_id") or 0)
+        extra = {
+            "rule": f"wfp.rule.{rule_id}",
+            "rule_id": rule_id,
+            "rule_flags": int(event.get("rule_flags") or 0),
+            "network_policy": policy,
+            "match_all": bool(event.get("rule_match_all")),
+            "direction": direction,
+            "protocol": protocol,
+            "family": int(event.get("family") or 0),
+            "local_address": str(event.get("local_address") or ""),
+            "local_port": int(event.get("local_port") or 0),
+            "remote_address": str(event.get("remote_address") or ""),
+            "remote_port": int(event.get("remote_port") or 0),
+            "pid": pid,
+            "app_id": app_id,
+            "sequence": int(event.get("sequence") or 0),
+            "occurrences": int(occurrences),
+            "backend": "dreamav-wfp",
+        }
+        signal_payload: dict[str, Any] = {
+            "pid": pid,
+            "exe": path,
+            "name": app_id.replace("/", "\\").rsplit("\\", 1)[-1] if path else "",
+            "remote": str(event.get("remote_address") or ""),
+            "detail": detail,
+            "severity": verdict,
+        }
+        return {
+            "kind": "network",
+            "action": "wfp_blocked",
+            "path": path,
+            "verdict": verdict,
+            "detail": detail,
+            "extra": extra,
+            "signal": signal,
+            "signal_payload": signal_payload,
+        }

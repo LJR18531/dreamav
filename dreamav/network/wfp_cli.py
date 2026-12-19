@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import wfp_client as wfp
+from . import wfp_backend, wfp_client as wfp
 from .wfp_policy import split_owned
 
 
@@ -111,6 +111,16 @@ def register(parser: argparse.ArgumentParser) -> None:
     stress = commands.add_parser("stress", help="Replace an empty policy during loopback TCP traffic.")
     stress.add_argument("--isolated-vm", action="store_true", required=True)
     stress.add_argument("--iterations", type=int, default=10000)
+    events = commands.add_parser("events", help="Read DreamAVWfp kernel block telemetry.")
+    events.add_argument("--after", type=int, default=0)
+    events.add_argument("--max-count", type=int, default=0)
+    commands.add_parser("clear-events", help="Clear DreamAVWfp block-event ring.")
+    contain = commands.add_parser("contain", help="Immediately contain a process network via WFP.")
+    contain.add_argument("--pid", type=int, default=0)
+    contain.add_argument("--program", default="")
+    contain.add_argument("--direction", choices=("both", "outbound", "inbound"), default="both")
+    contain.add_argument("--name", default="")
+    contain.add_argument("--priority", type=int, default=0x7FFFFFFF)
     parser.set_defaults(func=run)
 
 
@@ -121,6 +131,19 @@ def run(args: argparse.Namespace) -> int:
             result = wfp.driver_status()
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["ready"] else 1
+        if command == "events":
+            result = wfp_backend.events(args.after, args.max_count)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "clear-events":
+            result = wfp_backend.clear_events()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "contain":
+            result = wfp_backend.contain_process(
+                args.pid, args.program, args.direction, args.name, args.priority)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
         rows = _rules_file(args.path) if command == "set-rules" else None
         with wfp.WfpClient(write=command != "stats") as client:
             if command == "stats":

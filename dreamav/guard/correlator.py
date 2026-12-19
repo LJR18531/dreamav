@@ -230,6 +230,11 @@ _LATERAL_SIGNALS = frozenset({
     "lateral:lateral.remote_task_create",
     "lateral:lateral.admin_share_access",
     "lateral:lateral.service_userdir",
+    "network:network.wfp_inbound_blocked",
+    "network:network.wfp_policy_inbound_blocked",
+})
+_NETWORK_OUTBOUND_BLOCK = frozenset({
+    "network:network.wfp_outbound_blocked",
 })
 
 
@@ -305,6 +310,14 @@ SCENARIO_RULES: tuple[ScenarioRule, ...] = (
         (_HIGH_RISK_BEHAVIOR, _SCRIPT_DETECTION_EVIDENCE),
         window=120.0,
         description="Office/浏览器/阅读器/脚本宿主等异常拉起子进程后，又出现 AMSI 恶意脚本或恶意文件",
+    ),
+    ScenarioRule(
+        "scenario.network_c2_chain",
+        "网络外联阻断攻击链（内核阻断出站 + 恶意文件/脚本/高危行为）",
+        "high", 92.0, "T1071",
+        (_NETWORK_OUTBOUND_BLOCK, _SCRIPT_DETECTION_EVIDENCE),
+        window=300.0,
+        description="DreamAVWfp 以非网络控制规则阻断进程出站后，短时间内出现恶意文件、AMSI 命中或高危落地信号",
     ),
 )
 

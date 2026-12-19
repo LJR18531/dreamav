@@ -115,6 +115,7 @@ foreach ($report in $reports) { Copy-Item -LiteralPath $report.FullName -Destina
 $limits = if ($Driver -eq 'DreamAVWfp') {
     @('Panel default deny and CIDR at four IPv4/IPv6 ALE authorization layers, not packet inspection',
       'Existing flows are not forcibly reauthorized',
+      'Block-event ring is a bounded in-memory snapshot (256 entries), not persistent logging',
       'Volatile table; no boot-time enforcement and filters are not restored after BFE restart')
 } else {
     @('Dedicated local NTFS directory and registry subtree only', 'Path-only process selection',
