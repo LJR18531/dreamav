@@ -174,7 +174,7 @@ def test_guard_prompt_silent_and_trust_layers(tmp_path: Path) -> None:
         guard.stop()
 
 
-def test_guard_process_prompt_layer_asks_before_terminate(tmp_path: Path) -> None:
+def test_guard_process_prompt_layer_asks_before_terminate(tmp_path: Path, monkeypatch) -> None:
     guard = _make_guard(tmp_path, ask=True)
     manager = Mock()
     manager.ask.return_value = {"status": "pending", "id": "p-proc",
@@ -182,6 +182,10 @@ def test_guard_process_prompt_layer_asks_before_terminate(tmp_path: Path) -> Non
     manager.cancel_all.return_value = 0
     guard._prompts = manager
     exe = tmp_path / "evil.exe"
+    process = Mock()
+    process.create_time.return_value = 1234.5
+    process.exe.return_value = str(exe)
+    monkeypatch.setattr("dreamav.guard.core.psutil.Process", lambda pid: process)
     added = guard.add_rule("终止询问", "process", str(exe), "terminate", layer="prompt")
     assert added["ok"], added
     guard._on_process(str(exe), 424242, "evil.exe", "")
@@ -192,6 +196,24 @@ def test_guard_process_prompt_layer_asks_before_terminate(tmp_path: Path) -> Non
     assert {item["action"] for item in kwargs["options"]} == {"terminate", "allow"}
     assert any(event.get("kind") == "process" and event.get("action") == "ask"
                for event in guard.events(10))
+
+
+def test_guard_process_prompt_layer_rejects_pid_image_mismatch(
+        tmp_path: Path, monkeypatch) -> None:
+    guard = _make_guard(tmp_path, ask=True)
+    manager = Mock()
+    guard._prompts = manager
+    exe = tmp_path / "evil.exe"
+    process = Mock()
+    process.create_time.return_value = 1234.5
+    process.exe.return_value = str(tmp_path / "different.exe")
+    monkeypatch.setattr("dreamav.guard.core.psutil.Process", lambda pid: process)
+    added = guard.add_rule("进程身份保护", "process", str(exe), "terminate", layer="prompt")
+    assert added["ok"], added
+
+    guard._on_process(str(exe), 424242, "evil.exe", "")
+
+    manager.ask.assert_not_called()
 
 
 def test_rules_view_exposes_effective_layer_and_warnings(tmp_path: Path) -> None:

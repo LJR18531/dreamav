@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   Install and start the DreamAVWfp test-signed callout driver.
@@ -17,6 +17,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'os-version.ps1')
+Assert-DreamAVSupportedWindowsBuild
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw '需要管理员权限。请用“以管理员身份运行”的 PowerShell 执行。'

@@ -21,10 +21,28 @@ DreamAVFilter.sys = 1
 CopyFiles = DreamAVF_CopyFiles
 
 [DefaultInstall.NTamd64.Services]
+AddService = DreamAVFilter,,DreamAVF_Service_Legacy
+
+[DefaultInstall.NTamd64.10.0...19041]
+CopyFiles = DreamAVF_CopyFiles
+
+[DefaultInstall.NTamd64.10.0...19041.Services]
+AddService = DreamAVFilter,,DreamAVF_Service_Legacy
+
+[DefaultInstall.NTamd64.10.0...26100]
+CopyFiles = DreamAVF_CopyFiles
+
+[DefaultInstall.NTamd64.10.0...26100.Services]
 AddService = DreamAVFilter,,DreamAVF_Service
 
 [DreamAVF_CopyFiles]
 DreamAVFilter.sys
+
+[DreamAVF_AddRegistry_Legacy]
+HKR,,"SupportedFeatures",0x00010001,0x00000003
+HKR,"Instances","DefaultInstance",0x00000000,"%Instance1.Name%"
+HKR,"Instances\%Instance1.Name%","Altitude",0x00000000,"%Instance1.Altitude%"
+HKR,"Instances\%Instance1.Name%","Flags",0x00010001,0x00000000
 
 [DreamAVF_AddRegistry]
 HKR,"Parameters","SupportedFeatures",0x00010001,0x00000003
@@ -32,6 +50,16 @@ HKR,"Parameters\Instances","DefaultInstance",0x00000000,"%Instance1.Name%"
 HKR,"Parameters\Instances\%Instance1.Name%","Altitude",0x00000000,"%Instance1.Altitude%"
 HKR,"Parameters\Instances\%Instance1.Name%","Flags",0x00010001,0x00000000
 
+
+[DreamAVF_Service_Legacy]
+DisplayName = %ServiceName%
+ServiceType = 2
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = "FSFilter Anti-Virus"
+Dependencies = "FltMgr"
+ServiceBinary = %13%\DreamAVFilter.sys
+AddReg = DreamAVF_AddRegistry_Legacy
 
 [DreamAVF_Service]
 DisplayName = %ServiceName%

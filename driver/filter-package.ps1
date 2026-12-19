@@ -1,4 +1,6 @@
-﻿if (-not ('DreamAV.DriverPackage.NativeMethods' -as [type])) {
+﻿. (Join-Path $PSScriptRoot 'os-version.ps1')
+
+if (-not ('DreamAV.DriverPackage.NativeMethods' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -41,6 +43,18 @@ function Install-DreamAVFilterPackage {
         throw "DiInstallDriver 失败：Win32 $code"
     }
     return $needReboot
+}
+
+function Get-DreamAVFilterInstanceKey {
+    param([Parameter(Mandatory)][string]$ServiceKey)
+
+    $build = Get-DreamAVWindowsBuild
+    $relativeKey = if ($build -ge 26100) {
+        'Parameters\Instances\DreamAVFilter Instance'
+    } else {
+        'Instances\DreamAVFilter Instance'
+    }
+    return Join-Path $ServiceKey $relativeKey
 }
 
 function Get-DreamAVFilterPackagePaths {

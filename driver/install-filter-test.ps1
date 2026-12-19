@@ -18,6 +18,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'os-version.ps1')
+Assert-DreamAVSupportedWindowsBuild
 . (Join-Path $PSScriptRoot 'filter-package.ps1')
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -99,7 +101,7 @@ if ((Get-AuthenticodeSignature $cat).Status -ne 'Valid') {
 }
 
 $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\DreamAVFilter'
-$instanceKey = Join-Path $serviceKey 'Parameters\Instances\DreamAVFilter Instance'
+$instanceKey = Get-DreamAVFilterInstanceKey -ServiceKey $serviceKey
 $fltmc = Join-Path $env:SystemRoot 'System32\fltmc.exe'
 function Test-DreamAVFilterLoaded {
     $output = & $fltmc filters 2>&1 | Out-String

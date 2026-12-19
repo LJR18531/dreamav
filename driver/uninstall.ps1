@@ -56,7 +56,7 @@ $filterService = 'DreamAVFilter'
 $filterKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$filterService"
 if (Test-Path $filterKey) {
     . (Join-Path $PSScriptRoot 'filter-package.ps1')
-    $instanceKey = Join-Path $filterKey 'Parameters\Instances\DreamAVFilter Instance'
+    $instanceKey = Get-DreamAVFilterInstanceKey -ServiceKey $filterKey
     $instance = Get-ItemProperty $instanceKey -ErrorAction SilentlyContinue
     if ([string]$instance.Altitude -ne '328800') {
         throw 'DreamAVFilter 服务名存在，但实例 altitude 不匹配；为避免删除其他驱动，未执行卸载。'

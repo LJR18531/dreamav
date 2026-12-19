@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
@@ -95,8 +95,13 @@ Copy-Item -LiteralPath (Join-Path $source "$Driver.inf") -Destination $inf -Forc
 $driverVer = Select-String -LiteralPath $inf -Pattern '^DriverVer\s*=\s*[^,]+,([0-9.]+)$'
 if (-not $driverVer) { throw "Missing version in $inf." }
 if ($signArgs.Count) { Invoke-Checked $signTool ($signArgs + $sys) }
-Invoke-Checked $infverif @('/w', $inf)
-Invoke-Checked $inf2cat @("/driver:$package", '/os:10_GE_X64', '/uselocaltime')
+if ($Driver -eq 'DreamAVGuard') {
+    Invoke-Checked $infverif @('/w', '/wbuild', '10.0.26100', $inf)
+} else {
+    Invoke-Checked $infverif @('/w', $inf)
+}
+$catalogTargets = '10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64'
+Invoke-Checked $inf2cat @("/driver:$package", "/os:$catalogTargets", '/uselocaltime')
 if ($signArgs.Count) { Invoke-Checked $signTool ($signArgs + $cat) }
 
 $evidence = Join-Path $root "evidence\$Configuration\$Driver"
@@ -116,7 +121,10 @@ $info = [ordered]@{
     driver_version = $driverVer.Matches[0].Groups[1].Value
     abi = if ($Driver -eq 'DreamAVWfp') { 2 } else { 1 }
     configuration = $Configuration
-    target = 'Windows 11 x64, primary VM target 25H2 (runtime compatibility not measured)'
+    target = 'x64; minimum Windows build 19041; catalog targets are listed separately'
+    minimum_windows_build = 19041
+    catalog_targets = $catalogTargets.Split(',')
+    runtime_verified = $false
     build_host = [Environment]::OSVersion.Version.ToString()
     wdk = $wdk
     signature = if ($signArgs.Count) { 'test-only' } else { 'unsigned' }

@@ -92,7 +92,7 @@ $infverif = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Tools' -Recurs
     Where-Object { $_.FullName -match '\\x64\\' } |
     Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $infverif) { throw '找不到 InfVerif.exe' }
-& $infverif.FullName $inf /w 2>&1 | Out-Host
+& $infverif.FullName /w /wbuild 10.0.26100 $inf 2>&1 | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "InfVerif 失败：$LASTEXITCODE" }
 
 Write-Host '[4/5] 生成驱动目录包与 catalog' -ForegroundColor Cyan
@@ -101,7 +101,8 @@ $inf2cat = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.
     Where-Object { $_.FullName -match '\\(x64|x86)\\' } |
     Sort-Object FullName | Select-Object -First 1
 if (-not $inf2cat) { throw '找不到 WDK 10.0.26100.0 的 Inf2Cat.exe' }
-& $inf2cat.FullName "/driver:$packageDir" "/os:10_X64"
+$catalogTargets = '10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64'
+& $inf2cat.FullName "/driver:$packageDir" "/os:$catalogTargets"
 if ($LASTEXITCODE -ne 0) { throw "Inf2Cat 失败：$LASTEXITCODE" }
 $cat = Join-Path $packageDir 'DreamAVFilter.cat'
 if (-not (Test-Path $cat)) { throw "Inf2Cat 没有生成目录文件：$cat" }
@@ -118,6 +119,9 @@ $info = [ordered]@{
     built_at = (Get-Date).ToString('o')
     configuration = $Configuration
     platform = 'x64'
+    minimum_windows_build = 19041
+    catalog_targets = $catalogTargets.Split(',')
+    runtime_verified = $false
     kind = 'minifilter-gate-test-package'
     altitude = '328800'
     toolset = 'WindowsKernelModeDriver10.0'

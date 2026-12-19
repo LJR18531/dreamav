@@ -21,6 +21,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'os-version.ps1')
+Assert-DreamAVSupportedWindowsBuild
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw '需要管理员权限。请用“以管理员身份运行”的 PowerShell 执行。'
@@ -88,7 +90,8 @@ if ($Sign) {
         Where-Object { $_.FullName -match '\\(x64|x86)\\' } |
         Sort-Object FullName | Select-Object -First 1
     if (-not $inf2cat) { throw '找不到 WDK 10.0.26100.0 的 Inf2Cat.exe' }
-    & $inf2cat.FullName "/driver:$package" "/os:10_X64"
+    $catalogTargets = '10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64'
+    & $inf2cat.FullName "/driver:$package" "/os:$catalogTargets"
     if ($LASTEXITCODE -ne 0) { throw "Inf2Cat 重建签名包失败：$LASTEXITCODE" }
     if (-not (Test-Path $cat -PathType Leaf)) { throw 'Inf2Cat 未重建 DreamAVKernel.cat。' }
     & $signtool.FullName sign /fd SHA256 /a /s My /sm /n $subject $cat

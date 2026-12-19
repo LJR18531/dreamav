@@ -107,7 +107,8 @@ $inf2cat = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.
     Sort-Object FullName | Select-Object -First 1
 if (-not $inf2cat) { throw '找不到 WDK 10.0.26100.0 的 Inf2Cat.exe' }
 Write-Host '[5/6] Inf2Cat 控制驱动目录包' -ForegroundColor Cyan
-& $inf2cat.FullName "/driver:$packageDir" "/os:10_X64"
+$catalogTargets = '10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64'
+& $inf2cat.FullName "/driver:$packageDir" "/os:$catalogTargets"
 if ($LASTEXITCODE -ne 0) { throw "Inf2Cat 失败：$LASTEXITCODE" }
 $cat = Join-Path $packageDir 'DreamAVKernel.cat'
 if (-not (Test-Path $cat)) { throw "Inf2Cat 没有生成目录文件：$cat" }
@@ -129,6 +130,9 @@ $info = [ordered]@{
     platform = 'x64'
     toolset = 'WindowsKernelModeDriver10.0'
     wdk = '10.0.26100.0'
+    minimum_windows_build = 19041
+    catalog_targets = $catalogTargets.Split(',')
+    runtime_verified = $false
     vs_build_tasks = $vsBuildVersion
     sys = $sys
     driver_version = '0.13.15'

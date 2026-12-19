@@ -20,10 +20,32 @@ DreamAVGuard.sys=1
 CopyFiles=DriverFiles
 
 [DefaultInstall.NTamd64.Services]
+AddService=DreamAVGuard,,DriverService_Legacy
+
+[DefaultInstall.NTamd64.10.0...19041]
+CopyFiles=DriverFiles
+
+[DefaultInstall.NTamd64.10.0...19041.Services]
+AddService=DreamAVGuard,,DriverService_Legacy
+
+[DefaultInstall.NTamd64.10.0...26100]
+CopyFiles=DriverFiles
+
+[DefaultInstall.NTamd64.10.0...26100.Services]
 AddService=DreamAVGuard,,DriverService
 
 [DriverFiles]
 DreamAVGuard.sys
+
+[DriverService_Legacy]
+DisplayName=%ServiceName%
+ServiceType=2
+StartType=3
+ErrorControl=1
+LoadOrderGroup="FSFilter Anti-Virus"
+Dependencies=FltMgr
+ServiceBinary=%13%\DreamAVGuard.sys
+AddReg=Instances_Legacy
 
 [DriverService]
 DisplayName=%ServiceName%
@@ -34,6 +56,12 @@ LoadOrderGroup="FSFilter Anti-Virus"
 Dependencies=FltMgr
 ServiceBinary=%13%\DreamAVGuard.sys
 AddReg=Instances
+
+[Instances_Legacy]
+HKR,,"SupportedFeatures",0x00010001,0x00000003
+HKR,"Instances","DefaultInstance",0x00000000,"%InstanceName%"
+HKR,"Instances\%InstanceName%","Altitude",0x00000000,"328800.137"
+HKR,"Instances\%InstanceName%","Flags",0x00010001,0x00000000
 
 [Instances]
 HKR,"Parameters","SupportedFeatures",0x00010001,0x00000003
