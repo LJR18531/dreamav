@@ -11,13 +11,13 @@
 
 - 依据微软官方三份文档（[API 参考](https://learn.microsoft.com/zh-cn/windows/win32/wesp/wesp-api-reference)、[API 概述](https://learn.microsoft.com/zh-cn/windows/win32/wesp/wesp-api-overview)、[调试进程标记](https://learn.microsoft.com/zh-cn/windows/win32/wesp/wesp-debug-process-tagging)）补齐 `dreamav/wesp/constants.py`：46 类事件表、能力位、规则动作/生命周期、过滤器与属性 ID、120 个官方 `Esp*` 导出清单。
 - `api.py` 绑定全部 120 个导出并做覆盖自检（本机 `available=120`）；支持类型化过滤器、AND/OR/XOR/NOT、上下文键、集合、规则 `BLOCK` 动作、`ob_create_handle`/`ob_duplicate_handle`、线程远程标志、注册表值名与文件系统进程属性解码。修复了 OB 参数中 `PropertyQuery` 偏移错误（`ProcessInfo` 内 query 位于 `+8` 而非 `+16`），并由新增测试覆盖。
-- 新增 `dreamav/wesp/defense.py`：25 条声明式主动防御规则（critical 4 / high 14 / medium 7）覆盖进程伪装、用户可写目录落地与启动、LOLBin/编码 PowerShell/恢复与 Defender 篡改命令、远程线程、双扩展名、敏感文件 ACL/属性/映像节、注册表持久化/IFEO/服务/安全篡改/配置单元、LSASS 与关键进程句柄、启动驱动、可疑管道/邮槽；6 条原生 `BLOCK` 规则可在能力允许时由 worker 发布（`wesp.active_block`，默认关闭）。
+- 新增 `dreamav/wesp/defense.py`：34 条声明式主动防御规则（critical 4 / high 20 / medium 10），覆盖 46 类 WESP 事件中的 38 类（其余 8 类显式归为纯遥测/上下文事件，避免误报）；涵盖进程伪装、用户可写目录落地与启动、LOLBin/编码 PowerShell/恢复与 Defender 篡改命令、远程线程与用户目录线程启动、安全组件进程终止、双扩展名、敏感文件 ACL/属性/映像节/FSCTL/扩展属性、凭据存储文件与注册表访问、注册表持久化/IFEO/服务/安全篡改/配置单元导出、LSASS 与关键进程句柄、启动驱动、可疑管道/邮槽、危险卷 FSCTL；6 条原生 `BLOCK` 规则可在能力允许时由 worker 发布（`wesp.active_block`，默认关闭）。
 - 高频无命中事件（线程启停、普通句柄/管道、普通文件系统操作）不再进入 IPC/日志，以降低噪声；Guard 按事件类别写入 `wesp_handle` / `wesp_thread` / `wesp_driver` / `wesp_pipe` / `wesp_registry_rule` / `wesp_file_rule` / `wesp_rule` 审计动作。
 - `tagging.py` 新增只读调试进程标记诊断：`/INTEGRITYCHECK`、IFEO `WespPermissions`、令牌安全属性 `WESP://Permission`（class 39，`CLAIM_SECURITY_ATTRIBUTE_V1`）与测试签名状态；内存读取使用安全 `ReadProcessMemory`，避免非法指针异常。
 - 自研驱动 `DreamAVKernel` 通过 `dreamav/r0/defense.py` 将驱动事件归一化为与 WESP 相同的 `process_create/process_load_image/thread_create/reg_set_value/reg_create_key` 语义并复用同一规则引擎；原生/部分/不支持能力在 `R0_WESP_PARITY.md` 中如实列出（线程缺 REMOTE 标志、命令行及文件/管道过滤需后续驱动扩展）。
 - 新增 `dreamav/ipc/protocol.py` 与 `docs/DREAMAV_INTERNAL_PROTOCOL.md`：本地命名管道协作协议 v1.0（HMAC-SHA256 认证分帧、握手、订阅/发布、规则模拟、IOC、扫描与需本地确认的处置请求），供其他自制杀毒软件及 AI 按测试向量接入。
 
-本机环境：Windows 11 Build `26200.9974`；`espclient.dll`/`wesp.sys` `0.1.0.158348131`；只读探针确认预览版本满足基线且 120 导出齐全。自动化测试 `tests/test_wesp.py`（27 项）与 `tests/test_wesp_defense.py`（38 项）、`tests/test_ipc_protocol.py`（8 项）通过；本轮未在管理员会话中真实注册 WESP 客户端、发布 BLOCK 规则或重建/重载驱动。
+本机环境：Windows 11 Build `26200.9974`；`espclient.dll`/`wesp.sys` `0.1.0.158348131`；只读探针确认预览版本满足基线且 120 导出齐全。自动化测试 `tests/test_wesp.py`（27 项）与 `tests/test_wesp_defense.py`（57 项）、`tests/test_ipc_protocol.py`（8 项）通过；本轮未在管理员会话中真实注册 WESP 客户端、发布 BLOCK 规则或重建/重载驱动。
 
 ## 初版记录（2026-12-06）
 

@@ -37,7 +37,7 @@ THREAD_CREATE = 1
 OB_CREATE_HANDLE = 8000
 OB_DUPLICATE_HANDLE = 8001
 _FILE_TYPES = (FO_CREATE, FO_OPEN, FO_READ, FO_WRITE, FO_CLEANUP)
-_HIGH_VOLUME_DROP_EVENTS = (2, 3)  # thread_start / thread_terminate: telemetry only, no alert rule
+_HIGH_VOLUME_DROP_EVENTS = (3,)  # thread_terminate: telemetry only, no alert rule
 _FILE_LEVELS = {
     "fast": {FO_CREATE},
     "balanced": {FO_CREATE, FO_WRITE},
@@ -229,7 +229,7 @@ class ProcessCreateMonitor:
             return
         elif event_type in (PROCESS_LOAD_IMAGE, PROCESS_TERMINATE) and not _interesting_file(event.get("image", "")) and not matches:
             return
-        elif event_type in (THREAD_CREATE, *range(3000, 3010), 5000, 6000, OB_CREATE_HANDLE, OB_DUPLICATE_HANDLE):
+        elif event_type in (2, THREAD_CREATE, *range(3000, 3010), 5000, 6000, OB_CREATE_HANDLE, OB_DUPLICATE_HANDLE):
             # 高频对象/文件系统/线程事件仅在命中主动防御规则时上报，避免日志与 IPC 噪声。
             if not matches:
                 return

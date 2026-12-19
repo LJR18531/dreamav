@@ -44,7 +44,7 @@ worker 按事件类型请求最小必要属性并解码：
 
 ## 3. 主动防御规则（用户态 + 原生阻断）
 
-规则目录位于 `dreamav/wesp/defense.py`，共 **25 条**行为规则，共享于 WESP worker、监控器、Guard 告警与 R0 驱动事件归一化层。仅评估已解码字段，不执行命令、不触碰文件。
+规则目录位于 `dreamav/wesp/defense.py`，共 **34 条**行为规则（critical 4 / high 20 / medium 10），共享于 WESP worker、监控器、Guard 告警与 R0 驱动事件归一化层。仅评估已解码字段，不执行命令、不触碰文件。46 类事件中 **38 类**有对应规则，其余 **8 类**（`file_cleanup`、`fs_lock_file`、`fs_unlock_file`、`ktm_transaction_commit`、`ktm_transaction_rollback`、`thread_terminate`、`volume_mount`、`volume_dismount`）为纯遥测/上下文事件，显式列在 `TELEMETRY_ONLY_EVENTS`，避免对正常文件关闭、卷挂载/卸载与事务操作制造噪声；`catalog_summary()` 暴露 `events_total/events_covered/telemetry_only/unclassified_events` 供自检。
 
 | 规则 ID | 严重级别 | 触发条件 | 处置提示 |
 | --- | --- | --- | --- |
@@ -73,8 +73,17 @@ worker 按事件类型请求最小必要属性并解码：
 | `wesp.driver.boot_user_writable` | critical | 启动驱动位于用户可写目录 | 阻断候选 |
 | `wesp.driver.boot_non_microsoft` | medium | 非微软发布的驱动位于系统驱动目录之外并启动加载 | 告警 |
 | `wesp.pipe.suspicious_name` | high | 创建与横向移动/C2 工具匹配的命名管道或邮槽 | 告警 |
+| `wesp.process.terminate_security_process` | high | Defender/安全中心/DreamAV 进程收到终止事件 | 告警 |
+| `wesp.thread.start_user_writable_image` | medium | 线程起点位于用户可写目录中的可执行映像/脚本 | 告警 |
+| `wesp.file.sensitive_credential_access` | high | 打开或读取 SAM/SYSTEM/SECURITY/NTDS.dit 等凭据存储 | 告警 |
+| `wesp.fs.credential_store_query` | medium | 查询凭据存储文件/目录信息或打开句柄 | 告警 |
+| `wesp.fs.fsctl_from_user_writable` | high | 用户可写目录进程对系统/启动目录文件发起 FSCTL | 告警 |
+| `wesp.fs.extended_attribute_user_writable` | medium | 在用户可写/启动目录可执行文件上设置扩展属性 | 告警 |
+| `wesp.reg.credential_hive_access` | high | 打开/查询/枚举 SAM/SECURITY/LSA Secrets 等凭据配置单元 | 告警 |
+| `wesp.reg.hive_save` | high | 保存/导出 SAM、SECURITY 或 LSA 等敏感配置单元 | 告警 |
+| `wesp.volume.fsctl_dangerous` | high | 对卷执行 `FSCTL_LOCK_VOLUME`/`DISMOUNT_VOLUME`/`ALLOW_EXTENDED_DASD_IO` | 告警 |
 
-误报控制：普通系统进程（System32/SysWOW64/WinSxS/SystemRoot）、Program Files、微软签名启动驱动、仅有查询权限的 LSASS 句柄、普通非自启动注册表写入、普通文档落地均不触发告警；高频无命中事件（线程开始/结束、普通句柄/管道、普通 FS 操作）不会上报到 Guard 审计，避免日志与 IPC 噪声。
+误报控制：普通系统进程（System32/SysWOW64/WinSxS/SystemRoot）、Program Files、微软签名启动驱动、仅有查询权限的 LSASS 句柄、普通非自启动注册表写入、普通文档落地、普通用户目录线程启动均不触发告警；`file_open`/`file_read` 仅在 `wesp.scan_strength=all` 时订阅，命中规则时仍会绕过路径白名单上报。高频无命中事件（线程创建/开始、普通句柄/管道、普通 FS 操作、线程结束）不会上报到 Guard 审计，避免日志与 IPC 噪声。
 
 ### 原生 WESP BLOCK 规则（默认关闭，按需开启）
 

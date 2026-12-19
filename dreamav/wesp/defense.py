@@ -54,6 +54,33 @@ CRITICAL_PROCESS_NAMES = {
     "lsass.exe", "services.exe", "csrss.exe", "winlogon.exe", "smss.exe",
     "wininit.exe", "lsaiso.exe",
 }
+SECURITY_PROCESS_NAMES = {
+    "msmpeng.exe", "mpdefendercoreservice.exe", "mpcmdrun.exe", "windefend.exe",
+    "securityhealthservice.exe", "securityhealthsystray.exe", "smartscreen.exe",
+    "senseir.exe", "sensecncproxy.exe", "wscsvc.exe",
+    "dreamav.exe", "dreamavd.exe", "dreamavservice.exe",
+}
+CREDENTIAL_FILE_TOKENS = (
+    "\\windows\\system32\\config\\sam", "\\windows\\system32\\config\\system",
+    "\\windows\\system32\\config\\security", "\\ntds\\ntds.dit",
+    "\\windows\\ntds\\ntds.dit", "\\windows\\repair\\sam", "\\windows\\repair\\system",
+)
+CREDENTIAL_REGISTRY_TOKENS = (
+    "hklm\\sam\\sam", "hklm\\security\\policy", "\\lsa\\secrets",
+    "\\control\\lsa\\secrets", "\\sam\\sam\\domains\\account",
+)
+FSCTL_DANGEROUS_CODES = {
+    0x00090018: "FSCTL_LOCK_VOLUME",
+    0x00090020: "FSCTL_DISMOUNT_VOLUME",
+    0x00090083: "FSCTL_ALLOW_EXTENDED_DASD_IO",
+}
+# 这些事件是纯遥测/上下文，没有足够区分度的独立告警规则；保留订阅用于关联分析。
+# worker 对 thread_terminate 直接丢弃；其余仅在没有规则命中时按上游策略记录/过滤。
+TELEMETRY_ONLY_EVENTS = {
+    "file_cleanup", "fs_lock_file", "fs_unlock_file",
+    "ktm_transaction_commit", "ktm_transaction_rollback",
+    "thread_terminate", "volume_mount", "volume_dismount",
+}
 SCRIPT_EXTENSIONS = (".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".msi", ".msix",
                      ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta",
                      ".jar", ".lnk", ".iso", ".img", ".url", ".reg", ".chm", ".cpl")
@@ -339,6 +366,60 @@ def _pipe_suspicious(event: dict[str, Any]) -> bool:
     return bool(SUSPICIOUS_PIPE_RE.search(str(event.get("path") or "")))
 
 
+def _process_terminate_security(event: dict[str, Any]) -> bool:
+    return _base(event.get("image") or event.get("path") or "") in SECURITY_PROCESS_NAMES
+
+
+def _thread_start_user_writable(event: dict[str, Any]) -> bool:
+    path = _norm(event.get("image") or "")
+    return _is_user_writable(path) and path.endswith(
+        (".exe", ".dll", ".scr", ".com", ".scr", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta"))
+
+
+def _credential_path(path: str) -> bool:
+    lower = _norm(path)
+    return bool(lower) and any(token in lower for token in CREDENTIAL_FILE_TOKENS)
+
+
+def _file_credential_access(event: dict[str, Any]) -> bool:
+    return _credential_path(_event_path(event))
+
+
+def _fs_credential_query(event: dict[str, Any]) -> bool:
+    return _credential_path(_event_path(event))
+
+
+def _fs_fsctl_user_writable_caller(event: dict[str, Any]) -> bool:
+    return _is_user_writable(event.get("image") or "") and _fs_security_change(event)
+
+
+def _fs_set_ea_user_writable(event: dict[str, Any]) -> bool:
+    path = _norm(_event_path(event))
+    return bool(path) and path.endswith(SCRIPT_EXTENSIONS) and (
+        _is_user_writable(path) or "\\startup\\" in path)
+
+
+def _reg_credential_access(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    return bool(path) and any(token in path for token in CREDENTIAL_REGISTRY_TOKENS)
+
+
+def _reg_hive_save(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if not path:
+        return False
+    if path.startswith(("hklm\\sam", "hklm\\security")):
+        return True
+    return any(token in path for token in CREDENTIAL_REGISTRY_TOKENS)
+
+
+def _volume_fsctl_dangerous(event: dict[str, Any]) -> bool:
+    try:
+        return int(event.get("control_code") or 0) in FSCTL_DANGEROUS_CODES
+    except (TypeError, ValueError):
+        return False
+
+
 RULES: tuple[DefenseRule, ...] = (
     # Process creation
     DefenseRule("wesp.process.masquerade_system_name",
@@ -459,6 +540,50 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP 可疑命名管道/邮槽", ("pipe_create", "mailslot_create"), "high",
                 "创建与常见横向移动或 C2 工具匹配的管道/邮槽名称",
                 ("T1021.002", "T1055"), "alert", _pipe_suspicious),
+    # Termination / thread lifecycle
+    DefenseRule("wesp.process.terminate_security_process",
+                "WESP 安全组件进程被终止", ("process_terminate",), "high",
+                "Defender、安全中心或 DreamAV 进程收到终止事件，可能为对抗防御",
+                ("T1562.001", "T1489"), "alert", _process_terminate_security),
+    DefenseRule("wesp.thread.start_user_writable_image",
+                "WESP 用户可写目录线程启动", ("thread_start",), "medium",
+                "线程起点位于临时/下载/桌面等用户可写目录中的可执行映像",
+                ("T1055",), "alert", _thread_start_user_writable),
+    # Credential stores / file access
+    DefenseRule("wesp.file.sensitive_credential_access",
+                "WESP 敏感凭据存储访问", ("file_open", "file_read"), "high",
+                "打开或读取 SAM/SYSTEM/SECURITY/NTDS.dit 等本地凭据存储",
+                ("T1003.002", "T1003.003"), "alert", _file_credential_access),
+    DefenseRule("wesp.fs.credential_store_query",
+                "WESP 凭据存储元数据查询", (
+                    "fs_query_file_information", "fs_query_directory_information",
+                    "fs_query_open_file"), "medium",
+                "查询凭据存储文件或目录的文件信息/打开句柄",
+                ("T1003.002",), "alert", _fs_credential_query),
+    DefenseRule("wesp.fs.fsctl_from_user_writable",
+                "WESP 用户可写目录进程发起敏感 FSCTL", ("fs_fsctl_file",), "high",
+                "位于用户可写目录的进程对系统/启动目录文件发起文件系统控制操作",
+                ("T1562",), "alert", _fs_fsctl_user_writable_caller),
+    DefenseRule("wesp.fs.extended_attribute_user_writable",
+                "WESP 用户可写目录可执行文件写入扩展属性", ("fs_set_ea",), "medium",
+                "在临时/启动目录中的可执行文件或脚本上设置扩展属性",
+                ("T1036",), "alert", _fs_set_ea_user_writable),
+    # Registry credential stores and hive export
+    DefenseRule("wesp.reg.credential_hive_access",
+                "WESP 凭据注册表配置单元访问", (
+                    "reg_open_key", "reg_query_key", "reg_query_value",
+                    "reg_enum_key", "reg_enum_value"), "high",
+                "访问 SAM/SECURITY/LSA Secrets 等凭据相关注册表配置单元",
+                ("T1003.002", "T1003.004"), "alert", _reg_credential_access),
+    DefenseRule("wesp.reg.hive_save",
+                "WESP 敏感配置单元导出", ("reg_save_key",), "high",
+                "保存/导出 SAM、SECURITY 或 LSA 等敏感注册表配置单元",
+                ("T1003.002", "T1112"), "alert", _reg_hive_save),
+    # Volume operations
+    DefenseRule("wesp.volume.fsctl_dangerous",
+                "WESP 危险卷 FSCTL", ("volume_fsctl",), "high",
+                "对卷执行锁定、卸载或扩展 DASD IO 等高风险控制操作",
+                ("T1562.001", "T1485"), "alert", _volume_fsctl_dangerous),
 )
 
 RULES_BY_EVENT: dict[str, tuple[DefenseRule, ...]] = {}
@@ -488,10 +613,15 @@ def primary_match(event: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def catalog_summary() -> dict[str, Any]:
+    all_events = set(EVENT_TYPES.values())
     events_covered = sorted({name for rule in RULES for name in rule.events})
+    telemetry_only = sorted(all_events - set(events_covered) - TELEMETRY_ONLY_EVENTS)
     return {
         "rule_count": len(RULES),
+        "events_total": len(all_events),
         "events_covered": events_covered,
+        "telemetry_only": sorted(TELEMETRY_ONLY_EVENTS),
+        "unclassified_events": telemetry_only,
         "by_severity": {level: sum(1 for rule in RULES if rule.severity == level)
                         for level in ("critical", "high", "medium", "low", "info")},
         "block_candidates": [rule.id for rule in RULES if rule.action_hint == "block_candidate"],

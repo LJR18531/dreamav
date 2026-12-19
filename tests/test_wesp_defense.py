@@ -54,6 +54,26 @@ from dreamav.wesp.monitor import WespMonitor
     ({"event": "boot_load_driver", "path": r"C:\Temp\thirdparty.sys", "publisher": "Example", "issuer": "Example CA"},
      "wesp.driver.boot_non_microsoft"),
     ({"event": "pipe_create", "path": r"\Device\NamedPipe\psexec_svc"}, "wesp.pipe.suspicious_name"),
+    ({"event": "process_terminate", "image": r"C:\Program Files\Windows Defender\MsMpEng.exe"},
+     "wesp.process.terminate_security_process"),
+    ({"event": "thread_start", "pid": 10, "image": r"C:\Users\x\AppData\Local\Temp\loader.exe"},
+     "wesp.thread.start_user_writable_image"),
+    ({"event": "file_open", "path": r"C:\Windows\System32\config\SAM"},
+     "wesp.file.sensitive_credential_access"),
+    ({"event": "file_read", "path": r"C:\Windows\NTDS\ntds.dit"},
+     "wesp.file.sensitive_credential_access"),
+    ({"event": "fs_query_file_information", "path": r"C:\Windows\System32\config\SYSTEM"},
+     "wesp.fs.credential_store_query"),
+    ({"event": "fs_fsctl_file", "image": r"C:\Users\x\Downloads\tool.exe",
+      "path": r"C:\Windows\System32\cmd.exe"}, "wesp.fs.fsctl_from_user_writable"),
+    ({"event": "fs_set_ea", "path": r"C:\Users\x\Desktop\dropper.exe"},
+     "wesp.fs.extended_attribute_user_writable"),
+    ({"event": "reg_open_key", "path": r"HKLM\SAM\SAM\Domains\Account"},
+     "wesp.reg.credential_hive_access"),
+    ({"event": "reg_query_value", "path": r"HKLM\SYSTEM\CurrentControlSet\Control\LSA\Secrets"},
+     "wesp.reg.credential_hive_access"),
+    ({"event": "reg_save_key", "path": r"HKLM\SAM\SAM"}, "wesp.reg.hive_save"),
+    ({"event": "volume_fsctl", "control_code": 0x00090020}, "wesp.volume.fsctl_dangerous"),
 ])
 def test_defense_rule_catalog_matches(event, rule_id) -> None:
     ids = [row["id"] for row in defense.evaluate_event(event)]
@@ -69,6 +89,15 @@ def test_defense_rule_catalog_matches(event, rule_id) -> None:
     {"event": "boot_load_driver", "path": r"C:\Windows\System32\drivers\demo.sys", "publisher": "Microsoft Windows", "issuer": "Microsoft Windows"},
     {"event": "pipe_create", "path": r"\Device\NamedPipe\App.NormalPipe"},
     {"event": "thread_create", "pid": 10, "flags": 0, "remote": False},
+    {"event": "thread_start", "pid": 10, "image": r"C:\Program Files\App\app.exe"},
+    {"event": "process_terminate", "image": r"C:\Program Files\App\worker.exe"},
+    {"event": "file_open", "path": r"C:\Users\x\Documents\report.pdf"},
+    {"event": "reg_open_key", "path": r"HKCU\Software\Example\Prefs"},
+    {"event": "reg_save_key", "path": r"HKCU\Software\Example\Prefs"},
+    {"event": "volume_fsctl", "control_code": 0x00090028},
+    {"event": "fs_fsctl_file", "image": r"C:\Windows\System32\svchost.exe",
+     "path": r"C:\Windows\System32\cmd.exe"},
+    {"event": "fs_set_ea", "path": r"C:\Users\x\Documents\note.txt"},
 ])
 def test_defense_rules_do_not_flag_benign_event(event) -> None:
     assert defense.evaluate_event(event) == []
@@ -76,7 +105,13 @@ def test_defense_rules_do_not_flag_benign_event(event) -> None:
 
 def test_defense_catalog_summary_shape() -> None:
     summary = defense.catalog_summary()
-    assert summary["rule_count"] == len(defense.RULES) == 25
+    assert summary["rule_count"] == len(defense.RULES) == 34
+    assert summary["events_total"] == 46
+    assert len(summary["events_covered"]) == 38
+    assert summary["unclassified_events"] == []
+    assert set(summary["telemetry_only"]).isdisjoint(summary["events_covered"])
+    assert len(summary["telemetry_only"]) == 8
+    assert summary["by_severity"] == {"critical": 4, "high": 20, "medium": 10, "low": 0, "info": 0}
     assert len(summary["block_candidates"]) >= 6
     assert "process_create" in summary["events_covered"]
     assert len(defense.NATIVE_BLOCK_RULES) >= 5
