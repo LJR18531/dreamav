@@ -183,6 +183,44 @@ def test_builtin_rules_reserved_namespace_and_cannot_be_weakened(tmp_path):
             "events": [_event()], "include_builtin": "yes"})
 
 
+def test_expanded_builtin_rules_and_parent_image_rule_in_service(tmp_path):
+    service, registry, backend = _make_service(tmp_path)
+    peer_a = registry.get(PEER_A)
+    context = {
+        "event": "process_create", "source": "wesp", "category": "process",
+        "action": "observed",
+        "subject": {"pid": 7001, "parent_pid": 100,
+                    "image": r"C:\Windows\System32\cmd.exe",
+                    "parent_image": r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE"},
+        "object": {}, "labels": [],
+    }
+    backend.push_event(context)
+    polled = service.handle_request(peer_a, "events.poll", {"since_seq": 0})
+    event = polled["events"][0]["event"]
+    assert "builtin.process.office_shell" in event["object"]["matched_rules"]
+    assert event["action"] == "alerted"
+    assert "dreamav-builtin" in event["labels"]
+    # Event-indexed built-in evaluation only sees rules declared for this event.
+    assert all("process_create" in rule["events"]
+               for rule in service._builtin_rules_by_event["process_create"])
+
+    service.handle_request(peer_a, "rules.create", {"rule": _rule(
+        "partner.alpha.parent_chain", events=["process_create"],
+        condition={"all": [
+            {"field": "subject.parent_image", "op": "iregex",
+             "value": r"\\winword\.exe$"},
+            {"field": "subject.image", "op": "iregex", "value": r"\\cmd\.exe$"},
+        ]})})
+    sim = service.handle_request(peer_a, "rules.simulate", {
+        "rule_id": "partner.alpha.parent_chain", "event": context})
+    assert sim["matched"] is True
+    sim_benign = service.handle_request(peer_a, "rules.simulate", {
+        "rule_id": "partner.alpha.parent_chain",
+        "event": {**context, "subject": {"image": r"C:\Windows\System32\cmd.exe",
+                                         "parent_image": r"C:\Windows\explorer.exe"}}})
+    assert sim_benign["matched"] is False
+
+
 def test_multi_peer_rules_and_builtin_share_one_action_and_stay_isolated(tmp_path):
     service, registry, backend = _make_service(tmp_path)
     peer_a = registry.get(PEER_A)

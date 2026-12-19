@@ -99,7 +99,7 @@ python -m dreamav.partner.loader shutdown --config "C:\ProgramData\DreamAV\peers
 | `--no-background-poll` | 禁用后台轮询（仅由客户端 `events.poll` 触发排空） |
 | `--project-root` | 可选，配合 `--load-driver` |
 
-> 启动日志只打印加载器版本（当前 `1.1.1`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要；`console_control` 字段标明 `ctrl_c_ignored`/`ctrl_break_ignored` 与 `shutdown_method="system.shutdown"`。
+> 启动日志只打印加载器版本（当前 `1.1.2`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要；`console_control` 字段标明 `ctrl_c_ignored`/`ctrl_break_ignored` 与 `shutdown_method="system.shutdown"`。
 
 #### 2.1.1 启动前检查、启动顺序与退出顺序（必须遵守）
 
@@ -280,7 +280,7 @@ client.bye()
 
 | 归一化 `event` | `category` | 主要字段 |
 | --- | --- | --- |
-| `process_create` | `process` | `subject.pid/parent_pid/image`、`action`（`observed`/`blocked`） |
+| `process_create` | `process` | `subject.pid/parent_pid/image`、`action`（`observed`/`blocked`）；源事件提供时附带 `subject.command_line`、`subject.parent_image` |
 | `process_terminate` | `process` | `subject.pid/parent_pid/image` |
 | `reg_set_value` / `reg_create_key` | `registry` | `object.registry_path/path`、`object.value_name`、`subject.pid/image` |
 | `thread_create` | `thread` | `subject.pid/image`、`object.thread_id` |
@@ -315,17 +315,43 @@ client.bye()
 
 ### 4.3 不可变内置事件规则（`builtin.*`）
 
-内置事件规则随加载器代码发布，`rules.builtins` 返回 `source:"builtin"`、`immutable:true`，保留前缀 `builtin.`。合作方不得创建、校验通过、修改、删除或禁用 `builtin.` 规则（`rules.create/validate` 返回 `ERR_RULE_INVALID`，`get/update/delete/set_enabled` 返回 `ERR_FORBIDDEN`）。内置规则均为 `enforcement:"alert"`，与合作方的自定义规则同时评估，不会覆盖合作方的拦截/终止决定（取更强级别）。
+内置事件规则随加载器代码发布，共 **33 条**（9 critical / 21 high / 3 medium），`rules.builtins` 返回 `source:"builtin"`、`immutable:true`，保留前缀 `builtin.`。合作方不得创建、校验通过、修改、删除或禁用 `builtin.` 规则（`rules.create/validate` 返回 `ERR_RULE_INVALID`，`get/update/delete/set_enabled` 返回 `ERR_FORBIDDEN`）。内置规则均为 `enforcement:"alert"`，与合作方的自定义规则同时评估，不会覆盖合作方的拦截/终止决定（取更强级别）。加载器在启动时一次性校验并缓存内置目录，并按事件名索引（`builtin_rules_by_event`）：每个事件只评估声明了该事件的内置规则子集，例如 `process_create` 只跑 15 条、`reg_set_value` 只跑 8 条，避免热路径全量遍历；新增规则保持同样的高置信、可观测、低误报标准（父子链规则依赖事件源提供 `subject.parent_image`，缺失时不触发）。
 
 | 内置规则 ID | 严重级别 | 事件 | 触发条件摘要 |
 | --- | --- | --- | --- |
 | `builtin.registry.run_persistence` | high | `reg_set_value` / `reg_create_key` | `object.registry_path` 含 `\CurrentVersion\Run` |
 | `builtin.registry.ifeo_hijack` | high | 同上 | 路径含 `\Image File Execution Options` |
 | `builtin.registry.winlogon_tamper` | critical | 同上 | 路径含 `\Winlogon` 且 `object.value_name` 为 `Shell/Userinit/GinaDLL/Taskman/VmApplet` |
-| `builtin.registry.defender_exclusion` | high | 同上 | 路径含 `\Windows Defender` |
-| `builtin.registry.services_persistence` | medium | 同上 | 路径含 `\CurrentControlSet\Services`（基线提示，合法安装也可能触发） |
+| `builtin.registry.defender_exclusion` | high | 注册表写入/删除/改名/替换 | 路径含 `\Windows Defender` |
+| `builtin.registry.services_persistence` | medium | `reg_set_value` / `reg_create_key` | 路径含 `\CurrentControlSet\Services`（基线提示，合法安装也可能触发） |
+| `builtin.registry.appinit_dlls` | high | 注册表写入 | 路径含 `\CurrentVersion\Windows` 且 `object.value_name` 为 `AppInit_DLLs/LoadAppInit_DLLs` |
+| `builtin.registry.lsa_packages` | critical | 注册表写入 | 路径含 `\Control\Lsa` 且 `object.value_name` 为 `Security Packages/Authentication Packages/Notification Packages` |
+| `builtin.registry.uac_policy_tamper` | high | 注册表写入/删除/改名/替换 | 路径含 `\Policies\System` 且 `object.value_name` 为 `EnableLUA/ConsentPromptBehaviorAdmin/FilterAdministratorToken` |
+| `builtin.registry.hive_load_restore` | high | `reg_load_key` / `reg_restore_key` / `reg_replace_key` | 存在 `object.registry_path`（配置单元加载/恢复/替换） |
 | `builtin.process.public_execution` | high | `process_create` | `subject.image` 含 `\Users\Public` |
+| `builtin.process.temp_execution` | medium | `process_create` | `subject.image` 位于 `\AppData\Local\Temp`、`\Windows\Temp` 或 `\Temp\*.exe`（基线提示，安装程序也可能触发） |
+| `builtin.process.office_shell` | critical | `process_create` | `subject.parent_image` 为 Office 进程（winword/excel/powerpnt/outlook/msaccess/mspub/visio）且 `subject.image` 为 cmd/powershell/pwsh/wscript/cscript/mshta/rundll32/regsvr32/regasm/installutil/wmic |
+| `builtin.process.reader_shell` | critical | `process_create` | `subject.parent_image` 为 Acrobat/AcrobatReader/Foxit/SumatraPDF/PDFXEdit 且子进程为上述 shell/LOLBin |
+| `builtin.process.browser_shell` | high | `process_create` | `subject.parent_image` 为 Chrome/Edge/Firefox/IE/Brave/Opera/Vivaldi/360/QQ/搜狗浏览器 且子进程为上述 shell/LOLBin |
+| `builtin.process.critical_system_shell` | critical | `process_create` | `subject.parent_image` 为 lsass/winlogon/wininit/smss 且子进程为上述 shell/LOLBin |
+| `builtin.process.security_process_terminate` | high | `process_terminate` | `subject.image` 为 MsMpEng/MpDefenderCoreService/MpCmdRun/WinDefend/WscSvc/DreamAV 等安全组件 |
+| `builtin.command.encoded_powershell` | high | `process_create` | `subject.command_line` 为 PowerShell/Pwsh 使用 `-EncodedCommand`/`-enc`/`-ec` 或 `-e <长 Base64>` |
+| `builtin.command.powershell_download` | high | `process_create` | `subject.command_line` 含 DownloadString/DownloadFile/DownloadData/Invoke-WebRequest/Invoke-RestMethod/IWR/IRM/IEX/Net.WebClient/Start-BitsTransfer/FromBase64String |
+| `builtin.command.powershell_hidden_bypass` | high | `process_create` | `subject.command_line` 同时含隐藏窗口（`-w/-windowstyle hidden/1`）与 ExecutionPolicy Bypass（顺序不限） |
+| `builtin.command.recovery_tamper` | critical | `process_create` | `subject.command_line` 含 vssadmin delete shadows、wmic shadowcopy delete、wbadmin delete catalog/shadow、bcdedit recoveryenabled no/bootstatuspolicy ignoreallfailures、wevtutil cl/clear-log、fsutil usn deletejournal |
+| `builtin.command.credential_dump` | critical | `process_create` | `subject.command_line` 含 procdump lsass、comsvcs MiniDump/#24、reg save HKLM SAM/SYSTEM/SECURITY、ntdsutil/ifm、esentutl ntds.dit |
+| `builtin.command.defender_tamper` | high | `process_create` | `subject.command_line` 含 Set-MpPreference 禁用/排除项、Add-MpPreference 排除项、sc stop/config WinDefend/MPSSvc/WscSvc、netsh advfirewall set state off |
+| `builtin.command.amsi_bypass` | high | `process_create` | `subject.command_line` 含 AmsiInitFailed、AmsiUtils、Amsi.dll bypass/setfake/patch、System.Management.Automation.Amsi、Reflection.Assembly.GetType Amsi |
+| `builtin.command.lolbin_download_execute` | high | `process_create` | `subject.command_line` 含 certutil/bitsadmin/mshta/regsvr32/rundll32/wmic 的远程下载或执行参数 |
+| `builtin.command.scheduled_task_abuse` | high | `process_create` | `subject.command_line` 的 `schtasks /create` 指向 Temp/Users\Public/AppData/Downloads 或 shell/LOLBin |
 | `builtin.image.public_load` | high | `process_load_image` | `object.path` 含 `\Users\Public` |
+| `builtin.image.startup_folder_load` | high | `process_load_image` | `object.path` 含 `\Start Menu\Programs\Startup` |
+| `builtin.file.startup_folder_write` | high | `file_create` / `file_write` / `fs_set_file_information` | `object.path` 含 `\Start Menu\Programs\Startup` |
+| `builtin.file.hosts_tamper` | medium | `file_write` / `fs_set_file_information` | `object.path` 以 `\drivers\etc\hosts` 结尾（基线提示） |
+| `builtin.thread.remote_thread_create` | high | `thread_create` | `object.remote == true` |
+| `builtin.handle.lsass_access` | critical | `ob_create_handle` / `ob_duplicate_handle` | `object.target_image` 为 lsass.exe 且 `object.desired_access` 含 `0x0010`（PROCESS_VM_READ） |
+| `builtin.handle.critical_process_write` | critical | `ob_create_handle` / `ob_duplicate_handle` | `object.target_image` 为 winlogon/services/csrss/wininit/smss/lsaiso 且 `object.desired_access` 含 `0x0020`（VM_WRITE）或 `0x0002`（CREATE_THREAD） |
+| `builtin.boot.user_writable_driver` | high | `boot_load_driver` | `object.path` 位于 Users\Public、Windows\Temp、AppData\Local\Temp、AppData\Roaming\Temp、Downloads、Desktop 或 `\Temp\` 等用户可写目录 |
 
 - 所有内置规则对每个启用合作方都可见（作为 `object.matched_rules` 中的 `builtin.*` 条目）；`rules.simulate/evaluate` 支持 `include_builtin`（默认 `true`）与 `rule_id=builtin.*`。
 - 合作方若想缓解内置规则误报，不能修改内置规则本身；可在自己的规则/策略中降低自身动作，或由管理员通过文件保护/网络策略与权限配置控制。
@@ -342,14 +368,14 @@ client.bye()
 | `session.bye` | 已认证 | `{}` | `{"pong":true,...}` 后服务端关闭连接 |
 | `system.info` | `system.read` | `{}` | `{"name":"DreamAV Partner Loader","loader_version","protocol_version","protocol_supported","peer":{...},"backend":{...},"wesp":{available,installed,loadable,os_supported,os_below_windows_11,requires_windows_11,reason,error,...},"warnings":[...]}`；Windows 10 或更早系统上 `warnings` 含 `code="wesp_requires_windows_11"` 的明确不可用提示（含 `message`/`hint`） |
 | `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`rule_enforcements`、`rule_limits`、`event_categories`、`permissions`、`kernel_sync`、`backend`、`features`（含 `authenticated_shutdown:true`）、`warnings`（低于 Windows 11 时含 WESP 不可用告警） |
-| `system.shutdown` | `system.shutdown` | `{"confirm":true,"reason"?:str≤256}` | `{"accepted":true,"shutting_down":true,"already_requested":false,"loader_version":"1.1.1","request":{"peer_id","reason","requested_at"}}`；响应发出后加载器按退出顺序停止（停管道/关流→撤销 loader 声明→关闭锚点→释放驱动）；缺 `confirm=true` 返回 `ERR_INVALID_PARAMS`，无权限返回 `ERR_FORBIDDEN`；重复请求 `already_requested:true` |
+| `system.shutdown` | `system.shutdown` | `{"confirm":true,"reason"?:str≤256}` | `{"accepted":true,"shutting_down":true,"already_requested":false,"loader_version":"1.1.2","request":{"peer_id","reason","requested_at"}}`；响应发出后加载器按退出顺序停止（停管道/关流→撤销 loader 声明→关闭锚点→释放驱动）；缺 `confirm=true` 返回 `ERR_INVALID_PARAMS`，无权限返回 `ERR_FORBIDDEN`；重复请求 `already_requested:true` |
 | `driver.status` | `system.read` | `{}` | `{"backend":{...},"last_poll":{...}}` |
 | `rules.list` | `rules.read` | `{"enabled"?: bool}` | `{"peer_id","count","rules":[...],"quota":{"used","max"}}` |
 | `rules.get` | `rules.read` | `{"rule_id":"..."}` | `{"rule":{...}}` |
 | `rules.validate` | `rules.simulate` | `{"rule":{...}}` | `{"valid":true,"rule":{...},"enforcement":"..."}` |
 | `rules.simulate` | `rules.simulate` | `{"rule"\|"rule_id", "event":{...}}` | `{"matched":bool,"matches":[{"rule_id","enforcement","severity"}],"enforcement":...}` |
 | `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?,"include_builtin"?}` | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则；默认同时评估内置规则 |
-| `rules.builtins` | `rules.read` | `{}` | `{"source":"builtin","immutable":true,"count":7,"reserved_prefix":"builtin.","rules":[...]}` |
+| `rules.builtins` | `rules.read` | `{}` | `{"source":"builtin","immutable":true,"count":33,"reserved_prefix":"builtin.","rules":[...]}` |
 | `rules.create` | `rules.write`；active 还需 `response.request` | `{"rule":{...}}` | `{"rule":{...},"sync":{...}}` |
 | `rules.update` | 同上 | `{"rule_id":"...","rule":{...}}` | `{"rule":{...},"sync":{...}}`；`rule.id` 必须等于 `rule_id` |
 | `rules.delete` | `rules.write` | `{"rule_id":"..."}` | `{"deleted":true,"rule_id","remaining","sync":{...}}` |
@@ -761,8 +787,8 @@ client.bye()
 **WESP 事件进入合作方规则引擎：**
 - `WespMonitor` 的每个事件经 `WespRuntime._on_event` 复制并缓冲，同时由 `wesp_event_context(item)` 归一化为 `dreamav.rule.v1` 规则上下文：
   - `event` = WESP 事件名（如 `process_create`/`reg_set_value`/`file_create`），`source="wesp"`，`category` 取 `constants.EVENT_CATEGORY[event_type]`（缺失时按事件名前缀推导为 `process/thread/registry/file_object/file_system/volume/pipe/mailslot/object_manager/wesp`），`action="observed"`；
-  - `subject`：`pid`、`parent_pid`、`image`、`command_line`、`user`、`sha256`、`signer`（存在时 `parent_image`）；
-  - `object`：`type`（=category）、`path`，并按 WESP 事件字段映射 `registry_path`（category 为 registry 时 = path）、`value_name`、`target_pid`、`target_image`、`desired_access`、`remote`、`flags`、`device_type`、`pipe_name`、`service_name`；`raw` 保存原始事件副本供内置 WESP 规则评估使用。
+  - `subject`：`pid`、`parent_pid`、`image`、`command_line`、`user`、`sha256`、`signer`（WESP 原始事件提供 `parent_image` 时归一化为 `subject.parent_image`，并同步进入内置父子链规则）；R0 归一化 `process_create`/`process_terminate` 也会在源事件带 `parent_image`/`parent_path` 时填充该字段，并在提供 `command_line` 时填充命令行；
+  - `object`：`type`（=category）、`path`，并按 WESP 事件字段映射 `registry_path`（category 为 registry 时 = path）、`value_name`、`target_pid`、`target_image`、`desired_access`、`remote`、`flags`、`device_type`、`pipe_name`、`service_name`、`thread_id`（`thread_create` 等线程事件的线程 ID，R0 `normalize_raw_event` 与 WESP 均会填充）；`raw` 保存原始事件副本供内置 WESP 规则评估使用。
 - 归一化上下文放入容量 4096 的有界队列，由 `wesp-ingest` 后台线程**顺序异步**调用 `LoaderService.ingest_wesp_event(context)`；WESP reader 回调只做缓冲与 `put_nowait`，不会阻塞在规则评估/加载器锁上（`wesp.stop` 与加载器关闭不会与回调死锁，也不会反压 WESP worker）。队列满时丢弃评估（原始事件仍在 `events` 缓冲中）并计入 `ingest_dropped`；评估异常计入 `ingest_errors`/`ingest_last_error`，不终止 worker。
 - 评估流程与驱动事件一致：先评估不可变内置事件规则（`builtin.*`），再评估所有启用合作方的规则；命中后按规则 `enforcement`（`alert/record/block/terminate`）处置并把告警写入所属合作方的事件队列，可通过 `events.poll` 获取（`source` 字段为 `dreamav-partner-loader/<peer_id>`，`labels` 含 `source:wesp`、`partner:<peer_id>`、`rule:<id>` 等；`object.source_event` 为 WESP 事件名）。
 - `events` 缓冲（最多 5000 条）独立于异步评估队列和合作方事件队列（512 条/合作方）；`wesp.events` 的 `matched_only` 基于原始事件的 WESP 内置规则/阻止标注，不包含合作方规则命中。
@@ -901,7 +927,7 @@ client.bye()
 8. **未覆盖/如实说明**：事件规则的内核同步仍只支持简单单叶进程/注册表原语；其他规则在用户态评估（`file_*`/网络/句柄事件不会经 `rules.create` 自动变成内核拦截，需改用 `file_protect.*`/`network.*` 策略层或由合作方观察事件后调用 `response.request`）；`response.request` 目前只实现 `terminate_process`，`quarantine_file`、`block_sha256` 等动作尚未实现，会返回 `ERR_INVALID_PARAMS`。真实文件/网络适配器和驱动 `0x822` 的端到端行为需要管理员在目标 Windows 10 环境加载已签名驱动后验证（当前单元测试使用 Mock 适配器/后端）。
 9. **PPL-like 的诚实边界**：`protection.set_ppl` 只是实验性 EPROCESS 近似（`0x31/7/7`，仅 `antimalware`），**不能**冒充或获得 Microsoft 官方 PPL/ELAM 授权；仅接受当前未受保护的非系统关键进程，最多跟踪 16 个 PID，绝不覆盖其他安全产品已设置的保护。它依赖 `PsGetProcessProtection`/`PsGetProcessSignatureLevel` 导出函数的运行期偏移解析与活体字节校验，解析失败时整体不支持（fail-closed）；可能影响目标进程后续加载未签名 DLL，也可能随 Windows 版本/补丁失效或触发系统完整性检查，必须在实际目标系统上验证后再用于生产。错误权限/清除失败时加载器保留声明并报错，不会伪报已恢复。
 10. **全驱动调用边界**：`drivers.*` 开放全部运行时动作，但加载器仍是所有设备/单连接端口和 WESP 监控 worker 的唯一持有者。强制边界：`set_kernel_self_protection(false)` 永远 `ERR_FORBIDDEN`；`set_protection_mode("disabled")` 在存在保护声明/自保护时 `ERR_CONFLICT`；`clear_processes`/`clear_keys` 在仍有 loader 规则同步块时 `ERR_CONFLICT`；`terminate_process`/`terminate_thread` 拒绝系统/loader/已声明保护进程；`protect_process/set_ppl` 等必须经保护管理器（引用计数、持久化、不可撤销内置/loader 声明）；WFP 原始写限定合作方保留编号段并 CAS 重试，`clear_rules` 遇到任何外部规则返回 `ERR_CONFLICT`；Filter 写必须走 `file_protect.*` 或受控 `access_reapply/access_clear`，broker 不开放；Guard 策略绑定加载器连接并在加载器断开时自动恢复 allow；WESP 由加载器单实例托管（多合作方共享 worker/事件缓冲，选项相同返回 `already_running:true`、选项不同会先停后启并返回 `restarted:true`，`clear_events` 仅清加载器侧缓冲且需 `confirm=true`，事件经 4096 有界队列异步评估、不阻塞 reader/停止操作，不提供安装/加载/卸载或修改原生规则接口，缺管理员 `ERR_FORBIDDEN(wesp_requires_admin)`，平台不可用/重启停止失败 `ERR_BACKEND_UNAVAILABLE(wesp_unavailable/wesp_stop_incomplete)`）。`drivers.invoke` 权限先于参数校验；`scan_memory`/`terminate_*`/`get_process_ppl` 的动作级拒绝/不支持用 `result.ok=false` 表达，不抛协议错误；`drain_events`/`drain_image_events`/`drain_thread_events` 会消费队列并需要 `events.read`。安装/加载/卸载驱动不在协议范围内，需管理员 CLI/独立安装流程（`DreamAVGuard` 需单独安装；WESP 随 Windows 11 预览版提供）。
-11. **性能与争分夺秒**：后台轮询默认 0.05s 且启动立即抓取；单次轮询满 256 条事件时连续追批（最多 8 批）后再等待，减少突发恶意事件排队；规则存储按文件 mtime/size 缓存不变元组（`enabled_rules` 零拷贝、写入失效）、正则表达式 `lru_cache` 编译缓存、内置规则启动预过滤、审计日志单次 `os.open/write` 追加；`drivers.status` 并行查询五驱动/平台；`R0Backend.status/info` 复用单次自保护状态 IOCTL；WESP 规则目录/原生规则目录/`schema` `lru_cache` 缓存、事件缓冲 `deque(maxlen=5000)` O(1) 追加、WESP 事件按事件类型索引评估（45 条规则只跑匹配当前事件名的子集）、事件评估走有界异步队列不阻塞 WESP reader、`start/stop` 使用独立生命周期锁避免持事件锁等待回调。所有优化不改变规则语义与安全约束。
+11. **性能与争分夺秒**：后台轮询默认 0.05s 且启动立即抓取；单次轮询满 256 条事件时连续追批（最多 8 批）后再等待，减少突发恶意事件排队；规则存储按文件 mtime/size 缓存不变元组（`enabled_rules` 零拷贝、写入失效）、正则表达式 `lru_cache` 编译缓存、内置规则启动一次性校验缓存 + 按事件名索引（`builtin_rules_by_event`，33 条内置规则在热路径只评估声明了当前事件名的子集）、`rules.evaluate/simulate` 同样按事件名索引候选规则、审计日志单次 `os.open/write` 追加；`drivers.status` 并行查询五驱动/平台；`R0Backend.status/info` 复用单次自保护状态 IOCTL；WESP 规则目录/原生规则目录/`schema` `lru_cache` 缓存、事件缓冲 `deque(maxlen=5000)` O(1) 追加、WESP 事件按事件类型索引评估（45 条规则只跑匹配当前事件名的子集）、事件评估走有界异步队列不阻塞 WESP reader、`start/stop` 使用独立生命周期锁避免持事件锁等待回调。所有优化不改变规则语义与安全约束。
 12. **WESP 平台边界**：`wesp` 资源来自微软 Windows 11 25H2/26H2 预览版（`espclient.dll` + `wesp.sys`），**不是 DreamAV 自研驱动，也不提供内核级保障**。Windows 10 及更早系统（NT build < 22000）上 `probe`/`status` 必须显示 `os_below_windows_11=true, os_supported=false, reason="wesp_requires_windows_11"` 和“当前系统低于 Windows 11，WESP 不可用”，`wesp.start` 返回不可重试的 `ERR_BACKEND_UNAVAILABLE(reason="wesp_requires_windows_11")` 且不得拉起 worker；合作方应提示改用 R0/R3 而不是重试。正式版 Windows 11 返回 `wesp_preview_build_required`；任意平台仍可使用离线目录/评估（`rules`/`native_rules`/`rules_evaluate`/`schema`）和 Mock。真实监控需要预览版系统、管理员加载器并满足 WESP 的 OOBE/调试标记/导出要求。`tagging_status` 和 `probe` 仅反映本机探测结果，不代表 WESP 已授权或监控已启动；合作方必须按 `drivers.status.wesp.available`、`wesp.status.loadable/running/state` 和错误码分支处理。WESP 事件到合作方规则的字段映射是 DreamAV 的归一化约定（见 5.8.5），不保证覆盖 WESP 全部原始字段，需要完整原始数据时使用 `wesp.events` 缓冲；`wesp.events` 的 `matched` 仅表示原始事件带 WESP 内置规则/阻止标记，不表示合作方规则命中。
 
 ---
@@ -967,6 +993,7 @@ client.bye()
 | `tests/test_partner_loader.py` | 规则/服务/握手/隔离/真实管道测试 |
 | `tests/test_partner_features.py` | 内置规则、自保护声明、PPL-like 声明/共享/错误映射、文件保护/网络控制分层与冲突测试 |
 | `tests/test_partner_drivers.py` | 全驱动目录/聚合状态/五驱动调用（含 WESP 全动作面、事件归一化入合作方规则、权限与参数校验）/WFP 规则解码/真实网关可构造测试 |
+| `tests/test_partner_active_defense.py` | 33 条内置主动防御规则逐条命中、良性近似事件不误报、`subject.parent_image`/`object.thread_id` 字段与 R0/WESP 归一化、规则目录校验与事件索引缓存测试 |
 
 验证命令：
 

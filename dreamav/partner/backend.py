@@ -25,11 +25,20 @@ def normalize_raw_event(raw: Any) -> dict[str, Any] | None:
     pid = int(raw.get("process_id") or 0)
     ppid = int(raw.get("parent_process_id") or 0)
     image = str(raw.get("process_path") or "")
+    parent_image = str(raw.get("parent_image") or raw.get("parent_path") or "")
+    def _process_subject() -> dict[str, Any]:
+        subject: dict[str, Any] = {"pid": pid, "parent_pid": ppid, "image": image}
+        if parent_image:
+            subject["parent_image"] = parent_image
+        command_line = raw.get("command_line")
+        if isinstance(command_line, str) and command_line:
+            subject["command_line"] = command_line
+        return subject
     if kind == "process":
         return {
             "event": "process_create", "source": "r0", "category": "process",
             "action": action,
-            "subject": {"pid": pid, "parent_pid": ppid, "image": image},
+            "subject": _process_subject(),
             "object": {}, "time": int(raw.get("time") or 0),
             "time_iso": str(raw.get("time_iso") or ""),
         }
@@ -37,7 +46,7 @@ def normalize_raw_event(raw: Any) -> dict[str, Any] | None:
         return {
             "event": "process_terminate", "source": "r0", "category": "process",
             "action": action,
-            "subject": {"pid": pid, "parent_pid": ppid, "image": image},
+            "subject": _process_subject(),
             "object": {}, "time": int(raw.get("time") or 0),
             "time_iso": str(raw.get("time_iso") or ""),
         }

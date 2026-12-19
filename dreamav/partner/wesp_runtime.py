@@ -208,7 +208,7 @@ def _schema_document() -> dict[str, Any]:
                         "signer", "parent_image"],
             "object": ["type", "path", "registry_path", "value_name", "target_pid",
                        "target_image", "desired_access", "remote", "flags", "device_type",
-                       "pipe_name", "service_name"],
+                       "pipe_name", "service_name", "thread_id"],
         },
     }
 
@@ -298,6 +298,7 @@ def wesp_event_context(item: dict[str, Any]) -> dict[str, Any]:
         "device_type": "device_type",
         "pipe_name": "pipe_name",
         "service_name": "service_name",
+        "thread_id": "thread_id",
     }
     for source, target in mapping.items():
         if source in item and item[source] is not None:

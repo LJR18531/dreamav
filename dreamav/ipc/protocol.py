@@ -726,12 +726,12 @@ def validate_event(event: Any) -> dict[str, Any]:
 
 RULE_FIELD_PATHS = {
     "event", "source", "category", "action",
-    "subject.pid", "subject.parent_pid", "subject.image", "subject.command_line",
-    "subject.user", "subject.sha256", "subject.signer", "subject.integrity_level",
-    "object.type", "object.path", "object.value_name", "object.registry_path",
+    "subject.pid", "subject.parent_pid", "subject.image", "subject.parent_image",
+    "subject.command_line", "subject.user", "subject.sha256", "subject.signer",
+    "subject.integrity_level", "object.type", "object.path", "object.value_name", "object.registry_path",
     "object.target_pid", "object.target_image", "object.desired_access",
     "object.remote", "object.flags", "object.device_type", "object.pipe_name",
-    "object.service_name", "partner.confidence", "labels",
+    "object.service_name", "object.thread_id", "partner.confidence", "labels",
 }
 RULE_OPS = {"equals", "not_equals", "iequals", "contains", "icontains", "startswith",
             "endswith", "glob", "regex", "iregex", "in", "not_in", "exists", "gt", "gte",

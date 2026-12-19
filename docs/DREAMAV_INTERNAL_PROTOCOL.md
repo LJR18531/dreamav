@@ -428,7 +428,7 @@ DreamAV 侧统一用 `dreamav/wesp/defense.py::evaluate_event()` 对归一化事
 - `severity`：`info/low/medium/high/critical`；`action_hint`：`record/alert/block_candidate`（`action_hint` 只是提示，不直接要求 `block`）。合作加载器模式额外支持可选顶层字段 `enforcement`：`record/alert/block/terminate`（缺省按 `action_hint` 推导为 `record/alert`，`block_candidate` 仍只推导为 `alert`）和可选 `enabled` 布尔值（缺省 `true`）；只有显式 `enforcement` 为 `block/terminate` 且已授予 `response.request` 才会执行主动拦截/终止。
 - `events`：触发事件名或规范 category 列表；1–128 项，每项 1–128 字符。
 - `condition`：递归深度 ≤ 16，总节点数 ≤ 256；节点只能是 `{"all":[...]}`、`{"any":[...]}`、`{"not":{...}}`（这三种组合节点不得混入其他键）或叶子 `{"field","op","value"}`。
-- 允许字段（`RULE_FIELD_PATHS`）：`event`、`source`、`category`、`action`、`subject.pid/parent_pid/image/command_line/user/sha256/signer/integrity_level`、`object.type/path/value_name/registry_path/target_pid/target_image/desired_access/remote/flags/device_type/pipe_name/service_name`、`partner.confidence`、`labels`。
+- 允许字段（`RULE_FIELD_PATHS`）：`event`、`source`、`category`、`action`、`subject.pid/parent_pid/image/parent_image/command_line/user/sha256/signer/integrity_level`、`object.type/path/value_name/registry_path/target_pid/target_image/desired_access/remote/flags/device_type/pipe_name/service_name/thread_id`、`partner.confidence`、`labels`。其中 `subject.parent_image`（可选）在事件源提供父进程映像时出现（WESP 归一化上下文的 `parent_image`、R0/合作方事件中的 `parent_image`/`parent_path`）；`object.thread_id` 来自 `thread_create` 等线程事件的线程 ID（R0 归一化事件与 WESP `thread_create` 事件都会填充）。两者均可直接用于 `dreamav.rule.v1` 条件叶子。
 - 允许操作符（`RULE_OPS`）：`equals/not_equals/contains/icontains/startswith/endswith/glob/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`。
   - `regex/iregex` 采用 RE2 兼容子集，模式长度 ≤ 512，禁止回溯引用、环视（`(?=`/`(?!`/`(?<=`/`(?<!`）、命名分组/条件分组；服务器端先校验并用 Python `re` 编译检查语法再执行。
   - `glob` 大小写不敏感（`*`/`?`），其余字符串比较默认区分大小写（`i*` 前缀表示忽略大小写，例如 `icontains`、`iequals`）。
@@ -490,7 +490,7 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 - `system.capabilities` 返回 `categories`（事件类别列表）、`severities`、`rule_count`、`rules_by_severity`、`native_block_rules`（数量与 id 列表，不含可绕过细节）、`limits`、`supports`: `["events.resume","rules.simulate","intel.put","scan.request","response.request"]` 等。
 - `system.shutdown`（合作加载器 Profile 扩展，权限 `system.shutdown`，默认不授予）：
   - 请求：`{"confirm": true, "reason": "可选，≤256 字符"}`；缺少 `confirm=true` 或类型错误返回 `ERR_INVALID_PARAMS (-32602)`，无权限返回 `ERR_FORBIDDEN (4003)`。
-  - 成功：`{"accepted": true, "shutting_down": true, "already_requested": false, "loader_version": "1.1.1", "request": {"peer_id": "...", "reason": "...", "requested_at": "..."}}`。服务端先发送该响应，再停止监听、关闭连接、撤销 loader 自保护声明、关闭内核锚点并释放驱动。
+  - 成功：`{"accepted": true, "shutting_down": true, "already_requested": false, "loader_version": "1.1.2", "request": {"peer_id": "...", "reason": "...", "requested_at": "..."}}`。服务端先发送该响应，再停止监听、关闭连接、撤销 loader 自保护声明、关闭内核锚点并释放驱动。
   - 重复请求返回 `already_requested: true`；加载器已进入关闭流程后其它请求返回 `ERR_BACKEND_UNAVAILABLE (5104, message="loader is shutting down", retryable=true)`。
   - 语义边界：这是“停止整个加载器进程”的唯一优雅协议入口；`session.bye` 仅关闭当前连接。调用方应确保 `system.shutdown` 只授予可信管理进程；缺少该权限或恶意软件模拟 Ctrl+C/Ctrl+Break 均不能停止加载器。
 

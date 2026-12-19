@@ -14,7 +14,8 @@ from typing import Any
 
 from ..ipc import protocol as p
 from .backend import BackendError, MockBackend
-from .builtins import BUILTIN_PREFIX, builtin_rules, public_builtin_rules
+from .builtins import (BUILTIN_PREFIX, builtin_rules, builtin_rules_by_event,
+                       public_builtin_rules)
 from .config import Peer, PeerRegistry
 from .drivers import MockDriverGateway, RealDriverGateway
 from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, evaluate_rule,
@@ -28,7 +29,7 @@ from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.1.1"
+LOADER_VERSION = "1.1.2"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -85,6 +86,7 @@ class LoaderService:
         self._builtin_rules = builtin_rules()
         self._builtin_enabled_rules = tuple(
             rule for rule in self._builtin_rules if rule_enabled(rule))
+        self._builtin_rules_by_event = builtin_rules_by_event(self._builtin_enabled_rules)
         self._self_protection_activated = False
         self._loader_self_pid: int | None = None
         self._loader_self_ppl = False
@@ -287,7 +289,8 @@ class LoaderService:
         if not isinstance(context, dict) or not isinstance(context.get("event"), str):
             return
         cache = response_cache if response_cache is not None else {}
-        builtin_matches = [rule for rule in self._builtin_enabled_rules
+        event_name = str(context.get("event") or "")
+        builtin_matches = [rule for rule in self._builtin_rules_by_event.get(event_name, ())
                            if evaluate_rule(rule, context)]
         builtin_eff = strongest_enforcement(builtin_matches) if builtin_matches else None
         enabled_peers = [peer for peer in self.registry.all() if peer.enabled]
@@ -1174,8 +1177,15 @@ class LoaderService:
             events = [validate_event_context(item) for item in raw_events]
         else:
             events = [validate_event_context(params.get("event"))]
+        rule_index: dict[str, list[dict[str, Any]]] = {}
+        for rule in rules:
+            for event_name in rule.get("events") or []:
+                if isinstance(event_name, str) and event_name:
+                    rule_index.setdefault(event_name, []).append(rule)
         if single:
-            matches = [rule for rule in rules if evaluate_rule(rule, events[0])]
+            event_name = str(events[0].get("event") or "")
+            matches = [rule for rule in rule_index.get(event_name, ())
+                       if evaluate_rule(rule, events[0])]
             return {
                 "matched": bool(matches),
                 "matches": [{"rule_id": rule.get("id"),
@@ -1185,7 +1195,9 @@ class LoaderService:
             }
         results = []
         for context in events:
-            matches = [rule for rule in rules if evaluate_rule(rule, context)]
+            event_name = str(context.get("event") or "")
+            matches = [rule for rule in rule_index.get(event_name, ())
+                       if evaluate_rule(rule, context)]
             results.append({
                 "event": context.get("event"),
                 "matched": bool(matches),

@@ -231,7 +231,8 @@ def test_loader_event_poll_and_response(tmp_path):
     assert event["category"] == "process"
     assert "partner:partner.alpha" in event["labels"]
     assert "rule:partner.alpha.kill" in event["labels"]
-    assert event["object"]["matched_rules"] == ["partner.alpha.kill"]
+    assert event["object"]["matched_rules"] == [
+        "builtin.process.temp_execution", "partner.alpha.kill"]
     assert backend.terminated[-1] == {"process_id": 1234, "create_time": 0}
     assert polled["next_seq"] == row["seq"] == 1
 
