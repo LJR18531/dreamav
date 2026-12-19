@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import queue
 import threading
 import time
 from collections import deque
@@ -22,10 +23,11 @@ from typing import Any
 from ..ipc import protocol as p
 
 WESP_EVENT_BUFFER_MAX = 5000
+WESP_INGEST_QUEUE_MAX = 4096
 WESP_SCAN_STRENGTHS = ("fast", "balanced", "deep", "all")
 WESP_ACTIONS = ("status", "probe", "exports", "tagging_status", "rules",
-                "native_rules", "rules_evaluate", "start", "stop", "events",
-                "clear_events", "metrics")
+                "native_rules", "rules_evaluate", "schema", "start", "stop",
+                "events", "clear_events", "metrics")
 
 
 def _invalid(message: str) -> p.ProtocolError:
@@ -84,6 +86,52 @@ def _defense_catalog() -> dict[str, Any]:
             "action_hint": rule.action_hint,
         })
     return {"rules": rows, "summary": defense.catalog_summary()}
+
+
+@lru_cache(maxsize=1)
+def _schema_document() -> dict[str, Any]:
+    from ..wesp import constants, defense
+    rules_by_event: dict[str, list[str]] = {}
+    for rule in defense.RULES:
+        for event_name in rule.events:
+            rules_by_event.setdefault(event_name, []).append(rule.id)
+    native_event_types = sorted({rule.event_type for rule in defense.NATIVE_BLOCK_RULES})
+    events = []
+    for code in sorted(constants.EVENT_TYPES):
+        name = constants.EVENT_TYPES[code]
+        events.append({
+            "code": code,
+            "name": name,
+            "category": constants.EVENT_CATEGORY.get(code, "wesp"),
+            "covered_by": sorted(rules_by_event.get(name, ())),
+            "telemetry_only": name in defense.TELEMETRY_ONLY_EVENTS,
+            "native_block_supported": code in native_event_types,
+        })
+    capabilities = [{"bit": bit, "name": name}
+                    for bit, name in sorted(constants.EVENT_CAPABILITY_NAMES.items())]
+    return {
+        "schema_version": 1,
+        "event_count": len(events),
+        "events": events,
+        "capabilities": capabilities,
+        "scan_strengths": list(WESP_SCAN_STRENGTHS),
+        "native_block_event_types": native_event_types,
+        "rule_count": len(defense.RULES),
+        "native_rule_count": len(defense.NATIVE_BLOCK_RULES),
+        "limits": {
+            "event_buffer_max": WESP_EVENT_BUFFER_MAX,
+            "ingest_queue_max": WESP_INGEST_QUEUE_MAX,
+            "events_limit": [1, 1000],
+            "rules_evaluate_max_bytes": 65536,
+        },
+        "normalization": {
+            "subject": ["pid", "parent_pid", "image", "command_line", "user", "sha256",
+                        "signer", "parent_image"],
+            "object": ["type", "path", "registry_path", "value_name", "target_pid",
+                       "target_image", "desired_access", "remote", "flags", "device_type",
+                       "pipe_name", "service_name"],
+        },
+    }
 
 
 @lru_cache(maxsize=1)
@@ -193,6 +241,7 @@ class WespRuntime:
         self.service = service
         self.mock = bool(mock)
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._monitor: Any | None = None
         self._events: deque[dict[str, Any]] = deque(maxlen=WESP_EVENT_BUFFER_MAX)
         self._seq = 0
@@ -203,6 +252,18 @@ class WespRuntime:
         self._mock_running = False
         self._mock_state = "stopped"
         self._mock_options: dict[str, Any] = {}
+        self._active_options: dict[str, Any] = {}
+        self._generation = 0
+        self._closed = False
+        self._ingest_queue: queue.Queue[tuple[int, int, dict[str, Any]] | None] = queue.Queue(
+            maxsize=WESP_INGEST_QUEUE_MAX)
+        self._ingest_thread: threading.Thread | None = None
+        self._ingest_cond = threading.Condition(self._lock)
+        self._ingest_done: dict[int, int] = {}
+        self._ingest_processed = 0
+        self._ingest_dropped = 0
+        self._ingest_errors = 0
+        self._ingest_last_error = ""
 
     # ------------------------------------------------------------- internals
     def _probe_document(self, check_registry: bool = False) -> dict[str, Any]:
@@ -244,35 +305,123 @@ class WespRuntime:
                 "callback_error": self._callback_error,
                 "policy": {}, "defense": {}}
 
-    def _on_event(self, item: Any) -> None:
-        if not isinstance(item, dict):
+    def _ingest_stats_locked(self) -> dict[str, Any]:
+        thread = self._ingest_thread
+        return {
+            "ingest_queue": self._ingest_queue.qsize(),
+            "ingest_processed": self._ingest_processed,
+            "ingest_dropped": self._ingest_dropped,
+            "ingest_errors": self._ingest_errors,
+            "ingest_last_error": self._ingest_last_error,
+            "ingest_worker_alive": bool(thread is not None and thread.is_alive()),
+        }
+
+    def _reset_session_locked(self) -> None:
+        self._events.clear()
+        self._seq = 0
+        self._dropped = 0
+        self._callback_errors = 0
+        self._callback_error = ""
+        self._started_at = time.time()
+        self._generation += 1
+        self._ingest_done.clear()
+        self._ingest_processed = 0
+        self._ingest_dropped = 0
+        self._ingest_errors = 0
+        self._ingest_last_error = ""
+
+    def _mark_ingest_done_locked(self, generation: int, seq: int,
+                                 error: str = "") -> None:
+        if error:
+            self._ingest_errors += 1
+            self._ingest_last_error = error[:1000]
+        previous = self._ingest_done.get(generation, 0)
+        if seq > previous:
+            self._ingest_done[generation] = seq
+        self._ingest_cond.notify_all()
+
+    def _ensure_ingest_thread_locked(self) -> None:
+        if self._closed:
             return
+        thread = self._ingest_thread
+        if thread is None or not thread.is_alive():
+            thread = threading.Thread(target=self._ingest_loop, name="wesp-ingest", daemon=True)
+            self._ingest_thread = thread
+            thread.start()
+
+    def _ingest_loop(self) -> None:
+        while True:
+            item = self._ingest_queue.get()
+            try:
+                if item is None:
+                    return
+                generation, seq, context = item
+                with self._lock:
+                    if self._closed:
+                        return
+                    active = generation == self._generation
+                if active:
+                    error = ""
+                    try:
+                        ingest = getattr(self.service, "ingest_wesp_event", None)
+                        if callable(ingest):
+                            ingest(context)
+                    except Exception as exc:  # noqa: BLE001 - ingest must never kill the worker
+                        error = f"{type(exc).__name__}: {exc}"
+                    with self._lock:
+                        self._ingest_processed += 1
+                        self._mark_ingest_done_locked(generation, seq, error)
+                else:
+                    with self._lock:
+                        self._ingest_processed += 1
+                        self._mark_ingest_done_locked(generation, seq)
+            finally:
+                self._ingest_queue.task_done()
+
+    def _on_event(self, item: Any, *, wait: bool = False,
+                  timeout: float = 2.0) -> int:
+        if not isinstance(item, dict):
+            return 0
         event = copy.deepcopy(item)
         context = wesp_event_context(event)
         with self._lock:
+            if self._closed:
+                return 0
             if len(self._events) >= WESP_EVENT_BUFFER_MAX:
                 self._dropped += 1
             self._seq += 1
+            seq = self._seq
+            generation = self._generation
             self._events.append({
-                "seq": self._seq,
+                "seq": seq,
                 "received_at": time.time(),
                 "event": event,
+                "category": str(context.get("category") or "wesp"),
+                "matched": bool(event.get("rule") or event.get("defense_matches")
+                                or event.get("blocked")),
             })
-        try:
-            ingest = getattr(self.service, "ingest_wesp_event", None)
-            if callable(ingest):
-                ingest(context)
-        except Exception as exc:  # noqa: BLE001 - never kill the WESP reader thread
-            with self._lock:
-                self._callback_errors += 1
-                self._callback_error = f"{type(exc).__name__}: {exc}"[:1000]
+            self._ensure_ingest_thread_locked()
+            try:
+                self._ingest_queue.put_nowait((generation, seq, context))
+            except queue.Full:
+                self._ingest_dropped += 1
+                self._mark_ingest_done_locked(generation, seq, "ingest queue full")
+        if wait:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            with self._ingest_cond:
+                while not self._closed and self._ingest_done.get(generation, 0) < seq:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._ingest_cond.wait(remaining)
+        return seq
 
-    def inject_event(self, item: dict[str, Any]) -> int:
+    def inject_event(self, item: dict[str, Any], *, wait: bool = True,
+                     timeout: float = 2.0) -> int:
         """Internal/test hook: publish a decoded WESP event through the buffer/rule hook."""
         if not isinstance(item, dict):
             raise _invalid("event must be an object")
-        self._on_event(item)
-        return self._seq
+        return self._on_event(item, wait=wait, timeout=timeout)
 
     def _ensure_monitor(self) -> Any:
         if self._monitor is not None:
@@ -319,6 +468,7 @@ class WespRuntime:
                     "callback_error": self._callback_error,
                     "error": "", "defense": _defense_catalog()["summary"],
                     "options": dict(self._mock_options),
+                    **self._ingest_stats_locked(),
                 }
         with self._lock:
             monitor = self._monitor
@@ -345,6 +495,8 @@ class WespRuntime:
                 "last_event": copy.deepcopy(self._events[-1]) if self._events else None,
                 "callback_errors": self._callback_errors,
                 "callback_error": self._callback_error,
+                "options": copy.deepcopy(self._active_options),
+                **self._ingest_stats_locked(),
             }
 
     def probe(self) -> dict[str, Any]:
@@ -397,6 +549,11 @@ class WespRuntime:
                 "event_type": event_type, "count": len(rows),
                 "rules": copy.deepcopy(rows)}
 
+    def schema(self) -> dict[str, Any]:
+        document = _schema_document()
+        return {"ok": True, "backend": "dreamav-wesp",
+                **copy.deepcopy(document)}
+
     def rules_evaluate(self, params: dict[str, Any]) -> dict[str, Any]:
         event = params.get("event")
         if not isinstance(event, dict):
@@ -436,25 +593,36 @@ class WespRuntime:
             with self._lock:
                 already = self._mock_running
                 if not already:
-                    self._events.clear()
-                    self._seq = 0
-                    self._dropped = 0
-                    self._callback_errors = 0
-                    self._callback_error = ""
-                    self._started_at = time.time()
+                    self._reset_session_locked()
                 self._mock_running = True
                 self._mock_state = "monitoring"
                 self._mock_options = {**options, "duration": duration}
                 return {"ok": True, "backend": "dreamav-wesp", "mock": True,
                         "state": "monitoring", "running": True,
                         "already_running": already, "client": "mock-wesp-client",
-                        "options": dict(self._mock_options)}
-        with self._lock:
-            monitor = self._ensure_monitor()
+                        "options": dict(self._mock_options),
+                        "restarted": False}
+        requested = {**options, "duration": duration}
+        with self._lifecycle_lock:
+            with self._lock:
+                monitor = self._ensure_monitor()
+                active = dict(self._active_options)
             try:
                 before = monitor.status().get("state")
             except Exception:  # noqa: BLE001
                 before = "unknown"
+            running_states = ("starting", "monitoring", "degraded")
+            restarted = False
+            if before in running_states and active and active != requested:
+                stopped = monitor.stop()
+                if not stopped.get("ok"):
+                    raise _wesp_unavailable(
+                        "start",
+                        "WESP 以新选项重启前停止旧实例失败: "
+                        + str(stopped.get("error") or stopped.get("state") or "unknown"),
+                        reason="wesp_stop_incomplete", retryable=True)
+                before = "stopped"
+                restarted = True
             result = monitor.start(
                 duration, event_callback=self._on_event,
                 defense_rules=defense_rules, active_block=active_block,
@@ -467,19 +635,16 @@ class WespRuntime:
                                             reason="wesp_requires_admin",
                                             code=p.ERR_FORBIDDEN)
                 raise _wesp_unavailable("start", message, retryable=True)
-            already = bool(result.get("already_running")) or before in ("starting", "monitoring", "degraded")
-            if not already or result.get("state") == "starting":
-                # A fresh worker start resets the event stream.
+            already = bool(result.get("already_running")) or (
+                before in running_states and not restarted)
+            with self._lock:
                 if not already:
-                    with self._lock:
-                        self._events.clear()
-                        self._seq = 0
-                        self._dropped = 0
-                        self._callback_errors = 0
-                        self._callback_error = ""
-                    self._started_at = time.time()
+                    # A fresh worker start resets the event stream and generation.
+                    self._reset_session_locked()
+                self._active_options = requested
+                started_at = self._started_at
             return {"ok": True, "backend": "dreamav-wesp",
-                    "started_at": self._started_at, **result}
+                    "started_at": started_at, **result, "restarted": restarted}
 
     def stop(self) -> dict[str, Any]:
         if self.mock:
@@ -489,30 +654,64 @@ class WespRuntime:
                 self._mock_state = "stopped"
                 return {"ok": True, "backend": "dreamav-wesp", "mock": True,
                         "state": "stopped", "stopped": was_running}
-        with self._lock:
-            monitor = self._monitor
+        with self._lifecycle_lock:
+            with self._lock:
+                monitor = self._monitor
             if monitor is None:
                 return {"ok": True, "backend": "dreamav-wesp", "state": "stopped",
                         "already_stopped": True}
             result = monitor.stop()
+            if result.get("ok"):
+                with self._lock:
+                    self._active_options = {}
             return {"backend": "dreamav-wesp", **result}
 
     def events(self, params: dict[str, Any]) -> dict[str, Any]:
         limit = _int_param(params, "limit", 100, 1, 1000) or 100
         drain = _bool_param(params, "drain", False)
+        since_seq = _int_param(params, "since_seq", 0, 0, 2**63 - 1) or 0
+        event_name = params.get("event")
+        if event_name is not None:
+            if not isinstance(event_name, str) or not 1 <= len(event_name) <= 128:
+                raise _invalid("event must be a non-empty string <=128")
+        category = params.get("category")
+        if category is not None:
+            if not isinstance(category, str) or not 1 <= len(category) <= 64:
+                raise _invalid("category must be a non-empty string <=64")
+        matched_only = _bool_param(params, "matched_only", False)
+
+        def _matches(record: dict[str, Any]) -> bool:
+            if int(record.get("seq") or 0) <= since_seq:
+                return False
+            item = record.get("event") or {}
+            if event_name is not None and str(item.get("event") or "") != event_name:
+                return False
+            if category is not None and str(record.get("category") or "") != category:
+                return False
+            if matched_only and not bool(record.get("matched")):
+                return False
+            return True
+
         with self._lock:
+            snapshot = list(self._events)
+            selected = [record for record in snapshot if _matches(record)]
             if drain:
-                records = []
-                for _ in range(min(limit, len(self._events))):
-                    records.append(copy.deepcopy(self._events.popleft()))
+                consumed = selected[:limit]
+                consumed_ids = {id(record) for record in consumed}
+                self._events = deque((record for record in snapshot
+                                      if id(record) not in consumed_ids),
+                                     maxlen=WESP_EVENT_BUFFER_MAX)
+                records = copy.deepcopy(consumed)
             else:
-                snapshot = list(self._events)
-                records = copy.deepcopy(snapshot[-limit:])
+                records = copy.deepcopy(selected[-limit:])
             remaining = len(self._events)
+            dropped = self._dropped
         return {"ok": True, "backend": "dreamav-wesp",
                 "events": records, "count": len(records),
                 "remaining": remaining, "drained": drain,
-                "dropped": self._dropped}
+                "dropped": dropped,
+                "filters": {"since_seq": since_seq, "event": event_name,
+                            "category": category, "matched_only": matched_only}}
 
     def clear_events(self, params: dict[str, Any]) -> dict[str, Any]:
         if params.get("confirm") is not True:
@@ -527,23 +726,48 @@ class WespRuntime:
         state = self._callback_state()
         with self._lock:
             return {"ok": True, "backend": "dreamav-wesp",
-                    "events": len(self._events), "dropped": self._dropped,
-                    **state}
+                    "events": len(self._events),
+                    "buffer_events": len(self._events),
+                    "dropped": self._dropped,
+                    "buffer_dropped": self._dropped,
+                    **state, **self._ingest_stats_locked()}
 
     def close(self) -> None:
-        try:
-            if self.mock:
+        with self._lifecycle_lock:
+            try:
+                if self.mock:
+                    with self._lock:
+                        self._mock_running = False
+                        self._mock_state = "stopped"
+                else:
+                    with self._lock:
+                        monitor = self._monitor
+                    if monitor is not None:
+                        try:
+                            monitor.stop()
+                        except Exception:  # noqa: BLE001 - best effort cleanup
+                            pass
+            finally:
                 with self._lock:
-                    self._mock_running = False
-                    self._mock_state = "stopped"
-            else:
-                with self._lock:
-                    monitor = self._monitor
-                if monitor is not None:
+                    self._closed = True
+                    self._generation += 1
+                    thread = self._ingest_thread
+                    self._ingest_cond.notify_all()
+                if thread is not None and thread.is_alive():
                     try:
-                        monitor.stop()
-                    except Exception:  # noqa: BLE001 - best effort cleanup
-                        pass
-        finally:
-            with self._lock:
-                self._events.clear()
+                        self._ingest_queue.put_nowait(None)
+                    except queue.Full:
+                        try:
+                            self._ingest_queue.get_nowait()
+                            self._ingest_queue.task_done()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self._ingest_queue.put_nowait(None)
+                        except queue.Full:
+                            pass
+                    thread.join(timeout=2.0)
+                with self._lock:
+                    self._events.clear()
+                    self._ingest_thread = None
+                    self._active_options = {}

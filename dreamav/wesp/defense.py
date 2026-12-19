@@ -137,6 +137,23 @@ RECOVERY_TAMPER_RE = re.compile(
     r"fsutil\b.*usn\b.*deletejournal|auditpol\b.*/clear|"
     r"set-mppreference\b.*(?:-disable|-exclusionpath|-exclusionprocess|-exclusionextension))",
     re.I)
+CREDENTIAL_DUMP_RE = re.compile(
+    r"(?:procdump(?:64)?(?:\.exe)?\b[^\n]*\blsass(?:\.exe)?\b|"
+    r"comsvcs\.dll[^\n]*(?:minidump|#24)|"
+    r"reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b|"
+    r"ntdsutil(?:\.exe)?\b[^\n]*(?:ac\s+i\s+ntds|ifm|create\s+full)|"
+    r"esentutl(?:\.exe)?\b[^\n]*\bntds\.dit\b)", re.I)
+SCHEDTASKS_ABUSE_RE = re.compile(
+    r"(?:^|\s)schtasks(?:\.exe)?\b[^\n]*\s/create\b[^\n]*"
+    r"(?:\\temp\\|\\users\\public\\|\\appdata\\|\\downloads\\|"
+    r"powershell(?:\.exe)?\b|pwsh(?:\.exe)?\b|cmd(?:\.exe)?\s+/c\b|"
+    r"wscript(?:\.exe)?\b|cscript(?:\.exe)?\b|mshta(?:\.exe)?\b|"
+    r"regsvr32(?:\.exe)?\b|rundll32(?:\.exe)?\b)", re.I)
+AMSI_BYPASS_RE = re.compile(
+    r"(?:amsiinitfailed|amsiutils|(?:^|[\s\\/\"'])amsi\.dll\b|"
+    r"system\.management\.automation\.amsi|"
+    r"reflection\.assembly[^\n]*gettype[^\n]*amsi|"
+    r"amsi[^\n]*(?:bypass|setfake|patch))", re.I)
 SUSPICIOUS_PIPE_RE = re.compile(
     r"(?:psexec|paexec|csexec|remcom|msagent_|win_svc|lsadump|meterpreter|beacon|"
     r"sliver|cobalt|dnspy|fiddler|powershell|wmi_|msrpc_)", re.I)
@@ -331,6 +348,24 @@ def _process_create_ps_hidden_bypass(event: dict[str, Any]) -> bool:
 
 def _process_create_tamper(event: dict[str, Any]) -> bool:
     return bool(RECOVERY_TAMPER_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_credential_dump(event: dict[str, Any]) -> bool:
+    return bool(CREDENTIAL_DUMP_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_security_masquerade(event: dict[str, Any]) -> bool:
+    image = str(event.get("image") or "")
+    return bool(image) and _base(image) in SECURITY_PROCESS_NAMES and \
+        _is_user_writable(image)
+
+
+def _process_create_scheduled_task(event: dict[str, Any]) -> bool:
+    return bool(SCHEDTASKS_ABUSE_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_amsi_bypass(event: dict[str, Any]) -> bool:
+    return bool(AMSI_BYPASS_RE.search(str(event.get("command_line") or "")))
 
 
 def _thread_remote_create(event: dict[str, Any]) -> bool:
@@ -624,6 +659,23 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP 破坏恢复或安全组件命令", ("process_create",), "high",
                 "删除卷影副本、禁用恢复环境、清空日志或关闭 Defender/防火墙",
                 ("T1490", "T1562.001"), "block_candidate", _process_create_tamper),
+    DefenseRule("wesp.process.credential_dump_command",
+                "WESP 凭据转储命令", ("process_create",), "critical",
+                "Procdump/comsvcs 转储 LSASS、reg save 导出 SAM/SYSTEM/SECURITY、ntdsutil/esentutl 提取 NTDS",
+                ("T1003.001", "T1003.002", "T1003.003"), "block_candidate",
+                _process_create_credential_dump),
+    DefenseRule("wesp.process.security_masquerade",
+                "WESP 用户可写目录伪装安全组件", ("process_create",), "high",
+                "Defender/安全中心/DreamAV 进程名出现在临时、下载或公共等用户可写目录",
+                ("T1036.005", "T1562.001"), "alert", _process_create_security_masquerade),
+    DefenseRule("wesp.process.scheduled_task_abuse",
+                "WESP 计划任务滥用", ("process_create",), "high",
+                "schtasks 创建指向用户可写目录或脚本解释器/LOLBin 的计划任务",
+                ("T1053.005",), "alert", _process_create_scheduled_task),
+    DefenseRule("wesp.process.amsi_bypass_command",
+                "WESP AMSI 绕过命令", ("process_create",), "high",
+                "命令行包含 AmsiInitFailed/AmsiUtils/amsi.dll 等常见 AMSI 绕过标识",
+                ("T1562.001", "T1027"), "alert", _process_create_amsi_bypass),
     # Thread creation
     DefenseRule("wesp.thread.remote_create",
                 "WESP 远程线程创建", ("thread_create",), "high",
@@ -798,10 +850,12 @@ def evaluate_event(event: dict[str, Any], *, rules: tuple[DefenseRule, ...] = RU
                    ) -> list[dict[str, Any]]:
     """Evaluate a decoded WESP event and return all matching rules sorted by severity."""
     name = str(event.get("event") or "")
+    if rules is RULES:
+        candidates = RULES_BY_EVENT.get(name, ())
+    else:
+        candidates = tuple(rule for rule in rules if name in rule.events)
     matches: list[dict[str, Any]] = []
-    for rule in rules:
-        if name not in rule.events:
-            continue
+    for rule in candidates:
         match = rule.evaluate(event)
         if match is not None:
             matches.append(match)
@@ -879,6 +933,18 @@ NATIVE_BLOCK_RULES: tuple[NativeBlockRule, ...] = (
                     PROCESS_PROPERTY_IDS["command_line"],
                     "*bcdedit*bootstatuspolicy*ignoreallfailures*",
                     description="阻止忽略启动失败以隐藏启动故障"),
+    NativeBlockRule("native.process.procdump_lsass", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*procdump*lsass*",
+                    description="阻止 Procdump 转储 LSASS 内存"),
+    NativeBlockRule("native.process.comsvcs_minidump", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*comsvcs*minidump*",
+                    description="阻止 comsvcs.dll MiniDump 转储 LSASS"),
+    NativeBlockRule("native.process.reg_save_hive", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*reg*save*hklm*",
+                    description="阻止 reg save 导出 HKLM 配置单元（SAM/SYSTEM/SECURITY）"),
+    NativeBlockRule("native.process.certutil_download", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*certutil*urlcache*http*",
+                    description="阻止 certutil 从 HTTP(S) 下载文件"),
 )
 
 

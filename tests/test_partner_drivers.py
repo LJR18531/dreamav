@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -10,6 +11,7 @@ from dreamav.partner.config import PeerRegistry
 from dreamav.partner.drivers import RealDriverGateway, _decode_wfp_rule
 from dreamav.partner.rules import RuleStore
 from dreamav.partner.service import LoaderService
+from dreamav.partner.wesp_runtime import WespRuntime
 
 SECRET_A = "aa" * 32
 SECRET_B = "bb" * 32
@@ -73,7 +75,7 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 3
+    assert catalog["catalog_version"] == 4
     assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard", "wesp"]
     assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
     assert catalog["permissions"] == {
@@ -114,9 +116,10 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     wesp_actions = catalog["drivers"]["wesp"]["actions"]
     assert set(wesp_actions) == {
         "status", "probe", "exports", "tagging_status", "rules", "native_rules",
-        "rules_evaluate", "start", "stop", "events", "clear_events", "metrics"}
+        "rules_evaluate", "schema", "start", "stop", "events", "clear_events", "metrics"}
     assert wesp_actions["start"]["permission"] == "driver.write"
     assert wesp_actions["rules_evaluate"]["permission"] == "driver.read"
+    assert wesp_actions["schema"]["permission"] == "driver.read"
     assert wesp_actions["clear_events"]["permission"] == "driver.write"
 
     status = service.handle_request(peer, "drivers.status", {})
@@ -725,6 +728,20 @@ def test_wesp_driver_full_surface_events_and_partner_rules(tmp_path):
     empty_native = _invoke(service, peer, "wesp", "native_rules", {
         "event_type": 9999})["result"]
     assert empty_native["count"] == 0
+    schema = _invoke(service, peer, "wesp", "schema")["result"]
+    assert schema["ok"] is True and schema["schema_version"] == 1
+    assert schema["event_count"] == 46 and len(schema["events"]) == 46
+    assert schema["rule_count"] == rules["rule_count"]
+    assert schema["native_rule_count"] == native["count"]
+    assert schema["scan_strengths"] == ["fast", "balanced", "deep", "all"]
+    assert 1000 in schema["native_block_event_types"]
+    assert any(bit["name"] == "block" for bit in schema["capabilities"])
+    process_event = next(row for row in schema["events"] if row["name"] == "process_create")
+    assert process_event["code"] == 1000 and process_event["category"] == "process"
+    assert "wesp.process.credential_dump_command" in process_event["covered_by"]
+    assert process_event["native_block_supported"] is True
+    assert schema["limits"]["event_buffer_max"] == 5000
+    assert schema["limits"]["ingest_queue_max"] == 4096
 
     evaluated = _invoke(service, peer, "wesp", "rules_evaluate", {"event": {
         "event": "process_create", "event_type": 1000, "pid": 123,
@@ -732,6 +749,12 @@ def test_wesp_driver_full_surface_events_and_partner_rules(tmp_path):
         "command_line": "svchost.exe -k netsvcs"}})["result"]
     assert evaluated["ok"] is True and evaluated["count"] >= 1
     assert evaluated["primary_match"]["id"].startswith("wesp.process.")
+    dump = _invoke(service, peer, "wesp", "rules_evaluate", {"event": {
+        "event": "process_create", "event_type": 1000, "pid": 124,
+        "image": r"C:\Tools\procdump64.exe",
+        "command_line": r"procdump64.exe -ma -accepteula 640 C:\Temp\lsass.dmp"}})["result"]
+    assert dump["primary_match"]["id"] == "wesp.process.credential_dump_command"
+    assert dump["primary_match"]["severity"] == "critical"
     with pytest.raises(p.ProtocolError) as excinfo:
         _invoke(service, peer, "wesp", "rules_evaluate", {"event": {"event": ""}})
     _expect(excinfo, p.ERR_INVALID_PARAMS)
@@ -778,18 +801,60 @@ def test_wesp_driver_full_surface_events_and_partner_rules(tmp_path):
     events = _invoke(service, peer, "wesp", "events", {"limit": 10})["result"]
     assert events["ok"] is True and events["count"] == 1
     assert events["events"][0]["event"]["event"] == "process_create"
+    assert events["events"][0]["category"] == "process"
+    assert events["events"][0]["matched"] is False  # raw event carries no WESP defense annotation
     drained = _invoke(service, peer, "wesp", "events", {
         "limit": 10, "drain": True})["result"]
     assert drained["count"] == 1 and drained["remaining"] == 0
-    runtime.inject_event({"event": "thread_create", "event_type": 1, "pid": 4321})
+
+    # Event buffer filters (event/category/matched_only/since_seq) and filtered drain.
+    first_seq = runtime.inject_event({
+        "event": "process_create", "event_type": 1000, "pid": 4322,
+        "image": r"C:\Users\Public\wesp-bad.exe", "command_line": "wesp-bad.exe"})
+    second_seq = runtime.inject_event({
+        "event": "thread_create", "event_type": 1, "pid": 4321,
+        "target_pid": 4322, "remote": True})
+    third_seq = runtime.inject_event({
+        "event": "file_create", "event_type": 2000, "pid": 4323,
+        "path": r"C:\Users\Public\dropped.exe",
+        "defense_matches": [{"id": "wesp.file.user_writable_drop", "severity": "high"}]})
+    assert first_seq < second_seq < third_seq
+    by_event = _invoke(service, peer, "wesp", "events", {
+        "event": "process_create"})["result"]
+    assert by_event["count"] == 1 and by_event["events"][0]["seq"] == first_seq
+    by_category = _invoke(service, peer, "wesp", "events", {
+        "category": "thread"})["result"]
+    assert by_category["count"] == 1 and by_category["events"][0]["seq"] == second_seq
+    matched_only = _invoke(service, peer, "wesp", "events", {
+        "matched_only": True})["result"]
+    assert matched_only["count"] == 1
+    assert matched_only["events"][0]["seq"] == third_seq
+    assert matched_only["events"][0]["matched"] is True
+    since = _invoke(service, peer, "wesp", "events", {"since_seq": first_seq})["result"]
+    assert since["count"] == 2
+    assert [row["seq"] for row in since["events"]] == [second_seq, third_seq]
+    filtered_drain = _invoke(service, peer, "wesp", "events", {
+        "event": "thread_create", "drain": True})["result"]
+    assert filtered_drain["count"] == 1 and filtered_drain["remaining"] == 2
+    left = _invoke(service, peer, "wesp", "events", {"limit": 10})["result"]
+    assert left["count"] == 2
+    assert [row["seq"] for row in left["events"]] == [first_seq, third_seq]
+    for bad_params in ({"event": ""}, {"category": 3}, {"since_seq": -1},
+                       {"matched_only": "yes"}):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            _invoke(service, peer, "wesp", "events", bad_params)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+
     with pytest.raises(p.ProtocolError) as excinfo:
         _invoke(service, peer, "wesp", "clear_events")
     _expect(excinfo, p.ERR_INVALID_PARAMS)
     cleared = _invoke(service, peer, "wesp", "clear_events", {"confirm": True})
-    assert cleared["result"]["cleared"] == 1
+    assert cleared["result"]["cleared"] == 2
 
     metrics = _invoke(service, peer, "wesp", "metrics")["result"]
     assert metrics["ok"] is True and metrics["events"] == 0
+    assert metrics["ingest_processed"] >= 4 and metrics["ingest_errors"] == 0
+    assert metrics["ingest_queue"] == 0 and metrics["buffer_events"] == 0
     stopped = _invoke(service, peer, "wesp", "stop")
     assert stopped["ok"] is True and stopped["result"]["state"] == "stopped"
     assert _invoke(service, peer, "wesp", "status")["result"]["running"] is False
@@ -805,6 +870,121 @@ def test_wesp_driver_full_surface_events_and_partner_rules(tmp_path):
     assert ctx["object"]["value_name"] == "evil"
     service.close()
     assert service.drivers._wesp.mock is True
+
+
+def test_wesp_runtime_async_ingest_is_nonblocking_and_handles_errors(tmp_path):
+    class BlockingService:
+        feature_dir = tmp_path
+
+        def __init__(self):
+            self.entered = threading.Event()
+            self.gate = threading.Event()
+            self.contexts = []
+
+        def ingest_wesp_event(self, context):
+            self.entered.set()
+            self.gate.wait(3.0)
+            self.contexts.append(context)
+
+    blocking = BlockingService()
+    runtime = WespRuntime(blocking, mock=True)
+    runtime.start({"active_block": True})
+    first = runtime.inject_event({
+        "event": "process_create", "event_type": 1000, "pid": 1,
+        "image": r"C:\Users\Public\slow.exe"}, wait=False)
+    assert first == 1
+    assert blocking.entered.wait(2.0)
+    # Rule evaluation is blocked in the service, but buffer/status/metrics stay responsive.
+    assert runtime.status()["running"] is True
+    assert runtime.events({"limit": 10})["count"] == 1
+    assert runtime.metrics()["ingest_processed"] == 0
+    blocking.gate.set()
+    second = runtime.inject_event({
+        "event": "process_create", "event_type": 1000, "pid": 2,
+        "image": r"C:\Users\Public\next.exe"})
+    assert second == 2
+    metrics = runtime.metrics()
+    assert metrics["ingest_processed"] == 2 and metrics["ingest_errors"] == 0
+    assert len(blocking.contexts) == 2
+    assert blocking.contexts[0]["subject"]["image"] == r"C:\Users\Public\slow.exe"
+    runtime.close()
+    assert runtime.inject_event({"event": "thread_create", "event_type": 1}) == 0
+
+    class FailingService:
+        feature_dir = tmp_path
+
+        def ingest_wesp_event(self, context):
+            raise RuntimeError("rule engine exploded")
+
+    failing = WespRuntime(FailingService(), mock=True)
+    seq = failing.inject_event({
+        "event": "process_create", "event_type": 1000, "pid": 3,
+        "image": r"C:\Users\Public\boom.exe"})
+    assert seq == 1
+    state = failing.metrics()
+    assert state["ingest_processed"] == 1 and state["ingest_errors"] == 1
+    assert "RuntimeError: rule engine exploded" in state["ingest_last_error"]
+    assert state["events"] == 1  # raw event still buffered for diagnostics
+    failing.close()
+
+
+def test_wesp_runtime_restarts_monitor_when_options_change(tmp_path, monkeypatch):
+    class FakeMonitor:
+        def __init__(self):
+            self.state = "stopped"
+            self.calls = []
+            self.stop_calls = 0
+
+        def status(self):
+            return {"state": self.state, "running": self.state == "monitoring"}
+
+        def start(self, duration, event_callback=None, **kwargs):
+            self.calls.append({"duration": duration, **kwargs})
+            if self.state in ("starting", "monitoring", "degraded"):
+                return {"ok": True, "state": self.state, "already_running": True}
+            self.state = "monitoring"
+            return {"ok": True, "state": "monitoring", "running": True, "client": "fake"}
+
+        def stop(self):
+            self.stop_calls += 1
+            self.state = "stopped"
+            return {"ok": True, "state": "stopped", "stopped": True}
+
+    class Service:
+        feature_dir = tmp_path
+
+        def ingest_wesp_event(self, context):
+            return None
+
+    fake = FakeMonitor()
+    runtime = WespRuntime(Service(), mock=False)
+
+    def _fake_ensure_monitor():
+        runtime._monitor = fake
+        return fake
+
+    monkeypatch.setattr(runtime, "_ensure_monitor", _fake_ensure_monitor)
+
+    first = runtime.start({"defense_rules": True, "active_block": False})
+    assert first["ok"] is True and first["restarted"] is False
+    assert runtime.start({"defense_rules": True, "active_block": False})["already_running"] is True
+    assert fake.stop_calls == 0 and len(fake.calls) == 2
+    runtime.inject_event({"event": "thread_create", "event_type": 1, "pid": 1})
+    assert runtime.events({"limit": 10})["count"] == 1
+
+    changed = runtime.start({"defense_rules": True, "active_block": True})
+    assert changed["ok"] is True and changed["restarted"] is True
+    assert fake.stop_calls == 1 and len(fake.calls) == 3
+    assert fake.calls[-1]["active_block"] is True
+    status = runtime.status()
+    assert status["running"] is True and status["options"]["active_block"] is True
+    # Fresh start resets buffer/seq.
+    assert runtime.events({"limit": 10})["count"] == 0
+    assert runtime.inject_event({"event": "thread_create", "event_type": 1, "pid": 2}) == 1
+    stopped = runtime.stop()
+    assert stopped["ok"] is True and fake.stop_calls == 2
+    assert runtime.status()["options"] == {}
+    runtime.close()
 
 
 def test_rule_store_enabled_rules_cache_invalidation(tmp_path):

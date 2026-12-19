@@ -39,6 +39,23 @@ from dreamav.wesp.monitor import WespMonitor
       "command_line": "lsass.exe"}, "wesp.process.masquerade_system_name"),
     ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
       "command_line": "vssadmin delete shadows /all"}, "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Tools\procdump64.exe",
+      "command_line": r"procdump64.exe -ma -accepteula 640 C:\Temp\lsass.dmp"},
+     "wesp.process.credential_dump_command"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\rundll32.exe",
+      "command_line": r"rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump 640 C:\Temp\lsass.dmp full"},
+     "wesp.process.credential_dump_command"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\reg.exe",
+      "command_line": r"reg save hklm\sam C:\Temp\sam.hiv"},
+     "wesp.process.credential_dump_command"),
+    ({"event": "process_create", "image": r"C:\Users\Public\MsMpEng.exe",
+      "command_line": "MsMpEng.exe"}, "wesp.process.security_masquerade"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\schtasks.exe",
+      "command_line": r'schtasks /create /tn Updater /tr "powershell -enc AAAA" /sc onlogon'},
+     "wesp.process.scheduled_task_abuse"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+      "command_line": "powershell -c [Ref].Assembly.GetType('System.Management.Automation.AmsiUtils')"},
+     "wesp.process.amsi_bypass_command"),
     ({"event": "thread_create", "pid": 10, "flags": 1, "remote": True}, "wesp.thread.remote_create"),
     ({"event": "process_load_image", "pid": 10, "image": r"C:\Users\x\Downloads\evil.dll"}, "wesp.image.user_writable_load"),
     ({"event": "file_create", "path": r"C:\Users\x\Downloads\invoice.pdf.exe"}, "wesp.file.double_extension"),
@@ -135,6 +152,16 @@ def test_defense_rule_catalog_matches(event, rule_id) -> None:
     {"event": "reg_set_value", "path": r"HKCU\Software\Example\Prefs", "value_name": "Theme"},
     {"event": "reg_set_value", "path": r"HKCU\Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}\InprocServer32",
      "image": r"C:\Program Files\App\app.exe"},
+    {"event": "process_create", "image": r"C:\Program Files\Windows Defender\MsMpEng.exe",
+     "command_line": "MsMpEng.exe"},
+    {"event": "process_create", "image": r"C:\Windows\System32\schtasks.exe",
+     "command_line": "schtasks /query /tn Updater"},
+    {"event": "process_create", "image": r"C:\Windows\System32\reg.exe",
+     "command_line": r"reg query hklm\sam"},
+    {"event": "process_create", "image": r"C:\Windows\System32\reg.exe",
+     "command_line": r"reg save hklm\software C:\Temp\software.hiv"},
+    {"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+     "command_line": "powershell -c Get-Process"},
 ])
 def test_defense_rules_do_not_flag_benign_event(event) -> None:
     assert defense.evaluate_event(event) == []
@@ -142,16 +169,19 @@ def test_defense_rules_do_not_flag_benign_event(event) -> None:
 
 def test_defense_catalog_summary_shape() -> None:
     summary = defense.catalog_summary()
-    assert summary["rule_count"] == len(defense.RULES) == 41
+    assert summary["rule_count"] == len(defense.RULES) == 45
     assert summary["events_total"] == 46
     assert len(summary["events_covered"]) == 38
     assert summary["unclassified_events"] == []
     assert set(summary["telemetry_only"]).isdisjoint(summary["events_covered"])
     assert len(summary["telemetry_only"]) == 8
-    assert summary["by_severity"] == {"critical": 6, "high": 24, "medium": 11, "low": 0, "info": 0}
-    assert len(summary["block_candidates"]) >= 8
+    assert summary["by_severity"] == {"critical": 7, "high": 27, "medium": 11, "low": 0, "info": 0}
+    assert len(summary["block_candidates"]) >= 11
     assert "process_create" in summary["events_covered"]
-    assert len(defense.NATIVE_BLOCK_RULES) >= 8
+    assert len(defense.NATIVE_BLOCK_RULES) == 12
+    native_ids = {rule.id for rule in defense.NATIVE_BLOCK_RULES}
+    assert {"native.process.procdump_lsass", "native.process.comsvcs_minidump",
+            "native.process.reg_save_hive", "native.process.certutil_download"} <= native_ids
 
 
 def _wesp_string(text: str):

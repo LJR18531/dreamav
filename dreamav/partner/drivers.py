@@ -29,7 +29,7 @@ from typing import Any
 
 from ..ipc import protocol as p
 
-CATALOG_VERSION = 3
+CATALOG_VERSION = 4
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
@@ -403,6 +403,10 @@ DRIVER_CATALOG["wesp"] = {
             "permission": "driver.read", "params": {"event": "必填 WESP 事件对象（含 event 名称，<=64KiB）"},
             "description": "用内置 WESP 防御规则离线评估一条事件，返回 matches/primary_match",
         },
+        "schema": {
+            "permission": "driver.read", "params": {},
+            "description": "WESP 协议模式：46 个事件类型/分类/覆盖规则、能力位、扫描强度、原生 BLOCK 事件、限额与归一化字段",
+        },
         "start": {
             "permission": "driver.write",
             "params": {"duration": "可选 0..86400 秒，0=持续运行",
@@ -420,8 +424,12 @@ DRIVER_CATALOG["wesp"] = {
         },
         "events": {
             "permission": "driver.read",
-            "params": {"limit": "可选 1..1000 默认 100", "drain": "可选 bool 默认 false"},
-            "description": "读取 loader 缓冲的 WESP 事件（seq/received_at/event；drain=true 消费队列）",
+            "params": {"limit": "可选 1..1000 默认 100", "drain": "可选 bool 默认 false",
+                       "since_seq": "可选 int>=0，仅返回 seq>since_seq",
+                       "event": "可选 WESP 事件名精确过滤（<=128）",
+                       "category": "可选事件分类精确过滤（<=64）",
+                       "matched_only": "可选 bool 默认 false，仅命中规则/被阻止的事件"},
+            "description": "读取 loader 缓冲的 WESP 事件（seq/received_at/event/category/matched；drain=true 消费匹配项）",
         },
         "clear_events": {
             "permission": "driver.write", "params": {"confirm": "必填 true"},
@@ -429,7 +437,7 @@ DRIVER_CATALOG["wesp"] = {
         },
         "metrics": {
             "permission": "driver.read", "params": {},
-            "description": "WESP 指标、订阅列表、回调错误与策略摘要",
+            "description": "WESP 指标、订阅列表、回调错误、策略摘要与异步规则评估队列统计（ingest_*）",
         },
     },
 }
@@ -1179,6 +1187,8 @@ class DriverGateway:
             return runtime.native_rules(params)
         if action == "rules_evaluate":
             return runtime.rules_evaluate(params)
+        if action == "schema":
+            return runtime.schema()
         if action == "start":
             return runtime.start(params)
         if action == "stop":
