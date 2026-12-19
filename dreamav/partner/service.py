@@ -65,6 +65,7 @@ class LoaderService:
         self._lock = threading.RLock()
         self._audit_path = Path(audit_path) if audit_path else None
         self._audit_lock = threading.Lock()
+        self._audit_dir_ready = False
         self._events: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
         self._next_seq: dict[str, int] = {}
         self._acked: dict[str, int] = {}
@@ -75,9 +76,14 @@ class LoaderService:
         self._last_poll: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
         self._background_thread: threading.Thread | None = None
         self._background_stop = threading.Event()
-        self._background_interval = 0.5
+        self._background_interval = 0.05
         self._background_last: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
         self._builtin_rules = builtin_rules()
+        self._builtin_enabled_rules = tuple(
+            rule for rule in self._builtin_rules if rule_enabled(rule))
+        self._self_protection_activated = False
+        self._loader_self_pid: int | None = None
+        self._loader_self_ppl = False
         self._closed = False
 
         self.feature_dir = Path(feature_dir) if feature_dir is not None else \
@@ -104,6 +110,9 @@ class LoaderService:
             builtin_section=self.builtin_policy_document.get("network"))
         self.drivers = driver_gateway or (
             MockDriverGateway(backend) if is_mock else RealDriverGateway(backend))
+        attach = getattr(self.drivers, "attach_service", None)
+        if callable(attach):
+            attach(self)
 
     # ------------------------------------------------------------------ audit
     def _audit(self, peer_id: str, method: str, outcome: str, **details: Any) -> None:
@@ -113,12 +122,20 @@ class LoaderService:
                "outcome": outcome, **details}
         try:
             line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+            payload = line.encode("utf-8")
             with self._audit_lock:
-                self._audit_path.parent.mkdir(parents=True, exist_ok=True)
-                with self._audit_path.open("a", encoding="utf-8") as handle:
-                    handle.write(line)
+                if not self._audit_dir_ready:
+                    self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._audit_dir_ready = True
+                fd = os.open(self._audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                             0o600)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
         except OSError:
-            pass
+            # Directory may have been removed externally; retry mkdir next time.
+            self._audit_dir_ready = False
 
     # ------------------------------------------------------------- permissions
     def _require_permission(self, peer: Peer, permission: str) -> None:
@@ -239,8 +256,8 @@ class LoaderService:
         if not isinstance(context, dict) or not isinstance(context.get("event"), str):
             return
         cache = response_cache if response_cache is not None else {}
-        builtin_matches = [rule for rule in self._builtin_rules
-                           if rule_enabled(rule) and evaluate_rule(rule, context)]
+        builtin_matches = [rule for rule in self._builtin_enabled_rules
+                           if evaluate_rule(rule, context)]
         builtin_eff = strongest_enforcement(builtin_matches) if builtin_matches else None
         enabled_peers = [peer for peer in self.registry.all() if peer.enabled]
         if not enabled_peers:
@@ -253,11 +270,10 @@ class LoaderService:
             return
         for peer in enabled_peers:
             try:
-                rules = self.rules.list_rules(peer.peer_id)
+                rules = self.rules.enabled_rules(peer.peer_id)
             except RuleStoreError:
-                rules = []
-            own_matches = [rule for rule in rules
-                           if rule_enabled(rule) and evaluate_rule(rule, context)]
+                rules = ()
+            own_matches = [rule for rule in rules if evaluate_rule(rule, context)]
             own_eff = strongest_enforcement(own_matches) if own_matches else None
             if own_eff in ("block", "terminate") and not peer.has("response.request"):
                 # A revoked response.request permission must immediately stop
@@ -302,13 +318,11 @@ class LoaderService:
             if not peer.enabled:
                 continue
             try:
-                rules = self.rules.list_rules(peer.peer_id)
+                rules = self.rules.enabled_rules(peer.peer_id)
             except RuleStoreError as exc:
                 report["errors"].append({"peer_id": peer.peer_id, "error": str(exc)})
                 continue
             for rule in rules:
-                if not rule_enabled(rule):
-                    continue
                 enforcement = rule_enforcement(rule)
                 if enforcement not in ("block", "terminate"):
                     continue
@@ -366,23 +380,59 @@ class LoaderService:
         return report
 
     # ------------------------------------------------------- feature lifecycle
-    def declare_loader_self(self, process_id: int) -> dict[str, Any]:
+    def declare_loader_self(self, process_id: int,
+                            *, ppl: str | None = None) -> dict[str, Any]:
         with self._lock:
             return self.protection.add_builtin(
-                int(process_id), label="DreamAV Partner Loader", owner="loader")
+                int(process_id), label="DreamAV Partner Loader", owner="loader", ppl=ppl)
 
     def start_features(self, *, loader_pid: int | None = None, self_protect: bool = False,
+                       self_protect_ppl: bool = False,
                        background_poll_interval: float | None = None) -> dict[str, Any]:
         """Restore persisted declarations/policies and optionally start polling."""
-        report: dict[str, Any] = {"ok": True, "builtin_protection": [],
-                                  "errors": [], "loader_protection": None}
+        report: dict[str, Any] = {"ok": True, "builtin_protection": [], "errors": [],
+                                  "loader_protection": None,
+                                  "loader_self_protection": None}
         with self._lock:
+            loader_stages_ok = True
             if self_protect and loader_pid is not None:
+                self._loader_self_pid = int(loader_pid)
+                self._loader_self_ppl = bool(self_protect_ppl)
                 try:
-                    report["loader_protection"] = self.declare_loader_self(loader_pid)
-                except p.ProtocolError as exc:
-                    report["errors"].append({"stage": "loader_protection",
-                                             "error": exc.message})
+                    info = self.backend.info() if hasattr(self.backend, "info") else {}
+                    if isinstance(info, dict) and info.get("self_protection"):
+                        anchor = {"ok": True, "active": True,
+                                  "backend": info.get("backend", "unknown"),
+                                  "already_active": True}
+                    else:
+                        anchor = self.backend.enable_self_protection()
+                    report["loader_self_protection"] = anchor
+                    if not isinstance(anchor, dict) or not anchor.get("ok"):
+                        error = anchor.get("error") if isinstance(anchor, dict) \
+                            else "invalid backend response"
+                        raise BackendError(str(error or "kernel self-protection activation failed"))
+                    self._self_protection_activated = True
+                except Exception as exc:  # noqa: BLE001 - reported and fail-closed by loader
+                    loader_stages_ok = False
+                    report["loader_self_protection"] = {
+                        "ok": False, "active": False,
+                        "error": f"{type(exc).__name__}: {exc}"}
+                    report["errors"].append({"stage": "loader_self_protection",
+                                             "error": f"{type(exc).__name__}: {exc}"})
+                if loader_stages_ok:
+                    try:
+                        protection = self.declare_loader_self(
+                            loader_pid, ppl="antimalware" if self_protect_ppl else None)
+                        report["loader_protection"] = protection
+                        if protection.get("ppl_error"):
+                            loader_stages_ok = False
+                            report["errors"].append({
+                                "stage": "loader_ppl",
+                                "error": protection.get("ppl_error")})
+                    except p.ProtocolError as exc:
+                        loader_stages_ok = False
+                        report["errors"].append({"stage": "loader_protection",
+                                                 "error": exc.message})
             for index, row in enumerate(self._builtin_protection_specs):
                 try:
                     result = self.protection.add_builtin(
@@ -419,19 +469,28 @@ class LoaderService:
 
     def _background_loop(self) -> None:
         while not self._background_stop.is_set():
+            # Poll immediately on start and catch up in bursts while the queue
+            # still returns full batches, so bursts of malicious events are
+            # evaluated before the next malicious action completes.
+            bursts = 0
+            while not self._background_stop.is_set():
+                with self._lock:
+                    if self._closed:
+                        return
+                    result = self._poll_backend_locked(256)
+                    self._background_last = dict(result)
+                bursts += 1
+                if not result.get("ok") or int(result.get("processed", 0)) < 256 \
+                        or bursts >= 8:
+                    break
             if self._background_stop.wait(self._background_interval):
                 break
-            with self._lock:
-                if self._closed:
-                    break
-                result = self._poll_backend_locked(256)
-                self._background_last = dict(result)
 
-    def start_background_poll(self, interval: float = 0.5) -> bool:
+    def start_background_poll(self, interval: float = 0.05) -> bool:
         with self._lock:
             if self._background_thread is not None and self._background_thread.is_alive():
                 return False
-            self._background_interval = max(0.05, float(interval))
+            self._background_interval = max(0.01, float(interval))
             self._background_stop.clear()
             thread = threading.Thread(target=self._background_loop,
                                       name="dreamav-partner-poller", daemon=True)
@@ -450,10 +509,31 @@ class LoaderService:
                 self._background_thread = None
 
     def close(self) -> None:
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        # Stop polling before tearing managers down so the poller cannot touch
+        # closed feature adapters.
         self.stop_background_poll()
         with self._lock:
-            for manager in (self.file_protect, self.network, self.drivers):
+            loader_pid = self._loader_self_pid
+            self._loader_self_pid = None
+            self._loader_self_ppl = False
+            if loader_pid is not None:
+                try:
+                    self.protection.unprotect("loader", loader_pid)
+                except Exception:  # noqa: BLE001 - best effort cleanup on shutdown
+                    pass
+            if self._self_protection_activated:
+                self._self_protection_activated = False
+                disable = getattr(self.backend, "disable_self_protection", None)
+                if callable(disable):
+                    try:
+                        disable()
+                    except Exception:  # noqa: BLE001
+                        pass
+            for manager in (self.drivers, self.file_protect, self.network):
                 try:
                     manager.close()
                 except Exception:  # noqa: BLE001
@@ -464,12 +544,132 @@ class LoaderService:
                 except Exception:  # noqa: BLE001
                     pass
 
+    # ---------------------------------------------------- driver gateway bridge
+    def driver_drain_events(self, action: str, limit: int) -> dict[str, Any]:
+        if action == "drain_events":
+            try:
+                raw_events = self.backend.drain_events(int(limit))
+            except BackendError as exc:
+                raise p.ProtocolError(p.ERR_BACKEND_UNAVAILABLE, str(exc),
+                                      retryable=True) from exc
+            events = raw_events if isinstance(raw_events, list) else []
+            for context in events:
+                if isinstance(context, dict):
+                    self._process_context_locked(context, response_cache={})
+            return {"ok": True, "events": events, "count": len(events),
+                    "evaluated": len(events)}
+        try:
+            result = self.backend.kernel_drain_image_events(int(limit))
+        except BackendError as exc:
+            raise p.ProtocolError(p.ERR_BACKEND_UNAVAILABLE, str(exc),
+                                  retryable=True) from exc
+        if not isinstance(result, dict):
+            result = {"ok": True, "events": result if isinstance(result, list) else []}
+        events = result.get("events") if isinstance(result.get("events"), list) else []
+        for context in events:
+            if isinstance(context, dict):
+                self._process_context_locked(context, response_cache={})
+        payload = dict(result)
+        payload.setdefault("ok", True)
+        payload["events"] = events
+        payload["count"] = len(events)
+        payload["evaluated"] = len(events)
+        return payload
+
+    def driver_protection_action(self, action: str, params: dict[str, Any],
+                                 peer: Peer) -> dict[str, Any]:
+        if action == "protect_process":
+            result = self.protection.protect(
+                peer.peer_id, params.get("process_id"), image=params.get("image"),
+                create_time=params.get("create_time"), label=params.get("label", ""))
+            result["protection"] = self.protection.status(peer.peer_id)
+            return result
+        if action == "unprotect_process":
+            return self.protection.unprotect(peer.peer_id, params.get("process_id"))
+        if action == "ppl_status":
+            return self.protection.ppl_status(peer.peer_id)
+        if action == "set_ppl":
+            return self.protection.set_ppl(
+                peer.peer_id, params.get("process_id"),
+                level=params.get("level", "antimalware"),
+                image=params.get("image"),
+                create_time=params.get("create_time"),
+                label=params.get("label", ""))
+        if action == "clear_ppl":
+            return self.protection.clear_ppl(peer.peer_id, params.get("process_id"))
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown protection action")
+
+    def driver_kernel_terminate(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        pid = int(params.get("process_id", 0))
+        if pid in (4, os.getpid(), self._loader_self_pid):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  "refusing to terminate protected/system pid")
+        for entry in self.protection.snapshot():
+            if int(entry.get("process_id", 0)) == pid:
+                raise p.ProtocolError(
+                    p.ERR_FORBIDDEN,
+                    "refusing to terminate a declared protected process",
+                    details={"reason": "protected_process", "process_id": pid,
+                             "owner_kind": entry.get("owner_kind") or entry.get("owner")})
+        try:
+            if action == "terminate_process":
+                result = self.backend.kernel_terminate_process(
+                    pid, create_time=int(params.get("create_time", 0)))
+            else:
+                result = self.backend.kernel_terminate_thread(
+                    pid, int(params.get("thread_id", 0)),
+                    process_create_time=int(params.get("process_create_time", 0)),
+                    thread_create_time=int(params.get("thread_create_time", 0)))
+        except BackendError as exc:
+            return {"ok": False, "terminated": False, "process_id": pid,
+                    "error": str(exc)}
+        payload = dict(result) if isinstance(result, dict) else {"ok": True, "value": result}
+        if "ok" not in payload:
+            payload["ok"] = bool(payload.get("terminated", True))
+        payload.setdefault("backend", "unknown")
+        return payload
+
+    def driver_filter_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "access_status":
+            status = self.file_protect.adapter.status()
+            return {"ok": True, **(status if isinstance(status, dict) else {})}
+        if action == "access_reapply":
+            return self.file_protect.reapply()
+        if action == "access_clear":
+            effective = self.file_protect.compile_effective()
+            if effective:
+                raise p.ProtocolError(
+                    p.ERR_CONFLICT,
+                    "file-protection rules are active; remove them before clearing "
+                    "driver access rules",
+                    details={"reason": "file_protect_rules_active",
+                             "rule_count": len(effective)})
+            clear = getattr(self.file_protect.adapter, "clear", None)
+            if not callable(clear):
+                raise p.ProtocolError(p.ERR_BACKEND_UNAVAILABLE,
+                                      "file-protection adapter cannot clear access rules")
+            result = clear()
+            if not isinstance(result, dict) or not result.get("ok"):
+                payload = dict(result) if isinstance(result, dict) else {}
+                payload.update({"ok": False,
+                                "error": str(payload.get("error") or "clear failed")})
+                return payload
+            try:
+                self.file_protect._save_runtime(False, "", 0)
+            except Exception:  # noqa: BLE001 - runtime marker is best effort here
+                pass
+            return {"ok": True, "applied": False, "cleared": True, "rule_count": 0,
+                    "driver": result}
+
     # --------------------------------------------------------------- request API
     def handle_request(self, peer: Peer, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Execute one authenticated request.  Raises ``ProtocolError`` on failure."""
         if not isinstance(params, dict):
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "params must be an object")
         with self._lock:
+            if self._closed:
+                raise p.ProtocolError(p.ERR_BACKEND_UNAVAILABLE,
+                                      "loader is shutting down", retryable=True)
             try:
                 result, outcome = self._dispatch_locked(peer, method, params)
             except p.ProtocolError as exc:
@@ -772,7 +972,7 @@ class LoaderService:
             permission = self.drivers.action_permission(driver, action)
             self._require_permission(peer, permission)
             return self.drivers.invoke(
-                driver, action, params.get("params", {})), "ok"
+                driver, action, params.get("params", {}), peer=peer), "ok"
 
         if method == "file_protect.status":
             self._require_permission(peer, "file_protect.read")
@@ -876,7 +1076,7 @@ class LoaderService:
                                           details={"rule_id": rule_id})
                 rules = [rule]
         else:
-            rules = [rule for rule in self.rules.list_rules(peer.peer_id) if rule_enabled(rule)]
+            rules = list(self.rules.enabled_rules(peer.peer_id))
         if include_builtin:
             selected_ids = {str(rule.get("id") or "") for rule in rules}
             rules = [rule for rule in self._builtin_rules

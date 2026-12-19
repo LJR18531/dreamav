@@ -15,7 +15,11 @@ SECRET_A = "aa" * 32
 SECRET_B = "bb" * 32
 PEER_A = "partner.alpha"
 PEER_B = "partner.beta"
-ALL_DRIVER_PERMISSIONS = ["system.read", "events.read", "driver.read", "driver.write"]
+ALL_DRIVER_PERMISSIONS = [
+    "system.read", "events.read", "driver.read", "driver.write",
+    "protection.read", "protection.write", "ppl.read", "ppl.write",
+    "file_protect.read", "file_protect.write",
+]
 
 
 def _write_peers(path, *, a_permissions=None, b_permissions=None):
@@ -30,15 +34,28 @@ def _write_peers(path, *, a_permissions=None, b_permissions=None):
     return PeerRegistry(path)
 
 
-def _make_service(tmp_path, *, a_permissions=None, b_permissions=None, backend=None):
+def _make_service(tmp_path, *, a_permissions=None, b_permissions=None, backend=None,
+                  protection_manager=None):
     registry = _write_peers(tmp_path / "peers.json", a_permissions=a_permissions,
                             b_permissions=b_permissions)
     store = RuleStore(tmp_path / "rules")
     backend = backend if backend is not None else MockBackend()
     service = LoaderService(
         registry, store, backend, audit_path=tmp_path / "logs" / "audit.jsonl",
-        feature_dir=tmp_path / "features")
+        feature_dir=tmp_path / "features", protection_manager=protection_manager)
     return service, registry, backend
+
+
+class _FakeLookups:
+    def __init__(self, images, times):
+        self._images = images
+        self._times = times
+
+    def image(self, pid):
+        return self._images.get(pid)
+
+    def create_time(self, pid):
+        return self._times.get(pid)
 
 
 def _invoke(service, peer, driver, action, params=None):
@@ -56,19 +73,39 @@ def test_drivers_catalog_and_status_report_all_four_drivers(tmp_path):
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 1
+    assert catalog["catalog_version"] == 2
     assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard"]
     assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard"}
-    assert catalog["permissions"] == {"read": "driver.read", "write": "driver.write",
-                                      "events": "events.read"}
+    assert catalog["permissions"] == {
+        "read": "driver.read", "write": "driver.write", "events": "events.read",
+        "protection": "protection.read / protection.write",
+        "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
+    }
     kernel_actions = catalog["drivers"]["kernel"]["actions"]
-    for action in ("status", "protection_status", "self_protection_status",
+    for action in ("status", "version", "driver_status", "protection_status",
+                   "self_protection_status", "legacy_self_protection_status",
                    "driver_policy", "memory_status", "scan_memory",
-                   "image_audit_status", "thread_audit_status", "drain_thread_events"):
+                   "image_audit_status", "thread_audit_status", "drain_thread_events",
+                   "drain_events", "drain_image_events", "clear_events",
+                   "get_process_ppl", "terminate_process", "terminate_thread",
+                   "add_process", "clear_processes", "add_key", "clear_keys",
+                   "add_allow_process", "clear_allow_processes", "set_mode",
+                   "set_protection_mode", "set_kernel_self_protection",
+                   "set_self_protection", "set_driver_policy", "set_driver_hashes",
+                   "clear_driver_hashes", "protect_process", "unprotect_process",
+                   "set_ppl", "clear_ppl", "ppl_status"):
         assert action in kernel_actions
     assert kernel_actions["drain_thread_events"]["permission"] == "events.read"
-    assert set(catalog["drivers"]["filter"]["actions"]) == {"status"}
-    assert set(catalog["drivers"]["wfp"]["actions"]) == {"status", "stats", "rules"}
+    assert kernel_actions["terminate_process"]["permission"] == "driver.write"
+    assert kernel_actions["protect_process"]["permission"] == "protection.write"
+    assert kernel_actions["set_ppl"]["permission"] == "ppl.write"
+    assert kernel_actions["ppl_status"]["permission"] == "ppl.read"
+    assert set(catalog["drivers"]["filter"]["actions"]) == {
+        "status", "access_status", "access_reapply", "access_clear"}
+    assert set(catalog["drivers"]["wfp"]["actions"]) == {
+        "status", "stats", "rules", "version", "rule_add", "rule_delete",
+        "rules_apply", "rules_clear", "clear_rules"}
+    assert catalog["drivers"]["wfp"]["actions"]["rule_add"]["permission"] == "driver.write"
     guard_actions = catalog["drivers"]["guard"]["actions"]
     assert set(guard_actions) == {"status", "set_policy", "reset"}
     assert guard_actions["status"]["permission"] == "driver.read"
@@ -349,3 +386,315 @@ def test_wfp_rule_decoder_and_real_gateway_is_importable():
     assert set(status["drivers"]) == {"kernel", "filter", "wfp", "guard"}
     assert status["drivers"]["kernel"]["available"] is True
     gateway.close()
+
+
+def test_kernel_driver_full_action_surface_and_guards(tmp_path):
+    from dreamav.partner.protect import ProcessProtectionManager
+
+    backend = MockBackend()
+    lookups = _FakeLookups({321: r"C:\Apps\agent.exe"}, {321: 7})
+    manager = ProcessProtectionManager(
+        backend, tmp_path / "features" / "protection.json",
+        image_lookup=lookups.image, create_time_lookup=lookups.create_time,
+        current_pid=9999)
+    service, registry, _ = _make_service(
+        tmp_path, backend=backend, protection_manager=manager)
+    peer = registry.get(PEER_A)
+
+    assert _invoke(service, peer, "kernel", "version")["result"]["ok"] is True
+    driver_status = _invoke(service, peer, "kernel", "driver_status")["result"]
+    assert driver_status["ok"] is True and driver_status["mode"] == "monitor"
+    legacy_status = _invoke(service, peer, "kernel", "legacy_self_protection_status")["result"]
+    assert legacy_status["ok"] is True and legacy_status["applied"] is False
+
+    # Protection actions delegate to the manager (shared reference counting).
+    protected = _invoke(service, peer, "kernel", "protect_process", {
+        "process_id": 321, "image": r"C:\Apps\agent.exe", "create_time": 7,
+        "label": "kernel action"})
+    assert protected["ok"] is True
+    assert protected["result"]["entry"]["owner_kind"] == "partner"
+    assert 321 in backend.protected_pids
+    assert _invoke(service, peer, "kernel", "ppl_status")["result"]["supported"] is True
+    ppl = _invoke(service, peer, "kernel", "set_ppl", {"process_id": 321})
+    assert ppl["ok"] is True and ppl["result"]["ppl"]["level"] == "antimalware"
+    ppl_read = _invoke(service, peer, "kernel", "get_process_ppl", {
+        "process_id": 321})["result"]
+    assert ppl_read["ok"] is True and ppl_read["applied"] is True
+    assert ppl_read["tracked"] is True
+    cleared = _invoke(service, peer, "kernel", "clear_ppl", {"process_id": 321})
+    assert cleared["ok"] is True and cleared["result"]["cleared"] is True
+
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "set_protection_mode", {"mode": "disabled"})
+    conflict = _expect(excinfo, p.ERR_CONFLICT)
+    assert conflict.details["reason"] == "protected_processes_active"
+
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "terminate_process", {"process_id": 321})
+    _expect(excinfo, p.ERR_FORBIDDEN)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "terminate_process", {"process_id": 4})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    terminated = _invoke(service, peer, "kernel", "terminate_process", {
+        "process_id": 555, "create_time": 3})
+    assert terminated["ok"] is True and terminated["result"]["terminated"] is True
+    thread = _invoke(service, peer, "kernel", "terminate_thread", {
+        "process_id": 555, "thread_id": 888})
+    assert thread["ok"] is False and thread["result"]["ok"] is False
+    assert thread["result"]["ntstatus"] == 0xC00000BB
+
+    unprotected = _invoke(service, peer, "kernel", "unprotect_process", {
+        "process_id": 321})
+    assert unprotected["ok"] is True and unprotected["result"]["removed"] is True
+    assert 321 not in backend.protected_pids
+    assert _invoke(service, peer, "kernel", "set_protection_mode", {
+        "mode": "disabled"})["ok"] is True
+
+    # Kernel self-protection anchor cannot be disabled via the gateway.
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "set_kernel_self_protection", {"enabled": False})
+    forbidden = _expect(excinfo, p.ERR_FORBIDDEN)
+    assert forbidden.details["reason"] == "loader_self_protection_immutable"
+    enabled = _invoke(service, peer, "kernel", "set_kernel_self_protection", {
+        "enabled": True})
+    assert enabled["ok"] is True and backend.self_protection is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "set_protection_mode", {"mode": "disabled"})
+    conflict = _expect(excinfo, p.ERR_CONFLICT)
+    assert conflict.details["reason"] == "loader_self_protection_active"
+
+    legacy = _invoke(service, peer, "kernel", "set_self_protection", {
+        "enabled": True, "confirm": True})
+    assert legacy["ok"] is False and legacy["result"]["ntstatus"] == 0xC00000BB
+
+    # Kernel block lists and registry keys.
+    assert _invoke(service, peer, "kernel", "add_process", {
+        "path": r"C:\Malware\bad.exe"})["ok"] is True
+    assert r"C:\Malware\bad.exe" in backend.applied_process_blocks
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "clear_processes")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    service._applied_process.add(r"C:\Managed\bad.exe")
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "clear_processes", {"confirm": True})
+    conflict = _expect(excinfo, p.ERR_CONFLICT)
+    assert conflict.details["reason"] == "managed_kernel_blocks"
+    service._applied_process.clear()
+    cleared_processes = _invoke(service, peer, "kernel", "clear_processes", {
+        "confirm": True})
+    assert cleared_processes["ok"] is True and backend.applied_process_blocks == []
+
+    assert _invoke(service, peer, "kernel", "add_key", {
+        "key": r"HKCU\Software\Test", "subtree": True, "value": "x"})["ok"] is True
+    service._applied_registry.add((r"HKCU\Software\Test", True))
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "clear_keys", {"confirm": True})
+    _expect(excinfo, p.ERR_CONFLICT)
+    service._applied_registry.clear()
+    assert _invoke(service, peer, "kernel", "clear_keys", {
+        "confirm": True})["ok"] is True
+    assert backend.mock_keys == []
+
+    assert _invoke(service, peer, "kernel", "add_allow_process", {
+        "path": r"C:\Apps\trusted.exe"})["ok"] is True
+    assert _invoke(service, peer, "kernel", "clear_allow_processes", {
+        "confirm": True})["ok"] is True
+    assert backend.allow_processes == []
+
+    assert _invoke(service, peer, "kernel", "set_mode", {"mode": "block"})["ok"] is True
+    assert backend.mode == "block"
+    policy = _invoke(service, peer, "kernel", "set_driver_policy", {
+        "block_names": ["evil.sys"], "allow_names": ["good.sys"], "enabled": True})
+    assert policy["result"]["block_count"] == 1 and policy["result"]["allow_count"] == 1
+    hashes = _invoke(service, peer, "kernel", "set_driver_hashes", {
+        "hashes": ["ab" * 32]})
+    assert hashes["result"]["hash_count"] == 1
+    cleared_hashes = _invoke(service, peer, "kernel", "clear_driver_hashes")
+    assert cleared_hashes["result"]["hash_count"] == 0
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "set_driver_hashes", {"hashes": ["xyz"]})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+    # Event queues.
+    backend.events = [{
+        "event": "process_create", "source": "r0", "category": "process",
+        "action": "observed", "subject": {"pid": 1, "image": r"C:\x.exe"}}]
+    drained = _invoke(service, peer, "kernel", "drain_events", {"limit": 10})
+    assert drained["ok"] is True and drained["result"]["count"] == 1
+    assert backend.events == []
+    backend.mock_image_events = [{"image_path": r"C:\x.dll", "process_id": 1}]
+    drained_image = _invoke(service, peer, "kernel", "drain_image_events", {"limit": 10})
+    assert drained_image["ok"] is True and drained_image["result"]["count"] == 1
+    backend.events = [{"event": "process_create"}]
+    assert _invoke(service, peer, "kernel", "clear_events", {
+        "confirm": True})["result"]["cleared"] == 1
+    service.close()
+    assert backend.self_protection is False
+
+
+def test_wfp_partner_partition_and_filter_access_actions(tmp_path):
+    service, registry, _backend = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+
+    # External/network-control rows must survive partner partition writes.
+    service.drivers.mock_wfp_rules = [{"rule_id": 7, "action": "BLOCK"}]
+    version = _invoke(service, peer, "wfp", "version")["result"]
+    assert version["ok"] is True and version["ready"] is True
+
+    applied = _invoke(service, peer, "wfp", "rules_apply", {"rules": [{
+        "remote_address": "203.0.113.0/24", "remote_port": 443,
+        "protocol": "TCP", "action": "BLOCK", "name": "partner"}]})
+    assert applied["ok"] is True and applied["result"]["partner_count"] == 1
+    assert applied["result"]["count"] == 2
+    partner_id = applied["result"]["rules"][0]["rule_id"]
+    assert partner_id == 0x4E440000
+    assert any(rule["rule_id"] == 7 for rule in service.drivers.mock_wfp_rules)
+
+    added = _invoke(service, peer, "wfp", "rule_add", {"rule": {
+        "protocol": "UDP", "remote_port": 53, "action": "BLOCK"}})
+    assert added["ok"] is True and added["result"]["rule"]["rule_id"] == 0x4E440001
+    assert added["result"]["partner_count"] == 2
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "rule_add", {
+            "rule_id": 0x4E440000,
+            "rule": {"protocol": "UDP", "remote_port": 53, "action": "BLOCK"}})
+    _expect(excinfo, p.ERR_CONFLICT)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "rule_add", {"rule": {
+            "protocol": "UDP", "remote_port": 53, "action": "BLOCK",
+            "unknown": 1}})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "rule_add", {
+            "rule_id": 7, "rule": {"protocol": "UDP", "remote_port": 53,
+                                   "action": "BLOCK"}})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+    deleted = _invoke(service, peer, "wfp", "rule_delete", {
+        "rule_id": 0x4E440001})
+    assert deleted["ok"] is True and deleted["result"]["partner_count"] == 1
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "rule_delete", {"rule_id": 0x4E440001})
+    _expect(excinfo, p.ERR_NOT_FOUND)
+
+    rules = _invoke(service, peer, "wfp", "rules")["result"]
+    assert rules["count"] == 2 and rules["generation"] >= 4
+    cleared_partner = _invoke(service, peer, "wfp", "rules_clear")
+    assert cleared_partner["ok"] is True and cleared_partner["result"]["partner_count"] == 0
+    assert cleared_partner["result"]["count"] == 1
+
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "clear_rules")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "clear_rules", {"confirm": True})
+    conflict = _expect(excinfo, p.ERR_CONFLICT)
+    assert conflict.details["reason"] == "external_wfp_rules_active"
+    service.drivers.mock_wfp_rules = []
+    cleared = _invoke(service, peer, "wfp", "clear_rules", {"confirm": True})
+    assert cleared["ok"] is True and cleared["result"]["count"] == 0
+
+    # Filter access actions map to file_protect manager and refuse clearing
+    # while effective file-protection rules exist.
+    access = _invoke(service, peer, "filter", "access_status")["result"]
+    assert access["ok"] is True and access["available"] is True
+    assert access["applied"] is False
+    target = tmp_path / "protected"
+    target.mkdir()
+    added_path = service.handle_request(peer, "file_protect.add_path", {
+        "path": str(target), "kind": "directory"})
+    assert added_path["apply"]["applied"] is True
+    reapplied = _invoke(service, peer, "filter", "access_reapply")["result"]
+    assert reapplied["ok"] is True and reapplied["applied"] is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "filter", "access_clear")
+    conflict = _expect(excinfo, p.ERR_CONFLICT)
+    assert conflict.details["reason"] == "file_protect_rules_active"
+    item_id = added_path["item"]["id"]
+    service.handle_request(peer, "file_protect.remove_path", {"item_id": item_id})
+    reapply = _invoke(service, peer, "filter", "access_reapply")["result"]
+    assert reapply["ok"] is True and reapply["applied"] is False
+    cleared_access = _invoke(service, peer, "filter", "access_clear")["result"]
+    assert cleared_access["ok"] is True and cleared_access["cleared"] is True
+
+
+def test_loader_self_protection_lifecycle_and_background_poll(tmp_path):
+    import time
+
+    from dreamav.partner.protect import ProcessProtectionManager
+
+    backend = MockBackend()
+    lookups = _FakeLookups({777: r"C:\Apps\loader.exe"}, {777: 500})
+    manager = ProcessProtectionManager(
+        backend, tmp_path / "features" / "protection.json",
+        image_lookup=lookups.image, create_time_lookup=lookups.create_time,
+        current_pid=777)
+    service, registry, _ = _make_service(
+        tmp_path, backend=backend, protection_manager=manager)
+    peer = registry.get(PEER_A)
+
+    report = service.start_features(loader_pid=777, self_protect=True,
+                                    background_poll_interval=None)
+    assert report["ok"] is True
+    assert report["loader_self_protection"]["ok"] is True
+    assert report["loader_protection"]["entry"]["owner_kind"] == "loader"
+    assert backend.self_protection is True and 777 in backend.protected_pids
+
+    backend.events = [{
+        "event": "process_create", "source": "r0", "category": "process",
+        "action": "observed", "subject": {"pid": 1, "image": r"C:\x.exe"}}]
+    # Background poll must pick the queued event up immediately on start, not
+    # after a full interval.
+    assert service.start_background_poll(0.5) is True
+    deadline = time.time() + 1.0
+    while time.time() < deadline and backend.events:
+        time.sleep(0.01)
+    assert backend.events == []
+    assert service._background_last["processed"] >= 1
+    service.stop_background_poll()
+
+    service.close()
+    assert backend.self_protection is False
+    assert 777 not in backend.protected_pids
+    assert all(entry["owner"] != "loader" for entry in service.protection.snapshot())
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "session.ping", {})
+    _expect(excinfo, p.ERR_BACKEND_UNAVAILABLE)
+    service.close()  # idempotent
+
+    # Self-protect PPL failure surfaces a loader_ppl stage error (fail-closed
+    # for the CLI) without crashing start_features.
+    backend2 = MockBackend()
+    backend2.ppl_supported = False
+    lookups2 = _FakeLookups({777: r"C:\Apps\loader.exe"}, {777: 500})
+    (tmp_path / "second").mkdir()
+    manager2 = ProcessProtectionManager(
+        backend2, tmp_path / "second" / "features" / "protection.json",
+        image_lookup=lookups2.image, create_time_lookup=lookups2.create_time,
+        current_pid=777)
+    service2, _, _ = _make_service(
+        tmp_path / "second", backend=backend2, protection_manager=manager2)
+    report2 = service2.start_features(loader_pid=777, self_protect=True,
+                                      self_protect_ppl=True,
+                                      background_poll_interval=None)
+    assert any(err["stage"] == "loader_ppl" for err in report2["errors"])
+    service2.close()
+
+
+def test_rule_store_enabled_rules_cache_invalidation(tmp_path):
+    store = RuleStore(tmp_path / "rules")
+    rule = {
+        "schema": "dreamav.rule.v1", "id": "partner.cache.one",
+        "title": "cache test rule", "enabled": True, "severity": "high",
+        "action_hint": "alert", "enforcement": "alert",
+        "events": ["process_create"],
+        "condition": {"field": "subject.image", "op": "iequals",
+                      "value": r"C:\Temp\none.exe"},
+    }
+    created = store.create_rule(PEER_A, rule)
+    first = store.enabled_rules(PEER_A)
+    assert len(first) == 1 and first[0]["id"] == "partner.cache.one"
+    assert store.enabled_rules(PEER_A) is first
+    store.set_enabled(PEER_A, created["id"], False)
+    updated = store.enabled_rules(PEER_A)
+    assert updated == ()

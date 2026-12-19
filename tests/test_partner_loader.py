@@ -394,6 +394,38 @@ def test_handshake_rejects_wrong_secret_and_supports_v10(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows named pipe transport")
+def test_loader_cli_self_protection_default_and_fail_closed(tmp_path, monkeypatch, capsys):
+    from dreamav.partner import loader
+
+    args = loader.build_parser().parse_args(["serve", "--backend", "mock"])
+    assert args.self_protect is True
+    assert args.self_protect_ppl is False
+    assert args.poll_interval == 0.05
+    args_off = loader.build_parser().parse_args(
+        ["serve", "--backend", "mock", "--no-self-protect"])
+    assert args_off.self_protect is False
+
+    config = tmp_path / "peers.json"
+    config.write_text(json.dumps({"schema": "dreamav.peers.v1", "peers": []}),
+                      encoding="utf-8")
+    backend = MockBackend()
+    monkeypatch.setattr(backend, "enable_self_protection",
+                        lambda: {"ok": False, "active": False,
+                                 "error": "kernel anchor denied"})
+    monkeypatch.setattr(loader, "MockBackend", lambda: backend)
+    code = loader.main([
+        "serve", "--backend", "mock", "--config", str(config),
+        "--rules-dir", str(tmp_path / "rules"),
+        "--feature-dir", str(tmp_path / "features"),
+        "--pipe", rf"\\.\pipe\DreamAV.PartnerLoader.FailClosed.{uuid.uuid4().hex}",
+    ])
+    assert code == 1
+    error_text = capsys.readouterr().err
+    assert "loader_self_protection" in error_text
+    assert backend.self_protection is False
+    assert backend.protected_pids == []
+
+
 def test_windows_pipe_transport_round_trip(tmp_path):
     from dreamav.partner.pipe_server import WindowsPipeServer
 

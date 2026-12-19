@@ -100,6 +100,16 @@ class MockBackend:
         self.max_ppl_processes = 16
         self.ppl_entries: dict[int, dict[str, Any]] = {}
         self.mock_thread_events: list[dict[str, Any]] = []
+        self.mock_image_events: list[dict[str, Any]] = []
+        self.mode = "monitor"
+        self.self_protection_anchor: int | None = None
+        self.legacy_self_protection = False
+        self.allow_processes: list[str] = []
+        self.mock_keys: list[tuple[str, bool, str | None]] = []
+        self.driver_policy_block: list[str] = []
+        self.driver_policy_allow: list[str] = []
+        self.driver_policy_enabled = True
+        self.driver_hashes: list[bytes] = []
         self.available = True
         self.info_calls = 0
 
@@ -108,7 +118,7 @@ class MockBackend:
             self.info_calls += 1
             return {"available": self.available, "backend": "mock", "device": "",
                     "driver_version_text": "mock", "protocol_version": 1,
-                    "mode": "block" if self.applied_process_blocks else "monitor",
+                    "mode": self.mode,
                     "self_protection": self.self_protection,
                     "ppl_supported": bool(self.ppl_supported),
                     "note": "MockBackend does not touch a kernel driver."}
@@ -157,12 +167,27 @@ class MockBackend:
 
     def enable_self_protection(self) -> dict[str, Any]:
         with self._lock:
+            if not self.available:
+                return {"ok": False, "active": False, "backend": "mock",
+                        "error": "mock backend unavailable"}
             self.self_protection = True
             self.protection_mode = "enabled"
             current = os.getpid()
+            self.self_protection_anchor = current
             if current not in self.protected_pids:
                 self.protected_pids.append(current)
         return {"ok": True, "active": True, "backend": "mock"}
+
+    def disable_self_protection(self) -> dict[str, Any]:
+        with self._lock:
+            self.self_protection = False
+            anchor = self.self_protection_anchor
+            self.self_protection_anchor = None
+            if anchor is not None and anchor in self.protected_pids:
+                self.protected_pids.remove(anchor)
+            if not self.protected_pids:
+                self.protection_mode = "disabled"
+            return {"ok": True, "active": False, "backend": "mock"}
 
     def protect_process(self, process_id: int) -> dict[str, Any]:
         with self._lock:
@@ -332,9 +357,12 @@ class MockBackend:
 
     # -- direct DreamAVKernel introspection/scanning actions (DriverGateway) --
     def kernel_driver_policy(self) -> dict[str, Any]:
-        return {"ok": True, "backend": "mock", "enabled": True, "block_count": 0,
-                "allow_count": 0, "blocked_loads": 0, "max_rules": 64,
-                "hash_count": 0, "hash_blocked": 0, "max_hashes": 1024}
+        with self._lock:
+            return {"ok": True, "backend": "mock", "enabled": bool(self.driver_policy_enabled),
+                    "block_count": len(self.driver_policy_block),
+                    "allow_count": len(self.driver_policy_allow), "blocked_loads": 0,
+                    "max_rules": 64, "hash_count": len(self.driver_hashes),
+                    "hash_blocked": 0, "max_hashes": 1024}
 
     def kernel_memory_status(self) -> dict[str, Any]:
         if not self.available:
@@ -400,6 +428,175 @@ class MockBackend:
                 "protected_processes": len(self.protected_pids), "ntstatus": 0,
                 "error": ""}
 
+    # -- full DreamAVKernel action surface (DriverGateway) --
+    def kernel_version(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        return {"ok": True, "backend": "mock", "driver_version": 0,
+                "driver_version_text": "mock", "protocol_version": 1,
+                "process_ppl": True, "kernel_self_protection": True,
+                "max_process_rules": 1024, "max_protected_processes": 64,
+                "max_driver_rules": 64, "error": ""}
+
+    def kernel_driver_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            return {"ok": True, "backend": "mock", "mode": self.mode,
+                    "queued_events": len(self.events) + len(self.mock_image_events),
+                    "process_rules": len(self.applied_process_blocks),
+                    "protected_keys": len(self.mock_keys),
+                    "allow_processes": len(self.allow_processes),
+                    "dropped_events": 0, "blocked_events": 0,
+                    "image_events": len(self.mock_image_events),
+                    "thread_events": len(self.mock_thread_events), "error": ""}
+
+    def kernel_legacy_self_protection_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        return {"ok": True, "backend": "mock", "applied": bool(self.legacy_self_protection),
+                "process_id": os.getpid(), "protection": 0,
+                "protection_hex": "0x00", "signature_level": 0,
+                "section_signature_level": 0, "ntstatus": 0, "error": ""}
+
+    def kernel_set_legacy_self_protection(self, enabled: bool) -> dict[str, Any]:
+        # Mirrors DreamAVKernel >= 0.13.15: legacy self-PPL IOCTL is ABI-only.
+        return {"ok": False, "backend": "mock", "applied": False,
+                "ntstatus": 0xC00000BB, "error": "STATUS_NOT_SUPPORTED"}
+
+    def kernel_get_process_ppl(self, process_id: int) -> dict[str, Any]:
+        return self.get_process_ppl(process_id)
+
+    def kernel_drain_image_events(self, limit: int = 64) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "events": [], "count": 0,
+                    "error": "mock backend unavailable"}
+        with self._lock:
+            count = max(0, min(int(limit), 256))
+            events = self.mock_image_events[:count]
+            del self.mock_image_events[:len(events)]
+        return {"ok": True, "backend": "mock", "events": events,
+                "count": len(events), "error": ""}
+
+    def kernel_clear_events(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            cleared = len(self.events)
+            self.events.clear()
+        return {"ok": True, "backend": "mock", "cleared": cleared, "error": ""}
+
+    def kernel_add_process(self, image_path: str) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            if image_path not in self.applied_process_blocks:
+                self.applied_process_blocks.append(image_path)
+        return {"ok": True, "backend": "mock", "added": True, "path": image_path,
+                "error": ""}
+
+    def kernel_clear_processes(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            removed = len(self.applied_process_blocks)
+            self.applied_process_blocks.clear()
+        return {"ok": True, "backend": "mock", "removed": removed, "error": ""}
+
+    def kernel_add_key(self, key: str, subtree: bool = True,
+                       value: str | None = None) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            if (key, bool(subtree), value) not in self.mock_keys:
+                self.mock_keys.append((key, bool(subtree), value))
+        return {"ok": True, "backend": "mock", "added": True, "key": key,
+                "subtree": bool(subtree), "value": value, "error": ""}
+
+    def kernel_clear_keys(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            removed = len(self.mock_keys)
+            self.mock_keys.clear()
+        return {"ok": True, "backend": "mock", "removed": removed, "error": ""}
+
+    def kernel_add_allow_process(self, image_path: str) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            if image_path not in self.allow_processes:
+                self.allow_processes.append(image_path)
+        return {"ok": True, "backend": "mock", "added": True, "path": image_path,
+                "error": ""}
+
+    def kernel_clear_allow_processes(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            removed = len(self.allow_processes)
+            self.allow_processes.clear()
+        return {"ok": True, "backend": "mock", "removed": removed, "error": ""}
+
+    def kernel_set_mode(self, mode: str) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.mode = mode
+        return {"ok": True, "backend": "mock", "mode": mode, "error": ""}
+
+    def kernel_set_protection_mode(self, mode: str) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.protection_mode = mode
+            if mode == "disabled":
+                self.protected_pids.clear()
+        return {"ok": True, "backend": "mock", "mode": mode, "error": ""}
+
+    def kernel_set_driver_policy(self, block_names: list[str],
+                                 allow_names: list[str],
+                                 enabled: bool = True) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.driver_policy_block = list(block_names)
+            self.driver_policy_allow = list(allow_names)
+            self.driver_policy_enabled = bool(enabled)
+        return self.kernel_driver_policy()
+
+    def kernel_set_driver_hashes(self, hashes: list[bytes]) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.driver_hashes = list(hashes)
+        return self.kernel_driver_policy()
+
+    def kernel_clear_driver_hashes(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.driver_hashes.clear()
+        return self.kernel_driver_policy()
+
+    def kernel_terminate_process(self, process_id: int,
+                                 create_time: int = 0) -> dict[str, Any]:
+        try:
+            result = self.terminate_process(int(process_id), create_time=int(create_time))
+        except BackendError as exc:
+            return {"ok": False, "terminated": False, "process_id": int(process_id),
+                    "error": str(exc)}
+        result.setdefault("backend", "mock")
+        return result
+
+    def kernel_terminate_thread(self, process_id: int, thread_id: int, *,
+                                process_create_time: int = 0,
+                                thread_create_time: int = 0) -> dict[str, Any]:
+        # Mirrors DreamAVKernel >= 0.13.15: thread termination is not supported.
+        return {"ok": False, "terminated": False, "backend": "mock",
+                "process_id": int(process_id), "thread_id": int(thread_id),
+                "ntstatus": 0xC00000BB, "error": "STATUS_NOT_SUPPORTED"}
+
 
 class R0Backend:
     """Real ``DreamAVKernel`` adapter using the existing ``R0Client`` ABI."""
@@ -455,7 +652,7 @@ class R0Backend:
                         raise BackendError(self._last_error) from exc
             raise BackendError(self._last_error or "backend call failed")
 
-    def info(self) -> dict[str, Any]:
+    def _info_and_detail(self) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
             with self._lock:
                 client = self._ensure_client()
@@ -466,7 +663,7 @@ class R0Backend:
                     self_info = client.kernel_self_protection_status()
                 except Exception:  # noqa: BLE001 - older driver ABI
                     self_info = {}
-                return {
+                info = {
                     "available": True,
                     "backend": "r0",
                     "device": getattr(client, "device", self.device or ""),
@@ -481,19 +678,19 @@ class R0Backend:
                     "ppl_supported": bool(version.get("process_ppl", False)),
                     "error": "",
                 }
+                return info, self_info
         except BackendError as exc:
-            return {"available": False, "backend": "r0",
-                    "device": self.device or r"\\.\DreamAVKernel",
-                    "driver_version_text": "", "error": str(exc)}
+            return ({"available": False, "backend": "r0",
+                     "device": self.device or r"\\.\DreamAVKernel",
+                     "driver_version_text": "", "error": str(exc)}, {})
+
+    def info(self) -> dict[str, Any]:
+        info, _detail = self._info_and_detail()
+        return info
 
     def status(self) -> dict[str, Any]:
-        info = self.info()
-        info["self_protection_detail"] = {}
-        if info.get("available"):
-            try:
-                info["self_protection_detail"] = self._call("kernel_self_protection_status")
-            except BackendError as exc:
-                info["self_protection_error"] = str(exc)
+        info, detail = self._info_and_detail()
+        info["self_protection_detail"] = detail
         return info
 
     def drain_events(self, limit: int = 256) -> list[dict[str, Any]]:
@@ -546,6 +743,13 @@ class R0Backend:
             return dict(result)
         except BackendError as exc:
             return {"ok": False, "active": False, "error": str(exc)}
+
+    def disable_self_protection(self) -> dict[str, Any]:
+        try:
+            result = self._call("set_kernel_self_protection", False, confirmed=True)
+            return dict(result) if isinstance(result, dict) else {"ok": True, "active": False}
+        except BackendError as exc:
+            return {"ok": False, "active": True, "error": str(exc)}
 
     def protect_process(self, process_id: int) -> dict[str, Any]:
         pid = int(process_id)
@@ -693,3 +897,90 @@ class R0Backend:
 
     def kernel_self_protection_status(self) -> dict[str, Any]:
         return self._kernel_result("kernel_self_protection_status")
+
+    def _kernel_void(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            self._call(method, *args, **kwargs)
+            return {"ok": True, "backend": "r0", "error": ""}
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "error": str(exc)}
+
+    def kernel_version(self) -> dict[str, Any]:
+        return self._kernel_result("version")
+
+    def kernel_driver_status(self) -> dict[str, Any]:
+        return self._kernel_result("status")
+
+    def kernel_legacy_self_protection_status(self) -> dict[str, Any]:
+        return self._kernel_result("self_protection_status")
+
+    def kernel_set_legacy_self_protection(self, enabled: bool) -> dict[str, Any]:
+        return self._kernel_result("set_self_protection", bool(enabled), confirmed=True)
+
+    def kernel_get_process_ppl(self, process_id: int) -> dict[str, Any]:
+        return self._kernel_result("get_process_ppl", int(process_id))
+
+    def kernel_drain_image_events(self, limit: int = 64) -> dict[str, Any]:
+        return self._kernel_result("drain_image_events", int(limit))
+
+    def kernel_clear_events(self) -> dict[str, Any]:
+        return self._kernel_void("clear_events")
+
+    def kernel_add_process(self, image_path: str) -> dict[str, Any]:
+        return self._kernel_void("add_process", image_path)
+
+    def kernel_clear_processes(self) -> dict[str, Any]:
+        return self._kernel_void("clear_processes")
+
+    def kernel_add_key(self, key: str, subtree: bool = True,
+                       value: str | None = None) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"subtree": bool(subtree)}
+        if value is not None:
+            kwargs["value"] = value
+        return self._kernel_void("add_key", key, **kwargs)
+
+    def kernel_clear_keys(self) -> dict[str, Any]:
+        return self._kernel_void("clear_keys")
+
+    def kernel_add_allow_process(self, image_path: str) -> dict[str, Any]:
+        return self._kernel_void("add_allow_process", image_path)
+
+    def kernel_clear_allow_processes(self) -> dict[str, Any]:
+        return self._kernel_void("clear_allow_processes")
+
+    def kernel_set_mode(self, mode: str) -> dict[str, Any]:
+        result = self._kernel_void("set_mode", mode)
+        if result.get("ok"):
+            result["mode"] = mode
+        return result
+
+    def kernel_set_protection_mode(self, mode: str) -> dict[str, Any]:
+        result = self._kernel_void("set_protection_mode", mode)
+        if result.get("ok"):
+            result["mode"] = mode
+        return result
+
+    def kernel_set_driver_policy(self, block_names: list[str],
+                                 allow_names: list[str],
+                                 enabled: bool = True) -> dict[str, Any]:
+        return self._kernel_result("set_driver_policy", block_names, allow_names,
+                                   bool(enabled))
+
+    def kernel_set_driver_hashes(self, hashes: list[bytes]) -> dict[str, Any]:
+        return self._kernel_result("set_driver_hashes", hashes)
+
+    def kernel_clear_driver_hashes(self) -> dict[str, Any]:
+        return self._kernel_result("clear_driver_hashes")
+
+    def kernel_terminate_process(self, process_id: int,
+                                 create_time: int = 0) -> dict[str, Any]:
+        return self._kernel_result("terminate_process", int(process_id),
+                                   create_time=int(create_time))
+
+    def kernel_terminate_thread(self, process_id: int, thread_id: int, *,
+                                process_create_time: int = 0,
+                                thread_create_time: int = 0) -> dict[str, Any]:
+        return self._kernel_result(
+            "terminate_thread", int(process_id), int(thread_id),
+            process_create_time=int(process_create_time),
+            thread_create_time=int(thread_create_time))

@@ -27,6 +27,11 @@ class RuleStore:
     def __init__(self, directory: str | os.PathLike[str]) -> None:
         self.directory = Path(directory)
         self._lock = threading.RLock()
+        # peer_id -> (mtime_ns, size, validated immutable tuple).  Event
+        # evaluation runs against enabled_rules() on every driver event, so
+        # avoiding a JSON parse + schema validation per event is important.
+        self._cache: dict[str, tuple[int, int, tuple[dict[str, Any], ...],
+                                    tuple[dict[str, Any], ...]]] = {}
 
     def _path(self, peer_id: str) -> Path:
         if not peer_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
@@ -54,7 +59,23 @@ class RuleStore:
             rules.append(validate_rule_for_loader(row))
         return rules
 
+    def _load_cached_unlocked(self, peer_id: str) -> tuple[dict[str, Any], ...]:
+        path = self._path(peer_id)
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            self._cache.pop(peer_id, None)
+            return ()
+        cached = self._cache.get(peer_id)
+        if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            return cached[2]
+        rules = tuple(self._load_unlocked(peer_id))
+        enabled = tuple(rule for rule in rules if rule.get("enabled", True))
+        self._cache[peer_id] = (stat.st_mtime_ns, stat.st_size, rules, enabled)
+        return rules
+
     def _write_unlocked(self, peer_id: str, rules: list[dict[str, Any]]) -> None:
+        self._cache.pop(peer_id, None)
         path = self._path(peer_id)
         self.directory.mkdir(parents=True, exist_ok=True)
         document = {
@@ -80,11 +101,21 @@ class RuleStore:
 
     def list_rules(self, peer_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return copy.deepcopy(self._load_unlocked(peer_id))
+            return copy.deepcopy(list(self._load_cached_unlocked(peer_id)))
+
+    def enabled_rules(self, peer_id: str) -> tuple[dict[str, Any], ...]:
+        """Return a cached, read-only view of enabled rules for fast evaluation.
+
+        Internal callers must not mutate the returned rule dictionaries.
+        """
+        with self._lock:
+            self._load_cached_unlocked(peer_id)
+            cached = self._cache.get(peer_id)
+            return cached[3] if cached is not None else ()
 
     def get_rule(self, peer_id: str, rule_id: str) -> dict[str, Any] | None:
         with self._lock:
-            for rule in self._load_unlocked(peer_id):
+            for rule in self._load_cached_unlocked(peer_id):
                 if rule.get("id") == rule_id:
                     return copy.deepcopy(rule)
             return None

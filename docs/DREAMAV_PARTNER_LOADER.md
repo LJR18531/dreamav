@@ -13,7 +13,9 @@
 > - 实验性 PPL-like 进程保护：`protection.ppl_status/set_ppl/clear_ppl`（经 DreamAVKernel `0x823/0x824` 将非系统、当前未受保护的目标进程标记为 PPL-like 反恶意软件签名者；**不是微软官方 PPL/ELAM**，详见 5.4.1）；
 > - 高级文件保护：`file_protect.*`（内置文件保护层 + 合作方独立层的无冲突合并，经 DreamAVFilter 访问控制端口执行）；
 > - 网络控制：`network.*`（内置网络层 + 合作方独立层的无冲突合并，经 DreamAVWfp 过滤器执行）；
-> - 全驱动调用：`drivers.catalog / drivers.status / drivers.invoke`（经加载器统一查询并调用 `DreamAVKernel`、`DreamAVFilter`、`DreamAVWfp`、`DreamAVGuard` 四个自研驱动，加载器仍是唯一设备/单连接端口持有者，详见 5.8）。
+> - 全驱动全功能调用：`drivers.catalog / drivers.status / drivers.invoke`（经加载器统一查询并调用 `DreamAVKernel`、`DreamAVFilter`、`DreamAVWfp`、`DreamAVGuard` 四个自研驱动的**全部运行时能力**：内核状态/版本/扫描/事件/终止/名单/策略/保护声明/PPL，Filter 状态与访问控制重应用/受控清理，WFP 查询及合作方专属保留编号段的原始规则读写，Guard 策略/重置；加载器仍是唯一设备/单连接端口持有者，详见 5.8）。
+>
+> 加载器默认开启自保护（`--self-protect` 默认开），启动时先激活内核自保护锚点再声明保护自身（可选 `--self-protect-ppl`），任一步失败即 fail-closed 拒绝启动；退出时按固定顺序释放连接、撤销 loader 声明并关闭锚点（详见 2.1）。
 >
 > 合作方规则、事件和审计按 `peer_id` 隔离；内置事件规则（`builtin.*`）不可被合作方修改；文件保护/网络控制/自保护的内置层由管理员配置且不可被协议修改。合作方无法关闭 DreamAV 自保护、清空审计或覆盖 DreamAV 内置规则。
 
@@ -51,14 +53,19 @@
 ### 2.1 命令行
 
 ```powershell
-# 生产/真实驱动模式（需以管理员或 SYSTEM 运行）
+# 生产/真实驱动模式（需以管理员或 SYSTEM 运行；默认开启自保护）
 python -m dreamav.partner.loader serve `
   --config "C:\ProgramData\DreamAV\peers\peers.json" `
   --rules-dir "C:\ProgramData\DreamAV\peers\rules" `
-  --audit-log "C:\ProgramData\DreamAV\peers\logs\loader-audit.jsonl" `
-  --self-protect
+  --audit-log "C:\ProgramData\DreamAV\peers\logs\loader-audit.jsonl"
 
-# 可选：启动前显式安装并加载 DreamAVKernel（需要管理员、有效签名包；
+# 可选：同时申请实验性 PPL-like 保护加载器（驱动 >= 0.13.18）
+python -m dreamav.partner.loader serve --self-protect-ppl --config ...
+
+# 仅在排障/离线联调时显式关闭自保护（不推荐；生产禁止）
+python -m dreamav.partner.loader serve --no-self-protect --config ...
+
+# 可选：启动前显式安装并加载 DreamAV 驱动（需要管理员、有效签名包；
 # 测试签名要求 testsigning=Yes 且 Secure Boot=Off）
 python -m dreamav.partner.loader serve --load-driver --config ...
 
@@ -79,16 +86,54 @@ python -m dreamav.partner.loader load-driver
 | `--backend r0\|mock` | `r0`（默认，真实 `R0Backend`）或 `mock`（内存后端） |
 | `--load-driver` | 显式调用 `dreamav.onboarding.install_drivers(...)` 安装并启动驱动；默认加载全部组件 `kernel,filter,wfp`（可用 `--components` 覆盖） |
 | `--components` | 配合 `--load-driver`，逗号分隔的组件列表，默认 `kernel,filter,wfp` |
-| `--self-protect` | 让加载器进程调用 `SET_KERNEL_SELF_PROTECTION(confirmed=true)` 成为内核自保护锚点，并把加载器 PID 加入保护声明（owner=`loader`）；若已有其他锚点会返回失败并在启动日志打印 |
+| `--self-protect` | **默认开启**。让加载器进程调用 `SET_KERNEL_SELF_PROTECTION(confirmed=true)` 成为内核自保护锚点，并把加载器 PID 登记为 `owner="loader"` 保护声明（不可被合作方撤销） |
+| `--no-self-protect` | 显式关闭加载器自保护（仅排障/离线使用；生产环境禁止，否则加载器可被低权限/任务管理器直接终止） |
+| `--self-protect-ppl` | 在自保护基础上为加载器进程申请实验性 PPL-like（`antimalware`，驱动需 ≥ 0.13.18）；申请失败会 fail-closed 拒绝启动 |
 | `--feature-dir` | 文件保护/网络控制/自保护声明持久化目录；默认 `<rules-dir>/../features` |
 | `--builtin-policy` | 管理员内置策略文件路径；默认 `<feature-dir>/../builtin_policy.json`（也可由 `--feature-dir` 推得），缺失时内置层为空/禁用 |
-| `--poll-interval` | 后台事件轮询间隔秒数（默认 0.5）；协助周期排空驱动事件并评估内置+合作方规则 |
+| `--poll-interval` | 后台事件轮询间隔秒数（默认 `0.05`，最小 `0.01`）；启动即立即抓取，满 256 条事件时连续追批（最多 8 批后让出）再等待，缩短恶意事件排队延迟 |
 | `--no-background-poll` | 禁用后台轮询（仅由客户端 `events.poll` 触发排空） |
 | `--project-root` | 可选，配合 `--load-driver` |
 
 > 启动日志只打印加载器版本（当前 `1.1.0`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要。
-> 真实驱动模式要求加载器进程以管理员权限运行；否则默认管道 ACL 下合作方无法连接，后端也可能拒绝写入 IOCTL。
-> 加载器启动时执行 `start_features()`：恢复持久化的自保护声明（校验镜像/创建时间，清理 PID 复用）、重新应用文件保护/网络控制的生效规则；退出时调用 `close()` 释放适配器连接。
+
+#### 2.1.1 启动前检查、启动顺序与退出顺序（必须遵守）
+
+**启动前检查：**
+1. 以管理员或 SYSTEM 运行加载器；合作方也需属于 Administrators（管道 SDDL 仅允许 `SY`/`BA`）。
+2. 准备好 `peers.json`、规则目录、`feature-dir` 和（可选）`builtin_policy.json`，确保加载器对这些路径有读写权限；`builtin_policy.json` 只允许管理员修改。
+3. 驱动需已安装并加载（驱动运行时能力由 `drivers.status` 反映；安装/加载不在协议内）。`serve --load-driver` 只负责 `kernel,filter,wfp`；`DreamAVGuard` 必须按 `driver/build-wfp.ps1 -Driver DreamAVGuard` 单独安装/加载。测试签名环境要求 `testsigning=Yes` 且 Secure Boot=Off，否则驱动无法加载。启动前确认没有其他进程占用单连接端口（`\DreamAVFilterProtectPort`、`\DreamAVGuardControl`），否则对应动作会返回 `ERR_CONFLICT`/`ERR_BACKEND_UNAVAILABLE`（加载器不会抢占）。
+4. 确认没有其他进程持有 DreamAVKernel 自保护锚点；已有锚点时 `enable_self_protection()` 只有幂等成功才可继续，否则 fail-closed。
+
+**启动顺序（`serve` 内部）：**
+1. 解析参数；需要时先执行 `--load-driver`（失败立即退出码 1）。
+2. 加载 `peers.json`、`RuleStore`、创建后端（`R0Backend` 或 `MockBackend`），构造 `LoaderService`（加载并校验内置策略，创建保护/文件/网络管理器并挂接驱动网关；此时尚未开放任何管道）。
+3. 调用 `start_features(loader_pid=本进程, self_protect=True, self_protect_ppl=..., background_poll_interval=...)`：
+   - **先**激活内核自保护锚点（`enable_self_protection`，若 `backend.info().self_protection` 已激活则幂等复用；失败记录 `stage="loader_self_protection"`）；
+   - **再**登记加载器保护声明（`protection.add_builtin(loader_pid, owner="loader")`；`--self-protect-ppl` 时附带 `ppl="antimalware"`，失败记录 `stage="loader_protection"` 或 `"loader_ppl"`）；
+   - 任何 `loader_*` 阶段错误、锚点未 ok 或未取得 `loader_protection` 时 → **fail-closed**：向 stderr 打印 `stage="loader_self_protection"` 错误、调用 `service.close()` 清理已申请的部分状态、返回退出码 1，**绝不创建命名管道**；
+   - 随后恢复 `builtin_policy.json` 中 `protected_processes`（含可选 PPL）→ `protection.restore()`（校验镜像/创建时间并重建合作方保护声明，清理 PID 复用）→ `file_protect.reapply()`（内置+合作方文件层）→ `network.reapply()`（内置+合作方网络层）；
+   - 启动后台事件轮询线程（默认 0.05s，启动立即抓取；`--no-background-poll` 则不启动）；
+   - 打印 `dreamav.partner_loader.started` 事件（含 `features` 报告）。
+4. 最后创建并进入 `WindowsPipeServer.serve_forever()` 监听管道。管道在保护/策略/轮询全部就绪后才出现，合作方一旦能连接即可获得完整防护。
+
+**退出顺序（Ctrl+C、SIGTERM 或异常退出 finally）：**
+1. `pipe.stop()`：停止接受新连接，**关闭所有活跃客户端流**以唤醒阻塞读线程；并用哑连接唤醒阻塞的 `ConnectNamedPipe`。
+2. `pipe.join(timeout=1.0)`：等待连接处理线程退出（最多 1 秒）。
+3. `service.close()`（幂等）：
+   1. 置 `_closed=true` 并停止后台轮询线程（此后任何新请求返回 `ERR_BACKEND_UNAVAILABLE`，`message="loader is shutting down"`，`retryable=true`）；
+   2. 撤销加载器保护声明 `protection.unprotect("loader", loader_pid)`（若带 PPL 一并清除）；
+   3. 关闭内核自保护锚点（真实后端 `set_kernel_self_protection(false, confirmed=true)`；Mock 移除 anchor）；
+   4. `drivers.close()`：释放 Guard 控制端口连接（驱动自动恢复 allow/allow/allow）并关闭状态查询线程池；
+   5. `file_protect.close()`：释放 Filter Protect 端口（驱动自动清空运行时访问规则，持久层文件保留到下次启动 reapply）；
+   6. `network.close()`：WFP 网络控制规则按既有设计保留在驱动中（下次启动 `network.reapply()` 校验/恢复）；
+   7. `backend.close()`：关闭内核等设备句柄。
+4. 进程返回退出码 0（正常退出）；加载器不删除持久化规则/策略/声明/审计。
+
+**崩溃/断电场景（未走正常退出）：**
+- 内核自保护锚点随加载器进程对象销毁自动释放；Guard 控制端口断开 → 驱动自动 `GuardPolicyReset` 恢复 allow；Filter Protect 端口断开 → 驱动清空运行时访问规则（持久层保留，下次启动恢复）；WFP 中网络控制/合作方规则持久保留，下次启动 `network.reapply()` 核验。
+- 崩溃时加载器自身的保护声明可能留在驱动保护列表与 `protection.json` 中（下一次启动时因新 PID/镜像/创建时间不匹配被 `protection.restore()` 清理）；合作方 `partner`/`builtin` 保护声明保留并在下次启动恢复。
+- 若重启时旧加载器仍存活（PID 复用/双实例），新实例的锚点激活或 loader 声明可能失败 → 按 fail-closed 拒绝启动；**不要通过删除保护声明或关闭自保护来绕过**，应先停止旧实例。
 
 ### 2.2 `peers.json` 与权限
 
@@ -258,7 +303,7 @@ client.bye()
    - 复合条件、通配符、正则等不会在内核被过度近似，运行在用户态规则评估（`sync.skipped` 会给出原因）；用户态命中 `process_create` 再调用终止。
    - 驱动块名单是共享/附加的：`rules.delete` 或禁用规则**不会**删除之前已写入驱动的条目，`sync.note` 会明确提示；需要清空时由 DreamAV 管理员重启驱动或使用既有管理 CLI 清理。
    - 加载器不修改驱动的全局 monitor/block 模式；只有驱动已处于 `block` 模式时，进程/注册表块名单才会在执行前拦截。`driver.status` 会返回当前模式。
-6. **后台轮询**：加载器启动后默认每 `--poll-interval` 秒排空驱动事件并执行上述评估/处置，不依赖合作方调用 `events.poll`；`--no-background-poll` 可关闭。多个合作方消费同一批驱动事件时各自只得到与自己/内置命中相关的副本。
+6. **后台轮询**：加载器启动后默认每 `--poll-interval`（默认 `0.05` 秒，最小 `0.01` 秒）查询驱动事件并执行上述评估/处置，不依赖合作方调用 `events.poll`；启动后立即抓取一次，若单批排空 256 条仍满载则连续追批（最多 8 批后等待下一间隔）；`--no-background-poll` 可关闭。多个合作方消费同一批驱动事件时各自只得到与自己/内置命中相关的副本。
 
 ### 4.3 不可变内置事件规则（`builtin.*`）
 
@@ -396,7 +441,7 @@ client.bye()
 - **声明校验**：`process_id` 必须是 1..4294967295 的整数；拒绝 PID 4（System）和加载器自身 PID（由加载器管理）；目标进程必须存活且可查询，若提供 `image`/`create_time` 必须与活进程匹配（不符返回 `ERR_CONFLICT`）；最多 64 个不同受保护 PID（超限 `ERR_PAYLOAD_TOO_LARGE`）。
 - **多所有者共享**：同一 PID 可由多个合作方/内置层/加载器同时声明；每个所有者只能撤销自己的声明，只有最后一个声明被移除时才调用驱动 `remove_protected_process`（IOCTL `0x822`）移除内核保护；尝试撤销 `builtin`/`loader` 声明返回 `ERR_FORBIDDEN`。
 - **恢复与 PID 复用防护**：声明持久化在 `<feature-dir>/protection.json`（schema `dreamav.partner.protection.v1`）。加载器启动 `start_features()` 时调用 `restore()`：重新核对每个声明对应进程的镜像/创建时间，过期或 PID 已被复用的旧声明会被清理，仍存活的重新应用到驱动；`protection.status` 只返回脱敏后端摘要（不返回完整 `protected_pids`），且可见范围仅限本人声明 + `builtin`/`loader` 声明。
-- **内置/加载器声明**：管理员在 `builtin_policy.json` 的 `protected_processes` 中声明的进程以 `owner="builtin"` 加入（启动时校验活进程后应用）；`--self-protect` 且锚点启用成功后以 `owner="loader"` 声明加载器自身。
+- **内置/加载器声明**：管理员在 `builtin_policy.json` 的 `protected_processes` 中声明的进程以 `owner="builtin"` 加入（启动时校验活进程后应用）；`--self-protect` 默认开启，锚点激活成功后以 `owner="loader"` 声明加载器自身（`--self-protect-ppl` 同时申请 `antimalware` PPL-like；失败 fail-closed 拒绝启动）。
 - 典型调用：
 
   ```json
@@ -545,14 +590,25 @@ client.bye()
 
 ### 5.8 全驱动调用网关（`drivers.*`）
 
-合作方进程仍然**不直接打开任何驱动设备或过滤端口**；加载器通过 `drivers.catalog / drivers.status / drivers.invoke` 暴露仓库全部四个自研驱动的运行时调用。加载器独占所有设备句柄和单连接端口，并负责参数校验、权限校验、冲突处理与生命周期绑定。
+合作方进程仍然**不直接打开任何驱动设备或过滤端口**；加载器通过 `drivers.catalog / drivers.status / drivers.invoke` 暴露仓库全部四个自研驱动的**全部运行时能力**。加载器独占所有设备句柄和单连接端口，并负责参数校验、权限校验、冲突保护、审计与生命周期绑定。目录版本 `catalog_version=2`。
 
-| driver | 自研驱动 | 加载器调用路径 | 只读动作（`driver.read`） | 写/控制动作与约束 |
-| --- | --- | --- | --- | --- |
-| `kernel` | `DreamAVKernel` | `R0Backend`/`R0Client`（`\\.\DreamAVKernel`，驱动 ≥ 0.13.18） | `status`、`protection_status`、`self_protection_status`、`driver_policy`、`memory_status`、`scan_memory`、`image_audit_status`、`thread_audit_status`、`drain_thread_events`（需 `events.read`） | 策略/拦截/处置仍走既有高层方法：`rules.*`（内核原语同步）、`response.request`、`protection.*`、`file_protect.*`、`network.*`；不开放关闭自保护或清空块名单 |
-| `filter` | `DreamAVFilter` | `dreamav.r0.filter_client`（只读打开 `\DreamAVFilterStatusPort`） | `status` | 访问控制写入统一走 `file_protect.*`（`\DreamAVFilterProtectPort` 的单连接由加载器的 `RealFileProtectAdapter` 持有）；不抢占单连接 broker `\DreamAVFilterPort`，不提供原始过滤规则写动作 |
-| `wfp` | `DreamAVWfp` | `dreamav.network.wfp_client`（`\\.\Global\DreamAVWfp`，ABI 2） | `status`、`stats`、`rules` | 规则/策略写入统一走 `network.*`（保留 DreamAV/network-control 保留规则段）；不开放原始 `SET_RULES`/`CLEAR_RULES`，避免清掉面板或内置规则 |
-| `guard` | `DreamAVGuard` | `dreamav.guard.driver_client`（状态端口 `\DreamAVGuardStatus`，控制端口 `\DreamAVGuardControl`） | `status` | `driver.write`：`set_policy`、`reset`。策略绑定加载器持有的 Guard 控制端口单连接；加载器退出/崩溃/断开连接时驱动自动恢复 allow/allow/allow |
+| driver | 自研驱动 | 加载器调用路径 | 全部动作概览 |
+| --- | --- | --- | --- |
+| `kernel` | `DreamAVKernel` | `R0Backend`/`R0Client`（`\\.\DreamAVKernel`，驱动 ≥ 0.13.18） | 只读：`status`、`version`、`driver_status`、`protection_status`、`self_protection_status`、`legacy_self_protection_status`、`get_process_ppl`、`driver_policy`、`memory_status`、`scan_memory`、`image_audit_status`、`thread_audit_status`；事件：`drain_thread_events`、`drain_events`、`drain_image_events`（均需 `events.read`，会消费队列）；写/控制：`clear_events`、`terminate_process`、`terminate_thread`、`add_process`、`clear_processes`、`add_key`、`clear_keys`、`add_allow_process`、`clear_allow_processes`、`set_mode`、`set_protection_mode`、`set_kernel_self_protection`、`set_self_protection`、`set_driver_policy`、`set_driver_hashes`、`clear_driver_hashes`；保护声明（与 `protection.*` 共用管理器）：`protect_process`、`unprotect_process`、`set_ppl`、`clear_ppl`、`ppl_status` |
+| `filter` | `DreamAVFilter` | `dreamav.r0.filter_client` + 加载器 `FileProtectManager` | 只读：`status`、`access_status`；访问控制：`access_reapply`、`access_clear`（均需 `file_protect.write`） |
+| `wfp` | `DreamAVWfp` | `dreamav.network.wfp_client`（`\\.\Global\DreamAVWfp`，ABI 2） | 只读：`status`、`version`、`stats`、`rules`；合作方分区写（`driver.write`）：`rule_add`、`rule_delete`、`rules_apply`、`rules_clear`、`clear_rules`（需 `confirm=true`） |
+| `guard` | `DreamAVGuard` | `dreamav.guard.driver_client`（状态端口 `\DreamAVGuardStatus`，控制端口 `\DreamAVGuardControl`） | 只读：`status`；写（`driver.write`）：`set_policy`、`reset`。策略绑定加载器持有的 Guard 控制端口单连接；加载器退出/崩溃/断开连接时驱动自动恢复 allow/allow/allow |
+
+**权限映射（`drivers.catalog` 的 `permissions` 字段）：**
+
+| 分类 | 权限 |
+| --- | --- |
+| `read` | `driver.read` |
+| `write` | `driver.write` |
+| `events` | `events.read` |
+| `protection` | `protection.write`（`protect_process`/`unprotect_process`）；`ppl.write`（`set_ppl`/`clear_ppl`）；`ppl.read`（`ppl_status`）；`protection_status`/`self_protection_status` 仍为 `driver.read` |
+| `ppl` | `ppl.read` / `ppl.write` |
+| `file_protect` | `file_protect.write`；`access_status` 用 `driver.read` |
 
 **通用调用与返回：**
 
@@ -570,43 +626,90 @@ client.bye()
 
 - `driver` 与 `action` 不区分大小写并会归一化为小写；`params` 省略或 `null` 按 `{}` 处理，非对象返回 `ERR_INVALID_PARAMS (-32602)`；未知 `driver`/`action` 同样返回 `ERR_INVALID_PARAMS`（错误信息列出可选值）。
 - 权限顺序：先校验 `driver`/`action` 是否存在于目录，再按动作所需权限做 `_require_permission`，然后才校验 `params` 形状。因此对无权限的写动作（如仅持有 `driver.read` 时调用 `guard.set_policy`）返回 `ERR_FORBIDDEN (4003)`，不会泄露参数细节。
-- 外层 `ok` 取 `result.ok`（缺省 `true`）；请求本身成功时服务端仍返回 `type:"response", ok:true`，动作级失败可能以 `type:"error"` 或外层 `ok:false` 表达（见下）。
+- 外层 `ok` 取 `result.ok`（缺省 `true`）；动作级失败以 `result.ok=false` 表达（如 `terminate_thread` 返回 `STATUS_NOT_SUPPORTED`、`scan_memory` 拒绝访问），请求本身仍为成功帧；协议级错误返回 `type:"error"`。
+- 安全与冲突约束（统一规则）：
+  - 销毁性动作必须显式 `confirm=true`（`clear_events`、`clear_processes`、`clear_keys`、`clear_allow_processes`、`set_self_protection`、`clear_rules`），缺失返回 `ERR_INVALID_PARAMS`。
+  - `kernel.clear_processes` / `kernel.clear_keys` 在加载器仍有规则同步写入的块条目（`_applied_process` / `_applied_registry`）时返回 `ERR_CONFLICT`，`details.reason="managed_kernel_blocks"`；先停用/删除相关规则并 reload 再清。
+  - `kernel.set_protection_mode("disabled")` 在存在任何保护声明（`protected_processes_active`）或加载器自保护已激活（`loader_self_protection_active`）时返回 `ERR_CONFLICT`；**永不**允许 `set_kernel_self_protection(enabled=false)`（`ERR_FORBIDDEN`，`details.reason="loader_self_protection_immutable"`）。
+  - `kernel.terminate_process` / `terminate_thread` 拒绝 PID 4、加载器自身 PID 以及任何已声明保护进程（`ERR_INVALID_PARAMS` / `ERR_FORBIDDEN`，`details.reason="protected_process"`）；`terminate_thread` 在驱动 ≥0.13.15 返回动作级 `ok:false`、`ntstatus=0xC00000BB`、`error="STATUS_NOT_SUPPORTED"`。
+  - `kernel.protect_process/unprotect_process/set_ppl/clear_ppl/ppl_status` 与 `protection.*` **共用同一个 `ProcessProtectionManager`**：持久化、引用计数、内置/loader 不可撤销、系统关键 PID 拒绝、PPL 16 个 PID 配额与失败回滚完全一致；通过 `drivers.invoke` 调用不能绕过任何声明规则。
+  - `wfp` 原始写只操作**合作方专属保留编号段** `0x4E440000..0x4E440FFF`（最多 4096 条，`NETWORK_POLICY` 标志由加载器强制为 false）。`rules_apply` 原子替换合作方分区，`rule_add`（可显式 `rule_id` 或自动分配空闲段内 ID，重复 `ERR_CONFLICT`）、`rule_delete`、`rules_clear` 只影响合作方分区；网络控制保留段 `0x4E430000..0x4E430FFF`、Guard 规则与主程序诊断规则始终保留。`clear_rules(confirm=true)` 仅当规则表中**不存在任何非合作方规则**时才允许清空，否则返回 `ERR_CONFLICT`、`details.reason="external_wfp_rules_active"`。真实写入使用 `GET_RULES` generation 做 CAS（遇到 `ERROR_REVISION_MISMATCH=1306` 自动重读重试 3 次，仍冲突返回 `ERR_CONFLICT`、`reason="revision_mismatch"`、`retryable=true`）。
+  - `filter.access_clear` 仅当 `file_protect` 没有任何有效规则（内置+合作方合并后为空）时允许清空 Protect 端口访问控制；否则返回 `ERR_CONFLICT`、`details.reason="file_protect_rules_active"`。Filter broker 端口 `\DreamAVFilterPort` 为单连接且连接/断开会触发 `DreamAVResetPolicy`，**不对外开放**。
 - 常见错误映射：
-  - 参数非法（PID/布尔/范围/Guard 策略/镜像名/摘要长度等）：`ERR_INVALID_PARAMS (-32602)`；Guard 真实策略校验 `ValueError` 映射为 `ERR_INVALID_PARAMS`（`details.reason="invalid_guard_policy"`）。
+  - 参数非法（PID/布尔/范围/Guard 策略/镜像名/摘要/WFP 规则字段等）：`ERR_INVALID_PARAMS (-32602)`；Guard 真实策略校验 `ValueError` 映射为 `ERR_INVALID_PARAMS`（`details.reason="invalid_guard_policy"`）。
   - 缺少权限：`ERR_FORBIDDEN (4003)`，`details.required_permission` 为所需权限位。
-  - 驱动未加载、设备/端口不可用、内核动作返回 `available:false` 或 `ok:false`（`scan_memory` 除外）：`ERR_BACKEND_UNAVAILABLE (5104)`，`details={"driver","action","reason":"driver_unavailable"}`。
-  - Guard 控制端口已被其他进程占用：`ERR_CONFLICT (4090)`，`details.reason="driver_busy"`；加载器不会抢占他人连接。
-- `drivers.status` 是聚合健康检查：对每个驱动分别尝试只读查询；单个驱动不可用时该条目返回 `available:false, error, reason`，其它驱动继续返回，`available` 只列出可用驱动的名字，`all_available` 表示四个都可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容）。
-- `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=1`、四个驱动的动作、权限、参数说明和 `related_methods`），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`，不要把 `available:false` 当作成功。
+  - 驱动未加载、设备/端口不可用、内核写动作后端返回 `ok:false`：`ERR_BACKEND_UNAVAILABLE (5104)`，`details={"driver","action","reason":"driver_unavailable"}`。
+  - 保护进程拒绝终止：`ERR_FORBIDDEN` + `reason="protected_process"`；受管块名单冲突：`ERR_CONFLICT` + `reason="managed_kernel_blocks"`；外部 WFP 规则存在：`ERR_CONFLICT` + `reason="external_wfp_rules_active"`；有效文件保护规则存在：`ERR_CONFLICT` + `reason="file_protect_rules_active"`；Guard 控制端口被占用：`ERR_CONFLICT` + `reason="driver_busy"`。
+- `drivers.status` 是聚合健康检查：并行查询四个独立驱动（互不阻塞），单个驱动不可用时该条目返回 `available:false, error, reason`，其它驱动继续返回；`available` 只列出可用驱动名，`all_available` 表示四个都可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容）。
+- `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=2`、四个驱动的全部动作、参数说明、`related_methods` 与权限映射），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`，不要把 `available:false` 当作成功。
 
 #### 5.8.1 `kernel`（DreamAVKernel）
 
-| action | 权限 | params | result 摘要 |
+| action | 权限 | params | 行为 / 说明 |
 | --- | --- | --- | --- |
-| `status` | `driver.read` | `{}` | `available:true`、`component:"dreamav-kernel"`、`device:"\\\\.\\DreamAVKernel"`，并合并 `R0Backend.status()`：`backend`（`r0`/`mock`）、驱动版本/模式/规则计数/队列/运行状态、`self_protection_detail` 等 |
-| `protection_status` | `driver.read` | `{}` | 句柄保护 `enabled`、`protected_processes`、`max_protected_processes`、`handle_access_reduced`、`callback_status`、`self_protection`；真实后端只读摘要，Mock 还会带 `protected_pids` |
-| `self_protection_status` | `driver.read` | `{}` | `active`、`process_id`、`self_protected`、`protection_mode`、`protection_enabled`、`control_locked`、`unload_locked`、`control_rejected`、`enable_rejected`、`handle_access_reduced`、`callback_status`、`protected_processes`、`ntstatus`/`error` |
-| `driver_policy` | `driver.read` | `{}` | BYOVD 驱动拦截策略：`enabled`、`block_count`、`allow_count`、`blocked_loads`、`max_rules`、`hash_count`、`hash_blocked`、`max_hashes` 等 |
-| `memory_status` | `driver.read` | `{}` | 内核内存扫描器版本/限额/统计：`scanner_version`、`max_regions`、`max_read_bytes`、`scanned_processes`、`total_findings`、`denied_processes`、`last_scan_*` 等 |
-| `scan_memory` | `driver.read` | `process_id` 必填 int `1..4294967295`；`deep` bool 默认 `false`；`include_mapped` bool 默认 `false`；`max_regions` int `1..8192` 默认 `8192`；`max_findings` int `1..16` 默认 `16` | `process_id`、`create_time`、`scanned_regions`、`suspicious_regions`、`findings[]`、`flags`、`truncated`、`denied`、`partial`、`private_executable_regions`、`read_failures`、`deep`、`include_mapped`、`max_regions`、`max_findings` 等。**动作级失败不抛协议错误**：内核拒绝（如权限不足/拒绝访问）或后端不可用时返回外层 `ok:false` 的 `result`（含 `denied:true` 或 `error`），调用方必须同时检查外层 `ok` 与 `result.denied`/`result.error` |
-| `image_audit_status` | `driver.read` | `{}` | 映像审计回调与队列：`callback_registered`、`callback_status`、`queued_events`、`dropped_events`、`max_events` |
-| `thread_audit_status` | `driver.read` | `{}` | 线程审计回调与队列：`callback_registered`、`callback_status`、`queued_events`、`dropped_events`、`max_events` |
-| `drain_thread_events` | **`events.read`** | `limit` int `1..64` 默认 `64` | `events[]`、`count`、`error`；**会消费并移除内核线程审计队列**，重复调用返回剩余事件，与 `events.poll`（普通业务事件流）独立；只持 `driver.read` 而无 `events.read` 返回 `ERR_FORBIDDEN` |
+| `status` | `driver.read` | `{}` | 聚合内核状态（`R0Backend.status`，含 `self_protection_detail`）；请用 `driver_status`/`version` 避免重复查询 |
+| `version` | `driver.read` | `{}` | 驱动版本、协议版本、`process_ppl`/`kernel_self_protection` 能力位、规则/保护进程上限 |
+| `driver_status` | `driver.read` | `{}` | 驱动原始 status：`mode`、队列长度、进程/注册表/放行规则计数、`dropped_events`、`blocked_events` |
+| `protection_status` | `driver.read` | `{}` | 句柄保护开关、保护进程数/上限、回调状态（真实后端不含 `protected_pids`） |
+| `self_protection_status` | `driver.read` | `{}` | 内核级自保护锚点、控制面锁定/卸载锁定、拒绝计数、回调状态 |
+| `legacy_self_protection_status` | `driver.read` | `{}` | 旧版 self-PPL 状态（仅 ABI 兼容） |
+| `get_process_ppl` | `driver.read` | `process_id` 必填 | 查询单进程 EPROCESS 保护/签名级别；驱动拒绝时动作级 `ok:false`（含 `supported/applied/tracked/ntstatus/reason`） |
+| `driver_policy` | `driver.read` | `{}` | BYOVD 策略：`enabled`、规则/哈希计数、拦截计数与上限 |
+| `memory_status` | `driver.read` | `{}` | 内核内存扫描器版本/限额/统计 |
+| `scan_memory` | `driver.read` | `process_id` 必填 `1..4294967295`；`deep`/`include_mapped` bool；`max_regions 1..8192`；`max_findings 1..16` | 只读扫描；**动作级失败不抛协议错误**，外层 `ok:false`，结果含 `denied:true` 或 `error` |
+| `image_audit_status` | `driver.read` | `{}` | 映像审计回调与队列状态 |
+| `thread_audit_status` | `driver.read` | `{}` | 线程审计回调与队列状态 |
+| `drain_thread_events` | `events.read` | `limit 1..64` 默认 64 | 读取并**消费**内核线程审计队列，返回 `events/count/error` |
+| `drain_events` | `events.read` | `limit 1..256` 默认 64 | 排空主事件队列并送入规则引擎评估，返回归一化 `events/count/evaluated`；会消费队列 |
+| `drain_image_events` | `events.read` | `limit 1..256` 默认 64 | 排空映像审计原始队列并先经规则引擎评估；会消费队列 |
+| `clear_events` | `driver.write` | `confirm=true` | 清空驱动主事件队列（丢弃未轮询原始事件） |
+| `terminate_process` | `driver.write` | `process_id` 必填；`create_time` 可选 | 调 `TerminateProcess` 内核原语；拒绝 PID 4/loader 自身/已声明保护进程；结果为动作级 `terminated/ntstatus` |
+| `terminate_thread` | `driver.write` | `process_id`、`thread_id` 必填；`process_create_time`/`thread_create_time` 可选 | 0.13.15+ 返回动作级 `ok:false`、`ntstatus=0xC00000BB`（`STATUS_NOT_SUPPORTED`），参数与保护检查仍生效 |
+| `add_process` | `driver.write` | `path` 必填（进程映像路径） | 向驱动进程阻止名单追加条目（附加式） |
+| `clear_processes` | `driver.write` | `confirm=true` | 清空驱动进程阻止名单；存在 loader 规则同步条目时 `ERR_CONFLICT(reason=managed_kernel_blocks)` |
+| `add_key` | `driver.write` | `key` 必填；`subtree` bool 默认 true；`value` 可选 | 向驱动注册表保护名单追加条目 |
+| `clear_keys` | `driver.write` | `confirm=true` | 清空驱动注册表名单；存在 loader 规则同步条目时 `ERR_CONFLICT(reason=managed_kernel_blocks)` |
+| `add_allow_process` | `driver.write` | `path` 必填 | 向驱动放行进程名单追加条目 |
+| `clear_allow_processes` | `driver.write` | `confirm=true` | 清空放行进程名单 |
+| `set_mode` | `driver.write` | `mode` 必填 `monitor\|block` | 切换驱动监控/阻止模式 |
+| `set_protection_mode` | `driver.write` | `mode` 必填 `enabled\|disabled` | 启用/停用进程句柄保护；存在保护声明或 loader 自保护激活时 `disabled` 返回 `ERR_CONFLICT` |
+| `set_kernel_self_protection` | `driver.write` | `enabled` 必填 bool | 仅允许 `true`（幂等确认/激活内核自保护锚点）；`false` 永远 `ERR_FORBIDDEN(reason=loader_self_protection_immutable)` |
+| `set_self_protection` | `driver.write` | `enabled` 必填 bool；`confirm=true` | 旧版 self-PPL ABI 入口；0.13.15+ 返回动作级 `ok:false`/`STATUS_NOT_SUPPORTED` |
+| `set_driver_policy` | `driver.write` | `block_names` 必填列表；`allow_names` 可选列表；`enabled` bool 默认 true | 设置 BYOVD 驱动加载拦截（各 ≤64 条，文件名不含 `/` `\`） |
+| `set_driver_hashes` | `driver.write` | `hashes` 必填：64 位十六进制 SHA-256 列表（≤8192，自动去重） | 原子替换驱动哈希名单 |
+| `clear_driver_hashes` | `driver.write` | `{}` | 清空驱动哈希名单 |
+| `protect_process` | `protection.write` | `process_id` 必填；`image`/`create_time`/`label` 可选 | 经保护声明管理器声明保护（持久化、引用计数、与 `protection.protect_process` 完全一致），响应带 `protection` 状态 |
+| `unprotect_process` | `protection.write` | `process_id` 必填 | 撤销本合作方声明；内置/loader 声明不可撤销 |
+| `set_ppl` | `ppl.write` | `process_id` 必填；`level` 默认 `antimalware`；`image`/`create_time`/`label` 可选 | 经保护管理器声明实验性 PPL-like（与 `protection.set_ppl` 相同校验与回滚） |
+| `clear_ppl` | `ppl.write` | `process_id` 必填 | 清除本合作方 PPL 声明 |
+| `ppl_status` | `ppl.read` | `{}` | 查询 PPL-like 能力与本合作方可见声明状态 |
 
-- 除 `scan_memory` 的 `allow_not_ok` 语义外，内核动作在后端异常/不可用/返回 `ok:false` 时统一映射为 `ERR_BACKEND_UNAVAILABLE (5104)`；`scan_memory` 参数校验失败仍返回 `ERR_INVALID_PARAMS`。
-- `scan_memory` 是只读扫描，不会修改目标进程内存；`process_id` 必须是非 bool 的整数；可选参数不接受字符串布尔/数字。
+- 除 `scan_memory`、`get_process_ppl`、`terminate_process`、`terminate_thread` 的动作级结果外，内核只读/写动作在后端不可用或返回 `ok:false` 时统一映射为 `ERR_BACKEND_UNAVAILABLE (5104)`。
+- `drain_events`、`drain_image_events` 仍会触发加载器规则评估（与后台轮询/`events.poll` 使用同一规则引擎），返回的事件队列可被消费一次；合作方若还要通过 `events.poll` 读取告警，注意事件已被本次排空评估过并进入对应事件队列（`drain_*` 自身不推进 `since_seq`）。
 
 #### 5.8.2 `filter`（DreamAVFilter）
 
-- 仅 `action:"status"`（`driver.read`）。真实实现调用 `dreamav.r0.filter_client.filter_status()`，只读打开状态端口 `\DreamAVFilterStatusPort` 后立即关闭，不连接单连接 broker；返回 `available:true`、`backend:"dreamav-filter"`、`port:"\\DreamAVFilterStatusPort"` 以及 `protocol_version`、`connected`、`gate_enabled`、`fail_closed`、`timeout_ms`、`test_mode`、`generation`、`protected_root_enabled`、`protected_writes_blocked`、`access_enabled`、`access_rule_count`、`access_blocked_open` 等状态字段（Mock 带 `mock:true`）。
-- Filter 访问控制规则的增删改必须走 `file_protect.*`（内置层 + 合作方层合并后由加载器唯一写入）；直接写 Filter 保护端口被刻意不开放，避免绕过内置文件和冲突检查。
+- `status`（`driver.read`）：只读打开状态端口 `\DreamAVFilterStatusPort` 后立即关闭，不连接单连接 broker；返回 `available:true`、`backend:"dreamav-filter"`、`port`、`protocol_version`、`connected`、`gate_enabled`、`fail_closed`、`timeout_ms`、`test_mode`、`generation`、`protected_root_enabled`、`protected_writes_blocked`、`access_enabled`、`access_rule_count`、`access_blocked_open` 等（Mock 带 `mock:true`）。
+- `access_status`（`driver.read`）：通过加载器持有的 Protect 端口读取访问控制规则与拦截计数（`RealFileProtectAdapter.status()`）；返回 `ok:true`、`available`、`applied`、`backend`（真实含 `driver` 原始状态，Mock 含 `rule_count`）。
+- `access_reapply`（`file_protect.write`）：将内置+合作方 `file_protect` 合并结果重新下发 Protect 端口，等价 `file_protect.reapply()`，返回 `ok/applied/rule_count/apply_error/signature` 等。
+- `access_clear`（`file_protect.write`）：仅当不存在任何有效文件保护规则时清空 Protect 端口访问控制并返回 `ok:true, cleared:true, applied:false`；若仍有规则返回 `ERR_CONFLICT(reason=file_protect_rules_active)`。有规则需要清空时应通过 `file_protect.remove_path`/`set_enabled` 管理。
+- Filter broker 端口 `\DreamAVFilterPort` 为单连接且连接/断开会调用 `DreamAVResetPolicy`，由主程序/broker 所有，**不对合作方开放**；文件保护规则的增删改仍统一走 `file_protect.*` 或上述受控动作。
 
 #### 5.8.3 `wfp`（DreamAVWfp）
 
-- `status`（`driver.read`）：真实实现调用 `wfp_client.driver_status()`；驱动未加载返回 `ERR_BACKEND_UNAVAILABLE`；成功返回 `available:true`、`backend:"dreamav-wfp"`、`loaded`、`ready`、`abi`（2）、`version`、`limit`（4096）、`rule_count`、`engine_status`、`capabilities`、`error`。**注意 `loaded=true` 但 `ready=false` 仍是成功响应**，调用方必须检查 `ready`；此时 `stats`/`rules` 返回 `ERR_BACKEND_UNAVAILABLE`。
-- `stats`（`driver.read`）：需驱动 `ready=true`；真实实现打开 `WfpClient`，先 `version()` 校验后返回 `ok:true`、`backend:"dreamav-wfp"`、`available:true`、`generation`、`classified`、`continued`、`blocked`、`no_action_right`、`matched`、`rule_count`、`last_set_status`、`matches[]`、`error:""`。
-- `rules`（`driver.read`）：需驱动 `ready=true`；返回 `ok:true`、`backend:"dreamav-wfp"`、`available:true`、`generation`、`count`、`rules[]`、`error:""`。每条规则经 `wfp_client.RULE.unpack` 解码，字段为：`size`、`rule_id`、`priority`、`enabled`、`action`、`direction`（`inbound`/`outbound`）、`protocol`、`family`（4/6）、`local_address`、`remote_address`（前缀规则带 `/prefix`，未设置时为空串）、`local_port`、`remote_port`、`process_id`、`has_program`、`match_all`、`prefixed`、`network_policy`、`managed_by`（`network-control` 或 `wfp`）、`name`。
-- 规则写入、启停、清空、重应用统一走 `network.*`（内置层 + 合作方层合并与冲突保护）；原始 `SET_RULES`/`CLEAR_RULES` 不开放，因此 `drivers.invoke(wfp, rules)` 只读安全，不会破坏 DreamAV 面板/网络控制保留段规则。
+- `status`（`driver.read`）：`driver_status()`；未加载返回 `ERR_BACKEND_UNAVAILABLE`；返回 `available:true`、`backend:"dreamav-wfp"`、`loaded`、`ready`、`abi`(2)、`version`、`limit`(4096)、`rule_count`、`engine_status`、`capabilities`、`error`。**`loaded=true` 但 `ready=false` 仍是成功响应**，调用方必须检查 `ready`；此时后续动作返回 `ERR_BACKEND_UNAVAILABLE`。
+- `version`（`driver.read`）：`GET_VERSION` 返回 `loaded/ready/abi/version/limit/engine_status/capabilities`。
+- `stats`（`driver.read`）：规则匹配/阻止统计与每条规则命中计数（`generation/classified/continued/blocked/no_action_right/matched/rule_count/last_set_status/matches[]`）。
+- `rules`（`driver.read`）：解码当前完整 WFP 规则表（含网络控制保留段与 Guard/主程序规则）；字段含 `rule_id, priority, enabled, action, direction, protocol, family, local_address, remote_address, local_port, remote_port, process_id, has_program, match_all, prefixed, network_policy, managed_by("network-control"|"wfp"), name`。
+- 合作方原始写（`driver.write`，仅合作方保留编号段 `0x4E440000..0x4E440FFF`，不含 `NETWORK_POLICY` 标志）：
+  - 规则对象允许字段：`direction`（`outbound|inbound`）、`action`（`PERMIT|BLOCK`）、`protocol`（`ANY|TCP|UDP`）、`local_address`、`remote_address`（IP 或 CIDR）、`local_port`、`remote_port`（0..65535）、`process_id`、`program`（程序绝对路径）、`priority`、`enabled`、`family`（0/4/6）、`name`（≤63 UTF-16 单元）。未知字段返回 `ERR_INVALID_PARAMS`；其他约束由 `wfp_client.pack_rule` 校验（如 BLOCK 规则必须至少有一个条件；地址族一致；默认 `action="BLOCK"`、`direction="outbound"`、`protocol="ANY"`）。
+  - `rules_apply`：`rules` 必填列表（≤4096），按顺序分配 `0x4E440000+i` 作为规则 ID，**原子替换合作方分区**；外部/网络控制/Guard 规则保留不动。返回 `ok:true, generation, partner_count, count（全表）, rules（合作方分区解码结果）`。
+  - `rule_add`：`rule` 必填；`rule_id` 可选（必须位于保留段且未被占用，否则 `ERR_INVALID_PARAMS`/`ERR_CONFLICT`；省略时自动分配段内最小空闲 ID）。返回 `ok:true, generation, partner_count, count, rules, rule（新增规则解码）`。
+  - `rule_delete`：`rule_id` 必填（必须在合作方保留段）；找不到返回 `ERR_NOT_FOUND`；仅删除合作方分区中的规则。
+  - `rules_clear`：清空合作方分区（不影响外部规则），返回 `ok:true, generation, partner_count:0, count`。
+  - `clear_rules`：`confirm=true` 必填；若表中存在任何非合作方规则（网络控制/Guard/主程序/外部规则）返回 `ERR_CONFLICT(reason=external_wfp_rules_active)`；否则清空整表并返回 `removed, count:0, generation`。
+  - 真实写入使用驱动 generation 做 CAS，`ERROR_REVISION_MISMATCH(1306)` 自动重试最多 3 次；仍冲突返回 `ERR_CONFLICT(reason=revision_mismatch, retryable=true)`。**注意**：合作方原始 WFP 规则与 `network.*` 分层策略是两套并行数据；`network.*` 只管理 `0x4E430000..0x4E430FFF` 网络控制保留段，`rules_apply`/`rules_clear` 不会改动它，`clear_rules` 在存在网络控制规则时也会拒绝。若需要网络控制层的语义（默认拒绝模式、allow/block 冲突优先级），仍使用 `network.*`。
+- Mock 后端完整实现同一套分区语义与 generation 递增，可用于离线联调。
 
 #### 5.8.4 `guard`（DreamAVGuard）
 
@@ -647,9 +750,45 @@ client.bye()
 
 // 6) 释放加载器持有的 Guard 策略并关闭控制连接
 {"method":"drivers.invoke","params":{"driver":"guard","action":"reset","params":{}}}
+
+// 7) 内核动作：版本、终止（仅非保护进程）、块名单与驱动策略（写操作需 driver.write）
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"version","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"terminate_process",
+ "params":{"process_id":4321,"create_time":133000000000000000}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"add_process",
+ "params":{"path":"C:\\Malware\\bad.exe"}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"clear_processes","params":{"confirm":true}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"set_driver_hashes",
+ "params":{"hashes":["<64位hex>"]}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"set_protection_mode","params":{"mode":"enabled"}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"set_kernel_self_protection","params":{"enabled":true}}}
+
+// 8) 经驱动网关调用内核保护/PPL（与 protection.* 共用管理器，不绕过声明规则）
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"protect_process",
+ "params":{"process_id":4321,"image":"C:\\Apps\\agent.exe","create_time":133000000000000000}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"set_ppl",
+ "params":{"process_id":4321,"level":"antimalware"}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"ppl_status","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"kernel","action":"unprotect_process","params":{"process_id":4321}}}
+
+// 9) Filter 访问控制状态/重应用/受控清理（清理需要无有效文件保护规则）
+{"method":"drivers.invoke","params":{"driver":"filter","action":"access_status","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"filter","action":"access_reapply","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"filter","action":"access_clear","params":{}}}
+
+// 10) WFP 合作方分区原始规则（写操作需 driver.write；ID 由 0x4E440000 起自动分配/指定）
+{"method":"drivers.invoke","params":{"driver":"wfp","action":"version","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wfp","action":"rules_apply",
+ "params":{"rules":[{"direction":"outbound","protocol":"TCP","remote_address":"203.0.113.0/24",
+                     "remote_port":443,"action":"BLOCK","name":"partner-block"}]}}}
+{"method":"drivers.invoke","params":{"driver":"wfp","action":"rule_add",
+ "params":{"rule":{"protocol":"UDP","remote_port":53,"action":"BLOCK"}}}}
+{"method":"drivers.invoke","params":{"driver":"wfp","action":"rule_delete","params":{"rule_id":1179648000}}}
+{"method":"drivers.invoke","params":{"driver":"wfp","action":"rules_clear","params":{}}}
+{"method":"drivers.invoke","params":{"driver":"wfp","action":"clear_rules","params":{"confirm":true}}}
 ```
 
-> 说明：Mock 后端下四个驱动都可调用，用于合作方离线联调；真实后端下 `drivers.status`/`drivers.invoke` 的实际结果取决于目标机已安装/加载的驱动版本与单连接端口占用情况，`drivers.status` 的 `available:false`/`error` 与 `drivers.invoke` 的 `ERR_BACKEND_UNAVAILABLE`/`ERR_CONFLICT` 必须按真实返回处理，不得假设 mock 成功即真机成功。
+> 说明：Mock 后端下四个驱动都可调用，用于合作方离线联调；真实后端下 `drivers.status`/`drivers.invoke` 的实际结果取决于目标机已安装/加载的驱动版本与单连接端口占用情况，`drivers.status` 的 `available:false`/`error` 与 `drivers.invoke` 的 `ERR_BACKEND_UNAVAILABLE`/`ERR_CONFLICT` 必须按真实返回处理，不得假设 mock 成功即真机成功。WFP 示例中十进制 `1179648000` 即 `0x4E440000`。
 
 ---
 
@@ -682,12 +821,13 @@ client.bye()
 2. **合作方隔离**：规则文件按 `peer_id` 隔离；`rules.get/update/delete/set_enabled` 只能操作自己的规则。一个合作方的规则命中不会写入另一个合作方的事件队列。
 3. **权限不可绕过**：`rules.write` 与 `response.request` 均在每次请求时校验；配置撤销后立即生效（已启用规则降级为告警）。
 4. **规则安全**：只接受 `dreamav.rule.v1` 声明式谓词；节点数 ≤256、深度 ≤16、规则 ≤64 KiB、正则长度 ≤512 且禁止回溯引用/环视/命名分组；`rules.validate`/`simulate` 无副作用。
-5. **驱动/过滤器边界**：加载器调用 `R0Client` 的 `add_process`、`add_key`、`terminate_process`、`protect_process`/`remove_protected_process`（新增 IOCTL `0x822`，驱动版本 `0.13.17` / `0x00000D11`）、`set_process_ppl`/`get_process_ppl`（新增 IOCTL `0x823`/`0x824`，驱动版本 `0.13.18` / `0x00000D12`）、事件/状态读取与显式 `--self-protect`；不关闭自保护、不修改全局模式、不删除 DreamAV 内置规则。内核块名单是附加的，删除合作方规则不会移除已写入驱动的条目。文件保护/网络控制仅调用 DreamAVFilter 访问控制端口和既有 `NetworkControl`（DreamAVWfp），并在主程序网络策略 active 时拒绝抢占。
-6. **自保护**：`--self-protect` 同时把加载器设为内核自保护锚点（驱动单锚点）并在声明管理器登记 `owner="loader"`；若启动时已有其他锚点，锚点设置会失败并在日志中体现，但合作方通过 `protection.protect_process` 声明的进程仍可经 `set_protection_mode`/保护名单生效（取决于驱动当前模式与权限）。合作方不能撤销内置/加载器声明，也不能通过协议关闭自保护模式。
+5. **驱动/过滤器边界**：加载器调用 `R0Client` 的全部运行时原语（查询/扫描/事件排空/内核终止/名单管理/模式与驱动策略/`protect_process`/`remove_protected_process`（0.13.17+，IOCTL `0x822`）/`set_process_ppl`/`get_process_ppl`（0.13.18+，IOCTL `0x823`/`0x824`））；通过 `drivers.invoke` 暴露时仍保留强约束：不关闭自保护（`set_kernel_self_protection(false)` 永远拒绝）、禁用保护模式受保护声明/自保护限制、清空受管块名单返回 `ERR_CONFLICT`、WFP 只允许合作方保留段且 `clear_rules` 不能删除外部规则、Filter broker 不开放、Protect 清理仅在无有效文件规则时允许。内核块名单是附加的，删除合作方规则不会移除已写入驱动的条目。
+6. **自保护（加载器自身）**：默认 `--self-protect` 开启：启动先 `enable_self_protection` 激活内核自保护锚点，再登记 `owner="loader"` 保护声明（可选 `--self-protect-ppl` 申请 `antimalware` PPL-like）；任一步失败或未取得 `loader_protection` → fail-closed 退出码 1，不创建管道。正常退出按 2.1.1 顺序撤销 loader 声明、关闭锚点并释放端口；合作方不能撤销内置/loader 声明，也不能通过协议关闭自保护模式。若启动时已有其他进程锚点，只有幂等成功才可继续，否则同样 fail-closed。
 7. **特性层冲突约束**：文件保护内置层路径不可被合作方重定义；网络控制只允许一种非 `normal` 模式（不同则 `ERR_CONFLICT` 且不改变现网策略）；allow/block 冲突一律 block 优先并报告。所有“已应用”均以适配器实际返回为准，失败时层仍持久化但 `applied=false`，需 `reapply`，不会虚报生效。
 8. **未覆盖/如实说明**：事件规则的内核同步仍只支持简单单叶进程/注册表原语；其他规则在用户态评估（`file_*`/网络/句柄事件不会经 `rules.create` 自动变成内核拦截，需改用 `file_protect.*`/`network.*` 策略层或由合作方观察事件后调用 `response.request`）；`response.request` 目前只实现 `terminate_process`，`quarantine_file`、`block_sha256` 等动作尚未实现，会返回 `ERR_INVALID_PARAMS`。真实文件/网络适配器和驱动 `0x822` 的端到端行为需要管理员在目标 Windows 10 环境加载已签名驱动后验证（当前单元测试使用 Mock 适配器/后端）。
 9. **PPL-like 的诚实边界**：`protection.set_ppl` 只是实验性 EPROCESS 近似（`0x31/7/7`，仅 `antimalware`），**不能**冒充或获得 Microsoft 官方 PPL/ELAM 授权；仅接受当前未受保护的非系统关键进程，最多跟踪 16 个 PID，绝不覆盖其他安全产品已设置的保护。它依赖 `PsGetProcessProtection`/`PsGetProcessSignatureLevel` 导出函数的运行期偏移解析与活体字节校验，解析失败时整体不支持（fail-closed）；可能影响目标进程后续加载未签名 DLL，也可能随 Windows 版本/补丁失效或触发系统完整性检查，必须在实际目标系统上验证后再用于生产。错误权限/清除失败时加载器保留声明并报错，不会伪报已恢复。
-10. **全驱动调用边界**：`drivers.*` 只开放运行时调用；加载器仍是所有设备/单连接端口的唯一持有者。合作方无法通过 `drivers.invoke` 关闭自保护、清空内核块名单、清空 WFP 规则或抢占 Guard 控制端口；Filter 写必须走 `file_protect.*`，WFP 写必须走 `network.*`，Guard 策略绑定加载器连接并在加载器断开时自动恢复 allow。`drivers.invoke` 权限先于参数校验；`scan_memory` 的拒绝结果用外层 `ok:false`/`result.denied` 表达，不抛协议错误；`drain_thread_events` 会消费内核线程队列并需要 `events.read`。安装/加载/卸载驱动不在协议范围内，需管理员 CLI/独立安装流程（`DreamAVGuard` 需单独安装）。
+10. **全驱动调用边界**：`drivers.*` 开放全部运行时动作，但加载器仍是所有设备/单连接端口的唯一持有者。强制边界：`set_kernel_self_protection(false)` 永远 `ERR_FORBIDDEN`；`set_protection_mode("disabled")` 在存在保护声明/自保护时 `ERR_CONFLICT`；`clear_processes`/`clear_keys` 在仍有 loader 规则同步块时 `ERR_CONFLICT`；`terminate_process`/`terminate_thread` 拒绝系统/loader/已声明保护进程；`protect_process/set_ppl` 等必须经保护管理器（引用计数、持久化、不可撤销内置/loader 声明）；WFP 原始写限定合作方保留编号段并 CAS 重试，`clear_rules` 遇到任何外部规则返回 `ERR_CONFLICT`；Filter 写必须走 `file_protect.*` 或受控 `access_reapply/access_clear`，broker 不开放；Guard 策略绑定加载器连接并在加载器断开时自动恢复 allow。`drivers.invoke` 权限先于参数校验；`scan_memory`/`terminate_*`/`get_process_ppl` 的动作级拒绝/不支持用 `result.ok=false` 表达，不抛协议错误；`drain_events`/`drain_image_events`/`drain_thread_events` 会消费队列并需要 `events.read`。安装/加载/卸载驱动不在协议范围内，需管理员 CLI/独立安装流程（`DreamAVGuard` 需单独安装）。
+11. **性能与争分夺秒**：后台轮询默认 0.05s 且启动立即抓取；单次轮询满 256 条事件时连续追批（最多 8 批）后再等待，减少突发恶意事件排队；规则存储按文件 mtime/size 缓存不变元组（`enabled_rules` 零拷贝、写入失效）、正则表达式 `lru_cache` 编译缓存、内置规则启动预过滤、审计日志单次 `os.open/write` 追加；`drivers.status` 并行查询四驱动；`R0Backend.status/info` 复用单次自保护状态 IOCTL。所有优化不改变规则语义与安全约束。
 
 ---
 
@@ -707,7 +847,7 @@ client.bye()
 9. PPL-like 保护（可选）需额外授予 ppl.read/ppl.write，并在确认驱动版本 >= 0.13.18 后调用 protection.set_ppl（level 只能 "antimalware"，建议同时提供 image/create_time）；撤销用 protection.clear_ppl，普通自保护声明需另用 protection.unprotect_process。必须向最终用户说明这不是 Microsoft 官方 PPL/ELAM、可能影响目标 DLL 加载且需目标机验证；不要尝试声明 PID 4/系统关键进程，不要伪造驱动返回或把 supported=false 当作成功。
 10. 不要实现关闭自保护、清空驱动块名单、修改其他合作方/内置规则或内置策略文件、远程网络监听或下发代码。
 11. 所有日志不得打印密钥、proof、MAC；退出时 session.bye。
-12. 需要直接调用自研驱动时，先以 drivers.catalog 动态读取动作/权限/参数并用 drivers.status 检查可用性，再调用 drivers.invoke；不要直接打开 \\.\DreamAVKernel、Filter/Guard 端口或 WFP 设备。kernel 只调用目录中的只读/扫描/审计动作（drain_thread_events 另需 events.read 且会消费队列；scan_memory 失败检查外层 ok 与 result.denied/error）；filter 写入只能走 file_protect.*；wfp 写入只能走 network.*（drivers.invoke 的 wfp 仅 status/stats/rules）；guard 策略用 drivers.invoke(guard,set_policy/reset) 且需要 driver.write，注意 ERR_CONFLICT(driver_busy) 不抢占，加载器退出会自动恢复 allow；drivers.* 不提供安装/加载驱动。
+12. 需要调用自研驱动时，先以 drivers.catalog（catalog_version=2）动态读取全部动作/权限/参数并用 drivers.status 检查可用性，再调用 drivers.invoke；不要直接打开 \\.\DreamAVKernel、Filter/Guard 端口或 WFP 设备。kernel 全部动作可用：只读状态/版本/扫描/审计、事件排空（drain_events/drain_image_events/drain_thread_events 需 events.read 且消费队列）、clear_events/terminate_process/terminate_thread、add_process/clear_processes/add_key/clear_keys/add_allow_process/clear_allow_processes/set_mode/set_protection_mode/set_kernel_self_protection/set_self_protection/set_driver_policy/set_driver_hashes/clear_driver_hashes、protect_process/unprotect_process/set_ppl/clear_ppl/ppl_status（后五项与 protection.* 共用管理器，权限分别 protection.write/ppl.write/ppl.read）；所有销毁性动作需显式 confirm=true；不要尝试 set_kernel_self_protection(false) 或对受管块名单/保护进程/自保护做绕过；动作级结果要检查 result.ok/result.denied/ntstatus；filter 用 status/access_status/access_reapply/access_clear（清理仅在无有效文件保护规则时成功），文件保护规则写继续走 file_protect.*；wfp 除 status/version/stats/rules 外可用 rule_add/rule_delete/rules_apply/rules_clear 管理 0x4E440000..0x4E440FFF 合作方分区，clear_rules 需 confirm=true 且在存在外部/network-control 规则时返回 ERR_CONFLICT，不要尝试删除其他所有者规则，网络控制语义仍走 network.*；guard 用 set_policy/reset 需要 driver.write，ERR_CONFLICT(driver_busy) 不抢占，加载器退出自动恢复 allow；drivers.* 不提供安装/加载驱动，启动/退出顺序见 2.1.1。
 输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明（Mock 后端即可跑通规则/事件/自保护/文件/网络/PPL-like/四驱动方法）。
 ```
 
@@ -722,7 +862,7 @@ client.bye()
 - [ ] 若使用 PPL-like：已授予 `ppl.read/ppl.write` 且驱动版本 ≥ 0.13.18；先 `protection.ppl_status` 确认 `supported=true`，再 `set_ppl`（`level="antimalware"`）并核对 `ppl.backend.applied=true`、`protection_hex="0x31"`；理解它不是微软官方 PPL/ELAM，目标进程可能无法再加载未签名 DLL；验证 `clear_ppl` 后普通声明仍在、`unprotect_process` 后 PPL 与普通保护按共享规则清理；不要把 `ERR_FORBIDDEN/ERR_CONFLICT` 当作可重试错误。
 - [ ] 若使用文件保护：已授予 `file_protect.read/write`，先 `file_protect.status` 查看内置层，再 `add_path`/`grant`；确认 `apply.ok=true`，失败时检查 `apply_error`/`conflict` 并调用 `file_protect.reapply`。
 - [ ] 若使用网络控制：已授予 `network.read/write`，先 `network.preview`；设置冲突模式时正确处理 `ERR_CONFLICT`；理解 `block` 优先并检查 `effective.conflicts`。
-- [ ] 若使用全驱动调用：已授予 `driver.read`（以及需要时的 `driver.write`、`events.read`）；先 `drivers.catalog` 动态读取动作并 `drivers.status` 检查四个驱动可用性；调用 `drivers.invoke` 时正确处理 `ERR_INVALID_PARAMS/ERR_FORBIDDEN/ERR_BACKEND_UNAVAILABLE/ERR_CONFLICT(driver_busy)`；`scan_memory` 检查外层 `ok` 与 `result.denied/error`；`drain_thread_events` 确认可消费线程审计队列；Filter 写入走 `file_protect.*`，WFP 写入走 `network.*`，guard `set_policy` 遵守镜像/摘要参数约束并在结束时 `reset`（或理解加载器退出自动恢复 allow）；知道 `drivers.*` 不负责驱动安装/加载且 `DreamAVGuard` 需单独安装。
+- [ ] 若使用全驱动调用：已授予 `driver.read`（以及需要时的 `driver.write`、`events.read`、`protection.write`、`ppl.read/ppl.write`、`file_protect.write`）；先 `drivers.catalog` 动态读取动作并 `drivers.status` 检查四个驱动可用性；调用 `drivers.invoke` 时正确处理 `ERR_INVALID_PARAMS/ERR_FORBIDDEN/ERR_BACKEND_UNAVAILABLE/ERR_CONFLICT` 各 `details.reason`；所有销毁性动作传 `confirm=true`；`scan_memory`/`terminate_*`/`get_process_ppl` 检查 `result.ok` 与 `result.denied/error/ntstatus`；`drain_*` 确认可消费队列且需要 `events.read`；kernel 保护/PPL 动作遵守与 `protection.*` 相同的声明/引用计数/不可撤销约束；`clear_processes/clear_keys` 与 `set_protection_mode("disabled")` 遇 `ERR_CONFLICT` 不重试绕过；WFP `rules_apply/rule_add/rule_delete/rules_clear` 仅操作合作方保留段，`clear_rules` 遇 `external_wfp_rules_active` 应改用 `rules_clear`/`network.*`；Filter 写走 `file_protect.*` 或 `access_reapply/access_clear`（`file_protect_rules_active` 时不能清理）；guard `set_policy` 遵守镜像/摘要参数约束并在结束时 `reset`（或理解加载器退出自动恢复 allow）；知道 `drivers.*` 不负责驱动安装/加载且 `DreamAVGuard` 需单独安装；验证加载器默认自保护启动失败 fail-closed 与退出清理。
 - [ ] 已处理 `events.poll` 的 `backend_poll.ok=false`、`ERR_BACKEND_UNAVAILABLE`、`ERR_FORBIDDEN`、`ERR_RULE_INVALID`、`ERR_NOT_FOUND`、`ERR_CONFLICT`、`ERR_PAYLOAD_TOO_LARGE`。
 - [ ] 日志无密钥/proof/MAC；退出发送 `session.bye` 并关闭连接。
 
@@ -735,16 +875,16 @@ client.bye()
 | `dreamav/partner/config.py` | `peers.json` 加载、权限校验、认证锁定 |
 | `dreamav/partner/builtins.py` | 不可变内置事件规则（`builtin.*`） |
 | `dreamav/partner/engine.py` | `dreamav.rule.v1` 扩展校验、条件求值、内核原语提取 |
-| `dreamav/partner/rules.py` | 每合作方独立规则持久化存储 |
+| `dreamav/partner/rules.py` | 每合作方独立规则持久化存储（mtime/size 缓存、`enabled_rules` 零拷贝） |
 | `dreamav/partner/protect.py` | 自保护进程声明管理器（持久化、归属隔离、共享引用、PPL-like 声明与应用/清除、重启恢复） |
 | `dreamav/partner/features.py` | 文件保护/网络控制分层策略管理器、内置策略加载与 Mock/真实适配器 |
-| `dreamav/partner/drivers.py` | 全驱动网关（`drivers.catalog/status/invoke`、四驱动目录、Kernel 动作、Filter/WFP/Guard 真实与 Mock 适配、WFP 规则解码、Guard 策略校验与连接绑定） |
-| `dreamav/partner/backend.py` | `R0Backend`（真实驱动，含 Kernel 直读/扫描/线程事件动作）与 `MockBackend` |
-| `dreamav/partner/service.py` | 加载器请求处理、事件队列、拦截、特性生命周期、审计 |
+| `dreamav/partner/drivers.py` | 全驱动全功能网关（`catalog_version=2`、`drivers.catalog/status/invoke`、Kernel/Filter/WFP/Guard 全部动作、WFP 合作方保留段与 CAS、冲突保护、并行状态查询） |
+| `dreamav/partner/backend.py` | `R0Backend`（真实驱动，含全部 Kernel 动作、单次自保护 IOCTL 查询）与 `MockBackend` |
+| `dreamav/partner/service.py` | 加载器请求处理、事件队列、拦截、特性生命周期、驱动网关桥接、自保护启动/退出清理、审计、预过滤规则缓存与后台追批轮询 |
 | `dreamav/partner/server.py` | 握手与会话服务循环 |
 | `dreamav/partner/client.py` | 合作方参考客户端 `PartnerClient` |
-| `dreamav/partner/pipe_server.py` | Windows 命名管道 ACL/监听 |
-| `dreamav/partner/loader.py` | `python -m dreamav.partner.loader` CLI |
+| `dreamav/partner/pipe_server.py` | Windows 命名管道 ACL/监听（跟踪并关闭活跃流、join） |
+| `dreamav/partner/loader.py` | `python -m dreamav.partner.loader` CLI（默认自保护、fail-closed、退出顺序） |
 | `dreamav/r0/client.py` | R0 IOCTL 封装（含 `remove_protected_process` / `0x822`、`set_process_ppl`/`get_process_ppl` / `0x823`/`0x824`） |
 | `driver/DreamAVKernel/` | DreamAVKernel 驱动（`Protocol.h` 0.13.18 / `0x00000D12`，含 `0x822`、`0x823`、`0x824`；PPL-like 实现在 `Ppl.c`） |
 | `tests/test_partner_loader.py` | 规则/服务/握手/隔离/真实管道测试 |

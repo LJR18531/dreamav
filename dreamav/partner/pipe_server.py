@@ -87,6 +87,7 @@ class WindowsPipeServer:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
+        self._streams: set[Any] = set()
 
     def _create_instance(self) -> int:
         sa, descriptor = _make_security_attributes(self.sddl)
@@ -114,9 +115,13 @@ class WindowsPipeServer:
         return os.fdopen(fd, "r+b", buffering=0)
 
     def _run_handler(self, stream: Any, client_pid: int | None) -> None:
+        with self._lock:
+            self._streams.add(stream)
         try:
             self.handler(stream, client_pid)
         finally:
+            with self._lock:
+                self._streams.discard(stream)
             try:
                 stream.close()
             except Exception:  # noqa: BLE001
@@ -165,8 +170,16 @@ class WindowsPipeServer:
                 self._threads.append(thread)
             thread.start()
 
-    def stop(self) -> None:
+    def stop(self, close_clients: bool = True) -> None:
         self._stop.set()
+        if close_clients:
+            with self._lock:
+                streams = list(self._streams)
+            for stream in streams:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001 - already closed streams are fine
+                    pass
         # Break a blocking ConnectNamedPipe by connecting as a dummy client.
         try:
             with open(self.pipe_name, "r+b", buffering=0):

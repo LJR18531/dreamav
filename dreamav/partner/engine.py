@@ -17,6 +17,7 @@ import copy
 import fnmatch
 import math
 import re
+from functools import lru_cache
 from typing import Any
 
 from ..ipc import protocol as p
@@ -95,6 +96,14 @@ def _get_field(context: dict[str, Any], path: str) -> Any:
     return current
 
 
+@lru_cache(maxsize=512)
+def _compiled_regex(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return None
+
+
 def _match_leaf(node: dict[str, Any], context: dict[str, Any]) -> bool:
     field = node.get("field")
     op = node.get("op")
@@ -139,10 +148,8 @@ def _match_leaf(node: dict[str, Any], context: dict[str, Any]) -> bool:
             return text.endswith(target)
         if op == "glob":
             return fnmatch.fnmatchcase(text.lower(), target.lower())
-        try:
-            return re.search(target, text, re.IGNORECASE) is not None
-        except re.error:
-            return False
+        compiled = _compiled_regex(target)
+        return False if compiled is None else compiled.search(text) is not None
     if op == "in":
         if isinstance(actual, list):
             return any(_strict_equal(actual, expected))

@@ -92,17 +92,26 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     service = LoaderService(
         registry, rule_store, backend, audit_path=audit_path,
         feature_dir=feature_dir, builtin_policy_path=builtin_policy_path)
-    self_protect_result: dict[str, Any] | None = None
-    self_protect_ok = False
-    if args.self_protect:
-        self_protect_result = backend.enable_self_protection()
-        self_protect_ok = bool(self_protect_result.get("ok"))
-        print(json.dumps({"self_protection": self_protect_result}, ensure_ascii=False),
-              flush=True)
+    self_protect = bool(getattr(args, "self_protect", True))
     poll_interval = 0.0 if args.no_background_poll else float(args.poll_interval)
     feature_report = service.start_features(
-        loader_pid=os.getpid(), self_protect=self_protect_ok,
+        loader_pid=os.getpid(), self_protect=self_protect,
+        self_protect_ppl=bool(getattr(args, "self_protect_ppl", False)),
         background_poll_interval=poll_interval)
+    if self_protect:
+        loader_errors = [row for row in feature_report.get("errors", [])
+                         if str(row.get("stage", "")).startswith("loader_")]
+        anchor = feature_report.get("loader_self_protection") or {}
+        if loader_errors or feature_report.get("loader_protection") is None \
+                or not anchor.get("ok"):
+            print(json.dumps({
+                "ok": False, "stage": "loader_self_protection",
+                "error": "loader self-protection could not be established; refusing to start",
+                "features": feature_report,
+            }, ensure_ascii=False), file=sys.stderr, flush=True)
+            service.close()
+            return 1
+        print(json.dumps({"self_protection": anchor}, ensure_ascii=False), flush=True)
     backend_info = backend.info()
     limiter = AuthLimiter()
 
@@ -135,6 +144,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         pipe.stop()
+        pipe.join(timeout=1.0)
         service.close()
     return 0
 
@@ -161,10 +171,15 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--load-driver", action="store_true",
                        help="启动前显式安装并加载 DreamAV 驱动（默认全部组件，需要管理员权限与有效签名包）")
     serve.add_argument("--project-root", default=None)
-    serve.add_argument("--self-protect", action="store_true",
-                       help="让加载器进程成为 DreamAVKernel 自保护锚点并声明保护自身")
-    serve.add_argument("--poll-interval", type=float, default=0.5,
-                       help="后台事件轮询间隔秒数（默认 0.5）")
+    serve.add_argument("--self-protect", dest="self_protect", action="store_true",
+                       default=True,
+                       help="让加载器进程成为 DreamAVKernel 自保护锚点并声明保护自身（默认开启）")
+    serve.add_argument("--no-self-protect", dest="self_protect", action="store_false",
+                       help="显式关闭加载器自保护（不推荐；退出时不会自动清理保护声明）")
+    serve.add_argument("--self-protect-ppl", action="store_true",
+                       help="同时为加载器进程申请实验性 PPL-like 保护（需驱动支持）")
+    serve.add_argument("--poll-interval", type=float, default=0.05,
+                       help="后台事件轮询间隔秒数（默认 0.05）")
     serve.add_argument("--no-background-poll", action="store_true",
                        help="关闭后台事件轮询，仅在 events.poll 时处理驱动事件")
     serve.set_defaults(func=_cmd_serve)

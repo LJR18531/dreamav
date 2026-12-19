@@ -16,8 +16,11 @@ corresponding DreamAV driver with its own privilege and ownership rules:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import ipaddress
+import os
+import re
 import threading
 import time
 from contextlib import ExitStack
@@ -26,12 +29,21 @@ from typing import Any
 
 from ..ipc import protocol as p
 
-CATALOG_VERSION = 1
+CATALOG_VERSION = 2
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
 _KERNEL_MAX_FINDINGS = 16
 _KERNEL_MAX_THREAD_EVENTS = 64
+_KERNEL_MAX_EVENT_BATCH = 256
+_WFP_PARTNER_ID_START = 0x4E440000
+_WFP_PARTNER_ID_LIMIT = 0x4E441000
+_WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
+_WFP_RULE_KEYS = frozenset({
+    "direction", "protocol", "local_address", "remote_address", "local_port",
+    "remote_port", "process_id", "program", "priority", "action", "enabled",
+    "family", "name",
+})
 
 
 def _utc_now() -> str:
@@ -170,6 +182,198 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
     },
 }
 
+DRIVER_CATALOG["kernel"]["actions"].update({
+    "version": {
+        "permission": "driver.read", "params": {},
+        "description": "驱动版本、协议版本、PPL/自保护能力位与规则/保护进程上限",
+    },
+    "driver_status": {
+        "permission": "driver.read", "params": {},
+        "description": "驱动原始 status：模式、事件队列、进程/注册表/放行规则计数与丢弃统计",
+    },
+    "legacy_self_protection_status": {
+        "permission": "driver.read", "params": {},
+        "description": "旧版 self-PPL（0.13.15 起仅 ABI 兼容）状态",
+    },
+    "get_process_ppl": {
+        "permission": "driver.read", "params": {"process_id": "必填 int 1..4294967295"},
+        "description": "查询单个进程当前 EPROCESS 保护/签名级别（只读）",
+    },
+    "drain_events": {
+        "permission": "events.read",
+        "params": {"limit": f"可选 int 1..{_KERNEL_MAX_EVENT_BATCH}，默认 64"},
+        "description": "经 loader 规则引擎排空主事件队列并返回归一化事件（会消费队列；规则照常评估）",
+    },
+    "drain_image_events": {
+        "permission": "events.read",
+        "params": {"limit": f"可选 int 1..{_KERNEL_MAX_EVENT_BATCH}，默认 64"},
+        "description": "排空映像审计原始队列并先送入规则引擎评估（会消费队列）",
+    },
+    "clear_events": {
+        "permission": "driver.write",
+        "params": {"confirm": "必填 true"},
+        "description": "清空驱动主事件队列；会丢弃尚未轮询的原始事件",
+    },
+    "terminate_process": {
+        "permission": "driver.write",
+        "params": {"process_id": "必填 int", "create_time": "可选 int>=0 身份校验"},
+        "description": "通过内核终止进程；拒绝系统 PID、loader 自身及其保护清单内进程",
+    },
+    "terminate_thread": {
+        "permission": "driver.write",
+        "params": {"process_id": "必填 int", "thread_id": "必填 int",
+                   "process_create_time": "可选 int>=0", "thread_create_time": "可选 int>=0"},
+        "description": "通过内核终止线程；0.13.15+ 返回 ok=false / STATUS_NOT_SUPPORTED（动作级结果）",
+    },
+    "add_process": {
+        "permission": "driver.write", "params": {"path": "必填绝对进程映像路径"},
+        "description": "向驱动进程阻止名单追加条目（附加式，不清空已有项）",
+    },
+    "clear_processes": {
+        "permission": "driver.write", "params": {"confirm": "必填 true"},
+        "description": "清空驱动进程阻止名单；存在 loader 规则同步条目时返回 ERR_CONFLICT",
+    },
+    "add_key": {
+        "permission": "driver.write",
+        "params": {"key": "必填注册表路径", "subtree": "可选 bool，默认 true",
+                   "value": "可选精确值名"},
+        "description": "向驱动注册表保护名单追加条目（附加式）",
+    },
+    "clear_keys": {
+        "permission": "driver.write", "params": {"confirm": "必填 true"},
+        "description": "清空驱动注册表保护名单；存在 loader 规则同步条目时返回 ERR_CONFLICT",
+    },
+    "add_allow_process": {
+        "permission": "driver.write", "params": {"path": "必填进程映像路径"},
+        "description": "向驱动放行进程名单追加条目",
+    },
+    "clear_allow_processes": {
+        "permission": "driver.write", "params": {"confirm": "必填 true"},
+        "description": "清空驱动放行进程名单",
+    },
+    "set_mode": {
+        "permission": "driver.write", "params": {"mode": "必填 monitor|block"},
+        "description": "切换驱动 monitor/block 模式",
+    },
+    "set_protection_mode": {
+        "permission": "driver.write", "params": {"mode": "必填 enabled|disabled"},
+        "description": "启用/停用进程句柄保护；存在保护声明或 loader 自保护时禁止 disabled",
+    },
+    "set_kernel_self_protection": {
+        "permission": "driver.write", "params": {"enabled": "必填 bool"},
+        "description": "启用内核自保护锚点（幂等）；enabled=false 永远禁止（保护 loader 自身）",
+    },
+    "set_self_protection": {
+        "permission": "driver.write",
+        "params": {"enabled": "必填 bool", "confirm": "必填 true"},
+        "description": "旧版 self-PPL ABI 兼容入口；0.13.15+ 返回 ok=false/STATUS_NOT_SUPPORTED",
+    },
+    "set_driver_policy": {
+        "permission": "driver.write",
+        "params": {"block_names": "必填字符串列表（驱动文件名）",
+                   "allow_names": "可选字符串列表", "enabled": "可选 bool 默认 true"},
+        "description": "设置 BYOVD 驱动加载拦截策略（最多各 64 条，不含路径分隔符）",
+    },
+    "set_driver_hashes": {
+        "permission": "driver.write",
+        "params": {"hashes": "必填 64 位十六进制 SHA-256 字符串列表（最多 8192 条）"},
+        "description": "设置 BYOVD 驱动哈希名单（驱动原子切换；最多 8192 条）",
+    },
+    "clear_driver_hashes": {
+        "permission": "driver.write", "params": {},
+        "description": "清空 BYOVD 驱动哈希名单",
+    },
+    "protect_process": {
+        "permission": "protection.write",
+        "params": {"process_id": "必填 int", "image": "可选路径", "create_time": "可选 int",
+                   "label": "可选字符串"},
+        "description": "经保护声明管理器声明保护（持久化/引用计数，与 protection.* 完全一致）",
+    },
+    "unprotect_process": {
+        "permission": "protection.write",
+        "params": {"process_id": "必填 int"},
+        "description": "撤销本合作方保护声明（内置/loader 声明不可撤销）",
+    },
+    "set_ppl": {
+        "permission": "ppl.write",
+        "params": {"process_id": "必填 int", "level": "可选 antimalware",
+                   "image": "可选", "create_time": "可选", "label": "可选"},
+        "description": "经保护管理器声明实验性 PPL-like（引用计数，与 protection.set_ppl 一致）",
+    },
+    "clear_ppl": {
+        "permission": "ppl.write", "params": {"process_id": "必填 int"},
+        "description": "清除本合作方的 PPL-like 声明（内置/loader 不可清除）",
+    },
+    "ppl_status": {
+        "permission": "ppl.read", "params": {},
+        "description": "查看本合作方可见的 PPL-like 能力与声明状态",
+    },
+})
+
+DRIVER_CATALOG["filter"]["actions"].update({
+    "access_status": {
+        "permission": "driver.read", "params": {},
+        "description": "通过 loader 持有的 Protect 端口读取访问控制规则/拦截计数",
+    },
+    "access_reapply": {
+        "permission": "file_protect.write", "params": {},
+        "description": "将内置+合作方 file_protect 合并结果重新下发 Protect 端口（等价 file_protect.reapply）",
+    },
+    "access_clear": {
+        "permission": "file_protect.write", "params": {},
+        "description": "仅当没有任何有效文件保护规则时清空访问控制；否则 ERR_CONFLICT",
+    },
+})
+
+DRIVER_CATALOG["wfp"]["actions"].update({
+    "version": {
+        "permission": "driver.read", "params": {},
+        "description": "调用 GET_VERSION 读取驱动就绪/版本/ABI/能力与上限",
+    },
+    "rule_add": {
+        "permission": "driver.write",
+        "params": {"rule": {"direction": "outbound|inbound", "action": "PERMIT|BLOCK",
+                            "protocol": "ANY|TCP|UDP", "local_address": "可选 IP/CIDR",
+                            "remote_address": "可选 IP/CIDR", "local_port": "可选 0..65535",
+                            "remote_port": "可选 0..65535", "process_id": "可选 int",
+                            "program": "可选程序绝对路径", "priority": "可选 uint32",
+                            "enabled": "可选 bool", "family": "可选 0|4|6",
+                            "name": "可选规则名"},
+                   "rule_id": "可选 0x4E440000..0x4E440FFF 合作方保留编号段"},
+        "description": "原子追加一条合作方原始 WFP 规则（保留网络控制/Guard/主程序诊断规则）",
+    },
+    "rule_delete": {
+        "permission": "driver.write", "params": {"rule_id": "必填合作方保留编号段 ID"},
+        "description": "删除一条合作方原始 WFP 规则（不能删除其他所有者规则）",
+    },
+    "rules_apply": {
+        "permission": "driver.write",
+        "params": {"rules": "必填规则对象列表（最多 4096 条，自动分配合作方保留段 ID）"},
+        "description": "原子替换合作方原始 WFP 规则分区；保留网络控制/Guard/主程序规则",
+    },
+    "rules_clear": {
+        "permission": "driver.write", "params": {},
+        "description": "清空合作方原始 WFP 规则分区；不影响其他所有者规则",
+    },
+    "clear_rules": {
+        "permission": "driver.write", "params": {"confirm": "必填 true"},
+        "description": "清空整个 WFP 规则表；若存在网络控制/Guard/主程序规则则 ERR_CONFLICT",
+    },
+})
+
+DRIVER_CATALOG["kernel"]["related_methods"].extend([
+    "protection.status", "protection.list", "protection.protect_process",
+    "protection.unprotect_process", "protection.ppl_status", "protection.set_ppl",
+    "protection.clear_ppl",
+])
+
+DRIVER_NAMES = ("kernel", "filter", "wfp", "guard")
+DRIVER_CATALOG["permissions"] = {
+    "read": "driver.read", "write": "driver.write", "events": "events.read",
+    "protection": "protection.read / protection.write",
+    "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
+}
+
 
 def _err(driver: str, action: str, message: str, *, reason: str = "driver_unavailable",
          retryable: bool = False, code: int | None = None) -> p.ProtocolError:
@@ -197,6 +401,136 @@ def _optional_int(value: Any, name: str, minimum: int, maximum: int) -> int:
         raise p.ProtocolError(p.ERR_INVALID_PARAMS,
                               f"{name} must be an integer in {minimum}..{maximum}")
     return int(value)
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{name} must be a boolean")
+    return value
+
+
+def _require_string(value: Any, name: str, *, max_len: int = 1024,
+                    allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{name} must be a string")
+    text = value.strip()
+    if (not text and not allow_empty) or len(text) > max_len or "\x00" in text:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              f"{name} must be 1..{max_len} characters without NUL")
+    return text
+
+
+def _require_confirm(params: dict[str, Any]) -> None:
+    if params.get("confirm") is not True:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "confirm=true is required for this destructive action")
+
+
+def _optional_nonnegative_int(value: Any, name: str, maximum: int = 0xFFFFFFFFFFFFFFFF) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              f"{name} must be an integer in 0..{maximum}")
+    return int(value)
+
+
+def _require_string_list(value: Any, name: str, *, max_items: int,
+                         max_len: int = 63, max_bytes: int | None = None) -> list[str]:
+    if not isinstance(value, list) or len(value) > max_items:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              f"{name} must be a list of at most {max_items} strings")
+    result: list[str] = []
+    total_bytes = 0
+    for item in value:
+        text = _require_string(item, name + "[]", max_len=max_len)
+        total_bytes += len(text.encode("utf-8"))
+        result.append(text)
+    if max_bytes is not None and total_bytes > max_bytes:
+        raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                              f"{name} exceeds encoded size limit")
+    return result
+
+
+def _require_hex_list(value: Any, name: str, *, max_items: int = 8192) -> list[bytes]:
+    if not isinstance(value, list) or len(value) > max_items:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              f"{name} must be a list of at most {max_items} SHA-256 strings")
+    digests: list[bytes] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", item):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  f"{name}[] must contain 64 hexadecimal digits")
+        normal = item.lower()
+        if normal not in seen:
+            seen.add(normal)
+            digests.append(bytes.fromhex(normal))
+    return digests
+
+
+def _wfp_rule_spec(rule: Any, *, label: str = "rule") -> dict[str, Any]:
+    if not isinstance(rule, dict):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{label} must be an object")
+    unknown = sorted(set(rule) - _WFP_RULE_KEYS)
+    if unknown:
+        raise p.ProtocolError(
+            p.ERR_INVALID_PARAMS,
+            f"{label} has unsupported fields: {', '.join(unknown)}; allowed: "
+            + ", ".join(sorted(_WFP_RULE_KEYS)))
+    spec = dict(rule)
+    for key in ("direction", "protocol", "action", "program", "local_address",
+                "remote_address", "name"):
+        if key in spec and not isinstance(spec[key], str):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{label}.{key} must be a string")
+    for key in ("local_port", "remote_port", "priority", "family"):
+        if key in spec and (isinstance(spec[key], bool) or not isinstance(spec[key], int)):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{label}.{key} must be an integer")
+    if "process_id" in spec and (isinstance(spec["process_id"], bool)
+                                 or not isinstance(spec["process_id"], int)
+                                 or spec["process_id"] < 0):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{label}.process_id must be uint")
+    if "enabled" in spec and not isinstance(spec["enabled"], bool):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"{label}.enabled must be a boolean")
+    return spec
+
+
+def _pack_partner_wfp_rule(rule_id: int, spec: dict[str, Any]) -> bytes:
+    from ..network import wfp_client as wfp
+    if not _WFP_PARTNER_ID_START <= rule_id < _WFP_PARTNER_ID_LIMIT:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "rule_id is outside the partner WFP ID range")
+    try:
+        return wfp.pack_rule(rule_id, network_policy=False, **spec)
+    except (OSError, ValueError, TypeError) as exc:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"invalid WFP rule: {exc}") from exc
+
+
+def _is_partner_wfp_row(row: bytes) -> bool:
+    from ..network import wfp_client as wfp
+    try:
+        parts = wfp.RULE.unpack(row)
+    except Exception:  # noqa: BLE001 - malformed rows are not partner-owned
+        return False
+    rid = int(parts[1])
+    return (_WFP_PARTNER_ID_START <= rid < _WFP_PARTNER_ID_LIMIT
+            and not (int(parts[3]) & wfp.NETWORK_POLICY))
+
+
+def _is_partner_wfp_decoded(rule: Any) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    rid = rule.get("rule_id")
+    return (isinstance(rid, int) and not isinstance(rid, bool)
+            and _WFP_PARTNER_ID_START <= rid < _WFP_PARTNER_ID_LIMIT
+            and not bool(rule.get("network_policy")))
+
+
+def _next_partner_wfp_id(used_ids: set[int]) -> int:
+    for rid in range(_WFP_PARTNER_ID_START, _WFP_PARTNER_ID_LIMIT):
+        if rid not in used_ids:
+            return rid
+    raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                          "partner WFP rule ID partition is full",
+                          details={"max_partner_rules": _WFP_MAX_PARTNER_RULES})
 
 
 def _normalize_guard_policy(params: dict[str, Any]) -> dict[str, Any]:
@@ -342,30 +676,36 @@ class DriverGateway:
     def __init__(self, backend: Any):
         self.backend = backend
         self._lock = threading.RLock()
+        self._service: Any | None = None
+
+    def attach_service(self, service: Any) -> None:
+        """Attach the owning LoaderService for manager/conflict-aware actions."""
+        self._service = service
 
     # --------------------------------------------------------------- catalog
     def catalog(self) -> dict[str, Any]:
+        catalog_drivers = {name: DRIVER_CATALOG[name] for name in DRIVER_NAMES}
         return {
             "catalog_version": CATALOG_VERSION,
-            "drivers": copy.deepcopy(DRIVER_CATALOG),
-            "permissions": {
-                "read": "driver.read", "write": "driver.write",
-                "events": "events.read",
-            },
-            "driver_order": ["kernel", "filter", "wfp", "guard"],
+            "drivers": copy.deepcopy(catalog_drivers),
+            "permissions": copy.deepcopy(DRIVER_CATALOG["permissions"]),
+            "driver_order": list(DRIVER_NAMES),
             "note": "Partners call drivers only through the loader; the loader "
-                    "owns device handles and single-connection filter/Guard ports.",
+                    "owns device handles and single-connection filter/Guard ports. "
+                    "All runtime capabilities are exposed; destructive global "
+                    "operations are guarded against conflicting managed state.",
         }
 
     @staticmethod
     def action_permission(driver: Any, action: Any) -> str:
         if not isinstance(driver, str) or not driver.strip():
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "driver must be a non-empty string")
-        descriptor = DRIVER_CATALOG.get(driver.strip().lower())
+        driver_id = driver.strip().lower()
+        descriptor = DRIVER_CATALOG.get(driver_id) if driver_id in DRIVER_NAMES else None
         if descriptor is None:
             raise p.ProtocolError(
                 p.ERR_INVALID_PARAMS,
-                "unknown driver; expected one of: " + ", ".join(DRIVER_CATALOG))
+                "unknown driver; expected one of: " + ", ".join(DRIVER_NAMES))
         if not isinstance(action, str) or not action.strip():
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "action must be a non-empty string")
         spec = descriptor["actions"].get(action.strip().lower())
@@ -378,30 +718,46 @@ class DriverGateway:
 
     # ---------------------------------------------------------------- status
     def status(self) -> dict[str, Any]:
-        drivers: dict[str, Any] = {}
-        for driver in DRIVER_CATALOG:
-            try:
-                value = self._driver_status(driver)
-            except p.ProtocolError as exc:
-                value = {"available": False, "driver": driver,
-                         "error": exc.message,
-                         "reason": exc.details.get("reason", "driver_unavailable")}
-            except Exception as exc:  # noqa: BLE001 - status never breaks caller
-                value = {"available": False, "driver": driver,
-                         "error": f"{type(exc).__name__}: {exc}",
-                         "reason": "driver_unavailable"}
-            drivers[driver] = value
+        # Query independent drivers concurrently; Guard/WFP status may involve
+        # device I/O and must not delay the other three results.
+        names = list(DRIVER_NAMES)
+        results: dict[str, Any] = {}
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, len(names)),
+                    thread_name_prefix="dreamav-driver-status") as pool:
+                futures = {name: pool.submit(self._driver_status, name) for name in names}
+                for name, future in futures.items():
+                    try:
+                        results[name] = future.result()
+                    except p.ProtocolError as exc:
+                        results[name] = {
+                            "available": False, "driver": name, "error": exc.message,
+                            "reason": exc.details.get("reason", "driver_unavailable")}
+                    except Exception as exc:  # noqa: BLE001 - status never breaks caller
+                        results[name] = {
+                            "available": False, "driver": name,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "reason": "driver_unavailable"}
+        except Exception as exc:  # noqa: BLE001 - executor failure reports all unavailable
+            for name in names:
+                results.setdefault(name, {
+                    "available": False, "driver": name,
+                    "error": f"status query failed: {type(exc).__name__}: {exc}",
+                    "reason": "driver_unavailable"})
+        drivers = {name: results[name] for name in names}
         available = [name for name, value in drivers.items() if value.get("available")]
         return {
             "ok": True,
             "catalog_version": CATALOG_VERSION,
             "drivers": drivers,
             "available": available,
-            "all_available": len(available) == len(DRIVER_CATALOG),
+            "all_available": len(available) == len(DRIVER_NAMES),
             "checked_at": _utc_now(),
         }
 
-    def invoke(self, driver: Any, action: Any, params: Any) -> dict[str, Any]:
+    def invoke(self, driver: Any, action: Any, params: Any, *,
+               peer: Any | None = None) -> dict[str, Any]:
         if not isinstance(driver, str) or not isinstance(action, str):
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "driver and action must be strings")
         driver_id = driver.strip().lower()
@@ -412,16 +768,20 @@ class DriverGateway:
         if not isinstance(params, dict):
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "params must be an object")
         with self._lock:
-            if driver_id == "kernel":
-                result = self._kernel_action(action_id, params)
-            elif driver_id == "filter":
-                result = self._filter_action(action_id, params)
-            elif driver_id == "wfp":
-                result = self._wfp_action(action_id, params)
-            elif driver_id == "guard":
-                result = self._guard_action(action_id, params)
-            else:  # pragma: no cover - guarded by action_permission
-                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown driver")
+            self._invoke_peer = peer
+            try:
+                if driver_id == "kernel":
+                    result = self._kernel_action(action_id, params)
+                elif driver_id == "filter":
+                    result = self._filter_action(action_id, params)
+                elif driver_id == "wfp":
+                    result = self._wfp_action(action_id, params)
+                elif driver_id == "guard":
+                    result = self._guard_action(action_id, params)
+                else:  # pragma: no cover - guarded by action_permission
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown driver")
+            finally:
+                self._invoke_peer = None
         if not isinstance(result, dict):
             result = {"ok": True, "value": result}
         return {
@@ -434,6 +794,21 @@ class DriverGateway:
 
     def close(self) -> None:
         return None
+
+    def _service_call(self, driver: str, action: str, method: str,
+                      *args: Any, **kwargs: Any) -> dict[str, Any]:
+        service = self._service
+        bridge = getattr(service, method, None) if service is not None else None
+        if not callable(bridge):
+            raise _err(driver, action,
+                       f"Loader runtime bridge is not available for {method}")
+        result = bridge(*args, **kwargs)
+        if not isinstance(result, dict):
+            return {"ok": True, "value": result}
+        return result
+
+    def _service_peer(self) -> Any | None:
+        return getattr(self, "_invoke_peer", None)
 
     # ---------------------------------------------------------------- kernel
     def _driver_status(self, driver: str) -> dict[str, Any]:
@@ -481,10 +856,16 @@ class DriverGateway:
     def _kernel_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action == "status":
             return self._kernel_status()
+        if action == "version":
+            return self._backend_result("kernel_version")
+        if action == "driver_status":
+            return self._backend_result("kernel_driver_status")
         if action == "protection_status":
             return self._backend_result("protection_status")
         if action == "self_protection_status":
             return self._backend_result("kernel_self_protection_status")
+        if action == "legacy_self_protection_status":
+            return self._backend_result("kernel_legacy_self_protection_status")
         if action == "driver_policy":
             return self._backend_result("kernel_driver_policy")
         if action == "memory_status":
@@ -509,7 +890,159 @@ class DriverGateway:
             limit = _optional_int(params.get("limit", _KERNEL_MAX_THREAD_EVENTS),
                                   "limit", 1, _KERNEL_MAX_THREAD_EVENTS)
             return self._backend_result("kernel_thread_events", limit)
+        if action in ("drain_events", "drain_image_events"):
+            limit = _optional_int(params.get("limit", 64), "limit", 1,
+                                  _KERNEL_MAX_EVENT_BATCH)
+            return self._service_call("kernel", action, "driver_drain_events",
+                                      action, limit)
+        if action == "get_process_ppl":
+            pid = _require_pid(params.get("process_id"))
+            return self._backend_result("kernel_get_process_ppl", pid, allow_not_ok=True)
+        if action == "clear_events":
+            _require_confirm(params)
+            return self._backend_result("kernel_clear_events")
+        if action == "terminate_process":
+            pid = _require_pid(params.get("process_id"))
+            create_time = _optional_nonnegative_int(params.get("create_time", 0),
+                                                    "create_time")
+            if pid in (4, os.getpid()):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "refusing to terminate protected/system pid")
+            return self._service_call("kernel", action, "driver_kernel_terminate",
+                                      "terminate_process",
+                                      {"process_id": pid, "create_time": create_time})
+        if action == "terminate_thread":
+            pid = _require_pid(params.get("process_id"))
+            tid = _require_pid(params.get("thread_id"))
+            pct = _optional_nonnegative_int(params.get("process_create_time", 0),
+                                            "process_create_time")
+            tct = _optional_nonnegative_int(params.get("thread_create_time", 0),
+                                            "thread_create_time")
+            if pid in (4, os.getpid()):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "refusing to terminate protected/system pid")
+            return self._service_call("kernel", action, "driver_kernel_terminate",
+                                      "terminate_thread",
+                                      {"process_id": pid, "thread_id": tid,
+                                       "process_create_time": pct,
+                                       "thread_create_time": tct})
+        if action == "add_process":
+            path = _require_string(params.get("path"), "path", max_len=32767)
+            return self._backend_result("kernel_add_process", path)
+        if action == "clear_processes":
+            _require_confirm(params)
+            self._guard_managed_blocks("clear_processes", "_applied_process")
+            return self._backend_result("kernel_clear_processes")
+        if action == "add_key":
+            key = _require_string(params.get("key"), "key", max_len=4096)
+            subtree = _optional_bool(params.get("subtree", True), "subtree")
+            value = params.get("value")
+            if value is not None:
+                value = _require_string(value, "value", max_len=1024)
+            return self._backend_result("kernel_add_key", key, subtree, value)
+        if action == "clear_keys":
+            _require_confirm(params)
+            self._guard_managed_blocks("clear_keys", "_applied_registry")
+            return self._backend_result("kernel_clear_keys")
+        if action == "add_allow_process":
+            path = _require_string(params.get("path"), "path", max_len=32767)
+            return self._backend_result("kernel_add_allow_process", path)
+        if action == "clear_allow_processes":
+            _require_confirm(params)
+            return self._backend_result("kernel_clear_allow_processes")
+        if action == "set_mode":
+            mode = _require_string(params.get("mode"), "mode", max_len=16).lower()
+            if mode not in ("monitor", "block"):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "mode must be monitor or block")
+            return self._backend_result("kernel_set_mode", mode)
+        if action == "set_protection_mode":
+            mode = _require_string(params.get("mode"), "mode", max_len=16).lower()
+            if mode not in ("enabled", "disabled"):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "mode must be enabled or disabled")
+            if mode == "disabled":
+                self._guard_disable_protection(action)
+            return self._backend_result("kernel_set_protection_mode", mode)
+        if action == "set_kernel_self_protection":
+            enabled = _require_bool(params.get("enabled"), "enabled")
+            if not enabled:
+                raise p.ProtocolError(
+                    p.ERR_FORBIDDEN,
+                    "disabling kernel self-protection is forbidden for the partner gateway",
+                    details={"driver": "kernel", "action": action,
+                             "reason": "loader_self_protection_immutable"})
+            result = self._backend_result("enable_self_protection")
+            if self._service is not None:
+                self._service._self_protection_activated = True
+            return result
+        if action == "set_self_protection":
+            enabled = _require_bool(params.get("enabled"), "enabled")
+            _require_confirm(params)
+            return self._backend_result("kernel_set_legacy_self_protection", enabled,
+                                        allow_not_ok=True)
+        if action == "set_driver_policy":
+            block_names = _require_string_list(params.get("block_names"),
+                                               "block_names", max_items=64, max_len=63)
+            allow_names = _require_string_list(params.get("allow_names", []),
+                                               "allow_names", max_items=64, max_len=63)
+            for name in block_names + allow_names:
+                if "/" in name or "\\" in name:
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                          "driver names must not contain path separators")
+            enabled = _optional_bool(params.get("enabled", True), "enabled")
+            return self._backend_result("kernel_set_driver_policy", block_names,
+                                        allow_names, enabled)
+        if action == "set_driver_hashes":
+            digests = _require_hex_list(params.get("hashes"), "hashes")
+            return self._backend_result("kernel_set_driver_hashes", digests)
+        if action == "clear_driver_hashes":
+            return self._backend_result("kernel_clear_driver_hashes")
+        if action in ("protect_process", "unprotect_process", "set_ppl",
+                      "clear_ppl", "ppl_status"):
+            peer = self._service_peer()
+            if peer is None:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "peer context is required for protection actions")
+            return self._service_call("kernel", action, "driver_protection_action",
+                                      action, params, peer)
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown kernel action")
+
+    def _guard_managed_blocks(self, action: str, attribute: str) -> None:
+        if self._service is None:
+            return
+        applied = getattr(self._service, attribute, set())
+        if applied:
+            raise p.ProtocolError(
+                p.ERR_CONFLICT,
+                "loader-synced kernel blocks are active; remove/disable the source rules "
+                "and reload the loader before clearing driver lists",
+                details={"driver": "kernel", "action": action,
+                         "reason": "managed_kernel_blocks", "count": len(applied)})
+
+    def _guard_disable_protection(self, action: str) -> None:
+        if self._service is not None:
+            snapshot = getattr(self._service.protection, "snapshot", lambda: [])()
+            if snapshot:
+                raise p.ProtocolError(
+                    p.ERR_CONFLICT,
+                    "protected process declarations are active; disabling protection "
+                    "would weaken loader/builtin protection",
+                    details={"driver": "kernel", "action": action,
+                             "reason": "protected_processes_active",
+                             "count": len(snapshot)})
+            if getattr(self._service, "_self_protection_activated", False):
+                raise p.ProtocolError(
+                    p.ERR_CONFLICT,
+                    "loader kernel self-protection is active",
+                    details={"driver": "kernel", "action": action,
+                             "reason": "loader_self_protection_active"})
+        info = self.backend.info() if callable(getattr(self.backend, "info", None)) else {}
+        if isinstance(info, dict) and info.get("self_protection"):
+            raise p.ProtocolError(
+                p.ERR_CONFLICT, "kernel self-protection anchor is active",
+                details={"driver": "kernel", "action": action,
+                         "reason": "loader_self_protection_active"})
 
     # ------------------------------------------------------- subclass hooks
     def _filter_status(self) -> dict[str, Any]:
@@ -518,6 +1051,9 @@ class DriverGateway:
     def _filter_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action == "status":
             return self._filter_status()
+        if action in ("access_status", "access_reapply", "access_clear"):
+            return self._service_call("filter", action, "driver_filter_action",
+                                      action, params)
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown filter action")
 
     def _wfp_status(self) -> dict[str, Any]:
@@ -547,6 +1083,7 @@ class MockDriverGateway(DriverGateway):
         self.wfp_ready = True
         self.guard_available = True
         self.guard_busy = False
+        self.mock_wfp_generation = 1
         self.mock_wfp_rules: list[dict[str, Any]] = []
         self.mock_wfp_stats: dict[str, Any] = {
             "generation": 1, "classified": 0, "continued": 0, "blocked": 0,
@@ -594,16 +1131,115 @@ class MockDriverGateway(DriverGateway):
         if action == "status":
             return self._wfp_status()
         self._require_mock_wfp()
+        if action == "version":
+            return {"ok": True, "backend": "dreamav-wfp", "available": True, "mock": True,
+                    "ready": True, "loaded": True, "abi": 2, "version": "1.2.0",
+                    "limit": 4096, "capabilities": {"default_deny": True, "cidr": True},
+                    "error": ""}
         if action == "stats":
             stats = copy.deepcopy(self.mock_wfp_stats)
             stats.update({"ok": True, "backend": "dreamav-wfp", "mock": True,
+                          "generation": self.mock_wfp_generation,
                           "rule_count": len(self.mock_wfp_rules)})
             return stats
         if action == "rules":
             rules = copy.deepcopy(self.mock_wfp_rules)
             return {"ok": True, "backend": "dreamav-wfp", "mock": True,
-                    "generation": 1, "count": len(rules), "rules": rules}
+                    "generation": self.mock_wfp_generation, "count": len(rules),
+                    "rules": rules}
+        if action == "rules_apply":
+            raw_rules = params.get("rules")
+            if not isinstance(raw_rules, list):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "rules must be a list")
+            if len(raw_rules) > _WFP_MAX_PARTNER_RULES:
+                raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                                      "too many partner WFP rules")
+            rows: list[bytes] = []
+            for index, item in enumerate(raw_rules):
+                spec = _wfp_rule_spec(item, label=f"rules[{index}]")
+                rows.append(_pack_partner_wfp_rule(_WFP_PARTNER_ID_START + index, spec))
+            decoded = [_decode_wfp_rule(row) for row in rows]
+            return self._mock_wfp_replace_partner(decoded)
+        if action == "rule_add":
+            spec = _wfp_rule_spec(params.get("rule"))
+            existing = list(self.mock_wfp_rules)
+            used_ids = {int(rule.get("rule_id", 0)) for rule in existing
+                        if isinstance(rule.get("rule_id"), int)}
+            if "rule_id" in params:
+                rid = params["rule_id"]
+                if isinstance(rid, bool) or not isinstance(rid, int) \
+                        or not _WFP_PARTNER_ID_START <= rid < _WFP_PARTNER_ID_LIMIT:
+                    raise p.ProtocolError(
+                        p.ERR_INVALID_PARAMS,
+                        f"rule_id must be in partner range {_WFP_PARTNER_ID_START}.."
+                        f"{_WFP_PARTNER_ID_LIMIT - 1}")
+                if rid in used_ids:
+                    raise p.ProtocolError(p.ERR_CONFLICT,
+                                          f"WFP rule_id already exists: {rid}",
+                                          details={"rule_id": rid})
+            else:
+                rid = _next_partner_wfp_id(used_ids)
+            if len(existing) >= 4096:
+                raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                                      "WFP rule table limit reached (4096)")
+            decoded_rule = _decode_wfp_rule(_pack_partner_wfp_rule(rid, spec))
+            result = self._mock_wfp_replace_partner(
+                [*self._mock_partner_rules(existing), decoded_rule])
+            result["rule"] = decoded_rule
+            return result
+        if action == "rule_delete":
+            rid = params.get("rule_id")
+            if isinstance(rid, bool) or not isinstance(rid, int) \
+                    or not _WFP_PARTNER_ID_START <= rid < _WFP_PARTNER_ID_LIMIT:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "rule_id must be in the partner WFP ID range")
+            partner = self._mock_partner_rules(self.mock_wfp_rules)
+            remaining = [rule for rule in partner if int(rule.get("rule_id", 0)) != rid]
+            if len(remaining) == len(partner):
+                raise p.ProtocolError(p.ERR_NOT_FOUND,
+                                      f"partner WFP rule not found: {rid}",
+                                      details={"rule_id": rid})
+            return self._mock_wfp_replace_partner(remaining)
+        if action == "rules_clear":
+            return self._mock_wfp_replace_partner([])
+        if action == "clear_rules":
+            _require_confirm(params)
+            external = [rule for rule in self.mock_wfp_rules
+                        if not _is_partner_wfp_decoded(rule)]
+            if external:
+                raise p.ProtocolError(
+                    p.ERR_CONFLICT,
+                    "WFP table contains network-control/Guard/external rules; "
+                    "clear them through their owning feature instead",
+                    details={"reason": "external_wfp_rules_active",
+                             "external_count": len(external)})
+            removed = len(self.mock_wfp_rules)
+            self.mock_wfp_rules = []
+            self.mock_wfp_generation += 1
+            self.mock_wfp_stats["rule_count"] = 0
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "generation": self.mock_wfp_generation, "removed": removed,
+                    "count": 0, "rules": [], "error": ""}
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown wfp action")
+
+    @staticmethod
+    def _mock_partner_rules(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [copy.deepcopy(rule) for rule in rules if _is_partner_wfp_decoded(rule)]
+
+    def _mock_wfp_replace_partner(self, partner: list[dict[str, Any]]) -> dict[str, Any]:
+        external = [copy.deepcopy(rule) for rule in self.mock_wfp_rules
+                    if not _is_partner_wfp_decoded(rule)]
+        combined = [*external, *partner]
+        if len(combined) > 4096:
+            raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                                  "WFP rule table limit reached (4096)")
+        self.mock_wfp_rules = combined
+        self.mock_wfp_generation += 1
+        self.mock_wfp_stats["rule_count"] = len(combined)
+        return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                "generation": self.mock_wfp_generation,
+                "partner_count": len(partner), "count": len(combined),
+                "rules": copy.deepcopy(partner), "error": ""}
 
     def _guard_status(self) -> dict[str, Any]:
         if not self.guard_available:
@@ -661,6 +1297,7 @@ class RealDriverGateway(DriverGateway):
     def close(self) -> None:
         with self._lock:
             self._close_guard_client_locked()
+        super().close()
 
     # ---------------------------------------------------------------- filter
     def _filter_status(self) -> dict[str, Any]:
@@ -694,10 +1331,47 @@ class RealDriverGateway(DriverGateway):
     def _wfp_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action == "status":
             return self._wfp_status()
+        if action == "clear_rules":
+            _require_confirm(params)
+        # Validate/normalize rule payloads before touching the device.
+        prepared: Any = None
+        if action == "rule_add":
+            spec = _wfp_rule_spec(params.get("rule"))
+            explicit_id = params.get("rule_id")
+            if explicit_id is not None and (
+                    isinstance(explicit_id, bool) or not isinstance(explicit_id, int)
+                    or not _WFP_PARTNER_ID_START <= explicit_id < _WFP_PARTNER_ID_LIMIT):
+                raise p.ProtocolError(
+                    p.ERR_INVALID_PARAMS,
+                    f"rule_id must be in partner range {_WFP_PARTNER_ID_START}.."
+                    f"{_WFP_PARTNER_ID_LIMIT - 1}")
+            prepared = (spec, explicit_id)
+        elif action == "rule_delete":
+            rid = params.get("rule_id")
+            if isinstance(rid, bool) or not isinstance(rid, int) \
+                    or not _WFP_PARTNER_ID_START <= rid < _WFP_PARTNER_ID_LIMIT:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "rule_id must be in the partner WFP ID range")
+            prepared = rid
+        elif action == "rules_apply":
+            raw_rules = params.get("rules")
+            if not isinstance(raw_rules, list):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "rules must be a list")
+            if len(raw_rules) > _WFP_MAX_PARTNER_RULES:
+                raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                                      "too many partner WFP rules")
+            prepared = [
+                _pack_partner_wfp_rule(_WFP_PARTNER_ID_START + index,
+                                       _wfp_rule_spec(item, label=f"rules[{index}]"))
+                for index, item in enumerate(raw_rules)
+            ]
         try:
             from ..network import wfp_client
-            with wfp_client.WfpClient() as client:
+            with wfp_client.WfpClient(write=action not in ("version", "stats", "rules")) as client:
                 version = client.version()
+                if action == "version":
+                    return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                            **version, "error": ""}
                 if not version.get("ready"):
                     raise _err("wfp", action,
                                f"DreamAVWfp is not ready ({version.get('engine_status')})")
@@ -711,13 +1385,129 @@ class RealDriverGateway(DriverGateway):
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
                             "generation": generation, "count": len(rules),
                             "rules": rules, "error": ""}
+                return self._wfp_write_action(client, action, prepared)
         except p.ProtocolError:
             raise
         except Exception as exc:  # noqa: BLE001
+            winerror = getattr(exc, "winerror", None)
+            if winerror in (2, 3):
+                raise _err("wfp", action,
+                           f"DreamAVWfp is not available: {exc}",
+                           reason="driver_unavailable") from exc
             raise _err("wfp", action,
                        f"DreamAVWfp call failed: {type(exc).__name__}: {exc}",
                        retryable=True) from exc
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown wfp action")
+
+    @staticmethod
+    def _wfp_decode_state(rows: list[bytes]) -> tuple[list[bytes], list[dict[str, Any]]]:
+        external: list[bytes] = []
+        partner: list[dict[str, Any]] = []
+        for row in rows:
+            if _is_partner_wfp_row(row):
+                partner.append(_decode_wfp_rule(row))
+            else:
+                external.append(row)
+        return external, partner
+
+    def _wfp_write_action(self, client: Any, action: str,
+                          prepared: Any) -> dict[str, Any]:
+        from ..network import wfp_client
+        last_mismatch: Exception | None = None
+        for _attempt in range(3):
+            try:
+                generation, rows = client.rules()
+                external_rows, partner_rules = self._wfp_decode_state(rows)
+                added: Any = None
+                new_rows: list[bytes]
+                if action == "rules_apply":
+                    new_rows = [*external_rows, *prepared]
+                    new_partner = [_decode_wfp_rule(row) for row in prepared]
+                    client.set_rules(new_rows, generation)
+                elif action == "rules_clear":
+                    new_rows = external_rows
+                    client.set_rules(new_rows, generation)
+                    new_partner = []
+                elif action == "rule_add":
+                    spec, explicit = prepared
+                    used: set[int] = set()
+                    for row in rows:
+                        try:
+                            used.add(int(wfp_client.RULE.unpack(row)[1]))
+                        except Exception:  # noqa: BLE001
+                            continue
+                    if explicit is not None:
+                        if explicit in used:
+                            raise p.ProtocolError(
+                                p.ERR_CONFLICT,
+                                f"WFP rule_id already exists: {explicit}",
+                                details={"rule_id": explicit})
+                        rid = int(explicit)
+                    else:
+                        rid = _next_partner_wfp_id(used)
+                    if len(rows) >= 4096:
+                        raise p.ProtocolError(p.ERR_PAYLOAD_TOO_LARGE,
+                                              "WFP rule table limit reached (4096)")
+                    appended = _pack_partner_wfp_rule(rid, spec)
+                    new_rows = [*rows, appended]
+                    added = _decode_wfp_rule(appended)
+                    new_partner = [*partner_rules, added]
+                    client.set_rules(new_rows, generation)
+                elif action == "rule_delete":
+                    rid = int(prepared)
+                    if not any(int(rule.get("rule_id", 0)) == rid
+                               for rule in partner_rules):
+                        raise p.ProtocolError(p.ERR_NOT_FOUND,
+                                              f"partner WFP rule not found: {rid}",
+                                              details={"rule_id": rid})
+                    new_rows = []
+                    for row in rows:
+                        if _is_partner_wfp_row(row):
+                            row_rid = int(wfp_client.RULE.unpack(row)[1])
+                            if row_rid == rid:
+                                continue
+                        new_rows.append(row)
+                    new_partner = [rule for rule in partner_rules
+                                   if int(rule.get("rule_id", 0)) != rid]
+                    client.set_rules(new_rows, generation)
+                elif action == "clear_rules":
+                    if external_rows:
+                        raise p.ProtocolError(
+                            p.ERR_CONFLICT,
+                            "WFP table contains network-control/Guard/external rules; "
+                            "clear them through their owning feature instead",
+                            details={"reason": "external_wfp_rules_active",
+                                     "external_count": len(external_rows)})
+                    new_rows = []
+                    new_partner = []
+                    client.clear_rules(generation)
+                else:  # pragma: no cover - filtered by _wfp_action
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown wfp action")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == wfp_client.ERROR_REVISION_MISMATCH:
+                    last_mismatch = exc
+                    continue
+                raise
+            count = len(new_rows)
+            new_generation = generation + 1
+            try:
+                new_generation, post_rows = client.rules()
+                count = len(post_rows)
+            except Exception:  # noqa: BLE001 - best effort refresh; write succeeded
+                pass
+            result: dict[str, Any] = {
+                "ok": True, "backend": "dreamav-wfp", "available": True,
+                "generation": new_generation, "partner_count": len(new_partner),
+                "count": count, "rules": new_partner, "error": "",
+            }
+            if action == "clear_rules":
+                result["removed"] = len(partner_rules)
+                result["rules"] = []
+            if action == "rule_add":
+                result["rule"] = added
+            return result
+        raise _err("wfp", action,
+                   f"DreamAVWfp rule table changed concurrently: {last_mismatch}",
+                   reason="revision_mismatch", code=p.ERR_CONFLICT, retryable=True)
 
     # ----------------------------------------------------------------- guard
     def _guard_status(self) -> dict[str, Any]:
