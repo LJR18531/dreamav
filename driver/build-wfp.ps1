@@ -71,8 +71,18 @@ foreach ($report in $reports) {
     [xml]$result = Get-Content -LiteralPath $report.FullName -Raw -Encoding UTF8
     if ($result.DocumentElement.Name -ne 'DEFECTS') { throw "Unexpected MSVC report: $report" }
     foreach ($defect in $result.SelectNodes('/DEFECTS/DEFECT')) {
-        $file = Join-Path ([string]$defect.SFA.FILEPATH) ([string]$defect.SFA.FILENAME)
         $code = [string]$defect.DEFECTCODE
+        $diagPath = [string]$defect.SFA.FILEPATH
+        $diagFile = [string]$defect.SFA.FILENAME
+        if (-not $diagPath -and -not $diagFile -and $code -eq '20050' -and
+            [string]$defect.DESCRIPTION -match 'AllocatingFunctionList\.xml') {
+            # The installed WDK lacks this optional concurrency-analysis data
+            # file; c1 reports C20050 with no source location. It is not a
+            # diagnostic in DreamAV driver sources.
+            $wdkDiagnostics++
+            continue
+        }
+        $file = Join-Path $diagPath $diagFile
         if (($file -ieq $wdm -and ($code -eq '28301' -or
             ($defect.FUNCTION -in $poolHelpers -and $code -in @('28160', '28118', '6387')) -or
             ($defect.FUNCTION -eq 'MmGetSystemRoutineAddress' -and $code -in @('28252', '28253')))) -or
