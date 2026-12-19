@@ -15,6 +15,7 @@ from typing import Any
 from ..config import PROJECT_ROOT, load_config
 from ..elevation import is_admin
 from ..guard.rules import RuleSet, match_command_rule
+from .defense import catalog_summary, evaluate_event
 from .probe import probe
 
 
@@ -38,6 +39,8 @@ class WespMonitor:
         self._event_callback: Any = None
         self._subscriptions: dict[int, dict] = {}
         self._metrics: dict = {}
+        self._defense_rules = True
+        self._active_block = False
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -56,6 +59,8 @@ class WespMonitor:
                 "callback_errors": self._callback_errors,
                 "callback_error": self._callback_error,
                 "policy": {"generation": self._rules.snapshot[0], "error": self._rules.source_error()},
+                "defense": {**catalog_summary(), "enabled": self._defense_rules,
+                            "active_block": self._active_block},
                 "admin": bool(is_admin()),
             }
 
@@ -111,6 +116,12 @@ class WespMonitor:
                 args.append("--all-events")
             if bool(cfg.get("wesp.file_events", False)):
                 args.append("--file-events")
+            defense_rules = bool(cfg.get("wesp.defense_rules", True))
+            active_block = bool(cfg.get("wesp.active_block", False))
+            if not defense_rules:
+                args.append("--no-defense-rules")
+            if active_block:
+                args.append("--active-block")
             if getattr(sys, "frozen", False):
                 command = [sys.executable, "--wesp-worker", *args]
             else:
@@ -135,6 +146,8 @@ class WespMonitor:
             self._callback_errors = 0
             self._callback_error = ""
             self._worker_stopped = False
+            self._defense_rules = defense_rules
+            self._active_block = active_block
             self._dedupe_seconds = dedupe_seconds
             self._seen_commands.clear()
             self._event_callback = event_callback
@@ -172,8 +185,8 @@ class WespMonitor:
                     elif item.get("type") == "metrics":
                         self._metrics = item
                     elif item.get("type") == "event":
+                        generation, policy = self._rules.snapshot
                         if item.get("event") == "process_create":
-                            generation, policy = self._rules.snapshot
                             rule = match_command_rule(str(item.get("command_line") or "")[:32768],
                                                       policy.disabled)
                             if rule is not None:
@@ -189,6 +202,18 @@ class WespMonitor:
                                     self._seen_commands[key] = now
                                 item.update(rule=rule.id, rule_label=rule.label, severity=rule.severity,
                                             policy_generation=generation)
+                        if self._defense_rules:
+                            matches = evaluate_event(item)
+                            if matches:
+                                top = matches[0]
+                                item["defense_matches"] = matches
+                                if not item.get("rule"):
+                                    item.update(
+                                        rule=top["id"], rule_label=top["label"],
+                                        severity=top["severity"], verdict=top["verdict"],
+                                        rule_description=top["description"],
+                                        mitre=top["mitre"], action_hint=top["action_hint"],
+                                        policy_generation=generation)
                         self._events.append(item)
                         if len(self._events) > self._max_events:
                             del self._events[:-self._max_events]

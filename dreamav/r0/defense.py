@@ -1,0 +1,114 @@
+"""DreamAV R0 driver active-defence parity layer.
+
+The self-developed ``DreamAVKernel`` driver exposes its own event stream
+(process, registry, image-load and thread audit plus Ob callbacks, memory
+scanner, driver-service policy and self-protection).  This module maps that
+telemetry into the same normalized event vocabulary used by the WESP defence
+catalogue so one rule set can reason about both backends, and publishes an
+honest capability matrix for partner integration.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..wesp.defense import RULES, DefenseRule, evaluate_event
+
+# Driver event type values from Protocol.h.
+R0_EVENT_REGISTRY = 1
+R0_EVENT_PROCESS = 2
+R0_EVENT_THREAD = 3
+R0_EVENT_PROCESS_EXIT = 4
+
+
+def normalize_driver_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert an ``R0Client`` event dict into the shared normalized schema."""
+    kind = str(event.get("type") or "").lower()
+    action = str(event.get("action") or "observed").lower()
+    blocked = action == "blocked"
+    if kind == "process":
+        return {"event": "process_create", "source": "r0", "pid": int(event.get("process_id") or 0),
+                "image": str(event.get("process_path") or ""), "parent_pid": int(
+                    event.get("parent_process_id") or 0),
+                "blocked": blocked, "action": action}
+    if kind == "registry":
+        path = str(event.get("key_path") or "")
+        name = "reg_set_value" if str(event.get("value_name") or "") else "reg_create_key"
+        return {"event": name, "source": "r0", "path": path,
+                "value_name": str(event.get("value_name") or ""), "blocked": blocked,
+                "action": action, "pid": int(event.get("process_id") or 0),
+                "image": str(event.get("process_path") or "")}
+    if kind in ("thread", "thread_created"):
+        return {"event": "thread_create", "source": "r0",
+                "pid": int(event.get("process_id") or 0),
+                "thread_id": int(event.get("thread_id") or 0),
+                # DreamAVKernel's thread callback does not expose a REMOTE flag yet.
+                "remote": False, "flags": 0, "blocked": blocked, "action": action}
+    return None
+
+
+def normalize_image_event(event: dict[str, Any], process_id: int = 0) -> dict[str, Any]:
+    """Convert one ``drain_image_events`` row (or image notification) to the shared schema."""
+    return {"event": "process_load_image", "source": "r0", "pid": int(process_id or 0),
+            "image": str(event.get("image_path") or event.get("image") or ""),
+            "time": event.get("time")}
+
+
+def evaluate_driver_event(event: dict[str, Any], *,
+                          rules: tuple[DefenseRule, ...] | None = None) -> list[dict[str, Any]]:
+    """Evaluate one driver event (raw or already normalized)."""
+    normalized = event if str(event.get("source") or "") == "r0" else normalize_driver_event(event)
+    if normalized is None:
+        return []
+    kwargs = {"rules": rules} if rules is not None else {}
+    return evaluate_event(normalized, **kwargs)
+
+
+def primary_driver_match(event: dict[str, Any], *,
+                         rules: tuple[DefenseRule, ...] | None = None) -> dict[str, Any] | None:
+    matches = evaluate_driver_event(event, rules=rules)
+    return matches[0] if matches else None
+
+
+def parity_matrix() -> dict[str, Any]:
+    """WESP-style capability coverage provided natively by DreamAVKernel."""
+    return {
+        "backend": "r0",
+        "driver": "DreamAVKernel",
+        "version_expected": "0.13.16+",
+        "coverage": {
+            "process_create": {"status": "native",
+                               "mechanism": "PsSetCreateProcessNotifyRoutineEx",
+                               "limitation": "无完整命令行，仅映像路径/父 PID"},
+            "process_terminate": {"status": "native", "mechanism": "process exit notify"},
+            "process_load_image": {"status": "native",
+                                   "mechanism": "PsSetLoadImageNotifyRoutine + 映像审计队列",
+                                   "limitation": "仅影像路径与时间，无签名者查询"},
+            "thread_create": {"status": "partial",
+                              "mechanism": "PsSetCreateThreadNotifyRoutine",
+                              "limitation": "无 RemoteThread 标志"},
+            "ob_create_handle": {"status": "native",
+                                 "mechanism": "ObRegisterCallbacks（保护进程/自保护句柄剥离）",
+                                 "limitation": "仅拦截受保护目标，不是全量句柄遥测"},
+            "registry_write": {"status": "native",
+                               "mechanism": "CmRegisterCallbackEx（REG_TARGETS + 驱动服务策略）",
+                               "limitation": "仅配置的键与驱动服务路径"},
+            "file_create_write": {"status": "partial",
+                                  "mechanism": "dreamav/r0/filter_client.py / file_broker.py 用户态过滤",
+                                  "limitation": "需独立 minifilter/过滤客户端，内核驱动本体不含文件回调"},
+            "pipe_mailslot": {"status": "not_supported", "mechanism": "", "limitation": "无"},
+            "ktm": {"status": "not_supported", "mechanism": "", "limitation": "无"},
+            "boot_driver": {"status": "native",
+                            "mechanism": "镜像加载回调 + 驱动服务 ImagePath/哈希策略",
+                            "limitation": "启动早期加载由 WESP/ELAM 负责"},
+            "memory_scan": {"status": "native", "mechanism": "内核私有可执行内存扫描"},
+            "self_protection": {"status": "native",
+                                "mechanism": "对象回调剥离 + sticky anchor + 控制锁"},
+        },
+        "rule_catalog": {
+            "shared_rule_ids": [rule.id for rule in RULES],
+            "note": "可被 R0 事件满足的规则由共享 evaluate_event 自动匹配；"
+                    "命令行/线程远程标志/文件落地类规则需要 WESP 或用户态过滤补充。",
+        },
+        "default_active_block": False,
+    }

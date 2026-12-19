@@ -10,67 +10,10 @@ from pathlib import Path
 from typing import Any
 
 
-EVENT_TYPES = {
-    1: "thread_create", 2: "thread_start", 3: "thread_terminate",
-    1000: "process_create", 1001: "process_terminate",
-    1002: "process_load_image",
-    2000: "file_create", 2001: "file_open", 2002: "file_read",
-    2003: "file_write", 2004: "file_cleanup",
-    3000: "fs_create_file_section", 3001: "fs_query_file_information",
-    3002: "fs_set_file_information", 3003: "fs_set_file_security",
-    3004: "fs_query_directory_information", 3005: "fs_fsctl_file",
-    3006: "fs_set_ea", 3007: "fs_query_open_file",
-    3008: "fs_lock_file", 3009: "fs_unlock_file",
-    3010: "ktm_transaction_commit", 3011: "ktm_transaction_rollback",
-    4000: "volume_mount", 4001: "volume_dismount", 4002: "volume_fsctl",
-    5000: "pipe_create", 6000: "mailslot_create",
-    7000: "reg_create_key", 7001: "reg_open_key",
-    7002: "reg_delete_key", 7003: "reg_set_value",
-    7004: "reg_delete_value", 7005: "reg_rename_key",
-    7006: "reg_replace_key", 7007: "reg_restore_key",
-    7008: "reg_set_key_security", 7009: "reg_query_key",
-    7010: "reg_query_value", 7011: "reg_save_key",
-    7012: "reg_load_key", 7013: "reg_enum_key",
-    7014: "reg_enum_value",
-    8000: "ob_create_handle", 8001: "ob_duplicate_handle",
-    9000: "boot_load_driver",
-}
+from .constants import *  # noqa: F401,F403 - re-exported for existing callers
 
 DLL_NAME = "espclient.dll"
-PROCESS_CREATE = 1000
-PROCESS_TERMINATE = 1001
-PROCESS_LOAD_IMAGE = 1002
-PROCESS_ID = 6
-PROCESS_IMAGE_NT_PATH = 20
-PROCESS_IMAGE_DOS_PATH = 21
-FO_CREATE = 2000
-FO_OPEN = 2001
-FO_READ = 2002
-FO_WRITE = 2003
-FO_CLEANUP = 2004
-REG_CREATE_KEY = 7000
-REG_SET_VALUE_KEY = 7003
-REG_DELETE_VALUE_KEY = 7004
-PROCESS_COMMAND_LINE = 1
-VOLUME_MOUNT = 4000
-VOLUME_DISMOUNT = 4001
-VOLUME_FSCTL = 4002
-BOOT_LOAD_DRIVER = 9000
-VOLUME_EVENTS = (VOLUME_MOUNT, VOLUME_DISMOUNT, VOLUME_FSCTL)
-VOLUME_DOS_PATH = 2
-VOLUME_NT_PATH = 1
-VOLUME_PATH_FIELDS = {"volume_nt_path": VOLUME_NT_PATH, "volume_dos_path": VOLUME_DOS_PATH}
-BOOT_CAPTURE_FIELDS = ("path", "registry_path", "publisher", "issuer")
 PublishedRule = tuple[int, tuple[str, ...] | None]
-PATH_FORMAT_DOS = 1
-PATH_FORMAT_NT = 2
-EVENT_CAPABILITY_MONITOR = 1
-RULE_LIFETIME_CLIENT_SESSION = 1
-RULE_ACTION_NOTIFY = 1
-RULE_UPDATE_ADD = 1
-RULE_UPDATE_REMOVE = 3
-NOTIFICATION_VERSION = 1
-FILE_SYSTEM_PATH_EVENTS = range(3000, 3010)
 
 
 class WespError(RuntimeError):
@@ -113,6 +56,9 @@ class RuleDescriptor(ctypes.Structure):
         ("lifetime", ctypes.c_uint32),
         ("rule_flags", ctypes.c_uint32),
         ("event_type", ctypes.c_uint32),
+        # ESP_RULE_CONFIG.EventConfig: Filter at +0x28, ContextConfig at +0x30,
+        # PropertiesCount/Properties at +0x40/+0x48, BindingsCount/Bindings at
+        # +0x50/+0x58, EventTypeConfig pointer at +0x60.
         ("reserved_24", ctypes.c_ubyte * 0x3C),
         ("event_config", ctypes.c_void_p),
         ("reserved_68", ctypes.c_ubyte * 0x3D8),
@@ -123,6 +69,25 @@ class RuleDescriptor(ctypes.Structure):
         ("action_object", ctypes.c_void_p),
         ("reserved_460", ctypes.c_uint64),
     ]
+
+    def set_event_filter(self, filter_handle: Any) -> None:
+        """Set ESP_RULE_CONFIG.EventConfig.Filter (offset 0x28).
+
+        The rest of EventConfig is intentionally left zeroed so the rule
+        matches all events of ``event_type`` that also pass this filter.
+        """
+        pointer = filter_handle.value if hasattr(filter_handle, "value") else filter_handle
+        ctypes.c_void_p.from_address(ctypes.addressof(self) + 0x28).value = pointer
+
+    def set_block(self, queue_handle: Any, reason: int = BLOCK_REASON_VIRUS_INFECTED) -> None:
+        """Configure a BLOCK rule.
+
+        ESP_RULE_ACTION_BLOCK stores ESP_BLOCK_INFO in the action union:
+        Reason at +0x458, padding, AsyncEventQueue at +0x460.
+        """
+        queue = queue_handle.value if hasattr(queue_handle, "value") else queue_handle
+        ctypes.c_uint32.from_address(ctypes.addressof(self) + 0x458).value = int(reason)
+        ctypes.c_void_p.from_address(ctypes.addressof(self) + 0x460).value = queue
 
 
 class RuleUpdateValue(ctypes.Union):
@@ -335,8 +300,187 @@ class BootParameters(ctypes.Structure):
                 ("thumbprint_algorithm", ctypes.c_uint32)]
 
 
+# ---------------------------------------------------------------------------
+# Official filter / collection / context-key structures (preview 2026-11)
+# ---------------------------------------------------------------------------
+class StringValueSourceUnion(ctypes.Union):
+    _fields_ = [("raw", UnicodeString), ("binding_key", ctypes.c_uint64)]
+
+
+class StringValueSource(ctypes.Structure):
+    _fields_ = [("source_type", ctypes.c_uint32),
+                ("case_sensitive", wintypes.BOOL),
+                ("u", StringValueSourceUnion)]
+
+
+class StringComparisonUnion(ctypes.Union):
+    _fields_ = [("value", StringValueSource), ("collection", ctypes.c_void_p)]
+
+
+class StringComparison(ctypes.Structure):
+    _fields_ = [("comparison_type", ctypes.c_uint32), ("u", StringComparisonUnion)]
+
+
+class NumericalTransform(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("value", ctypes.c_uint64)]
+
+
+class NumericalTransformList(ctypes.Structure):
+    _fields_ = [("count", ctypes.c_uint32),
+                ("transforms", ctypes.POINTER(NumericalTransform))]
+
+
+class IntegerValueSourceUnion(ctypes.Union):
+    _fields_ = [("raw", ctypes.c_uint64), ("binding_key", ctypes.c_uint64)]
+
+
+class IntegerValueSource(ctypes.Structure):
+    _fields_ = [("source_type", ctypes.c_uint32),
+                ("transform_list", NumericalTransformList),
+                ("u", IntegerValueSourceUnion)]
+
+
+class IntegerComparisonUnion(ctypes.Union):
+    _fields_ = [("value", IntegerValueSource), ("collection", ctypes.c_void_p)]
+
+
+class IntegerComparison(ctypes.Structure):
+    _fields_ = [("comparison_type", ctypes.c_uint32),
+                ("lhs_transform_list", NumericalTransformList),
+                ("u", IntegerComparisonUnion)]
+
+
+class BoolComparisonUnion(ctypes.Union):
+    _fields_ = [("raw", wintypes.BOOL), ("binding_key", ctypes.c_uint64)]
+
+
+class BoolComparison(ctypes.Structure):
+    _fields_ = [("comparison_type", ctypes.c_uint32),
+                ("source_type", ctypes.c_uint32),
+                ("u", BoolComparisonUnion)]
+
+
+class Buffer(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+class ContextKeyUpdateValue(ctypes.Union):
+    _fields_ = [("integer", ctypes.c_uint64), ("string", UnicodeString),
+                ("binary", Buffer), ("binding_key", ctypes.c_uint64)]
+
+
+class ContextKeyUpdate(ctypes.Structure):
+    _fields_ = [("context_key", ctypes.c_uint32), ("lifetime", ctypes.c_uint32),
+                ("update_type", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("transform_type", ctypes.c_uint32), ("value_type", ctypes.c_uint32),
+                ("value", ContextKeyUpdateValue)]
+
+
+class ContextKeyInfoValue(ctypes.Union):
+    _fields_ = [("integer", ctypes.c_uint64), ("string", UnicodeString),
+                ("binary", Buffer)]
+
+
+class ContextKeyInfo(ctypes.Structure):
+    _fields_ = [("context_key", ctypes.c_uint32), ("lifetime", ctypes.c_uint32),
+                ("value_type", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("value", ContextKeyInfoValue)]
+
+
+class CollectionDescriptor(ctypes.Structure):
+    _fields_ = [("id", GUID), ("type", ctypes.c_uint32),
+                ("lifetime", ctypes.c_uint32), ("string_flags", ctypes.c_uint32),
+                ("reserved", ctypes.c_uint32)]
+
+
+class CollectionEntry(ctypes.Union):
+    _fields_ = [("integer", ctypes.c_uint64), ("string", UnicodeString),
+                ("binary", Buffer)]
+
+
+class CollectionUpdateEntry(ctypes.Structure):
+    _fields_ = [("update_type", ctypes.c_uint32), ("entry", CollectionEntry)]
+
+
+class ObTargetConfigUnion(ctypes.Union):
+    _fields_ = [("thread", ThreadConfig), ("process", ProcessConfig),
+                ("desktop", ObjectPropertyConfig)]
+
+
+class ObCreateHandleConfig(ctypes.Structure):
+    _fields_ = [("target_object_type", ctypes.c_uint32),
+                ("target", ObTargetConfigUnion),
+                ("kernel_handle", IntegerConfig),
+                ("desired_access", IntegerConfig),
+                ("original_desired_access", IntegerConfig)]
+
+
+class ObDuplicateHandleConfig(ctypes.Structure):
+    _fields_ = [("target_object_type", ctypes.c_uint32),
+                ("target", ObTargetConfigUnion),
+                ("source_process", ProcessConfig),
+                ("target_process", ProcessConfig),
+                ("kernel_handle", IntegerConfig),
+                ("desired_access", IntegerConfig),
+                ("original_desired_access", IntegerConfig)]
+
+
+class ThreadCreateConfig(ctypes.Structure):
+    _fields_ = [("thread", ThreadConfig), ("flags", IntegerConfig)]
+
+
+def make_string_comparison(
+    value: str,
+    *,
+    comparison_type: int = STRING_COMPARISON_TYPE_EQUALS,
+    case_sensitive: bool = False,
+) -> tuple[StringComparison, tuple[Any, ...]]:
+    """Build ESP_STRING_COMPARISON with embedded ESP_UNICODE_STRING source."""
+    encoded = value.encode("utf-16-le") if value else b""
+    buffer = ctypes.create_string_buffer(encoded) if encoded else None
+    text = UnicodeString(len(encoded), ctypes.addressof(buffer) if buffer else None)
+    comparison = StringComparison(comparison_type=comparison_type)
+    comparison.u.value.source_type = VALUE_SOURCE_TYPE_RAW
+    comparison.u.value.case_sensitive = 1 if case_sensitive else 0
+    comparison.u.value.u.raw = text
+    return comparison, tuple(item for item in (buffer,) if item is not None)
+
+
+def make_pattern_comparison(value: str, *, case_sensitive: bool = False
+                            ) -> tuple[StringComparison, tuple[Any, ...]]:
+    return make_string_comparison(
+        value, comparison_type=STRING_COMPARISON_TYPE_PATTERN_MATCH,
+        case_sensitive=case_sensitive)
+
+
+def make_integer_comparison(
+    raw: int,
+    *,
+    comparison_type: int = INTEGER_COMPARISON_TYPE_EQUALS,
+) -> IntegerComparison:
+    comparison = IntegerComparison(comparison_type=comparison_type)
+    comparison.lhs_transform_list.count = 0
+    comparison.lhs_transform_list.transforms = None
+    comparison.u.value.source_type = VALUE_SOURCE_TYPE_RAW
+    comparison.u.value.transform_list.count = 0
+    comparison.u.value.transform_list.transforms = None
+    comparison.u.value.u.raw = int(raw) & 0xFFFFFFFFFFFFFFFF
+    return comparison
+
+
+def make_bool_comparison(raw: bool,
+                         *, comparison_type: int = BOOL_COMPARISON_TYPE_EQUALS
+                         ) -> BoolComparison:
+    comparison = BoolComparison(comparison_type=comparison_type,
+                                source_type=VALUE_SOURCE_TYPE_RAW)
+    comparison.u.raw = 1 if raw else 0
+    return comparison
+
+
 HRESULT = ctypes.c_int32
 CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+QUEUE_STATE_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p,
+                                          ctypes.c_void_p)
 
 
 def _ensure_sizes() -> None:
@@ -362,6 +506,18 @@ def _ensure_sizes() -> None:
         VolumeMountConfig: 0x5F8,
         VolumeFsctlConfig: 0x620,
         BootConfig: 0xE0,
+        StringValueSource: 0x18,
+        StringComparison: 0x20,
+        IntegerValueSource: 0x20,
+        IntegerComparison: 0x38,
+        BoolComparison: 0x10,
+        ContextKeyUpdate: 0x28,
+        ContextKeyInfo: 0x20,
+        CollectionDescriptor: 0x20,
+        CollectionUpdateEntry: 0x18,
+        ObCreateHandleConfig: 0x240,
+        ObDuplicateHandleConfig: 0x550,
+        ThreadCreateConfig: 0x218,
         IoOperation: 0x30,
         VolumeInfo: 0x20,
         VolumeMountParameters: 0x58,
@@ -388,6 +544,7 @@ class WespApi:
             self._dll = ctypes.WinDLL(path)
         except OSError as exc:
             raise WespError(f"加载 espclient.dll 失败: {exc}") from exc
+        self._official_cache: dict[str, Any] = {}
         self._bind()
 
     def _fn(self, name: str) -> Any:
@@ -395,6 +552,39 @@ class WespApi:
         if fn is None:
             raise WespError(f"espclient.dll 缺少导出 {name}")
         return fn
+
+    def _official(self, name: str, argtypes: list[Any] | None = None,
+                  restype: Any = None) -> Any:
+        """Bind an official export lazily and cache its ctypes prototype."""
+        if name in self._official_cache:
+            return self._official_cache[name]
+        fn = self._fn(name)
+        if argtypes is not None:
+            fn.argtypes = argtypes
+        fn.restype = HRESULT if restype is None else restype
+        self._official_cache[name] = fn
+        return fn
+
+    def export_coverage(self) -> dict[str, Any]:
+        """Report which documented espclient.dll exports are available."""
+        present: list[str] = []
+        missing: list[str] = []
+        for name in REQUIRED_EXPORTS:
+            try:
+                getattr(self._dll, name)
+            except (AttributeError, OSError):
+                missing.append(name)
+            else:
+                present.append(name)
+        return {"required": len(REQUIRED_EXPORTS), "available": len(present),
+                "present": present, "missing": missing}
+
+    def has_export(self, name: str) -> bool:
+        try:
+            getattr(self._dll, name)
+            return True
+        except (AttributeError, OSError):
+            return False
 
     def _hresult(self, name: str, *args: Any) -> None:
         fn = self._fn(name)
@@ -506,6 +696,696 @@ class WespApi:
         fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(wintypes.BOOL)]
         self._hresult("EspIsVolumePropertySupported", client, prop, ctypes.byref(supported))
         return bool(supported.value)
+
+    # ------------------------------------------------------------------
+    # Client lifecycle and enumeration (wesp-clients)
+    # ------------------------------------------------------------------
+    def enumerate_connected_clients(self) -> list[str]:
+        return _enumerate_guid_array(self, "EspEnumerateConnectedClients")
+
+    def query_client_descriptor(self, client_id: uuid.UUID | str) -> dict[str, Any]:
+        guid = GUID.from_uuid(client_id)
+        pointer = ctypes.POINTER(ClientDescriptor)()
+        fn = self._official("EspQueryClientDescriptor",
+                            [ctypes.POINTER(GUID),
+                             ctypes.POINTER(ctypes.POINTER(ClientDescriptor))])
+        self._hresult("EspQueryClientDescriptor", ctypes.byref(guid),
+                      ctypes.byref(pointer))
+        if not pointer:
+            raise WespError("EspQueryClientDescriptor 返回空描述符")
+        try:
+            descriptor = pointer.contents
+            return {"id": str(descriptor.id), "name": descriptor.name or "",
+                    "altitude": descriptor.altitude or ""}
+        finally:
+            self.free_memory(pointer)
+
+    # ------------------------------------------------------------------
+    # Capabilities and property queries (wesp-event-capabilities,
+    # wesp-property-queries)
+    # ------------------------------------------------------------------
+    def capabilities_map(self, client: ctypes.c_void_p,
+                         event_types: Any) -> dict[int, dict[str, Any]]:
+        result: dict[int, dict[str, Any]] = {}
+        for event_type in event_types:
+            try:
+                mask = self.event_capabilities(client, int(event_type))
+            except WespError as exc:
+                result[int(event_type)] = {"mask": 0, "names": [],
+                                           "error": str(exc),
+                                           "hresult": exc.hresult}
+            else:
+                result[int(event_type)] = {"mask": mask,
+                                           "names": capability_names(mask)}
+        return result
+
+    def property_supported(self, kind: str, client: ctypes.c_void_p, prop: int) -> bool:
+        fn_name = _PROPERTY_SUPPORT_FUNCS.get(kind)
+        if fn_name is None:
+            raise WespError(f"未知的 WESP 属性对象类型: {kind}")
+        supported = wintypes.BOOL()
+        fn = self._official(fn_name, [ctypes.c_void_p, ctypes.c_uint32,
+                                      ctypes.POINTER(wintypes.BOOL)])
+        self._hresult(fn_name, client, int(prop), ctypes.byref(supported))
+        return bool(supported.value)
+
+    def query_properties(self, kind: str, event_object: ctypes.c_void_p | Any,
+                         prop_ids: list[int] | tuple[int, ...]) -> list[dict[str, Any]]:
+        """Query typed properties and copy values before freeing WESP memory."""
+        fn_name = _PROPERTY_QUERY_FUNCS.get(kind)
+        if fn_name is None:
+            raise WespError(f"未知的 WESP 属性对象类型: {kind}")
+        ids = [int(prop) for prop in prop_ids]
+        if not ids:
+            return []
+        id_array = (ctypes.c_uint32 * len(ids))(*ids)
+        pointer = ctypes.POINTER(Property)()
+        fn = self._official(fn_name, [ctypes.c_void_p, ctypes.c_uint32,
+                                      ctypes.POINTER(ctypes.c_uint32),
+                                      ctypes.POINTER(ctypes.POINTER(Property))])
+        handle = event_object.value if isinstance(event_object, ctypes.c_void_p) else event_object
+        self._hresult(fn_name, handle, len(ids), id_array, ctypes.byref(pointer))
+        if not pointer:
+            return []
+        try:
+            count = min(len(ids), 256)
+            rows = (Property * count).from_address(ctypes.addressof(pointer.contents))
+            return [decode_property(row) for row in rows]
+        finally:
+            self.free_memory(pointer)
+
+    # ------------------------------------------------------------------
+    # Rules (wesp-rule-management)
+    # ------------------------------------------------------------------
+    def get_rule_id(self, rule: Any) -> str:
+        guid = GUID()
+        fn = self._official("EspGetRuleId", [ctypes.c_void_p, ctypes.POINTER(GUID)])
+        self._hresult("EspGetRuleId", rule, ctypes.byref(guid))
+        return str(guid)
+
+    def remove_rules(self, client: ctypes.c_void_p, lifetime: int) -> None:
+        fn = self._official("EspRemoveRulesForClient",
+                            [ctypes.c_void_p, ctypes.c_uint32])
+        self._hresult("EspRemoveRulesForClient", client, int(lifetime))
+        del fn
+
+    def remove_all_rules(self, client: ctypes.c_void_p) -> None:
+        self._official("EspRemoveAllRulesForClient", [ctypes.c_void_p])
+        self._hresult("EspRemoveAllRulesForClient", client)
+
+    def enumerate_rule_ids(self, client: ctypes.c_void_p, lifetime: int) -> list[str]:
+        return _enumerate_guid_array(self, "EspEnumerateRuleIds", client, int(lifetime))
+
+    def enumerate_all_rules(self, client: ctypes.c_void_p) -> list[str]:
+        return _enumerate_guid_array(self, "EspEnumerateAllRulesForClient", client)
+
+    # ------------------------------------------------------------------
+    # Filters (wesp-filter-creation, wesp-common-utilities)
+    # ------------------------------------------------------------------
+    def _filter_handle(self, name: str, argtypes: list[Any], *args: Any) -> ctypes.c_void_p:
+        handle = ctypes.c_void_p()
+        fn = self._official(name, [*argtypes, ctypes.POINTER(ctypes.c_void_p)])
+        self._hresult(name, *args, ctypes.byref(handle))
+        if not handle.value:
+            raise WespError(f"{name} 返回空筛选器句柄")
+        return handle
+
+    def create_filter(self, comparison_type: int, comparison: Any) -> ctypes.c_void_p:
+        return self._filter_handle(
+            "EspCreateFilter", [ctypes.c_uint32, ctypes.c_void_p],
+            int(comparison_type), ctypes.addressof(comparison))
+
+    def _create_typed_filter(self, name: str, prop_id: int, comparison_type: int,
+                             comparison: Any) -> ctypes.c_void_p:
+        return self._filter_handle(
+            name, [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p],
+            int(prop_id), int(comparison_type), ctypes.addressof(comparison))
+
+    def create_thread_filter(self, prop_id: int, comparison_type: int,
+                             comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateThreadFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_process_filter(self, prop_id: int, comparison_type: int,
+                              comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateProcessFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_file_stream_filter(self, prop_id: int, comparison_type: int,
+                                  comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateFileStreamFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_file_filter(self, prop_id: int, comparison_type: int,
+                           comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateFileFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_file_object_filter(self, prop_id: int, comparison_type: int,
+                                  comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateFileObjectFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_volume_filter(self, prop_id: int, comparison_type: int,
+                             comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateVolumeFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_disk_filter(self, prop_id: int, comparison_type: int,
+                           comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateDiskFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_registry_key_filter(self, prop_id: int, comparison_type: int,
+                                   comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateRegistryKeyFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_registry_key_object_filter(self, prop_id: int, comparison_type: int,
+                                          comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateRegistryKeyObjectFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_desktop_filter(self, prop_id: int, comparison_type: int,
+                              comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateDesktopFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_ktm_transaction_filter(self, prop_id: int, comparison_type: int,
+                                      comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateKtmTransactionFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_pipe_filter(self, prop_id: int, comparison_type: int,
+                           comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreatePipeFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_mailslot_filter(self, prop_id: int, comparison_type: int,
+                               comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateMailslotFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_token_filter(self, prop_id: int, comparison_type: int,
+                            comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateTokenFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_client_filter(self, prop_id: int, comparison_type: int,
+                             comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateClientFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_event_filter(self, prop_id: int, comparison_type: int,
+                            comparison: Any) -> ctypes.c_void_p:
+        return self._create_typed_filter("EspCreateEventFilter", prop_id,
+                                         comparison_type, comparison)
+
+    def create_and_filter(self, left: Any, right: Any) -> ctypes.c_void_p:
+        return self._filter_handle("EspCreateAndFilter",
+                                   [ctypes.c_void_p, ctypes.c_void_p],
+                                   _handle_value(left), _handle_value(right))
+
+    def create_or_filter(self, left: Any, right: Any) -> ctypes.c_void_p:
+        return self._filter_handle("EspCreateOrFilter",
+                                   [ctypes.c_void_p, ctypes.c_void_p],
+                                   _handle_value(left), _handle_value(right))
+
+    def create_xor_filter(self, left: Any, right: Any) -> ctypes.c_void_p:
+        return self._filter_handle("EspCreateXorFilter",
+                                   [ctypes.c_void_p, ctypes.c_void_p],
+                                   _handle_value(left), _handle_value(right))
+
+    def create_not_filter(self, handle: Any) -> ctypes.c_void_p:
+        return self._filter_handle("EspCreateNotFilter", [ctypes.c_void_p],
+                                   _handle_value(handle))
+
+    def close_filter(self, handle: Any) -> None:
+        self._official("EspCloseFilter", [ctypes.c_void_p])
+        self._hresult("EspCloseFilter", handle)
+
+    def string_matches_pattern(self, text: str, pattern: str) -> bool:
+        left, keep_left = make_string_comparison(text)
+        right, keep_right = make_string_comparison(pattern)
+        matches = wintypes.BOOL()
+        fn = self._official(
+            "EspStringMatchesPattern",
+            [ctypes.POINTER(UnicodeString), ctypes.POINTER(UnicodeString),
+             ctypes.POINTER(wintypes.BOOL)])
+        self._hresult("EspStringMatchesPattern",
+                      ctypes.byref(left.u.value.u.raw),
+                      ctypes.byref(right.u.value.u.raw), ctypes.byref(matches))
+        assert keep_left is not None and keep_right is not None
+        return bool(matches.value)
+
+    # ------------------------------------------------------------------
+    # Collections (wesp-collection-management, wesp-collection-updates)
+    # ------------------------------------------------------------------
+    def create_collection(self, client: ctypes.c_void_p,
+                          descriptor: CollectionDescriptor) -> ctypes.c_void_p:
+        handle = ctypes.c_void_p()
+        fn = self._official("EspCreateCollection",
+                            [ctypes.c_void_p,
+                             ctypes.POINTER(CollectionDescriptor),
+                             ctypes.POINTER(ctypes.c_void_p)])
+        self._hresult("EspCreateCollection", client, ctypes.byref(descriptor),
+                      ctypes.byref(handle))
+        return handle
+
+    def open_collection(self, client: ctypes.c_void_p,
+                        collection_id: uuid.UUID | str) -> ctypes.c_void_p:
+        guid = GUID.from_uuid(collection_id)
+        handle = ctypes.c_void_p()
+        fn = self._official("EspOpenCollection",
+                            [ctypes.c_void_p, ctypes.POINTER(GUID),
+                             ctypes.POINTER(ctypes.c_void_p)])
+        self._hresult("EspOpenCollection", client, ctypes.byref(guid),
+                      ctypes.byref(handle))
+        return handle
+
+    def close_collection(self, collection: Any) -> None:
+        self._official("EspCloseCollection", [ctypes.c_void_p])
+        self._hresult("EspCloseCollection", collection)
+
+    def get_collection_id(self, collection: Any) -> str:
+        guid = GUID()
+        self._official("EspGetCollectionId", [ctypes.c_void_p, ctypes.POINTER(GUID)])
+        self._hresult("EspGetCollectionId", collection, ctypes.byref(guid))
+        return str(guid)
+
+    def get_collection_type(self, collection: Any) -> int:
+        kind = ctypes.c_uint32()
+        self._official("EspGetCollectionType",
+                       [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+        self._hresult("EspGetCollectionType", collection, ctypes.byref(kind))
+        return int(kind.value)
+
+    def enumerate_collection_ids(self, client: ctypes.c_void_p, lifetime: int) -> list[str]:
+        return _enumerate_guid_array(self, "EspEnumerateCollectionIds", client,
+                                     int(lifetime))
+
+    def update_collection(self, collection: Any, flags: int,
+                          entries: list[CollectionUpdateEntry] | None = None) -> None:
+        items = list(entries or [])
+        array = (CollectionUpdateEntry * len(items))(*items) if items else None
+        fn = self._official("EspUpdateCollection",
+                            [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                             ctypes.POINTER(CollectionUpdateEntry)])
+        self._hresult("EspUpdateCollection", collection, int(flags), len(items),
+                      array if array is not None else None)
+
+    def enumerate_collection_entries(self, collection: Any, collection_type: int = 0
+                                     ) -> list[Any]:
+        count = ctypes.c_uint32(0)
+        pointer = ctypes.POINTER(CollectionEntry)()
+        fn = self._official(
+            "EspEnumerateCollectionEntries",
+            [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+             ctypes.POINTER(ctypes.POINTER(CollectionEntry))])
+        self._hresult("EspEnumerateCollectionEntries", collection,
+                      ctypes.byref(count), ctypes.byref(pointer))
+        if not pointer or not count.value:
+            return []
+        try:
+            rows = (CollectionEntry * min(int(count.value), 65536)).from_address(
+                ctypes.addressof(pointer.contents))
+            return [decode_collection_entry(row, collection_type) for row in rows]
+        finally:
+            self.free_memory(pointer)
+
+    # ------------------------------------------------------------------
+    # Context keys (wesp-context-key-management)
+    # ------------------------------------------------------------------
+    def set_client_context_key(self, client: ctypes.c_void_p,
+                               update: ContextKeyUpdate) -> None:
+        self._official("EspSetClientContextKey",
+                       [ctypes.c_void_p, ctypes.POINTER(ContextKeyUpdate)])
+        self._hresult("EspSetClientContextKey", client, ctypes.byref(update))
+
+    def set_event_object_context_key(self, event_object: Any,
+                                     update: ContextKeyUpdate) -> None:
+        self._official("EspSetEventObjectContextKey",
+                       [ctypes.c_void_p, ctypes.POINTER(ContextKeyUpdate)])
+        self._hresult("EspSetEventObjectContextKey", event_object,
+                      ctypes.byref(update))
+
+    def enumerate_client_context_keys(self, client: ctypes.c_void_p) -> list[dict[str, Any]]:
+        return self._enumerate_context_keys("EspEnumerateAllClientContextKeys", client)
+
+    def enumerate_event_object_context_keys(self, event_object: Any) -> list[dict[str, Any]]:
+        return self._enumerate_context_keys("EspEnumerateAllEventObjectContextKeys",
+                                            event_object)
+
+    def _enumerate_context_keys(self, name: str, handle: Any) -> list[dict[str, Any]]:
+        count = ctypes.c_uint32(0)
+        pointer = ctypes.POINTER(ContextKeyInfo)()
+        self._official(name, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+                              ctypes.POINTER(ctypes.POINTER(ContextKeyInfo))])
+        self._hresult(name, handle, ctypes.byref(count), ctypes.byref(pointer))
+        if not pointer or not count.value:
+            return []
+        try:
+            rows = (ContextKeyInfo * min(int(count.value), 4096)).from_address(
+                ctypes.addressof(pointer.contents))
+            return [decode_context_key(row) for row in rows]
+        finally:
+            self.free_memory(pointer)
+
+    # ------------------------------------------------------------------
+    # Event object references (wesp-event-object-references)
+    # ------------------------------------------------------------------
+    def _object_ref(self, name: str, argtypes: list[Any], *args: Any) -> ctypes.c_void_p:
+        handle = ctypes.c_void_p()
+        self._official(name, [*argtypes, ctypes.POINTER(ctypes.c_void_p)])
+        self._hresult(name, *args, ctypes.byref(handle))
+        return handle
+
+    def create_event_object_reference(self, event_object: Any) -> ctypes.c_void_p:
+        return self._object_ref("EspCreateEventObjectReference",
+                                [ctypes.c_void_p], event_object)
+
+    def create_event_object_reference_by_id(self, client: ctypes.c_void_p,
+                                            object_id: int) -> ctypes.c_void_p:
+        return self._object_ref("EspCreateEventObjectReferenceById",
+                                [ctypes.c_void_p, ctypes.c_uint64], client, object_id)
+
+    def duplicate_event_object_reference(self, ref: Any) -> ctypes.c_void_p:
+        return self._object_ref("EspDuplicateEventObjectReference",
+                                [ctypes.c_void_p], ref)
+
+    def close_event_object_reference(self, ref: Any) -> None:
+        self._official("EspCloseEventObjectReference", [ctypes.c_void_p])
+        self._hresult("EspCloseEventObjectReference", ref)
+
+    def get_event_object_id(self, event_object: Any) -> int:
+        object_id = ctypes.c_uint64()
+        self._official("EspGetEventObjectId",
+                       [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)])
+        self._hresult("EspGetEventObjectId", event_object, ctypes.byref(object_id))
+        return int(object_id.value)
+
+    def get_event_object_type(self, event_object: Any) -> int:
+        kind = ctypes.c_uint32()
+        self._official("EspGetEventObjectType",
+                       [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+        self._hresult("EspGetEventObjectType", event_object, ctypes.byref(kind))
+        return int(kind.value)
+
+    def get_event_object_from_reference(self, ref: Any) -> ctypes.c_void_p:
+        event_object = ctypes.c_void_p()
+        self._official("EspGetEventObjectFromReference",
+                       [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])
+        self._hresult("EspGetEventObjectFromReference", ref,
+                      ctypes.byref(event_object))
+        return event_object
+
+    def create_process_reference(self, client: ctypes.c_void_p,
+                                 pid: int) -> ctypes.c_void_p:
+        return self._object_ref("EspCreateProcessReference",
+                                [ctypes.c_void_p, ctypes.c_uint32], client, int(pid))
+
+    def create_thread_reference(self, client: ctypes.c_void_p,
+                                tid: int) -> ctypes.c_void_p:
+        return self._object_ref("EspCreateThreadReference",
+                                [ctypes.c_void_p, ctypes.c_uint32], client, int(tid))
+
+    def create_registry_key_reference(self, client: ctypes.c_void_p,
+                                      path: str) -> ctypes.c_void_p:
+        esp_path, keep = make_esp_path(path)
+        try:
+            return self._object_ref(
+                "EspCreateRegistryKeyReference",
+                [ctypes.c_void_p, ctypes.POINTER(EventPath)], client,
+                ctypes.byref(esp_path))
+        finally:
+            del keep
+
+    def create_pipe_reference(self, client: ctypes.c_void_p,
+                              path: str) -> ctypes.c_void_p:
+        esp_path, keep = make_esp_path(path)
+        try:
+            return self._object_ref(
+                "EspCreatePipeReference",
+                [ctypes.c_void_p, ctypes.POINTER(EventPath)], client,
+                ctypes.byref(esp_path))
+        finally:
+            del keep
+
+    def create_mailslot_reference(self, client: ctypes.c_void_p,
+                                  path: str) -> ctypes.c_void_p:
+        esp_path, keep = make_esp_path(path)
+        try:
+            return self._object_ref(
+                "EspCreateMailslotReference",
+                [ctypes.c_void_p, ctypes.POINTER(EventPath)], client,
+                ctypes.byref(esp_path))
+        finally:
+            del keep
+
+    # ------------------------------------------------------------------
+    # Event queue lifecycle (wesp-event-queue-management/-delivery)
+    # ------------------------------------------------------------------
+    def open_event_queue(self, client: ctypes.c_void_p,
+                         queue_id: uuid.UUID | str) -> ctypes.c_void_p:
+        guid = GUID.from_uuid(queue_id)
+        handle = ctypes.c_void_p()
+        self._official("EspOpenEventQueue",
+                       [ctypes.c_void_p, ctypes.POINTER(GUID),
+                        ctypes.POINTER(ctypes.c_void_p)])
+        self._hresult("EspOpenEventQueue", client, ctypes.byref(guid),
+                      ctypes.byref(handle))
+        return handle
+
+    def get_event_queue_id(self, queue: Any) -> str:
+        guid = GUID()
+        self._official("EspGetEventQueueId",
+                       [ctypes.c_void_p, ctypes.POINTER(GUID)])
+        self._hresult("EspGetEventQueueId", queue, ctypes.byref(guid))
+        return str(guid)
+
+    def clear_event_queue(self, queue: Any) -> None:
+        self._official("EspClearEventQueue", [ctypes.c_void_p])
+        self._hresult("EspClearEventQueue", queue)
+
+    def enumerate_event_queue_ids(self, client: ctypes.c_void_p,
+                                  lifetime: int) -> list[str]:
+        return _enumerate_guid_array(self, "EspEnumerateEventQueueIds", client,
+                                     int(lifetime))
+
+    def connect_queue_iocp(self, queue: Any, max_worker_threads: int = 1) -> int:
+        handle = wintypes.HANDLE()
+        self._official("EspConnectEventQueueWithIocp",
+                       [ctypes.c_void_p, ctypes.c_uint32,
+                        ctypes.POINTER(wintypes.HANDLE)])
+        self._hresult("EspConnectEventQueueWithIocp", queue,
+                      max(1, int(max_worker_threads)), ctypes.byref(handle))
+        return int(handle.value or 0)
+
+    def set_queue_state_callback(self, queue: Any, callback: Any, context: Any = None,
+                                 memory_threshold_percent: int = 80,
+                                 recovery_threshold_percent: int = 50) -> None:
+        self._official("EspSetEventQueueStateChangeCallback",
+                       [ctypes.c_void_p, QUEUE_STATE_CALLBACK, ctypes.c_void_p,
+                        ctypes.c_uint8, ctypes.c_uint8])
+        self._hresult("EspSetEventQueueStateChangeCallback", queue, callback,
+                      context, int(memory_threshold_percent),
+                      int(recovery_threshold_percent))
+
+    def remove_queue_state_callback(self, queue: Any) -> None:
+        self._official("EspRemoveEventQueueStateChangeCallback",
+                       [ctypes.c_void_p])
+        self._hresult("EspRemoveEventQueueStateChangeCallback", queue)
+
+
+_PROPERTY_SUPPORT_FUNCS = {
+    "client": "EspIsClientPropertySupported",
+    "desktop": "EspIsDesktopPropertySupported",
+    "disk": "EspIsDiskPropertySupported",
+    "event": "EspIsEventPropertySupported",
+    "file_object": "EspIsFileObjectPropertySupported",
+    "file": "EspIsFilePropertySupported",
+    "file_stream": "EspIsFileStreamPropertySupported",
+    "ktm_transaction": "EspIsKtmTransactionPropertySupported",
+    "mailslot": "EspIsMailslotPropertySupported",
+    "pipe": "EspIsPipePropertySupported",
+    "process": "EspIsProcessPropertySupported",
+    "registry_key_object": "EspIsRegistryKeyObjectPropertySupported",
+    "registry_key": "EspIsRegistryKeyPropertySupported",
+    "thread": "EspIsThreadPropertySupported",
+    "token": "EspIsTokenPropertySupported",
+    "volume": "EspIsVolumePropertySupported",
+}
+
+_PROPERTY_QUERY_FUNCS = {
+    "client": "EspQueryClientProperties",
+    "desktop": "EspQueryDesktopProperties",
+    "disk": "EspQueryDiskProperties",
+    "file_object": "EspQueryFileObjectProperties",
+    "file": "EspQueryFileProperties",
+    "file_stream": "EspQueryFileStreamProperties",
+    "ktm_transaction": "EspQueryKtmTransactionProperties",
+    "mailslot": "EspQueryMailslotProperties",
+    "pipe": "EspQueryPipeProperties",
+    "process": "EspQueryProcessProperties",
+    "registry_key_object": "EspQueryRegistryKeyObjectProperties",
+    "registry_key": "EspQueryRegistryKeyProperties",
+    "thread": "EspQueryThreadProperties",
+    "token": "EspQueryTokenProperties",
+    "volume": "EspQueryVolumeProperties",
+}
+
+
+def _handle_value(value: Any) -> Any:
+    return value.value if isinstance(value, ctypes.c_void_p) else value
+
+
+def _enumerate_guid_array(api: WespApi, name: str, *args: Any) -> list[str]:
+    count = ctypes.c_uint32(0)
+    pointer = ctypes.POINTER(GUID)()
+    fn = api._official(name, [*([ctypes.c_void_p] * len(args)),
+                              ctypes.POINTER(ctypes.c_uint32),
+                              ctypes.POINTER(ctypes.POINTER(GUID))])
+    api._hresult(name, *args, ctypes.byref(count), ctypes.byref(pointer))
+    if not pointer or not count.value:
+        return []
+    try:
+        return [str(pointer[index]) for index in range(min(int(count.value), 65536))]
+    finally:
+        del fn
+        api.free_memory(pointer)
+
+
+def make_esp_path(path: str, path_format: int = PATH_FORMAT_DOS
+                  ) -> tuple[EventPath, tuple[Any, ...]]:
+    encoded = path.encode("utf-16-le") if path else b""
+    buffer = ctypes.create_string_buffer(encoded) if encoded else None
+    text = UnicodeString(len(encoded), ctypes.addressof(buffer) if buffer else None)
+    return EventPath(format=path_format, text=text), tuple(
+        item for item in (buffer,) if item is not None)
+
+
+def decode_property(prop: Property) -> dict[str, Any]:
+    """Decode an ESP_PROPERTY without retaining pointers into WESP memory."""
+    row: dict[str, Any] = {"id": int(prop.id), "type": int(prop.type),
+                           "type_name": VARIANT_TYPE_NAMES.get(int(prop.type), "unknown")}
+    kind = int(prop.type)
+    value = int(prop.value)
+    try:
+        if kind == VARIANT_TYPE_ERROR:
+            row["error"] = value & 0xFFFFFFFF
+        elif kind == VARIANT_TYPE_UNICODE_STRING:
+            row["value"] = _read_unicode_string(value)
+        elif kind == VARIANT_TYPE_BUFFER:
+            if value:
+                buffer = Buffer.from_address(value)
+                size = min(int(buffer.size), 65536)
+                row["value"] = ctypes.string_at(buffer.data, size) if buffer.data else b""
+            else:
+                row["value"] = b""
+        elif kind == VARIANT_TYPE_GUID:
+            row["value"] = str(GUID.from_address(value)) if value else None
+        elif kind == VARIANT_TYPE_FILE_ID_128:
+            row["value"] = ctypes.string_at(value, 16).hex() if value else ""
+        elif kind == VARIANT_TYPE_STRING_LIST:
+            row["value"] = _read_string_list(value)
+        elif kind == VARIANT_TYPE_MEMORY_ADDRESS_BASIC:
+            if value:
+                base, size = struct_unpack_u64(value, 0), struct_unpack_u64(value, 8)
+                row["value"] = {"base": base, "size": size}
+            else:
+                row["value"] = None
+        elif kind in (VARIANT_TYPE_BOOL, VARIANT_TYPE_UINT8, VARIANT_TYPE_UINT16,
+                      VARIANT_TYPE_UINT32, VARIANT_TYPE_UINT64, VARIANT_TYPE_INT32,
+                      VARIANT_TYPE_NTSTATUS, VARIANT_TYPE_FILETIME,
+                      VARIANT_TYPE_SIGNING_LEVEL, VARIANT_TYPE_USN,
+                      VARIANT_TYPE_IMPERSONATION_LEVEL, VARIANT_TYPE_TOKEN_TYPE,
+                      VARIANT_TYPE_TOKEN_ELEVATION_TYPE,
+                      VARIANT_TYPE_TRANSACTION_OUTCOME, VARIANT_TYPE_TRANSACTION_STATE,
+                      VARIANT_TYPE_STORAGE_BUS_TYPE, VARIANT_TYPE_DEVICE_TYPE,
+                      VARIANT_TYPE_SUBSYSTEM_INFORMATION_TYPE,
+                      VARIANT_TYPE_FO_TARGET_OBJECT_TYPE):
+            row["value"] = value
+        elif kind == VARIANT_TYPE_SID:
+            row["value"] = _sid_to_string(value) if value else None
+        else:
+            row["value"] = value
+    except (ValueError, OSError, ctypes.ArgumentError):
+        row["decode_error"] = "property_value_unreadable"
+    return row
+
+
+def struct_unpack_u64(address: int, offset: int) -> int:
+    import struct
+    return struct.unpack_from("<Q", ctypes.string_at(address + offset, 8))[0]
+
+
+def _read_string_list(address: int) -> list[str]:
+    import struct
+    if not address:
+        return []
+    count = struct.unpack("<I", ctypes.string_at(address, 4))[0]
+    if count > 4096:
+        return []
+    pointer = struct.unpack("<Q", ctypes.string_at(address + 8, 8))[0]
+    if not pointer:
+        return []
+    out: list[str] = []
+    for index in range(count):
+        text = _read_unicode_string(pointer + index * ctypes.sizeof(UnicodeString))
+        if text:
+            out.append(text)
+    return out
+
+
+def _sid_to_string(address: int) -> str:
+    import ctypes as _ct
+    advapi32 = _ct.WinDLL("advapi32", use_last_error=True)
+    convert = advapi32.ConvertSidToStringSidW
+    convert.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_wchar_p)]
+    convert.restype = wintypes.BOOL
+    out = _ct.c_wchar_p()
+    if not convert(address, _ct.byref(out)) or not out.value:
+        return ""
+    try:
+        return str(out.value)
+    finally:
+        kernel32 = _ct.WinDLL("kernel32", use_last_error=True)
+        local_free = kernel32.LocalFree
+        local_free.argtypes = [_ct.c_void_p]
+        local_free(out)
+
+
+def decode_context_key(info: ContextKeyInfo) -> dict[str, Any]:
+    row: dict[str, Any] = {"key": int(info.context_key), "lifetime": int(info.lifetime),
+                           "value_type": int(info.value_type)}
+    try:
+        if info.value_type == CONTEXT_KEY_VALUE_TYPE_INTEGER:
+            row["value"] = int(info.value.integer)
+        elif info.value_type == CONTEXT_KEY_VALUE_TYPE_STRING:
+            row["value"] = _counted_string(info.value.string)
+        elif info.value_type == CONTEXT_KEY_VALUE_TYPE_BINARY:
+            binary = info.value.binary
+            size = min(int(binary.size), 65536)
+            row["value"] = ctypes.string_at(binary.data, size) if binary.data else b""
+        else:
+            row["value"] = None
+    except (ValueError, OSError):
+        row["decode_error"] = "context_key_unreadable"
+    return row
+
+
+def decode_collection_entry(entry: CollectionEntry, collection_type: int = 0) -> Any:
+    try:
+        if collection_type == COLLECTION_TYPE_INTEGER:
+            return int(entry.integer)
+        if collection_type == COLLECTION_TYPE_STRING:
+            return _counted_string(entry.string)
+        if collection_type == COLLECTION_TYPE_BINARY:
+            size = min(int(entry.binary.size), 65536)
+            return ctypes.string_at(entry.binary.data, size) if entry.binary.data else b""
+    except (ValueError, OSError):
+        return None
+    return int(entry.integer)
 
 
 def capture_properties(config: ObjectPropertyConfig, ids: tuple[int, ...]) -> ctypes.Array:
@@ -649,15 +1529,45 @@ def _parse_schema_event(data: NotificationDataV1, fields: tuple[str, ...]) -> di
             return event
         if event_type in range(1, 4):
             thread = ThreadInfo.from_address(params)
-            event["thread_id"] = _query_uint32(thread.object_info.query, 1)
+            tquery = thread.object_info.query
+            event["thread_id"] = _query_uint32(tquery, 1)
+            image = _query_string(tquery, (11, 10, 8, 7))
             if thread.owning_process_info:
                 owner = ProcessInfo.from_address(thread.owning_process_info)
                 event["pid"] = _query_uint32(owner.object_info.query, PROCESS_ID)
+                if not image:
+                    image = _query_string(owner.object_info.query,
+                                          (PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH))
+            if event_type == 1:
+                flags = ctypes.c_uint32.from_address(params + 40).value
+                event["flags"] = flags
+                event["remote"] = bool(flags & 0x00000001)
+            elif image:
+                event["image"] = image
+            if image and event_type == 1:
+                # Keep owner process image when thread query has no mapped start-address path.
+                if thread.owning_process_info:
+                    owner_image = _query_string(owner.object_info.query,
+                                                (PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH))
+                    if owner_image:
+                        event["image"] = owner_image
+                event.setdefault("image", image)
             return event
         if event_type in FILE_SYSTEM_PATH_EVENTS:
             path = _file_object_path(params)
             if path:
                 event["path"] = path
+            try:
+                io = IoOperation.from_address(params)
+                if io.process:
+                    process = ProcessInfo.from_address(io.process)
+                    pquery = process.object_info.query
+                    event["pid"] = _query_uint32(pquery, PROCESS_ID)
+                    pimage = _query_string(pquery, (PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH))
+                    if pimage:
+                        event["image"] = pimage
+            except (ValueError, OSError):
+                pass
             return _apply_path_status(event)
         if event_type == VOLUME_DISMOUNT:
             event.update(_volume_fields(VolumeInfo.from_address(params), fields))
@@ -693,7 +1603,7 @@ def _parse_schema_event(data: NotificationDataV1, fields: tuple[str, ...]) -> di
 def decode_event(notification: int, queue_id: GUID,
                  published: dict[bytes, PublishedRule]) -> dict[str, Any] | None:
     data = _notification_data(notification, queue_id)
-    if data is None or data.rule_action != RULE_ACTION_NOTIFY:
+    if data is None or int(data.rule_action) not in (RULE_ACTION_NOTIFY, RULE_ACTION_BLOCK):
         return None
     event_type = int(data.event_type)
     name = EVENT_TYPES.get(event_type)
@@ -720,6 +1630,9 @@ def decode_event(notification: int, queue_id: GUID,
         if event.get("field_status") == "path_missing":
             event["field_status"] = ("fields_observed" if any(field in event for field in fields)
                                      else "fields_missing")
+    if int(data.rule_action) == RULE_ACTION_BLOCK:
+        event["blocked"] = True
+        event["rule_action"] = "block"
     event["event_type"] = event_type
     return event
 
@@ -789,7 +1702,47 @@ def _parse_extra_event(data: NotificationDataV1) -> dict[str, Any] | None:
                 7010: "reg_query_value", 7011: "reg_save_key",
                 7012: "reg_load_key", 7013: "reg_enum_key", 7014: "reg_enum_value",
             }[event_type]
-            return {"event": name, "path": path, "pid": 0, "source": "wesp"}
+            event: dict[str, Any] = {"event": name, "path": path, "pid": 0, "source": "wesp"}
+            if event_type in (REG_SET_VALUE_KEY, REG_DELETE_VALUE_KEY):
+                # ESP_REGISTRY_KEY_OBJECT_INFO is 0x28 bytes, followed by ValueName.
+                try:
+                    value_name = _counted_string(UnicodeString.from_address(params + 40))
+                    if value_name and len(value_name) <= 512 and all(
+                            ch.isprintable() for ch in value_name):
+                        event["value_name"] = value_name
+                except (OSError, ValueError):
+                    pass
+            return event
+
+        if event_type in (8000, 8001):
+            name = "ob_create_handle" if event_type == 8000 else "ob_duplicate_handle"
+            target_type = ctypes.c_uint32.from_address(params).value
+            event = {"event": name, "source": "wesp", "pid": 0,
+                     "target_type": target_type, "target_pid": 0, "target_image": ""}
+            if target_type == 2:  # ESP_EVENT_OBJECT_TYPE_PROCESS
+                # ESP_PROCESS_INFO @ params+8: object ptr + PropertyQuery @ ProcessInfo+8.
+                target_query = PropertyQuery.from_address(params + 8 + 8)
+                event["target_pid"] = _query_uint32(target_query, PROCESS_ID)
+                event["target_image"] = _query_string(
+                    target_query, (PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH))
+            if event_type == 8000:
+                event["kernel_handle"] = bool(ctypes.c_uint32.from_address(params + 56).value)
+                event["desired_access"] = ctypes.c_uint32.from_address(params + 60).value
+                event["original_desired_access"] = ctypes.c_uint32.from_address(params + 64).value
+            else:
+                source_query = PropertyQuery.from_address(params + 56 + 8)
+                dest_query = PropertyQuery.from_address(params + 104 + 8)
+                event["source_process_pid"] = _query_uint32(source_query, PROCESS_ID)
+                event["source_image"] = _query_string(
+                    source_query, (PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH))
+                event["destination_pid"] = _query_uint32(dest_query, PROCESS_ID)
+                event["destination_image"] = _query_string(
+                    dest_query, (PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH))
+                event["pid"] = event["source_process_pid"]
+                event["kernel_handle"] = bool(ctypes.c_uint32.from_address(params + 152).value)
+                event["desired_access"] = ctypes.c_uint32.from_address(params + 156).value
+                event["original_desired_access"] = ctypes.c_uint32.from_address(params + 160).value
+            return event
     except (ValueError, OSError):
         return None
     return None

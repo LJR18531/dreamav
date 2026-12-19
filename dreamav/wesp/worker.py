@@ -16,19 +16,28 @@ from queue import Empty, Full, Queue
 from typing import Any
 
 from ..config import PROJECT_ROOT
+from .defense import NATIVE_BLOCK_RULES, evaluate_event, native_block_rules_for
 from .api import (
-    BOOT_CAPTURE_FIELDS, BOOT_LOAD_DRIVER, CALLBACK, EVENT_CAPABILITY_MONITOR, EVENT_TYPES,
-    FILE_SYSTEM_PATH_EVENTS, NOTIFICATION_VERSION, VOLUME_EVENTS, VOLUME_PATH_FIELDS,
+    BOOT_CAPTURE_FIELDS, BOOT_LOAD_DRIVER, CALLBACK, COMPARISON_TYPE_STRING,
+    EVENT_CAPABILITY_BLOCK, EVENT_CAPABILITY_MONITOR, EVENT_TYPES,
+    FILE_SYSTEM_PATH_EVENTS, NOTIFICATION_VERSION, VOLUME_EVENTS,
+    VOLUME_PATH_FIELDS,
     EventQueueDescriptor, FO_CLEANUP, FO_CREATE, FO_OPEN, FO_READ, FO_WRITE, GUID,
-    PROCESS_COMMAND_LINE, PROCESS_CREATE, PROCESS_ID, PROCESS_IMAGE_NT_PATH, PROCESS_LOAD_IMAGE,
-    PROCESS_TERMINATE, ProcessConfig, ProcessCreateConfig, ProcessLoadImageConfig, PublishedRule,
+    PROCESS_COMMAND_LINE, PROCESS_CREATE, PROCESS_ID,
+    PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH, PROCESS_LOAD_IMAGE, PROCESS_TERMINATE,
+    ProcessConfig, ProcessCreateConfig, ProcessLoadImageConfig, PublishedRule,
     REG_CREATE_KEY, REG_DELETE_VALUE_KEY, REG_SET_VALUE_KEY,
-    RULE_ACTION_NOTIFY, RULE_LIFETIME_CLIENT_SESSION, RULE_UPDATE_ADD, RULE_UPDATE_REMOVE,
-    RuleDescriptor, RuleUpdate, WespApi, WespError, capture_properties,
-    decode_event, monitored_event_config,
+    RULE_ACTION_BLOCK, RULE_ACTION_NOTIFY, RULE_LIFETIME_CLIENT_SESSION, RULE_UPDATE_ADD,
+    RULE_UPDATE_REMOVE, RuleDescriptor, RuleUpdate, WespApi, WespError,
+    capture_properties, decode_event, monitored_event_config,
+    make_pattern_comparison, ThreadCreateConfig, ObCreateHandleConfig, ObDuplicateHandleConfig,
 )
 
+THREAD_CREATE = 1
+OB_CREATE_HANDLE = 8000
+OB_DUPLICATE_HANDLE = 8001
 _FILE_TYPES = (FO_CREATE, FO_OPEN, FO_READ, FO_WRITE, FO_CLEANUP)
+_HIGH_VOLUME_DROP_EVENTS = (2, 3)  # thread_start / thread_terminate: telemetry only, no alert rule
 _FILE_LEVELS = {
     "fast": {FO_CREATE},
     "balanced": {FO_CREATE, FO_WRITE},
@@ -81,9 +90,15 @@ def _interesting_file(path: str) -> bool:
 
 
 def _interesting_registry(path: str) -> bool:
-    return any(token in path.lower() for token in (
+    lower = (path or "").replace("/", "\\").lower()
+    return any(token in lower for token in (
         "\\currentversion\\run", "\\runonce", "\\winlogon", "image file execution options",
         "appinit_dlls", "\\policies\\explorer\\run", "\\currentversion\\policies\\run",
+        "\\currentversion\\windows\\load", "\\currentversion\\windows\\run",
+        "\\userinitmprlogonscript", "\\windows defender", "\\policies\\microsoft\\windows defender",
+        "\\policies\\system\\enablelua", "\\policies\\system\\consentpromptbehavioradmin",
+        "\\lsa\\", "\\security providers\\", "\\sharedaccess\\parameters\\firewallpolicy",
+        "\\windowsfirewall\\",
     ))
 
 
@@ -95,7 +110,8 @@ class ProcessCreateMonitor:
     def __init__(self, client_id: str, name: str, altitude: str,
                  duration: float = 0.0, dedupe_seconds: float = 2.0,
                  file_events: bool = False, scan_strength: str = "deep",
-                 all_events: bool = True) -> None:
+                 all_events: bool = True, defense_rules: bool = True,
+                 active_block: bool = False) -> None:
         self.client_id = str(uuid.UUID(client_id))
         self.name = name
         self.altitude = altitude
@@ -103,6 +119,8 @@ class ProcessCreateMonitor:
         self.dedupe_seconds = max(0.0, dedupe_seconds)
         self.file_types = _FILE_LEVELS[scan_strength] if file_events else set()
         self.all_events = all_events
+        self.defense_rules = bool(defense_rules)
+        self.active_block = bool(active_block)
         self.api: WespApi | None = None
         self.client = ctypes.c_void_p()
         self.queue = ctypes.c_void_p()
@@ -120,6 +138,12 @@ class ProcessCreateMonitor:
         self._rules: list[tuple[ctypes.c_void_p, tuple]] = []
         self._unconfirmed_rule_refs: list[tuple] = []
         self._published: dict[bytes, PublishedRule] = {}
+        self._block_rules: list[tuple[ctypes.c_void_p, tuple]] = []
+        self._block_published: dict[bytes, tuple] = {}
+        self._block_filters: list[ctypes.c_void_p] = []
+        self._queue_state = "none"
+        self._queue_state_callback_ref = None
+        self._capabilities: dict[int, int] = {}
         self._subscriptions: dict[int, dict] = {}
         self._counts: dict[int, Counter] = {}
         self._field_counts: dict[int, dict[str, Counter]] = {}
@@ -141,7 +165,7 @@ class ProcessCreateMonitor:
         event = None
         try:
             if not self.stop.is_set():
-                event = decode_event(notification, self.queue_id, self._published)
+                event = decode_event(notification, self.queue_id, self._all_published())
                 if event is None:
                     self._decode_errors += 1
                 else:
@@ -194,14 +218,22 @@ class ProcessCreateMonitor:
                     event[field + "_raw"] = raw
                 except FilterError:
                     pass
+        matches = evaluate_event(event) if self.defense_rules else []
         if event_type in _FILE_TYPES:
             ok, reason = _file_event_policy(event.get("path", ""))
-            if not ok:
+            if not ok and not matches:
                 return
-            event.update(risk_reason=reason, risk_score=0.7 if "伪装" in reason else 0.55)
-        elif 7000 <= event_type <= 7014 and not _interesting_registry(event.get("path", "")):
+            if ok:
+                event.update(risk_reason=reason, risk_score=0.7 if "伪装" in reason else 0.55)
+        elif 7000 <= event_type <= 7014 and not _interesting_registry(event.get("path", "")) and not matches:
             return
-        elif event_type in (PROCESS_LOAD_IMAGE, PROCESS_TERMINATE) and not _interesting_file(event.get("image", "")):
+        elif event_type in (PROCESS_LOAD_IMAGE, PROCESS_TERMINATE) and not _interesting_file(event.get("image", "")) and not matches:
+            return
+        elif event_type in (THREAD_CREATE, *range(3000, 3010), 5000, 6000, OB_CREATE_HANDLE, OB_DUPLICATE_HANDLE):
+            # 高频对象/文件系统/线程事件仅在命中主动防御规则时上报，避免日志与 IPC 噪声。
+            if not matches:
+                return
+        elif event_type in _HIGH_VOLUME_DROP_EVENTS:
             return
         if self.dedupe_seconds and event_type != PROCESS_CREATE:
             key = (event_type, event.get("pid"), event.get("image"), event.get("path"),
@@ -237,10 +269,34 @@ class ProcessCreateMonitor:
             config = ProcessLoadImageConfig()
             return config, (capture_properties(config.process.process, (PROCESS_ID,)),
                             capture_properties(config.image_file.file, (2, 8)))
+        if event_type == THREAD_CREATE:
+            config = ThreadCreateConfig()
+            refs = (capture_properties(config.thread.owner.process, (PROCESS_ID, PROCESS_IMAGE_DOS_PATH,
+                                                                   PROCESS_IMAGE_NT_PATH)),
+                    capture_properties(config.thread.thread, (1, 6, 8, 11)))
+            return config, refs
+        if event_type == OB_CREATE_HANDLE:
+            config = ObCreateHandleConfig()
+            config.target_object_type = 2  # ESP_EVENT_OBJECT_TYPE_PROCESS
+            refs = (capture_properties(config.target.process.process,
+                                       (PROCESS_ID, PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH)),)
+            return config, refs
+        if event_type == OB_DUPLICATE_HANDLE:
+            config = ObDuplicateHandleConfig()
+            config.target_object_type = 2
+            refs = (capture_properties(config.target.process.process,
+                                       (PROCESS_ID, PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH)),
+                    capture_properties(config.target_process.process,
+                                       (PROCESS_ID, PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH)))
+            return config, refs
 
         slots = ()
-        if event_type in _FILE_TYPES or event_type in FILE_SYSTEM_PATH_EVENTS:
+        if event_type in _FILE_TYPES:
             slots = ((960, (2, 8)),)
+        elif event_type in FILE_SYSTEM_PATH_EVENTS:
+            # ESP_IO_OPERATION_CONFIG: file_object @0x3a0 (include at +0x20, count at +0x30,
+            # pointer at +0x38) and process @0x218 (include at +0x20 = 568).
+            slots = ((960, (2, 8)), (568, (6, 20, 21)))
         elif event_type == REG_CREATE_KEY:
             slots = ((32, (2, 1)),)
         elif event_type in (REG_SET_VALUE_KEY, REG_DELETE_VALUE_KEY):
@@ -338,13 +394,92 @@ class ProcessCreateMonitor:
             return True
         return False
 
+    def _all_published(self) -> dict[bytes, PublishedRule]:
+        if not self._block_published:
+            return self._published
+        return {**self._published, **self._block_published}
+
+    def _on_queue_state(self, new_state: int, _context: int, _reserved: int) -> None:
+        try:
+            from .constants import QUEUE_STATE_NAMES
+            name = QUEUE_STATE_NAMES.get(int(new_state), str(int(new_state)))
+        except Exception:  # noqa: BLE001
+            name = str(int(new_state))
+        self._queue_state = name
+        _emit({"type": "queue_state", "state": name})
+
+    def _publish_native_blocks(self) -> None:
+        """Publish opt-in WESP BLOCK rules for events reporting the BLOCK capability."""
+        if not self.active_block:
+            return
+        assert self.api is not None
+        for spec in NATIVE_BLOCK_RULES:
+            if self.stop.is_set():
+                return
+            caps = self._capabilities.get(spec.event_type)
+            if caps is None:
+                try:
+                    caps = int(self.api.event_capabilities(self.client, spec.event_type))
+                except WespError as exc:
+                    _emit({"type": "block_rule", "id": spec.id, "state": "failed",
+                           "error": str(exc), "hresult": exc.hresult})
+                    continue
+                self._capabilities[spec.event_type] = caps
+            if not caps & EVENT_CAPABILITY_BLOCK:
+                _emit({"type": "block_rule", "id": spec.id, "state": "unsupported",
+                       "reason": "当前事件不具备 BLOCK 能力"})
+                continue
+            filter_handle = None
+            try:
+                comparison, _cmp_refs = make_pattern_comparison(
+                    spec.pattern, case_sensitive=spec.case_sensitive)
+                filter_handle = self.api.create_process_filter(
+                    spec.property_id, COMPARISON_TYPE_STRING, comparison)
+                config = ProcessCreateConfig()
+                refs = (capture_properties(config.process.process,
+                                           (PROCESS_ID, PROCESS_IMAGE_NT_PATH, PROCESS_COMMAND_LINE)),
+                        comparison, _cmp_refs)
+                rule_id = GUID.from_uuid(uuid.uuid4())
+                desc = RuleDescriptor(id=rule_id, order_group=spec.order_group,
+                                      lifetime=RULE_LIFETIME_CLIENT_SESSION,
+                                      event_type=spec.event_type,
+                                      event_config=ctypes.addressof(config),
+                                      action=RULE_ACTION_BLOCK)
+                desc.set_event_filter(filter_handle)
+                desc.set_block(self.queue, spec.reason)
+                rule = ctypes.c_void_p()
+                self.api._hresult("EspCreateRule", ctypes.byref(desc), ctypes.byref(rule))
+                if not rule:
+                    raise WespError("EspCreateRule 返回空 BLOCK 规则句柄")
+                update = RuleUpdate(operation=RULE_UPDATE_ADD, rule=rule)
+                self.api._hresult("EspUpdateRules", self.client, 0, 1, ctypes.byref(update))
+            except (WespError, OSError, ValueError) as exc:
+                hresult = getattr(exc, "hresult", None)
+                if filter_handle is not None:
+                    try:
+                        self.api.close_filter(filter_handle)
+                    except (WespError, AttributeError):
+                        pass
+                _emit({"type": "block_rule", "id": spec.id, "state": "failed",
+                       "error": str(exc), **({"hresult": hresult} if hresult else {})})
+                continue
+            self._block_rules.append((rule, (desc, config, refs)))
+            self._block_filters.append(filter_handle)
+            self._block_published[bytes(rule_id)] = (spec.event_type, None)
+            _emit({"type": "block_rule", "id": spec.id, "state": "published",
+                   "rule": str(rule_id), "pattern": spec.pattern,
+                   "description": spec.description})
+
     def _metrics(self) -> dict:
         with self._callback_lock:
             return {"type": "metrics", "counts": {kind: dict(counts) for kind, counts in self._counts.items()},
                     "fields": {kind: {field: dict(counts) for field, counts in fields.items()}
                                for kind, fields in self._field_counts.items()},
                     "field_errors": {kind: dict(errors) for kind, errors in self._field_errors.items()},
-                    "dropped": self._dropped, "decode_errors": self._decode_errors}
+                    "dropped": self._dropped, "decode_errors": self._decode_errors,
+                    "queue_state": self._queue_state,
+                    "block_rules": len(self._block_published),
+                    "defense_rules": self.defense_rules, "active_block": self.active_block}
 
     def start(self) -> None:
         if self.stop.is_set():
@@ -359,6 +494,14 @@ class ProcessCreateMonitor:
         self.callback_ref = CALLBACK(self._callback)
         self.api._hresult("EspConnectEventQueueWithCallback", self.queue, 1, self.callback_ref, None)
         self.connected_queue = True
+        if hasattr(self.api, "set_queue_state_callback"):
+            try:
+                from .api import QUEUE_STATE_CALLBACK
+                self._queue_state_callback_ref = QUEUE_STATE_CALLBACK(self._on_queue_state)
+                self.api.set_queue_state_callback(self.queue, self._queue_state_callback_ref)
+            except (WespError, OSError, AttributeError) as exc:
+                _emit({"type": "warning", "stage": "queue_state_callback",
+                       "error": f"{type(exc).__name__}: {exc}"})
         self.notification = self.api.allocate_notification()
         if not self.notification:
             raise WespError("EspAllocateEventNotification 返回空指针")
@@ -371,6 +514,10 @@ class ProcessCreateMonitor:
             if self.stop.is_set():
                 break
             successes += self._subscribe(event_type)
+            if self._unconfirmed_rule_refs:
+                raise WespError("WESP 规则引用的释放未获确认，未启动通知接收")
+        if self.active_block and not self.stop.is_set():
+            self._publish_native_blocks()
             if self._unconfirmed_rule_refs:
                 raise WespError("WESP 规则引用的释放未获确认，未启动通知接收")
         if not self.stop.is_set():
@@ -416,18 +563,28 @@ class ProcessCreateMonitor:
         ok = not self._unconfirmed_rule_refs
         if not ok:
             _emit({"type": "error", "stage": "cleanup", "error": "有 WESP 规则引用的释放未获确认"})
-        if self._published:
-            updates = (RuleUpdate * len(self._published))(*(
+        if self._published or self._block_published:
+            published_ids = [*self._published, *self._block_published]
+            updates = (RuleUpdate * len(published_ids))(*(
                 RuleUpdate(operation=RULE_UPDATE_REMOVE, rule_id=GUID.from_buffer_copy(raw))
-                for raw in self._published
+                for raw in published_ids
             ))
             ok = cleanup("EspUpdateRules", self.client, 0, len(updates), updates) and ok
+        if self._queue_state_callback_ref is not None and self.queue:
+            if cleanup("EspRemoveEventQueueStateChangeCallback", self.queue):
+                self._queue_state_callback_ref = None
+            else:
+                ok = False
         detached = not self.connected_queue
         if self.connected_queue:
             detached = cleanup("EspDisconnectEventQueue", self.queue)
             ok = detached and ok
         for rule, _ in self._rules:
             ok = cleanup("EspCloseRule", rule) and ok
+        for rule, _ in self._block_rules:
+            ok = cleanup("EspCloseRule", rule) and ok
+        for filter_handle in self._block_filters:
+            ok = cleanup("EspCloseFilter", filter_handle) and ok
         if self.queue:
             closed = cleanup("EspCloseEventQueue", self.queue)
             detached = detached or closed
@@ -461,9 +618,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scan-strength", default="deep", choices=tuple(_FILE_LEVELS))
     parser.add_argument("--all-events", action="store_true")
     parser.add_argument("--control-stdin", action="store_true")
+    parser.add_argument("--no-defense-rules", action="store_true")
+    parser.add_argument("--active-block", action="store_true")
+    parser.add_argument("--register-client", action="store_true")
+    parser.add_argument("--unregister-client", action="store_true")
     args = parser.parse_args(argv)
+    if args.register_client or args.unregister_client:
+        if args.register_client and args.unregister_client:
+            _emit({"type": "error", "stage": "client_lifecycle", "error": "不能同时注册和注销客户端"})
+            return 2
+        try:
+            api = WespApi()
+            if args.register_client:
+                if args.client_guid not in api.enumerate_clients():
+                    api.register(args.client_guid, args.name, args.altitude)
+                _emit({"type": "client", "action": "register", "client": args.client_guid})
+            else:
+                api.unregister(args.client_guid)
+                _emit({"type": "client", "action": "unregister", "client": args.client_guid})
+            return 0
+        except (WespError, OSError, ValueError) as exc:
+            _emit({"type": "error", "stage": "client_lifecycle",
+                   "error": f"{type(exc).__name__}: {exc}"})
+            return 1
     monitor = ProcessCreateMonitor(args.client_guid, args.name, args.altitude, args.duration,
-                                   args.dedupe_seconds, args.file_events, args.scan_strength, args.all_events)
+                                   args.dedupe_seconds, args.file_events, args.scan_strength, args.all_events,
+                                   defense_rules=not args.no_defense_rules, active_block=args.active_block)
 
     def stop(_signum=None, _frame=None):
         monitor.stop.set()

@@ -1296,19 +1296,56 @@ class WebApi:
                     "\\currentversion\\run", "\\runonce", "\\winlogon",
                     "image file execution options", "appinit_dlls",
                     "\\policies\\explorer\\run"))
-                if not sensitive:
+                if sensitive:
+                    guard.record_external_event(
+                        "registry", "wesp_registry", path, "suspicious", 0.0,
+                        f"WESP 注册表事件 {event_name}", backend="wesp")
                     return
+                if not (event.get("rule") or event.get("rule_label")):
+                    return
+                # 命中 WESP 主动防御规则的注册表事件走下方通用告警/路由逻辑。
+            else:
+                rule = None
+                try:
+                    rules = getattr(guard, "rules", None)
+                    if rules is not None and hasattr(rules, "match_file_rule"):
+                        rule = rules.match_file_rule(path)
+                except Exception:  # noqa: BLE001 - 规则匹配失败不阻断事件上报
+                    rule = None
+                if rule is not None:
+                    severity = str(getattr(rule, "severity", "medium") or "medium").lower()
+                    verdict = "malicious" if severity == "critical" else (
+                        "suspicious" if severity in ("high", "medium") else "info")
+                    guard.record_external_event(
+                        "file", "wesp_file_rule", path, verdict, 0.0,
+                        f"WESP 文件事件命中规则：{getattr(rule, 'name', '') or getattr(rule, 'id', '')}",
+                        backend="wesp", rule=str(getattr(rule, "id", "") or ""))
+                    return
+                if guard.scan_external_file(path, "wesp"):
+                    return
+                if event.get("rule") or event.get("rule_label"):
+                    label = str(event.get("rule_label") or event.get("rule") or "")
+                    severity = str(event.get("severity") or "medium").lower()
+                    verdict = "malicious" if severity == "critical" else (
+                        "suspicious" if severity in ("high", "medium") else "info")
+                    reason_text = str(event.get("rule_description") or "")
+                    detail_text = f"WESP 主动防御规则命中：{label}"
+                    if reason_text:
+                        detail_text += f"（{reason_text}）"
+                    if event.get("command_line"):
+                        detail_text += f"；命令行：{str(event['command_line'])[:300]}"
+                    guard.record_external_event(
+                        "file", "wesp_file_rule", path, verdict, 0.0, detail_text,
+                        backend="wesp", rule=str(event.get("rule") or ""),
+                        policy_generation=event.get("policy_generation"),
+                        severity=severity, mitre=event.get("mitre"),
+                        action_hint=event.get("action_hint"), pid=event.get("pid"))
+                    return
+                reason = str(event.get("risk_reason") or "用户可写目录文件事件")
                 guard.record_external_event(
-                    "registry", "wesp_registry", path, "suspicious", 0.0,
-                    f"WESP 注册表事件 {event_name}", backend="wesp")
+                    "file", "wesp_file", path, "suspicious", 0.55,
+                    f"WESP {reason}（{event_name}，仅告警）", backend="wesp")
                 return
-            if guard.scan_external_file(path, "wesp"):
-                return
-            reason = str(event.get("risk_reason") or "用户可写目录文件事件")
-            guard.record_external_event(
-                "file", "wesp_file", path, "suspicious", 0.55,
-                f"WESP {reason}（{event_name}，仅告警）", backend="wesp")
-            return
         label = str(event.get("rule_label") or event.get("rule") or "")
         if not label:
             return
@@ -1316,15 +1353,47 @@ class WebApi:
         verdict = "malicious" if severity == "critical" else (
             "suspicious" if severity in ("high", "medium") else "info")
         command_line = str(event.get("command_line") or "")
+        path = str(event.get("path") or "")
+        image = str(event.get("image") or "")
+        if event_name.startswith("reg_"):
+            kind = "registry"
+        elif event_name.startswith(("file_", "fs_")):
+            kind = "file"
+        else:
+            kind = "process"
+        if event_name.startswith("ob_"):
+            action = "wesp_handle"
+            path = str(event.get("target_image") or event.get("path") or image)
+        elif event_name.startswith("thread_"):
+            action = "wesp_thread"
+            path = image or path
+        elif event_name == "boot_load_driver":
+            action = "wesp_driver"
+            path = path or image
+        elif event_name in ("pipe_create", "mailslot_create"):
+            action = "wesp_pipe"
+            path = path or image
+        elif event_name.startswith("fs_"):
+            action = "wesp_file_rule"
+            path = path or image
+        elif kind == "registry":
+            action = "wesp_registry_rule"
+        else:
+            action = "wesp_rule"
+            path = image or path
         detail = f"WESP 命令行规则命中：{label}"
         if command_line:
             detail += f"；命令行：{command_line[:300]}"
+        if event.get("rule_description"):
+            detail += f"（{event['rule_description']}）"
         guard.record_external_event(
-            "process", "wesp_rule", str(event.get("image") or ""),
+            kind, action, path,
             verdict, 0.0, detail,
             pid=event.get("pid"), rule=str(event.get("rule") or ""),
             policy_generation=event.get("policy_generation"),
             command_line=command_line, backend="wesp",
+            severity=severity, mitre=event.get("mitre"),
+            action_hint=event.get("action_hint"),
         )
 
     def wesp_set_scan_strength(self, strength: str = "deep") -> dict[str, Any]:

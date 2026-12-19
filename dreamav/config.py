@@ -90,6 +90,10 @@ def _default_config() -> dict[str, Any]:
             "scan_strength": "deep",
             "all_events": True,
             "dedupe_seconds": 2,
+            # 用户态主动防御规则（WESP 46 类事件的行为检测）；默认开启，只告警不阻断。
+            "defense_rules": True,
+            # 原生 WESP BLOCK 规则：仅在事件 capability 含 BLOCK 时发布；默认关闭，按需启用。
+            "active_block": False,
         },
         "removable": {
             # 插入可移动盘后自动启动一次快速扫描；默认关闭，避免突然全盘读 U 盘。

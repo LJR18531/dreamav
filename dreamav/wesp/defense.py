@@ -1,0 +1,554 @@
+"""Declarative WESP active-defence rules.
+
+The catalog is shared by the WESP notification monitor and the collaboration
+protocol adapter.  Rules evaluate only decoded event fields, never open files
+or execute commands, and are deliberately conservative: high-confidence
+behaviour yields a malicious/suspicious verdict, while broad telemetry (volume,
+KTM, routine handle queries) is left to plain monitoring.
+
+Native blocking rules are documented separately as :class:`NativeBlockRule`
+specs and are only published to ``wesp.sys`` when the operator opts in through
+``wesp.active_block`` *and* the event reports the ``BLOCK`` capability.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .constants import (BOOT_LOAD_DRIVER, EVENT_TYPE_BY_NAME, FILE_OBJECT_PROPERTY_IDS,
+                        EVENT_TYPES, PROCESS_CREATE, PROCESS_PROPERTY_IDS,
+                        BLOCK_REASON_ACCESS_DENIED, BLOCK_REASON_VIRUS_INFECTED)
+
+SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+VERDICT_BY_SEVERITY = {"info": "info", "low": "info", "medium": "suspicious",
+                       "high": "suspicious", "critical": "malicious"}
+
+USER_WRITABLE_TOKENS = (
+    "\\temp\\", "\\downloads\\", "\\desktop\\", "\\public\\", "\\startup\\",
+    "\\windows\\temp\\", "\\appdata\\local\\temp\\", "\\$recycle.bin\\",
+    "$recycle.bin\\", "\\users\\public\\", "\\start menu\\programs\\startup\\",
+)
+EXCLUDED_APP_ROOTS = ("\\appdata\\local\\programs\\", "\\appdata\\local\\microsoft\\",
+                      "\\appdata\\roaming\\code\\", "\\appdata\\local\\programs\\python\\")
+PERSISTENCE_REG_TOKENS = (
+    "\\currentversion\\run", "\\currentversion\\runonce", "\\winlogon",
+    "image file execution options", "appinit_dlls", "\\policies\\explorer\\run",
+    "\\currentversion\\policies\\run", "\\currentversion\\windows\\load",
+    "\\currentversion\\windows\\run", "\\environment\\userinitmprlogonscript",
+)
+TAMPER_REG_TOKENS = (
+    "\\policies\\microsoft\\windows defender", "\\windows defender\\",
+    "\\policies\\system\\enablelua", "\\policies\\system\\consentpromptbehavioradmin",
+    "\\lsa\\", "\\security providers\\", "\\sharedaccess\\parameters\\firewallpolicy",
+    "\\windowsfirewall\\", "\\currentversion\\policies\\system\\enablelua",
+)
+SYSTEM_PROCESS_NAMES = {
+    "lsass.exe", "services.exe", "csrss.exe", "winlogon.exe", "smss.exe",
+    "wininit.exe", "svchost.exe", "spoolsv.exe", "taskhostw.exe", "dllhost.exe",
+    "conhost.exe", "lsaiso.exe", "fontdrvhost.exe", "dwm.exe", "explorer.exe",
+}
+CRITICAL_PROCESS_NAMES = {
+    "lsass.exe", "services.exe", "csrss.exe", "winlogon.exe", "smss.exe",
+    "wininit.exe", "lsaiso.exe",
+}
+SCRIPT_EXTENSIONS = (".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".msi", ".msix",
+                     ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta",
+                     ".jar", ".lnk", ".iso", ".img", ".url", ".reg", ".chm", ".cpl")
+DOUBLE_EXT_RE = re.compile(
+    r"\.(?:pdf|docx?|xlsx?|pptx?|jpe?g|png|gif|bmp|txt|zip|rar|7z|csv|mp4|mp3|wav)"
+    r"\.(?:exe|scr|com|pif|bat|cmd|js|jse|vbs|vbe|ps1|hta|lnk)$", re.IGNORECASE)
+LOLBIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("certutil_download", re.compile(
+        r"(?:^|\s)(?:certutil(?:\.exe)?)\b.*(?:-urlcache|-verifyctl|-split)\b.*https?://",
+        re.I)),
+    ("certutil_decode", re.compile(
+        r"(?:^|\s)certutil(?:\.exe)?\b.*-decode\b", re.I)),
+    ("bitsadmin_transfer", re.compile(
+        r"(?:^|\s)bitsadmin(?:\.exe)?\b.*(?:/transfer|/addfile)\b", re.I)),
+    ("mshta_remote", re.compile(
+        r"(?:^|\s)mshta(?:\.exe)?\b.*(?:https?://|javascript:|vbscript:)", re.I)),
+    ("regsvr32_scrobj", re.compile(
+        r"(?:^|\s)regsvr32(?:\.exe)?\b.*(?:scrobj\.dll|/i:https?://)", re.I)),
+    ("rundll32_script", re.compile(
+        r"(?:^|\s)rundll32(?:\.exe)?\b.*(?:javascript:|vbscript:|url\.dll.*https?://)", re.I)),
+    ("wmic_process_create", re.compile(
+        r"(?:^|\s)wmic(?:\.exe)?\b.*process\b.*call\b.*create\b", re.I)),
+)
+ENCODED_PS_RE = re.compile(
+    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:-enc(?:odedcommand)?\b|-e\s+[A-Za-z0-9+/=]{16,})",
+    re.I)
+POWERSHELL_DOWNLOAD_RE = re.compile(
+    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:downloadstring|downloadfile|invoke-webrequest|"
+    r"\biwr\b|\biex\b|invoke-expression|net\.webclient|start-bitstransfer)", re.I)
+RECOVERY_TAMPER_RE = re.compile(
+    r"(?:vssadmin(?:\.exe)?\b.*delete\b.*shadows|wmic\b.*shadowcopy\b.*delete|"
+    r"wbadmin\b.*delete\b.*catalog|bcdedit\b.*recoveryenabled\b.*no|"
+    r"wevtutil\b.*\bcl\b|sc(?:\.exe)?\b.*stop\b.*(?:windefend|mpssvc)|"
+    r"netsh\b.*advfirewall\b.*set\b.*state\b.*off|"
+    r"set-mppreference\b.*-disable)", re.I)
+SUSPICIOUS_PIPE_RE = re.compile(
+    r"(?:psexec|paexec|csexec|remcom|msagent_|win_svc|lsadump|meterpreter|beacon|"
+    r"sliver|cobalt|dnspy|fiddler|powershell|wmi_|msrpc_)", re.I)
+LSASS_DANGEROUS_ACCESS = 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0001
+PROCESS_VM_WRITE = 0x0020
+PROCESS_CREATE_THREAD = 0x0002
+
+
+def _norm(path: str) -> str:
+    return str(path or "").replace("/", "\\").lower()
+
+
+def _base(path: str) -> str:
+    value = str(path or "").replace("/", "\\").rstrip("\\")
+    return value.rsplit("\\", 1)[-1].lower()
+
+
+def _system_root() -> str:
+    return os.environ.get("SystemRoot", r"C:\Windows").replace("/", "\\").lower().rstrip("\\")
+
+
+def _is_system_binary(path: str) -> bool:
+    lower = _norm(path)
+    root = _system_root()
+    if not lower:
+        return True
+    if not lower.startswith(root + "\\"):
+        return False
+    allowed = (root + "\\", root + "\\system32\\", root + "\\syswow64\\",
+               root + "\\winsxs\\", root + "\\servicing\\")
+    if lower.startswith(root + "\\explorer.exe"):
+        return True
+    return any(lower.startswith(prefix) for prefix in allowed)
+
+
+def _is_user_writable(path: str) -> bool:
+    lower = _norm(path)
+    if not lower or any(token in lower for token in EXCLUDED_APP_ROOTS):
+        return False
+    return any(token in lower for token in USER_WRITABLE_TOKENS)
+
+
+def _registry_path(path: str) -> str:
+    lower = _norm(path)
+    if lower.startswith("\\registry\\machine\\"):
+        return "hklm\\" + lower[len("\\registry\\machine\\"):]
+    if lower.startswith("\\registry\\user\\"):
+        return "hku\\" + lower[len("\\registry\\user\\"):]
+    return lower
+
+
+def _event_path(event: dict[str, Any]) -> str:
+    return str(event.get("path") or event.get("image") or "")
+
+
+def _is_file_write(event: dict[str, Any]) -> bool:
+    return event.get("event") in ("file_create", "file_write")
+
+
+def _basename_matches(event: dict[str, Any], names: set[str]) -> bool:
+    return _base(_event_path(event)) in names
+
+
+@dataclass(frozen=True)
+class DefenseRule:
+    id: str
+    label: str
+    events: tuple[str, ...]
+    severity: str
+    description: str
+    mitre: tuple[str, ...] = ()
+    action_hint: str = "alert"
+    matcher: Callable[[dict[str, Any]], bool] = field(
+        default=lambda _event: False, repr=False, compare=False)
+    verdict: str = ""
+
+    def evaluate(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        if event.get("event") not in self.events:
+            return None
+        try:
+            if not self.matcher(event):
+                return None
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return None
+        return {
+            "id": self.id,
+            "label": self.label,
+            "severity": self.severity,
+            "verdict": self.verdict or VERDICT_BY_SEVERITY[self.severity],
+            "action_hint": self.action_hint,
+            "mitre": list(self.mitre),
+            "description": self.description,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Matchers
+# ---------------------------------------------------------------------------
+def _process_create_masquerade(event: dict[str, Any]) -> bool:
+    image = event.get("image") or ""
+    return bool(image) and _base(image) in SYSTEM_PROCESS_NAMES and not _is_system_binary(image)
+
+
+def _process_create_user_writable(event: dict[str, Any]) -> bool:
+    return _is_user_writable(event.get("image") or "")
+
+
+def _process_create_lolbin(event: dict[str, Any]) -> bool:
+    line = str(event.get("command_line") or "")
+    return any(pattern.search(line) for _, pattern in LOLBIN_PATTERNS)
+
+
+def _process_create_encoded_ps(event: dict[str, Any]) -> bool:
+    line = str(event.get("command_line") or "")
+    return bool(ENCODED_PS_RE.search(line))
+
+
+def _process_create_ps_download(event: dict[str, Any]) -> bool:
+    line = str(event.get("command_line") or "")
+    return bool(POWERSHELL_DOWNLOAD_RE.search(line))
+
+
+def _process_create_tamper(event: dict[str, Any]) -> bool:
+    return bool(RECOVERY_TAMPER_RE.search(str(event.get("command_line") or "")))
+
+
+def _thread_remote_create(event: dict[str, Any]) -> bool:
+    flags = int(event.get("flags") or 0)
+    return bool(event.get("remote")) or bool(flags & 0x00000001)
+
+
+def _image_load_user_writable(event: dict[str, Any]) -> bool:
+    return _is_user_writable(event.get("image") or "")
+
+
+def _file_double_extension(event: dict[str, Any]) -> bool:
+    return bool(DOUBLE_EXT_RE.search(_base(_event_path(event))))
+
+
+def _file_trailing_dot_space(event: dict[str, Any]) -> bool:
+    name = _base(_event_path(event))
+    return bool(name) and (name.endswith(".") or name.endswith(" ")) and name.strip(" .") != name
+
+
+def _file_startup_drop(event: dict[str, Any]) -> bool:
+    lower = _norm(_event_path(event))
+    return ("\\startup\\" in lower or "\\start menu\\programs\\startup\\" in lower) and \
+        lower.endswith(SCRIPT_EXTENSIONS)
+
+
+def _file_user_writable_drop(event: dict[str, Any]) -> bool:
+    return _is_user_writable(_event_path(event)) and _norm(_event_path(event)).endswith(
+        SCRIPT_EXTENSIONS)
+
+
+def _fs_security_change(event: dict[str, Any]) -> bool:
+    path = _event_path(event)
+    if not path:
+        return False
+    lower = _norm(path)
+    return lower.startswith(_system_root() + "\\") or "\\startup\\" in lower or \
+        "\\system32\\" in lower or "\\program files" in lower
+
+
+def _fs_set_info_sensitive(event: dict[str, Any]) -> bool:
+    lower = _norm(_event_path(event))
+    if not lower:
+        return False
+    return lower.endswith((".sys", ".dll", ".exe")) and (
+        lower.startswith(_system_root() + "\\") or "\\startup\\" in lower)
+
+
+def _fs_section_user_writable(event: dict[str, Any]) -> bool:
+    return _is_user_writable(_event_path(event)) and _norm(_event_path(event)).endswith(
+        (".exe", ".dll", ".scr", ".sys", ".ocx"))
+
+
+def _reg_persistence(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if not any(token in path for token in PERSISTENCE_REG_TOKENS):
+        return False
+    return event.get("event") in (
+        "reg_create_key", "reg_set_value", "reg_rename_key", "reg_replace_key",
+        "reg_restore_key", "reg_load_key")
+
+
+def _reg_service_write(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    value_name = str(event.get("value_name") or "").lower()
+    if "\\currentcontrolset\\services\\" not in path and "\\controlset001\\services\\" not in path:
+        return False
+    if value_name:
+        return value_name in ("imagepath", "servicedll", "parameters")
+    return event.get("event") in ("reg_create_key", "reg_set_value", "reg_rename_key")
+
+
+def _reg_tamper(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if not any(token in path for token in TAMPER_REG_TOKENS):
+        return False
+    return event.get("event") in (
+        "reg_create_key", "reg_set_value", "reg_delete_key", "reg_delete_value",
+        "reg_rename_key", "reg_replace_key", "reg_restore_key", "reg_load_key",
+        "reg_set_key_security")
+
+
+def _reg_hive_load(event: dict[str, Any]) -> bool:
+    return event.get("event") in ("reg_load_key", "reg_restore_key", "reg_replace_key")
+
+
+def _reg_ifEO(event: dict[str, Any]) -> bool:
+    return "image file execution options" in _registry_path(event.get("path") or "")
+
+
+def _handle_lsass(event: dict[str, Any]) -> bool:
+    target = event.get("target_image") or ""
+    if _base(target) not in ("lsass.exe", "lsaiso.exe"):
+        return False
+    access = int(event.get("desired_access") or 0)
+    return bool(access & LSASS_DANGEROUS_ACCESS)
+
+
+def _handle_critical_process_write(event: dict[str, Any]) -> bool:
+    target = event.get("target_image") or ""
+    if _base(target) not in CRITICAL_PROCESS_NAMES or _base(target) in ("lsass.exe", "lsaiso.exe"):
+        return False
+    access = int(event.get("desired_access") or 0)
+    return bool(access & (PROCESS_VM_WRITE | PROCESS_CREATE_THREAD))
+
+
+def _driver_user_writable(event: dict[str, Any]) -> bool:
+    return _is_user_writable(event.get("path") or "")
+
+
+def _driver_non_microsoft(event: dict[str, Any]) -> bool:
+    path = _norm(event.get("path") or "")
+    root = _system_root()
+    if path.startswith("\\systemroot\\"):
+        path = root + path[len("\\systemroot"):]
+    publisher = _norm(event.get("publisher") or "")
+    issuer = _norm(event.get("issuer") or "")
+    if "microsoft" in publisher or "microsoft" in issuer:
+        return False
+    return bool(path) and not path.startswith(root + "\\system32\\drivers\\")
+
+
+def _pipe_suspicious(event: dict[str, Any]) -> bool:
+    return bool(SUSPICIOUS_PIPE_RE.search(str(event.get("path") or "")))
+
+
+RULES: tuple[DefenseRule, ...] = (
+    # Process creation
+    DefenseRule("wesp.process.masquerade_system_name",
+                "WESP 进程名伪装系统进程", ("process_create",), "high",
+                "系统进程名出现在 Windows 系统目录之外",
+                ("T1036.005",), "alert", _process_create_masquerade),
+    DefenseRule("wesp.process.user_writable_image",
+                "WESP 用户可写目录启动进程", ("process_create",), "medium",
+                "进程映像位于临时目录、下载目录、桌面或公共目录",
+                ("T1204.002",), "alert", _process_create_user_writable),
+    DefenseRule("wesp.process.lolbin_download_execute",
+                "WESP LOLBin 下载/执行行为", ("process_create",), "high",
+                "certutil/bitsadmin/mshta/regsvr32/rundll32/wmic 用于下载或执行",
+                ("T1218", "T1105"), "alert", _process_create_lolbin),
+    DefenseRule("wesp.process.encoded_powershell",
+                "WESP 编码 PowerShell 命令", ("process_create",), "high",
+                "PowerShell/Pwsh 使用 -EncodedCommand 或 -enc 参数",
+                ("T1059.001", "T1027"), "alert", _process_create_encoded_ps),
+    DefenseRule("wesp.process.powershell_download",
+                "WESP PowerShell 下载/加载载荷", ("process_create",), "high",
+                "PowerShell 调用 DownloadString/Invoke-WebRequest/WebClient 等下载执行原语",
+                ("T1059.001", "T1105"), "alert", _process_create_ps_download),
+    DefenseRule("wesp.process.recovery_or_defender_tamper",
+                "WESP 破坏恢复或安全组件命令", ("process_create",), "high",
+                "删除卷影副本、禁用恢复环境、清空日志或关闭 Defender/防火墙",
+                ("T1490", "T1562.001"), "block_candidate", _process_create_tamper),
+    # Thread creation
+    DefenseRule("wesp.thread.remote_create",
+                "WESP 远程线程创建", ("thread_create",), "high",
+                "线程创建标志包含 REMOTE_CREATE，可能用于注入",
+                ("T1055",), "alert", _thread_remote_create),
+    # Image loads
+    DefenseRule("wesp.image.user_writable_load",
+                "WESP 用户可写目录镜像加载", ("process_load_image",), "medium",
+                "进程从临时/下载/桌面等用户可写目录加载 DLL/驱动映像",
+                ("T1574",), "alert", _image_load_user_writable),
+    # File operations
+    DefenseRule("wesp.file.double_extension",
+                "WESP 双扩展名伪装文件", ("file_create", "file_write"), "high",
+                "写入伪装成文档或图片的可执行文件",
+                ("T1036.007",), "block_candidate", _file_double_extension),
+    DefenseRule("wesp.file.trailing_dot_space",
+                "WESP 尾部点/空格伪装文件", ("file_create", "file_write"), "high",
+                "文件名以点或空格结尾以绕过扩展名检查",
+                ("T1036.006",), "block_candidate", _file_trailing_dot_space),
+    DefenseRule("wesp.file.startup_drop",
+                "WESP 启动目录落地脚本/程序", ("file_create", "file_write"), "critical",
+                "在启动目录创建可执行文件或脚本", ("T1547.001",),
+                "block_candidate", _file_startup_drop),
+    DefenseRule("wesp.file.user_writable_drop",
+                "WESP 用户可写目录落地可执行文件", ("file_create", "file_write"), "medium",
+                "在临时/下载/桌面/公共目录写入可执行文件或脚本",
+                ("T1204",), "alert", _file_user_writable_drop),
+    # File system operations
+    DefenseRule("wesp.fs.security_descriptor_change",
+                "WESP 敏感文件 ACL 修改", ("fs_set_file_security",), "high",
+                "修改系统目录、启动目录或 Program Files 下的文件安全描述符",
+                ("T1222.001",), "alert", _fs_security_change),
+    DefenseRule("wesp.fs.set_information_sensitive",
+                "WESP 敏感可执行文件属性修改", ("fs_set_file_information",), "medium",
+                "修改系统目录或启动目录中的可执行文件/驱动属性",
+                ("T1036",), "alert", _fs_set_info_sensitive),
+    DefenseRule("wesp.fs.user_writable_section",
+                "WESP 用户可写目录映像节创建", ("fs_create_file_section",), "medium",
+                "从用户可写目录创建可执行/DLL 文件节",
+                ("T1574",), "alert", _fs_section_user_writable),
+    # Registry operations
+    DefenseRule("wesp.reg.persistence_write",
+                "WESP 注册表自启动持久化", (
+                    "reg_create_key", "reg_set_value", "reg_rename_key",
+                    "reg_replace_key", "reg_restore_key", "reg_load_key"), "high",
+                "写入 Run/RunOnce/Winlogon/IFEO/AppInit 等自启动项",
+                ("T1547.001", "T1546.012"), "alert", _reg_persistence),
+    DefenseRule("wesp.reg.ifeo_hijack",
+                "WESP IFEO 劫持写入", (
+                    "reg_create_key", "reg_set_value", "reg_rename_key",
+                    "reg_replace_key"), "high",
+                "修改 Image File Execution Options 键值（调试器/劫持）",
+                ("T1546.012",), "alert", _reg_ifEO),
+    DefenseRule("wesp.reg.service_imagepath",
+                "WESP 服务配置写入", (
+                    "reg_create_key", "reg_set_value", "reg_rename_key",
+                    "reg_delete_key", "reg_delete_value"), "medium",
+                "修改 Service ImagePath/ServiceDll 等服务配置",
+                ("T1543.003",), "alert", _reg_service_write),
+    DefenseRule("wesp.reg.security_tamper",
+                "WESP 安全配置篡改", (
+                    "reg_create_key", "reg_set_value", "reg_delete_key",
+                    "reg_delete_value", "reg_rename_key", "reg_replace_key",
+                    "reg_restore_key", "reg_load_key", "reg_set_key_security"), "critical",
+                "修改 Defender/LSA/UAC/防火墙策略等安全配置",
+                ("T1562.001", "T1112"), "block_candidate", _reg_tamper),
+    DefenseRule("wesp.reg.hive_load_restore",
+                "WESP 注册表配置单元加载/替换", (
+                    "reg_load_key", "reg_restore_key", "reg_replace_key"), "high",
+                "加载或替换注册表配置单元，可能用于持久化或绕过",
+                ("T1112",), "alert", _reg_hive_load),
+    # Object manager handles
+    DefenseRule("wesp.handle.lsass_dangerous_access",
+                "WESP LSASS 危险句柄访问", ("ob_create_handle", "ob_duplicate_handle"), "critical",
+                "进程请求对 LSASS 的读取/写入/创建线程/复制句柄权限",
+                ("T1003.001", "T1055"), "block_candidate", _handle_lsass),
+    DefenseRule("wesp.handle.critical_process_write",
+                "WESP 关键系统进程写入句柄", ("ob_create_handle", "ob_duplicate_handle"), "high",
+                "进程请求对关键系统进程的写入或远程线程权限",
+                ("T1055",), "block_candidate", _handle_critical_process_write),
+    # Boot / driver
+    DefenseRule("wesp.driver.boot_user_writable",
+                "WESP 用户可写目录启动驱动", ("boot_load_driver",), "critical",
+                "启动驱动位于用户可写目录", ("T1542.001",),
+                "block_candidate", _driver_user_writable),
+    DefenseRule("wesp.driver.boot_non_microsoft",
+                "WESP 非微软启动驱动", ("boot_load_driver",), "medium",
+                "非微软签名发布者的驱动位于系统驱动目录之外并随启动加载",
+                ("T1542.001",), "alert", _driver_non_microsoft),
+    # Pipe / mailslot
+    DefenseRule("wesp.pipe.suspicious_name",
+                "WESP 可疑命名管道/邮槽", ("pipe_create", "mailslot_create"), "high",
+                "创建与常见横向移动或 C2 工具匹配的管道/邮槽名称",
+                ("T1021.002", "T1055"), "alert", _pipe_suspicious),
+)
+
+RULES_BY_EVENT: dict[str, tuple[DefenseRule, ...]] = {}
+for _rule in RULES:
+    for _event_name in _rule.events:
+        RULES_BY_EVENT[_event_name] = (*RULES_BY_EVENT.get(_event_name, ()), _rule)
+
+
+def evaluate_event(event: dict[str, Any], *, rules: tuple[DefenseRule, ...] = RULES
+                   ) -> list[dict[str, Any]]:
+    """Evaluate a decoded WESP event and return all matching rules sorted by severity."""
+    name = str(event.get("event") or "")
+    matches: list[dict[str, Any]] = []
+    for rule in rules:
+        if name not in rule.events:
+            continue
+        match = rule.evaluate(event)
+        if match is not None:
+            matches.append(match)
+    matches.sort(key=lambda row: (-SEVERITY_RANK.get(row["severity"], 0), row["id"]))
+    return matches
+
+
+def primary_match(event: dict[str, Any]) -> dict[str, Any] | None:
+    matches = evaluate_event(event)
+    return matches[0] if matches else None
+
+
+def catalog_summary() -> dict[str, Any]:
+    events_covered = sorted({name for rule in RULES for name in rule.events})
+    return {
+        "rule_count": len(RULES),
+        "events_covered": events_covered,
+        "by_severity": {level: sum(1 for rule in RULES if rule.severity == level)
+                        for level in ("critical", "high", "medium", "low", "info")},
+        "block_candidates": [rule.id for rule in RULES if rule.action_hint == "block_candidate"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Opt-in native WESP blocking rules (compiled by worker.py when active_block=True)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class NativeBlockRule:
+    id: str
+    event_type: int
+    property_id: int
+    pattern: str
+    reason: int = BLOCK_REASON_VIRUS_INFECTED
+    case_sensitive: bool = False
+    order_group: int = 50
+    description: str = ""
+
+
+NATIVE_BLOCK_RULES: tuple[NativeBlockRule, ...] = (
+    NativeBlockRule("native.process.vss_shadow_delete", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*vssadmin*delete*shadows*",
+                    description="阻止删除卷影副本的 vssadmin 命令"),
+    NativeBlockRule("native.process.wmic_shadow_delete", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*wmic*shadowcopy*delete*",
+                    description="阻止通过 WMI 删除卷影副本"),
+    NativeBlockRule("native.process.wbadmin_catalog_delete", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*wbadmin*delete*catalog*",
+                    description="阻止删除备份编录"),
+    NativeBlockRule("native.process.bcdedit_recovery_disable", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*bcdedit*recoveryenabled*no*",
+                    description="阻止关闭恢复环境"),
+    NativeBlockRule("native.process.wevtutil_clear_log", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*wevtutil*cl*",
+                    reason=BLOCK_REASON_ACCESS_DENIED,
+                    description="阻止清空事件日志（可能影响管理员排障，默认关闭）"),
+    NativeBlockRule("native.process.firewall_disable", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*netsh*advfirewall*set*state*off*",
+                    reason=BLOCK_REASON_ACCESS_DENIED,
+                    description="阻止关闭 Windows 防火墙（可能影响管理员操作，默认关闭）"),
+)
+
+
+def native_block_rules_for(event_type: int) -> list[NativeBlockRule]:
+    return [rule for rule in NATIVE_BLOCK_RULES if rule.event_type == event_type]
+
+
+def event_name_of(code: int) -> str:
+    return EVENT_TYPES.get(int(code), str(code))
+
+
+def code_of(name: str) -> int:
+    return EVENT_TYPE_BY_NAME[name]
