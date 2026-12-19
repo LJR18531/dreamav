@@ -137,3 +137,243 @@ def test_envelope_and_error_helpers() -> None:
     with pytest.raises(p.ProtocolError) as excinfo:
         p.validate_envelope({**request, "v": "2.0"})
     assert excinfo.value.code == p.ERR_VERSION_UNSUPPORTED
+
+
+# ---------------------------------------------------------------------------
+# v1.1 session layer, replay protection, strict decoding and validation
+# ---------------------------------------------------------------------------
+def test_v11_vectors_and_negotiation() -> None:
+    assert p.PROTOCOL_VERSION == "1.1"
+    assert p.SUPPORTED_VERSIONS == ("1.1", "1.0")
+    assert p.negotiate_version(["1.0"]) == "1.0"
+    assert p.negotiate_version(["1.0", "1.1"]) == "1.1"
+    assert p.negotiate_version({"min": "1.0", "max": "1.1"}) == "1.1"
+    assert p.negotiate_version({"min": "1.0", "max": "1.0"}) == "1.0"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.negotiate_version(["0.9", "2.0"])
+    assert excinfo.value.code == p.ERR_VERSION_UNSUPPORTED
+    assert p.server_auth_proof(SECRET, PEER, NONCE_C, NONCE_S, SESSION) == (
+        "34792f1a6f795a7a566d6ad5a9fa91e76970f82c14613f14499fcc627570d390")
+    keys = p.derive_session_keys(SECRET, SESSION, NONCE_C, NONCE_S)
+    assert keys["c2s"].hex() == "c23eb63f3b937e99280a0b0297663035f784f03c033c6adb603bf862cfb9d15a"
+    assert keys["s2c"].hex() == "ac09512dd350e1fe51840e64977e3322c647e40d4c7def4de73a9e3f1aaa596f"
+    legacy = p.derive_session_keys(SECRET, SESSION, NONCE_C, NONCE_S, version="1.0")
+    assert legacy == p.derive_keys(SECRET, SESSION)
+    assert p.verify_proof(keys["c2s"].hex().upper(), keys["c2s"].hex()) is True
+    assert p.verify_proof(keys["c2s"].hex(), "00" * 32) is False
+    assert p.verify_proof("abc", None) is False  # type: ignore[arg-type]
+
+
+def test_make_hello_and_v11_envelope_fields() -> None:
+    from io import BytesIO
+
+    hello = p.make_hello(PEER, name="Demo", version="2.0", pid=7, nonce_c=NONCE_C,
+                         offered_max="1.1", capabilities=["events.read"])
+    assert hello["v"] == "1.1" and hello["method"] == "session.hello"
+    assert hello["params"]["client"]["nonce_c"] == NONCE_C
+    assert hello["params"]["protocol"] == {"min": "1.0", "max": "1.1"}
+    hello_frame = p.pack_hello_frame(p.canonical_json(hello))
+    assert hello_frame[8:40] == b"\x00" * 32
+    assert p.parse_hello_frame(hello_frame) == p.canonical_json(hello)
+    with pytest.raises(p.ProtocolError):
+        p.parse_hello_frame(hello_frame[:8] + b"\x01" * 32 + hello_frame[40:])
+    with pytest.raises(p.ProtocolError):
+        p.parse_hello_frame(hello_frame[:4] + struct.pack(">I", 1) + hello_frame[8:])
+    with pytest.raises(p.ProtocolError):
+        p.pack_hello_frame(b"x" * (p.MAX_HANDSHAKE_BYTES + 1))
+    # Session.send/receive convenience methods.
+    client = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="client",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
+    server = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="server",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
+    stream = BytesIO()
+    client.send(stream, p.make_request("session.ping", {}, request_id="p1"))
+    stream.seek(0)
+    assert server.receive(stream)["method"] == "session.ping"
+    request = p.make_request("scan.request", {"x": 1}, request_id="r1", deadline_ms=5000,
+                             idempotency_key="idem-1", trace_id="trace-1")
+    validated = p.validate_envelope(request)
+    assert validated["deadline_ms"] == 5000 and validated["trace_id"] == "trace-1"
+    with pytest.raises(p.ProtocolError):
+        p.make_request("x", {}, deadline_ms=0)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.validate_envelope({**request, "deadline_ms": -1})
+    assert excinfo.value.code == p.ERR_INVALID_REQUEST
+    with pytest.raises(p.ProtocolError):
+        p.validate_envelope({**p.make_response("r1"), "reply_to": ""})
+    with pytest.raises(p.ProtocolError):
+        p.validate_envelope({**p.make_response("r1"), "ok": False})
+    error = p.make_error("r1", p.ProtocolError(p.ERR_RATE_LIMITED, "slow down", retryable=True,
+                                               retry_after_ms=1500))
+    assert p.validate_envelope(error)["error"]["retry_after_ms"] == 1500
+    with pytest.raises(p.ProtocolError):
+        p.validate_envelope({**error, "error": {"code": "1", "message": "x"}})
+    assert p.make_request("x", {}, version="1.0")["v"] == "1.0"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.make_request("x", {}, version="9.9")
+    assert excinfo.value.code == p.ERR_VERSION_UNSUPPORTED
+
+
+def test_strict_decode_rejects_malformed_json() -> None:
+    good = p.canonical_json(p.make_request("session.ping", {}, request_id="r1"))
+    assert p.decode_message(good)["method"] == "session.ping"
+    bad_payloads = [
+        b'{"v":"1.1","v":"1.1"}',
+        b'{"v":"1.1","id":"1","type":"request","method":"x","params":{"a":NaN}}',
+        b"\xef\xbb\xbf" + good,
+        b"\xff\xfe",
+        b"[" + b"[" * 40 + b"]" * 40 + b"]",
+        b"[]",
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(p.ProtocolError) as excinfo:
+            p.decode_message(payload)
+        assert excinfo.value.code in (p.ERR_PARSE, p.ERR_INVALID_REQUEST)
+    v10 = p.canonical_json(p.make_request("session.ping", {}, request_id="r1", version="1.0"))
+    assert p.decode_message(v10)["v"] == "1.0"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.decode_message(v10, expected_version="1.1")
+    assert excinfo.value.code == p.ERR_VERSION_UNSUPPORTED
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.decode_message(b'{"v":"1.1","id":"1","type":"request","method":"x","ts":1}')
+    assert excinfo.value.code == p.ERR_INVALID_REQUEST
+
+
+def test_session_round_trip_replay_and_versions() -> None:
+    client = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="client",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
+    server = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="server",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
+    request = p.make_request("events.subscribe", {"sources": ["wesp"]}, request_id="r1")
+    frame = client.encode(request)
+    assert server.decode(frame)["method"] == "events.subscribe"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        server.decode(frame)
+    assert excinfo.value.code == p.ERR_REPLAY_DETECTED
+    reply = p.make_response("r1", {"subscription_id": "sub-1"})
+    assert client.decode(server.encode(reply))["reply_to"] == "r1"
+    # Version mismatch inside a session is rejected before framing.
+    with pytest.raises(p.ProtocolError) as excinfo:
+        client.encode(p.make_request("x", {}, version="1.0"))
+    assert excinfo.value.code == p.ERR_VERSION_UNSUPPORTED
+    # v1.0 sessions remain usable with the legacy KDF.
+    old_client = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="client",
+                           version="1.0")
+    old_server = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="server",
+                           version="1.0")
+    old = p.make_request("session.ping", {}, request_id="r0", version="1.0")
+    assert old_server.decode(old_client.encode(old))["v"] == "1.0"
+    # Closed sessions fail fast.
+    client.close()
+    with pytest.raises(p.ProtocolError) as excinfo:
+        client.encode(request)
+    assert excinfo.value.code == p.ERR_SESSION_EXPIRED
+
+
+def test_replay_window_in_order_and_out_of_order() -> None:
+    strict = p.ReplayWindow()
+    assert strict.accept(0) and strict.accept(1) and not strict.accept(1)
+    assert not strict.accept(3)
+    window = p.ReplayWindow(window=4)
+    assert window.accept(2) and window.accept(0) and window.accept(1)
+    assert window.expected == 3
+    assert window.accept(3) and not window.accept(2)
+    assert not window.accept(20)
+
+
+def test_pending_idempotency_rate_limit_and_expiry() -> None:
+    now = [100.0]
+    clock = lambda: now[0]
+    pending = p.PendingTable(max_pending=2, clock=clock)
+    pending.add("a", timeout=5.0)
+    pending.add("b", timeout=1.0)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        pending.add("c")
+    assert excinfo.value.code == p.ERR_BUSY
+    now[0] = 102.0
+    assert pending.expire() == ["b"]
+    assert pending.resolve("a") is True and pending.resolve("a") is False
+    cache = p.IdempotencyCache(ttl=10.0, max_entries=2, clock=clock)
+    cache.put("k1", {"ok": 1})
+    assert cache.get("k1") == (True, {"ok": 1})
+    cache.put("k2", 2)
+    cache.put("k3", 3)
+    assert cache.get("k1")[0] is False  # LRU eviction
+    now[0] = 120.0
+    assert cache.get("k2")[0] is False  # TTL expiry
+    bucket = p.TokenBucket(rate=10.0, burst=2.0, clock=clock)
+    assert bucket.allow() and bucket.allow() and not bucket.allow()
+    assert bucket.retry_after_ms() == 100
+    now[0] = 120.1
+    assert bucket.allow()
+
+    session = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET,
+                        role="client", version="1.0", clock=clock)
+    request = p.make_request("scan.request", {"x": 1}, request_id="req-t", version="1.0")
+    session.track_request(request, timeout=3.0)
+    assert "req-t" in session.pending
+    now[0] = 124.0
+    assert session.expire_pending() == ["req-t"]
+    assert session.is_expired(idle_timeout=5.0) is False
+    now[0] = 130.0
+    assert session.is_expired(idle_timeout=5.0) is True
+    session.touch()
+    assert session.is_expired(idle_timeout=5.0) is False
+    now[0] = 200.0
+    assert session.is_expired(idle_timeout=5.0) is True
+    session.touch()
+    assert session.is_expired(idle_timeout=5.0) is False
+
+
+def test_rule_validation_hardening() -> None:
+    for bad in (
+        _rule(condition={"all": [{"field": "subject.command_line", "op": "regex",
+                                   "value": "(?=lookahead)"}]}),
+        _rule(condition={"all": [{"field": "subject.command_line", "op": "iregex",
+                                   "value": r"(a)\1"}]}),
+        _rule(condition={"all": [{"field": "subject.command_line", "op": "regex",
+                                   "value": "a" * (p.MAX_RULE_REGEX_LENGTH + 1)}]}),
+        _rule(condition={"all": [{"field": "subject.pid", "op": "in", "value": "1"}]}),
+        _rule(condition={"all": [{"field": "subject.pid", "op": "gt", "value": True}]}),
+        _rule(condition={"all": [{"field": "object.flags", "op": "bitmask_any", "value": -1}]}),
+        _rule(condition={"all": [{"field": "subject.image", "op": "exists", "value": "yes"}]}),
+        _rule(condition={"all": [{"field": "subject.image", "op": "exists"}], "any": []}),
+        _rule(description="x" * 2049),
+        _rule(verdict_hint="bad"),
+        _rule(mitre="T1059"),
+        _rule(title="x" * 257),
+    ):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            p.validate_rule(bad)
+        assert excinfo.value.code == p.ERR_RULE_INVALID
+    deep = {"all": [{"field": "subject.image", "op": "exists"}]}
+    for _ in range(17):
+        deep = {"not": deep}
+    with pytest.raises(p.ProtocolError):
+        p.validate_rule(_rule(condition=deep))
+    # Valid numeric/list/bitmask operators and v1.1 field additions still pass.
+    ok = _rule(condition={"all": [
+        {"field": "subject.pid", "op": "gt", "value": 100},
+        {"field": "object.desired_access", "op": "bitmask_any", "value": 0x20},
+        {"field": "subject.signer", "op": "in", "value": ["Evil", "Unknown"]},
+        {"field": "subject.image", "op": "exists"},
+    ]})
+    assert p.validate_rule(ok)["id"] == "partner.vendor.encoded_ps"
+
+
+def test_custom_frame_limit_and_truncated_stream() -> None:
+    from io import BytesIO
+
+    key = p.derive_keys(SECRET, SESSION)["c2s"]
+    frame = p.pack_frame(b"x" * 64, 3, key, max_frame_bytes=64)
+    assert p.parse_frame(frame, key, max_frame_bytes=64)[0] == 3
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.parse_frame(frame, key, max_frame_bytes=32)
+    assert excinfo.value.code == p.ERR_PAYLOAD_TOO_LARGE
+    with pytest.raises(EOFError):
+        p.read_frame(BytesIO(frame[:20]), key)
+    # Huge frame header is rejected before reading its claimed payload.
+    huge = struct.pack(">I", p.MAX_FRAME_BYTES + 1) + b"\x00" * 36
+    with pytest.raises(p.ProtocolError) as excinfo:
+        p.read_frame(BytesIO(huge), key)
+    assert excinfo.value.code == p.ERR_PAYLOAD_TOO_LARGE

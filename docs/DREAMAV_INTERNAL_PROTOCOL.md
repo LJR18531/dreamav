@@ -1,9 +1,16 @@
-# DreamAV 内部协作通信协议 v1.0
+# DreamAV 内部协作通信协议 v1.1
 
-状态：规范定稿（2026-12-19）；参考编解码实现：`dreamav/ipc/protocol.py`（本文件与代码保持逐字节一致）。
-适用对象：DreamAV 主程序、DreamAV 自研驱动/Guard 适配层，以及需要与 DreamAV 协作的**其他自制杀毒软件/EDR**（下称“合作方”）。合作方通常会让 AI 根据本规范直接生成接入代码，因此本文给出完整线格式、握手、鉴权、方法、事件/规则模式、错误码、测试向量与接入检查表。
+状态：规范定稿（2026-12-19，v1.1 会话层与安全加固）；参考编解码实现：`dreamav/ipc/protocol.py`（本文件与代码保持逐字节一致）。
+适用对象：DreamAV 主程序、DreamAV 自研驱动/Guard 适配层，以及需要与 DreamAV 协作的**其他自制杀毒软件/EDR**（下称“合作方”）。合作方通常会让 AI 根据本规范直接生成接入代码，因此本文给出完整线格式、握手、鉴权、会话状态、方法、事件/规则模式、错误码、测试向量与接入检查表。
 
 > 设计目标：本机可信进程间协作，低耦合、可版本协商、可重放检测、可审计、默认最小权限。协议不提供远程网络监听，不传输可执行代码。
+>
+> **v1.1 相对 v1.0 的改进（帧格式与 v1.0 完全兼容）**：
+> 1. `session.hello` 显式协商 `1.1/1.0`（服务端用 `negotiate_version`，客户端可用 `make_hello`；`hello` 帧用 `pack_hello_frame` 生成全零 MAC/seq=0），服务端优先选择双方共同支持的最高版本；v1.0 合作方无需改动即可继续连接。
+> 2. v1.1 会话密钥绑定 `nonce_c` + `nonce_s`（`derive_session_keys`），并增加服务端证明 `server_proof` 实现双向认证；v1.0 的 `preauth_key`/`auth_proof`/`derive_keys`/帧 MAC 向量保持不变。
+> 3. 新增 `Session` 会话状态机参考实现：严格/滑动窗口序列防重放（`ReplayWindow`）、在途请求超时表（`PendingTable`）、幂等缓存（`IdempotencyCache`）、每方向限流桶（`TokenBucket`）。
+> 4. 新增严格 JSON 解码（`decode_message`：拒绝 BOM、非法 UTF-8、重复键、NaN/Infinity、嵌套 > 32、超限 payload）与更严格的信封/规则校验。
+> 5. 新增错误码 `ERR_SESSION_EXPIRED`、`ERR_HANDSHAKE_REQUIRED`、`ERR_TIMEOUT`、`ERR_CANCELLED`、`ERR_BUSY`，错误对象支持可选 `retry_after_ms`；请求信封支持可选 `deadline_ms`/`idempotency_key`/`trace_id`。
 
 ---
 
@@ -21,6 +28,7 @@
 | 管道 ACL | SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`：仅 SYSTEM 与 Administrators 完全访问 |
 | 并发 | 每合作方最多 4 条连接；每条连接独立握手、独立序列号 |
 | 空闲超时 | 无心跳 45 秒服务器主动断开；`ping` 建议 15 秒一次 |
+| 协议版本 | `SUPPORTED_VERSIONS = ("1.1", "1.0")`；默认 v1.1，v1.0 向后兼容 |
 
 边界：合作方不是 DreamAV 的“远程控制端”。所有请求只能在本机命名管道上由已登记合作方发起，受权限位和本地安全策略约束；DreamAV 不会接受合作方关闭自保护、清空规则、修改安全配置等请求。
 
@@ -79,36 +87,54 @@
 偏移 0             偏移 4            偏移 8                          偏移 40
 ```
 
-- `length`：`payload` 的字节数，不含 40 字节头。上限 `MAX_FRAME_BYTES = 1,048,576`（1 MiB）。超限直接返回 `ERR_PAYLOAD_TOO_LARGE` 并关闭连接。
-- `payload`：UTF-8 JSON 对象，不允许 BOM、NaN、Infinity；单帧只含一个 JSON 对象。
-- `seq`：每个方向独立计数，32 位无符号回绕；认证完成后每个方向从 `0` 开始，每发送一帧 `+1`。接收方必须严格校验 `seq == expected_seq`（或允许 1 帧失序重传缓冲），重复/倒退/跳号视为 `ERR_REPLAY_DETECTED` 并断开。
+- `length`：`payload` 的字节数，不含 40 字节头。上限 `MAX_FRAME_BYTES = 1,048,576`（1 MiB）；握手帧另有限制 `MAX_HANDSHAKE_BYTES = 65,536`。超限直接返回 `ERR_PAYLOAD_TOO_LARGE` 并关闭连接。
+- `payload`：UTF-8 JSON 对象，不允许 BOM、NaN、Infinity、重复键；单帧只含一个 JSON 对象；嵌套深度 ≤ 32（`MAX_JSON_DEPTH`）。推荐用 `decode_message(payload, expected_version=...)` 严格解析。
+- `seq`：每个方向独立计数，32 位无符号回绕；认证完成后每个方向从 `0` 开始，每发送一帧 `+1`。接收方必须严格校验 `seq == expected_seq`（流模式默认严格有序；如启用 `ReplayWindow(window=N)` 最多容忍 N 帧窗口内失序），重复/倒退/窗口外跳号视为 `ERR_REPLAY_DETECTED` 并断开。参考实现：`Session.encode/decode`。
 - `mac`：`HMAC-SHA256(key, uint32_be(seq) || uint32_be(length) || payload)`。这避免 JSON 规范化歧义：MAC 覆盖原始 payload 字节。
+- 读帧优化：`read_frame` 使用精确分块读取（`_read_exact`），在读取 payload 前先校验长度，避免超大长度声明导致的内存放大与二次拷贝。
 
 ### 2.2 握手阶段的密钥
 
 - 握手前 4 帧使用预共享密钥派生：`preauth_key = HMAC-SHA256(secret_bytes, "dreamav-pre-v1")`。
 - 认证完成后的两个方向密钥：
-  - `k_c2s = HMAC-SHA256(secret_bytes, "dreamav-c2s-v1\n" + session_id)`
-  - `k_s2c = HMAC-SHA256(secret_bytes, "dreamav-s2c-v1\n" + session_id)`
-  - `session_id` 为服务端生成的 UUID 字符串（小写标准格式）。详见 `derive_keys()`。
+  - **v1.1（推荐）**：先绑定双方 nonce 派生根密钥，再按方向扩展（`derive_session_keys()`）：
+    ```
+    root_v11 = HMAC-SHA256(secret_bytes, "dreamav-v11-kdf\n" + session_id + "\n" + nonce_c + "\n" + nonce_s)
+    k_c2s    = HMAC-SHA256(root_v11, "dreamav-c2s-v1-v11\n" + session_id)
+    k_s2c    = HMAC-SHA256(root_v11, "dreamav-s2c-v1-v11\n" + session_id)
+    ```
+  - **v1.0（兼容）**：
+    - `k_c2s = HMAC-SHA256(secret_bytes, "dreamav-c2s-v1\n" + session_id)`
+    - `k_s2c = HMAC-SHA256(secret_bytes, "dreamav-s2c-v1\n" + session_id)`
+    - 详见 `derive_keys()`；v1.1 会话若 `nonce_c`/`nonce_s` 为空时也回退到该函数。
+  - `session_id` 为服务端生成的 UUID 字符串（小写标准格式）。详见 `derive_keys()` / `derive_session_keys()`。
 - 握手时序与 `seq`：
 
 | 步骤 | 方向 | key | seq | 方法 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | C→S | 无（`mac` 置 32 字节 0） | 0 | `session.hello` | 声明 `peer_id`、协议范围、客户端随机数 `nonce_c`（32 hex）、能力 |
-| 2 | S→C | `preauth_key` | 0 | `session.challenge` | 返回 `session_id`、`nonce_s`（32 hex）、服务器时间/版本 |
+| 1 | C→S | 无（`mac` 置 32 字节 0） | 0 | `session.hello` | 声明 `peer_id`、协议范围（`min/max`，v1.1 推荐 `1.0..1.1`）、客户端随机数 `nonce_c`（32 hex）、能力；可用 `make_hello()` 生成 |
+| 2 | S→C | `preauth_key` | 0 | `session.challenge` | 返回 `session_id`、`nonce_s`（32 hex）、选中的 `protocol`、服务器时间/版本 |
 | 3 | C→S | `preauth_key` | 1 | `session.authenticate` | 返回 `proof`（见下） |
-| 4 | S→C | `preauth_key` | 1 | `session.ready` | 返回授予权限、限额、订阅上限；此后双方重置 `seq=0` 并切换方向密钥 |
+| 4 | S→C | `preauth_key` | 1 | `session.ready` | 返回授予权限、限额、订阅上限；v1.1 必须含 `server_proof`；此后双方重置 `seq=0` 并切换方向密钥 |
 | 失败 | S→C | `preauth_key` | 0/1 | `error` | 返回 `ERR_VERSION_UNSUPPORTED`/`ERR_UNAUTHENTICATED`/`ERR_FORBIDDEN`，随后断开 |
 
-客户端认证证明（hex 小写）：
+客户端认证证明（hex 小写，v1.0/v1.1 相同）：
 
 ```
 proof = HMAC-SHA256(secret_bytes,
     "dreamav-auth-v1\n" + peer_id + "\n" + nonce_c + "\n" + nonce_s + "\n" + session_id).hex()
 ```
 
-服务端收到 `authenticate` 后必须用常量时间比较；成功后发送 `session.ready`。握手步骤 1–4 的请求 `id` 也必须唯一；步骤 1 因尚未选定密钥不验 MAC，但解析前必须检查 `length <= 65536` 且只提取握手字段。服务端应使用 `nonce_c` 与自身生成的 16 字节随机 `nonce_s` 防止重放。
+v1.1 服务端证明（hex 小写，`server_auth_proof()`；客户端必须用 `verify_proof()` 常量时间比较，不等则断开）：
+
+```
+server_proof = HMAC-SHA256(secret_bytes,
+    "dreamav-auth-s2c-v1\n" + peer_id + "\n" + nonce_c + "\n" + nonce_s + "\n" + session_id).hex()
+```
+
+版本协商：客户端 `session.hello.params.protocol = {"min": "1.0", "max": "1.1"}`；服务端用 `negotiate_version()` 选择双方共同支持的最高版本并在 `session.challenge`/`session.ready` 的 `protocol` 字段返回。若没有交集返回 `ERR_VERSION_UNSUPPORTED (4201)`，`details.supported` 为 `["1.1","1.0"]`。v1.0 客户端可继续发送 `{"min":"1.0","max":"1.0"}`，服务端选中 `1.0` 后沿用旧 KDF 且不强制校验 `server_proof`。
+
+服务端收到 `authenticate` 后必须用常量时间比较；成功后发送 `session.ready`。握手步骤 1–4 的请求 `id` 也必须唯一；步骤 1 因尚未选定密钥不验 MAC，但解析前必须检查 `length <= 65536` 且只提取握手字段。服务端应使用 `nonce_c` 与自身生成的 16 字节随机 `nonce_s` 防止重放；握手失败/超时/重复 nonce 都应关闭连接并审计。
 
 ### 2.3 会话内消息信封
 
@@ -125,15 +151,42 @@ proof = HMAC-SHA256(secret_bytes,
 }
 ```
 
-- `v`：主版本字符串，当前只接受 `"1.0"`；不兼容返回 `ERR_VERSION_UNSUPPORTED (4201)`。
-- `id`：本条消息唯一 UUID/字符串（≤64 字符）；响应/错误通过 `reply_to` 指回请求 `id`。
+- `v`：协议版本字符串，接受 `"1.1"` 与 `"1.0"`（v1.1 实现默认生成 `"1.1"`）；其他版本不兼容返回 `ERR_VERSION_UNSUPPORTED (4201)`，`details.supported=["1.1","1.0"]`。
+- `id`：本条消息唯一 UUID/字符串（1–64 字符，禁止控制字符）；响应/错误通过 `reply_to` 指回请求 `id`。
 - `type`：
-  - `request`：必须含 `method`、`params`；
-  - `response`：`ok: true`，含 `reply_to`、`result`；
-  - `error`：`ok: false`，含 `reply_to`、`error: {code,message,retryable,details}`；
-  - `event`：服务端推送，固定 `method: "event.notify"`，`params` 含 `subscription_id`、`event_seq`、`event`（或合成 `events.gap`）。
-- `ts`：UTC ISO-8601 秒精度；日志关联及请求时效（±300 秒）使用；不作为防重放唯一依据（由 `seq` 负责）。
-- 幂等：接收方对同一方向最近 10 分钟内相同 `id` 的 `request` 应返回缓存结果而不重复执行有副作用操作（`response.request` 强制要求 `idempotency_key`）。
+  - `request`：必须含 `method`（1–128 字符）、`params`（对象）；v1.1 可选 `deadline_ms`（1–600000 正整数）、`idempotency_key`（1–128 字符）、`trace_id`（1–64 字符）；
+  - `response`：`ok: true`，含 `reply_to`、`result`（对象）；v1.1 可选 `trace_id`；
+  - `error`：`ok: false`，含 `reply_to`、`error: {code:int, message:str, retryable:bool, details:object}`；可选 `retry_after_ms:int >= 0`；
+  - `event`：服务端推送，`method` 为 `"event.notify"` 或 `"events.gap"`，`params` 含 `subscription_id`、`event_seq`、`event`（或合成 `events.gap`）；
+  - v1.1 信封可选 `meta`（对象）；`ts` 如出现必须为字符串（UTC ISO-8601 秒精度，用于日志关联及请求时效 ±300 秒，不作为防重放唯一依据，由 `seq` 负责）。
+- 严格解析：`decode_message()` 拒绝 UTF-8 BOM、非法 UTF-8、重复 JSON 键、`NaN/Infinity`、嵌套深度 > 32、非对象 payload、`> 1 MiB`；`validate_envelope()` 对缺失/非法 `id`、`reply_to`、`ok`、`method`、`error` 结构、`deadline_ms`/`trace_id` 越界返回 `ERR_INVALID_REQUEST`。
+- 幂等：接收方对同一方向最近 10 分钟内相同 `id` 的 `request` 应返回缓存结果而不重复执行有副作用操作（`response.request` 强制要求 `idempotency_key`）；参考实现 `IdempotencyCache(ttl=600, max_entries=4096)` 采用 LRU 淘汰，键优先取 `idempotency_key`，缺省取请求 `id`。
+
+### 2.4 v1.1 会话状态机参考实现
+
+`dreamav/ipc/protocol.py` 提供可直接复用的会话辅助类，AI 生成接入代码时应优先使用它们而不是自行重写状态判断：
+
+| 类/函数 | 作用 | 关键行为 |
+| --- | --- | --- |
+| `Session(session_id, peer_id, secret, role, version, nonce_c, nonce_s, ...)` | 已认证会话状态 | 按角色选择收发密钥（client: 发 c2s / 收 s2c；server 相反）；`encode(msg)` 校验信封与版本、自动递增 `send_seq` 并封帧；`decode(frame)` 验 MAC → 序列防重放 → 严格 JSON → 版本一致；`track_request`/`accept_response`/`expire_pending` 管理在途请求；`is_expired(idle_timeout=45)` 检测空闲超时；`close()` 后所有操作返回 `ERR_SESSION_EXPIRED` |
+| `ReplayWindow(window=0)` | 每方向序列校验 | `window=0` 严格 `seq == expected`；`window=N` 允许 N 帧窗口内乱序，仍拒绝重复、过期与超窗跳号；失败统一 `ERR_REPLAY_DETECTED (5105)` |
+| `PendingTable(max_pending=64)` | 在途请求超时表 | `add(id, timeout)` 受 `max_pending` 限制（满返回 `ERR_BUSY (4291)`, `retryable=true`）；`resolve(reply_to)` 匹配响应；`expire()` 返回超时请求 ID，调用方应回 `ERR_TIMEOUT (4080)`；请求 `deadline_ms` 会收紧超时（默认 10 秒） |
+| `IdempotencyCache(ttl=600, max_entries=4096)` | 幂等缓存 | `get(key) -> (hit, value)`、`put(key, value)`，过期清理 + LRU 淘汰 |
+| `TokenBucket(rate, burst)` | 每连接/每合作方限流 | `allow(tokens)`；`retry_after_ms(tokens)` 用于 `ERR_RATE_LIMITED (4290)` 的 `retry_after_ms` 退避提示 |
+| `make_hello(...)` / `new_nonce()` | 握手辅助 | 生成 16 字节随机 hex nonce 与标准 `session.hello` 请求 |
+| `negotiate_version(offered)` / `verify_proof(expected, provided)` | 版本/证明校验 | 选择共同最高版本；常量时间比较 hex 证明 |
+
+发送/接收推荐流程（单连接内所有帧都经过 `Session`，不要手工维护 `seq`）：
+
+```python
+session = p.Session(session_id=sid, peer_id=peer_id, secret=secret, role="client",
+                    version="1.1", nonce_c=nonce_c, nonce_s=nonce_s)
+session.send(stream, p.make_request("session.ping", {"nonce": "n1"}))
+msg = session.receive(stream)          # 读一帧 + 验 MAC/序列/严格 JSON/版本
+assert msg["type"] == "response" and msg["reply_to"] == request_id
+```
+
+> `Session.send()` 自动封帧并递增 `send_seq`；`Session.receive(stream)` 使用该会话的接收密钥读取一帧并完成全部校验，无需访问私有字段。
 
 ---
 
@@ -163,7 +216,7 @@ proof = HMAC-SHA256(secret_bytes,
 | 告警 | `alerts.list` | C→S | `events.read` | 查询近期告警/事件摘要（分页） |
 | | `alerts.ack` | C→S | `events.read` | 确认告警（仅影响通知游标，不删除审计） |
 
-所有请求 10 秒内必须收到 `response` 或 `error`（长任务以 `accepted` 立即返回并通过事件推送结果）。未识别方法返回 `ERR_METHOD_NOT_FOUND (-32601)`。
+所有请求 10 秒内必须收到 `response` 或 `error`（长任务以 `accepted` 立即返回并通过事件推送结果）。请求可通过 `deadline_ms`（1–600000）声明更短/更长的截止时间，服务端与 `PendingTable` 取其与默认超时的较小值；超时返回 `ERR_TIMEOUT (4080)` 并释放待决槽位。未识别方法返回 `ERR_METHOD_NOT_FOUND (-32601)`；同一连接并发请求上限 64，超过返回 `ERR_BUSY (4291)` 且 `retryable=true`。
 
 ### 3.1 请求/响应与事件示例
 
@@ -326,14 +379,16 @@ DreamAV 侧统一用 `dreamav/wesp/defense.py::evaluate_event()` 对归一化事
 ```
 
 - `id`：`[A-Za-z0-9._:-]{1,128}`，建议以 `<vendor>.<product>.` 前缀；不可覆盖内置规则 ID（`wesp.*`、`r0.*`、`guard.*` 前缀保留）。
+- `title`：非空字符串 ≤ 256 字符；可选 `description` ≤ 2048 字符；可选 `verdict_hint` 必须属于 `benign/info/suspicious/malicious/unknown`；可选 `mitre` 为 ≤ 32 个字符串；整条规则 canonical JSON ≤ 64 KiB。
 - `severity`：`info/low/medium/high/critical`；`action_hint`：`record/alert/block_candidate`（合作方规则不得直接要求 `block`；是否阻断由 DreamAV 本地策略/管理员决定）。
-- `events`：触发事件名或规范 category 列表；最多 128 项。
-- `condition`：递归深度 ≤ 16，节点只能是 `{"all":[...]}`、`{"any":[...]}`、`{"not":{...}}` 或叶子 `{"field","op","value"}`。
+- `events`：触发事件名或规范 category 列表；1–128 项，每项 1–128 字符。
+- `condition`：递归深度 ≤ 16，总节点数 ≤ 256；节点只能是 `{"all":[...]}`、`{"any":[...]}`、`{"not":{...}}`（这三种组合节点不得混入其他键）或叶子 `{"field","op","value"}`。
 - 允许字段（`RULE_FIELD_PATHS`）：`event`、`source`、`category`、`action`、`subject.pid/parent_pid/image/command_line/user/sha256/signer/integrity_level`、`object.type/path/value_name/registry_path/target_pid/target_image/desired_access/remote/flags/device_type/pipe_name/service_name`、`partner.confidence`、`labels`。
 - 允许操作符（`RULE_OPS`）：`equals/not_equals/contains/icontains/startswith/endswith/glob/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`。
-  - `regex/iregex` 采用 RE2 兼容子集，模式长度 ≤ 512，禁止回溯引用/环视；服务器端先校验再编译。
+  - `regex/iregex` 采用 RE2 兼容子集，模式长度 ≤ 512，禁止回溯引用、环视（`(?=`/`(?!`/`(?<=`/`(?<!`）、命名分组/条件分组；服务器端先校验并用 Python `re` 编译检查语法再执行。
   - `glob` 大小写不敏感（`*`/`?`），其余字符串比较默认区分大小写（`i*` 前缀表示忽略大小写，例如 `icontains`、`iequals`）。
-  - 数值字段支持 `gt/gte/lt/lte`；位掩码字段支持 `bitmask_any/bitmask_all`。
+  - 数值字段支持 `gt/gte/lt/lte`（value 必须是有限数字，不接受布尔值）；位掩码字段支持 `bitmask_any/bitmask_all`（value 必须是非负整数）；`in/not_in` 的 value 必须为非空标量列表（≤ 256 项）；`exists` 若带 value 必须为布尔值。
+  - `rules.validate` 在 v1.1 中执行上述全部结构、长度、节点数与类型校验，失败统一返回 `ERR_RULE_INVALID (5101)`。
 - `rules.validate` 与 `rules.simulate` 不产生副作用；`rules.simulate` 返回：
 
 ```json
@@ -353,27 +408,29 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 
 ### 6.1 `session.hello`（握手）
 
-请求 `params`：
+请求 `params`（v1.1 推荐用 `make_hello(peer_id, nonce_c=..., offered_max="1.1", ...)` 生成）：
 
 ```json
 {
-  "client": {"peer_id": "partner.demo", "name": "Demo Partner", "version": "1.0.0", "pid": 12345, "nonce_c": "11111111111111111111111111111111"},
-  "protocol": {"min": "1.0", "max": "1.0"},
+  "client": {"peer_id": "partner.demo", "name": "Demo Partner", "version": "1.1.0", "pid": 12345, "nonce_c": "11111111111111111111111111111111"},
+  "protocol": {"min": "1.0", "max": "1.1"},
   "capabilities": ["events.subscribe", "events.publish", "rules.simulate"]
 }
 ```
 
-服务端选择交集版本；无交集返回 `ERR_VERSION_UNSUPPORTED`。`session.challenge`：
+服务端用 `negotiate_version(params["protocol"])` 选择交集最高版本；无交集返回 `ERR_VERSION_UNSUPPORTED`。`session.challenge`：
 
 ```json
-{"session_id": "33333333-3333-3333-3333-333333333333", "nonce_s": "22222222222222222222222222222222", "server_time": "2026-12-19T00:00:00Z", "auth": "HMAC-SHA256", "protocol": "1.0"}
+{"session_id": "33333333-3333-3333-3333-333333333333", "nonce_s": "22222222222222222222222222222222", "server_time": "2026-12-19T00:00:00Z", "auth": "HMAC-SHA256", "protocol": "1.1"}
 ```
 
-`session.authenticate`：`{"session_id": "...", "proof": "<64 hex>"}`。`session.ready`：
+`session.authenticate`：`{"session_id": "...", "proof": "<64 hex>"}`。`session.ready`（v1.1 必须带 `server_proof` 与协商后的 `protocol`）：
 
 ```json
-{"session_id": "...", "peer_id": "partner.demo", "permissions": ["system.read", "events.read"], "limits": {"max_frame_bytes": 1048576, "max_inflight": 64, "max_subscriptions": 8, "rate_per_second": 100, "event_queue": 4096}, "heartbeat_seconds": 15, "idle_timeout_seconds": 45}
+{"session_id": "...", "peer_id": "partner.demo", "protocol": "1.1", "server_proof": "<64 hex>", "permissions": ["system.read", "events.read"], "limits": {"max_frame_bytes": 1048576, "max_inflight": 64, "max_subscriptions": 8, "rate_per_second": 100, "event_queue": 4096}, "heartbeat_seconds": 15, "idle_timeout_seconds": 45}
 ```
+
+客户端收到 `session.ready` 后：若 `protocol == "1.1"`，必须用 `verify_proof(server_auth_proof(secret, peer_id, nonce_c, nonce_s, session_id), ready["server_proof"])` 校验服务端身份，不匹配则立即断开且不发送任何会话消息；随后用 `derive_session_keys(secret, session_id, nonce_c, nonce_s, version="1.1")` 派生方向密钥并创建 `Session(version="1.1", ...)`；若协商为 `1.0` 则使用 `derive_keys()`/`Session(version="1.0")`。
 
 ### 6.2 `session.ping` / `session.bye`
 
@@ -485,27 +542,32 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 
 ## 7. 错误模型
 
-错误对象：`{"code": int, "message": str, "retryable": bool, "details": object}`。以下常量与 `dreamav/ipc/protocol.py` 一致：
+错误对象：`{"code": int, "message": str, "retryable": bool, "details": object}`，可选 `"retry_after_ms": int`（限流/暂时不可用时退避毫秒数）。以下常量与 `dreamav/ipc/protocol.py` 一致：
 
 | 常量 | code | 含义 | 可重试 |
 | --- | --- | --- | --- |
-| `ERR_PARSE` | -32700 | 帧/JSON 解析失败 | 否 |
+| `ERR_PARSE` | -32700 | 帧/JSON 解析失败（含 BOM、重复键、NaN、嵌套超深） | 否 |
 | `ERR_INVALID_REQUEST` | -32600 | 信封字段缺失/类型错误 | 否 |
 | `ERR_METHOD_NOT_FOUND` | -32601 | 未识别方法 | 否 |
 | `ERR_INVALID_PARAMS` | -32602 | 参数校验失败（details 给出字段） | 否 |
 | `ERR_INTERNAL` | -32603 | 服务端内部错误 | 视情况 |
 | `ERR_UNAUTHENTICATED` | 4001 | 未认证/认证失败/MAC 不匹配 | 否（重连） |
+| `ERR_SESSION_EXPIRED` | 4002 | 会话已关闭/超时/被服务端终止 | 否（重新握手） |
 | `ERR_FORBIDDEN` | 4003 | 权限不足或策略禁止 | 否 |
+| `ERR_HANDSHAKE_REQUIRED` | 4004 | 未完成 4 帧握手即发送会话消息 | 否（先握手） |
+| `ERR_TIMEOUT` | 4080 | 请求在时限内未完成（`PendingTable` 超时） | 是 |
 | `ERR_CONFLICT` | 4090 | 同幂等键操作冲突/状态竞争 | 是 |
+| `ERR_CANCELLED` | 4091 | 请求/扫描被取消 | 否 |
 | `ERR_NOT_FOUND` | 4104 | 订阅/扫描/规则/告警不存在 | 否 |
 | `ERR_PAYLOAD_TOO_LARGE` | 4130 | 帧或字段超过大小限制 | 否 |
 | `ERR_VERSION_UNSUPPORTED` | 4201 | 协议版本无交集/不匹配 | 否 |
-| `ERR_RATE_LIMITED` | 4290 | 超过请求/事件速率或未确认队列满 | 是（退避） |
-| `ERR_RULE_INVALID` | 5101 | 规则模式/字段/操作符非法 | 否 |
+| `ERR_RATE_LIMITED` | 4290 | 超过请求/事件速率或未确认队列满（附 `retry_after_ms`） | 是（退避） |
+| `ERR_BUSY` | 4291 | 在途请求达 `max_pending`/资源繁忙 | 是（退避） |
+| `ERR_RULE_INVALID` | 5101 | 规则模式/字段/操作符/长度/类型非法 | 否 |
 | `ERR_UNSUPPORTED_EVENT` | 5102 | 事件 schema/category 不支持 | 否 |
 | `ERR_APPROVAL_REQUIRED` | 5103 | 处置需本地批准（也可作为 `result.status`） | 否 |
 | `ERR_BACKEND_UNAVAILABLE` | 5104 | 对应后端（wesp/r0/guard）不可用 | 是 |
-| `ERR_REPLAY_DETECTED` | 5105 | 序列号重复/倒退/重放 | 否（断开） |
+| `ERR_REPLAY_DETECTED` | 5105 | 序列号重复/倒退/重放/超窗跳号 | 否（断开） |
 
 服务端不得在错误消息中回显密钥、令牌、内部完整路径或堆栈；调试细节写入服务端本地日志。
 
@@ -513,18 +575,19 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 
 ## 8. 安全、限流与隐私要求
 
-1. **本地管理员边界**：命名管道 ACL 只允许 SYSTEM/Administrators；任何非管理员进程即使拿到合作方密钥也应在连接/握手阶段被拒。合作方以服务运行且使用独立低权限服务账户不在 v1.0 范围。
+1. **本地管理员边界**：命名管道 ACL 只允许 SYSTEM/Administrators；任何非管理员进程即使拿到合作方密钥也应在连接/握手阶段被拒。合作方以服务运行且使用独立低权限服务账户不在 v1.1 范围。
 2. **最小权限**：默认权限不含 `scan.request`/`response.request`；登记文件显式授予后生效。方法每次请求校验权限位，不仅依赖握手返回。
-3. **防重放**：每方向 `seq` 严格递增 + 随机 nonce 握手 + `id` 幂等；不得关闭校验。
-4. **资源限制**：单帧 1 MiB；每连接最多 8 订阅、64 个在途请求、100 req/s（突发 200）；事件发布 200/s；超限 `ERR_RATE_LIMITED` 并可能断开滥用连接。
+3. **防重放**：每方向 `seq` 严格递增（`ReplayWindow`）+ 随机 nonce 握手 + `id`/`idempotency_key` 幂等缓存；不得关闭校验。v1.1 会话密钥绑定 `nonce_c`/`nonce_s` 且启用 `server_proof` 双向认证；`session.ready.server_proof` 校验失败必须断开。
+4. **资源限制**：单帧 1 MiB、握手帧 64 KiB、JSON 嵌套 ≤ 32；每连接最多 8 订阅、64 个在途请求（`PendingTable` 满返回 `ERR_BUSY`）、100 req/s（突发 200，`TokenBucket`）；事件发布 200/s；超限 `ERR_RATE_LIMITED` 并附 `retry_after_ms`，持续滥用可断开连接。
 5. **内容边界**：不传输可执行文件、脚本、shellcode、内存转储、凭据/令牌、完整注册表 hive 或未脱敏个人数据；路径/命令行按字段上限截断并在 `raw_ref` 标注 `truncated: true`。
 6. **处置确认**：`terminate_process`/`quarantine_file` 等敏感动作遵循 DreamAV 现有本地安全确认和自保护策略；合作方无法通过任何协议方法禁用自保护、修改防护规则、清空审计或修改 WESP/R0 配置。
-7. **审计**：连接/认证成功失败、订阅创建/删除、`events.publish`、`intel.put`、`scan.request`、`response.request` 均写入本地持久审计（建议字段：`ts, peer_id, remote_pid, method, request_id, result/error_code, duration_ms`）；不记录密钥/MAC。日志轮转与保留遵循 DreamAV 现有审计策略。
+7. **审计**：连接/认证成功失败、版本协商、`server_proof` 校验失败、订阅创建/删除、`events.publish`、`intel.put`、`scan.request`、`response.request` 均写入本地持久审计（建议字段：`ts, peer_id, remote_pid, method, request_id, protocol, result/error_code, duration_ms`）；不记录密钥/MAC/proof。日志轮转与保留遵循 DreamAV 现有审计策略。
 8. **威胁模型**：
    - 本地非管理员恶意进程：被管道 ACL + 管理员校验阻断；
-   - 被攻陷的合作方进程：只能在其权限内提交事件/IOC/扫描请求；无法直接执行处置或修改规则；所有动作可审计并受审批/速率限制；
-   - 重放/篡改网络帧：MAC + seq + 帧长度校验阻断；
-   - 恶意规则：JSON 谓词白名单 + 禁止脚本/正则回溯特性 + 仅 `rules.simulate` 或告警候选，不直接阻断。
+   - 被攻陷的合作方进程或伪造服务端：v1.1 双向证明 + 方向密钥阻止冒充，只能在其权限内提交事件/IOC/扫描请求；无法直接执行处置或修改规则；所有动作可审计并受审批/速率限制；
+   - 重放/篡改网络帧：MAC + 序列窗口 + 帧长度校验 + 严格 JSON 解码阻断；
+   - 畸形/超大/嵌套 JSON 资源耗尽：长度预检、嵌套深度上限、节点数上限阻断；
+   - 恶意规则：JSON 谓词白名单 + 禁止脚本/正则回溯特性 + 规则大小/节点数限制 + 仅 `rules.simulate` 或告警候选，不直接阻断。
 
 ---
 
@@ -538,76 +601,104 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 - `nonce_s = "22222222222222222222222222222222"`
 - `session_id = "33333333-3333-3333-3333-333333333333"`
 
-推导值：
+推导值（v1.0 兼容向量，`derive_keys()`/`preauth_key`/`auth_proof`/帧格式保持不变）：
 
 ```
 preauth_key = d872c4b7160891196eef2b119c5eb52ab33ccc06aa2118004a0830fb7f488169
 proof       = b1f784b834d6e21757daf9dcb071b6ee6dce250b6ae655807af3706125981625
-k_c2s       = 09f634962a04da974345bb14046dfdf77c194bfc3cc578050e0eddc1bb4afe3b
-k_s2c       = 134536a9432d551def58d75ea17b0d18c2e7fff152d956aa9e8d4a59de669317
+k_c2s(v1.0) = 09f634962a04da974345bb14046dfdf77c194bfc3cc578050e0eddc1bb4afe3b
+k_s2c(v1.0) = 134536a9432d551def58d75ea17b0d18c2e7fff152d956aa9e8d4a59de669317
 ```
 
-帧测试（`seq=0`，`preauth_key`）：
+v1.1 新增向量（`derive_session_keys(secret, session_id, nonce_c, nonce_s, version="1.1")` 与 `server_auth_proof`）：
+
+```
+server_proof          = 34792f1a6f795a7a566d6ad5a9fa91e76970f82c14613f14499fcc627570d390
+k_c2s(v1.1)           = c23eb63f3b937e99280a0b0297663035f784f03c033c6adb603bf862cfb9d15a
+k_s2c(v1.1)           = ac09512dd350e1fe51840e64977e3322c647e40d4c7def4de73a9e3f1aaa596f
+derive_session_keys(..., version="1.0") == derive_keys(...)  # 向下兼容
+```
+
+帧测试（`seq=0`，`preauth_key`，v1.0/v1.1 帧格式相同）：
 
 - payload JSON（canonical：按键排序、无空格、UTF-8）：
   `{"id":"req-0001","method":"session.ping","params":{},"ts":"2026-12-19T00:00:00Z","type":"request","v":"1.0"}`
 - 整帧长度：148 字节（40 字节头 + 108 字节 payload）。
 - `mac = bb33fe1ea487ae25b9ab21aa2222366f4a093cbf3886c3e21000c679b9364eca`。
 - 校验方法：`parse_frame(pack_frame(payload, 0, preauth_key), preauth_key) == (0, payload)`。
+- v1.1 测试补充：`negotiate_version(["1.0","1.1"]) == "1.1"`；`Session` 客户端/服务端用上述 v1.1 密钥收发（`encode/decode` 或 `send/receive`），重放同一帧必须抛 `ERR_REPLAY_DETECTED`；`decode_message` 对 BOM/重复键/NaN/深层嵌套返回 `ERR_PARSE`。
 
 ---
 
 ## 10. AI / 合作方接入步骤
 
 1. 阅读第 1–2 节，确认合作方登记项（`peer_id`、32 字节密钥、权限、允许类别）已由 DreamAV 管理员写入 `peers.json`。
-2. 复制 `dreamav/ipc/protocol.py` 或按第 2 节实现帧编解码与握手；不要自行更改长度/MAC 输入顺序。
-3. 连接 `\\.\pipe\DreamAV.Internal.v1`，按 2.2 节完成 4 帧握手；保存 `session_id`、权限与限额。
-4. 发送 `system.info`、`system.capabilities` 确认后端状态和能力；若 `wesp.state` 非 `monitoring` 仅降级使用，不要假设事件一定到达。
-5. 调用 `events.subscribe` 建立订阅并启动读取循环：按 `event_seq` 处理事件，周期性 `events.ack`，处理 `events.gap`；每 15 秒 `session.ping`。
-6. 合作方检测到可疑对象时，用 `events.publish` 投递规范事件（不自行终止/删除系统对象）；用 `rules.simulate` 验证新规则后再通过管理流程导入。
-7. 需要扫描/处置时调用 `scan.request` / `response.request`，正确处理 `approval_required`、`denied`、`ERR_APPROVAL_REQUIRED`、`ERR_RATE_LIMITED` 与幂等重试。
+2. 复制 `dreamav/ipc/protocol.py` 或按第 2 节实现帧编解码与握手；不要自行更改长度/MAC 输入顺序、KDF 上下文或 v1.1 证明公式。
+3. 连接 `\\.\pipe\DreamAV.Internal.v1`，按 2.2 节完成 4 帧握手（推荐 `offered_max="1.1"`）；用 `negotiate_version` 核对 `session.challenge.protocol`；v1.1 必须校验 `session.ready.server_proof`，再创建 `Session` 并用 `derive_session_keys` 派生方向密钥；保存 `session_id`、权限与限额。
+4. 发送 `system.info`、`system.capabilities` 确认后端状态和能力；若 `wesp.state` 非 `monitoring` 仅降级使用，不要假设事件一定到达。请求使用 `PendingTable`/`Session.track_request` 跟踪，默认 10 秒超时；`deadline_ms` 可收紧超时。
+5. 调用 `events.subscribe` 建立订阅并启动读取循环：按 `event_seq` 处理事件，周期性 `events.ack`，处理 `events.gap`；每 15 秒 `session.ping`；空闲超 45 秒视为断线并重新握手。
+6. 合作方检测到可疑对象时，用 `events.publish` 投递规范事件（不自行终止/删除系统对象）；用 `rules.validate` + `rules.simulate` 验证新规则后再通过管理流程导入。
+7. 需要扫描/处置时调用 `scan.request` / `response.request`，正确处理 `approval_required`、`denied`、`ERR_APPROVAL_REQUIRED`、`ERR_RATE_LIMITED`（按 `retry_after_ms` 退避）、`ERR_BUSY`、`ERR_TIMEOUT` 与幂等重试（`IdempotencyCache` 记录已执行结果）。
 8. 退出前发送 `session.bye`，关闭连接；断线重连后重新握手并用 `events.subscribe(resume_from=last_seq)` 续传。
 
-最小 Python 客户端骨架（伪代码，省略异常细节；实际可直接复用 `dreamav.ipc.protocol`）：
+最小 Python 客户端骨架（伪代码，实际可直接复用 `dreamav.ipc.protocol`；省略异常处理细节）：
 
 ```python
 from dreamav.ipc import protocol as p
 
 # 1) 打开命名管道二进制流 stream（Windows: open(r"\\.\pipe\DreamAV.Internal.v1", "r+b", buffering=0)）
-# 2) 握手
-hello = p.make_request("session.hello", {
-    "client": {"peer_id": peer_id, "name": "Partner", "version": "1.0.0", "pid": pid, "nonce_c": nonce_c},
-    "protocol": {"min": "1.0", "max": "1.0"},
-    "capabilities": ["events.subscribe", "events.publish", "rules.simulate"],
-})
-p.write_frame(stream, p.canonical_json(hello), 0, b"\x00" * 32)  # hello 使用全零 MAC
-seq, payload = p.read_frame(stream, pre_key := p.preauth_key(secret))
-challenge = json.loads(payload)["result"]
+# 2) 握手（hello 帧使用全零 MAC、seq=0；challenge seq=0、authenticate/ready 使用 preauth_key seq=1）
+pre_key = p.preauth_key(secret)
+nonce_c = p.new_nonce()
+hello = p.make_hello(peer_id, name="Partner", version="1.0.0", pid=pid, nonce_c=nonce_c,
+                     offered_min="1.0", offered_max="1.1")
+stream.write(p.pack_hello_frame(p.canonical_json(hello)))  # seq=0 + 32 字节零 MAC
+_, payload = p.read_frame(stream, pre_key)
+challenge = p.decode_message(payload)["result"]
+version = p.negotiate_version(challenge["protocol"])  # 服务端已确认版本
 auth = p.make_request("session.authenticate", {
     "session_id": challenge["session_id"],
     "proof": p.auth_proof(secret, peer_id, nonce_c, challenge["nonce_s"], challenge["session_id"]),
+    "protocol": {"min": "1.0", "max": "1.1"},
 })
 p.write_frame(stream, p.canonical_json(auth), 1, pre_key)
 _, payload = p.read_frame(stream, pre_key)
-# 之后：keys = p.derive_keys(secret, session_id)；c2s_seq=0, s2c_seq=0
-# 每个请求 p.write_frame(stream, p.canonical_json(req), c2s_seq, keys["c2s"]) 后 c2s_seq += 1
-# 每个响应 p.read_frame(stream, keys["s2c"]) 并校验 seq == s2c_seq 后 s2c_seq += 1
+ready = p.decode_message(payload)["result"]
+if version == "1.1":
+    expected = p.server_auth_proof(secret, peer_id, nonce_c, challenge["nonce_s"],
+                                   challenge["session_id"])
+    assert p.verify_proof(expected, ready["server_proof"]), "server authentication failed"
+session = p.Session(session_id=challenge["session_id"], peer_id=peer_id, secret=secret,
+                    role="client", version=version, nonce_c=nonce_c,
+                    nonce_s=challenge["nonce_s"])
+# 3) 会话内收发：自动维护 seq、验 MAC/防重放/严格 JSON
+req = p.make_request("events.subscribe", {"sources": ["wesp"]}, request_id="sub-req",
+                     deadline_ms=5000)
+session.track_request(req)
+session.send(stream, req)
+while True:
+    msg = session.receive(stream)
+    if msg.get("type") in ("response", "error") and session.accept_response(msg):
+        break  # 按 msg["reply_to"] / msg["error"] 处理
+    if msg.get("type") == "event":
+        ...  # 事件处理 + events.ack
 ```
 
-> 注意：`session.hello` 帧的 `mac` 为 32 字节零；服务端收到后只按受控握手解析并回 `session.challenge`。若合作方先读取到服务端 `error` 帧，则使用 `preauth_key` 解析并按错误码处理。
+> 说明：`pack_hello_frame(payload)` 生成 `length || seq=0 || 32字节0 || payload`，不计算 HMAC；服务端用 `parse_hello_frame(frame)` 校验长度 ≤ 65536、seq=0、MAC 全零后返回 payload。其余握手帧使用 `pack_frame(payload, seq, preauth_key)`。`session.hello` 服务端收到后只按受控握手解析并回 `session.challenge`；若合作方先读取到服务端 `error` 帧，则使用 `preauth_key` 解析并按错误码处理。
 
 ### 10.1 AI 接入提示词模板（可直接交给代码生成模型）
 
 ```text
-你在为 DreamAV 编写内部协作协议 v1.0 客户端。
+你在为 DreamAV 编写内部协作协议 v1.1 客户端（需兼容 v1.0 服务端）。
 硬性要求：
-1. 严格按 docs/DREAMAV_INTERNAL_PROTOCOL.md 的帧格式实现：uint32 BE length + uint32 BE seq + HMAC-SHA256(32) + UTF-8 JSON；MAC=HMAC(key, seq_be||length_be||payload)。
+1. 严格按 docs/DREAMAV_INTERNAL_PROTOCOL.md 的帧格式实现：uint32 BE length + uint32 BE seq + HMAC-SHA256(32) + UTF-8 JSON；MAC=HMAC(key, seq_be||length_be||payload)；payload 为严格 JSON（禁止 BOM、重复键、NaN/Infinity，嵌套<=32，帧长<=1048576）。
 2. 握手 4 帧使用 preauth_key=HMAC(secret_bytes,"dreamav-pre-v1")，hello 帧 mac=32字节0、seq=0；challenge seq=0，authenticate seq=1，ready seq=1；认证成功后 c2s/s2c seq 各自从 0 开始。
-3. 认证证明和方向密钥公式不得改写；seq 重复/跳号必须断开；帧长 > 1048576 必须拒绝。
-4. 不要实现任何关闭自保护、修改规则文件、绕过本地确认、远程网络监听或执行下发代码的功能。
-5. 只实现以下方法：session.hello/challenge/authenticate/ready/ping/bye、system.info、system.capabilities、events.subscribe/ack/unsubscribe/event.notify、events.publish、rules.simulate、scan.request。
-6. 连接端点固定为 \\.\pipe\DreamAV.Internal.v1；日志不得打印密钥、proof 或 MAC。
-7. 提供 replay/重连（resume_from）与 events.gap 处理；使用 tests 中向量自测 preauth_key/proof/k_c2s/k_s2c/帧 MAC。
+3. session.hello 使用 protocol={"min":"1.0","max":"1.1"}；用 negotiate_version() 选择版本。v1.1 会话密钥必须用 derive_session_keys(secret, session_id, nonce_c, nonce_s, version="1.1")，并校验 session.ready.server_proof == server_auth_proof(secret, peer_id, nonce_c, nonce_s, session_id)，不等立即断开；v1.0 才回退 derive_keys()。
+4. 认证证明和方向密钥公式不得改写；seq 重复/倒退/跳号/超窗必须断开（推荐直接使用 Session/ReplayWindow）；帧长 > 1048576 必须拒绝；用 decode_message() 严格解析。
+5. 不要实现任何关闭自保护、修改规则文件、绕过本地确认、远程网络监听或执行下发代码的功能。
+6. 只实现以下方法：session.hello/challenge/authenticate/ready/ping/bye、system.info、system.capabilities、events.subscribe/ack/unsubscribe/event.notify、events.publish、rules.validate、rules.simulate、scan.request。
+7. 连接端点固定为 \\.\pipe\DreamAV.Internal.v1；日志不得打印密钥、proof、MAC。
+8. 使用 PendingTable/IdempotencyCache/TokenBucket 处理 10 秒超时（或 deadline_ms）、幂等重试、ERR_RATE_LIMITED 的 retry_after_ms 退避；提供 replay/重连（resume_from）与 events.gap 处理；使用 tests 中 v1.0/v1.1 向量自测 preauth_key/proof/server_proof/k_c2s/k_s2c/帧 MAC。
 输出：单一文件可运行的 Python 客户端（标准库，不依赖第三方库）+ 自测命令。
 ```
 
@@ -615,10 +706,13 @@ _, payload = p.read_frame(stream, pre_key)
 
 - [ ] 帧头长度、seq、mac 顺序与偏移完全一致；MAC 输入为 `seq||length||payload` 的原始字节。
 - [ ] `hello` 使用 32 字节零 MAC 且 seq=0；后续握手帧使用 `preauth_key` 且 seq 按 0/1 递进。
-- [ ] 认证成功后重置各方向 seq=0 并使用 `derive_keys()` 的两把方向密钥。
-- [ ] 所有响应/错误按 `reply_to` 匹配请求 `id`；10 秒超时；`id` 幂等。
+- [ ] 握手协商使用 `min/max` 范围并选择最高共同版本；v1.1 校验 `server_proof`；认证成功后重置各方向 seq=0。
+- [ ] v1.1 使用 `derive_session_keys()`（绑定双方 nonce）；v1.0 使用 `derive_keys()`；绝不混用。
+- [ ] 会话收发通过 `Session`/`ReplayWindow`（严格递增或经批准的窗口），重放/跳号返回/抛出 `ERR_REPLAY_DETECTED` 并断开；帧头长度超限在读取 payload 前拒绝。
+- [ ] JSON 严格解码：拒绝 BOM、重复键、NaN/Infinity、嵌套 > 32、非对象；信封校验 `id/reply_to/ok/error/deadline_ms/trace_id`。
+- [ ] 所有响应/错误按 `reply_to` 匹配请求 `id`；10 秒超时或 `deadline_ms`；同一 `idempotency_key` 幂等复用缓存结果；在途请求 ≤64，满则处理 `ERR_BUSY`。
 - [ ] 事件校验 `dreamav.event.v1` 必填字段；`events.ack` 按 `event_seq` 单调推进；正确处理 `events.gap`。
-- [ ] 规则只使用允许字段/操作符/action_hint；先 `rules.validate` 再 `rules.simulate`，含良性误报验证。
-- [ ] 处置请求处理 `approval_required`/`denied`；不重试 `ERR_FORBIDDEN`/`ERR_UNAUTHENTICATED`。
-- [ ] 日志脱敏；连接仅限本地命名管道；测试向量逐项通过。
-- [ ] 已用 `tests/test_ipc_protocol.py` 等参考测试验证编解码、握手向量、事件/规则校验与篡改拒绝。
+- [ ] 规则只使用允许字段/操作符/action_hint；满足节点数 ≤256、深度 ≤16、大小 ≤64 KiB、正则 ≤512 且无回溯引用/环视；`rules.validate` 通过后再 `rules.simulate`，含良性误报验证。
+- [ ] 处置请求处理 `approval_required`/`denied`；不重试 `ERR_FORBIDDEN`/`ERR_UNAUTHENTICATED`；对 `ERR_RATE_LIMITED`/`ERR_BUSY`/`ERR_TIMEOUT` 按 `retry_after_ms` 或指数退避重试。
+- [ ] 日志脱敏；连接仅限本地命名管道；v1.0 与 v1.1 测试向量逐项通过。
+- [ ] 已用 `tests/test_ipc_protocol.py` 等参考测试验证编解码、握手向量、会话防重放、严格解析、事件/规则校验与篡改拒绝。
