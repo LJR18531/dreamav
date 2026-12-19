@@ -34,6 +34,9 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any, BinaryIO
 
+_PEER_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
 PROTOCOL_VERSION = "1.1"
 PROTOCOL_MIN_VERSION = "1.0"
 SUPPORTED_VERSIONS = ("1.1", "1.0")
@@ -127,13 +130,20 @@ def canonical_json(value: Any) -> bytes:
 
 def _secret_bytes(secret: bytes | str) -> bytes:
     if isinstance(secret, bytes):
-        return secret
-    text = str(secret).strip()
-    try:
-        raw = bytes.fromhex(text)
-        return raw if raw else text.encode("utf-8")
-    except ValueError:
-        return text.encode("utf-8")
+        raw = secret
+    elif isinstance(secret, bytearray):
+        raw = bytes(secret)
+    elif isinstance(secret, str):
+        text = secret.strip()
+        try:
+            raw = bytes.fromhex(text) or text.encode("utf-8")
+        except ValueError:
+            raw = text.encode("utf-8")
+    else:
+        raise ProtocolError(ERR_INVALID_PARAMS, "secret must be bytes or str")
+    if not raw:
+        raise ProtocolError(ERR_INVALID_PARAMS, "secret must not be empty")
+    return raw
 
 
 def _mac(key: bytes, message: bytes) -> bytes:
@@ -244,31 +254,57 @@ def make_hello(peer_id: str, *, name: str = "", version: str = "", pid: int | No
                offered_max: str = PROTOCOL_VERSION, capabilities: Iterable[str] = (),
                request_id: str | None = None) -> dict[str, Any]:
     """Build a v1.1-compatible ``session.hello`` request."""
-    if not isinstance(peer_id, str) or not peer_id:
-        raise ProtocolError(ERR_INVALID_PARAMS, "peer_id is required")
-    client: dict[str, Any] = {"peer_id": peer_id, "name": str(name), "version": str(version),
-                              "nonce_c": nonce_c or new_nonce()}
+    if not isinstance(peer_id, str) or not _PEER_ID_RE.fullmatch(peer_id):
+        raise ProtocolError(ERR_INVALID_PARAMS,
+                            "peer_id must match [A-Za-z0-9._:-]{1,80}")
+    nonce = new_nonce() if nonce_c is None else (nonce_c if isinstance(nonce_c, str) else "")
+    if not _HEX32_RE.fullmatch(nonce):
+        raise ProtocolError(ERR_INVALID_PARAMS, "nonce_c must be 32 hex characters")
+    low = _version_tuple(offered_min) if isinstance(offered_min, str) else None
+    high = _version_tuple(offered_max) if isinstance(offered_max, str) else None
+    if low is None or high is None or low > high:
+        raise ProtocolError(ERR_INVALID_PARAMS, "invalid offered protocol version range")
+    if not isinstance(name, str) or not isinstance(version, str):
+        raise ProtocolError(ERR_INVALID_PARAMS, "name and version must be strings")
+    if isinstance(capabilities, (str, bytes, bytearray)):
+        raise ProtocolError(ERR_INVALID_PARAMS, "capabilities must be an iterable of strings")
+    capability_list = []
+    for item in capabilities:
+        if not isinstance(item, str):
+            raise ProtocolError(ERR_INVALID_PARAMS, "capabilities must contain strings")
+        capability_list.append(item)
+    client: dict[str, Any] = {"peer_id": peer_id, "name": name, "version": version,
+                              "nonce_c": nonce}
     if pid is not None:
-        client["pid"] = int(pid)
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+            raise ProtocolError(ERR_INVALID_PARAMS, "pid must be a non-negative integer")
+        client["pid"] = pid
     params = {"client": client,
               "protocol": {"min": str(offered_min), "max": str(offered_max)},
-              "capabilities": [str(item) for item in capabilities]}
-    envelope_version = "1.1" if (_version_tuple(offered_max) or (0,)) >= (1, 1) else "1.0"
+              "capabilities": capability_list}
+    envelope_version = "1.1" if high >= (1, 1) else "1.0"
     return make_request("session.hello", params, request_id=request_id,
                         version=envelope_version)
 
 
-def pack_hello_frame(payload: bytes) -> bytes:
+def pack_hello_frame(payload: bytes | bytearray | str) -> bytes:
     """Build the unauthenticated first handshake frame (seq=0, zero MAC)."""
-    raw = bytes(payload)
+    if isinstance(payload, str):
+        raw = payload.encode("utf-8")
+    elif isinstance(payload, (bytes, bytearray)):
+        raw = bytes(payload)
+    else:
+        raise ProtocolError(ERR_INVALID_PARAMS, "hello payload must be bytes or str")
     if len(raw) > MAX_HANDSHAKE_BYTES:
         raise ProtocolError(ERR_PAYLOAD_TOO_LARGE,
                             f"handshake frame exceeds {MAX_HANDSHAKE_BYTES} byte limit")
     return struct.pack(">II", len(raw), 0) + b"\x00" * 32 + raw
 
 
-def parse_hello_frame(frame: bytes) -> bytes:
+def parse_hello_frame(frame: bytes | bytearray) -> bytes:
     """Validate the unauthenticated ``session.hello`` frame and return payload."""
+    if not isinstance(frame, (bytes, bytearray)):
+        raise ProtocolError(ERR_PARSE, "handshake frame must be bytes")
     raw = bytes(frame)
     if len(raw) < HEADER_BYTES:
         raise ProtocolError(ERR_PARSE, "handshake frame shorter than header")
@@ -378,8 +414,19 @@ def make_request(method: str, params: dict[str, Any] | None = None, *,
                  idempotency_key: str | None = None,
                  trace_id: str | None = None) -> dict[str, Any]:
     version = _require_supported_version(version)
-    if not isinstance(method, str) or not 1 <= len(method) <= 128:
-        raise ProtocolError(ERR_INVALID_PARAMS, "method must be a non-empty string <=128")
+    if not _valid_identifier(method, max_len=128):
+        raise ProtocolError(ERR_INVALID_PARAMS,
+                            "method must be a non-empty string <=128 without control chars")
+    if params is not None and not isinstance(params, dict):
+        raise ProtocolError(ERR_INVALID_PARAMS, "params must be an object")
+    if request_id is not None and not _valid_identifier(request_id, max_len=64):
+        raise ProtocolError(ERR_INVALID_PARAMS,
+                            "request_id must be 1..64 chars without control chars")
+    if version == "1.0" and any(value is not None for value in
+                                (deadline_ms, idempotency_key, trace_id)):
+        raise ProtocolError(ERR_VERSION_UNSUPPORTED,
+                            "deadline_ms/idempotency_key/trace_id require protocol 1.1",
+                            details={"supported": ["1.1"]})
     message: dict[str, Any] = {
         "v": version, "type": "request", "id": request_id or str(uuid.uuid4()),
         "method": method, "params": params or {}, "ts": _utc_now(),
@@ -390,35 +437,59 @@ def make_request(method: str, params: dict[str, Any] | None = None, *,
             raise ProtocolError(ERR_INVALID_PARAMS, "deadline_ms must be 1..600000")
         message["deadline_ms"] = deadline_ms
     if idempotency_key is not None:
-        if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128:
-            raise ProtocolError(ERR_INVALID_PARAMS, "idempotency_key must be 1..128 chars")
+        if not _valid_identifier(idempotency_key, max_len=128):
+            raise ProtocolError(ERR_INVALID_PARAMS,
+                                "idempotency_key must be 1..128 chars without control chars")
         message["idempotency_key"] = idempotency_key
-    if version == "1.1" and trace_id is not None:
-        if not isinstance(trace_id, str) or not 1 <= len(trace_id) <= 64:
-            raise ProtocolError(ERR_INVALID_PARAMS, "trace_id must be 1..64 chars")
+    if trace_id is not None:
+        if not _valid_identifier(trace_id, max_len=64):
+            raise ProtocolError(ERR_INVALID_PARAMS,
+                                "trace_id must be 1..64 chars without control chars")
         message["trace_id"] = trace_id
-    return message
+    return validate_envelope(message)
 
 
 def make_response(request_id: str, result: dict[str, Any] | None = None, *,
                   version: str = PROTOCOL_VERSION, trace_id: str | None = None
                   ) -> dict[str, Any]:
     version = _require_supported_version(version)
+    if not _valid_identifier(request_id, max_len=64):
+        raise ProtocolError(ERR_INVALID_PARAMS,
+                            "request_id must be 1..64 chars without control chars")
+    if result is not None and not isinstance(result, dict):
+        raise ProtocolError(ERR_INVALID_PARAMS, "response result must be an object")
+    if trace_id is not None:
+        if version == "1.0":
+            raise ProtocolError(ERR_VERSION_UNSUPPORTED,
+                                "trace_id requires protocol 1.1",
+                                details={"supported": ["1.1"]})
+        if not _valid_identifier(trace_id, max_len=64):
+            raise ProtocolError(ERR_INVALID_PARAMS,
+                                "trace_id must be 1..64 chars without control chars")
     message: dict[str, Any] = {
         "v": version, "type": "response", "id": str(uuid.uuid4()),
-        "reply_to": str(request_id), "ok": True, "result": result or {}, "ts": _utc_now(),
+        "reply_to": request_id, "ok": True, "result": result or {}, "ts": _utc_now(),
     }
-    if version == "1.1" and trace_id is not None:
-        message["trace_id"] = str(trace_id)
-    return message
+    if trace_id is not None:
+        message["trace_id"] = trace_id
+    return validate_envelope(message)
 
 
 def make_error(request_id: str, error: ProtocolError | dict[str, Any], *,
                version: str = PROTOCOL_VERSION) -> dict[str, Any]:
     version = _require_supported_version(version)
-    body = error.to_dict() if isinstance(error, ProtocolError) else dict(error)
-    return {"v": version, "type": "error", "id": str(uuid.uuid4()),
-            "reply_to": str(request_id), "ok": False, "error": body, "ts": _utc_now()}
+    if not _valid_identifier(request_id, max_len=64):
+        raise ProtocolError(ERR_INVALID_PARAMS,
+                            "request_id must be 1..64 chars without control chars")
+    if isinstance(error, ProtocolError):
+        body = error.to_dict()
+    elif isinstance(error, dict):
+        body = dict(error)
+    else:
+        raise ProtocolError(ERR_INVALID_PARAMS, "error must be ProtocolError or object")
+    return validate_envelope({"v": version, "type": "error", "id": str(uuid.uuid4()),
+                              "reply_to": request_id, "ok": False, "error": body,
+                              "ts": _utc_now()})
 
 
 def make_event(event: dict[str, Any], *, subscription_id: str | None = None,
@@ -427,13 +498,21 @@ def make_event(event: dict[str, Any], *, subscription_id: str | None = None,
     version = _require_supported_version(version)
     if method not in ("event.notify", "events.gap"):
         raise ProtocolError(ERR_INVALID_PARAMS, "unsupported event push method")
-    params: dict[str, Any] = {"event": event}
+    validated_event = validate_event(event)
+    if subscription_id is not None and not _valid_identifier(subscription_id, max_len=128):
+        raise ProtocolError(ERR_INVALID_PARAMS,
+                            "subscription_id must be 1..128 chars without control chars")
+    if event_seq is not None:
+        if isinstance(event_seq, bool) or not isinstance(event_seq, int) \
+                or not 0 <= event_seq <= 0xFFFFFFFF:
+            raise ProtocolError(ERR_INVALID_PARAMS, "event_seq must be uint32")
+    params: dict[str, Any] = {"event": validated_event}
     if subscription_id is not None:
         params["subscription_id"] = subscription_id
     if event_seq is not None:
-        params["event_seq"] = int(event_seq)
-    return {"v": version, "type": "event", "id": str(uuid.uuid4()),
-            "method": method, "params": params, "ts": _utc_now()}
+        params["event_seq"] = event_seq
+    return validate_envelope({"v": version, "type": "event", "id": str(uuid.uuid4()),
+                              "method": method, "params": params, "ts": _utc_now()})
 
 
 def _valid_identifier(value: Any, *, max_len: int = 64) -> bool:
@@ -444,9 +523,10 @@ def _valid_identifier(value: Any, *, max_len: int = 64) -> bool:
 def validate_envelope(message: Any) -> dict[str, Any]:
     if not isinstance(message, dict):
         raise ProtocolError(ERR_INVALID_REQUEST, "message must be a JSON object")
-    version = str(message.get("v") or "")
-    if version not in SUPPORTED_VERSIONS:
-        raise ProtocolError(ERR_VERSION_UNSUPPORTED, f"unsupported protocol version {version!r}",
+    version = message.get("v")
+    if not isinstance(version, str) or version not in SUPPORTED_VERSIONS:
+        raise ProtocolError(ERR_VERSION_UNSUPPORTED,
+                            f"unsupported protocol version {version!r}",
                             details={"supported": list(SUPPORTED_VERSIONS)})
     msg_type = message.get("type")
     if msg_type not in ("request", "response", "event", "error"):
@@ -454,32 +534,45 @@ def validate_envelope(message: Any) -> dict[str, Any]:
     msg_id = message.get("id")
     if not _valid_identifier(msg_id, max_len=64):
         raise ProtocolError(ERR_INVALID_REQUEST, "missing or invalid message id")
-    if "ts" in message and not isinstance(message["ts"], str):
-        raise ProtocolError(ERR_INVALID_REQUEST, "ts must be a string")
+    if "ts" in message and (not isinstance(message["ts"], str) or len(message["ts"]) > 64):
+        raise ProtocolError(ERR_INVALID_REQUEST, "ts must be a string <=64")
+    for field in ("deadline_ms", "idempotency_key", "trace_id", "meta"):
+        if version == "1.0" and field in message:
+            raise ProtocolError(ERR_INVALID_REQUEST,
+                                f"{field} requires protocol 1.1")
+    if version == "1.1":
+        if "trace_id" in message and not _valid_identifier(message["trace_id"], max_len=64):
+            raise ProtocolError(ERR_INVALID_REQUEST, "invalid trace_id")
+        if "meta" in message and not isinstance(message["meta"], dict):
+            raise ProtocolError(ERR_INVALID_REQUEST, "meta must be an object")
+        if msg_type != "request":
+            for field in ("deadline_ms", "idempotency_key"):
+                if field in message:
+                    raise ProtocolError(ERR_INVALID_REQUEST,
+                                        f"{field} is only allowed on requests")
     params = message.get("params")
     if params is not None and not isinstance(params, dict):
         raise ProtocolError(ERR_INVALID_REQUEST, "params must be an object")
     if msg_type == "request":
+        if not isinstance(params, dict):
+            raise ProtocolError(ERR_INVALID_REQUEST, "request missing params object")
         method = message.get("method")
         if not _valid_identifier(method, max_len=128):
             raise ProtocolError(ERR_INVALID_REQUEST, "request missing method")
-        if version == "1.1":
-            if "deadline_ms" in message and (
-                    isinstance(message["deadline_ms"], bool)
-                    or not isinstance(message["deadline_ms"], int)
-                    or not 1 <= message["deadline_ms"] <= 600_000):
-                raise ProtocolError(ERR_INVALID_REQUEST, "invalid deadline_ms")
-            if "trace_id" in message and not _valid_identifier(message["trace_id"], max_len=64):
-                raise ProtocolError(ERR_INVALID_REQUEST, "invalid trace_id")
-            if "idempotency_key" in message and not _valid_identifier(
-                    message["idempotency_key"], max_len=128):
-                raise ProtocolError(ERR_INVALID_REQUEST, "invalid idempotency_key")
+        if "deadline_ms" in message and (
+                isinstance(message["deadline_ms"], bool)
+                or not isinstance(message["deadline_ms"], int)
+                or not 1 <= message["deadline_ms"] <= 600_000):
+            raise ProtocolError(ERR_INVALID_REQUEST, "invalid deadline_ms")
+        if "idempotency_key" in message and not _valid_identifier(
+                message["idempotency_key"], max_len=128):
+            raise ProtocolError(ERR_INVALID_REQUEST, "invalid idempotency_key")
     elif msg_type == "response":
         if not _valid_identifier(message.get("reply_to"), max_len=64):
             raise ProtocolError(ERR_INVALID_REQUEST, "response missing reply_to")
         if message.get("ok") is not True:
             raise ProtocolError(ERR_INVALID_REQUEST, "response ok must be true")
-        if "result" in message and not isinstance(message["result"], dict):
+        if not isinstance(message.get("result"), dict):
             raise ProtocolError(ERR_INVALID_REQUEST, "response result must be an object")
     elif msg_type == "error":
         if not _valid_identifier(message.get("reply_to"), max_len=64):
@@ -507,8 +600,6 @@ def validate_envelope(message: Any) -> dict[str, Any]:
             raise ProtocolError(ERR_INVALID_REQUEST, "event missing push method")
         if not isinstance(message.get("params"), dict):
             raise ProtocolError(ERR_INVALID_REQUEST, "event missing params object")
-    if version == "1.1" and "meta" in message and not isinstance(message["meta"], dict):
-        raise ProtocolError(ERR_INVALID_REQUEST, "meta must be an object")
     return message
 
 
@@ -544,7 +635,10 @@ def decode_message(payload: bytes | bytearray | str, *,
     NaN/Infinity, excessive nesting and invalid envelopes.
     """
     if isinstance(payload, str):
-        raw = payload.encode("utf-8")
+        try:
+            raw = payload.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ProtocolError(ERR_PARSE, "payload contains invalid Unicode") from exc
     elif isinstance(payload, (bytes, bytearray)):
         raw = bytes(payload)
     else:
@@ -583,16 +677,24 @@ def validate_event(event: Any) -> dict[str, Any]:
     for field in ("event_id", "ts", "source", "category", "action", "severity", "verdict"):
         if field not in event or event[field] in (None, ""):
             raise ProtocolError(ERR_INVALID_PARAMS, f"event missing required field {field}")
-    if not isinstance(event["event_id"], str) or len(event["event_id"]) > 256:
+    if not isinstance(event["event_id"], str) or len(event["event_id"]) > 256 \
+            or any(ord(ch) < 0x20 for ch in event["event_id"]):
         raise ProtocolError(ERR_INVALID_PARAMS, "event_id must be a string <=256")
+    for field, max_len in (("ts", 64), ("source", 128), ("action", 128)):
+        value = event[field]
+        if not isinstance(value, str) or len(value) > max_len:
+            raise ProtocolError(ERR_INVALID_PARAMS,
+                                f"{field} must be a string <= {max_len}")
     if event["category"] not in EVENT_CATEGORIES:
         raise ProtocolError(ERR_UNSUPPORTED_EVENT, f"unknown event category {event['category']!r}")
     if event["severity"] not in SEVERITIES:
         raise ProtocolError(ERR_INVALID_PARAMS, f"invalid severity {event['severity']!r}")
     if event["verdict"] not in VERDICTS:
         raise ProtocolError(ERR_INVALID_PARAMS, f"invalid verdict {event['verdict']!r}")
-    subject = event.get("subject") or {}
-    obj = event.get("object") or {}
+    subject = event.get("subject")
+    obj = event.get("object")
+    subject = {} if subject is None else subject
+    obj = {} if obj is None else obj
     if not isinstance(subject, dict) or not isinstance(obj, dict):
         raise ProtocolError(ERR_INVALID_PARAMS, "subject/object must be objects")
     labels = event.get("labels")
@@ -600,6 +702,13 @@ def validate_event(event: Any) -> dict[str, Any]:
         if not isinstance(labels, list) or len(labels) > 32 or not all(
                 isinstance(item, str) and len(item) <= 64 for item in labels):
             raise ProtocolError(ERR_INVALID_PARAMS, "labels must be <=32 strings of <=64 chars")
+    try:
+        if len(canonical_json(event)) > 64 * 1024:
+            raise ProtocolError(ERR_PAYLOAD_TOO_LARGE, "event exceeds 64 KiB limit")
+    except (TypeError, ValueError) as exc:
+        if isinstance(exc, ProtocolError):
+            raise
+        raise ProtocolError(ERR_INVALID_PARAMS, "event is not JSON-serializable") from exc
     return event
 
 
@@ -639,6 +748,10 @@ def _validate_rule_regex(pattern: str) -> None:
 
 
 def _validate_rule_leaf(node: dict[str, Any]) -> None:
+    extra_keys = set(node) - {"field", "op", "value"}
+    if extra_keys:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            f"unexpected condition leaf keys: {sorted(extra_keys)}")
     field = node.get("field")
     op = node.get("op")
     if field not in RULE_FIELD_PATHS:
@@ -683,7 +796,10 @@ def validate_rule(rule: Any) -> dict[str, Any]:
         raise ProtocolError(ERR_RULE_INVALID, "rule must be an object")
     if rule.get("schema") != "dreamav.rule.v1":
         raise ProtocolError(ERR_RULE_INVALID, "rule schema must be dreamav.rule.v1")
-    rule_id = str(rule.get("id") or "")
+    raw_rule_id = rule.get("id")
+    if not isinstance(raw_rule_id, str):
+        raise ProtocolError(ERR_RULE_INVALID, "rule id must match [A-Za-z0-9._:-]{1,128}")
+    rule_id = raw_rule_id
     if not rule_id or len(rule_id) > 128 or any(ch not in RULE_ID_CHARS for ch in rule_id):
         raise ProtocolError(ERR_RULE_INVALID, "rule id must match [A-Za-z0-9._:-]{1,128}")
     title = rule.get("title")
@@ -796,10 +912,12 @@ class IdempotencyCache:
     def __init__(self, *, ttl: float = IDEMPOTENCY_TTL,
                  max_entries: int = IDEMPOTENCY_MAX_ENTRIES,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        if ttl <= 0 or max_entries <= 0:
-            raise ValueError("ttl and max_entries must be positive")
+        if ttl <= 0 or not math.isfinite(float(ttl)):
+            raise ValueError("ttl must be a positive finite number")
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
+            raise ValueError("max_entries must be a positive integer")
         self.ttl = float(ttl)
-        self.max_entries = int(max_entries)
+        self.max_entries = max_entries
         self._clock = clock
         self._rows: OrderedDict[str, tuple[float, Any]] = OrderedDict()
 
@@ -839,15 +957,16 @@ class PendingTable:
 
     def __init__(self, *, max_pending: int = MAX_INFLIGHT_REQUESTS,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        if max_pending <= 0:
-            raise ValueError("max_pending must be positive")
-        self.max_pending = int(max_pending)
+        if isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending <= 0:
+            raise ValueError("max_pending must be a positive integer")
+        self.max_pending = max_pending
         self._clock = clock
         self._rows: OrderedDict[str, float] = OrderedDict()
 
     def add(self, request_id: str, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> float:
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+                or not math.isfinite(float(timeout)) or timeout <= 0:
+            raise ProtocolError(ERR_INVALID_PARAMS, "timeout must be a positive finite number")
         key = str(request_id)
         if key in self._rows:
             raise ProtocolError(ERR_CONFLICT, "request id already pending", details={"id": key})
@@ -885,12 +1004,13 @@ class TokenBucket:
 
     def __init__(self, rate: float, burst: float | None = None, *,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        if rate <= 0:
-            raise ValueError("rate must be positive")
+        if not isinstance(rate, (int, float)) or isinstance(rate, bool) \
+                or not math.isfinite(float(rate)) or rate <= 0:
+            raise ValueError("rate must be a positive finite number")
         self.rate = float(rate)
         self.capacity = float(burst if burst is not None else rate)
-        if self.capacity <= 0:
-            raise ValueError("burst must be positive")
+        if not math.isfinite(self.capacity) or self.capacity <= 0:
+            raise ValueError("burst must be a positive finite number")
         self._clock = clock
         self._tokens = self.capacity
         self._updated = self._clock()
@@ -903,7 +1023,7 @@ class TokenBucket:
 
     def allow(self, tokens: float = 1.0) -> bool:
         cost = float(tokens)
-        if cost <= 0 or cost > self.capacity:
+        if not math.isfinite(cost) or cost <= 0 or cost > self.capacity:
             return False
         self._refill()
         if self._tokens + 1e-9 >= cost:
@@ -913,6 +1033,8 @@ class TokenBucket:
 
     def retry_after_ms(self, tokens: float = 1.0) -> int:
         cost = float(tokens)
+        if not math.isfinite(cost) or cost <= 0:
+            return 0
         self._refill()
         missing = cost - self._tokens
         if missing <= 0:
@@ -939,14 +1061,27 @@ class Session:
         if version not in SUPPORTED_VERSIONS:
             raise ProtocolError(ERR_VERSION_UNSUPPORTED, f"unsupported protocol version {version!r}",
                                 details={"supported": list(SUPPORTED_VERSIONS)})
-        self.session_id = str(session_id)
-        self.peer_id = str(peer_id)
+        if not isinstance(session_id, str) or not session_id:
+            raise ProtocolError(ERR_INVALID_PARAMS, "session_id is required")
+        if not isinstance(peer_id, str) or not peer_id:
+            raise ProtocolError(ERR_INVALID_PARAMS, "peer_id is required")
+        self.session_id = session_id
+        self.peer_id = peer_id
         self.role = role
         self.version = version
-        self.nonce_c = str(nonce_c)
-        self.nonce_s = str(nonce_s)
+        self.nonce_c = str(nonce_c or "")
+        self.nonce_s = str(nonce_s or "")
+        if version == "1.1":
+            if not self.nonce_c or not self.nonce_s:
+                raise ProtocolError(ERR_INVALID_PARAMS,
+                                    "v1.1 session requires both nonce_c and nonce_s")
+            for name, nonce in (("nonce_c", self.nonce_c), ("nonce_s", self.nonce_s)):
+                if not _HEX32_RE.fullmatch(nonce):
+                    raise ProtocolError(ERR_INVALID_PARAMS,
+                                        f"{name} must be 32 hex characters")
         self._clock = clock
-        keys = derive_session_keys(secret, session_id, nonce_c, nonce_s, version=version)
+        keys = derive_session_keys(secret, session_id, self.nonce_c, self.nonce_s,
+                                   version=version)
         self._send_key = keys["c2s" if role == "client" else "s2c"]
         self._recv_key = keys["s2c" if role == "client" else "c2s"]
         self.send_seq = 0
@@ -966,7 +1101,12 @@ class Session:
                                 f"message version {validated['v']!r} does not match session "
                                 f"{self.version!r}", details={"supported": [self.version]})
         seq = self.send_seq
-        frame = pack_frame(canonical_json(validated), seq, self._send_key)
+        try:
+            payload = canonical_json(validated)
+        except (TypeError, ValueError) as exc:
+            raise ProtocolError(ERR_INVALID_REQUEST,
+                                "message is not JSON-serializable") from exc
+        frame = pack_frame(payload, seq, self._send_key)
         self.send_seq = (seq + 1) & 0xFFFFFFFF
         self.last_activity = self._clock()
         return frame
@@ -981,38 +1121,60 @@ class Session:
         return frame
 
     def _accept(self, seq: int, payload: bytes) -> dict[str, Any]:
-        if not self.replay.accept(seq):
-            raise ProtocolError(ERR_REPLAY_DETECTED,
-                                "sequence replay/out-of-order detected",
-                                details={"seq": seq, "expected": self.replay.expected})
-        message = decode_message(payload, expected_version=self.version)
+        try:
+            if not self.replay.accept(seq):
+                raise ProtocolError(ERR_REPLAY_DETECTED,
+                                    "sequence replay/out-of-order detected",
+                                    details={"seq": seq, "expected": self.replay.expected})
+            message = decode_message(payload, expected_version=self.version)
+        except ProtocolError:
+            # Protocol violations are fail-closed: the caller must reconnect
+            # and perform a fresh handshake instead of reusing this session.
+            self.closed = True
+            raise
         self.last_activity = self._clock()
         return message
 
     def decode(self, frame: bytes) -> dict[str, Any]:
         if self.closed:
             raise ProtocolError(ERR_SESSION_EXPIRED, "session is closed")
-        seq, payload = parse_frame(frame, self._recv_key)
+        try:
+            seq, payload = parse_frame(frame, self._recv_key)
+        except ProtocolError:
+            self.closed = True
+            raise
         return self._accept(seq, payload)
 
     def receive(self, stream: BinaryIO) -> dict[str, Any]:
         """Read exactly one frame from ``stream`` and validate it."""
         if self.closed:
             raise ProtocolError(ERR_SESSION_EXPIRED, "session is closed")
-        seq, payload = read_frame(stream, self._recv_key)
+        try:
+            seq, payload = read_frame(stream, self._recv_key)
+        except EOFError:
+            self.closed = True
+            raise
+        except ProtocolError:
+            self.closed = True
+            raise
         return self._accept(seq, payload)
 
     def track_request(self, message: dict[str, Any], *,
                       timeout: float = DEFAULT_REQUEST_TIMEOUT) -> float:
-        if message.get("type") != "request":
-            raise ProtocolError(ERR_INVALID_REQUEST, "only request messages can be tracked")
+        if not isinstance(message, dict) or message.get("type") != "request" \
+                or not _valid_identifier(message.get("id"), max_len=64):
+            raise ProtocolError(ERR_INVALID_REQUEST,
+                                "only request messages with a valid id can be tracked")
         deadline_ms = message.get("deadline_ms")
-        if isinstance(deadline_ms, int) and not isinstance(deadline_ms, bool):
+        if deadline_ms is not None:
+            if isinstance(deadline_ms, bool) or not isinstance(deadline_ms, int) \
+                    or not 1 <= deadline_ms <= 600_000:
+                raise ProtocolError(ERR_INVALID_REQUEST, "invalid deadline_ms")
             timeout = min(float(timeout), deadline_ms / 1000.0)
         return self.pending.add(str(message.get("id")), timeout)
 
     def accept_response(self, message: dict[str, Any]) -> bool:
-        if message.get("type") not in ("response", "error"):
+        if not isinstance(message, dict) or message.get("type") not in ("response", "error"):
             return False
         return self.pending.resolve(message.get("reply_to"))
 

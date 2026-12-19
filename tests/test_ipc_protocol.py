@@ -90,6 +90,20 @@ def test_event_validation() -> None:
         p.validate_event(_event(severity="urgent"))
     with pytest.raises(p.ProtocolError):
         p.validate_event(_event(source=""))
+    # 空列表等假值不能被当作缺省对象绕过类型校验。
+    for bad in (
+        _event(subject=[]),
+        _event(object=""),
+        _event(subject=[1]),
+        _event(ts=123),
+        _event(action={"x": 1}),
+        _event(event_id="bad\nid"),
+        _event(labels=["ok", 1]),
+        _event(labels=["x" * 65]),
+        _event(risk={"blob": "x" * 70000}),
+    ):
+        with pytest.raises(p.ProtocolError):
+            p.validate_event(bad)
 
 
 def _rule(**overrides):
@@ -137,6 +151,17 @@ def test_envelope_and_error_helpers() -> None:
     with pytest.raises(p.ProtocolError) as excinfo:
         p.validate_envelope({**request, "v": "2.0"})
     assert excinfo.value.code == p.ERR_VERSION_UNSUPPORTED
+    # 更严格信封校验：版本必须为字符串、request 必须有 params、response 必须有 result。
+    for bad in (
+        {**request, "v": 1.1},
+        {k: v for k, v in request.items() if k != "params"},
+        {k: v for k, v in response.items() if k != "result"},
+        {**response, "result": []},
+        {"type": "request", "v": "1.1", "id": "x", "method": "m", "params": {},
+         "deadline_ms": 0},
+    ):
+        with pytest.raises(p.ProtocolError):
+            p.validate_envelope(bad)
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +275,9 @@ def test_session_round_trip_replay_and_versions() -> None:
     with pytest.raises(p.ProtocolError) as excinfo:
         server.decode(frame)
     assert excinfo.value.code == p.ERR_REPLAY_DETECTED
+    assert server.closed is True  # 协议违规 fail-closed，必须重新握手
+    server = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="server",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
     reply = p.make_response("r1", {"subscription_id": "sub-1"})
     assert client.decode(server.encode(reply))["reply_to"] == "r1"
     # Version mismatch inside a session is rejected before framing.
@@ -306,6 +334,16 @@ def test_pending_idempotency_rate_limit_and_expiry() -> None:
     assert bucket.retry_after_ms() == 100
     now[0] = 120.1
     assert bucket.allow()
+    with pytest.raises(ValueError):
+        p.TokenBucket(rate=float("nan"))
+    with pytest.raises(ValueError):
+        p.TokenBucket(rate=1.0, burst=float("inf"))
+    with pytest.raises(ValueError):
+        p.IdempotencyCache(max_entries=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        p.PendingTable(max_pending=True)  # type: ignore[arg-type]
+    with pytest.raises(p.ProtocolError):
+        pending.add("z", timeout=float("nan"))
 
     session = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET,
                         role="client", version="1.0", clock=clock)
@@ -342,6 +380,9 @@ def test_rule_validation_hardening() -> None:
         _rule(verdict_hint="bad"),
         _rule(mitre="T1059"),
         _rule(title="x" * 257),
+        _rule(id=123),
+        _rule(condition={"all": [{"field": "subject.image", "op": "exists",
+                                   "exec": "calc.exe"}]}),
     ):
         with pytest.raises(p.ProtocolError) as excinfo:
             p.validate_rule(bad)
@@ -359,6 +400,74 @@ def test_rule_validation_hardening() -> None:
         {"field": "subject.image", "op": "exists"},
     ]})
     assert p.validate_rule(ok)["id"] == "partner.vendor.encoded_ps"
+
+
+def test_secret_nonce_and_session_fail_closed_hardening() -> None:
+    for empty in ("", b"", bytearray()):
+        with pytest.raises(p.ProtocolError):
+            p.preauth_key(empty)
+    with pytest.raises(p.ProtocolError):
+        p.preauth_key(123)  # type: ignore[arg-type]
+    with pytest.raises(p.ProtocolError):
+        p.make_hello("bad peer id")
+    with pytest.raises(p.ProtocolError):
+        p.make_hello(PEER, nonce_c="abc")
+    with pytest.raises(p.ProtocolError):
+        p.make_hello(PEER, nonce_c=NONCE_C, pid=True)  # type: ignore[arg-type]
+    with pytest.raises(p.ProtocolError):
+        p.Session(session_id="", peer_id=PEER, secret=SECRET, version="1.1",
+                  nonce_c=NONCE_C, nonce_s=NONCE_S)
+    with pytest.raises(p.ProtocolError):
+        p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, version="1.1",
+                  nonce_c=NONCE_C, nonce_s="")
+    with pytest.raises(p.ProtocolError):
+        p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, version="1.1")
+    with pytest.raises(p.ProtocolError):
+        p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, version="1.1",
+                  nonce_c="not-hex", nonce_s=NONCE_S)
+    with pytest.raises(p.ProtocolError):
+        p.make_hello(PEER, offered_min="1.1", offered_max="1.0")
+    with pytest.raises(p.ProtocolError):
+        p.make_hello(PEER, capabilities="system.read")
+    with pytest.raises(p.ProtocolError):
+        p.make_request("bad\nmethod", {})
+    with pytest.raises(p.ProtocolError):
+        p.make_request("x", {}, version="1.0", deadline_ms=1000)
+    with pytest.raises(p.ProtocolError):
+        p.make_response("r1", {}, version="1.0", trace_id="t1")
+    with pytest.raises(p.ProtocolError):
+        p.make_event(_event(), event_seq=-1)
+    with pytest.raises(p.ProtocolError):
+        p.make_event(_event(severity="bad"))
+    with pytest.raises(p.ProtocolError):
+        p.validate_envelope({**p.make_request("x", {}, version="1.0"), "trace_id": "t1"})
+    with pytest.raises(p.ProtocolError):
+        p.validate_envelope({**p.make_response("r1"), "deadline_ms": 1000})
+    with pytest.raises(p.ProtocolError):
+        p.decode_message('{"v":"1.1","id":"\ud800"}')
+    with pytest.raises(p.ProtocolError):
+        p.pack_hello_frame(123)  # type: ignore[arg-type]
+    with pytest.raises(p.ProtocolError):
+        p.parse_hello_frame("not-bytes")  # type: ignore[arg-type]
+    # 非法帧/畸形 JSON 让会话 fail-closed，后续调用返回 ERR_SESSION_EXPIRED。
+    client = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="client",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
+    server = p.Session(session_id=SESSION, peer_id=PEER, secret=SECRET, role="server",
+                       version="1.1", nonce_c=NONCE_C, nonce_s=NONCE_S)
+    bad_frame = bytearray(client.encode(p.make_request("session.ping", {}, request_id="x1")))
+    bad_frame[-1] ^= 0x01
+    with pytest.raises(p.ProtocolError) as excinfo:
+        server.decode(bytes(bad_frame))
+    assert excinfo.value.code == p.ERR_UNAUTHENTICATED and server.closed is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        server.decode(bytes(bad_frame))
+    assert excinfo.value.code == p.ERR_SESSION_EXPIRED
+    with pytest.raises(p.ProtocolError):
+        client.track_request({"type": "request"})
+    with pytest.raises(p.ProtocolError):
+        client.encode({"v": "1.1", "type": "request", "id": "x2", "method": "m",
+                       "params": {"bad": {1, 2}}})
+    assert client.closed is False
 
 
 def test_custom_frame_limit_and_truncated_stream() -> None:

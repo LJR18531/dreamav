@@ -151,15 +151,17 @@ server_proof = HMAC-SHA256(secret_bytes,
 }
 ```
 
-- `v`：协议版本字符串，接受 `"1.1"` 与 `"1.0"`（v1.1 实现默认生成 `"1.1"`）；其他版本不兼容返回 `ERR_VERSION_UNSUPPORTED (4201)`，`details.supported=["1.1","1.0"]`。
+- `v`：协议版本字符串，必须为 JSON 字符串，接受 `"1.1"` 与 `"1.0"`（v1.1 实现默认生成 `"1.1"`；数值 `1.1` 等非字符串一律拒绝）；其他版本不兼容返回 `ERR_VERSION_UNSUPPORTED (4201)`，`details.supported=["1.1","1.0"]`。
 - `id`：本条消息唯一 UUID/字符串（1–64 字符，禁止控制字符）；响应/错误通过 `reply_to` 指回请求 `id`。
 - `type`：
-  - `request`：必须含 `method`（1–128 字符）、`params`（对象）；v1.1 可选 `deadline_ms`（1–600000 正整数）、`idempotency_key`（1–128 字符）、`trace_id`（1–64 字符）；
-  - `response`：`ok: true`，含 `reply_to`、`result`（对象）；v1.1 可选 `trace_id`；
-  - `error`：`ok: false`，含 `reply_to`、`error: {code:int, message:str, retryable:bool, details:object}`；可选 `retry_after_ms:int >= 0`；
+  - `request`：必须含 `method`（1–128 字符，禁止控制字符）、`params`（对象，不能省略）；v1.1 可选 `deadline_ms`（1–600000 正整数，不得为布尔值）、`idempotency_key`（1–128 字符，禁止控制字符）、`trace_id`（1–64 字符，禁止控制字符）；
+  - `response`：`ok: true`，必须含 `reply_to`、`result`（对象，不能省略）；v1.1 可选 `trace_id`；
+  - `error`：`ok: false`，必须含 `reply_to`、`error: {code:int, message:str, retryable:bool, details:object}`（`retryable`/`details` 可缺省）；可选 `retry_after_ms:int >= 0`（不得为布尔值）；
   - `event`：服务端推送，`method` 为 `"event.notify"` 或 `"events.gap"`，`params` 含 `subscription_id`、`event_seq`、`event`（或合成 `events.gap`）；
-  - v1.1 信封可选 `meta`（对象）；`ts` 如出现必须为字符串（UTC ISO-8601 秒精度，用于日志关联及请求时效 ±300 秒，不作为防重放唯一依据，由 `seq` 负责）。
-- 严格解析：`decode_message()` 拒绝 UTF-8 BOM、非法 UTF-8、重复 JSON 键、`NaN/Infinity`、嵌套深度 > 32、非对象 payload、`> 1 MiB`；`validate_envelope()` 对缺失/非法 `id`、`reply_to`、`ok`、`method`、`error` 结构、`deadline_ms`/`trace_id` 越界返回 `ERR_INVALID_REQUEST`。
+  - v1.1 信封可选 `meta`（对象）；`deadline_ms`/`idempotency_key` 仅允许出现在 `request`；`ts` 如出现必须为 ≤64 字符的字符串（UTC ISO-8601 秒精度，用于日志关联及请求时效 ±300 秒，不作为防重放唯一依据，由 `seq` 负责）。
+  - **版本隔离**：`v="1.0"` 的信封不得携带 `deadline_ms`/`idempotency_key`/`trace_id`/`meta`（返回 `ERR_INVALID_REQUEST`），避免降级协商时被旧实现忽略或误解。
+- 严格解析：`decode_message()` 拒绝 UTF-8 BOM、非法 UTF-8、重复 JSON 键、`NaN/Infinity`、嵌套深度 > 32、非对象 payload、`> 1 MiB`、孤立代理字符；`validate_envelope()` 对缺失/非法 `id`、`reply_to`、`ok`、`method`、`error` 结构、`deadline_ms`/`trace_id`/`meta` 越界及版本不匹配返回 `ERR_INVALID_REQUEST`/`ERR_VERSION_UNSUPPORTED`。
+- 构造器与校验器一致：`make_request`/`make_response`/`make_error`/`make_event`/`make_hello` 均先做参数校验并调用 `validate_envelope`（`make_event` 还会调用 `validate_event`），非法参数直接抛 `ProtocolError`；`make_request`/`make_response` 在 v1.0 下传入 1.1 专属字段返回 `ERR_VERSION_UNSUPPORTED`。`validate_event` 的事件序列化后 ≤64 KiB，`subject`/`object` 仅接受对象（空列表、空字符串等假值不再被当作缺省），`event_id`/`ts`/`source`/`action` 强制字符串类型与长度限制。
 - 幂等：接收方对同一方向最近 10 分钟内相同 `id` 的 `request` 应返回缓存结果而不重复执行有副作用操作（`response.request` 强制要求 `idempotency_key`）；参考实现 `IdempotencyCache(ttl=600, max_entries=4096)` 采用 LRU 淘汰，键优先取 `idempotency_key`，缺省取请求 `id`。
 
 ### 2.4 v1.1 会话状态机参考实现
@@ -168,12 +170,12 @@ server_proof = HMAC-SHA256(secret_bytes,
 
 | 类/函数 | 作用 | 关键行为 |
 | --- | --- | --- |
-| `Session(session_id, peer_id, secret, role, version, nonce_c, nonce_s, ...)` | 已认证会话状态 | 按角色选择收发密钥（client: 发 c2s / 收 s2c；server 相反）；`encode(msg)` 校验信封与版本、自动递增 `send_seq` 并封帧；`decode(frame)` 验 MAC → 序列防重放 → 严格 JSON → 版本一致；`track_request`/`accept_response`/`expire_pending` 管理在途请求；`is_expired(idle_timeout=45)` 检测空闲超时；`close()` 后所有操作返回 `ERR_SESSION_EXPIRED` |
+| `Session(session_id, peer_id, secret, role, version, nonce_c, nonce_s, ...)` | 已认证会话状态 | 按角色选择收发密钥（client: 发 c2s / 收 s2c；server 相反）；`encode(msg)` 校验信封与版本、自动递增 `send_seq` 并封帧；`decode(frame)` 验 MAC → 序列防重放 → 严格 JSON → 版本一致；`track_request`/`accept_response`/`expire_pending` 管理在途请求；`is_expired(idle_timeout=45)` 检测空闲超时；`close()` 后所有操作返回 `ERR_SESSION_EXPIRED`。v1.1 会话必须提供 32 hex 的 `nonce_c` 与 `nonce_s`（缺省或非法直接拒绝，绝不静默回退 v1.0 密钥）；`encode` 对不可序列化消息返回 `ERR_INVALID_REQUEST`；收到 MAC 失败、帧格式错误、重放/乱序、版本不匹配、畸形 JSON 或 EOF 时置 `closed=true`（fail-closed），后续调用统一返回 `ERR_SESSION_EXPIRED`，必须重新握手 |
 | `ReplayWindow(window=0)` | 每方向序列校验 | `window=0` 严格 `seq == expected`；`window=N` 允许 N 帧窗口内乱序，仍拒绝重复、过期与超窗跳号；失败统一 `ERR_REPLAY_DETECTED (5105)` |
 | `PendingTable(max_pending=64)` | 在途请求超时表 | `add(id, timeout)` 受 `max_pending` 限制（满返回 `ERR_BUSY (4291)`, `retryable=true`）；`resolve(reply_to)` 匹配响应；`expire()` 返回超时请求 ID，调用方应回 `ERR_TIMEOUT (4080)`；请求 `deadline_ms` 会收紧超时（默认 10 秒） |
 | `IdempotencyCache(ttl=600, max_entries=4096)` | 幂等缓存 | `get(key) -> (hit, value)`、`put(key, value)`，过期清理 + LRU 淘汰 |
 | `TokenBucket(rate, burst)` | 每连接/每合作方限流 | `allow(tokens)`；`retry_after_ms(tokens)` 用于 `ERR_RATE_LIMITED (4290)` 的 `retry_after_ms` 退避提示 |
-| `make_hello(...)` / `new_nonce()` | 握手辅助 | 生成 16 字节随机 hex nonce 与标准 `session.hello` 请求 |
+| `make_hello(...)` / `new_nonce()` | 握手辅助 | 生成 16 字节随机 hex nonce 与标准 `session.hello` 请求；校验 `peer_id`（`[A-Za-z0-9._:-]{1,80}`）、`nonce_c`（32 hex）、`pid`（非负整数）、版本范围 `min<=max` 与 `capabilities` 字符串列表 |
 | `negotiate_version(offered)` / `verify_proof(expected, provided)` | 版本/证明校验 | 选择共同最高版本；常量时间比较 hex 证明 |
 
 发送/接收推荐流程（单连接内所有帧都经过 `Session`，不要手工维护 `seq`）：
@@ -186,7 +188,7 @@ msg = session.receive(stream)          # 读一帧 + 验 MAC/序列/严格 JSON/
 assert msg["type"] == "response" and msg["reply_to"] == request_id
 ```
 
-> `Session.send()` 自动封帧并递增 `send_seq`；`Session.receive(stream)` 使用该会话的接收密钥读取一帧并完成全部校验，无需访问私有字段。
+> `Session.send()` 自动封帧并递增 `send_seq`；`Session.receive(stream)` 使用该会话的接收密钥读取一帧并完成全部校验，无需访问私有字段。任何协议违规都会让该 `Session` 自动 fail-closed，调用方必须关闭连接并重新执行完整握手，不能复用旧 `session_id`/密钥继续收发。帧上限、事件/规则上限、`TokenBucket` 参数必须是有限正数（拒绝 `NaN`/`Infinity`/布尔值）。
 
 ---
 
@@ -707,9 +709,9 @@ while True:
 - [ ] 帧头长度、seq、mac 顺序与偏移完全一致；MAC 输入为 `seq||length||payload` 的原始字节。
 - [ ] `hello` 使用 32 字节零 MAC 且 seq=0；后续握手帧使用 `preauth_key` 且 seq 按 0/1 递进。
 - [ ] 握手协商使用 `min/max` 范围并选择最高共同版本；v1.1 校验 `server_proof`；认证成功后重置各方向 seq=0。
-- [ ] v1.1 使用 `derive_session_keys()`（绑定双方 nonce）；v1.0 使用 `derive_keys()`；绝不混用。
-- [ ] 会话收发通过 `Session`/`ReplayWindow`（严格递增或经批准的窗口），重放/跳号返回/抛出 `ERR_REPLAY_DETECTED` 并断开；帧头长度超限在读取 payload 前拒绝。
-- [ ] JSON 严格解码：拒绝 BOM、重复键、NaN/Infinity、嵌套 > 32、非对象；信封校验 `id/reply_to/ok/error/deadline_ms/trace_id`。
+- [ ] v1.1 使用 `derive_session_keys()`（绑定双方 nonce）；v1.0 使用 `derive_keys()`；绝不混用。v1.1 `Session` 缺少/非 32 hex 的 nonce 必须直接拒绝；v1.0 信封不得携带 v1.1 专属字段。
+- [ ] 会话收发通过 `Session`/`ReplayWindow`（严格递增或经批准的窗口），重放/跳号返回/抛出 `ERR_REPLAY_DETECTED` 并断开；帧头长度超限在读取 payload 前拒绝；任何帧认证/解析/版本/序列失败后会话 fail-closed（后续调用返回 `ERR_SESSION_EXPIRED`），必须重新握手。
+- [ ] JSON 严格解码：拒绝 BOM、重复键、NaN/Infinity、嵌套 > 32、非对象、孤立代理字符；信封校验 `id/reply_to/ok/error/deadline_ms/trace_id/meta` 类型与版本隔离；对 `subject`/`object` 等字段不接受假值绕过类型检查。
 - [ ] 所有响应/错误按 `reply_to` 匹配请求 `id`；10 秒超时或 `deadline_ms`；同一 `idempotency_key` 幂等复用缓存结果；在途请求 ≤64，满则处理 `ERR_BUSY`。
 - [ ] 事件校验 `dreamav.event.v1` 必填字段；`events.ack` 按 `event_seq` 单调推进；正确处理 `events.gap`。
 - [ ] 规则只使用允许字段/操作符/action_hint；满足节点数 ≤256、深度 ≤16、大小 ≤64 KiB、正则 ≤512 且无回溯引用/环视；`rules.validate` 通过后再 `rules.simulate`，含良性误报验证。
