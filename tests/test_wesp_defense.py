@@ -25,6 +25,18 @@ from dreamav.wesp.monitor import WespMonitor
       "command_line": "powershell -enc AAAAAAAA"}, "wesp.process.encoded_powershell"),
     ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
       "command_line": "powershell -Command Invoke-WebRequest https://x.invalid/a"}, "wesp.process.powershell_download"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+      "command_line": "powershell -w hidden -ep bypass -nop -File x.ps1"}, "wesp.process.powershell_hidden_bypass"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\wscript.exe",
+      "command_line": r"wscript.exe \\fileserver\share\loader.js"}, "wesp.process.lolbin_download_execute"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": r"forfiles /p C:\Users\Public /m *.bat /c cmd /c @path"}, "wesp.process.lolbin_download_execute"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "fsutil usn deletejournal /d C:"}, "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "bcdedit /set {default} bootstatuspolicy ignoreallfailures"}, "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\Temp\lsass.exe",
+      "command_line": "lsass.exe"}, "wesp.process.masquerade_system_name"),
     ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
       "command_line": "vssadmin delete shadows /all"}, "wesp.process.recovery_or_defender_tamper"),
     ({"event": "thread_create", "pid": 10, "flags": 1, "remote": True}, "wesp.thread.remote_create"),
@@ -33,6 +45,8 @@ from dreamav.wesp.monitor import WespMonitor
     ({"event": "file_write", "path": r"C:\Users\x\Downloads\run.exe "}, "wesp.file.trailing_dot_space"),
     ({"event": "file_create", "path": r"C:\Users\x\Start Menu\Programs\Startup\a.ps1"}, "wesp.file.startup_drop"),
     ({"event": "file_create", "path": r"C:\Users\x\Desktop\tool.bat"}, "wesp.file.user_writable_drop"),
+    ({"event": "file_create", "path": r"C:\Windows\System32\evil.dll",
+      "image": r"C:\Users\Public\drop.exe"}, "wesp.file.system_binary_drop"),
     ({"event": "fs_set_file_security", "path": r"C:\Windows\System32\drivers\etc\hosts"}, "wesp.fs.security_descriptor_change"),
     ({"event": "fs_set_file_information", "path": r"C:\Windows\System32\cmd.exe"}, "wesp.fs.set_information_sensitive"),
     ({"event": "fs_create_file_section", "path": r"C:\Users\x\Desktop\a.exe"}, "wesp.fs.user_writable_section"),
@@ -73,6 +87,18 @@ from dreamav.wesp.monitor import WespMonitor
     ({"event": "reg_query_value", "path": r"HKLM\SYSTEM\CurrentControlSet\Control\LSA\Secrets"},
      "wesp.reg.credential_hive_access"),
     ({"event": "reg_save_key", "path": r"HKLM\SAM\SAM"}, "wesp.reg.hive_save"),
+    ({"event": "reg_set_value", "path": r"HKCU\Software\Classes\ms-settings\shell\open\command",
+      "value_name": ""}, "wesp.reg.uac_bypass_hijack"),
+    ({"event": "reg_set_value", "path": r"HKCU\Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}\InprocServer32",
+      "value_name": ""}, "wesp.reg.com_hijack"),
+    ({"event": "reg_set_value", "path": r"HKCU\Software\Classes\*\shellex\ContextMenuHandlers\Evil",
+      "value_name": ""}, "wesp.reg.shell_extension_hijack"),
+    ({"event": "reg_set_value",
+      "path": r"HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\Protocol_Catalog9\Catalog_Entries\000000000001",
+      "value_name": ""}, "wesp.reg.winsock_tamper"),
+    ({"event": "reg_set_value",
+      "path": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\System",
+      "value_name": "DisableTaskMgr"}, "wesp.reg.policy_restriction"),
     ({"event": "volume_fsctl", "control_code": 0x00090020}, "wesp.volume.fsctl_dangerous"),
 ])
 def test_defense_rule_catalog_matches(event, rule_id) -> None:
@@ -98,6 +124,17 @@ def test_defense_rule_catalog_matches(event, rule_id) -> None:
     {"event": "fs_fsctl_file", "image": r"C:\Windows\System32\svchost.exe",
      "path": r"C:\Windows\System32\cmd.exe"},
     {"event": "fs_set_ea", "path": r"C:\Users\x\Documents\note.txt"},
+    # 误报收敛：隐藏 PowerShell 但未绕过执行策略、浏览器下载 exe、普通程序配置 ACL、
+    # 非敏感系统位置进程读取凭据存储、正常 WinGet/服务查询等都不应告警。
+    {"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+     "command_line": "powershell -w hidden -c Get-Date"},
+    {"event": "file_create", "path": r"C:\Users\x\Downloads\setup.exe", "image": r"C:\Program Files\Google\Chrome\Application\chrome.exe"},
+    {"event": "fs_set_file_security", "path": r"C:\Program Files\App\config.ini"},
+    {"event": "file_open", "path": r"C:\Windows\System32\config\SAM",
+     "image": r"C:\Windows\System32\svchost.exe"},
+    {"event": "reg_set_value", "path": r"HKCU\Software\Example\Prefs", "value_name": "Theme"},
+    {"event": "reg_set_value", "path": r"HKCU\Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}\InprocServer32",
+     "image": r"C:\Program Files\App\app.exe"},
 ])
 def test_defense_rules_do_not_flag_benign_event(event) -> None:
     assert defense.evaluate_event(event) == []
@@ -105,16 +142,16 @@ def test_defense_rules_do_not_flag_benign_event(event) -> None:
 
 def test_defense_catalog_summary_shape() -> None:
     summary = defense.catalog_summary()
-    assert summary["rule_count"] == len(defense.RULES) == 34
+    assert summary["rule_count"] == len(defense.RULES) == 41
     assert summary["events_total"] == 46
     assert len(summary["events_covered"]) == 38
     assert summary["unclassified_events"] == []
     assert set(summary["telemetry_only"]).isdisjoint(summary["events_covered"])
     assert len(summary["telemetry_only"]) == 8
-    assert summary["by_severity"] == {"critical": 4, "high": 20, "medium": 10, "low": 0, "info": 0}
-    assert len(summary["block_candidates"]) >= 6
+    assert summary["by_severity"] == {"critical": 6, "high": 24, "medium": 11, "low": 0, "info": 0}
+    assert len(summary["block_candidates"]) >= 8
     assert "process_create" in summary["events_covered"]
-    assert len(defense.NATIVE_BLOCK_RULES) >= 5
+    assert len(defense.NATIVE_BLOCK_RULES) >= 8
 
 
 def _wesp_string(text: str):
@@ -334,6 +371,29 @@ def test_r0_driver_events_evaluate_through_shared_rules_and_guard_emit() -> None
                                   "wesp.process.user_writable_image")
     assert emitted[1]["kind"] == "registry" and emitted[1]["action"] == "r0_registry_rule"
     assert emitted[2]["action"] == "r0_blocked" and emitted[2]["verdict"] == "suspicious"
+
+
+def test_new_wesp_rules_feed_scenario_correlation() -> None:
+    from dreamav.guard.correlator import BehaviorCorrelator
+
+    hits: list[dict] = []
+    correlator = BehaviorCorrelator(lambda hit: hits.append(hit.to_dict()))
+    assert correlator.observe_signal(
+        "wesp", "wesp.reg.uac_bypass_hijack", pid=101, name="dropper.exe",
+        path=r"C:\Users\Public\dropper.exe", detail="UAC bypass registry hijack") is False
+    assert correlator.observe_signal(
+        "wesp", "wesp.reg.policy_restriction", pid=102, name="dropper.exe",
+        path=r"C:\Users\Public\dropper.exe", detail="DisableTaskMgr policy") is True
+    assert any(hit["rule_id"] == "scenario.defense_evasion_chain" for hit in hits)
+
+    hits.clear()
+    correlator2 = BehaviorCorrelator(lambda hit: hits.append(hit.to_dict()))
+    correlator2.observe_signal(
+        "wesp", "wesp.reg.com_hijack", pid=201, name="loader.exe",
+        path=r"C:\Users\Public\loader.exe", detail="HKCU COM hijack")
+    correlator2.observe_signal(
+        "command", "cmd.powershell_download", pid=202, detail="download payload")
+    assert any(hit["rule_id"] == "scenario.persistence_payload_chain" for hit in hits)
 
 
 def test_worker_drops_unmatched_high_volume_events(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -32,7 +32,9 @@ USER_WRITABLE_TOKENS = (
     "$recycle.bin\\", "\\users\\public\\", "\\start menu\\programs\\startup\\",
 )
 EXCLUDED_APP_ROOTS = ("\\appdata\\local\\programs\\", "\\appdata\\local\\microsoft\\",
-                      "\\appdata\\roaming\\code\\", "\\appdata\\local\\programs\\python\\")
+                      "\\appdata\\roaming\\code\\", "\\appdata\\local\\programs\\python\\",
+                      "\\appdata\\local\\microsoft\\edgeupdate\\",
+                      "\\appdata\\local\\google\\update\\")
 PERSISTENCE_REG_TOKENS = (
     "\\currentversion\\run", "\\currentversion\\runonce", "\\winlogon",
     "image file execution options", "appinit_dlls", "\\policies\\explorer\\run",
@@ -103,22 +105,79 @@ LOLBIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?:^|\s)rundll32(?:\.exe)?\b.*(?:javascript:|vbscript:|url\.dll.*https?://)", re.I)),
     ("wmic_process_create", re.compile(
         r"(?:^|\s)wmic(?:\.exe)?\b.*process\b.*call\b.*create\b", re.I)),
+    ("wscript_remote", re.compile(
+        r"(?:^|\s)(?:wscript|cscript)(?:\.exe)?\b.*(?:\\\\[a-z0-9_.\-]+\\|https?://)",
+        re.I)),
+    ("msiexec_remote", re.compile(
+        r"(?:^|\s)msiexec(?:\.exe)?\b.*(?:https?://|\\\\[a-z0-9_.\-]+\\|"
+        r"\s(?:/i|/q|/y|/z)[^\n]*(?:\\temp\\|\\appdata\\|\\users\\public\\|\\downloads\\))",
+        re.I)),
+    ("forfiles_proxy_exec", re.compile(
+        r"(?:^|\s)forfiles(?:\.exe)?\b.*\s/c\b.*(?:cmd|powershell|pwsh|mshta|wscript|cscript)"
+        r"(?:\.exe)?\b", re.I)),
 )
 ENCODED_PS_RE = re.compile(
-    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:-enc(?:odedcommand)?\b|-e\s+[A-Za-z0-9+/=]{16,})",
-    re.I)
+    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:-(?:enc(?:odedcommand)?|ec)\b|"
+    r"-e\s+[A-Za-z0-9+/=]{16,})", re.I)
 POWERSHELL_DOWNLOAD_RE = re.compile(
-    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:downloadstring|downloadfile|invoke-webrequest|"
-    r"\biwr\b|\biex\b|invoke-expression|net\.webclient|start-bitstransfer)", re.I)
+    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:downloadstring|downloadfile|downloaddata|"
+    r"invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|\biex\b|invoke-expression|"
+    r"net\.webclient|start-bitstransfer|frombase64string)", re.I)
+POWERSHELL_HIDDEN_BYPASS_RE = re.compile(
+    r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
+    r"(?=.*(?:-w(?:indowstyle)?\s+(?:hidden|1)\b))"
+    r"(?=.*(?:-(?:ep|executionpolicy)\s+bypass\b))", re.I)
 RECOVERY_TAMPER_RE = re.compile(
     r"(?:vssadmin(?:\.exe)?\b.*delete\b.*shadows|wmic\b.*shadowcopy\b.*delete|"
     r"wbadmin\b.*delete\b.*catalog|bcdedit\b.*recoveryenabled\b.*no|"
-    r"wevtutil\b.*\bcl\b|sc(?:\.exe)?\b.*stop\b.*(?:windefend|mpssvc)|"
+    r"bcdedit\b.*bootstatuspolicy\b.*ignoreallfailures|"
+    r"wevtutil\b.*(?:\bcl\b|clear-log)|sc(?:\.exe)?\b.*stop\b.*(?:windefend|mpssvc)|"
+    r"sc(?:\.exe)?\b.*config\b.*(?:windefend|mpssvc|wscsvc|sense)\b.*start\s*=\s*disabled|"
     r"netsh\b.*advfirewall\b.*set\b.*state\b.*off|"
-    r"set-mppreference\b.*-disable)", re.I)
+    r"fsutil\b.*usn\b.*deletejournal|auditpol\b.*/clear|"
+    r"set-mppreference\b.*(?:-disable|-exclusionpath|-exclusionprocess|-exclusionextension))",
+    re.I)
 SUSPICIOUS_PIPE_RE = re.compile(
     r"(?:psexec|paexec|csexec|remcom|msagent_|win_svc|lsadump|meterpreter|beacon|"
     r"sliver|cobalt|dnspy|fiddler|powershell|wmi_|msrpc_)", re.I)
+UAC_BYPASS_REG_TOKENS = (
+    "\\classes\\ms-settings\\shell\\open\\command",
+    "\\classes\\mscfile\\shell\\open\\command",
+    "\\classes\\exefile\\shell\\open\\command",
+)
+COM_HIJACK_RE = re.compile(
+    r"\\classes\\clsid\\\{[0-9a-f-]{8,}\}\\(?:inprocserver32|localserver32|treatas)\b")
+SHELL_EXT_TOKENS = (
+    "\\shellex\\contextmenuhandlers", "\\shellex\\propertysheethandlers",
+    "\\classes\\directory\\shellex\\", "\\classes\\allfilesystemobjects\\shellex\\",
+    "\\classes\\folder\\shellex\\", "\\shellex\\iconhandler",
+    "\\explorer\\shelliconoverlayidentifiers", "\\explorer\\shell extensions",
+    "\\browser helper objects",
+)
+WINSOCK_PARAMS_TOKENS = (
+    "\\services\\winsock2\\parameters\\protocol_catalog9",
+    "\\services\\winsock2\\parameters\\namespace_catalog5",
+    "\\services\\winsock\\parameters\\",
+)
+POLICY_RESTRICT_VALUES = {
+    "disabletaskmgr", "disableregistrytools", "disablecmd", "norun",
+    "nofolderoptions", "nocontrolpanel", "enablelua", "consentpromptbehavioradmin",
+}
+REG_WRITE_EVENTS = (
+    "reg_create_key", "reg_set_value", "reg_delete_key", "reg_delete_value",
+    "reg_rename_key", "reg_replace_key", "reg_restore_key", "reg_load_key",
+    "reg_set_key_security",
+)
+CREDENTIAL_TRUSTED_PROCESSES = SECURITY_PROCESS_NAMES | CRITICAL_PROCESS_NAMES | {
+    "svchost.exe", "services.exe", "winlogon.exe", "lsass.exe", "lsaiso.exe",
+    "wininit.exe", "system", "system idle process", "registry", "memcompression",
+    "trustedinstaller.exe", "tiworker.exe",
+}
+BENIGN_DOWNLOAD_WRITERS = {
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "iexplore.exe", "code.exe", "slack.exe", "discord.exe", "teams.exe",
+    "ms-teams.exe", "onedrive.exe", "dropbox.exe", "winrar.exe", "7zfm.exe",
+}
 LSASS_DANGEROUS_ACCESS = 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0001
 PROCESS_VM_WRITE = 0x0020
 PROCESS_CREATE_THREAD = 0x0002
@@ -142,13 +201,39 @@ def _is_system_binary(path: str) -> bool:
     root = _system_root()
     if not lower:
         return True
-    if not lower.startswith(root + "\\"):
-        return False
-    allowed = (root + "\\", root + "\\system32\\", root + "\\syswow64\\",
-               root + "\\winsxs\\", root + "\\servicing\\")
-    if lower.startswith(root + "\\explorer.exe"):
+    if lower == root + "\\explorer.exe":
         return True
+    allowed = (root + "\\system32\\", root + "\\syswow64\\",
+               root + "\\winsxs\\", root + "\\servicing\\")
     return any(lower.startswith(prefix) for prefix in allowed)
+
+
+def _is_exact_system_path(image: str) -> bool:
+    """True only for the canonical System32/SysWOW64/Windows location of a process."""
+    lower = _norm(image)
+    base = _base(image)
+    root = _system_root()
+    if not lower or not base:
+        return False
+    return lower in (root + "\\system32\\" + base, root + "\\syswow64\\" + base,
+                     root + "\\" + base)
+
+
+def _is_trusted_credential_reader(event: dict[str, Any]) -> bool:
+    image = str(event.get("image") or event.get("source_image") or "")
+    base = _base(image)
+    if not base:
+        return False
+    if base in CREDENTIAL_TRUSTED_PROCESSES:
+        if base.startswith("dreamav"):
+            return not _is_user_writable(image)
+        return _is_exact_system_path(image)
+    return False
+
+
+def _actor_is_user_writable(event: dict[str, Any]) -> bool:
+    image = str(event.get("image") or event.get("source_image") or "")
+    return bool(image) and _is_user_writable(image)
 
 
 def _is_user_writable(path: str) -> bool:
@@ -216,7 +301,8 @@ class DefenseRule:
 # ---------------------------------------------------------------------------
 def _process_create_masquerade(event: dict[str, Any]) -> bool:
     image = event.get("image") or ""
-    return bool(image) and _base(image) in SYSTEM_PROCESS_NAMES and not _is_system_binary(image)
+    return bool(image) and _base(image) in SYSTEM_PROCESS_NAMES and \
+        not _is_exact_system_path(image)
 
 
 def _process_create_user_writable(event: dict[str, Any]) -> bool:
@@ -236,6 +322,11 @@ def _process_create_encoded_ps(event: dict[str, Any]) -> bool:
 def _process_create_ps_download(event: dict[str, Any]) -> bool:
     line = str(event.get("command_line") or "")
     return bool(POWERSHELL_DOWNLOAD_RE.search(line))
+
+
+def _process_create_ps_hidden_bypass(event: dict[str, Any]) -> bool:
+    line = str(event.get("command_line") or "")
+    return bool(POWERSHELL_HIDDEN_BYPASS_RE.search(line))
 
 
 def _process_create_tamper(event: dict[str, Any]) -> bool:
@@ -267,17 +358,38 @@ def _file_startup_drop(event: dict[str, Any]) -> bool:
 
 
 def _file_user_writable_drop(event: dict[str, Any]) -> bool:
-    return _is_user_writable(_event_path(event)) and _norm(_event_path(event)).endswith(
-        SCRIPT_EXTENSIONS)
+    path = _event_path(event)
+    if not _is_user_writable(path) or not _norm(path).endswith(SCRIPT_EXTENSIONS):
+        return False
+    # 浏览器下载/常见客户端保存可执行文件属于日常行为，避免“下载 exe 即告警”。
+    actor = _base(event.get("image") or event.get("source_image") or "")
+    if actor in BENIGN_DOWNLOAD_WRITERS and "\\downloads\\" in _norm(path):
+        return False
+    return True
+
+
+def _is_sensitive_fs_target(path: str) -> bool:
+    lower = _norm(path)
+    if not lower:
+        return False
+    root = _system_root()
+    if "\\startup\\" in lower or "\\start menu\\programs\\startup\\" in lower:
+        return True
+    if lower.endswith((".exe", ".dll", ".sys", ".scr", ".com", ".ocx", ".ps1", ".bat",
+                       ".cmd", ".vbs", ".js", ".hta", ".lnk")):
+        return True
+    if lower in (root + "\\system32\\drivers\\etc\\hosts",
+                 root + "\\system32\\drivers\\etc\\networks"):
+        return True
+    return lower.startswith(root + "\\system32\\config\\") or \
+        lower.startswith(root + "\\system32\\drivers\\")
 
 
 def _fs_security_change(event: dict[str, Any]) -> bool:
     path = _event_path(event)
-    if not path:
+    if not path or not _is_sensitive_fs_target(path):
         return False
-    lower = _norm(path)
-    return lower.startswith(_system_root() + "\\") or "\\startup\\" in lower or \
-        "\\system32\\" in lower or "\\program files" in lower
+    return not _is_trusted_credential_reader(event)
 
 
 def _fs_set_info_sensitive(event: dict[str, Any]) -> bool:
@@ -382,11 +494,11 @@ def _credential_path(path: str) -> bool:
 
 
 def _file_credential_access(event: dict[str, Any]) -> bool:
-    return _credential_path(_event_path(event))
+    return _credential_path(_event_path(event)) and not _is_trusted_credential_reader(event)
 
 
 def _fs_credential_query(event: dict[str, Any]) -> bool:
-    return _credential_path(_event_path(event))
+    return _credential_path(_event_path(event)) and not _is_trusted_credential_reader(event)
 
 
 def _fs_fsctl_user_writable_caller(event: dict[str, Any]) -> bool:
@@ -401,7 +513,8 @@ def _fs_set_ea_user_writable(event: dict[str, Any]) -> bool:
 
 def _reg_credential_access(event: dict[str, Any]) -> bool:
     path = _registry_path(event.get("path") or "")
-    return bool(path) and any(token in path for token in CREDENTIAL_REGISTRY_TOKENS)
+    return bool(path) and any(token in path for token in CREDENTIAL_REGISTRY_TOKENS) \
+        and not _is_trusted_credential_reader(event)
 
 
 def _reg_hive_save(event: dict[str, Any]) -> bool:
@@ -411,6 +524,66 @@ def _reg_hive_save(event: dict[str, Any]) -> bool:
     if path.startswith(("hklm\\sam", "hklm\\security")):
         return True
     return any(token in path for token in CREDENTIAL_REGISTRY_TOKENS)
+
+
+def _reg_uac_bypass(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if event.get("event") not in REG_WRITE_EVENTS or not path:
+        return False
+    return any(token in path for token in UAC_BYPASS_REG_TOKENS)
+
+
+def _reg_com_hijack(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if event.get("event") not in REG_WRITE_EVENTS or not path:
+        return False
+    # 仅对当前用户 Classes 下的 COM 劫持高置信告警；HKLM 注册属于常见安装行为。
+    if not path.startswith(("hku\\", "hkcu\\")):
+        return False
+    actor = str(event.get("image") or event.get("source_image") or "")
+    if actor and not _is_user_writable(actor):
+        return False
+    return bool(COM_HIJACK_RE.search(path))
+
+
+def _reg_shell_extension_hijack(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if event.get("event") not in REG_WRITE_EVENTS or not path:
+        return False
+    actor = str(event.get("image") or event.get("source_image") or "")
+    if actor and not _is_user_writable(actor):
+        return False
+    return any(token in path for token in SHELL_EXT_TOKENS)
+
+
+def _reg_winsock_tamper(event: dict[str, Any]) -> bool:
+    path = _registry_path(event.get("path") or "")
+    if event.get("event") not in REG_WRITE_EVENTS or not path:
+        return False
+    return any(token in path for token in WINSOCK_PARAMS_TOKENS)
+
+
+def _reg_policy_restriction(event: dict[str, Any]) -> bool:
+    if event.get("event") not in REG_WRITE_EVENTS:
+        return False
+    path = _registry_path(event.get("path") or "")
+    if "\\policies\\system" not in path and "\\currentversion\\policies\\system" not in path:
+        return False
+    value_name = str(event.get("value_name") or "").strip().lower()
+    return value_name in POLICY_RESTRICT_VALUES
+
+
+def _file_system_binary_drop(event: dict[str, Any]) -> bool:
+    target = _norm(_event_path(event))
+    root = _system_root()
+    if not target.startswith((root + "\\system32\\", root + "\\syswow64\\")):
+        return False
+    if not target.endswith((".exe", ".dll", ".sys", ".scr", ".com", ".ocx",
+                            ".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta")):
+        return False
+    if "\\temp\\" in target:
+        return False
+    return _actor_is_user_writable(event)
 
 
 def _volume_fsctl_dangerous(event: dict[str, Any]) -> bool:
@@ -442,6 +615,11 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP PowerShell 下载/加载载荷", ("process_create",), "high",
                 "PowerShell 调用 DownloadString/Invoke-WebRequest/WebClient 等下载执行原语",
                 ("T1059.001", "T1105"), "alert", _process_create_ps_download),
+    DefenseRule("wesp.process.powershell_hidden_bypass",
+                "WESP 隐藏窗口并绕过执行策略的 PowerShell", ("process_create",), "high",
+                "PowerShell 同时使用隐藏窗口与 -ExecutionPolicy Bypass，常见于无窗口载荷",
+                ("T1059.001", "T1564.003", "T1027"), "alert",
+                _process_create_ps_hidden_bypass),
     DefenseRule("wesp.process.recovery_or_defender_tamper",
                 "WESP 破坏恢复或安全组件命令", ("process_create",), "high",
                 "删除卷影副本、禁用恢复环境、清空日志或关闭 Defender/防火墙",
@@ -473,6 +651,10 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP 用户可写目录落地可执行文件", ("file_create", "file_write"), "medium",
                 "在临时/下载/桌面/公共目录写入可执行文件或脚本",
                 ("T1204",), "alert", _file_user_writable_drop),
+    DefenseRule("wesp.file.system_binary_drop",
+                "WESP 用户目录进程写入系统二进制目录", ("file_create", "file_write"), "critical",
+                "位于用户可写目录的进程向 System32/SysWOW64 写入可执行文件/驱动/脚本",
+                ("T1543", "T1574", "T1222"), "block_candidate", _file_system_binary_drop),
     # File system operations
     DefenseRule("wesp.fs.security_descriptor_change",
                 "WESP 敏感文件 ACL 修改", ("fs_set_file_security",), "high",
@@ -579,6 +761,26 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP 敏感配置单元导出", ("reg_save_key",), "high",
                 "保存/导出 SAM、SECURITY 或 LSA 等敏感注册表配置单元",
                 ("T1003.002", "T1112"), "alert", _reg_hive_save),
+    DefenseRule("wesp.reg.uac_bypass_hijack",
+                "WESP UAC 绕过注册表劫持", REG_WRITE_EVENTS, "critical",
+                "写入 ms-settings/mscfile/exefile 的 shell\\open\\command 以绕过 UAC",
+                ("T1546.015", "T1548.002"), "block_candidate", _reg_uac_bypass),
+    DefenseRule("wesp.reg.com_hijack",
+                "WESP 用户级 COM 劫持", REG_WRITE_EVENTS, "high",
+                "写入 HKCU Classes\\CLSID 的 InprocServer32/LocalServer32/TreatAs 劫持 COM",
+                ("T1546.015",), "alert", _reg_com_hijack),
+    DefenseRule("wesp.reg.shell_extension_hijack",
+                "WESP Shell 扩展/上下文菜单持久化", REG_WRITE_EVENTS, "medium",
+                "写入 Shell 扩展处理器、覆盖图标或 BHO 等资源管理器扩展注册项",
+                ("T1546.001", "T1547"), "alert", _reg_shell_extension_hijack),
+    DefenseRule("wesp.reg.winsock_tamper",
+                "WESP WinSock 目录篡改", REG_WRITE_EVENTS, "high",
+                "修改 WinSock2 Protocol_Catalog9/NameSpace_Catalog5 或 WinSock Parameters，可能用于网络劫持",
+                ("T1112", "T1557"), "alert", _reg_winsock_tamper),
+    DefenseRule("wesp.reg.policy_restriction",
+                "WESP 系统策略限制/禁用安全工具入口", REG_WRITE_EVENTS, "high",
+                "写入 Policies\\System 的 DisableTaskMgr/DisableRegistryTools/DisableCMD/EnableLUA 等值",
+                ("T1562.001", "T1112"), "alert", _reg_policy_restriction),
     # Volume operations
     DefenseRule("wesp.volume.fsctl_dangerous",
                 "WESP 危险卷 FSCTL", ("volume_fsctl",), "high",
@@ -669,6 +871,14 @@ NATIVE_BLOCK_RULES: tuple[NativeBlockRule, ...] = (
                     "*netsh*advfirewall*set*state*off*",
                     reason=BLOCK_REASON_ACCESS_DENIED,
                     description="阻止关闭 Windows 防火墙（可能影响管理员操作，默认关闭）"),
+    NativeBlockRule("native.process.fsutil_usn_delete", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*fsutil*usn*deletejournal*",
+                    description="阻止删除 USN 变更日志（常见反取证/破坏日志）"),
+    NativeBlockRule("native.process.bcdedit_bootstatuspolicy", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"],
+                    "*bcdedit*bootstatuspolicy*ignoreallfailures*",
+                    description="阻止忽略启动失败以隐藏启动故障"),
 )
 
 

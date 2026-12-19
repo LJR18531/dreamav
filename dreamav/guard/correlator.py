@@ -117,6 +117,9 @@ _DEFENSE_SABOTAGE = frozenset({
     "command:cmd.wuauserv_disable",
     "wesp:wesp.process.recovery_or_defender_tamper",
     "wesp:wesp.reg.security_tamper",
+    "wesp:wesp.reg.uac_bypass_hijack",
+    "wesp:wesp.reg.policy_restriction",
+    "wesp:wesp.reg.winsock_tamper",
     "wesp:wesp.process.terminate_security_process",
 })
 _PERSISTENCE_SIGNALS = frozenset({
@@ -141,7 +144,11 @@ _PERSISTENCE_SIGNALS = frozenset({
     "wesp:wesp.reg.persistence_write",
     "wesp:wesp.reg.service_imagepath",
     "wesp:wesp.reg.ifeo_hijack",
+    "wesp:wesp.reg.com_hijack",
+    "wesp:wesp.reg.shell_extension_hijack",
+    "wesp:wesp.reg.uac_bypass_hijack",
     "wesp:wesp.file.startup_drop",
+    "wesp:wesp.file.system_binary_drop",
 })
 _DOWNLOAD_COMMANDS = frozenset({
     "command:cmd.powershell_download",
@@ -187,8 +194,10 @@ _EXECUTION_EVIDENCE = frozenset({
     "wesp:wesp.process.powershell_download",
     "wesp:wesp.process.lolbin_download_execute",
     "wesp:wesp.process.encoded_powershell",
+    "wesp:wesp.process.powershell_hidden_bypass",
     "wesp:wesp.thread.remote_create",
     "wesp:wesp.thread.start_user_writable_image",
+    "wesp:wesp.file.system_binary_drop",
 })
 _HIGH_RISK_BEHAVIOR = frozenset({
     "behavior:behavior.office_shell",
@@ -206,6 +215,8 @@ _SCRIPT_DETECTION_EVIDENCE = frozenset({
     "file:malicious",
     "wesp:wesp.file.startup_drop",
     "wesp:wesp.file.double_extension",
+    "wesp:wesp.process.powershell_hidden_bypass",
+    "wesp:wesp.process.encoded_powershell",
 })
 _BRUTEFORCE_SIGNALS = frozenset({"bruteforce:bruteforce.detected"})
 _LATERAL_SIGNALS = frozenset({
