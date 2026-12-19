@@ -19,6 +19,7 @@ internal static class AccessGate
     private static Uri? _baseUri;
     private static string _origin = "";
     private static string _session = "";
+    private static string _accessToken = "";
 
     public static void Configure(Uri launchUrl)
     {
@@ -51,6 +52,10 @@ internal static class AccessGate
             if (!string.IsNullOrEmpty(_session))
             {
                 request.Headers.TryAddWithoutValidation("X-DreamAV-R0-Session", _session);
+            }
+            if (!string.IsNullOrEmpty(_accessToken))
+            {
+                request.Headers.TryAddWithoutValidation("X-DreamAV-Auth", _accessToken);
             }
             request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
             using var response = Client.Send(request);
@@ -112,6 +117,11 @@ internal static class AccessGate
             var verified = result.Value;
             if (BoolProperty(verified, "ok"))
             {
+                var token = StringProperty(verified, "token") ?? "";
+                if (!string.IsNullOrEmpty(token))
+                {
+                    _accessToken = token;
+                }
                 return true;
             }
             if (!BoolProperty(verified, "cancelled"))
@@ -139,6 +149,11 @@ internal static class AccessGate
                 }
                 if (BoolProperty(result.Value, "ok"))
                 {
+                    var token = StringProperty(result.Value, "token") ?? "";
+                    if (!string.IsNullOrEmpty(token))
+                    {
+                        _accessToken = token;
+                    }
                     return true;
                 }
                 ShowError(StringProperty(result.Value, "error") ?? "访问密码不正确。");
@@ -147,5 +162,16 @@ internal static class AccessGate
         }
         ShowError("访问验证方式未知，已取消退出。");
         return false;
+    }
+
+    /// <summary>
+    /// 在用户通过退出验证后通知本地后端“本次退出是用户确认的”。
+    /// 后端只有收到该请求才会把宿主退出视为正常退出并停止主动防御；
+    /// 任务管理器结束宿主进程、注入 ExitProcess(0) 都不会触发这里。
+    /// </summary>
+    public static bool RequestExit()
+    {
+        var result = Post("request_exit");
+        return result is not null && BoolProperty(result.Value, "ok");
     }
 }

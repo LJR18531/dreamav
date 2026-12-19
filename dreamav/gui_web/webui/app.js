@@ -2975,6 +2975,7 @@
     failed: '失败', allowed: '已放行', ask: '待处置', started: '启动', stopped: '停止',
     error: '错误', waiting: '等待', overflow: '溢出重扫', monitoring: '开始监控',
     memory_policy: '策略更新',
+    self_handle: '自保护',
     prompt: '询问', decided: '已决定', timeout: '超时', remembered: '已记住', auto: '自动',
     tampered: '诱饵被改写',
   };
@@ -3436,7 +3437,7 @@
     const labels = {
       file: '文件', autostart: '自启动', process: '进程', memory: '内存', registry: '注册表',
       services: '服务', tasks: '计划任务', hardening: '加固', browser: '浏览器',
-      self: '自我保护', self_ppl: 'self-PPL', etw_ti: 'ETW-TI', correlation: '行为关联',
+      self: '自我保护', self_ppl: 'self-PPL', self_handle: 'R0 自保护', etw_ti: 'ETW-TI', correlation: '行为关联',
       vulnerable_driver: '漏洞驱动拦截', r0_block: 'R0 阻止',
       r0_registry: 'R0 注册表写前阻断',
       key_process: '关键进程句柄保护', sensitive_action: '敏感动作阻断',

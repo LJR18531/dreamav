@@ -46,6 +46,7 @@ _R0_WRITES = {"r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root",
 _R0_READS = {"r0_file_status", "r0_file_events", "wfp_status",
              "r0_system_protection_status", "r0_self_protection_status"}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
+                 "request_exit",
                  "guard_clear_events", "guard_decide",
                  "onboarding_apply", "onboarding_decline",
                  "amsi_start", "amsi_stop",
@@ -58,7 +59,7 @@ _ACCESS_WRITES = {"access_configure", "access_verify_password", "access_verify_w
 _NETWORK_WRITES = {"network_control_apply", "network_control_disable",
                    "network_control_restore"}
 _ACCESS_PROTECTED = {
-    "guard_start", "guard_stop", "guard_memory_configure",
+    "guard_start", "guard_stop", "guard_memory_configure", "request_exit",
     "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
     "guard_clear_events", "guard_decide",
     "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
@@ -95,7 +96,7 @@ _ALLOWED = {
     "mcp_open_sample", "mcp_start", "mcp_stop",
     "mcp_ai", "mcp_ai_poll", "mcp_ai_cancel",
     "deep_capabilities", "deep_start", "deep_poll",
-    "guard_start", "guard_stop", "guard_memory_configure", "guard_status", "guard_events", "guard_clear_events",
+    "guard_start", "guard_stop", "guard_memory_configure", "request_exit", "guard_status", "guard_events", "guard_clear_events",
     "onboarding_status", "onboarding_apply", "onboarding_decline", "onboarding_guide_complete",
     "amsi_start", "amsi_stop", "amsi_status",
     "guard_decoys", "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",

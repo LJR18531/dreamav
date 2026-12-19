@@ -291,6 +291,11 @@ class Guard:
         self.self_ppl = bool(cfg.get("self_ppl", True))
         self._self_ppl_status: dict[str, Any] = {
             "requested": bool(self.self_ppl), "supported": True, "applied": False, "error": ""}
+        # 0.13.15+ 驱动移除 self-PPL 私有字段补丁后，改用 R0 对象回调剥离外部
+        # 进程对当前 Guard 进程的终止/挂起/写内存等句柄权限（非 PPL，但同样能
+        # 挡住任务管理器/结束进程）。self_ppl 关闭时不启用。
+        self._self_handle_active = False
+        self._self_handle_error = ""
         # R0 自保护/策略状态复核：被外部清除或改回 monitor 时自动重新施加，
         # 防止“启动时生一次效，之后被人关掉”的失效窗口。
         try:
@@ -306,7 +311,8 @@ class Guard:
             "last_error": "", "last_reapplied": [],
             "components": {
                 name: {"checks": 0, "reapplied": 0, "last_error": ""}
-                for name in ("self_ppl", "key_process", "driver_policy", "r0_mode", "r0_registry")
+                for name in ("self_ppl", "self_handle", "key_process", "driver_policy",
+                             "r0_mode", "r0_registry")
             },
         }
         self._self_guard_error_reported = ""
@@ -690,6 +696,12 @@ class Guard:
                 except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
                     self._note_error("关键进程保护", f"{type(exc).__name__}: {exc}")
                 self._key_process_active = False
+            elif self._self_handle_active:
+                try:
+                    self._r0_client.set_protection_mode("disabled")
+                except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
+                    self._note_error("R0 自保护", f"{type(exc).__name__}: {exc}")
+            self._self_handle_active = False
             try:
                 self._r0_client.set_mode("monitor")
             except Exception:  # noqa: BLE001 - 设备可能已关闭
@@ -807,6 +819,7 @@ class Guard:
             "r0_registry": bool(self.r0_registry_block and self._r0_client is not None),
             "key_process": bool(self.key_process_protection and self._key_process_active),
             "self_ppl": bool(self.self_ppl and self._self_ppl_status.get("applied")),
+            "self_handle": bool(self.self_ppl and self._self_handle_active),
             "sensitive_action": bool(self.sensitive_action == "block" and self.mode == "protect"),
             "lateral": self._lateral_monitor is not None,
             "bruteforce": self._bruteforce_monitor is not None,
@@ -1035,8 +1048,10 @@ class Guard:
                 "requested": True, "supported": False, "enabled": False,
                 "applied": False, "status": {}, "error": reason,
             }
+            self._start_self_handle_protection(client, reapply=reapply)
             if not reapply:
-                self._startup_warnings.append(f"self-PPL 未启用：{reason}")
+                suffix = "；已改用 R0 进程句柄保护" if self._self_handle_active else ""
+                self._startup_warnings.append(f"self-PPL 未启用：{reason}{suffix}")
             return
         try:
             enabled = client.set_self_protection(True)
@@ -1048,8 +1063,10 @@ class Guard:
                     "requested": True, "supported": False, "enabled": False,
                     "applied": False, "status": {}, "error": reason,
                 }
+                self._start_self_handle_protection(client, reapply=reapply)
                 if not reapply:
-                    self._startup_warnings.append(f"self-PPL 未启用：{reason}")
+                    suffix = "；已改用 R0 进程句柄保护" if self._self_handle_active else ""
+                    self._startup_warnings.append(f"self-PPL 未启用：{reason}{suffix}")
                 return
             state = client.self_protection_status()
             applied = self._self_ppl_state_ok(state)
@@ -1077,6 +1094,7 @@ class Guard:
                     message = "self-PPL 重新施加后仍未生效：" + str(self._self_ppl_status["error"])
                 if not reapply:
                     self._startup_warnings.append(message)
+                self._start_self_handle_protection(client, reapply=reapply)
         except Exception as exc:  # noqa: BLE001 - 旧驱动/无权限只报告
             self._self_ppl_status = {"requested": True, "supported": True,
                                      "applied": False, "error":
@@ -1084,12 +1102,62 @@ class Guard:
             if not reapply:
                 self._startup_warnings.append(
                     f"self-PPL 未启用：{self._self_ppl_status['error']}")
+            self._start_self_handle_protection(client, reapply=reapply)
+
+    def _start_self_handle_protection(self, client: Any, *, reapply: bool = False) -> None:
+        """0.13.15+：用 R0 对象回调登记并保护当前 Guard 进程（非 PPL）。
+
+        这是 self-PPL 不可用时的兜底自保护：内核对象回调会从其他进程打开的
+        句柄里剥掉终止/挂起/写内存/创建线程等权限；任务管理器、taskkill 等
+        外部终止都会收到拒绝访问。回调不拦截进程主动退出，也不拦截管理员
+        通过驱动控制设备清空保护名单，因此仍需配合退出确认与状态复核。
+        """
+        self._self_handle_error = ""
+        add = getattr(client, "add_protected_process", None)
+        set_mode = getattr(client, "set_protection_mode", None)
+        status_fn = getattr(client, "protection_status", None)
+        try:
+            if not callable(add) or not callable(set_mode):
+                raise RuntimeError("驱动客户端不支持进程句柄保护接口")
+            add(os.getpid())
+            set_mode("enabled")
+            live = status_fn() if callable(status_fn) else {}
+            if isinstance(live, dict):
+                if "enabled" in live and not bool(live.get("enabled")):
+                    raise RuntimeError("驱动未报告句柄保护已启用")
+                if live.get("object_callbacks_registered") is False:
+                    raise RuntimeError("内核对象回调未注册")
+            self._self_handle_active = True
+            prefix = ("R0 自保护被外部清除/关闭，已重新登记并生效："
+                      if reapply else "R0 自保护（对象回调句柄剥离）已生效：")
+            self._emit(
+                "system", "self_handle", "", "high" if reapply else "info",
+                detail=(f"{prefix}PID {os.getpid()}（非 PPL：削减外部进程的终止/挂起/"
+                        "写内存/创建线程句柄权限）"),
+                pid=os.getpid(), reapplied=bool(reapply))
+        except Exception as exc:  # noqa: BLE001 - 驱动不可用/旧驱动只报告
+            self._self_handle_active = False
+            self._self_handle_error = f"{type(exc).__name__}: {exc}"
+            if not reapply:
+                self._startup_warnings.append(
+                    f"R0 自保护未启用：{self._self_handle_error}")
+
+    def self_handle_status(self) -> dict[str, Any]:
+        return {
+            "requested": bool(self.self_ppl),
+            "active": bool(self.self_ppl and self._self_handle_active),
+            "pid": os.getpid(),
+            "error": self._self_handle_error if self.self_ppl else "",
+            "note": "R0 对象回调句柄剥离，非 PPL/ELAM；不能阻止进程自身退出或驱动控制面被清空。",
+        }
 
     def self_ppl_status(self) -> dict[str, Any]:
         status = dict(self._self_ppl_status)
         status["enabled"] = bool(self.self_ppl)
         status["supported"] = bool(status.get("supported", True))
         status["active"] = bool(self.self_ppl and status.get("applied"))
+        status["handle_protected"] = bool(self.self_ppl and self._self_handle_active)
+        status["fallback"] = "r0_handle" if status["handle_protected"] else ""
         status.setdefault("error", "")
         return status
 
@@ -1143,6 +1211,49 @@ class Guard:
                 message = f"self-PPL 自检失败：{type(exc).__name__}: {exc}"
                 errors.append(message)
                 comp_errors["self_ppl"] = message
+
+        # 1b) 0.13.15+：self-PPL 不可用时改由 R0 对象回调保护 Guard 自身进程；
+        #     被外部清空名单或关闭保护模式后重新登记并重新开启。
+        if (self.self_ppl and self._self_handle_active
+                and callable(getattr(client, "protection_status", None))
+                and callable(getattr(client, "add_protected_process", None))
+                and callable(getattr(client, "set_protection_mode", None))):
+            seen["self_handle"] = True
+            try:
+                before = client.protection_status()
+                before_ok = bool(
+                    before.get("enabled")
+                    and bool(before.get("object_callbacks_registered", True))
+                    and int(before.get("protected_processes") or 0) >= 1)
+                # 驱动不暴露保护名单的 PID 列表，无法区分“自身在名单”还是
+                # “被别人换成其他 PID”；每轮幂等重新登记自身 PID，确保始终在
+                # 名单中（驱动对重复 PID 直接返回成功）。
+                client.add_protected_process(os.getpid())
+                client.set_protection_mode("enabled")
+                after = client.protection_status()
+                after_ok = bool(
+                    after.get("enabled")
+                    and bool(after.get("object_callbacks_registered", True))
+                    and int(after.get("protected_processes") or 0) >= 1)
+                if after_ok:
+                    self._self_handle_active = True
+                    self._self_handle_error = ""
+                    if not before_ok:
+                        reapplied.append("self_handle")
+                        self._emit(
+                            "system", "self_handle", "", "high",
+                            detail=("检测到 R0 自保护状态被外部清除/关闭，已重新登记当前 "
+                                    f"Guard 进程（PID {os.getpid()}）并开启句柄保护"),
+                            pid=os.getpid(), reapplied=True)
+                else:
+                    # 保持 active 以便下一轮 watchdog 继续重试恢复；错误已记录。
+                    message = "R0 自保护重新登记后仍未生效（保护模式/对象回调未启用）"
+                    errors.append(message)
+                    comp_errors["self_handle"] = message
+            except Exception as exc:  # noqa: BLE001 - 驱动可能被卸载
+                message = f"R0 自保护自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["self_handle"] = message
 
         # 2) 关键进程句柄保护：检查实时模式/回调/保护数量以及目标 PID 是否变化
         #    （LSASS 重启后旧 PID 失效，必须登记新的 System32 进程）。
@@ -2074,6 +2185,7 @@ class Guard:
             "r0_registry": self.r0_registry_status(),
             "key_process_protection": self.key_process_status(),
             "self_ppl": self.self_ppl_status(),
+            "self_handle": self.self_handle_status(),
             "r0_self_guard": self.r0_self_guard_status(),
             "lateral": self.lateral_status(),
             "bruteforce": self.bruteforce_status(),

@@ -3,7 +3,9 @@
 启动顺序：
 1. 起 Python 本地 HTTP 服务（提供 /api/* 与静态页面）；
 2. 启动 C# 的 WebView2 宿主窗口加载它；
-3. 宿主正常退出后，入口停止本地服务；宿主异常退出时回退到默认浏览器继续运行。
+3. 只有宿主在用户确认退出并通过 ``/api/request_exit`` 通知后端后正常退出，
+   入口才停止本地服务与主动防御；宿主被强制结束/注入退出时回退到默认浏览器
+   继续运行，避免关闭 UI 窗口壳就绕过进程自保护停掉核心防护。
 
 宿主 exe 不存在时退回系统默认浏览器打开（功能一致，只是没有原生窗口外壳）。
 """
@@ -59,10 +61,13 @@ def run(initial_path: str | None = None) -> int:
             except OSError as exc:
                 print(f"宿主启动失败（{exc}），改用默认浏览器")
                 code = 1
-            if code == 0:
+            if code == 0 and api.consume_exit_request():
                 return 0
-            # 宿主起不来（常见原因：没装 .NET 桌面运行时 / WebView2 运行时）
-            print(f"宿主进程异常退出（返回码 {code}），改用默认浏览器打开")
+            if code == 0:
+                print("桌面宿主已退出但未收到退出确认，主动防御继续后台运行；改用默认浏览器")
+            else:
+                # 宿主起不来（常见原因：没装 .NET 桌面运行时 / WebView2 运行时）
+                print(f"宿主进程异常退出（返回码 {code}），改用默认浏览器打开")
         else:
             print("未找到桌面宿主（WebView2），改用默认浏览器")
         webbrowser.open(url)

@@ -171,6 +171,9 @@ class WebApi:
         self._guard_lock = threading.RLock()
         self._guard_stop_lock = threading.Lock()
         self._guard_stop_requested = threading.Event()
+        # 桌面宿主只有在用户确认退出并显式调用 request_exit 后，入口才把宿主
+        # 退出视为正常退出；防止结束 UI 宿主进程（任务管理器/注入）连带停掉防护。
+        self._exit_requested = threading.Event()
         self._guard_starting = False
         self._guard_wesp_stop_error = ""
         self._guard_ruleset: Any = None
@@ -2129,6 +2132,21 @@ class WebApi:
             return guard.configure_memory(options or {})
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def request_exit(self) -> dict[str, Any]:
+        """桌面宿主在用户确认退出（访问密码校验通过）后调用。
+
+        入口模块只在收到该请求后才允许宿主退出码 0 触发 server.stop()；
+        仅杀死 UI 宿主进程不会设置该标记，主动防御继续运行。
+        """
+        self._exit_requested.set()
+        return {"ok": True}
+
+    def consume_exit_request(self) -> bool:
+        """读取并清除退出确认标记（一次性）。"""
+        was_set = self._exit_requested.is_set()
+        self._exit_requested.clear()
+        return was_set
 
     def guard_stop(self) -> dict[str, Any]:
         acquired = reported = False

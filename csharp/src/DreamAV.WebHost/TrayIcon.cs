@@ -41,6 +41,13 @@ internal static class TrayIcon
             {
                 return;
             }
+            if (!AccessGate.RequestExit())
+            {
+                SecurePrompt.Message(
+                    "无法向 DreamAV 本地服务提交退出确认，已取消退出。\n请确认程序仍在运行后重试。",
+                    "退出 DreamAV", warning: true);
+                return;
+            }
             ExitRequested = true;
             form.Close();
             Application.Exit();

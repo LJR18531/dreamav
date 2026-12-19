@@ -295,6 +295,49 @@ def test_r0_self_guard_skips_self_ppl_when_driver_unsupported(tmp_path, monkeypa
         guard.stop()
 
 
+def test_self_ppl_unsupported_falls_back_to_r0_handle_protection(tmp_path, monkeypatch) -> None:
+    """0.13.15 起 self-PPL 禁用：默认档改由 R0 对象回调保护 Guard 自身进程。"""
+    from dreamav.r0 import client as r0_client
+    from dreamav.r0 import system_protection
+
+    FakeR0.instances.clear()
+    monkeypatch.setattr(r0_client, "R0Client", _UnsupportedSelfPplR0)
+    monkeypatch.setattr(system_protection, "find_system_processes", _fake_targets(600))
+    guard = Guard({
+        "self_ppl": True, "key_process_protection": False, "r0_block": False,
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+    }, data_dir=tmp_path)
+    try:
+        guard._start_r0()
+        r0 = FakeR0.instances[-1]
+        assert r0.self_applied is False
+        assert os.getpid() in r0.protected and r0.protection_mode is True
+        status = guard.self_ppl_status()
+        assert status["applied"] is False
+        assert status["handle_protected"] is True
+        assert status["fallback"] == "r0_handle"
+        assert guard.self_handle_status()["active"] is True
+
+        # 模拟外部清空保护名单并关闭保护模式：watchdog 复核重新登记并开启。
+        r0.protected.clear()
+        r0.protection_mode = False
+        result = guard._verify_r0_self_protection()
+        assert result["ok"] is True, result
+        assert "self_handle" in result["reapplied"]
+        assert os.getpid() in r0.protected and r0.protection_mode is True
+        events = guard.events(100)
+        assert any(item.get("action") == "self_handle" and item.get("reapplied") is True
+                   and item.get("verdict") == "high" for item in events)
+
+        # 正常清理 Guard 时关闭句柄保护模式。
+        guard._shutdown()
+        assert r0.protection_mode is False
+    finally:
+        guard._r0_client = None
+        guard.stop()
+
+
 def test_r0_self_guard_treats_not_supported_as_disabled(tmp_path) -> None:
     class StubR0(FakeR0):
         def set_self_protection(self, enable: bool) -> dict:
