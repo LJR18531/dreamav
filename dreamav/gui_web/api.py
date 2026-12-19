@@ -2611,13 +2611,39 @@ class WebApi:
             except Exception as exc:  # noqa: BLE001
                 log.warning("云镜自动任务停止失败: %s", exc)
 
+    def _on_amsi_event(self, event: dict[str, Any]) -> None:
+        """把 AMSI 阻断/错误写入 Guard 审计；只记录风险特征，不保存脚本正文。"""
+        if str(event.get("action") or "") != "scan":
+            return
+        guard = self._guard
+        if guard is None or not getattr(guard, "running", False):
+            return
+        status = int(event.get("status") or 0)
+        name = str(event.get("name") or "")[:200]
+        reason = str(event.get("reason") or "")[:300]
+        score = float(event.get("score") or 0.0)
+        cached = "（缓存命中）" if event.get("cached") else ""
+        try:
+            if status == 1:
+                guard.record_external_event(
+                    "process", "amsi_blocked", name, "malicious", score,
+                    f"AMSI 脚本检测阻断{cached}：{reason}",
+                    backend="amsi", severity="high", rule="amsi.script_behavior")
+            elif status == 2:
+                guard.record_external_event(
+                    "process", "amsi_error", name, "error", score,
+                    f"AMSI 扫描失败（未阻断）{cached}：{reason}",
+                    backend="amsi", severity="low", rule="amsi.scan_error")
+        except Exception:  # noqa: BLE001
+            log.debug("AMSI 事件写入 Guard 审计失败", exc_info=True)
+
     def amsi_status(self) -> dict[str, Any]:
         with self._amsi_lock:
             broker = self._amsi_broker
             running = bool(broker is not None and broker.running)
         if broker is None:
             return {"ok": True, "running": False, "pipe": r"\\.\pipe\DreamAVAMSI",
-                    "note": "AMSI Provider 需要安装 amsi/ 下的 DLL 并启动 broker。"}
+                    "counts": {}, "note": "AMSI Provider 需要安装 amsi/ 下的 DLL 并启动 broker。"}
         return {"ok": True, "running": running, **broker.status()}
 
     def amsi_start(self, pipe: str = r"\\.\pipe\DreamAVAMSI") -> dict[str, Any]:
@@ -2635,7 +2661,8 @@ class WebApi:
                     pass
                 broker = AmsiBroker(
                     str(pipe or r"\\.\pipe\DreamAVAMSI"),
-                    scanner=engine_scanner(lambda: engine))
+                    scanner=engine_scanner(lambda: engine),
+                    on_event=self._on_amsi_event)
                 broker.start()
                 self._amsi_broker = broker
             return {"ok": True, **broker.status()}

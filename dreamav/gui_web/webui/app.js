@@ -3063,6 +3063,7 @@
     self_handle: '自保护',
     prompt: '询问', decided: '已决定', timeout: '超时', remembered: '已记住', auto: '自动',
     tampered: '诱饵被改写',
+    amsi_blocked: 'AMSI 阻断', amsi_error: 'AMSI 错误',
   };
   const GUARD_TARGET_LABELS = { file: '文件', registry: '注册表', process: '进程', command: '命令行' };
   const GUARD_ACTION_NAMES = {
@@ -4647,8 +4648,10 @@
       const note = $('#amsi-note');
       if (note) {
         const counts = (status && status.counts) || {};
+        const lastHit = status && status.last_hit && status.last_hit.reason
+          ? ` · 最近命中 ${status.last_hit.name || '脚本'}（${status.last_hit.reason}）` : '';
         note.textContent = running
-          ? `管道 ${status.pipe || '—'} · 扫描 ${counts.scans || 0} · 命中 ${counts.detected || 0} · 错误 ${counts.errors || 0}${status.last_error ? ' · ' + status.last_error : ''}`
+          ? `已响应扫描请求，仅记录风险特征，不保存脚本正文。管道 ${status.pipe || '—'} · 扫描 ${counts.scans || 0} · 命中 ${counts.detected || 0} · 缓存命中 ${counts.cache_hits || 0} · 错误 ${counts.errors || 0}${lastHit}${status.last_error ? ' · ' + status.last_error : ''}`
           : (status && status.note) || '未启动。安装 Provider 后启动 broker 才会生效。';
       }
       if ($('#amsi-start')) $('#amsi-start').disabled = running;

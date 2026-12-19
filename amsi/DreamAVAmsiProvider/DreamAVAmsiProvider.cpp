@@ -25,8 +25,19 @@ namespace {
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\DreamAVAMSI";
 constexpr size_t kMaxContent = 8u * 1024u * 1024u;
 constexpr wchar_t kProviderName[] = L"DreamAV AMSI Provider";
+// Script hosts synchronously wait on Scan/Notify; keep connect and pipe I/O
+// budgets strictly bounded so a dead broker cannot hang the host.
+constexpr ULONGLONG kConnectBudgetMs = 250;
+constexpr ULONGLONG kIoBudgetMs = 1500;
 HMODULE g_module = nullptr;
 LONG g_objectCount = 0;
+
+enum class BrokerVerdict {
+    kClean,
+    kDetected,
+    kUnavailable,
+    kError,
+};
 
 #pragma pack(push, 1)
 struct RequestHeader {
@@ -50,12 +61,51 @@ static_assert(sizeof(ResponseHeader) == 20, "response header ABI");
 void AddObject() { InterlockedIncrement(&g_objectCount); }
 void ReleaseObject() { InterlockedDecrement(&g_objectCount); }
 
-bool WriteAll(HANDLE handle, const void* data, size_t size) {
+DWORD RemainingMs(ULONGLONG deadline) {
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline) return 0;
+    ULONGLONG remaining = deadline - now;
+    return remaining > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<DWORD>(remaining);
+}
+
+// Overlapped I/O with a hard deadline so a stuck or rogue pipe server cannot
+// hang the script host forever. On timeout CancelIoEx is followed by a wait
+// for completion so caller stack buffers stay valid until the kernel is done.
+bool IoChunk(HANDLE pipe, HANDLE eventHandle, bool writing, void* data, DWORD size,
+             ULONGLONG deadline, DWORD* transferred) {
+    *transferred = 0;
+    DWORD remaining = RemainingMs(deadline);
+    if (remaining == 0) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = eventHandle;
+    ResetEvent(eventHandle);
+    DWORD got = 0;
+    BOOL ok = writing ? WriteFile(pipe, data, size, &got, &ov)
+                      : ReadFile(pipe, data, size, &got, &ov);
+    if (!ok) {
+        DWORD error = GetLastError();
+        if (error != ERROR_IO_PENDING) return false;
+        DWORD wait = WaitForSingleObject(eventHandle, remaining);
+        if (wait != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &ov);
+            DWORD ignored = 0;
+            GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+            return false;
+        }
+        if (!GetOverlappedResult(pipe, &ov, &got, FALSE)) return false;
+    }
+    *transferred = got;
+    return got > 0;
+}
+
+bool WriteAll(HANDLE handle, HANDLE eventHandle, const void* data, size_t size,
+              ULONGLONG deadline) {
     const BYTE* cursor = static_cast<const BYTE*>(data);
     while (size > 0) {
         DWORD written = 0;
         DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 20));
-        if (!WriteFile(handle, cursor, chunk, &written, nullptr) || written == 0) {
+        if (!IoChunk(handle, eventHandle, true, const_cast<BYTE*>(cursor), chunk,
+                     deadline, &written)) {
             return false;
         }
         cursor += written;
@@ -64,12 +114,13 @@ bool WriteAll(HANDLE handle, const void* data, size_t size) {
     return true;
 }
 
-bool ReadAll(HANDLE handle, void* data, size_t size) {
+bool ReadAll(HANDLE handle, HANDLE eventHandle, void* data, size_t size,
+             ULONGLONG deadline) {
     BYTE* cursor = static_cast<BYTE*>(data);
     while (size > 0) {
         DWORD got = 0;
         DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 20));
-        if (!ReadFile(handle, cursor, chunk, &got, nullptr) || got == 0) {
+        if (!IoChunk(handle, eventHandle, false, cursor, chunk, deadline, &got)) {
             return false;
         }
         cursor += got;
@@ -92,43 +143,68 @@ bool WideToUtf8(const std::wstring& text, std::string* out) {
                                nullptr, nullptr) == size;
 }
 
-// Returns 1 if DreamAV classified the content malicious, 0 if clean/unknown.
-int QueryBroker(const std::vector<BYTE>& content, const std::wstring& name) {
+// Block only when the broker explicitly returns status=1; clean/error/unavailable
+// all fail open to NOT_DETECTED.
+BrokerVerdict QueryBroker(const std::vector<BYTE>& content, const std::wstring& name) {
     std::string nameUtf8;
     if (!WideToUtf8(name, &nameUtf8)) nameUtf8.clear();
     if (nameUtf8.size() > 1024) nameUtf8.resize(1024);
 
     HANDLE pipe = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        if (WaitNamedPipeW(kPipeName, 200)) {
+    ULONGLONG connectDeadline = GetTickCount64() + kConnectBudgetMs;
+    while (RemainingMs(connectDeadline) > 0) {
+        DWORD waitMs = static_cast<DWORD>(
+            std::min<ULONGLONG>(50, RemainingMs(connectDeadline)));
+        if (WaitNamedPipeW(kPipeName, waitMs)) {
+            // FILE_FLAG_OVERLAPPED enables I/O deadlines; SECURITY_IDENTIFICATION limits
+            // named-pipe server impersonation of the client.
             pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                               OPEN_EXISTING, 0, nullptr);
+                               OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
+                                   SECURITY_IDENTIFICATION,
+                               nullptr);
             if (pipe != INVALID_HANDLE_VALUE) break;
         }
-        Sleep(20);
+        if (RemainingMs(connectDeadline) == 0) break;
+        Sleep(10);
     }
-    if (pipe == INVALID_HANDLE_VALUE) return 0;
+    if (pipe == INVALID_HANDLE_VALUE) return BrokerVerdict::kUnavailable;
 
+    HANDLE eventHandle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (eventHandle == nullptr) {
+        CloseHandle(pipe);
+        return BrokerVerdict::kUnavailable;
+    }
+    BrokerVerdict verdict = BrokerVerdict::kError;
+    ULONGLONG ioDeadline = GetTickCount64() + kIoBudgetMs;
     RequestHeader request{};
     memcpy(request.magic, "DAM1", 4);
     request.version = 1;
     request.contentLen = static_cast<uint32_t>(content.size());
     request.nameLen = static_cast<uint32_t>(nameUtf8.size());
-    bool ok = WriteAll(pipe, &request, sizeof(request)) &&
-              WriteAll(pipe, content.data(), content.size()) &&
-              WriteAll(pipe, nameUtf8.data(), nameUtf8.size());
+    bool ok = WriteAll(pipe, eventHandle, &request, sizeof(request), ioDeadline) &&
+              WriteAll(pipe, eventHandle, content.data(), content.size(), ioDeadline) &&
+              WriteAll(pipe, eventHandle, nameUtf8.data(), nameUtf8.size(), ioDeadline);
     ResponseHeader response{};
-    ok = ok && ReadAll(pipe, &response, sizeof(response));
+    ok = ok && ReadAll(pipe, eventHandle, &response, sizeof(response), ioDeadline);
     if (ok && memcmp(response.magic, "DAMR", 4) == 0 && response.version == 1) {
         std::vector<char> reason(std::min<uint32_t>(response.reasonLen, 4096));
-        if (!reason.empty()) ok = ReadAll(pipe, reason.data(), reason.size());
+        if (!reason.empty()) {
+            ok = ReadAll(pipe, eventHandle, reason.data(), reason.size(), ioDeadline);
+        }
         if (ok) {
-            CloseHandle(pipe);
-            return response.status == 1 ? 1 : 0;
+            if (response.status == 1) {
+                verdict = BrokerVerdict::kDetected;
+            } else if (response.status == 0) {
+                verdict = BrokerVerdict::kClean;
+            } else {
+                verdict = BrokerVerdict::kError;
+            }
         }
     }
+    CloseHandle(eventHandle);
     CloseHandle(pipe);
-    return 0;
+    return verdict;
 }
 
 template <typename T>
@@ -217,8 +293,9 @@ public:
             return S_OK;
         }
         std::wstring name = GetStringAttribute(stream, AMSI_ATTRIBUTE_CONTENT_NAME);
-        *result = QueryBroker(content, name) ? AMSI_RESULT_DETECTED
-                                             : AMSI_RESULT_NOT_DETECTED;
+        *result = QueryBroker(content, name) == BrokerVerdict::kDetected
+                      ? AMSI_RESULT_DETECTED
+                      : AMSI_RESULT_NOT_DETECTED;
         return S_OK;
     }
     void STDMETHODCALLTYPE CloseSession(ULONGLONG) override {}
@@ -238,7 +315,8 @@ public:
         }
         std::vector<BYTE> content(static_cast<BYTE*>(buffer),
                                   static_cast<BYTE*>(buffer) + length);
-        *result = QueryBroker(content, contentName ? contentName : L"")
+        *result = QueryBroker(content, contentName ? contentName : L"") ==
+                          BrokerVerdict::kDetected
                       ? AMSI_RESULT_DETECTED : AMSI_RESULT_NOT_DETECTED;
         return S_OK;
     }
