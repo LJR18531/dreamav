@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from ..ipc import protocol as p
+from ..onboarding import COMPONENTS as DRIVER_COMPONENTS
 from .backend import MockBackend, R0Backend
 from .config import DEFAULT_LOG_DIR, DEFAULT_PEERS_PATH, DEFAULT_RULES_DIR, AuthLimiter, PeerRegistry
 from .engine import evaluate_rule, validate_event_context, validate_rule_for_loader
@@ -31,6 +33,18 @@ from .service import LOADER_VERSION, LoaderService
 
 def _read_json(path: str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _driver_components(args: argparse.Namespace) -> tuple[str, ...]:
+    raw = str(getattr(args, "components", "") or "").strip()
+    if not raw:
+        return tuple(DRIVER_COMPONENTS)
+    items = tuple(dict.fromkeys(part.strip().lower() for part in raw.split(",") if part.strip()))
+    unknown = [item for item in items if item not in DRIVER_COMPONENTS]
+    if unknown or not items:
+        raise ValueError(f"unknown driver components: {', '.join(unknown) or '(empty)'}; "
+                         f"valid: {', '.join(DRIVER_COMPONENTS)}")
+    return items
 
 
 def _cmd_validate_rule(args: argparse.Namespace) -> int:
@@ -52,7 +66,7 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
 def _cmd_load_driver(args: argparse.Namespace) -> int:
     from ..onboarding import install_drivers
 
-    result = install_drivers(("kernel",), project_root=args.project_root,
+    result = install_drivers(_driver_components(args), project_root=args.project_root,
                              trust_test_certificate=True)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
@@ -62,7 +76,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if args.load_driver:
         from ..onboarding import install_drivers
 
-        result = install_drivers(("kernel",), project_root=args.project_root,
+        result = install_drivers(_driver_components(args), project_root=args.project_root,
                                  trust_test_certificate=True)
         if not result.get("ok"):
             print(json.dumps({"stage": "load-driver", "result": result},
@@ -73,10 +87,22 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     backend = MockBackend() if args.backend == "mock" else R0Backend()
     audit_path = Path(args.audit_log) if args.audit_log else \
         (Path(args.rules_dir).parent / "logs" / "loader-audit.jsonl")
-    service = LoaderService(registry, rule_store, backend, audit_path=audit_path)
+    feature_dir = Path(args.feature_dir) if args.feature_dir else None
+    builtin_policy_path = Path(args.builtin_policy) if args.builtin_policy else None
+    service = LoaderService(
+        registry, rule_store, backend, audit_path=audit_path,
+        feature_dir=feature_dir, builtin_policy_path=builtin_policy_path)
+    self_protect_result: dict[str, Any] | None = None
+    self_protect_ok = False
     if args.self_protect:
-        protection = backend.enable_self_protection()
-        print(json.dumps({"self_protection": protection}, ensure_ascii=False), flush=True)
+        self_protect_result = backend.enable_self_protection()
+        self_protect_ok = bool(self_protect_result.get("ok"))
+        print(json.dumps({"self_protection": self_protect_result}, ensure_ascii=False),
+              flush=True)
+    poll_interval = 0.0 if args.no_background_poll else float(args.poll_interval)
+    feature_report = service.start_features(
+        loader_pid=os.getpid(), self_protect=self_protect_ok,
+        background_poll_interval=poll_interval)
     backend_info = backend.info()
     limiter = AuthLimiter()
 
@@ -97,7 +123,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         "pipe": args.pipe,
         "peers": len(registry.all()),
         "backend": backend_info,
+        "builtin_rules": len(service._builtin_rules),
+        "features": feature_report,
         "rules_dir": str(args.rules_dir),
+        "feature_dir": str(service.feature_dir),
         "audit_log": str(audit_path),
     }, ensure_ascii=False), flush=True)
     try:
@@ -106,8 +135,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         pipe.stop()
-        if hasattr(backend, "close"):
-            backend.close()
+        service.close()
     return 0
 
 
@@ -121,14 +149,24 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--config", default=str(DEFAULT_PEERS_PATH),
                        help="peers.json 路径（默认 %%ProgramData%%\\DreamAV\\peers\\peers.json）")
     serve.add_argument("--rules-dir", default=str(DEFAULT_RULES_DIR))
+    serve.add_argument("--feature-dir", default="",
+                       help="策略层与保护声明目录（默认 <rules-dir>/../features）")
+    serve.add_argument("--builtin-policy", default="",
+                       help="运维内置策略文件（默认 <feature-dir>/../builtin_policy.json）")
     serve.add_argument("--audit-log", default="")
     serve.add_argument("--pipe", default=p.PIPE_NAME)
     serve.add_argument("--backend", choices=("r0", "mock"), default="r0")
+    serve.add_argument("--components", default=",".join(DRIVER_COMPONENTS),
+                       help="--load-driver 加载的驱动组件（默认 kernel,filter,wfp）")
     serve.add_argument("--load-driver", action="store_true",
-                       help="启动前显式安装并加载 DreamAVKernel（需要管理员权限与有效签名包）")
+                       help="启动前显式安装并加载 DreamAV 驱动（默认全部组件，需要管理员权限与有效签名包）")
     serve.add_argument("--project-root", default=None)
     serve.add_argument("--self-protect", action="store_true",
-                       help="让加载器进程成为 DreamAVKernel 自保护锚点")
+                       help="让加载器进程成为 DreamAVKernel 自保护锚点并声明保护自身")
+    serve.add_argument("--poll-interval", type=float, default=0.5,
+                       help="后台事件轮询间隔秒数（默认 0.5）")
+    serve.add_argument("--no-background-poll", action="store_true",
+                       help="关闭后台事件轮询，仅在 events.poll 时处理驱动事件")
     serve.set_defaults(func=_cmd_serve)
 
     validate = sub.add_parser("validate-rule", help="校验一条 dreamav.rule.v1 规则")
@@ -140,8 +178,10 @@ def build_parser() -> argparse.ArgumentParser:
     simulate.add_argument("--event", required=True)
     simulate.set_defaults(func=_cmd_simulate)
 
-    load = sub.add_parser("load-driver", help="显式安装并启动 DreamAVKernel")
+    load = sub.add_parser("load-driver", help="显式安装并启动 DreamAV 驱动")
     load.add_argument("--project-root", default=None)
+    load.add_argument("--components", default=",".join(DRIVER_COMPONENTS),
+                      help="驱动组件集合（默认 kernel,filter,wfp）")
     load.set_defaults(func=_cmd_load_driver)
     return parser
 

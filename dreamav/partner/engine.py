@@ -22,6 +22,7 @@ from typing import Any
 from ..ipc import protocol as p
 
 _MISSING = object()
+RESERVED_RULE_PREFIX = "builtin."
 ENFORCEMENTS = ("record", "alert", "block", "terminate")
 ENFORCEMENT_STRENGTH = {"record": 0, "alert": 1, "block": 2, "terminate": 3}
 _ACTION_PRIORITY = {"record": 0, "alert": 1, "block": 2, "terminate": 3}
@@ -34,6 +35,11 @@ def validate_rule_for_loader(rule: Any) -> dict[str, Any]:
     on any schema or value problem.
     """
     validated = p.validate_rule(rule)
+    if str(validated.get("id") or "").startswith(RESERVED_RULE_PREFIX):
+        raise p.ProtocolError(
+            p.ERR_RULE_INVALID,
+            f"rule id namespace '{RESERVED_RULE_PREFIX}' is reserved for immutable built-in rules",
+            details={"reserved_prefix": RESERVED_RULE_PREFIX})
     # Reject conditions the loader cannot evaluate consistently: validate_rule
     # already enforces field/op/value types.  Keep a defensive copy so callers
     # cannot mutate a stored rule through the returned object.

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from .config import DEFAULT_LOG_DIR, DEFAULT_PEERS_PATH, DEFAULT_RULES_DIR, Peer, PeerRegistry
 from .engine import evaluate_rule, match_condition, validate_rule_for_loader
+from .features import (FileProtectManager, NetworkPolicyManager, load_builtin_policy)
+from .protect import ProcessProtectionManager
 from .service import LoaderService
 
 __all__ = [
     "DEFAULT_LOG_DIR", "DEFAULT_PEERS_PATH", "DEFAULT_RULES_DIR",
     "Peer", "PeerRegistry", "LoaderService", "evaluate_rule",
-    "match_condition", "validate_rule_for_loader",
+    "match_condition", "validate_rule_for_loader", "ProcessProtectionManager",
+    "FileProtectManager", "NetworkPolicyManager", "load_builtin_policy",
 ]

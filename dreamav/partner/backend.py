@@ -7,6 +7,7 @@ deterministic without loading a kernel driver.
 """
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any
 
@@ -89,6 +90,10 @@ class MockBackend:
         self.applied_registry_blocks: list[tuple[str, bool]] = []
         self.terminated: list[dict[str, Any]] = []
         self.self_protection = False
+        self.protected_pids: list[int] = []
+        self.protection_mode = "disabled"
+        self.max_protected_processes = 64
+        self.fail_protect = False
         self.fail_terminate = False
         self.available = True
         self.info_calls = 0
@@ -147,7 +152,59 @@ class MockBackend:
     def enable_self_protection(self) -> dict[str, Any]:
         with self._lock:
             self.self_protection = True
+            self.protection_mode = "enabled"
+            current = os.getpid()
+            if current not in self.protected_pids:
+                self.protected_pids.append(current)
         return {"ok": True, "active": True, "backend": "mock"}
+
+    def protect_process(self, process_id: int) -> dict[str, Any]:
+        with self._lock:
+            if not self.available:
+                raise BackendError("mock backend unavailable")
+            if self.fail_protect:
+                return {"ok": False, "process_id": int(process_id),
+                        "error": "mock protect failure"}
+            pid = int(process_id)
+            if pid not in self.protected_pids:
+                if len(self.protected_pids) >= self.max_protected_processes:
+                    return {"ok": False, "process_id": pid,
+                            "error": "protected process limit reached (64)"}
+                self.protected_pids.append(pid)
+                created = True
+            else:
+                created = False
+            self.protection_mode = "enabled"
+            return {"ok": True, "backend": "mock", "process_id": pid,
+                    "created": created, "protection_mode": self.protection_mode}
+
+    def unprotect_process(self, process_id: int) -> dict[str, Any]:
+        with self._lock:
+            if not self.available:
+                raise BackendError("mock backend unavailable")
+            pid = int(process_id)
+            removed = pid in self.protected_pids
+            if removed:
+                self.protected_pids.remove(pid)
+            if not self.protected_pids:
+                self.protection_mode = "disabled"
+            return {"ok": True, "backend": "mock", "process_id": pid,
+                    "removed": removed, "protection_mode": self.protection_mode}
+
+    def protection_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "available": bool(self.available),
+                "backend": "mock",
+                "enabled": self.protection_mode == "enabled",
+                "protected_processes": len(self.protected_pids),
+                "max_protected_processes": self.max_protected_processes,
+                "protected_pids": list(self.protected_pids),
+                "handle_access_reduced": 0,
+                "callback_status": 0,
+                "self_protection": self.self_protection,
+                "error": "",
+            }
 
 
 class R0Backend:
@@ -294,3 +351,48 @@ class R0Backend:
             return dict(result)
         except BackendError as exc:
             return {"ok": False, "active": False, "error": str(exc)}
+
+    def protect_process(self, process_id: int) -> dict[str, Any]:
+        pid = int(process_id)
+        try:
+            status = self._call("protection_status")
+            if not status.get("enabled"):
+                self._call("set_protection_mode", "enabled")
+            self._call("add_protected_process", pid)
+            after = self._call("protection_status")
+            return {"ok": True, "backend": "r0", "process_id": pid,
+                    "created": True, "protection_mode": "enabled",
+                    "protected_processes": int(after.get("protected_processes", 0)),
+                    "max_protected_processes": int(after.get("max_protected_processes", 64))}
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "process_id": pid, "error": str(exc)}
+
+    def unprotect_process(self, process_id: int) -> dict[str, Any]:
+        pid = int(process_id)
+        try:
+            self._call("remove_protected_process", pid)
+            return {"ok": True, "backend": "r0", "process_id": pid, "removed": True}
+        except BackendError as exc:
+            text = str(exc).lower()
+            cause = getattr(exc, "__cause__", None)
+            winerror = getattr(cause, "winerror", None)
+            missing = winerror in (2, 1168, 0xC0000034, 0xC000003A) or any(
+                marker in text for marker in ("not found", "找不到", "不存在"))
+            if missing:
+                return {"ok": True, "backend": "r0", "process_id": pid,
+                        "removed": False, "note": "process was not in the driver list"}
+            return {"ok": False, "backend": "r0", "process_id": pid, "error": str(exc)}
+
+    def protection_status(self) -> dict[str, Any]:
+        try:
+            status = dict(self._call("protection_status"))
+            status.setdefault("backend", "r0")
+            try:
+                status["self_protection_detail"] = self._call("kernel_self_protection_status")
+            except BackendError:
+                status["self_protection_detail"] = {}
+            return status
+        except BackendError as exc:
+            return {"available": False, "enabled": False, "backend": "r0",
+                    "protected_processes": 0, "max_protected_processes": 64,
+                    "error": str(exc)}

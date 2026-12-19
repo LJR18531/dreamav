@@ -114,6 +114,7 @@ IOCTL_ADD_DRIVER_HASHES = _ctl_code(0x81E, FILE_WRITE_DATA)
 IOCTL_COMMIT_DRIVER_HASHES = _ctl_code(0x81F, FILE_WRITE_DATA)
 IOCTL_GET_KERNEL_SELF_PROTECTION = _ctl_code(0x820, FILE_READ_DATA)
 IOCTL_SET_KERNEL_SELF_PROTECTION = _ctl_code(0x821, FILE_WRITE_DATA)
+IOCTL_REMOVE_PROTECTED_PROCESS = _ctl_code(0x822, FILE_WRITE_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 
@@ -821,6 +822,13 @@ class R0Client:
     def clear_protected_processes(self) -> None:
         self._require_write("清空句柄保护名单")
         self._ioctl(IOCTL_CLEAR_PROTECTED_PROCESSES, _ModeInput(0), 0)
+
+    def remove_protected_process(self, process_id: int) -> None:
+        value = int(process_id)
+        if value <= 0 or value > 0xFFFFFFFF:
+            raise ValueError("PID 必须在 1 到 4294967295 之间")
+        self._require_write("从句柄保护名单移除进程")
+        self._ioctl(IOCTL_REMOVE_PROTECTED_PROCESS, _ProcessIdInput(value), 0)
 
     def set_protection_mode(self, mode: str) -> None:
         value = {"disabled": PROTECTION_DISABLED,

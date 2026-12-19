@@ -93,6 +93,12 @@ PERMISSIONS = (
     "rules.simulate",
     "rules.write",
     "response.request",
+    "protection.read",
+    "protection.write",
+    "file_protect.read",
+    "file_protect.write",
+    "network.read",
+    "network.write",
 )
 
 EVENT_CATEGORIES = (

@@ -1,4 +1,4 @@
-# DreamAV 合作加载器（Partner Loader）接入规范 v1.0
+# DreamAV 合作加载器（Partner Loader）接入规范 v1.1
 
 状态：实现版（2026-12-19）；参考实现：`dreamav/partner/`、`dreamav/ipc/protocol.py`。  
 适用对象：需要接入 DreamAV 主动防御的合作方杀毒/EDR 产品及其 AI 编码助手。
@@ -6,11 +6,14 @@
 > 结论先说：**合作方进程不直接打开 `\\.\DreamAVKernel`，也不需要使用旧内核设备 ABI。** 合作方只连接 DreamAV 合作加载器（`dreamav.partner.loader`）的命名管道，用 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 的 v1.1 协议完成认证，然后通过本文件规定的方法完成：
 >
 > - 信息获取：`system.info`、`driver.status`、`events.poll`、`alerts.list`；
-> - 规则判断：`rules.validate`、`rules.simulate`、`rules.evaluate`；
+> - 规则判断：`rules.validate`、`rules.simulate`、`rules.evaluate`、`rules.builtins`；
 > - 拦截/处置：`response.request` + 规则 `enforcement=block/terminate`（经加载器调用 DreamAVKernel）；
-> - 规则自管理：`rules.create/update/delete/set_enabled`（每个合作方只能改自己的规则）。
+> - 规则自管理：`rules.create/update/delete/set_enabled`（每个合作方只能改自己的规则，且始终与不可变内置规则同时生效）；
+> - 自保护声明：`protection.protect_process/unprotect_process/status/list`（声明需要内核保护的合作方进程，阻止任务管理器结束、注入/写内存等危险访问）；
+> - 高级文件保护：`file_protect.*`（内置文件保护层 + 合作方独立层的无冲突合并，经 DreamAVFilter 访问控制端口执行）；
+> - 网络控制：`network.*`（内置网络层 + 合作方独立层的无冲突合并，经 DreamAVWfp 过滤器执行）。
 >
-> 合作方规则、事件和审计按 `peer_id` 隔离；合作方无法关闭 DreamAV 自保护、清空审计或覆盖 DreamAV 内置规则。
+> 合作方规则、事件和审计按 `peer_id` 隔离；内置事件规则（`builtin.*`）不可被合作方修改；文件保护/网络控制/自保护的内置层由管理员配置且不可被协议修改。合作方无法关闭 DreamAV 自保护、清空审计或覆盖 DreamAV 内置规则。
 
 ---
 
@@ -33,7 +36,7 @@
                                                                +-------------------------+
 ```
 
-- **加载器 = 特权边界**：只有加载器进程打开 `\\.\DreamAVKernel`。合作方不需要、也不应直接操作驱动设备。
+- **加载器 = 特权边界**：只有加载器进程打开 `\\.\DreamAVKernel`、DreamAVFilter 访问控制保护端口并调用 DreamAVWfp 网络控制后端。合作方不需要、也不应直接操作驱动设备或 WFP。
 - **传输协议**：完全复用 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 的帧格式、4 帧握手、`Session`、防重放、错误码；本文件只补充“合作加载器 Profile”的方法和规则语义。
 - **加载器管道**：默认 `\\.\pipe\DreamAV.Internal.v1`（`protocol.PIPE_NAME`，可用 `--pipe` 修改）；SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`，只允许 SYSTEM 与 Administrators 连接。
 - **合作方认证**：`peers.json` 中的 `secret_hex`（至少 16 字节，推荐 32 字节随机数）+ 可选 `binary_sha256`（按连接客户端 PID 查询可执行文件哈希）。认证失败连续 5 次锁定 60 秒，对外只返回 `ERR_UNAUTHENTICATED (4001)`。
@@ -72,12 +75,18 @@ python -m dreamav.partner.loader load-driver
 | `--audit-log` | 审计 JSONL 路径；缺省为 `rules-dir` 同级的 `logs\loader-audit.jsonl` |
 | `--pipe` | 命名管道名；默认 `\\.\pipe\DreamAV.Internal.v1` |
 | `--backend r0\|mock` | `r0`（默认，真实 `R0Backend`）或 `mock`（内存后端） |
-| `--load-driver` | 显式调用 `dreamav.onboarding.install_drivers(("kernel",))` 安装并启动 `DreamAVKernel` |
-| `--self-protect` | 让加载器进程调用 `SET_KERNEL_SELF_PROTECTION(confirmed=true)` 成为内核自保护锚点；若已有其他锚点会返回失败并在启动日志打印 |
+| `--load-driver` | 显式调用 `dreamav.onboarding.install_drivers(...)` 安装并启动驱动；默认加载全部组件 `kernel,filter,wfp`（可用 `--components` 覆盖） |
+| `--components` | 配合 `--load-driver`，逗号分隔的组件列表，默认 `kernel,filter,wfp` |
+| `--self-protect` | 让加载器进程调用 `SET_KERNEL_SELF_PROTECTION(confirmed=true)` 成为内核自保护锚点，并把加载器 PID 加入保护声明（owner=`loader`）；若已有其他锚点会返回失败并在启动日志打印 |
+| `--feature-dir` | 文件保护/网络控制/自保护声明持久化目录；默认 `<rules-dir>/../features` |
+| `--builtin-policy` | 管理员内置策略文件路径；默认 `<feature-dir>/../builtin_policy.json`（也可由 `--feature-dir` 推得），缺失时内置层为空/禁用 |
+| `--poll-interval` | 后台事件轮询间隔秒数（默认 0.5）；协助周期排空驱动事件并评估内置+合作方规则 |
+| `--no-background-poll` | 禁用后台轮询（仅由客户端 `events.poll` 触发排空） |
 | `--project-root` | 可选，配合 `--load-driver` |
 
-> 启动日志只打印加载器版本、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）。
+> 启动日志只打印加载器版本（当前 `1.1.0`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要。
 > 真实驱动模式要求加载器进程以管理员权限运行；否则默认管道 ACL 下合作方无法连接，后端也可能拒绝写入 IOCTL。
+> 加载器启动时执行 `start_features()`：恢复持久化的自保护声明（校验镜像/创建时间，清理 PID 复用）、重新应用文件保护/网络控制的生效规则；退出时调用 `close()` 释放适配器连接。
 
 ### 2.2 `peers.json` 与权限
 
@@ -97,7 +106,13 @@ python -m dreamav.partner.loader load-driver
         "rules.read",
         "rules.simulate",
         "rules.write",
-        "response.request"
+        "response.request",
+        "protection.read",
+        "protection.write",
+        "file_protect.read",
+        "file_protect.write",
+        "network.read",
+        "network.write"
       ],
       "binary_sha256": [],
       "max_rules": 256,
@@ -112,7 +127,10 @@ python -m dreamav.partner.loader load-driver
 - `rules.write` 和 `response.request` 必须显式授予：
   - `rules.write`：允许创建/更新/删除/启停**本合作方自己的**规则；
   - `response.request`：允许 `response.request` 方法，并且是规则 `enforcement=block/terminate` 主动拦截/终止的必要条件（两者缺一不可）；
-  - 权限被撤销后立即生效：正在排空事件时若已无 `response.request`，原 `block/terminate` 规则降级为告警（`action=alerted`）。
+  - `protection.read/write`：查询/声明需要内核自保护的进程（只有 `write` 才能 `protect_process/unprotect_process`）；
+  - `file_protect.read/write`：查看/管理本合作方文件保护层（`write` 才能增删路径、授权、启停、重应用）；
+  - `network.read/write`：查看/预演/设置本合作方网络控制层（`write` 才能 `set_policy/set_enabled/clear/reapply`）；
+  - 权限被撤销后立即生效：正在排空事件时若已无 `response.request`，原 `block/terminate` 规则降级为告警（`action=alerted`）；无对应特性权限时相关方法返回 `ERR_FORBIDDEN (4003)`。
 - `binary_sha256`（可选）：非空时加载器按管道客户端 PID 读取可执行文件 SHA-256，必须命中列表才允许认证。
 - 文件按 mtime 自动重载；损坏的编辑保留上一次有效登记。轮换密钥/禁用合作方不需要重启监听。
 
@@ -211,14 +229,16 @@ client.bye()
 
 ### 4.2 执行语义
 
-1. 规则命中后生成一条 `dreamav.event.v1` 告警事件进入**该合作方自己的事件队列**（最多 512 条，按序号递增，溢出丢最旧；审计不删）。
+1. 每个驱动/发布事件都会同时用**不可变内置规则**和**所有已启用合作方的启用规则**评估；对每个合作方，命中集合 = 内置命中 + 该合作方自己的命中，写入**该合作方自己的事件队列**（最多 512 条，按序号递增，溢出丢最旧；审计不删）。若当前没有任何启用的合作方但内置规则命中，加载器仍执行内置动作并以 `peer_id="builtin"` 写审计。
 2. 告警事件字段：
    - `source = "dreamav-partner-loader/<peer_id>"`，`category` 取自原事件；
    - `action`：`recorded` / `alerted` / `terminated` / `blocked` / `block_requested` / `action_failed`；
-   - `object.matched_rules`、`object.enforcement`、`object.action_result`、`object.source_event`；
-   - `labels` 包含 `partner:<peer_id>`、`rule:<最高优先级规则 id>`、`enforcement:<级别>`、`dreamav-partner-loader`。
-3. `enforcement` 强弱：`terminate > block > alert > record`；多规则同时命中时取最强，并记录全部命中规则 ID。
+   - `object.matched_rules`（同时包含 `builtin.*` 与合作方规则 ID）、`object.enforcement`、`object.action_result`、`object.source_event`；
+   - `labels` 包含 `partner:<peer_id>`、`rule:<最高优先级规则 id>`、`enforcement:<级别>`、`dreamav-partner-loader`；命中内置规则时另加 `dreamav-builtin`。
+3. `enforcement` 强弱：`terminate > block > alert > record`；多规则/多合作方同时命中同一原始事件时取最强，并记录全部命中规则 ID。
 4. 主动响应：
+   - 同一原始事件共享一次响应决策缓存：即使多个规则、多个合作方同时命中需要终止的 `process_create`，加载器也只调用驱动终止一次，避免重复处置与重复审计副作用；
+   - 若合作方没有 `response.request`，其自身的 `block/terminate` 降级为 `alert`，但内置规则/其他具备权限的合作方仍可独立触发处置；
    - 原事件 `action="blocked"`（驱动已阻断）：记为 `blocked`，不再重复终止；
    - `process_create` 命中 `block/terminate` 且具备 `response.request`：加载器调用驱动终止该 PID（可带 `create_time` 绑定进程身份），成功记 `terminated`，失败记 `action_failed`；
    - `registry` 事件命中 `block/terminate`：记 `block_requested`（加载器无法回滚已经发生的写入，只能依赖驱动块名单阻止后续写入）；
@@ -230,6 +250,24 @@ client.bye()
    - 复合条件、通配符、正则等不会在内核被过度近似，运行在用户态规则评估（`sync.skipped` 会给出原因）；用户态命中 `process_create` 再调用终止。
    - 驱动块名单是共享/附加的：`rules.delete` 或禁用规则**不会**删除之前已写入驱动的条目，`sync.note` 会明确提示；需要清空时由 DreamAV 管理员重启驱动或使用既有管理 CLI 清理。
    - 加载器不修改驱动的全局 monitor/block 模式；只有驱动已处于 `block` 模式时，进程/注册表块名单才会在执行前拦截。`driver.status` 会返回当前模式。
+6. **后台轮询**：加载器启动后默认每 `--poll-interval` 秒排空驱动事件并执行上述评估/处置，不依赖合作方调用 `events.poll`；`--no-background-poll` 可关闭。多个合作方消费同一批驱动事件时各自只得到与自己/内置命中相关的副本。
+
+### 4.3 不可变内置事件规则（`builtin.*`）
+
+内置事件规则随加载器代码发布，`rules.builtins` 返回 `source:"builtin"`、`immutable:true`，保留前缀 `builtin.`。合作方不得创建、校验通过、修改、删除或禁用 `builtin.` 规则（`rules.create/validate` 返回 `ERR_RULE_INVALID`，`get/update/delete/set_enabled` 返回 `ERR_FORBIDDEN`）。内置规则均为 `enforcement:"alert"`，与合作方的自定义规则同时评估，不会覆盖合作方的拦截/终止决定（取更强级别）。
+
+| 内置规则 ID | 严重级别 | 事件 | 触发条件摘要 |
+| --- | --- | --- | --- |
+| `builtin.registry.run_persistence` | high | `reg_set_value` / `reg_create_key` | `object.registry_path` 含 `\CurrentVersion\Run` |
+| `builtin.registry.ifeo_hijack` | high | 同上 | 路径含 `\Image File Execution Options` |
+| `builtin.registry.winlogon_tamper` | critical | 同上 | 路径含 `\Winlogon` 且 `object.value_name` 为 `Shell/Userinit/GinaDLL/Taskman/VmApplet` |
+| `builtin.registry.defender_exclusion` | high | 同上 | 路径含 `\Windows Defender` |
+| `builtin.registry.services_persistence` | medium | 同上 | 路径含 `\CurrentControlSet\Services`（基线提示，合法安装也可能触发） |
+| `builtin.process.public_execution` | high | `process_create` | `subject.image` 含 `\Users\Public` |
+| `builtin.image.public_load` | high | `process_load_image` | `object.path` 含 `\Users\Public` |
+
+- 所有内置规则对每个启用合作方都可见（作为 `object.matched_rules` 中的 `builtin.*` 条目）；`rules.simulate/evaluate` 支持 `include_builtin`（默认 `true`）与 `rule_id=builtin.*`。
+- 合作方若想缓解内置规则误报，不能修改内置规则本身；可在自己的规则/策略中降低自身动作，或由管理员通过文件保护/网络策略与权限配置控制。
 
 ---
 
@@ -248,7 +286,8 @@ client.bye()
 | `rules.get` | `rules.read` | `{"rule_id":"..."}` | `{"rule":{...}}` |
 | `rules.validate` | `rules.simulate` | `{"rule":{...}}` | `{"valid":true,"rule":{...},"enforcement":"..."}` |
 | `rules.simulate` | `rules.simulate` | `{"rule"\|"rule_id", "event":{...}}` | `{"matched":bool,"matches":[{"rule_id","enforcement","severity"}],"enforcement":...}` |
-| `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?}` | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则 |
+| `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?,"include_builtin"?}` | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则；默认同时评估内置规则 |
+| `rules.builtins` | `rules.read` | `{}` | `{"source":"builtin","immutable":true,"count":7,"reserved_prefix":"builtin.","rules":[...]}` |
 | `rules.create` | `rules.write`；active 还需 `response.request` | `{"rule":{...}}` | `{"rule":{...},"sync":{...}}` |
 | `rules.update` | 同上 | `{"rule_id":"...","rule":{...}}` | `{"rule":{...},"sync":{...}}`；`rule.id` 必须等于 `rule_id` |
 | `rules.delete` | `rules.write` | `{"rule_id":"..."}` | `{"deleted":true,"rule_id","remaining","sync":{...}}` |
@@ -258,6 +297,23 @@ client.bye()
 | `events.ack` | `events.read` | `{"event_seq": int≥0}` | `{"acked_seq": n}`（仅推进游标） |
 | `events.publish` | `events.publish` | `{"event": dreamav.event.v1}` | `{"accepted":true,"duplicate":bool,"event_id","peer_id"}`（2048 条 ID 去重） |
 | `response.request` | `response.request` | `{"action":"terminate_process","process_id":int,"create_time"?:int≥0,"reason"?:str≤512}` | `{"action","process_id","status":"completed"\|"failed","result":{...},"reason"}` |
+| `protection.status` | `protection.read` | `{}` | `{"peer_id","backend":{...},"entries":[可见声明],"own_count","visible_count","max_protected_processes","note"}`；`backend` 不返回完整 `protected_pids` |
+| `protection.list` | `protection.read` | `{}` | `{"peer_id","count","entries":[{"process_id","image","create_time","label","owner_kind","owned_by_peer","live"}],"max_protected_processes"}` |
+| `protection.protect_process` | `protection.write` | `{"process_id":int,"image"?:str,"create_time"?:int≥0,"label"?:str≤128}` | `{"entry":{...},"already_protected":bool,"shared":bool,"backend":{...}}`；校验活进程镜像/创建时间，拒绝 PID 4 与加载器 PID |
+| `protection.unprotect_process` | `protection.write` | `{"process_id":int}` | `{"process_id","removed":true,"driver_removed":bool,"still_protected_by_builtin":bool,"shared_with_other_owners":bool,"backend":{...}}`；只能撤销自己的声明，内置/加载器声明不可移除 |
+| `file_protect.status` | `file_protect.read` | `{}` | `{"peer_id","builtin":{"enabled","items":[...]},"peer_layer":{"enabled","items":[...],"error"},"effective_rule_count","effective_error","applied","applied_rule_count","adapter":{...},"limits":{...}}`；不暴露其他合作方原始层 |
+| `file_protect.add_path` | `file_protect.write` | `{"path":str,"kind"?:"file"\|"directory","label"?:str≤128}` | `{"item":{"id":"fp-...","path","native_path","kind","label","processes":[],"owner"},"apply":{...}}` |
+| `file_protect.remove_path` | `file_protect.write` | `{"item_id":"fp-..."}` | `{"deleted":true,"item_id","item","apply":{...}}` |
+| `file_protect.grant` | `file_protect.write` | `{"item_id":"fp-...","process_path":str,"permissions":["read","write"...]}` | `{"item_id","process":{...},"updated":bool,"apply":{...}}`；权限位 `read=1/write=2/delete=4/rename=8` |
+| `file_protect.revoke` | `file_protect.write` | `{"item_id":"fp-...","process_path":str}` | `{"item_id","revoked":true,"removed":int,"apply":{...}}` |
+| `file_protect.set_enabled` | `file_protect.write` | `{"enabled":bool}` | `{"enabled":bool,"apply":{...}}` |
+| `file_protect.reapply` | `file_protect.write` | `{}` | `{"ok","applied","rule_count","apply_error",...}`（重新合并内置+所有启用合作方层并应用） |
+| `network.status` | `network.read` | `{}` | `{"peer_id","builtin":{"enabled","policy"},"peer_layer":{"configured","enabled","policy","error"},"effective":{"active","mode","layer_count","conflicts","devices"},"effective_error","applied","adapter":{...},"limits":{...}}`；`effective` 仅含脱敏摘要与涉及本人的冲突 |
+| `network.preview` | `network.read` | `{"policy"?:{...}}` | `{"active","plan":{"ok","rule_count","default_deny","warnings"},"effective":{...}}`；无副作用、不持久化 |
+| `network.set_policy` | `network.write` | `{"policy":{...},"enabled"?:bool=true}` | `{"layer":{"schema","peer_id","enabled","policy","updated"},"apply":{"ok","applied","effective",...}}`；冲突返回 `ERR_CONFLICT (4090)` 且保留原层/驱动不变 |
+| `network.set_enabled` | `network.write` | `{"enabled":bool}` | `{"enabled":bool,"apply":{...}}` |
+| `network.clear` | `network.write` | `{}` | `{"cleared":bool,"apply":{...}}`；仅清除本合作方层，内置层与其他合作方层继续生效 |
+| `network.reapply` | `network.write` | `{}` | `{"ok","applied","active","effective",...}` |
 
 ### 5.1 `sync` 报告格式
 
@@ -320,6 +376,90 @@ client.bye()
 
 仅支持 `terminate_process`；拒绝 PID 4、PID 0 及加载器自身 PID。`create_time` 为 0 表示不绑定创建时间（存在 PID 复用风险，建议合作方尽量提供 `subject.create_time` 或由规则引擎带入）。返回 `status:"completed"` 仅表示驱动调用返回成功终止，不代表目标已确认退出。
 
+### 5.4 自保护进程声明（`protection.*`）
+
+- **作用**：向 DreamAVKernel 声明“需要内核自保护的进程”。加载器通过 `R0Backend.protect_process` 打开驱动自保护模式并把 PID 加入内核 `g_ProtectedProcessList`（IOCTL `0x821` / `0x820`）；受保护进程的内核回调会阻止结束进程、注入/写内存、挂起线程等危险访问（例如任务管理器“结束任务”会被拒绝）。
+- **声明校验**：`process_id` 必须是 1..4294967295 的整数；拒绝 PID 4（System）和加载器自身 PID（由加载器管理）；目标进程必须存活且可查询，若提供 `image`/`create_time` 必须与活进程匹配（不符返回 `ERR_CONFLICT`）；最多 64 个不同受保护 PID（超限 `ERR_PAYLOAD_TOO_LARGE`）。
+- **多所有者共享**：同一 PID 可由多个合作方/内置层/加载器同时声明；每个所有者只能撤销自己的声明，只有最后一个声明被移除时才调用驱动 `remove_protected_process`（IOCTL `0x822`）移除内核保护；尝试撤销 `builtin`/`loader` 声明返回 `ERR_FORBIDDEN`。
+- **恢复与 PID 复用防护**：声明持久化在 `<feature-dir>/protection.json`（schema `dreamav.partner.protection.v1`）。加载器启动 `start_features()` 时调用 `restore()`：重新核对每个声明对应进程的镜像/创建时间，过期或 PID 已被复用的旧声明会被清理，仍存活的重新应用到驱动；`protection.status` 只返回脱敏后端摘要（不返回完整 `protected_pids`），且可见范围仅限本人声明 + `builtin`/`loader` 声明。
+- **内置/加载器声明**：管理员在 `builtin_policy.json` 的 `protected_processes` 中声明的进程以 `owner="builtin"` 加入（启动时校验活进程后应用）；`--self-protect` 且锚点启用成功后以 `owner="loader"` 声明加载器自身。
+- 典型调用：
+
+  ```json
+  // protection.protect_process
+  {"process_id": 1234, "image": "C:\\Program Files\\Vendor\\agent.exe",
+   "create_time": 1766083200, "label": "vendor main service"}
+  ```
+
+  返回 `entry`、`already_protected`、`shared` 与驱动 `backend` 结果；驱动不可用返回 `ERR_BACKEND_UNAVAILABLE (5030)`/`retryable=true`，不会虚假记录成功。
+
+### 5.5 高级文件保护（`file_protect.*`）
+
+采用**分层策略模型**，内置层（管理员文件，不可通过协议修改）和每个合作方独立层（`<feature-dir>/file_layers/<peer_id>.json`，schema `dreamav.partner.file_layer.v1`）同时存在并合并：
+
+- **路径规则**：`path` 必须存在、为本地盘绝对路径，禁止保护关键系统根（如 `C:\Windows`、`C:\Users`、`Program Files`、`ProgramData` 等及其祖先目录；其子目录允许）、符号链接/联接点/路径别名、ADS 流；`kind` 可显式指定 `file` 或 `directory`（不匹配返回 `ERR_INVALID_PARAMS`），实际路径映射为内核 `\Device\HarddiskVolumeX\...` 原生路径；路径上限 400 字符，进程路径上限 300。
+- **授权语义**：对受保护路径默认拒绝所有进程；通过 `grant` 为指定进程（`.exe/.com/.scr` 真实存在路径）授予权限位 `read=1 / write=2 / delete=4 / rename=8`。未授权的访问会被 DreamAVFilter 访问控制端口按规则拒绝（`blocked_open/read/write/set_info/...`）。`revoke` 撤销某进程授权；新增路径后默认为空授权列表（即全部拒绝），需要显式 `grant`。
+- **合并与冲突规则**：
+  - 内置层路径为保留路径：合作方 `add_path` 命中内置层的同一路径（大小写/长路径归一化比较）返回 `ERR_CONFLICT (4090)`，不能覆盖、修改或给内置路径追加授权；
+  - 不同合作方可以保护不同路径，合并后共同生效；若两个合作方声明同一路径/目录，则合并为一条规则并对**同一进程**的权限位取按位或（同进程授权并集），移除其中一个所有者条目不会影响另一个所有者的条目仍生效；
+  - 每个合作方最多 64 项、合并后有效规则最多 64 条、每项最多 64 个进程授权；超限 `ERR_PAYLOAD_TOO_LARGE`；
+  - 每项由 `add_path` 分配 `item_id`（`fp-...`），合作方只能操作自己层内的 `item_id`（否则 `ERR_NOT_FOUND`），内置层条目对合作方不可见为可编辑项。
+- **应用与持久化**：每次修改层后编译“内置启用层 + 所有启用合作方层”的有效规则，按签名去重后调用适配器；真实适配器通过 `FilterClient` 连接 DreamAVFilter 的访问控制保护端口（`access_add_rule`/`access_clear`/`access_status`），若端口被其他控制器占用或过滤器不可用，返回 `apply.ok=false` + `apply_error`/`conflict`，但层文件仍持久化（`runtime` 标记未应用），故障恢复后调用 `file_protect.reapply` 重新应用。空有效规则时自动清除此前由加载器应用的规则。
+- **状态视图**：`file_protect.status` 返回 `builtin`（启用/项数摘要）、`peer_layer`（本人层完整项与授权）、`effective_rule_count`/`effective_error`（合并后规则数，不包含其他合作方原始层）、`applied`/`applied_rule_count` 与 `adapter` 状态。
+
+### 5.6 网络控制（`network.*`）
+
+同样采用“内置层 + 合作方独立层”合并，每个合作方层保存于 `<feature-dir>/network_layers/<peer_id>.json`（schema `dreamav.partner.network_layer.v1`）：
+
+- **策略对象字段**（与 DreamAV `network_control.validate_policy` 一致）：`mode` 为 `normal / outbound_only / inbound_only / lan_only / whitelist / blocked` 之一；列表字段 `allow_programs/block_programs/allow_addresses/block_addresses/allow_ports/block_ports`（端口格式如 `TCP:4444`、地址/域名/程序路径按既有校验规则），设备开关 `allow_dns`/`allow_dhcp`（默认 `true`），可选 `name`。
+- **合并规则（无冲突设计）**：
+  1. 只有 `enabled=true` 的层参与合并；`normal` 是中性模式，不参与默认拒绝模式冲突；
+  2. 所有启用层中最多只能出现**一种**非 `normal` 模式（如 `blocked`）；若合作方设置的非 `normal` 模式与内置层或其他合作方层已有的非 `normal` 模式不同，`set_policy`/`set_enabled` 返回 `ERR_CONFLICT (4090)`（`details.reason="network_mode_conflict"`），新层不持久化、驱动保持原合并策略不变；
+  3. `allow_*` 与 `block_*` 各自取并集；同一程序/地址/端口同时出现在 allow 与 block 时 **block 永远获胜**，并从生效 allow 中剔除，同时在 `effective.conflicts` 中返回 `{"type":"program|address|port","value":...,"resolution":"block_wins"}`（仅向涉及该值的合作方展示）；
+  4. `allow_dns`/`allow_dhcp` 取所有启用层的逻辑与（任一层禁用则合并后禁用）。
+  5. 非 `whitelist` 模式与 `whitelist` 层同时存在即模式冲突（`whitelist` 与 `blocked` 等不能混用），必须由管理员/合作方通过 `set_enabled` 或 `clear` 明确消除。
+- **应用**：真实适配器使用 DreamAV `NetworkControl`（DreamAVWfp 过滤器，状态文件 `<feature-dir>/network_control.json`）应用合并策略。如果 DreamAV 主程序默认网络策略文件 `config.DATA_DIR/security/network_policy.json` 处于 active 状态，加载器拒绝覆盖并返回 `conflict=true`（避免与主程序抢控制权）；此时层仍持久化，待主程序策略停用后 `network.reapply` 生效。所有失败都返回 `apply.ok=false` 与 `apply_error`，不虚报已生效。
+- `network.clear` 只删除本合作方层并重算合并（其他层/内置层仍生效）；`network.preview` 对候选策略（未提供 `policy` 时用本人当前层）干跑合并与规则计划，不落盘、不调用驱动。
+
+### 5.7 管理员内置策略文件 `builtin_policy.json`
+
+路径：`--builtin-policy` 指定，或默认 `<feature-dir>/../builtin_policy.json`（`--feature-dir` 默认 `<rules-dir>/../features`，即规则目录同级的 `builtin_policy.json`）。文件缺失时内置层均为禁用。schema `dreamav.partner.builtin.v1`，启动时由加载器加载校验；字段非法或未知键会阻止启动（管理员配置错误不会被静默忽略）。示例：
+
+```json
+{
+  "schema": "dreamav.partner.builtin.v1",
+  "description": "DreamAV operator-owned immutable baseline",
+  "file_protect": {
+    "enabled": true,
+    "items": [
+      {
+        "path": "C:\\ProgramData\\Vendor\\config",
+        "kind": "directory",
+        "label": "vendor config",
+        "processes": [
+          {"path": "C:\\Program Files\\Vendor\\agent.exe", "permissions": ["read", "write"]}
+        ]
+      }
+    ]
+  },
+  "network": {
+    "enabled": true,
+    "policy": {
+      "mode": "normal",
+      "block_addresses": ["203.0.113.66"],
+      "block_programs": ["C:\\Users\\Public\\drop.exe"]
+    }
+  },
+  "protected_processes": [
+    {"process_id": 1234, "image": "C:\\Program Files\\Vendor\\agent.exe",
+     "create_time": 1766083200, "label": "vendor main service"}
+  ]
+}
+```
+
+- `file_protect.enabled` 控制整个内置层是否参与编译；`network.enabled=true` 时必须提供 `network.policy` 且通过策略校验；`protected_processes` 每项在启动时校验活进程（镜像/创建时间匹配）并注册为 `owner="builtin"`，不满足时记录到 `start_features()` 报告的 `errors`，不影响其余层。
+- 内置策略仅管理员可改文件（建议 ACL 限制为 SYSTEM/Administrators）；修改后重启加载器生效。协议层没有任何修改内置层/内置事件规则的写方法。
+
 ---
 
 ## 6. 持久化与审计
@@ -332,7 +472,15 @@ client.bye()
 
   原子写入；`peer_id` 与文件不匹配、schema 不符或规则被篡改都会拒绝加载。
 - 每个合作方最多 `max_rules`（默认 256，可配 1..4096）条；超限返回 `ERR_PAYLOAD_TOO_LARGE (4130)`；重复 ID 返回 `ERR_CONFLICT (4090)`。
-- 审计文件默认 `%ProgramData%\DreamAV\peers\logs\loader-audit.jsonl`（或 `--audit-log`），记录：`ts, peer_id, method, outcome, rule_ids/action/enforcement` 等；不记录密钥、proof、MAC。规则写入、删除、启停、`event.matched`、错误均写入审计。
+- 特性层持久化目录（默认 `<rules-dir>/../features`，可用 `--feature-dir` 修改）：
+  - `protection.json`（schema `dreamav.partner.protection.v1`）：自保护进程声明，含 `process_id/image/create_time/label/owner/added_at`；
+  - `file_layers/<peer_id>.json`（schema `dreamav.partner.file_layer.v1`）：每个合作方自己的文件保护层，含 `enabled` 与 `items`（`path/native_path/kind/label/processes`）；
+  - `network_layers/<peer_id>.json`（schema `dreamav.partner.network_layer.v1`）：每个合作方自己的网络控制层；
+  - `file_applied.json` / `network_applied.json`：加载器最近一次成功应用到驱动/Filters 的签名与状态（用于判断是否需要 clear/reapply，不是策略来源）；
+  - `network_control.json`：DreamAVWfp `NetworkControl` 的 WFP 状态文件。
+  - 上述层文件均为原子写入；`peer_id` 与文件/schema 不匹配会拒绝读取并返回 `ERR_CONFLICT`。
+- 管理员内置策略文件：`<feature-dir>/../builtin_policy.json`（或 `--builtin-policy`），schema `dreamav.partner.builtin.v1`，只能由管理员修改。
+- 审计文件默认 `%ProgramData%\DreamAV\peers\logs\loader-audit.jsonl`（或 `--audit-log`），记录：`ts, peer_id, method, outcome, rule_ids/action/enforcement` 等；不记录密钥、proof、MAC、原始进程内存。规则写入、删除、启停、`rules.builtins`、自保护/文件/网络策略变更、`event.matched`、错误均写入审计。
 - 加载器不暴露删除/清空审计的协议方法。
 
 ---
@@ -343,9 +491,10 @@ client.bye()
 2. **合作方隔离**：规则文件按 `peer_id` 隔离；`rules.get/update/delete/set_enabled` 只能操作自己的规则。一个合作方的规则命中不会写入另一个合作方的事件队列。
 3. **权限不可绕过**：`rules.write` 与 `response.request` 均在每次请求时校验；配置撤销后立即生效（已启用规则降级为告警）。
 4. **规则安全**：只接受 `dreamav.rule.v1` 声明式谓词；节点数 ≤256、深度 ≤16、规则 ≤64 KiB、正则长度 ≤512 且禁止回溯引用/环视/命名分组；`rules.validate`/`simulate` 无副作用。
-5. **驱动边界**：加载器只调用 `R0Client` 的 `add_process`、`add_key`、`terminate_process`、事件/状态读取与显式 `--self-protect`；不关闭自保护、不修改全局模式、不删除 DreamAV 内置规则。内核块名单是附加的，删除合作方规则不会移除已写入驱动的条目。
-6. **自保护**：`--self-protect` 仅作用于加载器进程自身（驱动单锚点）；若启动时已有其他锚点会失败并在日志中体现，不影响加载器继续运行。
-7. **未覆盖/如实说明**：当前内核同步只支持简单单叶进程/注册表原语；其他规则在用户态评估，无法对 `file_*`/网络/句柄事件执行主动阻断（仅会产生告警/评估结果）；`quarantine_file`、`block_sha256` 等 `response.request` 动作尚未在加载器中实现，会返回 `ERR_INVALID_PARAMS`。
+5. **驱动/过滤器边界**：加载器调用 `R0Client` 的 `add_process`、`add_key`、`terminate_process`、`protect_process`/`remove_protected_process`（新增 IOCTL `0x822`，驱动版本 `0.13.17` / `0x00000D11`）、事件/状态读取与显式 `--self-protect`；不关闭自保护、不修改全局模式、不删除 DreamAV 内置规则。内核块名单是附加的，删除合作方规则不会移除已写入驱动的条目。文件保护/网络控制仅调用 DreamAVFilter 访问控制端口和既有 `NetworkControl`（DreamAVWfp），并在主程序网络策略 active 时拒绝抢占。
+6. **自保护**：`--self-protect` 同时把加载器设为内核自保护锚点（驱动单锚点）并在声明管理器登记 `owner="loader"`；若启动时已有其他锚点，锚点设置会失败并在日志中体现，但合作方通过 `protection.protect_process` 声明的进程仍可经 `set_protection_mode`/保护名单生效（取决于驱动当前模式与权限）。合作方不能撤销内置/加载器声明，也不能通过协议关闭自保护模式。
+7. **特性层冲突约束**：文件保护内置层路径不可被合作方重定义；网络控制只允许一种非 `normal` 模式（不同则 `ERR_CONFLICT` 且不改变现网策略）；allow/block 冲突一律 block 优先并报告。所有“已应用”均以适配器实际返回为准，失败时层仍持久化但 `applied=false`，需 `reapply`，不会虚报生效。
+8. **未覆盖/如实说明**：事件规则的内核同步仍只支持简单单叶进程/注册表原语；其他规则在用户态评估（`file_*`/网络/句柄事件不会经 `rules.create` 自动变成内核拦截，需改用 `file_protect.*`/`network.*` 策略层或由合作方观察事件后调用 `response.request`）；`response.request` 目前只实现 `terminate_process`，`quarantine_file`、`block_sha256` 等动作尚未实现，会返回 `ERR_INVALID_PARAMS`。真实文件/网络适配器和驱动 `0x822` 的端到端行为需要管理员在目标 Windows 10 环境加载已签名驱动后验证（当前单元测试使用 Mock 适配器/后端）。
 
 ---
 
@@ -356,12 +505,15 @@ client.bye()
 硬性要求：
 1. 不要直接打开 \\.\DreamAVKernel，也不要调用驱动 IOCTL；只连接 DreamAV Partner Loader 管道（默认 \\.\pipe\DreamAV.Internal.v1）。
 2. 使用 docs/DREAMAV_INTERNAL_PROTOCOL.md 的 v1.1 帧格式/握手/Session（推荐直接复用 dreamav/ipc/protocol.py）；校验 session.ready.server_proof，任何 MAC/序列/解析错误断开重连。
-3. 规则格式必须是 dreamav.rule.v1，只使用文档列出的字段和操作符；主动拦截规则必须显式设置 enforcement=block/terminate，且确认 peers.json 已授予 rules.write 和 response.request。
-4. 规则方法：rules.validate -> rules.simulate（至少 3 条良性事件 + 1 条命中事件）-> rules.create/update/delete/set_enabled；只操作自己的规则。
-5. 事件读取使用 events.poll（保存 next_seq，传 since_seq），处理 backend_poll.ok=false 的情况；events.ack 只推进游标。
-6. 不要实现关闭自保护、清空驱动块名单、修改其他合作方/内置规则、远程网络监听或下发代码。
-7. 所有日志不得打印密钥、proof、MAC；退出时 session.bye。
-输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明。
+3. 规则格式必须是 dreamav.rule.v1，只使用文档列出的字段和操作符；主动拦截规则必须显式设置 enforcement=block/terminate，且确认 peers.json 已授予 rules.write 和 response.request。禁止使用 builtin. 前缀的规则 ID；内置规则通过 rules.builtins 只读查看。
+4. 规则方法：rules.validate -> rules.simulate（至少 3 条良性事件 + 1 条命中事件，默认同时评估内置规则）-> rules.create/update/delete/set_enabled；只操作自己的规则，内置规则始终与合作方规则同时生效。
+5. 事件读取使用 events.poll（保存 next_seq，传 since_seq），处理 backend_poll.ok=false 的情况；events.ack 只推进游标。注意：加载器默认有后台轮询，events.poll 仍可用于消费队列，不要假设只有自己调用时才产生告警。
+6. 自保护使用 protection.protect_process（提供准确的 image/create_time 绑定），撤销用 protection.unprotect_process；不要声明 PID 4 或加载器 PID，不要尝试移除内置/加载器声明。
+7. 高级文件保护通过 file_protect.add_path/grant/revoke/remove_path/set_enabled/reapply 管理自己的层；受保护路径默认全部拒绝，授权权限仅 read/write/delete/rename；不要尝试保护系统关键根，也不要尝试覆盖内置层路径（会 ERR_CONFLICT）。
+8. 网络控制通过 network.preview 预演后再 network.set_policy/set_enabled/clear/reapply；遵守“非 normal 模式唯一”规则，遇到 ERR_CONFLICT 不要重试覆盖，应先 clear/set_enabled 消除冲突；block 列表优先于 allow。
+9. 不要实现关闭自保护、清空驱动块名单、修改其他合作方/内置规则或内置策略文件、远程网络监听或下发代码。
+10. 所有日志不得打印密钥、proof、MAC；退出时 session.bye。
+输出：单一 Python 文件客户端（可依赖标准库 + 项目内 dreamav.partner.client/dreamav.ipc.protocol）+ 自测说明（Mock 后端即可跑通规则/事件/自保护/文件/网络方法）。
 ```
 
 ### 8.1 接入检查表
@@ -370,7 +522,11 @@ client.bye()
 - [ ] 合作方使用 `PartnerClient`（或严格按内部协议实现的客户端）连接管道；v1.1 校验 `server_proof`。
 - [ ] 所有规则先 `rules.validate`，再对良性/命中事件 `rules.simulate`，再 `rules.create`。
 - [ ] 主动规则同时具备 `rules.write` + `response.request`；理解内核块名单是加法、不会随删除回滚。
-- [ ] 已处理 `events.poll` 的 `backend_poll.ok=false`、`ERR_BACKEND_UNAVAILABLE`、`ERR_FORBIDDEN`、`ERR_RULE_INVALID`、`ERR_NOT_FOUND`、`ERR_CONFLICT`。
+- [ ] 已调用 `rules.builtins` 确认内置规则，并知道 `builtin.` 命名空间不可写；理解内置+自定义同时评估、多合作方共享一次处置。
+- [ ] 若使用自保护：已授予 `protection.read/write`，验证 `protection.protect_process` 返回后任务管理器无法结束目标进程，并用 `protection.status/list` 确认共享/归属正确。
+- [ ] 若使用文件保护：已授予 `file_protect.read/write`，先 `file_protect.status` 查看内置层，再 `add_path`/`grant`；确认 `apply.ok=true`，失败时检查 `apply_error`/`conflict` 并调用 `file_protect.reapply`。
+- [ ] 若使用网络控制：已授予 `network.read/write`，先 `network.preview`；设置冲突模式时正确处理 `ERR_CONFLICT`；理解 `block` 优先并检查 `effective.conflicts`。
+- [ ] 已处理 `events.poll` 的 `backend_poll.ok=false`、`ERR_BACKEND_UNAVAILABLE`、`ERR_FORBIDDEN`、`ERR_RULE_INVALID`、`ERR_NOT_FOUND`、`ERR_CONFLICT`、`ERR_PAYLOAD_TOO_LARGE`。
 - [ ] 日志无密钥/proof/MAC；退出发送 `session.bye` 并关闭连接。
 
 ---
@@ -380,18 +536,24 @@ client.bye()
 | 文件 | 内容 |
 | --- | --- |
 | `dreamav/partner/config.py` | `peers.json` 加载、权限校验、认证锁定 |
+| `dreamav/partner/builtins.py` | 不可变内置事件规则（`builtin.*`） |
 | `dreamav/partner/engine.py` | `dreamav.rule.v1` 扩展校验、条件求值、内核原语提取 |
 | `dreamav/partner/rules.py` | 每合作方独立规则持久化存储 |
+| `dreamav/partner/protect.py` | 自保护进程声明管理器（持久化、归属隔离、共享引用、恢复） |
+| `dreamav/partner/features.py` | 文件保护/网络控制分层策略管理器、内置策略加载与 Mock/真实适配器 |
 | `dreamav/partner/backend.py` | `R0Backend`（真实驱动）与 `MockBackend` |
-| `dreamav/partner/service.py` | 加载器请求处理、事件队列、拦截、审计 |
+| `dreamav/partner/service.py` | 加载器请求处理、事件队列、拦截、特性生命周期、审计 |
 | `dreamav/partner/server.py` | 握手与会话服务循环 |
 | `dreamav/partner/client.py` | 合作方参考客户端 `PartnerClient` |
 | `dreamav/partner/pipe_server.py` | Windows 命名管道 ACL/监听 |
 | `dreamav/partner/loader.py` | `python -m dreamav.partner.loader` CLI |
+| `dreamav/r0/client.py` | R0 IOCTL 封装（含 `remove_protected_process` / `0x822`） |
+| `driver/DreamAVKernel/` | DreamAVKernel 驱动（`Protocol.h` 0.13.17 / `0x00000D11`，含 `0x822`） |
 | `tests/test_partner_loader.py` | 规则/服务/握手/隔离/真实管道测试 |
+| `tests/test_partner_features.py` | 内置规则、自保护声明、文件保护/网络控制分层与冲突测试 |
 
 验证命令：
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests\test_ipc_protocol.py tests\test_partner_loader.py tests\test_r0_client.py -q
+.venv\Scripts\python.exe -m pytest tests\test_ipc_protocol.py tests\test_partner_loader.py tests\test_partner_features.py tests\test_r0_client.py -q
 ```

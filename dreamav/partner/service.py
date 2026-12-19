@@ -1,6 +1,7 @@
 """Privileged request handler behind the DreamAV Partner Loader pipe."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
@@ -12,14 +13,20 @@ from pathlib import Path
 from typing import Any
 
 from ..ipc import protocol as p
-from .backend import BackendError
+from .backend import BackendError, MockBackend
+from .builtins import BUILTIN_PREFIX, builtin_rules, public_builtin_rules
 from .config import Peer, PeerRegistry
-from .engine import (ENFORCEMENT_STRENGTH, evaluate_rule, extract_kernel_block_hints,
-                     rule_enforcement, rule_enabled, strongest_enforcement,
-                     validate_event_context, validate_rule_for_loader)
+from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, evaluate_rule,
+                     extract_kernel_block_hints, rule_enforcement, rule_enabled,
+                     strongest_enforcement, validate_event_context,
+                     validate_rule_for_loader)
+from .features import (FileProtectManager, MockFileProtectAdapter, MockNetworkAdapter,
+                       NetworkPolicyManager, RealFileProtectAdapter, RealNetworkAdapter,
+                       load_builtin_policy)
+from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
 
-LOADER_VERSION = "1.0.0"
+LOADER_VERSION = "1.1.0"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -44,7 +51,12 @@ class LoaderService:
 
     def __init__(self, registry: PeerRegistry, rule_store: RuleStore, backend: Any,
                  *, audit_path: str | os.PathLike[str] | None = None,
-                 alert_queue_limit: int = ALERT_QUEUE_LIMIT) -> None:
+                 alert_queue_limit: int = ALERT_QUEUE_LIMIT,
+                 feature_dir: str | os.PathLike[str] | None = None,
+                 builtin_policy_path: str | os.PathLike[str] | None = None,
+                 builtin_policy: dict[str, Any] | None = None,
+                 file_adapter: Any = None, network_adapter: Any = None,
+                 protection_manager: Any = None) -> None:
         self.registry = registry
         self.rules = rule_store
         self.backend = backend
@@ -60,6 +72,35 @@ class LoaderService:
         self._published_ids: deque[str] = deque(maxlen=2048)
         self._published_set: set[str] = set()
         self._last_poll: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
+        self._background_thread: threading.Thread | None = None
+        self._background_stop = threading.Event()
+        self._background_interval = 0.5
+        self._background_last: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
+        self._builtin_rules = builtin_rules()
+        self._closed = False
+
+        self.feature_dir = Path(feature_dir) if feature_dir is not None else \
+            (Path(rule_store.directory).parent / "features")
+        policy_path = builtin_policy_path if builtin_policy_path is not None else \
+            (self.feature_dir.parent / "builtin_policy.json")
+        self.builtin_policy_document = copy.deepcopy(builtin_policy) if builtin_policy is not None \
+            else load_builtin_policy(policy_path)
+        self._builtin_protection_specs = list(
+            self.builtin_policy_document.get("protected_processes") or [])
+        is_mock = isinstance(backend, MockBackend)
+        self.protection = protection_manager or ProcessProtectionManager(
+            backend, self.feature_dir / "protection.json")
+        self.file_protect = FileProtectManager(
+            self.feature_dir,
+            file_adapter if file_adapter is not None else (
+                MockFileProtectAdapter() if is_mock else RealFileProtectAdapter()),
+            builtin_section=self.builtin_policy_document.get("file_protect"))
+        self.network = NetworkPolicyManager(
+            self.feature_dir,
+            network_adapter if network_adapter is not None else (
+                MockNetworkAdapter() if is_mock else RealNetworkAdapter(
+                    self.feature_dir / "network_control.json")),
+            builtin_section=self.builtin_policy_document.get("network"))
 
     # ------------------------------------------------------------------ audit
     def _audit(self, peer_id: str, method: str, outcome: str, **details: Any) -> None:
@@ -108,7 +149,8 @@ class LoaderService:
 
     def _make_alert_event(self, peer: Peer, context: dict[str, Any],
                           matches: list[dict[str, Any]], enforcement: str,
-                          action: str, action_result: dict[str, Any]) -> dict[str, Any]:
+                          action: str, action_result: dict[str, Any],
+                          *, builtin_matched: bool = False) -> dict[str, Any]:
         severity = max((str(rule.get("severity") or "medium") for rule in matches),
                        key=_severity_rank, default="medium")
         verdict = {"critical": "malicious", "high": "suspicious",
@@ -123,6 +165,8 @@ class LoaderService:
                   if isinstance(item, str)][:24]
         labels.extend([f"partner:{peer.peer_id}", f"rule:{top_rule.get('id', '')}",
                        f"enforcement:{enforcement}", "dreamav-partner-loader"])
+        if builtin_matched:
+            labels.append("dreamav-builtin")
         subject = dict(context.get("subject") or {})
         obj = dict(context.get("object") or {})
         obj["matched_rules"] = [str(rule.get("id") or "") for rule in matches]
@@ -144,58 +188,90 @@ class LoaderService:
         }
         return p.validate_event(event)
 
-    def _process_context_locked(self, context: dict[str, Any]) -> None:
+    def _decide_action_locked(self, context: dict[str, Any], enforcement: str,
+                              response_cache: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        if enforcement not in ("block", "terminate"):
+            return ("recorded" if enforcement == "record" else "alerted"), {}
+        cached = response_cache.get("decision")
+        if cached is not None:
+            return cached[0], dict(cached[1])
+        current_action = str(context.get("action") or "").lower()
+        if current_action == "blocked":
+            result = ("blocked", {"ok": True, "blocked": True,
+                                  "enforced_by": "kernel_driver"})
+        elif context.get("category") == "process" \
+                and context.get("event") == "process_create":
+            pid = int((context.get("subject") or {}).get("pid") or 0)
+            if pid > 4 and pid != os.getpid():
+                create_time = int((context.get("subject") or {}).get("create_time") or 0)
+                try:
+                    output = self.backend.terminate_process(pid, create_time=create_time)
+                except BackendError as exc:
+                    output = {"ok": False, "terminated": False, "error": str(exc)}
+                action_result = dict(output)
+                action = "terminated" if output.get("terminated") else "action_failed"
+            else:
+                action_result = {"ok": False, "error": "invalid target pid"}
+                action = "action_failed"
+            result = (action, action_result)
+        elif context.get("category") == "registry":
+            result = ("block_requested", {
+                "ok": True, "note": "registry rule synced to driver list; "
+                                    "observed write cannot be rolled back by loader"})
+        else:
+            result = ("alerted", {"ok": False,
+                                  "note": "no active response primitive for event"})
+        response_cache["decision"] = (result[0], copy.deepcopy(result[1]))
+        return result[0], dict(result[1])
+
+    @staticmethod
+    def _combined_enforcement(builtin_eff: str | None, own_eff: str | None) -> str:
+        candidates = [value for value in (builtin_eff, own_eff) if value]
+        if not candidates:
+            return "record"
+        return max(candidates, key=lambda value: ENFORCEMENT_STRENGTH.get(value, 0))
+
+    def _process_context_locked(self, context: dict[str, Any],
+                                response_cache: dict[str, Any] | None = None) -> None:
         if not isinstance(context, dict) or not isinstance(context.get("event"), str):
             return
-        for peer in self.registry.all():
-            if not peer.enabled:
-                continue
+        cache = response_cache if response_cache is not None else {}
+        builtin_matches = [rule for rule in self._builtin_rules
+                           if rule_enabled(rule) and evaluate_rule(rule, context)]
+        builtin_eff = strongest_enforcement(builtin_matches) if builtin_matches else None
+        enabled_peers = [peer for peer in self.registry.all() if peer.enabled]
+        if not enabled_peers:
+            if builtin_matches:
+                enforcement = builtin_eff or "alert"
+                action, result = self._decide_action_locked(context, enforcement, cache)
+                self._audit("builtin", "event.matched", "ok",
+                            rule_ids=[rule.get("id") for rule in builtin_matches],
+                            action=action, enforcement=enforcement)
+            return
+        for peer in enabled_peers:
             try:
                 rules = self.rules.list_rules(peer.peer_id)
             except RuleStoreError:
-                continue
-            matches = [rule for rule in rules if rule_enabled(rule) and evaluate_rule(rule, context)]
-            if not matches:
-                continue
-            enforcement = strongest_enforcement(matches)
-            if enforcement in ("block", "terminate") and not peer.has("response.request"):
+                rules = []
+            own_matches = [rule for rule in rules
+                           if rule_enabled(rule) and evaluate_rule(rule, context)]
+            own_eff = strongest_enforcement(own_matches) if own_matches else None
+            if own_eff in ("block", "terminate") and not peer.has("response.request"):
                 # A revoked response.request permission must immediately stop
                 # active enforcement even though the rule file still exists.
-                enforcement = "alert"
-            action = "recorded" if enforcement == "record" else "alerted"
-            action_result: dict[str, Any] = {}
-            if enforcement in ("block", "terminate"):
-                current_action = str(context.get("action") or "").lower()
-                if current_action == "blocked":
-                    action = "blocked"
-                    action_result = {"ok": True, "blocked": True,
-                                     "enforced_by": "kernel_driver"}
-                elif context.get("category") == "process" \
-                        and context.get("event") == "process_create":
-                    pid = int((context.get("subject") or {}).get("pid") or 0)
-                    if pid > 4 and pid != os.getpid():
-                        create_time = int((context.get("subject") or {}).get("create_time") or 0)
-                        try:
-                            result = self.backend.terminate_process(pid, create_time=create_time)
-                        except BackendError as exc:
-                            result = {"ok": False, "terminated": False, "error": str(exc)}
-                        action_result = dict(result)
-                        action = "terminated" if result.get("terminated") else "action_failed"
-                    else:
-                        action_result = {"ok": False, "error": "invalid target pid"}
-                        action = "action_failed"
-                elif context.get("category") == "registry":
-                    action = "block_requested"
-                    action_result = {"ok": True, "note": "registry rule synced to driver list; "
-                                                           "observed write cannot be rolled back by loader"}
-                else:
-                    action = "alerted"
-                    action_result = {"ok": False, "note": "no active response primitive for event"}
-            event = self._make_alert_event(peer, context, matches, enforcement, action,
-                                           action_result)
+                own_eff = "alert"
+            combined = builtin_matches + own_matches
+            if not combined:
+                continue
+            enforcement = self._combined_enforcement(builtin_eff, own_eff)
+            action, action_result = self._decide_action_locked(context, enforcement, cache)
+            event = self._make_alert_event(peer, context, combined, enforcement, action,
+                                           action_result,
+                                           builtin_matched=bool(builtin_matches))
             self._queue_event_locked(peer.peer_id, event)
             self._audit(peer.peer_id, "event.matched", "ok", rule_ids=[
-                rule.get("id") for rule in matches], action=action, enforcement=enforcement)
+                rule.get("id") for rule in combined], action=action,
+                enforcement=enforcement, builtin_matched=bool(builtin_matches))
 
     def _poll_backend_locked(self, limit: int = 256) -> dict[str, Any]:
         try:
@@ -206,7 +282,7 @@ class LoaderService:
         processed = 0
         for context in raw_events or []:
             if isinstance(context, dict):
-                self._process_context_locked(context)
+                self._process_context_locked(context, response_cache={})
                 processed += 1
         self._last_poll = {"ok": True, "processed": processed, "error": ""}
         return dict(self._last_poll)
@@ -286,6 +362,94 @@ class LoaderService:
                             "error": f"{type(exc).__name__}: {exc}"})
         return report
 
+    # ------------------------------------------------------- feature lifecycle
+    def declare_loader_self(self, process_id: int) -> dict[str, Any]:
+        with self._lock:
+            return self.protection.add_builtin(
+                int(process_id), label="DreamAV Partner Loader", owner="loader")
+
+    def start_features(self, *, loader_pid: int | None = None, self_protect: bool = False,
+                       background_poll_interval: float | None = None) -> dict[str, Any]:
+        """Restore persisted declarations/policies and optionally start polling."""
+        report: dict[str, Any] = {"ok": True, "builtin_protection": [],
+                                  "errors": [], "loader_protection": None}
+        with self._lock:
+            if self_protect and loader_pid is not None:
+                try:
+                    report["loader_protection"] = self.declare_loader_self(loader_pid)
+                except p.ProtocolError as exc:
+                    report["errors"].append({"stage": "loader_protection",
+                                             "error": exc.message})
+            for index, row in enumerate(self._builtin_protection_specs):
+                try:
+                    result = self.protection.add_builtin(
+                        row.get("process_id"), image=row.get("image"),
+                        create_time=row.get("create_time", 0),
+                        label=row.get("label", ""), owner="builtin")
+                    report["builtin_protection"].append({
+                        "index": index, "entry": result.get("entry"),
+                        "already_protected": result.get("already_protected")})
+                except p.ProtocolError as exc:
+                    report["errors"].append({
+                        "stage": "builtin_protection", "index": index,
+                        "process_id": row.get("process_id"), "error": exc.message})
+            report["protection_restore"] = self.protection.restore()
+            report["file_protect"] = self.file_protect.reapply()
+            report["network"] = self.network.reapply()
+        if background_poll_interval is not None and float(background_poll_interval) > 0:
+            report["background_poll_started"] = self.start_background_poll(
+                float(background_poll_interval))
+        report["ok"] = not report["errors"] and bool(
+            report["protection_restore"].get("ok", False))
+        return report
+
+    def _background_loop(self) -> None:
+        while not self._background_stop.is_set():
+            if self._background_stop.wait(self._background_interval):
+                break
+            with self._lock:
+                if self._closed:
+                    break
+                result = self._poll_backend_locked(256)
+                self._background_last = dict(result)
+
+    def start_background_poll(self, interval: float = 0.5) -> bool:
+        with self._lock:
+            if self._background_thread is not None and self._background_thread.is_alive():
+                return False
+            self._background_interval = max(0.05, float(interval))
+            self._background_stop.clear()
+            thread = threading.Thread(target=self._background_loop,
+                                      name="dreamav-partner-poller", daemon=True)
+            self._background_thread = thread
+            thread.start()
+            return True
+
+    def stop_background_poll(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            thread = self._background_thread
+            self._background_stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._lock:
+            if self._background_thread is thread and (thread is None or not thread.is_alive()):
+                self._background_thread = None
+
+    def close(self) -> None:
+        self._closed = True
+        self.stop_background_poll()
+        with self._lock:
+            for manager in (self.file_protect, self.network):
+                try:
+                    manager.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(self.backend, "close"):
+                try:
+                    self.backend.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     # --------------------------------------------------------------- request API
     def handle_request(self, peer: Peer, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Execute one authenticated request.  Raises ``ProtocolError`` on failure."""
@@ -322,6 +486,8 @@ class LoaderService:
                 "protocol_supported": list(p.SUPPORTED_VERSIONS),
                 "peer": peer.public_dict(),
                 "backend": self.backend.info(),
+                "builtin_rule_count": len(self._builtin_rules),
+                "reserved_rule_prefix": RESERVED_RULE_PREFIX,
             }
             return info, "ok"
 
@@ -334,21 +500,56 @@ class LoaderService:
                     "rules.simulate", "rules.evaluate", "rules.create", "rules.update",
                     "rules.delete", "rules.set_enabled", "events.poll", "events.ack",
                     "events.publish", "alerts.list", "response.request",
+                    "rules.builtins", "protection.status", "protection.list",
+                    "protection.protect_process", "protection.unprotect_process",
+                    "file_protect.status", "file_protect.add_path",
+                    "file_protect.remove_path", "file_protect.grant",
+                    "file_protect.revoke", "file_protect.set_enabled",
+                    "file_protect.reapply", "network.status", "network.preview",
+                    "network.set_policy", "network.set_enabled", "network.clear",
+                    "network.reapply",
                 ],
                 "rule_schema": "dreamav.rule.v1",
                 "rule_enforcements": ["record", "alert", "block", "terminate"],
                 "rule_limits": {"max_rules": peer.max_rules,
                                 "max_condition_nodes": p.MAX_RULE_NODES,
                                 "max_rule_bytes": p.MAX_RULE_BYTES},
+                "builtin_rules": {"count": len(self._builtin_rules),
+                                  "prefix": BUILTIN_PREFIX, "immutable": True,
+                                  "evaluated_with_partner_rules": True},
+                "conflict_policy": {
+                    "rule_id_namespace": "builtin. is reserved for immutable DreamAV rules",
+                    "event_enforcement": "strongest of builtin and custom wins "
+                                         "(terminate > block > alert > record)",
+                    "file_protect": "builtin paths and grants are immutable; partner "
+                                    "items are isolated and merged by union",
+                    "network": "differing non-normal default-deny modes are rejected "
+                               "with ERR_CONFLICT; block lists always win over allow lists",
+                },
                 "event_categories": sorted(MAX_EVENT_CATEGORIES),
                 "permissions": sorted(peer.permissions),
                 "kernel_sync": "additive block list sync for simple exact process/registry leaves",
+                "features": {
+                    "builtin_rules": True,
+                    "builtin_plus_custom_rules": True,
+                    "self_protection_declarations": True,
+                    "file_protection": True,
+                    "network_control": True,
+                    "background_poll": bool(
+                        self._background_thread is not None
+                        and self._background_thread.is_alive()),
+                },
                 "backend": self.backend.info(),
             }, "ok"
 
         if method == "driver.status":
             self._require_permission(peer, "system.read")
-            result = {"backend": self.backend.status(), "last_poll": dict(self._last_poll)}
+            result = {"backend": self.backend.status(), "last_poll": dict(self._last_poll),
+                      "background_poll": {
+                          "running": bool(self._background_thread is not None
+                                          and self._background_thread.is_alive()),
+                          "interval_seconds": self._background_interval,
+                          "last_poll": dict(self._background_last)}}
             return result, "ok"
 
         if method == "rules.list":
@@ -363,9 +564,20 @@ class LoaderService:
                     "quota": {"used": len(self.rules.list_rules(peer.peer_id)),
                               "max": peer.max_rules}}, "ok"
 
+        if method == "rules.builtins":
+            self._require_permission(peer, "rules.read")
+            rows = public_builtin_rules()
+            return {"source": "builtin", "immutable": True, "count": len(rows),
+                    "reserved_prefix": RESERVED_RULE_PREFIX, "rules": rows}, "ok"
+
         if method == "rules.get":
             self._require_permission(peer, "rules.read")
             rule_id = self._require_rule_id(params)
+            if rule_id.startswith(BUILTIN_PREFIX):
+                raise p.ProtocolError(
+                    p.ERR_FORBIDDEN,
+                    "built-in rules are immutable; list them with rules.builtins",
+                    details={"reserved_prefix": RESERVED_RULE_PREFIX})
             rule = self.rules.get_rule(peer.peer_id, rule_id)
             if rule is None:
                 raise p.ProtocolError(p.ERR_NOT_FOUND, f"rule not found: {rule_id}",
@@ -393,6 +605,9 @@ class LoaderService:
         if method == "rules.update":
             self._require_permission(peer, "rules.write")
             rule_id = self._require_rule_id(params)
+            if rule_id.startswith(BUILTIN_PREFIX):
+                raise p.ProtocolError(p.ERR_FORBIDDEN,
+                                      "built-in rules are immutable and cannot be updated")
             rule = validate_rule_for_loader(params.get("rule"))
             if rule["id"] != rule_id:
                 raise p.ProtocolError(p.ERR_INVALID_PARAMS,
@@ -406,6 +621,9 @@ class LoaderService:
         if method == "rules.delete":
             self._require_permission(peer, "rules.write")
             rule_id = self._require_rule_id(params)
+            if rule_id.startswith(BUILTIN_PREFIX):
+                raise p.ProtocolError(p.ERR_FORBIDDEN,
+                                      "built-in rules are immutable and cannot be deleted")
             deleted = self.rules.delete_rule(peer.peer_id, rule_id)
             sync = self._sync_backend_locked()
             return {**deleted, "sync": sync}, "ok"
@@ -413,6 +631,9 @@ class LoaderService:
         if method == "rules.set_enabled":
             self._require_permission(peer, "rules.write")
             rule_id = self._require_rule_id(params)
+            if rule_id.startswith(BUILTIN_PREFIX):
+                raise p.ProtocolError(p.ERR_FORBIDDEN,
+                                      "built-in rules are immutable and always enabled")
             enabled = params.get("enabled")
             if not isinstance(enabled, bool):
                 raise p.ProtocolError(p.ERR_INVALID_PARAMS, "enabled must be a boolean")
@@ -469,6 +690,92 @@ class LoaderService:
                       "peer_id": peer.peer_id}
             return result, "ok"
 
+        if method == "protection.status":
+            self._require_permission(peer, "protection.read")
+            return self.protection.status(peer.peer_id), "ok"
+
+        if method == "protection.list":
+            self._require_permission(peer, "protection.read")
+            entries = self.protection.list_for_peer(peer.peer_id)
+            return {"peer_id": peer.peer_id, "count": len(entries), "entries": entries,
+                    "max_protected_processes": MAX_PROTECTED_PROCESSES}, "ok"
+
+        if method == "protection.protect_process":
+            self._require_permission(peer, "protection.write")
+            result = self.protection.protect(
+                peer.peer_id, params.get("process_id"), image=params.get("image"),
+                create_time=params.get("create_time"), label=params.get("label", ""))
+            result["protection"] = self.protection.status(peer.peer_id)
+            return result, "ok"
+
+        if method == "protection.unprotect_process":
+            self._require_permission(peer, "protection.write")
+            return self.protection.unprotect(peer.peer_id, params.get("process_id")), "ok"
+
+        if method == "file_protect.status":
+            self._require_permission(peer, "file_protect.read")
+            return self.file_protect.status(peer.peer_id), "ok"
+
+        if method == "file_protect.add_path":
+            self._require_permission(peer, "file_protect.write")
+            return self.file_protect.add_path(
+                peer.peer_id, params.get("path"), params.get("kind"),
+                params.get("label", "")), "ok"
+
+        if method == "file_protect.remove_path":
+            self._require_permission(peer, "file_protect.write")
+            return self.file_protect.remove_path(peer.peer_id, params.get("item_id")), "ok"
+
+        if method == "file_protect.grant":
+            self._require_permission(peer, "file_protect.write")
+            return self.file_protect.grant(
+                peer.peer_id, params.get("item_id"), params.get("process_path"),
+                params.get("permissions")), "ok"
+
+        if method == "file_protect.revoke":
+            self._require_permission(peer, "file_protect.write")
+            return self.file_protect.revoke(
+                peer.peer_id, params.get("item_id"), params.get("process_path")), "ok"
+
+        if method == "file_protect.set_enabled":
+            self._require_permission(peer, "file_protect.write")
+            return self.file_protect.set_enabled(peer.peer_id, params.get("enabled")), "ok"
+
+        if method == "file_protect.reapply":
+            self._require_permission(peer, "file_protect.write")
+            return self.file_protect.reapply(), "ok"
+
+        if method == "network.status":
+            self._require_permission(peer, "network.read")
+            return self.network.status(peer.peer_id), "ok"
+
+        if method == "network.preview":
+            self._require_permission(peer, "network.read")
+            policy = params.get("policy") if "policy" in params else None
+            if policy is not None and not isinstance(policy, dict):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "policy must be an object")
+            return self.network.preview(peer.peer_id, policy), "ok"
+
+        if method == "network.set_policy":
+            self._require_permission(peer, "network.write")
+            policy = params.get("policy")
+            if not isinstance(policy, dict):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "policy must be an object")
+            enabled = params.get("enabled", True)
+            return self.network.set_policy(peer.peer_id, policy, enabled), "ok"
+
+        if method == "network.set_enabled":
+            self._require_permission(peer, "network.write")
+            return self.network.set_enabled(peer.peer_id, params.get("enabled")), "ok"
+
+        if method == "network.clear":
+            self._require_permission(peer, "network.write")
+            return self.network.clear_policy(peer.peer_id), "ok"
+
+        if method == "network.reapply":
+            self._require_permission(peer, "network.write")
+            return self.network.reapply(), "ok"
+
         if method == "response.request":
             self._require_permission(peer, "response.request")
             return self._handle_response(peer, params), "ok"
@@ -486,18 +793,32 @@ class LoaderService:
 
     def _handle_evaluate(self, peer: Peer, params: dict[str, Any], *,
                          single: bool) -> dict[str, Any]:
+        include_builtin = params.get("include_builtin", False)
+        if not isinstance(include_builtin, bool):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, "include_builtin must be a boolean")
         if "rule" in params:
             rule = validate_rule_for_loader(params.get("rule"))
             rules = [rule]
         elif "rule_id" in params:
             rule_id = self._require_rule_id(params)
-            rule = self.rules.get_rule(peer.peer_id, rule_id)
-            if rule is None:
-                raise p.ProtocolError(p.ERR_NOT_FOUND, f"rule not found: {rule_id}",
-                                      details={"rule_id": rule_id})
-            rules = [rule]
+            if rule_id.startswith(BUILTIN_PREFIX):
+                rule = next((item for item in self._builtin_rules
+                             if item.get("id") == rule_id), None)
+                if rule is None:
+                    raise p.ProtocolError(p.ERR_NOT_FOUND, f"built-in rule not found: {rule_id}")
+                rules = [rule]
+            else:
+                rule = self.rules.get_rule(peer.peer_id, rule_id)
+                if rule is None:
+                    raise p.ProtocolError(p.ERR_NOT_FOUND, f"rule not found: {rule_id}",
+                                          details={"rule_id": rule_id})
+                rules = [rule]
         else:
             rules = [rule for rule in self.rules.list_rules(peer.peer_id) if rule_enabled(rule)]
+        if include_builtin:
+            selected_ids = {str(rule.get("id") or "") for rule in rules}
+            rules = [rule for rule in self._builtin_rules
+                     if str(rule.get("id") or "") not in selected_ids] + rules
         if "events" in params:
             if single:
                 raise p.ProtocolError(p.ERR_INVALID_PARAMS,

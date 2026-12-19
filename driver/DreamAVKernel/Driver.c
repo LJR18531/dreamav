@@ -494,6 +494,35 @@ VOID DreamAVRemoveProtectedProcess(_In_ PEPROCESS Process)
     }
 }
 
+NTSTATUS DreamAVRemoveProtectedProcessById(_In_ HANDLE ProcessId)
+{
+    PDREAMAV_PROTECTED_PROCESS_ENTRY removed = NULL;
+    PLIST_ENTRY cursor;
+
+    if (ProcessId == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    DreamAVAcquireExclusiveLock(&g_ProtectedProcessLock);
+    for (cursor = g_ProtectedProcessList.Flink;
+         cursor != &g_ProtectedProcessList; cursor = cursor->Flink) {
+        PDREAMAV_PROTECTED_PROCESS_ENTRY entry =
+            CONTAINING_RECORD(cursor, DREAMAV_PROTECTED_PROCESS_ENTRY, List);
+        if (entry->Process != NULL && PsGetProcessId(entry->Process) == ProcessId) {
+            RemoveEntryList(&entry->List);
+            g_ProtectedProcessCount--;
+            removed = entry;
+            break;
+        }
+    }
+    DreamAVReleaseExclusiveLock(&g_ProtectedProcessLock);
+    if (removed == NULL) {
+        return STATUS_NOT_FOUND;
+    }
+    ObDereferenceObject(removed->Process);
+    ExFreePoolWithTag(removed, DREAMAV_TAG);
+    return STATUS_SUCCESS;
+}
+
 ULONG DreamAVGetProtectedProcessCount(VOID)
 {
     ULONG count;
@@ -1368,6 +1397,7 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     case DREAMAV_IOCTL_ADD_ALLOW_PROCESS:
     case DREAMAV_IOCTL_CLEAR_ALLOW_PROCESSES:
     case DREAMAV_IOCTL_ADD_PROTECTED_PROCESS:
+    case DREAMAV_IOCTL_REMOVE_PROTECTED_PROCESS:
     case DREAMAV_IOCTL_CLEAR_PROTECTED_PROCESSES:
     case DREAMAV_IOCTL_SET_PROTECTION_MODE:
     case DREAMAV_IOCTL_TERMINATE_PROCESS:
@@ -1588,6 +1618,16 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
             status = STATUS_INVALID_PARAMETER;
         } else {
             status = DreamAVAddProtectedProcess(
+                (HANDLE)(ULONG_PTR)((PDREAMAV_PROCESS_ID_INPUT)input)->ProcessId);
+        }
+        break;
+
+    case DREAMAV_IOCTL_REMOVE_PROTECTED_PROCESS:
+        if (input == NULL || inputLength < sizeof(DREAMAV_PROCESS_ID_INPUT) ||
+            ((PDREAMAV_PROCESS_ID_INPUT)input)->ProcessId == 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = DreamAVRemoveProtectedProcessById(
                 (HANDLE)(ULONG_PTR)((PDREAMAV_PROCESS_ID_INPUT)input)->ProcessId);
         }
         break;

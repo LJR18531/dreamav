@@ -95,6 +95,7 @@ VOID DreamAVClearProcessRules(VOID);
 NTSTATUS DreamAVAddAllowProcess(_In_ PCUNICODE_STRING Path);
 VOID DreamAVClearAllowProcesses(VOID);
 NTSTATUS DreamAVAddProtectedProcess(_In_ HANDLE ProcessId);
+NTSTATUS DreamAVRemoveProtectedProcessById(_In_ HANDLE ProcessId);
 VOID DreamAVClearProtectedProcesses(VOID);
 VOID DreamAVRemoveProtectedProcess(_In_ PEPROCESS Process);
 ULONG DreamAVGetProtectedProcessCount(VOID);
