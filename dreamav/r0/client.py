@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D0F  # 0.13.15
+DRIVER_VERSION = 0x00000D10  # 0.13.16
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -112,7 +112,10 @@ IOCTL_SET_DRIVER_HASHES = _ctl_code(0x81C, FILE_WRITE_DATA)
 IOCTL_BEGIN_DRIVER_HASHES = _ctl_code(0x81D, FILE_WRITE_DATA)
 IOCTL_ADD_DRIVER_HASHES = _ctl_code(0x81E, FILE_WRITE_DATA)
 IOCTL_COMMIT_DRIVER_HASHES = _ctl_code(0x81F, FILE_WRITE_DATA)
+IOCTL_GET_KERNEL_SELF_PROTECTION = _ctl_code(0x820, FILE_READ_DATA)
+IOCTL_SET_KERNEL_SELF_PROTECTION = _ctl_code(0x821, FILE_WRITE_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
+KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -390,6 +393,30 @@ class _SelfProtectionOutput(ctypes.Structure):
         ("ntstatus", wintypes.ULONG),
         ("reserved", wintypes.ULONG),
         ("reserved2", wintypes.ULONG),
+    ]
+
+
+class _KernelSelfProtectionInput(ctypes.Structure):
+    _fields_ = [
+        ("enable", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+    ]
+
+
+class _KernelSelfProtectionOutput(ctypes.Structure):
+    _fields_ = [
+        ("active", wintypes.ULONG),
+        ("process_id", wintypes.ULONG),
+        ("self_protected", wintypes.ULONG),
+        ("protection_mode", wintypes.ULONG),
+        ("control_locked", wintypes.ULONG),
+        ("unload_locked", wintypes.ULONG),
+        ("control_rejected", wintypes.ULONG),
+        ("enable_rejected", wintypes.ULONG),
+        ("handle_access_reduced", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+        ("protected_processes", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
     ]
 
 
@@ -744,6 +771,9 @@ class R0Client:
             # 这两个 IOCTL 保留 ABI 但始终返回 STATUS_NOT_SUPPORTED（0xC00000BB）。
             "thread_terminate": bool(0x00000D09 <= value.driver_version < 0x00000D0F),
             "self_protection": bool(0x00000D0A <= value.driver_version < 0x00000D0F),
+            # 0.13.16: 内核级自保护（锚定调用进程 + 回调粘性剥离句柄权限 +
+            # 控制面锁定 + 卸载锁定），不修改 EPROCESS、不伪造 PPL 字段。
+            "kernel_self_protection": bool(value.driver_version >= 0x00000D10),
             "self_protection_ioctl": bool(value.driver_version >= 0x00000D0A),
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
@@ -1012,6 +1042,55 @@ class R0Client:
             "error": "" if value.terminated else
                      f"内核终止线程失败: NTSTATUS 0x{int(value.ntstatus):08X}",
         }
+
+    def _decode_kernel_self_protection(self, raw: bytes) -> dict[str, Any]:
+        if len(raw) < ctypes.sizeof(_KernelSelfProtectionOutput):
+            raise R0Error("内核级自保护状态返回长度无效")
+        value = _KernelSelfProtectionOutput.from_buffer_copy(raw)
+        return {
+            "ok": True,
+            "active": bool(value.active),
+            "process_id": int(value.process_id),
+            "self_protected": bool(value.self_protected),
+            "protection_mode": int(value.protection_mode),
+            "protection_enabled": int(value.protection_mode) == PROTECTION_ENABLED,
+            "control_locked": bool(value.control_locked),
+            "unload_locked": bool(value.unload_locked),
+            "control_rejected": int(value.control_rejected),
+            "enable_rejected": int(value.enable_rejected),
+            "handle_access_reduced": int(value.handle_access_reduced),
+            "callback_status": int(value.callback_status),
+            "protected_processes": int(value.protected_processes),
+            "ntstatus": 0,
+            "error": "",
+        }
+
+    def kernel_self_protection_status(self) -> dict[str, Any]:
+        """Read kernel-level self-protection status (anchor/sticky/control lock)."""
+        raw = self._ioctl(IOCTL_GET_KERNEL_SELF_PROTECTION,
+                          output_size=ctypes.sizeof(_KernelSelfProtectionOutput))
+        return self._decode_kernel_self_protection(raw)
+
+    def set_kernel_self_protection(self, enabled: bool, *,
+                                   confirmed: bool = True) -> dict[str, Any]:
+        """Enable/disable kernel-level self-protection for the calling process.
+
+        Enabling anchors the caller process in the driver: handle access is
+        stripped even if the generic list/mode is changed, destructive control
+        IOCTLs are refused for every other process, and the driver unload
+        pointer is cleared until the anchor disables it or exits. Disabling
+        is only accepted from the anchor process itself.
+        """
+        self._require_write("修改内核级自保护")
+        flags = KERNEL_SELF_PROTECTION_FLAG_CONFIRMED if confirmed else 0
+        request = _KernelSelfProtectionInput(1 if enabled else 0, flags)
+        raw = self._ioctl(IOCTL_SET_KERNEL_SELF_PROTECTION, request,
+                          output_size=ctypes.sizeof(_KernelSelfProtectionOutput))
+        result = self._decode_kernel_self_protection(raw)
+        if enabled and not result["active"]:
+            result["ok"] = False
+            result["error"] = "内核级自保护启用后未处于激活状态"
+        return result
 
     def self_protection_status(self) -> dict[str, Any]:
         """Read the caller process' PPL-like protection bytes."""

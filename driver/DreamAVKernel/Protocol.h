@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D0Fu /* 0.13.15: Win10 RTM+ pool API; self-PPL/thread-terminate stubs */
+#define DREAMAV_DRIVER_VERSION 0x00000D10u /* 0.13.16: kernel-level self-protection (sticky anchor + handle strip + control lock) */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -111,6 +111,15 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81E, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_COMMIT_DRIVER_HASHES \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81F, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+/* 0.13.16 kernel-level self-protection (no EPROCESS patch). The caller becomes
+ * the sticky self-protected anchor: object callbacks strip termination/write
+ * access, the driver unload pointer is locked, and destructive control IOCTLs
+ * are refused for every other process until the anchor exits or disables it. */
+#define DREAMAV_IOCTL_GET_KERNEL_SELF_PROTECTION \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_IOCTL_SET_KERNEL_SELF_PROTECTION \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #define DREAMAV_MAX_IMAGE_EVENTS 512u
 #define DREAMAV_MAX_THREAD_EVENTS 512u
@@ -246,6 +255,31 @@ typedef struct _DREAMAV_SELF_PROTECTION_OUTPUT {
     ULONG Reserved;
     ULONG Reserved2;
 } DREAMAV_SELF_PROTECTION_OUTPUT, *PDREAMAV_SELF_PROTECTION_OUTPUT;
+
+/* 0.13.16 kernel-level self-protection status. No PPL/signature fields are
+ * faked: this protection is enforced by process/thread object callbacks,
+ * sticky control-plane checks and the locked driver unload path. */
+#define DREAMAV_KERNEL_SELF_FLAG_CONFIRMED 0x00000001u
+
+typedef struct _DREAMAV_KERNEL_SELF_PROTECTION_INPUT {
+    ULONG Enable;
+    ULONG Flags;
+} DREAMAV_KERNEL_SELF_PROTECTION_INPUT, *PDREAMAV_KERNEL_SELF_PROTECTION_INPUT;
+
+typedef struct _DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT {
+    ULONG Active;
+    ULONG ProcessId;
+    ULONG SelfProtected;
+    ULONG ProtectionMode;
+    ULONG ControlLocked;
+    ULONG UnloadLocked;
+    ULONG ControlRejected;
+    ULONG EnableRejected;
+    ULONG HandleAccessReduced;
+    ULONG CallbackStatus;
+    ULONG ProtectedProcesses;
+    ULONG Reserved;
+} DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT, *PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT;
 
 typedef struct _DREAMAV_IMAGE_AUDIT_STATUS {
     ULONG CallbackRegistered;

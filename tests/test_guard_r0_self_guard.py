@@ -338,6 +338,174 @@ def test_self_ppl_unsupported_falls_back_to_r0_handle_protection(tmp_path, monke
         guard.stop()
 
 
+class FakeKernelSelfR0(FakeR0):
+    """0.13.16 内核级自保护驱动状态机（锚定调用进程、粘性控制面）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kernel_active = False
+        self.kernel_pid = 0
+        self.kernel_control_rejected = 0
+        self.kernel_enable_rejected = 0
+        self.kernel_handle_reduced = 3
+        self.kernel_unload_locked = False
+
+    def version(self) -> dict:
+        return {
+            "self_protection": False,
+            "thread_terminate": False,
+            "self_protection_ioctl": True,
+            "kernel_self_protection": True,
+            "driver_version_text": "0.13.16",
+        }
+
+    def set_self_protection(self, enable: bool) -> dict:
+        raise AssertionError("0.13.16 内核级自保护不应调用旧 self-PPL IOCTL")
+
+    def kernel_self_protection_status(self) -> dict:
+        active = bool(self.kernel_active)
+        return {
+            "ok": True,
+            "active": active,
+            "process_id": self.kernel_pid if active else 0,
+            "self_protected": active,
+            "protection_mode": 1 if self.protection_mode else 0,
+            "protection_enabled": bool(self.protection_mode),
+            "control_locked": active,
+            "unload_locked": bool(active and self.kernel_unload_locked),
+            "control_rejected": self.kernel_control_rejected,
+            "enable_rejected": self.kernel_enable_rejected,
+            "handle_access_reduced": self.kernel_handle_reduced,
+            "callback_status": 0,
+            "protected_processes": len(self.protected),
+            "ntstatus": 0,
+            "error": "",
+        }
+
+    def set_kernel_self_protection(self, enable: bool, *,
+                                   confirmed: bool = True) -> dict:
+        if enable:
+            if not confirmed:
+                raise RuntimeError("内核级自保护需要显式确认")
+            if self.kernel_active and self.kernel_pid != os.getpid():
+                self.kernel_enable_rejected += 1
+                raise RuntimeError("内核级自保护已被其他进程锚定")
+            self.kernel_active = True
+            self.kernel_pid = os.getpid()
+            self.kernel_unload_locked = True
+            self.protection_mode = True
+            if os.getpid() not in self.protected:
+                self.protected.append(os.getpid())
+            return self.kernel_self_protection_status()
+        if self.kernel_active and self.kernel_pid != os.getpid():
+            self.kernel_control_rejected += 1
+            raise RuntimeError("只有锚定进程可以关闭内核级自保护")
+        self.kernel_active = False
+        self.kernel_pid = 0
+        self.kernel_unload_locked = False
+        if os.getpid() in self.protected:
+            self.protected.remove(os.getpid())
+        if not self.protected:
+            self.protection_mode = False
+        return self.kernel_self_protection_status()
+
+    def simulate_external_clear(self) -> None:
+        self.kernel_active = False
+        self.kernel_pid = 0
+        self.kernel_unload_locked = False
+        self.protected.clear()
+        self.protection_mode = False
+
+
+def test_kernel_self_protection_preferred_and_watchdog_reanchors(tmp_path, monkeypatch) -> None:
+    from dreamav.r0 import client as r0_client
+
+    FakeR0.instances.clear()
+    monkeypatch.setattr(r0_client, "R0Client", FakeKernelSelfR0)
+    guard = Guard({
+        "self_ppl": True, "key_process_protection": False, "r0_block": False,
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+    }, data_dir=tmp_path)
+    try:
+        guard._start_r0()
+        r0 = FakeR0.instances[-1]
+        assert isinstance(r0, FakeKernelSelfR0)
+        assert r0.kernel_active is True and r0.kernel_pid == os.getpid()
+        assert r0.kernel_unload_locked is True
+        assert r0.self_applied is False
+        assert guard._self_kernel_active is True
+        assert guard._self_handle_active is False
+
+        status = guard.self_ppl_status()
+        assert status["applied"] is True and status["active"] is True
+        assert status["mode"] == "kernel_r0" and status["kernel_self"] is True
+        assert status["handle_protected"] is False and status["fallback"] == ""
+        assert status["status"]["control_locked"] is True
+        assert status["status"]["unload_locked"] is True
+        assert any(item.get("action") == "self_ppl" and "内核级" in str(item.get("detail"))
+                   for item in guard.events(100))
+
+        healthy = guard._verify_r0_self_protection()
+        assert healthy["ok"] is True and healthy["reapplied"] == [] and not healthy["errors"]
+        assert r0.kernel_active is True and guard._self_handle_active is False
+
+        # 模拟外部清除锚定/卸载锁/名单/保护模式：watchdog 重新锚定当前进程。
+        r0.simulate_external_clear()
+        result = guard._verify_r0_self_protection()
+        assert result["ok"] is True, result
+        assert result["reapplied"] == ["self_ppl"]
+        assert r0.kernel_active is True and r0.kernel_pid == os.getpid()
+        assert r0.kernel_unload_locked is True
+        assert guard._self_kernel_active is True and guard._self_handle_active is False
+        assert any(item.get("action") == "self_ppl" and item.get("reapplied") is True
+                   and item.get("verdict") == "high"
+                   and "重新锚定" in str(item.get("detail"))
+                   for item in guard.events(100))
+
+        guard._shutdown()
+        assert r0.kernel_active is False and r0.kernel_pid == 0
+        assert guard._self_kernel_active is False
+    finally:
+        guard._r0_client = None
+        guard.stop()
+
+
+def test_kernel_self_protection_falls_back_to_handle_when_enable_fails(tmp_path, monkeypatch) -> None:
+    from dreamav.r0 import client as r0_client
+
+    class RefusingKernelR0(FakeKernelSelfR0):
+        def set_kernel_self_protection(self, enable: bool, *,
+                                       confirmed: bool = True) -> dict:
+            if enable:
+                raise RuntimeError("ACCESS_DENIED: 内核级自保护被拒绝")
+            return super().set_kernel_self_protection(enable, confirmed=confirmed)
+
+    FakeR0.instances.clear()
+    monkeypatch.setattr(r0_client, "R0Client", RefusingKernelR0)
+    guard = Guard({
+        "self_ppl": True, "key_process_protection": False, "r0_block": False,
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+    }, data_dir=tmp_path)
+    try:
+        guard._start_r0()
+        r0 = FakeR0.instances[-1]
+        assert r0.self_applied is False
+        assert os.getpid() in r0.protected and r0.protection_mode is True
+        status = guard.self_ppl_status()
+        assert status["mode"] == "r0_handle"
+        assert status["kernel_self"] is False and status["handle_protected"] is True
+        assert status["fallback"] == "r0_handle"
+        assert any("内核级自保护未启用" in item for item in guard.status()["warnings"])
+
+        guard._shutdown()
+        assert r0.protection_mode is False
+    finally:
+        guard._r0_client = None
+        guard.stop()
+
+
 def test_r0_self_guard_treats_not_supported_as_disabled(tmp_path) -> None:
     class StubR0(FakeR0):
         def set_self_protection(self, enable: bool) -> dict:

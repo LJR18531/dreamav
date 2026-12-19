@@ -296,6 +296,10 @@ class Guard:
         # 挡住任务管理器/结束进程）。self_ppl 关闭时不启用。
         self._self_handle_active = False
         self._self_handle_error = ""
+        # 0.13.16+：内核级自保护（锚定当前 Guard 进程 + 对象回调粘性剥离句柄权限
+        # + 控制面锁定 + 驱动卸载锁定）。优先使用该能力，句柄兜底仅作为回退。
+        self._self_kernel_active = False
+        self._self_kernel_error = ""
         # R0 自保护/策略状态复核：被外部清除或改回 monitor 时自动重新施加，
         # 防止“启动时生一次效，之后被人关掉”的失效窗口。
         try:
@@ -684,7 +688,15 @@ class Guard:
                     self._r0_client.clear_keys()
                 except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
                     self._note_error("R0 注册表策略", f"{type(exc).__name__}: {exc}")
-            if self.self_ppl and self._self_ppl_status.get("supported") is not False:
+            if self._self_kernel_active:
+                try:
+                    self._r0_client.set_kernel_self_protection(False)
+                except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
+                    self._note_error("内核级自保护", f"{type(exc).__name__}: {exc}")
+                self._self_kernel_active = False
+                self._self_ppl_status["applied"] = False
+            elif (self.self_ppl and self._self_ppl_status.get("supported") is not False
+                  and str(self._self_ppl_status.get("mode") or "") != "kernel_r0"):
                 try:
                     self._r0_client.set_self_protection(False)
                 except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
@@ -1040,8 +1052,122 @@ class Guard:
                     "私有字段的修改，避免 Win10 各版本偏移差异与 PatchGuard 风险）")
         return True, ""
 
+    @staticmethod
+    def _kernel_self_driver_support(client: Any) -> bool:
+        """0.13.16+ 驱动是否提供内核级自保护接口。"""
+        version = getattr(client, "version", None)
+        if not callable(version):
+            return False
+        try:
+            info = version()
+        except Exception:  # noqa: BLE001 - 读版本失败按不支持处理
+            return False
+        if not isinstance(info, dict) or not info.get("kernel_self_protection"):
+            return False
+        return (callable(getattr(client, "set_kernel_self_protection", None))
+                and callable(getattr(client, "kernel_self_protection_status", None)))
+
+    @staticmethod
+    def _kernel_self_state_ok(state: Any) -> bool:
+        """校验内核级自保护是否真正锚定到当前进程且锁定控制面/卸载。"""
+        if not isinstance(state, dict):
+            return False
+        try:
+            return bool(
+                state.get("active")
+                and int(state.get("process_id") or 0) == os.getpid()
+                and state.get("self_protected")
+                and state.get("control_locked")
+                and state.get("unload_locked"))
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _self_handle_state_ok(client: Any) -> bool:
+        status_fn = getattr(client, "protection_status", None)
+        if not callable(status_fn):
+            return False
+        try:
+            live = status_fn()
+            return bool(
+                isinstance(live, dict)
+                and live.get("enabled")
+                and bool(live.get("object_callbacks_registered", True))
+                and int(live.get("protected_processes") or 0) >= 1)
+        except Exception:  # noqa: BLE001 - 驱动不可用时按未保护处理
+            return False
+
+    @staticmethod
+    def _kernel_self_state_error(state: Any) -> str:
+        if not isinstance(state, dict):
+            return "驱动未返回内核级自保护状态"
+        if not state.get("active"):
+            return "内核级自保护未处于激活状态"
+        try:
+            pid = int(state.get("process_id") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid != os.getpid():
+            return f"内核级自保护锚定 PID 不匹配：{pid} != {os.getpid()}"
+        if not state.get("self_protected"):
+            return "内核对象回调未处于保护状态"
+        if not state.get("control_locked"):
+            return "内核自保护控制面未锁定"
+        if not state.get("unload_locked"):
+            return "驱动卸载未锁定"
+        return "内核级自保护状态校验失败"
+
+    def _start_kernel_self_protection(self, client: Any, *, reapply: bool = False) -> None:
+        """0.13.16+：对当前 Guard 进程启用内核级自保护（非 PPL）。"""
+        self._self_handle_error = ""
+        self._self_kernel_error = ""
+        try:
+            setter = getattr(client, "set_kernel_self_protection", None)
+            getter = getattr(client, "kernel_self_protection_status", None)
+            if not callable(setter) or not callable(getter):
+                raise RuntimeError("驱动客户端不支持内核级自保护接口")
+            enabled = setter(True)
+            if isinstance(enabled, dict) and enabled.get("error"):
+                raise RuntimeError(str(enabled.get("error")))
+            state = getter()
+            if not self._kernel_self_state_ok(state):
+                raise RuntimeError(self._kernel_self_state_error(state))
+            self._self_kernel_active = True
+            self._self_handle_active = False
+            self._self_ppl_status = {
+                "requested": True, "supported": True, "enabled": True,
+                "applied": True, "mode": "kernel_r0", "status": state, "error": "",
+            }
+            prefix = ("内核级自保护被外部清除/失效，已重新锚定并生效："
+                      if reapply else "内核级 R0 自保护已生效：")
+            self._emit(
+                "system", "self_ppl", "", "high" if reapply else "info",
+                detail=(f"{prefix}PID {state.get('process_id') or os.getpid()}"
+                        "（粘性句柄剥离 + 控制面锁定 + 卸载锁定，非 PPL/ELAM）"),
+                mode="kernel_r0",
+                control_locked=bool(state.get("control_locked")),
+                unload_locked=bool(state.get("unload_locked")),
+                reapplied=bool(reapply))
+        except Exception as exc:  # noqa: BLE001 - 旧驱动/无权限只报告
+            self._self_kernel_active = False
+            self._self_kernel_error = f"{type(exc).__name__}: {exc}"
+            self._self_ppl_status = {
+                "requested": True, "supported": True, "enabled": False,
+                "applied": False, "mode": "kernel_r0", "status": {},
+                "error": self._self_kernel_error,
+            }
+            if not reapply:
+                self._startup_warnings.append(
+                    f"内核级自保护未启用：{self._self_kernel_error}")
+            if not (self._self_handle_active
+                    and self._self_handle_state_ok(client)):
+                self._start_self_handle_protection(client, reapply=reapply)
+
     def _start_self_ppl(self, client: Any, *, reapply: bool = False) -> None:
-        """对当前 Guard 进程启用 self-only PPL-like 自保护并查询真实 applied。"""
+        """对当前 Guard 进程启用自保护：0.13.16+ 优先内核级自保护。"""
+        if self._kernel_self_driver_support(client):
+            self._start_kernel_self_protection(client, reapply=reapply)
+            return
         supported, reason = self._self_ppl_driver_support(client)
         if not supported:
             self._self_ppl_status = {
@@ -1146,17 +1272,29 @@ class Guard:
         return {
             "requested": bool(self.self_ppl),
             "active": bool(self.self_ppl and self._self_handle_active),
+            "kernel_self": bool(self.self_ppl and self._self_kernel_active),
             "pid": os.getpid(),
             "error": self._self_handle_error if self.self_ppl else "",
-            "note": "R0 对象回调句柄剥离，非 PPL/ELAM；不能阻止进程自身退出或驱动控制面被清空。",
+            "note": "R0 对象回调句柄剥离，非 PPL/ELAM；0.13.16+ 优先使用内核级自保护。",
         }
 
     def self_ppl_status(self) -> dict[str, Any]:
         status = dict(self._self_ppl_status)
         status["enabled"] = bool(self.self_ppl)
         status["supported"] = bool(status.get("supported", True))
-        status["active"] = bool(self.self_ppl and status.get("applied"))
-        status["handle_protected"] = bool(self.self_ppl and self._self_handle_active)
+        applied = bool(status.get("applied"))
+        kernel_active = bool(self._self_kernel_active)
+        handle_protected = bool(self._self_handle_active)
+        if kernel_active:
+            status["mode"] = "kernel_r0"
+            status["applied"] = True
+        elif handle_protected:
+            status["mode"] = "r0_handle"
+        else:
+            status.setdefault("mode", "")
+        status["active"] = bool(self.self_ppl and (applied or kernel_active))
+        status["kernel_self"] = bool(self.self_ppl and kernel_active)
+        status["handle_protected"] = bool(self.self_ppl and handle_protected)
         status["fallback"] = "r0_handle" if status["handle_protected"] else ""
         status.setdefault("error", "")
         return status
@@ -1190,10 +1328,50 @@ class Guard:
         errors: list[str] = []
         comp_errors: dict[str, str] = {}
         seen: dict[str, bool] = {}
+        kernel_mode = bool(
+            self._self_kernel_active
+            or str(self._self_ppl_status.get("mode") or "") == "kernel_r0")
+
+        # 1) 0.13.16+ 内核级自保护：校验锚定 PID/回调保护/控制面锁定/卸载锁定；
+        #    失效时重新施加（优先恢复内核锚定，保持驱动粘性保护）。
+        if (self.self_ppl and kernel_mode
+                and callable(getattr(client, "kernel_self_protection_status", None))):
+            seen["self_ppl"] = True
+            try:
+                state = client.kernel_self_protection_status()
+                if self._kernel_self_state_ok(state):
+                    self._self_ppl_status["status"] = state
+                    if self._self_kernel_active:
+                        self._self_ppl_status["applied"] = True
+                else:
+                    was_handle_active = self._self_handle_active
+                    self._start_self_ppl(client, reapply=True)
+                    after = client.kernel_self_protection_status()
+                    if self._self_kernel_active and self._kernel_self_state_ok(after):
+                        self._self_ppl_status["status"] = after
+                        self._self_ppl_status["applied"] = True
+                        reapplied.append("self_ppl")
+                    elif (self._self_handle_active and not was_handle_active
+                          and self._self_handle_state_ok(client)):
+                        reapplied.append("self_handle")
+                    elif not (self._self_handle_active
+                              and self._self_handle_state_ok(client)):
+                        detail = str(
+                            self._self_kernel_error
+                            or self._self_ppl_status.get("error")
+                            or "驱动状态未恢复")
+                        message = f"内核级自保护重新施加后仍未生效：{detail}"
+                        errors.append(message)
+                        comp_errors["self_ppl"] = message
+            except Exception as exc:  # noqa: BLE001 - 驱动可能被卸载
+                message = f"内核级自保护自检失败：{type(exc).__name__}: {exc}"
+                errors.append(message)
+                comp_errors["self_ppl"] = message
 
         # 1) self-only PPL-like：被外部恢复保护字节后重新施加，并验证真实字节。
         #    0.13.15+ 驱动已移除该私有字段补丁，状态为 supported=False 时不再重试。
-        if (self.self_ppl and self._self_ppl_status.get("supported") is not False
+        if (self.self_ppl and not kernel_mode
+                and self._self_ppl_status.get("supported") is not False
                 and callable(getattr(client, "self_protection_status", None))):
             seen["self_ppl"] = True
             try:
@@ -1214,7 +1392,7 @@ class Guard:
 
         # 1b) 0.13.15+：self-PPL 不可用时改由 R0 对象回调保护 Guard 自身进程；
         #     被外部清空名单或关闭保护模式后重新登记并重新开启。
-        if (self.self_ppl and self._self_handle_active
+        if (self.self_ppl and not self._self_kernel_active and self._self_handle_active
                 and callable(getattr(client, "protection_status", None))
                 and callable(getattr(client, "add_protected_process", None))
                 and callable(getattr(client, "set_protection_mode", None))):

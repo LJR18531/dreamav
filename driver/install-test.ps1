@@ -121,7 +121,7 @@ if ((Get-AuthenticodeSignature $cat).Status -ne 'Valid') {
     throw 'catalog 签名无效；控制驱动包未安装。请显式使用 -Sign -TrustTestCertificate。'
 }
 
-$expectedPackageId = 'DreamAVKernel-0.13.15'
+$expectedPackageId = 'DreamAVKernel-0.13.16'
 $alreadyRunning = $false
 if (Test-Path $serviceKey) {
     $serviceItem = Get-ItemProperty -LiteralPath $serviceKey -ErrorAction Stop

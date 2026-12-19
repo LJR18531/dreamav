@@ -35,6 +35,8 @@ C_ASSERT(sizeof(DREAMAV_THREAD_TERMINATE_INPUT) == 32);
 C_ASSERT(sizeof(DREAMAV_THREAD_TERMINATE_OUTPUT) == 16);
 C_ASSERT(sizeof(DREAMAV_SELF_PROTECTION_INPUT) == 16);
 C_ASSERT(sizeof(DREAMAV_SELF_PROTECTION_OUTPUT) == 32);
+C_ASSERT(sizeof(DREAMAV_KERNEL_SELF_PROTECTION_INPUT) == 8);
+C_ASSERT(sizeof(DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT) == 48);
 C_ASSERT(sizeof(DREAMAV_DRIVER_POLICY_INPUT) == 16400);
 C_ASSERT(sizeof(DREAMAV_DRIVER_HASH_INPUT) == 32776);
 C_ASSERT(sizeof(DREAMAV_DRIVER_HASH_BEGIN_INPUT) == 8);
@@ -490,6 +492,15 @@ VOID DreamAVRemoveProtectedProcess(_In_ PEPROCESS Process)
         ObDereferenceObject(removed->Process);
         ExFreePoolWithTag(removed, DREAMAV_TAG);
     }
+}
+
+ULONG DreamAVGetProtectedProcessCount(VOID)
+{
+    ULONG count;
+    DreamAVAcquireSharedLock(&g_ProtectedProcessLock);
+    count = g_ProtectedProcessCount;
+    DreamAVReleaseSharedLock(&g_ProtectedProcessLock);
+    return count;
 }
 
 VOID DreamAVGetProtectionStatus(_Out_ PDREAMAV_PROTECTION_STATUS Status)
@@ -1343,6 +1354,35 @@ static NTSTATUS DreamAVCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIR
     return STATUS_SUCCESS;
 }
 
+/* Destructive / control-plane IOCTLs that only the kernel self-protection
+ * anchor process may issue while its protection is active. */
+static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
+{
+    switch (Code) {
+    case DREAMAV_IOCTL_ADD_KEY:
+    case DREAMAV_IOCTL_CLEAR_KEYS:
+    case DREAMAV_IOCTL_ADD_PROCESS:
+    case DREAMAV_IOCTL_CLEAR_PROCESSES:
+    case DREAMAV_IOCTL_SET_MODE:
+    case DREAMAV_IOCTL_CLEAR_EVENTS:
+    case DREAMAV_IOCTL_ADD_ALLOW_PROCESS:
+    case DREAMAV_IOCTL_CLEAR_ALLOW_PROCESSES:
+    case DREAMAV_IOCTL_ADD_PROTECTED_PROCESS:
+    case DREAMAV_IOCTL_CLEAR_PROTECTED_PROCESSES:
+    case DREAMAV_IOCTL_SET_PROTECTION_MODE:
+    case DREAMAV_IOCTL_TERMINATE_PROCESS:
+    case DREAMAV_IOCTL_TERMINATE_THREAD:
+    case DREAMAV_IOCTL_SET_DRIVER_POLICY:
+    case DREAMAV_IOCTL_SET_DRIVER_HASHES:
+    case DREAMAV_IOCTL_BEGIN_DRIVER_HASHES:
+    case DREAMAV_IOCTL_ADD_DRIVER_HASHES:
+    case DREAMAV_IOCTL_COMMIT_DRIVER_HASHES:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
@@ -1354,6 +1394,11 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR information = 0;
     UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (DreamAVKernelSelfGuardedControl(code) && DreamAVKernelSelfProtectionDenied()) {
+        DreamAVCompleteIrp(Irp, STATUS_ACCESS_DENIED, 0);
+        return STATUS_ACCESS_DENIED;
+    }
 
     switch (code) {
     case DREAMAV_IOCTL_GET_VERSION:
@@ -1493,6 +1538,36 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
                 &protectionInput, (PDREAMAV_SELF_PROTECTION_OUTPUT)output);
             if (NT_SUCCESS(status)) {
                 information = sizeof(DREAMAV_SELF_PROTECTION_OUTPUT);
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_IOCTL_GET_KERNEL_SELF_PROTECTION:
+        if (output == NULL ||
+            outputLength < sizeof(DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = DreamAVGetKernelSelfProtection(
+                (PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT);
+            }
+        }
+        break;
+
+    case DREAMAV_IOCTL_SET_KERNEL_SELF_PROTECTION: {
+        DREAMAV_KERNEL_SELF_PROTECTION_INPUT selfInput;
+        if (input == NULL || inputLength < sizeof(selfInput) ||
+            output == NULL ||
+            outputLength < sizeof(DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(&selfInput, input, sizeof(selfInput));
+            status = DreamAVSetKernelSelfProtection(
+                &selfInput, (PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT);
             }
         }
         break;
@@ -1691,6 +1766,7 @@ static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
     DreamAVImageAuditShutdown();
     DreamAVObjectShutdown();
     DreamAVProcessShutdown();
+    DreamAVKernelSelfProtectionShutdown();
     DreamAVClearProtectedProcesses();
     DreamAVRegistryShutdown();
     DreamAVClearProcessRules();
@@ -1741,6 +1817,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = DreamAVCreateClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DreamAVDeviceControl;
     DriverObject->DriverUnload = DreamAVUnload;
+    DreamAVKernelSelfProtectionInitialize(DriverObject);
 
     status = IoCreateDeviceSecure(DriverObject, 0, &g_DeviceName, FILE_DEVICE_UNKNOWN,
                                   FILE_DEVICE_SECURE_OPEN, FALSE,

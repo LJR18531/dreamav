@@ -97,6 +97,7 @@ VOID DreamAVClearAllowProcesses(VOID);
 NTSTATUS DreamAVAddProtectedProcess(_In_ HANDLE ProcessId);
 VOID DreamAVClearProtectedProcesses(VOID);
 VOID DreamAVRemoveProtectedProcess(_In_ PEPROCESS Process);
+ULONG DreamAVGetProtectedProcessCount(VOID);
 VOID DreamAVGetProtectionStatus(_Out_ PDREAMAV_PROTECTION_STATUS Status);
 NTSTATUS DreamAVSetProtectionMode(_In_ ULONG Mode);
 BOOLEAN DreamAVIsKeyProtected(_In_ PCUNICODE_STRING Path,
@@ -166,3 +167,12 @@ NTSTATUS DreamAVTerminateThread(_In_ const DREAMAV_THREAD_TERMINATE_INPUT *Input
 NTSTATUS DreamAVGetSelfProtection(_Out_ PDREAMAV_SELF_PROTECTION_OUTPUT Output);
 NTSTATUS DreamAVSetSelfProtection(_In_ const DREAMAV_SELF_PROTECTION_INPUT *Input,
                                   _Out_ PDREAMAV_SELF_PROTECTION_OUTPUT Output);
+VOID DreamAVKernelSelfProtectionInitialize(_In_ PDRIVER_OBJECT DriverObject);
+VOID DreamAVKernelSelfProtectionShutdown(VOID);
+BOOLEAN DreamAVIsKernelSelfProtectedProcess(_In_opt_ PEPROCESS Process);
+VOID DreamAVKernelSelfProtectionProcessExit(_In_ PEPROCESS Process);
+BOOLEAN DreamAVKernelSelfProtectionDenied(VOID);
+NTSTATUS DreamAVGetKernelSelfProtection(_Out_ PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT Output);
+NTSTATUS DreamAVSetKernelSelfProtection(
+    _In_ const DREAMAV_KERNEL_SELF_PROTECTION_INPUT *Input,
+    _Out_ PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT Output);

@@ -14,10 +14,12 @@ from dreamav.r0.client import (
     IOCTL_BEGIN_DRIVER_HASHES,
     IOCTL_COMMIT_DRIVER_HASHES,
     IOCTL_GET_EVENT,
+    IOCTL_GET_KERNEL_SELF_PROTECTION,
     IOCTL_GET_MEMORY_STATUS,
     IOCTL_GET_SELF_PROTECTION,
     IOCTL_GET_STATUS,
     IOCTL_SET_DRIVER_HASHES,
+    IOCTL_SET_KERNEL_SELF_PROTECTION,
     IOCTL_SCAN_MEMORY,
     IOCTL_TERMINATE_PROCESS,
     IOCTL_TERMINATE_THREAD,
@@ -32,6 +34,8 @@ from dreamav.r0.client import (
     _DriverPolicyStatus,
     _ImageAuditStatus,
     _ImageEvent,
+    _KernelSelfProtectionInput,
+    _KernelSelfProtectionOutput,
     _KeyInput,
     _MemoryFinding,
     _MemoryScanInput,
@@ -219,6 +223,11 @@ def test_protocol_struct_sizes_match_driver() -> None:
     assert ctypes.sizeof(_ThreadTerminateOutput) == 16
     assert ctypes.sizeof(_SelfProtectionInput) == 16
     assert ctypes.sizeof(_SelfProtectionOutput) == 32
+    assert ctypes.sizeof(_KernelSelfProtectionInput) == 8
+    assert ctypes.sizeof(_KernelSelfProtectionOutput) == 48
+    assert IOCTL_GET_KERNEL_SELF_PROTECTION != IOCTL_SET_KERNEL_SELF_PROTECTION
+    assert IOCTL_GET_KERNEL_SELF_PROTECTION not in {
+        IOCTL_GET_SELF_PROTECTION, IOCTL_GET_STATUS, IOCTL_COMMIT_DRIVER_HASHES}
     assert ctypes.sizeof(_DriverPolicyStatus) == 32
     assert ctypes.sizeof(_DriverHashInput) == 32776
     assert _DriverHashInput.hashes.offset == 8
@@ -320,6 +329,46 @@ def test_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) -> None
     assert result["protection"] == 0x31
 
 
+def test_kernel_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = _KernelSelfProtectionOutput()
+    output.active = 1
+    output.process_id = 4321
+    output.self_protected = 1
+    output.protection_mode = 1
+    output.control_locked = 1
+    output.unload_locked = 1
+    output.control_rejected = 2
+    output.enable_rejected = 1
+    output.handle_access_reduced = 7
+    output.protected_processes = 1
+    raw = bytes(output)
+    client = R0Client()
+    client._handle = 123
+    calls: list[tuple] = []
+
+    def _ioctl(code, request=None, output_size=0):
+        calls.append((code, bytes(request) if request is not None else b"", output_size))
+        return raw
+
+    monkeypatch.setattr(client, "_ioctl", _ioctl)
+    state = client.kernel_self_protection_status()
+    assert state["ok"] is True
+    assert state["active"] is True and state["process_id"] == 4321
+    assert state["self_protected"] is True
+    assert state["control_locked"] is True and state["unload_locked"] is True
+    assert state["control_rejected"] == 2 and state["enable_rejected"] == 1
+    assert state["handle_access_reduced"] == 7
+    assert calls[-1][0] == IOCTL_GET_KERNEL_SELF_PROTECTION
+    assert calls[-1][2] == 48
+
+    result = client.set_kernel_self_protection(True)
+    assert result["ok"] is True and result["active"] is True
+    code, request, output_size = calls[-1]
+    assert code == IOCTL_SET_KERNEL_SELF_PROTECTION and output_size == 48
+    decoded = _KernelSelfProtectionInput.from_buffer_copy(request)
+    assert decoded.enable == 1 and decoded.flags == 1
+
+
 def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.MonkeyPatch) -> None:
     client = R0Client()
     client._handle = 123
@@ -337,6 +386,14 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
     latest = client.version()
     assert latest["driver_version_text"] == "0.13.15"
     assert latest["self_protection"] is False
+    assert latest["kernel_self_protection"] is False
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D10))
+    kernel = client.version()
+    assert kernel["driver_version_text"] == "0.13.16"
+    assert kernel["self_protection"] is False
+    assert kernel["kernel_self_protection"] is True
+    assert kernel["thread_terminate"] is False
     assert latest["thread_terminate"] is False
     assert latest["self_protection_ioctl"] is True
     assert latest["driver_hash_unlimited"] is True

@@ -49,10 +49,10 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     PEPROCESS targetProcess;
     PACCESS_MASK desiredAccess;
     ACCESS_MASK stripMask;
+    BOOLEAN selfProtected;
 
     UNREFERENCED_PARAMETER(RegistrationContext);
-    if (InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0) !=
-            DREAMAV_PROTECTION_ENABLED || OperationInformation->KernelHandle) {
+    if (OperationInformation->KernelHandle) {
         return OB_PREOP_SUCCESS;
     }
 
@@ -63,6 +63,12 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
         targetProcess = PsGetThreadProcess((PETHREAD)OperationInformation->Object);
         stripMask = DREAMAV_THREAD_HANDLE_STRIP_MASK;
     } else {
+        return OB_PREOP_SUCCESS;
+    }
+    selfProtected = DreamAVIsKernelSelfProtectedProcess(targetProcess);
+    if (!selfProtected &&
+        InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0) !=
+            DREAMAV_PROTECTION_ENABLED) {
         return OB_PREOP_SUCCESS;
     }
     if (OperationInformation->Operation == OB_OPERATION_HANDLE_CREATE) {
@@ -80,7 +86,8 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     } else {
         return OB_PREOP_SUCCESS;
     }
-    if ((*desiredAccess & stripMask) != 0 && DreamAVIsProtectedProcess(targetProcess)) {
+    if ((*desiredAccess & stripMask) != 0 &&
+        (selfProtected || DreamAVIsProtectedProcess(targetProcess))) {
         *desiredAccess &= ~stripMask;
         InterlockedIncrement(&g_HandleAccessReduced);
     }
@@ -189,6 +196,7 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
         DreamAVQueueEvent(DREAMAV_EVENT_PROCESS_EXIT, DREAMAV_ACTION_OBSERVED,
                           (ULONG)(ULONG_PTR)ProcessId, 0, NULL, NULL, NULL);
         DreamAVRemoveProtectedProcess(Process);
+        DreamAVKernelSelfProtectionProcessExit(Process);
         return;
     }
 
