@@ -69,8 +69,11 @@ _RECOVERY_OR_DESTRUCTIVE = frozenset({
     "command:cmd.volume_dismount",
     "command:cmd.bitlocker_protector_delete",
     "command:cmd.bitlocker_disable",
-    # R0 WESP 直接观察到恢复/安全组件篡改与备份相关高信号。
+    # R0 WESP 直接观察到恢复/安全组件篡改、磁盘破坏、BitLocker 关闭与日志篡改。
     "wesp:wesp.process.recovery_or_defender_tamper",
+    "wesp:wesp.process.disk_or_volume_wipe",
+    "wesp:wesp.process.bitlocker_tamper",
+    "wesp:wesp.process.eventlog_tamper",
 })
 _RANSOMWARE_EVIDENCE = frozenset({
     "ransomware:ransomware.burst",
@@ -121,6 +124,7 @@ _DEFENSE_SABOTAGE = frozenset({
     "wesp:wesp.reg.policy_restriction",
     "wesp:wesp.reg.winsock_tamper",
     "wesp:wesp.process.terminate_security_process",
+    "wesp:wesp.process.eventlog_tamper",
 })
 _PERSISTENCE_SIGNALS = frozenset({
     "command:cmd.schtasks_create",
@@ -149,6 +153,8 @@ _PERSISTENCE_SIGNALS = frozenset({
     "wesp:wesp.reg.uac_bypass_hijack",
     "wesp:wesp.file.startup_drop",
     "wesp:wesp.file.system_binary_drop",
+    "wesp:wesp.process.local_account_tamper",
+    "wesp:wesp.process.password_policy_tamper",
 })
 _DOWNLOAD_COMMANDS = frozenset({
     "command:cmd.powershell_download",

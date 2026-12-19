@@ -35,6 +35,38 @@ from dreamav.wesp.monitor import WespMonitor
       "command_line": "fsutil usn deletejournal /d C:"}, "wesp.process.recovery_or_defender_tamper"),
     ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
       "command_line": "bcdedit /set {default} bootstatuspolicy ignoreallfailures"}, "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+      "command_line": "powershell -c Set-MpPreference -DisableRealtimeMonitoring $true"},
+     "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+      "command_line": "powershell -c Add-MpPreference -ExclusionPath C:\\Temp"},
+     "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+      "command_line": "powershell -c Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False"},
+     "wesp.process.recovery_or_defender_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "diskpart /s C:\\Temp\\wipe.txt"}, "wesp.process.disk_or_volume_wipe"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+      "command_line": "powershell -c Format-Volume -DriveLetter D -Confirm:$false"},
+     "wesp.process.disk_or_volume_wipe"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "mountvol /p"}, "wesp.process.disk_or_volume_wipe"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "manage-bde -off C:"}, "wesp.process.bitlocker_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "manage-bde -protectors -delete C: -RecoveryPassword"},
+     "wesp.process.bitlocker_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "net localgroup administrators backdoor /add"},
+     "wesp.process.local_account_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "net user backdoor P@ssw0rd /add"}, "wesp.process.local_account_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "net accounts /minpwlen:0"}, "wesp.process.password_policy_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "wevtutil sl Security /e:false"}, "wesp.process.eventlog_tamper"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": "net stop eventlog"}, "wesp.process.eventlog_tamper"),
     ({"event": "process_create", "image": r"C:\Windows\Temp\lsass.exe",
       "command_line": "lsass.exe"}, "wesp.process.masquerade_system_name"),
     ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
@@ -162,6 +194,22 @@ def test_defense_rule_catalog_matches(event, rule_id) -> None:
      "command_line": r"reg save hklm\software C:\Temp\software.hiv"},
     {"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
      "command_line": "powershell -c Get-Process"},
+    {"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+     "command_line": "manage-bde -status C:"},
+    {"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+     "command_line": "net accounts"},
+    {"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+     "command_line": "net localgroup administrators"},
+    {"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+     "command_line": "wevtutil sl Security /e:true"},
+    {"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+     "command_line": "sc query eventlog"},
+    {"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+     "command_line": "powershell -c Set-MpPreference -DisableRealtimeMonitoring $false"},
+    {"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+     "command_line": "powershell -c Set-MpPreference -DisableRealtimeMonitoring 0"},
+    {"event": "process_create", "image": r"C:\Windows\System32\powershell.exe",
+     "command_line": "powershell -c Set-NetFirewallProfile -Enabled True"},
 ])
 def test_defense_rules_do_not_flag_benign_event(event) -> None:
     assert defense.evaluate_event(event) == []
@@ -169,14 +217,14 @@ def test_defense_rules_do_not_flag_benign_event(event) -> None:
 
 def test_defense_catalog_summary_shape() -> None:
     summary = defense.catalog_summary()
-    assert summary["rule_count"] == len(defense.RULES) == 45
+    assert summary["rule_count"] == len(defense.RULES) == 50
     assert summary["events_total"] == 46
     assert len(summary["events_covered"]) == 38
     assert summary["unclassified_events"] == []
     assert set(summary["telemetry_only"]).isdisjoint(summary["events_covered"])
     assert len(summary["telemetry_only"]) == 8
-    assert summary["by_severity"] == {"critical": 7, "high": 27, "medium": 11, "low": 0, "info": 0}
-    assert len(summary["block_candidates"]) >= 11
+    assert summary["by_severity"] == {"critical": 9, "high": 30, "medium": 11, "low": 0, "info": 0}
+    assert len(summary["block_candidates"]) >= 13
     assert "process_create" in summary["events_covered"]
     assert len(defense.NATIVE_BLOCK_RULES) == 12
     native_ids = {rule.id for rule in defense.NATIVE_BLOCK_RULES}

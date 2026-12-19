@@ -44,7 +44,7 @@ worker 按事件类型请求最小必要属性并解码：
 
 ## 3. 主动防御规则（用户态 + 原生阻断）
 
-规则目录位于 `dreamav/wesp/defense.py`，共 **41 条**行为规则（critical 6 / high 24 / medium 11），共享于 WESP worker、监控器、Guard 告警与 R0 驱动事件归一化层。仅评估已解码字段，不执行命令、不触碰文件。46 类事件中 **38 类**有对应规则，其余 **8 类**（`file_cleanup`、`fs_lock_file`、`fs_unlock_file`、`ktm_transaction_commit`、`ktm_transaction_rollback`、`thread_terminate`、`volume_mount`、`volume_dismount`）为纯遥测/上下文事件，显式列在 `TELEMETRY_ONLY_EVENTS`，避免对正常文件关闭、卷挂载/卸载与事务操作制造噪声；`catalog_summary()` 暴露 `events_total/events_covered/telemetry_only/unclassified_events` 供自检。
+规则目录位于 `dreamav/wesp/defense.py`，共 **50 条**行为规则（critical 9 / high 30 / medium 11，13 条阻断候选），共享于 WESP worker、监控器、Guard 告警与 R0 驱动事件归一化层。仅评估已解码字段，不执行命令、不触碰文件。46 类事件中 **38 类**有对应规则，其余 **8 类**（`file_cleanup`、`fs_lock_file`、`fs_unlock_file`、`ktm_transaction_commit`、`ktm_transaction_rollback`、`thread_terminate`、`volume_mount`、`volume_dismount`）为纯遥测/上下文事件，显式列在 `TELEMETRY_ONLY_EVENTS`，避免对正常文件关闭、卷挂载/卸载与事务操作制造噪声；`catalog_summary()` 暴露 `events_total/events_covered/telemetry_only/unclassified_events` 供自检。
 
 | 规则 ID | 严重级别 | 触发条件 | 处置提示 |
 | --- | --- | --- | --- |
@@ -54,7 +54,12 @@ worker 按事件类型请求最小必要属性并解码：
 | `wesp.process.encoded_powershell` | high | PowerShell/Pwsh `-EncodedCommand`/`-enc`/`-ec` | 告警 |
 | `wesp.process.powershell_download` | high | PowerShell 下载/加载载荷原语（含 Invoke-RestMethod/DownloadData/FromBase64String） | 告警 |
 | `wesp.process.powershell_hidden_bypass` | high | PowerShell 同时使用隐藏窗口与 `-ExecutionPolicy Bypass` | 告警 |
-| `wesp.process.recovery_or_defender_tamper` | high | 删卷影/关恢复/改 bootstatuspolicy/清日志/删 USN 日志/关 Defender 或防火墙/清审计策略/加 Defender 排除 | 阻断候选 |
+| `wesp.process.recovery_or_defender_tamper` | high | 删卷影/关恢复/改 bootstatuspolicy/清日志/删 USN 日志/停或删安全服务/关 Defender 或防火墙（含 `Set-NetFirewallProfile -Enabled False`、`opmode disable`）/清审计策略/写 Defender 注册表或排除项（`Set-MpPreference -Disable* $false/0` 不误报） | 阻断候选 |
+| `wesp.process.disk_or_volume_wipe` | critical | `bootsect` 改写引导、命令行格式化、`diskpart /s` 脚本、`Clear-Disk/Format-Volume/Remove-Partition`、原始 PhysicalDrive 写入、`mountvol /d\|/r\|/p`、`cipher /w` | 阻断候选 |
+| `wesp.process.bitlocker_tamper` | critical | `manage-bde -off`、`manage-bde -protectors -delete/-deleteall`、`Disable-BitLocker`、`Remove-BitLockerKeyProtector` | 阻断候选 |
+| `wesp.process.local_account_tamper` | high | `net user ... /add`、加入本地/域管理员组、`New-LocalUser`、`Add-LocalGroupMember` 管理员组 | 告警 |
+| `wesp.process.password_policy_tamper` | high | `net accounts` 把最短口令/锁定阈值归零或口令永不过期、`net user /passwordreq:no` | 告警 |
+| `wesp.process.eventlog_tamper` | high | `wevtutil sl/set-log /e:false`、停用/禁用 eventlog 服务、`Clear-EventLog` | 告警 |
 | `wesp.thread.remote_create` | high | 线程创建带 `REMOTE_CREATE` 标志 | 告警 |
 | `wesp.image.user_writable_load` | medium | 从用户可写目录加载 DLL/驱动映像 | 告警 |
 | `wesp.file.double_extension` | high | 双扩展名伪装文件（如 `.pdf.exe`） | 阻断候选 |
@@ -90,7 +95,7 @@ worker 按事件类型请求最小必要属性并解码：
 | `wesp.reg.hive_save` | high | 保存/导出 SAM、SECURITY 或 LSA 等敏感配置单元 | 告警 |
 | `wesp.volume.fsctl_dangerous` | high | 对卷执行 `FSCTL_LOCK_VOLUME`/`DISMOUNT_VOLUME`/`ALLOW_EXTENDED_DASD_IO` | 告警 |
 
-误报控制：普通系统进程（严格规范 System32/SysWOW64/SystemRoot 位置）、Program Files、微软签名启动驱动、仅有查询权限的 LSASS 句柄、普通非自启动注册表写入、普通文档落地、浏览器保存到 Downloads 的安装包、普通程序配置文本 ACL 修改、系统安全进程读取自身凭据存储、普通用户目录线程启动均不触发告警；隐藏窗口但未绕过执行策略的 PowerShell 不触发隐藏绕过规则；COM/Shell 扩展写入若来源为非用户可写目录的安装程序则不告警。新增 WESP 规则信号已接入 Guard 多阶段场景关联（防御破坏/持久化/脚本执行链路）。`file_open`/`file_read` 仅在 `wesp.scan_strength=all` 时订阅，命中规则时仍会绕过路径白名单上报。高频无命中事件（线程创建/开始、普通句柄/管道、普通 FS 操作、线程结束）不会上报到 Guard 审计，避免日志与 IPC 噪声。
+误报控制：普通系统进程（严格规范 System32/SysWOW64/SystemRoot 位置）、Program Files、微软签名启动驱动、仅有查询权限的 LSASS 句柄、普通非自启动注册表写入、普通文档落地、浏览器保存到 Downloads 的安装包、普通程序配置文本 ACL 修改、系统安全进程读取自身凭据存储、普通用户目录线程启动均不触发告警；隐藏窗口但未绕过执行策略的 PowerShell 不触发隐藏绕过规则；`Set-MpPreference -DisableRealtimeMonitoring $false/0`、`Set-NetFirewallProfile -Enabled True`、`manage-bde -status`、`net accounts`/`net localgroup administrators` 查询、`wevtutil sl /e:true`、`sc query eventlog` 等只读或恢复防护的良性近似不告警；COM/Shell 扩展写入若来源为非用户可写目录的安装程序则不告警。新增 WESP 规则信号已接入 Guard 多阶段场景关联（防御破坏/持久化/脚本执行链路，磁盘破坏与 BitLocker 关闭进入勒索链，事件日志篡改进入防御规避链，本地账户/口令策略篡改进入持久化投放链）。`file_open`/`file_read` 仅在 `wesp.scan_strength=all` 时订阅，命中规则时仍会绕过路径白名单上报。高频无命中事件（线程创建/开始、普通句柄/管道、普通 FS 操作、线程结束）不会上报到 Guard 审计，避免日志与 IPC 噪声。
 
 ### 原生 WESP BLOCK 规则（默认关闭，按需开启）
 

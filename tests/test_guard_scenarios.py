@@ -211,6 +211,39 @@ def test_guard_accepts_cross_layer_wesp_signal_into_scenario(tmp_path: Path) -> 
         guard.stop()
 
 
+def test_new_wesp_process_rules_feed_guard_scenarios() -> None:
+    actor = dict(pid=808, exe=r"C:\Users\x\AppData\Local\Temp\dropper.exe",
+                 name="dropper.exe")
+    # 磁盘破坏/BitLocker/日志篡改进入勒索与防御规避场景
+    correlate, hits = _correlator()
+    assert correlate.observe_signal(
+        "wesp", "wesp.process.disk_or_volume_wipe",
+        detail="diskpart 脚本清盘", **actor) is False
+    assert correlate.observe_signal(
+        "ransomware", "ransomware.burst", path=r"C:\Users\x\Documents",
+        detail="短时间大量文件改写") is True
+    assert hits[-1].rule_id == "scenario.ransomware_chain"
+
+    correlate, hits = _correlator()
+    assert correlate.observe_signal(
+        "wesp", "wesp.process.eventlog_tamper",
+        detail="wevtutil 停用 Security 通道", **actor) is False
+    assert correlate.observe_signal(
+        "wesp", "wesp.process.recovery_or_defender_tamper",
+        detail="Set-MpPreference 关闭实时防护", **actor) is True
+    assert hits[-1].rule_id == "scenario.defense_evasion_chain"
+
+    # 本地账户/口令策略篡改 + 恶意载荷进入持久化投放场景
+    correlate, hits = _correlator()
+    assert correlate.observe_signal(
+        "wesp", "wesp.process.password_policy_tamper",
+        detail="net accounts /minpwlen:0", **actor) is False
+    assert correlate.observe_signal(
+        "file", "malicious", path=r"C:\Users\x\AppData\Local\Temp\payload.exe",
+        detail="扫描判恶意") is True
+    assert hits[-1].rule_id == "scenario.persistence_payload_chain"
+
+
 def _guard(tmp_path: Path, **options) -> Guard:
     return Guard({
         "mode": "monitor", "file": False, "autostart": False, "process": False,

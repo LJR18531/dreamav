@@ -129,14 +129,56 @@ POWERSHELL_HIDDEN_BYPASS_RE = re.compile(
     r"(?=.*(?:-(?:ep|executionpolicy)\s+bypass\b))", re.I)
 RECOVERY_TAMPER_RE = re.compile(
     r"(?:vssadmin(?:\.exe)?\b.*delete\b.*shadows|wmic\b.*shadowcopy\b.*delete|"
-    r"wbadmin\b.*delete\b.*catalog|bcdedit\b.*recoveryenabled\b.*no|"
+    r"wbadmin\b.*delete\b.*(?:catalog|backup)|bcdedit\b.*recoveryenabled\b.*no|"
     r"bcdedit\b.*bootstatuspolicy\b.*ignoreallfailures|"
-    r"wevtutil\b.*(?:\bcl\b|clear-log)|sc(?:\.exe)?\b.*stop\b.*(?:windefend|mpssvc)|"
+    r"wevtutil\b.*(?:\bcl\b|clear-log)|clear-eventlog\b|"
+    r"sc(?:\.exe)?\b.*delete\b.*(?:windefend|mpssvc|wscsvc|sense)|"
+    r"sc(?:\.exe)?\b.*stop\b.*(?:windefend|mpssvc)|"
     r"sc(?:\.exe)?\b.*config\b.*(?:windefend|mpssvc|wscsvc|sense)\b.*start\s*=\s*disabled|"
-    r"netsh\b.*advfirewall\b.*set\b.*state\b.*off|"
+    r"netsh\b[^\n]*(?:advfirewall|firewall)\b[^\n]*(?:set\b[^\n]*state\b[^\n]*(?:off|disable)|opmode\b[^\n]*disable)|"
+    r"set-netfirewallprofile\b[^\n]*-enabled\s+\$?(?:false|0)\b|"
     r"fsutil\b.*usn\b.*deletejournal|auditpol\b.*/clear|"
-    r"set-mppreference\b.*(?:-disable|-exclusionpath|-exclusionprocess|-exclusionextension))",
+    r"reg(?:\.exe)?\s+(?:add|delete)\b[^\n]*\\windows defender\b|"
+    r"set-mppreference\b[^\n]*\s-disable(?:realtimemonitoring|behaviormonitoring|"
+    r"ioavprotection|scriptscanning|blockatfirstseen|antispyware)\b[^\n]{0,16}?"
+    r"(?:\$true\b|\btrue\b|\b1\b)|"
+    r"(?:add|set)-mppreference\b[^\n]*\s-exclusion(?:path|extension|process|ipaddress)\b)",
     re.I)
+DISK_WIPE_RE = re.compile(
+    r"(?:\bbootsect(?:\.exe)?\b[^\n]*\s/(?:mbr|fixmbr|fixboot|nt60|nt52|ntfs|fat|fat32|"
+    r"exfat|ufs|upd|force|device|sys|all)\b|"
+    r"\bformat(?:\.com)?\s+(?:[a-z]:|\\\\\.\\[a-z]:)|"
+    r"\bdiskpart(?:\.exe)?\b[^\n]*\s/s\b|"
+    r"\b(?:clear-disk|clear-volume|format-volume|initialize-disk|remove-partition)\b|"
+    r"\b(?:dd|ddrescue|hddrawcopy|rawcopy|ddcopy|hdclone)(?:\.exe)?\b[^\n]*"
+    r"(?:\\\\\.\\physicaldrive\d+|physicaldrive\d+)|"
+    r"\\\\\.\\physicaldrive\d+[^\n]*\b(?:write|writeallbytes|writealltext|set-content|"
+    r"out-file|streamwriter|createfile)\b|"
+    r"\bmountvol(?:\.exe)?\b[^\n]*\s/(?:d|r|p)\b|"
+    r"\b(?:dismount-volume|remove-mountpoint)\b|"
+    r"\bcipher(?:\.exe)?\b[^\n]*\s/w\b)", re.I)
+BITLOCKER_TAMPER_RE = re.compile(
+    r"(?:\bmanage-bde(?:\.exe)?\b[^\n]*(?:\s-off\b|\s-protectors?\b[^\n]*"
+    r"\s-(?:delete|deleteall)\b)|\bdisable-bitlocker\b|"
+    r"\bremove-bitlockerkeyprotector\b)", re.I)
+ACCOUNT_ADMIN_TAMPER_RE = re.compile(
+    r"(?:\bnet(?:\.exe)?\s+user\b[^\n]*\s/add\b|"
+    r"\bnet(?:\.exe)?\s+localgroup\s+(?:administrators|administratoren|管理员)\b"
+    r"[^\n]*\s/add\b|"
+    r"\bnet(?:\.exe)?\s+group\s+(?:administrators|domain admins|enterprise admins)\b"
+    r"[^\n]*\s/add\b|\bnew-localuser\b|"
+    r"\badd-localgroupmember\b[^\n]*-group\s+(?:administrators|administratoren|管理员)\b)",
+    re.I)
+PASSWORD_POLICY_TAMPER_RE = re.compile(
+    r"(?:\bnet(?:\.exe)?\s+accounts\b[^\n]*/(?:minpwlen[:\s]+0|lockoutthreshold[:\s]+0|"
+    r"maxpwage[:\s]+unlimited|uniquepw[:\s]+0)\b|"
+    r"\bnet(?:\.exe)?\s+user\b[^\n]*\s/passwordreq\s*:\s*no\b)", re.I)
+EVENTLOG_TAMPER_RE = re.compile(
+    r"(?:\bwevtutil(?:\.exe)?\s+(?:sl|set-log)\b[^\n]*/(?:e|enabled)\s*:\s*false\b|"
+    r"\bclear-eventlog\b|"
+    r"\b(?:sc(?:\.exe)?\s+(?:stop|config)\b|net(?:\.exe)?\s+stop\b|stop-service\b)"
+    r"[^\n]*\beventlog\b|"
+    r"\bset-service\b[^\n]*\beventlog\b[^\n]*-startuptype\s+disabled\b)", re.I)
 CREDENTIAL_DUMP_RE = re.compile(
     r"(?:procdump(?:64)?(?:\.exe)?\b[^\n]*\blsass(?:\.exe)?\b|"
     r"comsvcs\.dll[^\n]*(?:minidump|#24)|"
@@ -366,6 +408,26 @@ def _process_create_scheduled_task(event: dict[str, Any]) -> bool:
 
 def _process_create_amsi_bypass(event: dict[str, Any]) -> bool:
     return bool(AMSI_BYPASS_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_disk_wipe(event: dict[str, Any]) -> bool:
+    return bool(DISK_WIPE_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_bitlocker_tamper(event: dict[str, Any]) -> bool:
+    return bool(BITLOCKER_TAMPER_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_account_admin_tamper(event: dict[str, Any]) -> bool:
+    return bool(ACCOUNT_ADMIN_TAMPER_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_password_policy_tamper(event: dict[str, Any]) -> bool:
+    return bool(PASSWORD_POLICY_TAMPER_RE.search(str(event.get("command_line") or "")))
+
+
+def _process_create_eventlog_tamper(event: dict[str, Any]) -> bool:
+    return bool(EVENTLOG_TAMPER_RE.search(str(event.get("command_line") or "")))
 
 
 def _thread_remote_create(event: dict[str, Any]) -> bool:
@@ -676,6 +738,26 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP AMSI 绕过命令", ("process_create",), "high",
                 "命令行包含 AmsiInitFailed/AmsiUtils/amsi.dll 等常见 AMSI 绕过标识",
                 ("T1562.001", "T1027"), "alert", _process_create_amsi_bypass),
+    DefenseRule("wesp.process.disk_or_volume_wipe",
+                "WESP 磁盘/卷破坏命令", ("process_create",), "critical",
+                "bootsect/format/diskpart 脚本/清盘 cmdlet/原始物理盘写入/删除挂载点/擦除空闲空间",
+                ("T1561.002", "T1485"), "block_candidate", _process_create_disk_wipe),
+    DefenseRule("wesp.process.bitlocker_tamper",
+                "WESP BitLocker 保护器/加密关闭", ("process_create",), "critical",
+                "manage-bde -off、删除密钥保护器、Disable-BitLocker 或 Remove-BitLockerKeyProtector",
+                ("T1562.001", "T1486"), "block_candidate", _process_create_bitlocker_tamper),
+    DefenseRule("wesp.process.local_account_tamper",
+                "WESP 本地账户创建/提权", ("process_create",), "high",
+                "net user /add、加入管理员组、New-LocalUser 或 Add-LocalGroupMember",
+                ("T1136.001", "T1098"), "alert", _process_create_account_admin_tamper),
+    DefenseRule("wesp.process.password_policy_tamper",
+                "WESP 口令/锁定策略弱化", ("process_create",), "high",
+                "net accounts 把最短口令/锁定阈值归零、口令永不过期或 net user /passwordreq:no",
+                ("T1562.001", "T1098"), "alert", _process_create_password_policy_tamper),
+    DefenseRule("wesp.process.eventlog_tamper",
+                "WESP 事件日志停用/清空", ("process_create",), "high",
+                "wevtutil sl /e:false、停用/禁用 eventlog 服务或 Clear-EventLog",
+                ("T1562.001", "T1070.001"), "alert", _process_create_eventlog_tamper),
     # Thread creation
     DefenseRule("wesp.thread.remote_create",
                 "WESP 远程线程创建", ("thread_create",), "high",
