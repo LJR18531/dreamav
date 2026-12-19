@@ -45,15 +45,17 @@ class WespMonitor:
     def status(self) -> dict[str, Any]:
         with self._lock:
             running = self._process is not None and self._process.poll() is None
+            probe_info = probe(False)
+            probe_error = str(probe_info.get("error") or "")
             return {
                 "ok": True,
-                **probe(False),
+                **probe_info,
                 "state": self._state,
                 "running": running,
                 "events": len(self._events),
                 "last_event": self._events[-1] if self._events else None,
                 "started_at": self._started_at,
-                "error": self._error,
+                "error": self._error or probe_error,
                 "subscriptions": list(self._subscriptions.values()),
                 "metrics": self._metrics,
                 "callback_errors": self._callback_errors,
@@ -88,6 +90,27 @@ class WespMonitor:
                file_events: bool | None = None, all_events: bool | None = None,
                dedupe_seconds: float | None = None,
                scan_strength: str | None = None) -> dict[str, Any]:
+        probe_info = probe(False)
+        os_below_win11 = bool(probe_info.get("os_below_windows_11")) or (
+            probe_info.get("os_supported") is False and
+            str(probe_info.get("reason") or "") == "wesp_requires_windows_11")
+        if os_below_win11 or str(probe_info.get("reason") or "") == "wesp_requires_windows_11":
+            return {
+                "ok": False,
+                "state": "unsupported",
+                "reason": "wesp_requires_windows_11",
+                "error": str(probe_info.get("error") or
+                             "当前系统低于 Windows 11，WESP 不可用；"
+                             "WESP 仅支持 Windows 11 25H2/26H2 预览版（26200.9818/26300.9818+）"),
+            }
+        if str(probe_info.get("reason") or "") in (
+                "wesp_runtime_missing", "wesp_preview_build_required"):
+            return {
+                "ok": False,
+                "state": "unsupported",
+                "reason": str(probe_info.get("reason")),
+                "error": str(probe_info.get("error") or "WESP 当前不可用"),
+            }
         if not is_admin():
             return {"ok": False, "error": "WESP 需要管理员权限；当前为普通用户"}
         with self._lock:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 import json
 from io import StringIO
 from pathlib import Path
@@ -15,6 +16,8 @@ from dreamav.wesp import api as esp
 from dreamav.wesp import monitor as controller
 from dreamav.wesp import worker
 from dreamav.wesp.probe import probe
+
+probe_module = importlib.import_module("dreamav.wesp.probe")
 
 
 def test_wesp_probe_shape() -> None:
@@ -63,12 +66,88 @@ def test_wesp_start_declines_without_admin(tmp_path: Path, monkeypatch: pytest.M
     api = WebApi(project_root=tmp_path)
     api._guard_ruleset = RuleSet(None, tmp_path, tmp_path)
     spawn = Mock(side_effect=AssertionError("worker must not start"))
+    monkeypatch.setattr(controller, "probe", lambda _: {"installed": True, "loadable": True})
     monkeypatch.setattr(controller, "is_admin", lambda: False)
     monkeypatch.setattr(controller.subprocess, "Popen", spawn)
     result = api.wesp_start(0)
     assert result["ok"] is False
     assert "管理员" in result["error"]
     spawn.assert_not_called()
+
+
+def test_wesp_probe_below_windows_11_reports_unavailable(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    assert probe_module.windows_below_11({"build": 19045}) is True
+    assert probe_module.windows_below_11({"build": 21999}) is True
+    assert probe_module.windows_below_11({"build": 22000}) is False
+    assert probe_module.windows_below_11({"build": 26200}) is False
+    assert probe_module.windows_below_11({"build": 0}) is False
+    monkeypatch.setattr(probe_module, "windows_build_info", lambda: {
+        "major": 10, "minor": 0, "build": 19045, "ubr": 3803,
+        "full": "10.0.19045.3803",
+    })
+    monkeypatch.setattr(probe_module, "preview_build_supported", lambda _info: False)
+    result = probe(False)
+    assert result["ok"] is True
+    assert result["os_supported"] is False
+    assert result["os_below_windows_11"] is True
+    assert result["requires_windows_11"] is True
+    assert result["loadable"] is False
+    assert result["reason"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in result["error"]
+    assert "WESP 不可用" in result["error"]
+
+
+def test_wesp_monitor_start_declines_below_windows_11(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    probe_doc = {
+        "installed": True, "loadable": False, "admin": True, "test_mode": False,
+        "os_supported": False, "os_below_windows_11": True,
+        "requires_windows_11": True, "reason": "wesp_requires_windows_11",
+        "error": "当前系统低于 Windows 11，WESP 不可用",
+    }
+    monitor = controller.WespMonitor(RuleSet(None, tmp_path, tmp_path))
+    monkeypatch.setattr(controller, "probe", lambda _: dict(probe_doc))
+    monkeypatch.setattr(controller, "is_admin", lambda: True)
+    spawn = Mock(side_effect=AssertionError("worker must not start on Windows 10"))
+    monkeypatch.setattr(controller.subprocess, "Popen", spawn)
+    result = monitor.start()
+    assert result["ok"] is False
+    assert result["state"] == "unsupported"
+    assert result["reason"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in result["error"]
+    spawn.assert_not_called()
+    status = monitor.status()
+    assert status["os_below_windows_11"] is True
+    assert status["os_supported"] is False
+    assert status["reason"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in status["error"]
+
+
+def test_wesp_backend_below_windows_11(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe_doc = {
+        "ok": True, "installed": True, "loadable": False, "admin": True,
+        "test_mode": False, "windows": "Windows 10 (10.0.19045)",
+        "os_supported": False, "os_below_windows_11": True,
+        "requires_windows_11": True, "reason": "wesp_requires_windows_11",
+        "error": "当前系统低于 Windows 11，WESP 不可用",
+    }
+    monkeypatch.setattr(probe_module, "probe", lambda _check=False: dict(probe_doc))
+    monkeypatch.setattr(controller, "probe", lambda _check=False: dict(probe_doc))
+    api = WebApi()
+    status = api.wesp_status()
+    assert status["os_supported"] is False
+    assert status["os_below_windows_11"] is True
+    assert status["reason"] == "wesp_requires_windows_11"
+    backend = api.backend_get()
+    assert backend["wesp"]["ready"] is False and backend["wesp"]["available"] is False
+    assert backend["wesp"]["reason"] == "wesp_requires_windows_11"
+    option = next(item for item in backend["options"] if item["id"] == "wesp")
+    assert option["available"] is False
+    assert option["os_supported"] is False
+    assert option["os_below_windows_11"] is True
+    assert option["requires_windows_11"] is True
+    assert option["reason"] == "wesp_requires_windows_11"
 
 
 def test_wesp_file_registry_noise_filters() -> None:

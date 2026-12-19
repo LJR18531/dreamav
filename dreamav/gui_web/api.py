@@ -1248,17 +1248,51 @@ class WebApi:
                 self._wesp_monitor = WespMonitor(self._ruleset())
             return self._wesp_monitor
 
+    def _wesp_probe_summary(self) -> dict[str, Any]:
+        try:
+            from ..wesp.probe import probe as wesp_probe
+
+            doc = wesp_probe(False)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "installed": False, "loadable": False, "admin": False, "test_mode": False,
+                "ready": False, "available": False, "os_supported": True,
+                "os_below_windows_11": False, "requires_windows_11": True,
+                "reason": "", "error": f"{type(exc).__name__}: {exc}", "build": "",
+            }
+        os_below = bool(doc.get("os_below_windows_11"))
+        os_supported = bool(doc.get("os_supported", not os_below))
+        installed = bool(doc.get("installed"))
+        loadable = bool(doc.get("loadable"))
+        admin = bool(doc.get("admin"))
+        ready = bool(installed and loadable and not doc.get("test_mode") and os_supported)
+        return {
+            "installed": installed, "loadable": loadable, "admin": admin,
+            "test_mode": bool(doc.get("test_mode")), "ready": ready,
+            "available": bool(ready and admin), "os_supported": os_supported,
+            "os_below_windows_11": os_below, "requires_windows_11": True,
+            "reason": str(doc.get("reason") or ""), "error": str(doc.get("error") or ""),
+            "build": str(doc.get("build") or ""),
+        }
+
     def backend_get(self) -> dict[str, Any]:
         try:
             cfg = load_config()
             backend = str(cfg.get("security.backend", "wesp") or "wesp").lower()
             if backend not in ("wesp", "r0"):
                 backend = "wesp"
+            wesp = self._wesp_probe_summary()
             return {"ok": True, "backend": backend,
                     "options": [
-                        {"id": "wesp", "label": "WESP（事件监控）"},
+                        {"id": "wesp", "label": "WESP（事件监控）",
+                         "available": wesp["available"], "installed": wesp["installed"],
+                         "loadable": wesp["loadable"], "os_supported": wesp["os_supported"],
+                         "os_below_windows_11": wesp["os_below_windows_11"],
+                         "requires_windows_11": True, "reason": wesp["reason"],
+                         "error": wesp["error"]},
                         {"id": "r0", "label": "自研驱动（R0，扩展性强）"},
-                    ]}
+                    ],
+                    "wesp": wesp}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

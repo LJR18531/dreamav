@@ -987,6 +987,36 @@ def test_wesp_runtime_restarts_monitor_when_options_change(tmp_path, monkeypatch
     runtime.close()
 
 
+def test_wesp_runtime_below_windows_11_returns_unsupported_reason(tmp_path):
+    class FakeMonitor:
+        def status(self):
+            return {"state": "stopped", "running": False}
+
+        def start(self, duration, event_callback=None, **kwargs):
+            return {"ok": False, "state": "unsupported",
+                    "reason": "wesp_requires_windows_11",
+                    "error": "当前系统低于 Windows 11，WESP 不可用"}
+
+        def stop(self):
+            return {"ok": True, "state": "stopped"}
+
+    class Service:
+        feature_dir = tmp_path
+
+    runtime = WespRuntime(Service(), mock=False)
+    fake = FakeMonitor()
+    runtime._monitor = fake
+    with pytest.raises(p.ProtocolError) as excinfo:
+        runtime.start({})
+    err = excinfo.value
+    assert err.code == p.ERR_BACKEND_UNAVAILABLE
+    assert err.retryable is False
+    assert err.details["reason"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in err.message
+    probe = WespRuntime(Service(), mock=True).probe()
+    assert probe["os_supported"] is True and probe["requires_windows_11"] is True
+
+
 def test_rule_store_enabled_rules_cache_invalidation(tmp_path):
     store = RuleStore(tmp_path / "rules")
     rule = {

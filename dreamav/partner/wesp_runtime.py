@@ -271,6 +271,8 @@ class WespRuntime:
             return {
                 "ok": True, "mock": True, "installed": True, "loadable": True,
                 "preview_build_supported": True, "admin": True, "test_mode": False,
+                "os_supported": True, "os_below_windows_11": False,
+                "requires_windows_11": True, "reason": "",
                 "dll": "mock://espclient.dll", "driver": "mock://wesp.sys",
                 "windows": "mock-windows", "build": "26300.9818",
                 "registered_clients": [], "error": "",
@@ -630,6 +632,14 @@ class WespRuntime:
                 dedupe_seconds=dedupe_seconds, scan_strength=scan_strength)
             if not result.get("ok"):
                 message = str(result.get("error") or "WESP start failed")
+                failure_reason = str(result.get("reason") or "")
+                if failure_reason == "wesp_requires_windows_11":
+                    raise _wesp_unavailable("start", message,
+                                            reason="wesp_requires_windows_11",
+                                            retryable=False)
+                if failure_reason in ("wesp_runtime_missing", "wesp_preview_build_required"):
+                    raise _wesp_unavailable("start", message, reason=failure_reason,
+                                            retryable=False)
                 if "管理员" in message:
                     raise _wesp_unavailable("start", message,
                                             reason="wesp_requires_admin",

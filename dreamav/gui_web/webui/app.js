@@ -4212,19 +4212,26 @@
       const badge = $('#wesp-badge');
       const text = $('#wesp-status-text');
       const state = (status && status.state) || 'unknown';
+      const osUnsupported = Boolean(status && (status.os_below_windows_11
+        || status.os_supported === false || status.reason === 'wesp_requires_windows_11'));
       if (badge) {
         const labels = { monitoring: '已订阅', connected: '已连接', starting: '启动中',
           stopping: '停止中', degraded: '订阅降级', error: '出错' };
-        badge.textContent = labels[state] || (!status || !status.installed ? '不可用'
-          : status.admin ? '待连接' : '需管理员');
-        badge.classList.toggle('is-ok', state === 'monitoring');
-        badge.classList.toggle('is-warn', state === 'error' || state === 'degraded');
+        badge.textContent = osUnsupported ? '需 Windows 11'
+          : labels[state] || (!status || !status.installed ? '不可用'
+            : status.admin ? '待连接' : '需管理员');
+        badge.classList.toggle('is-ok', state === 'monitoring' && !osUnsupported);
+        badge.classList.toggle('is-warn', osUnsupported || state === 'error' || state === 'degraded');
       }
       if (text) {
         if (!status || status.ok === false) {
           text.textContent = `读取失败：${(status && status.error) || '未知错误'}`;
+        } else if (osUnsupported) {
+          text.textContent = status.error
+            || '当前系统低于 Windows 11，WESP 不可用：WESP 仅支持 Windows 11 25H2/26H2 预览版（26200.9818 / 26300.9818+）';
         } else if (!status.installed) {
-          text.textContent = '本机没有 WESP 运行时（espclient.dll / wesp.sys）';
+          text.textContent = status.error
+            || '本机没有 WESP 运行时（espclient.dll / wesp.sys）；WESP 仅支持 Windows 11 25H2/26H2 预览版（26200.9818 / 26300.9818+）';
         } else {
           const { dropped = 0, decode_errors: decodeErrors = 0 } = status.metrics || {};
           text.textContent = `运行时已安装，管理员：${status.admin ? '是' : '否'}，事件缓冲：${status.events || 0} 条`
