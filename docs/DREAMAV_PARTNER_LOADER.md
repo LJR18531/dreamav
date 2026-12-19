@@ -6,7 +6,7 @@
 > 结论先说：**合作方进程不直接打开 `\\.\DreamAVKernel`，也不需要使用旧内核设备 ABI。** 合作方只连接 DreamAV 合作加载器（`dreamav.partner.loader`）的命名管道，用 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 的 v1.1 协议完成认证，然后通过本文件规定的方法完成：
 >
 > - 信息获取：`system.info`、`driver.status`、`events.poll`、`alerts.list`；
-> - 规则判断：`rules.validate`、`rules.simulate`、`rules.evaluate`、`rules.builtins`；
+> - 规则判断：`rules.validate`、`rules.simulate`、`rules.evaluate`、`rules.builtins`、`rules.templates`、`rules.instantiate`、`rules.velocity_stats`；
 > - 拦截/处置：`response.request` + 规则 `enforcement=block/terminate`（经加载器调用 DreamAVKernel）；
 > - 规则自管理：`rules.create/update/delete/set_enabled`（每个合作方只能改自己的规则，且始终与不可变内置规则同时生效）；
 > - 自保护声明：`protection.protect_process/unprotect_process/status/list`（声明需要内核保护的合作方进程，阻止任务管理器结束、注入/写内存等危险访问）；
@@ -99,7 +99,7 @@ python -m dreamav.partner.loader shutdown --config "C:\ProgramData\DreamAV\peers
 | `--no-background-poll` | 禁用后台轮询（仅由客户端 `events.poll` 触发排空） |
 | `--project-root` | 可选，配合 `--load-driver` |
 
-> 启动日志只打印加载器版本（当前 `1.1.2`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要；`console_control` 字段标明 `ctrl_c_ignored`/`ctrl_break_ignored` 与 `shutdown_method="system.shutdown"`。
+> 启动日志只打印加载器版本（当前 `1.2.0`）、管道名、合作方数量、后端摘要（不打印任何密钥/proof/MAC）与各特性层摘要；`console_control` 字段标明 `ctrl_c_ignored`/`ctrl_break_ignored` 与 `shutdown_method="system.shutdown"`。
 
 #### 2.1.1 启动前检查、启动顺序与退出顺序（必须遵守）
 
@@ -233,12 +233,15 @@ client.bye()
 
 ## 4. 规则规范：`dreamav.rule.v1` + Partner 扩展
 
-合作方规则就是内部协议第 5 节的 `dreamav.rule.v1`，额外支持两个可选顶层字段：
+合作方规则就是内部协议第 5 节的 `dreamav.rule.v1`，额外支持以下可选顶层字段：
 
 | 字段 | 取值 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `enforcement` | `record` \| `alert` \| `block` \| `terminate` | 按 `action_hint` 推导 | 实际执行级别；`block_candidate` 只推导为 `alert`，不会隐式拦截 |
 | `enabled` | `true` \| `false` | `true` | 是否启用；`rules.set_enabled` 等价修改 |
+| `priority` | 整数 `-100000..100000` | `0` | 优先级，越大越先评估/排序；用于多规则命中排序、告警 top-rule 与 `rules.evaluate` 结果顺序 |
+| `velocity` | 对象，见 4.2.1 | 无 | DreamAV 原创双窗频率/目标基数子句；只在用户态评估，不进入驱动静态块名单 |
+| `template` | 对象 | 无 | `rules.instantiate` 生成时记录的模板 ID 与解析参数（只读元数据，不接受脚本/代码） |
 
 示例：拦截指定进程：
 
@@ -286,7 +289,50 @@ client.bye()
 | `thread_create` | `thread` | `subject.pid/image`、`object.thread_id` |
 | `process_load_image`（映像审计） | `image` | `subject.image`、`object.path` |
 
-可用字段与操作符完全遵循内部协议 `RULE_FIELD_PATHS` / `RULE_OPS`：`equals/not_equals/iequals/contains/icontains/startswith/endswith/glob/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`；组合节点仅 `all`/`any`/`not`。禁止脚本、代码字段和危险正则（回溯引用/环视/命名分组）。
+可用字段与操作符完全遵循内部协议 `RULE_FIELD_PATHS` / `RULE_OPS`：`equals/not_equals/iequals/contains/icontains/startswith/endswith/glob/path_match/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`；组合节点仅 `all`/`any`/`not`。禁止脚本、代码字段和危险正则（回溯引用/环视/命名分组）。`path_match` 是 DreamAV 原创的 Windows 路径通配：大小写不敏感，`*` 跨分隔符、`?` 单字符、`<` 单级路径分量、末尾 `>` 匹配目录本身及其后代，并支持 `$(SystemRoot)`、`$(SystemDrive)`、`$(ProgramData)`、`$(ProgramFiles)`、`$(ProgramFiles(x86))` 变量展开（详见内部协议第 5 节）。
+
+### 4.2.1 DreamAV 原创规则扩展：双窗频率/目标基数与场景模板
+
+为降低规则编写门槛并提升对“低频慢速/批量篡改”类行为的检出，加载器在 `dreamav.rule.v1` 上增加了以下原创能力（仅借鉴公开规则思想，未复制任何第三方代码/规则/二进制）：
+
+1. **双窗目标基数频率子句 `velocity`**：
+   - `window_s`（0.05–3600 秒，必填）与 `threshold`（1–1000000，必填）定义短窗突发阈值；
+   - `mode: "distinct_targets"`（默认，推荐）统计窗口内去重后的目标值个数，`"count"` 统计原始事件次数；`target_field` 默认 `object.path`；`actor_fields` 默认 `["subject.pid","subject.image"]`，按行为主体分桶，互不串扰；
+   - 可选低慢检测：`sustain_window_s`（必须 ≥ `window_s`）与 `sustain_threshold`（必须 ≥ `threshold`，两者必须同时提供）；短窗突发或长窗累积任一达标即命中；
+   - `cooldown_s`（默认等于 `window_s`）触发后进入冷却锁存，冷却期内同桶事件继续命中（`reason: "cooldown"`）且不重复累计；冷却结束后从干净周期重新计数；
+   - 状态有界：引擎总桶上限 4096、单桶事件上限 2048（LRU 回收）；规则更新/删除/启停、`rules.instantiate --create` 替换与加载器重启会清空对应合作方状态；`rules.simulate/evaluate` 每次请求使用独立临时状态，不污染线上判定，且批量 `events` 按顺序累计；
+   - 示例（5 秒内同一进程修改 ≥12 个不同文件触发，冷却 60 秒）：
+
+```json
+{
+  "schema": "dreamav.rule.v1",
+  "id": "partner.acme.ransom_burst",
+  "title": "ACME: 批量文件篡改",
+  "severity": "critical",
+  "action_hint": "alert",
+  "enforcement": "alert",
+  "events": ["file_write", "file_create", "fs_set_file_information"],
+  "condition": {"field": "object.path", "op": "path_match", "value": "D:\\Work>"},
+  "velocity": {"window_s": 5, "threshold": 12, "mode": "distinct_targets",
+               "target_field": "object.path",
+               "actor_fields": ["subject.pid", "subject.image"],
+               "cooldown_s": 60}
+}
+```
+
+2. **场景规则模板（`rules.templates` / `rules.instantiate`）与参数组**：
+   - 模板是“参数 → 标准 `dreamav.rule.v1`”的受控展开层，生成结果仍走原有 `validate_rule_for_loader` 校验、规则存储、内核同步与评估链路，不引入脚本或新执行面；
+   - 内置 7 个模板：`doc_shield`（文档保护）、`privacy_shield`（隐私读取保护）、`process_guard`（进程守护）、`autorun_lock`（自启动项锁）、`script_chain_guard`（脚本链防护）、`ransom_burst`（勒索批量篡改拦截）、`velocity_guard`（通用频率/基数规则）；
+   - 参数值可用 `{"$group":"组名"}` 引用顶层 `groups` 中可复用的字符串列表（也支持在列表中混用），未知组/未知参数/缺失必填参数返回 `ERR_RULE_INVALID (5101)`；
+   - `rules.instantiate` 默认只预览（`create:false`，返回规则不落盘）；`create:true` 时需 `rules.write`，若 `enforcement` 为 `block/terminate` 还需 `response.request`，创建成功后返回 `sync` 报告并清除该合作方旧频率状态；
+   - 模板目录、参数说明和默认值通过 `rules.templates` 获取，AI/合作方可先读目录再实例化，禁止传脚本/代码字段。
+
+3. **性能与优先级**：
+   - `RuleStore` 维护按事件名索引的缓存（规则文件 mtime/size 变化时失效），每个事件只遍历声明了该事件的规则；规则按 `(priority 降序, rule id)` 排序；
+   - `path_match` 编译后 LRU 缓存，事件路径归一化也做有界缓存，热路径不重复编译正则；
+   - 频率引擎每事件每规则仅做 O(1) 摊销的窗口维护（双端队列 + 目标计数表），不分配扫描全量历史。
+
+> 限制：`velocity` 规则不能抽成驱动静态块名单（`extract_kernel_block_hints` 对含 `velocity` 的规则返回空，`sync.skipped` 给出原因），仅在用户态产生告警/响应；`path_match` 属于复合/通配条件，同样只走用户态。规则状态为内存易失状态，加载器重启后重新累计。
 
 ### 4.2 执行语义
 
@@ -367,14 +413,17 @@ client.bye()
 | `session.ping` | 已认证 | `{}` 或 `{"nonce":"..."}` | `{"pong":true,"ts","peer_id"}` |
 | `session.bye` | 已认证 | `{}` | `{"pong":true,...}` 后服务端关闭连接 |
 | `system.info` | `system.read` | `{}` | `{"name":"DreamAV Partner Loader","loader_version","protocol_version","protocol_supported","peer":{...},"backend":{...},"wesp":{available,installed,loadable,os_supported,os_below_windows_11,requires_windows_11,reason,error,...},"warnings":[...]}`；Windows 10 或更早系统上 `warnings` 含 `code="wesp_requires_windows_11"` 的明确不可用提示（含 `message`/`hint`） |
-| `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`rule_enforcements`、`rule_limits`、`event_categories`、`permissions`、`kernel_sync`、`backend`、`features`（含 `authenticated_shutdown:true`）、`warnings`（低于 Windows 11 时含 WESP 不可用告警） |
-| `system.shutdown` | `system.shutdown` | `{"confirm":true,"reason"?:str≤256}` | `{"accepted":true,"shutting_down":true,"already_requested":false,"loader_version":"1.1.2","request":{"peer_id","reason","requested_at"}}`；响应发出后加载器按退出顺序停止（停管道/关流→撤销 loader 声明→关闭锚点→释放驱动）；缺 `confirm=true` 返回 `ERR_INVALID_PARAMS`，无权限返回 `ERR_FORBIDDEN`；重复请求 `already_requested:true` |
+| `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`template_schema`、`rule_enforcements`、`rule_limits`、`rule_extensions`（`operators`/`path_match_variables`/`path_match_wildcards`/`velocity_modes`/`priority_limit`）、`rule_templates`、`event_categories`、`permissions`、`kernel_sync`、`backend`、`features`（含 `rule_templates`/`velocity_rules`/`path_match`/`authenticated_shutdown:true`）、`warnings`（低于 Windows 11 时含 WESP 不可用告警） |
+| `system.shutdown` | `system.shutdown` | `{"confirm":true,"reason"?:str≤256}` | `{"accepted":true,"shutting_down":true,"already_requested":false,"loader_version":"1.2.0","request":{"peer_id","reason","requested_at"}}`；响应发出后加载器按退出顺序停止（停管道/关流→撤销 loader 声明→关闭锚点→释放驱动）；缺 `confirm=true` 返回 `ERR_INVALID_PARAMS`，无权限返回 `ERR_FORBIDDEN`；重复请求 `already_requested:true` |
 | `driver.status` | `system.read` | `{}` | `{"backend":{...},"last_poll":{...}}` |
 | `rules.list` | `rules.read` | `{"enabled"?: bool}` | `{"peer_id","count","rules":[...],"quota":{"used","max"}}` |
 | `rules.get` | `rules.read` | `{"rule_id":"..."}` | `{"rule":{...}}` |
 | `rules.validate` | `rules.simulate` | `{"rule":{...}}` | `{"valid":true,"rule":{...},"enforcement":"..."}` |
-| `rules.simulate` | `rules.simulate` | `{"rule"\|"rule_id", "event":{...}}` | `{"matched":bool,"matches":[{"rule_id","enforcement","severity"}],"enforcement":...}` |
-| `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?,"include_builtin"?}` | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则；默认同时评估内置规则 |
+| `rules.templates` | `rules.read` | `{}` 或 `{"template_id":"..."}` | `{"schema":"dreamav.rule.template.v1","count","templates":[...]}` 或 `{"schema","template":{...}}`；模板目录含参数类型/必填/默认值/事件/默认 enforcement |
+| `rules.instantiate` | 预览 `rules.read`；`create:true` 需 `rules.write`（active 另需 `response.request`） | `{"template":"...","params"?:{...},"groups"?:{...},"create"?:bool,"rule_id"?,"title"?,"severity"?,"enforcement"?,"enabled"?,"description"?,"action_hint"?,"priority"?}` | `{"template","created":bool,"rule":{...},"sync"?:{...}}`；预览不落盘；`params` 内也可用 `{"$group":"name"}` 引用 `groups`；未知模板 `ERR_NOT_FOUND`，参数/校验错误 `ERR_RULE_INVALID` |
+| `rules.velocity_stats` | `rules.read` | `{}` | `{"velocity":{"buckets","max_buckets","triggers","evictions"}}`（诊断用，不暴露桶键/主体） |
+| `rules.simulate` | `rules.simulate` | `{"rule"\|"rule_id", "event":{...}}` | `{"matched":bool,"matches":[{"rule_id","enforcement","severity","velocity"?}],"enforcement":...}` |
+| `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?,"include_builtin"?}` | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则；默认同时评估内置规则；每次调用使用独立临时频率状态，`events` 列表按顺序累计；命中 `velocity` 规则时 `matches[].velocity` 给出 `reason`（`burst`/`sustain`/`cooldown`）与计数 |
 | `rules.builtins` | `rules.read` | `{}` | `{"source":"builtin","immutable":true,"count":33,"reserved_prefix":"builtin.","rules":[...]}` |
 | `rules.create` | `rules.write`；active 还需 `response.request` | `{"rule":{...}}` | `{"rule":{...},"sync":{...}}` |
 | `rules.update` | 同上 | `{"rule_id":"...","rule":{...}}` | `{"rule":{...},"sync":{...}}`；`rule.id` 必须等于 `rule_id` |

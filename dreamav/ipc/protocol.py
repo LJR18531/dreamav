@@ -734,11 +734,19 @@ RULE_FIELD_PATHS = {
     "object.service_name", "object.thread_id", "partner.confidence", "labels",
 }
 RULE_OPS = {"equals", "not_equals", "iequals", "contains", "icontains", "startswith",
-            "endswith", "glob", "regex", "iregex", "in", "not_in", "exists", "gt", "gte",
+            "endswith", "glob", "path_match", "regex", "iregex", "in", "not_in", "exists", "gt", "gte",
             "lt", "lte", "bitmask_any", "bitmask_all"}
 RULE_ACTION_HINTS = {"record", "alert", "block_candidate"}
 RULE_ENFORCEMENTS = {"record", "alert", "block", "terminate"}
 RULE_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:")
+RULE_VELOCITY_MODES = {"count", "distinct_targets"}
+RULE_VELOCITY_MAX_WINDOW_S = 3600.0
+RULE_VELOCITY_MAX_THRESHOLD = 1_000_000
+RULE_PRIORITY_LIMIT = 100_000
+RULE_PATH_ENV_VARS = ("systemroot", "systemdrive", "programdata", "programfiles",
+                      "programfiles(x86)")
+_RULE_VELOCITY_KEYS = {"window_s", "threshold", "mode", "target_field", "actor_fields",
+                       "sustain_window_s", "sustain_threshold", "cooldown_s"}
 _RULE_STRING_OPS = {"equals", "not_equals", "iequals", "contains", "icontains",
                     "startswith", "endswith", "glob", "regex", "iregex"}
 _RULE_NUMERIC_OPS = {"gt", "gte", "lt", "lte"}
@@ -780,6 +788,24 @@ def _validate_rule_leaf(node: dict[str, Any]) -> None:
     value = node["value"]
     if op in ("regex", "iregex"):
         _validate_rule_regex(value)
+    elif op == "path_match":
+        if not isinstance(value, str) or not 1 <= len(value) <= 512:
+            raise ProtocolError(ERR_RULE_INVALID, "path_match value must be string <=512")
+        if any(ord(ch) < 0x20 for ch in value):
+            raise ProtocolError(ERR_RULE_INVALID, "path_match value must not contain control chars")
+        index = 0
+        while True:
+            start = value.find("$(", index)
+            if start < 0:
+                break
+            end = value.find(")", start + 2)
+            if end < 0:
+                raise ProtocolError(ERR_RULE_INVALID, "path_match has unclosed $(...) variable")
+            name = value[start + 2:end].lower()
+            if name not in RULE_PATH_ENV_VARS:
+                raise ProtocolError(ERR_RULE_INVALID,
+                                    f"path_match variable $({name}) is not allowed")
+            index = end + 1
     elif op == "glob":
         if not isinstance(value, str) or not 1 <= len(value) <= MAX_RULE_REGEX_LENGTH:
             raise ProtocolError(ERR_RULE_INVALID, "glob value must be string <=512")
@@ -801,6 +827,85 @@ def _validate_rule_leaf(node: dict[str, Any]) -> None:
     if isinstance(field, str) and field.startswith("labels") and op in (
             "gt", "gte", "lt", "lte", "bitmask_any", "bitmask_all"):
         raise ProtocolError(ERR_RULE_INVALID, "labels does not support numeric operators")
+
+
+def _velocity_number(node: dict[str, Any], name: str, *, minimum: float,
+                     maximum: float, required: bool = False,
+                     default: float | None = None) -> float | None:
+    if name not in node:
+        if required:
+            raise ProtocolError(ERR_RULE_INVALID, f"velocity.{name} is required")
+        return default
+    value = node[name]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(float(value)) or not minimum <= float(value) <= maximum:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            f"velocity.{name} must be a finite number in [{minimum}, {maximum}]")
+    return float(value)
+
+
+def _velocity_field(node: dict[str, Any], name: str, *, default: str) -> str:
+    value = node.get(name, default)
+    if not isinstance(value, str) or value not in RULE_FIELD_PATHS:
+        raise ProtocolError(ERR_RULE_INVALID, f"velocity.{name} is not a supported field")
+    if value in ("event", "source", "category", "action", "labels"):
+        raise ProtocolError(ERR_RULE_INVALID, f"velocity.{name} cannot use field {value!r}")
+    return value
+
+
+def validate_rule_velocity(node: Any) -> dict[str, Any]:
+    """Validate DreamAV's original dual-window velocity clause (optional)."""
+    if not isinstance(node, dict):
+        raise ProtocolError(ERR_RULE_INVALID, "velocity must be an object")
+    extra = set(node) - _RULE_VELOCITY_KEYS
+    if extra:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            f"unexpected velocity keys: {sorted(extra)}")
+    window_s = _velocity_number(node, "window_s", minimum=0.05,
+                                maximum=RULE_VELOCITY_MAX_WINDOW_S, required=True)
+    threshold = node.get("threshold")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) \
+            or not 1 <= threshold <= RULE_VELOCITY_MAX_THRESHOLD:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            f"velocity.threshold must be int in 1..{RULE_VELOCITY_MAX_THRESHOLD}")
+    mode = node.get("mode", "distinct_targets")
+    if mode not in RULE_VELOCITY_MODES:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            "velocity.mode must be distinct_targets or count")
+    _velocity_field(node, "target_field", default="object.path")
+    actor_fields = node.get("actor_fields")
+    if actor_fields is not None:
+        if not isinstance(actor_fields, list) or not 1 <= len(actor_fields) <= 4 \
+                or not all(isinstance(item, str) for item in actor_fields) \
+                or len(set(actor_fields)) != len(actor_fields):
+            raise ProtocolError(ERR_RULE_INVALID,
+                                "velocity.actor_fields must be 1..4 distinct field strings")
+        for field in actor_fields:
+            if field not in RULE_FIELD_PATHS or field in ("event", "source", "category",
+                                                            "action", "labels"):
+                raise ProtocolError(ERR_RULE_INVALID,
+                                    f"velocity.actor_fields contains unsupported field {field!r}")
+    sustain_window = _velocity_number(node, "sustain_window_s", minimum=0.0,
+                                       maximum=RULE_VELOCITY_MAX_WINDOW_S, default=0.0)
+    sustain_threshold = node.get("sustain_threshold")
+    if sustain_window and sustain_window > 0:
+        if sustain_window < (window_s or 0):
+            raise ProtocolError(ERR_RULE_INVALID,
+                                "velocity.sustain_window_s must be >= window_s")
+        if isinstance(sustain_threshold, bool) or not isinstance(sustain_threshold, int) \
+                or not 1 <= sustain_threshold <= RULE_VELOCITY_MAX_THRESHOLD:
+            raise ProtocolError(
+                ERR_RULE_INVALID,
+                f"velocity.sustain_threshold must be int in 1..{RULE_VELOCITY_MAX_THRESHOLD}")
+        if sustain_threshold < (threshold or 1):
+            raise ProtocolError(ERR_RULE_INVALID,
+                                "velocity.sustain_threshold must be >= threshold")
+    elif sustain_threshold is not None:
+        raise ProtocolError(ERR_RULE_INVALID,
+                            "velocity.sustain_threshold requires sustain_window_s")
+    _velocity_number(node, "cooldown_s", minimum=0.0, maximum=RULE_VELOCITY_MAX_WINDOW_S,
+                     default=float(window_s or 0.0))
+    return node
 
 
 def validate_rule(rule: Any) -> dict[str, Any]:
@@ -841,6 +946,14 @@ def validate_rule(rule: Any) -> dict[str, Any]:
         if not isinstance(mitre, list) or len(mitre) > 32 or not all(
                 isinstance(item, str) and 1 <= len(item) <= 32 for item in mitre):
             raise ProtocolError(ERR_RULE_INVALID, "mitre must be <=32 strings")
+    if "priority" in rule:
+        priority = rule["priority"]
+        if isinstance(priority, bool) or not isinstance(priority, int) \
+                or abs(priority) > RULE_PRIORITY_LIMIT:
+            raise ProtocolError(ERR_RULE_INVALID,
+                                f"priority must be int in -{RULE_PRIORITY_LIMIT}..{RULE_PRIORITY_LIMIT}")
+    if "velocity" in rule:
+        validate_rule_velocity(rule["velocity"])
     events = rule.get("events")
     if not isinstance(events, list) or not events or len(events) > 128 or not all(
             isinstance(item, str) and 1 <= len(item) <= 128 for item in events):

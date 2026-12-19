@@ -18,8 +18,9 @@ from .builtins import (BUILTIN_PREFIX, builtin_rules, builtin_rules_by_event,
                        public_builtin_rules)
 from .config import Peer, PeerRegistry
 from .drivers import MockDriverGateway, RealDriverGateway
-from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, evaluate_rule,
-                     extract_kernel_block_hints, rule_enforcement, rule_enabled,
+from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, VelocityEngine,
+                     evaluate_rule, evaluate_rule_detail, extract_kernel_block_hints,
+                     rule_enforcement, rule_enabled, rule_priority,
                      strongest_enforcement, validate_event_context,
                      validate_rule_for_loader)
 from .features import (FileProtectManager, MockFileProtectAdapter, MockNetworkAdapter,
@@ -27,9 +28,10 @@ from .features import (FileProtectManager, MockFileProtectAdapter, MockNetworkAd
                        load_builtin_policy)
 from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
+from .templates import TEMPLATE_SCHEMA, instantiate_template, list_templates
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.1.2"
+LOADER_VERSION = "1.2.0"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -87,6 +89,7 @@ class LoaderService:
         self._builtin_enabled_rules = tuple(
             rule for rule in self._builtin_rules if rule_enabled(rule))
         self._builtin_rules_by_event = builtin_rules_by_event(self._builtin_enabled_rules)
+        self._velocity = VelocityEngine()
         self._self_protection_activated = False
         self._loader_self_pid: int | None = None
         self._loader_self_ppl = False
@@ -211,7 +214,8 @@ class LoaderService:
             category = "system"
         top_rule = sorted(matches, key=lambda item: (
             ENFORCEMENT_STRENGTH.get(rule_enforcement(item), 0),
-            _severity_rank(str(item.get("severity") or "medium"))), reverse=True)[0]
+            _severity_rank(str(item.get("severity") or "medium")),
+            rule_priority(item)), reverse=True)[0]
         labels = [str(item) for item in (context.get("labels") or [])
                   if isinstance(item, str)][:24]
         labels.extend([f"partner:{peer.peer_id}", f"rule:{top_rule.get('id', '')}",
@@ -290,8 +294,10 @@ class LoaderService:
             return
         cache = response_cache if response_cache is not None else {}
         event_name = str(context.get("event") or "")
+        now = time.monotonic()
         builtin_matches = [rule for rule in self._builtin_rules_by_event.get(event_name, ())
-                           if evaluate_rule(rule, context)]
+                           if evaluate_rule(rule, context, velocity=self._velocity,
+                                            scope="builtin", now=now)]
         builtin_eff = strongest_enforcement(builtin_matches) if builtin_matches else None
         enabled_peers = [peer for peer in self.registry.all() if peer.enabled]
         if not enabled_peers:
@@ -304,10 +310,12 @@ class LoaderService:
             return
         for peer in enabled_peers:
             try:
-                rules = self.rules.enabled_rules(peer.peer_id)
+                rules = self.rules.enabled_rules_by_event(peer.peer_id).get(event_name, ())
             except RuleStoreError:
                 rules = ()
-            own_matches = [rule for rule in rules if evaluate_rule(rule, context)]
+            own_matches = [rule for rule in rules
+                           if evaluate_rule(rule, context, velocity=self._velocity,
+                                            scope=peer.peer_id, now=now)]
             own_eff = strongest_enforcement(own_matches) if own_matches else None
             if own_eff in ("block", "terminate") and not peer.has("response.request"):
                 # A revoked response.request permission must immediately stop
@@ -794,6 +802,7 @@ class LoaderService:
                     "session.ping", "session.bye", "system.info", "system.capabilities",
                     "system.shutdown",
                     "driver.status", "rules.list", "rules.get", "rules.validate",
+                    "rules.templates", "rules.instantiate", "rules.velocity_stats",
                     "rules.simulate", "rules.evaluate", "rules.create", "rules.update",
                     "rules.delete", "rules.set_enabled", "events.poll", "events.ack",
                     "events.publish", "alerts.list", "response.request",
@@ -810,10 +819,25 @@ class LoaderService:
                     "network.reapply",
                 ],
                 "rule_schema": "dreamav.rule.v1",
+                "template_schema": TEMPLATE_SCHEMA,
                 "rule_enforcements": ["record", "alert", "block", "terminate"],
                 "rule_limits": {"max_rules": peer.max_rules,
                                 "max_condition_nodes": p.MAX_RULE_NODES,
                                 "max_rule_bytes": p.MAX_RULE_BYTES},
+                "rule_extensions": {
+                    "operators": ["path_match"],
+                    "path_match_variables": [f"$({name})" for name in p.RULE_PATH_ENV_VARS],
+                    "path_match_wildcards": {"*": "any chars", "?": "one char",
+                                             ">": "directory or descendants",
+                                             "<": "single path component"},
+                    "velocity_modes": sorted(p.RULE_VELOCITY_MODES),
+                    "velocity_max_window_s": p.RULE_VELOCITY_MAX_WINDOW_S,
+                    "priority_limit": p.RULE_PRIORITY_LIMIT,
+                },
+                "rule_templates": {"schema": TEMPLATE_SCHEMA,
+                                   "count": len(list_templates()),
+                                   "method": "rules.templates",
+                                   "instantiate_method": "rules.instantiate"},
                 "builtin_rules": {"count": len(self._builtin_rules),
                                   "prefix": BUILTIN_PREFIX, "immutable": True,
                                   "evaluated_with_partner_rules": True},
@@ -839,6 +863,9 @@ class LoaderService:
                 "features": {
                     "builtin_rules": True,
                     "builtin_plus_custom_rules": True,
+                    "rule_templates": True,
+                    "velocity_rules": True,
+                    "path_match": True,
                     "self_protection_declarations": True,
                     "file_protection": True,
                     "network_control": True,
@@ -903,6 +930,51 @@ class LoaderService:
             return {"valid": True, "rule": validated,
                     "enforcement": rule_enforcement(validated)}, "ok"
 
+        if method == "rules.templates":
+            self._require_permission(peer, "rules.read")
+            template_id = params.get("template_id")
+            rows = list_templates()
+            if template_id is None:
+                return {"schema": TEMPLATE_SCHEMA, "count": len(rows),
+                        "templates": rows}, "ok"
+            if not isinstance(template_id, str) or not template_id:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "template_id must be a non-empty string")
+            match = next((row for row in rows if row.get("id") == template_id), None)
+            if match is None:
+                raise p.ProtocolError(p.ERR_NOT_FOUND,
+                                      f"rule template not found: {template_id!r}",
+                                      details={"available": [row["id"] for row in rows]})
+            return {"schema": TEMPLATE_SCHEMA, "template": match}, "ok"
+
+        if method == "rules.velocity_stats":
+            self._require_permission(peer, "rules.read")
+            return {"velocity": self._velocity.stats()}, "ok"
+
+        if method == "rules.instantiate":
+            template_id = params.get("template")
+            if not isinstance(template_id, str) or not template_id:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "template must be a non-empty string")
+            create = params.get("create", False)
+            if not isinstance(create, bool):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "create must be a boolean")
+            self._require_permission(peer, "rules.write" if create else "rules.read")
+            rule = instantiate_template(
+                template_id, params.get("params"), groups=params.get("groups"),
+                rule_id=params.get("rule_id"), title=params.get("title"),
+                severity=params.get("severity"), enforcement=params.get("enforcement"),
+                enabled=params.get("enabled"), description=params.get("description"),
+                action_hint=params.get("action_hint"), priority=params.get("priority"))
+            if not create:
+                return {"template": template_id, "created": False, "rule": rule}, "ok"
+            self._check_rule_write_permission(peer, rule)
+            created = self.rules.create_rule(peer.peer_id, rule, max_rules=peer.max_rules)
+            self._velocity.reset(scope=peer.peer_id)
+            sync = self._sync_backend_locked()
+            return {"template": template_id, "created": True, "rule": created,
+                    "sync": sync}, "ok"
+
         if method in ("rules.simulate", "rules.evaluate"):
             self._require_permission(peer, "rules.simulate")
             return self._handle_evaluate(peer, params, single=(method == "rules.simulate")), "ok"
@@ -912,6 +984,7 @@ class LoaderService:
             rule = validate_rule_for_loader(params.get("rule"))
             self._check_rule_write_permission(peer, rule)
             created = self.rules.create_rule(peer.peer_id, rule, max_rules=peer.max_rules)
+            self._velocity.reset(scope=peer.peer_id)
             sync = self._sync_backend_locked()
             return {"rule": created, "sync": sync}, "ok"
 
@@ -928,6 +1001,7 @@ class LoaderService:
             self._check_rule_write_permission(peer, rule)
             updated = self.rules.update_rule(peer.peer_id, rule_id, rule,
                                              max_rules=peer.max_rules)
+            self._velocity.reset(scope=peer.peer_id)
             sync = self._sync_backend_locked()
             return {"rule": updated, "sync": sync}, "ok"
 
@@ -938,6 +1012,7 @@ class LoaderService:
                 raise p.ProtocolError(p.ERR_FORBIDDEN,
                                       "built-in rules are immutable and cannot be deleted")
             deleted = self.rules.delete_rule(peer.peer_id, rule_id)
+            self._velocity.reset(scope=peer.peer_id)
             sync = self._sync_backend_locked()
             return {**deleted, "sync": sync}, "ok"
 
@@ -957,6 +1032,7 @@ class LoaderService:
             if enabled:
                 self._check_rule_write_permission(peer, existing)
             updated = self.rules.set_enabled(peer.peer_id, rule_id, enabled)
+            self._velocity.reset(scope=peer.peer_id)
             sync = self._sync_backend_locked()
             return {"rule": updated, "sync": sync}, "ok"
 
@@ -1182,31 +1258,39 @@ class LoaderService:
             for event_name in rule.get("events") or []:
                 if isinstance(event_name, str) and event_name:
                     rule_index.setdefault(event_name, []).append(rule)
-        if single:
-            event_name = str(events[0].get("event") or "")
-            matches = [rule for rule in rule_index.get(event_name, ())
-                       if evaluate_rule(rule, events[0])]
-            return {
-                "matched": bool(matches),
-                "matches": [{"rule_id": rule.get("id"),
-                             "enforcement": rule_enforcement(rule),
-                             "severity": rule.get("severity")} for rule in matches],
-                "enforcement": strongest_enforcement(matches) if matches else None,
-            }
-        results = []
-        for context in events:
+        for event_name in rule_index:
+            rule_index[event_name].sort(
+                key=lambda item: (-rule_priority(item), str(item.get("id") or "")))
+        sim_velocity = VelocityEngine()
+
+        def _simulate_one(context: dict[str, Any]) -> dict[str, Any]:
             event_name = str(context.get("event") or "")
-            matches = [rule for rule in rule_index.get(event_name, ())
-                       if evaluate_rule(rule, context)]
-            results.append({
+            matches: list[dict[str, Any]] = []
+            matched_rules: list[dict[str, Any]] = []
+            for rule in rule_index.get(event_name, ()):
+                ok, velocity_detail = evaluate_rule_detail(
+                    rule, context, velocity=sim_velocity, scope="simulate")
+                if not ok:
+                    continue
+                matched_rules.append(rule)
+                row = {"rule_id": rule.get("id"),
+                       "enforcement": rule_enforcement(rule),
+                       "severity": rule.get("severity")}
+                if velocity_detail is not None:
+                    row["velocity"] = velocity_detail
+                matches.append(row)
+            return {
                 "event": context.get("event"),
                 "matched": bool(matches),
-                "matches": [{"rule_id": rule.get("id"),
-                             "enforcement": rule_enforcement(rule),
-                             "severity": rule.get("severity")} for rule in matches],
-                "enforcement": strongest_enforcement(matches) if matches else None,
-            })
-        return {"results": results}
+                "matches": matches,
+                "enforcement": strongest_enforcement(matched_rules) if matched_rules else None,
+            }
+
+        if single:
+            result = _simulate_one(events[0])
+            result.pop("event", None)
+            return result
+        return {"results": [_simulate_one(context) for context in events]}
 
     def _handle_response(self, peer: Peer, params: dict[str, Any]) -> dict[str, Any]:
         action = params.get("action")

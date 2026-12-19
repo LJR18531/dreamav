@@ -1,10 +1,15 @@
 """Rule validation, condition evaluation and kernel-hint extraction for partners.
 
 Partner rules use the same ``dreamav.rule.v1`` document that the internal
-protocol already validates, with two optional additions:
+protocol already validates, with optional DreamAV extensions:
 
 * ``enforcement``: ``record`` | ``alert`` | ``block`` | ``terminate``
 * ``enabled``: boolean (default ``true``)
+* ``priority``: integer ordering hint (higher first)
+* ``velocity``: dual-window burst/sustain frequency clause with optional
+  distinct-target counting and cooldown latch
+* ``path_match`` operator: extended Windows path wildcard (``>`` directory
+  subtree, ``<`` single component, ``*``/``?``, allowlisted ``$(Var)``).
 
 The loader evaluates the full condition tree in user mode against normalized
 driver events.  Only simple, deterministic leaves are additionally mapped to
@@ -16,7 +21,11 @@ from __future__ import annotations
 import copy
 import fnmatch
 import math
+import os
 import re
+import threading
+import time
+from collections import OrderedDict, deque
 from functools import lru_cache
 from typing import Any
 
@@ -27,6 +36,21 @@ RESERVED_RULE_PREFIX = "builtin."
 ENFORCEMENTS = ("record", "alert", "block", "terminate")
 ENFORCEMENT_STRENGTH = {"record": 0, "alert": 1, "block": 2, "terminate": 3}
 _ACTION_PRIORITY = {"record": 0, "alert": 1, "block": 2, "terminate": 3}
+_PATH_ENV_NAMES = {
+    "systemroot": "SystemRoot",
+    "systemdrive": "SystemDrive",
+    "programdata": "ProgramData",
+    "programfiles": "ProgramFiles",
+    "programfiles(x86)": "ProgramFiles(x86)",
+}
+_PATH_ENV_FALLBACK = {
+    "systemroot": r"C:\Windows",
+    "systemdrive": "C:",
+    "programdata": r"C:\ProgramData",
+    "programfiles": r"C:\Program Files",
+    "programfiles(x86)": r"C:\Program Files (x86)",
+}
+_PATH_VAR_RE = re.compile(r"\$\(([^()]*)\)")
 
 
 def validate_rule_for_loader(rule: Any) -> dict[str, Any]:
@@ -123,6 +147,12 @@ def _match_leaf(node: dict[str, Any], context: dict[str, Any]) -> bool:
         return _strict_equal(actual, expected)
     if op == "not_equals":
         return not _strict_equal(actual, expected)
+    if op == "path_match":
+        if not isinstance(expected, str):
+            return False
+        if isinstance(actual, list):
+            return any(match_path_extended(expected, item) for item in actual)
+        return match_path_extended(expected, actual)
     if op in ("iequals", "icontains", "startswith", "endswith", "contains",
               "glob", "regex", "iregex"):
         if isinstance(actual, list):
@@ -196,26 +226,303 @@ def match_condition(node: Any, context: dict[str, Any]) -> bool:
     return _match_leaf(node, context)
 
 
-def evaluate_rule(rule: dict[str, Any], context: dict[str, Any]) -> bool:
+def _expand_path_variables(value: str) -> str:
+    """Expand the small allowlist of Windows directory variables used by rules."""
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1).strip().lower()
+        if key not in _PATH_ENV_NAMES:
+            return match.group(0)
+        env_name = _PATH_ENV_NAMES[key]
+        actual = os.environ.get(env_name)
+        if not actual:
+            for candidate, env_value in os.environ.items():
+                if candidate.lower() == env_name.lower() and env_value:
+                    actual = env_value
+                    break
+        return actual or _PATH_ENV_FALLBACK[key]
+    return _PATH_VAR_RE.sub(_replace, value)
+
+
+def _normalize_rule_path(value: str, *, expand: bool = True) -> str:
+    text = (_expand_path_variables(value) if expand else value).strip().replace("/", "\\")
+    while len(text) > 3 and text.endswith("\\"):
+        text = text[:-1]
+    return text
+
+
+@lru_cache(maxsize=1024)
+def compile_path_match(pattern: str) -> re.Pattern[str] | None:
+    """Compile DreamAV's extended Windows path wildcard syntax.
+
+    ``*`` crosses separators and ``?`` matches one character, while ``>`` (at
+    the end of a pattern) matches the directory itself or any descendant and
+    ``<`` matches a single path component. Matching is case-insensitive,
+    separator-normalized and expands only the documented directory variables.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    normalized = _normalize_rule_path(pattern)
+    if normalized.endswith("\\>"):
+        normalized = normalized[:-2] + ">"
+    if not normalized or len(normalized) > 512:
+        return None
+    parts: list[str] = []
+    last = len(normalized) - 1
+    for index, ch in enumerate(normalized):
+        if ch == ">" and index == last:
+            parts.append(r"(?:\\.*)?")
+        elif ch == "<":
+            parts.append(r"[^\\]*")
+        elif ch == "*":
+            parts.append(".*")
+        elif ch == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    try:
+        return re.compile("^" + "".join(parts) + "$", re.IGNORECASE)
+    except re.error:
+        return None
+
+
+@lru_cache(maxsize=4096)
+def _normalize_event_path(value: str) -> str:
+    return _normalize_rule_path(value, expand=False)
+
+
+def match_path_extended(pattern: str, value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    compiled = compile_path_match(pattern)
+    if compiled is None:
+        return False
+    normalized = _normalize_event_path(value)
+    if not normalized:
+        return False
+    return compiled.match(normalized) is not None
+
+
+class VelocityEngine:
+    """Bounded, thread-safe dual-window velocity tracker.
+
+    A velocity rule triggers on the short window (burst) or an optional long
+    window (low-and-slow); ``distinct_targets`` counts unique target values
+    rather than raw repeats. When triggered, the bucket enters a cooldown latch
+    and its counters reset so the next epoch starts clean.
+    """
+
+    def __init__(self, *, max_buckets: int = 4096,
+                 max_events_per_bucket: int = 2048) -> None:
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+        self._max_buckets = max(16, int(max_buckets))
+        self._max_events = max(8, int(max_events_per_bucket))
+        self._triggers = 0
+        self._evictions = 0
+
+    @staticmethod
+    def _actor_key(spec: dict[str, Any], context: dict[str, Any]) -> str:
+        fields = spec.get("actor_fields") or ["subject.pid", "subject.image"]
+        parts: list[str] = []
+        for field in fields:
+            value = _get_field(context, str(field))
+            if value is _MISSING or value is None:
+                parts.append("")
+            elif isinstance(value, str):
+                parts.append(value.lower())
+            else:
+                parts.append(str(value))
+        return "\x1f".join(parts)
+
+    @staticmethod
+    def _target_token(spec: dict[str, Any], context: dict[str, Any]) -> str:
+        if spec.get("mode", "distinct_targets") == "count":
+            return "1"
+        value = _get_field(context, str(spec.get("target_field") or "object.path"))
+        if value is _MISSING or value is None:
+            return ""
+        text = value.lower() if isinstance(value, str) else str(value)
+        return text[:512]
+
+    def _new_bucket(self) -> dict[str, Any]:
+        return {
+            "short_q": deque(),
+            "short_counts": {},
+            "long_q": None,
+            "long_counts": None,
+            "cool_until": 0.0,
+        }
+
+    @staticmethod
+    def _purge(queue: deque[tuple[float, str]], counts: dict[str, int],
+               cutoff: float) -> None:
+        while queue and queue[0][0] <= cutoff:
+            _, target = queue.popleft()
+            remaining = counts.get(target, 0) - 1
+            if remaining <= 0:
+                counts.pop(target, None)
+            else:
+                counts[target] = remaining
+
+    @staticmethod
+    def _push(queue: deque[tuple[float, str]], counts: dict[str, int],
+              now: float, target: str, cap: int) -> None:
+        while len(queue) >= cap:
+            _, oldest = queue.popleft()
+            remaining = counts.get(oldest, 0) - 1
+            if remaining <= 0:
+                counts.pop(oldest, None)
+            else:
+                counts[oldest] = remaining
+        queue.append((now, target))
+        counts[target] = counts.get(target, 0) + 1
+
+    def observe(self, rule: dict[str, Any], context: dict[str, Any], *,
+                scope: str = "", now: float | None = None) -> dict[str, Any]:
+        spec = rule.get("velocity")
+        if not isinstance(spec, dict) or not isinstance(context, dict):
+            return {"triggered": False}
+        now = time.monotonic() if now is None else float(now)
+        window_s = float(spec.get("window_s", 5.0))
+        threshold = int(spec.get("threshold", 1))
+        sustain_s = float(spec.get("sustain_window_s", 0.0) or 0.0)
+        sustain_threshold = int(spec.get("sustain_threshold", 0) or 0)
+        cooldown_s = float(spec.get("cooldown_s", window_s))
+        mode = str(spec.get("mode", "distinct_targets"))
+        actor_key = self._actor_key(spec, context)
+        target = self._target_token(spec, context)
+        key = (str(scope or ""), str(rule.get("id") or ""), actor_key)
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = self._new_bucket()
+                self._buckets[key] = bucket
+                if len(self._buckets) > self._max_buckets:
+                    self._buckets.popitem(last=False)
+                    self._evictions += 1
+            else:
+                self._buckets.move_to_end(key)
+            if now < float(bucket["cool_until"]):
+                return {"triggered": True, "reason": "cooldown",
+                        "cooldown_remaining_s": round(float(bucket["cool_until"]) - now, 3),
+                        "distinct": 0, "short": 0, "long": 0}
+            self._purge(bucket["short_q"], bucket["short_counts"], now - window_s)
+            if sustain_s > 0 and bucket["long_q"] is None:
+                bucket["long_q"] = deque()
+                bucket["long_counts"] = {}
+            if sustain_s > 0:
+                self._purge(bucket["long_q"], bucket["long_counts"], now - sustain_s)
+            self._push(bucket["short_q"], bucket["short_counts"], now, target,
+                       self._max_events)
+            if sustain_s > 0:
+                self._push(bucket["long_q"], bucket["long_counts"], now, target,
+                           self._max_events)
+            short_value = len(bucket["short_counts"]) if mode == "distinct_targets" \
+                else len(bucket["short_q"])
+            long_value = 0
+            if sustain_s > 0:
+                long_value = len(bucket["long_counts"]) if mode == "distinct_targets" \
+                    else len(bucket["long_q"])
+            burst = short_value >= threshold
+            sustain = bool(sustain_s > 0 and long_value >= sustain_threshold)
+            triggered = burst or sustain
+            detail: dict[str, Any] = {
+                "triggered": False,
+                "reason": "",
+                "short": int(short_value),
+                "long": int(long_value),
+                "window_s": window_s,
+                "threshold": threshold,
+                "mode": mode,
+            }
+            if triggered:
+                detail.update({
+                    "triggered": True,
+                    "reason": "burst" if burst else "sustain",
+                    "distinct": int(short_value if mode == "distinct_targets" else max(short_value, long_value)),
+                    "cooldown_until_s": now + cooldown_s,
+                })
+                bucket["cool_until"] = now + cooldown_s
+                bucket["short_q"].clear()
+                bucket["short_counts"].clear()
+                if sustain_s > 0:
+                    bucket["long_q"].clear()
+                    bucket["long_counts"].clear()
+                self._triggers += 1
+            return detail
+
+    def reset(self, *, scope: str | None = None, rule_id: str | None = None) -> int:
+        with self._lock:
+            if scope is None and rule_id is None:
+                removed = len(self._buckets)
+                self._buckets.clear()
+                return removed
+            victims = [key for key in self._buckets
+                       if (scope is None or key[0] == scope)
+                       and (rule_id is None or key[1] == rule_id)]
+            for key in victims:
+                self._buckets.pop(key, None)
+            return len(victims)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"buckets": len(self._buckets), "max_buckets": self._max_buckets,
+                    "triggers": self._triggers, "evictions": self._evictions}
+
+
+def rule_priority(rule: dict[str, Any]) -> int:
+    value = rule.get("priority", 0)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
+
+
+def evaluate_rule_detail(rule: dict[str, Any], context: dict[str, Any], *,
+                         velocity: VelocityEngine | None = None,
+                         scope: str = "", now: float | None = None
+                         ) -> tuple[bool, dict[str, Any] | None]:
+    """Evaluate a rule and optionally return the velocity decision detail."""
+    if not isinstance(context, dict):
+        return False, None
+    if not rule_enabled(rule):
+        return False, None
+    events = rule.get("events") or []
+    if context.get("event") not in events:
+        return False, None
+    if not match_condition(rule.get("condition"), context):
+        return False, None
+    spec = rule.get("velocity")
+    if not isinstance(spec, dict):
+        return True, None
+    tracker = velocity if velocity is not None else VelocityEngine()
+    detail = tracker.observe(rule, context, scope=scope, now=now)
+    return bool(detail.get("triggered")), detail
+
+
+def evaluate_rule(rule: dict[str, Any], context: dict[str, Any], *,
+                  velocity: VelocityEngine | None = None,
+                  scope: str = "", now: float | None = None) -> bool:
     r"""Return True when ``context`` satisfies ``rule``.
 
     ``context`` uses the flattened rule field vocabulary, e.g.::
 
         {"event": "process_create", "source": "r0", "category": "process",
          "subject": {"pid": 123, "image": r"C:\Temp\a.exe"}, "object": {}}
+
+    Rules with an optional ``velocity`` clause require a shared
+    :class:`VelocityEngine` (and stable ``scope``) to accumulate state; without
+    one the clause is evaluated with a one-shot tracker.
     """
-    if not isinstance(context, dict):
-        return False
-    if not rule_enabled(rule):
-        return False
-    events = rule.get("events") or []
-    if context.get("event") not in events:
-        return False
-    return match_condition(rule.get("condition"), context)
+    matched, _detail = evaluate_rule_detail(rule, context, velocity=velocity,
+                                            scope=scope, now=now)
+    return matched
 
 
-def evaluate_rules(rules: list[dict[str, Any]], context: dict[str, Any]) -> list[dict[str, Any]]:
-    return [rule for rule in rules if evaluate_rule(rule, context)]
+def evaluate_rules(rules: list[dict[str, Any]], context: dict[str, Any], *,
+                   velocity: VelocityEngine | None = None,
+                   scope: str = "", now: float | None = None) -> list[dict[str, Any]]:
+    return [rule for rule in rules
+            if evaluate_rule(rule, context, velocity=velocity, scope=scope, now=now)]
 
 
 def strongest_enforcement(rules: list[dict[str, Any]]) -> str:
@@ -263,6 +570,10 @@ def extract_kernel_block_hints(rule: dict[str, Any]) -> list[dict[str, Any]]:
     list cannot express the extra conditions; they still run in user mode.
     """
     if not rule_enabled(rule) or rule_enforcement(rule) not in ("block", "terminate"):
+        return []
+    if isinstance(rule.get("velocity"), dict):
+        # Velocity rules are stateful and cannot be over-approximated as a
+        # permanent kernel block entry.
         return []
     leaf = _single_leaf(rule.get("condition"))
     if not leaf:

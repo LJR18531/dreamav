@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ipc import protocol as p
-from .engine import validate_rule_for_loader
+from .engine import rule_priority, validate_rule_for_loader
 
 
 class RuleStoreError(ValueError):
@@ -32,6 +32,9 @@ class RuleStore:
         # avoiding a JSON parse + schema validation per event is important.
         self._cache: dict[str, tuple[int, int, tuple[dict[str, Any], ...],
                                     tuple[dict[str, Any], ...]]] = {}
+        # peer_id -> (mtime_ns, size, {event_name: (rule, ...)}) hot index so
+        # each event only visits rules registered for that event name.
+        self._event_cache: dict[str, tuple[int, int, dict[str, tuple[dict[str, Any], ...]]]] = {}
 
     def _path(self, peer_id: str) -> Path:
         if not peer_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
@@ -76,6 +79,7 @@ class RuleStore:
 
     def _write_unlocked(self, peer_id: str, rules: list[dict[str, Any]]) -> None:
         self._cache.pop(peer_id, None)
+        self._event_cache.pop(peer_id, None)
         path = self._path(peer_id)
         self.directory.mkdir(parents=True, exist_ok=True)
         document = {
@@ -112,6 +116,33 @@ class RuleStore:
             self._load_cached_unlocked(peer_id)
             cached = self._cache.get(peer_id)
             return cached[3] if cached is not None else ()
+
+    def enabled_rules_by_event(self, peer_id: str) -> dict[str, tuple[dict[str, Any], ...]]:
+        """Return a cached event -> ordered enabled-rules index (highest priority first)."""
+        with self._lock:
+            self._load_cached_unlocked(peer_id)
+            path = self._path(peer_id)
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                self._event_cache.pop(peer_id, None)
+                return {}
+            entry = self._event_cache.get(peer_id)
+            if entry is not None and entry[0] == stat.st_mtime_ns and entry[1] == stat.st_size:
+                return entry[2]
+            cached = self._cache.get(peer_id)
+            enabled = cached[3] if cached is not None else ()
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for rule in enabled:
+                for event_name in rule.get("events") or []:
+                    if isinstance(event_name, str) and event_name:
+                        grouped.setdefault(event_name, []).append(rule)
+            index: dict[str, tuple[dict[str, Any], ...]] = {}
+            for event_name, rows in grouped.items():
+                rows.sort(key=lambda item: (-rule_priority(item), str(item.get("id") or "")))
+                index[event_name] = tuple(rows)
+            self._event_cache[peer_id] = (stat.st_mtime_ns, stat.st_size, index)
+            return index
 
     def get_rule(self, peer_id: str, rule_id: str) -> dict[str, Any] | None:
         with self._lock:

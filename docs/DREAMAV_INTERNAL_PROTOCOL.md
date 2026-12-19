@@ -426,12 +426,20 @@ DreamAV 侧统一用 `dreamav/wesp/defense.py::evaluate_event()` 对归一化事
 - `id`：`[A-Za-z0-9._:-]{1,128}`，建议以 `<vendor>.<product>.` 前缀；不可覆盖内置规则 ID（`wesp.*`、`r0.*`、`guard.*` 前缀保留）。
 - `title`：非空字符串 ≤ 256 字符；可选 `description` ≤ 2048 字符；可选 `verdict_hint` 必须属于 `benign/info/suspicious/malicious/unknown`；可选 `mitre` 为 ≤ 32 个字符串；整条规则 canonical JSON ≤ 64 KiB。
 - `severity`：`info/low/medium/high/critical`；`action_hint`：`record/alert/block_candidate`（`action_hint` 只是提示，不直接要求 `block`）。合作加载器模式额外支持可选顶层字段 `enforcement`：`record/alert/block/terminate`（缺省按 `action_hint` 推导为 `record/alert`，`block_candidate` 仍只推导为 `alert`）和可选 `enabled` 布尔值（缺省 `true`）；只有显式 `enforcement` 为 `block/terminate` 且已授予 `response.request` 才会执行主动拦截/终止。
+- 可选顶层扩展（2026-12-19 新增，向后兼容旧规则）：`priority` 为 `-100000..100000` 整数（越大越优先，用于命中结果排序、告警 top rule 抉择与事件索引排序）；`velocity` 为 DreamAV 原创的双窗频率/目标基数子句（见下）；`template` 为模板实例化元数据（`rules.instantiate` 生成，只读记录模板 ID 与解析后的参数）。
+- `velocity` 子句（只在用户态规则引擎评估，不能同步为驱动静态块名单）：对象键仅允许 `window_s`、`threshold`、`mode`、`target_field`、`actor_fields`、`sustain_window_s`、`sustain_threshold`、`cooldown_s`。
+  - `window_s` 必填，`0.05..3600` 秒；`threshold` 必填，`1..1000000`；
+  - `mode` 为 `distinct_targets`（默认，按目标去重计数）或 `count`（按事件次数）；
+  - `target_field` 默认 `object.path`；`actor_fields` 默认 `["subject.pid","subject.image"]`，1–4 个字段，按主体分桶；
+  - 可选长窗低慢检测：`sustain_window_s`（需 `>= window_s`）与 `sustain_threshold`（需 `>= threshold`）必须同时提供；两窗任一达到阈值即触发；
+  - `cooldown_s` 默认等于 `window_s`，触发后进入冷却锁存（冷却期内同桶事件继续命中并返回 `reason:"cooldown"`，不重复累计），冷却结束后重新开始新周期；所有规则/主体桶状态有界（总桶与单桶事件上限），规则更新/删除、合作方规则重置或加载器重启时清空，属易失状态。
 - `events`：触发事件名或规范 category 列表；1–128 项，每项 1–128 字符。
 - `condition`：递归深度 ≤ 16，总节点数 ≤ 256；节点只能是 `{"all":[...]}`、`{"any":[...]}`、`{"not":{...}}`（这三种组合节点不得混入其他键）或叶子 `{"field","op","value"}`。
 - 允许字段（`RULE_FIELD_PATHS`）：`event`、`source`、`category`、`action`、`subject.pid/parent_pid/image/parent_image/command_line/user/sha256/signer/integrity_level`、`object.type/path/value_name/registry_path/target_pid/target_image/desired_access/remote/flags/device_type/pipe_name/service_name/thread_id`、`partner.confidence`、`labels`。其中 `subject.parent_image`（可选）在事件源提供父进程映像时出现（WESP 归一化上下文的 `parent_image`、R0/合作方事件中的 `parent_image`/`parent_path`）；`object.thread_id` 来自 `thread_create` 等线程事件的线程 ID（R0 归一化事件与 WESP `thread_create` 事件都会填充）。两者均可直接用于 `dreamav.rule.v1` 条件叶子。
-- 允许操作符（`RULE_OPS`）：`equals/not_equals/contains/icontains/startswith/endswith/glob/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`。
+- 允许操作符（`RULE_OPS`）：`equals/not_equals/contains/icontains/startswith/endswith/glob/path_match/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`。
   - `regex/iregex` 采用 RE2 兼容子集，模式长度 ≤ 512，禁止回溯引用、环视（`(?=`/`(?!`/`(?<=`/`(?<!`）、命名分组/条件分组；服务器端先校验并用 Python `re` 编译检查语法再执行。
   - `glob` 大小写不敏感（`*`/`?`），其余字符串比较默认区分大小写（`i*` 前缀表示忽略大小写，例如 `icontains`、`iequals`）。
+  - `path_match` 为 Windows 路径扩展通配（大小写不敏感、`/` 与 `\\` 归一化、忽略末尾分隔符）：`*` 跨分隔符匹配任意字符、`?` 匹配单字符、`<` 匹配单个路径分量（不跨 `\\`）、位于模式末尾的 `>` 匹配该目录本身或任意后代目录（例如 `C:\\Docs>` 命中 `C:\\Docs` 与 `C:\\Docs\\a\\b.docx`，不命中 `C:\\Docs2`）。模式可用允许列表内的目录变量 `$(SystemRoot)`、`$(SystemDrive)`、`$(ProgramData)`、`$(ProgramFiles)`、`$(ProgramFiles(x86))`（未知或未闭合变量返回 `ERR_RULE_INVALID`）；事件字段值不会被展开变量。模式长度 ≤ 512 且禁止控制字符；编译结果缓存以降低热路径开销。
   - 数值字段支持 `gt/gte/lt/lte`（value 必须是有限数字，不接受布尔值）；位掩码字段支持 `bitmask_any/bitmask_all`（value 必须是非负整数）；`in/not_in` 的 value 必须为非空标量列表（≤ 256 项）；`exists` 若带 value 必须为布尔值。
   - `rules.validate` 在 v1.1 中执行上述全部结构、长度、节点数与类型校验，失败统一返回 `ERR_RULE_INVALID (5101)`。
 - `rules.validate` 与 `rules.simulate` 不产生副作用；`rules.simulate` 返回：
@@ -490,7 +498,7 @@ AI 生成规则时的硬约束：先用 `rules.validate`，再对至少 3 条良
 - `system.capabilities` 返回 `categories`（事件类别列表）、`severities`、`rule_count`、`rules_by_severity`、`native_block_rules`（数量与 id 列表，不含可绕过细节）、`limits`、`supports`: `["events.resume","rules.simulate","intel.put","scan.request","response.request"]` 等。
 - `system.shutdown`（合作加载器 Profile 扩展，权限 `system.shutdown`，默认不授予）：
   - 请求：`{"confirm": true, "reason": "可选，≤256 字符"}`；缺少 `confirm=true` 或类型错误返回 `ERR_INVALID_PARAMS (-32602)`，无权限返回 `ERR_FORBIDDEN (4003)`。
-  - 成功：`{"accepted": true, "shutting_down": true, "already_requested": false, "loader_version": "1.1.2", "request": {"peer_id": "...", "reason": "...", "requested_at": "..."}}`。服务端先发送该响应，再停止监听、关闭连接、撤销 loader 自保护声明、关闭内核锚点并释放驱动。
+  - 成功：`{"accepted": true, "shutting_down": true, "already_requested": false, "loader_version": "1.2.0", "request": {"peer_id": "...", "reason": "...", "requested_at": "..."}}`。服务端先发送该响应，再停止监听、关闭连接、撤销 loader 自保护声明、关闭内核锚点并释放驱动。
   - 重复请求返回 `already_requested: true`；加载器已进入关闭流程后其它请求返回 `ERR_BACKEND_UNAVAILABLE (5104, message="loader is shutting down", retryable=true)`。
   - 语义边界：这是“停止整个加载器进程”的唯一优雅协议入口；`session.bye` 仅关闭当前连接。调用方应确保 `system.shutdown` 只授予可信管理进程；缺少该权限或恶意软件模拟 Ctrl+C/Ctrl+Break 均不能停止加载器。
 
