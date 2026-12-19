@@ -458,3 +458,124 @@ def test_windows_pipe_transport_round_trip(tmp_path):
         thread.join(timeout=5.0)
         server.join(timeout=2.0)
     assert not thread.is_alive()
+
+
+def test_wesp_os_warning_and_loader_surfaces_below_windows_11(tmp_path, monkeypatch):
+    import importlib
+
+    from dreamav.partner import wesp_runtime
+
+    probe_module = importlib.import_module("dreamav.wesp.probe")
+    below_doc = {
+        "ok": True, "installed": True, "loadable": False,
+        "os_supported": False, "os_below_windows_11": True,
+        "requires_windows_11": True, "preview_build_supported": False,
+        "admin": True, "test_mode": False,
+        "windows": "Windows 10 (10.0.19045)", "build": "10.0.19045.3803",
+        "reason": "wesp_requires_windows_11",
+        "error": "当前系统低于 Windows 11，WESP 不可用：Windows 10 或更早版本（构建 19045）不支持 WESP",
+    }
+    monkeypatch.setattr(probe_module, "probe", lambda _check=False: dict(below_doc))
+
+    summary = wesp_runtime.wesp_platform_summary(mock=False)
+    assert summary["os_below_windows_11"] is True
+    assert summary["os_supported"] is False
+    assert summary["available"] is False
+    assert summary["reason"] == "wesp_requires_windows_11"
+    warning = wesp_runtime.wesp_os_warning(summary)
+    assert warning is not None
+    assert warning["code"] == "wesp_requires_windows_11"
+    assert warning["reason"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in warning["message"]
+    assert "WESP 不可用" in warning["message"]
+    assert "R0" in warning["hint"]
+    mock_summary = wesp_runtime.wesp_platform_summary(mock=True)
+    assert mock_summary["available"] is True
+    assert mock_summary["os_below_windows_11"] is True
+    mock_warning = wesp_runtime.wesp_os_warning(mock_summary)
+    assert mock_warning is not None and "Mock" in mock_warning["hint"]
+    supported = dict(below_doc, os_supported=True, os_below_windows_11=False, reason="")
+    assert wesp_runtime.wesp_os_warning(supported) is None
+
+    service, registry, _, _ = _service(
+        tmp_path, extra_a={"permissions": ["system.read", "driver.read"]})
+    peer = _peer(registry, PEER_A)
+    info = service.handle_request(peer, "system.info", {})
+    assert info["wesp"]["os_below_windows_11"] is True
+    assert info["warnings"] and info["warnings"][0]["code"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in info["warnings"][0]["message"]
+    caps = service.handle_request(peer, "system.capabilities", {})
+    assert caps["warnings"] and caps["warnings"][0]["code"] == "wesp_requires_windows_11"
+
+    original_driver_status = service.drivers._driver_status
+
+    def fake_driver_status(name):
+        if name == "wesp":
+            return {
+                "available": False, "installed": True, "loadable": False,
+                "os_supported": False, "os_below_windows_11": True,
+                "requires_windows_11": True, "reason": "wesp_requires_windows_11",
+                "error": "当前系统低于 Windows 11，WESP 不可用", "mock": False,
+            }
+        return original_driver_status(name)
+
+    monkeypatch.setattr(service.drivers, "_driver_status", fake_driver_status)
+    driver_status = service.handle_request(peer, "drivers.status", {})
+    assert driver_status["warnings"] and \
+        driver_status["warnings"][0]["code"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in driver_status["warnings"][0]["message"]
+    service.close()
+
+
+def test_loader_cli_startup_warns_below_windows_11(tmp_path, monkeypatch, capsys):
+    from dreamav.partner import loader
+
+    warning_summary = {
+        "ok": True, "backend": "dreamav-wesp", "mock": False,
+        "available": False, "installed": True, "loadable": False,
+        "os_supported": False, "os_below_windows_11": True,
+        "requires_windows_11": True, "preview_build_supported": False,
+        "admin": True, "test_mode": False,
+        "windows": "Windows 10 (10.0.19045)", "build": "10.0.19045.3803",
+        "reason": "wesp_requires_windows_11",
+        "error": "当前系统低于 Windows 11，WESP 不可用",
+    }
+    monkeypatch.setattr(loader, "wesp_platform_summary",
+                        lambda mock=False: {**warning_summary, "mock": bool(mock)})
+
+    class FakePipe:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(loader, "WindowsPipeServer", FakePipe)
+    config = tmp_path / "peers.json"
+    config.write_text(json.dumps({"schema": "dreamav.peers.v1", "peers": []}),
+                      encoding="utf-8")
+    code = loader.main([
+        "serve", "--backend", "mock", "--no-self-protect",
+        "--config", str(config),
+        "--rules-dir", str(tmp_path / "rules"),
+        "--feature-dir", str(tmp_path / "features"),
+        "--pipe", rf"\\.\pipe\DreamAV.PartnerLoader.Warn.{uuid.uuid4().hex}",
+    ])
+    assert code == 0
+    captured = capsys.readouterr()
+    started = json.loads(captured.out.strip().splitlines()[-1])
+    assert started["event"] == "dreamav.partner_loader.started"
+    assert started["wesp"]["os_below_windows_11"] is True
+    assert started["warnings"][0]["code"] == "wesp_requires_windows_11"
+    assert "低于 Windows 11" in started["warnings"][0]["message"]
+    stderr_lines = [json.loads(line) for line in captured.err.strip().splitlines()]
+    assert any(row.get("event") == "dreamav.partner_loader.warning"
+               and row.get("code") == "wesp_requires_windows_11"
+               and "低于 Windows 11" in row.get("message", "")
+               for row in stderr_lines)

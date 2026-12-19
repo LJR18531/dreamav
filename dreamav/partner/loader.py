@@ -29,6 +29,7 @@ from .rules import RuleStore
 from .security import process_sha256
 from .server import serve_stream
 from .service import LOADER_VERSION, LoaderService
+from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
 
 def _read_json(path: str) -> Any:
@@ -113,6 +114,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             return 1
         print(json.dumps({"self_protection": anchor}, ensure_ascii=False), flush=True)
     backend_info = backend.info()
+    wesp_summary = wesp_platform_summary(mock=args.backend == "mock")
+    wesp_warning = wesp_os_warning(wesp_summary)
+    if wesp_warning:
+        print(json.dumps({"event": "dreamav.partner_loader.warning", **wesp_warning},
+                         ensure_ascii=False), file=sys.stderr, flush=True)
     limiter = AuthLimiter()
 
     def handle(stream: Any, client_pid: int | None) -> None:
@@ -132,6 +138,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         "pipe": args.pipe,
         "peers": len(registry.all()),
         "backend": backend_info,
+        "wesp": wesp_summary,
+        "warnings": [wesp_warning] if wesp_warning else [],
         "builtin_rules": len(service._builtin_rules),
         "features": feature_report,
         "rules_dir": str(args.rules_dir),

@@ -114,7 +114,7 @@ python -m dreamav.partner.loader load-driver
    - 任何 `loader_*` 阶段错误、锚点未 ok 或未取得 `loader_protection` 时 → **fail-closed**：向 stderr 打印 `stage="loader_self_protection"` 错误、调用 `service.close()` 清理已申请的部分状态、返回退出码 1，**绝不创建命名管道**；
    - 随后恢复 `builtin_policy.json` 中 `protected_processes`（含可选 PPL）→ `protection.restore()`（校验镜像/创建时间并重建合作方保护声明，清理 PID 复用）→ `file_protect.reapply()`（内置+合作方文件层）→ `network.reapply()`（内置+合作方网络层）；
    - 启动后台事件轮询线程（默认 0.05s，启动立即抓取；`--no-background-poll` 则不启动）；
-   - 打印 `dreamav.partner_loader.started` 事件（含 `features` 报告）。
+   - 打印 `dreamav.partner_loader.started` 事件（含 `features` 报告、`wesp` 平台摘要与 `warnings` 列表）；若当前系统低于 Windows 11（WESP 不可用），启动时会额外向 stderr 输出一条 `dreamav.partner_loader.warning` JSON（`code="wesp_requires_windows_11"`、含“当前系统低于 Windows 11，WESP 不可用”与改用 R0/R3 的提示），并在 started 事件的 `warnings` 中保留同一提示。
 4. 最后创建并进入 `WindowsPipeServer.serve_forever()` 监听管道。管道在保护/策略/轮询全部就绪后才出现，合作方一旦能连接即可获得完整防护。
 
 **退出顺序（Ctrl+C、SIGTERM 或异常退出 finally）：**
@@ -333,8 +333,8 @@ client.bye()
 | --- | --- | --- | --- |
 | `session.ping` | 已认证 | `{}` 或 `{"nonce":"..."}` | `{"pong":true,"ts","peer_id"}` |
 | `session.bye` | 已认证 | `{}` | `{"pong":true,...}` 后服务端关闭连接 |
-| `system.info` | `system.read` | `{}` | `{"name":"DreamAV Partner Loader","loader_version","protocol_version","protocol_supported","peer":{...},"backend":{...}}` |
-| `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`rule_enforcements`、`rule_limits`、`event_categories`、`permissions`、`kernel_sync`、`backend` |
+| `system.info` | `system.read` | `{}` | `{"name":"DreamAV Partner Loader","loader_version","protocol_version","protocol_supported","peer":{...},"backend":{...},"wesp":{available,installed,loadable,os_supported,os_below_windows_11,requires_windows_11,reason,error,...},"warnings":[...]}`；Windows 10 或更早系统上 `warnings` 含 `code="wesp_requires_windows_11"` 的明确不可用提示（含 `message`/`hint`） |
+| `system.capabilities` | `system.read` | `{}` | `methods`、`rule_schema`、`rule_enforcements`、`rule_limits`、`event_categories`、`permissions`、`kernel_sync`、`backend`、`warnings`（低于 Windows 11 时含 WESP 不可用告警） |
 | `driver.status` | `system.read` | `{}` | `{"backend":{...},"last_poll":{...}}` |
 | `rules.list` | `rules.read` | `{"enabled"?: bool}` | `{"peer_id","count","rules":[...],"quota":{"used","max"}}` |
 | `rules.get` | `rules.read` | `{"rule_id":"..."}` | `{"rule":{...}}` |
@@ -372,7 +372,7 @@ client.bye()
 | `network.clear` | `network.write` | `{}` | `{"cleared":bool,"apply":{...}}`；仅清除本合作方层，内置层与其他合作方层继续生效 |
 | `network.reapply` | `network.write` | `{}` | `{"ok","applied","active","effective",...}` |
 | `drivers.catalog` | `driver.read` | `{}` | `{"catalog_version":4,"driver_order":["kernel","filter","wfp","guard","wesp"],"drivers":{每个驱动的名称/类型/设备/端口/动作与参数说明},"permissions":{"read":"driver.read","write":"driver.write","events":"events.read","...":"..."},"note"}`；只读，不访问驱动 |
-| `drivers.status` | `driver.read` | `{}` | `{"ok":true,"catalog_version":4,"drivers":{"kernel":{...},"filter":{...},"wfp":{...},"guard":{...},"wesp":{...}},"available":[...],"all_available":bool,"checked_at"}`；单驱动不可用只在其条目返回 `available:false`/`error`/`reason`，不使整个请求失败；此方法不写审计 |
+| `drivers.status` | `driver.read` | `{}` | `{"ok":true,"catalog_version":4,"drivers":{"kernel":{...},"filter":{...},"wfp":{...},"guard":{...},"wesp":{...}},"available":[...],"all_available":bool,"warnings":[...],"checked_at"}`；单驱动不可用只在其条目返回 `available:false`/`error`/`reason`，不使整个请求失败；**Windows 10 或更早系统上 `warnings` 顶层包含 `{"code":"wesp_requires_windows_11","severity":"warning","driver":"wesp","reason":"wesp_requires_windows_11","message":"当前系统低于 Windows 11，WESP 不可用…","hint":"…改用 R0/R3…"}`**；此方法不写审计 |
 | `drivers.invoke` | 按动作决定：`driver.read`（只读）、`driver.write`（Guard 策略、WESP 启停/清缓冲）、`events.read`（Kernel `drain_thread_events`） | `{"driver":"kernel\|filter\|wfp\|guard\|wesp","action":"...","params"?:{...}}` | `{"driver","action","permission","ok":bool,"result":{...}}`；动作与参数见 5.8 |
 
 ### 5.1 `sync` 报告格式
@@ -646,7 +646,7 @@ client.bye()
   - 驱动未加载、设备/端口不可用、内核写动作后端返回 `ok:false`：`ERR_BACKEND_UNAVAILABLE (5104)`，`details={"driver","action","reason":"driver_unavailable"}`。
   - WESP：`wesp.start` 在 Windows 10 或更早系统（低于 Windows 11）拒绝启动且不拉起 worker，返回 `ERR_BACKEND_UNAVAILABLE (5104)`、`details={"driver":"wesp","action":"start","reason":"wesp_requires_windows_11"}`、`retryable=false`、消息含“当前系统低于 Windows 11，WESP 不可用”；Windows 11 缺少运行时/不支持预览版返回 `reason="wesp_runtime_missing"` 或 `"wesp_preview_build_required"`（均 `retryable=false`）；缺少管理员返回 `ERR_FORBIDDEN (4003)`、`details={"driver":"wesp","action":"start","reason":"wesp_requires_admin"}`；其它 WESP 未安装/启动失败返回 `ERR_BACKEND_UNAVAILABLE (5104)`、`details={"driver":"wesp","action":"start","reason":"wesp_unavailable"}`（`retryable=true`）；切换启动选项时旧实例停止未完成返回 `ERR_BACKEND_UNAVAILABLE`（`reason="wesp_stop_incomplete"`、`retryable=true`）；`exports`/`tagging_status` 底层异常同样映射为 `ERR_BACKEND_UNAVAILABLE`（`reason="wesp_unavailable"`）；`rules_evaluate` 事件非法或超过 64 KiB 返回 `ERR_INVALID_PARAMS`；`events` 的 `limit`/`drain`/`since_seq`/`event`/`category`/`matched_only` 参数非法返回 `ERR_INVALID_PARAMS`。
   - 保护进程拒绝终止：`ERR_FORBIDDEN` + `reason="protected_process"`；受管块名单冲突：`ERR_CONFLICT` + `reason="managed_kernel_blocks"`；外部 WFP 规则存在：`ERR_CONFLICT` + `reason="external_wfp_rules_active"`；有效文件保护规则存在：`ERR_CONFLICT` + `reason="file_protect_rules_active"`；Guard 控制端口被占用：`ERR_CONFLICT` + `reason="driver_busy"`。
-- `drivers.status` 是聚合健康检查：并行查询五个独立驱动/平台（互不阻塞），单个不可用时该条目返回 `available:false, error, reason`，其它条目继续返回；`available` 只列出可用项，`all_available` 表示五个都可用。WESP 条目 `available` 取决于探测结果 `loadable`（未安装 `espclient.dll`/`wesp.sys` 或非预览版时为 `false`）；Mock 后端下 `wesp` 始终可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容/WESP 原始事件）。
+- `drivers.status` 是聚合健康检查：并行查询五个独立驱动/平台（互不阻塞），单个不可用时该条目返回 `available:false, error, reason`，其它条目继续返回；`available` 只列出可用项，`all_available` 表示五个都可用。WESP 条目 `available` 取决于探测结果 `loadable`（未安装 `espclient.dll`/`wesp.sys` 或非预览版时为 `false`）；**低于 Windows 11 时顶层 `warnings` 数组会附带 `wesp_requires_windows_11` 告警（`message`/`hint` 明确指出 WESP 不可用并建议改用 R0/R3）**；Mock 后端下 `wesp` 始终可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容/WESP 原始事件）。
 - `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=4`、五个驱动的全部动作、参数说明、`related_methods` 与权限映射），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`（WESP `start` 视原因可能为 `ERR_FORBIDDEN`），不要把 `available:false` 当作成功。
 
 #### 5.8.1 `kernel`（DreamAVKernel）
@@ -762,6 +762,7 @@ client.bye()
 - `native_rules` 仅返回目录（供合作方了解 WESP 原生 BLOCK 规则或与 `start.active_block` 配合），协议不提供增删 WESP 原生规则的接口；修改原生规则需使用 WESP 官方工具并重启监控。
 
 **WESP 运行边界与注意事项：**
+- **合作加载器自身提示**：在 Windows 10 或更早系统运行 `serve` 时，启动输出 `dreamav.partner_loader.started` 的 `wesp`/`warnings` 字段与 stderr 的 `dreamav.partner_loader.warning` 事件都会明确提示“当前系统低于 Windows 11，WESP 不可用”；合作方连接后的 `system.info`/`loader.info`/`system.capabilities`/`drivers.status` 也都会返回 `warnings` 中的 `code="wesp_requires_windows_11"` 告警（含 `message` 与改用 R0/R3 的 `hint`）。Mock 后端下加载器仍可用，但告警会注明“当前为 Mock 后端，真实 WESP 不可用”。
 - **Windows 10 及更早系统（低于 Windows 11，NT build < 22000）明确不支持 WESP**：`probe`/`status` 返回 `os_supported:false, os_below_windows_11:true, requires_windows_11:true, loadable:false, reason:"wesp_requires_windows_11"` 以及 `error="当前系统低于 Windows 11，WESP 不可用…"`；`drivers.status` 的 `wesp.available=false`；`wesp.start` 返回 `ERR_BACKEND_UNAVAILABLE(reason="wesp_requires_windows_11", retryable=false)` 且不拉起 worker。Windows 11 正式/非支持预览版（build ≥ 22000 但 `preview_build_supported=false`）返回 `reason="wesp_preview_build_required"`；缺少 `espclient.dll`/`wesp.sys` 返回 `reason="wesp_runtime_missing"`；仅 Windows 11 25H2/26H2 预览版（build 26200.9818/26300.9818+）且运行时与导出完整时 `loadable=true`。离线目录/评估（`rules`/`native_rules`/`rules_evaluate`/`schema`）与 Mock 后端可在任意平台使用。
 - Mock 后端（`--backend mock`）使用确定性的内存 WESP runtime：`probe/status/exports/tagging_status/rules/native_rules/rules_evaluate/schema/start/stop/events/clear_events/metrics` 全部可用，返回 `mock:true`，不会加载 `espclient.dll` 或调用 WESP API；用于合作方离线联调。真实模式下 `drivers.status` 的 `wesp.available` 为探测结果，不能用 mock 成功推断真机成功。
 - `start` 需要加载器进程具备管理员权限（真实 WESP 客户端要求）；返回 `ERR_FORBIDDEN(reason="wesp_requires_admin")` 时不要重试，应提示管理员以管理员/SYSTEM 运行加载器。加载器退出时 `WespRuntime.close()` 会优雅停止 worker 并清空缓冲（见 2.1.1）。

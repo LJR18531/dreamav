@@ -26,6 +26,7 @@ from .features import (FileProtectManager, MockFileProtectAdapter, MockNetworkAd
                        load_builtin_policy)
 from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
+from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
 LOADER_VERSION = "1.1.0"
 ALERT_QUEUE_LIMIT = 512
@@ -95,6 +96,9 @@ class LoaderService:
         self._builtin_protection_specs = list(
             self.builtin_policy_document.get("protected_processes") or [])
         is_mock = isinstance(backend, MockBackend)
+        self._wesp_summary = wesp_platform_summary(mock=is_mock)
+        _wesp_warning = wesp_os_warning(self._wesp_summary)
+        self._wesp_warnings = [_wesp_warning] if _wesp_warning else []
         self.protection = protection_manager or ProcessProtectionManager(
             backend, self.feature_dir / "protection.json")
         self.file_protect = FileProtectManager(
@@ -716,6 +720,8 @@ class LoaderService:
                 "backend": self.backend.info(),
                 "builtin_rule_count": len(self._builtin_rules),
                 "reserved_rule_prefix": RESERVED_RULE_PREFIX,
+                "wesp": copy.deepcopy(self._wesp_summary),
+                "warnings": copy.deepcopy(self._wesp_warnings),
             }
             return info, "ok"
 
@@ -781,6 +787,7 @@ class LoaderService:
                         and self._background_thread.is_alive()),
                 },
                 "backend": self.backend.info(),
+                "warnings": copy.deepcopy(self._wesp_warnings),
             }, "ok"
 
         if method == "driver.status":

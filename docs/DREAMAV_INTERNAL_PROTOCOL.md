@@ -210,7 +210,7 @@ assert msg["type"] == "response" and msg["reply_to"] == request_id
 | 会话 | `session.ping` | C→S req / S→C resp | 已认证 | 心跳，返回服务器时间 `ts` |
 | | `session.bye` | C→S req / S→C resp | 已认证 | 优雅关闭 |
 | | `system.info` | C→S | `system.read` | 版本、后端状态摘要、协议版本 |
-| | `system.capabilities` | C→S | `system.read` | 规则数、事件类别、限额、后端（wesp/r0/guard）状态 |
+| | `system.capabilities` | C→S | `system.read` | 规则数、事件类别、限额、后端（wesp/r0/guard）状态、`warnings`（Windows 10 或更早系统含 `wesp_requires_windows_11` 告警；`system.info` 同步返回 `wesp` 摘要与 `warnings`） |
 | 规则 | `rules.list` | C→S | `rules.read` | 列出内置/导入规则元数据（过滤 by severity/event/source） |
 | | `rules.validate` | C→S | `rules.simulate` | 校验 `dreamav.rule.v1`，不落盘 |
 | | `rules.simulate` | C→S | `rules.simulate` | 对给定事件干跑规则并返回命中与解释 |

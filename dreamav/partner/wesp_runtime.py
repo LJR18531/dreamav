@@ -43,6 +43,85 @@ def _wesp_unavailable(action: str, message: str, *,
         details={"driver": "wesp", "action": action, "reason": reason})
 
 
+WESP_OS_BELOW_WINDOWS_11_MESSAGE = (
+    "当前系统低于 Windows 11，WESP 不可用：WESP 仅支持 Windows 11 25H2/26H2 预览版"
+    "（26200.9818 / 26300.9818 及以上构建）"
+)
+
+
+def wesp_platform_summary(mock: bool = False) -> dict[str, Any]:
+    """Return the loader-facing WESP platform summary for the current host."""
+    try:
+        from ..wesp.probe import probe
+        doc = probe(False)
+        if not isinstance(doc, dict):
+            raise TypeError("probe returned a non-object result")
+    except Exception as exc:  # noqa: BLE001 - startup notice must never block loader
+        doc = {"ok": False, "installed": False, "loadable": False,
+               "error": f"{type(exc).__name__}: {exc}"}
+    below = bool(doc.get("os_below_windows_11")) or \
+        str(doc.get("reason") or "") == "wesp_requires_windows_11"
+    os_supported = bool(doc.get("os_supported", not below)) and not below
+    installed = bool(doc.get("installed"))
+    loadable = bool(doc.get("loadable"))
+    reason = str(doc.get("reason") or "")
+    error = str(doc.get("error") or "")
+    if below:
+        reason = "wesp_requires_windows_11"
+        if not error:
+            error = WESP_OS_BELOW_WINDOWS_11_MESSAGE
+    return {
+        "ok": bool(doc.get("ok", True)),
+        "backend": "dreamav-wesp",
+        "mock": bool(mock),
+        "available": bool(mock or loadable),
+        "installed": installed,
+        "loadable": loadable,
+        "os_supported": os_supported,
+        "os_below_windows_11": below,
+        "requires_windows_11": True,
+        "preview_build_supported": bool(doc.get("preview_build_supported")),
+        "admin": bool(doc.get("admin")),
+        "test_mode": bool(doc.get("test_mode")),
+        "windows": str(doc.get("windows") or ""),
+        "build": str(doc.get("build") or ""),
+        "reason": reason,
+        "error": error,
+    }
+
+
+def wesp_os_warning(info: dict[str, Any] | None = None, *,
+                    mock: bool | None = None) -> dict[str, Any] | None:
+    """Build a structured warning when WESP is unavailable due to Windows < 11."""
+    if not isinstance(info, dict):
+        info = wesp_platform_summary(mock=bool(mock))
+    if mock is None:
+        mock = bool(info.get("mock"))
+    below = bool(info.get("os_below_windows_11")) or \
+        str(info.get("reason") or "") == "wesp_requires_windows_11"
+    if not below:
+        return None
+    message = str(info.get("error") or "").strip() or WESP_OS_BELOW_WINDOWS_11_MESSAGE
+    hint = (
+        "当前加载器使用 Mock 后端（仅用于离线联调），真实 WESP 不可用；"
+        "请改用自研驱动（DreamAVKernel R0）或 R3 用户态监控。"
+        if mock else
+        "WESP 仅支持 Windows 11 25H2/26H2 预览版；"
+        "请改用自研驱动（DreamAVKernel R0）或 R3 用户态监控。"
+    )
+    return {
+        "code": "wesp_requires_windows_11",
+        "severity": "warning",
+        "driver": "wesp",
+        "reason": "wesp_requires_windows_11",
+        "os_below_windows_11": True,
+        "os_supported": False,
+        "requires_windows_11": True,
+        "message": message,
+        "hint": hint,
+    }
+
+
 def _bool_param(params: dict[str, Any], name: str, default: bool) -> bool:
     value = params.get(name, default)
     if not isinstance(value, bool):

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ipc import protocol as p
+from .wesp_runtime import wesp_os_warning
 
 CATALOG_VERSION = 4
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
@@ -828,12 +829,19 @@ class DriverGateway:
                     "reason": "driver_unavailable"})
         drivers = {name: results[name] for name in names}
         available = [name for name, value in drivers.items() if value.get("available")]
+        warnings: list[dict[str, Any]] = []
+        wesp_info = drivers.get("wesp")
+        if isinstance(wesp_info, dict):
+            warning = wesp_os_warning(wesp_info)
+            if warning:
+                warnings.append(warning)
         return {
             "ok": True,
             "catalog_version": CATALOG_VERSION,
             "drivers": drivers,
             "available": available,
             "all_available": len(available) == len(DRIVER_NAMES),
+            "warnings": warnings,
             "checked_at": _utc_now(),
         }
 
