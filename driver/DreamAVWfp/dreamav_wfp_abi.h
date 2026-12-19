@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010400u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010500u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -20,11 +20,14 @@
 #define DREAMAV_WFP_CAP_EVENTS 4u
 #define DREAMAV_WFP_CAP_LEASES 8u
 #define DREAMAV_WFP_CAP_FLOW_EVICT 16u
+#define DREAMAV_WFP_CAP_LOCKDOWN 32u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 /* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
  * containment lease started matching it. RuleId is the lease ID. */
 #define DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED 4u
+/* A network lockdown record; RuleId is DREAMAV_WFP_LOCKDOWN_ID. */
+#define DREAMAV_WFP_EVENT_FLAG_LOCKDOWN 8u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -53,6 +56,9 @@
 #define DREAMAV_WFP_LEASE_ID_START 0x4e450000u
 #define DREAMAV_WFP_LEASE_ID_LIMIT 0x4e451000u
 #define DREAMAV_WFP_RULE_FLAG_LEASE 0x40u
+#define DREAMAV_WFP_RULE_FLAG_LOCKDOWN 0x80u
+#define DREAMAV_WFP_LOCKDOWN_ID 0x4e470000u
+#define DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS 8u
 #define DREAMAV_WFP_LEASE_OUTBOUND 1u
 #define DREAMAV_WFP_LEASE_INBOUND 2u
 #define DREAMAV_WFP_LEASE_BOTH 3u
@@ -73,6 +79,9 @@
 #define DREAMAV_WFP_RELEASE_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x809, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_RENEW_LEASE CTL_CODE(FILE_DEVICE_NETWORK, 0x80A, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_GET_FLOW_STATS CTL_CODE(FILE_DEVICE_NETWORK, 0x80B, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_SET_LOCKDOWN CTL_CODE(FILE_DEVICE_NETWORK, 0x80C, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_LOCKDOWN CTL_CODE(FILE_DEVICE_NETWORK, 0x80D, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_CLEAR_LOCKDOWN CTL_CODE(FILE_DEVICE_NETWORK, 0x80E, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -253,4 +262,32 @@ typedef struct _DREAMAV_WFP_LEASE_INFO {
     UINT8 AppId[DREAMAV_WFP_LEASE_APP_ID_BYTES];
     WCHAR Name[64];
 } DREAMAV_WFP_LEASE_INFO;
+
+/* Emergency network lockdown (1.5.0). While active, every non-loopback flow
+ * whose PID is not in AllowProcessIds is blocked before leases/rules. Creating
+ * a lockdown aborts already-established non-allowed TCP flows. TtlSeconds=0
+ * means explicit release only; PID-bound allow entries are removed on exit. */
+typedef struct _DREAMAV_WFP_LOCKDOWN_CREATE {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 TtlSeconds;
+    UINT32 AllowCount;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS];
+    WCHAR Name[64];
+} DREAMAV_WFP_LOCKDOWN_CREATE;
+
+typedef struct _DREAMAV_WFP_LOCKDOWN_STATUS {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Active;
+    UINT32 AllowCount;
+    UINT32 Reserved;
+    UINT64 CreatedAt;
+    UINT64 ExpiresAt;
+    UINT64 Blocked;
+    UINT64 Evicted;
+    UINT64 Failed;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS];
+    WCHAR Name[64];
+} DREAMAV_WFP_LOCKDOWN_STATUS;
 #pragma pack(pop)

@@ -38,12 +38,16 @@ def normalize_driver_event(event: dict[str, Any]) -> dict[str, Any] | None:
                 "value_name": str(event.get("value_name") or ""), "blocked": blocked,
                 "action": action, "pid": int(event.get("process_id") or 0),
                 "image": str(event.get("process_path") or "")}
-    if kind in ("thread", "thread_created"):
+    if kind in ("thread", "thread_created", "created"):
+        flags = int(event.get("flags") or 0)
+        remote = bool(event.get("remote_create") or event.get("remote") or (flags & 0x00000001))
         return {"event": "thread_create", "source": "r0",
                 "pid": int(event.get("process_id") or 0),
                 "thread_id": int(event.get("thread_id") or 0),
-                # DreamAVKernel's thread callback does not expose a REMOTE flag yet.
-                "remote": False, "flags": 0, "blocked": blocked, "action": action}
+                "creator_pid": int(event.get("creator_process_id") or 0),
+                "remote": remote, "flags": flags,
+                "system_creator": bool(event.get("system_creator") or (flags & 0x00000002)),
+                "blocked": blocked, "action": action}
     return None
 
 
@@ -112,10 +116,14 @@ def evaluate_client_batch(client: Any, *, event_limit: int = 128,
         for raw in raw_threads:
             if not isinstance(raw, dict) or str(raw.get("event") or "") != "created":
                 continue
+            flags = int(raw.get("flags") or 0)
+            remote = bool(raw.get("remote_create") or raw.get("remote") or (flags & 0x00000001))
             normalized = {"event": "thread_create", "source": "r0",
                           "pid": int(raw.get("process_id") or 0),
                           "thread_id": int(raw.get("thread_id") or 0),
-                          "remote": False, "flags": 0}
+                          "creator_pid": int(raw.get("creator_process_id") or 0),
+                          "remote": remote, "flags": flags,
+                          "system_creator": bool(raw.get("system_creator") or (flags & 0x00000002))}
             matches = evaluate_event(normalized)
             if matches:
                 rows.append({"normalized": normalized, "matches": matches, "blocked": False})
@@ -133,7 +141,7 @@ def parity_matrix() -> dict[str, Any]:
     return {
         "backend": "r0",
         "driver": "DreamAVKernel",
-        "version_expected": "0.13.16+",
+        "version_expected": "0.14.0+",
         "coverage": {
             "process_create": {"status": "native",
                                "mechanism": "PsSetCreateProcessNotifyRoutineEx",
@@ -142,12 +150,15 @@ def parity_matrix() -> dict[str, Any]:
             "process_load_image": {"status": "native",
                                    "mechanism": "PsSetLoadImageNotifyRoutine + 映像审计队列",
                                    "limitation": "仅影像路径与时间，无签名者查询"},
-            "thread_create": {"status": "partial",
-                              "mechanism": "PsSetCreateThreadNotifyRoutine",
-                              "limitation": "无 RemoteThread 标志"},
+            "thread_create": {"status": "native",
+                              "mechanism": "PsSetCreateThreadNotifyRoutine + 线程事件 V2（创建者 PID/远程创建标志）",
+                              "limitation": "旧驱动事件无创建者字段，按 flags 位回退；仅创建/退出审计，不主动阻断"},
             "ob_create_handle": {"status": "native",
-                                 "mechanism": "ObRegisterCallbacks（保护进程/自保护句柄剥离）",
-                                 "limitation": "仅拦截受保护目标，不是全量句柄遥测"},
+                                 "mechanism": "ObRegisterCallbacks（保护进程/自保护句柄剥离）+ 0.14.0 句柄审计环",
+                                 "limitation": "仅记录发生权限缩减的受保护目标，不是全量句柄遥测；无法获知目标映像名"},
+            "remote_thread_guard": {"status": "native",
+                                    "mechanism": "0.14.0 跨进程句柄剥离 PROCESS_CREATE_THREAD(0x0002)",
+                                    "limitation": "默认关闭、需显式启用；不追溯已打开的旧句柄"},
             "registry_write": {"status": "native",
                                "mechanism": "CmRegisterCallbackEx（REG_TARGETS + 驱动服务策略）",
                                "limitation": "仅配置的键与驱动服务路径"},
@@ -165,8 +176,7 @@ def parity_matrix() -> dict[str, Any]:
         },
         "rule_catalog": {
             "shared_rule_ids": [rule.id for rule in RULES],
-            "note": "可被 R0 事件满足的规则由共享 evaluate_event 自动匹配；"
-                    "命令行/线程远程标志/文件落地类规则需要 WESP 或用户态过滤补充。",
+            "note": "可被 R0 事件满足的规则由共享 evaluate_event 自动匹配（0.14.0+ 远程线程 V2 标志驱动 wesp.thread.remote_create）；命令行/目标映像/文件落地类规则需要 WESP 或用户态过滤补充。",
         },
         "default_active_block": False,
     }

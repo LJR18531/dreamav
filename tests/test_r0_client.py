@@ -14,6 +14,14 @@ from dreamav.r0.client import (
     IOCTL_BEGIN_DRIVER_HASHES,
     IOCTL_COMMIT_DRIVER_HASHES,
     IOCTL_GET_EVENT,
+    IOCTL_GET_HANDLE_AUDIT_STATUS,
+    IOCTL_GET_HANDLE_EVENT,
+    IOCTL_CLEAR_HANDLE_EVENTS,
+    IOCTL_GET_THREAD_GUARD,
+    IOCTL_SET_THREAD_GUARD,
+    IOCTL_GET_THREAD_EVENT,
+    IOCTL_GET_THREAD_EVENT_V2,
+    MAX_HANDLE_EVENTS,
     IOCTL_GET_KERNEL_SELF_PROTECTION,
     IOCTL_GET_MEMORY_STATUS,
     IOCTL_GET_PROCESS_PPL,
@@ -55,6 +63,12 @@ from dreamav.r0.client import (
     _Status,
     _ThreadTerminateInput,
     _ThreadTerminateOutput,
+    _ThreadEvent,
+    _ThreadEventV2,
+    _ThreadGuardInput,
+    _ThreadGuardStatus,
+    _HandleAuditStatus,
+    _HandleEvent,
     _Version,
     _event_dict,
     _filetime_iso,
@@ -431,6 +445,16 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
     assert with_shield["driver_version_text"] == "0.13.19"
     assert with_shield["process_ppl"] is True
     assert with_shield["registry_shield"] is True
+    assert with_shield["thread_event_v2"] is False
+    assert with_shield["handle_audit"] is False
+    assert with_shield["remote_thread_guard"] is False
+
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000E00))
+    audit = client.version()
+    assert audit["driver_version_text"] == "0.14.0"
+    assert audit["thread_event_v2"] is True
+    assert audit["handle_audit"] is True
+    assert audit["remote_thread_guard"] is True
 
 
 def test_process_ppl_decode_and_request_flags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,6 +660,12 @@ def test_read_only_client_rejects_mutations_before_ioctl() -> None:
     with pytest.raises(R0Error, match="只读连接"):
         client.drain_thread_events(1)
     with pytest.raises(R0Error, match="只读连接"):
+        client.drain_handle_events(1)
+    with pytest.raises(R0Error, match="只读连接"):
+        client.clear_handle_events()
+    with pytest.raises(R0Error, match="只读连接"):
+        client.set_thread_guard(True)
+    with pytest.raises(R0Error, match="只读连接"):
         client.clear_events()
     assert client.read_only is True
 
@@ -722,3 +752,160 @@ def test_cli_r0_probe_degrades_cleanly() -> None:
     if not payload["available"]:
         assert payload.get("error")
     assert "Traceback" not in (proc.stderr or "")
+
+
+def test_drain_thread_events_v2_and_legacy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = R0Client()
+    client._handle = 123
+    v2 = _ThreadEventV2()
+    v2.time = 133000000000000000
+    v2.process_id = 400
+    v2.thread_id = 401
+    v2.creator_process_id = 4
+    v2.creator_thread_id = 12
+    v2.created = 1
+    v2.flags = 0x3
+    queue = [bytes(v2)]
+
+    calls: list[int] = []
+
+    def fake_v2(code: int, input_obj=None, output_size: int = 0) -> bytes:
+        calls.append(code)
+        if code != IOCTL_GET_THREAD_EVENT_V2:
+            raise AssertionError(code)
+        return queue.pop(0) if queue else b""
+
+    monkeypatch.setattr(client, "_ioctl", fake_v2)
+    items = client.drain_thread_events(4)
+    assert len(items) == 1
+    item = items[0]
+    assert item["event_version"] == 2
+    assert item["event"] == "created"
+    assert (item["process_id"], item["thread_id"]) == (400, 401)
+    assert (item["creator_process_id"], item["creator_thread_id"]) == (4, 12)
+    assert item["remote_create"] is True and item["system_creator"] is True
+    assert client._thread_v2 is True
+
+    legacy_client = R0Client()
+    legacy_client._handle = 123
+    legacy = _ThreadEvent()
+    legacy.time = 133000000000000001
+    legacy.process_id = 500
+    legacy.thread_id = 501
+    legacy.created = 0
+    legacy.reserved = 0
+    legacy_queue = [bytes(legacy)]
+    legacy_calls: list[int] = []
+
+    def fake_legacy(code: int, input_obj=None, output_size: int = 0) -> bytes:
+        legacy_calls.append(code)
+        if code == IOCTL_GET_THREAD_EVENT_V2:
+            raise R0Error("unsupported", 87)
+        if code == IOCTL_GET_THREAD_EVENT:
+            return legacy_queue.pop(0) if legacy_queue else b""
+        raise AssertionError(code)
+
+    monkeypatch.setattr(legacy_client, "_ioctl", fake_legacy)
+    old_items = legacy_client.drain_thread_events(4)
+    assert len(old_items) == 1
+    assert old_items[0]["event_version"] == 1
+    assert old_items[0]["event"] == "exited"
+    assert old_items[0]["creator_process_id"] == 0
+    assert old_items[0]["remote_create"] is False
+    assert legacy_client._thread_v2 is False
+    # The fallback is cached: subsequent polls go straight to the legacy IOCTL.
+    legacy_calls.clear()
+    assert legacy_client.drain_thread_events(1) == []
+    assert legacy_calls == [IOCTL_GET_THREAD_EVENT]
+
+    bad_client = R0Client()
+    bad_client._handle = 123
+    monkeypatch.setattr(bad_client, "_ioctl", lambda *_a, **_k: b"\x00" * 8)
+    with pytest.raises(R0Error, match="长度无效"):
+        bad_client.drain_thread_events(1)
+    assert bad_client._thread_v2 is None
+
+
+def test_handle_audit_events_clear_and_thread_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = R0Client()
+    client._handle = 123
+    status = _HandleAuditStatus()
+    status.callback_registered = 1
+    status.callback_status = 0
+    status.queued_events = 2
+    status.dropped_events = 3
+    status.max_events = 256
+    status.total_reduced = 9
+    first = _HandleEvent()
+    first.time = 133000000000000000
+    first.caller_process_id = 10
+    first.target_process_id = 20
+    first.target_type = 1
+    first.operation = 1
+    first.original_access = 0x1FFFFF
+    first.result_access = 0x1000
+    first.flags = 0x1 | 0x4
+    second = _HandleEvent()
+    second.time = 133000000000000001
+    second.caller_process_id = 11
+    second.target_process_id = 21
+    second.target_type = 2
+    second.operation = 2
+    second.original_access = 0x0002
+    second.result_access = 0x0000
+    second.flags = 0x2
+    events = [bytes(first), bytes(second)]
+
+    def fake_handle(code: int, input_obj=None, output_size: int = 0) -> bytes:
+        if code == IOCTL_GET_HANDLE_AUDIT_STATUS:
+            return bytes(status)
+        if code == IOCTL_GET_HANDLE_EVENT:
+            return events.pop(0) if events else b""
+        if code == IOCTL_CLEAR_HANDLE_EVENTS:
+            return b""
+        raise AssertionError(code)
+
+    monkeypatch.setattr(client, "_ioctl", fake_handle)
+    audit_status = client.handle_audit_status()
+    assert audit_status["callback_registered"] is True
+    assert audit_status["queued_events"] == 2 and audit_status["dropped_events"] == 3
+    assert audit_status["max_events"] == 256 and audit_status["total_reduced"] == 9
+    items = client.drain_handle_events(MAX_HANDLE_EVENTS)
+    assert len(items) == 2
+    assert items[0]["target_type"] == "process" and items[0]["operation"] == "create"
+    assert items[0]["original_access_hex"] == "0x001FFFFF"
+    assert items[0]["result_access_hex"] == "0x00001000"
+    assert items[0]["self_protected"] is True
+    assert items[0]["protected_list"] is False
+    assert items[0]["remote_thread_guard"] is True
+    assert items[1]["target_type"] == "thread" and items[1]["operation"] == "duplicate"
+    assert items[1]["protected_list"] is True
+    client.clear_handle_events()
+
+    guard_state = {"enabled": 0, "remote": 5, "reduced": 7}
+    seen: list[tuple[int, object]] = []
+
+    def fake_guard(code: int, input_obj=None, output_size: int = 0) -> bytes:
+        seen.append((code, input_obj))
+        if code == IOCTL_SET_THREAD_GUARD:
+            assert isinstance(input_obj, _ThreadGuardInput)
+            guard_state["enabled"] = 1 if input_obj.enabled else 0
+            return b""
+        if code == IOCTL_GET_THREAD_GUARD:
+            raw = _ThreadGuardStatus()
+            raw.enabled = guard_state["enabled"]
+            raw.remote_threads_observed = guard_state["remote"]
+            raw.cross_process_handle_reduced = guard_state["reduced"]
+            raw.callback_status = 0
+            return bytes(raw)
+        raise AssertionError(code)
+
+    monkeypatch.setattr(client, "_ioctl", fake_guard)
+    assert client.thread_guard_status()["enabled"] is False
+    enabled = client.set_thread_guard(True)
+    assert enabled["ok"] is True and enabled["enabled"] is True
+    assert enabled["remote_threads_observed"] == 5
+    assert enabled["cross_process_handle_reduced"] == 7
+    assert isinstance(seen[1][1], _ThreadGuardInput) and seen[1][1].enabled == 1
+    disabled = client.set_thread_guard(False)
+    assert disabled["ok"] is True and disabled["enabled"] is False

@@ -49,6 +49,15 @@ def test_event_struct_layout_matches_driver_abi() -> None:
     assert abi.MAX_LEASES == 32
     assert abi.LEASE_TTL_MAX == 86400
     assert abi.RULE_FLAG_LEASE == 0x40
+    assert abi.CAP_LOCKDOWN == 32
+    assert abi.EVENT_FLAG_LOCKDOWN == 8
+    assert abi.RULE_FLAG_LOCKDOWN == 0x80
+    assert abi.LOCKDOWN_CREATE.size == 208
+    assert abi.LOCKDOWN_STATUS.size == 256
+    assert abi.SET_LOCKDOWN == 0x12A030
+    assert abi.GET_LOCKDOWN == 0x126034
+    assert abi.CLEAR_LOCKDOWN == 0x12A038
+    assert abi.MAX_LOCKDOWN_ALLOW_PIDS == 8
 
 
 def test_decode_event_formats_ipv4_ipv6_appid_and_time() -> None:
@@ -169,11 +178,12 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
         "event_capacity": abi.MAX_EVENTS, "leases": False,
         "lease_capacity": 0, "lease_ttl_max": 0,
         "flow_eviction": False, "flow_capacity": 0,
+        "lockdown": False, "lockdown_allow_pids": 0,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 32).version()
+        VersionClient(abi.READY | 64).version()
 
     lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
     lease_version = lease_client.version()
@@ -532,3 +542,146 @@ def test_backend_ttl_contain_refuses_legacy_driver_without_installing_permanent_
     assert wfp_backend.release_lease(abi.LEASE_ID_START)["unsupported"] is True
     assert wfp_backend.renew_lease(abi.LEASE_ID_START, 10)["unsupported"] is True
     assert wfp_backend.flow_stats()["unsupported"] is True
+    assert wfp_backend.lockdown_status()["unsupported"] is True
+    assert wfp_backend.enable_lockdown()["unsupported"] is True
+    assert wfp_backend.release_lockdown()["unsupported"] is True
+
+
+def _lockdown_status_row(*, active: int = 1, pids: tuple[int, ...] = (),
+                          created: int = 133000000000000000,
+                          expires: int = 0, blocked: int = 0, evicted: int = 0,
+                          failed: int = 0, name: str = "Lockdown") -> bytes:
+    padded = list(pids) + [0] * (abi.MAX_LOCKDOWN_ALLOW_PIDS - len(pids))
+    label = name.encode("utf-16-le")[:127].ljust(128, b"\x00")
+    return abi.LOCKDOWN_STATUS.pack(
+        abi.LOCKDOWN_STATUS.size, abi.ABI, active, len(pids), 0,
+        created if active else 0, expires if active else 0,
+        blocked, evicted, failed, *padded, label)
+
+
+def test_client_lockdown_abi_and_validation() -> None:
+    raw = _lockdown_status_row(pids=(4, 100), expires=133000000010000000,
+                               blocked=7, evicted=2, failed=1, name="应急锁定")
+    decoded = abi._decode_lockdown_status(raw)
+    assert decoded["active"] is True
+    assert decoded["allow_count"] == 2
+    assert decoded["allow_process_ids"][:2] == [4, 100]
+    assert decoded["blocked"] == 7 and decoded["evicted"] == 2 and decoded["failed"] == 1
+    assert decoded["name"] == "应急锁定"
+    assert decoded["expires_unix"] > decoded["created_unix"]
+    idle = abi._decode_lockdown_status(_lockdown_status_row(active=0, pids=()))
+    assert idle["active"] is False and idle["allow_process_ids"] == [] and idle["name"] == ""
+    with pytest.raises(OSError):
+        abi._decode_lockdown_status(raw[:-1])
+    with pytest.raises(OSError):
+        abi._decode_lockdown_status(_lockdown_status_row(active=0, pids=(4,)))
+    with pytest.raises(OSError):
+        abi._decode_lockdown_status(_lockdown_status_row(expires=132000000000000000))
+
+    class LockdownClient(abi.WfpClient):
+        def __init__(self) -> None:
+            super().__init__(write=True)
+            self.calls: list[tuple[int, bytes, int]] = []
+            self.active = False
+
+        def ioctl(self, code: int, data: bytes, capacity: int = 0) -> bytes:
+            self.calls.append((code, data, capacity))
+            if code == abi.GET_VERSION:
+                return abi.VERSION.pack(
+                    abi.VERSION.size, abi.ABI, 0x00010500, abi.MAX_RULES,
+                    abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES |
+                    abi.CAP_FLOW_EVICT | abi.CAP_LOCKDOWN, 0)
+            if code == abi.SET_LOCKDOWN:
+                size, abi_ver, ttl, count = struct.unpack_from("<IIII", data, 0)
+                assert (size, abi_ver, ttl, count) == (208, abi.ABI, 30, 2)
+                self.active = True
+                return _lockdown_status_row(pids=(4, 100), expires=133000000030000000)
+            if code == abi.GET_LOCKDOWN:
+                return (_lockdown_status_row(pids=(4, 100), expires=133000000030000000)
+                        if self.active else _lockdown_status_row(active=0, pids=()))
+            if code == abi.CLEAR_LOCKDOWN:
+                self.active = False
+                return b""
+            raise AssertionError(code)
+
+    client = LockdownClient()
+    version = client.version()
+    assert version["capabilities"]["lockdown"] is True
+    assert version["capabilities"]["lockdown_allow_pids"] == abi.MAX_LOCKDOWN_ALLOW_PIDS
+    status = client.set_lockdown(30, [4, 100], "应急锁定")
+    assert status["active"] is True and status["allow_process_ids"][:2] == [4, 100]
+    assert client.calls[-1][0] == abi.SET_LOCKDOWN and client.calls[-1][2] == 256
+    assert client.lockdown()["active"] is True
+    client.clear_lockdown()
+    assert client.calls[-1][0] == abi.CLEAR_LOCKDOWN
+    assert client.lockdown()["active"] is False
+    with pytest.raises(ValueError):
+        client.set_lockdown(0, [0], "")
+    with pytest.raises(ValueError):
+        client.set_lockdown(86401, [], "")
+    with pytest.raises(ValueError):
+        client.set_lockdown(0, [4, 4], "")
+    with pytest.raises(ValueError):
+        client.set_lockdown(0, list(range(1, 10)), "")
+
+
+def test_decode_event_and_tracker_mark_lockdown() -> None:
+    from dreamav.guard.wfp_events import WfpEventTracker
+
+    raw = _event_row(sequence=9, rule_id=abi.LOCKDOWN_ID, flags=abi.EVENT_FLAG_LOCKDOWN,
+                     rule_flags=abi.ENABLED | abi.REMOTE_ADDRESS | abi.RULE_FLAG_LOCKDOWN)
+    event = abi.decode_event(raw)
+    assert event["lockdown"] is True and event["rule_lockdown"] is True
+    audit = WfpEventTracker.format_audit(event)
+    assert audit["extra"]["network_lockdown"] is True
+    assert audit["extra"]["lockdown_id"] == abi.LOCKDOWN_ID
+    assert audit["verdict"] == "info"
+    assert audit["signal_payload"]["source"] == "wfp_lockdown"
+    assert "应急网络锁定阻断" in audit["detail"]
+
+
+def test_backend_lockdown_enable_status_release_and_validation(monkeypatch) -> None:
+    class LockdownBackendClient:
+        def __init__(self, *, write: bool = False) -> None:
+            self.write = write
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def version(self) -> dict:
+            return {"ready": True, "engine_status": "0x00000000", "version": "1.5.0",
+                    "capabilities": {"default_deny": True, "cidr": True, "events": True,
+                                     "leases": True, "lease_capacity": abi.MAX_LEASES,
+                                     "lease_ttl_max": abi.LEASE_TTL_MAX,
+                                     "flow_eviction": True, "flow_capacity": 256,
+                                     "lockdown": True, "lockdown_allow_pids": 8}}
+
+        def set_lockdown(self, ttl_seconds: int = 0, allow_process_ids=(), name: str = "") -> dict:
+            assert name == "Lockdown"
+            return abi._decode_lockdown_status(_lockdown_status_row(
+                pids=tuple(allow_process_ids), name=name))
+
+        def lockdown(self) -> dict:
+            return abi._decode_lockdown_status(_lockdown_status_row(active=0, pids=()))
+
+        def clear_lockdown(self) -> None:
+            return None
+
+    monkeypatch.setattr(wfp_backend.abi, "WfpClient", LockdownBackendClient)
+    enabled = wfp_backend.enable_lockdown(60, [4, 100], "Lockdown")
+    assert enabled["ok"] is True and enabled["mode"] == "kernel_lockdown"
+    assert enabled["lockdown"]["active"] is True
+    assert enabled["lockdown"]["allow_process_ids"][:2] == [4, 100]
+    status = wfp_backend.lockdown_status()
+    assert status["ok"] is True and status["lockdown"]["active"] is False
+    released = wfp_backend.release_lockdown()
+    assert released["ok"] is True and released["released"] is True
+    assert wfp_backend.enable_lockdown(-1)["ok"] is False
+    assert wfp_backend.enable_lockdown(0, ["4"])["ok"] is False
+    assert wfp_backend.enable_lockdown(0, [4, 4])["ok"] is False
+    assert wfp_backend.enable_lockdown(0, list(range(1, 10)))["ok"] is False
+    assert wfp_backend.enable_lockdown(0, [4], "bad\x00name")["ok"] is False
+    assert wfp_backend.enable_lockdown(0, [4], "x" * 64)["ok"] is False

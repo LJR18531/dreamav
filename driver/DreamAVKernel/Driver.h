@@ -142,6 +142,22 @@ VOID DreamAVThreadAuditInitialize(VOID);
 VOID DreamAVThreadAuditShutdown(VOID);
 VOID DreamAVGetThreadAuditStatus(_Out_ PDREAMAV_THREAD_AUDIT_STATUS Status);
 NTSTATUS DreamAVThreadQueuePop(_Out_ PDREAMAV_THREAD_EVENT Event);
+NTSTATUS DreamAVThreadQueuePopV2(_Out_ PDREAMAV_THREAD_EVENT_V2 Event);
+BOOLEAN DreamAVThreadGuardActive(VOID);
+VOID DreamAVThreadGuardNoteReduced(VOID);
+NTSTATUS DreamAVSetThreadGuard(_In_ const DREAMAV_THREAD_GUARD_INPUT *Input);
+VOID DreamAVGetThreadGuardStatus(_Out_ PDREAMAV_THREAD_GUARD_STATUS Status);
+
+/* HandleAudit.c */
+VOID DreamAVHandleAuditInitialize(VOID);
+VOID DreamAVHandleAuditPush(_In_ ULONG TargetType, _In_ ULONG Operation,
+                            _In_ ULONG TargetProcessId,
+                            _In_ ACCESS_MASK OriginalAccess,
+                            _In_ ACCESS_MASK ResultAccess,
+                            _In_ ULONG Flags);
+VOID DreamAVGetHandleAuditStatus(_Out_ PDREAMAV_HANDLE_AUDIT_STATUS Status);
+NTSTATUS DreamAVHandleEventQueuePop(_Out_ PDREAMAV_HANDLE_EVENT Event);
+VOID DreamAVHandleEventQueueClear(VOID);
 
 /* Registry.c */
 NTSTATUS DreamAVRegistryInitialize(VOID);

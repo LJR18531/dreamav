@@ -32,6 +32,8 @@ C_ASSERT(sizeof(DREAMAV_WFP_LEASE_RESPONSE) == 32);
 C_ASSERT(sizeof(DREAMAV_WFP_LEASE_HEADER) == 24);
 C_ASSERT(sizeof(DREAMAV_WFP_LEASE_INFO) == 320);
 C_ASSERT(sizeof(DREAMAV_WFP_FLOW_STATS) == 56);
+C_ASSERT(sizeof(DREAMAV_WFP_LOCKDOWN_CREATE) == 208);
+C_ASSERT(sizeof(DREAMAV_WFP_LOCKDOWN_STATUS) == 256);
 C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
 C_ASSERT((DREAMAV_WFP_MAX_TRACKED_FLOWS & (DREAMAV_WFP_MAX_TRACKED_FLOWS - 1)) == 0);
 
@@ -116,6 +118,15 @@ typedef struct _LEASE_MATCH_SPEC {
     const UINT8 *AppId;
 } LEASE_MATCH_SPEC;
 
+typedef struct _LOCKDOWN_STATE {
+    UINT32 TtlSeconds;
+    UINT32 AllowCount;
+    UINT64 CreatedAt;
+    UINT64 ExpiresAt;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS];
+    WCHAR Name[64];
+} LOCKDOWN_STATE;
+
 static const ALE_LAYER g_Layers[] = {
     ALE(ALE_AUTH_CONNECT_V4, 1, 4, DREAMAV_WFP_OUTBOUND),
     ALE(ALE_AUTH_CONNECT_V6, 2, 6, DREAMAV_WFP_OUTBOUND),
@@ -172,6 +183,15 @@ static LONG g_FlowCount;
 static EX_RUNDOWN_REF g_FlowRundown;
 static volatile LONG64 g_FlowsObserved, g_FlowsTracked, g_FlowsEvicted, g_FlowsFailed;
 static volatile LONG64 g_FlowsDropped;
+static LOCKDOWN_STATE g_Lockdown;
+static KSPIN_LOCK g_LockdownLock;
+static volatile LONG g_LockdownActive;
+static volatile LONG64 g_LockdownBlocked, g_LockdownEvicted, g_LockdownFailed;
+
+static BOOLEAN LockdownIsActive(VOID)
+{
+    return InterlockedCompareExchange(&g_LockdownActive, 0, 0) != 0;
+}
 
 static RULE_TABLE *ReferenceTable(VOID)
 {
@@ -460,7 +480,7 @@ static VOID PushEvent(_Inout_ DREAMAV_WFP_EVENT *event)
     KeReleaseSpinLock(&g_EventLock, irql);
 }
 
-static VOID RecordFlowTupleEvent(UINT32 leaseId, UINT64 processId, UINT8 direction,
+static VOID RecordFlowTupleEvent(UINT32 ruleId, UINT32 ruleFlags, UINT64 processId, UINT8 direction,
                                  UINT8 family, UINT8 protocol,
                                  _In_reads_(16) const UINT8 *localAddress,
                                  _In_reads_(16) const UINT8 *remoteAddress,
@@ -473,11 +493,13 @@ static VOID RecordFlowTupleEvent(UINT32 leaseId, UINT64 processId, UINT8 directi
     UINT32 copied = appIdBytes;
     RtlZeroMemory(&event, sizeof(event));
     event.Size = sizeof(event);
-    event.RuleId = leaseId;
-    event.RuleFlags = DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE;
+    event.RuleId = ruleId;
+    event.RuleFlags = ruleFlags;
     event.Flags = extraFlags |
                   (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
-                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u) |
+                  ((ruleFlags & DREAMAV_WFP_RULE_FLAG_LOCKDOWN) ?
+                       DREAMAV_WFP_EVENT_FLAG_LOCKDOWN : 0u);
     event.Direction = direction;
     event.Action = DREAMAV_WFP_BLOCK;
     event.Family = family;
@@ -511,7 +533,9 @@ static VOID RecordBlockEvent(UINT32 ruleId, UINT32 ruleFlags, UINT8 action,
     event.RuleId = ruleId;
     event.RuleFlags = ruleFlags;
     event.Flags = (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
-                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u) |
+                  ((ruleFlags & DREAMAV_WFP_RULE_FLAG_LOCKDOWN) ?
+                       DREAMAV_WFP_EVENT_FLAG_LOCKDOWN : 0u);
     event.Direction = layer->Direction;
     event.Action = action;
     event.Family = layer->Family;
@@ -721,7 +745,9 @@ static VOID EvictFlowsForLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request, UIN
             NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
             if (NT_SUCCESS(status)) {
                 InterlockedIncrement64(&g_FlowsEvicted);
-                RecordFlowTupleEvent(leaseId, flow->ProcessId, flow->Direction,
+                RecordFlowTupleEvent(leaseId,
+                                     DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE,
+                                     flow->ProcessId, flow->Direction,
                                      flow->Family, flow->Protocol,
                                      flow->LocalAddress, flow->RemoteAddress,
                                      flow->LocalPort, flow->RemotePort,
@@ -736,6 +762,217 @@ static VOID EvictFlowsForLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request, UIN
         ReleaseFlow(flow);
     }
     ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static VOID LockdownDeactivateLocked(VOID)
+{
+    InterlockedExchange(&g_LockdownActive, 0);
+    RtlZeroMemory(&g_Lockdown, sizeof(g_Lockdown));
+}
+
+static VOID LockdownQueryDecision(UINT64 pid, UINT64 now,
+                                  _Out_ BOOLEAN *active, _Out_ BOOLEAN *allowed)
+{
+    KIRQL irql;
+    UINT32 i;
+
+    *active = FALSE;
+    *allowed = TRUE;
+    if (!LockdownIsActive()) return;
+    KeAcquireSpinLock(&g_LockdownLock, &irql);
+    if (LockdownIsActive() && g_Lockdown.ExpiresAt != 0 && now >= g_Lockdown.ExpiresAt) {
+        LockdownDeactivateLocked();
+    }
+    if (LockdownIsActive()) {
+        *active = TRUE;
+        *allowed = FALSE;
+        for (i = 0; i < g_Lockdown.AllowCount; ++i) {
+            if (g_Lockdown.AllowProcessIds[i] == pid) {
+                *allowed = TRUE;
+                break;
+            }
+        }
+    }
+    KeReleaseSpinLock(&g_LockdownLock, irql);
+}
+
+static VOID EvictFlowsForLockdown(VOID)
+{
+    UINT64 allow[DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS];
+    UINT32 allowCount = 0, i, j, count = 0;
+    FLOW_CONTEXT **batch;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+    LARGE_INTEGER now;
+
+    if (!LockdownIsActive()) return;
+    if (InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    KeAcquireSpinLock(&g_LockdownLock, &irql);
+    if (!LockdownIsActive()) {
+        KeReleaseSpinLock(&g_LockdownLock, irql);
+        return;
+    }
+    allowCount = g_Lockdown.AllowCount;
+    for (i = 0; i < allowCount; ++i) allow[i] = g_Lockdown.AllowProcessIds[i];
+    KeReleaseSpinLock(&g_LockdownLock, irql);
+    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
+    if (batch == NULL) return;
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        BOOLEAN allowed = FALSE;
+        if (flow->Deleted || flow->Loopback) continue;
+        for (j = 0; j < allowCount; ++j) {
+            if (flow->ProcessId == allow[j]) {
+                allowed = TRUE;
+                break;
+            }
+        }
+        if (allowed) continue;
+        if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
+        InterlockedIncrement(&flow->Refs);
+        batch[count++] = flow;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    KeQuerySystemTime(&now);
+    for (i = 0; i < count; ++i) {
+        FLOW_CONTEXT *flow = batch[i];
+        if (!LockdownIsActive()) {
+            ReleaseFlow(flow);
+            continue;
+        }
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+            NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
+            if (NT_SUCCESS(status)) {
+                InterlockedIncrement64(&g_FlowsEvicted);
+                InterlockedIncrement64(&g_LockdownEvicted);
+                RecordFlowTupleEvent(DREAMAV_WFP_LOCKDOWN_ID,
+                                     DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LOCKDOWN,
+                                     flow->ProcessId, flow->Direction, flow->Family,
+                                     flow->Protocol, flow->LocalAddress, flow->RemoteAddress,
+                                     flow->LocalPort, flow->RemotePort, flow->AppId,
+                                     flow->AppIdBytes, flow->Loopback != 0, flow->Mapped != 0,
+                                     DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED,
+                                     (UINT64)now.QuadPart);
+            } else {
+                InterlockedIncrement64(&g_FlowsFailed);
+                InterlockedIncrement64(&g_LockdownFailed);
+            }
+        }
+        ReleaseFlow(flow);
+    }
+    ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static VOID LockdownRemovePid(UINT64 pid)
+{
+    KIRQL irql;
+    UINT32 i, j;
+
+    KeAcquireSpinLock(&g_LockdownLock, &irql);
+    if (LockdownIsActive()) {
+        for (i = 0; i < g_Lockdown.AllowCount; ++i) {
+            if (g_Lockdown.AllowProcessIds[i] == pid) {
+                for (j = i + 1; j < g_Lockdown.AllowCount; ++j) {
+                    g_Lockdown.AllowProcessIds[j - 1] = g_Lockdown.AllowProcessIds[j];
+                }
+                g_Lockdown.AllowCount -= 1;
+                g_Lockdown.AllowProcessIds[g_Lockdown.AllowCount] = 0;
+                break;
+            }
+        }
+    }
+    KeReleaseSpinLock(&g_LockdownLock, irql);
+}
+
+static NTSTATUS CreateLockdown(_In_ const DREAMAV_WFP_LOCKDOWN_CREATE *request)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    UINT32 i, j;
+
+    if (request->Size != sizeof(*request) ||
+        request->TtlSeconds > DREAMAV_WFP_LEASE_TTL_MAX ||
+        request->AllowCount > DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS ||
+        !ValidNameText(request->Name) ||
+        !AllZero((const UCHAR *)(request->AllowProcessIds + request->AllowCount),
+                 (DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS - request->AllowCount) * sizeof(UINT64))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < request->AllowCount; ++i) {
+        if (request->AllowProcessIds[i] == 0 ||
+            request->AllowProcessIds[i] > 0xffffffffULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        for (j = 0; j < i; ++j) {
+            if (request->AllowProcessIds[j] == request->AllowProcessIds[i]) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+    }
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_LockdownLock, &irql);
+    RtlZeroMemory(&g_Lockdown, sizeof(g_Lockdown));
+    g_Lockdown.TtlSeconds = request->TtlSeconds;
+    g_Lockdown.AllowCount = request->AllowCount;
+    g_Lockdown.CreatedAt = (UINT64)now.QuadPart;
+    g_Lockdown.ExpiresAt = request->TtlSeconds ?
+        (UINT64)now.QuadPart + (UINT64)request->TtlSeconds * 10000000ULL : 0;
+    for (i = 0; i < request->AllowCount; ++i) {
+        g_Lockdown.AllowProcessIds[i] = request->AllowProcessIds[i];
+    }
+    RtlCopyMemory(g_Lockdown.Name, request->Name, sizeof(g_Lockdown.Name));
+    InterlockedExchange64(&g_LockdownBlocked, 0);
+    InterlockedExchange64(&g_LockdownEvicted, 0);
+    InterlockedExchange64(&g_LockdownFailed, 0);
+    InterlockedExchange(&g_LockdownActive, 1);
+    KeReleaseSpinLock(&g_LockdownLock, irql);
+    EvictFlowsForLockdown();
+    return STATUS_SUCCESS;
+}
+
+static VOID ClearLockdown(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_LockdownLock, &irql);
+    LockdownDeactivateLocked();
+    KeReleaseSpinLock(&g_LockdownLock, irql);
+}
+
+static NTSTATUS QueryLockdownToBuffer(_Out_writes_bytes_(capacity) VOID *buffer,
+                                      UINT32 capacity, ULONG_PTR *written)
+{
+    DREAMAV_WFP_LOCKDOWN_STATUS *status = buffer;
+    KIRQL irql;
+    LARGE_INTEGER now;
+
+    *written = 0;
+    if (capacity < sizeof(*status)) return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(status, sizeof(*status));
+    status->Size = sizeof(*status);
+    status->Version = DREAMAV_WFP_ABI_VERSION;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_LockdownLock, &irql);
+    if (LockdownIsActive() && g_Lockdown.ExpiresAt != 0 &&
+        (UINT64)now.QuadPart >= g_Lockdown.ExpiresAt) {
+        LockdownDeactivateLocked();
+    }
+    if (LockdownIsActive()) {
+        status->Active = 1;
+        status->AllowCount = g_Lockdown.AllowCount;
+        status->CreatedAt = g_Lockdown.CreatedAt;
+        status->ExpiresAt = g_Lockdown.ExpiresAt;
+        RtlCopyMemory(status->AllowProcessIds, g_Lockdown.AllowProcessIds,
+                      sizeof(status->AllowProcessIds));
+        RtlCopyMemory(status->Name, g_Lockdown.Name, sizeof(status->Name));
+    }
+    status->Blocked = ReadNoFence64(&g_LockdownBlocked);
+    status->Evicted = ReadNoFence64(&g_LockdownEvicted);
+    status->Failed = ReadNoFence64(&g_LockdownFailed);
+    KeReleaseSpinLock(&g_LockdownLock, irql);
+    *written = sizeof(*status);
+    return STATUS_SUCCESS;
 }
 
 static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 protocol,
@@ -1027,8 +1264,8 @@ static VOID LeaseProcessNotify(_In_ HANDLE ParentId, _In_ HANDLE ProcessId, _In_
     UNREFERENCED_PARAMETER(ParentId);
     if (Create || ProcessId == NULL) return;
     if (!ExAcquireRundownProtection(&g_LeaseRundown)) return;
+    pid = (UINT64)(ULONG_PTR)ProcessId;
     if (g_Leases != NULL) {
-        pid = (UINT64)(ULONG_PTR)ProcessId;
         KeAcquireSpinLock(&g_LeaseLock, &irql);
         for (i = 0; i < DREAMAV_WFP_MAX_LEASES; ++i) {
             if (g_Leases[i].Active && g_Leases[i].ProcessId == pid) {
@@ -1037,6 +1274,7 @@ static VOID LeaseProcessNotify(_In_ HANDLE ParentId, _In_ HANDLE ProcessId, _In_
         }
         KeReleaseSpinLock(&g_LeaseLock, irql);
     }
+    LockdownRemovePid(pid);
     ExReleaseRundownProtection(&g_LeaseRundown);
 }
 
@@ -1078,15 +1316,33 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
         if (protocol->type == FWP_UINT8) {
             LARGE_INTEGER now;
             UINT32 leaseId = 0;
+            UINT64 nowPart;
+            BOOLEAN lockdownActive = FALSE;
+            BOOLEAN lockdownAllowed = TRUE;
             KeQuerySystemTime(&now);
-            /* Ephemeral containment leases outrank the entire static table. */
-            if (MatchLease(layer, values, meta, (UINT64)now.QuadPart, &leaseId)) {
+            nowPart = (UINT64)now.QuadPart;
+            if (!loopback) {
+                const UINT64 pid = (meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ?
+                                   meta->processId : 0;
+                LockdownQueryDecision(pid, nowPart, &lockdownActive, &lockdownAllowed);
+            }
+            /* Emergency network lockdown outranks leases and the static table. */
+            if (lockdownActive && !lockdownAllowed) {
+                InterlockedIncrement64(&g_Matched);
+                InterlockedIncrement64(&g_LockdownBlocked);
+                out->actionType = FWP_ACTION_BLOCK;
+                out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                RecordBlockEvent(DREAMAV_WFP_LOCKDOWN_ID,
+                                 DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LOCKDOWN,
+                                 DREAMAV_WFP_BLOCK, layer, values, meta,
+                                 protocol->uint8, loopback, mapped, nowPart);
+            } else if (MatchLease(layer, values, meta, nowPart, &leaseId)) {
                 InterlockedIncrement64(&g_Matched);
                 out->actionType = FWP_ACTION_BLOCK;
                 out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
                 RecordBlockEvent(leaseId, DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE,
                                  DREAMAV_WFP_BLOCK, layer, values, meta,
-                                 protocol->uint8, loopback, mapped, (UINT64)now.QuadPart);
+                                 protocol->uint8, loopback, mapped, nowPart);
             } else {
                 table = ReferenceTable();
                 if (table != NULL) {
@@ -1185,6 +1441,9 @@ static VOID NTAPI FlowClassify(const FWPS_INCOMING_VALUES0 *fixed,
             UINT16 remotePort = 0;
             LARGE_INTEGER now;
             UINT32 leaseId = 0;
+            UINT64 nowPart;
+            BOOLEAN lockdownActive = FALSE;
+            BOOLEAN lockdownAllowed = TRUE;
             if (app->type == FWP_BYTE_BLOB_TYPE && app->byteBlob != NULL &&
                 app->byteBlob->data != NULL) {
                 appData = app->byteBlob->data;
@@ -1201,18 +1460,38 @@ static VOID NTAPI FlowClassify(const FWPS_INCOMING_VALUES0 *fixed,
                 remotePort = values[layer->RemotePort].value.uint16;
             }
             KeQuerySystemTime(&now);
-            if (MatchLeaseData(pid, appData, appBytes, direction, (UINT64)now.QuadPart,
-                               &leaseId)) {
+            nowPart = (UINT64)now.QuadPart;
+            if (!loopback) {
+                LockdownQueryDecision(pid, nowPart, &lockdownActive, &lockdownAllowed);
+            }
+            if (lockdownActive && !lockdownAllowed) {
                 NTSTATUS abortStatus = FwpsFlowAbort0(flowId);
                 InterlockedIncrement64(&g_Matched);
                 if (NT_SUCCESS(abortStatus)) {
                     InterlockedIncrement64(&g_FlowsEvicted);
-                    RecordFlowTupleEvent(leaseId, pid, direction, layer->Family,
+                    InterlockedIncrement64(&g_LockdownEvicted);
+                    RecordFlowTupleEvent(DREAMAV_WFP_LOCKDOWN_ID,
+                                         DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LOCKDOWN,
+                                         pid, direction, layer->Family, protocol->uint8,
+                                         localAddress, remoteAddress, localPort, remotePort,
+                                         appData, appBytes, loopback, mapped,
+                                         DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED, nowPart);
+                } else {
+                    InterlockedIncrement64(&g_FlowsFailed);
+                    InterlockedIncrement64(&g_LockdownFailed);
+                }
+            } else if (MatchLeaseData(pid, appData, appBytes, direction, nowPart, &leaseId)) {
+                NTSTATUS abortStatus = FwpsFlowAbort0(flowId);
+                InterlockedIncrement64(&g_Matched);
+                if (NT_SUCCESS(abortStatus)) {
+                    InterlockedIncrement64(&g_FlowsEvicted);
+                    RecordFlowTupleEvent(leaseId,
+                                         DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE,
+                                         pid, direction, layer->Family,
                                          protocol->uint8, localAddress, remoteAddress,
                                          localPort, remotePort, appData, appBytes,
                                          loopback, mapped,
-                                         DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED,
-                                         (UINT64)now.QuadPart);
+                                         DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED, nowPart);
                 } else {
                     InterlockedIncrement64(&g_FlowsFailed);
                 }
@@ -1554,6 +1833,31 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         } else {
             status = QueryFlowStats(irp->AssociatedIrp.SystemBuffer, out, &bytes);
         }
+    } else if (code == DREAMAV_WFP_GET_LOCKDOWN) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryLockdownToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
+    } else if (code == DREAMAV_WFP_SET_LOCKDOWN) {
+        const DREAMAV_WFP_LOCKDOWN_CREATE *create = (const DREAMAV_WFP_LOCKDOWN_CREATE *)request;
+        if (in != sizeof(*create) || create->Size != sizeof(*create)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_LOCKDOWN_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = CreateLockdown(create);
+            if (NT_SUCCESS(status)) {
+                status = QueryLockdownToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+            }
+        }
+    } else if (code == DREAMAV_WFP_CLEAR_LOCKDOWN) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request) || out != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            ClearLockdown();
+            status = STATUS_SUCCESS;
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -1576,7 +1880,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->MaxRules = DREAMAV_WFP_MAX_RULES;
         version->EngineStatus = EngineStatus();
         version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS | DREAMAV_WFP_CAP_LEASES |
-                         DREAMAV_WFP_CAP_FLOW_EVICT |
+                         DREAMAV_WFP_CAP_FLOW_EVICT | DREAMAV_WFP_CAP_LOCKDOWN |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -1706,6 +2010,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     KeInitializeSpinLock(&g_EventLock);
     KeInitializeSpinLock(&g_LeaseLock);
     KeInitializeSpinLock(&g_FlowLock);
+    KeInitializeSpinLock(&g_LockdownLock);
+    RtlZeroMemory(&g_Lockdown, sizeof(g_Lockdown));
+    InterlockedExchange(&g_LockdownActive, 0);
     InitializeListHead(&g_FlowList);
     ExInitializeRundownProtection(&g_LeaseRundown);
     ExInitializeRundownProtection(&g_FlowRundown);

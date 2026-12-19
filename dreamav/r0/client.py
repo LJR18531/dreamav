@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D13  # 0.13.19
+DRIVER_VERSION = 0x00000E00  # 0.14.0
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -29,6 +29,7 @@ MAX_PROTECTED_PROCESSES = 64
 MAX_EVENTS = 256
 MAX_IMAGE_EVENTS = 64
 MAX_THREAD_EVENTS = 64
+MAX_HANDLE_EVENTS = 64
 MAX_DRIVER_RULES = 64
 DRIVER_NAME_CHARS = 64
 # 0.13.14 起驱动哈希表为无固定上限的分页池链表（0x81D begin / 0x81E add /
@@ -63,6 +64,17 @@ EVENT_THREAD = 3
 EVENT_PROCESS_EXIT = 4
 ACTION_OBSERVED = 1
 ACTION_BLOCKED = 2
+HANDLE_TARGET_PROCESS = 1
+HANDLE_TARGET_THREAD = 2
+HANDLE_OP_CREATE = 1
+HANDLE_OP_DUPLICATE = 2
+HANDLE_FLAG_SELF_PROTECTED = 0x00000001
+HANDLE_FLAG_PROTECTED_LIST = 0x00000002
+HANDLE_FLAG_REMOTE_THREAD_GUARD = 0x00000004
+THREAD_FLAG_REMOTE_CREATE = 0x00000001
+THREAD_FLAG_SYSTEM_CREATOR = 0x00000002
+THREAD_GUARD_DISABLED = 0
+THREAD_GUARD_BLOCK_REMOTE = 1
 
 FILE_DEVICE_UNKNOWN = 0x22
 METHOD_BUFFERED = 0
@@ -117,6 +129,12 @@ IOCTL_SET_KERNEL_SELF_PROTECTION = _ctl_code(0x821, FILE_WRITE_DATA)
 IOCTL_REMOVE_PROTECTED_PROCESS = _ctl_code(0x822, FILE_WRITE_DATA)
 IOCTL_SET_PROCESS_PPL = _ctl_code(0x823)
 IOCTL_GET_PROCESS_PPL = _ctl_code(0x824, FILE_READ_DATA)
+IOCTL_GET_HANDLE_AUDIT_STATUS = _ctl_code(0x825, FILE_READ_DATA)
+IOCTL_GET_HANDLE_EVENT = _ctl_code(0x826)
+IOCTL_CLEAR_HANDLE_EVENTS = _ctl_code(0x827, FILE_WRITE_DATA)
+IOCTL_SET_THREAD_GUARD = _ctl_code(0x828, FILE_WRITE_DATA)
+IOCTL_GET_THREAD_GUARD = _ctl_code(0x829, FILE_READ_DATA)
+IOCTL_GET_THREAD_EVENT_V2 = _ctl_code(0x82A)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 PROCESS_PPL_FLAG_CONFIRMED = 0x00000001
@@ -288,6 +306,62 @@ class _ThreadEvent(ctypes.Structure):
         ("thread_id", wintypes.ULONG),
         ("created", wintypes.ULONG),
         ("reserved", wintypes.ULONG),
+    ]
+
+
+class _ThreadEventV2(ctypes.Structure):
+    _fields_ = [
+        ("time", ctypes.c_longlong),
+        ("process_id", wintypes.ULONG),
+        ("thread_id", wintypes.ULONG),
+        ("creator_process_id", wintypes.ULONG),
+        ("creator_thread_id", wintypes.ULONG),
+        ("created", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("reserved", wintypes.ULONG * 2),
+    ]
+
+
+class _HandleAuditStatus(ctypes.Structure):
+    _fields_ = [
+        ("callback_registered", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+        ("queued_events", wintypes.ULONG),
+        ("dropped_events", wintypes.ULONG),
+        ("max_events", wintypes.ULONG),
+        ("total_reduced", wintypes.ULONG),
+        ("reserved", wintypes.ULONG * 2),
+    ]
+
+
+class _HandleEvent(ctypes.Structure):
+    _fields_ = [
+        ("time", ctypes.c_longlong),
+        ("caller_process_id", wintypes.ULONG),
+        ("target_process_id", wintypes.ULONG),
+        ("target_type", wintypes.ULONG),
+        ("operation", wintypes.ULONG),
+        ("original_access", wintypes.ULONG),
+        ("result_access", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _ThreadGuardInput(ctypes.Structure):
+    _fields_ = [
+        ("enabled", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+    ]
+
+
+class _ThreadGuardStatus(ctypes.Structure):
+    _fields_ = [
+        ("enabled", wintypes.ULONG),
+        ("remote_threads_observed", wintypes.ULONG),
+        ("cross_process_handle_reduced", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+        ("reserved", wintypes.ULONG * 4),
     ]
 
 
@@ -742,6 +816,7 @@ class R0Client:
         self.device = device
         self.read_only = bool(read_only)
         self._handle: int | None = None
+        self._thread_v2: bool | None = None
 
     @property
     def connected(self) -> bool:
@@ -792,6 +867,7 @@ class R0Client:
             err = ctypes.get_last_error()
             if err == ERROR_NO_MORE_ITEMS and code in (
                 IOCTL_GET_EVENT, IOCTL_GET_IMAGE_EVENT, IOCTL_GET_THREAD_EVENT,
+                IOCTL_GET_THREAD_EVENT_V2, IOCTL_GET_HANDLE_EVENT,
             ):
                 return b""
             raise R0Error(f"DeviceIoControl 0x{code:08X} 失败: {ctypes.FormatError(err)}", err)
@@ -821,6 +897,10 @@ class R0Client:
             # 0.13.19: anchor self-protection also shields DreamAV service and
             # software registry keys from non-anchor writers.
             "registry_shield": bool(value.driver_version >= 0x00000D13),
+            # 0.14.0: handle-strip audit ring and opt-in remote-thread guard.
+            "thread_event_v2": bool(value.driver_version >= 0x00000E00),
+            "handle_audit": bool(value.driver_version >= 0x00000E00),
+            "remote_thread_guard": bool(value.driver_version >= 0x00000E00),
             "self_protection_ioctl": bool(value.driver_version >= 0x00000D0A),
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
@@ -928,22 +1008,177 @@ class R0Client:
         }
 
     def drain_thread_events(self, limit: int = MAX_THREAD_EVENTS) -> list[dict[str, Any]]:
+        """Pop thread create/exit audit events.
+
+        Drivers >= 0.14.0 use the V2 event carrying creator PID/TID and remote
+        create flags. Older drivers fall back to the 24-byte event; its reserved
+        field is interpreted as flags because 0.14.0 also fills it for legacy
+        readers.
+        """
         self._require_write("读取并移除线程审计事件")
         items: list[dict[str, Any]] = []
-        for _ in range(max(0, min(int(limit), MAX_THREAD_EVENTS))):
-            raw = self._ioctl(IOCTL_GET_THREAD_EVENT,
-                              output_size=ctypes.sizeof(_ThreadEvent))
+        count = max(0, min(int(limit), MAX_THREAD_EVENTS))
+        while len(items) < count:
+            raw: bytes | None = None
+            use_v2 = self._thread_v2 is not False
+            if use_v2:
+                try:
+                    raw = self._ioctl(
+                        IOCTL_GET_THREAD_EVENT_V2,
+                        output_size=ctypes.sizeof(_ThreadEventV2),
+                    )
+                    if raw and len(raw) < ctypes.sizeof(_ThreadEventV2):
+                        raise R0Error("内核线程事件 V2 返回长度无效")
+                    self._thread_v2 = True
+                except R0Error as exc:
+                    if self._thread_v2 is None and exc.winerror in (1, 87, 50):
+                        self._thread_v2 = False
+                        use_v2 = False
+                        raw = None
+                    else:
+                        raise
+            if not use_v2 or self._thread_v2 is False:
+                raw = self._ioctl(
+                    IOCTL_GET_THREAD_EVENT,
+                    output_size=ctypes.sizeof(_ThreadEvent),
+                )
             if not raw:
                 break
-            value = _ThreadEvent.from_buffer_copy(raw)
+            if self._thread_v2:
+                value = _ThreadEventV2.from_buffer_copy(raw)
+                flags = int(value.flags)
+                item = {
+                    "process_id": int(value.process_id),
+                    "thread_id": int(value.thread_id),
+                    "creator_process_id": int(value.creator_process_id),
+                    "creator_thread_id": int(value.creator_thread_id),
+                    "event": "created" if value.created else "exited",
+                    "flags": flags,
+                    "remote_create": bool(flags & THREAD_FLAG_REMOTE_CREATE),
+                    "system_creator": bool(flags & THREAD_FLAG_SYSTEM_CREATOR),
+                    "time": int(value.time),
+                    "time_iso": _filetime_iso(int(value.time)),
+                    "event_version": 2,
+                }
+            else:
+                value = _ThreadEvent.from_buffer_copy(raw)
+                flags = int(value.reserved)
+                item = {
+                    "process_id": int(value.process_id),
+                    "thread_id": int(value.thread_id),
+                    "creator_process_id": 0,
+                    "creator_thread_id": 0,
+                    "event": "created" if value.created else "exited",
+                    "flags": flags,
+                    "remote_create": bool(flags & THREAD_FLAG_REMOTE_CREATE),
+                    "system_creator": bool(flags & THREAD_FLAG_SYSTEM_CREATOR),
+                    "time": int(value.time),
+                    "time_iso": _filetime_iso(int(value.time)),
+                    "event_version": 1,
+                }
+            items.append(item)
+        return items
+
+    def handle_audit_status(self) -> dict[str, Any]:
+        """Read the bounded handle-strip audit ring status."""
+        raw = self._ioctl(
+            IOCTL_GET_HANDLE_AUDIT_STATUS,
+            output_size=ctypes.sizeof(_HandleAuditStatus),
+        )
+        if len(raw) < ctypes.sizeof(_HandleAuditStatus):
+            raise R0Error("内核句柄审计状态返回长度无效")
+        value = _HandleAuditStatus.from_buffer_copy(raw)
+        return {
+            "callback_registered": bool(value.callback_registered),
+            "callback_status": int(value.callback_status),
+            "queued_events": int(value.queued_events),
+            "dropped_events": int(value.dropped_events),
+            "max_events": int(value.max_events),
+            "total_reduced": int(value.total_reduced),
+        }
+
+    def drain_handle_events(self, limit: int = MAX_HANDLE_EVENTS) -> list[dict[str, Any]]:
+        """Pop handle open/duplicate records whose access mask was reduced."""
+        self._require_write("读取并移除句柄防护审计事件")
+        items: list[dict[str, Any]] = []
+        count = max(0, min(int(limit), MAX_HANDLE_EVENTS))
+        for _ in range(count):
+            raw = self._ioctl(
+                IOCTL_GET_HANDLE_EVENT,
+                output_size=ctypes.sizeof(_HandleEvent),
+            )
+            if not raw:
+                break
+            value = _HandleEvent.from_buffer_copy(raw)
+            flags = int(value.flags)
+            original_access = int(value.original_access)
+            result_access = int(value.result_access)
             items.append({
-                "process_id": int(value.process_id),
-                "thread_id": int(value.thread_id),
-                "event": "created" if value.created else "exited",
                 "time": int(value.time),
                 "time_iso": _filetime_iso(int(value.time)),
+                "caller_process_id": int(value.caller_process_id),
+                "target_process_id": int(value.target_process_id),
+                "target_type": {
+                    HANDLE_TARGET_PROCESS: "process",
+                    HANDLE_TARGET_THREAD: "thread",
+                }.get(int(value.target_type), f"unknown_{int(value.target_type)}"),
+                "operation": {
+                    HANDLE_OP_CREATE: "create",
+                    HANDLE_OP_DUPLICATE: "duplicate",
+                }.get(int(value.operation), f"unknown_{int(value.operation)}"),
+                "original_access": original_access,
+                "original_access_hex": f"0x{original_access:08X}",
+                "result_access": result_access,
+                "result_access_hex": f"0x{result_access:08X}",
+                "flags": flags,
+                "self_protected": bool(flags & HANDLE_FLAG_SELF_PROTECTED),
+                "protected_list": bool(flags & HANDLE_FLAG_PROTECTED_LIST),
+                "remote_thread_guard": bool(flags & HANDLE_FLAG_REMOTE_THREAD_GUARD),
             })
         return items
+
+    def clear_handle_events(self) -> None:
+        self._require_write("清空句柄防护审计事件")
+        self._ioctl(IOCTL_CLEAR_HANDLE_EVENTS, _ModeInput(0), 0)
+
+    def thread_guard_status(self) -> dict[str, Any]:
+        """Read the opt-in cross-process remote-thread guard state."""
+        raw = self._ioctl(
+            IOCTL_GET_THREAD_GUARD,
+            output_size=ctypes.sizeof(_ThreadGuardStatus),
+        )
+        if len(raw) < ctypes.sizeof(_ThreadGuardStatus):
+            raise R0Error("内核远程线程防护状态返回长度无效")
+        value = _ThreadGuardStatus.from_buffer_copy(raw)
+        return {
+            "ok": True,
+            "enabled": bool(value.enabled),
+            "remote_threads_observed": int(value.remote_threads_observed),
+            "cross_process_handle_reduced": int(value.cross_process_handle_reduced),
+            "callback_status": int(value.callback_status),
+        }
+
+    def set_thread_guard(self, enabled: bool = True) -> dict[str, Any]:
+        """Enable/disable per-handle PROCESS_CREATE_THREAD stripping.
+
+        When enabled, any cross-process process handle open/duplicate loses
+        ``PROCESS_CREATE_THREAD`` (0x0002), preventing NtCreateThreadEx-style
+        remote thread creation through newly acquired handles. Already open
+        handles are not revoked. Disabled by default; requires driver 0.14.0+.
+        """
+        self._require_write("设置远程线程防护策略")
+        request = _ThreadGuardInput(
+            THREAD_GUARD_BLOCK_REMOTE if enabled else THREAD_GUARD_DISABLED, 0)
+        self._ioctl(IOCTL_SET_THREAD_GUARD, request, 0)
+        result = self.thread_guard_status()
+        if result["enabled"] != bool(enabled):
+            result["ok"] = False
+            result["error"] = (
+                "远程线程防护状态校验失败: "
+                f"enabled={result['enabled']} expected={bool(enabled)}")
+        else:
+            result["error"] = ""
+        return result
 
     def memory_status(self) -> dict[str, Any]:
         """Read the kernel scanner counters; safe on a read-only handle."""

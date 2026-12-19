@@ -30,13 +30,16 @@ from typing import Any
 from ..ipc import protocol as p
 from .wesp_runtime import wesp_os_warning
 
-CATALOG_VERSION = 4
+CATALOG_VERSION = 5
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
 _KERNEL_MAX_FINDINGS = 16
 _KERNEL_MAX_THREAD_EVENTS = 64
+_KERNEL_MAX_HANDLE_EVENTS = 64
 _KERNEL_MAX_EVENT_BATCH = 256
+_WFP_LOCKDOWN_MAX_TTL = 86400
+_WFP_LOCKDOWN_MAX_PIDS = 8
 _WFP_PARTNER_ID_START = 0x4E440000
 _WFP_PARTNER_ID_LIMIT = 0x4E441000
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
@@ -107,6 +110,29 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
                 "params": {"limit": f"可选 int 1..{_KERNEL_MAX_THREAD_EVENTS}，默认 {_KERNEL_MAX_THREAD_EVENTS}"},
                 "description": "读取并移除内核线程审计事件（消耗队列）",
             },
+            "handle_audit_status": {
+                "permission": "driver.read", "params": {},
+                "description": "句柄权限剥离审计环状态：回调、队列、丢弃与累计缩减计数",
+            },
+            "drain_handle_events": {
+                "permission": "events.read",
+                "params": {"limit": f"可选 int 1..{_KERNEL_MAX_HANDLE_EVENTS}，默认 {_KERNEL_MAX_HANDLE_EVENTS}"},
+                "description": "读取并移除句柄权限剥离审计事件（含调用方/目标 PID、访问掩码与标志；消耗队列）",
+            },
+            "clear_handle_events": {
+                "permission": "driver.write",
+                "params": {"confirm": "必填 true"},
+                "description": "清空内核句柄权限剥离审计环；会丢弃尚未读取的审计事件",
+            },
+            "thread_guard_status": {
+                "permission": "driver.read", "params": {},
+                "description": "远程线程防护状态与远程线程/句柄缩减计数",
+            },
+            "set_thread_guard": {
+                "permission": "driver.write",
+                "params": {"enabled": "必填 bool"},
+                "description": "启停远程线程防护：跨进程句柄移除 PROCESS_CREATE_THREAD（已打开句柄不追溯）",
+            },
         },
     },
     "filter": {
@@ -148,6 +174,23 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
             "rules": {
                 "permission": "driver.read", "params": {},
                 "description": "解码当前 WFP 规则表（含网络控制保留规则段）",
+            },
+            "lockdown_status": {
+                "permission": "driver.read", "params": {},
+                "description": "内核应急网络锁定状态（需 DreamAVWfp 1.5.0+）",
+            },
+            "lockdown_enable": {
+                "permission": "driver.write",
+                "params": {
+                    "ttl_seconds": f"可选 int 0..{_WFP_LOCKDOWN_MAX_TTL}，0=直到显式释放",
+                    "allow_process_ids": f"可选 PID 列表（最多 {_WFP_LOCKDOWN_MAX_PIDS} 个，进程退出内核自动移除）",
+                    "name": "可选标签，最多 63 字符",
+                },
+                "description": "启用内核应急网络锁定：阻断除回环与白名单 PID 外的全部流量，并追断未放行的既有 TCP 流",
+            },
+            "lockdown_release": {
+                "permission": "driver.write", "params": {"confirm": "必填 true"},
+                "description": "解除内核应急网络锁定（幂等；保留累计阻断/追断计数）",
             },
         },
     },
@@ -569,6 +612,35 @@ def _wfp_rule_spec(rule: Any, *, label: str = "rule") -> dict[str, Any]:
     return spec
 
 
+def _wfp_lockdown_spec(params: dict[str, Any]) -> tuple[int, list[int], str]:
+    ttl = _optional_int(params.get("ttl_seconds", 0), "ttl_seconds",
+                        0, _WFP_LOCKDOWN_MAX_TTL)
+    raw_pids = params.get("allow_process_ids", [])
+    if raw_pids is None:
+        raw_pids = []
+    if not isinstance(raw_pids, list):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "allow_process_ids must be a list")
+    if len(raw_pids) > _WFP_LOCKDOWN_MAX_PIDS:
+        raise p.ProtocolError(
+            p.ERR_INVALID_PARAMS,
+            f"allow_process_ids supports at most {_WFP_LOCKDOWN_MAX_PIDS} process ids")
+    pids: list[int] = []
+    for value in raw_pids:
+        pid = _require_pid(value)
+        if pid in pids:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  "allow_process_ids must not contain duplicates")
+        pids.append(pid)
+    raw_name = params.get("name", "")
+    if not isinstance(raw_name, str):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "name must be a string")
+    name = raw_name.strip()
+    if len(name) > 63 or "\x00" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "name must be at most 63 characters without control characters")
+    return ttl, pids, name
+
+
 def _pack_partner_wfp_rule(rule_id: int, spec: dict[str, Any]) -> bytes:
     from ..network import wfp_client as wfp
     if not _WFP_PARTNER_ID_START <= rule_id < _WFP_PARTNER_ID_LIMIT:
@@ -988,6 +1060,20 @@ class DriverGateway:
             limit = _optional_int(params.get("limit", _KERNEL_MAX_THREAD_EVENTS),
                                   "limit", 1, _KERNEL_MAX_THREAD_EVENTS)
             return self._backend_result("kernel_thread_events", limit)
+        if action == "handle_audit_status":
+            return self._backend_result("kernel_handle_audit_status")
+        if action == "drain_handle_events":
+            limit = _optional_int(params.get("limit", _KERNEL_MAX_HANDLE_EVENTS),
+                                  "limit", 1, _KERNEL_MAX_HANDLE_EVENTS)
+            return self._backend_result("kernel_handle_events", limit)
+        if action == "clear_handle_events":
+            _require_confirm(params)
+            return self._backend_result("kernel_clear_handle_events")
+        if action == "thread_guard_status":
+            return self._backend_result("kernel_thread_guard_status")
+        if action == "set_thread_guard":
+            enabled = _require_bool(params.get("enabled"), "enabled")
+            return self._backend_result("kernel_set_thread_guard", enabled)
         if action in ("drain_events", "drain_image_events"):
             limit = _optional_int(params.get("limit", 64), "limit", 1,
                                   _KERNEL_MAX_EVENT_BATCH)
@@ -1229,6 +1315,13 @@ class MockDriverGateway(DriverGateway):
             "no_action_right": 0, "matched": 0, "rule_count": 0,
             "last_set_status": "0x00000000", "matches": [],
         }
+        self.mock_wfp_lockdown: dict[str, Any] = {
+            "size": 256, "active": False, "allow_count": 0, "allow_process_ids": [],
+            "created_filetime": 0, "created_unix": 0.0, "created": "",
+            "expires_filetime": 0, "expires_unix": 0.0, "expires": "",
+            "blocked": 0, "evicted": 0, "failed": 0, "name": "",
+            "ttl_seconds": 0, "remaining_seconds": 0,
+        }
         self.guard_policy: dict[str, Any] = {
             "file_mode": "allow", "registry_mode": "allow",
             "process_mode": "allow", "image": "",
@@ -1254,9 +1347,9 @@ class MockDriverGateway(DriverGateway):
         return {
             "available": True, "backend": "dreamav-wfp", "mock": True,
             "loaded": True, "ready": bool(self.wfp_ready), "abi": 2,
-            "version": "1.2.0", "limit": 4096, "rule_count": len(self.mock_wfp_rules),
+            "version": "1.5.0", "limit": 4096, "rule_count": len(self.mock_wfp_rules),
             "engine_status": "0x00000000" if self.wfp_ready else "0x00000001",
-            "capabilities": {"default_deny": True, "cidr": True},
+            "capabilities": {"default_deny": True, "cidr": True, "lockdown": True},
             "error": "" if self.wfp_ready else "mock WFP engine is not ready",
         }
 
@@ -1272,9 +1365,53 @@ class MockDriverGateway(DriverGateway):
         self._require_mock_wfp()
         if action == "version":
             return {"ok": True, "backend": "dreamav-wfp", "available": True, "mock": True,
-                    "ready": True, "loaded": True, "abi": 2, "version": "1.2.0",
-                    "limit": 4096, "capabilities": {"default_deny": True, "cidr": True},
+                    "ready": True, "loaded": True, "abi": 2, "version": "1.5.0",
+                    "limit": 4096,
+                    "capabilities": {"default_deny": True, "cidr": True, "lockdown": True},
                     "error": ""}
+        if action == "lockdown_status":
+            state = copy.deepcopy(self.mock_wfp_lockdown)
+            now = int(time.time())
+            if state["active"] and state["expires_unix"]:
+                state["remaining_seconds"] = max(0, int(state["expires_unix"]) - now)
+                if state["remaining_seconds"] <= 0:
+                    state.update({"active": False, "allow_count": 0,
+                                  "allow_process_ids": [], "created_filetime": 0,
+                                  "created_unix": 0.0, "created": "",
+                                  "expires_filetime": 0, "expires_unix": 0.0,
+                                  "expires": "", "name": "", "ttl_seconds": 0,
+                                  "remaining_seconds": 0})
+                    self.mock_wfp_lockdown = copy.deepcopy(state)
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "lockdown": state}
+        if action == "lockdown_enable":
+            ttl, pids, name = _wfp_lockdown_spec(params)
+            now = time.time()
+            label = name or "Network-Lockdown"
+            self.mock_wfp_lockdown.update({
+                "active": True, "allow_count": len(pids),
+                "allow_process_ids": list(pids),
+                "created_filetime": int(now * 10_000_000) + 116444736000000000,
+                "created_unix": now, "created": _utc_now(),
+                "expires_filetime": (int((now + ttl) * 10_000_000) + 116444736000000000)
+                if ttl else 0,
+                "expires_unix": float(now + ttl) if ttl else 0.0,
+                "expires": _utc_now() if ttl else "",
+                "blocked": 0, "evicted": 0, "failed": 0,
+                "name": label, "ttl_seconds": ttl, "remaining_seconds": ttl,
+            })
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "lockdown": copy.deepcopy(self.mock_wfp_lockdown)}
+        if action == "lockdown_release":
+            _require_confirm(params)
+            self.mock_wfp_lockdown.update({
+                "active": False, "allow_count": 0, "allow_process_ids": [],
+                "created_filetime": 0, "created_unix": 0.0, "created": "",
+                "expires_filetime": 0, "expires_unix": 0.0, "expires": "",
+                "name": "", "ttl_seconds": 0, "remaining_seconds": 0,
+            })
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "released": True, "lockdown": copy.deepcopy(self.mock_wfp_lockdown)}
         if action == "stats":
             stats = copy.deepcopy(self.mock_wfp_stats)
             stats.update({"ok": True, "backend": "dreamav-wfp", "mock": True,
@@ -1485,6 +1622,10 @@ class RealDriverGateway(DriverGateway):
                     f"rule_id must be in partner range {_WFP_PARTNER_ID_START}.."
                     f"{_WFP_PARTNER_ID_LIMIT - 1}")
             prepared = (spec, explicit_id)
+        elif action == "lockdown_enable":
+            prepared = _wfp_lockdown_spec(params)
+        elif action == "lockdown_release":
+            _require_confirm(params)
         elif action == "rule_delete":
             rid = params.get("rule_id")
             if isinstance(rid, bool) or not isinstance(rid, int) \
@@ -1506,7 +1647,8 @@ class RealDriverGateway(DriverGateway):
             ]
         try:
             from ..network import wfp_client
-            with wfp_client.WfpClient(write=action not in ("version", "stats", "rules")) as client:
+            with wfp_client.WfpClient(
+                    write=action not in ("version", "stats", "rules", "lockdown_status")) as client:
                 version = client.version()
                 if action == "version":
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
@@ -1524,6 +1666,23 @@ class RealDriverGateway(DriverGateway):
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
                             "generation": generation, "count": len(rules),
                             "rules": rules, "error": ""}
+                if action in ("lockdown_status", "lockdown_enable", "lockdown_release"):
+                    if not (version.get("capabilities") or {}).get("lockdown"):
+                        raise _err("wfp", action,
+                                   "DreamAVWfp driver is too old for network lockdown "
+                                   "(requires 1.5.0 or newer)",
+                                   reason="unsupported_driver")
+                    if action == "lockdown_status":
+                        return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                                "lockdown": client.lockdown(), "error": ""}
+                    if action == "lockdown_enable":
+                        ttl, pids, label = prepared
+                        return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                                "lockdown": client.set_lockdown(ttl, pids, label),
+                                "error": ""}
+                    client.clear_lockdown()
+                    return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                            "released": True, "lockdown": client.lockdown(), "error": ""}
                 return self._wfp_write_action(client, action, prepared)
         except p.ProtocolError:
             raise

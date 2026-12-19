@@ -124,6 +124,16 @@ def register(parser: argparse.ArgumentParser) -> None:
     contain.add_argument("--ttl", type=int, default=0, help="Lease TTL seconds (0 = until release/process exit).")
     commands.add_parser("leases", help="List active kernel-managed containment leases.")
     commands.add_parser("flow-stats", help="Show TCP flow tracking and lease flow-eviction statistics.")
+    commands.add_parser("lockdown-status", help="Show kernel emergency network lockdown state.")
+    lockdown = commands.add_parser(
+        "lockdown",
+        help="Emergency network lockdown: block non-loopback traffic except allowlisted PIDs.")
+    lockdown.add_argument("--ttl", type=int, default=0,
+                          help="Lockdown TTL seconds (0 = until release).")
+    lockdown.add_argument("--pid", type=int, action="append", default=[],
+                          help="Allowlisted process PID (repeat up to 8 times).")
+    lockdown.add_argument("--name", default="", help="Lockdown label (max 63 chars).")
+    commands.add_parser("release-lockdown", help="Release kernel emergency network lockdown.")
     release = commands.add_parser("release-lease", help="Release a kernel-managed containment lease.")
     release.add_argument("--id", type=int, required=True)
     renew = commands.add_parser("renew-lease", help="Renew a kernel-managed containment lease.")
@@ -158,6 +168,18 @@ def run(args: argparse.Namespace) -> int:
             return 0 if result.get("ok") else 1
         if command == "flow-stats":
             result = wfp_backend.flow_stats()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "lockdown-status":
+            result = wfp_backend.lockdown_status()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "lockdown":
+            result = wfp_backend.enable_lockdown(args.ttl, args.pid, args.name)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "release-lockdown":
+            result = wfp_backend.release_lockdown()
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
         if command == "release-lease":

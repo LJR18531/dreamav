@@ -98,7 +98,12 @@ class WfpEventTracker:
         policy = bool(event.get("rule_network_policy"))
         lease = bool(event.get("rule_lease") or (int(event.get("rule_flags") or 0) & 0x40))
         flow_evicted = bool(event.get("flow_evicted") or (int(event.get("flags") or 0) & 0x04))
-        if not policy:
+        lockdown = bool(event.get("lockdown") or event.get("rule_lockdown") or
+                        (int(event.get("flags") or 0) & 0x08) or
+                        (int(event.get("rule_flags") or 0) & 0x80))
+        if lockdown:
+            verdict = "info"
+        elif not policy:
             verdict = "high"
         elif direction == "outbound":
             verdict = "suspicious"
@@ -118,7 +123,11 @@ class WfpEventTracker:
         direction_text = _DIRECTION_TEXT.get(direction, direction)
         pid = int(event.get("process_id") or 0)
         rule_id = int(event.get("rule_id") or 0)
-        if lease and flow_evicted:
+        if lockdown and flow_evicted:
+            detail = f"DreamAVWfp 应急网络锁定追断已建立连接{direction_text} {protocol} {local} → {remote}"
+        elif lockdown:
+            detail = f"DreamAVWfp 应急网络锁定阻断{direction_text} {protocol} {local} → {remote}"
+        elif lease and flow_evicted:
             detail = f"DreamAVWfp 隔离租约追断已建立连接{direction_text} {protocol} {local} → {remote}"
         elif lease:
             detail = f"DreamAVWfp 隔离租约阻断{direction_text} {protocol} {local} → {remote}"
@@ -126,7 +135,8 @@ class WfpEventTracker:
             detail = f"DreamAVWfp 内核阻断{direction_text} {protocol} {local} → {remote}"
         if pid:
             detail += f"（PID {pid}）"
-        detail += f" 租约 #{rule_id}" if lease else f" 规则 #{rule_id}"
+        detail += (f" 网络锁定 #{rule_id}" if lockdown else
+                   (f" 租约 #{rule_id}" if lease else f" 规则 #{rule_id}"))
         if occurrences > 1:
             detail += f"（{occurrences} 次）"
         extra = {
@@ -136,6 +146,8 @@ class WfpEventTracker:
             "network_policy": policy,
             "containment_lease": lease,
             "lease_id": rule_id if lease else 0,
+            "network_lockdown": lockdown,
+            "lockdown_id": rule_id if lockdown else 0,
             "flow_evicted": flow_evicted,
             "match_all": bool(event.get("rule_match_all")),
             "direction": direction,
@@ -158,8 +170,12 @@ class WfpEventTracker:
             "remote": str(event.get("remote_address") or ""),
             "detail": detail,
             "severity": verdict,
-            "source": "wfp_lease" if lease else "wfp_rule",
+            "source": ("wfp_lockdown" if lockdown else
+                       ("wfp_lease" if lease else "wfp_rule")),
         }
+        if lockdown:
+            signal_payload["network_lockdown"] = True
+            signal_payload["lockdown_id"] = rule_id
         if lease:
             signal_payload["lease_id"] = rule_id
         if flow_evicted:

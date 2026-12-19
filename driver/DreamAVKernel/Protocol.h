@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D13u /* 0.13.19: active registry shield for DreamAV self-protection */
+#define DREAMAV_DRIVER_VERSION 0x00000E00u /* 0.14.0: handle-guard audit ring + remote-thread guard */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -129,6 +129,35 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x823, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_GET_PROCESS_PPL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x824, METHOD_BUFFERED, FILE_READ_DATA)
+
+/* 0.14.0: bounded handle-strip audit ring + remote-thread create guard.
+ * 0x825 status, 0x826 pop event, 0x827 clear events, 0x828 set guard,
+ * 0x829 get guard, 0x82A pop v2 thread event (creator/remote flags). */
+#define DREAMAV_IOCTL_GET_HANDLE_AUDIT_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x825, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_IOCTL_GET_HANDLE_EVENT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x826, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_CLEAR_HANDLE_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x827, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_SET_THREAD_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x828, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_GET_THREAD_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x829, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_IOCTL_GET_THREAD_EVENT_V2 \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82A, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+
+#define DREAMAV_MAX_HANDLE_EVENTS 256u
+#define DREAMAV_HANDLE_TARGET_PROCESS 1u
+#define DREAMAV_HANDLE_TARGET_THREAD 2u
+#define DREAMAV_HANDLE_OP_CREATE 1u
+#define DREAMAV_HANDLE_OP_DUPLICATE 2u
+#define DREAMAV_HANDLE_FLAG_SELF_PROTECTED 0x00000001u
+#define DREAMAV_HANDLE_FLAG_PROTECTED_LIST 0x00000002u
+#define DREAMAV_HANDLE_FLAG_REMOTE_THREAD_GUARD 0x00000004u
+#define DREAMAV_THREAD_FLAG_REMOTE_CREATE 0x00000001u
+#define DREAMAV_THREAD_FLAG_SYSTEM_CREATOR 0x00000002u
+#define DREAMAV_THREAD_GUARD_DISABLED 0u
+#define DREAMAV_THREAD_GUARD_BLOCK_REMOTE 1u
 
 #define DREAMAV_MAX_IMAGE_EVENTS 512u
 #define DREAMAV_MAX_THREAD_EVENTS 512u
@@ -361,6 +390,59 @@ typedef struct _DREAMAV_THREAD_EVENT {
     ULONG Created;
     ULONG Reserved;
 } DREAMAV_THREAD_EVENT, *PDREAMAV_THREAD_EVENT;
+
+/* 0.14.0: richer thread event, keeping the legacy 24-byte event for old
+ * consumers. Creator PIDs are captured in the thread-create callback; a
+ * cross-process create sets DREAMAV_THREAD_FLAG_REMOTE_CREATE. */
+typedef struct _DREAMAV_THREAD_EVENT_V2 {
+    LARGE_INTEGER Time;
+    ULONG ProcessId;
+    ULONG ThreadId;
+    ULONG CreatorProcessId;
+    ULONG CreatorThreadId;
+    ULONG Created;
+    ULONG Flags;
+    ULONG Reserved[2];
+} DREAMAV_THREAD_EVENT_V2, *PDREAMAV_THREAD_EVENT_V2;
+
+typedef struct _DREAMAV_HANDLE_AUDIT_STATUS {
+    ULONG CallbackRegistered;
+    ULONG CallbackStatus;
+    ULONG QueuedEvents;
+    ULONG DroppedEvents;
+    ULONG MaxEvents;
+    ULONG TotalReduced;
+    ULONG Reserved[2];
+} DREAMAV_HANDLE_AUDIT_STATUS, *PDREAMAV_HANDLE_AUDIT_STATUS;
+
+/* One record for each handle open/duplicate whose access mask was reduced by
+ * the self-protection or remote-thread guard policy. Ring is fixed-size in
+ * non-paged pool; overflow increments DroppedEvents and never blocks the
+ * object callback hot path. */
+typedef struct _DREAMAV_HANDLE_EVENT {
+    LARGE_INTEGER Time;
+    ULONG CallerProcessId;
+    ULONG TargetProcessId;
+    ULONG TargetType;
+    ULONG Operation;
+    ULONG OriginalAccess;
+    ULONG ResultAccess;
+    ULONG Flags;
+    ULONG Reserved;
+} DREAMAV_HANDLE_EVENT, *PDREAMAV_HANDLE_EVENT;
+
+typedef struct _DREAMAV_THREAD_GUARD_INPUT {
+    ULONG Enabled; /* DREAMAV_THREAD_GUARD_DISABLED / BLOCK_REMOTE */
+    ULONG Flags;   /* must be zero */
+} DREAMAV_THREAD_GUARD_INPUT, *PDREAMAV_THREAD_GUARD_INPUT;
+
+typedef struct _DREAMAV_THREAD_GUARD_STATUS {
+    ULONG Enabled;
+    ULONG RemoteThreadsObserved;
+    ULONG CrossProcessHandleReduced;
+    ULONG CallbackStatus;
+    ULONG Reserved[4];
+} DREAMAV_THREAD_GUARD_STATUS, *PDREAMAV_THREAD_GUARD_STATUS;
 
 typedef struct _DREAMAV_VERSION {
     ULONG ProtocolVersion;

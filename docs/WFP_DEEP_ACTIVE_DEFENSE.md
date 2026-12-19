@@ -6,7 +6,7 @@
 2. **进程级网络隔离**：`contain_process()` 按 PID 和/或程序 AppId 阻断出/入站连接；旧驱动使用原子规则表更新，1.3.0+ 使用内核托管的**瞬时隔离租约**。
 3. **内核瞬时隔离租约（原创）**：隔离状态由驱动持有，优先级高于整个静态规则表；PID 绑定的租约在目标进程退出时由内核自动回收，避免 PID 复用导致误封；可选 TTL 到点自动失效并支持续约。
 4. **Guard 闭环**：Guard 后台轮询 WFP 阻断事件，默认拒绝/防火墙规则与 Guard 主动封禁/租约阻断区分；出站非网络控制阻断与恶意落地/AMSI 命中组成 `scenario.network_c2_chain`，同源 IP 的入站阻断与暴力破解组成横向移动链。高频重复阻断按 15 秒窗口聚合，避免写爆审计日志。
-5. **CLI 可操作性**：`python -m dreamav.network.wfp_cli` 提供 `events`、`clear-events`、`contain`、`leases`、`release-lease`、`renew-lease`。
+5. **CLI 可操作性**：`python -m dreamav.network.wfp_cli` 提供 `events`、`clear-events`、`contain`、`leases`、`release-lease`、`renew-lease`、`flow-stats`、`lockdown`、`lockdown-status`、`release-lockdown`。
 
 > 边界说明：驱动工作于 WFP **ALE 连接授权层**（TCP/UDP 新连接）；1.3.0 只裁决新连接，1.4.0 起对**已建立的 TCP 流**引入流感知隔离租约（见第 5 节），但仍不是逐包内容检测/IPS，不解析应用层负载。规则表、租约表与事件环都是易失的，驱动/BFE 重启后需由 Guard/网络控制重新下发策略。事件环不是持久化日志，被覆盖会由 Guard 记录 `wfp_events_lost`。
 
@@ -121,3 +121,33 @@ python -m dreamav.network.wfp_cli flow-stats
 - `driver/build-wfp.ps1 -Driver DreamAVWfp -Configuration Release` 通过（含 MSVC `/analyze` 与 InfVerif/Inf2Cat）；分析器曾检出 `TrackFlow` 泄漏（C6014）与方向未初始化（C6101），已修正。
 - `tests/test_wfp_deep.py`、`tests/test_wfp_events.py` 补充 `GET_FLOW_STATS` 布局校验、`flow_evicted` 解码/审计/信号标记、能力位与旧驱动降级测试；本轮 WFP/R0/Guard 回归 164 passed。
 - 限制：流上下文关联基于 TCP `FWPS_METADATA_FIELD_FLOW_HANDLE`；UDP 与 ICMP 仍只在新连接层按租约/规则阻断，不追断“已存在”的无连接会话。真实内核加载/断流/卸载无 BSOD 仍需在隔离 VM 签名后实测。
+
+## 6. 1.5.0 内核应急网络锁定（Network Lockdown，2026-12-19）
+
+1.5.0 增加比“按进程租约隔离”更彻底、但仍由内核原子执行的应急模式：所有非回环流量默认阻断，只放行最多 8 个显式白名单 PID，并在启用瞬间追断所有未放行的既有 TCP 流。
+
+- 版本与 ABI：`DREAMAV_WFP_DRIVER_VERSION = 0x00010500`；`GET_VERSION.Flags` 新增 `DREAMAV_WFP_CAP_LOCKDOWN (32)`。旧驱动未置位时 `lockdown_status/enable_lockdown/release_lockdown` 与合作方网关动作全部返回 `unsupported=true` / `reason="unsupported_driver"`，不会静默降级为规则表操作。
+- 新增控制码：
+
+| 控制码 | IOCTL | 访问 | 作用 |
+| --- | --- | --- | --- |
+| `0x80C` | `DREAMAV_WFP_SET_LOCKDOWN` | `FILE_WRITE_DATA` | 启用/替换应急锁定（TTL 0..86400 秒、最多 8 个允许 PID、可选标签） |
+| `0x80D` | `DREAMAV_WFP_GET_LOCKDOWN` | `FILE_READ_DATA` | 查询锁定状态、白名单 PID、创建/到期时间与累计阻断/追断统计 |
+| `0x80E` | `DREAMAV_WFP_CLEAR_LOCKDOWN` | `FILE_WRITE_DATA` | 解除锁定（幂等；保留累计统计） |
+
+- 结构（均已 `C_ASSERT` 固定布局）：
+  - `DREAMAV_WFP_LOCKDOWN_CREATE`（208 字节）：`Size, Version, TtlSeconds, AllowCount, AllowProcessIds[8], Name[64]`。`AllowCount<=8`、PID 必须为 `1..0xffffffff` 且不重复、尾部槽位必须为 0；`Name` 最多 63 个 UTF-16 单元且不得含控制字符/孤立代理；`TtlSeconds=0` 表示持续到显式解除。
+  - `DREAMAV_WFP_LOCKDOWN_STATUS`（256 字节）：`Size, Version, Active, AllowCount, Reserved`、4 字节结构对齐填充、`CreatedAt/ExpiresAt/Blocked/Evicted/Failed`（FILETIME/计数）以及 `AllowProcessIds[8]`、`Name[64]`。
+- 裁决优先级：**回环流量始终放行 → 应急锁定（非白名单 PID 直接阻断）→ 隔离租约 → 静态规则表 → 默认动作**。因此网络控制规则、PERMIT 规则、默认拒绝都不能绕过或覆盖锁定；白名单 PID 仍受租约/静态规则约束。
+- 安全细节：
+  - 锁定状态由 `InterlockedCompareExchange` 原子发布，分类热路径只做一次原子读与最多 8 个 PID 比较，不分配内存、不等待。
+  - 进程退出回调会把退出的 PID 从白名单移除，防止 PID 复用导致恶意进程继承放行。
+  - 启用锁定会遍历既有已跟踪 TCP 流，对不在白名单的流调用 `FwpsFlowAbort0` 追断并累计 `Evicted`，同时发出带 `DREAMAV_WFP_EVENT_FLAG_LOCKDOWN (8)` 与 `RULE_FLAG_LOCKDOWN (0x80)` 的事件；新连接阻断同样带该标志。锁定规则 ID 固定为 `DREAMAV_WFP_LOCKDOWN_ID (0x4E470000)`，不与网络控制/租约/合作方保留段冲突。
+  - 过期在分类、查询、配置与释放路径惰性处理；卸载/解除走 rundown 安全回收，不遗留引用。
+- 用户态接口：
+  - `WfpClient.set_lockdown(ttl_seconds=0, allow_process_ids=(), name="")`、`lockdown()`、`clear_lockdown()`；`version().capabilities` 新增 `lockdown` 与 `lockdown_allow_pids=8`。
+  - `dreamav.network.wfp_backend`：`enable_lockdown(ttl_seconds=0, allow_process_ids=(), name="")`、`lockdown_status()`、`release_lockdown()`，统一返回 `{"ok", "backend", "lockdown": {...}}`，启用结果附带 `mode="kernel_lockdown"`。
+  - CLI：`python -m dreamav.network.wfp_cli lockdown --ttl 600 --pid 4 --pid 1000 --name Emergency`、`lockdown-status`、`release-lockdown`。
+- Guard 联动：`dreamav.guard.wfp_events.WfpEventTracker.format_audit` 识别 `lockdown`/`rule_lockdown`，审计 `detail` 标明“应急网络锁定阻断/追断已建立连接”，`extra` 增加 `network_lockdown=true`、`lockdown_id`，信号负载 `source="wfp_lockdown"`、`network_lockdown=true`；严重级别为 `info`（锁定是管理员主动隔离，阻断属预期）并继续复用方向信号进入既有场景关联与去重聚合。仅读取事件远不足以解除锁定，解除必须显式调用 `CLEAR_LOCKDOWN`（合作方网关还要求 `confirm=true`）。
+- 合作方网关：`drivers.catalog` 的 `wfp` 动作新增 `lockdown_status`（`driver.read`）、`lockdown_enable`（`driver.write`，参数 `ttl_seconds/allow_process_ids/name`，严格校验）、`lockdown_release`（`driver.write`，需 `confirm=true`）；目录版本升级为 `catalog_version=5`。合作方不能关闭锁定后再绕过其他防护，加载器退出时按生命周期文档执行清理。
+- 边界：应急锁定是“全流量阻断 + 白名单 + 追断既有 TCP”的应急控制，不解析应用层负载，也不阻断回环；真实内核加载、断流与卸载需在隔离 VM 签名后实测。

@@ -49,7 +49,15 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     PEPROCESS targetProcess;
     PACCESS_MASK desiredAccess;
     ACCESS_MASK stripMask;
+    ACCESS_MASK originalAccess;
+    ACCESS_MASK appliedMask = 0;
     BOOLEAN selfProtected;
+    BOOLEAN listedProtected = FALSE;
+    BOOLEAN threadGuardEligible;
+    BOOLEAN remoteThreadStripped = FALSE;
+    ULONG targetType;
+    ULONG operation;
+    ULONG targetPid;
 
     UNREFERENCED_PARAMETER(RegistrationContext);
     if (OperationInformation->KernelHandle) {
@@ -59,14 +67,18 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     if (OperationInformation->ObjectType == *PsProcessType) {
         targetProcess = (PEPROCESS)OperationInformation->Object;
         stripMask = DREAMAV_PROCESS_HANDLE_STRIP_MASK;
+        targetType = DREAMAV_HANDLE_TARGET_PROCESS;
     } else if (OperationInformation->ObjectType == *PsThreadType) {
         targetProcess = PsGetThreadProcess((PETHREAD)OperationInformation->Object);
         stripMask = DREAMAV_THREAD_HANDLE_STRIP_MASK;
+        targetType = DREAMAV_HANDLE_TARGET_THREAD;
     } else {
         return OB_PREOP_SUCCESS;
     }
     selfProtected = DreamAVIsKernelSelfProtectedProcess(targetProcess);
-    if (!selfProtected &&
+    threadGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_PROCESS) &&
+                          DreamAVThreadGuardActive();
+    if (!selfProtected && !threadGuardEligible &&
         InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0) !=
             DREAMAV_PROTECTION_ENABLED) {
         return OB_PREOP_SUCCESS;
@@ -76,6 +88,9 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
             return OB_PREOP_SUCCESS;
         }
         desiredAccess = &OperationInformation->Parameters->CreateHandleInformation.DesiredAccess;
+        originalAccess =
+            OperationInformation->Parameters->CreateHandleInformation.OriginalDesiredAccess;
+        operation = DREAMAV_HANDLE_OP_CREATE;
     } else if (OperationInformation->Operation == OB_OPERATION_HANDLE_DUPLICATE) {
         POB_PRE_DUPLICATE_HANDLE_INFORMATION duplicate =
             &OperationInformation->Parameters->DuplicateHandleInformation;
@@ -83,13 +98,37 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
             return OB_PREOP_SUCCESS;
         }
         desiredAccess = &duplicate->DesiredAccess;
+        originalAccess = duplicate->OriginalDesiredAccess;
+        operation = DREAMAV_HANDLE_OP_DUPLICATE;
     } else {
         return OB_PREOP_SUCCESS;
     }
-    if ((*desiredAccess & stripMask) != 0 &&
-        (selfProtected || DreamAVIsProtectedProcess(targetProcess))) {
+    if (InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0) ==
+        DREAMAV_PROTECTION_ENABLED) {
+        listedProtected = DreamAVIsProtectedProcess(targetProcess);
+    }
+    if ((*desiredAccess & stripMask) != 0 && (selfProtected || listedProtected)) {
+        appliedMask = *desiredAccess & stripMask;
         *desiredAccess &= ~stripMask;
         InterlockedIncrement(&g_HandleAccessReduced);
+    }
+    /* Opt-in remote-thread guard: cross-process process handles lose
+     * PROCESS_CREATE_THREAD even for otherwise unprotected targets. Already
+     * opened handles are unaffected; this is a policy boundary, not a
+     * retroactive revocation. */
+    if (threadGuardEligible && (*desiredAccess & 0x0002u) != 0) {
+        appliedMask |= 0x0002u;
+        *desiredAccess &= ~0x0002u;
+        remoteThreadStripped = TRUE;
+        DreamAVThreadGuardNoteReduced();
+    }
+    if (appliedMask != 0) {
+        targetPid = (ULONG)(ULONG_PTR)PsGetProcessId(targetProcess);
+        DreamAVHandleAuditPush(
+            targetType, operation, targetPid, originalAccess, *desiredAccess,
+            (selfProtected ? DREAMAV_HANDLE_FLAG_SELF_PROTECTED : 0u) |
+            (listedProtected ? DREAMAV_HANDLE_FLAG_PROTECTED_LIST : 0u) |
+            (remoteThreadStripped ? DREAMAV_HANDLE_FLAG_REMOTE_THREAD_GUARD : 0u));
     }
     return OB_PREOP_SUCCESS;
 }

@@ -77,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("thread-audit-status", help="读取线程创建/退出审计状态")
     threads = sub.add_parser("thread-events", help="读取并移除线程创建/退出审计事件")
     threads.add_argument("--limit", type=int, default=64)
+    sub.add_parser("handle-audit-status", help="读取内核句柄权限剥离审计环状态")
+    handles = sub.add_parser("handle-events", help="读取并移除句柄权限剥离审计事件")
+    handles.add_argument("--limit", type=int, default=64)
+    sub.add_parser("clear-handle-events", help="清空句柄权限剥离审计环")
+    sub.add_parser("thread-guard-status", help="读取远程线程防护状态")
+    thread_guard = sub.add_parser("thread-guard", help="显式启停远程线程防护（剥离跨进程 CREATE_THREAD）")
+    thread_guard.add_argument("mode", choices=("disabled", "enabled"))
 
     sync = sub.add_parser("sync", help="同步 R3 规则到驱动（监测/阻止由 mode 决定）")
     sync.add_argument("--mode", choices=("monitor", "block"), default=None)
@@ -176,6 +183,28 @@ def main(argv: list[str] | None = None) -> int:
             with R0Client() as client:
                 _print(client.drain_thread_events(args.limit))
             return 0
+        if args.command == "handle-audit-status":
+            with open_control() as client:
+                _print({**client.handle_audit_status(), "read_only": client.read_only})
+            return 0
+        if args.command == "handle-events":
+            with R0Client() as client:
+                _print(client.drain_handle_events(args.limit))
+            return 0
+        if args.command == "clear-handle-events":
+            with R0Client() as client:
+                client.clear_handle_events()
+            _print({"ok": True})
+            return 0
+        if args.command == "thread-guard-status":
+            with open_control() as client:
+                _print({**client.thread_guard_status(), "read_only": client.read_only})
+            return 0
+        if args.command == "thread-guard":
+            with R0Client() as client:
+                result = client.set_thread_guard(args.mode == "enabled")
+            _print(result)
+            return 0 if result.get("ok") else 1
         if args.command == "sync":
             rules = _rules()
             result = bridge.sync_registry(rules, replace=args.replace,

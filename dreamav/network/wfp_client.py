@@ -23,10 +23,13 @@ MATCH_ALL, PREFIXED, NETWORK_POLICY = 8, 16, 32
 NETWORK_ID_START, NETWORK_ID_LIMIT = 0x4E430000, 0x4E431000
 LEASE_ID_START, LEASE_ID_LIMIT = 0x4E450000, 0x4E451000
 RULE_FLAG_LEASE = 0x40
+RULE_FLAG_LOCKDOWN = 0x80
+LOCKDOWN_ID = 0x4E470000
+MAX_LOCKDOWN_ALLOW_PIDS = 8
 LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
 MAX_TRACKED_FLOWS = 256
-READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT = 1, 2, 4, 8, 16
-EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED = 1, 2, 4
+READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN = 1, 2, 4, 8, 16, 32
+EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN = 1, 2, 4, 8
 POLICY_DRIVER_VERSION = "1.2.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
@@ -50,6 +53,8 @@ LEASE_RESPONSE = struct.Struct("<IIIIQQ")
 LEASE_HEADER = struct.Struct("<IIIIQ")
 LEASE_INFO = struct.Struct("<IIIIQQQQQII128s128s")
 FLOW_STATS = struct.Struct("<IIIIQQQQQ")
+LOCKDOWN_CREATE = struct.Struct("<IIII8Q128s")
+LOCKDOWN_STATUS = struct.Struct("<IIIII4xQQQQQ8Q128s")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -69,6 +74,9 @@ GET_LEASES = _code(0x808, 1)
 RELEASE_LEASE = _code(0x809, 2)
 RENEW_LEASE = _code(0x80A, 2)
 GET_FLOW_STATS = _code(0x80B, 1)
+SET_LOCKDOWN = _code(0x80C, 2)
+GET_LOCKDOWN = _code(0x80D, 1)
+CLEAR_LOCKDOWN = _code(0x80E, 2)
 
 
 class _Blob(ct.Structure):
@@ -294,6 +302,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "flags": flags, "loopback": bool(flags & EVENT_FLAG_LOOPBACK),
         "ipv4_mapped": bool(flags & EVENT_FLAG_V4_MAPPED),
         "flow_evicted": bool(flags & EVENT_FLAG_FLOW_EVICTED),
+        "lockdown": bool(flags & EVENT_FLAG_LOCKDOWN),
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
@@ -304,10 +313,42 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "rule_flags": rule_flags,
         "rule_network_policy": bool(rule_flags & NETWORK_POLICY),
         "rule_lease": bool(rule_flags & RULE_FLAG_LEASE),
+        "rule_lockdown": bool(rule_flags & RULE_FLAG_LOCKDOWN),
         "rule_match_all": bool(rule_flags & MATCH_ALL),
         "rule_prefixed": bool(rule_flags & PREFIXED),
         "rule_enabled": bool(rule_flags & ENABLED),
         "time_filetime": time_filetime, "time_unix": seconds, "time": time_iso,
+    }
+
+
+def _decode_lockdown_status(raw: bytes) -> dict:
+    if len(raw) != LOCKDOWN_STATUS.size:
+        raise OSError("WFP 网络锁定响应长度错误")
+    parts = LOCKDOWN_STATUS.unpack(raw)
+    (size, abi, active, allow_count, reserved, created, expires, blocked,
+     evicted, failed) = parts[:10]
+    pids = list(parts[10:18])
+    name_raw = parts[18]
+    if (size, abi, reserved) != (LOCKDOWN_STATUS.size, ABI, 0) or active not in (0, 1) or \
+            allow_count > MAX_LOCKDOWN_ALLOW_PIDS or (not active and allow_count) or \
+            any(pids[allow_count:]):
+        raise OSError("WFP 网络锁定响应不符合 ABI")
+    if active and (not created or (expires and expires < created)):
+        raise OSError("WFP 网络锁定时间无效")
+    created_unix, created_iso = _filetime_to_iso(created if active else 0)
+    expires_unix, expires_iso = _filetime_to_iso(expires if active else 0)
+    name = name_raw.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    return {
+        "size": size, "active": bool(active), "allow_count": allow_count,
+        "allow_process_ids": pids[:allow_count],
+        "created_filetime": created if active else 0,
+        "created_unix": created_unix if active else 0.0,
+        "created": created_iso if active else "",
+        "expires_filetime": expires if active else 0,
+        "expires_unix": expires_unix if active else 0.0,
+        "expires": expires_iso if active else "",
+        "blocked": blocked, "evicted": evicted, "failed": failed,
+        "name": name if active else "",
     }
 
 
@@ -351,12 +392,13 @@ class WfpClient:
             raise OSError("驱动版本响应长度错误")
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
-                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT):
+                flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT | CAP_LOCKDOWN):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
         leases = bool(flags & CAP_LEASES)
         flow_evict = bool(flags & CAP_FLOW_EVICT)
+        lockdown = bool(flags & CAP_LOCKDOWN)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
@@ -367,7 +409,10 @@ class WfpClient:
                                  "lease_capacity": MAX_LEASES if leases else 0,
                                  "lease_ttl_max": LEASE_TTL_MAX if leases else 0,
                                  "flow_eviction": flow_evict,
-                                 "flow_capacity": MAX_TRACKED_FLOWS if flow_evict else 0}}
+                                 "flow_capacity": MAX_TRACKED_FLOWS if flow_evict else 0,
+                                 "lockdown": lockdown,
+                                 "lockdown_allow_pids": (
+                                     MAX_LOCKDOWN_ALLOW_PIDS if lockdown else 0)}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -508,6 +553,48 @@ class WfpClient:
             "tracked_total": tracked_total, "evicted": evicted,
             "failed": failed, "dropped": dropped,
         }
+
+    def set_lockdown(self, ttl_seconds: int = 0, allow_process_ids: Iterable[int] = (),
+                     name: str = "") -> dict:
+        """Activate emergency network lockdown (block all non-loopback traffic
+        except allowlisted PIDs); ttl_seconds=0 keeps it until explicit release.
+        """
+        ttl = _uint(ttl_seconds, 32, "TtlSeconds")
+        if ttl > LEASE_TTL_MAX:
+            raise ValueError(f"TtlSeconds 不能超过 {LEASE_TTL_MAX}")
+        if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise ValueError("网络锁定名不能包含控制字符")
+        label = name.encode("utf-16-le")
+        if len(label) >= 128:
+            raise ValueError("网络锁定名最多 63 个 UTF-16 代码单元")
+        pids: list[int] = []
+        for raw_pid in allow_process_ids or ():
+            pid = _uint(raw_pid, 32, "允许进程 PID")
+            if not pid:
+                raise ValueError("允许进程 PID 不能为 0")
+            if pid in pids:
+                raise ValueError("允许进程 PID 不能重复")
+            pids.append(pid)
+        if len(pids) > MAX_LOCKDOWN_ALLOW_PIDS:
+            raise ValueError(f"允许进程最多 {MAX_LOCKDOWN_ALLOW_PIDS} 个")
+        padded = pids + [0] * (MAX_LOCKDOWN_ALLOW_PIDS - len(pids))
+        request = LOCKDOWN_CREATE.pack(
+            LOCKDOWN_CREATE.size, ABI, ttl, len(pids), *padded,
+            label.ljust(128, b"\x00"))
+        response = _decode_lockdown_status(
+            self.ioctl(SET_LOCKDOWN, request, LOCKDOWN_STATUS.size))
+        if not response["active"] or response["allow_count"] != len(pids) or \
+                set(response["allow_process_ids"]) != set(pids):
+            raise OSError("WFP 网络锁定响应与请求不一致")
+        return response
+
+    def lockdown(self) -> dict:
+        raw = self.ioctl(GET_LOCKDOWN, REQUEST.pack(REQUEST.size, ABI),
+                         LOCKDOWN_STATUS.size)
+        return _decode_lockdown_status(raw)
+
+    def clear_lockdown(self) -> None:
+        self.ioctl(CLEAR_LOCKDOWN, REQUEST.pack(REQUEST.size, ABI))
 
 
 def driver_status() -> dict:

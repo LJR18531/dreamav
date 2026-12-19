@@ -110,6 +110,11 @@ class MockBackend:
         self.ppl_entries: dict[int, dict[str, Any]] = {}
         self.mock_thread_events: list[dict[str, Any]] = []
         self.mock_image_events: list[dict[str, Any]] = []
+        self.mock_handle_events: list[dict[str, Any]] = []
+        self.mock_thread_guard = False
+        self.mock_handle_total_reduced = 0
+        self.mock_remote_threads_observed = 0
+        self.mock_cross_process_handle_reduced = 0
         self.mode = "monitor"
         self.self_protection_anchor: int | None = None
         self.legacy_self_protection = False
@@ -424,6 +429,49 @@ class MockBackend:
             del self.mock_thread_events[:len(events)]
         return {"ok": True, "backend": "mock", "events": events,
                 "count": len(events), "error": ""}
+
+    def kernel_handle_audit_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            return {"ok": True, "backend": "mock", "callback_registered": True,
+                    "callback_status": 0, "queued_events": len(self.mock_handle_events),
+                    "dropped_events": 0, "max_events": 256,
+                    "total_reduced": self.mock_handle_total_reduced}
+
+    def kernel_handle_events(self, limit: int = 64) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "events": [], "count": 0,
+                    "error": "mock backend unavailable"}
+        count = max(0, min(int(limit), 256))
+        with self._lock:
+            events = self.mock_handle_events[:count]
+            del self.mock_handle_events[:len(events)]
+        return {"ok": True, "backend": "mock", "events": events,
+                "count": len(events), "error": ""}
+
+    def kernel_clear_handle_events(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.mock_handle_events.clear()
+        return {"ok": True, "backend": "mock", "error": ""}
+
+    def kernel_thread_guard_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            return {"ok": True, "backend": "mock", "enabled": bool(self.mock_thread_guard),
+                    "remote_threads_observed": self.mock_remote_threads_observed,
+                    "cross_process_handle_reduced": self.mock_cross_process_handle_reduced,
+                    "callback_status": 0, "error": ""}
+
+    def kernel_set_thread_guard(self, enabled: bool) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.mock_thread_guard = bool(enabled)
+            return {"ok": True, "backend": "mock", "enabled": self.mock_thread_guard}
 
     def kernel_self_protection_status(self) -> dict[str, Any]:
         if not self.available:
@@ -903,6 +951,27 @@ class R0Backend:
 
     def kernel_thread_events(self, limit: int = 256) -> dict[str, Any]:
         return self._kernel_result("drain_thread_events", int(limit))
+
+    def kernel_handle_audit_status(self) -> dict[str, Any]:
+        return self._kernel_result("handle_audit_status")
+
+    def kernel_handle_events(self, limit: int = 64) -> dict[str, Any]:
+        return self._kernel_result("drain_handle_events", int(limit))
+
+    def kernel_clear_handle_events(self) -> dict[str, Any]:
+        return self._kernel_void("clear_handle_events")
+
+    def kernel_thread_guard_status(self) -> dict[str, Any]:
+        return self._kernel_result("thread_guard_status")
+
+    def kernel_set_thread_guard(self, enabled: bool) -> dict[str, Any]:
+        try:
+            result = self._call("set_thread_guard", bool(enabled))
+            if isinstance(result, dict):
+                return {"ok": bool(result.get("ok", True)), "backend": "r0", **result}
+            return {"ok": True, "backend": "r0", "enabled": bool(enabled), "error": ""}
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "error": str(exc)}
 
     def kernel_self_protection_status(self) -> dict[str, Any]:
         return self._kernel_result("kernel_self_protection_status")

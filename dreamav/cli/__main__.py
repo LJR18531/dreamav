@@ -366,6 +366,22 @@ def cmd_r0(args: argparse.Namespace) -> int:
         elif action == "thread-events":
             with R0Client() as client:
                 result = client.drain_thread_events(args.limit)
+        elif action == "handle-audit-status":
+            with open_control() as client:
+                result = {**client.handle_audit_status(), "read_only": client.read_only}
+        elif action == "handle-events":
+            with R0Client() as client:
+                result = client.drain_handle_events(args.limit)
+        elif action == "clear-handle-events":
+            with R0Client() as client:
+                client.clear_handle_events()
+            result = {"ok": True}
+        elif action == "thread-guard-status":
+            with open_control() as client:
+                result = {**client.thread_guard_status(), "read_only": client.read_only}
+        elif action == "thread-guard":
+            with R0Client() as client:
+                result = client.set_thread_guard(args.mode == "enabled")
         elif action == "sync":
             rules = RuleSet(DATA_DIR / "guard" / "rules.json", PROJECT_ROOT, DATA_DIR)
             result = bridge.sync_registry(rules, replace=bool(args.replace),
@@ -1155,6 +1171,13 @@ def build_parser() -> argparse.ArgumentParser:
     rsub.add_parser("thread-audit-status", help="读取线程创建/退出审计状态")
     r = rsub.add_parser("thread-events", help="读取并移除线程创建/退出审计事件")
     r.add_argument("--limit", type=int, default=64)
+    rsub.add_parser("handle-audit-status", help="读取句柄权限剥离审计环状态")
+    r = rsub.add_parser("handle-events", help="读取并移除句柄权限剥离审计事件")
+    r.add_argument("--limit", type=int, default=64)
+    rsub.add_parser("clear-handle-events", help="清空句柄权限剥离审计环")
+    rsub.add_parser("thread-guard-status", help="读取远程线程防护状态")
+    r = rsub.add_parser("thread-guard", help="显式启停远程线程防护")
+    r.add_argument("mode", choices=("disabled", "enabled"))
     r = rsub.add_parser("sync", help="把 R3 的保守规则子集同步到驱动")
     r.add_argument("--mode", choices=["monitor", "block"], default=None,
                    help="同步后切换模式；不填则保持驱动当前模式")

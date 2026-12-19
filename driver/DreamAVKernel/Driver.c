@@ -22,6 +22,11 @@ C_ASSERT(sizeof(DREAMAV_IMAGE_EVENT) == 2064);
 C_ASSERT(FIELD_OFFSET(DREAMAV_IMAGE_EVENT, ImagePath) == 16);
 C_ASSERT(sizeof(DREAMAV_THREAD_AUDIT_STATUS) == 20);
 C_ASSERT(sizeof(DREAMAV_THREAD_EVENT) == 24);
+C_ASSERT(sizeof(DREAMAV_THREAD_EVENT_V2) == 40);
+C_ASSERT(sizeof(DREAMAV_HANDLE_AUDIT_STATUS) == 32);
+C_ASSERT(sizeof(DREAMAV_HANDLE_EVENT) == 40);
+C_ASSERT(sizeof(DREAMAV_THREAD_GUARD_INPUT) == 8);
+C_ASSERT(sizeof(DREAMAV_THREAD_GUARD_STATUS) == 32);
 C_ASSERT(sizeof(DREAMAV_PATH_INPUT) == 2056);
 C_ASSERT(sizeof(DREAMAV_KEY_INPUT) == 2572);
 C_ASSERT(sizeof(DREAMAV_EVENT) == 4640);
@@ -1405,6 +1410,8 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     case DREAMAV_IOCTL_CLEAR_PROCESSES:
     case DREAMAV_IOCTL_SET_MODE:
     case DREAMAV_IOCTL_CLEAR_EVENTS:
+    case DREAMAV_IOCTL_CLEAR_HANDLE_EVENTS:
+    case DREAMAV_IOCTL_SET_THREAD_GUARD:
     case DREAMAV_IOCTL_ADD_ALLOW_PROCESS:
     case DREAMAV_IOCTL_CLEAR_ALLOW_PROCESSES:
     case DREAMAV_IOCTL_ADD_PROTECTED_PROCESS:
@@ -1728,6 +1735,58 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
         }
         break;
 
+    case DREAMAV_IOCTL_GET_THREAD_EVENT_V2:
+        if (output == NULL || outputLength < sizeof(DREAMAV_THREAD_EVENT_V2)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = DreamAVThreadQueuePopV2((PDREAMAV_THREAD_EVENT_V2)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_THREAD_EVENT_V2);
+            }
+        }
+        break;
+
+    case DREAMAV_IOCTL_GET_HANDLE_AUDIT_STATUS:
+        if (output == NULL || outputLength < sizeof(DREAMAV_HANDLE_AUDIT_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            DreamAVGetHandleAuditStatus((PDREAMAV_HANDLE_AUDIT_STATUS)output);
+            information = sizeof(DREAMAV_HANDLE_AUDIT_STATUS);
+        }
+        break;
+
+    case DREAMAV_IOCTL_GET_HANDLE_EVENT:
+        if (output == NULL || outputLength < sizeof(DREAMAV_HANDLE_EVENT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = DreamAVHandleEventQueuePop((PDREAMAV_HANDLE_EVENT)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_HANDLE_EVENT);
+            }
+        }
+        break;
+
+    case DREAMAV_IOCTL_CLEAR_HANDLE_EVENTS:
+        DreamAVHandleEventQueueClear();
+        break;
+
+    case DREAMAV_IOCTL_SET_THREAD_GUARD:
+        if (input == NULL || inputLength < sizeof(DREAMAV_THREAD_GUARD_INPUT)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = DreamAVSetThreadGuard((const DREAMAV_THREAD_GUARD_INPUT *)input);
+        }
+        break;
+
+    case DREAMAV_IOCTL_GET_THREAD_GUARD:
+        if (output == NULL || outputLength < sizeof(DREAMAV_THREAD_GUARD_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            DreamAVGetThreadGuardStatus((PDREAMAV_THREAD_GUARD_STATUS)output);
+            information = sizeof(DREAMAV_THREAD_GUARD_STATUS);
+        }
+        break;
+
     case DREAMAV_IOCTL_SET_MODE:
         if (input == NULL || inputLength < sizeof(DREAMAV_MODE_INPUT)) {
             status = STATUS_INVALID_PARAMETER;
@@ -1886,6 +1945,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     InitializeListHead(&g_ProtectedProcessList);
     KeInitializeSpinLock(&g_EventLock);
     InitializeListHead(&g_EventList);
+    DreamAVHandleAuditInitialize();
 
     RtlInitUnicodeString(&g_DeviceName, DREAMAV_DEVICE_NAME);
     RtlInitUnicodeString(&g_SymbolicLinkName, DREAMAV_SYMLINK_NAME);

@@ -1,8 +1,8 @@
 ﻿/* Bounded, non-blocking event queue used by registry and process callbacks. */
-#include "Driver.h"
-/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
- * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
-#pragma warning(disable: 4996)
+#include "Driver.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
 
 
 typedef struct _DREAMAV_EVENT_ENTRY {
@@ -212,26 +212,43 @@ NTSTATUS DreamAVImageQueuePop(_Out_ PDREAMAV_IMAGE_EVENT Event)
     return STATUS_SUCCESS;
 }
 
-static DREAMAV_THREAD_EVENT g_ThreadEvents[DREAMAV_MAX_THREAD_EVENTS];
+static DREAMAV_THREAD_EVENT_V2 g_ThreadEvents[DREAMAV_MAX_THREAD_EVENTS];
 static KSPIN_LOCK g_ThreadLock;
 static ULONG g_ThreadHead;
 static ULONG g_ThreadCount;
 static ULONG g_ThreadDropped;
 static NTSTATUS g_ThreadCallbackStatus = STATUS_DEVICE_NOT_READY;
 static BOOLEAN g_ThreadCallbackRegistered;
+static volatile LONG g_ThreadGuardEnabled = DREAMAV_THREAD_GUARD_DISABLED;
+static volatile LONG g_RemoteThreadsObserved = 0;
+static volatile LONG g_CrossProcessHandleReduced = 0;
 
 static VOID DreamAVThreadNotify(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId,
                                 _In_ BOOLEAN Create)
 {
-    DREAMAV_THREAD_EVENT event;
+    DREAMAV_THREAD_EVENT_V2 event;
     KIRQL oldIrql;
     ULONG tail;
+    ULONG processId = (ULONG)(ULONG_PTR)ProcessId;
+    ULONG creatorProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    ULONG creatorThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
 
     RtlZeroMemory(&event, sizeof(event));
     KeQuerySystemTimePrecise(&event.Time);
-    event.ProcessId = (ULONG)(ULONG_PTR)ProcessId;
+    event.ProcessId = processId;
     event.ThreadId = (ULONG)(ULONG_PTR)ThreadId;
     event.Created = Create ? 1u : 0u;
+    if (Create) {
+        event.CreatorProcessId = creatorProcessId;
+        event.CreatorThreadId = creatorThreadId;
+        if (processId != creatorProcessId) {
+            event.Flags |= DREAMAV_THREAD_FLAG_REMOTE_CREATE;
+            if (creatorProcessId == 4u) {
+                event.Flags |= DREAMAV_THREAD_FLAG_SYSTEM_CREATOR;
+            }
+            InterlockedIncrement(&g_RemoteThreadsObserved);
+        }
+    }
 
     KeAcquireSpinLock(&g_ThreadLock, &oldIrql);
     if (g_ThreadCount == DREAMAV_MAX_THREAD_EVENTS) {
@@ -276,12 +293,13 @@ VOID DreamAVGetThreadAuditStatus(_Out_ PDREAMAV_THREAD_AUDIT_STATUS Status)
     KeReleaseSpinLock(&g_ThreadLock, oldIrql);
 }
 
-NTSTATUS DreamAVThreadQueuePop(_Out_ PDREAMAV_THREAD_EVENT Event)
+NTSTATUS DreamAVThreadQueuePopV2(_Out_ PDREAMAV_THREAD_EVENT_V2 Event)
 {
     KIRQL oldIrql;
     if (!g_ThreadCallbackRegistered) {
         return g_ThreadCallbackStatus;
     }
+    RtlZeroMemory(Event, sizeof(*Event));
     KeAcquireSpinLock(&g_ThreadLock, &oldIrql);
     if (g_ThreadCount == 0) {
         KeReleaseSpinLock(&g_ThreadLock, oldIrql);
@@ -292,5 +310,53 @@ NTSTATUS DreamAVThreadQueuePop(_Out_ PDREAMAV_THREAD_EVENT Event)
     g_ThreadCount--;
     KeReleaseSpinLock(&g_ThreadLock, oldIrql);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS DreamAVThreadQueuePop(_Out_ PDREAMAV_THREAD_EVENT Event)
+{
+    DREAMAV_THREAD_EVENT_V2 full;
+    NTSTATUS status = DreamAVThreadQueuePopV2(&full);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlZeroMemory(Event, sizeof(*Event));
+    Event->Time = full.Time;
+    Event->ProcessId = full.ProcessId;
+    Event->ThreadId = full.ThreadId;
+    Event->Created = full.Created;
+    Event->Reserved = full.Flags; /* legacy callers still see the remote bit */
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN DreamAVThreadGuardActive(VOID)
+{
+    /* Single aligned volatile read on the object-callback hot path. */
+    return *(volatile LONG *)&g_ThreadGuardEnabled != DREAMAV_THREAD_GUARD_DISABLED;
+}
+
+VOID DreamAVThreadGuardNoteReduced(VOID)
+{
+    InterlockedIncrement(&g_CrossProcessHandleReduced);
+}
+
+NTSTATUS DreamAVSetThreadGuard(_In_ const DREAMAV_THREAD_GUARD_INPUT *Input)
+{
+    if (Input == NULL || Input->Flags != 0 ||
+        (Input->Enabled != DREAMAV_THREAD_GUARD_DISABLED &&
+         Input->Enabled != DREAMAV_THREAD_GUARD_BLOCK_REMOTE)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    InterlockedExchange(&g_ThreadGuardEnabled, (LONG)Input->Enabled);
+    return STATUS_SUCCESS;
+}
+
+VOID DreamAVGetThreadGuardStatus(_Out_ PDREAMAV_THREAD_GUARD_STATUS Status)
+{
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->Enabled = (ULONG)InterlockedCompareExchange(&g_ThreadGuardEnabled, 0, 0);
+    Status->RemoteThreadsObserved = (ULONG)InterlockedCompareExchange(&g_RemoteThreadsObserved, 0, 0);
+    Status->CrossProcessHandleReduced =
+        (ULONG)InterlockedCompareExchange(&g_CrossProcessHandleReduced, 0, 0);
+    Status->CallbackStatus = (ULONG)g_ThreadCallbackStatus;
 }
 

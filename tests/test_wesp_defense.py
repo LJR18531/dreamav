@@ -488,3 +488,33 @@ def test_worker_drops_unmatched_high_volume_events(monkeypatch: pytest.MonkeyPat
     assert [row["event"] for row in emitted] == ["ob_create_handle"]
     assert emitted[0]["type"] == "event"
     assert worker.evaluate_event({"event": "thread_create", "flags": 1})[0]["id"] == "wesp.thread.remote_create"
+
+
+def test_r0_thread_events_v2_remote_flag_matches_shared_rule() -> None:
+    from dreamav.r0.defense import evaluate_client_batch
+
+    class FakeR0Client:
+        def drain_events(self, limit=128):
+            return []
+
+        def drain_image_events(self, limit=64):
+            return []
+
+        def drain_thread_events(self, limit=32):
+            return [
+                {"event": "created", "process_id": 400, "thread_id": 401,
+                 "creator_process_id": 4, "creator_thread_id": 12,
+                 "flags": 3, "remote_create": True, "system_creator": True,
+                 "event_version": 2},
+                {"event": "created", "process_id": 500, "thread_id": 501,
+                 "creator_process_id": 0, "flags": 0, "remote_create": False,
+                 "event_version": 1},
+            ]
+
+    rows = evaluate_client_batch(FakeR0Client())
+    assert len(rows) == 1
+    assert rows[0]["normalized"]["event"] == "thread_create"
+    assert rows[0]["normalized"]["remote"] is True
+    assert rows[0]["normalized"]["creator_pid"] == 4
+    assert rows[0]["normalized"]["system_creator"] is True
+    assert rows[0]["matches"][0]["id"] == "wesp.thread.remote_create"

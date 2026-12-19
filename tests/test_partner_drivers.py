@@ -75,7 +75,7 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 4
+    assert catalog["catalog_version"] == 5
     assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard", "wesp"]
     assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
     assert catalog["permissions"] == {
@@ -89,6 +89,8 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
                    "self_protection_status", "legacy_self_protection_status",
                    "driver_policy", "memory_status", "scan_memory",
                    "image_audit_status", "thread_audit_status", "drain_thread_events",
+                   "handle_audit_status", "drain_handle_events", "clear_handle_events",
+                   "thread_guard_status", "set_thread_guard",
                    "drain_events", "drain_image_events", "clear_events",
                    "get_process_ppl", "terminate_process", "terminate_thread",
                    "add_process", "clear_processes", "add_key", "clear_keys",
@@ -99,6 +101,11 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
                    "set_ppl", "clear_ppl", "ppl_status"):
         assert action in kernel_actions
     assert kernel_actions["drain_thread_events"]["permission"] == "events.read"
+    assert kernel_actions["drain_handle_events"]["permission"] == "events.read"
+    assert kernel_actions["clear_handle_events"]["permission"] == "driver.write"
+    assert kernel_actions["set_thread_guard"]["permission"] == "driver.write"
+    assert kernel_actions["handle_audit_status"]["permission"] == "driver.read"
+    assert kernel_actions["thread_guard_status"]["permission"] == "driver.read"
     assert kernel_actions["terminate_process"]["permission"] == "driver.write"
     assert kernel_actions["protect_process"]["permission"] == "protection.write"
     assert kernel_actions["set_ppl"]["permission"] == "ppl.write"
@@ -107,8 +114,12 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
         "status", "access_status", "access_reapply", "access_clear"}
     assert set(catalog["drivers"]["wfp"]["actions"]) == {
         "status", "stats", "rules", "version", "rule_add", "rule_delete",
-        "rules_apply", "rules_clear", "clear_rules"}
+        "rules_apply", "rules_clear", "clear_rules",
+        "lockdown_status", "lockdown_enable", "lockdown_release"}
     assert catalog["drivers"]["wfp"]["actions"]["rule_add"]["permission"] == "driver.write"
+    assert catalog["drivers"]["wfp"]["actions"]["lockdown_status"]["permission"] == "driver.read"
+    assert catalog["drivers"]["wfp"]["actions"]["lockdown_enable"]["permission"] == "driver.write"
+    assert catalog["drivers"]["wfp"]["actions"]["lockdown_release"]["permission"] == "driver.write"
     guard_actions = catalog["drivers"]["guard"]["actions"]
     assert set(guard_actions) == {"status", "set_policy", "reset"}
     assert guard_actions["status"]["permission"] == "driver.read"
@@ -1034,3 +1045,90 @@ def test_rule_store_enabled_rules_cache_invalidation(tmp_path):
     store.set_enabled(PEER_A, created["id"], False)
     updated = store.enabled_rules(PEER_A)
     assert updated == ()
+
+
+def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
+    service, registry, backend = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+
+    handle_status = _invoke(service, peer, "kernel", "handle_audit_status")["result"]
+    assert handle_status["ok"] is True and handle_status["max_events"] == 256
+    assert _invoke(service, peer, "kernel", "thread_guard_status")["result"]["enabled"] is False
+    backend.mock_handle_events = [
+        {"caller_process_id": 10, "target_process_id": 20, "operation": "create"},
+        {"caller_process_id": 11, "target_process_id": 21, "operation": "duplicate"},
+    ]
+    backend.mock_handle_total_reduced = 2
+    assert _invoke(service, peer, "kernel", "handle_audit_status")["result"]["queued_events"] == 2
+    first = _invoke(service, peer, "kernel", "drain_handle_events", {"limit": 1})["result"]
+    assert first["count"] == 1 and first["events"][0]["caller_process_id"] == 10
+    rest = _invoke(service, peer, "kernel", "drain_handle_events")["result"]
+    assert rest["count"] == 1 and rest["events"][0]["operation"] == "duplicate"
+    for bad in ({"limit": 0}, {"limit": 65}, {"limit": True}):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            _invoke(service, peer, "kernel", "drain_handle_events", bad)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "clear_handle_events")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    assert _invoke(service, peer, "kernel", "clear_handle_events",
+                   {"confirm": True})["ok"] is True
+    assert _invoke(service, peer, "kernel", "handle_audit_status")["result"]["queued_events"] == 0
+
+    enabled = _invoke(service, peer, "kernel", "set_thread_guard", {"enabled": True})
+    assert enabled["ok"] is True and enabled["result"]["enabled"] is True
+    assert _invoke(service, peer, "kernel", "thread_guard_status")["result"]["enabled"] is True
+    disabled = _invoke(service, peer, "kernel", "set_thread_guard", {"enabled": False})
+    assert disabled["result"]["enabled"] is False
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "kernel", "set_thread_guard", {"enabled": 1})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+    wfp_version = _invoke(service, peer, "wfp", "version")["result"]
+    assert wfp_version["version"] == "1.5.0"
+    assert wfp_version["capabilities"]["lockdown"] is True
+    status = _invoke(service, peer, "wfp", "lockdown_status")["result"]
+    assert status["ok"] is True and status["lockdown"]["active"] is False
+    locked = _invoke(service, peer, "wfp", "lockdown_enable", {
+        "ttl_seconds": 120, "allow_process_ids": [4, 100], "name": "应急锁定"})
+    assert locked["ok"] is True
+    state = locked["result"]["lockdown"]
+    assert state["active"] is True and state["name"] == "应急锁定"
+    assert state["allow_process_ids"][:2] == [4, 100]
+    assert _invoke(service, peer, "wfp", "lockdown_status")["result"]["lockdown"]["active"] is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "lockdown_release")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    released = _invoke(service, peer, "wfp", "lockdown_release", {"confirm": True})["result"]
+    assert released["released"] is True and released["lockdown"]["active"] is False
+    for bad in (
+        {"ttl_seconds": -1}, {"ttl_seconds": 86401}, {"ttl_seconds": True},
+        {"allow_process_ids": "4"}, {"allow_process_ids": [0]},
+        {"allow_process_ids": [4, 4]}, {"allow_process_ids": list(range(1, 10))},
+        {"allow_process_ids": [True]}, {"name": "bad\x00name"}, {"name": "x" * 64},
+        {"name": 5},
+    ):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            _invoke(service, peer, "wfp", "lockdown_enable", bad)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+    service.drivers.wfp_ready = False
+    for action, params in (("lockdown_status", {}), ("lockdown_enable", {}),
+                           ("lockdown_release", {"confirm": True})):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            _invoke(service, peer, "wfp", action, params)
+        _expect(excinfo, p.ERR_BACKEND_UNAVAILABLE)
+    service.drivers.wfp_ready = True
+
+    # Read-only actions stay read-only when the partner lacks driver.write.
+    ro_dir = tmp_path / "readonly-peer"
+    ro_dir.mkdir()
+    ro_service, ro_registry, _ = _make_service(
+        ro_dir, b_permissions=["driver.read", "events.read"])
+    readonly_peer = ro_registry.get(PEER_B)
+    assert _invoke(ro_service, readonly_peer, "kernel", "handle_audit_status")["ok"] is True
+    assert _invoke(ro_service, readonly_peer, "kernel", "thread_guard_status")["ok"] is True
+    assert _invoke(ro_service, readonly_peer, "wfp", "lockdown_status")["ok"] is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(ro_service, readonly_peer, "wfp", "lockdown_enable", {})
+    _expect(excinfo, p.ERR_FORBIDDEN)

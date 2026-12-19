@@ -63,3 +63,15 @@ DreamAV 的原创落点不是复制上述任何驱动或规则，而是针对“
 - **DreamAVKernel 0.13.19：自保护注册表键护盾**：原自保护只护进程句柄/控制权，现在自保护激活期（anchor 在线）任何非 anchor 进程对 DreamAV 服务键（`\services\dreamav*`，覆盖 DreamAVKernel/Filter/Guard/Wfp 等）和 DreamAV 软件配置键（`\software\dreamav*`）的写/删除/重命名/改 ACL 操作都会被 `CmRegisterCallbackEx` 注册表回调拒绝并返回 `STATUS_ACCESS_DENIED`，同时把 `RegistryBlocked` 计数累加并通过 `DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT.RegistryBlocked`（原保留字段复用，结构仍 48 字节）回报用户态。anchor 自身豁免，anchor 退出后自动解除护盾。
 
 与商业产品的差异继续坚持：不复制第三方规则/代码，不新增旁路设备；注册表护盾和流追断都实现于自研驱动与自研 ABI，旧客户端通过能力位 `registry_shield` / `flow_eviction` 做显式版本判定，未升级时 fail-closed 明确提示。
+
+## 7. 0.14.0 句柄剥离审计/远程线程防护与 1.5.0 应急网络锁定（2026-12-19 续）
+
+- **DreamAVKernel 0.14.0：句柄剥离审计环 + 远程线程防护**：
+  - 进程/线程对象回调在每次权限缩减时记录一条定长审计事件（调用方/目标 PID、目标类型、create/duplicate、原始与结果访问掩码、自保护/保护名单/远程线程防护标志）到 256 条有界非分页环；环满只增 `DroppedEvents`，热路径不分配内存；新增 `handle_audit_status`、`drain_handle_events`、`clear_handle_events` 等 IOCTL（`0x825..0x827`）。
+  - 线程创建/退出事件升级为 V2（携带创建者 PID/TID、远程创建与 System 创建者标志），旧 24 字节事件仍保持兼容（flags 复用保留字段），旧客户端可通过 `GET_THREAD_EVENT_V2` 能力探测与回退。
+  - 可选远程线程防护（`set_thread_guard`，默认关闭，`0x828/0x829`）：启用后跨进程打开/复制进程句柄时剥离 `PROCESS_CREATE_THREAD (0x0002)`，从源头阻断经新句柄的 `NtCreateThreadEx` 远程注入；只影响新打开/复制句柄，不追溯已打开旧句柄，并在状态中暴露观测到的远程线程/句柄缩减计数。
+- **DreamAVWfp 1.5.0：内核应急网络锁定（Network Lockdown）**：
+  - 在回环放行之后、隔离租约与静态规则之前，对非白名单 PID 的所有出入站流量直接阻断；最多 8 个允许 PID，进程退出自动从白名单移除防止 PID 复用；`ttl_seconds=0` 持续到显式释放，最大 86400 秒。
+  - 启用瞬间对所有未放行的既有 TCP 流调用 `FwpsFlowAbort0` 追断，并发出带 `EVENT_FLAG_LOCKDOWN` / `RULE_FLAG_LOCKDOWN` 的事件；状态查询暴露 `blocked/evicted/failed` 计数；控制码 `0x80C..0x80E`，能力位 `CAP_LOCKDOWN (32)`。
+  - 用户态、Guard（`source=wfp_lockdown`/`network_lockdown=true`，严重级别 `info` 以避免应急阻断刷爆告警）与合作方网关（`catalog_version=5`：`lockdown_status/lockdown_enable/lockdown_release`）全链路接入。
+- 边界继续坚持：两扩展都位于自研驱动与自研 ABI，不复制第三方实现、不新增旁路设备；句柄防护不修改 EPROCESS，不伪造 PPL；网络锁定不解析应用层、不阻断回环；真实内核加载与断流/卸载效果仍需隔离 VM 签名后实测。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 6 节与 `docs/ACTIVE_DEFENSE_DRIVER_STACK.md`。

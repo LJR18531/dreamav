@@ -108,6 +108,7 @@
 
   <ItemGroup>
     <ClCompile Include="Driver.c" />
+    <ClCompile Include="HandleAudit.c" />
     <ClCompile Include="Memory.c" />
     <ClCompile Include="Queue.c" />
     <ClCompile Include="Registry.c" />
