@@ -60,6 +60,19 @@ def _require_ready(client: abi.WfpClient) -> dict:
     return version
 
 
+def _normalize_guard_label(name: object, default: str) -> tuple[str | None, str | None]:
+    label = str(name or "").strip() or default
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
+        return None, "规则名不能包含控制字符且最多 63 个字符"
+    try:
+        encoded = label.encode("utf-16-le")
+    except UnicodeEncodeError:
+        return None, "规则名包含无效的 Unicode 字符"
+    if len(encoded) >= 128:
+        return None, "规则名不能包含控制字符且最多 63 个字符"
+    return label, None
+
+
 def _lease_display(lease: dict, *, process_id: int = 0, program: str = "",
                    label: str = "", ttl_seconds: int = 0) -> dict:
     direction = str(lease.get("direction") or "both")
@@ -276,9 +289,9 @@ def enable_lockdown(ttl_seconds: int = 0, allow_process_ids: object = (),
         pids.append(value)
     if len(pids) > abi.MAX_LOCKDOWN_ALLOW_PIDS:
         return {"ok": False, "error": f"allow_process_ids 最多 {abi.MAX_LOCKDOWN_ALLOW_PIDS} 个"}
-    label = str(name or "").strip() or "Network-Lockdown"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in label) or len(label.encode("utf-16-le")) >= 128:
-        return {"ok": False, "error": "规则名不能包含控制字符且最多 63 个字符"}
+    label, error = _normalize_guard_label(name, "Network-Lockdown")
+    if error:
+        return {"ok": False, "error": error}
     try:
         with abi.WfpClient(write=True) as client:
             version = _require_ready(client)
@@ -370,9 +383,9 @@ def enable_egress_guard(*, mode: str = "monitor", window_seconds: int = 10,
         pids.append(value)
     if len(pids) > abi.MAX_EGRESS_ALLOW_PIDS:
         return {"ok": False, "error": f"allow_process_ids 最多 {abi.MAX_EGRESS_ALLOW_PIDS} 个"}
-    label = str(name or "").strip() or "Egress-Velocity-Guard"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in label) or len(label.encode("utf-16-le")) >= 128:
-        return {"ok": False, "error": "规则名不能包含控制字符且最多 63 个字符"}
+    label, error = _normalize_guard_label(name, "Egress-Velocity-Guard")
+    if error:
+        return {"ok": False, "error": error}
     try:
         with abi.WfpClient(write=True) as client:
             version = _require_ready(client)
@@ -470,9 +483,9 @@ def enable_sweep_guard(*, mode: str = "monitor", window_seconds: int = 10,
         sources.append(canonical)
     if len(sources) > abi.MAX_SWEEP_ALLOW_SOURCES:
         return {"ok": False, "error": f"allow_sources 最多 {abi.MAX_SWEEP_ALLOW_SOURCES} 个"}
-    label = str(name or "").strip() or "Inbound-Sweep-Guard"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in label) or len(label.encode("utf-16-le")) >= 128:
-        return {"ok": False, "error": "规则名不能包含控制字符且最多 63 个字符"}
+    label, error = _normalize_guard_label(name, "Inbound-Sweep-Guard")
+    if error:
+        return {"ok": False, "error": error}
     try:
         with abi.WfpClient(write=True) as client:
             version = _require_ready(client)

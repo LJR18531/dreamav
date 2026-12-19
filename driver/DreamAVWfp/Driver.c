@@ -161,6 +161,7 @@ typedef struct _EGRESS_DECISION {
     BOOLEAN Block;
     BOOLEAN Emit;
     BOOLEAN Evict;
+    UINT32 Epoch;
     UINT32 Attempts;
     UINT32 Targets;
 } EGRESS_DECISION;
@@ -197,6 +198,7 @@ typedef struct _SWEEP_DECISION {
     BOOLEAN Block;
     BOOLEAN Emit;
     BOOLEAN Evict;
+    UINT32 Epoch;
     UINT32 Attempts;
     UINT32 Ports;
 } SWEEP_DECISION;
@@ -265,12 +267,14 @@ static KSPIN_LOCK g_EgressLock;
 static EGRESS_GUARD_STATE g_Egress;
 static EGRESS_BUCKET g_EgressBuckets[DREAMAV_WFP_MAX_EGRESS_PROCESSES];
 static volatile LONG g_EgressActive;
+static volatile LONG g_EgressEpoch;
 static volatile LONG64 g_EgressObserved, g_EgressTrips, g_EgressBrakes, g_EgressBlocked;
 static volatile LONG64 g_EgressEvicted, g_EgressFailed, g_EgressDropped, g_EgressTripEvents;
 static KSPIN_LOCK g_SweepLock;
 static SWEEP_GUARD_STATE g_Sweep;
 static SWEEP_BUCKET g_SweepBuckets[DREAMAV_WFP_MAX_SWEEP_SOURCES];
 static volatile LONG g_SweepActive;
+static volatile LONG g_SweepEpoch;
 static volatile LONG64 g_SweepObserved, g_SweepTrips, g_SweepBrakes, g_SweepBlocked;
 static volatile LONG64 g_SweepEvicted, g_SweepFailed, g_SweepDropped, g_SweepTripEvents;
 
@@ -287,6 +291,16 @@ static BOOLEAN EgressGuardIsActive(VOID)
 static BOOLEAN SweepGuardIsActive(VOID)
 {
     return InterlockedCompareExchange(&g_SweepActive, 0, 0) != 0;
+}
+
+static UINT32 EgressGuardEpoch(VOID)
+{
+    return (UINT32)InterlockedCompareExchange(&g_EgressEpoch, 0, 0);
+}
+
+static UINT32 SweepGuardEpoch(VOID)
+{
+    return (UINT32)InterlockedCompareExchange(&g_SweepEpoch, 0, 0);
 }
 
 static RULE_TABLE *ReferenceTable(VOID)
@@ -1064,9 +1078,32 @@ static VOID EgressGuardResetCounters(VOID)
 
 static VOID EgressGuardClearLocked(VOID)
 {
+    InterlockedIncrement(&g_EgressEpoch);
     InterlockedExchange(&g_EgressActive, 0);
     RtlZeroMemory(&g_Egress, sizeof(g_Egress));
     RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
+}
+
+static VOID EgressGuardNoteEvictResult(UINT32 epoch, BOOLEAN success)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_EgressLock, &irql);
+    if (EgressGuardIsActive() && EgressGuardEpoch() == epoch) {
+        if (success) InterlockedIncrement64(&g_EgressEvicted);
+        else InterlockedIncrement64(&g_EgressFailed);
+    }
+    KeReleaseSpinLock(&g_EgressLock, irql);
+}
+
+static VOID SweepGuardNoteEvictResult(UINT32 epoch, BOOLEAN success)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_SweepLock, &irql);
+    if (SweepGuardIsActive() && SweepGuardEpoch() == epoch) {
+        if (success) InterlockedIncrement64(&g_SweepEvicted);
+        else InterlockedIncrement64(&g_SweepFailed);
+    }
+    KeReleaseSpinLock(&g_SweepLock, irql);
 }
 
 static VOID ClearEgressGuard(VOID)
@@ -1173,7 +1210,7 @@ static VOID RecordSweepEvent(_In_ const ALE_LAYER *layer,
                      DREAMAV_WFP_EVENT_FLAG_SWEEP, blocked, now);
 }
 
-static VOID EvictFlowsForPid(UINT64 pid)
+static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch)
 {
     FLOW_CONTEXT **batch;
     UINT32 count = 0, i;
@@ -1182,10 +1219,11 @@ static VOID EvictFlowsForPid(UINT64 pid)
     LARGE_INTEGER now;
 
     if (pid == 0 || InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    if (!EgressGuardIsActive() || EgressGuardEpoch() != epoch) return;
     batch = ExAllocatePoolWithTag(NonPagedPoolNx,
                                   DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
     if (batch == NULL) {
-        InterlockedIncrement64(&g_EgressFailed);
+        EgressGuardNoteEvictResult(epoch, FALSE);
         return;
     }
     KeAcquireSpinLock(&g_FlowLock, &irql);
@@ -1203,11 +1241,12 @@ static VOID EvictFlowsForPid(UINT64 pid)
     KeQuerySystemTime(&now);
     for (i = 0; i < count; ++i) {
         FLOW_CONTEXT *flow = batch[i];
-        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0 &&
+            EgressGuardIsActive() && EgressGuardEpoch() == epoch) {
             NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
             if (NT_SUCCESS(status)) {
                 InterlockedIncrement64(&g_FlowsEvicted);
-                InterlockedIncrement64(&g_EgressEvicted);
+                EgressGuardNoteEvictResult(epoch, TRUE);
                 RecordFlowTupleEvent(DREAMAV_WFP_VELOCITY_ID,
                                      DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_VELOCITY,
                                      flow->ProcessId, flow->Direction,
@@ -1221,7 +1260,7 @@ static VOID EvictFlowsForPid(UINT64 pid)
                                      (UINT64)now.QuadPart);
             } else {
                 InterlockedIncrement64(&g_FlowsFailed);
-                InterlockedIncrement64(&g_EgressFailed);
+                EgressGuardNoteEvictResult(epoch, FALSE);
             }
         }
         ReleaseFlow(flow);
@@ -1284,7 +1323,8 @@ static BOOLEAN CaptureSweepAddress(UINT8 layerFamily, BOOLEAN mapped,
 }
 
 static VOID EvictFlowsForRemote(UINT32 sourceFamily,
-                                _In_reads_(16) const UINT8 *sourceAddress)
+                                _In_reads_(16) const UINT8 *sourceAddress,
+                                UINT32 epoch)
 {
     FLOW_CONTEXT **batch;
     UINT32 count = 0, i;
@@ -1294,10 +1334,11 @@ static VOID EvictFlowsForRemote(UINT32 sourceFamily,
 
     if (sourceAddress == NULL ||
         InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    if (!SweepGuardIsActive() || SweepGuardEpoch() != epoch) return;
     batch = ExAllocatePoolWithTag(NonPagedPoolNx,
                                   DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
     if (batch == NULL) {
-        InterlockedIncrement64(&g_SweepFailed);
+        SweepGuardNoteEvictResult(epoch, FALSE);
         return;
     }
     KeAcquireSpinLock(&g_FlowLock, &irql);
@@ -1306,6 +1347,7 @@ static VOID EvictFlowsForRemote(UINT32 sourceFamily,
         UINT32 flowFamily;
         const UINT8 *flowAddress;
         if (flow->Deleted || flow->Direction != DREAMAV_WFP_INBOUND) continue;
+        if (flow->Loopback) continue;
         if (flow->Mapped) {
             flowFamily = 4;
             flowAddress = flow->RemoteAddress + 12;
@@ -1322,11 +1364,12 @@ static VOID EvictFlowsForRemote(UINT32 sourceFamily,
     KeQuerySystemTime(&now);
     for (i = 0; i < count; ++i) {
         FLOW_CONTEXT *flow = batch[i];
-        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0 &&
+            SweepGuardIsActive() && SweepGuardEpoch() == epoch) {
             NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
             if (NT_SUCCESS(status)) {
                 InterlockedIncrement64(&g_FlowsEvicted);
-                InterlockedIncrement64(&g_SweepEvicted);
+                SweepGuardNoteEvictResult(epoch, TRUE);
                 RecordFlowTupleEvent(DREAMAV_WFP_SWEEP_ID,
                                      DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_SWEEP,
                                      flow->ProcessId, flow->Direction,
@@ -1340,7 +1383,7 @@ static VOID EvictFlowsForRemote(UINT32 sourceFamily,
                                      (UINT64)now.QuadPart);
             } else {
                 InterlockedIncrement64(&g_FlowsFailed);
-                InterlockedIncrement64(&g_SweepFailed);
+                SweepGuardNoteEvictResult(epoch, FALSE);
             }
         }
         ReleaseFlow(flow);
@@ -1445,6 +1488,7 @@ static VOID SweepGuardEvaluate(UINT32 sourceFamily,
     }
     ports = slot->Ports;
     decision->Evaluated = TRUE;
+    decision->Epoch = SweepGuardEpoch();
     decision->Attempts = slot->Attempts;
     decision->Ports = ports;
     InterlockedIncrement64(&g_SweepObserved);
@@ -1569,6 +1613,7 @@ static VOID EgressGuardEvaluate(UINT64 pid, UINT8 family,
     }
     InterlockedIncrement64(&g_EgressObserved);
     decision->Evaluated = TRUE;
+    decision->Epoch = EgressGuardEpoch();
     decision->Attempts = slot->Attempts;
     decision->Targets = slot->Targets;
     cooldownTicks = (UINT64)g_Egress.CooldownSeconds * 10000000ULL;
@@ -1664,6 +1709,7 @@ static NTSTATUS CreateEgressGuard(_In_ const DREAMAV_WFP_EGRESS_GUARD_CONFIG *re
     RtlCopyMemory(g_Egress.Name, request->Name, sizeof(g_Egress.Name));
     RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
     EgressGuardResetCounters();
+    InterlockedIncrement(&g_EgressEpoch);
     InterlockedExchange(&g_EgressActive, 1);
     KeReleaseSpinLock(&g_EgressLock, irql);
     return STATUS_SUCCESS;
@@ -1737,6 +1783,7 @@ static VOID SweepGuardResetCounters(VOID)
 
 static VOID SweepGuardClearLocked(VOID)
 {
+    InterlockedIncrement(&g_SweepEpoch);
     InterlockedExchange(&g_SweepActive, 0);
     RtlZeroMemory(&g_Sweep, sizeof(g_Sweep));
     RtlZeroMemory(g_SweepBuckets, sizeof(g_SweepBuckets));
@@ -1756,10 +1803,13 @@ static BOOLEAN ValidSweepSource(_In_ const DREAMAV_WFP_SWEEP_SOURCE *source)
     if (source->Reserved != 0 || (source->Family != 4 && source->Family != 6)) return FALSE;
     if (source->Family == 4) {
         if (!AllZero(source->Address + 4, 12) || AllZero(source->Address, 4)) return FALSE;
-    } else if (AllZero(source->Address, 16)) {
-        return FALSE;
+    } else {
+        if (AllZero(source->Address, 16)) return FALSE;
+        /* IPv4-mapped IPv6 must be supplied in canonical IPv4 form. */
+        if (AllZero(source->Address, 10) && source->Address[10] == 0xff &&
+            source->Address[11] == 0xff) return FALSE;
     }
-    return TRUE;
+    return !SweepAddressIgnorable(source->Family, source->Address);
 }
 
 static NTSTATUS CreateSweepGuard(_In_ const DREAMAV_WFP_SWEEP_GUARD_CONFIG *request)
@@ -1826,6 +1876,7 @@ static NTSTATUS CreateSweepGuard(_In_ const DREAMAV_WFP_SWEEP_GUARD_CONFIG *requ
     RtlCopyMemory(g_Sweep.Name, request->Name, sizeof(g_Sweep.Name));
     RtlZeroMemory(g_SweepBuckets, sizeof(g_SweepBuckets));
     SweepGuardResetCounters();
+    InterlockedIncrement(&g_SweepEpoch);
     InterlockedExchange(&g_SweepActive, 1);
     KeReleaseSpinLock(&g_SweepLock, irql);
     return STATUS_SUCCESS;
@@ -2299,7 +2350,7 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                                    remoteAddress);
                     EgressGuardEvaluate(pid, layer->Family, remoteAddress, nowPart, &decision);
                     if (decision.Evaluated) {
-                        if (decision.Evict) EvictFlowsForPid(pid);
+                        if (decision.Evict) EvictFlowsForPid(pid, decision.Epoch);
                         if (decision.Emit) {
                             RecordEgressEvent(layer, values, meta, protocol->uint8,
                                               loopback, mapped, decision.Block, nowPart);
@@ -2325,7 +2376,7 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                         SweepGuardEvaluate(sourceFamily, sourceAddress, localPort,
                                            nowPart, &sweep);
                         if (sweep.Evaluated) {
-                            if (sweep.Evict) EvictFlowsForRemote(sourceFamily, sourceAddress);
+                            if (sweep.Evict) EvictFlowsForRemote(sourceFamily, sourceAddress, sweep.Epoch);
                             if (sweep.Emit) {
                                 RecordSweepEvent(layer, values, meta, protocol->uint8,
                                                  loopback, mapped, sweep.Block, nowPart);
@@ -3070,10 +3121,12 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     RtlZeroMemory(&g_Egress, sizeof(g_Egress));
     RtlZeroMemory(g_EgressBuckets, sizeof(g_EgressBuckets));
     InterlockedExchange(&g_EgressActive, 0);
+    InterlockedExchange(&g_EgressEpoch, 0);
     EgressGuardResetCounters();
     RtlZeroMemory(&g_Sweep, sizeof(g_Sweep));
     RtlZeroMemory(g_SweepBuckets, sizeof(g_SweepBuckets));
     InterlockedExchange(&g_SweepActive, 0);
+    InterlockedExchange(&g_SweepEpoch, 0);
     SweepGuardResetCounters();
     InitializeListHead(&g_FlowList);
     ExInitializeRundownProtection(&g_LeaseRundown);

@@ -1199,9 +1199,11 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
         {"cooldown_seconds": 3601}, {"evict": 1}, {"allow_sources": "203.0.113.5"},
         {"allow_sources": [0]}, {"allow_sources": ["bad"]},
         {"allow_sources": ["203.0.113.5", "::ffff:203.0.113.5"]},
-        {"allow_sources": ["0.0.0.0"]},
+        {"allow_sources": ["0.0.0.0"]}, {"allow_sources": ["224.0.0.1"]},
+        {"allow_sources": ["255.255.255.255"]}, {"allow_sources": ["ff02::1"]},
         {"allow_sources": [f"203.0.113.{i}" for i in range(1, 10)]},
-        {"name": "bad\x00name"}, {"name": "x" * 64}, {"name": 5},
+        {"name": "bad\x00name"}, {"name": "x" * 64},
+        {"name": "😀" * 32}, {"name": "\ud800"}, {"name": 5},
     ):
         with pytest.raises(p.ProtocolError) as excinfo:
             _invoke(service, peer, "wfp", "sweep_guard_enable", bad)

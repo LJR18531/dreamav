@@ -666,6 +666,24 @@ def _wfp_rule_spec(rule: Any, *, label: str = "rule") -> dict[str, Any]:
     return spec
 
 
+def _wfp_guard_name(raw_name: Any) -> str:
+    if not isinstance(raw_name, str):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "name must be a string")
+    name = raw_name.strip()
+    if "\x00" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "name must be at most 63 characters without control characters")
+    try:
+        encoded = name.encode("utf-16-le")
+    except UnicodeEncodeError as exc:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "name must contain valid Unicode characters") from exc
+    if len(encoded) > 126:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "name must be at most 63 characters without control characters")
+    return name
+
+
 def _wfp_lockdown_spec(params: dict[str, Any]) -> tuple[int, list[int], str]:
     ttl = _optional_int(params.get("ttl_seconds", 0), "ttl_seconds",
                         0, _WFP_LOCKDOWN_MAX_TTL)
@@ -686,12 +704,7 @@ def _wfp_lockdown_spec(params: dict[str, Any]) -> tuple[int, list[int], str]:
                                   "allow_process_ids must not contain duplicates")
         pids.append(pid)
     raw_name = params.get("name", "")
-    if not isinstance(raw_name, str):
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "name must be a string")
-    name = raw_name.strip()
-    if len(name) > 63 or "\x00" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
-                              "name must be at most 63 characters without control characters")
+    name = _wfp_guard_name(raw_name)
     return ttl, pids, name
 
 
@@ -730,12 +743,7 @@ def _wfp_egress_spec(params: dict[str, Any]) -> dict[str, Any]:
                                   "allow_process_ids must not contain duplicates")
         pids.append(pid)
     raw_name = params.get("name", "")
-    if not isinstance(raw_name, str):
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "name must be a string")
-    name = raw_name.strip()
-    if len(name) > 63 or "\x00" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
-                              "name must be at most 63 characters without control characters")
+    name = _wfp_guard_name(raw_name)
     return {
         "mode": mode, "window_seconds": window,
         "connection_threshold": connections, "target_threshold": targets,
@@ -797,12 +805,7 @@ def _wfp_sweep_spec(params: dict[str, Any]) -> dict[str, Any]:
                                   "allow_sources must not contain duplicates")
         sources.append(canonical)
     raw_name = params.get("name", "")
-    if not isinstance(raw_name, str):
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "name must be a string")
-    name = raw_name.strip()
-    if len(name) > 63 or "\x00" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
-                              "name must be at most 63 characters without control characters")
+    name = _wfp_guard_name(raw_name)
     return {
         "mode": mode, "window_seconds": window,
         "connection_threshold": connections, "port_threshold": ports,

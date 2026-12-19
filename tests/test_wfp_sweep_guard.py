@@ -63,6 +63,10 @@ def test_abi_layout_and_decode_sweep_status() -> None:
     inactive = abi._decode_sweep_status(_sweep_status_row(active=False))
     assert inactive["active"] is False and inactive["mode"] == "off"
     assert inactive["allow_sources"] == [] and inactive["created"] == ""
+    dirty_off = bytearray(_sweep_status_row(active=False))
+    dirty_off[312] = ord("X")
+    with pytest.raises(OSError):
+        abi._decode_sweep_status(bytes(dirty_off))
 
     active = abi._decode_sweep_status(_sweep_status_row(
         mode=abi.SWEEP_MODE_BRAKE, flags=abi.SWEEP_FLAG_EVICT, window=20,
@@ -110,6 +114,15 @@ def test_abi_layout_and_decode_sweep_status() -> None:
         _sweep_status_row(sources=("203.0.113.5",),
                           slots_override=((4, bytes([203, 0, 113, 5]) + b"\x00" * 12, 1),)
                           + ((0, b"\x00" * 16, 0),) * 7),
+        _sweep_status_row(sources=("224.0.0.1",),
+                          slots_override=((4, bytes([224, 0, 0, 1]) + b"\x00" * 12, 0),)
+                          + ((0, b"\x00" * 16, 0),) * 7),
+        _sweep_status_row(sources=("255.255.255.255",),
+                          slots_override=((4, b"\xff" * 4 + b"\x00" * 12, 0),)
+                          + ((0, b"\x00" * 16, 0),) * 7),
+        _sweep_status_row(sources=("::ffff:203.0.113.5",),
+                          slots_override=((6, b"\x00" * 10 + b"\xff\xff" + bytes([203, 0, 113, 5]), 0),)
+                          + ((0, b"\x00" * 16, 0),) * 7),
     )
     for raw in bad_rows:
         with pytest.raises(OSError):
@@ -132,6 +145,8 @@ class _FakeClient(abi.WfpClient):
         cfg = dict(self.config)
         if self.mutate == "ports":
             cfg["ports"] = int(cfg["ports"]) + 1
+        if self.mutate == "name":
+            cfg["name"] = "Other"
         return _sweep_status_row(**cfg)
 
     def ioctl(self, code: int, data: bytes, capacity: int = 0) -> bytes:
@@ -216,16 +231,20 @@ def test_client_sweep_guard_roundtrip_and_validation() -> None:
         {"mode": "brake", "cooldown_seconds": 0}, {"cooldown_seconds": 3601},
         {"evict": 1}, {"allow_sources": "203.0.113.5"},
         {"allow_sources": ["bad"]}, {"allow_sources": ["0.0.0.0"]},
-        {"allow_sources": ["::"]}, {"allow_sources": ["203.0.113.5/32"]},
+        {"allow_sources": ["::"]}, {"allow_sources": ["224.0.0.1"]},
+        {"allow_sources": ["255.255.255.255"]}, {"allow_sources": ["ff02::1"]},
+        {"allow_sources": ["203.0.113.5/32"]},
         {"allow_sources": ["fe80::1%eth0"]},
         {"allow_sources": ["203.0.113.5", "::ffff:203.0.113.5"]},
         {"allow_sources": [f"203.0.113.{i}" for i in range(1, 10)]},
-        {"name": "bad\x00name"}, {"name": "x" * 64}, {"name": 5},
+        {"name": "bad\x00name"}, {"name": "x" * 64}, {"name": "😀" * 32},
+        {"name": "\ud800"}, {"name": 5},
     ):
         with pytest.raises(ValueError):
             client.set_sweep_guard(**kwargs)  # type: ignore[arg-type]
-    with pytest.raises(OSError):
-        _FakeClient(mutate="ports").set_sweep_guard()
+    for mutate in ("ports", "name"):
+        with pytest.raises(OSError):
+            _FakeClient(mutate=mutate).set_sweep_guard()
 
 
 def test_backend_sweep_guard_enable_status_release_and_validation(monkeypatch) -> None:
@@ -292,12 +311,19 @@ def test_backend_sweep_guard_enable_status_release_and_validation(monkeypatch) -
     assert wfp_backend.enable_sweep_guard(evict=1)["ok"] is False
     assert wfp_backend.enable_sweep_guard(allow_sources="203.0.113.5")["ok"] is False
     assert wfp_backend.enable_sweep_guard(allow_sources=["0.0.0.0"])["ok"] is False
+    assert wfp_backend.enable_sweep_guard(allow_sources=["224.0.0.1"])["ok"] is False
+    assert wfp_backend.enable_sweep_guard(allow_sources=["255.255.255.255"])["ok"] is False
+    assert wfp_backend.enable_sweep_guard(allow_sources=["ff02::1"])["ok"] is False
     assert wfp_backend.enable_sweep_guard(
         allow_sources=["203.0.113.5", "::ffff:203.0.113.5"])["ok"] is False
     assert wfp_backend.enable_sweep_guard(
         allow_sources=[f"203.0.113.{i}" for i in range(1, 10)])["ok"] is False
     assert wfp_backend.enable_sweep_guard(name="bad\x00name")["ok"] is False
     assert wfp_backend.enable_sweep_guard(name="x" * 64)["ok"] is False
+    assert wfp_backend.enable_sweep_guard(name="😀" * 32)["ok"] is False
+    assert wfp_backend.enable_sweep_guard(name="\ud800")["ok"] is False
+    assert wfp_backend.enable_egress_guard(name="\ud800")["ok"] is False
+    assert wfp_backend.enable_lockdown(0, [4], "\ud800")["ok"] is False
 
 
 def test_backend_sweep_guard_rejects_old_driver(monkeypatch) -> None:

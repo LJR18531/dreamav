@@ -228,7 +228,7 @@ python -m dreamav.network.wfp_cli flow-stats
 | `DREAMAV_WFP_SWEEP_GUARD_CONFIG` | 360B | 10 个 `UINT32`：`Size, Version, Mode, Flags, WindowSeconds, ConnectionThreshold, PortThreshold, CooldownSeconds, AllowCount, Reserved` + `AllowSources[8]`（8×24B）+ `Name[64]`（128B） |
 | `DREAMAV_WFP_SWEEP_GUARD_STATUS` | 448B | 12 个 `UINT32`（配置字段 + `TrackedSources, ActiveBrakes, TripEvents`）+ 9 个 `UINT64`（`CreatedAt, UpdatedAt, ObservedInbound, Trips, Brakes, Blocked, Evicted, Failed, Dropped`）+ `AllowSources[8]` + `Name[64]` + `Reserved/Reserved2` |
 
-- 参数校验：`Mode` 仅 `0=off/1=monitor/2=brake`；`WindowSeconds` 1..60；`ConnectionThreshold` 1..4096；`PortThreshold` 1..16；`CooldownSeconds` 0..3600（`brake` 至少 1）；`Flags` 仅 bit0 `SWEEP_FLAG_EVICT`；`AllowCount<=8`，允许来源为合法非未指定单播 IPv4/IPv6 地址（IPv4 后 12 字节为 0、IPv4/IPv6 地址不能全零）、`Reserved=0`、不重复，尾部槽位全零；`Name` 最多 63 个 UTF-16 单元，无控制字符/孤立代理；off 模式要求其余配置字段全 0。非法参数整体返回 `STATUS_INVALID_PARAMETER`，不会部分生效。
+- 参数校验：`Mode` 仅 `0=off/1=monitor/2=brake`；`WindowSeconds` 1..60；`ConnectionThreshold` 1..4096；`PortThreshold` 1..16；`CooldownSeconds` 0..3600（`brake` 至少 1）；`Flags` 仅 bit0 `SWEEP_FLAG_EVICT`；`AllowCount<=8`，允许来源为合法单播 IPv4/IPv6 地址（IPv4 后 12 字节为 0、IPv4/IPv6 地址不能全零、不能为未指定/组播/广播，IPv4-mapped IPv6 必须以规范 IPv4 形式提供）、`Reserved=0`、不重复，尾部槽位全零；`Name` 最多 63 个 UTF-16 单元，无控制字符/孤立代理；off 模式要求其余配置字段全 0。非法参数整体返回 `STATUS_INVALID_PARAMETER`，不会部分生效。
 - 常量与事件标识：`EVENT_FLAG_SWEEP=32`、`RULE_FLAG_SWEEP=0x200`、`SWEEP_ID=0x4E490000`；与网络控制/合作方/租约/锁定/速度 ID 段无冲突。
 - IPv4-mapped IPv6（`::ffff:a.b.c.d`）在进入内核表前统一折叠为 IPv4，使同一来源在 IPv4 与 IPv6 双栈监听端口上命中同一个桶；客户端与合作方网关对 `allow_sources` 也做同一归一化并去重。
 
@@ -239,7 +239,7 @@ python -m dreamav.network.wfp_cli flow-stats
 - **窗口、阈值与刹车**：窗口自该来源首条有效入站尝试开始计 `WindowSeconds`；`Attempts >= ConnectionThreshold` 或 `Ports >= PortThreshold` 判定触发。每窗口每来源最多发一条触发事件。
   - `monitor`：只发 `SWEEP` 事件（`Action=PERMIT`、仅告警），不阻断、不追断，继续评估静态规则。
   - `brake`：触发连接本身即阻断，并在 `CooldownSeconds` 内阻断该来源后续所有入站连接（每次阻断计入 `Blocked`；刹车期事件每秒最多一条，避免告警风暴）；若 `Flags & SWEEP_FLAG_EVICT`，刹车开始时遍历流跟踪表，对 Direction=INBOUND 且来源匹配（含 IPv4-mapped 折叠）的既有 TCP 流调用 `FwpsFlowAbort0` 追断，每条成功追断的流发一条带 `FLOW_EVICTED|SWEEP` 的事件；`Evicted/Failed` 分别计数成功/失败。刹车到期后惰性重置该来源窗口/计数/端口集。
-- **固定表防绕过/安全细节**：新来源优先使用空桶，其次淘汰最久未见的**非活跃刹车**桶；活跃刹车桶不被挤出。64 桶全部为活跃刹车时新来源本次放行并 `Dropped++`（有界 fail-open，不破坏既有刹车），不做越界访问。`GET` 仅只读统计、不清刹车；`CLEAR`/重新 `SET` 原子清空固定表与累计计数。无 PID 生命周期依赖（按来源地址而非进程键）。
+- **固定表防绕过/安全细节**：新来源优先使用空桶，其次淘汰最久未见的**非活跃刹车**桶；活跃刹车桶不被挤出。64 桶全部为活跃刹车时新来源本次放行并 `Dropped++`（有界 fail-open，不破坏既有刹车），不做越界访问。`GET` 仅只读统计、不清刹车；`CLEAR`/重新 `SET` 原子清空固定表与累计计数，并递增内部配置代次（epoch）：清空/重配前已触发的流追断不会追断新配置下的流，也不会把迟到结果计入新配置或关闭态的 `Evicted/Failed` 计数器。`Evict` 追断跳过回环流与已删除流，避免误断本机回环连接。`allow_sources` 拒绝未指定、组播、广播与 IPv4-mapped IPv6（必须写规范 IPv4），避免配置死项/重复项。8 个允许来源槽位与 64 个固定桶均无 PID 生命周期依赖（按来源地址而非进程键）。
 - **裁决优先级**：**回环放行 → 应急锁定 → 隔离租约 → 出站出口速度守卫（outbound）/入站扫描守卫（inbound） → 静态规则表 → 默认动作**。入站扫描守卫与应急锁定/租约仍由更高优先级先裁决；静态 `PERMIT` 规则不能绕过生效中的入站刹车；monitor 发射监测事件后仍继续走静态规则。
 
 ### 8.3 用户态、Guard 与合作方接口

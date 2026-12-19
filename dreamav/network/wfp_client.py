@@ -451,16 +451,33 @@ _SWEEP_MODE_NAMES = {SWEEP_MODE_OFF: "off", SWEEP_MODE_MONITOR: "monitor",
                      SWEEP_MODE_BRAKE: "brake"}
 
 
+_SWEEP_IPV4_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
+
+
+def _sweep_address_allowed(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if address.is_unspecified or address.is_multicast:
+        return False
+    if isinstance(address, ipaddress.IPv4Address) and address == _SWEEP_IPV4_BROADCAST:
+        return False
+    return True
+
+
 def _sweep_source_text(family: int, address: bytes, reserved: int) -> str:
     if reserved != 0 or family not in (4, 6):
         raise OSError("WFP 入站扫描守卫允许来源无效")
     if family == 4:
         if address[4:] != b"\x00" * 12 or address[:4] == b"\x00" * 4:
             raise OSError("WFP 入站扫描守卫允许来源无效")
-        return str(ipaddress.IPv4Address(address[:4]))
-    if address == b"\x00" * 16:
-        raise OSError("WFP 入站扫描守卫允许来源无效")
-    return str(ipaddress.IPv6Address(address))
+        parsed: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv4Address(address[:4])
+    else:
+        if address == b"\x00" * 16:
+            raise OSError("WFP 入站扫描守卫允许来源无效")
+        parsed = ipaddress.IPv6Address(address)
+        if parsed.ipv4_mapped is not None:
+            raise OSError("WFP 入站扫描守卫允许来源不能是 IPv4-mapped IPv6")
+    if not _sweep_address_allowed(parsed):
+        raise OSError("WFP 入站扫描守卫允许来源不能是未指定、组播或广播地址")
+    return str(parsed)
 
 
 def _decode_sweep_status(raw: bytes) -> dict:
@@ -496,7 +513,8 @@ def _decode_sweep_status(raw: bytes) -> dict:
     if mode == SWEEP_MODE_OFF:
         if flags or window or conn or ports or cooldown or allow_count or tracked or \
                 active_brakes or trip_events or created or updated or observed or trips or \
-                brakes or blocked or evicted or failed or dropped:
+                brakes or blocked or evicted or failed or dropped or \
+                name_raw != b"\x00" * 128:
             raise OSError("WFP 入站扫描守卫关闭状态不干净")
         created_unix, created_iso = 0.0, ""
         updated_unix, updated_iso = 0.0, ""
@@ -537,8 +555,8 @@ def _sweep_source_parts(value: object) -> tuple[int, bytes, int, str]:
         raise ValueError(f"无效的允许来源地址：{value}") from exc
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
-    if address.is_unspecified:
-        raise ValueError("允许来源地址不能是未指定地址")
+    if not _sweep_address_allowed(address):
+        raise ValueError("允许来源地址不能是未指定、组播或广播地址")
     if isinstance(address, ipaddress.IPv4Address):
         return 4, address.packed.ljust(16, b"\x00"), 0, str(address)
     return 6, address.packed, 0, str(address)
@@ -937,7 +955,8 @@ class WfpClient:
                 response["connection_threshold"] != conn or
                 response["port_threshold"] != ports or
                 response["cooldown_seconds"] != cooldown or
-                response["allow_sources"] != sources):
+                response["allow_sources"] != sources or
+                response["name"] != name):
             raise OSError("WFP 入站扫描守卫响应与请求不一致")
         return response
 
