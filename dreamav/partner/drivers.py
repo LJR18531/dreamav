@@ -30,7 +30,7 @@ from typing import Any
 from ..ipc import protocol as p
 from .wesp_runtime import wesp_os_warning
 
-CATALOG_VERSION = 5
+CATALOG_VERSION = 6
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
@@ -50,6 +50,11 @@ _WFP_SWEEP_MAX_CONNECTIONS = 4096
 _WFP_SWEEP_MAX_PORTS = 16
 _WFP_SWEEP_MAX_COOLDOWN = 3600
 _WFP_SWEEP_MAX_SOURCES = 8
+_WFP_PORT_SCAN_MAX_WINDOW = 60
+_WFP_PORT_SCAN_MAX_HOSTS = 16
+_WFP_PORT_SCAN_MAX_PORTS = 32
+_WFP_PORT_SCAN_MAX_COOLDOWN = 3600
+_WFP_PORT_SCAN_MAX_PIDS = 16
 _WFP_PARTNER_ID_START = 0x4E440000
 _WFP_PARTNER_ID_LIMIT = 0x4E441000
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
@@ -245,6 +250,28 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
             "sweep_guard_clear": {
                 "permission": "driver.write", "params": {"confirm": "必填 true"},
                 "description": "关闭并清空内核入站扫描守卫与累计计数（幂等）",
+            },
+            "port_scan_guard_status": {
+                "permission": "driver.read", "params": {},
+                "description": "内核出站端口扫描/横向探测守卫状态（需 DreamAVWfp 1.8.0+）",
+            },
+            "port_scan_guard_enable": {
+                "permission": "driver.write",
+                "params": {
+                    "mode": "可选 monitor|brake|off，默认 monitor；brake 会临时阻断触发的 PID 出站连接",
+                    "window_seconds": f"可选 int 1..{_WFP_PORT_SCAN_MAX_WINDOW}，默认 10",
+                    "host_threshold": f"可选 int 1..{_WFP_PORT_SCAN_MAX_HOSTS}，默认 8",
+                    "port_threshold": f"可选 int 1..{_WFP_PORT_SCAN_MAX_PORTS}，默认 16",
+                    "cooldown_seconds": f"可选 int（brake 模式 1..{_WFP_PORT_SCAN_MAX_COOLDOWN}，monitor 0..{_WFP_PORT_SCAN_MAX_COOLDOWN}），默认 60",
+                    "allow_process_ids": f"可选 PID 列表（最多 {_WFP_PORT_SCAN_MAX_PIDS} 个，进程退出内核自动移除）",
+                    "evict": "可选 bool，默认 false；刹车时追断该 PID 既有出站 TCP 流",
+                    "name": "可选标签，最多 63 字符",
+                },
+                "description": "配置内核出站端口扫描守卫（固定 64 个 PID 桶、零分类热路径分配；按窗口内去重远端主机数/端口数判定；PID 0..4/回环/未指定/组播/广播目标/白名单不参与评估）",
+            },
+            "port_scan_guard_clear": {
+                "permission": "driver.write", "params": {"confirm": "必填 true"},
+                "description": "关闭并清空内核出站端口扫描守卫与累计计数（幂等）",
             },
         },
     },
@@ -824,6 +851,64 @@ def _empty_sweep_state() -> dict[str, Any]:
         "created_filetime": 0, "created_unix": 0.0, "created": "",
         "updated_filetime": 0, "updated_unix": 0.0, "updated": "",
         "observed_inbound": 0, "trips": 0, "brakes": 0, "blocked": 0,
+        "evicted": 0, "failed": 0, "dropped": 0, "name": "",
+    }
+
+
+def _wfp_port_scan_spec(params: dict[str, Any]) -> dict[str, Any]:
+    raw_mode = params.get("mode", "monitor")
+    if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("off", "monitor", "brake"):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                              "mode must be one of off, monitor, brake")
+    mode = raw_mode.strip().lower()
+    window = _optional_int(params.get("window_seconds", 10), "window_seconds",
+                           1, _WFP_PORT_SCAN_MAX_WINDOW)
+    hosts = _optional_int(params.get("host_threshold", 8), "host_threshold",
+                          1, _WFP_PORT_SCAN_MAX_HOSTS)
+    ports = _optional_int(params.get("port_threshold", 16), "port_threshold",
+                          1, _WFP_PORT_SCAN_MAX_PORTS)
+    cooldown_min = 1 if mode == "brake" else 0
+    cooldown = _optional_int(params.get("cooldown_seconds", 60), "cooldown_seconds",
+                             cooldown_min, _WFP_PORT_SCAN_MAX_COOLDOWN)
+    evict = params.get("evict", False)
+    if not isinstance(evict, bool):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "evict must be a boolean")
+    raw_pids = params.get("allow_process_ids", [])
+    if raw_pids is None:
+        raw_pids = []
+    if not isinstance(raw_pids, list):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "allow_process_ids must be a list")
+    if len(raw_pids) > _WFP_PORT_SCAN_MAX_PIDS:
+        raise p.ProtocolError(
+            p.ERR_INVALID_PARAMS,
+            f"allow_process_ids supports at most {_WFP_PORT_SCAN_MAX_PIDS} process ids")
+    pids: list[int] = []
+    for value in raw_pids:
+        pid = _require_pid(value)
+        if pid in pids:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  "allow_process_ids must not contain duplicates")
+        pids.append(pid)
+    raw_name = params.get("name", "")
+    name = _wfp_guard_name(raw_name)
+    return {
+        "mode": mode, "window_seconds": window,
+        "host_threshold": hosts, "port_threshold": ports,
+        "cooldown_seconds": cooldown, "allow_process_ids": pids,
+        "evict": evict, "name": name,
+    }
+
+
+def _empty_port_scan_state() -> dict[str, Any]:
+    return {
+        "size": 384, "active": False, "mode": "off", "mode_value": 0,
+        "flags": 0, "evict": False, "window_seconds": 0,
+        "host_threshold": 0, "port_threshold": 0, "cooldown_seconds": 0,
+        "allow_count": 0, "allow_process_ids": [], "tracked_processes": 0,
+        "active_brakes": 0, "trip_events": 0,
+        "created_filetime": 0, "created_unix": 0.0, "created": "",
+        "updated_filetime": 0, "updated_unix": 0.0, "updated": "",
+        "observed_outbound": 0, "trips": 0, "brakes": 0, "blocked": 0,
         "evicted": 0, "failed": 0, "dropped": 0, "name": "",
     }
 
@@ -1511,6 +1596,7 @@ class MockDriverGateway(DriverGateway):
         }
         self.mock_wfp_egress: dict[str, Any] = _empty_egress_state()
         self.mock_wfp_sweep: dict[str, Any] = _empty_sweep_state()
+        self.mock_wfp_port_scan: dict[str, Any] = _empty_port_scan_state()
         self.guard_policy: dict[str, Any] = {
             "file_mode": "allow", "registry_mode": "allow",
             "process_mode": "allow", "image": "",
@@ -1536,7 +1622,7 @@ class MockDriverGateway(DriverGateway):
         return {
             "available": True, "backend": "dreamav-wfp", "mock": True,
             "loaded": True, "ready": bool(self.wfp_ready), "abi": 2,
-            "version": "1.7.0", "limit": 4096, "rule_count": len(self.mock_wfp_rules),
+            "version": "1.8.0", "limit": 4096, "rule_count": len(self.mock_wfp_rules),
             "engine_status": "0x00000000" if self.wfp_ready else "0x00000001",
             "capabilities": {"default_deny": True, "cidr": True, "lockdown": True,
                              "egress_guard": True, "egress_guard_buckets": 64,
@@ -1545,7 +1631,12 @@ class MockDriverGateway(DriverGateway):
                              "sweep_guard": True, "sweep_guard_sources": 64,
                              "sweep_guard_allow_sources": _WFP_SWEEP_MAX_SOURCES,
                              "sweep_guard_ports": _WFP_SWEEP_MAX_PORTS,
-                             "sweep_guard_evict": True},
+                             "sweep_guard_evict": True,
+                             "port_scan_guard": True, "port_scan_guard_processes": 64,
+                             "port_scan_guard_allow_pids": _WFP_PORT_SCAN_MAX_PIDS,
+                             "port_scan_guard_hosts": _WFP_PORT_SCAN_MAX_HOSTS,
+                             "port_scan_guard_ports": _WFP_PORT_SCAN_MAX_PORTS,
+                             "port_scan_guard_evict": True},
             "error": "" if self.wfp_ready else "mock WFP engine is not ready",
         }
 
@@ -1561,7 +1652,7 @@ class MockDriverGateway(DriverGateway):
         self._require_mock_wfp()
         if action == "version":
             return {"ok": True, "backend": "dreamav-wfp", "available": True, "mock": True,
-                    "ready": True, "loaded": True, "abi": 2, "version": "1.7.0",
+                    "ready": True, "loaded": True, "abi": 2, "version": "1.8.0",
                     "limit": 4096,
                     "capabilities": {"default_deny": True, "cidr": True, "lockdown": True,
                                      "egress_guard": True, "egress_guard_buckets": 64,
@@ -1570,7 +1661,13 @@ class MockDriverGateway(DriverGateway):
                                      "sweep_guard": True, "sweep_guard_sources": 64,
                                      "sweep_guard_allow_sources": _WFP_SWEEP_MAX_SOURCES,
                                      "sweep_guard_ports": _WFP_SWEEP_MAX_PORTS,
-                                     "sweep_guard_evict": True},
+                                     "sweep_guard_evict": True,
+                                     "port_scan_guard": True,
+                                     "port_scan_guard_processes": 64,
+                                     "port_scan_guard_allow_pids": _WFP_PORT_SCAN_MAX_PIDS,
+                                     "port_scan_guard_hosts": _WFP_PORT_SCAN_MAX_HOSTS,
+                                     "port_scan_guard_ports": _WFP_PORT_SCAN_MAX_PORTS,
+                                     "port_scan_guard_evict": True},
                     "error": ""}
         if action == "lockdown_status":
             state = copy.deepcopy(self.mock_wfp_lockdown)
@@ -1689,6 +1786,43 @@ class MockDriverGateway(DriverGateway):
             self.mock_wfp_sweep = _empty_sweep_state()
             return {"ok": True, "backend": "dreamav-wfp", "mock": True,
                     "released": True, "sweep_guard": copy.deepcopy(self.mock_wfp_sweep)}
+        if action == "port_scan_guard_status":
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "port_scan_guard": copy.deepcopy(self.mock_wfp_port_scan)}
+        if action == "port_scan_guard_enable":
+            spec = _wfp_port_scan_spec(params)
+            if spec["mode"] == "off":
+                self.mock_wfp_port_scan = _empty_port_scan_state()
+                return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                        "released": True,
+                        "port_scan_guard": copy.deepcopy(self.mock_wfp_port_scan)}
+            now = time.time()
+            stamp = int(now * 10_000_000) + 116444736000000000
+            label = spec["name"] or "Port-Scan-Guard"
+            state = _empty_port_scan_state()
+            state.update({
+                "active": True, "mode": spec["mode"],
+                "mode_value": {"monitor": 1, "brake": 2}[spec["mode"]],
+                "flags": 1 if spec["evict"] else 0, "evict": spec["evict"],
+                "window_seconds": spec["window_seconds"],
+                "host_threshold": spec["host_threshold"],
+                "port_threshold": spec["port_threshold"],
+                "cooldown_seconds": spec["cooldown_seconds"],
+                "allow_count": len(spec["allow_process_ids"]),
+                "allow_process_ids": list(spec["allow_process_ids"]),
+                "created_filetime": stamp, "created_unix": now, "created": _utc_now(),
+                "updated_filetime": stamp, "updated_unix": now, "updated": _utc_now(),
+                "name": label,
+            })
+            self.mock_wfp_port_scan = state
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "mode": "kernel_port_scan_guard", "key": "port_scan_guard",
+                    "port_scan_guard": copy.deepcopy(self.mock_wfp_port_scan)}
+        if action == "port_scan_guard_clear":
+            _require_confirm(params)
+            self.mock_wfp_port_scan = _empty_port_scan_state()
+            return {"ok": True, "backend": "dreamav-wfp", "mock": True,
+                    "released": True, "port_scan_guard": copy.deepcopy(self.mock_wfp_port_scan)}
         if action == "stats":
             stats = copy.deepcopy(self.mock_wfp_stats)
             stats.update({"ok": True, "backend": "dreamav-wfp", "mock": True,
@@ -1911,6 +2045,10 @@ class RealDriverGateway(DriverGateway):
             prepared = _wfp_sweep_spec(params)
         elif action == "sweep_guard_clear":
             _require_confirm(params)
+        elif action == "port_scan_guard_enable":
+            prepared = _wfp_port_scan_spec(params)
+        elif action == "port_scan_guard_clear":
+            _require_confirm(params)
         elif action == "rule_delete":
             rid = params.get("rule_id")
             if isinstance(rid, bool) or not isinstance(rid, int) \
@@ -1934,7 +2072,8 @@ class RealDriverGateway(DriverGateway):
             from ..network import wfp_client
             with wfp_client.WfpClient(
                     write=action not in ("version", "stats", "rules", "lockdown_status",
-                                         "egress_guard_status", "sweep_guard_status")) as client:
+                                         "egress_guard_status", "sweep_guard_status",
+                                         "port_scan_guard_status")) as client:
                 version = client.version()
                 if action == "version":
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
@@ -2006,6 +2145,26 @@ class RealDriverGateway(DriverGateway):
                     client.clear_sweep_guard()
                     return {"ok": True, "backend": "dreamav-wfp", "available": True,
                             "released": True, "sweep_guard": client.sweep_guard(),
+                            "error": ""}
+                if action in ("port_scan_guard_status", "port_scan_guard_enable",
+                              "port_scan_guard_clear"):
+                    if not (version.get("capabilities") or {}).get("port_scan_guard"):
+                        raise _err("wfp", action,
+                                   "DreamAVWfp driver is too old for outbound port-scan guard "
+                                   "(requires 1.8.0 or newer)",
+                                   reason="unsupported_driver")
+                    if action == "port_scan_guard_status":
+                        return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                                "port_scan_guard": client.port_scan_guard(), "error": ""}
+                    if action == "port_scan_guard_enable":
+                        spec = prepared
+                        return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                                "mode": "kernel_port_scan_guard", "key": "port_scan_guard",
+                                "port_scan_guard": client.set_port_scan_guard(**spec),
+                                "error": ""}
+                    client.clear_port_scan_guard()
+                    return {"ok": True, "backend": "dreamav-wfp", "available": True,
+                            "released": True, "port_scan_guard": client.port_scan_guard(),
                             "error": ""}
                 return self._wfp_write_action(client, action, prepared)
         except p.ProtocolError:

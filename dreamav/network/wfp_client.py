@@ -26,9 +26,11 @@ RULE_FLAG_LEASE = 0x40
 RULE_FLAG_LOCKDOWN = 0x80
 RULE_FLAG_VELOCITY = 0x100
 RULE_FLAG_SWEEP = 0x200
+RULE_FLAG_PORT_SCAN = 0x400
 LOCKDOWN_ID = 0x4E470000
 VELOCITY_ID = 0x4E480000
 SWEEP_ID = 0x4E490000
+PORT_SCAN_ID = 0x4E4A0000
 MAX_LOCKDOWN_ALLOW_PIDS = 8
 MAX_EGRESS_PROCESSES = 64
 MAX_EGRESS_ALLOW_PIDS = 32
@@ -48,10 +50,22 @@ SWEEP_COOLDOWN_MAX = 3600
 SWEEP_FLAG_EVICT = 1
 SWEEP_MODE_OFF, SWEEP_MODE_MONITOR, SWEEP_MODE_BRAKE = 0, 1, 2
 SWEEP_MODES = {"off": SWEEP_MODE_OFF, "monitor": SWEEP_MODE_MONITOR, "brake": SWEEP_MODE_BRAKE}
+MAX_PORT_SCAN_PROCESSES = 64
+MAX_PORT_SCAN_ALLOW_PIDS = 16
+MAX_PORT_SCAN_HOSTS = 16
+MAX_PORT_SCAN_PORTS = 32
+PORT_SCAN_WINDOW_MAX = 60
+PORT_SCAN_COOLDOWN_MAX = 3600
+PORT_SCAN_FLAG_EVICT = 1
+PORT_SCAN_MODE_OFF, PORT_SCAN_MODE_MONITOR, PORT_SCAN_MODE_BRAKE = 0, 1, 2
+PORT_SCAN_MODES = {"off": PORT_SCAN_MODE_OFF, "monitor": PORT_SCAN_MODE_MONITOR,
+                   "brake": PORT_SCAN_MODE_BRAKE}
 LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
 MAX_TRACKED_FLOWS = 256
 READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN, CAP_EGRESS_GUARD, CAP_SWEEP_GUARD = 1, 2, 4, 8, 16, 32, 64, 128
+CAP_PORT_SCAN_GUARD = 256
 EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN, EVENT_FLAG_VELOCITY, EVENT_FLAG_SWEEP = 1, 2, 4, 8, 16, 32
+EVENT_FLAG_PORT_SCAN = 64
 POLICY_DRIVER_VERSION = "1.2.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
@@ -82,6 +96,8 @@ EGRESS_STATUS = struct.Struct("<12I9Q32Q128sII")
 SWEEP_SOURCE = struct.Struct("<I16sI")
 SWEEP_CONFIG = struct.Struct("<10I" + "I16sI" * 8 + "128s")
 SWEEP_STATUS = struct.Struct("<12I9Q" + "I16sI" * 8 + "128sII")
+PORT_SCAN_CONFIG = struct.Struct("<10I16Q128s")
+PORT_SCAN_STATUS = struct.Struct("<12I9Q16Q128sII")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -110,6 +126,9 @@ CLEAR_EGRESS_GUARD = _code(0x811, 2)
 SET_SWEEP_GUARD = _code(0x812, 2)
 GET_SWEEP_GUARD = _code(0x813, 1)
 CLEAR_SWEEP_GUARD = _code(0x814, 2)
+SET_PORT_SCAN_GUARD = _code(0x815, 2)
+GET_PORT_SCAN_GUARD = _code(0x816, 1)
+CLEAR_PORT_SCAN_GUARD = _code(0x817, 2)
 
 
 class _Blob(ct.Structure):
@@ -338,6 +357,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "lockdown": bool(flags & EVENT_FLAG_LOCKDOWN),
         "velocity": bool(flags & EVENT_FLAG_VELOCITY),
         "sweep": bool(flags & EVENT_FLAG_SWEEP),
+        "port_scan": bool(flags & EVENT_FLAG_PORT_SCAN),
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
@@ -351,6 +371,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "rule_lockdown": bool(rule_flags & RULE_FLAG_LOCKDOWN),
         "rule_velocity": bool(rule_flags & RULE_FLAG_VELOCITY),
         "rule_sweep": bool(rule_flags & RULE_FLAG_SWEEP),
+        "rule_port_scan": bool(rule_flags & RULE_FLAG_PORT_SCAN),
         "rule_match_all": bool(rule_flags & MATCH_ALL),
         "rule_prefixed": bool(rule_flags & PREFIXED),
         "rule_enabled": bool(rule_flags & ENABLED),
@@ -546,6 +567,67 @@ def _decode_sweep_status(raw: bytes) -> dict:
     }
 
 
+_PORT_SCAN_MODE_NAMES = {PORT_SCAN_MODE_OFF: "off", PORT_SCAN_MODE_MONITOR: "monitor",
+                         PORT_SCAN_MODE_BRAKE: "brake"}
+
+
+def _decode_port_scan_status(raw: bytes) -> dict:
+    if len(raw) != PORT_SCAN_STATUS.size:
+        raise OSError("WFP 端口扫描守卫响应长度错误")
+    parts = PORT_SCAN_STATUS.unpack(raw)
+    (size, abi, mode, flags, window, hosts, ports, cooldown, allow_count,
+     tracked, active_brakes, trip_events) = parts[:12]
+    (created, updated, observed, trips, brakes, blocked, evicted, failed,
+     dropped) = parts[12:21]
+    pids = list(parts[21:37])
+    name_raw = parts[37]
+    reserved, reserved2 = parts[38:40]
+    if (size, abi, reserved, reserved2) != (PORT_SCAN_STATUS.size, ABI, 0, 0) or \
+            mode not in _PORT_SCAN_MODE_NAMES or flags & ~PORT_SCAN_FLAG_EVICT or \
+            allow_count > MAX_PORT_SCAN_ALLOW_PIDS or \
+            tracked > MAX_PORT_SCAN_PROCESSES or active_brakes > tracked or \
+            any(pids[allow_count:]):
+        raise OSError("WFP 端口扫描守卫响应不符合 ABI")
+    if mode == PORT_SCAN_MODE_OFF:
+        if flags or window or hosts or ports or cooldown or allow_count or tracked or \
+                active_brakes or trip_events or created or updated or observed or trips or \
+                brakes or blocked or evicted or failed or dropped or \
+                name_raw != b"\x00" * 128:
+            raise OSError("WFP 端口扫描守卫关闭状态不干净")
+        created_unix, created_iso = 0.0, ""
+        updated_unix, updated_iso = 0.0, ""
+        name = ""
+    else:
+        if window < 1 or window > PORT_SCAN_WINDOW_MAX or hosts < 1 or \
+                hosts > MAX_PORT_SCAN_HOSTS or ports < 1 or \
+                ports > MAX_PORT_SCAN_PORTS or cooldown > PORT_SCAN_COOLDOWN_MAX or \
+                (mode == PORT_SCAN_MODE_BRAKE and cooldown < 1):
+            raise OSError("WFP 端口扫描守卫阈值不符合 ABI")
+        if not created or updated < created:
+            raise OSError("WFP 端口扫描守卫时间无效")
+        if any(pid == 0 or pid > 0xffffffff for pid in pids[:allow_count]) or \
+                len(set(pids[:allow_count])) != allow_count:
+            raise OSError("WFP 端口扫描守卫白名单无效")
+        created_unix, created_iso = _filetime_to_iso(created)
+        updated_unix, updated_iso = _filetime_to_iso(updated)
+        name = name_raw.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    return {
+        "size": size, "active": mode != PORT_SCAN_MODE_OFF,
+        "mode": _PORT_SCAN_MODE_NAMES[mode], "mode_value": mode, "flags": flags,
+        "evict": bool(flags & PORT_SCAN_FLAG_EVICT),
+        "window_seconds": window, "host_threshold": hosts,
+        "port_threshold": ports, "cooldown_seconds": cooldown,
+        "allow_count": allow_count, "allow_process_ids": pids[:allow_count],
+        "tracked_processes": tracked, "active_brakes": active_brakes,
+        "trip_events": trip_events,
+        "created_filetime": created, "created_unix": created_unix, "created": created_iso,
+        "updated_filetime": updated, "updated_unix": updated_unix, "updated": updated_iso,
+        "observed_outbound": observed, "trips": trips, "brakes": brakes,
+        "blocked": blocked, "evicted": evicted, "failed": failed, "dropped": dropped,
+        "name": name,
+    }
+
+
 def _sweep_source_parts(value: object) -> tuple[int, bytes, int, str]:
     if not isinstance(value, str) or not value or "%" in value or "/" in value:
         raise ValueError("允许来源必须是单个不带 zone 的 IPv4/IPv6 地址")
@@ -603,7 +685,8 @@ class WfpClient:
         size, abi, version, limit, flags, status = VERSION.unpack(raw)
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
                 flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT |
-                          CAP_LOCKDOWN | CAP_EGRESS_GUARD | CAP_SWEEP_GUARD):
+                          CAP_LOCKDOWN | CAP_EGRESS_GUARD | CAP_SWEEP_GUARD |
+                          CAP_PORT_SCAN_GUARD):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
@@ -612,6 +695,7 @@ class WfpClient:
         lockdown = bool(flags & CAP_LOCKDOWN)
         egress_guard = bool(flags & CAP_EGRESS_GUARD)
         sweep_guard = bool(flags & CAP_SWEEP_GUARD)
+        port_scan_guard = bool(flags & CAP_PORT_SCAN_GUARD)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
@@ -639,7 +723,17 @@ class WfpClient:
                                      MAX_SWEEP_ALLOW_SOURCES if sweep_guard else 0),
                                  "sweep_guard_ports": (
                                      MAX_SWEEP_PORTS if sweep_guard else 0),
-                                 "sweep_guard_evict": sweep_guard}}
+                                 "sweep_guard_evict": sweep_guard,
+                                 "port_scan_guard": port_scan_guard,
+                                 "port_scan_guard_processes": (
+                                     MAX_PORT_SCAN_PROCESSES if port_scan_guard else 0),
+                                 "port_scan_guard_allow_pids": (
+                                     MAX_PORT_SCAN_ALLOW_PIDS if port_scan_guard else 0),
+                                 "port_scan_guard_hosts": (
+                                     MAX_PORT_SCAN_HOSTS if port_scan_guard else 0),
+                                 "port_scan_guard_ports": (
+                                     MAX_PORT_SCAN_PORTS if port_scan_guard else 0),
+                                 "port_scan_guard_evict": port_scan_guard}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -967,6 +1061,78 @@ class WfpClient:
 
     def clear_sweep_guard(self) -> None:
         self.ioctl(CLEAR_SWEEP_GUARD, REQUEST.pack(REQUEST.size, ABI))
+
+    def set_port_scan_guard(self, *, mode: str = "monitor", window_seconds: int = 10,
+                            host_threshold: int = 8, port_threshold: int = 16,
+                            cooldown_seconds: int = 60,
+                            allow_process_ids: Iterable[int] = (), evict: bool = False,
+                            name: str = "") -> dict:
+        """Configure the kernel outbound port-scan guard (1.8.0+)."""
+        if not isinstance(mode, str):
+            raise ValueError("mode 必须是 off/monitor/brake")
+        mode_name = mode.strip().lower()
+        if mode_name not in PORT_SCAN_MODES:
+            raise ValueError("mode 必须是 off/monitor/brake")
+        if mode_name == "off":
+            self.clear_port_scan_guard()
+            return self.port_scan_guard()
+        mode_value = PORT_SCAN_MODES[mode_name]
+        window = _uint(window_seconds, 32, "WindowSeconds")
+        if not 1 <= window <= PORT_SCAN_WINDOW_MAX:
+            raise ValueError(f"WindowSeconds 必须在 1..{PORT_SCAN_WINDOW_MAX}")
+        hosts = _uint(host_threshold, 32, "HostThreshold")
+        if not 1 <= hosts <= MAX_PORT_SCAN_HOSTS:
+            raise ValueError(f"HostThreshold 必须在 1..{MAX_PORT_SCAN_HOSTS}")
+        ports = _uint(port_threshold, 32, "PortThreshold")
+        if not 1 <= ports <= MAX_PORT_SCAN_PORTS:
+            raise ValueError(f"PortThreshold 必须在 1..{MAX_PORT_SCAN_PORTS}")
+        cooldown = _uint(cooldown_seconds, 32, "CooldownSeconds")
+        if cooldown > PORT_SCAN_COOLDOWN_MAX or \
+                (mode_value == PORT_SCAN_MODE_BRAKE and cooldown < 1):
+            raise ValueError(f"CooldownSeconds 必须在 0..{PORT_SCAN_COOLDOWN_MAX}，brake 模式至少 1")
+        if not isinstance(evict, bool):
+            raise ValueError("evict 必须是布尔值")
+        if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise ValueError("端口扫描守卫名不能包含控制字符")
+        label = name.encode("utf-16-le")
+        if len(label) >= 128:
+            raise ValueError("端口扫描守卫名最多 63 个 UTF-16 代码单元")
+        if isinstance(allow_process_ids, (str, bytes, int)):
+            raise ValueError("允许进程 PID 列表格式错误")
+        pids: list[int] = []
+        for raw_pid in allow_process_ids:
+            pid = _uint(raw_pid, 32, "允许进程 PID")
+            if not pid:
+                raise ValueError("允许进程 PID 不能为 0")
+            if pid in pids:
+                raise ValueError("允许进程 PID 不能重复")
+            pids.append(pid)
+        if len(pids) > MAX_PORT_SCAN_ALLOW_PIDS:
+            raise ValueError(f"允许进程最多 {MAX_PORT_SCAN_ALLOW_PIDS} 个")
+        padded = pids + [0] * (MAX_PORT_SCAN_ALLOW_PIDS - len(pids))
+        flags = PORT_SCAN_FLAG_EVICT if evict else 0
+        request = PORT_SCAN_CONFIG.pack(
+            PORT_SCAN_CONFIG.size, ABI, mode_value, flags, window, hosts, ports,
+            cooldown, len(pids), 0, *padded, label.ljust(128, b"\x00"))
+        response = _decode_port_scan_status(
+            self.ioctl(SET_PORT_SCAN_GUARD, request, PORT_SCAN_STATUS.size))
+        if (not response["active"] or response["mode"] != mode_name or
+                response["flags"] != flags or response["window_seconds"] != window or
+                response["host_threshold"] != hosts or
+                response["port_threshold"] != ports or
+                response["cooldown_seconds"] != cooldown or
+                response["allow_process_ids"] != pids or
+                response["name"] != name):
+            raise OSError("WFP 端口扫描守卫响应与请求不一致")
+        return response
+
+    def port_scan_guard(self) -> dict:
+        raw = self.ioctl(GET_PORT_SCAN_GUARD, REQUEST.pack(REQUEST.size, ABI),
+                         PORT_SCAN_STATUS.size)
+        return _decode_port_scan_status(raw)
+
+    def clear_port_scan_guard(self) -> None:
+        self.ioctl(CLEAR_PORT_SCAN_GUARD, REQUEST.pack(REQUEST.size, ABI))
 
 
 def driver_status() -> dict:

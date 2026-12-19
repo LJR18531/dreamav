@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010700u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010800u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -23,6 +23,7 @@
 #define DREAMAV_WFP_CAP_LOCKDOWN 32u
 #define DREAMAV_WFP_CAP_EGRESS_GUARD 64u
 #define DREAMAV_WFP_CAP_SWEEP_GUARD 128u
+#define DREAMAV_WFP_CAP_PORT_SCAN_GUARD 256u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 /* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
@@ -34,6 +35,8 @@
 #define DREAMAV_WFP_EVENT_FLAG_VELOCITY 16u
 /* An inbound sweep guard trip/brake record; RuleId is DREAMAV_WFP_SWEEP_ID. */
 #define DREAMAV_WFP_EVENT_FLAG_SWEEP 32u
+/* 1.8.0: event/rule provenance for the outbound port-scan guard. */
+#define DREAMAV_WFP_EVENT_FLAG_PORT_SCAN 64u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -65,9 +68,11 @@
 #define DREAMAV_WFP_RULE_FLAG_LOCKDOWN 0x80u
 #define DREAMAV_WFP_RULE_FLAG_VELOCITY 0x100u
 #define DREAMAV_WFP_RULE_FLAG_SWEEP 0x200u
+#define DREAMAV_WFP_RULE_FLAG_PORT_SCAN 0x400u
 #define DREAMAV_WFP_LOCKDOWN_ID 0x4e470000u
 #define DREAMAV_WFP_VELOCITY_ID 0x4e480000u
 #define DREAMAV_WFP_SWEEP_ID 0x4e490000u
+#define DREAMAV_WFP_PORT_SCAN_ID 0x4e4a0000u
 #define DREAMAV_WFP_MAX_EGRESS_PROCESSES 64u
 #define DREAMAV_WFP_MAX_EGRESS_ALLOW_PIDS 32u
 #define DREAMAV_WFP_MAX_EGRESS_TARGETS 16u
@@ -88,6 +93,23 @@
 #define DREAMAV_WFP_SWEEP_MODE_MONITOR 1u
 #define DREAMAV_WFP_SWEEP_MODE_BRAKE 2u
 #define DREAMAV_WFP_SWEEP_FLAG_EVICT 1u
+/* Outbound port-scan guard (1.8.0): keyed by PID, counts distinct remote hosts
+ * and distinct remote ports in a window. It complements the egress velocity
+ * guard (connection rate + host fan-out) by catching a single compromised
+ * process sweeping many ports on one host or the same service port across a
+ * subnet, the classic lateral-movement precursor. Fixed 64 buckets, zero
+ * classify-path allocations and epoch-invalidated flow eviction, same safety
+ * model as the inbound sweep guard. */
+#define DREAMAV_WFP_MAX_PORT_SCAN_PROCESSES 64u
+#define DREAMAV_WFP_MAX_PORT_SCAN_ALLOW_PIDS 16u
+#define DREAMAV_WFP_MAX_PORT_SCAN_HOSTS 16u
+#define DREAMAV_WFP_MAX_PORT_SCAN_PORTS 32u
+#define DREAMAV_WFP_PORT_SCAN_WINDOW_MAX 60u
+#define DREAMAV_WFP_PORT_SCAN_COOLDOWN_MAX 3600u
+#define DREAMAV_WFP_PORT_SCAN_MODE_OFF 0u
+#define DREAMAV_WFP_PORT_SCAN_MODE_MONITOR 1u
+#define DREAMAV_WFP_PORT_SCAN_MODE_BRAKE 2u
+#define DREAMAV_WFP_PORT_SCAN_FLAG_EVICT 1u
 #define DREAMAV_WFP_MAX_LOCKDOWN_ALLOW_PIDS 8u
 #define DREAMAV_WFP_LEASE_OUTBOUND 1u
 #define DREAMAV_WFP_LEASE_INBOUND 2u
@@ -118,6 +140,9 @@
 #define DREAMAV_WFP_SET_SWEEP_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x812, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_GET_SWEEP_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x813, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_CLEAR_SWEEP_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x814, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_SET_PORT_SCAN_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x815, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_PORT_SCAN_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x816, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_CLEAR_PORT_SCAN_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x817, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -442,4 +467,47 @@ typedef struct _DREAMAV_WFP_SWEEP_GUARD_STATUS {
     UINT32 Reserved;
     UINT32 Reserved2;
 } DREAMAV_WFP_SWEEP_GUARD_STATUS;
+
+typedef struct _DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Mode;                /* 0=off, 1=monitor, 2=brake */
+    UINT32 Flags;               /* bit0: DREAMAV_WFP_PORT_SCAN_FLAG_EVICT */
+    UINT32 WindowSeconds;       /* 1..60 */
+    UINT32 HostThreshold;       /* 1..16 distinct remote hosts per window per PID */
+    UINT32 PortThreshold;       /* 1..32 distinct remote ports per window per PID */
+    UINT32 CooldownSeconds;     /* 0..3600; Brake mode requires >= 1 */
+    UINT32 AllowCount;          /* 0..16 */
+    UINT32 Reserved;            /* must be 0 */
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_PORT_SCAN_ALLOW_PIDS];
+    WCHAR Name[64];
+} DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG;
+
+typedef struct _DREAMAV_WFP_PORT_SCAN_GUARD_STATUS {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Mode;
+    UINT32 Flags;
+    UINT32 WindowSeconds;
+    UINT32 HostThreshold;
+    UINT32 PortThreshold;
+    UINT32 CooldownSeconds;
+    UINT32 AllowCount;
+    UINT32 TrackedProcesses;
+    UINT32 ActiveBrakes;
+    UINT32 TripEvents;
+    UINT64 CreatedAt;
+    UINT64 UpdatedAt;
+    UINT64 ObservedOutbound;
+    UINT64 Trips;
+    UINT64 Brakes;
+    UINT64 Blocked;
+    UINT64 Evicted;
+    UINT64 Failed;
+    UINT64 Dropped;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_PORT_SCAN_ALLOW_PIDS];
+    WCHAR Name[64];
+    UINT32 Reserved;
+    UINT32 Reserved2;
+} DREAMAV_WFP_PORT_SCAN_GUARD_STATUS;
 #pragma pack(pop)

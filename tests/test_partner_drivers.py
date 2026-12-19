@@ -75,7 +75,7 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 5
+    assert catalog["catalog_version"] == 6
     assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard", "wesp"]
     assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
     assert catalog["permissions"] == {
@@ -117,8 +117,12 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
         "rules_apply", "rules_clear", "clear_rules",
         "lockdown_status", "lockdown_enable", "lockdown_release",
         "egress_guard_status", "egress_guard_enable", "egress_guard_clear",
-        "sweep_guard_status", "sweep_guard_enable", "sweep_guard_clear"}
+        "sweep_guard_status", "sweep_guard_enable", "sweep_guard_clear",
+        "port_scan_guard_status", "port_scan_guard_enable", "port_scan_guard_clear"}
     assert catalog["drivers"]["wfp"]["actions"]["rule_add"]["permission"] == "driver.write"
+    assert catalog["drivers"]["wfp"]["actions"]["port_scan_guard_status"]["permission"] == "driver.read"
+    assert catalog["drivers"]["wfp"]["actions"]["port_scan_guard_enable"]["permission"] == "driver.write"
+    assert catalog["drivers"]["wfp"]["actions"]["port_scan_guard_clear"]["permission"] == "driver.write"
     assert catalog["drivers"]["wfp"]["actions"]["lockdown_status"]["permission"] == "driver.read"
     assert catalog["drivers"]["wfp"]["actions"]["lockdown_enable"]["permission"] == "driver.write"
     assert catalog["drivers"]["wfp"]["actions"]["lockdown_release"]["permission"] == "driver.write"
@@ -1093,10 +1097,11 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
     _expect(excinfo, p.ERR_INVALID_PARAMS)
 
     wfp_version = _invoke(service, peer, "wfp", "version")["result"]
-    assert wfp_version["version"] == "1.7.0"
+    assert wfp_version["version"] == "1.8.0"
     assert wfp_version["capabilities"]["lockdown"] is True
     assert wfp_version["capabilities"]["egress_guard"] is True
     assert wfp_version["capabilities"]["sweep_guard"] is True
+    assert wfp_version["capabilities"]["port_scan_guard"] is True
     status = _invoke(service, peer, "wfp", "lockdown_status")["result"]
     assert status["ok"] is True and status["lockdown"]["active"] is False
     locked = _invoke(service, peer, "wfp", "lockdown_enable", {
@@ -1209,13 +1214,58 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
             _invoke(service, peer, "wfp", "sweep_guard_enable", bad)
         _expect(excinfo, p.ERR_INVALID_PARAMS)
 
+    scan_off = _invoke(service, peer, "wfp", "port_scan_guard_status")["result"]
+    assert scan_off["ok"] is True and scan_off["port_scan_guard"]["active"] is False
+    scan = _invoke(service, peer, "wfp", "port_scan_guard_enable", {
+        "mode": "monitor", "window_seconds": 7, "host_threshold": 5,
+        "port_threshold": 11, "cooldown_seconds": 0,
+        "allow_process_ids": [4, 100], "name": "端口扫描守卫"})["result"]
+    state = scan["port_scan_guard"]
+    assert state["active"] is True and state["mode"] == "monitor"
+    assert state["window_seconds"] == 7 and state["host_threshold"] == 5
+    assert state["port_threshold"] == 11 and state["allow_process_ids"] == [4, 100]
+    assert state["name"] == "端口扫描守卫"
+    scan_brake = _invoke(service, peer, "wfp", "port_scan_guard_enable", {
+        "mode": "brake", "window_seconds": 20, "cooldown_seconds": 45,
+        "evict": True})["result"]["port_scan_guard"]
+    assert scan_brake["mode"] == "brake" and scan_brake["evict"] is True
+    assert scan_brake["cooldown_seconds"] == 45 and scan_brake["flags"] == 1
+    assert _invoke(service, peer, "wfp", "port_scan_guard_status")[
+        "result"]["port_scan_guard"]["mode"] == "brake"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(service, peer, "wfp", "port_scan_guard_clear")
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    scan_cleared = _invoke(service, peer, "wfp", "port_scan_guard_clear",
+                           {"confirm": True})["result"]
+    assert scan_cleared["released"] is True and scan_cleared["port_scan_guard"]["active"] is False
+    scan_off = _invoke(service, peer, "wfp", "port_scan_guard_enable",
+                       {"mode": "off"})["result"]
+    assert scan_off["released"] is True and scan_off["port_scan_guard"]["active"] is False
+    for bad in (
+        {"mode": "deny"}, {"mode": 1}, {"window_seconds": 0},
+        {"window_seconds": 61}, {"host_threshold": 0}, {"host_threshold": 17},
+        {"port_threshold": 0}, {"port_threshold": 33},
+        {"mode": "brake", "cooldown_seconds": 0}, {"cooldown_seconds": 3601},
+        {"evict": 1}, {"allow_process_ids": "4"}, {"allow_process_ids": [0]},
+        {"allow_process_ids": [4, 4]},
+        {"allow_process_ids": list(range(1, 18))},
+        {"name": "bad\x00name"}, {"name": "x" * 64},
+        {"name": "😀" * 32}, {"name": "\ud800"}, {"name": 5},
+    ):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            _invoke(service, peer, "wfp", "port_scan_guard_enable", bad)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+
     service.drivers.wfp_ready = False
     for action, params in (("lockdown_status", {}), ("lockdown_enable", {}),
                            ("lockdown_release", {"confirm": True}),
                            ("egress_guard_status", {}), ("egress_guard_enable", {}),
                            ("egress_guard_clear", {"confirm": True}),
                            ("sweep_guard_status", {}), ("sweep_guard_enable", {}),
-                           ("sweep_guard_clear", {"confirm": True})):
+                           ("sweep_guard_clear", {"confirm": True}),
+                           ("port_scan_guard_status", {}),
+                           ("port_scan_guard_enable", {}),
+                           ("port_scan_guard_clear", {"confirm": True})):
         with pytest.raises(p.ProtocolError) as excinfo:
             _invoke(service, peer, "wfp", action, params)
         _expect(excinfo, p.ERR_BACKEND_UNAVAILABLE)
@@ -1232,6 +1282,7 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
     assert _invoke(ro_service, readonly_peer, "wfp", "lockdown_status")["ok"] is True
     assert _invoke(ro_service, readonly_peer, "wfp", "egress_guard_status")["ok"] is True
     assert _invoke(ro_service, readonly_peer, "wfp", "sweep_guard_status")["ok"] is True
+    assert _invoke(ro_service, readonly_peer, "wfp", "port_scan_guard_status")["ok"] is True
     with pytest.raises(p.ProtocolError) as excinfo:
         _invoke(ro_service, readonly_peer, "wfp", "lockdown_enable", {})
     _expect(excinfo, p.ERR_FORBIDDEN)
@@ -1246,4 +1297,10 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
     _expect(excinfo, p.ERR_FORBIDDEN)
     with pytest.raises(p.ProtocolError) as excinfo:
         _invoke(ro_service, readonly_peer, "wfp", "sweep_guard_clear", {"confirm": True})
+    _expect(excinfo, p.ERR_FORBIDDEN)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(ro_service, readonly_peer, "wfp", "port_scan_guard_enable", {})
+    _expect(excinfo, p.ERR_FORBIDDEN)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        _invoke(ro_service, readonly_peer, "wfp", "port_scan_guard_clear", {"confirm": True})
     _expect(excinfo, p.ERR_FORBIDDEN)

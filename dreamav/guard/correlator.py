@@ -243,6 +243,10 @@ _NETWORK_INBOUND_SWEEP = frozenset({
     "network:network.wfp_inbound_sweep",
     "network:network.wfp_inbound_blocked",
 })
+_NETWORK_OUTBOUND_SCAN = frozenset({
+    "network:network.wfp_outbound_scan",
+    "network:network.wfp_outbound_port_scan_blocked",
+})
 
 
 @dataclass(frozen=True)
@@ -341,6 +345,14 @@ SCENARIO_RULES: tuple[ScenarioRule, ...] = (
         (_NETWORK_INBOUND_SWEEP, _SCRIPT_DETECTION_EVIDENCE),
         window=300.0,
         description="DreamAVWfp 入站扫描守卫发现来源地址入站扫描/端口探测告警或刹车阻断后，短时间内出现恶意文件、AMSI 命中或高危脚本落地",
+    ),
+    ScenarioRule(
+        "scenario.outbound_scan_chain",
+        "出站端口扫描攻击链（内核出站端口扫描守卫告警/刹车 + 恶意载荷/脚本）",
+        "high", 90.0, "T1046",
+        (_NETWORK_OUTBOUND_SCAN, _SCRIPT_DETECTION_EVIDENCE),
+        window=300.0,
+        description="DreamAVWfp 出站端口扫描守卫发现进程在窗口内探测过多远端主机或端口并告警/刹车后，短时间内出现恶意文件、AMSI 命中或高危脚本落地",
     ),
 )
 

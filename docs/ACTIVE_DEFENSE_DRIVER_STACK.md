@@ -16,9 +16,9 @@
                 │ DeviceIoControl / 单连接端口 / 回调 / WESP API
 ┌───────────────▼───┐ ┌─────────▼─────────┐ ┌───▼──────────────┐ ┌▼─────┐
 │ DreamAVKernel     │ │ DreamAVFilter     │ │ DreamAVWfp       │ │DreamAV│
-│ 0.15.0            │ │ 文件微过滤/访问控制│ │ 1.7.0            │ │ Guard│
+│ 0.15.0            │ │ 文件微过滤/访问控制│ │ 1.8.0            │ │ Guard│
 │ 进程/线程/映像/注册表│ │ 高级文件保护       │ │ WFP ALE + 流跟踪  │ │ 文件/ │
-│ 句柄剥离与审计、自保护│ │                   │ │ 租约/锁定/出口速度/入站扫描│ │注册表/│
+│ 句柄剥离与审计、自保护│ │                   │ │ 租约/锁定/出口速度/入站扫描/出站端口扫描│ │注册表/│
 │ 内存扫描、BYOVD 策略 │ │                   │ │ 事件环/追断/刹车  │ │进程  │
 └───────────────────┘ └───────────────────┘ └──────────────────┘ └──────┘
                      Windows 平台：WESP（Windows 11 25H2/26H2 预览版提供）
@@ -48,16 +48,17 @@
 - 状态端口只读查询不抢占单连接 broker 端口；broker 端口不对外开放给合作方，写策略必须经 `file_protect.*` 或受控 `access_reapply/access_clear`。
 - Filter 连接/断开触发策略重置语义，避免孤儿策略长期驻留。
 
-### 2.3 DreamAVWfp 1.7.0
+### 2.3 DreamAVWfp 1.8.0
 
 - **WFP ALE 连接授权层**：对 TCP/UDP 出入站新连接做规则裁决（静态规则表上限 4096，支持地址/CIDR、端口、PID、程序 AppId、优先级、方向、协议、地址族），网络控制保留编号段 `0x4E430000..0x4E430FFF`，合作方保留段 `0x4E440000..0x4E440FFF`。
 - **内核阻断事件环**：所有最终 BLOCK 的新连接命中写入 256 条非分页环（序列号单调、不重置），用户态按游标拉取；只记 BLOCK，不记 PERMIT，避免正常流量刷屏。
 - **内核隔离租约（1.3.0+）**：上限 32 条，优先级高于静态规则表；支持 PID/AppId/方向/TTL（0 或 1..86400 秒）；进程退出自动撤销同 PID 租约防复用；TTL 惰性回收；专用 ID 段 `0x4E450000..0x4E4501FF`（`RULE_FLAG_LEASE=0x40`）。
 - **流感知追断（1.4.0+）**：在 `ALE_FLOW_ESTABLISHED_V4/V6` 跟踪 TCP 流（上限 256），创建租约时对匹配既有流调用 `FwpsFlowAbort0` 追断；`GET_FLOW_STATS` 暴露容量/跟踪/驱逐/失败/丢弃计数；事件 `FLOW_EVICTED=4` 区分“新连接阻断”与“已建立连接追断”。
-- **应急网络锁定（1.5.0）**：优先级为 **回环放行 → 应急锁定 → 隔离租约 → 出站出口速度守卫 / 入站扫描守卫 → 静态规则 → 默认动作**。非白名单 PID 的所有非回环流量直接阻断；最多 8 个白名单 PID，进程退出自动移除；`ttl_seconds=0` 持续到显式释放，最大 86400 秒；启用瞬间追断所有未放行的既有 TCP 流；状态暴露 `blocked/evicted/failed`；控制码 `0x80C..0x80E`，能力位 `CAP_LOCKDOWN=32`，事件/规则标志 `LOCKDOWN=8/0x80`，锁定 ID `0x4E470000`。
+- **应急网络锁定（1.5.0）**：优先级为 **回环放行 → 应急锁定 → 隔离租约 → 出站出口速度守卫 → 出站端口扫描守卫 / 入站扫描守卫 → 静态规则 → 默认动作**。非白名单 PID 的所有非回环流量直接阻断；最多 8 个白名单 PID，进程退出自动移除；`ttl_seconds=0` 持续到显式释放，最大 86400 秒；启用瞬间追断所有未放行的既有 TCP 流；状态暴露 `blocked/evicted/failed`；控制码 `0x80C..0x80E`，能力位 `CAP_LOCKDOWN=32`，事件/规则标志 `LOCKDOWN=8/0x80`，锁定 ID `0x4E470000`。
 - **内核出口速度守卫（1.6.0）**：借鉴商业方案“频率/分散度策略 + WFP 流级观察”的架构思想，自研固定 64 桶（按 PID，每桶 16 个远端地址哈希槽、最多 32 个允许 PID）零分配热路径表，统计窗口内出口连接数与目标分散度。`monitor` 模式每窗口最多一条 `VELOCITY` 告警事件（`Action=PERMIT`，仅审计）；`brake` 模式触发即阻断该 PID 后续出口连接 `CooldownSeconds`，可选 `EGRESS_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断既有出站 TCP 流；活跃刹车桶不被新 PID 挤出，满表时新 PID 失败放行并 `Dropped++`；进程退出自动清桶与白名单。控制码 `0x80F..0x811`，能力位 `CAP_EGRESS_GUARD=64`，事件/规则标志 `VELOCITY=16/0x100`，速度 ID `0x4E480000`。Guard 对 monitor 命中记 `wfp_velocity`/`suspicious` 并接入 `scenario.egress_velocity_chain`（与脚本/恶意文件证据关联）；brake/追断复用 `network.wfp_outbound_blocked` 并标 `egress_velocity=true`。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 7 节。
 - **内核入站扫描守卫（1.7.0）**：在 ALE 入站接受热路径按规范化来源 IP 地址统计固定 64 桶（每桶最多 16 个本地端口、最多 8 个允许来源）零分配表，识别端口扫描/服务探测/入站连接泛洪；IPv4-mapped IPv6 折叠为 IPv4；跳过回环、未指定/组播/广播/允许来源。`monitor` 每来源每窗口最多一条 `SWEEP` 告警事件（`Action=PERMIT`，仅审计）；`brake` 模式阻断该来源后续入站连接 `CooldownSeconds`，可选 `SWEEP_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断既有入站 TCP 流；活跃刹车桶不被新来源挤出，满表新来源失败放行并 `Dropped++`。控制码 `0x812..0x814`，能力位 `CAP_SWEEP_GUARD=128`，事件/规则标志 `SWEEP=32/0x200`，扫描 ID `0x4E490000`。Guard monitor 记 `wfp_inbound_sweep`/suspicious 并接入 `scenario.inbound_sweep_chain`；brake/追断复用 `network.wfp_inbound_blocked` 并标 `inbound_sweep=true`。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 8 节。
-- **性能**：分类热路径使用自旋锁 + 固定池/固定数组，不分配内存、不等待；锁定/速度守卫/扫描守卫状态以原子标志/状态发布；租约/锁定/速度桶/来源桶匹配全部是固定上限线性/哈希槽比较。
+- **内核出站端口扫描守卫（1.8.0）**：在 ALE 出站热路径按 PID 统计固定 64 桶（每桶最多 16 个去重远端主机、32 个去重远端端口、16 个允许 PID）零分配表，识别单进程多端口扫描与同端口子网扫荡；IPv4-mapped IPv6 折叠为 IPv4；跳过 PID 0..4、回环、未指定/组播/广播目标与允许 PID，进程退出自动移出白名单与桶。`Hosts >= HostThreshold` 或 `Ports >= PortThreshold` 触发；`monitor` 每 PID 每窗口最多一条 `PORT_SCAN` 告警（`Action=PERMIT`）；`brake` 阻断该 PID 后续出站连接 `CooldownSeconds`（刹车期每秒最多一条事件），可选 `PORT_SCAN_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断该 PID 既有非回环出站 TCP 流；活跃刹车桶不被挤出，满表新 PID fail-open 并 `Dropped++`；重配/清空用 epoch 隔离迟到追断结果。控制码 `0x815..0x817`，能力位 `CAP_PORT_SCAN_GUARD=256`，事件/规则标志 `PORT_SCAN=64/0x400`，ID `0x4E4A0000`。Guard monitor 记 `wfp_outbound_scan`/suspicious、信号 `network.wfp_outbound_scan` 并接入 `scenario.outbound_scan_chain`；brake/追断记 `wfp_blocked`/high、信号 `network.wfp_outbound_port_scan_blocked`。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 9 节。
+- **性能**：分类热路径使用自旋锁 + 固定池/固定数组，不分配内存、不等待；锁定/速度守卫/扫描守卫/端口扫描守卫状态以原子标志/状态发布；租约/锁定/速度桶/来源桶/PID 桶匹配全部是固定上限线性/哈希槽比较。
 
 ### 2.4 DreamAVGuard
 
@@ -78,7 +79,7 @@
 | 反射式载荷/无文件内存 | Kernel 内存扫描、映像审计 | 低置信线索交 Guard/人工复核，不单凭启发式终止 |
 | 文件落地/篡改 | Filter 微过滤与访问控制、Guard 文件策略 | 规则引擎、隔离/处置 |
 | 注册表持久化/自保护篡改 | Kernel 注册表回调/护盾、Guard 注册表策略 | 审计、阻断、自保护告警 |
-| C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定/出口速度守卫/入站扫描守卫、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain`，速度 monitor 链 `scenario.egress_velocity_chain`，入站扫描链 `scenario.inbound_sweep_chain` |
+| C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定/出口速度守卫/入站扫描守卫/出站端口扫描守卫、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain`，速度 monitor 链 `scenario.egress_velocity_chain`，入站扫描链 `scenario.inbound_sweep_chain`，出站扫描链 `scenario.outbound_scan_chain` |
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
 
@@ -89,6 +90,7 @@
 - 内核内存启发式仅作线索，不单独触发不可逆处置；
 - WFP 出口速度守卫默认推荐 `monitor` 观测后调阈值；`brake` 为显式启用，允许最多 32 个 PID 白名单并跳过系统 PID 0..4/回环，每 PID 每窗口触发事件最多一条、刹车期事件每秒最多一条，避免告警风暴；触发事件带 `velocity` 标志，Guard 区分 monitor（`wfp_velocity`/suspicious）与 brake（`wfp_blocked`/high）。
 - WFP 入站扫描守卫同样默认推荐 `monitor`；`brake` 支持最多 8 个允许来源（IPv4-mapped 归一为 IPv4）并跳过回环/未指定/组播/广播，每来源每窗口触发事件最多一条、刹车期每秒最多一条；Guard 区分 monitor（`wfp_inbound_sweep`/suspicious）与 brake（`wfp_blocked`/high、`network.wfp_inbound_blocked`），并接入 `scenario.inbound_sweep_chain`。
+- WFP 出站端口扫描守卫默认推荐 `monitor`；`brake` 支持最多 16 个允许 PID（PID 0..4/回环/未指定/组播/广播目标/白名单跳过，进程退出自动清理），每 PID 每窗口触发事件最多一条、刹车期每秒最多一条；Guard 区分 monitor（`wfp_outbound_scan`/suspicious/`network.wfp_outbound_scan`）与 brake（`wfp_blocked`/high/`network.wfp_outbound_port_scan_blocked`），并接入 `scenario.outbound_scan_chain`。
 
 ## 4. 自保护与生命周期
 
@@ -100,14 +102,14 @@
 ## 5. 通信与对外集成
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
-- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=5` 开放全部驱动运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.7.0 出口速度守卫、入站扫描守卫、应急锁定）。
+- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=6` 开放全部驱动运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
 ## 6. 兼容性与验证边界
 
 - Windows 10/11 内核构建目标；Kernel Release 构建（`driver/build.ps1 -Configuration Release -SkipSign`）与 WFP Release 构建（`driver/build-wfp.ps1 -Driver DreamAVWfp -Configuration Release`，含 MSVC `/analyze` 与 InfVerif/Inf2Cat）均已通过。
-- Python 回归覆盖客户端协议解码/回退、句柄审计/线程防护 2.0、WFP 锁定/出口速度守卫/入站扫描守卫 ABI/校验/后端/CLI、Guard 速度与入站扫描事件审计/场景关联、合作方网关动作/权限/冲突与 Mock 后端。
-- **未完成实机验证的部分**：真实内核加载 0.15.0 / 1.7.0 驱动后的句柄剥离行为（含线程句柄控制权限缩减）、远程线程/APC 通路拦截、既有 TCP 流追断、出口速度/入站扫描刹车与追断、锁定过期/卸载无 BSOD 仍需在隔离 VM 使用测试签名包验证；本机测试产物为未签名 Release 构建，不随仓库提交。
+- Python 回归覆盖客户端协议解码/回退、句柄审计/线程防护 2.0、WFP 锁定/出口速度守卫/入站扫描守卫/出站端口扫描守卫 ABI/校验/后端/CLI、Guard 速度/入站扫描/出站端口扫描事件审计/场景关联、合作方网关动作/权限/冲突与 Mock 后端。
+- **未完成实机验证的部分**：真实内核加载 0.15.0 / 1.8.0 驱动后的句柄剥离行为（含线程句柄控制权限缩减）、远程线程/APC 通路拦截、既有 TCP 流追断、出口速度/入站扫描/出站端口扫描刹车与追断、锁定过期/卸载无 BSOD 仍需在隔离 VM 使用测试签名包验证；本机测试产物为未签名 Release 构建，不随仓库提交。
 - WESP 仅在 Windows 11 25H2/26H2 预览版且具备 `espclient.dll`/`wesp.sys` 与管理员权限时可用；低于 Windows 11 明确提示不可用。
 
 ## 7. 2026-12-20 升级摘要（0.15.0 / 1.6.0）
@@ -123,3 +125,10 @@
 2. **ABI/IOCTL**：配置 360B、来源 24B、状态 448B；`SET/GET/CLEAR_SWEEP_GUARD=0x812..0x814`；事件/规则标志 `SWEEP=32/0x200`，扫描 ID `0x4E490000`；`version().capabilities` 新增 `sweep_guard/sweep_guard_sources/sweep_guard_allow_sources/sweep_guard_ports/sweep_guard_evict`。
 3. **全链路接入**：`wfp_client` `set_sweep_guard/sweep_guard/clear_sweep_guard`；`wfp_backend` `enable_sweep_guard/sweep_guard_status/release_sweep_guard`；CLI `sweep-guard/sweep-guard-status/clear-sweep-guard`；Guard 事件 `wfp_inbound_sweep`/`wfp_blocked` 与 `scenario.inbound_sweep_chain`；合作方 `sweep_guard_status/sweep_guard_enable/sweep_guard_clear`（后二者需 `driver.write`、clear 需 `confirm=true`，旧驱动 `unsupported_driver`）与 Mock 后端。
 4. **验证边界**：WFP 1.7.0 Release 构建通过（`/analyze`、InfVerif、Inf2Cat，INF `DriverVer=12/19/2026,1.7.0.0`），Python 定向与扩展回归全部通过；真实内核加载、入站阻断/追断与卸载需隔离 VM 管理员 + 测试签名包实测，不能在本机非管理员环境验证。
+
+## 9. 2026-12-20 续：DreamAVWfp 1.8.0 出站端口扫描守卫
+
+1. **DreamAVWfp 1.8.0（Outbound Port-Scan / Lateral Sweep Guard）**：`DREAMAV_WFP_DRIVER_VERSION=0x00010800`，能力位 `CAP_PORT_SCAN_GUARD=256`；固定 64 个 PID 桶（每桶最多 16 个去重远端主机、32 个去重远端端口、16 个允许 PID），热路径零分配。`Hosts >= HostThreshold` 或 `Ports >= PortThreshold` 触发；`monitor` 只发 `PORT_SCAN` 告警事件；`brake` 阻断该 PID 后续出站连接 `CooldownSeconds`，可选追断该 PID 既有非回环出站 TCP 流；活跃刹车桶不被挤出，满表新 PID fail-open 并 `Dropped++`；IPv4-mapped IPv6 折叠为 IPv4；跳过 PID 0..4/回环/未指定/组播/广播目标/允许 PID，进程退出自动清理白名单与桶；重配/清空以 epoch 防止迟到追断污染。
+2. **ABI/IOCTL**：配置 296B、状态 384B；`SET/GET/CLEAR_PORT_SCAN_GUARD=0x815..0x817`；事件/规则标志 `PORT_SCAN=64/0x400`，ID `0x4E4A0000`；`version().capabilities` 新增 `port_scan_guard/port_scan_guard_processes/port_scan_guard_allow_pids/port_scan_guard_hosts/port_scan_guard_ports/port_scan_guard_evict`。
+3. **全链路接入**：`wfp_client` `set_port_scan_guard/port_scan_guard/clear_port_scan_guard`；`wfp_backend` `enable_port_scan_guard/port_scan_guard_status/release_port_scan_guard`；CLI `port-scan-guard/port-scan-guard-status/clear-port-scan-guard`；Guard 事件 `wfp_outbound_scan`/`wfp_blocked` 与 `scenario.outbound_scan_chain`；合作方 `port_scan_guard_status/port_scan_guard_enable/port_scan_guard_clear`（后二者需 `driver.write`、clear 需 `confirm=true`，旧驱动 `unsupported_driver`）、`catalog_version=6` 与 Mock 1.8.0。
+4. **验证边界**：WFP 1.8.0 Release 构建通过（`/analyze`、InfVerif、Inf2Cat，INF `DriverVer=12/19/2026,1.8.0.0`），Python 定向与扩展回归全部通过；真实内核加载、出站阻断/追断与卸载需隔离 VM 管理员 + 测试签名包实测，不能在本机非管理员环境验证。

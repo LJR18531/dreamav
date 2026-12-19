@@ -192,11 +192,14 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
         "sweep_guard": False, "sweep_guard_sources": 0,
         "sweep_guard_allow_sources": 0, "sweep_guard_ports": 0,
         "sweep_guard_evict": False,
+        "port_scan_guard": False, "port_scan_guard_processes": 0,
+        "port_scan_guard_allow_pids": 0, "port_scan_guard_hosts": 0,
+        "port_scan_guard_ports": 0, "port_scan_guard_evict": False,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 256).version()
+        VersionClient(abi.READY | 512).version()
 
     lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
     lease_version = lease_client.version()

@@ -262,3 +262,59 @@ python -m dreamav.network.wfp_cli flow-stats
 - 按来源地址聚合，不依赖进程 PID（入站连接由本机服务进程处理，PID 不能代表攻击源）；同一来源访问大量不同本地端口时 `PortThreshold` 可提前触发，单端口高频连接由 `ConnectionThreshold` 覆盖。
 - 刹车是减损控制：只阻断新 ALE 入站连接与可选追断已跟踪的入站 TCP 流，不改写静态规则、不解析应用层负载、不覆盖应急锁定/隔离租约的更高优先级；已建立但未被流跟踪的入站连接无法追断，需要后续流生命周期覆盖时保留边界说明。
 - 真实内核加载后的窗口计时、来源桶淘汰、入站阻断、`FwpsFlowAbort0` 追断与卸载无 BSOD 仍需在隔离 VM 使用测试签名包实测；本机 Release 构建通过 MSVC `/analyze` 与 InfVerif/Inf2Cat，构建产物不入库。
+
+## 9. 1.8.0 内核出站端口扫描守卫（Outbound Port-Scan / Lateral Sweep Guard，2026-12-20）
+
+1.7.0 的入站扫描守卫保护监听服务面，1.6.0 出口速度守卫只按 PID 统计窗口连接数与目标主机分散度；1.8.0 补齐**单进程出站端口探测/横向扫描**空白：在 ALE 出站连接热路径按 PID 统计窗口内**去重远端主机数**与**去重远端端口数**，识别同一主机大量端口扫描（如 445/135/139/3389/22 横向探测）或同一服务端口在多个主机上扫荡（子网扫荡），支持 monitor 观测与 brake 临时刹车，并可选追断该 PID 既有出站 TCP 流。
+
+### 9.1 版本、ABI 与控制接口
+
+- 驱动版本：`DREAMAV_WFP_DRIVER_VERSION = 0x00010800`；`GET_VERSION.Flags` 新增 `DREAMAV_WFP_CAP_PORT_SCAN_GUARD (256)`。旧驱动未置位时 `port_scan_guard_status/port_scan_guard_enable/port_scan_guard_clear`（客户端/后端/CLI/合作方网关）返回 `ok=false, unsupported=true`（合作为 `ERR_BACKEND_UNAVAILABLE(reason="unsupported_driver")`），提示需要 1.8.0，不静默降级。
+- 新增控制码：
+
+| 控制码 | IOCTL | 访问 | 作用 |
+| --- | --- | --- | --- |
+| `0x815` | `DREAMAV_WFP_SET_PORT_SCAN_GUARD` | `FILE_WRITE_DATA` | 校验并配置守卫（`Mode=0` 等价清空，仍校验 off 参数一致性） |
+| `0x816` | `DREAMAV_WFP_GET_PORT_SCAN_GUARD` | `FILE_READ_DATA` | 查询配置、固定表跟踪 PID/活跃刹车数、累计计数与时间 |
+| `0x817` | `DREAMAV_WFP_CLEAR_PORT_SCAN_GUARD` | `FILE_WRITE_DATA` | 关闭并清空配置/固定表/累计计数（幂等） |
+
+- 结构（`pragma pack(push, 8)`，与 1.7.0 相同；客户端 `struct.Struct` 对齐验证，`C_ASSERT` 固定大小）：
+
+| 结构 | 大小 | 布局 |
+| --- | ---: | --- |
+| `DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG` | 296B | 10 个 `UINT32`：`Size, Version, Mode, Flags, WindowSeconds, HostThreshold, PortThreshold, CooldownSeconds, AllowCount, Reserved` + `AllowProcessIds[16]`（16×8B，PID 为 64 位槽位但值限制 1..2^32-1）+ `Name[64]`（128B） |
+| `DREAMAV_WFP_PORT_SCAN_GUARD_STATUS` | 384B | 12 个 `UINT32`（配置字段 + `TrackedProcesses, ActiveBrakes, TripEvents`）+ 9 个 `UINT64`（`CreatedAt, UpdatedAt, ObservedOutbound, Trips, Brakes, Blocked, Evicted, Failed, Dropped`）+ `AllowProcessIds[16]` + `Name[64]` + `Reserved/Reserved2` |
+
+- 参数校验：`Mode` 仅 `0=off/1=monitor/2=brake`；`WindowSeconds` 1..60；`HostThreshold` 1..16；`PortThreshold` 1..32；`CooldownSeconds` 0..3600（`brake` 至少 1）；`Flags` 仅 bit0 `PORT_SCAN_FLAG_EVICT`；`AllowCount<=16`，PID 在 1..2^32-1 且不重复，尾部槽位全零；`Name` 最多 63 个 UTF-16 单元且无控制字符；off 模式要求其余配置字段、Flags、AllowCount 全 0。非法参数整体返回 `STATUS_INVALID_PARAMETER`，不会部分生效；SET 时 `in` 与 `Size` 必须为 296，`out` 至少 384 才返回状态。
+- 常量与事件标识：`CAP_PORT_SCAN_GUARD=256`、`EVENT_FLAG_PORT_SCAN=64`、`RULE_FLAG_PORT_SCAN=0x400`、`PORT_SCAN_ID=0x4E4A0000`；位于现有 `0x4E470000..0x4E490000` 守卫 ID 段之后，与合作方保留段 `0x4E440000..0x4E440FFF` 无冲突。
+
+### 9.2 内核行为与性能
+
+- **固定 64 PID 桶、热路径零分配**：`g_PortScanBuckets[64]` 静态数组；每桶保存 `Pid, LastSeen, WindowStart, BrakeUntil, LastBrakeEvent, HostFamily[16], HostAddress[16][16], RemotePorts[32], Attempts, Hosts, Ports, TripEmitted`，`g_PortScanLock` 自旋锁保护。分类热路径先做一次 `g_PortScanActive` 原子读，未启用零锁开销；启用后仅对出站非回环、非豁免目标做短临界区操作，无内存分配、不等待用户态。
+- **评估范围**：仅 ALE 出站非回环连接、PID > 4、远端地址有效且非未指定/组播/广播、且 PID 不在 16 个允许 PID 中的尝试；跳过 IPv4 `0.0.0.0` 与 `255.255.255.255`、`224.0.0.0/4`、IPv6 `::` 与 `ff00::/8`（复用 `SweepAddressIgnorable`）以及回环地址；IPv4-mapped IPv6 经 `CaptureSweepAddress` 折叠为 IPv4，使双栈目标命中同一主机去重项。远端端口非 0 时加入去重端口集合。
+- **窗口、阈值与触发**：窗口自该 PID 首条有效出站尝试开始计 `WindowSeconds`；`Hosts >= HostThreshold`（单主机多端口或小型主机集合）或 `Ports >= PortThreshold`（同端口多主机扫荡）判定触发。每 PID 每窗口最多发一条触发事件。
+  - `monitor`：发 `PORT_SCAN` 事件（`Action=PERMIT`、仅告警），不阻断、不追断，继续评估静态规则。
+  - `brake`：触发连接本身即阻断，并在 `CooldownSeconds` 内阻断该 PID 后续所有出站连接（计入 `Blocked`；刹车期事件每秒最多一条，避免告警风暴）；若 `Flags & PORT_SCAN_FLAG_EVICT`，刹车开始时遍历流跟踪表，对 Direction=OUTBOUND、同 PID、非回环的既有 TCP 流调用 `FwpsFlowAbort0` 追断，每条成功追断的流发一条带 `FLOW_EVICTED|PORT_SCAN` 的事件（`RULE_FLAG_PORT_SCAN`）；`Evicted/Failed` 分别计数成功/失败。刹车到期后惰性重置该 PID 窗口/计数/主机端口集。
+- **固定表防绕过/安全细节**：新 PID 优先使用空桶，其次淘汰最久未见的**非活跃刹车**桶；活跃刹车桶不被挤出。64 桶全部为活跃刹车时新 PID 本次放行并 `Dropped++`（有界 fail-open，不破坏既有刹车），不做越界访问。`GET` 仅只读统计、不清刹车；`CLEAR`/重新 `SET` 原子清空固定表与累计计数并递增内部配置代次（epoch）：重配/清空前触发的流追断不会追断新配置下的流，也不会把迟到结果计入新配置或关闭态的 `Evicted/Failed` 计数器。进程退出回调 `LeaseProcessNotify` 同步调用 `PortScanRemovePid(pid)` 移除该 PID 的允许项与桶，避免 PID 复用继承刹车；允许 PID 本身也跳过评估（PID 1..4 无论如何跳过）。
+- **裁决优先级**：**回环放行 → 应急锁定 → 隔离租约 → 出站侧：出口速度守卫 → 出站端口扫描守卫 → 入站扫描守卫（仅入站） → 静态规则表 → 默认动作**。出站侧若出口速度守卫已阻断则不再评估端口扫描守卫；出口速度守卫仅 monitor 时二者均可评估。静态 `PERMIT` 规则不能绕过生效中的端口扫描刹车；monitor 发射监测事件后仍继续走静态规则。
+
+### 9.3 用户态、Guard 与合作方接口
+
+- `dreamav.network.wfp_client`：
+  - `version().capabilities` 新增 `port_scan_guard`、`port_scan_guard_processes=64`、`port_scan_guard_allow_pids=16`、`port_scan_guard_hosts=16`、`port_scan_guard_ports=32`、`port_scan_guard_evict`；
+  - `WfpClient.set_port_scan_guard(mode="monitor", window_seconds=10, host_threshold=8, port_threshold=16, cooldown_seconds=60, allow_process_ids=(), evict=False, name="")`、`port_scan_guard()`、`clear_port_scan_guard()`；`mode="off"` 走 CLEAR 后 GET；启用后严格比对响应配置、允许 PID、标签与请求一致，不符抛 `OSError`；关闭态响应任何脏字段均拒绝解码；
+  - 事件解码新增 `port_scan`、`rule_port_scan`。
+- `dreamav.network.wfp_backend`：`enable_port_scan_guard(...)`、`port_scan_guard_status()`、`release_port_scan_guard()`；返回 `{"ok", "backend", "port_scan_guard": {...}}`，启用附带 `mode="kernel_port_scan_guard"`、`key="port_scan_guard"`；严格校验类型/范围/PID（拒绝 bool、0、重复、超过 16 个）与标签；旧驱动返回 `unsupported=true` 且提示需要 1.8.0。
+- CLI：`python -m dreamav.network.wfp_cli port-scan-guard --mode monitor|brake|off --window 10 --hosts 8 --ports 16 --cooldown 60 --pid 1234 --evict --name PortScanGuard`、`port-scan-guard-status`、`clear-port-scan-guard`。
+- Guard：`WfpEventTracker.format_audit` 识别出站端口扫描事件：
+  - `monitor`：`action="wfp_outbound_scan"`、`verdict="suspicious"`、信号 `network.wfp_outbound_scan`、`source="wfp_port_scan"`，`detail` 标明“仅告警，未阻断”，`extra` 含 `outbound_port_scan=true`、`port_scan_monitor=true`、`port_scan_id`、`rule="wfp.port_scan.<id>"`；
+  - `brake`/追断：`action="wfp_blocked"`、`verdict="high"`，信号 `network.wfp_outbound_port_scan_blocked`（与普通出口守卫阻断 `network.wfp_outbound_blocked` 区分，避免误聚合），`extra.port_scan_monitor=false`，追断时 `flow_evicted=true` 且事件带 `FLOW_EVICTED|PORT_SCAN`；
+  - 场景关联新增 `scenario.outbound_scan_chain`（T1046，90 分，300s 窗口）：出站端口扫描告警/阻断信号 + 恶意文件/AMSI/高危脚本证据。
+- 合作方加载器：`drivers.catalog`（`catalog_version=6`）的 `wfp` 动作新增 `port_scan_guard_status`（`driver.read`）、`port_scan_guard_enable`（`driver.write`，参数 `mode/window_seconds/host_threshold/port_threshold/cooldown_seconds/allow_process_ids/evict/name`）、`port_scan_guard_clear`（`driver.write`，需 `confirm=true`）；Mock 后端升级 1.8.0 并实现同等状态机与校验；旧驱动 `unsupported_driver`，只读 peer 仅可读状态。
+
+### 9.4 误报控制与边界
+
+- 默认推荐 `monitor` 观测后调阈值；`brake` 为显式启用策略。回环、未指定/组播/广播目标、PID 0..4 与最多 16 个允许 PID（如授权扫描器/备份/监控代理）豁免；进程退出自动清理白名单与桶。
+- 去重主机与去重端口采用双阈值 OR：单目标多端口（如横向 SMB/RDP 探测）由 `PortThreshold` 命中，同端口多主机（如子网 445 扫荡）由 `HostThreshold` 命中；单连接高频到同一 `host:port` 仍由 1.6.0 出口速度守卫覆盖，两者互补。
+- 刹车是减损控制：只阻断新 ALE 出站连接与可选追断已跟踪的出站 TCP 流，不改写静态规则、不解析应用层负载、不覆盖应急锁定/隔离租约的更高优先级；无法追断 UDP/ICMP 已有会话（与 1.4.0 流追踪边界一致）。
+- 真实内核加载后的窗口计时、刹车到期、64 桶淘汰、`FwpsFlowAbort0` 追断与卸载无 BSOD 仍需在隔离 VM 使用测试签名包实测；本机 Release 构建通过 MSVC `/analyze` 与 InfVerif/Inf2Cat（INF `DriverVer=12/19/2026,1.8.0.0`），构建产物不入库。

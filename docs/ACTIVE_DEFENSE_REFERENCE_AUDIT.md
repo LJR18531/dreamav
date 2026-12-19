@@ -84,5 +84,6 @@
 | 冰盾频率/黑名单规则与火绒 WFP 流级跟踪 | 高频外联/多目标探测应在内核热路径低开销发现，并可选择升级为临时刹车 | **DreamAVWfp 1.6.0 内核出口速度守卫**：固定 64 桶（每桶 PID 键 + 窗口计数 + 16 个目标哈希 + 可选刹车状态）、热路径零分配；支持 `monitor`（每窗口一次事件）与 `brake`（阻断触发 PID 出口连接 `cooldown` 秒，可追断既有出站 TCP 流）；跳过 PID 0..4/回环/白名单，活跃刹车桶不被新 PID 挤出；事件统一带 `VELOCITY` 标志进入 Guard 审计与场景关联 |
 | 冰盾 `enable_*` 独立开关与能力探测、商业驱动多域分工 | 能力显式协商、旧驱动 fail-closed、内核状态由内核托管 | 新增 `CAP_EGRESS_GUARD (64)`、IOCTL `0x80F..0x811`；用户态客户端/后端/CLI/Guard/合作加载器网关全部按能力位探测，旧驱动返回 `unsupported_driver`，不静默降级 |
 | 冰盾/火绒 WFP 流级观察与端口探测防护面 | 监听服务面的入站扫描应以来源地址聚合，在 ALE 入站热路径低开销发现并可临时刹车与追断已有流 | **DreamAVWfp 1.7.0 内核入站扫描守卫**：固定 64 个规范化来源 IP 桶（每桶 16 个本地端口、最多 8 个允许来源、IPv4-mapped IPv6 折叠）、零分配热路径；`monitor` 仅告警，`brake` 阻断该来源 `cooldown` 秒并可追断既有入站 TCP 流；跳过回环/未指定/组播/广播/允许来源，活跃刹车桶不被挤出；新增 `CAP_SWEEP_GUARD (128)`、IOCTL `0x812..0x814`、Guard 事件与场景关联、合作方网关动作与旧驱动 `unsupported_driver` |
+| 横向移动前置的“单进程扫描探测”检测面 | 单进程对多主机/多端口扫描与同端口子网扫荡，需要按进程聚合去重主机/端口并在内核热路径快速裁决，且不能与已有出站速率守卫冲突 | **DreamAVWfp 1.8.0 内核出站端口扫描守卫**：固定 64 个 PID 桶（每桶 16 个去重主机、32 个去重端口、最多 16 个允许 PID、IPv4-mapped IPv6 折叠）、零分配热路径、进程退出自动清理；`HostThreshold`/`PortThreshold` 双阈值 OR；`monitor` 仅告警，`brake` 阻断该 PID `cooldown` 秒并可 epoch 安全追断其既有非回环出站 TCP 流；`CAP_PORT_SCAN_GUARD (256)`、IOCTL `0x815..0x817`、Guard `scenario.outbound_scan_chain`、合作方 `catalog_version=6` 动作与旧驱动 `unsupported_driver` |
 
 上述实现全部为本仓库自研源码；未提取或复用第三方代码、规则数据、字符串或二进制。

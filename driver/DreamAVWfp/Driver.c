@@ -36,6 +36,8 @@ C_ASSERT(sizeof(DREAMAV_WFP_LOCKDOWN_CREATE) == 208);
 C_ASSERT(sizeof(DREAMAV_WFP_LOCKDOWN_STATUS) == 256);
 C_ASSERT(sizeof(DREAMAV_WFP_EGRESS_GUARD_CONFIG) == 424);
 C_ASSERT(sizeof(DREAMAV_WFP_EGRESS_GUARD_STATUS) == 512);
+C_ASSERT(sizeof(DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG) == 296);
+C_ASSERT(sizeof(DREAMAV_WFP_PORT_SCAN_GUARD_STATUS) == 384);
 C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
 C_ASSERT((DREAMAV_WFP_MAX_TRACKED_FLOWS & (DREAMAV_WFP_MAX_TRACKED_FLOWS - 1)) == 0);
 
@@ -203,6 +205,46 @@ typedef struct _SWEEP_DECISION {
     UINT32 Ports;
 } SWEEP_DECISION;
 
+typedef struct _PORT_SCAN_BUCKET {
+    UINT64 Pid;
+    UINT64 LastSeen;
+    UINT64 WindowStart;
+    UINT64 BrakeUntil;
+    UINT64 LastBrakeEvent;
+    UINT8 HostFamily[DREAMAV_WFP_MAX_PORT_SCAN_HOSTS];
+    UINT8 HostAddress[DREAMAV_WFP_MAX_PORT_SCAN_HOSTS][16];
+    UINT16 RemotePorts[DREAMAV_WFP_MAX_PORT_SCAN_PORTS];
+    UINT32 Attempts;
+    UINT32 Hosts;
+    UINT32 Ports;
+    UINT32 TripEmitted;
+} PORT_SCAN_BUCKET;
+
+typedef struct _PORT_SCAN_GUARD_STATE {
+    UINT32 Mode;
+    UINT32 Flags;
+    UINT32 WindowSeconds;
+    UINT32 HostThreshold;
+    UINT32 PortThreshold;
+    UINT32 CooldownSeconds;
+    UINT32 AllowCount;
+    UINT64 CreatedAt;
+    UINT64 UpdatedAt;
+    UINT64 AllowProcessIds[DREAMAV_WFP_MAX_PORT_SCAN_ALLOW_PIDS];
+    WCHAR Name[64];
+} PORT_SCAN_GUARD_STATE;
+
+typedef struct _PORT_SCAN_DECISION {
+    BOOLEAN Evaluated;
+    BOOLEAN Block;
+    BOOLEAN Emit;
+    BOOLEAN Evict;
+    UINT32 Epoch;
+    UINT32 Attempts;
+    UINT32 Hosts;
+    UINT32 Ports;
+} PORT_SCAN_DECISION;
+
 static const ALE_LAYER g_Layers[] = {
     ALE(ALE_AUTH_CONNECT_V4, 1, 4, DREAMAV_WFP_OUTBOUND),
     ALE(ALE_AUTH_CONNECT_V6, 2, 6, DREAMAV_WFP_OUTBOUND),
@@ -277,6 +319,13 @@ static volatile LONG g_SweepActive;
 static volatile LONG g_SweepEpoch;
 static volatile LONG64 g_SweepObserved, g_SweepTrips, g_SweepBrakes, g_SweepBlocked;
 static volatile LONG64 g_SweepEvicted, g_SweepFailed, g_SweepDropped, g_SweepTripEvents;
+static KSPIN_LOCK g_PortScanLock;
+static PORT_SCAN_GUARD_STATE g_PortScan;
+static PORT_SCAN_BUCKET g_PortScanBuckets[DREAMAV_WFP_MAX_PORT_SCAN_PROCESSES];
+static volatile LONG g_PortScanActive;
+static volatile LONG g_PortScanEpoch;
+static volatile LONG64 g_PortScanObserved, g_PortScanTrips, g_PortScanBrakes, g_PortScanBlocked;
+static volatile LONG64 g_PortScanEvicted, g_PortScanFailed, g_PortScanDropped, g_PortScanTripEvents;
 
 static BOOLEAN LockdownIsActive(VOID)
 {
@@ -301,6 +350,16 @@ static UINT32 EgressGuardEpoch(VOID)
 static UINT32 SweepGuardEpoch(VOID)
 {
     return (UINT32)InterlockedCompareExchange(&g_SweepEpoch, 0, 0);
+}
+
+static BOOLEAN PortScanGuardIsActive(VOID)
+{
+    return InterlockedCompareExchange(&g_PortScanActive, 0, 0) != 0;
+}
+
+static UINT32 PortScanGuardEpoch(VOID)
+{
+    return (UINT32)InterlockedCompareExchange(&g_PortScanEpoch, 0, 0);
 }
 
 static RULE_TABLE *ReferenceTable(VOID)
@@ -1106,6 +1165,37 @@ static VOID SweepGuardNoteEvictResult(UINT32 epoch, BOOLEAN success)
     KeReleaseSpinLock(&g_SweepLock, irql);
 }
 
+static VOID PortScanGuardResetCounters(VOID)
+{
+    InterlockedExchange64(&g_PortScanObserved, 0);
+    InterlockedExchange64(&g_PortScanTrips, 0);
+    InterlockedExchange64(&g_PortScanBrakes, 0);
+    InterlockedExchange64(&g_PortScanBlocked, 0);
+    InterlockedExchange64(&g_PortScanEvicted, 0);
+    InterlockedExchange64(&g_PortScanFailed, 0);
+    InterlockedExchange64(&g_PortScanDropped, 0);
+    InterlockedExchange64(&g_PortScanTripEvents, 0);
+}
+
+static VOID PortScanGuardClearLocked(VOID)
+{
+    InterlockedIncrement(&g_PortScanEpoch);
+    InterlockedExchange(&g_PortScanActive, 0);
+    RtlZeroMemory(&g_PortScan, sizeof(g_PortScan));
+    RtlZeroMemory(g_PortScanBuckets, sizeof(g_PortScanBuckets));
+}
+
+static VOID PortScanGuardNoteEvictResult(UINT32 epoch, BOOLEAN success)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_PortScanLock, &irql);
+    if (PortScanGuardIsActive() && PortScanGuardEpoch() == epoch) {
+        if (success) InterlockedIncrement64(&g_PortScanEvicted);
+        else InterlockedIncrement64(&g_PortScanFailed);
+    }
+    KeReleaseSpinLock(&g_PortScanLock, irql);
+}
+
 static VOID ClearEgressGuard(VOID)
 {
     KIRQL irql;
@@ -1210,7 +1300,30 @@ static VOID RecordSweepEvent(_In_ const ALE_LAYER *layer,
                      DREAMAV_WFP_EVENT_FLAG_SWEEP, blocked, now);
 }
 
-static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch)
+static VOID RecordPortScanEvent(_In_ const ALE_LAYER *layer,
+                                _In_ const FWPS_INCOMING_VALUE0 *values,
+                                _In_ const FWPS_INCOMING_METADATA_VALUES0 *meta,
+                                UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped,
+                                BOOLEAN blocked, UINT64 now)
+{
+    RecordGuardEvent(layer, values, meta, protocol, loopback, mapped,
+                     DREAMAV_WFP_PORT_SCAN_ID, DREAMAV_WFP_RULE_FLAG_PORT_SCAN,
+                     DREAMAV_WFP_EVENT_FLAG_PORT_SCAN, blocked, now);
+}
+
+static BOOLEAN EvictGuardCurrent(BOOLEAN portScan, UINT32 epoch)
+{
+    if (portScan) return PortScanGuardIsActive() && PortScanGuardEpoch() == epoch;
+    return EgressGuardIsActive() && EgressGuardEpoch() == epoch;
+}
+
+static VOID EvictGuardNote(BOOLEAN portScan, UINT32 epoch, BOOLEAN success)
+{
+    if (portScan) PortScanGuardNoteEvictResult(epoch, success);
+    else EgressGuardNoteEvictResult(epoch, success);
+}
+
+static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch, BOOLEAN portScan)
 {
     FLOW_CONTEXT **batch;
     UINT32 count = 0, i;
@@ -1219,11 +1332,11 @@ static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch)
     LARGE_INTEGER now;
 
     if (pid == 0 || InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
-    if (!EgressGuardIsActive() || EgressGuardEpoch() != epoch) return;
+    if (!EvictGuardCurrent(portScan, epoch)) return;
     batch = ExAllocatePoolWithTag(NonPagedPoolNx,
                                   DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
     if (batch == NULL) {
-        EgressGuardNoteEvictResult(epoch, FALSE);
+        EvictGuardNote(portScan, epoch, FALSE);
         return;
     }
     KeAcquireSpinLock(&g_FlowLock, &irql);
@@ -1233,6 +1346,7 @@ static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch)
             flow->Direction != DREAMAV_WFP_OUTBOUND) {
             continue;
         }
+        if (portScan && flow->Loopback) continue;
         if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
         InterlockedIncrement(&flow->Refs);
         batch[count++] = flow;
@@ -1242,13 +1356,16 @@ static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch)
     for (i = 0; i < count; ++i) {
         FLOW_CONTEXT *flow = batch[i];
         if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0 &&
-            EgressGuardIsActive() && EgressGuardEpoch() == epoch) {
+            EvictGuardCurrent(portScan, epoch)) {
             NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
             if (NT_SUCCESS(status)) {
                 InterlockedIncrement64(&g_FlowsEvicted);
-                EgressGuardNoteEvictResult(epoch, TRUE);
-                RecordFlowTupleEvent(DREAMAV_WFP_VELOCITY_ID,
-                                     DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_VELOCITY,
+                EvictGuardNote(portScan, epoch, TRUE);
+                RecordFlowTupleEvent(portScan ? DREAMAV_WFP_PORT_SCAN_ID :
+                                                DREAMAV_WFP_VELOCITY_ID,
+                                     DREAMAV_WFP_ENABLED |
+                                     (portScan ? DREAMAV_WFP_RULE_FLAG_PORT_SCAN :
+                                                 DREAMAV_WFP_RULE_FLAG_VELOCITY),
                                      flow->ProcessId, flow->Direction,
                                      flow->Family, flow->Protocol,
                                      flow->LocalAddress, flow->RemoteAddress,
@@ -1256,11 +1373,12 @@ static VOID EvictFlowsForPid(UINT64 pid, UINT32 epoch)
                                      flow->AppId, flow->AppIdBytes,
                                      flow->Loopback != 0, flow->Mapped != 0,
                                      DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED |
-                                     DREAMAV_WFP_EVENT_FLAG_VELOCITY,
+                                     (portScan ? DREAMAV_WFP_EVENT_FLAG_PORT_SCAN :
+                                                 DREAMAV_WFP_EVENT_FLAG_VELOCITY),
                                      (UINT64)now.QuadPart);
             } else {
                 InterlockedIncrement64(&g_FlowsFailed);
-                EgressGuardNoteEvictResult(epoch, FALSE);
+                EvictGuardNote(portScan, epoch, FALSE);
             }
         }
         ReleaseFlow(flow);
@@ -1522,6 +1640,156 @@ static VOID SweepGuardEvaluate(UINT32 sourceFamily,
         }
     }
     KeReleaseSpinLock(&g_SweepLock, irql);
+}
+
+static VOID PortScanGuardEvaluate(UINT64 pid, UINT32 hostFamily,
+                                  _In_reads_(16) const UINT8 *hostAddress,
+                                  UINT16 remotePort, UINT64 now,
+                                  _Out_ PORT_SCAN_DECISION *decision)
+{
+    KIRQL irql;
+    UINT32 i, mode;
+    PORT_SCAN_BUCKET *slot = NULL, *oldest = NULL;
+    UINT64 windowTicks, cooldownTicks;
+    BOOLEAN hostSeen;
+
+    RtlZeroMemory(decision, sizeof(*decision));
+    if (pid <= 4 || hostAddress == NULL ||
+        (hostFamily != 4 && hostFamily != 6) || !PortScanGuardIsActive()) return;
+    if (SweepAddressIgnorable(hostFamily, hostAddress)) return;
+    KeAcquireSpinLock(&g_PortScanLock, &irql);
+    if (!PortScanGuardIsActive()) {
+        KeReleaseSpinLock(&g_PortScanLock, irql);
+        return;
+    }
+    mode = g_PortScan.Mode;
+    if (mode != DREAMAV_WFP_PORT_SCAN_MODE_MONITOR &&
+        mode != DREAMAV_WFP_PORT_SCAN_MODE_BRAKE) {
+        KeReleaseSpinLock(&g_PortScanLock, irql);
+        return;
+    }
+    for (i = 0; i < g_PortScan.AllowCount; ++i) {
+        if (g_PortScan.AllowProcessIds[i] == pid) {
+            KeReleaseSpinLock(&g_PortScanLock, irql);
+            return;
+        }
+    }
+    windowTicks = (UINT64)g_PortScan.WindowSeconds * 10000000ULL;
+    cooldownTicks = (UINT64)g_PortScan.CooldownSeconds * 10000000ULL;
+    for (i = 0; i < DREAMAV_WFP_MAX_PORT_SCAN_PROCESSES; ++i) {
+        PORT_SCAN_BUCKET *candidate = &g_PortScanBuckets[i];
+        if (candidate->Pid == pid) {
+            slot = candidate;
+            break;
+        }
+        if (candidate->Pid == 0) {
+            if (oldest == NULL || oldest->Pid != 0) oldest = candidate;
+            continue;
+        }
+        if ((candidate->BrakeUntil == 0 || now >= candidate->BrakeUntil) &&
+            (oldest == NULL || oldest->Pid == 0 ||
+             candidate->LastSeen < oldest->LastSeen)) {
+            oldest = candidate;
+        }
+    }
+    if (slot == NULL) {
+        if (oldest == NULL) {
+            InterlockedIncrement64(&g_PortScanDropped);
+            KeReleaseSpinLock(&g_PortScanLock, irql);
+            return;
+        }
+        slot = oldest;
+        RtlZeroMemory(slot, sizeof(*slot));
+        slot->Pid = pid;
+        slot->WindowStart = now;
+    }
+    slot->LastSeen = now;
+    if (slot->BrakeUntil != 0 && now >= slot->BrakeUntil) {
+        slot->BrakeUntil = 0;
+        slot->LastBrakeEvent = 0;
+        slot->WindowStart = now;
+        slot->Attempts = 0;
+        slot->Hosts = 0;
+        slot->Ports = 0;
+        slot->TripEmitted = 0;
+        RtlZeroMemory(slot->HostFamily, sizeof(slot->HostFamily));
+        RtlZeroMemory(slot->HostAddress, sizeof(slot->HostAddress));
+        RtlZeroMemory(slot->RemotePorts, sizeof(slot->RemotePorts));
+    }
+    if (slot->WindowStart == 0 || now < slot->WindowStart ||
+        now - slot->WindowStart >= windowTicks) {
+        slot->WindowStart = now;
+        slot->Attempts = 0;
+        slot->Hosts = 0;
+        slot->Ports = 0;
+        slot->TripEmitted = 0;
+        RtlZeroMemory(slot->HostFamily, sizeof(slot->HostFamily));
+        RtlZeroMemory(slot->HostAddress, sizeof(slot->HostAddress));
+        RtlZeroMemory(slot->RemotePorts, sizeof(slot->RemotePorts));
+    }
+    if (slot->Attempts != 0xffffffffu) slot->Attempts += 1;
+    hostSeen = FALSE;
+    for (i = 0; i < slot->Hosts; ++i) {
+        UINT32 bytes = hostFamily == 4 ? 4u : 16u;
+        if (slot->HostFamily[i] == hostFamily &&
+            RtlCompareMemory(slot->HostAddress[i], hostAddress, bytes) == bytes) {
+            hostSeen = TRUE;
+            break;
+        }
+    }
+    if (!hostSeen && slot->Hosts < DREAMAV_WFP_MAX_PORT_SCAN_HOSTS) {
+        slot->HostFamily[slot->Hosts] = (UINT8)hostFamily;
+        RtlCopyMemory(slot->HostAddress[slot->Hosts], hostAddress, 16);
+        slot->Hosts += 1;
+    }
+    if (remotePort != 0) {
+        BOOLEAN portSeen = FALSE;
+        for (i = 0; i < slot->Ports; ++i) {
+            if (slot->RemotePorts[i] == remotePort) {
+                portSeen = TRUE;
+                break;
+            }
+        }
+        if (!portSeen && slot->Ports < DREAMAV_WFP_MAX_PORT_SCAN_PORTS) {
+            slot->RemotePorts[slot->Ports++] = remotePort;
+        }
+    }
+    decision->Evaluated = TRUE;
+    decision->Epoch = PortScanGuardEpoch();
+    decision->Attempts = slot->Attempts;
+    decision->Hosts = slot->Hosts;
+    decision->Ports = slot->Ports;
+    InterlockedIncrement64(&g_PortScanObserved);
+    if (slot->BrakeUntil != 0 && now < slot->BrakeUntil) {
+        if (mode == DREAMAV_WFP_PORT_SCAN_MODE_BRAKE) {
+            decision->Block = TRUE;
+            InterlockedIncrement64(&g_PortScanBlocked);
+            if (slot->LastBrakeEvent == 0 || now - slot->LastBrakeEvent >= 10000000ULL) {
+                slot->LastBrakeEvent = now;
+                decision->Emit = TRUE;
+                InterlockedIncrement64(&g_PortScanTripEvents);
+            }
+        }
+        KeReleaseSpinLock(&g_PortScanLock, irql);
+        return;
+    }
+    if (!slot->TripEmitted &&
+        (slot->Hosts >= g_PortScan.HostThreshold ||
+         slot->Ports >= g_PortScan.PortThreshold)) {
+        slot->TripEmitted = 1;
+        decision->Emit = TRUE;
+        InterlockedIncrement64(&g_PortScanTrips);
+        InterlockedIncrement64(&g_PortScanTripEvents);
+        if (mode == DREAMAV_WFP_PORT_SCAN_MODE_BRAKE) {
+            slot->BrakeUntil = now + cooldownTicks;
+            slot->LastBrakeEvent = now;
+            decision->Block = TRUE;
+            decision->Evict = (g_PortScan.Flags & DREAMAV_WFP_PORT_SCAN_FLAG_EVICT) != 0;
+            InterlockedIncrement64(&g_PortScanBrakes);
+            InterlockedIncrement64(&g_PortScanBlocked);
+        }
+    }
+    KeReleaseSpinLock(&g_PortScanLock, irql);
 }
 
 static VOID EgressGuardEvaluate(UINT64 pid, UINT8 family,
@@ -1937,6 +2205,169 @@ static NTSTATUS QuerySweepGuardToBuffer(_Out_writes_bytes_(capacity) VOID *buffe
     return STATUS_SUCCESS;
 }
 
+static VOID ClearPortScanGuard(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_PortScanLock, &irql);
+    PortScanGuardClearLocked();
+    PortScanGuardResetCounters();
+    KeReleaseSpinLock(&g_PortScanLock, irql);
+}
+
+static VOID PortScanRemovePid(UINT64 pid)
+{
+    KIRQL irql;
+    UINT32 i, j;
+    LARGE_INTEGER now;
+
+    if (pid == 0) return;
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_PortScanLock, &irql);
+    if (PortScanGuardIsActive()) {
+        for (i = 0; i < g_PortScan.AllowCount; ++i) {
+            if (g_PortScan.AllowProcessIds[i] == pid) {
+                for (j = i + 1; j < g_PortScan.AllowCount; ++j) {
+                    g_PortScan.AllowProcessIds[j - 1] = g_PortScan.AllowProcessIds[j];
+                }
+                g_PortScan.AllowCount -= 1;
+                g_PortScan.AllowProcessIds[g_PortScan.AllowCount] = 0;
+                break;
+            }
+        }
+        for (i = 0; i < DREAMAV_WFP_MAX_PORT_SCAN_PROCESSES; ++i) {
+            if (g_PortScanBuckets[i].Pid == pid) {
+                RtlZeroMemory(&g_PortScanBuckets[i], sizeof(g_PortScanBuckets[i]));
+                break;
+            }
+        }
+        g_PortScan.UpdatedAt = (UINT64)now.QuadPart;
+    }
+    KeReleaseSpinLock(&g_PortScanLock, irql);
+}
+
+static NTSTATUS CreatePortScanGuard(_In_ const DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG *request)
+{
+    KIRQL irql;
+    LARGE_INTEGER now;
+    UINT32 i, j;
+
+    if (request->Size != sizeof(*request) ||
+        (request->Flags & ~DREAMAV_WFP_PORT_SCAN_FLAG_EVICT) != 0 ||
+        request->Reserved != 0 || !ValidNameText(request->Name) ||
+        request->AllowCount > DREAMAV_WFP_MAX_PORT_SCAN_ALLOW_PIDS ||
+        request->Mode > DREAMAV_WFP_PORT_SCAN_MODE_BRAKE ||
+        !AllZero((const UCHAR *)(request->AllowProcessIds + request->AllowCount),
+                 (DREAMAV_WFP_MAX_PORT_SCAN_ALLOW_PIDS - request->AllowCount) *
+                 sizeof(UINT64))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < request->AllowCount; ++i) {
+        UINT64 pid = request->AllowProcessIds[i];
+        if (pid == 0 || pid > 0xffffffffULL) return STATUS_INVALID_PARAMETER;
+        for (j = 0; j < i; ++j) {
+            if (request->AllowProcessIds[j] == pid) return STATUS_INVALID_PARAMETER;
+        }
+    }
+    if (request->Mode == DREAMAV_WFP_PORT_SCAN_MODE_OFF) {
+        if (request->Flags != 0 || request->WindowSeconds != 0 ||
+            request->HostThreshold != 0 || request->PortThreshold != 0 ||
+            request->CooldownSeconds != 0 || request->AllowCount != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ClearPortScanGuard();
+        return STATUS_SUCCESS;
+    }
+    if (request->WindowSeconds < 1 ||
+        request->WindowSeconds > DREAMAV_WFP_PORT_SCAN_WINDOW_MAX ||
+        request->HostThreshold < 1 ||
+        request->HostThreshold > DREAMAV_WFP_MAX_PORT_SCAN_HOSTS ||
+        request->PortThreshold < 1 ||
+        request->PortThreshold > DREAMAV_WFP_MAX_PORT_SCAN_PORTS ||
+        request->CooldownSeconds > DREAMAV_WFP_PORT_SCAN_COOLDOWN_MAX ||
+        (request->Mode == DREAMAV_WFP_PORT_SCAN_MODE_BRAKE &&
+         request->CooldownSeconds < 1)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KeQuerySystemTime(&now);
+    KeAcquireSpinLock(&g_PortScanLock, &irql);
+    RtlZeroMemory(&g_PortScan, sizeof(g_PortScan));
+    g_PortScan.Mode = request->Mode;
+    g_PortScan.Flags = request->Flags;
+    g_PortScan.WindowSeconds = request->WindowSeconds;
+    g_PortScan.HostThreshold = request->HostThreshold;
+    g_PortScan.PortThreshold = request->PortThreshold;
+    g_PortScan.CooldownSeconds = request->CooldownSeconds;
+    g_PortScan.AllowCount = request->AllowCount;
+    g_PortScan.CreatedAt = (UINT64)now.QuadPart;
+    g_PortScan.UpdatedAt = (UINT64)now.QuadPart;
+    for (i = 0; i < request->AllowCount; ++i) {
+        g_PortScan.AllowProcessIds[i] = request->AllowProcessIds[i];
+    }
+    RtlCopyMemory(g_PortScan.Name, request->Name, sizeof(g_PortScan.Name));
+    RtlZeroMemory(g_PortScanBuckets, sizeof(g_PortScanBuckets));
+    PortScanGuardResetCounters();
+    InterlockedIncrement(&g_PortScanEpoch);
+    InterlockedExchange(&g_PortScanActive, 1);
+    KeReleaseSpinLock(&g_PortScanLock, irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QueryPortScanGuardToBuffer(_Out_writes_bytes_(capacity) VOID *buffer,
+                                           UINT32 capacity, ULONG_PTR *written)
+{
+    DREAMAV_WFP_PORT_SCAN_GUARD_STATUS *status = buffer;
+    KIRQL irql;
+    UINT32 i, tracked = 0, brakes = 0;
+    UINT64 tripEvents, nowTicks = 0;
+
+    *written = 0;
+    if (capacity < sizeof(*status)) return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(status, sizeof(*status));
+    status->Size = sizeof(*status);
+    status->Version = DREAMAV_WFP_ABI_VERSION;
+    KeAcquireSpinLock(&g_PortScanLock, &irql);
+    if (PortScanGuardIsActive()) {
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        nowTicks = (UINT64)now.QuadPart;
+        status->Mode = g_PortScan.Mode;
+        status->Flags = g_PortScan.Flags;
+        status->WindowSeconds = g_PortScan.WindowSeconds;
+        status->HostThreshold = g_PortScan.HostThreshold;
+        status->PortThreshold = g_PortScan.PortThreshold;
+        status->CooldownSeconds = g_PortScan.CooldownSeconds;
+        status->AllowCount = g_PortScan.AllowCount;
+        status->CreatedAt = g_PortScan.CreatedAt;
+        status->UpdatedAt = g_PortScan.UpdatedAt;
+        for (i = 0; i < g_PortScan.AllowCount; ++i) {
+            status->AllowProcessIds[i] = g_PortScan.AllowProcessIds[i];
+        }
+        RtlCopyMemory(status->Name, g_PortScan.Name, sizeof(status->Name));
+        for (i = 0; i < DREAMAV_WFP_MAX_PORT_SCAN_PROCESSES; ++i) {
+            if (g_PortScanBuckets[i].Pid != 0) tracked += 1;
+            if (g_PortScanBuckets[i].Pid != 0 &&
+                g_PortScanBuckets[i].BrakeUntil != 0 &&
+                nowTicks < g_PortScanBuckets[i].BrakeUntil) {
+                brakes += 1;
+            }
+        }
+    }
+    status->TrackedProcesses = tracked;
+    status->ActiveBrakes = brakes;
+    tripEvents = ReadNoFence64(&g_PortScanTripEvents);
+    status->TripEvents = tripEvents > 0xffffffffULL ? 0xffffffffu : (UINT32)tripEvents;
+    status->ObservedOutbound = ReadNoFence64(&g_PortScanObserved);
+    status->Trips = ReadNoFence64(&g_PortScanTrips);
+    status->Brakes = ReadNoFence64(&g_PortScanBrakes);
+    status->Blocked = ReadNoFence64(&g_PortScanBlocked);
+    status->Evicted = ReadNoFence64(&g_PortScanEvicted);
+    status->Failed = ReadNoFence64(&g_PortScanFailed);
+    status->Dropped = ReadNoFence64(&g_PortScanDropped);
+    KeReleaseSpinLock(&g_PortScanLock, irql);
+    *written = sizeof(*status);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS QueryLockdownToBuffer(_Out_writes_bytes_(capacity) VOID *buffer,
                                       UINT32 capacity, ULONG_PTR *written)
 {
@@ -2273,6 +2704,7 @@ static VOID LeaseProcessNotify(_In_ HANDLE ParentId, _In_ HANDLE ProcessId, _In_
     }
     LockdownRemovePid(pid);
     EgressRemovePid(pid);
+    PortScanRemovePid(pid);
     ExReleaseRundownProtection(&g_LeaseRundown);
 }
 
@@ -2350,7 +2782,7 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                                    remoteAddress);
                     EgressGuardEvaluate(pid, layer->Family, remoteAddress, nowPart, &decision);
                     if (decision.Evaluated) {
-                        if (decision.Evict) EvictFlowsForPid(pid, decision.Epoch);
+                        if (decision.Evict) EvictFlowsForPid(pid, decision.Epoch, FALSE);
                         if (decision.Emit) {
                             RecordEgressEvent(layer, values, meta, protocol->uint8,
                                               loopback, mapped, decision.Block, nowPart);
@@ -2360,6 +2792,32 @@ static VOID NTAPI Classify(const FWPS_INCOMING_VALUES0 *fixed,
                             out->actionType = FWP_ACTION_BLOCK;
                             out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
                             guardBlocked = TRUE;
+                        }
+                    }
+                    if (!guardBlocked && PortScanGuardIsActive()) {
+                        PORT_SCAN_DECISION scan;
+                        UINT32 hostFamily = 0;
+                        UINT8 hostAddress[16];
+                        if (CaptureSweepAddress(layer->Family, mapped,
+                                                &values[layer->RemoteAddress].value,
+                                                &hostFamily, hostAddress)) {
+                            UINT16 remotePort = values[layer->RemotePort].value.type == FWP_UINT16 ?
+                                                values[layer->RemotePort].value.uint16 : 0;
+                            PortScanGuardEvaluate(pid, hostFamily, hostAddress, remotePort,
+                                                  nowPart, &scan);
+                            if (scan.Evaluated) {
+                                if (scan.Evict) EvictFlowsForPid(pid, scan.Epoch, TRUE);
+                                if (scan.Emit) {
+                                    RecordPortScanEvent(layer, values, meta, protocol->uint8,
+                                                        loopback, mapped, scan.Block, nowPart);
+                                }
+                                if (scan.Block) {
+                                    InterlockedIncrement64(&g_Matched);
+                                    out->actionType = FWP_ACTION_BLOCK;
+                                    out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                                    guardBlocked = TRUE;
+                                }
+                            }
                         }
                     }
                 }
@@ -2960,6 +3418,32 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
             ClearSweepGuard();
             status = STATUS_SUCCESS;
         }
+    } else if (code == DREAMAV_WFP_GET_PORT_SCAN_GUARD) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryPortScanGuardToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
+    } else if (code == DREAMAV_WFP_SET_PORT_SCAN_GUARD) {
+        const DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG *create =
+            (const DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG *)request;
+        if (in != sizeof(*create) || create->Size != sizeof(*create)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_PORT_SCAN_GUARD_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = CreatePortScanGuard(create);
+            if (NT_SUCCESS(status)) {
+                status = QueryPortScanGuardToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+            }
+        }
+    } else if (code == DREAMAV_WFP_CLEAR_PORT_SCAN_GUARD) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request) || out != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            ClearPortScanGuard();
+            status = STATUS_SUCCESS;
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -2984,6 +3468,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         version->Flags = DREAMAV_WFP_CAP_POLICY | DREAMAV_WFP_CAP_EVENTS | DREAMAV_WFP_CAP_LEASES |
                          DREAMAV_WFP_CAP_FLOW_EVICT | DREAMAV_WFP_CAP_LOCKDOWN |
                          DREAMAV_WFP_CAP_EGRESS_GUARD | DREAMAV_WFP_CAP_SWEEP_GUARD |
+                         DREAMAV_WFP_CAP_PORT_SCAN_GUARD |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -3116,6 +3601,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     KeInitializeSpinLock(&g_LockdownLock);
     KeInitializeSpinLock(&g_EgressLock);
     KeInitializeSpinLock(&g_SweepLock);
+    KeInitializeSpinLock(&g_PortScanLock);
     RtlZeroMemory(&g_Lockdown, sizeof(g_Lockdown));
     InterlockedExchange(&g_LockdownActive, 0);
     RtlZeroMemory(&g_Egress, sizeof(g_Egress));
@@ -3128,6 +3614,11 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     InterlockedExchange(&g_SweepActive, 0);
     InterlockedExchange(&g_SweepEpoch, 0);
     SweepGuardResetCounters();
+    RtlZeroMemory(&g_PortScan, sizeof(g_PortScan));
+    RtlZeroMemory(g_PortScanBuckets, sizeof(g_PortScanBuckets));
+    InterlockedExchange(&g_PortScanActive, 0);
+    InterlockedExchange(&g_PortScanEpoch, 0);
+    PortScanGuardResetCounters();
     InitializeListHead(&g_FlowList);
     ExInitializeRundownProtection(&g_LeaseRundown);
     ExInitializeRundownProtection(&g_FlowRundown);

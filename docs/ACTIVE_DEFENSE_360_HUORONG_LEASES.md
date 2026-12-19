@@ -100,3 +100,13 @@ DreamAV 的原创落点不是复制上述任何驱动或规则，而是针对“
 - **优先级与 ABI**：**回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫/入站扫描守卫 → 静态规则 → 默认动作**；控制码 `0x812..0x814`，能力位 `CAP_SWEEP_GUARD (128)`，事件/规则标志 `SWEEP=32/0x200`，守卫 ID `0x4E490000`，配置 360B/状态 448B/来源 24B。
 - **全链路**：客户端/后端/CLI、Guard 事件（monitor：`wfp_inbound_sweep`/suspicious，进入 `scenario.inbound_sweep_chain`；brake/追断：`wfp_blocked`/high，复用 `network.wfp_inbound_blocked` 并标记 `inbound_sweep=true`）、合作方网关（`sweep_guard_status/sweep_guard_enable/sweep_guard_clear`，后二者 `driver.write`、clear 需 `confirm=true`，旧驱动 `unsupported_driver`）与 Mock 1.7.0 全部接入。
 - **边界**：不解析应用层负载、不追溯未被流跟踪的既有入站连接、不覆盖更高优先级的应急锁定/隔离租约；真实内核加载、刹车阻断/追断与卸载无 BSOD 仍需隔离 VM 管理员 + 测试签名包实测。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 8 节。
+
+## 10. DreamAVWfp 1.8.0 内核出站端口扫描守卫（2026-12-20 续）
+
+1.7.0 入站扫描守卫保护监听服务面、1.6.0 出口速度守卫关注连接速率与目标主机分散度；本轮继续沿自研“内核固定表裁决 + 可选刹车 + 流级追断”路线，新增**单进程出站端口扫描/横向探测守卫**：
+
+- **检测模型**：在 WFP ALE 出站热路径按 PID 统计窗口内去重远端主机数（最多 16）与去重远端端口数（最多 32），固定 64 个 PID 桶、最多 16 个允许 PID，热路径零分配；IPv4-mapped IPv6 折叠为 IPv4；PID 0..4、回环、未指定/组播/广播目标与允许 PID 豁免；进程退出自动清理白名单与桶；`HostThreshold` 或 `PortThreshold` 任一命中即触发。
+- **处置**：`monitor` 仅发 `EVENT_FLAG_PORT_SCAN` 事件（每 PID 每窗口最多一条），继续评估静态规则；`brake` 触发即阻断该 PID 后续出站连接 `cooldown_seconds`（刹车期每秒最多一条事件），可选 `PORT_SCAN_FLAG_EVICT` 用 `FwpsFlowAbort0` 追断该 PID 既有非回环出站 TCP 流；活跃刹车桶不被新 PID 挤出，满表新 PID 失败放行并 `Dropped++`；`clear`/重新配置原子清表并保留只读 GET，epoch 防止迟到追断污染新配置。
+- **优先级与 ABI**：**回环放行 → 应急锁定 → 隔离租约 → 出口速度守卫 → 出站端口扫描守卫 / 入站扫描守卫 → 静态规则 → 默认动作**；控制码 `0x815..0x817`，能力位 `CAP_PORT_SCAN_GUARD (256)`，事件/规则标志 `PORT_SCAN=64/0x400`，守卫 ID `0x4E4A0000`，配置 296B/状态 384B。
+- **全链路**：客户端/后端/CLI、Guard 事件（monitor：`wfp_outbound_scan`/suspicious，信号 `network.wfp_outbound_scan`，进入 `scenario.outbound_scan_chain`；brake/追断：`wfp_blocked`/high，信号 `network.wfp_outbound_port_scan_blocked`）、合作方网关（`port_scan_guard_status/port_scan_guard_enable/port_scan_guard_clear`，后二者 `driver.write`、clear 需 `confirm=true`，旧驱动 `unsupported_driver`，`catalog_version=6`）与 Mock 1.8.0 全部接入。
+- **边界**：不解析应用层负载、不追溯未被流跟踪的既有连接、不阻断 UDP/ICMP 既有会话、不覆盖出口速度守卫已阻断结果与更高优先级的应急锁定/隔离租约；真实内核加载、刹车阻断/追断与卸载无 BSOD 仍需隔离 VM 管理员 + 测试签名包实测。详见 `docs/WFP_DEEP_ACTIVE_DEFENSE.md` 第 9 节。

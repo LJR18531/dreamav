@@ -170,6 +170,25 @@ def register(parser: argparse.ArgumentParser) -> None:
                        help="Abort the braked source's established inbound TCP flows.")
     sweep.add_argument("--name", default="", help="Guard label (max 63 chars).")
     commands.add_parser("clear-sweep-guard", help="Disable and clear kernel inbound sweep guard.")
+    commands.add_parser("port-scan-guard-status", help="Show kernel outbound port-scan guard state.")
+    scan = commands.add_parser(
+        "port-scan-guard",
+        help="Configure kernel outbound port-scan/lateral-sweep guard (monitor or temporary brake).")
+    scan.add_argument("--mode", choices=("monitor", "brake", "off"), default="monitor")
+    scan.add_argument("--window", type=int, default=10, help="Window seconds (1..60).")
+    scan.add_argument("--hosts", type=int, default=8,
+                      help="Distinct remote host threshold per PID per window (1..16).")
+    scan.add_argument("--ports", type=int, default=16,
+                      help="Distinct remote port threshold per PID per window (1..32).")
+    scan.add_argument("--cooldown", type=int, default=60,
+                      help="Brake cooldown seconds (brake mode 1..3600, monitor 0..3600).")
+    scan.add_argument("--pid", type=int, action="append", default=[],
+                      help="Allowlisted process PID (repeat up to 16 times).")
+    scan.add_argument("--evict", action="store_true",
+                      help="Abort the braked PID's established outbound TCP flows.")
+    scan.add_argument("--name", default="", help="Guard label (max 63 chars).")
+    commands.add_parser("clear-port-scan-guard",
+                        help="Disable and clear kernel outbound port-scan guard.")
     release = commands.add_parser("release-lease", help="Release a kernel-managed containment lease.")
     release.add_argument("--id", type=int, required=True)
     renew = commands.add_parser("renew-lease", help="Renew a kernel-managed containment lease.")
@@ -248,6 +267,22 @@ def run(args: argparse.Namespace) -> int:
             return 0 if result.get("ok") else 1
         if command == "clear-sweep-guard":
             result = wfp_backend.release_sweep_guard()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "port-scan-guard-status":
+            result = wfp_backend.port_scan_guard_status()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "port-scan-guard":
+            result = wfp_backend.enable_port_scan_guard(
+                mode=args.mode, window_seconds=args.window,
+                host_threshold=args.hosts, port_threshold=args.ports,
+                cooldown_seconds=args.cooldown, allow_process_ids=args.pid,
+                evict=args.evict, name=args.name)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        if command == "clear-port-scan-guard":
+            result = wfp_backend.release_port_scan_guard()
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
         if command == "release-lease":
