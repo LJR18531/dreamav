@@ -12,6 +12,7 @@ import hashlib
 import math
 from typing import Any
 
+from ..api_guard import API_OPERATIONS
 from ..ipc import protocol as p
 from .engine import compile_path_match, validate_rule_for_loader
 
@@ -285,6 +286,53 @@ def _build_velocity_guard(params: dict[str, Any]) -> dict[str, Any]:
     return {"events": events, "condition": condition, "velocity": velocity}
 
 
+def _api_call_guard(params: dict[str, Any]) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = [
+        {"field": "event", "op": "equals", "value": "api_call"},
+    ]
+    operations = params.get("operations")
+    if operations is not None:
+        if isinstance(operations, str):
+            operations = [operations]
+        if not isinstance(operations, list) or not 1 <= len(operations) <= 32:
+            raise _invalid("operations must be a string or non-empty list of <= 32 names")
+        clean_ops: list[str] = []
+        for item in operations:
+            if not isinstance(item, str) or item not in API_OPERATIONS:
+                raise _invalid(f"unsupported API operation {item!r}")
+            if item not in clean_ops:
+                clean_ops.append(item)
+        parts.append({"field": "api.operation", "op": "in", "value": clean_ops})
+    apis = params.get("apis")
+    if apis is not None:
+        if isinstance(apis, str):
+            apis = [apis]
+        if not isinstance(apis, list) or not 1 <= len(apis) <= 128:
+            raise _invalid("apis must be a string or non-empty list of <= 128 patterns")
+        patterns: list[str] = []
+        for item in apis:
+            if not isinstance(item, str) or not 1 <= len(item) <= 128 \
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+                raise _invalid("apis entries must be strings of 1..128 chars")
+            if any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                              "0123456789._-*?" for ch in item):
+                raise _invalid("apis entries contain unsupported wildcard characters")
+            if item not in patterns:
+                patterns.append(item)
+        parts.append({"any": [{"field": "api.name", "op": "glob", "value": pattern}
+                              for pattern in patterns]})
+    remote_only = params.get("remote_only", True)
+    if not isinstance(remote_only, bool):
+        raise _invalid("remote_only must be a boolean")
+    if remote_only:
+        parts.append({"field": "object.remote", "op": "equals", "value": True})
+    trusted = _pattern_list(params.get("trusted"), "trusted", required=False) \
+        if params.get("trusted") is not None else []
+    parts.extend(_guard_actor("subject.image", trusted))
+    condition: dict[str, Any] = parts[0] if len(parts) == 1 else {"all": parts}
+    return {"events": ["api_call"], "condition": condition}
+
+
 def _template(template_id: str, name: str, category: str, summary: str,
               parameters: dict[str, dict[str, Any]], builder: Any, *,
               default_severity: str = "high", default_enforcement: str = "alert",
@@ -432,6 +480,25 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
         _build_velocity_guard,
         default_severity="high", default_enforcement="alert",
         mitre=[],
+    ),
+    _template(
+        "api_call_guard", "API 调用守卫", "api",
+        "按 API 名称/操作族/跨进程属性与信任进程条件匹配 API 调用事件，可审计、告警、同步阻断或终止调用方。",
+        {
+            "apis": {"type": "string_list", "required": False,
+                     "description": "API 名称通配列表（如 NtWriteVirtualMemory、VirtualAllocEx、NtCreateThreadEx），支持 * ?；省略表示任意 API。"},
+            "operations": {"type": "choice_list", "choices": list(API_OPERATIONS),
+                           "required": False,
+                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token 等。"},
+            "remote_only": {"type": "bool", "required": False, "default": True,
+                            "description": "是否仅匹配跨进程调用（默认 true；同进程自身调用不触发）。"},
+            "trusted": {"type": "path_list", "required": False,
+                        "description": "允许调用这些 API 的信任进程镜像通配列表（subject.image）。"},
+        },
+        _api_call_guard,
+        default_severity="high", default_enforcement="alert",
+        events=["api_call"], mitre=["T1055", "T1134"],
+        description="与 api_guard.evaluate 配合：调用前同步钩子传 synchronous=true 可接收 block=true 并拒绝 API；调用后遥测在 protect 模式下可告警或终止调用方。",
     ),
 ]}
 

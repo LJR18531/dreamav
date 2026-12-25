@@ -157,3 +157,11 @@
 - `dreamav/partner/` 不再内置 33 条事件规则或 `builtin_policy.json` 策略层；合作方必须自行用 `dreamav.rule.v1` 编写全部规则。`builtin.` 仍是保留命名空间，`rules.builtins` 仅兼容返回空集。
 - `drivers.catalog` v7：`kernel/filter/wfp/arp/guard/wesp` 六项（五个 DreamAV 自研驱动 + WESP 平台）；`build.ps1` 不再随发布包复制 `driver/` 源码，仅可选携带编译后的驱动包与 `driver/LICENSE`。
 - 详细接入见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`。
+
+## 11. 2026-12-25 续：API 级主动防御
+
+- 新增 `dreamav/api_guard.py`（schema `dreamav.api_call.v1`）：把 ETW-TI 原始事件、`threat_intel.evaluate` 命中与合作方 API 钩子上报统一归一化为 `event="api_call"` 上下文；`ApiBehaviorGuard` 用有界状态机检测 `remote_injection`、`thread_hijack`、`process_hollowing`、`credential_access`、`exec_memory` 五类行为链，支持 `monitor/protect`、冷却去重、调用方白名单、凭据目标与跨进程同步阻断建议；`event_for` 输出合法 `dreamav.event.v1` 审计事件。
+- 新增 `dreamav/guard/api_defense.py` 并由 `dreamav.guard` 导出 `ApiDefenseManager`：提供 `ingest_event` / `handle_api_call` / `configure` / `status` / `reset` 与 ETW-TI `ThreatIntelWatcher` 托管（旧系统或无 sidecar 时 fail-closed 返回 False）。当前为独立模块，未自动挂入主 Guard UI/Web 事件流。
+- 合作加载器新增 `api_guard.status/set_policy/evaluate` 网关与 `api_call_guard` 规则模板；零内置规则，规则由合作方以 `dreamav.rule.v1`（`events=["api_call"]`）编写。`protect` 模式切需 `confirm=true`；同步事件可返回 `decision.block=true` 交由调用前钩子拒绝；异步遥测只告警/按规则终止调用方，不能回滚已完成调用。终止调用方前统一拒绝系统 PID、加载器自身/锚点 PID 与已声明受保护进程。
+- 审查修复：`response.request` 终止已声明保护进程/加载器锚点 PID 的自保护旁路；ETW-TI `CallerType` 被任意非空值误判为内核调用方导致漏报；`threat_intel.evaluate` 丢失 `desired_access`；`ThreatIntelWatcher.start()` 重复启动泄漏 sidecar；告警冷却加入进程创建时间避免 PID 复用抑制。
+- 验证边界：仅 API 事件归一化 + 行为链判定 + 合作加载器同步/事后网关；未附原生 API Hook DLL 或内核拦截驱动。ETW-TI 事件 ID 以 Windows 11 26100 清单为准。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`，测试 `tests/test_api_guard.py`。

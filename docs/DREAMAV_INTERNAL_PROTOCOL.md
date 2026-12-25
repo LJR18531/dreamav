@@ -779,3 +779,13 @@ while True:
 - [ ] 处置请求处理 `approval_required`/`denied`；不重试 `ERR_FORBIDDEN`/`ERR_UNAUTHENTICATED`；对 `ERR_RATE_LIMITED`/`ERR_BUSY`/`ERR_TIMEOUT` 按 `retry_after_ms` 或指数退避重试。
 - [ ] 日志脱敏；连接仅限本地命名管道；v1.0 与 v1.1 测试向量逐项通过。
 - [ ] 已用 `tests/test_ipc_protocol.py` 等参考测试验证编解码、握手向量、会话防重放、严格解析、事件/规则校验与篡改拒绝。
+
+## 11. 合作加载器 API 级主动防御网关（2026-12-25 新增）
+
+- `api_guard.status`（权限 `protection.read`）：返回 `enabled`、`mode`（`monitor|protect`）、`schema="dreamav.api_call.v1"`、`event="api_call"`、`builtin_rules=false`、`operations`、`supported_api_count`、`stats` 与 `recent`（最近 64 条有界记录）。加载器不内置 API 规则。
+- `api_guard.set_policy`（权限 `protection.write`）：参数 `mode`/`enabled` 至少一项；切到 `protect` 必须 `confirm=true`，否则 `ERR_APPROVAL_REQUIRED`。返回最新 status。
+- `api_guard.evaluate`（权限 `events.publish`）：参数 `{"event": <API 事件>, "synchronous"?: bool}`。输入事件由 `normalize_api_call` 归一化为 `event="api_call"` 上下文，并评估所有已启用合作方的 `event="api_call"` 规则；非法 API 事件返回 `ERR_INVALID_PARAMS`。返回 `enabled/mode/synchronous/event/matched/rules/alerts_queued/matched_rule_sets/decision`。
+- 决策 `decision={action,block,terminate,enforcement,matched_rules,action_result,reason}`：`action ∈ allow|record|alert|block|terminate`；多合作方命中按 `record < alert < block < terminate` 取最强有效动作；`matched_rules` 只含调用方自己的规则 ID，告警只入队给规则所属合作方。
+- 主动执行约束：仅 `mode="protect"` 且规则所属合作方具备 `response.request` 时保留 `block/terminate`；`block` 只在 `synchronous=true` 时返回 `decision.block=true` 由调用前 API 钩子拒绝，异步事件返回 `reason="post_call_event_cannot_block"`；`terminate` 终止调用方 `subject.pid`（携带 `subject.create_time` 校验），拒绝 PID≤4、加载器自身/锚点 PID 与已声明受保护进程。
+- 规则字段：`RULE_FIELD_PATHS` 已新增 `subject.create_time`、`object.target_pid/target_image/target_create_time/desired_access/remote/protection/size/address/synchronous/blocked`、`api.name/operation/family/remote/protection/protection_executable/protection_writable/size/address`。模板 `api_call_guard` 参数：`apis`、`operations`、`remote_only`（默认 true）、`trusted`。
+- 加载器版本 `1.4.0`；`system.capabilities.methods` 包含上述三方法，features 含 `api_guard/api_guard_rules/api_guard_synchronous_block/api_guard_terminate`。完整事件字段、检测器与策略见 `docs/API_ACTIVE_DEFENSE_20261225.md`。

@@ -1084,3 +1084,12 @@ client.bye()
 ```powershell
 .venv\Scripts\python.exe -m pytest tests\test_ipc_protocol.py tests\test_partner_loader.py tests\test_partner_features.py tests\test_r0_client.py tests\test_partner_drivers.py -q
 ```
+
+---
+
+## 10. API 级主动防御网关（2026-12-25）
+
+- 加载器新增 `api_guard.status`（`protection.read`）、`api_guard.set_policy`（`protection.write`）、`api_guard.evaluate`（`events.publish`）三个方法；**加载器不内置任何 API 规则**，判定规则全部由合作方以 `dreamav.rule.v1` 编写（`events=["api_call"]`，可用 `rules.templates` 的 `api_call_guard` 模板生成）。
+- `api_guard.evaluate` 接收 ETW-TI 原始事件、`threat_intel` 命中字典或通用 API 钩子上报（`{"api","pid","target_pid","image","target_image","desired_access","protection","size","address","synchronous",...}`）；`synchronous=true` 表示调用前钩子，`decision.block=true` 时钩子必须在调用原 API 前拒绝；异步事件只告警/按规则终止调用方，不能回滚调用。
+- `mode` 默认 `monitor`，切到 `protect` 必须 `confirm=true`；只有 `protect` 下且规则所属合作方具备 `response.request` 时才执行 `block/terminate`。`terminate` 终止调用方 PID（非目标进程），拒绝 PID≤4、加载器自身/锚点 PID 与任何已声明受保护进程。
+- 规则字段与模板参数详见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 5 节；协议级摘要见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 11 节。测试：`tests/test_api_guard.py`。

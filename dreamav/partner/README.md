@@ -35,3 +35,12 @@ Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.ava
 规则引擎；`events.poll` 也会同步排空并返回 `guard_poll` 状态。`serve --load-driver` /
 `load-driver` 默认安装 `kernel,filter,wfp,arp` 四个组件（ARP 通过
 `driver/install-arp.ps1` 的 `netcfg` 流程），`DreamAVGuard` 仍按 WFP 构建脚本单独安装。
+
+## API 级主动防御（零内置规则）
+
+加载器提供 `api_guard.status`、`api_guard.set_policy`、`api_guard.evaluate` 网关：
+合作方用 `dreamav.rule.v1` 编写 `events=["api_call"]` 规则（可使用 `api_call_guard`
+模板），同步 API 钩子上报 `synchronous=true` 时可在调用前获得 `decision.block=true`，
+异步 ETW-TI 事件只告警或按规则在 `protect` 模式终止调用方。`protect` 模式需显式
+`confirm=true`；终止调用方前拒绝系统/加载器/已声明保护进程。加载器本身不内置任何
+API 检测规则。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`。

@@ -136,6 +136,7 @@ def evaluate(event: dict[str, Any]) -> dict[str, Any] | None:
         "protection": protection,
         "address": address,
         "size": size,
+        "desired_access": _field(fields, "DesiredAccess", "GrantedAccess", "AccessMask"),
     }
 
 
@@ -164,6 +165,9 @@ class ThreatIntelWatcher:
         self.error = ""
         self.backend = "etw-ti"
         self._lock = threading.Lock()
+        # Serialize start/stop so a repeated start() can never leak a second
+        # self-PPL sidecar or race with stop().
+        self._lifecycle_lock = threading.RLock()
 
     def _note_error(self, message: str) -> None:
         text = str(message or "").strip()
@@ -191,50 +195,56 @@ class ThreatIntelWatcher:
             self._note_error(f"告警回调失败: {type(exc).__name__}: {exc}")
 
     def start(self) -> bool:
-        if self._sidecar_factory is None:
-            try:
-                if not etw_sidecar.available():
-                    self._note_error("ETW sidecar 不存在，无法启用 ETW-TI")
+        with self._lifecycle_lock:
+            if self.alive():
+                return True
+            if self._sidecar_factory is None:
+                try:
+                    if not etw_sidecar.available():
+                        self._note_error("ETW sidecar 不存在，无法启用 ETW-TI")
+                        return False
+                except Exception as exc:  # noqa: BLE001
+                    self._note_error(f"{type(exc).__name__}: {exc}")
                     return False
+                factory = etw_sidecar.LiveSidecar
+                executable = self._executable or etw_sidecar.sidecar_path()
+            else:
+                factory = self._sidecar_factory
+                executable = self._executable
+            sidecar: Any | None = None
+            try:
+                sidecar = factory(
+                    self._on_event,
+                    on_error=self._note_error,
+                    executable=executable,
+                    keywords=etw_sidecar.ETW_TI_REMOTE_KEYWORDS,
+                    startup_timeout=self._startup_timeout,
+                    provider=etw_sidecar.PROVIDER_ETW_TI,
+                    self_ppl=True,
+                    enable_vm_logging=True,
+                )
+                if sidecar.start():
+                    self._sidecar = sidecar
+                    return True
+                status = sidecar.status() if hasattr(sidecar, "status") else {}
+                self._note_error(str(status.get("error") or "ETW-TI sidecar 启动失败"))
             except Exception as exc:  # noqa: BLE001
                 self._note_error(f"{type(exc).__name__}: {exc}")
-                return False
-            factory = etw_sidecar.LiveSidecar
-            executable = self._executable or etw_sidecar.sidecar_path()
-        else:
-            factory = self._sidecar_factory
-            executable = self._executable
-        try:
-            sidecar = factory(
-                self._on_event,
-                on_error=self._note_error,
-                executable=executable,
-                keywords=etw_sidecar.ETW_TI_REMOTE_KEYWORDS,
-                startup_timeout=self._startup_timeout,
-                provider=etw_sidecar.PROVIDER_ETW_TI,
-                self_ppl=True,
-                enable_vm_logging=True,
-            )
-            if sidecar.start():
-                self._sidecar = sidecar
-                return True
-            status = sidecar.status() if hasattr(sidecar, "status") else {}
-            self._note_error(str(status.get("error") or "ETW-TI sidecar 启动失败"))
-            try:
-                sidecar.stop(timeout=2.0)
-            except Exception:  # noqa: BLE001
-                pass
-        except Exception as exc:  # noqa: BLE001
-            self._note_error(f"{type(exc).__name__}: {exc}")
-        return False
+            if sidecar is not None:
+                try:
+                    sidecar.stop(timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
 
     def alive(self) -> bool:
         sidecar = self._sidecar
         return sidecar is not None and bool(sidecar.alive())
 
     def stop(self, timeout: float = 3.0) -> None:
-        sidecar = self._sidecar
-        self._sidecar = None
+        with self._lifecycle_lock:
+            sidecar = self._sidecar
+            self._sidecar = None
         if sidecar is not None:
             try:
                 sidecar.stop(timeout=timeout)

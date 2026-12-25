@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..api_guard import ApiEventError, normalize_api_call
 from ..ipc import protocol as p
+from .api_guard import PartnerApiGuard
 from .backend import (BackendError, MockBackend, normalize_arp_event,
                       normalize_boot_guard_event)
 from .config import Peer, PeerRegistry
@@ -30,7 +32,7 @@ from .rules import RuleStore, RuleStoreError
 from .templates import TEMPLATE_SCHEMA, instantiate_template, list_templates
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.3.0"
+LOADER_VERSION = "1.4.0"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -106,6 +108,7 @@ class LoaderService:
         self._applied_registry: set[tuple[str, bool]] = set()
         self._published_ids: deque[str] = deque(maxlen=2048)
         self._published_set: set[str] = set()
+        self._api_guard = PartnerApiGuard()
         self._last_poll: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
         self._last_guard_poll: dict[str, Any] = {
             "ok": None, "processed": 0, "error": "", "boot_guard": {}, "arp": {},
@@ -282,6 +285,22 @@ class LoaderService:
         }
         return p.validate_event(event)
 
+    def _terminate_refusal_reason(self, pid: int) -> str:
+        """Return why an active response must not terminate ``pid`` (empty = allowed)."""
+        if pid <= 4 or pid in (os.getpid(), self._loader_self_pid):
+            return "refusing to terminate protected/system pid"
+        for entry in self.protection.snapshot():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                protected_pid = int(entry.get("process_id", 0))
+            except (TypeError, ValueError):
+                continue
+            if protected_pid == pid:
+                owner = entry.get("owner_kind") or entry.get("owner") or ""
+                return f"refusing to terminate a declared protected process ({owner})"
+        return ""
+
     def _decide_action_locked(self, context: dict[str, Any], enforcement: str,
                               response_cache: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if enforcement not in ("block", "terminate"):
@@ -293,10 +312,44 @@ class LoaderService:
         if current_action == "blocked":
             result = ("blocked", {"ok": True, "blocked": True,
                                   "enforced_by": "kernel_driver"})
+        elif context.get("event") == "api_call":
+            obj = context.get("object") or {}
+            subject = context.get("subject") or {}
+            synchronous = bool(obj.get("synchronous"))
+            if self._api_guard.mode != "protect":
+                result = ("alerted", {"ok": False, "reason": "api_guard_monitor_mode",
+                                      "requested_enforcement": enforcement})
+            elif enforcement == "block":
+                if synchronous:
+                    result = ("block_requested", {
+                        "ok": True, "block": True, "enforced_by": "api_guard_caller",
+                        "note": "synchronous API hook must fail the call when block=true"})
+                else:
+                    result = ("alerted", {
+                        "ok": False, "block": False,
+                        "reason": "post_call_event_cannot_block",
+                        "note": "API guard post-call telemetry cannot undo a completed call"})
+            else:  # terminate the API caller (never the victim target)
+                pid = int(subject.get("pid") or 0)
+                refusal = self._terminate_refusal_reason(pid)
+                if refusal:
+                    result = ("action_failed", {"ok": False, "terminated": False,
+                                                "process_id": pid, "error": refusal})
+                else:
+                    create_time = int(subject.get("create_time") or 0)
+                    try:
+                        output = self.backend.terminate_process(pid, create_time=create_time)
+                    except BackendError as exc:
+                        output = {"ok": False, "terminated": False, "error": str(exc)}
+                    action_result = dict(output) if isinstance(output, dict) else {}
+                    action_result.setdefault("process_id", pid)
+                    action = "terminated" if action_result.get("terminated") else "action_failed"
+                    result = (action, action_result)
         elif context.get("category") == "process" \
                 and context.get("event") == "process_create":
             pid = int((context.get("subject") or {}).get("pid") or 0)
-            if pid > 4 and pid != os.getpid():
+            refusal = self._terminate_refusal_reason(pid)
+            if not refusal:
                 create_time = int((context.get("subject") or {}).get("create_time") or 0)
                 try:
                     output = self.backend.terminate_process(pid, create_time=create_time)
@@ -305,7 +358,8 @@ class LoaderService:
                 action_result = dict(output)
                 action = "terminated" if output.get("terminated") else "action_failed"
             else:
-                action_result = {"ok": False, "error": "invalid target pid"}
+                action_result = {"ok": False, "terminated": False,
+                                 "process_id": pid, "error": refusal}
                 action = "action_failed"
             result = (action, action_result)
         elif context.get("category") == "registry":
@@ -710,16 +764,14 @@ class LoaderService:
 
     def driver_kernel_terminate(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         pid = int(params.get("process_id", 0))
-        if pid in (4, os.getpid(), self._loader_self_pid):
-            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
-                                  "refusing to terminate protected/system pid")
-        for entry in self.protection.snapshot():
-            if int(entry.get("process_id", 0)) == pid:
-                raise p.ProtocolError(
-                    p.ERR_FORBIDDEN,
-                    "refusing to terminate a declared protected process",
-                    details={"reason": "protected_process", "process_id": pid,
-                             "owner_kind": entry.get("owner_kind") or entry.get("owner")})
+        refusal = self._terminate_refusal_reason(pid)
+        if refusal:
+            code = (p.ERR_FORBIDDEN if "declared protected process" in refusal
+                    else p.ERR_INVALID_PARAMS)
+            raise p.ProtocolError(
+                code, refusal,
+                details={"reason": "protected_process" if code == p.ERR_FORBIDDEN
+                         else "protected_system_pid", "process_id": pid})
         try:
             if action == "terminate_process":
                 result = self.backend.kernel_terminate_process(
@@ -769,6 +821,222 @@ class LoaderService:
                 pass
             return {"ok": True, "applied": False, "cleared": True, "rule_count": 0,
                     "driver": result}
+
+    # ------------------------------------------------------- API-level guard
+    def _handle_api_guard_locked(self, peer: Peer, method: str,
+                                 params: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """API 调用级主动防御网关。
+
+        加载器本身内置零规则：``api_guard.evaluate`` 只做事件归一化、合作方
+        ``event='api_call'`` 规则匹配与可选主动响应。``block`` 仅在调用方声明
+        ``synchronous=true``（调用前钩子）时返回 ``block=true``，由钩子拒绝本次
+        API 调用；ETW-TI 等调用后遥测不能回滚已完成的调用，只告警或按规则
+        在 ``protect`` 模式下终止调用方进程。
+        """
+        if method == "api_guard.status":
+            self._require_permission(peer, "protection.read")
+            return self._api_guard.status(), "ok"
+        if method == "api_guard.set_policy":
+            self._require_permission(peer, "protection.write")
+            status = self._api_guard.set_policy(
+                mode=params.get("mode"), enabled=params.get("enabled"),
+                confirm=params.get("confirm"))
+            self._audit(peer.peer_id, "api_guard.set_policy", "ok",
+                        mode=status.get("mode"), enabled=status.get("enabled"))
+            return status, "ok"
+        if method != "api_guard.evaluate":
+            raise p.ProtocolError(p.ERR_METHOD_NOT_FOUND, f"unknown method: {method}")
+        self._require_permission(peer, "events.publish")
+        raw = params.get("event")
+        if not isinstance(raw, dict):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, "event must be an object")
+        try:
+            context = normalize_api_call(raw)
+        except ApiEventError as exc:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, f"invalid API event: {exc}") from exc
+        if "synchronous" in params:
+            if not isinstance(params["synchronous"], bool):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "synchronous must be a boolean")
+            context["object"]["synchronous"] = params["synchronous"]
+        synchronous = bool(context["object"].get("synchronous"))
+        if not self._api_guard.enabled:
+            self._api_guard.note_disabled()
+            return {
+                "enabled": False,
+                "mode": self._api_guard.mode,
+                "synchronous": synchronous,
+                "event": context,
+                "matched": False,
+                "rules": [],
+                "decision": {
+                    "action": "allow", "block": False, "terminate": False,
+                    "enforcement": "none", "matched_rules": [],
+                    "action_result": {}, "reason": "api_guard_disabled",
+                },
+            }, "ok"
+
+        now = time.monotonic()
+        gateway_mode = self._api_guard.mode
+        peer_results: list[dict[str, Any]] = []
+        effective_rows: list[dict[str, Any]] = []
+        caller_details: dict[str, Any] | None = None
+        alerts_queued = 0
+        block_requested = False
+        terminate_cache: dict[int, dict[str, Any]] = {}
+        rule_matches = 0
+        for candidate in [row for row in self.registry.all() if row.enabled]:
+            try:
+                rules = self.rules.enabled_rules_by_event(candidate.peer_id).get(
+                    context["event"], ())
+            except RuleStoreError:
+                rules = ()
+            if not rules:
+                continue
+            matches = [rule for rule in rules
+                       if evaluate_rule(rule, context, velocity=self._velocity,
+                                        scope=candidate.peer_id, now=now)]
+            if not matches:
+                continue
+            rule_matches += 1
+            configured = strongest_enforcement(matches) or "record"
+            effective = configured
+            if effective in ("block", "terminate") and not candidate.has("response.request"):
+                effective = "alert"
+            effective = self._effective_api_enforcement(effective, gateway_mode)
+            action, action_result = self._api_enforcement_result(
+                context, effective, configured, synchronous, gateway_mode,
+                terminate_cache)
+            if action == "block_requested":
+                block_requested = True
+            alert_event = self._make_alert_event(
+                candidate, context, matches, effective, action, action_result)
+            self._queue_event_locked(candidate.peer_id, alert_event)
+            alerts_queued += 1
+            rule_ids = [str(rule.get("id") or "") for rule in matches]
+            self._audit(candidate.peer_id, "event.matched", "ok",
+                        rule_ids=rule_ids, action=action, enforcement=effective,
+                        event=context["event"])
+            row = {
+                "peer_id": candidate.peer_id,
+                "rule_ids": rule_ids,
+                "enforcement": effective,
+                "configured_enforcement": configured,
+                "action": action,
+                "action_result": action_result,
+            }
+            effective_rows.append(row)
+            if candidate.peer_id == peer.peer_id:
+                caller_details = row
+        caller_ids = list((caller_details or {}).get("rule_ids") or [])
+        # Strongest effective enforcement across all partner rules drives the
+        # caller-facing decision, but other peers' rule ids are never exposed.
+        strength = {"record": 1, "alert": 2, "block": 3, "terminate": 4}
+        strongest = max((row["enforcement"] for row in effective_rows),
+                        key=lambda value: strength.get(value, 0), default=None)
+        decision_action = "allow"
+        decision_block = False
+        decision_result: dict[str, Any] = {}
+        decision_reason = ""
+        terminate_used = False
+        if strongest == "terminate":
+            decision_action = "terminate"
+            terminate_used = True
+            for row in effective_rows:
+                if row["enforcement"] == "terminate":
+                    decision_result = dict(row["action_result"])
+                    if row["action"] == "terminated":
+                        break
+        elif strongest == "block":
+            if block_requested:
+                decision_action = "block"
+                decision_block = True
+                decision_result = {"ok": True, "block": True,
+                                   "enforced_by": "api_guard_caller"}
+            else:
+                decision_action = "alert"
+                decision_reason = "post_call_event_cannot_block"
+                decision_result = {"ok": False, "block": False,
+                                   "reason": decision_reason}
+        elif strongest == "alert":
+            decision_action = "alert"
+            if any(row.get("configured_enforcement") in ("block", "terminate")
+                   for row in effective_rows):
+                decision_reason = "monitor_mode_or_permission_downgraded"
+        elif strongest == "record":
+            decision_action = "record"
+        self._api_guard.record(
+            peer_id=peer.peer_id, event=context, decision_action=decision_action,
+            matched=bool(effective_rows), block=decision_block,
+            synchronous=synchronous, action_result=decision_result,
+            rule_ids=caller_ids)
+        decision = {
+            "action": decision_action,
+            "block": decision_block,
+            "terminate": terminate_used,
+            "enforcement": strongest or "none",
+            "matched_rules": caller_ids,
+            "action_result": decision_result,
+            "reason": decision_reason,
+        }
+        return {
+            "enabled": True,
+            "mode": gateway_mode,
+            "synchronous": synchronous,
+            "event": context,
+            "matched": bool(effective_rows),
+            "rules": [row for row in effective_rows if row["peer_id"] == peer.peer_id],
+            "alerts_queued": alerts_queued,
+            "matched_rule_sets": rule_matches,
+            "decision": decision,
+        }, "ok"
+
+    @staticmethod
+    def _effective_api_enforcement(configured: str, gateway_mode: str) -> str:
+        if configured in ("block", "terminate") and gateway_mode != "protect":
+            return "alert"
+        return configured
+
+    def _api_enforcement_result(self, context: dict[str, Any], effective: str,
+                                configured: str, synchronous: bool, gateway_mode: str,
+                                terminate_cache: dict[int, dict[str, Any]]
+                                ) -> tuple[str, dict[str, Any]]:
+        if effective == "block":
+            if synchronous:
+                return "block_requested", {
+                    "ok": True, "block": True, "enforced_by": "api_guard_caller",
+                    "note": "synchronous API hook must fail the call when block=true"}
+            return "alerted", {
+                "ok": False, "block": False, "reason": "post_call_event_cannot_block",
+                "note": "API guard post-call telemetry cannot undo a completed call"}
+        if effective == "terminate":
+            subject = context.get("subject") or {}
+            pid = int(subject.get("pid") or 0)
+            cached = terminate_cache.get(pid)
+            if cached is None:
+                create_time = int(subject.get("create_time") or 0)
+                refusal = self._terminate_refusal_reason(pid)
+                if refusal:
+                    cached = {"ok": False, "terminated": False,
+                              "process_id": pid, "error": refusal}
+                else:
+                    try:
+                        output = self.backend.terminate_process(
+                            pid, create_time=create_time)
+                    except BackendError as exc:
+                        output = {"ok": False, "terminated": False, "error": str(exc)}
+                    cached = dict(output) if isinstance(output, dict) else {}
+                    cached.setdefault("process_id", pid)
+                terminate_cache[pid] = cached
+            action = "terminated" if cached.get("terminated") else "action_failed"
+            return action, dict(cached)
+        if effective == "record":
+            return "recorded", {}
+        result: dict[str, Any] = {}
+        if configured in ("block", "terminate") and gateway_mode != "protect":
+            result = {"ok": False, "reason": "api_guard_monitor_mode",
+                      "requested_enforcement": configured}
+        return "alerted", result
 
     # --------------------------------------------------------------- request API
     def handle_request(self, peer: Peer, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -866,6 +1134,7 @@ class LoaderService:
                     "protection.protect_process", "protection.unprotect_process",
                     "protection.ppl_status", "protection.set_ppl",
                     "protection.clear_ppl",
+                    "api_guard.status", "api_guard.set_policy", "api_guard.evaluate",
                     "drivers.catalog", "drivers.status", "drivers.invoke",
                     "file_protect.status", "file_protect.add_path",
                     "file_protect.remove_path", "file_protect.grant",
@@ -936,6 +1205,10 @@ class LoaderService:
                     "arp_guard": True,
                     "guard_event_rules": True,
                     "guard_event_background_poll": True,
+                    "api_guard": True,
+                    "api_guard_rules": True,
+                    "api_guard_synchronous_block": True,
+                    "api_guard_terminate": True,
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),
@@ -1188,6 +1461,9 @@ class LoaderService:
             return self.protection.clear_ppl(
                 peer.peer_id, params.get("process_id")), "ok"
 
+        if method in ("api_guard.status", "api_guard.set_policy", "api_guard.evaluate"):
+            return self._handle_api_guard_locked(peer, method, params)
+
         if method == "drivers.catalog":
             self._require_permission(peer, "driver.read")
             return self.drivers.catalog(), "ok"
@@ -1377,8 +1653,14 @@ class LoaderService:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS,
                                   "supported response action: terminate_process")
         pid = _parse_int(params.get("process_id"), "process_id", minimum=1)
-        if pid in (4, os.getpid()):
-            raise p.ProtocolError(p.ERR_INVALID_PARAMS, "refusing to terminate protected/system pid")
+        refusal = self._terminate_refusal_reason(pid)
+        if refusal:
+            code = (p.ERR_FORBIDDEN if "declared protected process" in refusal
+                    else p.ERR_INVALID_PARAMS)
+            raise p.ProtocolError(
+                code, refusal,
+                details={"reason": "protected_process" if code == p.ERR_FORBIDDEN
+                         else "protected_system_pid", "process_id": pid})
         create_time = params.get("create_time", 0)
         if isinstance(create_time, bool) or not isinstance(create_time, int) or create_time < 0:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "create_time must be int >= 0")

@@ -1,0 +1,696 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from dreamav.api_guard import (
+    API_CALL_EVENT,
+    ApiBehaviorGuard,
+    ApiEventError,
+    normalize_api_call,
+)
+from dreamav.guard import threat_intel
+from dreamav.guard.api_defense import ApiDefenseManager
+from dreamav.ipc import protocol as p
+from dreamav.partner.backend import MockBackend
+from dreamav.partner.config import PeerRegistry
+from dreamav.partner.protect import ProcessProtectionManager
+from dreamav.partner.rules import RuleStore
+from dreamav.partner.service import LoaderService
+from dreamav.partner.templates import instantiate_template
+
+SECRET_A = "aa" * 32
+SECRET_B = "bb" * 32
+PEER_A = "partner.alpha"
+PEER_B = "partner.beta"
+ALL_PERMS = [
+    "system.read", "events.read", "events.publish", "rules.read", "rules.simulate",
+    "rules.write", "response.request", "protection.read", "protection.write",
+    "ppl.read", "ppl.write", "driver.read", "driver.write",
+    "file_protect.read", "file_protect.write", "network.read", "network.write",
+]
+
+
+def _ti(event_id: str, **fields: str) -> dict[str, Any]:
+    payload = {
+        "CallingProcessId": "4242",
+        "CallingProcessCreateTime": "2026-12-12T12:00:00.000000000Z",
+        "TargetProcessId": "99",
+        "TargetProcessCreateTime": "2026-12-12T11:00:00.000000000Z",
+        "BaseAddress": "0x7FF600000000",
+        "RegionSize": "0x1000",
+        "ProtectionMask": "64",
+    }
+    payload.update(fields)
+    return {
+        "provider": threat_intel.PROVIDER_NAME,
+        "event_id": event_id,
+        "time": "2026-12-12T12:00:01.000000000Z",
+        "process_id": "4242",
+        "fields": payload,
+    }
+
+
+def _api(name: str, *, pid: int = 1000, target: int = 2000, **extra: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "api": name,
+        "pid": pid,
+        "create_time": 10,
+        "target_pid": target,
+        "image": r"C:\Users\Public\dropper.exe",
+        "target_image": r"C:\Windows\System32\victim.exe",
+    }
+    event.update(extra)
+    return event
+
+
+def _write_peers(path, *, a_permissions=None, b_permissions=None):
+    rows = [
+        {"peer_id": PEER_A, "name": "Alpha", "secret_hex": SECRET_A, "enabled": True,
+         "permissions": list(ALL_PERMS if a_permissions is None else a_permissions)},
+        {"peer_id": PEER_B, "name": "Beta", "secret_hex": SECRET_B, "enabled": True,
+         "permissions": list(ALL_PERMS if b_permissions is None else b_permissions)},
+    ]
+    path.write_text(json.dumps({"schema": "dreamav.peers.v1", "peers": rows}),
+                    encoding="utf-8")
+    return PeerRegistry(path)
+
+
+def _service(tmp_path, *, a_permissions=None, b_permissions=None, backend=None):
+    registry = _write_peers(tmp_path / "peers.json",
+                            a_permissions=a_permissions, b_permissions=b_permissions)
+    store = RuleStore(tmp_path / "rules")
+    backend = backend if backend is not None else MockBackend()
+    service = LoaderService(
+        registry, store, backend, audit_path=tmp_path / "logs" / "audit.jsonl",
+        feature_dir=tmp_path / "features")
+    return service, registry, backend
+
+
+class _FakeLookups:
+    def __init__(self, images: dict[int, str]) -> None:
+        self.images = dict(images)
+
+    def image(self, pid: int):
+        return self.images.get(pid)
+
+    def create_time(self, pid: int):
+        return 1 if pid in self.images else None
+
+
+def _service_with_protection(tmp_path, images: dict[int, str]):
+    registry = _write_peers(tmp_path / "peers.json")
+    store = RuleStore(tmp_path / "rules")
+    backend = MockBackend()
+    lookups = _FakeLookups(images)
+    protection = ProcessProtectionManager(
+        backend, tmp_path / "features" / "protection.json",
+        image_lookup=lookups.image, create_time_lookup=lookups.create_time,
+        current_pid=999999)
+    service = LoaderService(
+        registry, store, backend, audit_path=tmp_path / "logs" / "audit.jsonl",
+        feature_dir=tmp_path / "features", protection_manager=protection)
+    return service, registry, backend
+
+
+def _create_rule(service, peer, rule):
+    return service.handle_request(peer, "rules.create", {"rule": rule})
+
+
+# ---------------------------------------------------------------------------
+# Normalization
+
+
+def test_normalize_etw_ti_remote_write_and_filetime_conversion():
+    ctx = normalize_api_call(_ti("14"))
+    assert ctx["event"] == API_CALL_EVENT
+    assert ctx["api"]["name"] == "NtWriteVirtualMemory"
+    assert ctx["api"]["operation"] == "write"
+    assert ctx["api"]["protection_executable"] is True
+    assert ctx["api"]["protection_writable"] is True
+    assert ctx["subject"]["pid"] == 4242
+    assert ctx["subject"]["create_time"] > 0  # ISO-8601 converted to FILETIME
+    assert ctx["object"]["target_pid"] == 99
+    assert ctx["object"]["remote"] is True
+    assert ctx["object"]["synchronous"] is False  # post-call telemetry
+    assert ctx["category"] == "memory"
+    assert "rwx" in ctx["labels"]
+
+
+def test_normalize_threat_intel_hit_and_kernel_caller_flag():
+    hit = threat_intel.evaluate(_ti("24"))  # remote APC kernel caller
+    assert hit is not None
+    ctx = normalize_api_call(hit)
+    assert ctx["api"]["name"] == "NtQueueApcThread"
+    assert ctx["api"]["operation"] == "apc"
+    assert ctx["subject"]["kernel_caller"] is True
+    assert ctx["category"] == "thread"
+    assert ctx["object"]["remote"] is True
+
+
+def test_normalize_local_etw_ti_event_is_marked_local():
+    ctx = normalize_api_call(_ti("6", TargetProcessId="4242"))
+    assert ctx["api"]["operation"] == "local"
+    assert ctx["object"]["remote"] is False
+
+
+def test_normalize_api_hook_and_aliases():
+    ctx = normalize_api_call(_api("WriteProcessMemory", synchronous=True,
+                                  desired_access=0x20))
+    assert ctx["api"]["name"] == "WriteProcessMemory"
+    assert ctx["api"]["operation"] == "write"
+    assert ctx["object"]["remote"] is True
+    assert ctx["object"]["synchronous"] is True
+    assert ctx["object"]["desired_access"] == 0x20
+    assert ctx["action"] == "api_call"
+
+
+def test_normalize_same_pid_is_not_remote():
+    ctx = normalize_api_call(_api("NtWriteVirtualMemory", pid=100, target=100))
+    assert ctx["object"]["remote"] is False
+
+
+def test_normalize_rejects_invalid_inputs():
+    bad = [
+        "not-a-dict",
+        {"pid": 1, "target_pid": 2},
+        {"api": "VirtualAllocEx", "pid": 0, "target_pid": 2},
+        {"api": "VirtualAllocEx", "pid": -1, "target_pid": 2},
+        {"api": "VirtualAllocEx", "pid": 1, "target_pid": 2, "operation": "local"},
+        {"provider": threat_intel.PROVIDER_NAME, "event_id": "999", "fields": {}},
+        {"api": "bad name!", "pid": 1, "target_pid": 2},
+    ]
+    for row in bad:
+        with pytest.raises(ApiEventError):
+            normalize_api_call(row)
+
+
+# ---------------------------------------------------------------------------
+# Sequence engine
+
+
+def test_remote_injection_chain_monitor_vs_protect_sync():
+    monitor = ApiBehaviorGuard({"mode": "monitor"})
+    monitor.ingest(_api("VirtualAllocEx", protection=0x40, size=0x1000))
+    monitor.ingest(_api("WriteProcessMemory", size=0x200))
+    result = monitor.ingest(_api("CreateRemoteThread"))
+    assert result["ok"] is True
+    detectors = {row["detector"] for row in result["findings"]}
+    assert "remote_injection" in detectors
+    assert result["decision"]["action"] == "alert"
+    assert result["decision"]["block"] is False
+    assert result["deduplicated"] is False
+
+    protect = ApiBehaviorGuard({"mode": "protect"})
+    protect.ingest(_api("NtAllocateVirtualMemory", protection=0x40, synchronous=True))
+    protect.ingest(_api("NtWriteVirtualMemory", synchronous=True))
+    result = protect.ingest(_api("NtCreateThreadEx", synchronous=True))
+    assert result["decision"]["action"] == "block"
+    assert result["decision"]["block"] is True
+    assert result["decision"]["detector"] == "remote_injection"
+
+
+def test_post_call_telemetry_cannot_block_but_can_recommend_terminate():
+    guard = ApiBehaviorGuard({"mode": "protect", "auto_terminate": True})
+    guard.ingest(_api("WriteProcessMemory", synchronous=False))
+    result = guard.ingest(_api("QueueUserAPC", synchronous=False))
+    assert result["decision"]["action"] == "terminate"
+    assert result["decision"]["block"] is False
+    assert result["decision"]["terminate"] is True
+
+
+def test_cooldown_dedup_suppresses_alert_but_keeps_block_decision():
+    guard = ApiBehaviorGuard({"mode": "protect", "window_s": 15, "cooldown_s": 60})
+    guard.ingest(_api("WriteProcessMemory", synchronous=True), now=100.0)
+    first = guard.ingest(_api("QueueUserAPC", synchronous=True), now=101.0)
+    assert first["findings"] and first["decision"]["block"] is True
+    second = guard.ingest(_api("QueueUserAPC", synchronous=True), now=102.0)
+    assert second["findings"] == []
+    assert second["deduplicated"] is True
+    assert second["decision"]["block"] is True
+    later = guard.ingest(_api("QueueUserAPC", synchronous=True), now=199.0)
+    assert not later["findings"]
+    renewed = guard.ingest(_api("WriteProcessMemory", synchronous=True), now=199.5)
+    assert renewed["findings"]
+    again = guard.ingest(_api("QueueUserAPC", synchronous=True), now=200.0)
+    assert not again["findings"] and again["deduplicated"] is True
+    status = guard.status()
+    assert status["stats"]["suppressed_cooldown"] >= 1
+
+
+def test_window_prunes_old_events_before_detection():
+    guard = ApiBehaviorGuard({"window_s": 5})
+    guard.ingest(_api("WriteProcessMemory"), now=10.0)
+    result = guard.ingest(_api("CreateRemoteThread"), now=90.0)
+    assert not any(row["detector"] == "remote_injection" for row in result["findings"])
+
+
+def test_thread_hijack_and_process_hollowing_chains():
+    guard = ApiBehaviorGuard({"window_s": 20})
+    guard.ingest(_api("SuspendProcess"), now=1.0)
+    guard.ingest(_api("NtUnmapViewOfSection"), now=2.0)
+    guard.ingest(_api("WriteProcessMemory"), now=3.0)
+    result = guard.ingest(_api("SetThreadContext"), now=4.0)
+    detectors = {row["detector"] for row in result["findings"]}
+    assert {"process_hollowing", "thread_hijack"} <= detectors
+    assert result["decision"]["severity"] == "critical"
+
+
+def test_credential_access_requires_lsass_and_suspicious_access():
+    guard = ApiBehaviorGuard()
+    benign = guard.ingest(_api("OpenProcess", desired_access=0x1000,
+                               target_image=r"C:\Windows\System32\lsass.exe"))
+    assert not benign["findings"]
+    suspicious = guard.ingest(_api("OpenProcess", pid=5555, desired_access=0x1010,
+                                   target_image=r"C:\Windows\System32\lsass.exe"))
+    assert [row["detector"] for row in suspicious["findings"]] == ["credential_access"]
+    assert suspicious["decision"]["severity"] == "critical"
+    read = guard.ingest(_api("ReadProcessMemory", pid=6666, target_pid=777,
+                             target_image=r"C:\Windows\System32\lsass.exe"))
+    assert [row["detector"] for row in read["findings"]] == ["credential_access"]
+
+
+def test_exec_memory_detects_remote_rwx_write_without_exec_trigger():
+    guard = ApiBehaviorGuard({"mode": "protect"})
+    guard.ingest(_api("VirtualAllocEx", protection=0x40, synchronous=True))
+    result = guard.ingest(_api("WriteProcessMemory", protection=0x40, synchronous=True))
+    assert [row["detector"] for row in result["findings"]] == ["exec_memory"]
+    assert result["decision"]["action"] == "block"
+
+
+def test_allowlists_and_local_calls_do_not_raise_findings():
+    guard = ApiBehaviorGuard({"allow_pids": [1000], "allow_images": ["*\\windows\\*"]})
+    guard.ingest(_api("WriteProcessMemory"))
+    result = guard.ingest(_api("QueueUserAPC"))
+    assert not result["findings"]
+    assert result["decision"]["action"] == "allow"
+    trusted = ApiBehaviorGuard({"allow_images": [r"*\system32\*"]})
+    trusted.ingest(_api("WriteProcessMemory", pid=2222,
+                        image=r"C:\Windows\System32\trusted.exe"))
+    res = trusted.ingest(_api("QueueUserAPC", pid=2222,
+                              image=r"C:\Windows\System32\trusted.exe"))
+    assert not res["findings"]
+    local = ApiBehaviorGuard().ingest(_api("WriteProcessMemory", target=1000))
+    assert not local["findings"]
+
+
+def test_kernel_caller_requires_explicit_opt_in():
+    guard = ApiBehaviorGuard()
+    guard.ingest(_api("WriteProcessMemory", kernel_caller=True))
+    result = guard.ingest(_api("QueueUserAPC", kernel_caller=True))
+    assert not result["findings"]
+    opted = ApiBehaviorGuard({"allow_kernel_callers": True})
+    opted.ingest(_api("WriteProcessMemory", kernel_caller=True))
+    result = opted.ingest(_api("QueueUserAPC", kernel_caller=True))
+    assert any(row["detector"] == "remote_injection" for row in result["findings"])
+
+
+def test_configure_is_atomic_on_invalid_patch_and_bounded():
+    guard = ApiBehaviorGuard({"mode": "monitor", "window_s": 10})
+    with pytest.raises(ValueError):
+        guard.configure({"mode": "protect", "window_s": 99999})
+    assert guard.policy()["mode"] == "monitor"
+    assert guard.policy()["window_s"] == 10.0
+    for bad in ({"detectors": []}, {"detectors": ["nope"]}, {"allow_pids": [0]},
+                {"credential_targets": []}, {"unknown": 1}):
+        with pytest.raises(ValueError):
+            guard.configure(bad)
+
+
+def test_ingest_invalid_event_returns_error_without_raising():
+    guard = ApiBehaviorGuard()
+    result = guard.ingest({"api": "VirtualAllocEx"})
+    assert result["ok"] is False
+    assert result["decision"]["action"] == "allow"
+    assert guard.status()["stats"]["invalid"] == 1
+
+
+def test_event_for_produces_valid_dreamav_event():
+    guard = ApiBehaviorGuard()
+    guard.ingest(_api("WriteProcessMemory"))
+    result = guard.ingest(_api("CreateRemoteThread"))
+    event = guard.event_for(result)
+    assert event is not None
+    p.validate_event(event)
+    assert event["event"] == "api_call"
+    assert event["severity"] == "critical"
+    assert event["verdict"] == "malicious"
+    assert event["object"]["api"] == "CreateRemoteThread"
+    assert event["object"]["detector"] == "remote_injection"
+
+
+def test_api_defense_manager_emits_events_from_etw_ti_hits():
+    emitted: list[dict[str, Any]] = []
+    manager = ApiDefenseManager(on_event=emitted.append)
+    first = manager.ingest_event(_ti("1", ProtectionMask="4"))
+    assert first["ok"] is True and not first["events"]
+    second = manager.ingest_event(_ti("14", ProtectionMask="4"))
+    assert second["ok"] is True and not second["events"]
+    third = manager.ingest_event(_ti("4"))
+    assert third["ok"] is True
+    assert third["decision"]["action"] == "alert"
+    assert third["events"] and len(emitted) == 1
+    p.validate_event(emitted[0])
+    assert emitted[0]["object"]["detector"] == "remote_injection"
+    status = manager.status()
+    assert status["stats"]["events"] == 3
+    assert status["stats"]["findings"] >= 1
+    assert status["stats"]["events_emitted"] == 1
+
+
+def test_api_defense_manager_hook_sync_block_and_disable():
+    manager = ApiDefenseManager({"mode": "protect"})
+    manager.ingest_event(_api("WriteProcessMemory"))
+    result = manager.handle_api_call(_api("QueueUserAPC"))
+    assert result["decision"]["block"] is True
+    assert result["decision"]["action"] == "block"
+    manager.configure({"enabled": False})
+    off = manager.ingest_event(_api("QueueUserAPC"))
+    assert off["ignored"] is True
+    assert off["decision"]["action"] == "allow"
+
+
+class _FakeSidecar:
+    instances: list["_FakeSidecar"] = []
+
+    def __init__(self, on_event: Any, **kwargs: Any) -> None:
+        self.on_event = on_event
+        self.kwargs = kwargs
+        self.started = False
+        self.stopped = 0
+        _FakeSidecar.instances.append(self)
+
+    def start(self) -> bool:
+        self.started = True
+        return True
+
+    def alive(self) -> bool:
+        return self.started and not self.stopped
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self.stopped += 1
+
+    def status(self) -> dict[str, Any]:
+        return {"running": self.alive(), "error": ""}
+
+
+def test_watcher_double_start_does_not_leak_sidecar_and_manager_wires_it():
+    _FakeSidecar.instances.clear()
+    watcher = threat_intel.ThreatIntelWatcher(lambda hit: None,
+                                              sidecar_factory=_FakeSidecar)
+    assert watcher.start() is True
+    assert watcher.start() is True
+    assert len(_FakeSidecar.instances) == 1
+    watcher.stop()
+    assert _FakeSidecar.instances[0].stopped == 1
+
+    _FakeSidecar.instances.clear()
+    manager = ApiDefenseManager()
+    assert manager.start_watcher(sidecar_factory=_FakeSidecar) is True
+    sidecar = _FakeSidecar.instances[0]
+    sidecar.on_event(_ti("1"))
+    sidecar.on_event(_ti("14"))
+    sidecar.on_event(_ti("4"))
+    status = manager.status()
+    assert status["stats"]["watcher_hits"] == 3
+    assert status["stats"]["findings"] >= 1
+    assert status["watcher"]["running"] is True
+    manager.stop_watcher()
+    assert manager.status()["watcher"]["running"] is False
+
+
+# ---------------------------------------------------------------------------
+# Partner loader API-level gateway
+
+
+def _write_rule(service, peer, rule):
+    return service.handle_request(peer, "rules.create", {"rule": rule})
+
+
+def test_partner_api_guard_requires_confirm_for_protect_mode(tmp_path):
+    service, registry, _ = _service(tmp_path)
+    peer = registry.get(PEER_A)
+    assert service.handle_request(peer, "api_guard.status", {})["mode"] == "monitor"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "api_guard.set_policy", {"mode": "protect"})
+    assert excinfo.value.code == p.ERR_APPROVAL_REQUIRED
+    result = service.handle_request(peer, "api_guard.set_policy",
+                                    {"mode": "protect", "confirm": True})
+    assert result["mode"] == "protect"
+    assert result["builtin_rules"] is False
+
+
+def test_partner_api_guard_permissions(tmp_path):
+    service, registry, _ = _service(
+        tmp_path, a_permissions=["events.publish"],
+        b_permissions=["protection.read"])
+    peer_a = registry.get(PEER_A)
+    peer_b = registry.get(PEER_B)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_a, "api_guard.status", {})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+    assert service.handle_request(peer_b, "api_guard.status", {})["mode"] == "monitor"
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_b, "api_guard.evaluate", {"event": _api("WriteProcessMemory")})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+
+
+def test_partner_api_guard_zero_builtin_rules_allows_by_default(tmp_path):
+    service, registry, backend = _service(tmp_path)
+    peer = registry.get(PEER_A)
+    result = service.handle_request(peer, "api_guard.evaluate",
+                                    {"event": _api("WriteProcessMemory")})
+    assert result["matched"] is False
+    assert result["decision"]["action"] == "allow"
+    assert result["decision"]["block"] is False
+    assert backend.terminated == []
+    assert service.handle_request(peer, "alerts.list", {})["events"] == []
+
+
+def test_partner_api_guard_template_sync_block_and_post_call(tmp_path):
+    service, registry, backend = _service(tmp_path)
+    peer = registry.get(PEER_A)
+    rule = instantiate_template(
+        "api_call_guard",
+        {"operations": ["write", "thread_create"], "apis": ["NtWrite*", "NtCreateThreadEx"]},
+        enforcement="block", rule_id="partner.alpha.api_block")
+    _write_rule(service, peer, rule)
+    event = {"api": "NtWriteVirtualMemory", "pid": 4321, "create_time": 77,
+             "target_pid": 99, "synchronous": True}
+    res = service.handle_request(peer, "api_guard.evaluate", {"event": event})
+    assert res["matched"] is True
+    assert res["decision"]["action"] == "alert"  # still monitor mode
+    assert res["decision"]["block"] is False
+    assert res["decision"]["matched_rules"] == ["partner.alpha.api_block"]
+    assert service.handle_request(peer, "alerts.list", {})["events"]
+
+    # Protect mode still refuses to block post-call telemetry.
+    service.handle_request(peer, "api_guard.set_policy", {"mode": "protect", "confirm": True})
+    post = service.handle_request(
+        peer, "api_guard.evaluate",
+        {"event": {"api": "NtCreateThreadEx", "pid": 4321, "target_pid": 99,
+                   "synchronous": False}})
+    assert post["decision"]["action"] == "alert"
+    assert post["decision"]["block"] is False
+    assert post["decision"]["reason"] == "post_call_event_cannot_block"
+
+    # Synchronous query receives block=true so the caller hook can deny the API.
+    sync = service.handle_request(
+        peer, "api_guard.evaluate",
+        {"event": {"api": "NtWriteVirtualMemory", "pid": 4321, "target_pid": 99,
+                   "synchronous": True}})
+    assert sync["decision"]["action"] == "block"
+    assert sync["decision"]["block"] is True
+    assert sync["decision"]["action_result"]["enforced_by"] == "api_guard_caller"
+    stats = service.handle_request(peer, "api_guard.status", {})["stats"]
+    assert stats["blocked"] >= 1
+    assert stats["alerted"] >= 2
+    assert backend.terminated == []
+
+
+def test_partner_api_guard_terminate_actor_in_protect_mode_with_safety(tmp_path):
+    service, registry, backend = _service_with_protection(tmp_path, {999: r"C:\Protected\app.exe"})
+    peer = registry.get(PEER_A)
+    rule = instantiate_template(
+        "api_call_guard", {"operations": ["apc"], "apis": ["NtQueueApcThread"]},
+        enforcement="terminate", rule_id="partner.alpha.api_kill")
+    _write_rule(service, peer, rule)
+    service.handle_request(peer, "api_guard.set_policy", {"mode": "protect", "confirm": True})
+    res = service.handle_request(
+        peer, "api_guard.evaluate",
+        {"event": {"api": "NtQueueApcThread", "pid": 5555, "create_time": 123,
+                   "target_pid": 99, "synchronous": False}})
+    assert res["decision"]["action"] == "terminate"
+    assert res["decision"]["terminate"] is True
+    assert backend.terminated[-1] == {"process_id": 5555, "create_time": 123}
+    assert res["alerts_queued"] == 1
+
+    # System and declared protected processes must never be terminated.
+    for protected_pid in (4, 999):
+        if protected_pid == 999:
+            service.handle_request(peer, "protection.protect_process",
+                                   {"process_id": 999, "image": r"C:\Protected\app.exe"})
+        res = service.handle_request(
+            peer, "api_guard.evaluate",
+            {"event": {"api": "NtQueueApcThread", "pid": protected_pid,
+                       "target_pid": 99}})
+        assert res["decision"]["action"] == "terminate"
+        assert res["decision"]["action_result"]["terminated"] is False
+        assert "refusing to terminate" in res["decision"]["action_result"]["error"]
+    assert all(row["process_id"] != 999 for row in backend.terminated)
+    assert all(row["process_id"] != 4 for row in backend.terminated)
+
+
+def test_partner_process_rule_cannot_terminate_declared_protected_process(tmp_path):
+    service, registry, backend = _service_with_protection(tmp_path, {8080: r"C:\Protected\app.exe"})
+    peer = registry.get(PEER_A)
+    service.handle_request(peer, "protection.protect_process",
+                           {"process_id": 8080, "image": r"C:\Protected\app.exe"})
+    rule = {
+        "schema": "dreamav.rule.v1", "id": "partner.alpha.kill_proc",
+        "title": "no kill protected", "severity": "high", "action_hint": "alert",
+        "events": ["process_create"],
+        "condition": {"field": "subject.pid", "op": "equals", "value": 8080},
+        "enforcement": "terminate", "enabled": True,
+    }
+    _write_rule(service, peer, rule)
+    backend.push_event({
+        "event": "process_create", "source": "r0", "category": "process",
+        "action": "observed", "subject": {"pid": 8080, "create_time": 5,
+                                          "image": r"C:\Protected\app.exe"},
+        "object": {}, "labels": [],
+    })
+    service.handle_request(peer, "events.poll", {"max_events": 10})
+    assert backend.terminated == []
+    events = service.handle_request(peer, "events.poll", {"max_events": 10})["events"]
+    assert events
+    assert events[-1]["event"]["object"]["action_result"]["terminated"] is False
+
+
+def test_partner_api_guard_peer_isolation_and_protected_process(tmp_path):
+    service, registry, backend = _service(
+        tmp_path, a_permissions=["events.publish", "events.read"],
+        b_permissions=["rules.write", "rules.read", "response.request",
+                       "protection.read", "protection.write", "events.read"])
+    peer_a = registry.get(PEER_A)
+    peer_b = registry.get(PEER_B)
+    rule = instantiate_template(
+        "api_call_guard", {"operations": ["write"], "apis": ["NtWriteVirtualMemory"]},
+        enforcement="block", rule_id="partner.beta.api_block")
+    _write_rule(service, peer_b, rule)
+    service.handle_request(peer_b, "api_guard.set_policy",
+                           {"mode": "protect", "confirm": True})
+    res = service.handle_request(
+        peer_a, "api_guard.evaluate",
+        {"event": _api("NtWriteVirtualMemory", synchronous=True)})
+    # Beta's rule drives the decision, but Alpha never sees Beta's rule id.
+    assert res["decision"]["action"] == "block"
+    assert res["decision"]["matched_rules"] == []
+    assert res["rules"] == []
+    # Alert is queued to the rule owner (Beta), not leaked to Alpha.
+    assert service.handle_request(peer_a, "alerts.list", {})["events"] == []
+    beta_alerts = service.handle_request(peer_b, "alerts.list", {})["events"]
+    assert beta_alerts
+    assert beta_alerts[-1]["event"]["object"]["matched_rules"] == ["partner.beta.api_block"]
+
+
+def test_partner_api_guard_disabled_and_invalid_event(tmp_path):
+    service, registry, _ = _service(tmp_path)
+    peer = registry.get(PEER_A)
+    service.handle_request(peer, "api_guard.set_policy", {"enabled": False})
+    res = service.handle_request(peer, "api_guard.evaluate",
+                                 {"event": _api("WriteProcessMemory")})
+    assert res["enabled"] is False
+    assert res["decision"]["action"] == "allow"
+    assert res["decision"]["reason"] == "api_guard_disabled"
+    service.handle_request(peer, "api_guard.set_policy", {"enabled": True})
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "api_guard.evaluate", {"event": {"api": "bad name!"}})
+    assert excinfo.value.code == p.ERR_INVALID_PARAMS
+    with pytest.raises(p.ProtocolError):
+        service.handle_request(peer, "api_guard.evaluate", {"event": _api("QueueUserAPC"),
+                                                            "synchronous": "yes"})
+
+
+def test_partner_api_guard_capabilities_and_template_listing(tmp_path):
+    service, registry, _ = _service(tmp_path)
+    peer = registry.get(PEER_A)
+    caps = service.handle_request(peer, "system.capabilities", {})
+    assert "api_guard.evaluate" in caps["methods"]
+    assert caps["features"]["api_guard"] is True
+    assert caps["features"]["api_guard_synchronous_block"] is True
+    assert caps["features"]["api_guard_terminate"] is True
+    templates = service.handle_request(peer, "rules.templates", {})["templates"]
+    ids = {row["id"] for row in templates}
+    assert "api_call_guard" in ids
+    detail = service.handle_request(peer, "rules.templates",
+                                    {"template_id": "api_call_guard"})
+    assert detail["template"]["events"] == ["api_call"]
+    rule = instantiate_template(
+        "api_call_guard", {"operations": ["write"], "apis": ["NtWriteVirtualMemory"]},
+        rule_id="partner.alpha.template_rule")
+    assert rule["condition"]["all"][0] == {"field": "event", "op": "equals",
+                                          "value": "api_call"}
+    for field in ("api.name", "api.operation", "object.remote", "object.synchronous"):
+        assert field in p.RULE_FIELD_PATHS
+
+
+# ---------------------------------------------------------------------------
+# Regression guards for audit fixes
+
+
+def test_normalize_etw_caller_type_only_treats_kernel_values_as_kernel():
+    user_ctx = normalize_api_call(_ti("14", CallerType="User"))
+    assert user_ctx["subject"]["kernel_caller"] is False
+    guard = ApiBehaviorGuard({"window_s": 15})
+    guard.ingest(_ti("1", ProtectionMask="4", CallerType="User"))
+    hit = guard.ingest(_ti("4", CallerType="User"))
+    assert hit["ok"] is True and hit["findings"]
+    kernel_ctx = normalize_api_call(_ti("4", CallerType="Kernel"))
+    assert kernel_ctx["subject"]["kernel_caller"] is True
+    kernel_guard = ApiBehaviorGuard({"window_s": 15})
+    kernel_guard.ingest(_ti("1", ProtectionMask="4", CallerType="Kernel"))
+    suppressed = kernel_guard.ingest(_ti("4", CallerType="Kernel"))
+    assert suppressed["findings"] == []
+    assert kernel_guard.status()["stats"]["allowlisted"] == 2
+    with pytest.raises(ApiEventError):
+        normalize_api_call(_api("NtWriteVirtualMemory", synchronous="false"))
+    with pytest.raises(ApiEventError):
+        normalize_api_call(_api("NtWriteVirtualMemory", kernel_caller="yes"))
+
+
+def test_desired_access_survives_threat_intel_normalization():
+    raw = _ti("13", DesiredAccess="0x1A")
+    hit = threat_intel.evaluate(raw)
+    assert hit is not None and hit["desired_access"]
+    ctx = normalize_api_call(hit)
+    assert ctx["object"]["desired_access"] == 0x1A
+
+
+def test_response_request_refuses_declared_protected_and_loader_pid(tmp_path):
+    service, registry, backend = _service_with_protection(tmp_path, {999: r"C:\Protected\app.exe"})
+    peer = registry.get(PEER_A)
+    protected = service.handle_request(peer, "protection.protect_process", {
+        "process_id": 999, "image": r"C:\Protected\app.exe"})
+    assert protected.get("entry", {}).get("process_id") == 999 or protected.get("applied") is True
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "response.request", {
+            "action": "terminate_process", "process_id": 999, "reason": "test"})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+    assert backend.terminated == []
+
+    service._loader_self_pid = 777
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "response.request", {
+            "action": "terminate_process", "process_id": 777, "reason": "test"})
+    assert excinfo.value.code == p.ERR_INVALID_PARAMS
+    assert backend.terminated == []
+
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer, "drivers.invoke", {
+            "driver": "kernel", "action": "terminate_process",
+            "params": {"process_id": 999}})
+    assert excinfo.value.code == p.ERR_FORBIDDEN
+    assert backend.terminated == []

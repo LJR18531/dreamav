@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 from ..config import DATA_DIR
+from .api_defense import DEFAULT_API_DEFENSE_POLICY, ApiDefenseManager
 from .core import STARTUP_DIRS, Guard, default_dirs
 from .protect import parse_autostart_command
 
-__all__ = ["Guard", "default_dirs", "parse_autostart_command", "STARTUP_DIRS", "DATA_DIR"]
+__all__ = ["Guard", "default_dirs", "parse_autostart_command", "STARTUP_DIRS", "DATA_DIR",
+           "ApiDefenseManager", "DEFAULT_API_DEFENSE_POLICY"]
