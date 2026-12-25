@@ -137,18 +137,19 @@
 
 ### 10.1 BootGuard（MBR/GPT/启动扇区保护，DreamAVKernel 0.16.0）
 
-- 新增 `BootGuard.c`：在 `OFF/MONITOR/BLOCK` 模式间切换；启用时按需动态挂载每块磁盘 FDO（`\Device\HarddiskN\DR0`）上层过滤设备，拦截与前 `ProtectedBytes`（默认 1 MiB，合法 512..16 MiB）重叠的原始 `IRP_MJ_WRITE`、分区表/布局控制 IOCTL（`IOCTL_DISK_SET_DRIVE_LAYOUT(_EX)`、`IOCTL_DISK_SET_PARTITION_INFO(_EX)`）以及带写/格式化 CDB 的 SCSI pass-through；`monitor` 只记录，`block` 同时阻断。
-- 可信 PID：启用进程 PID、PID≤4 自动信任，另支持最多 8 个 `allow_pids`；热路径 spinlock 快照、零分配；128 条非分页事件环；控制 IOCTL `0x82B..0x82F` 已纳入内核自保护控制面白名单（`DreamAVKernelSelfGuardedControl`）。
+- 新增 `BootGuard.c`：在 `OFF/MONITOR/BLOCK` 模式间切换；启用时按需动态挂载每块磁盘 FDO（`\Device\HarddiskN\DR0`）上层过滤设备，挂载前配置 `IO_REMOVE_LOCK`，卸载先 acquire 再 `IoReleaseRemoveLockAndWait` 排空在途 IRP；拦截与前 `ProtectedBytes`（默认 1 MiB，合法 512..16 MiB）重叠的原始 `IRP_MJ_WRITE`（负偏移按重叠处理、正偏移做 64 位溢出检查）、分区表/布局控制 IOCTL（`SET_DRIVE_LAYOUT(_EX)`、`SET_PARTITION_INFO(_EX)`、`CREATE_DISK`、`DELETE_DRIVE_LAYOUT`）以及 SCSI/ATA/MPIO pass-through（CDB 写 opcode 判定；`0xA1/0x85` 解析内嵌 ATA 命令（byte 9 / byte 14）；ATA 按只读/非媒体白名单放行，未知/写/格式化/安全擦除命令按写处理，CDB 不足保守判写）；`monitor` 只记录，`block` 同时阻断；非 PASSIVE_LEVEL 设置/清除返回 `STATUS_INVALID_DEVICE_STATE`，关闭/清除会重置保护范围与允许 PID。
+- 可信 PID：启用进程 PID、PID≤4 自动信任，另支持最多 8 个 `allow_pids`（按数字 PID，存在 PID 复用风险，源码注释已说明）；热路径 spinlock 快照、零分配；128 条非分页事件环（事件含 `DataLength`）；控制 IOCTL `0x82B..0x82F` 已纳入内核自保护控制面白名单（`DreamAVKernelSelfGuardedControl`）。
 - 新 IOCTL：`SET_BOOT_GUARD 0x82B` / `GET_BOOT_GUARD 0x82C` / `CLEAR_BOOT_GUARD 0x82D` / `GET_BOOT_EVENT 0x82E` / `CLEAR_BOOT_EVENTS 0x82F`；版本 `0x00001000`、INF `0.16.0.0`、`DreamAVPackageId=DreamAVKernel-0.16.0`；`R0Client` 提供 `boot_guard_status/set_boot_guard/clear_boot_guard/read_boot_event/drain_boot_events/clear_boot_events`。
-- 合作加载器通过 `drivers.invoke(kernel, boot_guard_status|set_boot_guard|clear_boot_guard|boot_guard_events|clear_boot_guard_events)` 调用；`mode=off`、`clear_*` 必须 `confirm=true`。
+- 合作加载器通过 `drivers.invoke(kernel, boot_guard_status|set_boot_guard|clear_boot_guard|boot_guard_events|clear_boot_guard_events)` 调用；`mode=off`、`clear_*` 必须 `confirm=true`。`boot_guard_events` 返回前自动规范化并送入合作方规则引擎（`boot_raw_write`/`boot_partition_table`/`boot_scsi_passthrough`，category=`volume`），结果含 `evaluated`，告警 `object.event_data` 保留事件详情。
 
 ### 10.2 DreamAVArp 1.0.0（NDIS 6.30 LWF，ARP 欺骗防护）
 
 - 为什么独立驱动：WFP ALE callout 位于 IP/传输层，无法直接解析/阻断原始 ARP 帧；参考商业安全软件“NDIS 轻量过滤 + 控制设备”的通用架构思想（仅结构约定，不复制代码/字符串/规则），自研独立 `DreamAVArp` 驱动。
-- 注册为 NDIS 6.30 轻量过滤驱动，控制设备 `\Device\DreamAVArp` / `\DosDevices\DreamAVArp`（SDDL 仅 SYSTEM/Administrators）；发送/接收热路径检测 Ethernet ARP（支持 802.1Q/S-VLAN 标签），零分配；128 条事件环。
-- 检测面：网关静态绑定不匹配（`gateway_mismatch=1`）、静态 IP-MAC 绑定不匹配（`static_mismatch=2`）、同接口同 IP 的重复 MAC 声明（`duplicate_claim=4`）、多播/广播发送方 MAC（`invalid_sender=8`，需 `allow_unicast_only`）；可选 `learn_gateway` 从首个观测到的网关应答学习 MAC。
+- 注册为 NDIS 6.30 轻量过滤驱动，控制设备 `\Device\DreamAVArp` / `\DosDevices\DreamAVArp`（SDDL 仅 SYSTEM/Administrators）；发送/接收热路径检测 Ethernet ARP（支持最多 4 层 802.1Q/802.1ad/QinQ 标签，TPID `0x8100/0x88A8/0x9100/0x9200`），零分配；128 条事件环；遍历 NBL 内所有 `NET_BUFFER`，任一命中整条 NBL 丢弃（发送逐 NBL 置 `NDIS_STATUS_SUCCESS` 后完成，接收返回 flags 只映射 `DISPATCH_LEVEL` 避免 `RESOURCES` 位错位）。
+- 检测面：网关静态绑定不匹配（`gateway_mismatch=1`，任意方向）、静态 IP-MAC 绑定不匹配（`static_mismatch=2`）、同接口同 IP 的重复 MAC 声明（`duplicate_claim=4`）、零/多播/广播发送方 MAC（`invalid_sender=8`，需 `allow_unicast_only`）；可选 `learn_gateway` 仅在有效网关 MAC 为空时从入站首个合法 ARP 请求/应答学习 MAC（零/组播发送方、本机出站不学习，静态 MAC 优先）。
+- 配置交叉校验（驱动与 `arp_client` / 合作加载器一致）：`gateway_mac` 非零须为单播且 `gateway_ip` 非零；`gateway_ip` 非零须配 `gateway_mac` 或 `learn_gateway`；`learn_gateway` 须有 `gateway_ip`；绑定 IP 非零、唯一且不等于 `gateway_ip`；绑定 MAC 非零单播、`flags=0`。
 - 默认 `BlockReasons=3`（仅网关/静态不匹配阻断），`duplicate_claim`/`invalid_sender` 默认只告警不阻断以压低误报；仅在 `block` 模式且原因位在 `BlockReasons` 中时丢弃帧；`monitor` 全部只记录。
-- IOCTL `0x901..0x905`（`GET_STATUS/SET_CONFIG/CLEAR/GET_EVENT/CLEAR_EVENTS`），ABI 见 `driver/DreamAVArp/dreamav_arp_abi.h`，Python 客户端 `dreamav/network/arp_client.py`；合作加载器通过 `drivers.invoke(arp, status|set_config|clear|events|clear_events)` 调用，`mode=off`/`clear`/`clear_events` 需 `confirm=true`。
+- IOCTL `0x901..0x905`（`GET_STATUS/SET_CONFIG/CLEAR/GET_EVENT/CLEAR_EVENTS`），ABI 见 `driver/DreamAVArp/dreamav_arp_abi.h`，Python 客户端 `dreamav/network/arp_client.py`（共享打开、返回长度校验、配置前置校验）；合作加载器通过 `drivers.invoke(arp, status|set_config|clear|events|clear_events)` 调用，`mode=off`/`clear`/`clear_events` 需 `confirm=true`；`events` 返回前自动规范化并送入合作方规则引擎（`arp_guard_event`，category=`network`，含 `object.gateway_mismatch/static_mismatch/duplicate_claim/invalid_sender` 布尔字段），结果含 `evaluated`。
 - 安装边界：NDIS LWF 需按 INF 安装（`netcfg -l DreamAVArp.inf -c p -i DreamAVArp` 或等价方式），不能只 `sc create`；驱动包 `DreamAVArpPackage/` 含 `.sys/.inf/.cat`。
 
 ### 10.3 合作加载器零内置规则与许可边界

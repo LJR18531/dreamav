@@ -2,27 +2,37 @@
  *
  * This module attaches a lightweight WDM filter above each disk FDO
  * (\\Device\\HarddiskN\\DR0) and inspects only IRP_MJ_WRITE and the small set
- * of partition-table / SCSI pass-through controls that can rewrite the boot
- * area.  Normal disk I/O is passed straight through with no allocation and no
- * buffering.  The authorisation range is the first N bytes of each disk
- * (default 1 MiB, covering MBR, GPT primary header/table and boot sectors).
+ * of partition-table / SCSI / ATA pass-through controls that can rewrite the
+ * boot area.  Normal disk I/O is passed straight through with no allocation
+ * and no buffering.  The authorisation range is the first N bytes of each
+ * disk (default 1 MiB, covering MBR, GPT primary header/table and boot
+ * sectors).
  *
  * Design notes:
  *   - Clean-room implementation; no third-party driver code is imported.
- *   - Attach/detach only happens on PASSIVE_LEVEL under a push lock.
+ *   - Attach/detach only happens on PASSIVE_LEVEL under a push lock.  Each
+ *     filter device owns an IO_REMOVE_LOCK so detach waits for in-flight
+ *     IRPs before deleting the device.
  *   - The hot path takes one spin lock snapshot and never blocks.
  *   - Trusted PIDs are explicit allow-list entries plus the PID that enabled
  *     the guard; PID 4 (System) is always allowed so Windows boot updates do
  *     not deadlock.  Everything else is observed in monitor mode and denied
  *     in block mode.
+ *   - PID values are not process-lifetime identifiers.  Callers that enable
+ *     block mode must keep the enabling process alive or use the allow-list
+ *     carefully; a recycled PID inherits the trust of the old entry.
  */
 #include "Driver.h"
 #include <ntdddisk.h>
 #include <ntddscsi.h>
 #include <stddef.h>
 
+#define DREAMAV_BOOT_REMOVE_LOCK_TAG 'touB'
+#define DREAMAV_BOOT_STATUS_VERSION 1u
+
 typedef struct _DREAMAV_BOOT_FILTER_EXTENSION {
     PDEVICE_OBJECT LowerDevice;
+    IO_REMOVE_LOCK RemoveLock;
     ULONG DiskIndex;
     ULONG Reserved;
 } DREAMAV_BOOT_FILTER_EXTENSION, *PDREAMAV_BOOT_FILTER_EXTENSION;
@@ -89,6 +99,7 @@ static VOID DreamAVBootRecordEvent(_In_ ULONG DiskIndex, _In_ ULONG Operation,
         slot->Operation = Operation;
         slot->ProcessId = ProcessId;
         slot->Blocked = Blocked ? 1u : 0u;
+        slot->DataLength = (Length > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (ULONG)Length;
         slot->Offset = Offset;
         slot->Length = Length;
         g_BootEventHead = (g_BootEventHead + 1u) % DREAMAV_BOOT_MAX_EVENTS;
@@ -97,13 +108,12 @@ static VOID DreamAVBootRecordEvent(_In_ ULONG DiskIndex, _In_ ULONG Operation,
     KeReleaseSpinLock(&g_BootStateLock, oldIrql);
 }
 
-static BOOLEAN DreamAVBootPidAllowed(_In_ ULONG ProcessId, _In_ ULONG Mode,
+static BOOLEAN DreamAVBootPidAllowed(_In_ ULONG ProcessId,
                                      _In_ ULONG AllowCount,
                                      _In_ const ULONG *AllowPids,
                                      _In_ ULONG EnablePid)
 {
     ULONG i;
-    UNREFERENCED_PARAMETER(Mode);
     if (ProcessId <= 4u) {
         return TRUE;
     }
@@ -125,64 +135,309 @@ static BOOLEAN DreamAVBootIsPartitionControl(_In_ ULONG Code)
     case IOCTL_DISK_SET_DRIVE_LAYOUT_EX:
     case IOCTL_DISK_SET_PARTITION_INFO:
     case IOCTL_DISK_SET_PARTITION_INFO_EX:
+    case IOCTL_DISK_CREATE_DISK:
+    case IOCTL_DISK_DELETE_DRIVE_LAYOUT:
         return TRUE;
     default:
         return FALSE;
     }
 }
 
-/* Return TRUE when a SCSI pass-through CDB can write or format media.  The
- * input is METHOD_BUFFERED, so SystemBuffer is a kernel-valid copy.  A short or
- * malformed buffer is left to the port driver; we only flag write opcodes we
- * can read safely. */
-static BOOLEAN DreamAVBootScsiCdbWrites(_In_reads_bytes_opt_(BufferLength) const UCHAR *Buffer,
-                                        _In_ ULONG BufferLength,
-                                        _Out_ PULONG64 TransferLength)
+/* Return TRUE when an ATA command code can write media, alter capacity,
+ * change security state, or download firmware.  Unknown commands are treated
+ * as write-capable (fail closed in BLOCK mode).  Read-only and
+ * non-media commands issued by common SMART/IDENTIFY tools are whitelisted so
+ * monitor mode does not flood its event ring and BLOCK mode does not break
+ * health-monitoring software. */
+static BOOLEAN DreamAVBootAtaCommandWrites(_In_ UCHAR Command)
 {
-    UCHAR cdb[16];
-    UCHAR cdbLength;
-    const UCHAR *cdbSource;
-    ULONG copyLength;
+    switch (Command) {
+    case 0x00u: /* NOP */
+    case 0x03u: /* CFA REQUEST EXTENDED ERROR CODE */
+    case 0x08u: /* DEVICE RESET */
+    case 0x20u: /* READ SECTOR(S) */
+    case 0x24u: /* READ SECTOR(S) EXT */
+    case 0x25u: /* READ DMA EXT */
+    case 0x26u: /* READ DMA */
+    case 0x27u: /* READ NATIVE MAX ADDRESS */
+    case 0x28u: /* READ MULTIPLE */
+    case 0x29u: /* READ MULTIPLE EXT */
+    case 0x2Fu: /* READ LOG EXT */
+    case 0x40u: /* READ VERIFY SECTOR(S) */
+    case 0x41u: /* READ VERIFY SECTOR(S) EXT */
+    case 0x42u: /* READ VERIFY SECTOR(S) EXT (legacy alias) */
+    case 0x47u: /* READ LOG DMA EXT */
+    case 0x60u: /* READ FPDMA QUEUED */
+    case 0x91u: /* INITIALIZE DEVICE PARAMETERS */
+    case 0xA1u: /* IDENTIFY PACKET DEVICE */
+    case 0xB0u: /* SMART (includes read-only health/log queries) */
+    case 0xC4u: /* READ MULTIPLE (legacy) */
+    case 0xC8u: /* READ DMA */
+    case 0xC9u: /* READ DMA WITHOUT RETRY */
+    case 0xE0u: /* STANDBY IMMEDIATE */
+    case 0xE1u: /* IDLE IMMEDIATE */
+    case 0xE2u: /* STANDBY */
+    case 0xE3u: /* IDLE */
+    case 0xE4u: /* READ BUFFER */
+    case 0xE5u: /* CHECK POWER MODE */
+    case 0xE6u: /* SLEEP */
+    case 0xE7u: /* FLUSH CACHE */
+    case 0xEAu: /* FLUSH CACHE EXT */
+    case 0xECu: /* IDENTIFY DEVICE */
+    case 0xEEu: /* IDENTIFY DMA */
+    case 0xEFu: /* SET FEATURES (device tuning, no media DMA) */
+    case 0xF5u: /* SECURITY FREEZE LOCK */
+    case 0xF8u: /* READ NATIVE MAX ADDRESS EXT */
+        return FALSE;
+    default:
+        return TRUE;
+    }
+}
 
-    *TransferLength = 0;
-    if (Buffer == NULL || BufferLength < offsetof(SCSI_PASS_THROUGH, Cdb) + 1u) {
+/* Determine whether a SCSI CDB can write, format, erase, download firmware
+ * or change device write-protection state.  ATA PASS-THROUGH(12) carries the
+ * ATA COMMAND at byte 9 and ATA PASS-THROUGH(16) at byte 14 (SAT/T10). */
+static BOOLEAN DreamAVBootScsiCdbWrites(_In_reads_(CdbLength) const UCHAR *Cdb,
+                                        _In_ ULONG CdbLength)
+{
+    if (CdbLength == 0) {
         return FALSE;
     }
-    cdbLength = Buffer[offsetof(SCSI_PASS_THROUGH, CdbLength)];
-    if (cdbLength == 0) {
-        return FALSE;
-    }
-    if (cdbLength > sizeof(cdb)) {
-        cdbLength = (UCHAR)sizeof(cdb);
-    }
-    if (BufferLength < offsetof(SCSI_PASS_THROUGH, Cdb) + cdbLength) {
-        return FALSE;
-    }
-    cdbSource = Buffer + offsetof(SCSI_PASS_THROUGH, Cdb);
-    copyLength = cdbLength;
-    RtlCopyMemory(cdb, cdbSource, copyLength);
-    RtlCopyMemory(TransferLength, Buffer + offsetof(SCSI_PASS_THROUGH, DataTransferLength),
-                  sizeof(ULONG));
-    switch (cdb[0]) {
+    switch (Cdb[0]) {
     case 0x04u: /* FORMAT UNIT */
+    case 0x07u: /* REASSIGN BLOCKS */
     case 0x0Au: /* WRITE(6) */
+    case 0x10u: /* WRITE FILEMARKS(6) */
+    case 0x15u: /* MODE SELECT(6) */
+    case 0x19u: /* ERASE(6) */
     case 0x2Au: /* WRITE(10) */
     case 0x2Eu: /* WRITE AND VERIFY(10) */
-    case 0x30u: /* WRITE(16) */
+    case 0x3Bu: /* WRITE BUFFER */
+    case 0x3Fu: /* WRITE LONG(10) */
     case 0x41u: /* WRITE SAME(10) */
     case 0x42u: /* UNMAP */
     case 0x48u: /* SANITIZE */
-    case 0x85u: /* ATA PASS-THROUGH(16) */
+    case 0x55u: /* MODE SELECT(10) */
+    case 0x83u: /* WRITE USING TOKEN */
+    case 0x89u: /* COMPARE AND WRITE */
     case 0x8Au: /* WRITE(16) */
+    case 0x8Du: /* WRITE ATTRIBUTES */
     case 0x8Eu: /* WRITE AND VERIFY(16) */
     case 0x93u: /* WRITE SAME(16) */
-    case 0xA1u: /* ATA PASS-THROUGH(12) */
+    case 0x9Fu: /* WRITE LONG(16) */
     case 0xAAu: /* WRITE(12) */
     case 0xAEu: /* WRITE AND VERIFY(12) */
         return TRUE;
+    case 0xA1u: /* ATA PASS-THROUGH(12): COMMAND at byte 9 */
+        if (CdbLength < 10u) {
+            return TRUE;
+        }
+        return DreamAVBootAtaCommandWrites(Cdb[9]);
+    case 0x85u: /* ATA PASS-THROUGH(16): COMMAND at byte 14 */
+        if (CdbLength < 15u) {
+            return TRUE;
+        }
+        return DreamAVBootAtaCommandWrites(Cdb[14]);
     default:
         return FALSE;
     }
+}
+
+/* Read a classic 8-bit-CdbLength SCSI pass-through header.  Offsets are
+ * supplied with offsetof() because the classic and DIRECT layouts differ. */
+static BOOLEAN DreamAVBootReadScsiCdb(_In_reads_bytes_opt_(BufferLength) const UCHAR *Buffer,
+                                      _In_ ULONG BufferLength,
+                                      _In_ ULONG CdbLengthOffset,
+                                      _In_ ULONG CdbOffset,
+                                      _In_ ULONG TransferOffset,
+                                      _Out_writes_(16) PUCHAR Cdb,
+                                      _Out_ PULONG CdbLength,
+                                      _Out_ PULONG64 TransferLength)
+{
+    UCHAR length;
+    ULONG transfer = 0;
+
+    RtlZeroMemory(Cdb, 16);
+    *CdbLength = 0;
+    *TransferLength = 0;
+    if (Buffer == NULL ||
+        BufferLength < CdbLengthOffset + sizeof(UCHAR) ||
+        BufferLength < TransferOffset + sizeof(ULONG)) {
+        return FALSE;
+    }
+    length = Buffer[CdbLengthOffset];
+    if (length == 0) {
+        return FALSE;
+    }
+    if (length > 16u) {
+        length = 16u;
+    }
+    if (BufferLength < CdbOffset || BufferLength - CdbOffset < length) {
+        return FALSE;
+    }
+    RtlCopyMemory(Cdb, Buffer + CdbOffset, length);
+    RtlCopyMemory(&transfer, Buffer + TransferOffset, sizeof(transfer));
+    *CdbLength = length;
+    *TransferLength = transfer;
+    return TRUE;
+}
+
+/* Read a SCSI_PASS_THROUGH[_DIRECT]_EX header (ULONG CdbLength). */
+static BOOLEAN DreamAVBootReadScsiCdbEx(_In_reads_bytes_opt_(BufferLength) const UCHAR *Buffer,
+                                        _In_ ULONG BufferLength,
+                                        _In_ ULONG CdbLengthOffset,
+                                        _In_ ULONG CdbOffset,
+                                        _In_ ULONG DataOutOffset,
+                                        _In_ ULONG DataInOffset,
+                                        _Out_writes_(16) PUCHAR Cdb,
+                                        _Out_ PULONG CdbLength,
+                                        _Out_ PULONG64 TransferLength)
+{
+    ULONG length;
+    ULONG outLength = 0;
+    ULONG inLength = 0;
+
+    RtlZeroMemory(Cdb, 16);
+    *CdbLength = 0;
+    *TransferLength = 0;
+    if (Buffer == NULL ||
+        BufferLength < CdbLengthOffset + sizeof(ULONG) ||
+        BufferLength < DataOutOffset + sizeof(ULONG) ||
+        BufferLength < DataInOffset + sizeof(ULONG)) {
+        return FALSE;
+    }
+    RtlCopyMemory(&length, Buffer + CdbLengthOffset, sizeof(length));
+    if (length == 0) {
+        return FALSE;
+    }
+    if (length > 16u) {
+        length = 16u;
+    }
+    if (BufferLength < CdbOffset || BufferLength - CdbOffset < length) {
+        return FALSE;
+    }
+    RtlCopyMemory(Cdb, Buffer + CdbOffset, length);
+    RtlCopyMemory(&outLength, Buffer + DataOutOffset, sizeof(outLength));
+    RtlCopyMemory(&inLength, Buffer + DataInOffset, sizeof(inLength));
+    *CdbLength = length;
+    *TransferLength = (ULONG64)outLength + (ULONG64)inLength;
+    return TRUE;
+}
+
+static BOOLEAN DreamAVBootAtaPassThroughWrites(
+    _In_reads_bytes_opt_(BufferLength) const UCHAR *Buffer,
+    _In_ ULONG BufferLength,
+    _In_ BOOLEAN IsDirect,
+    _Out_ PULONG64 TransferLength)
+{
+    ULONG commandOffset;
+    ULONG transferOffset;
+    ULONG transfer = 0;
+    UCHAR command;
+
+    *TransferLength = 0;
+    if (IsDirect) {
+        commandOffset = (ULONG)offsetof(ATA_PASS_THROUGH_DIRECT, CurrentTaskFile) + 6u;
+        transferOffset = (ULONG)offsetof(ATA_PASS_THROUGH_DIRECT, DataTransferLength);
+    } else {
+        commandOffset = (ULONG)offsetof(ATA_PASS_THROUGH_EX, CurrentTaskFile) + 6u;
+        transferOffset = (ULONG)offsetof(ATA_PASS_THROUGH_EX, DataTransferLength);
+    }
+    if (Buffer == NULL || BufferLength <= commandOffset ||
+        BufferLength < transferOffset + sizeof(ULONG)) {
+        return FALSE;
+    }
+    command = Buffer[commandOffset];
+    if (!DreamAVBootAtaCommandWrites(command)) {
+        return FALSE;
+    }
+    RtlCopyMemory(&transfer, Buffer + transferOffset, sizeof(transfer));
+    *TransferLength = transfer;
+    return TRUE;
+}
+
+static BOOLEAN DreamAVBootPassThroughWrites(
+    _In_ ULONG Code,
+    _In_reads_bytes_opt_(BufferLength) const UCHAR *Buffer,
+    _In_ ULONG BufferLength,
+    _Out_ PULONG64 TransferLength)
+{
+    UCHAR cdb[16];
+    ULONG cdbLength = 0;
+    ULONG64 transfer = 0;
+    BOOLEAN ok;
+
+    *TransferLength = 0;
+    switch (Code) {
+    case IOCTL_SCSI_PASS_THROUGH:
+        ok = DreamAVBootReadScsiCdb(Buffer, BufferLength,
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH, CdbLength),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH, Cdb),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH, DataTransferLength),
+                                    cdb, &cdbLength, &transfer);
+        break;
+    case IOCTL_SCSI_PASS_THROUGH_DIRECT:
+        ok = DreamAVBootReadScsiCdb(Buffer, BufferLength,
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH_DIRECT, CdbLength),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH_DIRECT, Cdb),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH_DIRECT, DataTransferLength),
+                                    cdb, &cdbLength, &transfer);
+        break;
+    case IOCTL_SCSI_PASS_THROUGH_EX:
+    case IOCTL_SCSI_PASS_THROUGH_DIRECT_EX:
+        ok = DreamAVBootReadScsiCdbEx(Buffer, BufferLength,
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, CdbLength),
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, Cdb),
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, DataOutTransferLength),
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, DataInTransferLength),
+                                      cdb, &cdbLength, &transfer);
+        break;
+    case IOCTL_ATA_PASS_THROUGH:
+        return DreamAVBootAtaPassThroughWrites(Buffer, BufferLength, FALSE,
+                                               TransferLength);
+    case IOCTL_ATA_PASS_THROUGH_DIRECT:
+        return DreamAVBootAtaPassThroughWrites(Buffer, BufferLength, TRUE,
+                                               TransferLength);
+    case IOCTL_MPIO_PASS_THROUGH_PATH:
+        ok = DreamAVBootReadScsiCdb(Buffer, BufferLength,
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH, CdbLength),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH, Cdb),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH, DataTransferLength),
+                                    cdb, &cdbLength, &transfer);
+        break;
+    case IOCTL_MPIO_PASS_THROUGH_PATH_DIRECT:
+        ok = DreamAVBootReadScsiCdb(Buffer, BufferLength,
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH_DIRECT, CdbLength),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH_DIRECT, Cdb),
+                                    (ULONG)offsetof(SCSI_PASS_THROUGH_DIRECT, DataTransferLength),
+                                    cdb, &cdbLength, &transfer);
+        break;
+    case IOCTL_MPIO_PASS_THROUGH_PATH_EX:
+    case IOCTL_MPIO_PASS_THROUGH_PATH_DIRECT_EX: {
+        ULONG offset = 0;
+        if (Buffer == NULL || BufferLength < sizeof(MPIO_PASS_THROUGH_PATH_EX)) {
+            return FALSE;
+        }
+        RtlCopyMemory(&offset, Buffer, sizeof(offset));
+        if (offset < sizeof(MPIO_PASS_THROUGH_PATH_EX) || offset > BufferLength) {
+            return FALSE;
+        }
+        ok = DreamAVBootReadScsiCdbEx(Buffer + offset, BufferLength - offset,
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, CdbLength),
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, Cdb),
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, DataOutTransferLength),
+                                      (ULONG)offsetof(SCSI_PASS_THROUGH_EX, DataInTransferLength),
+                                      cdb, &cdbLength, &transfer);
+        break;
+    }
+    default:
+        return FALSE;
+    }
+    if (!ok || !DreamAVBootScsiCdbWrites(cdb, cdbLength)) {
+        return FALSE;
+    }
+    *TransferLength = transfer;
+    return TRUE;
 }
 
 static NTSTATUS DreamAVBootGuardWrite(_In_ PIRP Irp,
@@ -199,34 +454,36 @@ static NTSTATUS DreamAVBootGuardWrite(_In_ PIRP Irp,
     BOOLEAN overlap = FALSE;
     BOOLEAN allowed;
     BOOLEAN blocked;
-    ULONG64 end;
 
     if (length == 0) {
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(extension->LowerDevice, Irp);
     }
-    DreamAVBootSnapshotPolicy(&mode, &protectedBytes, &allowCount, allowPids, &enablePid);
-    if (mode == DREAMAV_BOOT_MODE_OFF || extension == NULL || extension->LowerDevice == NULL) {
+    DreamAVBootSnapshotPolicy(&mode, &protectedBytes, &allowCount, allowPids,
+                              &enablePid);
+    if (mode == DREAMAV_BOOT_MODE_OFF) {
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(extension->LowerDevice, Irp);
     }
 
     if (offset == FILE_USE_FILE_POINTER_POSITION) {
         overlap = TRUE;
-    } else if (offset >= 0) {
-        end = (ULONG64)offset + (ULONG64)length;
-        if (end < (ULONG64)offset) {
-            overlap = TRUE;
-        } else {
-            overlap = ((ULONG64)offset < (ULONG64)protectedBytes);
-        }
+    } else if (offset < 0) {
+        /* Any other negative offset is FILE_WRITE_TO_END_OF_FILE or malformed;
+         * append-style writes can reach the protected area, so never treat
+         * them as harmless. */
+        overlap = TRUE;
+    } else {
+        ULONG64 start = (ULONG64)offset;
+        ULONG64 end = start + (ULONG64)length;
+        overlap = (end < start) || (start < (ULONG64)protectedBytes);
     }
     if (!overlap) {
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(extension->LowerDevice, Irp);
     }
 
-    allowed = DreamAVBootPidAllowed(processId, mode, allowCount, allowPids, enablePid);
+    allowed = DreamAVBootPidAllowed(processId, allowCount, allowPids, enablePid);
     blocked = (mode == DREAMAV_BOOT_MODE_BLOCK && !allowed);
     DreamAVBootRecordEvent(extension->DiskIndex, DREAMAV_BOOT_OP_RAW_WRITE,
                            processId, blocked,
@@ -257,13 +514,8 @@ static NTSTATUS DreamAVBootGuardDeviceControl(_In_ PIRP Irp,
     BOOLEAN allowed;
     BOOLEAN blocked;
 
-    if (extension == NULL || extension->LowerDevice == NULL) {
-        Irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
-        Irp->IoStatus.Information = 0;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
-    DreamAVBootSnapshotPolicy(&mode, &protectedBytes, &allowCount, allowPids, &enablePid);
+    DreamAVBootSnapshotPolicy(&mode, &protectedBytes, &allowCount, allowPids,
+                              &enablePid);
     UNREFERENCED_PARAMETER(protectedBytes);
     if (mode == DREAMAV_BOOT_MODE_OFF) {
         IoSkipCurrentIrpStackLocation(Irp);
@@ -272,18 +524,17 @@ static NTSTATUS DreamAVBootGuardDeviceControl(_In_ PIRP Irp,
 
     if (DreamAVBootIsPartitionControl(code)) {
         operation = DREAMAV_BOOT_OP_PARTITION_TABLE;
-    } else if (code == IOCTL_SCSI_PASS_THROUGH || code == IOCTL_SCSI_PASS_THROUGH_DIRECT) {
-        if (DreamAVBootScsiCdbWrites((const UCHAR *)Irp->AssociatedIrp.SystemBuffer,
-                                     inputLength, &transferLength)) {
-            operation = DREAMAV_BOOT_OP_SCSI_PASSTHROUGH;
-        }
+    } else if (DreamAVBootPassThroughWrites(
+                   code, (const UCHAR *)Irp->AssociatedIrp.SystemBuffer,
+                   inputLength, &transferLength)) {
+        operation = DREAMAV_BOOT_OP_SCSI_PASSTHROUGH;
     }
     if (operation == 0) {
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(extension->LowerDevice, Irp);
     }
 
-    allowed = DreamAVBootPidAllowed(processId, mode, allowCount, allowPids, enablePid);
+    allowed = DreamAVBootPidAllowed(processId, allowCount, allowPids, enablePid);
     blocked = (mode == DREAMAV_BOOT_MODE_BLOCK && !allowed);
     DreamAVBootRecordEvent(extension->DiskIndex, operation, processId, blocked, 0,
                            transferLength);
@@ -303,9 +554,11 @@ static NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
     PDEVICE_OBJECT filterDevice = stack->DeviceObject;
     PDREAMAV_BOOT_FILTER_EXTENSION extension =
         (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(DeviceObject);
-    if (extension == NULL || extension->LowerDevice == NULL) {
+    status = IoAcquireRemoveLock(&extension->RemoveLock, Irp);
+    if (!NT_SUCCESS(status)) {
         Irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -313,13 +566,18 @@ static NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
     }
     switch (stack->MajorFunction) {
     case IRP_MJ_WRITE:
-        return DreamAVBootGuardWrite(Irp, filterDevice, stack);
+        status = DreamAVBootGuardWrite(Irp, filterDevice, stack);
+        break;
     case IRP_MJ_DEVICE_CONTROL:
-        return DreamAVBootGuardDeviceControl(Irp, filterDevice, stack);
+        status = DreamAVBootGuardDeviceControl(Irp, filterDevice, stack);
+        break;
     default:
         IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(extension->LowerDevice, Irp);
+        status = IoCallDriver(extension->LowerDevice, Irp);
+        break;
     }
+    IoReleaseRemoveLock(&extension->RemoveLock, Irp);
+    return status;
 }
 
 static NTSTATUS DreamAVBootAttachDisk(_In_ ULONG DiskIndex)
@@ -354,17 +612,22 @@ static NTSTATUS DreamAVBootAttachDisk(_In_ ULONG DiskIndex)
     filterDevice->Flags |= targetDevice->Flags &
         (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE | DO_POWER_INRUSH);
     filterDevice->Characteristics = targetDevice->Characteristics;
+    filterDevice->AlignmentRequirement = targetDevice->AlignmentRequirement;
+    filterDevice->SectorSize = targetDevice->SectorSize;
+    filterDevice->StackSize = targetDevice->StackSize + 1u;
+    extension = (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
+    RtlZeroMemory(extension, sizeof(*extension));
+    extension->DiskIndex = DiskIndex;
+    IoInitializeRemoveLock(&extension->RemoveLock,
+                            DREAMAV_BOOT_REMOVE_LOCK_TAG, 0, 0);
+
     lowerDevice = IoAttachDeviceToDeviceStack(filterDevice, targetDevice);
     if (lowerDevice == NULL) {
         IoDeleteDevice(filterDevice);
         ObDereferenceObject(fileObject);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
-    extension = (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
-    RtlZeroMemory(extension, sizeof(*extension));
     extension->LowerDevice = lowerDevice;
-    extension->DiskIndex = DiskIndex;
-    filterDevice->StackSize = targetDevice->StackSize + 1u;
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
     g_BootFilters[DiskIndex] = filterDevice;
     ObDereferenceObject(fileObject);
@@ -381,7 +644,11 @@ static VOID DreamAVBootDetachAllLocked(VOID)
             PDREAMAV_BOOT_FILTER_EXTENSION extension =
                 (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
             g_BootFilters[i] = NULL;
-            if (extension != NULL && extension->LowerDevice != NULL) {
+            /* Mark removal pending with one acquisition so ordinary dispatch
+             * calls fail fast, then wait for every in-flight IRP to release. */
+            (VOID)IoAcquireRemoveLock(&extension->RemoveLock, filterDevice);
+            IoReleaseRemoveLockAndWait(&extension->RemoveLock, filterDevice);
+            if (extension->LowerDevice != NULL) {
                 IoDetachDevice(extension->LowerDevice);
                 extension->LowerDevice = NULL;
             }
@@ -399,7 +666,7 @@ static VOID DreamAVBootFillStatus(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status)
     ULONG i;
     RtlZeroMemory(Status, sizeof(*Status));
     KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
-    Status->Version = 1u;
+    Status->Version = DREAMAV_BOOT_STATUS_VERSION;
     Status->Mode = g_BootMode;
     Status->Active = (g_BootMode != DREAMAV_BOOT_MODE_OFF && g_BootAttachedDisks > 0) ? 1u : 0u;
     Status->ProtectedBytes = g_BootProtectedBytes;
@@ -451,6 +718,8 @@ VOID DreamAVBootGuardShutdown(VOID)
     DreamAVBootDetachAllLocked();
     KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
     g_BootMode = DREAMAV_BOOT_MODE_OFF;
+    g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
+    RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
     g_BootAllowCount = 0;
     g_BootEnablePid = 0;
     KeReleaseSpinLock(&g_BootStateLock, oldIrql);
@@ -475,6 +744,9 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
 
     if (Input == NULL || Status == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
     }
     mode = Input->Mode;
     if (mode > DREAMAV_BOOT_MODE_BLOCK || Input->Flags != 0 ||
@@ -531,6 +803,8 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
         DreamAVBootDetachAllLocked();
         KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
         g_BootMode = DREAMAV_BOOT_MODE_OFF;
+        g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
+        RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
         g_BootAllowCount = 0;
         g_BootEnablePid = 0;
         g_BootLastError = 0;
@@ -586,11 +860,16 @@ NTSTATUS DreamAVBootGuardGet(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status)
 NTSTATUS DreamAVBootGuardClear(VOID)
 {
     KIRQL oldIrql;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&g_BootLifecycleLock);
     DreamAVBootDetachAllLocked();
     KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
     g_BootMode = DREAMAV_BOOT_MODE_OFF;
+    g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
+    RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
     g_BootAllowCount = 0;
     g_BootEnablePid = 0;
     g_BootLastError = 0;

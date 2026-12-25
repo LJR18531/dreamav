@@ -1366,7 +1366,7 @@ def test_boot_guard_and_arp_mock_actions_and_confirmation(tmp_path):
         "window_seconds": 60,
         "gateway_ip": "192.168.1.1",
         "gateway_mac": "aa:bb:cc:dd:ee:ff",
-        "bindings": [{"ip": "192.168.1.10", "mac": "11:22:33:44:55:66"}],
+        "bindings": [{"ip": "192.168.1.10", "mac": "12:22:33:44:55:66"}],
     })
     assert configured["mode"] == "block" and configured["active"] is True
     assert configured["binding_count"] == 1
@@ -1398,3 +1398,56 @@ def test_boot_guard_and_arp_mock_actions_and_confirmation(tmp_path):
     with pytest.raises(p.ProtocolError) as excinfo:
         res("arp", "clear_events", {})
     _expect(excinfo, p.ERR_INVALID_PARAMS)
+
+
+def test_boot_guard_and_arp_events_feed_partner_rules(tmp_path):
+    service, registry, backend = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+    service.rules.create_rule(PEER_A, {
+        "schema": "dreamav.rule.v1", "id": "partner.alpha.boot_write",
+        "title": "Boot protected-region write", "severity": "critical",
+        "action_hint": "alert", "enforcement": "alert",
+        "events": ["boot_raw_write"], "enabled": True,
+        "condition": {"field": "object.length", "op": "gt", "value": 0},
+    })
+    service.rules.create_rule(PEER_A, {
+        "schema": "dreamav.rule.v1", "id": "partner.alpha.arp_gateway",
+        "title": "ARP gateway mismatch", "severity": "high",
+        "action_hint": "alert", "enforcement": "alert",
+        "events": ["arp_guard_event"], "enabled": True,
+        "condition": {"field": "object.sender_ip", "op": "equals",
+                      "value": "10.0.0.66"},
+    })
+    backend.mock_boot_events.append({
+        "time": 111, "disk_index": 0, "operation": 1,
+        "operation_name": "raw_write", "process_id": 4242, "blocked": 1,
+        "data_length": 512, "offset": 0, "length": 512,
+    })
+    boot = _invoke(service, peer, "kernel", "boot_guard_events", {"limit": 8})["result"]
+    assert boot["count"] == 1 and boot["evaluated"] == 1
+    service.drivers.mock_arp_events.append({
+        "time": 222, "interface_index": 7, "direction": "inbound",
+        "operation": "reply", "reasons": 1, "reason_names": ["gateway_mismatch"],
+        "blocked": True, "sender_mac": "12:22:33:44:55:66", "sender_ip": "10.0.0.66",
+        "target_mac": "aa:bb:cc:dd:ee:ff", "target_ip": "10.0.0.1",
+    })
+    arp = _invoke(service, peer, "arp", "events", {"limit": 8})["result"]
+    assert arp["count"] == 1 and arp["evaluated"] == 1
+    polled = service.handle_request(peer, "events.poll", {"since_seq": 0})
+    assert len(polled["events"]) == 2
+    by_rule = {}
+    for row in polled["events"]:
+        alert = row["event"]
+        for rule_id in alert["object"]["matched_rules"]:
+            by_rule[rule_id] = alert
+    boot_alert = by_rule["partner.alpha.boot_write"]
+    assert boot_alert["category"] == "volume" and boot_alert["action"] == "alerted"
+    assert boot_alert["object"]["source_event"] == "boot_raw_write"
+    assert boot_alert["object"]["event_data"]["disk_index"] == 0
+    assert boot_alert["object"]["event_data"]["length"] == 512
+    assert boot_alert["subject"]["pid"] == 4242
+    arp_alert = by_rule["partner.alpha.arp_gateway"]
+    assert arp_alert["category"] == "network" and arp_alert["action"] == "alerted"
+    assert arp_alert["object"]["event_data"]["gateway_mismatch"] is True
+    assert arp_alert["object"]["event_data"]["sender_ip"] == "10.0.0.66"
+    assert arp_alert["subject"]["ip"] == "10.0.0.66"

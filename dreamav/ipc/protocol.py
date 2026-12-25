@@ -732,6 +732,15 @@ RULE_FIELD_PATHS = {
     "object.target_pid", "object.target_image", "object.desired_access",
     "object.remote", "object.flags", "object.device_type", "object.pipe_name",
     "object.service_name", "object.thread_id", "partner.confidence", "labels",
+    # DreamAVKernel BootGuard normalized event fields.
+    "object.disk_index", "object.operation", "object.operation_name",
+    "object.offset", "object.length", "object.data_length", "object.blocked",
+    # DreamAVArp normalized event fields.
+    "subject.ip", "subject.mac", "subject.interface_index",
+    "object.interface_index", "object.direction", "object.reasons",
+    "object.reason_names", "object.sender_mac", "object.sender_ip",
+    "object.target_mac", "object.target_ip", "object.gateway_mismatch",
+    "object.static_mismatch", "object.duplicate_claim", "object.invalid_sender",
 }
 RULE_OPS = {"equals", "not_equals", "iequals", "contains", "icontains", "startswith",
             "endswith", "glob", "path_match", "regex", "iregex", "in", "not_in", "exists", "gt", "gte",

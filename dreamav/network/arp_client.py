@@ -257,6 +257,41 @@ def _reasons_text(mask: int) -> list[str]:
     return [name for bit, name in REASON_NAMES.items() if mask & bit]
 
 
+def validate_config_rules(gateway_ip: bytes, gateway_mac: bytes, flags: int,
+                          bindings: Iterable[tuple[bytes, bytes, int]]) -> None:
+    """Mirror the driver's cross-field validation before an IOCTL is sent."""
+    zero_ip = b"\x00\x00\x00\x00"
+    zero_mac = b"\x00" * 6
+    learn = bool(flags & FLAG_LEARN_GATEWAY)
+    if gateway_mac == zero_mac:
+        if gateway_ip == zero_ip and learn:
+            raise ValueError("learn_gateway requires a non-zero gateway_ip")
+    else:
+        if mac_is_multicast(gateway_mac):
+            raise ValueError("gateway_mac must be a unicast MAC address")
+        if gateway_ip == zero_ip:
+            raise ValueError("gateway_mac requires a non-zero gateway_ip")
+    if gateway_ip != zero_ip and gateway_mac == zero_mac and not learn:
+        raise ValueError("gateway_ip requires gateway_mac or the learn_gateway flag")
+    seen: set[bytes] = set()
+    for index, (ip, mac, bind_flags) in enumerate(bindings):
+        if ip == zero_ip:
+            raise ValueError(f"bindings[{index}].ip must be a non-zero IPv4 address")
+        if mac == zero_mac or mac_is_multicast(mac):
+            raise ValueError(f"bindings[{index}].mac must be a non-zero unicast MAC")
+        if bind_flags != 0:
+            raise ValueError(f"bindings[{index}].flags must be 0 (reserved)")
+        if gateway_ip != zero_ip and ip == gateway_ip:
+            raise ValueError(f"bindings[{index}].ip conflicts with gateway_ip")
+        if ip in seen:
+            raise ValueError(f"bindings[{index}].ip duplicates an earlier binding")
+        seen.add(ip)
+
+
+def mac_is_multicast(mac: bytes) -> bool:
+    return len(mac) == 6 and (mac[0] & 0x01) != 0
+
+
 class ArpClient:
     """Synchronous client for ``\\\\.\\DreamAVArp``."""
 
@@ -272,8 +307,9 @@ class ArpClient:
         if self._handle is not None:
             return self
         handle = _kernel32.CreateFileW(
-            self.device, GENERIC_READ | GENERIC_WRITE, 0, None,
-            OPEN_EXISTING, 0, None)
+            self.device, GENERIC_READ | GENERIC_WRITE,
+            0x00000001 | 0x00000002,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+            None, OPEN_EXISTING, 0, None)
         if handle == INVALID_HANDLE_VALUE or not handle:
             err = ctypes.get_last_error()
             raise ArpError(f"打开 {self.device} 失败: {ctypes.FormatError(err)}", err)
@@ -311,6 +347,13 @@ class ArpClient:
         return bytes(out_buffer.raw[:returned.value])
 
     @staticmethod
+    def _decode(raw: bytes, cls: Any, label: str) -> Any:
+        size = ctypes.sizeof(cls)
+        if len(raw) < size:
+            raise ArpError(f"DreamAVArp {label} 返回长度无效: {len(raw)} < {size}")
+        return cls.from_buffer_copy(raw)
+
+    @staticmethod
     def _status_dict(value: _Status) -> dict[str, Any]:
         return {
             "available": True,
@@ -336,7 +379,7 @@ class ArpClient:
 
     def status(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_GET_STATUS, output_size=ctypes.sizeof(_Status))
-        return self._status_dict(_Status.from_buffer_copy(raw))
+        return self._status_dict(self._decode(raw, _Status, "status"))
 
     def set_config(self, *, mode: Any = "monitor", flags: Any = None,
                    block_reasons: Any = None, window_seconds: int = 0,
@@ -363,35 +406,45 @@ class ArpClient:
             raise ValueError(
                 f"window_seconds must be 0 or {MIN_WINDOW_SECONDS}..{MAX_WINDOW_SECONDS}")
         data.window_seconds = window_seconds
-        data.gateway_ip[:] = _ip_bytes(gateway_ip, "gateway_ip")
-        data.gateway_mac[:] = _mac_bytes(gateway_mac, "gateway_mac")
+        gateway_ip_raw = _ip_bytes(gateway_ip, "gateway_ip")
+        gateway_mac_raw = _mac_bytes(gateway_mac, "gateway_mac")
         rows = list(bindings or ())
         if len(rows) > MAX_BINDINGS:
             raise ValueError(f"bindings supports at most {MAX_BINDINGS} entries")
-        data.binding_count = len(rows)
+        parsed: list[tuple[bytes, bytes, int]] = []
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise ValueError("each binding must be an object with ip/mac")
             ip = _ip_bytes(row.get("ip"), f"bindings[{index}].ip")
-            if ip == b"\x00\x00\x00\x00":
-                raise ValueError(f"bindings[{index}].ip must be a non-zero IPv4 address")
+            mac = _mac_bytes(row.get("mac"), f"bindings[{index}].mac")
+            raw_flags = row.get("flags", 0)
+            if raw_flags is None:
+                raw_flags = 0
+            if isinstance(raw_flags, bool) or not isinstance(raw_flags, int) \
+                    or not 0 <= raw_flags <= 0xFFFF:
+                raise ValueError(f"bindings[{index}].flags must be 0 (reserved)")
+            parsed.append((ip, mac, raw_flags))
+        validate_config_rules(gateway_ip_raw, gateway_mac_raw, data.flags, parsed)
+        data.gateway_ip[:] = gateway_ip_raw
+        data.gateway_mac[:] = gateway_mac_raw
+        data.binding_count = len(parsed)
+        for index, (ip, mac, bind_flags) in enumerate(parsed):
             data.bindings[index].ip[:] = ip
-            data.bindings[index].mac[:] = _mac_bytes(
-                row.get("mac"), f"bindings[{index}].mac")
-            data.bindings[index].flags = int(row.get("flags") or 0) & 0xFFFF
+            data.bindings[index].mac[:] = mac
+            data.bindings[index].flags = bind_flags
             data.bindings[index].reserved = 0
         raw = self._ioctl(IOCTL_SET_CONFIG, data, output_size=ctypes.sizeof(_Status))
-        return self._status_dict(_Status.from_buffer_copy(raw))
+        return self._status_dict(self._decode(raw, _Status, "set_config"))
 
     def clear(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_CLEAR, None, output_size=ctypes.sizeof(_Status))
-        return self._status_dict(_Status.from_buffer_copy(raw))
+        return self._status_dict(self._decode(raw, _Status, "clear"))
 
     def read_event(self) -> dict[str, Any] | None:
         raw = self._ioctl(IOCTL_GET_EVENT, output_size=ctypes.sizeof(_Event))
         if not raw:
             return None
-        value = _Event.from_buffer_copy(raw)
+        value = self._decode(raw, _Event, "event")
         return {
             "time": int(value.time),
             "interface_index": int(value.interface_index),

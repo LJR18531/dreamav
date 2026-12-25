@@ -46,6 +46,59 @@ def test_arp_probe_absent_driver_is_graceful():
     assert result["available"] is False and result["error"]
 
 
+def test_arp_config_validation_rules():
+    zero_ip = b"\x00\x00\x00\x00"
+    gw_ip = ac._ip_bytes("192.168.1.1", "gateway_ip")
+    gw_mac = ac._mac_bytes("aa:bb:cc:dd:ee:ff", "gateway_mac")
+    host_ip = ac._ip_bytes("192.168.1.10", "ip")
+    host_mac = ac._mac_bytes("12:22:33:44:55:66", "mac")
+    ac.validate_config_rules(zero_ip, b"\x00" * 6, 0, [])
+    ac.validate_config_rules(gw_ip, gw_mac, 0, [(host_ip, host_mac, 0)])
+    ac.validate_config_rules(gw_ip, b"\x00" * 6, ac.FLAG_LEARN_GATEWAY, [])
+    ac.validate_config_rules(zero_ip, b"\x00" * 6, ac.FLAG_ALLOW_UNICAST_ONLY, [])
+    bad_cases = [
+        (zero_ip, b"\x00" * 6, ac.FLAG_LEARN_GATEWAY, []),
+        (gw_ip, ac._mac_bytes("01:00:5e:00:00:01", "gateway_mac"), 0, []),
+        (zero_ip, gw_mac, 0, []),
+        (gw_ip, b"\x00" * 6, 0, []),
+        (gw_ip, gw_mac, 0, [(zero_ip, host_mac, 0)]),
+        (gw_ip, gw_mac, 0, [(host_ip, b"\x00" * 6, 0)]),
+        (gw_ip, gw_mac, 0, [(host_ip, ac._mac_bytes("33:33:00:00:00:01", "mac"), 0)]),
+        (gw_ip, gw_mac, 0, [(host_ip, host_mac, 1)]),
+        (gw_ip, gw_mac, 0, [(gw_ip, host_mac, 0)]),
+        (gw_ip, gw_mac, 0, [(host_ip, host_mac, 0), (host_ip, host_mac, 0)]),
+    ]
+    for args in bad_cases:
+        with pytest.raises(ValueError):
+            ac.validate_config_rules(*args)
+    # Invalid snapshots are rejected client-side before any IOCTL is issued.
+    with pytest.raises(ValueError):
+        ac.ArpClient().set_config(
+            mode="block", flags=["learn_gateway"],
+            bindings=[{"ip": "192.168.1.10", "mac": "12:22:33:44:55:66"}])
+    with pytest.raises(ValueError):
+        ac.ArpClient().set_config(
+            mode="block", gateway_ip="192.168.1.1", gateway_mac="aa:bb:cc:dd:ee:ff",
+            bindings=[{"ip": "192.168.1.10", "mac": "12:22:33:44:55:66", "flags": 1}])
+
+
+def test_short_driver_reply_decoding_is_rejected():
+    with pytest.raises(ac.ArpError):
+        ac.ArpClient._decode(b"\x00" * 4, ac._Status, "status")
+    with pytest.raises(ac.ArpError):
+        ac.ArpClient._decode(b"\x00" * 4, ac._Event, "event")
+    with pytest.raises(rc.R0Error):
+        rc.R0Client._decode_boot_struct(b"\x00" * 4, rc._BootGuardStatus, "状态")
+    with pytest.raises(rc.R0Error):
+        rc.R0Client._decode_boot_struct(b"\x00" * 4, rc._BootEvent, "事件")
+    value = ac.ArpClient._decode(b"\x00" * ctypes.sizeof(ac._Status),
+                                 ac._Status, "status")
+    assert int(value.mode) == ac.MODE_OFF
+    event = rc.R0Client._decode_boot_struct(b"\x00" * ctypes.sizeof(rc._BootEvent),
+                                            rc._BootEvent, "事件")
+    assert int(event.operation) == 0
+
+
 def test_r0_boot_guard_validation_helpers():
     c = rc.R0Client.__new__(rc.R0Client)
     assert c._boot_mode_value("BLOCK") == 2

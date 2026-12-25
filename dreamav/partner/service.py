@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import threading
 import time
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from ..ipc import protocol as p
-from .backend import BackendError, MockBackend
+from .backend import (BackendError, MockBackend, normalize_arp_event,
+                      normalize_boot_guard_event)
 from .config import Peer, PeerRegistry
 from .drivers import MockDriverGateway, RealDriverGateway
 from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, VelocityEngine,
@@ -39,6 +41,34 @@ def _utc_now() -> str:
 
 def _severity_rank(value: str) -> int:
     return {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}.get(value, 0)
+
+
+_ALERT_RESERVED_OBJECT_KEYS = {
+    "matched_rules", "enforcement", "action_result", "source_event", "event_data",
+}
+
+
+def _sanitize_event_data(raw: Any) -> dict[str, Any]:
+    """Keep small scalar/list details from the source event in partner alerts."""
+    if not isinstance(raw, dict):
+        return {}
+    data: dict[str, Any] = {}
+    for key, value in list(raw.items())[:32]:
+        if not isinstance(key, str) or len(key) > 64 or key in _ALERT_RESERVED_OBJECT_KEYS:
+            continue
+        if isinstance(value, bool) or value is None:
+            data[key] = value
+        elif isinstance(value, int):
+            data[key] = value
+        elif isinstance(value, float):
+            if math.isfinite(value):
+                data[key] = value
+        elif isinstance(value, str):
+            data[key] = value[:512]
+        elif isinstance(value, list) and len(value) <= 32 \
+                and all(isinstance(item, str) for item in value):
+            data[key] = [item[:128] for item in value]
+    return data
 
 
 def _parse_int(value: Any, name: str, *, minimum: int = 0, maximum: int = 0xFFFFFFFF) -> int:
@@ -227,6 +257,9 @@ class LoaderService:
             labels.append("source:wesp")
         subject = dict(context.get("subject") or {})
         obj = dict(context.get("object") or {})
+        event_data = _sanitize_event_data(context.get("object"))
+        if event_data:
+            obj["event_data"] = event_data
         obj["matched_rules"] = [str(rule.get("id") or "") for rule in matches]
         obj["enforcement"] = enforcement
         obj["action_result"] = action_result
@@ -1096,8 +1129,30 @@ class LoaderService:
             action = params.get("action")
             permission = self.drivers.action_permission(driver, action)
             self._require_permission(peer, permission)
-            return self.drivers.invoke(
-                driver, action, params.get("params", {}), peer=peer), "ok"
+            result = self.drivers.invoke(
+                driver, action, params.get("params", {}), peer=peer)
+            driver_id = driver.strip().lower() if isinstance(driver, str) else ""
+            action_id = action.strip().lower() if isinstance(action, str) else ""
+            payload = result.get("result") if isinstance(result, dict) else None
+            events = payload.get("events") if isinstance(payload, dict) else None
+            normalizer = None
+            if isinstance(events, list):
+                if driver_id == "kernel" and action_id == "boot_guard_events":
+                    normalizer = normalize_boot_guard_event
+                elif driver_id == "arp" and action_id == "events":
+                    normalizer = normalize_arp_event
+            if normalizer is not None:
+                evaluated = 0
+                for raw_event in events:
+                    context = normalizer(raw_event)
+                    if context is not None:
+                        self._process_context_locked(context, response_cache={})
+                        evaluated += 1
+                payload = dict(payload)
+                payload["evaluated"] = evaluated
+                result = dict(result)
+                result["result"] = payload
+            return result, "ok"
 
         if method == "file_protect.status":
             self._require_permission(peer, "file_protect.read")

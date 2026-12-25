@@ -4,6 +4,7 @@
 > - 合作加载器**不内置任何规则/策略**：旧版 33 条 `builtin.*` 规则已全部移除，`builtin_rules()` 恒为空；`builtin_policy.json` 不再读取，`--builtin-policy`、`builtin_policy`、`builtin_policy_path` 已移除/拒绝；`rules.builtins` 仅兼容保留（`count=0`、`deprecated=true`）；合作方必须通过 `rules.create` 等自行编写全部规则；`include_builtin` 为无操作兼容项。
 > - `file_protect.status.builtin` 恒为 `{"enabled":false,"items":[]}`，`network.status.builtin` 恒为 `{"enabled":false,"policy":null}`；PPL/自保护声明只有合作方 `owner="partner"` 与加载器 `owner="loader"`，不再有 `owner="builtin"`。
 > - `drivers.catalog` 升级为 `catalog_version=7`、`driver_order=["kernel","filter","wfp","arp","guard","wesp"]`；新增 DreamAVKernel 0.16.0 BootGuard（MBR/GPT/启动扇区）与 DreamAVArp 1.0.0（ARP 防欺骗）。
+> - BootGuard/ARP 事件在 `drivers.invoke(kernel,"boot_guard_events",...)` / `drivers.invoke(arp,"events",...)` 返回前自动规范化并送入合作方规则引擎（事件名 `boot_raw_write|boot_partition_table|boot_scsi_passthrough|boot_guard_event`、`arp_guard_event`；返回含 `evaluated`），告警 `object.event_data` 保留裁剪后的详情；不会后台自动轮询，合作方需周期调用。ARP 配置与绑定需满足交叉校验（`gateway_mac`/`gateway_ip`/`learn_gateway` 联动、绑定 MAC 非零单播、`flags=0`、IP 唯一且不等于网关 IP）。
 > - 许可证边界：`driver/` 闭源专有，发布包不携带驱动源码；`dreamav/partner/` MIT 开源。
 > - 精确动作、参数、响应与 AI 接入提示词见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`；本文下文涉及内置规则/内置策略/五驱动的旧段落视为历史参考。
 
@@ -295,6 +296,8 @@ client.bye()
 | `reg_set_value` / `reg_create_key` | `registry` | `object.registry_path/path`、`object.value_name`、`subject.pid/image` |
 | `thread_create` | `thread` | `subject.pid/image`、`object.thread_id` |
 | `process_load_image`（映像审计） | `image` | `subject.image`、`object.path` |
+| `boot_raw_write` / `boot_partition_table` / `boot_scsi_passthrough`（`boot_guard_events`） | `volume` | `subject.pid`、`object.disk_index/operation/operation_name/offset/length/data_length/blocked`；`action=blocked` 表示驱动已阻断 |
+| `arp_guard_event`（`arp.events`） | `network` | `subject.ip/mac/interface_index`、`object.direction/operation/reasons/reason_names/sender_mac/sender_ip/target_mac/target_ip/blocked/gateway_mismatch/static_mismatch/duplicate_claim/invalid_sender`；`action=blocked` 表示驱动已丢弃该帧 |
 
 可用字段与操作符完全遵循内部协议 `RULE_FIELD_PATHS` / `RULE_OPS`：`equals/not_equals/iequals/contains/icontains/startswith/endswith/glob/path_match/regex/iregex/in/not_in/exists/gt/gte/lt/lte/bitmask_any/bitmask_all`；组合节点仅 `all`/`any`/`not`。禁止脚本、代码字段和危险正则（回溯引用/环视/命名分组）。`path_match` 是 DreamAV 原创的 Windows 路径通配：大小写不敏感，`*` 跨分隔符、`?` 单字符、`<` 单级路径分量、末尾 `>` 匹配目录本身及其后代，并支持 `$(SystemRoot)`、`$(SystemDrive)`、`$(ProgramData)`、`$(ProgramFiles)`、`$(ProgramFiles(x86))` 变量展开（详见内部协议第 5 节）。
 

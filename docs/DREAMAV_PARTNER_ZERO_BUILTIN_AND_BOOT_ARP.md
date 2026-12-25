@@ -24,6 +24,16 @@
    `driver_order=["kernel","filter","wfp","arp","guard","wesp"]`。
 7. **许可证边界**：`driver/` 为闭源专有（`driver/LICENSE`，发布包不携带驱动源码）；
    `dreamav/partner/` 为 MIT 开源（`dreamav/partner/LICENSE`）。
+8. **驱动事件接入规则引擎**：`drivers.invoke(kernel,"boot_guard_events",...)` 与
+   `drivers.invoke(arp,"events",...)` 在返回原始事件前会自动把每条事件规范化并交给
+   规则引擎评估（不依赖内置规则）；返回结果新增 `evaluated` 条数，命中合作方规则时
+   按既有告警队列/执行强度处理，告警 `object.event_data` 保留经过裁剪的事件详情。
+   新增规则字段（`dreamav.rule.v1` 允许列表）：
+   `object.disk_index/operation/operation_name/offset/length/data_length/blocked`；
+   `subject.ip/mac/interface_index`，`object.interface_index/direction/reasons/reason_names/sender_mac/sender_ip/target_mac/target_ip/gateway_mismatch/static_mismatch/duplicate_claim/invalid_sender`。
+   `boot_guard_events` 规范化为 `boot_raw_write`(1)/`boot_partition_table`(2)/
+   `boot_scsi_passthrough`(3)/`boot_guard_event`（category=`volume`）；`events`
+   规范化为 `arp_guard_event`（category=`network`，`object.<reason>=true` 表示对应原因命中）。
 
 ## 2. 合作加载器启动与退出（零内置规则版）
 
@@ -74,20 +84,35 @@
 | `boot_guard_status` | `driver.read` | `{}` | 同 `set_boot_guard` 的状态结构 |
 | `set_boot_guard` | `driver.write` | `mode` 必填 `off|monitor|block`；`protected_bytes` 可选 int（`0`=默认 1 MiB，否则 `512..16777216`）；`allow_pids` 可选 int 数组（最多 8 个）；`mode="off"` 必须 `confirm=true` | `mode/active/protected_bytes/attached_disks/max_disks/allow_count/queued_events/dropped_events/observed/blocked/last_error/enable_pid/allow_pids` |
 | `clear_boot_guard` | `driver.write` | `confirm=true` 必填 | 状态结构（恢复默认配置） |
-| `boot_guard_events` | `events.read` | `limit` 可选 `1..128`，默认 128 | `{"events":[...],"count":N}`（**读取并移除**事件） |
+| `boot_guard_events` | `events.read` | `limit` 可选 `1..128`，默认 128 | `{"events":[...],"count":N,"evaluated":M}`（**读取并移除**事件；`evaluated` 为交给规则引擎的条数） |
 | `clear_boot_guard_events` | `driver.write` | `confirm=true` 必填 | `{"ok":true,...}` |
 
 事件字段：`time, disk_index, operation, operation_name(raw_write|partition_table|scsi_passthrough), process_id, blocked, data_length, offset, length`。
+`data_length` 为触发写入的传输/提交长度；`blocked=true` 时该次写入已被驱动阻断或返回错误。
 
 保护语义：
 
-- 对每块磁盘 FDO 上层动态挂载过滤设备；仅在 `monitor`/`block` 模式生效；启用进程
-  PID 与 PID≤4 自动受信任，`allow_pids` 额外放行最多 8 个 PID。
+- 对每块磁盘 FDO 上层动态挂载过滤设备；挂载前初始化 `IO_REMOVE_LOCK`，卸载时先
+  acquire 再 `IoReleaseRemoveLockAndWait` 排空在途 IRP，避免卸载竞态。启用进程
+  PID 与 PID≤4 自动受信任，`allow_pids` 额外放行最多 8 个 PID。**注意**：PID 信任
+  按数字 PID 匹配，PID 复用后可能继承信任（当前仅在源码注释中说明，未绑定
+  `PEPROCESS`/创建时间）；高安全环境请限制 `allow_pids` 使用。
 - 拦截范围：与前 `protected_bytes`（默认磁盘最前 1 MiB）重叠的原始
-  `IRP_MJ_WRITE`；分区表/布局控制 IOCTL（`IOCTL_DISK_SET_DRIVE_LAYOUT(_EX)`、
-  `IOCTL_DISK_SET_PARTITION_INFO(_EX)`）；带写/格式化 CDB 的 SCSI pass-through。
+  `IRP_MJ_WRITE`（负偏移视为与保护范围重叠，正偏移做 64 位溢出检查）；分区表/
+  布局控制 IOCTL（`IOCTL_DISK_SET_DRIVE_LAYOUT(_EX)`、`IOCTL_DISK_SET_PARTITION_INFO(_EX)`、
+  `IOCTL_DISK_CREATE_DISK`、`IOCTL_DISK_DELETE_DRIVE_LAYOUT`）；SCSI/ATA/MPIO
+  pass-through（`IOCTL_SCSI_PASS_THROUGH(_DIRECT)(_EX)`、`IOCTL_ATA_PASS_THROUGH(_DIRECT)`、
+  `IOCTL_MPIO_PASS_THROUGH_PATH(_DIRECT)(_EX)`）。SCSI CDB 按写/格式化 opcode 判定，
+  `0xA1/0x85` ATA PASS-THROUGH 解析内嵌 ATA 命令（12 字节 CDB 在 byte 9，16 字节
+  在 byte 14）；ATA 命令按只读/非媒体白名单放行，未知或写/格式化/安全擦除/下载
+  微码命令一律按写处理，CDB 长度不足时保守判为写。
+- `set_boot_guard`/`clear_boot_guard` 在非 PASSIVE_LEVEL 调用返回
+  `STATUS_INVALID_DEVICE_STATE`；`mode="off"`、`clear_boot_guard` 与
+  `clear_boot_guard_events` 会重置保护范围/允许 PID/事件计数等状态。
 - `monitor` 只记录事件不阻断；`block` 同时记录并阻断。没有挂载任何磁盘时
   `set_boot_guard` 返回 `ERR_BACKEND_UNAVAILABLE`，`details.reason="driver_unavailable"`。
+- 事件读取不会自动后台轮询；合作方应周期性调用 `boot_guard_events`，调用时命中的
+  合作方规则立即产生告警（`boot_*` 事件）与 `object.event_data` 详情。
 
 示例：
 
@@ -106,9 +131,9 @@
 | 动作 | 权限 | 参数 | 返回要点 |
 | --- | --- | --- | --- |
 | `status` | `driver.read` | `{}` | `version/mode/active/flags/flag_names/block_reasons/block_reason_names/window_seconds/attached_interfaces/binding_count/queued_events/dropped_events/observed/blocked/last_error/gateway_ip/gateway_mac/effective_gateway_mac` |
-| `set_config` | `driver.write` | `mode` 可选 `off|monitor|block`（默认 `monitor`；`off` 需 `confirm=true`）；`flags` 可选 `learn_gateway` / `allow_unicast_only`（名称数组、逗号分隔或位掩码）；`block_reasons` 可选原因名数组/位掩码；`window_seconds` 可选（`0`=300，否则 `5..3600`）；`gateway_ip`、`gateway_mac` 可选；`bindings` 可选 `[{ip,mac}]` 最多 16 条 | 最新状态结构（整份配置快照替换旧配置） |
+| `set_config` | `driver.write` | `mode` 可选 `off|monitor|block`（默认 `monitor`；`off` 需 `confirm=true`）；`flags` 可选 `learn_gateway` / `allow_unicast_only`（名称数组、逗号分隔或位掩码）；`block_reasons` 可选原因名数组/位掩码；`window_seconds` 可选（`0`=300，否则 `5..3600`）；`gateway_ip`、`gateway_mac` 可选；`bindings` 可选 `[{ip,mac,flags:0}]` 最多 16 条 | 最新状态结构（整份配置快照替换旧配置） |
 | `clear` | `driver.write` | `confirm=true` 必填 | 关闭并清空配置后的状态 |
-| `events` | `events.read` | `limit` 可选 `1..128`，默认 128 | `{"events":[...],"count":N}`（**读取并移除**） |
+| `events` | `events.read` | `limit` 可选 `1..128`，默认 128 | `{"events":[...],"count":N,"evaluated":M}`（**读取并移除**；`evaluated` 为交给规则引擎的条数） |
 | `clear_events` | `driver.write` | `confirm=true` 必填 | 清空事件环后的状态 |
 
 `block_reasons` 位值：`gateway_mismatch=1`、`static_mismatch=2`、
@@ -117,20 +142,41 @@
 `block_reasons` 后才阻断，以压低误报。`window_seconds` 用于重复 IP-MAC 声明的
 去抖窗口。
 
+配置交叉校验（驱动与 Python 客户端/合作加载器一致，失败返回
+`ERR_INVALID_PARAMS` 或不改变旧状态）：
+
+- `gateway_mac` 非零时必须是单播 MAC 且要求 `gateway_ip` 非零；`gateway_mac` 为零时
+  只有设置 `learn_gateway` 才允许 `gateway_ip` 非零，且 `learn_gateway` 要求
+  `gateway_ip` 非零；`gateway_mac` 与 `gateway_ip` 不得只配一半。
+- `bindings` 每条 IP 必须非零且互不重复、不得等于 `gateway_ip`；MAC 必须非零且为
+  单播；`flags` 保留必须为 `0`；最多 16 条。
+- 配置为整份快照，校验失败不会修改正在生效的旧配置；客户端先本地校验再发 IOCTL。
+
 事件字段：`time, interface_index, direction(inbound|outbound), direction_code,
 operation(request|reply), operation_code, reasons, reason_names, blocked,
 sender_mac, sender_ip, target_mac, target_ip`。
 
-保护语义（Ethernet ARP，含 802.1Q/S-VLAN 标签）：
+保护语义（Ethernet ARP，含最多 4 层 802.1Q/802.1ad/QinQ 标签，TPID 覆盖
+`0x8100/0x88A8/0x9100/0x9200`）：
 
 - `gateway_ip`/`gateway_mac` 静态绑定生效后，不匹配该网关 MAC 的 ARP 声明命中
-  `gateway_mismatch`；`flags=["learn_gateway"]` 允许从首个观测到的网关应答学习
-  有效网关 MAC（存在被首包投毒风险，仅建议受控网络使用）。
+  `gateway_mismatch`（任意方向）；`flags=["learn_gateway"]` 只在本机有效网关 MAC
+  为空时从**入站** ARP 请求/应答（opcode 1/2，发送方 MAC 非零且单播）学习首个网关
+  MAC，本机出站声明、零/组播/广播发送方不参与学习（存在被首包投毒风险，仅建议
+  受控网络使用）。静态 MAC 始终优先于学习结果。
 - `bindings` 静态 IP-MAC 表不匹配命中 `static_mismatch`；同一接口同一 IP 出现
-  不同 MAC 声明命中 `duplicate_claim`。
-- `flags=["allow_unicast_only"]` 拒绝多播/广播发送方 MAC，命中 `invalid_sender`。
+  不同 MAC 声明命中 `duplicate_claim`（零/组播/广播发送方不写入重复声明表）。
+- `flags=["allow_unicast_only"]` 拒绝零、多播或广播发送方 MAC，命中 `invalid_sender`。
 - 仅当命中原因位包含于 `BlockReasons` 且模式为 `block` 时丢弃该帧；`monitor`
-  模式全部只记录不丢弃。
+  模式全部只记录不丢弃。一次发送/接收可能包含多个 `NET_BUFFER`，任一 `NET_BUFFER`
+  命中即丢弃整条 NBL 并逐个以 `NDIS_STATUS_SUCCESS` 完成发送；接收丢弃路径仅映射
+  `NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL -> NDIS_RETURN_FLAGS_DISPATCH_LEVEL`，避免把
+  `RESOURCES` 位误当 `SINGLE_QUEUE` 返回。
+- 读取 `events` 时每条事件按 `arp_guard_event`（category=`network`）送入合作方规则
+  引擎；告警中的 `object.event_data` 携带 `sender_ip/sender_mac/target_ip/target_mac/
+  direction/operation/reasons/reason_names/blocked/gateway_mismatch/static_mismatch/
+  duplicate_claim/invalid_sender`。读取动作本身已消费队列，不会后台自动轮询，合作方
+  需周期性调用。
 
 示例：
 
@@ -142,7 +188,7 @@ sender_mac, sender_ip, target_mac, target_ip`。
             "block_reasons":["gateway_mismatch"],
             "gateway_ip":"192.168.1.1",
             "gateway_mac":"aa:bb:cc:dd:ee:ff",
-            "bindings":[{"ip":"192.168.1.10","mac":"11:22:33:44:55:66"}]}}}
+            "bindings":[{"ip":"192.168.1.10","mac":"12:22:33:44:55:66"}]}}}
 ```
 
 ## 6. 错误、权限与确认约定
@@ -164,9 +210,9 @@ sender_mac, sender_ip, target_mac, target_ip`。
 2. 先调用 system.capabilities 与 drivers.catalog（catalog_version=7，driver_order=[kernel,filter,wfp,arp,guard,wesp]），以实时返回为准，不要硬编码动作。
 3. 所有事件规则由本合作方用 dreamav.rule.v1 自行创建：rules.validate -> rules.simulate -> rules.create/update/delete/set_enabled。
 4. 加载器没有内置规则；rules.builtins 仅返回 count=0 且 deprecated，不得使用 builtin. 前缀创建规则，rules.evaluate 的 include_builtin 不产生任何规则。
-5. 事件字段可用 subject.parent_image、object.thread_id 等；拦截/终止需 rules.write + response.request，否则降级为 alert。
-6. MBR/GPT 启动区保护：drivers.invoke(kernel, boot_guard_status/set_boot_guard/boot_guard_events/clear_boot_guard/clear_boot_guard_events)；set_boot_guard 参数 mode/protected_bytes(0 或 512..16777216)/allow_pids(≤8)，mode=off、clear、clear_* 必须 confirm=true。
-7. ARP 防欺骗：drivers.invoke(arp, status/set_config/clear/events/clear_events)；默认仅阻断 gateway_mismatch|static_mismatch；mode=off、clear、clear_events 必须 confirm=true；set_config 整份覆盖，最多 16 条静态绑定。
+5. 事件字段可用 subject.parent_image、object.thread_id 等；BootGuard/DreamAVArp 事件字段见下条；拦截/终止需 rules.write + response.request，否则降级为 alert。
+6. MBR/GPT 启动区保护：drivers.invoke(kernel, boot_guard_status/set_boot_guard/boot_guard_events/clear_boot_guard/clear_boot_guard_events)；set_boot_guard 参数 mode/protected_bytes(0 或 512..16777216)/allow_pids(≤8)，mode=off、clear、clear_* 必须 confirm=true。boot_guard_events 会把事件规范化为 boot_raw_write/boot_partition_table/boot_scsi_passthrough 并自动评估本合作方规则，返回 evaluated 条数；PID 信任按数字 PID，存在 PID 复用风险。
+7. ARP 防欺骗：drivers.invoke(arp, status/set_config/clear/events/clear_events)；默认仅阻断 gateway_mismatch|static_mismatch；mode=off、clear、clear_events 必须 confirm=true；set_config 整份覆盖，最多 16 条静态绑定（MAC 必须非零单播、flags=0、IP 唯一且不得等于 gateway_ip）；存在 gateway_mac 时必须同时给 gateway_ip，给 gateway_ip 时必须同时给 gateway_mac 或 learn_gateway，learn_gateway 必须有 gateway_ip。events 会把事件规范化为 arp_guard_event（category=network）并自动评估本合作方规则，返回 evaluated 条数；告警 object.event_data 携带完整裁剪详情，规则可用 object.gateway_mismatch 等布尔字段。
 8. 文件保护/网络控制只通过 file_protect.* / network.* 操作本合作方层；builtin 层恒关闭；不同 whitelist/blocked 模式冲突返回 ERR_CONFLICT。
 9. 遇到 ERR_INVALID_PARAMS 修正参数后重试；ERR_BACKEND_UNAVAILABLE 表示驱动未安装/版本旧，不要重试循环；确认类动作必须显式传 confirm=true。
 ```

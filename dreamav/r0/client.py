@@ -1750,10 +1750,18 @@ class R0Client:
             "allow_pids": allow,
         }
 
+    @staticmethod
+    def _decode_boot_struct(raw: bytes, cls: Any, label: str) -> Any:
+        size = ctypes.sizeof(cls)
+        if len(raw) < size:
+            raise R0Error(f"启动引导保护 {label} 返回长度无效: {len(raw)} < {size}")
+        return cls.from_buffer_copy(raw)
+
     def boot_guard_status(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_GET_BOOT_GUARD,
                           output_size=ctypes.sizeof(_BootGuardStatus))
-        return self._boot_status_dict(_BootGuardStatus.from_buffer_copy(raw))
+        return self._boot_status_dict(
+            self._decode_boot_struct(raw, _BootGuardStatus, "状态"))
 
     def set_boot_guard(self, mode: Any = "monitor", *,
                        protected_bytes: int = 0,
@@ -1792,13 +1800,15 @@ class R0Client:
         self._require_write("设置 MBR/启动引导保护")
         raw = self._ioctl(IOCTL_SET_BOOT_GUARD, data,
                           output_size=ctypes.sizeof(_BootGuardStatus))
-        return self._boot_status_dict(_BootGuardStatus.from_buffer_copy(raw))
+        return self._boot_status_dict(
+            self._decode_boot_struct(raw, _BootGuardStatus, "设置"))
 
     def clear_boot_guard(self) -> dict[str, Any]:
         self._require_write("关闭 MBR/启动引导保护")
         raw = self._ioctl(IOCTL_CLEAR_BOOT_GUARD, None,
                           output_size=ctypes.sizeof(_BootGuardStatus))
-        return self._boot_status_dict(_BootGuardStatus.from_buffer_copy(raw))
+        return self._boot_status_dict(
+            self._decode_boot_struct(raw, _BootGuardStatus, "清除"))
 
     @staticmethod
     def _boot_event_dict(value: _BootEvent) -> dict[str, Any]:
@@ -1821,7 +1831,8 @@ class R0Client:
                           output_size=ctypes.sizeof(_BootEvent))
         if not raw:
             return None
-        return self._boot_event_dict(_BootEvent.from_buffer_copy(raw))
+        return self._boot_event_dict(
+            self._decode_boot_struct(raw, _BootEvent, "事件"))
 
     def drain_boot_events(self, limit: int = MAX_BOOT_EVENTS) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []

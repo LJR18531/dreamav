@@ -89,6 +89,102 @@ def normalize_image_event(raw: Any, process_id: int = 0) -> dict[str, Any] | Non
     }
 
 
+_BOOT_EVENT_NAMES = {
+    1: "boot_raw_write",
+    2: "boot_partition_table",
+    3: "boot_scsi_passthrough",
+}
+
+_ARP_REASON_FLAGS = (
+    ("gateway_mismatch", 0x1),
+    ("static_mismatch", 0x2),
+    ("duplicate_claim", 0x4),
+    ("invalid_sender", 0x8),
+)
+
+
+def _safe_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_boot_guard_event(raw: Any) -> dict[str, Any] | None:
+    """Convert a ``DreamAVKernel`` BootGuard event row into a rule context."""
+    if not isinstance(raw, dict):
+        return None
+    if not any(key in raw for key in ("operation", "disk_index", "process_id")):
+        return None
+    operation = _safe_int(raw.get("operation"))
+    blocked = bool(raw.get("blocked"))
+    return {
+        "event": _BOOT_EVENT_NAMES.get(operation, "boot_guard_event"),
+        "source": "dreamav-kernel",
+        "category": "volume",
+        "action": "blocked" if blocked else "observed",
+        "subject": {"pid": _safe_int(raw.get("process_id"))},
+        "object": {
+            "disk_index": _safe_int(raw.get("disk_index")),
+            "operation": operation,
+            "operation_name": str(raw.get("operation_name") or ""),
+            "offset": _safe_int(raw.get("offset")),
+            "length": _safe_int(raw.get("length")),
+            "data_length": _safe_int(raw.get("data_length")),
+            "blocked": blocked,
+        },
+        "time": _safe_int(raw.get("time")),
+        "labels": ["source:dreamav-kernel", "guard:boot_guard"],
+    }
+
+
+def normalize_arp_event(raw: Any) -> dict[str, Any] | None:
+    """Convert a ``DreamAVArp`` event row into a rule context."""
+    if not isinstance(raw, dict):
+        return None
+    if not any(key in raw for key in ("reasons", "sender_mac", "sender_ip", "blocked")):
+        return None
+    reasons = _safe_int(raw.get("reasons"))
+    raw_names = raw.get("reason_names")
+    if isinstance(raw_names, list):
+        reason_names = [str(name) for name in raw_names if isinstance(name, str)]
+    else:
+        reason_names = [name for name, bit in _ARP_REASON_FLAGS if reasons & bit]
+    blocked = bool(raw.get("blocked"))
+    sender_mac = str(raw.get("sender_mac") or "")
+    sender_ip = str(raw.get("sender_ip") or "")
+    target_mac = str(raw.get("target_mac") or "")
+    target_ip = str(raw.get("target_ip") or "")
+    interface_index = _safe_int(raw.get("interface_index"))
+    obj: dict[str, Any] = {
+        "interface_index": interface_index,
+        "direction": str(raw.get("direction") or ""),
+        "operation": str(raw.get("operation") or ""),
+        "reasons": reasons,
+        "reason_names": reason_names,
+        "blocked": blocked,
+        "sender_mac": sender_mac,
+        "sender_ip": sender_ip,
+        "target_mac": target_mac,
+        "target_ip": target_ip,
+    }
+    for name, bit in _ARP_REASON_FLAGS:
+        obj[name] = bool(reasons & bit)
+    return {
+        "event": "arp_guard_event",
+        "source": "dreamav-arp",
+        "category": "network",
+        "action": "blocked" if blocked else "observed",
+        "subject": {"ip": sender_ip, "mac": sender_mac,
+                    "interface_index": interface_index},
+        "object": obj,
+        "time": _safe_int(raw.get("time")),
+        "labels": ["source:dreamav-arp", "guard:arp_guard"],
+    }
+
+
 class MockBackend:
     """In-memory backend for tests and deterministic demos."""
 

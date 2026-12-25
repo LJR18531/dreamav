@@ -8,12 +8,17 @@
  *
  * Design notes:
  *   - Only lightweight per-packet work: an off fast path returns immediately;
- *     ARP inspection reads at most one NET_BUFFER (no allocation).
+ *     ARP inspection linearises at most 64 bytes per NET_BUFFER with no
+ *     pool allocation and walks every NET_BUFFER in an NBL.
  *   - Config/event state is a small fixed set of globals protected by one
  *     spin lock; no pool allocation in the data path.
  *   - Default BlockReasons covers high-confidence gateway/static mismatches
  *     only.  Duplicate-claim blocking must be opted into, keeping false
  *     positives low on networks where DHCP reassigns addresses.
+ *   - Gateway MAC learning (when GatewayMac is zero and LEARN_GATEWAY is set)
+ *     accepts only inbound ARP messages claiming the configured gateway IP,
+ *     never local outbound claims.  Static GatewayMac is recommended on
+ *     untrusted LANs because any first-seen learning is inherently racy.
  *   - Requires installation as an NDIS lightweight filter (netcfg + INF).
  */
 #include <ndis.h>
@@ -61,7 +66,6 @@ static ULONG g_ArpEventHead;
 static ULONG g_ArpEventCount;
 static DREAMAV_ARP_EVENT g_ArpEvents[DREAMAV_ARP_MAX_EVENTS];
 static DREAMAV_ARP_LEARN_ENTRY g_ArpLearn[DREAMAV_ARP_MAX_LEARN];
-static ULONG g_ArpLearnClock;
 
 static NDIS_STRING g_FriendlyName = RTL_CONSTANT_STRING(L"DreamAV ARP Guard");
 static NDIS_STRING g_UniqueName =
@@ -97,10 +101,7 @@ static BOOLEAN DreamAVArpMacIsZero(_In_reads_(6) const UCHAR *Mac)
 
 static BOOLEAN DreamAVArpMacIsBroadcastOrMulticast(_In_reads_(6) const UCHAR *Mac)
 {
-    if ((Mac[0] & 0x01u) != 0) {
-        return TRUE;
-    }
-    return (Mac[0] & Mac[1] & Mac[2] & Mac[3] & Mac[4] & Mac[5]) == 0xFF;
+    return (Mac[0] & 0x01u) != 0;
 }
 
 static ULONGLONG DreamAVArpNowMs(VOID)
@@ -188,19 +189,30 @@ static ULONG DreamAVArpEvaluateDuplicateLocked(_In_ ULONG IfIndex,
     RtlCopyMemory(g_ArpLearn[i].Ip, Ip, 4);
     RtlCopyMemory(g_ArpLearn[i].Mac, Mac, 6);
     g_ArpLearn[i].LastSeenMs = NowMs;
-    g_ArpLearnClock++;
     return 0;
 }
 
 /* Inspect one Ethernet frame.  Returns TRUE when the frame should be dropped.
  * Frame data has already been linearised by the caller into at least 42 bytes
  * when available. */
+#define DREAMAV_ARP_VLAN_MAX_DEPTH 4u
+
+static BOOLEAN DreamAVArpIsVlanTpid(_In_ USHORT EtherType)
+{
+    return EtherType == 0x8100u || EtherType == 0x88A8u ||
+           EtherType == 0x9100u || EtherType == 0x9200u;
+}
+
+/* Inspect one Ethernet frame.  Returns TRUE when the frame should be dropped.
+ * Frame data has already been linearised by the caller into at least 42 bytes
+ * when available (up to 64 bytes, enough for four stacked VLAN tags plus ARP). */
 static BOOLEAN DreamAVArpInspectFrame(_In_ ULONG IfIndex,
                                       _In_ ULONG Direction,
                                       _In_reads_bytes_(Length) const UCHAR *Frame,
                                       _In_ ULONG Length)
 {
     ULONG offset = 14;
+    ULONG vlanDepth = 0;
     USHORT etherType;
     const UCHAR *arp;
     USHORT opcode;
@@ -211,19 +223,22 @@ static BOOLEAN DreamAVArpInspectFrame(_In_ ULONG IfIndex,
     ULONGLONG nowMs;
     ULONGLONG windowMs;
     BOOLEAN blocked = FALSE;
+    BOOLEAN senderInvalid;
 
     if (g_ArpMode == DREAMAV_ARP_MODE_OFF || Frame == NULL || Length < 14) {
         return FALSE;
     }
     etherType = (USHORT)(((USHORT)Frame[12] << 8) | Frame[13]);
-    if (etherType == 0x8100u || etherType == 0x88A8u) {
-        if (Length < 18) {
+    while (DreamAVArpIsVlanTpid(etherType) && vlanDepth < DREAMAV_ARP_VLAN_MAX_DEPTH) {
+        if (Length < offset + 4u) {
             return FALSE;
         }
-        etherType = (USHORT)(((USHORT)Frame[16] << 8) | Frame[17]);
-        offset = 18;
+        etherType = (USHORT)(((USHORT)Frame[offset + 2u] << 8) |
+                             Frame[offset + 3u]);
+        offset += 4u;
+        vlanDepth++;
     }
-    if (etherType != 0x0806u || Length < offset + 28) {
+    if (etherType != 0x0806u || Length < offset + 28u) {
         return FALSE;
     }
     arp = Frame + offset;
@@ -245,8 +260,10 @@ static BOOLEAN DreamAVArpInspectFrame(_In_ ULONG IfIndex,
         return FALSE;
     }
     windowMs = (ULONGLONG)g_ArpConfig.WindowSeconds * 1000ULL;
+    senderInvalid = DreamAVArpMacIsZero(arp + 8) ||
+                    DreamAVArpMacIsBroadcastOrMulticast(arp + 8);
     if ((g_ArpConfig.Flags & DREAMAV_ARP_FLAG_ALLOW_UNICAST_ONLY) != 0 &&
-        DreamAVArpMacIsBroadcastOrMulticast(arp + 8)) {
+        senderInvalid) {
         reasons |= DREAMAV_ARP_REASON_INVALID_SENDER;
     }
     if (!DreamAVArpIpIsZero(g_ArpConfig.GatewayIp) &&
@@ -257,7 +274,16 @@ static BOOLEAN DreamAVArpInspectFrame(_In_ ULONG IfIndex,
             }
         } else if ((g_ArpConfig.Flags & DREAMAV_ARP_FLAG_LEARN_GATEWAY) != 0) {
             if (DreamAVArpMacIsZero(g_ArpEffectiveGatewayMac)) {
-                RtlCopyMemory(g_ArpEffectiveGatewayMac, arp + 8, 6);
+                /* Learn only from inbound gateway claims (requests or
+                 * replies) with a valid unicast sender MAC.  Local outbound
+                 * claims are never trusted as the learning source because a
+                 * local attacker could poison the cache before the real
+                 * gateway speaks. */
+                if (!senderInvalid &&
+                    Direction == DREAMAV_ARP_DIR_INBOUND &&
+                    (opcode == 1u || opcode == 2u)) {
+                    RtlCopyMemory(g_ArpEffectiveGatewayMac, arp + 8, 6);
+                }
             } else if (!DreamAVArpEqual(arp + 8, g_ArpEffectiveGatewayMac, 6)) {
                 reasons |= DREAMAV_ARP_REASON_GATEWAY_MISMATCH;
             }
@@ -271,8 +297,10 @@ static BOOLEAN DreamAVArpInspectFrame(_In_ ULONG IfIndex,
             break;
         }
     }
-    reasons |= DreamAVArpEvaluateDuplicateLocked(IfIndex, arp + 14, arp + 8,
-                                                 nowMs, windowMs);
+    if (!DreamAVArpIpIsZero(arp + 14) && !senderInvalid) {
+        reasons |= DreamAVArpEvaluateDuplicateLocked(IfIndex, arp + 14, arp + 8,
+                                                     nowMs, windowMs);
+    }
     if (reasons != 0) {
         blocked = (mode == DREAMAV_ARP_MODE_BLOCK &&
                    (reasons & g_ArpConfig.BlockReasons) != 0);
@@ -293,7 +321,7 @@ static BOOLEAN DreamAVArpInspectNetBuffer(_In_ ULONG IfIndex, _In_ ULONG Directi
         return FALSE;
     }
     length = NET_BUFFER_DATA_LENGTH(NetBuffer);
-    if (length < 42) {
+    if (length < 42u) {
         return FALSE;
     }
     data = NdisGetDataBuffer(NetBuffer, (length < sizeof(storage)) ? length : sizeof(storage),
@@ -303,6 +331,24 @@ static BOOLEAN DreamAVArpInspectNetBuffer(_In_ ULONG IfIndex, _In_ ULONG Directi
     }
     return DreamAVArpInspectFrame(IfIndex, Direction, data,
                                   (length < sizeof(storage)) ? length : sizeof(storage));
+}
+
+/* An NBL may chain several NET_BUFFERs.  Check all of them and drop the whole
+ * NBL when any segment matches, otherwise a crafted second NB could bypass. */
+static BOOLEAN DreamAVArpInspectNetBufferList(_In_ ULONG IfIndex,
+                                              _In_ ULONG Direction,
+                                              _In_ PNET_BUFFER_LIST Nbl)
+{
+    PNET_BUFFER nb;
+    if (Nbl == NULL) {
+        return FALSE;
+    }
+    for (nb = NET_BUFFER_LIST_FIRST_NB(Nbl); nb != NULL; nb = NET_BUFFER_NEXT_NB(nb)) {
+        if (DreamAVArpInspectNetBuffer(IfIndex, Direction, nb)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static VOID DreamAVArpAppendNbl(_Inout_ PNET_BUFFER_LIST *Head,
@@ -343,8 +389,8 @@ static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
         NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0u;
     while (current != NULL) {
         PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
-        if (DreamAVArpInspectNetBuffer(ifIndex, DREAMAV_ARP_DIR_OUTBOUND,
-                                       NET_BUFFER_LIST_FIRST_NB(current))) {
+        if (DreamAVArpInspectNetBufferList(ifIndex, DREAMAV_ARP_DIR_OUTBOUND,
+                                           current)) {
             DreamAVArpAppendNbl(&dropHead, &dropTail, current);
         } else {
             DreamAVArpAppendNbl(&allowedHead, &allowedTail, current);
@@ -355,6 +401,11 @@ static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
         NdisFSendNetBufferLists(ctx->NdisFilterHandle, allowedHead, PortNumber, SendFlags);
     }
     if (dropHead != NULL) {
+        PNET_BUFFER_LIST dropIter;
+        for (dropIter = dropHead; dropIter != NULL;
+             dropIter = NET_BUFFER_LIST_NEXT_NBL(dropIter)) {
+            NET_BUFFER_LIST_STATUS(dropIter) = NDIS_STATUS_SUCCESS;
+        }
         NdisFSendNetBufferListsComplete(ctx->NdisFilterHandle, dropHead, completeFlags);
     }
 }
@@ -380,6 +431,7 @@ static VOID DreamAVArpReceiveNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext
     PNET_BUFFER_LIST allowedHead = NULL, allowedTail = NULL;
     PNET_BUFFER_LIST dropHead = NULL, dropTail = NULL;
     ULONG allowedCount = 0;
+    ULONG returnFlags = 0;
     ULONG ifIndex;
 
     UNREFERENCED_PARAMETER(NumberOfNetBufferLists);
@@ -392,10 +444,13 @@ static VOID DreamAVArpReceiveNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext
         return;
     }
     ifIndex = (ctx->IfIndex != 0) ? (ULONG)ctx->IfIndex : (ULONG)ctx->BaseMiniportIfIndex;
+    if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0) {
+        returnFlags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+    }
     while (current != NULL) {
         PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
-        if (DreamAVArpInspectNetBuffer(ifIndex, DREAMAV_ARP_DIR_INBOUND,
-                                       NET_BUFFER_LIST_FIRST_NB(current))) {
+        if (DreamAVArpInspectNetBufferList(ifIndex, DREAMAV_ARP_DIR_INBOUND,
+                                           current)) {
             DreamAVArpAppendNbl(&dropHead, &dropTail, current);
         } else {
             DreamAVArpAppendNbl(&allowedHead, &allowedTail, current);
@@ -404,7 +459,10 @@ static VOID DreamAVArpReceiveNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext
         current = next;
     }
     if (dropHead != NULL) {
-        NdisFReturnNetBufferLists(ctx->NdisFilterHandle, dropHead, ReceiveFlags);
+        /* Map receive flags to return flags explicitly: their bit layouts
+         * differ (for example bit 0x2 is RESOURCES on receive but
+         * SINGLE_QUEUE on return). */
+        NdisFReturnNetBufferLists(ctx->NdisFilterHandle, dropHead, returnFlags);
     }
     if (allowedHead != NULL) {
         NdisFIndicateReceiveNetBufferLists(ctx->NdisFilterHandle, allowedHead,
@@ -651,7 +709,20 @@ static NTSTATUS DreamAVArpSetConfig(_In_ const DREAMAV_ARP_CONFIG *Input,
     config.WindowSeconds = windowSeconds;
     if (DreamAVArpMacIsZero(config.GatewayMac)) {
         RtlZeroMemory(config.GatewayMac, 6);
+        if (DreamAVArpIpIsZero(config.GatewayIp) &&
+            (config.Flags & DREAMAV_ARP_FLAG_LEARN_GATEWAY) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
     } else if (DreamAVArpMacIsBroadcastOrMulticast(config.GatewayMac)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!DreamAVArpIpIsZero(config.GatewayIp) &&
+        DreamAVArpMacIsZero(config.GatewayMac) &&
+        (config.Flags & DREAMAV_ARP_FLAG_LEARN_GATEWAY) == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (DreamAVArpIpIsZero(config.GatewayIp) &&
+        !DreamAVArpMacIsZero(config.GatewayMac)) {
         return STATUS_INVALID_PARAMETER;
     }
     bindingCount = config.BindingCount;
@@ -661,6 +732,10 @@ static NTSTATUS DreamAVArpSetConfig(_In_ const DREAMAV_ARP_CONFIG *Input,
             DreamAVArpMacIsZero(binding->Mac) ||
             DreamAVArpMacIsBroadcastOrMulticast(binding->Mac) ||
             binding->Flags != 0 || binding->Reserved != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (!DreamAVArpIpIsZero(config.GatewayIp) &&
+            DreamAVArpEqual(binding->Ip, config.GatewayIp, 4)) {
             return STATUS_INVALID_PARAMETER;
         }
         for (j = 0; j < i; j++) {
@@ -677,7 +752,6 @@ static NTSTATUS DreamAVArpSetConfig(_In_ const DREAMAV_ARP_CONFIG *Input,
     g_ArpConfig = config;
     RtlCopyMemory(g_ArpEffectiveGatewayMac, config.GatewayMac, 6);
     RtlZeroMemory(g_ArpLearn, sizeof(g_ArpLearn));
-    g_ArpLearnClock = 0;
     g_ArpLastError = 0;
     g_ArpMode = config.Mode;
     DreamAVArpFillStatusLocked(Status);
@@ -696,7 +770,6 @@ static NTSTATUS DreamAVArpClear(VOID)
     g_ArpConfig.WindowSeconds = DREAMAV_ARP_DEFAULT_WINDOW_SECONDS;
     RtlZeroMemory(g_ArpEffectiveGatewayMac, sizeof(g_ArpEffectiveGatewayMac));
     RtlZeroMemory(g_ArpLearn, sizeof(g_ArpLearn));
-    g_ArpLearnClock = 0;
     g_ArpLastError = 0;
     g_ArpObserved = 0;
     g_ArpBlocked = 0;
@@ -889,11 +962,20 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     RtlZeroMemory(g_ArpLearn, sizeof(g_ArpLearn));
     RtlZeroMemory(g_ArpEffectiveGatewayMac, sizeof(g_ArpEffectiveGatewayMac));
     KeInitializeSpinLock(&g_ArpLock);
+    g_FilterDriverHandle = NULL;
+    g_ControlDeviceHandle = NULL;
+    g_ControlDevice = NULL;
     g_ArpConfig.Version = DREAMAV_ARP_ABI_VERSION;
     g_ArpConfig.BlockReasons = DREAMAV_ARP_DEFAULT_BLOCK_REASONS;
     g_ArpConfig.WindowSeconds = DREAMAV_ARP_DEFAULT_WINDOW_SECONDS;
     g_ArpMode = DREAMAV_ARP_MODE_OFF;
     g_ArpAttachedInterfaces = 0;
+    g_ArpLastError = 0;
+    g_ArpObserved = 0;
+    g_ArpBlocked = 0;
+    g_ArpDropped = 0;
+    g_ArpEventHead = 0;
+    g_ArpEventCount = 0;
 
     NdisZeroMemory(&characteristics, sizeof(characteristics));
     characteristics.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;

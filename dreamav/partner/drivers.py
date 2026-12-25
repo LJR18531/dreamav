@@ -1193,10 +1193,12 @@ def _arp_config_spec(params: dict[str, Any]) -> dict[str, Any]:
             p.ERR_INVALID_PARAMS,
             f"window_seconds must be 0 or {ac.MIN_WINDOW_SECONDS}..{ac.MAX_WINDOW_SECONDS}")
     try:
-        gateway_ip = ac._ip_text(ac._ip_bytes(params.get("gateway_ip", "0.0.0.0"),
-                                               "gateway_ip"))
-        gateway_mac = ac._mac_text(ac._mac_bytes(
-            params.get("gateway_mac", "00:00:00:00:00:00"), "gateway_mac"))
+        gateway_ip_raw = ac._ip_bytes(params.get("gateway_ip", "0.0.0.0"),
+                                      "gateway_ip")
+        gateway_mac_raw = ac._mac_bytes(
+            params.get("gateway_mac", "00:00:00:00:00:00"), "gateway_mac")
+        gateway_ip = ac._ip_text(gateway_ip_raw)
+        gateway_mac = ac._mac_text(gateway_mac_raw)
     except ValueError as exc:
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
     raw_bindings = params.get("bindings", [])
@@ -1207,24 +1209,30 @@ def _arp_config_spec(params: dict[str, Any]) -> dict[str, Any]:
             p.ERR_INVALID_PARAMS,
             f"bindings must be a list of at most {_ARP_MAX_BINDINGS} objects")
     bindings: list[dict[str, Any]] = []
+    parsed: list[tuple[bytes, bytes, int]] = []
     for index, row in enumerate(raw_bindings):
         if not isinstance(row, dict):
             raise p.ProtocolError(p.ERR_INVALID_PARAMS,
                                   f"bindings[{index}] must be an object")
         try:
             ip_raw = ac._ip_bytes(row.get("ip"), f"bindings[{index}].ip")
-            if ip_raw == b"\x00\x00\x00\x00":
-                raise ValueError(f"bindings[{index}].ip must be a non-zero IPv4 address")
-            mac = ac._mac_text(ac._mac_bytes(row.get("mac"),
-                                             f"bindings[{index}].mac"))
+            mac_raw = ac._mac_bytes(row.get("mac"), f"bindings[{index}].mac")
         except ValueError as exc:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
         bind_flags = row.get("flags", 0)
+        if bind_flags is None:
+            bind_flags = 0
         if isinstance(bind_flags, bool) or not isinstance(bind_flags, int) \
                 or not 0 <= bind_flags <= 0xFFFF:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS,
-                                  f"bindings[{index}].flags must be int 0..65535")
-        bindings.append({"ip": ac._ip_text(ip_raw), "mac": mac, "flags": bind_flags})
+                                  f"bindings[{index}].flags must be 0 (reserved)")
+        parsed.append((ip_raw, mac_raw, bind_flags))
+        bindings.append({"ip": ac._ip_text(ip_raw),
+                         "mac": ac._mac_text(mac_raw), "flags": bind_flags})
+    try:
+        ac.validate_config_rules(gateway_ip_raw, gateway_mac_raw, flags, parsed)
+    except ValueError as exc:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
     return {"mode": mode, "flags": flags, "block_reasons": reasons,
             "window_seconds": ws, "gateway_ip": gateway_ip,
             "gateway_mac": gateway_mac, "bindings": bindings}
