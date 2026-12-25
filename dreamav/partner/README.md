@@ -30,3 +30,8 @@ Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.ava
 
 完整协议、启动/退出顺序、BootGuard（MBR/GPT/启动扇区）、DreamAVArp（ARP 欺骗防护）
 和权限矩阵见上述文档。
+
+后台轮询（默认 0.05 秒）会同时排空内核通用事件与 BootGuard/ARP 事件环并送入合作方
+规则引擎；`events.poll` 也会同步排空并返回 `guard_poll` 状态。`serve --load-driver` /
+`load-driver` 默认安装 `kernel,filter,wfp,arp` 四个组件（ARP 通过
+`driver/install-arp.ps1` 的 `netcfg` 流程），`DreamAVGuard` 仍按 WFP 构建脚本单独安装。

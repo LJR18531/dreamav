@@ -772,18 +772,34 @@ class MockBackend:
             return {"ok": False, "backend": "mock", "error": "invalid boot guard mode"}
         if protected_bytes == 0:
             protected_bytes = 1024 * 1024
-        if not 512 <= int(protected_bytes) <= 16 * 1024 * 1024:
+        try:
+            protected_bytes = (int(protected_bytes) + 511) // 512 * 512
+        except (TypeError, ValueError):
             return {"ok": False, "backend": "mock", "error": "invalid protected_bytes"}
-        pids = [int(pid) for pid in (allow_pids or ())]
+        if not 512 <= protected_bytes <= 16 * 1024 * 1024:
+            return {"ok": False, "backend": "mock", "error": "invalid protected_bytes"}
+        pids: list[int] = []
+        try:
+            for raw_pid in (allow_pids or ()):
+                pid = int(raw_pid)
+                if pid <= 0 or pid == 0xFFFFFFFF:
+                    return {"ok": False, "backend": "mock", "error": "invalid allow_pids entry"}
+                if pid not in pids:
+                    pids.append(pid)
+        except (TypeError, ValueError):
+            return {"ok": False, "backend": "mock", "error": "invalid allow_pids entry"}
         if len(pids) > 8:
             return {"ok": False, "backend": "mock", "error": "too many allow_pids"}
         with self._lock:
-            self.boot_guard.update({
-                "mode": mode_name if self.boot_guard["mode"] != "off" or mode_name != "off"
-                        else mode_name,
-                "protected_bytes": int(protected_bytes),
-                "allow_pids": pids,
-            })
+            if mode_name == "off":
+                self.boot_guard.update({
+                    "mode": "off", "protected_bytes": 1024 * 1024, "allow_pids": [],
+                })
+            else:
+                self.boot_guard.update({
+                    "mode": mode_name, "protected_bytes": protected_bytes,
+                    "allow_pids": pids,
+                })
             return self._mock_boot_status()
 
     def kernel_clear_boot_guard(self) -> dict[str, Any]:

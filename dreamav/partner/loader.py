@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ipc import protocol as p
-from ..onboarding import COMPONENTS as DRIVER_COMPONENTS
+from ..onboarding import PARTNER_COMPONENTS as DRIVER_COMPONENTS
 from .backend import MockBackend, R0Backend
 from .config import DEFAULT_LOG_DIR, DEFAULT_PEERS_PATH, DEFAULT_RULES_DIR, AuthLimiter, PeerRegistry
 from .console import install_ignore_console_control_events
@@ -226,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--pipe", default=p.PIPE_NAME)
     serve.add_argument("--backend", choices=("r0", "mock"), default="r0")
     serve.add_argument("--components", default=",".join(DRIVER_COMPONENTS),
-                       help="--load-driver 加载的驱动组件（默认 kernel,filter,wfp）")
+                       help="--load-driver 加载的驱动组件（默认 kernel,filter,wfp,arp）")
     serve.add_argument("--load-driver", action="store_true",
                        help="启动前显式安装并加载 DreamAV 驱动（默认全部组件，需要管理员权限与有效签名包）")
     serve.add_argument("--project-root", default=None)
@@ -255,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     load = sub.add_parser("load-driver", help="显式安装并启动 DreamAV 驱动")
     load.add_argument("--project-root", default=None)
     load.add_argument("--components", default=",".join(DRIVER_COMPONENTS),
-                      help="驱动组件集合（默认 kernel,filter,wfp）")
+                      help="驱动组件集合（默认 kernel,filter,wfp,arp）")
     load.set_defaults(func=_cmd_load_driver)
 
     shutdown = sub.add_parser(

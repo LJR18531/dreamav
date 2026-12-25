@@ -107,6 +107,9 @@ class LoaderService:
         self._published_ids: deque[str] = deque(maxlen=2048)
         self._published_set: set[str] = set()
         self._last_poll: dict[str, Any] = {"ok": None, "processed": 0, "error": ""}
+        self._last_guard_poll: dict[str, Any] = {
+            "ok": None, "processed": 0, "error": "", "boot_guard": {}, "arp": {},
+        }
         self._background_thread: threading.Thread | None = None
         self._background_stop = threading.Event()
         self._background_interval = 0.05
@@ -349,18 +352,77 @@ class LoaderService:
                         rule_ids=[rule.get("id") for rule in own_matches],
                         action=action, enforcement=enforcement)
 
+    def _evaluate_guard_payload_locked(self, payload: Any, normalizer: Any) -> int:
+        """Normalize driver guard events and route them through partner rules."""
+        events = payload.get("events") if isinstance(payload, dict) else None
+        if not isinstance(events, list):
+            return 0
+        evaluated = 0
+        for raw_event in events:
+            context = normalizer(raw_event)
+            if context is not None:
+                self._process_context_locked(context, response_cache={})
+                evaluated += 1
+        return evaluated
+
+    def _poll_guard_events_locked(self, limit: int = 128) -> dict[str, Any]:
+        """Drain BootGuard and DreamAVArp event rings in the background poller.
+
+        Missing/unavailable drivers are reported in the returned status but never
+        abort legacy kernel event polling or kill the background thread.
+        """
+        window = max(1, min(int(limit), 128))
+        report: dict[str, Any] = {"ok": True, "processed": 0, "error": "",
+                                  "boot_guard": {}, "arp": {}}
+        for key, driver, action, normalizer in (
+            ("boot_guard", "kernel", "boot_guard_events", normalize_boot_guard_event),
+            ("arp", "arp", "events", normalize_arp_event),
+        ):
+            try:
+                wrapper = self.drivers.invoke(driver, action, {"limit": window}, peer=None)
+            except p.ProtocolError as exc:
+                message = exc.message[:240]
+                report[key] = {"ok": False, "processed": 0, "error": message}
+                report["ok"] = False
+                if not report["error"]:
+                    report["error"] = f"{key}: {message}"
+                continue
+            except Exception as exc:  # noqa: BLE001 - optional driver guard poll
+                message = f"{type(exc).__name__}: {exc}"[:240]
+                report[key] = {"ok": False, "processed": 0, "error": message}
+                report["ok"] = False
+                if not report["error"]:
+                    report["error"] = f"{key}: {message}"
+                continue
+            payload = wrapper.get("result") if isinstance(wrapper, dict) else None
+            if not isinstance(payload, dict) or payload.get("ok") is False:
+                error = ""
+                if isinstance(payload, dict):
+                    error = str(payload.get("error") or "")[:240]
+                report[key] = {"ok": False, "processed": 0,
+                               "error": error or "driver returned no payload"}
+                report["ok"] = False
+                if not report["error"]:
+                    report["error"] = f"{key}: {report[key]['error']}"
+                continue
+            evaluated = self._evaluate_guard_payload_locked(payload, normalizer)
+            report[key] = {"ok": True, "processed": evaluated, "error": ""}
+            report["processed"] += evaluated
+        return report
+
     def _poll_backend_locked(self, limit: int = 256) -> dict[str, Any]:
         try:
             raw_events = self.backend.drain_events(int(limit))
         except BackendError as exc:
             self._last_poll = {"ok": False, "processed": 0, "error": str(exc)}
             return dict(self._last_poll)
-        processed = 0
+        legacy_processed = 0
         for context in raw_events or []:
             if isinstance(context, dict):
                 self._process_context_locked(context, response_cache={})
-                processed += 1
-        self._last_poll = {"ok": True, "processed": processed, "error": ""}
+                legacy_processed += 1
+        self._last_guard_poll = self._poll_guard_events_locked(128)
+        self._last_poll = {"ok": True, "processed": legacy_processed, "error": ""}
         return dict(self._last_poll)
 
     # --------------------------------------------------------------- backend sync
@@ -513,8 +575,9 @@ class LoaderService:
                         return
                     result = self._poll_backend_locked(256)
                     self._background_last = dict(result)
+                    guard_processed = int(self._last_guard_poll.get("processed", 0) or 0)
                 bursts += 1
-                if not result.get("ok") or int(result.get("processed", 0)) < 256 \
+                if not result.get("ok") or int(result.get("processed", 0)) + guard_processed < 256 \
                         or bursts >= 8:
                     break
             if self._background_stop.wait(self._background_interval):
@@ -848,9 +911,11 @@ class LoaderService:
                                 "PPL/ELAM); partner declarations are reference-counted, "
                                 "builtin/loader declarations are immutable, system-critical "
                                 "or already-protected processes are refused, max 16 PIDs",
-                    "drivers": "loader is the sole caller of all four drivers; Filter "
-                               "writes use file_protect.*, WFP writes use network.*, "
-                               "Guard policy is loader-connection-bound and resets on exit",
+                    "drivers": "loader is the sole caller of kernel/filter/wfp/arp/guard drivers; "
+                               "Filter writes use file_protect.*, WFP writes use network.*, "
+                               "BootGuard/ARP guard events are drained by the background "
+                               "poller and evaluated against partner rules; Guard policy "
+                               "is loader-connection-bound and resets on exit",
                 },
                 "event_categories": sorted(MAX_EVENT_CATEGORIES),
                 "permissions": sorted(peer.permissions),
@@ -867,6 +932,10 @@ class LoaderService:
                     "ppl_like_protection": True,
                     "all_drivers_callable": True,
                     "drivers": ["kernel", "filter", "wfp", "arp", "guard"],
+                    "boot_guard": True,
+                    "arp_guard": True,
+                    "guard_event_rules": True,
+                    "guard_event_background_poll": True,
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),
@@ -880,11 +949,13 @@ class LoaderService:
         if method == "driver.status":
             self._require_permission(peer, "system.read")
             result = {"backend": self.backend.status(), "last_poll": dict(self._last_poll),
+                      "last_guard_poll": dict(self._last_guard_poll),
                       "background_poll": {
                           "running": bool(self._background_thread is not None
                                           and self._background_thread.is_alive()),
                           "interval_seconds": self._background_interval,
-                          "last_poll": dict(self._background_last)}}
+                          "last_poll": dict(self._background_last),
+                          "last_guard_poll": dict(self._last_guard_poll)}}
             return result, "ok"
 
         if method == "rules.list":
@@ -1051,6 +1122,7 @@ class LoaderService:
                       "latest_seq": latest, "acked_seq": self._acked.get(peer.peer_id, 0)}
             if poll_result is not None:
                 result["backend_poll"] = poll_result
+                result["guard_poll"] = dict(self._last_guard_poll)
             return result, "ok"
 
         if method == "events.ack":
@@ -1142,12 +1214,7 @@ class LoaderService:
                 elif driver_id == "arp" and action_id == "events":
                     normalizer = normalize_arp_event
             if normalizer is not None:
-                evaluated = 0
-                for raw_event in events:
-                    context = normalizer(raw_event)
-                    if context is not None:
-                        self._process_context_locked(context, response_cache={})
-                        evaluated += 1
+                evaluated = self._evaluate_guard_payload_locked(payload, normalizer)
                 payload = dict(payload)
                 payload["evaluated"] = evaluated
                 result = dict(result)

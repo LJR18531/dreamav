@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import pytest
 
@@ -1451,3 +1452,92 @@ def test_boot_guard_and_arp_events_feed_partner_rules(tmp_path):
     assert arp_alert["object"]["event_data"]["gateway_mismatch"] is True
     assert arp_alert["object"]["event_data"]["sender_ip"] == "10.0.0.66"
     assert arp_alert["subject"]["ip"] == "10.0.0.66"
+
+
+def _seed_guard_events(backend, service):
+    backend.mock_boot_events.append({
+        "time": 111, "disk_index": 1, "operation": 2,
+        "operation_name": "partition_table", "process_id": 777, "blocked": 1,
+        "data_length": 4096, "offset": 446, "length": 66,
+    })
+    service.drivers.mock_arp_events.append({
+        "time": 222, "interface_index": 3, "direction": "inbound",
+        "operation": "reply", "reasons": 1, "reason_names": ["gateway_mismatch"],
+        "blocked": True, "sender_mac": "12:22:33:44:55:66", "sender_ip": "10.0.0.66",
+        "target_mac": "aa:bb:cc:dd:ee:ff", "target_ip": "10.0.0.1",
+    })
+
+
+def _create_guard_rules(service):
+    for rule in (
+        {"schema": "dreamav.rule.v1", "id": "partner.alpha.boot_bg",
+         "title": "Boot background rule", "severity": "critical",
+         "action_hint": "alert", "enforcement": "alert",
+         "events": ["boot_partition_table"], "enabled": True,
+         "condition": {"field": "object.offset", "op": "gt", "value": 0}},
+        {"schema": "dreamav.rule.v1", "id": "partner.alpha.arp_bg",
+         "title": "ARP background rule", "severity": "high",
+         "action_hint": "alert", "enforcement": "alert",
+         "events": ["arp_guard_event"], "enabled": True,
+         "condition": {"field": "object.gateway_mismatch", "op": "equals",
+                       "value": True}},
+    ):
+        service.rules.create_rule(PEER_A, rule)
+
+
+def test_events_poll_drains_boot_guard_and_arp_events(tmp_path):
+    service, registry, backend = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+    _create_guard_rules(service)
+    _seed_guard_events(backend, service)
+    polled = service.handle_request(peer, "events.poll", {"since_seq": 0})
+    assert len(polled["events"]) == 2
+    matched = {row["event"]["object"]["matched_rules"][0] for row in polled["events"]}
+    assert matched == {"partner.alpha.boot_bg", "partner.alpha.arp_bg"}
+    guard = service.handle_request(peer, "driver.status", {})["last_guard_poll"]
+    assert guard["ok"] is True and guard["processed"] == 2
+    assert guard["boot_guard"]["processed"] == 1 and guard["arp"]["processed"] == 1
+    caps = service.handle_request(peer, "system.capabilities", {})["features"]
+    assert caps["boot_guard"] is True and caps["arp_guard"] is True
+    assert caps["guard_event_rules"] is True and caps["guard_event_background_poll"] is True
+
+
+def test_background_poll_drains_guard_events_without_manual_invoke(tmp_path):
+    service, registry, backend = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+    _create_guard_rules(service)
+    _seed_guard_events(backend, service)
+    assert service.start_background_poll(0.02) is True
+    try:
+        deadline = time.time() + 3.0
+        while time.time() < deadline and (
+                backend.mock_boot_events or service.drivers.mock_arp_events):
+            time.sleep(0.02)
+        assert backend.mock_boot_events == []
+        assert service.drivers.mock_arp_events == []
+        polled = service.handle_request(peer, "events.poll", {"since_seq": 0})
+        alerts = [row["event"] for row in polled["events"]]
+        assert len(alerts) == 2
+        assert {alert["object"]["matched_rules"][0] for alert in alerts} == {
+            "partner.alpha.boot_bg", "partner.alpha.arp_bg"}
+        assert backend.mock_boot_events == []
+        assert service.drivers.mock_arp_events == []
+        status = service.handle_request(peer, "driver.status", {})
+        assert status["background_poll"]["running"] is True
+        assert "last_guard_poll" in status["background_poll"]
+    finally:
+        service.stop_background_poll()
+        service.close()
+
+
+def test_mock_boot_guard_matches_driver_rounding_and_off_reset(tmp_path):
+    service, registry, _backend = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+    res = _invoke(service, peer, "kernel", "set_boot_guard", {
+        "mode": "monitor", "protected_bytes": 600, "allow_pids": [1234, 1234]})["result"]
+    assert res["protected_bytes"] == 1024 and res["allow_count"] == 1
+    res = _invoke(service, peer, "kernel", "set_boot_guard", {
+        "mode": "off", "confirm": True, "protected_bytes": 4096,
+        "allow_pids": [1234]})["result"]
+    assert res["mode"] == "off" and res["protected_bytes"] == 1024 * 1024
+    assert res["allow_count"] == 0 and res["allow_pids"] == []

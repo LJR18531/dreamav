@@ -30,16 +30,20 @@ from .config import DATA_DIR, PROJECT_ROOT
 from .elevation import is_admin
 
 COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter")
+# Partner loader owns the full active-defense stack, including the NDIS ARP guard.
+PARTNER_COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter", "arp")
 COMPONENT_LABELS = {
     "kernel": "DreamAVKernel 内核控制驱动（注册表/进程阻止、BYOVD 哈希、self-PPL、句柄保护）",
     "wfp": "DreamAVWfp 网络过滤驱动（WFP ALE callout）",
     "filter": "DreamAVFilter 文件微过滤器（执行门控/文件事件）",
+    "arp": "DreamAVArp NDIS 轻量筛选器（ARP 欺骗检测与阻断）",
 }
 MARKER_RELATIVE = Path("guard") / "onboarding.json"
 INSTALL_SCRIPTS = {
     "kernel": ("install-test.ps1", ["-Configuration", "Release", "-Start"]),
     "wfp": ("install-wfp.ps1", ["-Configuration", "Release"]),
     "filter": ("install-filter-test.ps1", ["-Configuration", "Release", "-Load"]),
+    "arp": ("install-arp.ps1", ["-Configuration", "Release"]),
 }
 
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
@@ -152,6 +156,22 @@ def probe_setup(project_root: Path | str | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         components["filter"] = {"installed": False, "ready": False, "available": False,
                                 "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        from .network import arp_client
+
+        arp = arp_client.probe()
+        components["arp"] = {
+            "installed": bool(arp.get("available")),
+            "ready": bool(arp.get("available")),
+            "available": bool(arp.get("available")),
+            "version": arp.get("version"),
+            "mode": arp.get("mode"),
+            "attached_interfaces": arp.get("attached_interfaces"),
+            "error": str(arp.get("error") or ""),
+        }
+    except Exception as exc:  # noqa: BLE001
+        components["arp"] = {"installed": False, "ready": False, "available": False,
+                             "error": f"{type(exc).__name__}: {exc}"}
     missing = [name for name in COMPONENTS if not components[name].get("ready")]
     result["missing"] = missing
     result["ready"] = not missing
@@ -176,15 +196,24 @@ def first_run_state(project_root: Path | str | None = None,
     }
 
 
-def complete_guide(data_dir: Path | str | None = None, *, skipped: bool = False) -> dict[str, Any]:
-    """记录首次使用向导已看过/已跳过；之后不再每次启动自动弹出。"""
+def complete_guide(data_dir: Path | str | None = None, *, skipped: bool = False,
+                   backend: str | None = None, preset: str | None = None) -> dict[str, Any]:
+    """记录首次使用向导已看过/已跳过；之后不再每次启动自动弹出。
+
+    ``backend`` / ``preset`` 记录用户在向导里选择的主动防御后端与防护档位，
+    便于后续诊断“首次引导选择了什么”，真正的配置以 config.json 为准。
+    """
     document = load_marker(data_dir)
     now = int(time.time())
     if skipped:
         document.setdefault("guide_skipped_at", now)
     else:
         document["guide_completed_at"] = now
-        document["guide_version"] = 2
+        document["guide_version"] = 3
+        if backend in ("wesp", "r0"):
+            document["guide_backend"] = backend
+        if preset:
+            document["guide_preset"] = str(preset)
         document.pop("guide_skipped_at", None)
     _write_marker(document, data_dir)
     return document
@@ -268,13 +297,14 @@ def install_drivers(
         payload["error"] = "驱动未全部就绪：" + "、".join(failed)
         payload["failed"] = failed
     document = load_marker(data_dir)
+    recorded_names = list(COMPONENTS) + [name for name in selected if name not in COMPONENTS]
     document.update({
         "last_attempt_at": int(time.time()),
         "last_components": selected,
         "last_ok": bool(payload["ok"]),
         "last_error": str(payload.get("error") or ""),
         "components": {name: bool(status["components"].get(name, {}).get("ready"))
-                       for name in COMPONENTS},
+                       for name in recorded_names},
     })
     if payload["ok"]:
         document.update({"completed_at": int(time.time()), "version": 1})

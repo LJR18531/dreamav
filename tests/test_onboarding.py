@@ -12,6 +12,7 @@ from dreamav import onboarding
 def _components(**ready: bool) -> dict:
     base = {name: {"installed": False, "ready": False, "error": ""}
             for name in onboarding.COMPONENTS}
+    base["arp"] = {"installed": False, "ready": False, "error": ""}
     for name, value in ready.items():
         base[name].update(ready=bool(value), installed=bool(value))
     missing = [name for name in onboarding.COMPONENTS if not base[name]["ready"]]
@@ -151,6 +152,53 @@ def test_install_drivers_rejects_unknown_component(tmp_path, monkeypatch) -> Non
     result = onboarding.install_drivers(["kernel", "nope"], data_dir=tmp_path)
     assert result["ok"] is False
     assert "未知驱动组件" in result["error"]
+
+
+def test_probe_setup_includes_arp_component(monkeypatch) -> None:
+    from dreamav.network import wfp_client, arp_client
+    from dreamav.r0 import client as r0_client
+    from dreamav.r0 import filter_client
+
+    monkeypatch.setattr(r0_client, "probe", lambda *a, **k: {"available": True})
+    monkeypatch.setattr(wfp_client, "driver_status", lambda: {
+        "loaded": True, "ready": True, "version": "1.2.0", "abi": 2,
+        "capabilities": {"default_deny": True}})
+    monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {"available": True})
+    monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {
+        "available": True, "version": 0x10000, "mode": "monitor",
+        "attached_interfaces": 2})
+    status = onboarding.probe_setup()
+    assert status["ready"] is True and status["missing"] == []
+    assert status["components"]["arp"]["ready"] is True
+    assert status["components"]["arp"]["attached_interfaces"] == 2
+
+    monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {
+        "available": False, "error": "device missing"})
+    status = onboarding.probe_setup()
+    assert status["ready"] is True
+    assert status["components"]["arp"]["ready"] is False
+    assert "device missing" in status["components"]["arp"]["error"]
+
+
+def test_partner_install_drivers_loads_arp_component(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(onboarding, "is_admin", lambda: True)
+    monkeypatch.setattr(
+        onboarding, "probe_setup",
+        lambda root=None: _components(kernel=True, wfp=True, filter=True, arp=True))
+    calls: list[list[str]] = []
+
+    def runner(command, timeout):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "installed ok", "")
+
+    assert onboarding.PARTNER_COMPONENTS == ("kernel", "wfp", "filter", "arp")
+    result = onboarding.install_drivers(["arp"], data_dir=tmp_path, runner=runner)
+    assert result["ok"] is True
+    assert len(calls) == 1 and "install-arp.ps1" in " ".join(calls[0])
+    assert "-TrustTestCertificate" in calls[0]
+    marker = onboarding.load_marker(tmp_path)
+    assert marker["components"]["arp"] is True
+    assert marker["last_components"] == ["arp"]
 
 
 def test_guard_self_ppl_config_default_and_disable(tmp_path) -> None:

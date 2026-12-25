@@ -42,7 +42,8 @@
 1. 管理员在 `peers.json` 为合作方登记 `peer_id`、密钥、权限；**规则由合作方自己
    用 `rules.create` 写入**，加载器启动时只加载已有合作方规则，不加载任何内置规则。
 2. 加载器打开/绑定所需驱动与端口；若启用自保护，则登记加载器的
-   `owner="loader"` 保护声明（`--self-protect-ppl` 时附带 PPL）。
+   `owner="loader"` 保护声明（`--self-protect-ppl` 时附带 PPL）。可选 `--load-driver`
+   默认安装并加载 `kernel,filter,wfp,arp` 全部组件（ARP 走 `driver/install-arp.ps1`）。
 3. `protection.restore()` 校验并恢复合作方声明；`file_protect.reapply()` 与
    `network.reapply()` 只合并**合作方层**。
 4. BootGuard 与 DreamAVArp 默认 `OFF`，**加载器启动时不会自动启用**；由合作方
@@ -111,8 +112,13 @@
   `clear_boot_guard_events` 会重置保护范围/允许 PID/事件计数等状态。
 - `monitor` 只记录事件不阻断；`block` 同时记录并阻断。没有挂载任何磁盘时
   `set_boot_guard` 返回 `ERR_BACKEND_UNAVAILABLE`，`details.reason="driver_unavailable"`。
-- 事件读取不会自动后台轮询；合作方应周期性调用 `boot_guard_events`，调用时命中的
-  合作方规则立即产生告警（`boot_*` 事件）与 `object.event_data` 详情。
+- **合作加载器已自动后台轮询**：启动后台轮询（默认 `--poll-interval 0.05`，未加
+  `--no-background-poll`）时，`_poll_backend_locked` 每轮同时读取 BootGuard 与 ARP 事件环
+  并送入合作方规则引擎；`events.poll` 也会触发本轮读取（返回新增 `guard_poll`，
+  `driver.status` 新增 `last_guard_poll`/`background_poll.last_guard_poll`，
+  某驱动不可用只在该字段报错，不影响既有内核事件轮询）。手工调用 `boot_guard_events`
+  仍会立即规范化并评估规则，返回 `evaluated` 与 `object.event_data` 详情；
+  `events.poll` 返回的 `backend_poll` 保持原有 `{ok,processed,error}` 结构不变。
 
 示例：
 
@@ -125,8 +131,9 @@
 ## 5. DreamAVArp（`drivers.invoke`，driver=`arp`）
 
 驱动：独立 NDIS 6.30 LWF，版本 `1.0.0`；设备 `\\.\DreamAVArp`；INF 安装需按 NDIS
-轻量过滤方式（`netcfg -l DreamAVArp.inf -c p -i DreamAVArp` 或等价方式），不能只
-`sc create`。控制设备 ACL 仅允许 SYSTEM/Administrators；合作方经加载器调用。
+轻量过滤方式（`netcfg -l DreamAVArp.inf -c p -i DreamAVArp`，或合作加载器
+`load-driver --components arp` / `serve --load-driver` 调用 `driver/install-arp.ps1`），
+不能只 `sc create`。控制设备 ACL 仅允许 SYSTEM/Administrators；合作方经加载器调用。
 
 | 动作 | 权限 | 参数 | 返回要点 |
 | --- | --- | --- | --- |
@@ -175,8 +182,9 @@ sender_mac, sender_ip, target_mac, target_ip`。
 - 读取 `events` 时每条事件按 `arp_guard_event`（category=`network`）送入合作方规则
   引擎；告警中的 `object.event_data` 携带 `sender_ip/sender_mac/target_ip/target_mac/
   direction/operation/reasons/reason_names/blocked/gateway_mismatch/static_mismatch/
-  duplicate_claim/invalid_sender`。读取动作本身已消费队列，不会后台自动轮询，合作方
-  需周期性调用。
+  duplicate_claim/invalid_sender`。**加载器后台轮询会自动消费该事件环**（默认
+  0.05s 间隔；`events.poll` 也会立即消费并返回 `guard_poll` 状态），无需合作方手工
+  周期调用；手工调用 `events` 仍可用于即时排空并返回原始事件。
 
 示例：
 
