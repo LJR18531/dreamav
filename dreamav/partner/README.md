@@ -1,0 +1,32 @@
+# DreamAV 合作加载器（Partner Loader）
+
+面向第三方安全合作方的可执行代理：独占 DreamAV 驱动设备与 WESP 句柄，对外暴露
+DreamAV 内部通信协议（命名管道 / Unix 本地套接字），把合作伙伴自己编写的
+`dreamav.rule.v1` 规则、高级文件保护、网络控制、自保护声明和全驱动调用落到
+DreamAV 内核能力上。
+
+**本加载器不内置任何安全规则或内置策略层，零内置规则、零内置文件/网络策略、
+零内置受保护进程列表。** 所有规则均由合作方通过 `rules.create/update/...` 编写、
+签名归属到各自 `peer_id`；`builtin.` 仅作为保留命名空间存在，防止旧规则 ID 冲突。
+`rules.builtins` 仅为兼容保留，恒返回 `count=0` 与 `deprecated=true`。
+
+- 文档：`docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`、`docs/DREAMAV_PARTNER_LOADER.md`
+- 协议：`docs/DREAMAV_INTERNAL_PROTOCOL.md`（v1.1 修订）
+- 许可证：MIT（见 `LICENSE`），仅覆盖本目录的加载器代码；`driver/` 为闭源专有，不在 MIT 范围内。
+
+## 快速启动
+
+```powershell
+# 管理员 / SYSTEM；真实驱动模式，默认开启加载器自保护
+python -m dreamav.partner serve --rules-dir C:\DreamAV\peers\rules `
+  --peers C:\DreamAV\peers\peers.json --feature-dir C:\DreamAV\peers\features `
+  --loader-pid $PID
+```
+
+Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.available=false`，
+`drivers.invoke(wesp, ...)` / `wesp.*` 返回明确 `WESP unavailable` 错误；启动日志与
+`system.info` 也会提示 WESP 不可用。加载器与自研驱动（kernel/filter/wfp/arp/guard）
+不受影响。
+
+完整协议、启动/退出顺序、BootGuard（MBR/GPT/启动扇区）、DreamAVArp（ARP 欺骗防护）
+和权限矩阵见上述文档。

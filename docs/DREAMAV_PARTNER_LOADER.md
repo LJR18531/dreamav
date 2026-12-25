@@ -1,4 +1,11 @@
-# DreamAV 合作加载器（Partner Loader）接入规范 v1.1
+# DreamAV 合作加载器（Partner Loader）接入规范 v1.1（2026-12-25 修订）
+
+> **重要：2026-12-25 零内置规则修订（优先于本文旧内容）**
+> - 合作加载器**不内置任何规则/策略**：旧版 33 条 `builtin.*` 规则已全部移除，`builtin_rules()` 恒为空；`builtin_policy.json` 不再读取，`--builtin-policy`、`builtin_policy`、`builtin_policy_path` 已移除/拒绝；`rules.builtins` 仅兼容保留（`count=0`、`deprecated=true`）；合作方必须通过 `rules.create` 等自行编写全部规则；`include_builtin` 为无操作兼容项。
+> - `file_protect.status.builtin` 恒为 `{"enabled":false,"items":[]}`，`network.status.builtin` 恒为 `{"enabled":false,"policy":null}`；PPL/自保护声明只有合作方 `owner="partner"` 与加载器 `owner="loader"`，不再有 `owner="builtin"`。
+> - `drivers.catalog` 升级为 `catalog_version=7`、`driver_order=["kernel","filter","wfp","arp","guard","wesp"]`；新增 DreamAVKernel 0.16.0 BootGuard（MBR/GPT/启动扇区）与 DreamAVArp 1.0.0（ARP 防欺骗）。
+> - 许可证边界：`driver/` 闭源专有，发布包不携带驱动源码；`dreamav/partner/` MIT 开源。
+> - 精确动作、参数、响应与 AI 接入提示词见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`；本文下文涉及内置规则/内置策略/五驱动的旧段落视为历史参考。
 
 状态：实现版（2026-12-19）；参考实现：`dreamav/partner/`、`dreamav/ipc/protocol.py`。  
 适用对象：需要接入 DreamAV 主动防御的合作方杀毒/EDR 产品及其 AI 编码助手。
@@ -94,7 +101,7 @@ python -m dreamav.partner.loader shutdown --config "C:\ProgramData\DreamAV\peers
 | `--no-self-protect` | 显式关闭加载器自保护（仅排障/离线使用；生产环境禁止，否则加载器可被低权限/任务管理器直接终止） |
 | `--self-protect-ppl` | 在自保护基础上为加载器进程申请实验性 PPL-like（`antimalware`，驱动需 ≥ 0.13.18）；申请失败会 fail-closed 拒绝启动 |
 | `--feature-dir` | 文件保护/网络控制/自保护声明持久化目录；默认 `<rules-dir>/../features` |
-| `--builtin-policy` | 管理员内置策略文件路径；默认 `<feature-dir>/../builtin_policy.json`（也可由 `--feature-dir` 推得），缺失时内置层为空/禁用 |
+| ~~`--builtin-policy`~~ | **已移除**：合作加载器零内置策略，由合作方通过 `file_protect.*`/`network.*`/`protection.*` 显式声明 |
 | `--poll-interval` | 后台事件轮询间隔秒数（默认 `0.05`，最小 `0.01`）；启动即立即抓取，满 256 条事件时连续追批（最多 8 批后让出）再等待，缩短恶意事件排队延迟 |
 | `--no-background-poll` | 禁用后台轮询（仅由客户端 `events.poll` 触发排空） |
 | `--project-root` | 可选，配合 `--load-driver` |
@@ -423,8 +430,8 @@ client.bye()
 | `rules.instantiate` | 预览 `rules.read`；`create:true` 需 `rules.write`（active 另需 `response.request`） | `{"template":"...","params"?:{...},"groups"?:{...},"create"?:bool,"rule_id"?,"title"?,"severity"?,"enforcement"?,"enabled"?,"description"?,"action_hint"?,"priority"?}` | `{"template","created":bool,"rule":{...},"sync"?:{...}}`；预览不落盘；`params` 内也可用 `{"$group":"name"}` 引用 `groups`；未知模板 `ERR_NOT_FOUND`，参数/校验错误 `ERR_RULE_INVALID` |
 | `rules.velocity_stats` | `rules.read` | `{}` | `{"velocity":{"buckets","max_buckets","triggers","evictions"}}`（诊断用，不暴露桶键/主体） |
 | `rules.simulate` | `rules.simulate` | `{"rule"\|"rule_id", "event":{...}}` | `{"matched":bool,"matches":[{"rule_id","enforcement","severity","velocity"?}],"enforcement":...}` |
-| `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?,"include_builtin"?}` | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则；默认同时评估内置规则；每次调用使用独立临时频率状态，`events` 列表按顺序累计；命中 `velocity` 规则时 `matches[].velocity` 给出 `reason`（`burst`/`sustain`/`cooldown`）与计数 |
-| `rules.builtins` | `rules.read` | `{}` | `{"source":"builtin","immutable":true,"count":33,"reserved_prefix":"builtin.","rules":[...]}` |
+| `rules.evaluate` | `rules.simulate` | `{"event"\|"events":[...], "rule"?,"rule_id"?,"include_builtin"?}`（`include_builtin` 仅为兼容项，不注入规则） | `{"results":[{"event","matched","matches","enforcement"}]}`；不带 rule 时用本合作方全部启用规则；默认同时评估内置规则；每次调用使用独立临时频率状态，`events` 列表按顺序累计；命中 `velocity` 规则时 `matches[].velocity` 给出 `reason`（`burst`/`sustain`/`cooldown`）与计数 |
+| `rules.builtins` | `rules.read` | `{}` | `{"source":"builtin","immutable":true,"count":0,"deprecated":true,"reserved_prefix":"builtin.","rules":[]}`（兼容保留；零内置规则） |
 | `rules.create` | `rules.write`；active 还需 `response.request` | `{"rule":{...}}` | `{"rule":{...},"sync":{...}}` |
 | `rules.update` | 同上 | `{"rule_id":"...","rule":{...}}` | `{"rule":{...},"sync":{...}}`；`rule.id` 必须等于 `rule_id` |
 | `rules.delete` | `rules.write` | `{"rule_id":"..."}` | `{"deleted":true,"rule_id","remaining","sync":{...}}` |
@@ -454,8 +461,8 @@ client.bye()
 | `network.set_enabled` | `network.write` | `{"enabled":bool}` | `{"enabled":bool,"apply":{...}}` |
 | `network.clear` | `network.write` | `{}` | `{"cleared":bool,"apply":{...}}`；仅清除本合作方层，内置层与其他合作方层继续生效 |
 | `network.reapply` | `network.write` | `{}` | `{"ok","applied","active","effective",...}` |
-| `drivers.catalog` | `driver.read` | `{}` | `{"catalog_version":6,"driver_order":["kernel","filter","wfp","guard","wesp"],"drivers":{每个驱动的名称/类型/设备/端口/动作与参数说明},"permissions":{"read":"driver.read","write":"driver.write","events":"events.read","...":"..."},"note"}`；只读，不访问驱动 |
-| `drivers.status` | `driver.read` | `{}` | `{"ok":true,"catalog_version":6,"drivers":{"kernel":{...},"filter":{...},"wfp":{...},"guard":{...},"wesp":{...}},"available":[...],"all_available":bool,"warnings":[...],"checked_at"}`；单驱动不可用只在其条目返回 `available:false`/`error`/`reason`，不使整个请求失败；**Windows 10 或更早系统上 `warnings` 顶层包含 `{"code":"wesp_requires_windows_11","severity":"warning","driver":"wesp","reason":"wesp_requires_windows_11","message":"当前系统低于 Windows 11，WESP 不可用…","hint":"…改用 R0/R3…"}`**；此方法不写审计 |
+| `drivers.catalog` | `driver.read` | `{}` | `{"catalog_version":7,"driver_order":["kernel","filter","wfp","arp","guard","wesp"],"drivers":{每个驱动的名称/类型/设备/端口/动作与参数说明},"permissions":{"read":"driver.read","write":"driver.write","events":"events.read","...":"..."},"note"}`；只读，不访问驱动 |
+| `drivers.status` | `driver.read` | `{}` | `{"ok":true,"catalog_version":7,"drivers":{"kernel":{...},"filter":{...},"wfp":{...},"arp":{...},"guard":{...},"wesp":{...}},"available":[...],"all_available":bool,"warnings":[...],"checked_at"}`；单驱动不可用只在其条目返回 `available:false`/`error`/`reason`，不使整个请求失败；**Windows 10 或更早系统上 `warnings` 顶层包含 `{"code":"wesp_requires_windows_11","severity":"warning","driver":"wesp","reason":"wesp_requires_windows_11","message":"当前系统低于 Windows 11，WESP 不可用…","hint":"…改用 R0/R3…"}`**；此方法不写审计 |
 | `drivers.invoke` | 按动作决定：`driver.read`（只读）、`driver.write`（Guard 策略、WESP 启停/清缓冲）、`events.read`（Kernel `drain_thread_events`/`drain_handle_events`） | `{"driver":"kernel\|filter\|wfp\|guard\|wesp","action":"...","params"?:{...}}` | `{"driver","action","permission","ok":bool,"result":{...}}`；动作与参数见 5.8 |
 
 ### 5.1 `sync` 报告格式
@@ -674,7 +681,7 @@ client.bye()
 
 ### 5.8 全驱动调用网关（`drivers.*`）
 
-合作方进程仍然**不直接打开任何驱动设备或过滤端口，也不直接持有 WESP 客户端句柄**；加载器通过 `drivers.catalog / drivers.status / drivers.invoke` 暴露仓库全部四个自研驱动以及 Windows 平台 WESP 的**全部运行时能力**。加载器独占所有设备句柄、单连接端口和唯一的 WESP 监控 worker，并负责参数校验、权限校验、冲突保护、审计与生命周期绑定。目录版本 `catalog_version=6`（`driver_order=["kernel","filter","wfp","guard","wesp"]`，其中 `wesp` 是系统平台而非自研驱动）。
+合作方进程仍然**不直接打开任何驱动设备或过滤端口，也不直接持有 WESP 客户端句柄**；加载器通过 `drivers.catalog / drivers.status / drivers.invoke` 暴露仓库全部四个自研驱动以及 Windows 平台 WESP 的**全部运行时能力**。加载器独占所有设备句柄、单连接端口和唯一的 WESP 监控 worker，并负责参数校验、权限校验、冲突保护、审计与生命周期绑定。目录版本 `catalog_version=7`（`driver_order=["kernel","filter","wfp","guard","wesp"]`，其中 `wesp` 是系统平台而非自研驱动）。
 
 | driver | 驱动/平台 | 加载器调用路径 | 全部动作概览 |
 | --- | --- | --- | --- |
@@ -730,7 +737,7 @@ client.bye()
   - WESP：`wesp.start` 在 Windows 10 或更早系统（低于 Windows 11）拒绝启动且不拉起 worker，返回 `ERR_BACKEND_UNAVAILABLE (5104)`、`details={"driver":"wesp","action":"start","reason":"wesp_requires_windows_11"}`、`retryable=false`、消息含“当前系统低于 Windows 11，WESP 不可用”；Windows 11 缺少运行时/不支持预览版返回 `reason="wesp_runtime_missing"` 或 `"wesp_preview_build_required"`（均 `retryable=false`）；缺少管理员返回 `ERR_FORBIDDEN (4003)`、`details={"driver":"wesp","action":"start","reason":"wesp_requires_admin"}`；其它 WESP 未安装/启动失败返回 `ERR_BACKEND_UNAVAILABLE (5104)`、`details={"driver":"wesp","action":"start","reason":"wesp_unavailable"}`（`retryable=true`）；切换启动选项时旧实例停止未完成返回 `ERR_BACKEND_UNAVAILABLE`（`reason="wesp_stop_incomplete"`、`retryable=true`）；`exports`/`tagging_status` 底层异常同样映射为 `ERR_BACKEND_UNAVAILABLE`（`reason="wesp_unavailable"`）；`rules_evaluate` 事件非法或超过 64 KiB 返回 `ERR_INVALID_PARAMS`；`events` 的 `limit`/`drain`/`since_seq`/`event`/`category`/`matched_only` 参数非法返回 `ERR_INVALID_PARAMS`。
   - 保护进程拒绝终止：`ERR_FORBIDDEN` + `reason="protected_process"`；受管块名单冲突：`ERR_CONFLICT` + `reason="managed_kernel_blocks"`；外部 WFP 规则存在：`ERR_CONFLICT` + `reason="external_wfp_rules_active"`；有效文件保护规则存在：`ERR_CONFLICT` + `reason="file_protect_rules_active"`；Guard 控制端口被占用：`ERR_CONFLICT` + `reason="driver_busy"`。
 - `drivers.status` 是聚合健康检查：并行查询五个独立驱动/平台（互不阻塞），单个不可用时该条目返回 `available:false, error, reason`，其它条目继续返回；`available` 只列出可用项，`all_available` 表示五个都可用。WESP 条目 `available` 取决于探测结果 `loadable`（未安装 `espclient.dll`/`wesp.sys` 或非预览版时为 `false`）；**低于 Windows 11 时顶层 `warnings` 数组会附带 `wesp_requires_windows_11` 告警（`message`/`hint` 明确指出 WESP 不可用并建议改用 R0/R3）**；Mock 后端下 `wesp` 始终可用。`drivers.status` 不写审计日志；`drivers.invoke` 按普通方法审计（不含密钥/内存内容/WESP 原始事件）。
-- `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=6`、五个驱动的全部动作、参数说明、`related_methods` 与权限映射），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`（WESP `start` 视原因可能为 `ERR_FORBIDDEN`），不要把 `available:false` 当作成功。
+- `drivers.catalog` 返回与本节一致的机器可读目录（`catalog_version=7`、五个驱动的全部动作、参数说明、`related_methods` 与权限映射），AI 接入应以 `drivers.catalog` 为准动态读取，不要硬编码动作列表。若 `drivers.status` 中某驱动不可用，`drivers.invoke` 调用它会得到 `ERR_BACKEND_UNAVAILABLE`（WESP `start` 视原因可能为 `ERR_FORBIDDEN`），不要把 `available:false` 当作成功。
 
 #### 5.8.1 `kernel`（DreamAVKernel）
 
@@ -1049,7 +1056,7 @@ client.bye()
 | `dreamav/partner/rules.py` | 每合作方独立规则持久化存储（mtime/size 缓存、`enabled_rules` 零拷贝） |
 | `dreamav/partner/protect.py` | 自保护进程声明管理器（持久化、归属隔离、共享引用、PPL-like 声明与应用/清除、重启恢复） |
 | `dreamav/partner/features.py` | 文件保护/网络控制分层策略管理器、内置策略加载与 Mock/真实适配器 |
-| `dreamav/partner/drivers.py` | 全驱动全功能网关（`catalog_version=6`、`drivers.catalog/status/invoke`、Kernel/Filter/WFP/Guard/WESP 全部动作、WFP 合作方保留段与 CAS、冲突保护、并行状态查询） |
+| `dreamav/partner/drivers.py` | 全驱动全功能网关（`catalog_version=7`、`drivers.catalog/status/invoke`、Kernel/Filter/WFP/Guard/WESP 全部动作、WFP 合作方保留段与 CAS、冲突保护、并行状态查询） |
 | `dreamav/partner/wesp_runtime.py` | 加载器托管的 WESP 运行时（探测/导出/调试标记、50 条防御规则目录与离线评估、12 条原生 BLOCK 规则目录、`schema` 能力发现、Mock/真实监控启停与选项变更重启、带过滤/匹配标记的事件缓冲、有界异步评估队列与归一化入规则引擎、指标与优雅关闭） |
 | `dreamav/wesp/` | WESP 平台绑定与主动防御实现（`api.py/probe.py/defense.py/monitor.py/worker.py/tagging.py/constants.py`；按事件类型索引评估、50 条防御规则与 12 条原生 BLOCK 规则） |
 | `dreamav/partner/backend.py` | `R0Backend`（真实驱动，含全部 Kernel 动作、单次自保护 IOCTL 查询）与 `MockBackend` |

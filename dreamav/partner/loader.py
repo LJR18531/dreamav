@@ -133,10 +133,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     audit_path = Path(args.audit_log) if args.audit_log else \
         (Path(args.rules_dir).parent / "logs" / "loader-audit.jsonl")
     feature_dir = Path(args.feature_dir) if args.feature_dir else None
-    builtin_policy_path = Path(args.builtin_policy) if args.builtin_policy else None
     service = LoaderService(
         registry, rule_store, backend, audit_path=audit_path,
-        feature_dir=feature_dir, builtin_policy_path=builtin_policy_path)
+        feature_dir=feature_dir)
     self_protect = bool(getattr(args, "self_protect", True))
     poll_interval = 0.0 if args.no_background_poll else float(args.poll_interval)
     feature_report = service.start_features(
@@ -190,7 +189,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             "shutdown_method": "system.shutdown",
             "shutdown_cli": "shutdown --config <peers.json> --peer-id <peer>",
         },
-        "builtin_rules": len(service._builtin_rules),
+        "builtin_rules": 0,
+        "builtin_rules_enabled": False,
         "features": feature_report,
         "rules_dir": str(args.rules_dir),
         "feature_dir": str(service.feature_dir),
@@ -222,8 +222,6 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--rules-dir", default=str(DEFAULT_RULES_DIR))
     serve.add_argument("--feature-dir", default="",
                        help="策略层与保护声明目录（默认 <rules-dir>/../features）")
-    serve.add_argument("--builtin-policy", default="",
-                       help="运维内置策略文件（默认 <feature-dir>/../builtin_policy.json）")
     serve.add_argument("--audit-log", default="")
     serve.add_argument("--pipe", default=p.PIPE_NAME)
     serve.add_argument("--backend", choices=("r0", "mock"), default="r0")

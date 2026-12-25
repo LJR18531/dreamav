@@ -63,7 +63,7 @@ def validate_rule_for_loader(rule: Any) -> dict[str, Any]:
     if str(validated.get("id") or "").startswith(RESERVED_RULE_PREFIX):
         raise p.ProtocolError(
             p.ERR_RULE_INVALID,
-            f"rule id namespace '{RESERVED_RULE_PREFIX}' is reserved for immutable built-in rules",
+            f"rule id namespace '{RESERVED_RULE_PREFIX}' is reserved; the partner loader ships no built-in rules and all rules must be partner-authored",
             details={"reserved_prefix": RESERVED_RULE_PREFIX})
     # Reject conditions the loader cannot evaluate consistently: validate_rule
     # already enforces field/op/value types.  Keep a defensive copy so callers

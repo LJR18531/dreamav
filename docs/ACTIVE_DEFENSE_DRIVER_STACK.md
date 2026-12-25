@@ -30,7 +30,7 @@
 
 ## 2. 各驱动职责
 
-### 2.1 DreamAVKernel 0.15.0
+### 2.1 DreamAVKernel 0.16.0
 
 - **进程/线程防护**：`ObRegisterCallbacks` 对自保护锚点进程、保护名单进程及受保护线程剥离危险访问权限（含 `PROCESS_VM_READ/WRITE`、`PROCESS_CREATE_THREAD`、`THREAD_SET_CONTEXT` 等），阻止跨进程内存读写、句柄复制滥用和远程线程注入。
 - **句柄剥离审计环（0.14.0）**：每次权限缩减写入 256 条定长非分页环（`DREAMAV_HANDLE_EVENT`：调用方/目标 PID、目标类型、create/duplicate、原始/结果访问掩码、自保护/保护名单/远程线程防护标志），环满只增加 `DroppedEvents`；`total_reduced` 持续累计。IOCTL `0x825..0x827` 提供状态、排空与清空；旧驱动不支持时调用方得到明确错误。
@@ -102,7 +102,7 @@
 ## 5. 通信与对外集成
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
-- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=6` 开放全部驱动运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
+- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=7` 开放全部驱动（含 DreamAVArp 与 BootGuard）运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
 ## 6. 兼容性与验证边界
@@ -132,3 +132,27 @@
 2. **ABI/IOCTL**：配置 296B、状态 384B；`SET/GET/CLEAR_PORT_SCAN_GUARD=0x815..0x817`；事件/规则标志 `PORT_SCAN=64/0x400`，ID `0x4E4A0000`；`version().capabilities` 新增 `port_scan_guard/port_scan_guard_processes/port_scan_guard_allow_pids/port_scan_guard_hosts/port_scan_guard_ports/port_scan_guard_evict`。
 3. **全链路接入**：`wfp_client` `set_port_scan_guard/port_scan_guard/clear_port_scan_guard`；`wfp_backend` `enable_port_scan_guard/port_scan_guard_status/release_port_scan_guard`；CLI `port-scan-guard/port-scan-guard-status/clear-port-scan-guard`；Guard 事件 `wfp_outbound_scan`/`wfp_blocked` 与 `scenario.outbound_scan_chain`；合作方 `port_scan_guard_status/port_scan_guard_enable/port_scan_guard_clear`（后二者需 `driver.write`、clear 需 `confirm=true`，旧驱动 `unsupported_driver`）、`catalog_version=6` 与 Mock 1.8.0。
 4. **验证边界**：WFP 1.8.0 Release 构建通过（`/analyze`、InfVerif、Inf2Cat，INF `DriverVer=12/19/2026,1.8.0.0`），Python 定向与扩展回归全部通过；真实内核加载、出站阻断/追断与卸载需隔离 VM 管理员 + 测试签名包实测，不能在本机非管理员环境验证。
+
+## 10. 2026-12-25 续：DreamAVKernel 0.16.0 BootGuard 与 DreamAVArp 1.0.0
+
+### 10.1 BootGuard（MBR/GPT/启动扇区保护，DreamAVKernel 0.16.0）
+
+- 新增 `BootGuard.c`：在 `OFF/MONITOR/BLOCK` 模式间切换；启用时按需动态挂载每块磁盘 FDO（`\Device\HarddiskN\DR0`）上层过滤设备，拦截与前 `ProtectedBytes`（默认 1 MiB，合法 512..16 MiB）重叠的原始 `IRP_MJ_WRITE`、分区表/布局控制 IOCTL（`IOCTL_DISK_SET_DRIVE_LAYOUT(_EX)`、`IOCTL_DISK_SET_PARTITION_INFO(_EX)`）以及带写/格式化 CDB 的 SCSI pass-through；`monitor` 只记录，`block` 同时阻断。
+- 可信 PID：启用进程 PID、PID≤4 自动信任，另支持最多 8 个 `allow_pids`；热路径 spinlock 快照、零分配；128 条非分页事件环；控制 IOCTL `0x82B..0x82F` 已纳入内核自保护控制面白名单（`DreamAVKernelSelfGuardedControl`）。
+- 新 IOCTL：`SET_BOOT_GUARD 0x82B` / `GET_BOOT_GUARD 0x82C` / `CLEAR_BOOT_GUARD 0x82D` / `GET_BOOT_EVENT 0x82E` / `CLEAR_BOOT_EVENTS 0x82F`；版本 `0x00001000`、INF `0.16.0.0`、`DreamAVPackageId=DreamAVKernel-0.16.0`；`R0Client` 提供 `boot_guard_status/set_boot_guard/clear_boot_guard/read_boot_event/drain_boot_events/clear_boot_events`。
+- 合作加载器通过 `drivers.invoke(kernel, boot_guard_status|set_boot_guard|clear_boot_guard|boot_guard_events|clear_boot_guard_events)` 调用；`mode=off`、`clear_*` 必须 `confirm=true`。
+
+### 10.2 DreamAVArp 1.0.0（NDIS 6.30 LWF，ARP 欺骗防护）
+
+- 为什么独立驱动：WFP ALE callout 位于 IP/传输层，无法直接解析/阻断原始 ARP 帧；参考商业安全软件“NDIS 轻量过滤 + 控制设备”的通用架构思想（仅结构约定，不复制代码/字符串/规则），自研独立 `DreamAVArp` 驱动。
+- 注册为 NDIS 6.30 轻量过滤驱动，控制设备 `\Device\DreamAVArp` / `\DosDevices\DreamAVArp`（SDDL 仅 SYSTEM/Administrators）；发送/接收热路径检测 Ethernet ARP（支持 802.1Q/S-VLAN 标签），零分配；128 条事件环。
+- 检测面：网关静态绑定不匹配（`gateway_mismatch=1`）、静态 IP-MAC 绑定不匹配（`static_mismatch=2`）、同接口同 IP 的重复 MAC 声明（`duplicate_claim=4`）、多播/广播发送方 MAC（`invalid_sender=8`，需 `allow_unicast_only`）；可选 `learn_gateway` 从首个观测到的网关应答学习 MAC。
+- 默认 `BlockReasons=3`（仅网关/静态不匹配阻断），`duplicate_claim`/`invalid_sender` 默认只告警不阻断以压低误报；仅在 `block` 模式且原因位在 `BlockReasons` 中时丢弃帧；`monitor` 全部只记录。
+- IOCTL `0x901..0x905`（`GET_STATUS/SET_CONFIG/CLEAR/GET_EVENT/CLEAR_EVENTS`），ABI 见 `driver/DreamAVArp/dreamav_arp_abi.h`，Python 客户端 `dreamav/network/arp_client.py`；合作加载器通过 `drivers.invoke(arp, status|set_config|clear|events|clear_events)` 调用，`mode=off`/`clear`/`clear_events` 需 `confirm=true`。
+- 安装边界：NDIS LWF 需按 INF 安装（`netcfg -l DreamAVArp.inf -c p -i DreamAVArp` 或等价方式），不能只 `sc create`；驱动包 `DreamAVArpPackage/` 含 `.sys/.inf/.cat`。
+
+### 10.3 合作加载器零内置规则与许可边界
+
+- `dreamav/partner/` 不再内置 33 条事件规则或 `builtin_policy.json` 策略层；合作方必须自行用 `dreamav.rule.v1` 编写全部规则。`builtin.` 仍是保留命名空间，`rules.builtins` 仅兼容返回空集。
+- `drivers.catalog` v7：`kernel/filter/wfp/arp/guard/wesp` 六项（五个 DreamAV 自研驱动 + WESP 平台）；`build.ps1` 不再随发布包复制 `driver/` 源码，仅可选携带编译后的驱动包与 `driver/LICENSE`。
+- 详细接入见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`。

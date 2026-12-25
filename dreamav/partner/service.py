@@ -14,8 +14,6 @@ from typing import Any
 
 from ..ipc import protocol as p
 from .backend import BackendError, MockBackend
-from .builtins import (BUILTIN_PREFIX, builtin_rules, builtin_rules_by_event,
-                       public_builtin_rules)
 from .config import Peer, PeerRegistry
 from .drivers import MockDriverGateway, RealDriverGateway
 from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, VelocityEngine,
@@ -24,14 +22,13 @@ from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, VelocityEngine,
                      strongest_enforcement, validate_event_context,
                      validate_rule_for_loader)
 from .features import (FileProtectManager, MockFileProtectAdapter, MockNetworkAdapter,
-                       NetworkPolicyManager, RealFileProtectAdapter, RealNetworkAdapter,
-                       load_builtin_policy)
+                       NetworkPolicyManager, RealFileProtectAdapter, RealNetworkAdapter)
 from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
 from .templates import TEMPLATE_SCHEMA, instantiate_template, list_templates
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.2.0"
+LOADER_VERSION = "1.3.0"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -62,6 +59,8 @@ class LoaderService:
                  builtin_policy: dict[str, Any] | None = None,
                  file_adapter: Any = None, network_adapter: Any = None,
                  protection_manager: Any = None, driver_gateway: Any = None) -> None:
+        if builtin_policy not in (None, False) or builtin_policy_path not in (None, ""):
+            raise ValueError("built-in policies are not supported; author partner rules instead")
         self.registry = registry
         self.rules = rule_store
         self.backend = backend
@@ -85,10 +84,11 @@ class LoaderService:
         self._shutdown_event = threading.Event()
         self._shutdown_response_sent = threading.Event()
         self._shutdown_request: dict[str, Any] | None = None
-        self._builtin_rules = builtin_rules()
-        self._builtin_enabled_rules = tuple(
-            rule for rule in self._builtin_rules if rule_enabled(rule))
-        self._builtin_rules_by_event = builtin_rules_by_event(self._builtin_enabled_rules)
+        # The partner loader ships zero built-in rules.  All event rules come
+        # from peer-owned rule stores; the reserved namespace is only a guard.
+        self._builtin_rules: tuple[dict[str, Any], ...] = ()
+        self._builtin_enabled_rules: tuple[dict[str, Any], ...] = ()
+        self._builtin_rules_by_event: dict[str, tuple[dict[str, Any], ...]] = {}
         self._velocity = VelocityEngine()
         self._self_protection_activated = False
         self._loader_self_pid: int | None = None
@@ -97,12 +97,16 @@ class LoaderService:
 
         self.feature_dir = Path(feature_dir) if feature_dir is not None else \
             (Path(rule_store.directory).parent / "features")
-        policy_path = builtin_policy_path if builtin_policy_path is not None else \
-            (self.feature_dir.parent / "builtin_policy.json")
-        self.builtin_policy_document = copy.deepcopy(builtin_policy) if builtin_policy is not None \
-            else load_builtin_policy(policy_path)
-        self._builtin_protection_specs = list(
-            self.builtin_policy_document.get("protected_processes") or [])
+        # No implicit on-disk builtin_policy.json is read anymore.  Partners
+        # declare file/network/per-process policies explicitly through the
+        # feature APIs, so there is no hidden built-in policy layer.
+        self.builtin_policy_document = {
+            "schema": "dreamav.partner.builtin.v1", "enabled": False,
+            "file_protect": {"enabled": False, "items": []},
+            "network": {"enabled": False, "policy": None},
+            "protected_processes": [],
+        }
+        self._builtin_protection_specs: list[dict[str, Any]] = []
         is_mock = isinstance(backend, MockBackend)
         self._wesp_summary = wesp_platform_summary(mock=is_mock)
         _wesp_warning = wesp_os_warning(self._wesp_summary)
@@ -113,13 +117,13 @@ class LoaderService:
             self.feature_dir,
             file_adapter if file_adapter is not None else (
                 MockFileProtectAdapter() if is_mock else RealFileProtectAdapter()),
-            builtin_section=self.builtin_policy_document.get("file_protect"))
+            builtin_section=None)
         self.network = NetworkPolicyManager(
             self.feature_dir,
             network_adapter if network_adapter is not None else (
                 MockNetworkAdapter() if is_mock else RealNetworkAdapter(
                     self.feature_dir / "network_control.json")),
-            builtin_section=self.builtin_policy_document.get("network"))
+            builtin_section=None)
         self.drivers = driver_gateway or (
             MockDriverGateway(backend) if is_mock else RealDriverGateway(backend))
         attach = getattr(self.drivers, "attach_service", None)
@@ -203,8 +207,7 @@ class LoaderService:
 
     def _make_alert_event(self, peer: Peer, context: dict[str, Any],
                           matches: list[dict[str, Any]], enforcement: str,
-                          action: str, action_result: dict[str, Any],
-                          *, builtin_matched: bool = False) -> dict[str, Any]:
+                          action: str, action_result: dict[str, Any]) -> dict[str, Any]:
         severity = max((str(rule.get("severity") or "medium") for rule in matches),
                        key=_severity_rank, default="medium")
         verdict = {"critical": "malicious", "high": "suspicious",
@@ -220,8 +223,6 @@ class LoaderService:
                   if isinstance(item, str)][:24]
         labels.extend([f"partner:{peer.peer_id}", f"rule:{top_rule.get('id', '')}",
                        f"enforcement:{enforcement}", "dreamav-partner-loader"])
-        if builtin_matched:
-            labels.append("dreamav-builtin")
         if str(context.get("source") or "").lower() == "wesp":
             labels.append("source:wesp")
         subject = dict(context.get("subject") or {})
@@ -281,13 +282,6 @@ class LoaderService:
         response_cache["decision"] = (result[0], copy.deepcopy(result[1]))
         return result[0], dict(result[1])
 
-    @staticmethod
-    def _combined_enforcement(builtin_eff: str | None, own_eff: str | None) -> str:
-        candidates = [value for value in (builtin_eff, own_eff) if value]
-        if not candidates:
-            return "record"
-        return max(candidates, key=lambda value: ENFORCEMENT_STRENGTH.get(value, 0))
-
     def _process_context_locked(self, context: dict[str, Any],
                                 response_cache: dict[str, Any] | None = None) -> None:
         if not isinstance(context, dict) or not isinstance(context.get("event"), str):
@@ -295,18 +289,8 @@ class LoaderService:
         cache = response_cache if response_cache is not None else {}
         event_name = str(context.get("event") or "")
         now = time.monotonic()
-        builtin_matches = [rule for rule in self._builtin_rules_by_event.get(event_name, ())
-                           if evaluate_rule(rule, context, velocity=self._velocity,
-                                            scope="builtin", now=now)]
-        builtin_eff = strongest_enforcement(builtin_matches) if builtin_matches else None
         enabled_peers = [peer for peer in self.registry.all() if peer.enabled]
         if not enabled_peers:
-            if builtin_matches:
-                enforcement = builtin_eff or "alert"
-                action, result = self._decide_action_locked(context, enforcement, cache)
-                self._audit("builtin", "event.matched", "ok",
-                            rule_ids=[rule.get("id") for rule in builtin_matches],
-                            action=action, enforcement=enforcement)
             return
         for peer in enabled_peers:
             try:
@@ -321,18 +305,16 @@ class LoaderService:
                 # A revoked response.request permission must immediately stop
                 # active enforcement even though the rule file still exists.
                 own_eff = "alert"
-            combined = builtin_matches + own_matches
-            if not combined:
+            if not own_matches:
                 continue
-            enforcement = self._combined_enforcement(builtin_eff, own_eff)
+            enforcement = own_eff or "record"
             action, action_result = self._decide_action_locked(context, enforcement, cache)
-            event = self._make_alert_event(peer, context, combined, enforcement, action,
-                                           action_result,
-                                           builtin_matched=bool(builtin_matches))
+            event = self._make_alert_event(peer, context, own_matches, enforcement,
+                                           action, action_result)
             self._queue_event_locked(peer.peer_id, event)
-            self._audit(peer.peer_id, "event.matched", "ok", rule_ids=[
-                rule.get("id") for rule in combined], action=action,
-                enforcement=enforcement, builtin_matched=bool(builtin_matches))
+            self._audit(peer.peer_id, "event.matched", "ok",
+                        rule_ids=[rule.get("id") for rule in own_matches],
+                        action=action, enforcement=enforcement)
 
     def _poll_backend_locked(self, limit: int = 256) -> dict[str, Any]:
         try:
@@ -434,7 +416,8 @@ class LoaderService:
         """Restore persisted declarations/policies and optionally start polling."""
         report: dict[str, Any] = {"ok": True, "builtin_protection": [], "errors": [],
                                   "loader_protection": None,
-                                  "loader_self_protection": None}
+                                  "loader_self_protection": None,
+                                  "builtin_rules": 0}
         with self._lock:
             loader_stages_ok = True
             if self_protect and loader_pid is not None:
@@ -475,30 +458,6 @@ class LoaderService:
                         loader_stages_ok = False
                         report["errors"].append({"stage": "loader_protection",
                                                  "error": exc.message})
-            for index, row in enumerate(self._builtin_protection_specs):
-                try:
-                    result = self.protection.add_builtin(
-                        row.get("process_id"), image=row.get("image"),
-                        create_time=row.get("create_time", 0),
-                        label=row.get("label", ""), owner="builtin",
-                        ppl=row.get("ppl"))
-                    row_report = {
-                        "index": index, "entry": result.get("entry"),
-                        "already_protected": result.get("already_protected"),
-                    }
-                    if result.get("ppl") is not None:
-                        row_report["ppl"] = result.get("ppl")
-                    if result.get("ppl_error"):
-                        row_report["ppl_error"] = result.get("ppl_error")
-                        report["errors"].append({
-                            "stage": "builtin_ppl", "index": index,
-                            "process_id": row.get("process_id"),
-                            "error": result.get("ppl_error")})
-                    report["builtin_protection"].append(row_report)
-                except p.ProtocolError as exc:
-                    report["errors"].append({
-                        "stage": "builtin_protection", "index": index,
-                        "process_id": row.get("process_id"), "error": exc.message})
             report["protection_restore"] = self.protection.restore()
             report["file_protect"] = self.file_protect.reapply()
             report["network"] = self.network.reapply()
@@ -592,7 +551,7 @@ class LoaderService:
                 pass
 
     def ingest_wesp_event(self, context: dict[str, Any]) -> None:
-        """Feed a normalized WESP event through built-in + partner rules."""
+        """Feed a normalized WESP event through partner-authored rules."""
         with self._lock:
             if self._closed:
                 return
@@ -788,7 +747,8 @@ class LoaderService:
                 "protocol_supported": list(p.SUPPORTED_VERSIONS),
                 "peer": peer.public_dict(),
                 "backend": self.backend.info(),
-                "builtin_rule_count": len(self._builtin_rules),
+                "builtin_rule_count": 0,
+                "builtin_rules_enabled": False,
                 "reserved_rule_prefix": RESERVED_RULE_PREFIX,
                 "wesp": copy.deepcopy(self._wesp_summary),
                 "warnings": copy.deepcopy(self._wesp_warnings),
@@ -806,7 +766,7 @@ class LoaderService:
                     "rules.simulate", "rules.evaluate", "rules.create", "rules.update",
                     "rules.delete", "rules.set_enabled", "events.poll", "events.ack",
                     "events.publish", "alerts.list", "response.request",
-                    "rules.builtins", "protection.status", "protection.list",
+                    "protection.status", "protection.list",
                     "protection.protect_process", "protection.unprotect_process",
                     "protection.ppl_status", "protection.set_ppl",
                     "protection.clear_ppl",
@@ -838,17 +798,19 @@ class LoaderService:
                                    "count": len(list_templates()),
                                    "method": "rules.templates",
                                    "instantiate_method": "rules.instantiate"},
-                "builtin_rules": {"count": len(self._builtin_rules),
-                                  "prefix": BUILTIN_PREFIX, "immutable": True,
-                                  "evaluated_with_partner_rules": True},
+                "builtin_rules": {"enabled": False, "count": 0,
+                                  "prefix": RESERVED_RULE_PREFIX,
+                                  "note": "loader ships no built-in rules; all rules are partner-authored"},
                 "conflict_policy": {
-                    "rule_id_namespace": "builtin. is reserved for immutable DreamAV rules",
-                    "event_enforcement": "strongest of builtin and custom wins "
+                    "rule_id_namespace": "builtin. is reserved for future DreamAV use; "
+                                         "the loader ships zero built-in rules",
+                    "event_enforcement": "strongest partner rule wins "
                                          "(terminate > block > alert > record)",
-                    "file_protect": "builtin paths and grants are immutable; partner "
-                                    "items are isolated and merged by union",
-                    "network": "differing non-normal default-deny modes are rejected "
-                               "with ERR_CONFLICT; block lists always win over allow lists",
+                    "file_protect": "partner-authored protected paths and grants only; "
+                                    "no built-in layer is loaded",
+                    "network": "partner-authored policy only; differing non-normal "
+                               "default-deny modes are rejected with ERR_CONFLICT; "
+                               "block lists always win over allow lists",
                     "ppl_like": "experimental EPROCESS approximation (not Microsoft "
                                 "PPL/ELAM); partner declarations are reference-counted, "
                                 "builtin/loader declarations are immutable, system-critical "
@@ -861,8 +823,8 @@ class LoaderService:
                 "permissions": sorted(peer.permissions),
                 "kernel_sync": "additive block list sync for simple exact process/registry leaves",
                 "features": {
-                    "builtin_rules": True,
-                    "builtin_plus_custom_rules": True,
+                    "builtin_rules": False,
+                    "builtin_plus_custom_rules": False,
                     "rule_templates": True,
                     "velocity_rules": True,
                     "path_match": True,
@@ -871,7 +833,7 @@ class LoaderService:
                     "network_control": True,
                     "ppl_like_protection": True,
                     "all_drivers_callable": True,
-                    "drivers": ["kernel", "filter", "wfp", "guard"],
+                    "drivers": ["kernel", "filter", "wfp", "arp", "guard"],
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),
@@ -906,17 +868,18 @@ class LoaderService:
 
         if method == "rules.builtins":
             self._require_permission(peer, "rules.read")
-            rows = public_builtin_rules()
-            return {"source": "builtin", "immutable": True, "count": len(rows),
-                    "reserved_prefix": RESERVED_RULE_PREFIX, "rules": rows}, "ok"
+            return {"source": "builtin", "immutable": True, "count": 0,
+                    "reserved_prefix": RESERVED_RULE_PREFIX, "rules": [],
+                    "deprecated": True,
+                    "note": "loader ships no built-in rules; author rules with rules.create"}, "ok"
 
         if method == "rules.get":
             self._require_permission(peer, "rules.read")
             rule_id = self._require_rule_id(params)
-            if rule_id.startswith(BUILTIN_PREFIX):
+            if rule_id.startswith(RESERVED_RULE_PREFIX):
                 raise p.ProtocolError(
                     p.ERR_FORBIDDEN,
-                    "built-in rules are immutable; list them with rules.builtins",
+                    "builtin. is a reserved rule-id prefix; the loader ships no built-in rules",
                     details={"reserved_prefix": RESERVED_RULE_PREFIX})
             rule = self.rules.get_rule(peer.peer_id, rule_id)
             if rule is None:
@@ -991,9 +954,9 @@ class LoaderService:
         if method == "rules.update":
             self._require_permission(peer, "rules.write")
             rule_id = self._require_rule_id(params)
-            if rule_id.startswith(BUILTIN_PREFIX):
+            if rule_id.startswith(RESERVED_RULE_PREFIX):
                 raise p.ProtocolError(p.ERR_FORBIDDEN,
-                                      "built-in rules are immutable and cannot be updated")
+                                      "builtin. is a reserved rule-id prefix; there are no built-in rules to update")
             rule = validate_rule_for_loader(params.get("rule"))
             if rule["id"] != rule_id:
                 raise p.ProtocolError(p.ERR_INVALID_PARAMS,
@@ -1008,9 +971,9 @@ class LoaderService:
         if method == "rules.delete":
             self._require_permission(peer, "rules.write")
             rule_id = self._require_rule_id(params)
-            if rule_id.startswith(BUILTIN_PREFIX):
+            if rule_id.startswith(RESERVED_RULE_PREFIX):
                 raise p.ProtocolError(p.ERR_FORBIDDEN,
-                                      "built-in rules are immutable and cannot be deleted")
+                                      "builtin. is a reserved rule-id prefix; there are no built-in rules to delete")
             deleted = self.rules.delete_rule(peer.peer_id, rule_id)
             self._velocity.reset(scope=peer.peer_id)
             sync = self._sync_backend_locked()
@@ -1019,9 +982,9 @@ class LoaderService:
         if method == "rules.set_enabled":
             self._require_permission(peer, "rules.write")
             rule_id = self._require_rule_id(params)
-            if rule_id.startswith(BUILTIN_PREFIX):
+            if rule_id.startswith(RESERVED_RULE_PREFIX):
                 raise p.ProtocolError(p.ERR_FORBIDDEN,
-                                      "built-in rules are immutable and always enabled")
+                                      "builtin. is a reserved rule-id prefix; there are no built-in rules")
             enabled = params.get("enabled")
             if not isinstance(enabled, bool):
                 raise p.ProtocolError(p.ERR_INVALID_PARAMS, "enabled must be a boolean")
@@ -1220,29 +1183,23 @@ class LoaderService:
         include_builtin = params.get("include_builtin", False)
         if not isinstance(include_builtin, bool):
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, "include_builtin must be a boolean")
+        # Kept as an accepted no-op for wire compatibility; no built-ins exist.
         if "rule" in params:
             rule = validate_rule_for_loader(params.get("rule"))
             rules = [rule]
         elif "rule_id" in params:
             rule_id = self._require_rule_id(params)
-            if rule_id.startswith(BUILTIN_PREFIX):
-                rule = next((item for item in self._builtin_rules
-                             if item.get("id") == rule_id), None)
-                if rule is None:
-                    raise p.ProtocolError(p.ERR_NOT_FOUND, f"built-in rule not found: {rule_id}")
-                rules = [rule]
-            else:
-                rule = self.rules.get_rule(peer.peer_id, rule_id)
-                if rule is None:
-                    raise p.ProtocolError(p.ERR_NOT_FOUND, f"rule not found: {rule_id}",
-                                          details={"rule_id": rule_id})
-                rules = [rule]
+            if rule_id.startswith(RESERVED_RULE_PREFIX):
+                raise p.ProtocolError(p.ERR_NOT_FOUND, f"built-in rule not found: {rule_id}",
+                                      details={"reason": "no_builtin_rules"})
+            rule = self.rules.get_rule(peer.peer_id, rule_id)
+            if rule is None:
+                raise p.ProtocolError(p.ERR_NOT_FOUND, f"rule not found: {rule_id}",
+                                      details={"rule_id": rule_id})
+            rules = [rule]
         else:
             rules = list(self.rules.enabled_rules(peer.peer_id))
-        if include_builtin:
-            selected_ids = {str(rule.get("id") or "") for rule in rules}
-            rules = [rule for rule in self._builtin_rules
-                     if str(rule.get("id") or "") not in selected_ids] + rules
+
         if "events" in params:
             if single:
                 raise p.ProtocolError(p.ERR_INVALID_PARAMS,

@@ -1,0 +1,18 @@
+Copyright (c) 2026 DreamAV. All rights reserved.
+
+DreamAV driver source code and binary packages (including DreamAVKernel,
+DreamAVFilter, DreamAVWfp, DreamAVArp, DreamAVGuard, their headers, INF files,
+build scripts, documentation and test vectors under this directory) are
+proprietary and confidential.
+
+No license, express or implied, is granted to copy, modify, merge, publish,
+distribute, sublicense, sell, rent, reverse engineer (except to the extent
+mandatory law expressly permits), or create derivative works from this
+material without prior written permission from DreamAV.
+
+Public or partner distributions must ship only the compiled, signed driver
+packages together with this license notice. Driver source code must not be
+included in any public or partner source release.
+
+The DreamAV Partner Loader (dreamav/partner/) is separate open-source software
+under its own MIT license; that license does not extend to this directory.

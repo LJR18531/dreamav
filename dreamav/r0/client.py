@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000F00  # 0.15.0
+DRIVER_VERSION = 0x00001000  # 0.16.0
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -30,6 +30,17 @@ MAX_EVENTS = 256
 MAX_IMAGE_EVENTS = 64
 MAX_THREAD_EVENTS = 64
 MAX_HANDLE_EVENTS = 64
+MAX_BOOT_EVENTS = 128
+MAX_BOOT_GUARD_ALLOW_PIDS = 8
+MAX_BOOT_DISKS = 16
+BOOT_GUARD_MIN_PROTECTED_BYTES = 512
+BOOT_GUARD_MAX_PROTECTED_BYTES = 16 * 1024 * 1024
+BOOT_GUARD_DEFAULT_PROTECTED_BYTES = 1024 * 1024
+BOOT_MODE_OFF = 0
+BOOT_MODE_MONITOR = 1
+BOOT_MODE_BLOCK = 2
+BOOT_MODES = {"off": BOOT_MODE_OFF, "monitor": BOOT_MODE_MONITOR, "block": BOOT_MODE_BLOCK}
+BOOT_OPERATIONS = {1: "raw_write", 2: "partition_table", 3: "scsi_passthrough"}
 MAX_DRIVER_RULES = 64
 DRIVER_NAME_CHARS = 64
 # 0.13.14 起驱动哈希表为无固定上限的分页池链表（0x81D begin / 0x81E add /
@@ -136,6 +147,11 @@ IOCTL_CLEAR_HANDLE_EVENTS = _ctl_code(0x827, FILE_WRITE_DATA)
 IOCTL_SET_THREAD_GUARD = _ctl_code(0x828, FILE_WRITE_DATA)
 IOCTL_GET_THREAD_GUARD = _ctl_code(0x829, FILE_READ_DATA)
 IOCTL_GET_THREAD_EVENT_V2 = _ctl_code(0x82A)
+IOCTL_SET_BOOT_GUARD = _ctl_code(0x82B)
+IOCTL_GET_BOOT_GUARD = _ctl_code(0x82C, FILE_READ_DATA)
+IOCTL_CLEAR_BOOT_GUARD = _ctl_code(0x82D, FILE_WRITE_DATA)
+IOCTL_GET_BOOT_EVENT = _ctl_code(0x82E)
+IOCTL_CLEAR_BOOT_EVENTS = _ctl_code(0x82F, FILE_WRITE_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 PROCESS_PPL_FLAG_CONFIRMED = 0x00000001
@@ -558,6 +574,50 @@ class _KeyInput(ctypes.Structure):
     ]
 
 
+class _BootGuardInput(ctypes.Structure):
+    _fields_ = [
+        ("mode", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("protected_bytes", wintypes.ULONG),
+        ("allow_count", wintypes.ULONG),
+        ("allow_pids", wintypes.ULONG * MAX_BOOT_GUARD_ALLOW_PIDS),
+    ]
+
+
+class _BootGuardStatus(ctypes.Structure):
+    _fields_ = [
+        ("version", wintypes.ULONG),
+        ("mode", wintypes.ULONG),
+        ("active", wintypes.ULONG),
+        ("protected_bytes", wintypes.ULONG),
+        ("attached_disks", wintypes.ULONG),
+        ("max_disks", wintypes.ULONG),
+        ("allow_count", wintypes.ULONG),
+        ("queued_events", wintypes.ULONG),
+        ("dropped_events", wintypes.ULONG),
+        ("observed", wintypes.ULONG),
+        ("blocked", wintypes.ULONG),
+        ("last_error", wintypes.ULONG),
+        ("enable_pid", wintypes.ULONG),
+        ("allow_pids", wintypes.ULONG * MAX_BOOT_GUARD_ALLOW_PIDS),
+    ]
+
+
+class _BootEvent(ctypes.Structure):
+    _fields_ = [
+        ("time", ctypes.c_longlong),
+        ("disk_index", wintypes.ULONG),
+        ("operation", wintypes.ULONG),
+        ("process_id", wintypes.ULONG),
+        ("blocked", wintypes.ULONG),
+        ("data_length", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("offset", ctypes.c_ulonglong),
+        ("length", ctypes.c_ulonglong),
+        ("reserved2", wintypes.ULONG * 2),
+    ]
+
+
 class _Event(ctypes.Structure):
     _fields_ = [
         ("size", wintypes.ULONG),
@@ -869,6 +929,7 @@ class R0Client:
             if err == ERROR_NO_MORE_ITEMS and code in (
                 IOCTL_GET_EVENT, IOCTL_GET_IMAGE_EVENT, IOCTL_GET_THREAD_EVENT,
                 IOCTL_GET_THREAD_EVENT_V2, IOCTL_GET_HANDLE_EVENT,
+                IOCTL_GET_BOOT_EVENT,
             ):
                 return b""
             raise R0Error(f"DeviceIoControl 0x{code:08X} 失败: {ctypes.FormatError(err)}", err)
@@ -908,6 +969,7 @@ class R0Client:
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
             "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
             "driver_hash_unlimited": bool(value.driver_version >= 0x00000D0E),
+            "boot_guard": bool(value.driver_version >= 0x00001000),
         }
 
     def status(self) -> dict[str, Any]:
@@ -1649,6 +1711,130 @@ class R0Client:
             "hash_blocked": int(value.hash_blocked),
             "max_hashes": int(value.max_hashes),
         }
+
+    # ------------------------------------------------------- boot-sector guard
+    @staticmethod
+    def _boot_mode_value(mode: Any) -> int:
+        if isinstance(mode, bool):
+            raise ValueError("boot guard mode must be off, monitor or block")
+        if isinstance(mode, int):
+            if mode not in (BOOT_MODE_OFF, BOOT_MODE_MONITOR, BOOT_MODE_BLOCK):
+                raise ValueError("boot guard mode must be 0, 1 or 2")
+            return mode
+        if isinstance(mode, str):
+            key = mode.strip().lower()
+            if key in BOOT_MODES:
+                return BOOT_MODES[key]
+        raise ValueError("boot guard mode must be off, monitor or block")
+
+    @staticmethod
+    def _boot_status_dict(value: _BootGuardStatus) -> dict[str, Any]:
+        names = {BOOT_MODE_OFF: "off", BOOT_MODE_MONITOR: "monitor",
+                 BOOT_MODE_BLOCK: "block"}
+        allow = [int(pid) for pid in value.allow_pids[:int(value.allow_count)]]
+        return {
+            "available": True,
+            "version": int(value.version),
+            "mode": names.get(int(value.mode), f"unknown:{int(value.mode)}"),
+            "active": bool(value.active),
+            "protected_bytes": int(value.protected_bytes),
+            "attached_disks": int(value.attached_disks),
+            "max_disks": int(value.max_disks),
+            "allow_count": int(value.allow_count),
+            "queued_events": int(value.queued_events),
+            "dropped_events": int(value.dropped_events),
+            "observed": int(value.observed),
+            "blocked": int(value.blocked),
+            "last_error": int(value.last_error),
+            "enable_pid": int(value.enable_pid),
+            "allow_pids": allow,
+        }
+
+    def boot_guard_status(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_BOOT_GUARD,
+                          output_size=ctypes.sizeof(_BootGuardStatus))
+        return self._boot_status_dict(_BootGuardStatus.from_buffer_copy(raw))
+
+    def set_boot_guard(self, mode: Any = "monitor", *,
+                       protected_bytes: int = 0,
+                       allow_pids: Any = ()) -> dict[str, Any]:
+        """Enable/disable MBR/GPT/boot-sector write protection.
+
+        ``protected_bytes=0`` selects the driver default (1 MiB); explicit
+        values must be 512..16 MiB.  ``allow_pids`` has at most 8 trusted PIDs.
+        The enabling process is always trusted by the driver.
+        """
+        mode_value = self._boot_mode_value(mode)
+        if isinstance(protected_bytes, bool) or not isinstance(protected_bytes, int):
+            raise ValueError("protected_bytes must be an integer")
+        if protected_bytes != 0 and not (
+                BOOT_GUARD_MIN_PROTECTED_BYTES <= protected_bytes
+                <= BOOT_GUARD_MAX_PROTECTED_BYTES):
+            raise ValueError("protected_bytes must be 0 or 512..16777216")
+        if allow_pids is None:
+            allow_pids = ()
+        pids: list[int] = []
+        for raw_pid in allow_pids:
+            if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) \
+                    or not 1 <= raw_pid <= 0xFFFFFFFF:
+                raise ValueError("allow_pids entries must be PID integers 1..4294967295")
+            if raw_pid not in pids:
+                pids.append(raw_pid)
+        if len(pids) > MAX_BOOT_GUARD_ALLOW_PIDS:
+            raise ValueError(f"allow_pids supports at most {MAX_BOOT_GUARD_ALLOW_PIDS} PIDs")
+        data = _BootGuardInput()
+        data.mode = mode_value
+        data.flags = 0
+        data.protected_bytes = protected_bytes
+        data.allow_count = len(pids)
+        for index, pid in enumerate(pids):
+            data.allow_pids[index] = pid
+        self._require_write("设置 MBR/启动引导保护")
+        raw = self._ioctl(IOCTL_SET_BOOT_GUARD, data,
+                          output_size=ctypes.sizeof(_BootGuardStatus))
+        return self._boot_status_dict(_BootGuardStatus.from_buffer_copy(raw))
+
+    def clear_boot_guard(self) -> dict[str, Any]:
+        self._require_write("关闭 MBR/启动引导保护")
+        raw = self._ioctl(IOCTL_CLEAR_BOOT_GUARD, None,
+                          output_size=ctypes.sizeof(_BootGuardStatus))
+        return self._boot_status_dict(_BootGuardStatus.from_buffer_copy(raw))
+
+    @staticmethod
+    def _boot_event_dict(value: _BootEvent) -> dict[str, Any]:
+        return {
+            "time": int(value.time),
+            "disk_index": int(value.disk_index),
+            "operation": int(value.operation),
+            "operation_name": BOOT_OPERATIONS.get(int(value.operation),
+                                                  f"unknown:{int(value.operation)}"),
+            "process_id": int(value.process_id),
+            "blocked": bool(value.blocked),
+            "data_length": int(value.data_length),
+            "offset": int(value.offset),
+            "length": int(value.length),
+        }
+
+    def read_boot_event(self) -> dict[str, Any] | None:
+        self._require_write("读取并移除启动区保护事件")
+        raw = self._ioctl(IOCTL_GET_BOOT_EVENT,
+                          output_size=ctypes.sizeof(_BootEvent))
+        if not raw:
+            return None
+        return self._boot_event_dict(_BootEvent.from_buffer_copy(raw))
+
+    def drain_boot_events(self, limit: int = MAX_BOOT_EVENTS) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for _ in range(max(0, min(int(limit), MAX_BOOT_EVENTS))):
+            item = self.read_boot_event()
+            if item is None:
+                break
+            items.append(item)
+        return items
+
+    def clear_boot_events(self) -> None:
+        self._require_write("清空启动区保护事件队列")
+        self._ioctl(IOCTL_CLEAR_BOOT_EVENTS, None, 0)
 
     def read_event(self) -> dict[str, Any] | None:
         self._require_write("读取并移除驱动事件")

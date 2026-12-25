@@ -87,3 +87,9 @@
 | 横向移动前置的“单进程扫描探测”检测面 | 单进程对多主机/多端口扫描与同端口子网扫荡，需要按进程聚合去重主机/端口并在内核热路径快速裁决，且不能与已有出站速率守卫冲突 | **DreamAVWfp 1.8.0 内核出站端口扫描守卫**：固定 64 个 PID 桶（每桶 16 个去重主机、32 个去重端口、最多 16 个允许 PID、IPv4-mapped IPv6 折叠）、零分配热路径、进程退出自动清理；`HostThreshold`/`PortThreshold` 双阈值 OR；`monitor` 仅告警，`brake` 阻断该 PID `cooldown` 秒并可 epoch 安全追断其既有非回环出站 TCP 流；`CAP_PORT_SCAN_GUARD (256)`、IOCTL `0x815..0x817`、Guard `scenario.outbound_scan_chain`、合作方 `catalog_version=6` 动作与旧驱动 `unsupported_driver` |
 
 上述实现全部为本仓库自研源码；未提取或复用第三方代码、规则数据、字符串或二进制。
+
+## 6. 2026-12-25 补充：BootGuard 与 NDIS ARP 参考边界
+
+- **DreamAVArp**：只读检查了火绒安装目录下的 NDIS 6.30 轻量过滤驱动 `hrndis6.sys` 及其 INF，归纳其“NDIS LWF + 独立控制设备 + INF NetService 安装”的通用架构约定；未复制任何第三方代码、规则、设备名、厂商字符串或私有常量。DreamAVArp 的 ARP 解析、双方向检测、网关/静态绑定/重复声明/非法发送方原因位、默认仅阻断网关与静态不匹配的低误报策略、事件环与 ABI 均为自有设计与实现。
+- **BootGuard**：仅在 DreamAVKernel 既有磁盘过滤/IRP 拦截框架上原创实现 MBR/GPT 启动区写保护、分区表 IOCTL 与 SCSI pass-through 拦截，未引入任何第三方代码或规则常量。
+- 商业产品仅作为“检测面与架构方向”的参考；所有实现、规则与协议字段均由 DreamAV 独立命名与编写。

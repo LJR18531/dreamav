@@ -127,6 +127,12 @@ class MockBackend:
         self.driver_hashes: list[bytes] = []
         self.available = True
         self.info_calls = 0
+        self.boot_guard: dict[str, Any] = {
+            "mode": "off", "protected_bytes": 1024 * 1024,
+            "allow_pids": [], "enable_pid": 0,
+            "observed": 0, "blocked": 0, "dropped_events": 0,
+        }
+        self.mock_boot_events: list[dict[str, Any]] = []
 
     def info(self) -> dict[str, Any]:
         with self._lock:
@@ -638,6 +644,77 @@ class MockBackend:
             self.driver_hashes.clear()
         return self.kernel_driver_policy()
 
+    # -- DreamAVKernel 0.16.0 boot-sector guard (Mock parity) ----------------
+    def _mock_boot_status(self) -> dict[str, Any]:
+        state = self.boot_guard
+        return {
+            "ok": True, "available": True, "backend": "mock",
+            "version": 0x00001000, "mode": state["mode"],
+            "active": state["mode"] != "off",
+            "protected_bytes": int(state["protected_bytes"]),
+            "attached_disks": 1 if state["mode"] != "off" else 0,
+            "max_disks": 16, "allow_count": len(state["allow_pids"]),
+            "queued_events": len(self.mock_boot_events),
+            "dropped_events": int(state["dropped_events"]),
+            "observed": int(state["observed"]), "blocked": int(state["blocked"]),
+            "last_error": 0, "enable_pid": int(state["enable_pid"]),
+            "allow_pids": list(state["allow_pids"]), "error": "",
+        }
+
+    def kernel_boot_guard_status(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            return self._mock_boot_status()
+
+    def kernel_set_boot_guard(self, mode: str, protected_bytes: int = 0,
+                              allow_pids: Any = ()) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        mode_name = str(mode).strip().lower()
+        if mode_name not in ("off", "monitor", "block"):
+            return {"ok": False, "backend": "mock", "error": "invalid boot guard mode"}
+        if protected_bytes == 0:
+            protected_bytes = 1024 * 1024
+        if not 512 <= int(protected_bytes) <= 16 * 1024 * 1024:
+            return {"ok": False, "backend": "mock", "error": "invalid protected_bytes"}
+        pids = [int(pid) for pid in (allow_pids or ())]
+        if len(pids) > 8:
+            return {"ok": False, "backend": "mock", "error": "too many allow_pids"}
+        with self._lock:
+            self.boot_guard.update({
+                "mode": mode_name if self.boot_guard["mode"] != "off" or mode_name != "off"
+                        else mode_name,
+                "protected_bytes": int(protected_bytes),
+                "allow_pids": pids,
+            })
+            return self._mock_boot_status()
+
+    def kernel_clear_boot_guard(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.boot_guard.update({"mode": "off", "protected_bytes": 1024 * 1024,
+                                    "allow_pids": []})
+            return self._mock_boot_status()
+
+    def kernel_boot_guard_events(self, limit: int = 128) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            count = max(0, min(int(limit), 128))
+            rows = self.mock_boot_events[:count]
+            del self.mock_boot_events[:len(rows)]
+            return {"ok": True, "backend": "mock", "events": rows,
+                    "count": len(rows), "error": ""}
+
+    def kernel_clear_boot_events(self) -> dict[str, Any]:
+        if not self.available:
+            return {"ok": False, "backend": "mock", "error": "mock backend unavailable"}
+        with self._lock:
+            self.mock_boot_events.clear()
+            return {"ok": True, "backend": "mock", "error": ""}
+
     def kernel_terminate_process(self, process_id: int,
                                  create_time: int = 0) -> dict[str, Any]:
         try:
@@ -977,6 +1054,29 @@ class R0Backend:
 
     def kernel_self_protection_status(self) -> dict[str, Any]:
         return self._kernel_result("kernel_self_protection_status")
+
+    # -- DreamAVKernel 0.16.0 boot-sector guard (MBR/GPT/boot range) --------
+    def kernel_boot_guard_status(self) -> dict[str, Any]:
+        return self._kernel_result("boot_guard_status")
+
+    def kernel_set_boot_guard(self, mode: str, protected_bytes: int = 0,
+                              allow_pids: Any = ()) -> dict[str, Any]:
+        try:
+            result = self._call("set_boot_guard", str(mode),
+                                protected_bytes=int(protected_bytes),
+                                allow_pids=list(allow_pids or ()))
+            return {"ok": True, "backend": "r0", **result}
+        except BackendError as exc:
+            return {"ok": False, "backend": "r0", "error": str(exc)}
+
+    def kernel_clear_boot_guard(self) -> dict[str, Any]:
+        return self._kernel_result("clear_boot_guard")
+
+    def kernel_boot_guard_events(self, limit: int = 128) -> dict[str, Any]:
+        return self._kernel_result("drain_boot_events", int(limit))
+
+    def kernel_clear_boot_events(self) -> dict[str, Any]:
+        return self._kernel_void("clear_boot_events")
 
     def _kernel_void(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         try:

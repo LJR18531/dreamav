@@ -117,10 +117,9 @@ def test_builtin_rules_reserved_namespace_and_cannot_be_weakened(tmp_path):
     assert peer_a is not None
     listed = service.handle_request(peer_a, "rules.builtins", {})
     assert listed["immutable"] is True and listed["source"] == "builtin"
-    ids = [rule["id"] for rule in listed["rules"]]
-    assert "builtin.process.public_execution" in ids
-    assert all(item.startswith("builtin.") for item in ids)
-    assert all(rule["immutable"] is True for rule in listed["rules"])
+    assert listed["count"] == 0 and listed["rules"] == []
+    assert listed["deprecated"] is True
+    assert "no built-in rules" in listed["note"]
 
     # Reserved namespace can never be created, validated or mutated by a partner.
     with pytest.raises(p.ProtocolError) as excinfo:
@@ -141,51 +140,56 @@ def test_builtin_rules_reserved_namespace_and_cannot_be_weakened(tmp_path):
             service.handle_request(peer_a, method, params)
         assert excinfo.value.code == p.ERR_FORBIDDEN
 
-    # A weak custom rule cannot weaken a matching built-in alert.
+    # With zero rules configured, no alert is generated for a suspicious event.
+    backend.push_event(_event())
+    polled = service.handle_request(peer_a, "events.poll", {"since_seq": 0})
+    assert polled["events"] == []
+
+    # A partner-authored rule is the only source of matches and alerts.
     service.handle_request(peer_a, "rules.create", {"rule": _rule(
-        "partner.alpha.public", enforcement="record",
+        "partner.alpha.public", enforcement="alert",
         condition={"field": "subject.image", "op": "icontains", "value": r"\Users\Public"})})
     backend.push_event(_event())
     polled = service.handle_request(peer_a, "events.poll", {"since_seq": 0})
     row = polled["events"][0]
     event = row["event"]
-    assert "builtin.process.public_execution" in event["object"]["matched_rules"]
-    assert "partner.alpha.public" in event["object"]["matched_rules"]
+    assert event["object"]["matched_rules"] == ["partner.alpha.public"]
     assert event["object"]["enforcement"] == "alert"
-    assert "dreamav-builtin" in event["labels"]
+    assert "dreamav-builtin" not in event["labels"]
     assert event["action"] == "alerted"
 
-    # A stronger custom terminate rule wins without the built-in rule being touched.
+    # A stronger custom terminate rule wins for the same partner rule set.
     service.handle_request(peer_a, "rules.create", {"rule": _rule(
         "partner.alpha.kill", enforcement="terminate",
         condition={"field": "subject.image", "op": "icontains", "value": r"\Users\Public"})})
     backend.push_event(_event(pid=6001))
-    polled = service.handle_request(peer_a, "events.poll", {"since_seq": 1})
+    polled = service.handle_request(peer_a, "events.poll", {"since_seq": row["seq"]})
     event = polled["events"][0]["event"]
     assert event["object"]["enforcement"] == "terminate"
     assert event["action"] == "terminated"
+    assert set(event["object"]["matched_rules"]) == {
+        "partner.alpha.public", "partner.alpha.kill"}
     assert backend.terminated == [{"process_id": 6001, "create_time": 0}]
-    # Built-in alert still matched alongside the custom rule.
-    assert "builtin.process.public_execution" in event["object"]["matched_rules"]
 
-    # Evaluate/simulate can include built-ins on demand and select one by id.
+    # include_builtin stays wire-compatible but cannot introduce any rules.
     evaluated = service.handle_request(peer_a, "rules.evaluate", {
         "events": [_event(image=r"C:\Users\Public\a.exe"), _process_event(77)],
         "include_builtin": True})
     assert evaluated["results"][0]["matched"] is True
-    assert any(m["rule_id"] == "builtin.process.public_execution"
-               for m in evaluated["results"][0]["matches"])
-    sim = service.handle_request(peer_a, "rules.simulate", {
-        "rule_id": "builtin.process.public_execution", "event": _event()})
-    assert sim["matched"] is True
+    assert all(m["rule_id"].startswith("partner.") for m in evaluated["results"][0]["matches"])
+    assert evaluated["results"][1]["matched"] is False
+    with pytest.raises(p.ProtocolError) as excinfo:
+        service.handle_request(peer_a, "rules.simulate", {
+            "rule_id": "builtin.process.public_execution", "event": _event()})
+    assert excinfo.value.code == p.ERR_NOT_FOUND
     with pytest.raises(p.ProtocolError):
         service.handle_request(peer_a, "rules.evaluate", {
             "events": [_event()], "include_builtin": "yes"})
 
-
-def test_expanded_builtin_rules_and_parent_image_rule_in_service(tmp_path):
+def test_partner_parent_image_rule_in_service(tmp_path):
     service, registry, backend = _make_service(tmp_path)
     peer_a = registry.get(PEER_A)
+    assert service._builtin_rules == () and service._builtin_rules_by_event == {}
     context = {
         "event": "process_create", "source": "wesp", "category": "process",
         "action": "observed",
@@ -194,23 +198,19 @@ def test_expanded_builtin_rules_and_parent_image_rule_in_service(tmp_path):
                     "parent_image": r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE"},
         "object": {}, "labels": [],
     }
-    backend.push_event(context)
-    polled = service.handle_request(peer_a, "events.poll", {"since_seq": 0})
-    event = polled["events"][0]["event"]
-    assert "builtin.process.office_shell" in event["object"]["matched_rules"]
-    assert event["action"] == "alerted"
-    assert "dreamav-builtin" in event["labels"]
-    # Event-indexed built-in evaluation only sees rules declared for this event.
-    assert all("process_create" in rule["events"]
-               for rule in service._builtin_rules_by_event["process_create"])
-
     service.handle_request(peer_a, "rules.create", {"rule": _rule(
-        "partner.alpha.parent_chain", events=["process_create"],
+        "partner.alpha.parent_chain", events=["process_create"], enforcement="alert",
         condition={"all": [
             {"field": "subject.parent_image", "op": "iregex",
              "value": r"\\winword\.exe$"},
             {"field": "subject.image", "op": "iregex", "value": r"\\cmd\.exe$"},
         ]})})
+    backend.push_event(context)
+    polled = service.handle_request(peer_a, "events.poll", {"since_seq": 0})
+    event = polled["events"][0]["event"]
+    assert event["object"]["matched_rules"] == ["partner.alpha.parent_chain"]
+    assert event["action"] == "alerted"
+    assert "dreamav-builtin" not in event["labels"]
     sim = service.handle_request(peer_a, "rules.simulate", {
         "rule_id": "partner.alpha.parent_chain", "event": context})
     assert sim["matched"] is True
@@ -219,7 +219,6 @@ def test_expanded_builtin_rules_and_parent_image_rule_in_service(tmp_path):
         "event": {**context, "subject": {"image": r"C:\Windows\System32\cmd.exe",
                                          "parent_image": r"C:\Windows\explorer.exe"}}})
     assert sim_benign["matched"] is False
-
 
 def test_multi_peer_rules_and_builtin_share_one_action_and_stay_isolated(tmp_path):
     service, registry, backend = _make_service(tmp_path)
@@ -241,7 +240,8 @@ def test_multi_peer_rules_and_builtin_share_one_action_and_stay_isolated(tmp_pat
     assert "partner.beta.kill" not in event_a["object"]["matched_rules"]
     assert "partner.beta.kill" in event_b["object"]["matched_rules"]
     assert "partner.alpha.kill" not in event_b["object"]["matched_rules"]
-    assert "builtin.process.public_execution" in event_a["object"]["matched_rules"]
+    assert "builtin." not in " ".join(event_a["object"]["matched_rules"])
+    assert "dreamav-builtin" not in event_a["labels"]
 
 
 def test_background_poller_enforces_builtin_and_custom_without_events_poll(tmp_path):
@@ -379,11 +379,8 @@ def test_protection_dispatch_permissions_and_start_features(tmp_path):
     lookups = _FakeLookups({111: r"C:\Apps\agent.exe", 999: r"C:\Apps\loader.exe"},
                            {111: 100, 999: 500})
     manager = _protection_manager(tmp_path, backend, lookups, current_pid=999)
-    policy = {**builtin_policy_skeleton(), "protected_processes": [
-        {"process_id": 111, "image": r"C:\Apps\agent.exe", "create_time": 100,
-         "label": "builtin agent"}]}
     service, registry, _ = _make_service(
-        tmp_path, backend=backend, protection_manager=manager, builtin_policy=policy,
+        tmp_path, backend=backend, protection_manager=manager,
         a_permissions=["system.read"], b_permissions=["protection.read"])
     peer_a = registry.get(PEER_A)
     peer_b = registry.get(PEER_B)
@@ -396,17 +393,13 @@ def test_protection_dispatch_permissions_and_start_features(tmp_path):
     report = service.start_features(loader_pid=999, self_protect=True,
                                     background_poll_interval=None)
     assert report["ok"] is True
+    assert report["builtin_protection"] == [] and report["builtin_rules"] == 0
     assert report["loader_protection"]["entry"]["owner_kind"] == "loader"
-    assert len(report["builtin_protection"]) == 1
-    assert 111 in backend.protected_pids and 999 in backend.protected_pids
+    assert 999 in backend.protected_pids and 111 not in backend.protected_pids
     status = service.handle_request(peer_b, "protection.status", {})
     kinds = {entry["process_id"]: entry["owner_kind"] for entry in status["entries"]}
-    assert kinds == {111: "builtin", 999: "loader"}
+    assert kinds == {999: "loader"}
 
-
-# ---------------------------------------------------------------------------
-# Advanced file protection layers
-# ---------------------------------------------------------------------------
 def builtin_policy_skeleton():
     return {"schema": "dreamav.partner.builtin.v1",
             "file_protect": {"enabled": False, "items": []},
@@ -426,52 +419,27 @@ def _make_file_fixture(tmp_path):
     return protected_builtin, partner_dir, proc_a, proc_b
 
 
-def test_file_protection_builtin_and_partner_layers_merge_without_conflict(tmp_path):
-    builtin_dir, partner_dir, proc_a, proc_b = _make_file_fixture(tmp_path)
-    policy = builtin_policy_skeleton()
-    policy["file_protect"] = {"enabled": True, "items": [{
-        "path": str(builtin_dir), "kind": "directory", "label": "builtin protected",
-        "processes": [{"path": proc_a, "permissions": ["read"]}]}]}
+def test_file_protection_partner_layers_merge_without_conflict(tmp_path):
+    _builtin_dir, partner_dir, proc_a, proc_b = _make_file_fixture(tmp_path)
     adapter = MockFileProtectAdapter()
-    service, registry, _ = _make_service(
-        tmp_path, builtin_policy=policy, file_adapter=adapter)
+    service, registry, _ = _make_service(tmp_path, file_adapter=adapter)
     peer_a = registry.get(PEER_A)
     peer_b = registry.get(PEER_B)
     service.start_features(background_poll_interval=None)
 
     status = service.handle_request(peer_a, "file_protect.status", {})
-    assert status["builtin"]["enabled"] is True
-    assert len(status["builtin"]["items"]) == 1
-    assert adapter.applied is True and len(adapter.applied_rules) == 1
+    assert status["builtin"] == {"enabled": False, "items": []}
+    assert status["peer_layer"]["items"] == []
+    assert adapter.applied is False and adapter.applied_rules == []
 
-    # Built-in path cannot be redefined, granted or removed by a partner.
-    with pytest.raises(p.ProtocolError) as excinfo:
-        service.handle_request(peer_a, "file_protect.add_path", {
-            "path": str(builtin_dir), "kind": "directory"})
-    assert excinfo.value.code == p.ERR_CONFLICT
-    builtin_id = status["builtin"]["items"][0]["id"]
-    for method, params in (
-        ("file_protect.remove_path", {"item_id": builtin_id}),
-        ("file_protect.grant", {"item_id": builtin_id, "process_path": proc_b,
-                                "permissions": ["read"]}),
-        ("file_protect.revoke", {"item_id": builtin_id, "process_path": proc_a}),
-    ):
-        with pytest.raises(p.ProtocolError) as excinfo:
-            service.handle_request(peer_a, method, params)
-        assert excinfo.value.code == p.ERR_FORBIDDEN
-
-    # Partner adds its own path and grants rights.
+    # Partner A adds a path and grants rights.
     added_a = service.handle_request(peer_a, "file_protect.add_path", {
         "path": str(partner_dir), "kind": "directory", "label": "alpha"})
     item_a = added_a["item"]["id"]
     granted = service.handle_request(peer_a, "file_protect.grant", {
         "item_id": item_a, "process_path": proc_b, "permissions": ["read", "write"]})
     assert granted["process"]["permission_bits"] == 3
-    assert len(adapter.applied_rules) == 2
-    by_path = {rule["path"].lower(): rule for rule in adapter.applied_rules}
-    assert os.path.normcase(str(partner_dir)) in by_path or any(
-        os.path.normcase(rule["path"]) == os.path.normcase(str(partner_dir))
-        for rule in adapter.applied_rules)
+    assert len(adapter.applied_rules) == 1
     partner_rule = next(rule for rule in adapter.applied_rules
                         if os.path.normcase(rule["path"]) == os.path.normcase(str(partner_dir)))
     assert partner_rule["processes"][0]["permission_bits"] == 3
@@ -485,23 +453,22 @@ def test_file_protection_builtin_and_partner_layers_merge_without_conflict(tmp_p
     merged_rule = next(rule for rule in adapter.applied_rules
                        if os.path.normcase(rule["path"]) == os.path.normcase(str(partner_dir)))
     assert merged_rule["processes"][0]["permission_bits"] == 3 | 4
-    # A only sees builtin + its own layer, B only sees builtin + its own layer.
+    # A only sees its own layer, B only sees its own layer.
     status_b = service.handle_request(peer_b, "file_protect.status", {})
     assert [item["label"] for item in status_b["peer_layer"]["items"]] == ["beta"]
-    assert all(item["label"] != "alpha" for item in status_b["peer_layer"]["items"])
+    status_a = service.handle_request(peer_a, "file_protect.status", {})
+    assert [item["label"] for item in status_a["peer_layer"]["items"]] == ["alpha"]
     removed_a = service.handle_request(peer_a, "file_protect.remove_path",
                                        {"item_id": item_a})
     assert removed_a["apply"]["applied"] is True
     remaining = [os.path.normcase(rule["path"]) for rule in adapter.applied_rules]
     assert os.path.normcase(str(partner_dir)) in remaining
 
-    # Disabling B's layer removes the partner path but keeps the builtin rule.
+    # Disabling B's layer removes the last partner rule.
     disabled = service.handle_request(peer_b, "file_protect.set_enabled", {"enabled": False})
-    assert disabled["apply"]["applied"] is True
-    assert len(adapter.applied_rules) == 1
-    assert os.path.normcase(adapter.applied_rules[0]["path"]) == \
-        os.path.normcase(str(builtin_dir))
-
+    assert disabled["apply"]["ok"] is True
+    assert disabled["apply"]["cleared"] is True
+    assert adapter.applied_rules == []
 
 def test_file_protection_degraded_adapter_persists_and_reapply(tmp_path):
     builtin_dir, partner_dir, proc_a, proc_b = _make_file_fixture(tmp_path)
@@ -527,52 +494,60 @@ def test_file_protection_degraded_adapter_persists_and_reapply(tmp_path):
     assert len(adapter.applied_rules) == 1
 
 
-def test_builtin_policy_file_validation(tmp_path):
+def test_loader_ships_no_builtin_policy_and_rejects_one(tmp_path):
     protected = tmp_path / "data"
     protected.mkdir()
     exe = tmp_path / "tool.exe"
     exe.write_bytes(b"MZ")
-    path = tmp_path / "builtin_policy.json"
-    path.write_text(json.dumps({
+    policy = {
         "schema": "dreamav.partner.builtin.v1",
         "file_protect": {"enabled": True, "items": [{
             "path": str(protected), "kind": "directory",
             "processes": [{"path": str(exe), "permissions": ["read"]}]}]},
         "network": {"enabled": False, "policy": None},
         "protected_processes": [{"process_id": 123, "image": str(exe)}],
-    }), encoding="utf-8")
-    loaded = load_builtin_policy(path)
-    assert loaded["file_protect"]["enabled"] is True
-    assert loaded["protected_processes"][0]["process_id"] == 123
-    bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps({"schema": "wrong"}), encoding="utf-8")
+    }
+    path = tmp_path / "builtin_policy.json"
+    path.write_text(json.dumps(policy), encoding="utf-8")
+
+    service, registry, _ = _make_service(tmp_path)
+    assert service._builtin_rules == ()
+    assert service.builtin_policy_document["enabled"] is False
+    assert service.builtin_policy_document["protected_processes"] == []
+    assert service.builtin_policy_document["file_protect"]["enabled"] is False
+    assert service.builtin_policy_document["network"]["enabled"] is False
+    peer_a = registry.get(PEER_A)
+    status = service.handle_request(peer_a, "file_protect.status", {})
+    assert status["builtin"] == {"enabled": False, "items": []}
+    net = service.handle_request(peer_a, "network.status", {})
+    assert net["builtin"] == {"enabled": False, "policy": None}
+
     with pytest.raises(ValueError):
-        load_builtin_policy(bad)
+        LoaderService(registry, RuleStore(tmp_path / "rules_reject"), MockBackend(),
+                      feature_dir=tmp_path / "features_reject", builtin_policy=policy)
+    with pytest.raises(ValueError):
+        LoaderService(registry, RuleStore(tmp_path / "rules_reject2"), MockBackend(),
+                      feature_dir=tmp_path / "features_reject2",
+                      builtin_policy_path=path)
+    assert builtin_rules_mod.builtin_rules() == []
 
-
-# ---------------------------------------------------------------------------
-# Network-control layers
-# ---------------------------------------------------------------------------
 def test_network_layers_mode_conflicts_and_block_wins(tmp_path):
-    builtin_dir, partner_dir, proc_a, proc_b = _make_file_fixture(tmp_path)
-    policy = builtin_policy_skeleton()
-    policy["network"] = {"enabled": True, "policy": {
-        "mode": "normal", "block_addresses": ["10.0.0.1"],
-        "block_programs": [proc_a]}}
+    _builtin_dir, _partner_dir, proc_a, proc_b = _make_file_fixture(tmp_path)
     adapter = MockNetworkAdapter()
-    service, registry, _ = _make_service(
-        tmp_path, builtin_policy=policy, network_adapter=adapter)
+    service, registry, _ = _make_service(tmp_path, network_adapter=adapter)
     peer_a = registry.get(PEER_A)
     peer_b = registry.get(PEER_B)
 
     status = service.handle_request(peer_a, "network.status", {})
-    assert status["builtin"]["enabled"] is True
+    assert status["builtin"] == {"enabled": False, "policy": None}
     assert status["peer_layer"]["configured"] is False
 
     result_a = service.handle_request(peer_a, "network.set_policy", {
         "policy": {"mode": "normal",
                    "allow_addresses": ["10.0.0.1", "1.1.1.1"],
-                   "allow_programs": [proc_a, proc_b]}})
+                   "allow_programs": [proc_a, proc_b],
+                   "block_addresses": ["10.0.0.1"],
+                   "block_programs": [proc_a]}})
     assert result_a["apply"]["ok"] is True
     assert result_a["apply"]["applied"] is True
     applied = adapter.applied_policy
@@ -582,17 +557,15 @@ def test_network_layers_mode_conflicts_and_block_wins(tmp_path):
     assert "10.0.0.1" in applied["block_addresses"]
     assert proc_a not in applied["allow_programs"]
     assert proc_a in applied["block_programs"]
-    assert result_a["apply"]["effective"]["conflicts"] == [
-        {"type": "program", "value": proc_a, "resolution": "block_wins"},
-        {"type": "address", "value": "10.0.0.1", "resolution": "block_wins"},
-    ]
+    conflicts = {(row["type"], row["value"], row["resolution"])
+                 for row in result_a["apply"]["effective"]["conflicts"]}
+    assert ("program", proc_a, "block_wins") in conflicts
+    assert ("address", "10.0.0.1", "block_wins") in conflicts
 
-    # B cannot set a conflicting non-normal mode while another layer holds one...
-    # (A is still normal here, so let B switch first and then reject A's whitelist.)
+    # B switches to blocked; A normal can still add deny lists without conflict.
     switched = service.handle_request(peer_b, "network.set_policy", {
         "policy": {"mode": "blocked", "block_addresses": ["2.2.2.2"]}})
     assert switched["apply"]["effective"]["mode"] == "blocked"
-    # Adding deny lists while normal does not conflict with the builtin layer.
     result_b = service.handle_request(peer_a, "network.set_policy", {
         "policy": {"mode": "normal", "block_addresses": ["2.2.2.2"]}})
     assert result_b["apply"]["ok"] is True
@@ -604,17 +577,16 @@ def test_network_layers_mode_conflicts_and_block_wins(tmp_path):
             "policy": {"mode": "whitelist", "allow_addresses": ["8.8.8.8"]}})
     assert excinfo.value.code == p.ERR_CONFLICT
     assert adapter.applied_policy["mode"] == "blocked"
-    # B status never exposes A's layer or raw merged policy.
+    # B status never exposes A's layer.
     status_b = service.handle_request(peer_b, "network.status", {})
     assert status_b["peer_layer"]["policy"]["mode"] == "blocked"
-    assert "allow_addresses" in status_b["peer_layer"]["policy"]
     assert "1.1.1.1" not in json.dumps(status_b, ensure_ascii=False)
 
-    # Clearing B returns to normal mode with builtin deny lists still present.
+    # Clearing B returns to normal mode with A's deny list still present.
     cleared = service.handle_request(peer_b, "network.clear", {})
     assert cleared["cleared"] is True
     assert cleared["apply"]["effective"]["mode"] == "normal"
-    assert "10.0.0.1" in adapter.applied_policy["block_addresses"]
+    assert "2.2.2.2" in adapter.applied_policy["block_addresses"]
 
     # Preview does not persist or apply.
     before = json.dumps(adapter.applied_policy, sort_keys=True)
@@ -625,21 +597,19 @@ def test_network_layers_mode_conflicts_and_block_wins(tmp_path):
     assert "TCP:4444" not in json.dumps(
         service.handle_request(peer_a, "network.status", {})["peer_layer"], ensure_ascii=False)
 
-
-def test_network_builtin_mode_conflict_and_external_conflict(tmp_path, monkeypatch):
-    policy = builtin_policy_skeleton()
-    policy["network"] = {"enabled": True, "policy": {
-        "mode": "whitelist", "allow_addresses": ["9.9.9.9"]}}
+def test_network_peer_mode_conflict_and_external_conflict(tmp_path, monkeypatch):
     adapter = MockNetworkAdapter()
-    service, registry, _ = _make_service(
-        tmp_path, builtin_policy=policy, network_adapter=adapter)
+    service, registry, _ = _make_service(tmp_path, network_adapter=adapter)
     peer_a = registry.get(PEER_A)
+    peer_b = registry.get(PEER_B)
+    first = service.handle_request(peer_a, "network.set_policy", {
+        "policy": {"mode": "whitelist", "allow_addresses": ["9.9.9.9"]}})
+    assert first["apply"]["effective"]["mode"] == "whitelist"
     with pytest.raises(p.ProtocolError) as excinfo:
-        service.handle_request(peer_a, "network.set_policy", {
-            "policy": {"mode": "blocked"}})
+        service.handle_request(peer_b, "network.set_policy", {"policy": {"mode": "blocked"}})
     assert excinfo.value.code == p.ERR_CONFLICT
-    # A normal-mode partner layer cannot weaken the builtin whitelist mode.
-    ok = service.handle_request(peer_a, "network.set_policy", {
+    # A normal-mode peer layer cannot weaken the whitelist mode.
+    ok = service.handle_request(peer_b, "network.set_policy", {
         "policy": {"mode": "normal", "block_addresses": ["4.4.4.4"]}})
     assert ok["apply"]["effective"]["mode"] == "whitelist"
     assert adapter.applied_policy["mode"] == "whitelist"
@@ -659,7 +629,6 @@ def test_network_builtin_mode_conflict_and_external_conflict(tmp_path, monkeypat
     conflict = real.apply({"mode": "normal"})
     assert conflict["ok"] is False and conflict["conflict"] is True
     assert "main network control" in conflict["error"]
-
 
 def test_network_permissions_and_degraded_apply(tmp_path):
     adapter = MockNetworkAdapter()
@@ -697,17 +666,20 @@ def test_capabilities_permissions_and_default_least_privilege(tmp_path):
     service, registry, backend = _make_service(tmp_path)
     peer_a = registry.get(PEER_A)
     caps = service.handle_request(peer_a, "system.capabilities", {})
-    for method in ("rules.builtins", "protection.protect_process",
+    for method in ("protection.protect_process",
                    "protection.ppl_status", "protection.set_ppl",
                    "protection.clear_ppl", "drivers.catalog", "drivers.status",
                    "drivers.invoke",
                    "file_protect.add_path", "network.set_policy", "network.clear"):
         assert method in caps["methods"]
-    assert caps["builtin_rules"]["count"] == len(builtin_rules_mod.builtin_rules())
-    assert caps["features"]["builtin_plus_custom_rules"] is True
+    assert "rules.builtins" not in caps["methods"]
+    assert caps["builtin_rules"]["count"] == len(builtin_rules_mod.builtin_rules()) == 0
+    assert caps["builtin_rules"]["enabled"] is False
+    assert caps["features"]["builtin_rules"] is False
+    assert caps["features"]["builtin_plus_custom_rules"] is False
     assert caps["features"]["ppl_like_protection"] is True
     assert caps["features"]["all_drivers_callable"] is True
-    assert caps["features"]["drivers"] == ["kernel", "filter", "wfp", "guard"]
+    assert caps["features"]["drivers"] == ["kernel", "filter", "wfp", "arp", "guard"]
     assert "ppl_like" in caps["conflict_policy"]
     assert "drivers" in caps["conflict_policy"]
     assert caps["conflict_policy"]["rule_id_namespace"].startswith("builtin.")
@@ -916,74 +888,54 @@ def test_ppl_permissions_validation_and_error_mapping(tmp_path, monkeypatch):
     assert 1017 not in backend.ppl_entries and 1017 not in backend.protected_pids
 
 
-def test_ppl_builtin_policy_restore_and_immutability(tmp_path):
+def test_ppl_partner_declaration_restore_and_isolation(tmp_path):
     backend = MockBackend()
     lookups = _FakeLookups({555: r"C:\Apps\agent.exe", 556: r"C:\Apps\other.exe"},
                            {555: 40, 556: 50})
     manager = _protection_manager(tmp_path, backend, lookups)
-    policy = {**builtin_policy_skeleton(), "protected_processes": [
-        {"process_id": 555, "image": r"C:\Apps\agent.exe", "create_time": 40,
-         "label": "builtin ppl", "ppl": "antimalware"}]}
     service, registry, _ = _make_service(
-        tmp_path, backend=backend, protection_manager=manager, builtin_policy=policy)
+        tmp_path, backend=backend, protection_manager=manager)
     peer_a = registry.get(PEER_A)
-    report = service.start_features(background_poll_interval=None)
-    assert report["ok"] is True
-    assert report["builtin_protection"][0]["ppl"]["level"] == "antimalware"
-    assert report["builtin_protection"][0]["entry"]["ppl"] == "antimalware"
+    peer_b = registry.get(PEER_B)
+    result = service.handle_request(peer_a, "protection.set_ppl", {
+        "process_id": 555, "image": r"C:\Apps\agent.exe", "create_time": 40,
+        "label": "alpha ppl"})
+    assert result["entry"]["ppl"] == "antimalware"
     assert 555 in backend.protected_pids and 555 in backend.ppl_entries
     status = service.handle_request(peer_a, "protection.ppl_status", {})
-    assert status["entries"][0]["owner_kind"] == "builtin"
+    assert status["entries"][0]["owner_kind"] == "partner"
     assert status["entries"][0]["ppl"] == "antimalware"
-    # Built-in PPL declaration cannot be removed by a partner.
+    # Another peer cannot clear a declaration it does not own.
     with pytest.raises(p.ProtocolError) as excinfo:
-        service.handle_request(peer_a, "protection.clear_ppl", {"process_id": 555})
-    assert excinfo.value.code == p.ERR_FORBIDDEN
-    with pytest.raises(p.ProtocolError) as excinfo:
-        service.handle_request(peer_a, "protection.unprotect_process", {"process_id": 555})
-    assert excinfo.value.code == p.ERR_FORBIDDEN
+        service.handle_request(peer_b, "protection.clear_ppl", {"process_id": 555})
+    assert excinfo.value.code == p.ERR_NOT_FOUND
+    report = service.start_features(background_poll_interval=None)
+    assert report["ok"] is True
+    assert report["builtin_protection"] == [] and report["builtin_rules"] == 0
 
-    # Restart simulation: driver state lost, manager restore re-applies builtin PPL.
+    # Restart simulation: driver state lost, manager restore re-applies the
+    # partner-authored PPL declaration.
     backend.ppl_entries.clear()
     restore = manager.restore()
     assert restore["ok"] is True and restore["ppl_applied"] == [555]
     assert 555 in backend.ppl_entries
 
-    # Restore reports failure and marks report not ok when backend rejects PPL.
+    # Restore reports failure when the backend rejects PPL.
     backend.ppl_entries.clear()
     backend.ppl_supported = False
     failed = manager.restore()
     assert failed["ok"] is False and failed["ppl_failed"][0]["process_id"] == 555
+    backend.ppl_supported = True
 
-    # Startup surfaces a builtin PPL failure without dropping normal protection.
-    backend2 = MockBackend()
-    backend2.fail_ppl = True
+    # A second service sharing the state restores the same partner declaration.
     (tmp_path / "second").mkdir()
-    lookups2 = _FakeLookups({556: r"C:\Apps\other.exe"}, {556: 50})
-    manager2 = _protection_manager(tmp_path / "second", backend2, lookups2)
-    policy2 = {**builtin_policy_skeleton(), "protected_processes": [
-        {"process_id": 556, "image": r"C:\Apps\other.exe", "create_time": 50,
-         "ppl": "antimalware"}]}
-    service2, _, _ = _make_service(
-        tmp_path / "second", backend=backend2, protection_manager=manager2,
-        builtin_policy=policy2)
+    backend2 = MockBackend()
+    lookups2 = _FakeLookups({555: r"C:\Apps\agent.exe", 556: r"C:\Apps\other.exe"},
+                            {555: 40, 556: 50})
+    manager2 = _protection_manager(tmp_path, backend2, lookups2)
+    service2, registry2, _ = _make_service(
+        tmp_path, backend=backend2, protection_manager=manager2)
     report2 = service2.start_features(background_poll_interval=None)
-    assert report2["ok"] is False
-    assert any(err["stage"] == "builtin_ppl" for err in report2["errors"])
-    assert report2["builtin_protection"][0]["entry"]["ppl"] == ""
-    assert 556 in backend2.protected_pids and 556 not in backend2.ppl_entries
-
-    # Invalid builtin PPL level is rejected at policy load time.
-    bad = tmp_path / "bad_builtin_ppl.json"
-    bad.write_text(json.dumps({
-        "schema": "dreamav.partner.builtin.v1",
-        "protected_processes": [{"process_id": 1, "image": "x.exe", "ppl": "light"}],
-    }), encoding="utf-8")
-    with pytest.raises(ValueError):
-        load_builtin_policy(bad)
-    good = tmp_path / "good_builtin_ppl.json"
-    good.write_text(json.dumps({
-        "schema": "dreamav.partner.builtin.v1",
-        "protected_processes": [{"process_id": 1, "image": "x.exe", "ppl": "antimalware"}],
-    }), encoding="utf-8")
-    assert load_builtin_policy(good)["protected_processes"][0]["ppl"] == "antimalware"
+    assert report2["ok"] is True
+    assert 555 in backend2.protected_pids and 555 in backend2.ppl_entries
+    assert report2["builtin_protection"] == []

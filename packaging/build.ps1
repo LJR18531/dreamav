@@ -9,6 +9,7 @@ param(
     [string]$DeployDir = '',
     [string]$OutputRoot = '',
     [string]$DriverOutputRoot = '',
+    [string]$ArpDriverOutputRoot = '',
     [switch]$IncludeDrivers,
     [switch]$IncludeValidationDrivers
 )
@@ -82,12 +83,11 @@ if (Test-Path $docsSrc) {
     if (Test-Path $docsDst) { Remove-Item -Recurse -Force $docsDst }
     Copy-Item $docsSrc $docsDst -Recurse -Force
 }
-# R0 驱动源码随包（构建脚本/源码可审计；不附带未签名 .sys，避免被误当可安装驱动）
-$driverSrc = Join-Path $root 'driver'
-if (Test-Path $driverSrc) {
-    $driverDst = Join-Path $app 'driver'
-    if (Test-Path $driverDst) { Remove-Item -Recurse -Force $driverDst }
-    Copy-Item $driverSrc $driverDst -Recurse -Force
+# 驱动闭源：发布包不携带 driver/ 源码，只附带专有许可声明；编译后的驱动包
+# 仅在显式 -IncludeDrivers 时放入 bin/x64/Release，避免误把源码公开分发。
+$driverLicense = Join-Path $root 'driver\LICENSE'
+if (Test-Path $driverLicense) {
+    Copy-Item $driverLicense (Join-Path $app 'DRIVER-LICENSE.txt') -Force
 }
 if ($IncludeDrivers) {
     if (-not $DriverOutputRoot) { throw '-IncludeDrivers 需要指定 -DriverOutputRoot。' }
@@ -121,6 +121,22 @@ if ($IncludeDrivers) {
     Copy-Item $filterPackage $filterPayload -Recurse -Force
     Copy-Item $wfpPackage (Join-Path $driverPayload 'DreamAVWfpPackage') -Recurse -Force
     Copy-Item (Join-Path $driverRelease 'filter-build-info.json') $driverPayload -Force
+    if ($ArpDriverOutputRoot) {
+        $arpPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArpDriverOutputRoot)
+    } else {
+        $arpPath = $driverOutput
+    }
+    $arpPackage = Join-Path $arpPath 'bin\x64\Release\DreamAVArpPackage'
+    if (Test-Path (Join-Path $arpPackage 'DreamAVArp.inf') -PathType Leaf) {
+        foreach ($required in @((Join-Path $arpPackage 'DreamAVArp.sys'),
+                                (Join-Path $arpPackage 'DreamAVArp.inf'),
+                                (Join-Path $arpPackage 'dreamavarp.cat'))) {
+            if (-not (Test-Path $required -PathType Leaf)) { throw "缺少 DreamAVArp 驱动产物：$required" }
+        }
+        Copy-Item $arpPackage (Join-Path $driverPayload 'DreamAVArpPackage') -Recurse -Force
+    } else {
+        Write-Warning '未找到 DreamAVArpPackage；发布包将不包含 ARP 过滤驱动（可用 -ArpDriverOutputRoot 指定其构建输出目录）'
+    }
 }
 if ($IncludeValidationDrivers) {
     $driverOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputRoot)
@@ -146,8 +162,9 @@ if ($IncludeValidationDrivers) {
         Copy-Item -LiteralPath $manifest -Destination $target.FullName
     }
 }
-# 默认配置：启用 v20 头字段加固辅助树（删掉 config.json 即回到纯生产模型）
-Copy-Item (Join-Path $root 'packaging\config.highrecall.json') (Join-Path $app 'config.json') -Force
+# 默认配置：2026-12-19 起发布包切到版本化候选 A 生产配置
+# （configs/candidate_a_v1.json：无泄漏重训单树 + 证据层，无 CNN/vision/hashes）。
+Copy-Item (Join-Path $root 'configs\candidate_a_v1.json') (Join-Path $app 'config.json') -Force
 # BrewTotal 平台常驻引擎：同一份 exe 复制成独立入口，按 exe 名自动进入 NDJSON 服务
 Copy-Item (Join-Path $app 'DreamAV.exe') (Join-Path $app 'DreamAV.BrewTotal.exe') -Force
 

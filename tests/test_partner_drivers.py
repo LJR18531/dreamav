@@ -75,14 +75,15 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 6
-    assert catalog["driver_order"] == ["kernel", "filter", "wfp", "guard", "wesp"]
-    assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
+    assert catalog["catalog_version"] == 7
+    assert catalog["driver_order"] == ["kernel", "filter", "wfp", "arp", "guard", "wesp"]
+    assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "arp", "guard", "wesp"}
     assert catalog["permissions"] == {
         "read": "driver.read", "write": "driver.write", "events": "events.read",
         "protection": "protection.read / protection.write",
         "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
         "wesp": "driver.read / driver.write",
+        "arp": "driver.read / driver.write / events.read",
     }
     kernel_actions = catalog["drivers"]["kernel"]["actions"]
     for action in ("status", "version", "driver_status", "protection_status",
@@ -98,7 +99,9 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
                    "set_protection_mode", "set_kernel_self_protection",
                    "set_self_protection", "set_driver_policy", "set_driver_hashes",
                    "clear_driver_hashes", "protect_process", "unprotect_process",
-                   "set_ppl", "clear_ppl", "ppl_status"):
+                   "set_ppl", "clear_ppl", "ppl_status",
+                   "boot_guard_status", "set_boot_guard", "clear_boot_guard",
+                   "boot_guard_events", "clear_boot_guard_events"):
         assert action in kernel_actions
     assert kernel_actions["drain_thread_events"]["permission"] == "events.read"
     assert kernel_actions["drain_handle_events"]["permission"] == "events.read"
@@ -132,6 +135,14 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     assert catalog["drivers"]["wfp"]["actions"]["sweep_guard_status"]["permission"] == "driver.read"
     assert catalog["drivers"]["wfp"]["actions"]["sweep_guard_enable"]["permission"] == "driver.write"
     assert catalog["drivers"]["wfp"]["actions"]["sweep_guard_clear"]["permission"] == "driver.write"
+    assert set(catalog["drivers"]["arp"]["actions"]) == {
+        "status", "set_config", "clear", "events", "clear_events"}
+    arp_actions = catalog["drivers"]["arp"]["actions"]
+    assert arp_actions["status"]["permission"] == "driver.read"
+    assert arp_actions["set_config"]["permission"] == "driver.write"
+    assert arp_actions["clear"]["permission"] == "driver.write"
+    assert arp_actions["events"]["permission"] == "events.read"
+    assert arp_actions["clear_events"]["permission"] == "driver.write"
     guard_actions = catalog["drivers"]["guard"]["actions"]
     assert set(guard_actions) == {"status", "set_policy", "reset"}
     assert guard_actions["status"]["permission"] == "driver.read"
@@ -147,13 +158,15 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
 
     status = service.handle_request(peer, "drivers.status", {})
     assert status["all_available"] is True
-    assert status["available"] == ["kernel", "filter", "wfp", "guard", "wesp"]
+    assert status["available"] == ["kernel", "filter", "wfp", "arp", "guard", "wesp"]
     drivers = status["drivers"]
     assert drivers["kernel"]["available"] is True
     assert drivers["kernel"]["component"] == "dreamav-kernel"
     assert drivers["filter"]["available"] is True
     assert drivers["filter"]["port"] == r"\DreamAVFilterStatusPort"
     assert drivers["wfp"]["available"] is True and drivers["wfp"]["ready"] is True
+    assert drivers["arp"]["available"] is True
+    assert drivers["arp"]["mode"] == "off"
     assert drivers["guard"]["available"] is True
     assert drivers["guard"]["file_mode"] == "allow"
     assert drivers["guard"]["owner"] is False
@@ -163,12 +176,13 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     # Unavailable drivers are reported per driver instead of failing the request.
     service.drivers.filter_available = False
     service.drivers.wfp_available = False
+    service.drivers.arp_available = False
     service.drivers.guard_available = False
     backend.available = False
     degraded = service.handle_request(peer, "drivers.status", {})
     assert degraded["all_available"] is False
     assert degraded["available"] == ["wesp"]
-    for name in ("kernel", "filter", "wfp", "guard"):
+    for name in ("kernel", "filter", "wfp", "arp", "guard"):
         assert degraded["drivers"][name]["available"] is False
         assert degraded["drivers"][name]["error"]
     assert degraded["drivers"]["wesp"]["available"] is True
@@ -420,7 +434,7 @@ def test_wfp_rule_decoder_and_real_gateway_is_importable():
     # The real gateway must be importable/constructible and never throw from status().
     gateway = RealDriverGateway(MockBackend())
     status = gateway.status()
-    assert set(status["drivers"]) == {"kernel", "filter", "wfp", "guard", "wesp"}
+    assert set(status["drivers"]) == {"kernel", "filter", "wfp", "arp", "guard", "wesp"}
     assert status["drivers"]["kernel"]["available"] is True
     gateway.close()
 
@@ -1304,3 +1318,83 @@ def test_drivers_handle_audit_thread_guard_and_wfp_lockdown(tmp_path):
     with pytest.raises(p.ProtocolError) as excinfo:
         _invoke(ro_service, readonly_peer, "wfp", "port_scan_guard_clear", {"confirm": True})
     _expect(excinfo, p.ERR_FORBIDDEN)
+
+
+def test_boot_guard_and_arp_mock_actions_and_confirmation(tmp_path):
+    service, registry, _ = _make_service(tmp_path)
+    peer = registry.get(PEER_A)
+
+    def res(driver, action, params=None):
+        return _invoke(service, peer, driver, action, params)["result"]
+
+    boot = res("kernel", "boot_guard_status", {})
+    assert boot["mode"] == "off" and boot["active"] is False
+    skipped = res("kernel", "set_boot_guard", {
+        "mode": "block", "protected_bytes": 2097152, "allow_pids": [1234]})
+    assert skipped["mode"] == "block" and skipped["active"] is True
+    assert skipped["protected_bytes"] == 2097152 and skipped["allow_pids"] == [1234]
+    events = res("kernel", "boot_guard_events", {"limit": 8})
+    assert events["events"] == [] and events["count"] == 0
+    with pytest.raises(p.ProtocolError) as excinfo:
+        res("kernel", "set_boot_guard", {"mode": "off"})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    off = res("kernel", "set_boot_guard",
+                  {"mode": "off", "confirm": True})
+    assert off["mode"] == "off" and off["active"] is False
+    with pytest.raises(p.ProtocolError) as excinfo:
+        res("kernel", "clear_boot_guard", {})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    cleared = res("kernel", "clear_boot_guard", {"confirm": True})
+    assert cleared["mode"] == "off"
+    for bad in ({"mode": "block", "protected_bytes": 128},
+                {"mode": "block", "allow_pids": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
+                {"mode": "warp"}):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            res("kernel", "set_boot_guard", bad)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        res("kernel", "clear_boot_guard_events", {})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    assert res("kernel", "clear_boot_guard_events", {"confirm": True})["ok"] is True
+
+    status = res("arp", "status", {})
+    assert status["mode"] == "off" and status["active"] is False
+    configured = res("arp", "set_config", {
+        "mode": "block",
+        "flags": ["learn_gateway"],
+        "block_reasons": ["gateway_mismatch", "duplicate_claim"],
+        "window_seconds": 60,
+        "gateway_ip": "192.168.1.1",
+        "gateway_mac": "aa:bb:cc:dd:ee:ff",
+        "bindings": [{"ip": "192.168.1.10", "mac": "11:22:33:44:55:66"}],
+    })
+    assert configured["mode"] == "block" and configured["active"] is True
+    assert configured["binding_count"] == 1
+    assert configured["flag_names"] == ["learn_gateway"]
+    assert configured["block_reason_names"] == ["gateway_mismatch", "duplicate_claim"]
+    assert configured["gateway_ip"] == "192.168.1.1"
+    assert configured["gateway_mac"] == "aa:bb:cc:dd:ee:ff"
+    events = res("arp", "events", {"limit": 16})
+    assert events["events"] == [] and events["count"] == 0
+    with pytest.raises(p.ProtocolError) as excinfo:
+        res("arp", "set_config", {"mode": "off"})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        res("arp", "clear", {})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)
+    cleared_arp = res("arp", "clear", {"confirm": True})
+    assert cleared_arp["mode"] == "off" and cleared_arp["binding_count"] == 0
+    for bad in (
+        {"mode": "block", "window_seconds": 2},
+        {"mode": "block", "gateway_ip": "not-an-ip"},
+        {"mode": "block", "bindings": [{"ip": "0.0.0.0", "mac": "aa:bb:cc:dd:ee:ff"}]},
+        {"mode": "block", "bindings": [{"ip": "192.168.1.2", "mac": "nope"}]},
+        {"mode": "block", "flags": ["bogus"]},
+        {"mode": "block", "block_reasons": ["bogus"]},
+    ):
+        with pytest.raises(p.ProtocolError) as excinfo:
+            res("arp", "set_config", bad)
+        _expect(excinfo, p.ERR_INVALID_PARAMS)
+    with pytest.raises(p.ProtocolError) as excinfo:
+        res("arp", "clear_events", {})
+    _expect(excinfo, p.ERR_INVALID_PARAMS)

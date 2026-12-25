@@ -10,6 +10,9 @@ corresponding DreamAV driver with its own privilege and ownership rules:
   through ``file_protect.*`` (the loader owns the protect-port connection);
 * ``DreamAVWfp`` — ``status/stats/rules`` read-only; policy writes go through
   ``network.*`` so DreamAV/network-control rules are preserved;
+* ``DreamAVArp`` — NDIS 6.30 lightweight filter; ARP spoofing/gateway
+  impersonation detection and optional blocking (independent from ALE WFP);
+* ``DreamAVKernel`` also owns the 0.16.0 MBR/GPT boot-sector guard;
 * ``DreamAVGuard`` — ``status``, ``set_policy`` and ``reset``.  Guard's policy
   is bound to the loader's control-port connection and resets to allow when the
   loader disconnects, exits or crashes.
@@ -30,7 +33,7 @@ from typing import Any
 from ..ipc import protocol as p
 from .wesp_runtime import wesp_os_warning
 
-CATALOG_VERSION = 6
+CATALOG_VERSION = 7
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
@@ -57,6 +60,12 @@ _WFP_PORT_SCAN_MAX_COOLDOWN = 3600
 _WFP_PORT_SCAN_MAX_PIDS = 16
 _WFP_PARTNER_ID_START = 0x4E440000
 _WFP_PARTNER_ID_LIMIT = 0x4E441000
+_BOOT_GUARD_MAX_PROTECTED_BYTES = 16 * 1024 * 1024
+_BOOT_GUARD_MIN_PROTECTED_BYTES = 512
+_BOOT_GUARD_MAX_ALLOW_PIDS = 8
+_KERNEL_MAX_BOOT_EVENTS = 128
+_ARP_MAX_BINDINGS = 16
+_ARP_MAX_EVENTS = 128
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
 _WFP_RULE_KEYS = frozenset({
     "direction", "protocol", "local_address", "remote_address", "local_port",
@@ -147,6 +156,35 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
                 "permission": "driver.write",
                 "params": {"enabled": "必填 bool"},
                 "description": "启停远程线程防护：跨进程句柄移除 PROCESS_CREATE_THREAD（已打开句柄不追溯）",
+            },
+            "boot_guard_status": {
+                "permission": "driver.read", "params": {},
+                "description": "MBR/GPT/启动扇区写保护（BootGuard 0.16.0+）状态：模式、磁盘数、计数与允许 PID",
+            },
+            "set_boot_guard": {
+                "permission": "driver.write",
+                "params": {
+                    "mode": "必填 off|monitor|block；off 需要 confirm=true",
+                    "protected_bytes": "可选 int；0=默认 1 MiB，否则 512..16777216",
+                    "allow_pids": "可选 int 数组，最多 8 个受信任 PID（启用进程自动受信任）",
+                    "confirm": "mode=off 时必填 true",
+                },
+                "description": "设置启动引导保护：监控/阻断对磁盘前段保护区的原始写、分区表 IOCTL 与写/格式化 SCSI 透传",
+            },
+            "clear_boot_guard": {
+                "permission": "driver.write",
+                "params": {"confirm": "必填 true"},
+                "description": "关闭启动引导保护并恢复默认配置",
+            },
+            "boot_guard_events": {
+                "permission": "events.read",
+                "params": {"limit": f"可选 int 1..{_KERNEL_MAX_BOOT_EVENTS}，默认 {_KERNEL_MAX_BOOT_EVENTS}"},
+                "description": "读取并移除启动引导保护事件（消耗队列）",
+            },
+            "clear_boot_guard_events": {
+                "permission": "driver.write",
+                "params": {"confirm": "必填 true"},
+                "description": "清空启动引导保护事件环",
             },
         },
     },
@@ -566,12 +604,56 @@ DRIVER_CATALOG["wesp"] = {
         },
     },
 }
-DRIVER_NAMES = ("kernel", "filter", "wfp", "guard", "wesp")
+
+DRIVER_CATALOG["arp"] = {
+    "name": "DreamAVArp",
+        "kind": "ndis-lightweight-filter",
+        "device": r"\\.\DreamAVArp",
+        "backend": "ndis 6.30 lwf",
+        "driver_version_min": "1.0.0",
+        "actions": {
+            "status": {
+                "permission": "driver.read", "params": {},
+                "description": "ARP 防护状态：模式、标志、阻断原因、绑定数、接口数、计数与生效网关 MAC",
+            },
+            "set_config": {
+                "permission": "driver.write",
+                "params": {
+                    "mode": "可选 off|monitor|block，默认 monitor；off 需要 confirm=true",
+                    "flags": "可选 learn_gateway|allow_unicast_only，或名称数组/位掩码",
+                    "block_reasons": "可选 gateway_mismatch|static_mismatch|duplicate_claim|invalid_sender 或位掩码；默认仅网关/静态不匹配",
+                    "window_seconds": "可选 int，0=默认 300，否则 5..3600",
+                    "gateway_ip": "可选 IPv4，默认 0.0.0.0",
+                    "gateway_mac": "可选 MAC，默认 00:00:00:00:00:00",
+                    "bindings": "可选数组，最多 16 条 {ip, mac}",
+                    "confirm": "mode=off 时必填 true",
+                },
+                "description": "上传完整 ARP 防护快照（替换旧配置），立即返回驱动状态",
+            },
+            "clear": {
+                "permission": "driver.write",
+                "params": {"confirm": "必填 true"},
+                "description": "关闭并清空 ARP 防护配置",
+            },
+            "events": {
+                "permission": "events.read",
+                "params": {"limit": f"可选 int 1..{_ARP_MAX_EVENTS}，默认 {_ARP_MAX_EVENTS}"},
+                "description": "读取并移除 ARP 事件（发送方/目标 IP-MAC、方向、原因、是否阻断）",
+            },
+            "clear_events": {
+                "permission": "driver.write",
+                "params": {"confirm": "必填 true"},
+                "description": "清空 ARP 事件环",
+            },
+    },
+}
+DRIVER_NAMES = ("kernel", "filter", "wfp", "arp", "guard", "wesp")
 DRIVER_CATALOG["permissions"] = {
     "read": "driver.read", "write": "driver.write", "events": "events.read",
     "protection": "protection.read / protection.write",
     "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
     "wesp": "driver.read / driver.write",
+    "arp": "driver.read / driver.write / events.read",
 }
 
 
@@ -1090,6 +1172,64 @@ def _decode_wfp_rule(row: bytes) -> dict[str, Any]:
     }
 
 
+def _arp_config_spec(params: dict[str, Any]) -> dict[str, Any]:
+    """Validate/normalize an ARP full-snapshot config for real or mock backends."""
+    from ..network import arp_client as ac
+    try:
+        mode = ac.MODE_NAMES[ac._mode_value(params.get("mode", "monitor"))]
+        if mode == "off":
+            _require_confirm(params)
+        flags = ac._flags_value(params.get("flags"))
+        reasons = ac._reasons_value(params.get("block_reasons"))
+    except ValueError as exc:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
+    ws = params.get("window_seconds", 0)
+    if isinstance(ws, bool) or not isinstance(ws, int):
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "window_seconds must be an integer")
+    if ws == 0:
+        ws = ac.DEFAULT_WINDOW_SECONDS
+    if not ac.MIN_WINDOW_SECONDS <= ws <= ac.MAX_WINDOW_SECONDS:
+        raise p.ProtocolError(
+            p.ERR_INVALID_PARAMS,
+            f"window_seconds must be 0 or {ac.MIN_WINDOW_SECONDS}..{ac.MAX_WINDOW_SECONDS}")
+    try:
+        gateway_ip = ac._ip_text(ac._ip_bytes(params.get("gateway_ip", "0.0.0.0"),
+                                               "gateway_ip"))
+        gateway_mac = ac._mac_text(ac._mac_bytes(
+            params.get("gateway_mac", "00:00:00:00:00:00"), "gateway_mac"))
+    except ValueError as exc:
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
+    raw_bindings = params.get("bindings", [])
+    if raw_bindings is None:
+        raw_bindings = []
+    if not isinstance(raw_bindings, list) or len(raw_bindings) > _ARP_MAX_BINDINGS:
+        raise p.ProtocolError(
+            p.ERR_INVALID_PARAMS,
+            f"bindings must be a list of at most {_ARP_MAX_BINDINGS} objects")
+    bindings: list[dict[str, Any]] = []
+    for index, row in enumerate(raw_bindings):
+        if not isinstance(row, dict):
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  f"bindings[{index}] must be an object")
+        try:
+            ip_raw = ac._ip_bytes(row.get("ip"), f"bindings[{index}].ip")
+            if ip_raw == b"\x00\x00\x00\x00":
+                raise ValueError(f"bindings[{index}].ip must be a non-zero IPv4 address")
+            mac = ac._mac_text(ac._mac_bytes(row.get("mac"),
+                                             f"bindings[{index}].mac"))
+        except ValueError as exc:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
+        bind_flags = row.get("flags", 0)
+        if isinstance(bind_flags, bool) or not isinstance(bind_flags, int) \
+                or not 0 <= bind_flags <= 0xFFFF:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                  f"bindings[{index}].flags must be int 0..65535")
+        bindings.append({"ip": ac._ip_text(ip_raw), "mac": mac, "flags": bind_flags})
+    return {"mode": mode, "flags": flags, "block_reasons": reasons,
+            "window_seconds": ws, "gateway_ip": gateway_ip,
+            "gateway_mac": gateway_mac, "bindings": bindings}
+
+
 class DriverGateway:
     """Common catalog/status/invoke validation and DreamAVKernel actions."""
 
@@ -1209,6 +1349,8 @@ class DriverGateway:
                     result = self._filter_action(action_id, params)
                 elif driver_id == "wfp":
                     result = self._wfp_action(action_id, params)
+                elif driver_id == "arp":
+                    result = self._arp_action(action_id, params)
                 elif driver_id == "guard":
                     result = self._guard_action(action_id, params)
                 elif driver_id == "wesp":
@@ -1258,6 +1400,8 @@ class DriverGateway:
             return self._filter_status()
         if driver == "wfp":
             return self._wfp_status()
+        if driver == "arp":
+            return self._arp_status()
         if driver == "guard":
             return self._guard_status()
         if driver == "wesp":
@@ -1346,6 +1490,45 @@ class DriverGateway:
         if action == "set_thread_guard":
             enabled = _require_bool(params.get("enabled"), "enabled")
             return self._backend_result("kernel_set_thread_guard", enabled)
+        if action == "boot_guard_status":
+            return self._backend_result("kernel_boot_guard_status")
+        if action == "set_boot_guard":
+            mode = _require_string(params.get("mode"), "mode", max_len=16).strip().lower()
+            if mode not in ("off", "monitor", "block"):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "mode must be off, monitor or block")
+            protected_bytes = _optional_int(
+                params.get("protected_bytes", 0), "protected_bytes",
+                0, _BOOT_GUARD_MAX_PROTECTED_BYTES)
+            if protected_bytes != 0 and protected_bytes < _BOOT_GUARD_MIN_PROTECTED_BYTES:
+                raise p.ProtocolError(
+                    p.ERR_INVALID_PARAMS,
+                    f"protected_bytes must be 0 or {_BOOT_GUARD_MIN_PROTECTED_BYTES}.."
+                    f"{_BOOT_GUARD_MAX_PROTECTED_BYTES}")
+            raw_pids = params.get("allow_pids", [])
+            if not isinstance(raw_pids, list) or len(raw_pids) > _BOOT_GUARD_MAX_ALLOW_PIDS:
+                raise p.ProtocolError(
+                    p.ERR_INVALID_PARAMS,
+                    f"allow_pids must be a list of at most {_BOOT_GUARD_MAX_ALLOW_PIDS} PIDs")
+            allow_pids: list[int] = []
+            for raw_pid in raw_pids:
+                pid = _require_pid(raw_pid)
+                if pid not in allow_pids:
+                    allow_pids.append(pid)
+            if mode == "off":
+                _require_confirm(params)
+            return self._backend_result("kernel_set_boot_guard", mode,
+                                        protected_bytes, allow_pids)
+        if action == "clear_boot_guard":
+            _require_confirm(params)
+            return self._backend_result("kernel_clear_boot_guard")
+        if action == "boot_guard_events":
+            limit = _optional_int(params.get("limit", _KERNEL_MAX_BOOT_EVENTS),
+                                  "limit", 1, _KERNEL_MAX_BOOT_EVENTS)
+            return self._backend_result("kernel_boot_guard_events", limit)
+        if action == "clear_boot_guard_events":
+            _require_confirm(params)
+            return self._backend_result("kernel_clear_boot_events")
         if action in ("drain_events", "drain_image_events"):
             limit = _optional_int(params.get("limit", 64), "limit", 1,
                                   _KERNEL_MAX_EVENT_BATCH)
@@ -1520,6 +1703,54 @@ class DriverGateway:
             return self._wfp_status()
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown wfp action")
 
+    def _arp_status(self) -> dict[str, Any]:
+        try:
+            from ..network import arp_client
+            status = arp_client.probe()
+        except Exception as exc:  # noqa: BLE001
+            raise _err("arp", "status",
+                       f"DreamAVArp query failed: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(status, dict) or not status.get("available"):
+            error = status.get("error") if isinstance(status, dict) else ""
+            raise _err("arp", "status",
+                       f"DreamAVArp is not available: {error or 'filter not installed'}")
+        return {"available": True, "backend": "dreamav-arp", **status}
+
+    def _arp_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "status":
+            return self._arp_status()
+        from ..network import arp_client
+        spec = _arp_config_spec(params) if action == "set_config" else None
+        if action == "clear":
+            _require_confirm(params)
+        elif action == "clear_events":
+            _require_confirm(params)
+        client = arp_client.ArpClient()
+        try:
+            client.open()
+            if action == "clear":
+                return {"backend": "dreamav-arp", **client.clear()}
+            if action == "set_config":
+                assert spec is not None
+                return {"backend": "dreamav-arp", **client.set_config(**spec)}
+            if action == "events":
+                limit = _optional_int(params.get("limit", _ARP_MAX_EVENTS),
+                                      "limit", 1, _ARP_MAX_EVENTS)
+                events = client.drain_events(limit)
+                return {"backend": "dreamav-arp", "events": events,
+                        "count": len(events)}
+            if action == "clear_events":
+                client.clear_events()
+                return {"ok": True, "backend": "dreamav-arp",
+                        "status": client.status()}
+        except Exception as exc:  # noqa: BLE001
+            raise _err("arp", action,
+                       f"DreamAVArp call failed: {type(exc).__name__}: {exc}",
+                       retryable=True) from exc
+        finally:
+            client.close()
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown arp action")
+
     def _guard_status(self) -> dict[str, Any]:
         raise _err("guard", "status", "DreamAVGuard gateway is not configured")
 
@@ -1602,6 +1833,74 @@ class MockDriverGateway(DriverGateway):
             "process_mode": "allow", "image": "",
         }
         self.guard_owner = False
+        self.arp_available = True
+        self.mock_arp: dict[str, Any] = {
+            "mode": "off", "flags": 0, "block_reasons": 3,
+            "window_seconds": 300, "gateway_ip": "0.0.0.0",
+            "gateway_mac": "00:00:00:00:00:00", "bindings": [],
+            "observed": 0, "blocked": 0, "dropped_events": 0,
+        }
+        self.mock_arp_events: list[dict[str, Any]] = []
+
+    def _arp_status(self) -> dict[str, Any]:
+        if not self.arp_available:
+            raise _err("arp", "status", "mock DreamAVArp is not available")
+        from ..network import arp_client as ac
+        state = self.mock_arp
+        flags = int(state["flags"])
+        reasons = int(state["block_reasons"])
+        gateway_mac = str(state["gateway_mac"])
+        return {
+            "available": True, "backend": "dreamav-arp", "mock": True,
+            "version": ac.ABI_VERSION, "mode": state["mode"],
+            "active": state["mode"] != "off",
+            "flags": flags,
+            "flag_names": [name for name, bit in ac.FLAG_NAMES.items() if flags & bit],
+            "block_reasons": reasons,
+            "block_reason_names": ac._reasons_text(reasons),
+            "window_seconds": int(state["window_seconds"]),
+            "attached_interfaces": 1,
+            "binding_count": len(state["bindings"]),
+            "queued_events": len(self.mock_arp_events),
+            "dropped_events": int(state["dropped_events"]),
+            "observed": int(state["observed"]), "blocked": int(state["blocked"]),
+            "last_error": 0, "gateway_ip": state["gateway_ip"],
+            "gateway_mac": gateway_mac,
+            "effective_gateway_mac": gateway_mac,
+        }
+
+    def _arp_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "status":
+            return self._arp_status()
+        if not self.arp_available:
+            raise _err("arp", action, "mock DreamAVArp is not available")
+        if action == "set_config":
+            spec = _arp_config_spec(params)
+            self.mock_arp.update(spec)
+            return {"ok": True, "backend": "dreamav-arp", "mock": True,
+                    **self._arp_status()}
+        if action == "clear":
+            _require_confirm(params)
+            self.mock_arp.update({
+                "mode": "off", "flags": 0, "block_reasons": 3,
+                "window_seconds": 300, "gateway_ip": "0.0.0.0",
+                "gateway_mac": "00:00:00:00:00:00", "bindings": [],
+            })
+            return {"ok": True, "backend": "dreamav-arp", "mock": True,
+                    **self._arp_status()}
+        if action == "events":
+            limit = _optional_int(params.get("limit", _ARP_MAX_EVENTS),
+                                  "limit", 1, _ARP_MAX_EVENTS)
+            rows = self.mock_arp_events[:limit]
+            del self.mock_arp_events[:len(rows)]
+            return {"ok": True, "backend": "dreamav-arp", "mock": True,
+                    "events": rows, "count": len(rows)}
+        if action == "clear_events":
+            _require_confirm(params)
+            self.mock_arp_events.clear()
+            return {"ok": True, "backend": "dreamav-arp", "mock": True,
+                    **self._arp_status()}
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown arp action")
 
     def _filter_status(self) -> dict[str, Any]:
         if not self.filter_available:

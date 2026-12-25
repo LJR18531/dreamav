@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000F00u /* 0.15.0: thread-guard 2.0 covers thread handles */
+#define DREAMAV_DRIVER_VERSION 0x00001000u /* 0.16.0: MBR/GPT boot-sector guard */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -145,6 +145,36 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x829, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_IOCTL_GET_THREAD_EVENT_V2 \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82A, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+
+/* 0.16.0: MBR/GPT/boot-sector write guard.  The driver lazily attaches a
+ * small filter above each disk FDO when the guard is enabled.  The protected
+ * range defaults to the first 1 MiB of every disk; raw writes overlapping that
+ * range, partition-table controls and write/format SCSI pass-through commands
+ * are recorded in monitor mode and denied in block mode unless the caller is
+ * PID 4, the enabling PID, or an explicit allow-list PID. */
+#define DREAMAV_IOCTL_SET_BOOT_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82B, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_GET_BOOT_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82C, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_IOCTL_CLEAR_BOOT_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82D, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_GET_BOOT_EVENT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82E, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_CLEAR_BOOT_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82F, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+#define DREAMAV_BOOT_MODE_OFF 0u
+#define DREAMAV_BOOT_MODE_MONITOR 1u
+#define DREAMAV_BOOT_MODE_BLOCK 2u
+#define DREAMAV_BOOT_MAX_DISKS 16u
+#define DREAMAV_BOOT_MAX_ALLOW_PIDS 8u
+#define DREAMAV_BOOT_MAX_EVENTS 128u
+#define DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES (1024u * 1024u)
+#define DREAMAV_BOOT_MIN_PROTECTED_BYTES 512u
+#define DREAMAV_BOOT_MAX_PROTECTED_BYTES (16u * 1024u * 1024u)
+#define DREAMAV_BOOT_OP_RAW_WRITE 1u
+#define DREAMAV_BOOT_OP_PARTITION_TABLE 2u
+#define DREAMAV_BOOT_OP_SCSI_PASSTHROUGH 3u
 
 #define DREAMAV_MAX_HANDLE_EVENTS 256u
 #define DREAMAV_HANDLE_TARGET_PROCESS 1u
@@ -535,6 +565,44 @@ typedef struct _DREAMAV_KEY_INPUT {
     WCHAR Path[DREAMAV_MAX_PATH_CHARS];
     WCHAR ValuePattern[DREAMAV_MAX_VALUE_CHARS];
 } DREAMAV_KEY_INPUT, *PDREAMAV_KEY_INPUT;
+
+typedef struct _DREAMAV_BOOT_GUARD_INPUT {
+    ULONG Mode;        /* DREAMAV_BOOT_MODE_OFF / MONITOR / BLOCK */
+    ULONG Flags;       /* must be zero */
+    ULONG ProtectedBytes; /* 0 = default 1 MiB, else 512..16 MiB */
+    ULONG AllowCount;
+    ULONG AllowPids[DREAMAV_BOOT_MAX_ALLOW_PIDS];
+} DREAMAV_BOOT_GUARD_INPUT, *PDREAMAV_BOOT_GUARD_INPUT;
+
+typedef struct _DREAMAV_BOOT_GUARD_STATUS {
+    ULONG Version;
+    ULONG Mode;
+    ULONG Active;
+    ULONG ProtectedBytes;
+    ULONG AttachedDisks;
+    ULONG MaxDisks;
+    ULONG AllowCount;
+    ULONG QueuedEvents;
+    ULONG DroppedEvents;
+    ULONG Observed;
+    ULONG Blocked;
+    ULONG LastError;
+    ULONG EnablePid;
+    ULONG AllowPids[DREAMAV_BOOT_MAX_ALLOW_PIDS];
+} DREAMAV_BOOT_GUARD_STATUS, *PDREAMAV_BOOT_GUARD_STATUS;
+
+typedef struct _DREAMAV_BOOT_EVENT {
+    LARGE_INTEGER Time;
+    ULONG DiskIndex;
+    ULONG Operation;
+    ULONG ProcessId;
+    ULONG Blocked;
+    ULONG DataLength;
+    ULONG Reserved;
+    ULONG64 Offset;
+    ULONG64 Length;
+    ULONG Reserved2[2];
+} DREAMAV_BOOT_EVENT, *PDREAMAV_BOOT_EVENT;
 
 typedef struct _DREAMAV_EVENT {
     ULONG Size;

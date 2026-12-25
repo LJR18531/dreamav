@@ -1412,6 +1412,9 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     case DREAMAV_IOCTL_CLEAR_EVENTS:
     case DREAMAV_IOCTL_CLEAR_HANDLE_EVENTS:
     case DREAMAV_IOCTL_SET_THREAD_GUARD:
+    case DREAMAV_IOCTL_SET_BOOT_GUARD:
+    case DREAMAV_IOCTL_CLEAR_BOOT_GUARD:
+    case DREAMAV_IOCTL_CLEAR_BOOT_EVENTS:
     case DREAMAV_IOCTL_ADD_ALLOW_PROCESS:
     case DREAMAV_IOCTL_CLEAR_ALLOW_PROCESSES:
     case DREAMAV_IOCTL_ADD_PROTECTED_PROCESS:
@@ -1893,6 +1896,63 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
         }
         break;
 
+    case DREAMAV_IOCTL_SET_BOOT_GUARD: {
+        DREAMAV_BOOT_GUARD_INPUT bootInput;
+        if (input == NULL || inputLength < sizeof(bootInput) ||
+            output == NULL || outputLength < sizeof(DREAMAV_BOOT_GUARD_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(&bootInput, input, sizeof(bootInput));
+            status = DreamAVBootGuardSet(&bootInput,
+                                         (PDREAMAV_BOOT_GUARD_STATUS)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_BOOT_GUARD_STATUS);
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_IOCTL_GET_BOOT_GUARD:
+        if (output == NULL || outputLength < sizeof(DREAMAV_BOOT_GUARD_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = DreamAVBootGuardGet((PDREAMAV_BOOT_GUARD_STATUS)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_BOOT_GUARD_STATUS);
+            }
+        }
+        break;
+
+    case DREAMAV_IOCTL_CLEAR_BOOT_GUARD:
+        status = DreamAVBootGuardClear();
+        if (NT_SUCCESS(status) && output != NULL &&
+            outputLength >= sizeof(DREAMAV_BOOT_GUARD_STATUS)) {
+            status = DreamAVBootGuardGet((PDREAMAV_BOOT_GUARD_STATUS)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_BOOT_GUARD_STATUS);
+            }
+        }
+        break;
+
+    case DREAMAV_IOCTL_GET_BOOT_EVENT: {
+        DREAMAV_BOOT_EVENT event;
+        ULONG remaining = 0;
+        if (output == NULL || outputLength < sizeof(event)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = DreamAVBootGuardPopEvent(&event, &remaining);
+            if (NT_SUCCESS(status)) {
+                RtlCopyMemory(output, &event, sizeof(event));
+                information = sizeof(event);
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_IOCTL_CLEAR_BOOT_EVENTS:
+        DreamAVBootGuardClearEvents();
+        break;
+
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -1907,6 +1967,7 @@ static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
     UNREFERENCED_PARAMETER(DriverObject);
     DreamAVThreadAuditShutdown();
     DreamAVImageAuditShutdown();
+    DreamAVBootGuardShutdown();
     DreamAVObjectShutdown();
     DreamAVProcessShutdown();
     DreamAVKernelSelfProtectionShutdown();
@@ -1946,6 +2007,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     KeInitializeSpinLock(&g_EventLock);
     InitializeListHead(&g_EventList);
     DreamAVHandleAuditInitialize();
+    DreamAVBootGuardInitialize(DriverObject);
 
     RtlInitUnicodeString(&g_DeviceName, DREAMAV_DEVICE_NAME);
     RtlInitUnicodeString(&g_SymbolicLinkName, DREAMAV_SYMLINK_NAME);

@@ -181,6 +181,17 @@ NTSTATUS DreamAVMemoryTerminate(_In_ const DREAMAV_MEMORY_TERMINATE_INPUT *Input
 NTSTATUS DreamAVTerminateThread(_In_ const DREAMAV_THREAD_TERMINATE_INPUT *Input,
                                 _Out_ PDREAMAV_THREAD_TERMINATE_OUTPUT Output);
 
+/* BootGuard.c */
+VOID DreamAVBootGuardInitialize(_In_ PDRIVER_OBJECT DriverObject);
+VOID DreamAVBootGuardShutdown(VOID);
+NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
+                             _Out_ PDREAMAV_BOOT_GUARD_STATUS Status);
+NTSTATUS DreamAVBootGuardGet(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status);
+NTSTATUS DreamAVBootGuardClear(VOID);
+NTSTATUS DreamAVBootGuardPopEvent(_Out_ PDREAMAV_BOOT_EVENT Event,
+                                  _Out_ PULONG Remaining);
+VOID DreamAVBootGuardClearEvents(VOID);
+
 /* SelfProtection.c */
 NTSTATUS DreamAVGetSelfProtection(_Out_ PDREAMAV_SELF_PROTECTION_OUTPUT Output);
 NTSTATUS DreamAVSetSelfProtection(_In_ const DREAMAV_SELF_PROTECTION_INPUT *Input,
