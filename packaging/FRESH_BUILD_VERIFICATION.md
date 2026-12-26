@@ -131,3 +131,50 @@ WebView2 宿主，排除 .pdb）。说明、文档与宿主来自主工程检出
 边界：这是**内部可复现验证 ZIP**，未做代码签名/时间戳/安装器，不是正式对外发布；宿主与文档
 来自主工程已有产出，未重新发布 C# 宿主；未在验证 ZIP 中实际点击 WebView2 窗口或调用新增
 Web API；驱动仅随源码、不附带或加载任何未签名 `.sys`。ZIP 仅存于临时目录，不提交进仓库。
+
+## Outlook MSG 与脚本化自签名验证包（2026-12-26，源码 HEAD `62e6e50`）
+
+在 `0ef3115`（Outlook `.msg` 基础解析）与 `134147b`（真实 HTTP 冒烟）之后重新冻结：
+`out6` 源目录 **453 文件 / 307,115,230 字节（292.89 MiB）**；PYZ 确认包含
+`dreamav.scan.outlook_msg`、`olefile`、`dreamav.scan.mail`、`dreamav.guard.core`、
+`dreamav.vault_snapshot`。`.msg` 测试使用 Windows Structured Storage COM 实时生成的
+真实 CFB/OLE 文件验证主题/发件人/正文链接/附件流、超限、嵌入/引用附件与畸形文件均按预期处理。
+
+发布布局由仓库内 `packaging/verify_release.py` 可重复组装（`2383bb2`、`62e6e50`）：
+- 输入 `out6`、当前工作树（浏览器扩展/驱动源码/高召回 config）与主工程 companions
+  （使用说明/docs/WebView2 宿主）；输出目录由脚本独占创建，拒绝覆盖非空目录。
+- 清理运行态日志/缓存后布局：**910 文件 / 366,248,985 字节**；布局树 SHA-256
+  `356ea855d9b9a39d70eed78a58188881bc83c0ea3cc0108764f448cb00bc0eff`。
+- 使用本机证书库中存在私钥、Code Signing EKU、已加入本机受信任根的**本地自签名证书**
+  `CN=dreamav, O=LJR, OU=DreamAV, S=Local, C=CN`（SHA-1 指纹
+  `312BB916573AEF42FDF1995CB96EDB8B13E3B8BD`）执行 `signtool sign /fd SHA256`。
+- 签名文件（本机 `Get-AuthenticodeSignature` 均为 `Valid`）：`DreamAV.exe`、
+  `DreamAV.BrewTotal.exe`、`webhost/DreamAV.WebHost.exe`、`webhost/DreamAV.WebHost.dll`、
+  `rust/dreamav-vaultctl/dreamav-vaultctl.exe`、`rust/dreamav-etw/dreamav-etw.exe`。
+- 生成 `DreamAV-0.37.1-verification-win64.zip`：**129,284,907 字节**、910 条目、CRC 全通过；
+  SHA-256 `12e084b3991cfcb65e1971ac2a77107692deaf9adabadfacd730c34b2d25d86a`。
+- `verification-manifest.json` 记录源码提交、companions 来源、布局哈希、ZIP 哈希、
+  签名指纹/文件哈希及未公共信任提示；ZIP 与清单位于
+  `C:\Users\Lenovo\AppData\Local\Temp\dreamav-signed-verify-66007fccdea24cd0955a7e1e304e9c41\`。
+- 将签名 ZIP 解压到全新目录后 CRC 全部通过；6 个文件签名在本机再次验证为 `Valid`；
+  高召回 config 下 tree（`tree_aux`+`tree`，score 0.002672）、CNN（0.004491）、YARA
+  （score 0）扫描 `notepad.exe` 均 exit 0、clean、无 error。
+
+边界：该签名使用**本地自签名证书**，只在本机当前用户/机器信任库中验证为 Valid；没有公共
+CA/时间戳，其他机器默认不会信任，不能替代正式发布签名。未生成 MSI/NSIS 安装器；未实际
+点击 WebView2 界面（启动会触发 UAC，未越过系统权限提示）；未在冻结包内调用新 Web API，
+仅通过源码真实本地 HTTP 服务测试与冻结 CLI 扫描验证。签名为纯用户态 Authenticode，未对
+任何驱动 `.sys` 签名或加载。
+
+## 本环境外部阻断（记录）
+
+- 驱动 runtime/蓝屏验证：没有可用的隔离 Win10 虚拟机/测试签名启动环境；当前实体 Win11
+  不加载未签名候选驱动，因此该验证保持未完成。
+- 公共信任正式签名：证书库只有自签名/测试证书；可做本机有效签名（见上），但无公共 CA
+  代码签名证书、时间戳服务与正式安装器工具（未找到 ISCC/NSIS），不能宣称正式对外发布。
+- 独立密码学审计：没有外部独立审计方出具报告；内部只能做单元/篡改测试与代码边界说明，
+  不能替代独立审计结论。
+- 真正 WORM/离机自动备份：当前只有第二位置快照导出+只读属性+校验，硬件/受控存储未提供，
+  不能把只读属性或哈希清单说成防恶意重写。
+- 真实 WebView2/Chrome 界面逐项点击：桌面可用但当前会话非管理员，启动 GUI 会触发 UAC；
+  按规则未操作系统权限提示，静态 UI/HTTP/冻结 CLI 已测，完整 GUI 点击保持未验证。
