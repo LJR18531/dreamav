@@ -145,3 +145,57 @@ def test_vault_ui_routes_and_no_passphrase_persistence_are_wired(tmp_path: Path)
     # 不把口令存入 localStorage/sessionStorage；也不在状态文本里持久化。
     assert "localStorage" not in js and "sessionStorage" not in js
     assert "passphrase_plain" not in js
+
+
+def test_vault_backup_web_api_and_ui_route(tmp_path: Path) -> None:
+    from dreamav.gui_web import server
+
+    api = WebApi(project_root=tmp_path)
+    api._user_vault = UserVault(tmp_path / "vault")
+    assert api.user_vault_initialize(PASS, 4, 2, 20)["ok"]
+    assert api.user_vault_unlock(PASS)["ok"]
+    docs = tmp_path / "docs-to-backup"
+    docs.mkdir()
+    (docs / "one.txt").write_bytes(b"first scheduled doc")
+    added = api.user_vault_backup_add("文档", str(docs), 60)
+    assert added["ok"] is True and added["job"]["interval_minutes"] == 60
+    job = added["job"]
+    try:
+        st = api.user_vault_backups_status()
+        assert st["ok"] and st["job_count"] == 1 and st["vault_unlocked"] is True
+        assert st["scheduler_running"] is True
+        assert api.user_vault_backup_add("bad", str(docs), 60)["ok"] is False
+        assert api.user_vault_backup_add("bad interval", str(tmp_path / "other"), 0.5)["ok"] is False
+        (tmp_path / "other").mkdir()
+        assert api.user_vault_backup_update(job["id"], "改名", 30, None, 1)["ok"]
+        assert api.user_vault_backup_update(job["id"], "旧 revision", None, False, 1)["ok"] is False
+        first = api.user_vault_backup_run(job["id"])
+        assert first["ok"] and first["added"] == 1 and first["skipped"] == 0
+        (docs / "one.txt").write_bytes(b"first scheduled doc - changed")
+        second = api.user_vault_backup_run(job["id"])
+        assert second["ok"] and second["added"] == 1 and second["skipped"] == 0
+        assert len(api.user_vault_list()["items"]) == 2
+        api.user_vault_lock()
+        locked = api.user_vault_backup_run(job["id"])
+        assert locked["ok"] is False and locked["status"] == "waiting_unlocked"
+        assert api.user_vault_unlock(PASS)["ok"]
+        assert api.user_vault_backup_remove(job["id"])["ok"]
+        assert api.user_vault_backup_remove(job["id"])["ok"] is False
+    finally:
+        if api._vault_backup_manager is not None:
+            api._vault_backup_manager.stop_scheduler()
+    for name in ("user_vault_backups_status", "user_vault_backup_pick_folder",
+                 "user_vault_backup_add", "user_vault_backup_update",
+                 "user_vault_backup_remove", "user_vault_backup_run"):
+        assert name in server._ALLOWED and name in server._GUARD_WRITES
+        assert name in server._ACCESS_PROTECTED
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "dreamav" / "gui_web" / "webui" / "index.html").read_text(encoding="utf-8")
+    js = (root / "dreamav" / "gui_web" / "webui" / "vault_backups.js").read_text(encoding="utf-8")
+    for token in ("vault-backup-root", "vault-backup-pick", "vault-backup-add",
+                  "vault-backup-interval", "vault-backup-list", 'src="vault_backups.js"'):
+        assert token in html
+    for token in ("user_vault_backups_status", "user_vault_backup_add",
+                  "user_vault_backup_update", "user_vault_backup_remove",
+                  "user_vault_backup_run", "dreamav:vault-state"):
+        assert token in js

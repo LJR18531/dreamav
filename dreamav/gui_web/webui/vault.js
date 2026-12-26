@@ -126,6 +126,7 @@
         renderItems();
       }
       renderStatus(data);
+      window.dispatchEvent(new CustomEvent('dreamav:vault-state', { detail: { ...data } }));
       if (data.unlocked && !wasUnlocked) {
         state.quotaDirty = false;
         await loadItems();

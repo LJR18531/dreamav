@@ -277,7 +277,10 @@
     'url_allowlist_add', 'url_allowlist_update', 'url_allowlist_remove',
     'user_vault_status', 'user_vault_initialize', 'user_vault_unlock', 'user_vault_lock',
     'user_vault_list', 'user_vault_pick_file', 'user_vault_add', 'user_vault_extract',
-    'user_vault_remove', 'user_vault_set_quota', 'user_vault_change_passphrase']);
+    'user_vault_remove', 'user_vault_set_quota', 'user_vault_change_passphrase',
+    'user_vault_backups_status', 'user_vault_backup_pick_folder',
+    'user_vault_backup_add', 'user_vault_backup_update',
+    'user_vault_backup_remove', 'user_vault_backup_run']);
   const r0Session = readR0Session();
   const ACCESS_TOKEN_KEY = 'dreamav.access.token';
   let accessToken = readAccessToken();

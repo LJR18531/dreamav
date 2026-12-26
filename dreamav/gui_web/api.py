@@ -177,6 +177,7 @@ class WebApi:
         self._guard_ruleset: Any = None
         self._ai_rule_advisor: Any = None
         self._user_vault: Any = None
+        self._vault_backup_manager: Any = None
         self._user_vault_lock = threading.RLock()
         self._access = AccessControl()
         self._network_control = NetworkControl()
@@ -2978,6 +2979,14 @@ class WebApi:
                 self._user_vault = UserVault()
             return self._user_vault
 
+    def _vault_backup_service(self) -> Any:
+        with self._user_vault_lock:
+            if self._vault_backup_manager is None:
+                from ..vault_backup import VaultBackupManager
+
+                self._vault_backup_manager = VaultBackupManager(self._user_vault_service())
+            return self._vault_backup_manager
+
     @staticmethod
     def _vault_mb(value: Any, name: str, *, allow_none: bool = False) -> int | None:
         if value is None and allow_none:
@@ -3024,7 +3033,11 @@ class WebApi:
 
     def user_vault_unlock(self, passphrase: str) -> dict[str, Any]:
         try:
-            return self._user_vault_service().unlock(str(passphrase or ""))
+            result = self._user_vault_service().unlock(str(passphrase or ""))
+            if (result.get("ok") and result.get("unlocked")
+                    and self._vault_backup_manager is not None):
+                self._vault_backup_manager.start_scheduler()
+            return result
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
@@ -3090,6 +3103,77 @@ class WebApi:
         try:
             return self._user_vault_service().change_passphrase(
                 str(old_passphrase or ""), str(new_passphrase or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_backups_status(self) -> dict[str, Any]:
+        try:
+            service = self._vault_backup_service()
+            result = service.status()
+            if any(job.get("enabled") for job in result.get("jobs") or []) and not result.get("scheduler_running"):
+                service.start_scheduler()
+                result = service.status()
+            return result
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "jobs": []}
+
+    @staticmethod
+    def _vault_interval(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("备份间隔必须是整数（分钟）")
+        numeric = float(value)
+        if not math.isfinite(numeric) or not numeric.is_integer():
+            raise ValueError("备份间隔必须是整数（分钟）")
+        return int(numeric)
+
+    def user_vault_backup_pick_folder(self) -> dict[str, Any]:
+        try:
+            from .folder_picker import pick_folders
+
+            paths = pick_folders("选择要定时加密备份到保险库的文件夹", multiple=False)
+            return {"ok": True, "paths": [str(item) for item in paths]}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
+
+    def user_vault_backup_add(self, name: str = "", root: str = "",
+                              interval_minutes: Any = 60) -> dict[str, Any]:
+        try:
+            service = self._vault_backup_service()
+            job = service.add_job(str(name or ""), str(root or ""),
+                                  self._vault_interval(interval_minutes))
+            service.start_scheduler()
+            return {"ok": True, "job": job}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_backup_update(self, job_id: str, name: Any = None,
+                                 interval_minutes: Any = None, enabled: Any = None,
+                                 expected_revision: Any = None) -> dict[str, Any]:
+        try:
+            service = self._vault_backup_service()
+            interval = (None if interval_minutes is None
+                        else self._vault_interval(interval_minutes))
+            job = service.update_job(
+                str(job_id or ""), name=name, interval_minutes=interval,
+                enabled=enabled, expected_revision=expected_revision)
+            if job.get("enabled"):
+                service.start_scheduler()
+            return {"ok": True, "job": job}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_backup_remove(self, job_id: str) -> dict[str, Any]:
+        try:
+            removed = self._vault_backup_service().remove_job(str(job_id or ""))
+            if not removed:
+                return {"ok": False, "error": "保险库备份计划不存在"}
+            return {"ok": True, "removed": str(job_id)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_backup_run(self, job_id: str) -> dict[str, Any]:
+        try:
+            return self._vault_backup_service().run_job(str(job_id or ""), manual=True)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 

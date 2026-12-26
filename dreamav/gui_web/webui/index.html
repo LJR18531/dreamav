@@ -489,6 +489,19 @@
               <p class="panel-note">卸载或锁库不会自动删除保险库；加入后原始文件仍在原位置，请自行决定是否清理原件或保留副本。</p>
             </div>
             <div class="panel-card">
+              <div class="card-title">定时 / 自动加密备份文件夹</div>
+              <p class="panel-note">只在你明确选择的文件夹内增量发现新文件/新版本，并加密复制到保险库；不删除原件。只有 DreamAV 运行且保险库已解锁时才会执行，锁库时到期计划会等待解锁，不会保存口令或自动解密。</p>
+              <div class="guard-form url-allow-form">
+                <input class="path-input" id="vault-backup-name" maxlength="80" placeholder="计划名称（可选，例如：工作文档）" />
+                <input class="path-input" id="vault-backup-root" placeholder="要定时备份的绝对文件夹路径" spellcheck="false" />
+                <input class="path-input" id="vault-backup-interval" type="number" min="5" max="10080" value="60" aria-label="备份间隔分钟" />
+                <button class="btn btn-ghost btn-sm" type="button" id="vault-backup-pick">选择文件夹…</button>
+                <button class="btn btn-secondary btn-sm" type="button" id="vault-backup-add">添加计划</button>
+              </div>
+              <p class="panel-note" id="vault-backup-status" role="status">正在读取备份计划…</p>
+              <div class="entry-list" id="vault-backup-list"><p class="panel-note">还没有定时备份计划。</p></div>
+            </div>
+            <div class="panel-card">
               <div class="card-title">库内资料 <span class="guard-count" id="vault-item-count">0</span></div>
               <div class="entry-list" id="vault-items"><p class="panel-note">还没有加入资料。</p></div>
             </div>
@@ -1605,5 +1618,6 @@
 <script src="ai_rules.js"></script>
 <script src="url_allowlist.js"></script>
 <script src="vault.js"></script>
+<script src="vault_backups.js"></script>
 </body>
 </html>

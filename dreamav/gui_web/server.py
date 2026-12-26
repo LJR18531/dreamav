@@ -49,6 +49,9 @@ _VAULT_ENDPOINTS = {
     "user_vault_status", "user_vault_initialize", "user_vault_unlock", "user_vault_lock",
     "user_vault_list", "user_vault_pick_file", "user_vault_add", "user_vault_extract",
     "user_vault_remove", "user_vault_set_quota", "user_vault_change_passphrase",
+    "user_vault_backups_status", "user_vault_backup_pick_folder",
+    "user_vault_backup_add", "user_vault_backup_update",
+    "user_vault_backup_remove", "user_vault_backup_run",
 }
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_clear_events", "guard_decide",

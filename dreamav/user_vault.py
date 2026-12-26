@@ -569,12 +569,15 @@ class UserVault:
                 or not isinstance(meta.get("name"), str) or not meta["name"]
                 or not isinstance(meta.get("source_path"), str)
                 or type(meta.get("size")) is not int or not 0 <= meta["size"] <= int(item["content_bytes"])
+                or (meta.get("mtime_ns") is not None
+                    and (type(meta.get("mtime_ns")) is not int or meta["mtime_ns"] < 0))
                 or not _is_hex(meta.get("sha256"), 64)):
             raise VaultError("保险库条目元数据无效或与清单不匹配")
         clean = {
             "id": item_id, "name": meta["name"], "source_path": meta["source_path"],
             "size": meta["size"], "sha256": meta["sha256"],
             "created": float(meta.get("created", item["created"])),
+            "mtime_ns": int(meta.get("mtime_ns") or 0),
             "content_bytes": int(item["content_bytes"]), "meta_bytes": int(item["meta_bytes"]),
         }
         self._metadata_cache[item_id] = clean
@@ -624,6 +627,7 @@ class UserVault:
                     "version": 1, "vault_id": manifest["vault_id"], "item_id": item_id,
                     "name": source_path.name, "source_path": str(source_path.resolve()),
                     "size": size, "sha256": digest, "created": created,
+                    "mtime_ns": int(info.st_mtime_ns),
                 }
                 metadata_bytes = json.dumps(metadata, ensure_ascii=False,
                                             separators=(",", ":")).encode("utf-8")
