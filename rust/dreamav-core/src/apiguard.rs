@@ -38,6 +38,43 @@ const WRITE_PROTECTIONS: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 const HIGH_RISK_HOOK_IDS: [u32; 6] = [2, 3, 5, 7, 13, 14];
 const TOKEN_HIGH_RISK_PRIVILEGE_MASK: u32 = 0x3FF;
 const DANGEROUS_TOKEN_INFO_CLASSES: [u32; 7] = [2, 3, 4, 5, 6, 12, 25];
+const PIPE_TOOL_PREFIXES: [&str; 7] = [
+    "msagent_",
+    "meterpreter",
+    "cobaltstrike",
+    "beacon_",
+    "c2_",
+    "poshc2",
+    "empire_",
+];
+const SENSITIVE_NAMED_PIPES: [&str; 16] = [
+    "lsarpc",
+    "samr",
+    "svcctl",
+    "winreg",
+    "spoolss",
+    "epmapper",
+    "netlogon",
+    "lsass",
+    "keysvc",
+    "protected_storage",
+    "atsvc",
+    "schedsvc",
+    "eventlog",
+    "browser",
+    "ntsvcs",
+    "scerpc",
+];
+const PIPE_CALLER_SUSPICIOUS_PARTS: [&str; 8] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
 
 pub const API_OPERATIONS: &[&str] = &[
     "alloc",
@@ -62,6 +99,8 @@ pub const API_OPERATIONS: &[&str] = &[
     "section",
     "registry_set",
     "service",
+    "pipe_open",
+    "pipe_create",
 ];
 
 pub const DETECTORS: &[&str] = &[
@@ -79,6 +118,7 @@ pub const DETECTORS: &[&str] = &[
     "uac_bypass",
     "scheduled_task_abuse",
     "com_hijack",
+    "named_pipe_abuse",
 ];
 
 const ETW_TI_LOCAL: &[&str] = &[
@@ -188,6 +228,11 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "startservicew" => ("StartServiceW", "service", "service"),
         "openscmanagera" => ("OpenSCManagerA", "service", "service"),
         "openscmanagerw" => ("OpenSCManagerW", "service", "service"),
+        "createfilea" => ("CreateFileA", "pipe_open", "pipe"),
+        "createfilew" => ("CreateFileW", "pipe_open", "pipe"),
+        "ntcreatefile" => ("NtCreateFile", "pipe_open", "pipe"),
+        "createnamedpipea" => ("CreateNamedPipeA", "pipe_create", "pipe"),
+        "createnamedpipew" => ("CreateNamedPipeW", "pipe_create", "pipe"),
         _ => return None,
     };
     Some(row)
@@ -283,6 +328,11 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "NtSetInformationToken",
         "QueueUserAPC",
         "SetTokenInformation",
+        "CreateFileA",
+        "CreateFileW",
+        "CreateNamedPipeA",
+        "CreateNamedPipeW",
+        "NtCreateFile",
     ];
     names.sort_unstable();
     names.dedup();
@@ -305,6 +355,7 @@ pub enum Detector {
     UacBypass,
     ScheduledTaskAbuse,
     ComHijack,
+    NamedPipeAbuse,
 }
 
 impl Detector {
@@ -324,6 +375,7 @@ impl Detector {
             Self::UacBypass => "uac_bypass",
             Self::ScheduledTaskAbuse => "scheduled_task_abuse",
             Self::ComHijack => "com_hijack",
+            Self::NamedPipeAbuse => "named_pipe_abuse",
         }
     }
 
@@ -343,6 +395,7 @@ impl Detector {
             Self::UacBypass => 11,
             Self::ScheduledTaskAbuse => 12,
             Self::ComHijack => 13,
+            Self::NamedPipeAbuse => 14,
         }
     }
 
@@ -362,6 +415,7 @@ impl Detector {
             "uac_bypass" => Some(Self::UacBypass),
             "scheduled_task_abuse" => Some(Self::ScheduledTaskAbuse),
             "com_hijack" => Some(Self::ComHijack),
+            "named_pipe_abuse" => Some(Self::NamedPipeAbuse),
             _ => None,
         }
     }
@@ -947,6 +1001,7 @@ struct Normalized {
     privilege_count: u32,
     disable_all: bool,
     token_information_class: u32,
+    pipe_name: String,
 }
 
 impl Normalized {
@@ -1002,6 +1057,7 @@ impl Normalized {
                 "privilege_count": self.privilege_count,
                 "disable_all": self.disable_all,
                 "token_information_class": self.token_information_class,
+                "pipe_name": self.pipe_name,
             },
             "api": {
                 "name": self.api_name,
@@ -1451,6 +1507,11 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         32,
         "token_information_class",
     )? as u32;
+    let pipe_name = first_truthy(&object_map, &["pipe_name", "named_pipe", "pipe"])
+        .or_else(|| first_truthy(nested_object, &["pipe_name"]))
+        .and_then(Value::as_str)
+        .map(|text| canonical_pipe_name(text))
+        .unwrap_or_default();
 
     let protection_base = protection & PROTECTION_BASE_MASK;
     let api_executable = protection_base & EXEC_PROTECTIONS != 0;
@@ -1493,6 +1554,7 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         privilege_count,
         disable_all,
         token_information_class,
+        pipe_name,
     })
 }
 
@@ -1547,6 +1609,7 @@ impl Default for Policy {
                 Detector::UacBypass,
                 Detector::ScheduledTaskAbuse,
                 Detector::ComHijack,
+                Detector::NamedPipeAbuse,
             ],
             allow_kernel_callers: false,
         }
@@ -1760,7 +1823,7 @@ struct Stats {
     suppressed_allowlisted: u64,
     suppressed_cooldown: u64,
     findings: u64,
-    detector_counts: [u64; 14],
+    detector_counts: [u64; 15],
 }
 
 impl Stats {
@@ -1781,6 +1844,7 @@ impl Stats {
             Detector::UacBypass,
             Detector::ScheduledTaskAbuse,
             Detector::ComHijack,
+            Detector::NamedPipeAbuse,
         ] {
             counts.insert(
                 detector.name().to_string(),
@@ -1911,6 +1975,44 @@ fn destructive_shadow_command(command_line: &str) -> bool {
 
 fn normalize_path_text(value: &str) -> String {
     value.trim().replace('/', "\\").to_lowercase()
+}
+
+const NAMED_PIPE_PREFIXES: [&str; 7] = [
+    "\\\\.\\pipe\\",
+    "\\\\?\\pipe\\",
+    "\\??\\pipe\\",
+    "\\dosdevices\\pipe\\",
+    "\\device\\namedpipe\\",
+    "\\??\\device\\namedpipe\\",
+    "\\dosdevices\\device\\namedpipe\\",
+];
+
+fn canonical_pipe_name(value: &str) -> String {
+    let cleaned = clean_text_str(value, 1024).replace('/', "\\");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let lowered = cleaned.to_lowercase();
+    let mut rest = "";
+    for prefix in NAMED_PIPE_PREFIXES {
+        if lowered.starts_with(prefix) {
+            rest = &cleaned[prefix.len()..];
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return String::new();
+    }
+    let rest: String = rest
+        .chars()
+        .filter(|ch| (*ch as u32) >= 0x20 && *ch != '\x7f')
+        .collect();
+    let rest = rest.trim_matches('\\');
+    if rest.is_empty() {
+        return String::new();
+    }
+    let bounded: String = rest.chars().take(480).collect();
+    format!("\\\\.\\pipe\\{bounded}")
 }
 
 fn payload_is_suspicious(value: &str) -> bool {
@@ -2607,6 +2709,83 @@ fn com_hijack_finding(context: &Normalized) -> Option<(&'static str, &'static st
     ))
 }
 
+fn named_pipe_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if !matches!(context.operation.as_str(), "pipe_open" | "pipe_create") {
+        return None;
+    }
+    let pipe_name = canonical_pipe_name(&context.pipe_name);
+    if pipe_name.is_empty() {
+        return None;
+    }
+    let leaf = pipe_name
+        .strip_prefix("\\\\.\\pipe\\")
+        .unwrap_or(&pipe_name)
+        .trim_matches('\\')
+        .to_lowercase();
+    if leaf.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let caller_name = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+            .rsplit('\\')
+            .next()
+            .unwrap_or("(未知映像)")
+            .to_string()
+    };
+    for prefix in PIPE_TOOL_PREFIXES {
+        if leaf.starts_with(prefix) || leaf == prefix.trim_end_matches('_') {
+            let action = if context.operation == "pipe_create" {
+                "创建"
+            } else {
+                "访问"
+            };
+            return Some((
+                "critical",
+                "攻击工具命名管道通信",
+                format!(
+                    "进程 {caller_name} 通过 {} {action}疑似攻击工具命名管道 {pipe_name}。",
+                    context.api_name
+                ),
+            ));
+        }
+    }
+    let suspicious_caller = caller.is_empty()
+        || PIPE_CALLER_SUSPICIOUS_PARTS
+            .iter()
+            .any(|part| caller.contains(part));
+    if SENSITIVE_NAMED_PIPES.contains(&leaf.as_str()) && suspicious_caller {
+        let shown = if caller.is_empty() {
+            "(未知映像)"
+        } else {
+            caller.as_str()
+        };
+        if context.operation == "pipe_create" {
+            return Some((
+                "critical",
+                "敏感命名管道仿冒创建",
+                format!(
+                    "来自可疑/未知路径的进程 {shown} 通过 {} 创建仿冒敏感系统命名管道 {pipe_name}。",
+                    context.api_name
+                ),
+            ));
+        }
+        return Some((
+            "high",
+            "敏感命名管道异常访问",
+            format!(
+                "来自可疑/未知路径的进程 {shown} 通过 {} 访问敏感系统命名管道 {pipe_name}。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct AlertKey {
     caller_pid: u32,
@@ -2754,6 +2933,7 @@ impl Engine {
                 && !matches!(
                     context.operation.as_str(),
                     "hook" | "process_create" | "registry_set" | "service" | "token_use"
+                        | "pipe_open" | "pipe_create"
                 ))
         {
             return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
@@ -3178,6 +3358,17 @@ impl Engine {
                     Detector::ComHijack,
                     severity,
                     if severity == "critical" { 92.0 } else { 84.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::NamedPipeAbuse) {
+            if let Some((severity, title, reason)) = named_pipe_abuse_finding(context) {
+                findings.push(make(
+                    Detector::NamedPipeAbuse,
+                    severity,
+                    if severity == "critical" { 96.0 } else { 88.0 },
                     title,
                     reason,
                 ));
@@ -3767,6 +3958,87 @@ mod tests {
         );
         assert_eq!(info_result["findings"][0]["detector"], "token_privilege_abuse");
         assert_eq!(info_result["decision"]["action"], "block");
+    }
+
+    #[test]
+    fn engine_named_pipe_abuse_detector() {
+        let mut engine = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let tool = engine.ingest_raw(
+            &api(
+                "CreateFileW",
+                1200,
+                0,
+                json!({
+                    "image": r"C:\Windows\System32\cmd.exe",
+                    "pipe_name": r"\\.\pipe\msagent_1234",
+                    "remote": false,
+                    "synchronous": true,
+                }),
+            ),
+            1.0,
+        );
+        assert_eq!(tool["findings"][0]["detector"], "named_pipe_abuse");
+        assert_eq!(tool["decision"]["action"], "block");
+        assert_eq!(tool["decision"]["severity"], "critical");
+        assert_eq!(tool["event"]["object"]["pipe_name"], r"\\.\pipe\msagent_1234");
+        assert_eq!(tool["event"]["api"]["name"], "CreateFileW");
+        assert_eq!(tool["event"]["api"]["operation"], "pipe_open");
+
+        let nt_alias = engine.ingest_raw(
+            &api(
+                "NtCreateFile",
+                1201,
+                0,
+                json!({
+                    "image": r"C:\Windows\System32\cmd.exe",
+                    "pipe_name": r"\??\pipe\msagent_5678",
+                    "remote": false,
+                    "synchronous": true,
+                }),
+            ),
+            2.0,
+        );
+        assert_eq!(nt_alias["findings"][0]["detector"], "named_pipe_abuse");
+        assert_eq!(
+            nt_alias["event"]["object"]["pipe_name"],
+            r"\\.\pipe\msagent_5678"
+        );
+
+        let mut benign = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let normal = benign.ingest_raw(
+            &api(
+                "CreateFileW",
+                1202,
+                0,
+                json!({
+                    "image": r"C:\Program Files\Vendor\app.exe",
+                    "pipe_name": r"\\.\pipe\spoolss",
+                    "remote": false,
+                    "synchronous": true,
+                }),
+            ),
+            3.0,
+        );
+        assert_eq!(normal["findings"], json!([]));
+
+        let created = benign.ingest_raw(
+            &api(
+                "CreateNamedPipeW",
+                1210,
+                0,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "pipe_name": r"\\.\pipe\lsass",
+                    "remote": false,
+                    "synchronous": true,
+                }),
+            ),
+            4.0,
+        );
+        assert_eq!(created["findings"][0]["detector"], "named_pipe_abuse");
+        assert_eq!(created["decision"]["action"], "block");
+        assert_eq!(created["decision"]["severity"], "critical");
+        assert_eq!(created["event"]["api"]["operation"], "pipe_create");
     }
 
     #[test]

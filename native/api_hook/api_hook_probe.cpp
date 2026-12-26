@@ -65,7 +65,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe]\n");
         return 2;
     }
 
@@ -291,6 +291,64 @@ int wmain(int argc, wchar_t** argv) {
                     : (ok ? 0 : static_cast<DWORD>(status));
                 RegCloseKey(key);
                 RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+            }
+        } else if (operation == L"pipeopen") {
+            HANDLE pipe_handle = CreateFileW(L"\\\\.\\pipe\\DreamAVApiHookProbePipe",
+                                             GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                             OPEN_EXISTING, 0, nullptr);
+            ok = pipe_handle != INVALID_HANDLE_VALUE;
+            last_error = ok ? 0 : GetLastError();
+            if (ok) {
+                CloseHandle(pipe_handle);
+            }
+        } else if (operation == L"pipecreate") {
+            HANDLE pipe_handle = CreateNamedPipeW(
+                L"\\\\.\\pipe\\DreamAVApiHookProbeCreate",
+                PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 256, 256,
+                0, nullptr);
+            ok = pipe_handle != INVALID_HANDLE_VALUE;
+            last_error = ok ? 0 : GetLastError();
+            if (ok) {
+                CloseHandle(pipe_handle);
+            }
+        } else if (operation == L"ntpipe") {
+            using NtCreateFileFn = NTSTATUS(NTAPI*)(
+                PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG,
+                ULONG, ULONG, ULONG, PVOID, ULONG);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_create_file = ntdll != nullptr
+                ? reinterpret_cast<NtCreateFileFn>(
+                      reinterpret_cast<void*>(GetProcAddress(ntdll, "NtCreateFile")))
+                : nullptr;
+            if (nt_create_file == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                const wchar_t raw_name[] = L"\\??\\pipe\\DreamAVApiHookProbeNtPipe";
+                UNICODE_STRING pipe_name{};
+                pipe_name.Buffer = const_cast<PWSTR>(raw_name);
+                pipe_name.Length = static_cast<USHORT>(wcslen(raw_name) * sizeof(wchar_t));
+                pipe_name.MaximumLength =
+                    static_cast<USHORT>(pipe_name.Length + sizeof(wchar_t));
+                OBJECT_ATTRIBUTES attributes{};
+                InitializeObjectAttributes(&attributes, &pipe_name, OBJ_CASE_INSENSITIVE,
+                                           nullptr, nullptr);
+                HANDLE pipe_handle = nullptr;
+                IO_STATUS_BLOCK io_status{};
+                const NTSTATUS status = nt_create_file(
+                    &pipe_handle, GENERIC_READ | SYNCHRONIZE, &attributes, &io_status, nullptr,
+                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0,
+                    nullptr, 0);
+                if (status >= 0) {
+                    ok = TRUE;
+                    last_error = 0;
+                    if (pipe_handle != nullptr) {
+                        CloseHandle(pipe_handle);
+                    }
+                } else {
+                    last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                        ? ERROR_ACCESS_DENIED
+                        : ERROR_FILE_NOT_FOUND;
+                }
             }
         } else {
             void* remote = VirtualAllocEx(child.hProcess, nullptr, 0x1000,

@@ -110,7 +110,7 @@
 | 参考观察（架构级） | DreamAV 现有原创落点 |
 | --- | --- |
 | R3 编排 + R0 多域回调 | `DreamAVGuard` 统一编排；`DreamAVKernel`（进程/线程/注册表/启动区）、`DreamAVFilter`（文件）、`DreamAVWfp`（网络）、`DreamAVArp`（ARP）、`DreamAVApiGuard`（API 规则）按域拆分；全部走 DreamAV 内部通信协议 v1 / ABI 2 与受限设备 |
-| 进程/线程/令牌/内存 API 行为面 | `DreamAVApiGuard` 1.3.0（224 条原创系统规则 + 合作租户 32 槽）、用户态原生 API Hook、Rust `dreamav-core` 行为链检测器；覆盖远程注入、线程劫持、进程镂空、凭据/令牌访问、可执行内存、全局钩子、UAC 绕过、计划任务、COM 劫持、防御规避与卷影破坏 |
+| 进程/线程/令牌/内存 API 行为面 | `DreamAVApiGuard` 1.3.0（224 条原创系统规则 + 合作租户 32 槽）、用户态原生 API Hook（v1.4.0，最多 52 个 Win32/ntdll 钩子，含令牌来源链、令牌特权审计与命名管道审计）、Rust `dreamav-core` 行为链检测器（15 类）；覆盖远程注入、线程劫持、进程镂空、凭据/令牌访问、特权修改、可执行内存、全局钩子、UAC 绕过、计划任务、COM 劫持、防御规避、卷影破坏与攻击工具/敏感命名管道滥用 |
 | 对象操作与内核热路径设卡 | `DreamAVKernel` 线程防护 2.0、注册表键护盾；`DreamAVWfp` 内核隔离租约、流追断、出口速度守卫、入站扫描守卫、出站端口扫描守卫；`DreamAVKernel` BootGuard 启动区写保护；`DreamAVArp` 双向 ARP 检测与阻断 |
 | 文件/规则/例外/缓存拆分 | DreamAV 以规则包、租户隔离、规则类型索引、事件环和合作方零内置规则网关实现同等“可配置、可观测、租户隔离”的边界，未使用第三方规则文本或常量 |
 | 自我保护与受保护资源 | DreamAV 自保护进程声明、加载器自保护、受限设备 ACL、驱动/服务/注册表键护盾；主程序直连系统租户，合作加载器固定合作租户，避免与第三方扩展冲突 |
@@ -120,7 +120,7 @@
 以下只作为后续可以独立设计的方向记录，当前未引入第三方实现或规则数据：
 
 - **令牌操作审计（已落地两步）**：参考商业主动防御对令牌句柄与权限变更的检查思路，DreamAVApiHook 原创实现了两步审计。第一步（v1.2.0）为 `TokenId` 校验的令牌来源链：`OpenProcessToken/NtOpenProcessToken(Ex)` 记录的来源进程经 `DuplicateTokenEx/DuplicateToken` 传播，并在 `CreateProcessWithTokenW/ImpersonateLoggedOnUser/SetThreadToken` 事件中写入真实 `target_pid/target_image/remote=true`，使既有 `token_abuse` 链命中。第二步（v1.3.0）为令牌特权修改审计：`AdjustTokenPrivileges/NtAdjustPrivilegesToken` 解析 `TOKEN_PRIVILEGES` 获取高风险特权位掩码与启用计数，`SetTokenInformation/NtSetInformationToken` 携带信息类与长度；仅在来源链指向远程进程时构造事件，由合作方规则同步阻断，并由 `token_privilege_abuse` 检测器对敏感目标给出 critical 判定。未复制第三方任何代码、规则文本或私有字段。
-- **RPC / 命名管道访问监控**：观察进程对高风险命名管道端点的访问和异常跨会话调用；需先补充用户态 Hook 与协议字段设计，避免影响系统命名管道性能。
+- **RPC / 命名管道访问监控（已落地 v1.4.0）**：观察进程对高风险命名管道端点的访问和异常跨会话调用，同时避免影响普通文件与系统命名管道性能。DreamAVApiHook v1.4.0 新增 5 个钩子（`CreateFileW/A`、`CreateNamedPipeW/A`、`NtCreateFile`）：仅当路径为命名管道时构造 `pipe_open`/`pipe_create` 本地事件，统一规范化为 `\\.\pipe\<name>` 并携带 `pipe_name`；只对管道对象走 IPC，普通文件打开零额外开销。原创检测器 `named_pipe_abuse`（第 15 类）监控攻击工具管道前缀（如 `msagent_`/`meterpreter`/`cobaltstrike` 等）与可疑路径对敏感系统 RPC 管道（`lsarpc/samr/svcctl/winreg/spoolss/epmapper` 等）的访问/仿冒创建；合作方可用 `api_call_guard` 的 `pipes` 参数编写自有阻断规则。未复制第三方任何代码、规则文本或私有字段。
 - **子进程行为上下文传播**：将父进程已有的高风险行为标记有界传播到子进程并带衰减，用于捕获 fork/注入后的二次执行链。
 
 上述方向若实施，必须继续遵守：只借鉴公开架构思路，所有字段、规则、名称与实现均由 DreamAV 原创编写，不复制第三方代码或私有数据。

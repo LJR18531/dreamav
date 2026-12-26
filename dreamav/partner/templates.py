@@ -321,7 +321,12 @@ def _api_call_guard(params: dict[str, Any]) -> dict[str, Any]:
                 patterns.append(item)
         parts.append({"any": [{"field": "api.name", "op": "glob", "value": pattern}
                               for pattern in patterns]})
-    remote_only = params.get("remote_only", True)
+    pipes = _pattern_list(params.get("pipes"), "pipes", required=False) \
+        if params.get("pipes") is not None else []
+    if pipes:
+        full_patterns = [item if "\\" in item else f"\\\\.\\pipe\\{item}" for item in pipes]
+        parts.append(_any_path("object.pipe_name", full_patterns))
+    remote_only = params.get("remote_only", not pipes)
     if not isinstance(remote_only, bool):
         raise _invalid("remote_only must be a boolean")
     if remote_only:
@@ -527,9 +532,11 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
                      "description": "API 名称通配列表（如 NtWriteVirtualMemory、VirtualAllocEx、NtCreateThreadEx），支持 * ?；省略表示任意 API。"},
             "operations": {"type": "choice_list", "choices": list(API_OPERATIONS),
                            "required": False,
-                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token/token_use/process_create/section/registry_set/service 等。"},
+                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token/token_use/process_create/section/registry_set/service/pipe_open/pipe_create 等。"},
+            "pipes": {"type": "path_list", "required": False,
+                      "description": "仅匹配命名管道通配列表（object.pipe_name 规范化路径）。不含反斜杠的模式自动匹配 \\\\.\\pipe\\ 下的同名管道，如 msagent_*、lsass；也可写完整/带路径模式如 *\\spoolss、\\\\.\\pipe\\lsass。"},
             "remote_only": {"type": "bool", "required": False, "default": True,
-                            "description": "是否仅匹配跨进程调用（默认 true；同进程自身调用不触发）。"},
+                            "description": "是否仅匹配跨进程调用（默认 true；设置 pipes 时为 false，同进程自身调用不触发）。"},
             "trusted": {"type": "path_list", "required": False,
                         "description": "允许调用这些 API 的信任进程镜像通配列表（subject.image）。"},
             "targets": {"type": "path_list", "required": False,

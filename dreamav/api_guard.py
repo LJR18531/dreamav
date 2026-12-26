@@ -51,7 +51,7 @@ API_OPERATIONS = (
     "alloc", "protect", "mapview", "write", "read", "thread_create", "apc",
     "set_context", "open_process", "suspend", "resume", "unmap", "hook",
     "dump", "token", "call", "local", "token_use", "process_create",
-    "section", "registry_set", "service",
+    "section", "registry_set", "service", "pipe_open", "pipe_create",
 )
 DETECTORS = (
     "remote_injection",
@@ -68,6 +68,7 @@ DETECTORS = (
     "uac_bypass",
     "scheduled_task_abuse",
     "com_hijack",
+    "named_pipe_abuse",
 )
 _DEFAULT_PRIVILEGED_TARGETS = ("lsass.exe", "winlogon.exe", "services.exe", "wininit.exe")
 _TOKEN_HIGH_RISK_PRIVILEGE_MASK = 0x3FF
@@ -99,6 +100,19 @@ _TASK_ENCODED_MARKERS = (
 _TASK_LOLBIN_MARKERS = (
     "mshta", "rundll32", "regsvr32", "wscript", "cscript", "bitsadmin", "certutil",
 )
+_PIPE_TOOL_PREFIXES = (
+    "msagent_", "meterpreter", "cobaltstrike", "beacon_", "c2_", "poshc2",
+    "empire_",
+)
+_SENSITIVE_NAMED_PIPES = frozenset({
+    "lsarpc", "samr", "svcctl", "winreg", "spoolss", "epmapper", "netlogon",
+    "lsass", "keysvc", "protected_storage", "atsvc", "schedsvc", "eventlog",
+    "browser", "ntsvcs", "scerpc",
+})
+_PIPE_CALLER_SUSPICIOUS_PARTS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\programdata\\",
+    "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
+)
 _UAC_COMMAND_SUFFIXES = (
     "\\ms-settings\\shell\\open\\command",
     "\\mscfile\\shell\\open\\command",
@@ -128,6 +142,7 @@ _FAMILY_CATEGORY = {
     "dump": "memory",
     "other": "system",
     "local": "system",
+    "pipe": "system",
 }
 
 # canonical name, operation, family
@@ -232,6 +247,11 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "startservicew": ("StartServiceW", "service", "service"),
     "openscmanagera": ("OpenSCManagerA", "service", "service"),
     "openscmanagerw": ("OpenSCManagerW", "service", "service"),
+    "createfilea": ("CreateFileA", "pipe_open", "pipe"),
+    "createfilew": ("CreateFileW", "pipe_open", "pipe"),
+    "ntcreatefile": ("NtCreateFile", "pipe_open", "pipe"),
+    "createnamedpipea": ("CreateNamedPipeA", "pipe_create", "pipe"),
+    "createnamedpipew": ("CreateNamedPipeW", "pipe_create", "pipe"),
 }
 
 API_ALIASES: dict[str, tuple[str, str, str]] = _API_TABLE
@@ -404,6 +424,32 @@ def _destructive_shadow_command(command_line: str) -> bool:
 
 def _normalize_path_text(value: Any) -> str:
     return str(value or "").strip().replace("/", "\\").lower()
+
+
+_NAMED_PIPE_PREFIXES = (
+    "\\\\.\\pipe\\", "\\\\?\\pipe\\", "\\??\\pipe\\", "\\dosdevices\\pipe\\",
+    "\\device\\namedpipe\\", "\\??\\device\\namedpipe\\",
+    "\\dosdevices\\device\\namedpipe\\",
+)
+
+
+def _canonical_pipe_name(value: Any) -> str:
+    cleaned = _clean_text(value, max_len=1024).replace("/", "\\")
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    rest = ""
+    for prefix in _NAMED_PIPE_PREFIXES:
+        if lowered.startswith(prefix):
+            rest = cleaned[len(prefix):]
+            break
+    if not rest:
+        return ""
+    rest = "".join(ch for ch in rest if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    rest = rest.strip("\\")
+    if not rest:
+        return ""
+    return "\\\\.\\pipe\\" + rest[:480]
 
 
 def _payload_is_suspicious(value: Any) -> bool:
@@ -697,6 +743,49 @@ def _com_hijack_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
     )
 
 
+def _pipe_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect attack-tool pipe names and sensitive RPC pipe access from untrusted paths."""
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    if operation not in ("pipe_open", "pipe_create"):
+        return None
+    pipe_name = _canonical_pipe_name(obj.get("pipe_name"))
+    if not pipe_name:
+        return None
+    leaf = pipe_name[len("\\\\.\\pipe\\"):].strip("\\").lower()
+    if not leaf:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    caller_name = caller.rsplit("\\", 1)[-1] if caller else "(未知映像)"
+    for prefix in _PIPE_TOOL_PREFIXES:
+        if leaf.startswith(prefix) or leaf == prefix.rstrip("_"):
+            action = "创建" if operation == "pipe_create" else "访问"
+            return (
+                "critical",
+                "攻击工具命名管道通信",
+                f"进程 {caller_name} 通过 {api.get('name')} {action}疑似攻击工具命名管道 "
+                f"{pipe_name}。",
+            )
+    suspicious_caller = not caller or any(
+        part in caller for part in _PIPE_CALLER_SUSPICIOUS_PARTS)
+    if leaf in _SENSITIVE_NAMED_PIPES and suspicious_caller:
+        if operation == "pipe_create":
+            return (
+                "critical",
+                "敏感命名管道仿冒创建",
+                f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+                f"创建仿冒敏感系统命名管道 {pipe_name}。",
+            )
+        return (
+            "high",
+            "敏感命名管道异常访问",
+            f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+            f"访问敏感系统命名管道 {pipe_name}。",
+        )
+    return None
+
+
 def _first(mapping: dict[str, Any], *names: str) -> Any:
     """Case-insensitive first present/non-empty value lookup."""
     lowered = {str(key).lower(): value for key, value in mapping.items()}
@@ -928,6 +1017,7 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
     disable_all = _extra("disable_all") is True
     token_information_class = _to_uint(_extra("token_information_class"),
                                        name="token_information_class", bits=32)
+    pipe_name = _canonical_pipe_name(_extra("pipe_name", "named_pipe", "pipe"))
 
     if caller_pid == 0 and not kernel_caller and operation != "local":
         raise ApiEventError("API event missing calling pid")
@@ -988,6 +1078,7 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
             "privilege_count": privilege_count,
             "disable_all": disable_all,
             "token_information_class": token_information_class,
+            "pipe_name": pipe_name,
         },
         "api": {
             "name": api_name,
@@ -1408,6 +1499,12 @@ class _PythonApiBehaviorGuard:
                 severity, title, reason = com
                 add("com_hijack", severity, 92.0 if severity == "critical" else 84.0,
                     title, reason)
+        if "named_pipe_abuse" in enabled:
+            pipe = _pipe_abuse_finding(context)
+            if pipe is not None:
+                severity, title, reason = pipe
+                add("named_pipe_abuse", severity, 96.0 if severity == "critical" else 88.0,
+                    title, reason)
         return findings
 
     def _ingest_context(self, context: dict[str, Any], *, current: float) -> dict[str, Any]:
@@ -1422,7 +1519,8 @@ class _PythonApiBehaviorGuard:
             if operation == "local" or (
                     not context["object"].get("remote")
                     and operation not in ("hook", "process_create", "registry_set",
-                                          "service", "token_use")):
+                                          "service", "token_use", "pipe_open",
+                                          "pipe_create")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):

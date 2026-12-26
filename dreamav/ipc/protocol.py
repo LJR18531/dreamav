@@ -753,6 +753,8 @@ RULE_FIELD_PATHS = {
     "object.command_line", "object.hook_id", "object.thread_id", "object.module",
     "object.registry_path", "object.value_data", "object.service_binary",
     "object.creation_flags", "object.parent_pid",
+    "object.privilege_mask", "object.privilege_count", "object.disable_all",
+    "object.token_information_class",
     "api.name", "api.operation", "api.family", "api.remote", "api.protection",
     "api.protection_executable", "api.protection_writable", "api.size", "api.address",
 }

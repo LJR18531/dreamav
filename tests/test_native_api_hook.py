@@ -368,6 +368,100 @@ def test_native_token_information_set_audited_and_blocked(tmp_path):
         _stop_loader(server, thread)
 
 
+def test_native_named_pipe_open_blocked_through_loader_rule(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["pipe_open"], "pipes": ["DreamAVApiHookProbePipe"],
+             "apis": ["CreateFileW"]},
+            enforcement="block", rule_id="partner.alpha.native_pipe_open_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="pipeopen")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["hooks"] >= 51
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "pipeopen"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+
+        status = service.handle_request(peer, "api_guard.status", {})
+        recent = status["recent"][-1]
+        assert recent["api"] == "CreateFileW"
+        assert recent["operation"] == "pipe_open"
+        assert recent["remote"] is False
+        assert recent["synchronous"] is True
+        assert recent["block"] is True
+        assert recent["rule_ids"] == ["partner.alpha.native_pipe_open_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts
+        obj = alerts[-1]["event"]["object"]
+        assert obj["pipe_name"] == r"\\.\pipe\DreamAVApiHookProbePipe"
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_named_pipe_create_and_ntcreatefile_hooks_block(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["pipe_create", "pipe_open"],
+             "pipes": ["*DreamAVApiHookProbeCreate", "*DreamAVApiHookProbeNtPipe"],
+             "apis": ["CreateNamedPipeW", "NtCreateFile"]},
+            enforcement="block", rule_id="partner.alpha.native_pipe_create_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        created = _run_probe(pipe_name, operation="pipecreate")
+        assert created["hooks"] >= 51
+        assert created["failed"] == 0
+        assert created["connected"] == 1
+        assert created["ok"] == 0
+        assert created["last_error"] == 5
+        assert created["blocked"] == 1
+        recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+        assert recent["api"] == "CreateNamedPipeW"
+        assert recent["operation"] == "pipe_create"
+        assert recent["remote"] is False
+        assert recent["rule_ids"] == ["partner.alpha.native_pipe_create_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts
+        assert alerts[-1]["event"]["object"]["pipe_name"] == (
+            r"\\.\pipe\DreamAVApiHookProbeCreate")
+
+        nt_payload = _run_probe(pipe_name, operation="ntpipe")
+        assert nt_payload["hooks"] >= 51
+        assert nt_payload["failed"] == 0
+        assert nt_payload["connected"] == 1
+        assert nt_payload["ok"] == 0
+        assert nt_payload["last_error"] == 5
+        assert nt_payload["blocked"] == 1
+        recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+        assert recent["api"] == "NtCreateFile"
+        assert recent["operation"] == "pipe_open"
+        assert recent["remote"] is False
+        assert recent["rule_ids"] == ["partner.alpha.native_pipe_create_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts[-1]["event"]["object"]["pipe_name"] == (
+            r"\\.\pipe\DreamAVApiHookProbeNtPipe")
+    finally:
+        _stop_loader(server, thread)
+
+
 def test_native_ntdll_registry_set_blocked_locally(tmp_path):
     _require_binary()
     service, registry, server, thread, pipe_name = _start_loader(tmp_path)

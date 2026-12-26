@@ -821,6 +821,65 @@ def test_api_guard_token_privilege_abuse_detector(backend):
 
 
 @pytest.mark.parametrize("backend", _guard_backends())
+def test_api_guard_named_pipe_abuse_detector(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        tool = guard.ingest(_api(
+            "CreateFileW", pid=1200, target=0, remote=False,
+            image=r"C:\Windows\System32\cmd.exe",
+            pipe_name=r"\\.\pipe\msagent_1234", synchronous=True))
+        assert [row["detector"] for row in tool["findings"]] == ["named_pipe_abuse"]
+        assert tool["decision"]["action"] == "block"
+        assert tool["decision"]["severity"] == "critical"
+        assert tool["event"]["object"]["pipe_name"] == r"\\.\pipe\msagent_1234"
+        assert tool["event"]["api"]["name"] == "CreateFileW"
+        assert tool["event"]["api"]["operation"] == "pipe_open"
+
+        nt_alias = guard.ingest(_api(
+            "NtCreateFile", pid=1201, target=0, remote=False,
+            image=r"C:\Windows\System32\cmd.exe",
+            pipe_name=r"\??\pipe\msagent_5678", synchronous=True))
+        assert [row["detector"] for row in nt_alias["findings"]] == ["named_pipe_abuse"]
+        assert nt_alias["event"]["object"]["pipe_name"] == r"\\.\pipe\msagent_5678"
+
+        normal = guard.ingest(_api(
+            "CreateFileW", pid=1202, target=0, remote=False,
+            image=r"C:\Program Files\Vendor\app.exe",
+            pipe_name=r"\\.\pipe\spoolss", synchronous=True))
+        assert not normal["findings"]
+
+        benign = guard.ingest(_api(
+            "CreateFileW", pid=1203, target=0, remote=False,
+            image=r"C:\Windows\System32\svchost.exe",
+            pipe_name=r"\\.\pipe\chrome_sandbox_1", synchronous=True))
+        assert not benign["findings"]
+    finally:
+        guard.close()
+
+    forged = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        created = forged.ingest(_api(
+            "CreateNamedPipeW", pid=1210, target=0, remote=False,
+            image=r"C:\Users\Public\drop.exe",
+            pipe_name=r"\\.\pipe\lsass", synchronous=True))
+        assert [row["detector"] for row in created["findings"]] == ["named_pipe_abuse"]
+        assert created["decision"]["action"] == "block"
+        assert created["decision"]["severity"] == "critical"
+        assert created["event"]["api"]["operation"] == "pipe_create"
+
+        opened = forged.ingest(_api(
+            "CreateFileW", pid=1211, target=0, remote=False,
+            image=r"C:\Users\Public\drop.exe",
+            pipe_name=r"\\?\pipe\lsarpc", synchronous=True))
+        assert [row["detector"] for row in opened["findings"]] == ["named_pipe_abuse"]
+        assert opened["findings"][0]["severity"] == "high"
+        assert opened["decision"]["action"] == "block"
+        assert opened["event"]["object"]["pipe_name"] == r"\\.\pipe\lsarpc"
+    finally:
+        forged.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
 def test_api_guard_policy_normalization_globs_cooldown_and_prune(backend):
     trusted = ApiBehaviorGuard({"allow_images": ["C:/Windows/System32/*"]}, backend=backend)
     assert trusted.policy()["allow_images"] == ["c:\\windows\\system32\\*"]
@@ -940,7 +999,9 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
     for field in ("subject.kernel_caller", "object.command_line", "object.hook_id",
                   "object.thread_id", "object.module", "object.registry_path",
                   "object.value_data", "object.service_binary",
-                  "object.creation_flags", "object.parent_pid"):
+                  "object.creation_flags", "object.parent_pid", "object.pipe_name",
+                  "object.privilege_mask", "object.privilege_count",
+                  "object.disable_all", "object.token_information_class"):
         assert field in p.RULE_FIELD_PATHS
     caps = service.handle_request(peer, "system.capabilities", {})
     assert "api_guard.evaluate" in caps["methods"]
@@ -955,6 +1016,21 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
                                  for row in part["any"])]
     assert target_conditions and target_conditions[0]["any"][0] == {
         "field": "object.target_image", "op": "path_match", "value": r"*\cmd.exe"}
+
+    pipe_rule = instantiate_template(
+        "api_call_guard",
+        {"operations": ["pipe_open", "pipe_create"],
+         "pipes": ["msagent_*", r"*\spoolss"]},
+        enforcement="block", rule_id="partner.alpha.api_pipe")
+    pipe_parts = pipe_rule["condition"]["all"]
+    assert not any(part.get("field") == "object.remote" for part in pipe_parts)
+    pipe_conditions = [part for part in pipe_parts
+                       if isinstance(part, dict) and "any" in part
+                       and any(row.get("field") == "object.pipe_name"
+                               for row in part["any"])]
+    assert pipe_conditions
+    assert [row["value"] for row in pipe_conditions[0]["any"]] == [
+        r"\\.\pipe\msagent_*", r"*\spoolss"]
 
 
 def test_api_guard_persistence_defense_tamper_and_token_parity():

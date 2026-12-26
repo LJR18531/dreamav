@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.3.0";
+constexpr const char* kVersion = "1.4.0";
 constexpr int kMaxHooks = 64;
 constexpr NTSTATUS kStatusAccessDenied = static_cast<NTSTATUS>(0xC0000022u);
 
@@ -568,7 +568,9 @@ bool OperationIsEvaluatedLocally(const char* operation) {
         || std::strcmp(operation, "process_create") == 0
         || std::strcmp(operation, "registry_set") == 0
         || std::strcmp(operation, "service") == 0
-        || std::strcmp(operation, "token_use") == 0;
+        || std::strcmp(operation, "token_use") == 0
+        || std::strcmp(operation, "pipe_open") == 0
+        || std::strcmp(operation, "pipe_create") == 0;
 }
 
 bool DebugEnabled();
@@ -779,6 +781,132 @@ uint32_t ExtractHighRiskPrivilegeMask(const TOKEN_PRIVILEGES* state, DWORD buffe
     return mask;
 }
 
+// Named-pipe path helpers. Win32 callers use \\.\pipe\<name> (also \\?\pipe\)
+// while ntdll callers pass \??\pipe\<name> or \Device\NamedPipe\<name>.  The
+// canonical form emitted in events is always \\.\pipe\<name>.
+bool PrefixIgnoreCasePath(const wchar_t* text, size_t length, const wchar_t* prefix) {
+    const size_t prefix_length = std::wcslen(prefix);
+    if (text == nullptr || length < prefix_length) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix_length; ++i) {
+        wchar_t left = text[i];
+        if (left == L'/') {
+            left = L'\\';
+        }
+        const wchar_t right = prefix[i];
+        if (left >= L'A' && left <= L'Z') {
+            left = static_cast<wchar_t>(left + (L'a' - L'A'));
+        }
+        if (left != right) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ExtractNamedPipeFromWide(const wchar_t* raw, size_t length, std::wstring* canonical) {
+    if (raw == nullptr || canonical == nullptr || length == 0) {
+        return false;
+    }
+    static const wchar_t* const kPrefixes[] = {
+        L"\\\\.\\pipe\\",
+        L"\\\\?\\pipe\\",
+        L"\\??\\pipe\\",
+        L"\\dosdevices\\pipe\\",
+        L"\\device\\namedpipe\\",
+        L"\\??\\device\\namedpipe\\",
+        L"\\dosdevices\\device\\namedpipe\\",
+    };
+    size_t rest_offset = 0;
+    for (const wchar_t* prefix : kPrefixes) {
+        if (PrefixIgnoreCasePath(raw, length, prefix)) {
+            rest_offset = std::wcslen(prefix);
+            break;
+        }
+    }
+    if (rest_offset == 0 || rest_offset >= length) {
+        return false;
+    }
+    std::wstring rest;
+    rest.reserve(length - rest_offset);
+    for (size_t i = rest_offset; i < length; ++i) {
+        wchar_t ch = raw[i];
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+        if (ch < 0x20 || ch == 0x7F) {
+            continue;
+        }
+        rest.push_back(ch);
+    }
+    if (rest.empty()) {
+        return false;
+    }
+    if (rest.size() > 480) {
+        rest.resize(480);
+    }
+    canonical->assign(L"\\\\.\\pipe\\");
+    canonical->append(rest);
+    return true;
+}
+
+size_t CopyWideStringSafe(const wchar_t* source, wchar_t* buffer, size_t capacity) {
+    if (source == nullptr || buffer == nullptr || capacity == 0) {
+        return 0;
+    }
+    size_t length = 0;
+    __try {
+        while (length + 1 < capacity && source[length] != L'\0') {
+            buffer[length] = source[length];
+            ++length;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    buffer[length] = L'\0';
+    return length;
+}
+
+size_t CopyNarrowStringSafe(const char* source, char* buffer, size_t capacity) {
+    if (source == nullptr || buffer == nullptr || capacity == 0) {
+        return 0;
+    }
+    size_t length = 0;
+    __try {
+        while (length + 1 < capacity && source[length] != '\0') {
+            buffer[length] = source[length];
+            ++length;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    buffer[length] = '\0';
+    return length;
+}
+
+bool ExtractNamedPipeFromObjectAttributes(POBJECT_ATTRIBUTES attributes,
+                                          std::wstring* canonical) {
+    if (attributes == nullptr || canonical == nullptr) {
+        return false;
+    }
+    wchar_t buffer[513]{};
+    size_t chars = 0;
+    __try {
+        UNICODE_STRING* name = attributes->ObjectName;
+        if (name != nullptr && name->Buffer != nullptr && name->Length > 0) {
+            chars = std::min<size_t>(name->Length / sizeof(wchar_t), 512);
+            std::memcpy(buffer, name->Buffer, chars * sizeof(wchar_t));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (chars == 0) {
+        return false;
+    }
+    return ExtractNamedPipeFromWide(buffer, chars, canonical);
+}
+
 // ------------------------------------------------------------------ function pointers
 using FnVirtualAllocEx = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
 using FnVirtualProtectEx = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
@@ -820,6 +948,14 @@ using FnSetThreadToken = BOOL(WINAPI*)(PHANDLE, HANDLE);
 using FnAdjustTokenPrivileges = BOOL(WINAPI*)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD,
                                                PTOKEN_PRIVILEGES, PDWORD);
 using FnSetTokenInformation = BOOL(WINAPI*)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD);
+using FnCreateFileW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD,
+                                     HANDLE);
+using FnCreateFileA = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD,
+                                     HANDLE);
+using FnCreateNamedPipeW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+                                          LPSECURITY_ATTRIBUTES);
+using FnCreateNamedPipeA = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+                                          LPSECURITY_ATTRIBUTES);
 using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
 
 struct NativeClientId {
@@ -847,6 +983,9 @@ using FnNtOpenThreadToken = NTSTATUS(NTAPI*)(HANDLE, DWORD, BOOLEAN, PHANDLE);
 using FnNtAdjustPrivilegesToken = NTSTATUS(NTAPI*)(HANDLE, BOOLEAN, PTOKEN_PRIVILEGES, ULONG,
                                                     PTOKEN_PRIVILEGES, PULONG);
 using FnNtSetInformationToken = NTSTATUS(NTAPI*)(HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG);
+using FnNtCreateFile = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                        PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG,
+                                        ULONG, PVOID, ULONG);
 using FnNtSetValueKey = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
 using FnNtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T,
                                               PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
@@ -880,6 +1019,10 @@ FnImpersonateLoggedOnUser p_ImpersonateLoggedOnUser = nullptr;
 FnSetThreadToken p_SetThreadToken = nullptr;
 FnAdjustTokenPrivileges p_AdjustTokenPrivileges = nullptr;
 FnSetTokenInformation p_SetTokenInformation = nullptr;
+FnCreateFileW p_CreateFileW = nullptr;
+FnCreateFileA p_CreateFileA = nullptr;
+FnCreateNamedPipeW p_CreateNamedPipeW = nullptr;
+FnCreateNamedPipeA p_CreateNamedPipeA = nullptr;
 FnMiniDumpWriteDump p_MiniDumpWriteDump = nullptr;
 FnNtAllocateVirtualMemory p_NtAllocateVirtualMemory = nullptr;
 FnNtProtectVirtualMemory p_NtProtectVirtualMemory = nullptr;
@@ -896,6 +1039,7 @@ FnNtOpenProcessTokenEx p_NtOpenProcessTokenEx = nullptr;
 FnNtOpenThreadToken p_NtOpenThreadToken = nullptr;
 FnNtAdjustPrivilegesToken p_NtAdjustPrivilegesToken = nullptr;
 FnNtSetInformationToken p_NtSetInformationToken = nullptr;
+FnNtCreateFile p_NtCreateFile = nullptr;
 FnNtSetValueKey p_NtSetValueKey = nullptr;
 FnNtMapViewOfSection p_NtMapViewOfSection = nullptr;
 FnNtUnmapViewOfSection p_NtUnmapViewOfSection = nullptr;
@@ -1728,6 +1872,123 @@ BOOL WINAPI Detour_MiniDumpWriteDump(HANDLE hProcess, DWORD ProcessId, HANDLE hF
                                UserStreamParam, CallbackParam);
 }
 
+// ------------------------------------------------------------------ named-pipe detours
+HANDLE WINAPI Detour_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                                 LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                 DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes,
+                                 HANDLE hTemplateFile) {
+    if (t_in_hook > 0 || p_CreateFileW == nullptr) {
+        return p_CreateFileW != nullptr
+            ? p_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                            dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
+            : INVALID_HANDLE_VALUE;
+    }
+    HookGuard guard;
+    wchar_t buffer[513]{};
+    const size_t length = CopyWideStringSafe(lpFileName, buffer, 513);
+    std::wstring pipe_name;
+    if (length > 0 && ExtractNamedPipeFromWide(buffer, length, &pipe_name)) {
+        std::string event = BuildEvent("CreateFileW");
+        AppendWideField(event, "pipe_name", pipe_name, 512);
+        AppendU64Field(event, "desired_access", dwDesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "pipe_open", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return p_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                         dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
+HANDLE WINAPI Detour_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                                 LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                 DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes,
+                                 HANDLE hTemplateFile) {
+    if (t_in_hook > 0 || p_CreateFileA == nullptr) {
+        return p_CreateFileA != nullptr
+            ? p_CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                            dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
+            : INVALID_HANDLE_VALUE;
+    }
+    HookGuard guard;
+    char buffer[513]{};
+    const size_t length = CopyNarrowStringSafe(lpFileName, buffer, 513);
+    if (length > 0) {
+        const std::wstring wide = ToWide(std::string(buffer, length), CP_ACP);
+        std::wstring pipe_name;
+        if (ExtractNamedPipeFromWide(wide.c_str(), wide.size(), &pipe_name)) {
+            std::string event = BuildEvent("CreateFileA");
+            AppendWideField(event, "pipe_name", pipe_name, 512);
+            AppendU64Field(event, "desired_access", dwDesiredAccess);
+            event += "}";
+            if (EvaluateEvent(event, "pipe_open", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+    return p_CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                         dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
+HANDLE WINAPI Detour_CreateNamedPipeW(LPCWSTR lpName, DWORD dwOpenMode, DWORD dwPipeMode,
+                                      DWORD nMaxInstances, DWORD nOutBufferSize,
+                                      DWORD nInBufferSize, DWORD nDefaultTimeOut,
+                                      LPSECURITY_ATTRIBUTES lpSecurityAttributes) {
+    if (t_in_hook > 0 || p_CreateNamedPipeW == nullptr) {
+        return p_CreateNamedPipeW != nullptr
+            ? p_CreateNamedPipeW(lpName, dwOpenMode, dwPipeMode, nMaxInstances, nOutBufferSize,
+                                 nInBufferSize, nDefaultTimeOut, lpSecurityAttributes)
+            : INVALID_HANDLE_VALUE;
+    }
+    HookGuard guard;
+    wchar_t buffer[513]{};
+    const size_t length = CopyWideStringSafe(lpName, buffer, 513);
+    std::wstring pipe_name;
+    if (length > 0 && ExtractNamedPipeFromWide(buffer, length, &pipe_name)) {
+        std::string event = BuildEvent("CreateNamedPipeW");
+        AppendWideField(event, "pipe_name", pipe_name, 512);
+        event += "}";
+        if (EvaluateEvent(event, "pipe_create", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return p_CreateNamedPipeW(lpName, dwOpenMode, dwPipeMode, nMaxInstances, nOutBufferSize,
+                              nInBufferSize, nDefaultTimeOut, lpSecurityAttributes);
+}
+
+HANDLE WINAPI Detour_CreateNamedPipeA(LPCSTR lpName, DWORD dwOpenMode, DWORD dwPipeMode,
+                                      DWORD nMaxInstances, DWORD nOutBufferSize,
+                                      DWORD nInBufferSize, DWORD nDefaultTimeOut,
+                                      LPSECURITY_ATTRIBUTES lpSecurityAttributes) {
+    if (t_in_hook > 0 || p_CreateNamedPipeA == nullptr) {
+        return p_CreateNamedPipeA != nullptr
+            ? p_CreateNamedPipeA(lpName, dwOpenMode, dwPipeMode, nMaxInstances, nOutBufferSize,
+                                 nInBufferSize, nDefaultTimeOut, lpSecurityAttributes)
+            : INVALID_HANDLE_VALUE;
+    }
+    HookGuard guard;
+    char buffer[513]{};
+    const size_t length = CopyNarrowStringSafe(lpName, buffer, 513);
+    if (length > 0) {
+        const std::wstring wide = ToWide(std::string(buffer, length), CP_ACP);
+        std::wstring pipe_name;
+        if (ExtractNamedPipeFromWide(wide.c_str(), wide.size(), &pipe_name)) {
+            std::string event = BuildEvent("CreateNamedPipeA");
+            AppendWideField(event, "pipe_name", pipe_name, 512);
+            event += "}";
+            if (EvaluateEvent(event, "pipe_create", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+    return p_CreateNamedPipeA(lpName, dwOpenMode, dwPipeMode, nMaxInstances, nOutBufferSize,
+                              nInBufferSize, nDefaultTimeOut, lpSecurityAttributes);
+}
+
 // ------------------------------------------------------------------ native ntdll detours
 bool ReadNativeClientPid(const NativeClientId* client_id, uint32_t* pid) {
     if (client_id == nullptr || pid == nullptr) {
@@ -2146,6 +2407,36 @@ NTSTATUS NTAPI Detour_NtOpenThreadToken(HANDLE ThreadHandle, DWORD DesiredAccess
     return p_NtOpenThreadToken(ThreadHandle, DesiredAccess, OpenAsSelf, TokenHandle);
 }
 
+NTSTATUS NTAPI Detour_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+                                   POBJECT_ATTRIBUTES ObjectAttributes,
+                                   PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize,
+                                   ULONG FileAttributes, ULONG ShareAccess,
+                                   ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer,
+                                   ULONG EaLength) {
+    if (t_in_hook > 0 || p_NtCreateFile == nullptr) {
+        return p_NtCreateFile != nullptr
+            ? p_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                             AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                             CreateOptions, EaBuffer, EaLength)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring pipe_name;
+    if (ExtractNamedPipeFromObjectAttributes(ObjectAttributes, &pipe_name)) {
+        std::string event = BuildEvent("NtCreateFile");
+        AppendWideField(event, "pipe_name", pipe_name, 512);
+        AppendU64Field(event, "desired_access", DesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "pipe_open", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                          AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                          CreateOptions, EaBuffer, EaLength);
+}
+
 NTSTATUS NTAPI Detour_NtSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG TitleIndex,
                                     ULONG Type, PVOID Data, ULONG DataSize) {
     if (t_in_hook > 0 || p_NtSetValueKey == nullptr) {
@@ -2391,6 +2682,18 @@ void InstallAllHooks() {
     InstallOne("SetTokenInformation", L"advapi32.dll", "SetTokenInformation",
                reinterpret_cast<void*>(&Detour_SetTokenInformation),
                reinterpret_cast<void**>(&p_SetTokenInformation));
+    InstallOne("CreateFileW", L"kernel32.dll", "CreateFileW",
+               reinterpret_cast<void*>(&Detour_CreateFileW),
+               reinterpret_cast<void**>(&p_CreateFileW));
+    InstallOne("CreateFileA", L"kernel32.dll", "CreateFileA",
+               reinterpret_cast<void*>(&Detour_CreateFileA),
+               reinterpret_cast<void**>(&p_CreateFileA));
+    InstallOne("CreateNamedPipeW", L"kernel32.dll", "CreateNamedPipeW",
+               reinterpret_cast<void*>(&Detour_CreateNamedPipeW),
+               reinterpret_cast<void**>(&p_CreateNamedPipeW));
+    InstallOne("CreateNamedPipeA", L"kernel32.dll", "CreateNamedPipeA",
+               reinterpret_cast<void*>(&Detour_CreateNamedPipeA),
+               reinterpret_cast<void**>(&p_CreateNamedPipeA));
     InstallOne("NtAllocateVirtualMemory", L"ntdll.dll", "NtAllocateVirtualMemory",
                reinterpret_cast<void*>(&Detour_NtAllocateVirtualMemory),
                reinterpret_cast<void**>(&p_NtAllocateVirtualMemory));
@@ -2436,6 +2739,9 @@ void InstallAllHooks() {
     InstallOne("NtSetInformationToken", L"ntdll.dll", "NtSetInformationToken",
                reinterpret_cast<void*>(&Detour_NtSetInformationToken),
                reinterpret_cast<void**>(&p_NtSetInformationToken));
+    InstallOne("NtCreateFile", L"ntdll.dll", "NtCreateFile",
+               reinterpret_cast<void*>(&Detour_NtCreateFile),
+               reinterpret_cast<void**>(&p_NtCreateFile));
     InstallOne("NtSetValueKey", L"ntdll.dll", "NtSetValueKey",
                reinterpret_cast<void*>(&Detour_NtSetValueKey),
                reinterpret_cast<void**>(&p_NtSetValueKey));
@@ -2496,6 +2802,10 @@ void ClearFunctionPointers() {
     p_SetThreadToken = nullptr;
     p_AdjustTokenPrivileges = nullptr;
     p_SetTokenInformation = nullptr;
+    p_CreateFileW = nullptr;
+    p_CreateFileA = nullptr;
+    p_CreateNamedPipeW = nullptr;
+    p_CreateNamedPipeA = nullptr;
     p_MiniDumpWriteDump = nullptr;
     p_NtAllocateVirtualMemory = nullptr;
     p_NtProtectVirtualMemory = nullptr;
@@ -2512,6 +2822,7 @@ void ClearFunctionPointers() {
     p_NtOpenThreadToken = nullptr;
     p_NtAdjustPrivilegesToken = nullptr;
     p_NtSetInformationToken = nullptr;
+    p_NtCreateFile = nullptr;
     p_NtSetValueKey = nullptr;
     p_NtMapViewOfSection = nullptr;
     p_NtUnmapViewOfSection = nullptr;
