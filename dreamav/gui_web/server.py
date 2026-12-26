@@ -56,7 +56,7 @@ _VAULT_ENDPOINTS = {
     "user_vault_snapshot_verify",
 }
 _MAIL_ENDPOINTS = {"mail_capabilities", "mail_pick_file", "mail_scan"}
-_PRIVACY_ENDPOINTS = {"privacy_audit"}
+_PRIVACY_ENDPOINTS = {"privacy_audit", "privacy_open_settings"}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_clear_events", "guard_decide",
                  "onboarding_apply", "onboarding_decline",

@@ -124,8 +124,19 @@
     }
   }
 
+  async function openSettings() {
+    try {
+      const data = await bridge.api('privacy_open_settings');
+      if (!data || !data.ok) throw new Error((data && data.error) || '无法打开 Windows 隐私设置');
+      status('已请求打开 Windows 隐私设置主页；请在该系统界面核对/修改具体设备权限。DreamAV 未修改注册表。', 'info');
+    } catch (error) {
+      status(`打开 Windows 隐私设置失败：${error.message || error}`, 'error');
+    }
+  }
+
   function wire() {
     $('#privacy-refresh')?.addEventListener('click', () => { void refresh(); });
+    $('#privacy-open-settings')?.addEventListener('click', () => { void openSettings(); });
     document.querySelectorAll('[data-panel="privacy"]').forEach((button) => {
       button.addEventListener('click', () => { setTimeout(() => { void refresh(); }, 60); });
     });

@@ -155,9 +155,12 @@ def test_privacy_api_and_ui_static_wiring_and_no_registry_writes(tmp_path: Path,
     sample = {"ok": True, "supported": True, "read_only": True, "generated_at": 1.0,
               "capabilities": [], "summary": {"apps": 0}, "observations": [], "note": "sample"}
     monkeypatch.setattr(privacy_module, "audit_privacy", lambda **kwargs: sample)
+    monkeypatch.setattr(privacy_module, "open_windows_privacy_settings",
+                        lambda: {"ok": True, "uri": "ms-settings:privacy", "note": "sample"})
     api = WebApi(project_root=tmp_path)
     assert api.privacy_audit() == sample
-    for name in ("privacy_audit",):
+    assert api.privacy_open_settings()["uri"] == "ms-settings:privacy"
+    for name in ("privacy_audit", "privacy_open_settings"):
         assert name in server._ALLOWED
         assert name in server._GUARD_WRITES and name in server._ACCESS_PROTECTED
     root = Path(__file__).resolve().parent.parent
@@ -167,11 +170,14 @@ def test_privacy_api_and_ui_static_wiring_and_no_registry_writes(tmp_path: Path,
     css = (root / "dreamav" / "gui_web" / "webui" / "privacy.css").read_text(encoding="utf-8")
     for token in ('data-view="privacy"', 'id="privacy-refresh"', 'id="privacy-status"',
                   'id="privacy-summary"', 'id="privacy-caps"', 'src="privacy.js"',
-                  'href="privacy.css"', 'data-panel="privacy"', '不会修改系统权限'):
+                  'href="privacy.css"', 'data-panel="privacy"', '不会修改系统权限',
+                  'id="privacy-open-settings"', '打开 Windows 隐私设置'):
         assert token in html
     assert "privacy: { title: '隐私权限'" in app and "'privacy_audit'" in app
+    assert "'privacy_open_settings'" in app
     for token in ("privacy_audit", "renderCapability", "可能仍在使用", "每次询问",
-                  "只读快照已更新", "未修改任何系统设置", "有效允许的应用", "escapeHtml"):
+                  "只读快照已更新", "未修改任何系统设置", "有效允许的应用", "escapeHtml",
+                  "privacy_open_settings", "openSettings"):
         assert token in js
     assert ".privacy-cap-summary" in css
     # 只读保证：模块不能出现任何写入/删除/创建注册表调用的接口名。
@@ -179,3 +185,22 @@ def test_privacy_api_and_ui_static_wiring_and_no_registry_writes(tmp_path: Path,
     for forbidden in ("SetValue", "SetValueEx", "DeleteKey", "DeleteValue", "CreateKey", "CreateKeyEx"):
         assert f"winreg.{forbidden}" not in source
     assert "winreg.OpenKey" in source and "winreg.EnumKey" in source and "winreg.QueryValueEx" in source
+
+
+def test_open_privacy_settings_uses_shell_uri_without_touching_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dreamav.privacy as privacy_module
+
+    opened: list[str] = []
+    if os.name == "nt":
+        monkeypatch.setattr(privacy_module.os, "startfile", lambda uri: opened.append(uri), raising=False)
+        result = privacy_module.open_windows_privacy_settings()
+        assert result["ok"] is True and result["uri"] == "ms-settings:privacy"
+        assert opened == ["ms-settings:privacy"]
+        assert "系统界面" in result["note"]
+    else:
+        result = privacy_module.open_windows_privacy_settings()
+        assert result["ok"] is False and opened == []
+    source = (Path(__file__).resolve().parent.parent / "dreamav" / "privacy.py").read_text(encoding="utf-8")
+    assert 'PRIVACY_SETTINGS_URI = "ms-settings:privacy"' in source
+    for forbidden in ("winreg.SetValue", "winreg.SetValueEx", "winreg.DeleteKey", "winreg.CreateKey"):
+        assert forbidden not in source

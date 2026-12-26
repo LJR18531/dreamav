@@ -18,12 +18,14 @@ from typing import Any
 
 __all__ = [
     "CAPABILITIES",
+    "PRIVACY_SETTINGS_URI",
     "normalize_permission",
     "filetime_to_unix",
     "decode_desktop_key",
     "load_consent_store",
     "build_privacy_report",
     "audit_privacy",
+    "open_windows_privacy_settings",
 ]
 
 _FILETIME_UNIX_EPOCH = 116444736000000000
@@ -47,6 +49,7 @@ CAPABILITIES: tuple[dict[str, str], ...] = (
 
 _CAPABILITY_LABELS = {item["id"]: item["label"] for item in CAPABILITIES}
 _CAPABILITY_SENSITIVE = {item["id"]: item["sensitive"] for item in CAPABILITIES}
+PRIVACY_SETTINGS_URI = "ms-settings:privacy"
 
 
 def normalize_permission(value: Any) -> str | None:
@@ -333,3 +336,15 @@ def build_privacy_report(raw: dict[str, Any], *, now: float | None = None) -> di
 def audit_privacy(*, now: float | None = None, max_apps: int = 300) -> dict[str, Any]:
     """公开入口：读取并分析本地 ConsentStore；不产生文件或网络请求。"""
     return build_privacy_report(load_consent_store(max_apps=max_apps), now=now)
+
+
+def open_windows_privacy_settings() -> dict[str, Any]:
+    """显式请求打开 Windows 隐私设置主页；不在本函数内修改任何权限。"""
+    if os.name != "nt":
+        return {"ok": False, "error": "打开 Windows 隐私设置仅在 Windows 上可用"}
+    try:
+        os.startfile(PRIVACY_SETTINGS_URI)  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"无法打开 Windows 隐私设置：{type(exc).__name__}"}
+    return {"ok": True, "uri": PRIVACY_SETTINGS_URI,
+            "note": "已请求打开 Windows 隐私设置主页；具体权限仍需你在系统界面中核对并修改。"}

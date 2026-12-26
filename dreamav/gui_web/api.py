@@ -1753,6 +1753,14 @@ class WebApi:
             return {"ok": False, "supported": False, "read_only": True,
                     "error": f"{type(exc).__name__}: {exc}", "capabilities": []}
 
+    def privacy_open_settings(self) -> dict[str, Any]:
+        try:
+            from ..privacy import open_windows_privacy_settings
+
+            return open_windows_privacy_settings()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def mail_capabilities(self) -> dict[str, Any]:
         try:
             from ..scan import mail
