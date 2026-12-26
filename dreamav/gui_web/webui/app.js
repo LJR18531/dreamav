@@ -209,6 +209,7 @@
     vault: { title: '加密保险库', topbar: '用户加密保险库' },
     trust: { title: '信任区', topbar: '信任区' },
     urls: { title: '恶意网址库', topbar: '恶意网址库' },
+    mail: { title: '邮件附件', topbar: '邮件附件防护' },
     log: { title: '日志', topbar: '日志' },
     timeline: { title: '安全时间线', topbar: '事件时间线' },
     reports: { title: '报告', topbar: '报告' },
@@ -280,7 +281,8 @@
     'user_vault_remove', 'user_vault_set_quota', 'user_vault_change_passphrase',
     'user_vault_backups_status', 'user_vault_backup_pick_folder',
     'user_vault_backup_add', 'user_vault_backup_update',
-    'user_vault_backup_remove', 'user_vault_backup_run']);
+    'user_vault_backup_remove', 'user_vault_backup_run',
+    'mail_capabilities', 'mail_pick_file', 'mail_scan']);
   const r0Session = readR0Session();
   const ACCESS_TOKEN_KEY = 'dreamav.access.token';
   let accessToken = readAccessToken();

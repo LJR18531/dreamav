@@ -53,6 +53,7 @@ _VAULT_ENDPOINTS = {
     "user_vault_backup_add", "user_vault_backup_update",
     "user_vault_backup_remove", "user_vault_backup_run",
 }
+_MAIL_ENDPOINTS = {"mail_capabilities", "mail_pick_file", "mail_scan"}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_clear_events", "guard_decide",
                  "onboarding_apply", "onboarding_decline",
@@ -63,7 +64,7 @@ _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "url_allowlist_add", "url_allowlist_update", "url_allowlist_remove",
                  "guard_protected_add", "guard_protected_remove", "backend_set",
                  "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength",
-                 *_VAULT_ENDPOINTS}
+                 *_VAULT_ENDPOINTS, *_MAIL_ENDPOINTS}
 _ACCESS_WRITES = {"access_configure", "access_verify_password", "access_verify_windows",
                   "access_revoke_tokens"}
 _NETWORK_WRITES = {"network_control_apply", "network_control_disable",
@@ -90,6 +91,7 @@ _ACCESS_PROTECTED = {
     "shell_menu_enable", "shell_menu_disable", "network_terminate",
     "mcp_save_config", "mcp_start", "mcp_stop", "mcp_ai", "mcp_ai_cancel",
     *_VAULT_ENDPOINTS,
+    *_MAIL_ENDPOINTS,
 }
 _SESSION_HEADER = "X-DreamAV-R0-Session"
 _ACCESS_HEADER = "X-DreamAV-Auth"
@@ -140,6 +142,7 @@ _ALLOWED = {
     "export_quarantine_csv", "export_trust_csv", "security_report", "overview", "open_path",
     "extract_reported_files",
     *_VAULT_ENDPOINTS,
+    *_MAIL_ENDPOINTS,
 }
 
 

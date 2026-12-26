@@ -20,6 +20,7 @@
 <link rel="stylesheet" href="ai_rules.css" />
 <link rel="stylesheet" href="url_allowlist.css" />
 <link rel="stylesheet" href="vault.css" />
+<link rel="stylesheet" href="mail_scan.css" />
 </head>
 <body>
 <!-- 线性图标：全部内联 SVG，无外部字体/图标/CDN -->
@@ -103,6 +104,9 @@
       </button>
       <button class="rail-btn rail-secondary" type="button" data-panel="urls" data-tip="恶意网址库" aria-label="恶意网址库">
         <svg class="icon"><use href="#i-lock"/></svg>
+      </button>
+      <button class="rail-btn" type="button" data-panel="mail" data-tip="邮件附件扫描" aria-label="邮件附件扫描">
+        <svg class="icon"><use href="#i-report"/></svg>
       </button>
       <button class="rail-btn" type="button" data-panel="log" data-tip="日志" aria-label="日志">
         <svg class="icon"><use href="#i-log"/></svg>
@@ -616,6 +620,28 @@
           <div class="panel-card">
             <div class="card-title">样例</div>
             <div class="entry-list" id="url-sample"><p class="panel-note">还没有导入记录。</p></div>
+          </div>
+        </section>
+
+        <!-- 邮件附件扫描 -->
+        <section class="panel-view" data-view="mail" hidden>
+          <p class="panel-desc">在内存中解码标准 <code>.eml</code> 邮件的 MIME 附件，并交给现有扫描引擎检测。不会执行附件，也不会把附件解包落盘。</p>
+          <div class="panel-card">
+            <div class="card-title">扫描一封邮件</div>
+            <div class="mail-scan-row">
+              <input class="path-input" id="mail-path" placeholder="选择或输入本地 .eml 文件路径" spellcheck="false" />
+              <button class="btn btn-ghost btn-sm" type="button" id="mail-pick">选择 .eml…</button>
+              <button class="btn btn-primary btn-sm" type="button" id="mail-scan">扫描附件</button>
+            </div>
+            <p class="panel-note" id="mail-status" role="status">请选择一封标准 .eml 邮件。</p>
+            <div id="mail-summary" class="mail-summary" hidden></div>
+            <div class="entry-list" id="mail-results"></div>
+          </div>
+          <div class="panel-card">
+            <details class="rule-editor" id="mail-capabilities-details">
+              <summary>支持范围与邮件客户端</summary>
+              <div id="mail-capabilities"><p class="panel-note">正在读取能力范围…</p></div>
+            </details>
           </div>
         </section>
 
@@ -1624,5 +1650,6 @@
 <script src="url_allowlist.js"></script>
 <script src="vault.js"></script>
 <script src="vault_backups.js"></script>
+<script src="mail_scan.js"></script>
 </body>
 </html>

@@ -1,0 +1,11 @@
+.mail-scan-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+.mail-scan-row .path-input { flex: 1; min-width: 240px; }
+.mail-summary { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface-2); }
+.mail-summary[data-verdict="malicious"] { border-color: #d84f4f; }
+.mail-summary[data-verdict="suspicious"], .mail-summary[data-verdict="partial"] { border-color: #d69a36; }
+.mail-attachment { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line-soft); }
+.mail-attachment:first-child { border-top: 0; }
+.mail-attachment-main { flex: 1; min-width: 0; }
+.mail-attachment-name { font-weight: 700; overflow-wrap: anywhere; }
+.mail-attachment-meta { color: var(--muted); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+.mail-cap-list { margin: 8px 0; padding-left: 20px; line-height: 1.7; }

@@ -1732,6 +1732,46 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    # ------------------------------------------------------------ 邮件附件扫描
+    def mail_capabilities(self) -> dict[str, Any]:
+        try:
+            from ..scan import mail
+
+            return mail.capabilities()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def mail_pick_file(self) -> dict[str, Any]:
+        try:
+            from .folder_picker import pick_files
+
+            paths = pick_files("选择要扫描附件的标准 .eml 邮件", multiple=False)
+            return {"ok": True, "paths": [str(item) for item in paths]}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
+
+    def mail_scan(self, path: str) -> dict[str, Any]:
+        """在内存中解码 .eml 附件并交给扫描引擎；不执行/不落盘解包。"""
+        try:
+            from ..scan import mail
+
+            raw_path = str(path or "").strip()
+            if not raw_path:
+                return {"ok": False, "error": "请先选择 .eml 邮件文件", "verdict": "error",
+                        "attachments": []}
+            target = Path(raw_path).expanduser()
+            engine = self.engine
+            if engine is None:
+                engine = ScanEngine(load_config(), use_cnn=True, use_yara=True, use_enzyme=True)
+                self.engine = engine
+
+            def scanner(data: bytes, label: str) -> Any:
+                return engine.scan_bytes(data, label=label, detached=True)
+
+            return mail.scan_email_file(target, scanner)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "verdict": "error", "attachments": []}
+
     # ------------------------------------------------------------ 可移动盘
     def _on_removable_event(self, event: dict[str, Any]) -> None:
         self._emit({"type": "removable", "payload": event})
