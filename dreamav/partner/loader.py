@@ -226,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--pipe", default=p.PIPE_NAME)
     serve.add_argument("--backend", choices=("r0", "mock"), default="r0")
     serve.add_argument("--components", default=",".join(DRIVER_COMPONENTS),
-                       help="--load-driver 加载的驱动组件（默认 kernel,filter,wfp,arp）")
+                       help="--load-driver 加载的驱动组件（默认跟随 PARTNER_COMPONENTS：" + ",".join(DRIVER_COMPONENTS) + "）")
     serve.add_argument("--load-driver", action="store_true",
                        help="启动前显式安装并加载 DreamAV 驱动（默认全部组件，需要管理员权限与有效签名包）")
     serve.add_argument("--project-root", default=None)

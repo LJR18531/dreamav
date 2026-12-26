@@ -76,15 +76,16 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     peer = registry.get(PEER_A)
 
     catalog = service.handle_request(peer, "drivers.catalog", {})
-    assert catalog["catalog_version"] == 7
-    assert catalog["driver_order"] == ["kernel", "filter", "wfp", "arp", "guard", "wesp"]
-    assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "arp", "guard", "wesp"}
+    assert catalog["catalog_version"] == 8
+    assert catalog["driver_order"] == ["kernel", "filter", "wfp", "arp", "guard", "wesp", "api_guard"]
+    assert set(catalog["drivers"]) == {"kernel", "filter", "wfp", "arp", "guard", "wesp", "api_guard"}
     assert catalog["permissions"] == {
         "read": "driver.read", "write": "driver.write", "events": "events.read",
         "protection": "protection.read / protection.write",
         "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
         "wesp": "driver.read / driver.write",
         "arp": "driver.read / driver.write / events.read",
+        "api_guard": "driver.read / driver.write / events.read",
     }
     kernel_actions = catalog["drivers"]["kernel"]["actions"]
     for action in ("status", "version", "driver_status", "protection_status",
@@ -159,7 +160,7 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
 
     status = service.handle_request(peer, "drivers.status", {})
     assert status["all_available"] is True
-    assert status["available"] == ["kernel", "filter", "wfp", "arp", "guard", "wesp"]
+    assert status["available"] == ["kernel", "filter", "wfp", "arp", "guard", "wesp", "api_guard"]
     drivers = status["drivers"]
     assert drivers["kernel"]["available"] is True
     assert drivers["kernel"]["component"] == "dreamav-kernel"
@@ -173,17 +174,20 @@ def test_drivers_catalog_and_status_report_all_drivers(tmp_path):
     assert drivers["guard"]["owner"] is False
     assert drivers["wesp"]["available"] is True
     assert drivers["wesp"]["backend"] == "dreamav-wesp"
+    assert drivers["api_guard"]["available"] is True
+    assert drivers["api_guard"]["mode"] == "monitor"
 
     # Unavailable drivers are reported per driver instead of failing the request.
     service.drivers.filter_available = False
     service.drivers.wfp_available = False
     service.drivers.arp_available = False
     service.drivers.guard_available = False
+    service.drivers.api_guard_available = False
     backend.available = False
     degraded = service.handle_request(peer, "drivers.status", {})
     assert degraded["all_available"] is False
     assert degraded["available"] == ["wesp"]
-    for name in ("kernel", "filter", "wfp", "arp", "guard"):
+    for name in ("kernel", "filter", "wfp", "arp", "guard", "api_guard"):
         assert degraded["drivers"][name]["available"] is False
         assert degraded["drivers"][name]["error"]
     assert degraded["drivers"]["wesp"]["available"] is True
@@ -435,7 +439,7 @@ def test_wfp_rule_decoder_and_real_gateway_is_importable():
     # The real gateway must be importable/constructible and never throw from status().
     gateway = RealDriverGateway(MockBackend())
     status = gateway.status()
-    assert set(status["drivers"]) == {"kernel", "filter", "wfp", "arp", "guard", "wesp"}
+    assert set(status["drivers"]) == {"kernel", "filter", "wfp", "arp", "guard", "wesp", "api_guard"}
     assert status["drivers"]["kernel"]["available"] is True
     gateway.close()
 

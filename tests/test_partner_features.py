@@ -679,7 +679,10 @@ def test_capabilities_permissions_and_default_least_privilege(tmp_path):
     assert caps["features"]["builtin_plus_custom_rules"] is False
     assert caps["features"]["ppl_like_protection"] is True
     assert caps["features"]["all_drivers_callable"] is True
-    assert caps["features"]["drivers"] == ["kernel", "filter", "wfp", "arp", "guard"]
+    assert caps["features"]["drivers"] == ["kernel", "filter", "wfp", "arp", "guard", "api_guard"]
+    assert caps["features"]["kernel_api_guard"] is True
+    assert caps["features"]["kernel_api_guard_callbacks"] == [
+        "process_handle", "thread_handle", "registry", "process_create"]
     assert "ppl_like" in caps["conflict_policy"]
     assert "drivers" in caps["conflict_policy"]
     assert caps["conflict_policy"]["rule_id_namespace"].startswith("builtin.")

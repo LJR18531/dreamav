@@ -1,0 +1,57 @@
+; DreamAVApiGuard kernel API interception driver INF.
+; Test installation uses the architecture-decorated DefaultInstall section.
+; Production release requires a Microsoft-signed driver package.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=12/26/2026,1.0.0.0
+CatalogFile=DreamAVApiGuard.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 12
+DreamAVApiGuard_CopyFiles = 12
+DreamAVApiGuard_DeleteFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+DreamAVApiGuard.sys = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = DreamAVApiGuard_CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = DreamAVApiGuard,,DreamAVApiGuard_Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles = DreamAVApiGuard_DeleteFiles
+
+[DefaultUninstall.NTamd64.Services]
+DelService = DreamAVApiGuard,0x00000200
+
+[DreamAVApiGuard_DeleteFiles]
+DreamAVApiGuard.sys
+
+[DreamAVApiGuard_CopyFiles]
+DreamAVApiGuard.sys
+
+[DreamAVApiGuard_Service]
+DisplayName = %ServiceName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\DreamAVApiGuard.sys
+AddReg = DreamAVApiGuard_Service.AddReg
+
+[DreamAVApiGuard_Service.AddReg]
+HKR,"Parameters",DreamAVPackageId,0x00000000,"DreamAVApiGuard-1.0.0"
+
+[Strings]
+ProviderName="DreamAV Project"
+DiskName="DreamAV API Guard Kernel Driver"
+ServiceName="DreamAV API Guard"

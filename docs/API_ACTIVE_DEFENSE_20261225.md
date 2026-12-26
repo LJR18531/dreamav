@@ -195,10 +195,11 @@ manager.stop_watcher()
 
 - Rust：`cargo test --offline --manifest-path rust\dreamav-core\Cargo.toml` 22 passed（含 apiguard 单测）；`cargo clippy --offline --all-targets -- -D warnings` 通过；`cargo build --release --offline` 已重建 `target/release/dreamav_core.dll`。
 - Python：`tests/test_api_guard.py` 42 passed（Rust 默认后端与 `DREAMAV_API_GUARD_BACKEND=python` 均通过）；`tests/test_native_api_hook.py` 5 passed（需先执行 `native/api_hook/build-api-hook.ps1 -Configuration Release` 生成 `bin/api_hook/Release/DreamAVApiHook.dll` 与 `api_hook_probe.exe`；覆盖无加载器 fail-open、Win32 与 ntdll 直调同步阻断、本地 `NtSetValueKey` 阻断）；关联回归 `test_api_guard/test_partner_loader/test_partner_active_defense/test_partner_rulecraft/test_ipc_protocol/test_native_api_hook` 共 89 passed。
-- API 级主动防御当前由“原生用户态 API Hook DLL 同步阻断 + ETW-TI 事后遥测 + Rust/Python 行为链 + 合作加载器网关”组成；原生 Hook 最多覆盖 39 个 x64 调用点（23 个 Win32 API + 16 个 ntdll `Nt*` 原生 API），未包含内核态 API 拦截驱动；ARM64 及非 x64 平台未验证。
+- API 级主动防御现在由“原生用户态 API Hook DLL 同步阻断 + 内核态 DreamAVApiGuard 回调拦截（进程/线程句柄权限剥离、注册表写/删/建/重命名/安全/恢复拒绝、进程创建拒绝，最多 32 条合作方规则、零内置规则）+ ETW-TI 事后遥测 + Rust/Python 行为链 + 合作加载器网关”组成；原生 Hook 最多覆盖 39 个 x64 调用点（23 个 Win32 API + 16 个 ntdll `Nt*` 原生 API）；内核驱动只使用公开 `ObRegisterCallbacks`/`CmRegisterCallbackEx`/`PsSetCreateProcessNotifyRoutineEx`，不修改 SSDT/KiServiceTable/ntoskrnl。内核拦截驱动未在本轮测试主机真实加载验证（无管理员、testsigning 关闭），详见 `docs/ACTIVE_DEFENSE_DRIVER_STACK.md` 第 12 节；ARM64 及非 x64 平台未验证。
 - 原生 Hook 只支持已列出的 39 个 API；若目标进程中的函数 prologue 不符合当前内联 Hook 解码/重定位约束，该 Hook 安装会失败并计入 `hooks_failed`，不会崩溃或破坏原函数。`MiniDumpWriteDump` 仅在进程已加载 `dbghelp.dll` 时挂钩。
 - 原生 Hook 线程冻结器最多枚举 512 个线程；极端多线程宿主下未冻结的线程可能与补丁写入并发（窗口仅为 `memcpy` 级），若对强实时宿主要求更高确定性，应在宿主启动早期安装 Hook。
 - `ApiDefenseManager` 是独立模块，未自动接入 `guard/core.py` 的 UI/Web 事件流与主 Guard 规则引擎；宿主需显式实例化并接线。
 - `DreamAVApiHook.dll` 需要宿主进程注入/加载，且需要已配置并运行的 DreamAV 合作加载器（含合作方自有 `api_call` 规则）才能实现同步阻断；默认无加载器时 fail-open 放行。
 - ETW-TI 事件 ID 以 Windows 11 26100 清单为准，跨 Windows 版本可能变化；未知 ID 会被拒绝并计入 `invalid`，不会猜测。
+- 内核态 API 拦截驱动 `DreamAVApiGuard.sys` 已通过 WDK Release 构建（InfVerif/Inf2Cat 通过，未签名），ABI/归一化/Mock 网关/onboarding/源码契约由 `tests/test_kernel_api_guard.py` 覆盖；真实拦截语义（句柄访问位剥离、注册表拒绝、进程创建拒绝、锚点防改规则、驱动加载/卸载）仍需在开启 testsigning 的隔离 VM 中完成实机验证。规则上限 32 条、事件环 128 条，仅在命中规则或 block 模式下产生可观测效果，不会自动接管未配置规则的操作。
 - Rust 后端通过 ctypes JSON 桥接入，单线程极限吞吐目前低于纯 Python 回退实现；对 ETW-TI 事件率（约 0.1 ms/条）足够，若未来需要更高吞吐应增加批处理或直接 C ABI 结构体通道。

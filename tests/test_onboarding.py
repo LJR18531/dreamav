@@ -13,6 +13,7 @@ def _components(**ready: bool) -> dict:
     base = {name: {"installed": False, "ready": False, "error": ""}
             for name in onboarding.COMPONENTS}
     base["arp"] = {"installed": False, "ready": False, "error": ""}
+    base["api_guard"] = {"installed": False, "ready": False, "error": ""}
     for name, value in ready.items():
         base[name].update(ready=bool(value), installed=bool(value))
     missing = [name for name in onboarding.COMPONENTS if not base[name]["ready"]]
@@ -191,7 +192,7 @@ def test_partner_install_drivers_loads_arp_component(tmp_path, monkeypatch) -> N
         calls.append(list(command))
         return subprocess.CompletedProcess(command, 0, "installed ok", "")
 
-    assert onboarding.PARTNER_COMPONENTS == ("kernel", "wfp", "filter", "arp")
+    assert onboarding.PARTNER_COMPONENTS == ("kernel", "wfp", "filter", "arp", "api_guard")
     result = onboarding.install_drivers(["arp"], data_dir=tmp_path, runner=runner)
     assert result["ok"] is True
     assert len(calls) == 1 and "install-arp.ps1" in " ".join(calls[0])

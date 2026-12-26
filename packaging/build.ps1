@@ -10,6 +10,7 @@ param(
     [string]$OutputRoot = '',
     [string]$DriverOutputRoot = '',
     [string]$ArpDriverOutputRoot = '',
+    [string]$ApiGuardDriverOutputRoot = '',
     [switch]$IncludeDrivers,
     [switch]$IncludeValidationDrivers
 )
@@ -136,6 +137,22 @@ if ($IncludeDrivers) {
         Copy-Item $arpPackage (Join-Path $driverPayload 'DreamAVArpPackage') -Recurse -Force
     } else {
         Write-Warning '未找到 DreamAVArpPackage；发布包将不包含 ARP 过滤驱动（可用 -ArpDriverOutputRoot 指定其构建输出目录）'
+    }
+    if ($ApiGuardDriverOutputRoot) {
+        $apiGuardPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApiGuardDriverOutputRoot)
+    } else {
+        $apiGuardPath = $driverOutput
+    }
+    $apiGuardPackage = Join-Path $apiGuardPath 'bin\x64\Release\DreamAVApiGuardPackage'
+    if (Test-Path (Join-Path $apiGuardPackage 'DreamAVApiGuard.inf') -PathType Leaf) {
+        foreach ($required in @((Join-Path $apiGuardPackage 'DreamAVApiGuard.sys'),
+                                (Join-Path $apiGuardPackage 'DreamAVApiGuard.inf'),
+                                (Join-Path $apiGuardPackage 'dreamavapiguard.cat'))) {
+            if (-not (Test-Path $required -PathType Leaf)) { throw "缺少 DreamAVApiGuard 驱动产物：$required" }
+        }
+        Copy-Item $apiGuardPackage (Join-Path $driverPayload 'DreamAVApiGuardPackage') -Recurse -Force
+    } else {
+        Write-Warning '未找到 DreamAVApiGuardPackage；发布包将不包含内核 API 拦截驱动（可用 -ApiGuardDriverOutputRoot 指定其构建输出目录）'
     }
 }
 if ($IncludeValidationDrivers) {

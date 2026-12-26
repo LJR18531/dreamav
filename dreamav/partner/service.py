@@ -1187,11 +1187,14 @@ class LoaderService:
                                 "PPL/ELAM); partner declarations are reference-counted, "
                                 "builtin/loader declarations are immutable, system-critical "
                                 "or already-protected processes are refused, max 16 PIDs",
-                    "drivers": "loader is the sole caller of kernel/filter/wfp/arp/guard drivers; "
-                               "Filter writes use file_protect.*, WFP writes use network.*, "
+                    "drivers": "loader is the sole caller of kernel/filter/wfp/arp/guard/wesp/api_guard "
+                               "drivers; Filter writes use file_protect.*, WFP writes use network.*, "
                                "BootGuard/ARP guard events are drained by the background "
                                "poller and evaluated against partner rules; Guard policy "
-                               "is loader-connection-bound and resets on exit",
+                               "is loader-connection-bound and resets on exit; DreamAVApiGuard "
+                               "has zero built-in rules, uses documented kernel callbacks "
+                               "(ObRegisterCallbacks/CmRegisterCallbackEx/PsSetCreateProcessNotifyRoutineEx) "
+                               "and only enforces block actions while global mode is block",
                 },
                 "event_categories": sorted(MAX_EVENT_CATEGORIES),
                 "permissions": sorted(peer.permissions),
@@ -1207,7 +1210,7 @@ class LoaderService:
                     "network_control": True,
                     "ppl_like_protection": True,
                     "all_drivers_callable": True,
-                    "drivers": ["kernel", "filter", "wfp", "arp", "guard"],
+                    "drivers": ["kernel", "filter", "wfp", "arp", "guard", "api_guard"],
                     "boot_guard": True,
                     "arp_guard": True,
                     "guard_event_rules": True,
@@ -1216,6 +1219,10 @@ class LoaderService:
                     "api_guard_rules": True,
                     "api_guard_synchronous_block": True,
                     "api_guard_terminate": True,
+                    "kernel_api_guard": True,
+                    "kernel_api_guard_rules": True,
+                    "kernel_api_guard_callbacks": [
+                        "process_handle", "thread_handle", "registry", "process_create"],
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),

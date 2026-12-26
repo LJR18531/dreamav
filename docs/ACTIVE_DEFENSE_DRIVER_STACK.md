@@ -83,6 +83,7 @@
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
 | API 调用级主动防御（用户态） | `DreamAVApiHook.dll`（v1.1.0）内联 Hook 最多 39 个原生 API：23 个 Win32 API + 16 个 ntdll `Nt*`（内存/线程/进程/令牌/注册表/服务/节映射），覆盖 Win32 与直调 ntdll 两条路径 | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 10 类 API 滥用；两阶段批量冻结安装/卸载 + 加载器离线重连节流 |
+| API 拦截（内核态） | `DreamAVApiGuard.sys`（v1.0.0，无内置规则）：`ObRegisterCallbacks`（进程/线程句柄创建与复制访问剥离）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）、`PsSetCreateProcessNotifyRoutineEx`（进程创建） | 合作方经 `drivers.invoke(api_guard, ...)` 上传最多 32 条规则；`monitor` 仅记录，`block` 模式按规则剥离危险句柄权限/拒绝注册表写/拒绝进程创建；不修改 SSDT/KiServiceTable/ntoskrnl，不使用未公开内核技巧 |
 
 **降噪与误报控制**：
 - WFP 事件在 Guard 中按五元组/规则/方向做 15 秒窗口聚合，附带 `occurrences`，不重复刷审计；
@@ -103,7 +104,7 @@
 ## 5. 通信与对外集成
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
-- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=7` 开放全部驱动（含 DreamAVArp 与 BootGuard）运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
+- **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=8` 开放全部驱动（含 DreamAVArp、DreamAVApiGuard 与 BootGuard）运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
 - **原生 API Hook DLL（用户态补充层）**：`native/api_hook/DreamAVApiHook.dll`（v1.1.0，最多 39 个 Win32 + ntdll `Nt*` 钩子）不直接打开驱动设备，只通过加载器命名管道调用 `api_guard.evaluate`；由合作方自有 `api_call` 规则驱动同步阻断（可直接用 `NtWriteVirtualMemory/NtSetValueKey` 等原生 API 名匹配），不自带规则、不替代内核/微过滤/WFP 驱动。实现与接入细节见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节和 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 12 节。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
@@ -157,8 +158,8 @@
 ### 10.3 合作加载器零内置规则与许可边界
 
 - `dreamav/partner/` 不再内置 33 条事件规则或 `builtin_policy.json` 策略层；合作方必须自行用 `dreamav.rule.v1` 编写全部规则。`builtin.` 仍是保留命名空间，`rules.builtins` 仅兼容返回空集。
-- `drivers.catalog` v7：`kernel/filter/wfp/arp/guard/wesp` 六项（五个 DreamAV 自研驱动 + WESP 平台）；`build.ps1` 不再随发布包复制 `driver/` 源码，仅可选携带编译后的驱动包与 `driver/LICENSE`。
-- 详细接入见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`。
+- `drivers.catalog` v8：`kernel/filter/wfp/arp/guard/wesp/api_guard` 七项（六个 DreamAV 自研驱动 + WESP 平台）；`build.ps1` 不再随发布包复制 `driver/` 源码，仅可选携带编译后的驱动包与 `driver/LICENSE`。
+- 详细接入见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md` 与本文第 12 节。
 
 ## 11. 2026-12-25/26：API 级主动防御与 Rust 原生核心
 
@@ -167,4 +168,18 @@
 - 新增 `dreamav/guard/api_defense.py` 并由 `dreamav.guard` 导出 `ApiDefenseManager`：提供 `ingest_event` / `handle_api_call` / `configure` / `status` / `reset` 与 ETW-TI `ThreatIntelWatcher` 托管（旧系统或无 sidecar 时 fail-closed 返回 False）。当前为独立模块，未自动挂入主 Guard UI/Web 事件流；审计回调前先累加 `findings/events_emitted` 统计。
 - 合作加载器新增 `api_guard.status/set_policy/evaluate` 网关与 `api_call_guard` 规则模板；零内置规则，规则由合作方以 `dreamav.rule.v1`（`events=["api_call"]`）编写。`protect` 模式切需 `confirm=true`；同步事件可返回 `decision.block=true` 交由调用前钩子拒绝；异步遥测只告警/按规则终止调用方，不能回滚已完成调用。终止调用方前统一拒绝系统 PID、加载器自身/锚点 PID 与已声明受保护进程；同步 `block` 与其他合作方 `terminate` 同时命中时保留 `decision.block=true`。
 - 本轮额外修复：ISO-8601 创建时间纯整数 100ns 精度；只读 `protect` 被 `remote_injection` 误判 critical；冷却键补目标创建时间；窗口按 cutoff 过滤全部过期事件；路径通配 `/`→`\` 规范化与目标 glob；数字地址归一化 `0x...`；Python `configure` 全程持锁原子更新；Rust 与 Python 双后端回归 41 项测试均通过。
-- 验证边界：API 事件归一化 + 行为链判定 + 合作加载器同步/事后网关；本节阶段尚未附原生 API Hook DLL 或内核拦截驱动（后续已新增 `DreamAVApiHook.dll`，见第 3 节链路表与 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节）。ETW-TI 事件 ID 以 Windows 11 26100 清单为准。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`，测试 `tests/test_api_guard.py`。
+本节阶段最初仅覆盖 API 事件归一化 + 行为链判定 + 合作加载器同步/事后网关；随后新增 `DreamAVApiHook.dll`（用户态原生钩子，见第 3 节链路表与 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节）与 `DreamAVApiGuard.sys`（内核态回调拦截驱动，见第 12 节）。ETW-TI 事件 ID 以 Windows 11 26100 清单为准。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`，测试 `tests/test_api_guard.py`。
+
+## 12. 2026-12-26：DreamAVApiGuard 1.0.0 内核态 API 拦截驱动
+
+- **定位与边界**：独立 WDM 内核驱动 `DreamAVApiGuard.sys`（版本 `1.0.0`，ABI 1），设备 `\Device\DreamAVApiGuard` / `\DosDevices\DreamAVApiGuard`（SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)`：SYSTEM/Administrators 完全，Users 只读）。只使用微软公开支持的内核回调，不修改 SSDT/KiServiceTable/IDT/ntoskrnl 代码，不绕过 PatchGuard/HVCI；驱动**不内置任何规则**，规则全部由合作方经加载器写入。
+- **内核拦截面**：
+  - `ObRegisterCallbacks`（`PsProcessType`/`PsThreadType`，`HANDLE_CREATE|HANDLE_DUPLICATE`，altitude `385202.100`）：对应 `NtOpenProcess`/`NtOpenThread`/句柄复制路径，在句柄返回前按规则剥离危险访问位（进程默认 `0x00001FFB`，线程默认 `0x000007B3`，可按规则 `access_mask` 收窄），事件类型 `process_access`；跳过内核句柄与本进程自访问，`KernelHandle=true` 的请求直接放行不参与剥离。
+  - `CmRegisterCallbackEx`（altitude `385202`）：拦截 `RegNtPreSetValueKey`、`RegNtPreDeleteValueKey`、`RegNtPreDeleteKey`、`RegNtPreRenameKey`、`RegNtPreSetKeySecurity`、`RegNtPreRestoreKey`、`RegNtPreCreateKeyEx`（`NtSetValueKey` 等内核注册表写路径）；事件类型 `registry`。
+  - `PsSetCreateProcessNotifyRoutineEx`：拦截 `CreateProcess`/`NtCreateUserProcess`，按镜像路径与命令行通配符匹配规则，阻断时写 `CreateInfo->CreationStatus = STATUS_ACCESS_DENIED`；事件类型 `process_create`。
+- **规则模型**：最多 32 条固定规则表（全量快照原子替换），按数组顺序第一条匹配生效；每条规则含 `type`（`process_access|registry|process_create`）、`action`（`monitor|block`）、`caller`（镜像通配符，支持文件名、DOS 路径或 native NT 路径）、`target`（镜像或注册表键通配符；注册表支持 `HKLM/HKCU/HKCR/HKU/HKCC` 别名）、`value`（注册表值名通配符，空=任意值；进程创建命令行通配符，空=任意）、`operations`、`access_mask`。Python 客户端 `dreamav/r0/api_guard_client.py` 在发送 IOCTL 前把 DOS 路径与注册表别名转换为 kernel native 形式（`\Device\HarddiskVolumeN\...`、`\Registry\Machine\...`）；驱动内不做用户态路径解析，热路径仅在规则命中时构造事件。
+- **模式与自保护锚点**：全局模式 `monitor`（默认，所有规则只记录事件）或 `block`（`action=block` 的规则真正剥离/拒绝；`action=monitor` 仍只记录）；规则级 `block` 在全局 `monitor` 下记录 `WOULD_BLOCK` 标志。`SET_ANCHOR` 设置非 0 锚点 PID 后，`SET_MODE/SET_RULES/CLEAR_RULES/SET_ANCHOR` 只允许锚点 PID 调用（加载器执行 IOCTL，合作方应使用 `process_id="loader"` 将锚点设为加载器自身 PID；`process_id=0` 清除；锚点非 0 时普通权限调用返回 `STATUS_ACCESS_DENIED`）。`GET_VERSION/GET_STATUS/SET_MODE/SET_RULES/GET_RULES/CLEAR_RULES/GET_EVENTS/CLEAR_EVENTS/SET_ANCHOR` 对应 `0x880..0x888`，全部 `METHOD_BUFFERED`，ABI 结构体与静态断言见 `driver/DreamAVApiGuard/Protocol.h` / `Driver.c`，Python 客户端在导入时校核 10 个结构体尺寸与字段偏移。
+- **事件环与性能**：固定 128 条非分页池事件环（`KSPIN_LOCK` 保护），满则 `EventDropped++`；`GET_EVENTS` 每次最多返回 16 条并从环头部消费（合作加载器 `events` 自动分批至最多 128 条）；事件含 FILETIME 时间戳、类型/动作/操作/规则索引/调用方与目标 PID、原始/应用后访问位、NTSTATUS、flag（`would_block/thread_target/duplicate`）及 caller/target/extra 路径。规则计数为 0 时回调快速放行；仅在 PASSIVE_LEVEL 路径做 image path 查询（`SeLocateProcessImageName`，进程创建回退 `CreateInfo->ImageFileName`），回调中不持有自旋锁分配内存。
+- **合作加载器接入**：`drivers.catalog` 升级 `catalog_version=8`、`driver_order=[kernel,filter,wfp,arp,guard,wesp,api_guard]`；`drivers.invoke(driver=api_guard, action=status|version|set_mode|set_rules|get_rules|rules|clear_rules|events|clear_events|set_anchor)`，`clear_rules`/`clear_events` 需要 `confirm=true`；`events` 需 `events.read`，只读动作 `driver.read`，写动作 `driver.write`。驱动未加载时 `drivers.status.api_guard.available=false`，调用返回 `ERR_BACKEND_UNAVAILABLE`。Mock 网关与 `system.capabilities.features.kernel_api_guard*` 同步开放。
+- **安装与验证**：`driver/build-api-guard.ps1 -Configuration Release`（WDK 10.0.26100.0，MSBuild + `/INTEGRITYCHECK` + dumpbin + InfVerif + Inf2Cat + 可选签名）；`driver/install-api-guard.ps1 -Configuration Release -Start` 按 `DefaultInstall.NTamd64` INF 安装并校验服务类型/启动类型/`DreamAVApiGuard-1.0.0` 包标记/镜像哈希；`onboarding.PARTNER_COMPONENTS` 已含 `api_guard`，`load-driver` 默认组件包含它。本次实际构建通过并生成 `bin/x64/Release/DreamAVApiGuardPackage/`（`.sys` 未签名，当前测试主机非管理员且未开启 testsigning，**未在本机加载实测**；真实加载需在开启 testsigning/Secure Boot 关闭的隔离 VM 或正式签名包验证）。
+- **验证测试**：`tests/test_kernel_api_guard.py` 9 项（ABI 尺寸/偏移/IOCTL、路径与规则归一化、事件解码、Mock 网关全动作/权限/锚点/清空确认、真实网关不可用不抛错、首次安装流程与脚本调用、驱动源码仅使用公开回调静态检查）；与 `test_partner_drivers/test_partner_features/test_onboarding/test_partner_loader` 合计 77 passed（最终回归结果见提交记录）。

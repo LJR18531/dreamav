@@ -33,7 +33,7 @@ from typing import Any
 from ..ipc import protocol as p
 from .wesp_runtime import wesp_os_warning
 
-CATALOG_VERSION = 7
+CATALOG_VERSION = 8
 GUARD_MODES = {"allow": 0, "audit": 1, "block": 2}
 _GUARD_MODE_NAMES = {0: "allow", 1: "audit", 2: "block", 3: "managed"}
 _KERNEL_MAX_REGIONS = 8192
@@ -66,6 +66,9 @@ _BOOT_GUARD_MAX_ALLOW_PIDS = 8
 _KERNEL_MAX_BOOT_EVENTS = 128
 _ARP_MAX_BINDINGS = 16
 _ARP_MAX_EVENTS = 128
+_API_GUARD_MAX_RULES = 32
+_API_GUARD_MAX_EVENTS = 128
+_API_GUARD_EVENT_BATCH = 16
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
 _WFP_RULE_KEYS = frozenset({
     "direction", "protocol", "local_address", "remote_address", "local_port",
@@ -647,13 +650,77 @@ DRIVER_CATALOG["arp"] = {
             },
     },
 }
-DRIVER_NAMES = ("kernel", "filter", "wfp", "arp", "guard", "wesp")
+DRIVER_CATALOG["api_guard"] = {
+    "name": "DreamAVApiGuard",
+    "kind": "kernel-api-interception",
+    "device": r"\\.\DreamAVApiGuard",
+    "backend": "DreamAVApiGuard.sys（ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
+    "driver_version_min": "1.0.0",
+    "related_methods": ["drivers.invoke(driver=api_guard, ...)"],
+    "actions": {
+        "status": {
+            "permission": "driver.read", "params": {},
+            "description": "内核态 API 拦截驱动状态：模式、规则数/代数、回调位图、事件环与检查/阻断计数",
+        },
+        "version": {
+            "permission": "driver.read", "params": {},
+            "description": "ABI/驱动版本、规则与事件容量、已注册回调位图（GET_VERSION）",
+        },
+        "set_mode": {
+            "permission": "driver.write",
+            "params": {"mode": "必填 monitor|block；monitor 只记录不拦截，block 应用规则动作"},
+            "description": "设置全局拦截模式（规则动作仍按每条规则的 monitor/block 执行）",
+        },
+        "set_rules": {
+            "permission": "driver.write",
+            "params": {
+                "rules": "必填规则数组（最多 32 条），全量替换；无内置规则",
+                "rule.type": "process_access|registry|process_create",
+                "rule.action": "monitor|block（默认 block）",
+                "rule.caller": "可选调用方镜像通配符，默认 *（可写 DOS 路径/原生 NT 路径/文件名）",
+                "rule.target": "必填目标镜像通配符或注册表键通配符（HKLM/HKCU/... 自动转 native）",
+                "rule.value": "可选：registry 值名通配符（空=任意值）；process_create 命令行通配符（空=任意）",
+                "rule.operations": "可选：process_access=create|duplicate|all；registry=set_value|delete_value|create_key|delete_key|rename_key|set_security|restore|all",
+                "rule.access_mask": "可选：process_access 危险访问位掩码（0=默认集合，子集 0x1FFB）",
+            },
+            "description": "上传合作方规则快照（全量替换驱动内规则表）；路径在用户态归一化为 native NT 形式",
+        },
+        "get_rules": {
+            "permission": "driver.read", "params": {},
+            "description": "读取当前驱动规则快照与代数（native 路径原样返回）",
+        },
+        "clear_rules": {
+            "permission": "driver.write", "params": {"confirm": "必填 true"},
+            "description": "清空驱动内全部规则（需要 confirm=true）",
+        },
+        "events": {
+            "permission": "events.read",
+            "params": {"limit": f"可选 int 1..{_API_GUARD_MAX_EVENTS}，默认 {_API_GUARD_EVENT_BATCH}"},
+            "description": "读取并移除 API 拦截事件（进程/线程句柄访问剥离、注册表写、进程创建；每批最多 16 条，自动分批）",
+        },
+        "clear_events": {
+            "permission": "driver.write", "params": {"confirm": "必填 true"},
+            "description": "清空 API 拦截事件环（需要 confirm=true）",
+        },
+        "set_anchor": {
+            "permission": "driver.write",
+            "params": {"process_id": "int 0..4294967295，0=清除；或字符串 loader 表示当前加载器 PID（推荐）"},
+            "description": "设置修改自保护锚点：非 0 时只有锚点 PID 能改模式/规则/锚点（加载器执行 IOCTL，应设为加载器进程 PID）",
+        },
+        "rules": {
+            "permission": "driver.read", "params": {},
+            "description": "get_rules 的别名",
+        },
+    },
+}
+DRIVER_NAMES = ("kernel", "filter", "wfp", "arp", "guard", "wesp", "api_guard")
 DRIVER_CATALOG["permissions"] = {
     "read": "driver.read", "write": "driver.write", "events": "events.read",
     "protection": "protection.read / protection.write",
     "ppl": "ppl.read / ppl.write", "file_protect": "file_protect.write",
     "wesp": "driver.read / driver.write",
     "arp": "driver.read / driver.write / events.read",
+    "api_guard": "driver.read / driver.write / events.read",
 }
 
 
@@ -1172,6 +1239,36 @@ def _decode_wfp_rule(row: bytes) -> dict[str, Any]:
     }
 
 
+def _api_guard_rule_view(rule: dict[str, Any], index: int) -> dict[str, Any]:
+    """Build a get_rules-shaped view for a normalized rule (shared with Mock)."""
+    from ..r0 import api_guard_client as ag
+    type_code = int(rule["type"])
+    action_code = int(rule["action"])
+    operations = int(rule["operations"])
+    access_mask = int(rule["access_mask"])
+    if type_code == ag.RULE_PROCESS_ACCESS:
+        op_names = ag._flag_names(operations, ag.PROC_OP_NAMES)
+    elif type_code == ag.RULE_REGISTRY:
+        op_names = ag._flag_names(operations, ag.REG_OP_NAMES)
+    else:
+        op_names = []
+    return {
+        "index": index,
+        "type": ag.RULE_TYPE_NAMES.get(type_code, f"unknown:{type_code}"),
+        "type_code": type_code,
+        "action": ag.ACTION_NAMES.get(action_code, f"unknown:{action_code}"),
+        "action_code": action_code,
+        "operations": operations,
+        "operation_names": op_names,
+        "access_mask": access_mask,
+        "access_mask_hex": f"0x{access_mask:08X}",
+        "flags": 0,
+        "caller": str(rule["caller"]),
+        "target": str(rule["target"]),
+        "value": str(rule["value"]),
+    }
+
+
 def _arp_config_spec(params: dict[str, Any]) -> dict[str, Any]:
     """Validate/normalize an ARP full-snapshot config for real or mock backends."""
     from ..network import arp_client as ac
@@ -1363,6 +1460,8 @@ class DriverGateway:
                     result = self._guard_action(action_id, params)
                 elif driver_id == "wesp":
                     result = self._wesp_action(action_id, params)
+                elif driver_id == "api_guard":
+                    result = self._api_guard_action(action_id, params)
                 else:  # pragma: no cover - guarded by action_permission
                     raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown driver")
             finally:
@@ -1414,6 +1513,8 @@ class DriverGateway:
             return self._guard_status()
         if driver == "wesp":
             return self._wesp_status()
+        if driver == "api_guard":
+            return self._api_guard_status()
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown driver")
 
     def _backend_result(self, method: str, *args: Any, allow_not_ok: bool = False,
@@ -1759,6 +1860,91 @@ class DriverGateway:
             client.close()
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown arp action")
 
+    def _api_guard_status(self) -> dict[str, Any]:
+        try:
+            from ..r0 import api_guard_client
+            status = api_guard_client.probe()
+        except Exception as exc:  # noqa: BLE001
+            raise _err("api_guard", "status",
+                       f"DreamAVApiGuard query failed: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(status, dict) or not status.get("available"):
+            error = status.get("error") if isinstance(status, dict) else ""
+            raise _err("api_guard", "status",
+                       f"DreamAVApiGuard is not available: {error or 'driver not installed'}")
+        return {"backend": "dreamav-api-guard", **status}
+
+    def _api_guard_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "status":
+            return self._api_guard_status()
+        from ..r0 import api_guard_client as ag
+        if action in ("clear_rules", "clear_events"):
+            _require_confirm(params)
+        client = ag.ApiGuardClient()
+        try:
+            client.open(fallback_read_only=True)
+            if action == "version":
+                return {"backend": "dreamav-api-guard", **client.version()}
+            if action == "set_mode":
+                mode = params.get("mode")
+                if not isinstance(mode, str):
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                          "mode must be monitor or block")
+                return {"backend": "dreamav-api-guard", **client.set_mode(mode)}
+            if action == "set_rules":
+                if "rules" not in params or not isinstance(params.get("rules"), list):
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                          "rules must be a list (use [] to clear explicitly)")
+                try:
+                    normalized = ag.normalize_rules(params.get("rules"))
+                except ValueError as exc:
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
+                return {"backend": "dreamav-api-guard", **client.set_rules(normalized)}
+            if action in ("get_rules", "rules"):
+                return {"backend": "dreamav-api-guard", **client.get_rules()}
+            if action == "clear_rules":
+                return {"backend": "dreamav-api-guard", **client.clear_rules()}
+            if action == "events":
+                limit = _optional_int(params.get("limit", _API_GUARD_EVENT_BATCH),
+                                      "limit", 1, _API_GUARD_MAX_EVENTS)
+                events: list[dict[str, Any]] = []
+                dropped = 0
+                remaining = limit
+                while remaining > 0:
+                    batch_limit = min(remaining, ag.EVENT_BATCH)
+                    batch = client.get_events(batch_limit)
+                    rows = batch.get("events") or []
+                    dropped = int(batch.get("dropped", dropped))
+                    events.extend(rows)
+                    remaining -= len(rows)
+                    if len(rows) < batch_limit:
+                        break
+                return {"backend": "dreamav-api-guard", "events": events,
+                        "count": len(events), "dropped": dropped}
+            if action == "clear_events":
+                return {"backend": "dreamav-api-guard", **client.clear_events()}
+            if action == "set_anchor":
+                raw_pid = params.get("process_id", "loader")
+                if raw_pid == "loader":
+                    pid = os.getpid()
+                elif isinstance(raw_pid, bool) or not isinstance(raw_pid, int) \
+                        or not 0 <= raw_pid <= 0xFFFFFFFF:
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                          "process_id must be an integer in 0..4294967295 or 'loader'")
+                else:
+                    pid = raw_pid
+                return {"backend": "dreamav-api-guard", **client.set_anchor(pid)}
+        except p.ProtocolError:
+            raise
+        except ValueError as exc:
+            raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise _err("api_guard", action,
+                       f"DreamAVApiGuard call failed: {type(exc).__name__}: {exc}",
+                       retryable=True) from exc
+        finally:
+            client.close()
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown api_guard action")
+
     def _guard_status(self) -> dict[str, Any]:
         raise _err("guard", "status", "DreamAVGuard gateway is not configured")
 
@@ -1849,6 +2035,125 @@ class MockDriverGateway(DriverGateway):
             "observed": 0, "blocked": 0, "dropped_events": 0,
         }
         self.mock_arp_events: list[dict[str, Any]] = []
+        self.api_guard_available = True
+        self.mock_api_guard_mode = "monitor"
+        self.mock_api_guard_rules: list[dict[str, Any]] = []
+        self.mock_api_guard_generation = 0
+        self.mock_api_guard_events: list[dict[str, Any]] = []
+        self.mock_api_guard_anchor_pid = 0
+
+    def _api_guard_status(self) -> dict[str, Any]:
+        if not self.api_guard_available:
+            raise _err("api_guard", "status", "mock DreamAVApiGuard is not available")
+        from ..r0 import api_guard_client as ag
+        rules = self.mock_api_guard_rules
+        process_count = sum(1 for row in rules if row["type"] == ag.RULE_PROCESS_ACCESS)
+        registry_count = sum(1 for row in rules if row["type"] == ag.RULE_REGISTRY)
+        create_count = sum(1 for row in rules if row["type"] == ag.RULE_PROCESS_CREATE)
+        callback_mask = 0xF
+        return {
+            "available": True, "backend": "dreamav-api-guard", "mock": True,
+            "abi_version": ag.ABI_VERSION, "driver_version": ag.DRIVER_VERSION_TEXT,
+            "driver_version_code": ag.DRIVER_VERSION, "enabled": True,
+            "mode": self.mock_api_guard_mode,
+            "mode_code": ag.MODE_VALUES[self.mock_api_guard_mode],
+            "rule_count": len(rules), "rule_generation": self.mock_api_guard_generation,
+            "process_rule_count": process_count, "registry_rule_count": registry_count,
+            "process_create_rule_count": create_count,
+            "event_count": len(self.mock_api_guard_events),
+            "event_capacity": ag.MAX_EVENTS, "event_dropped": 0,
+            "process_access_checks": 0, "process_access_blocked": 0,
+            "registry_checks": 0, "registry_blocked": 0,
+            "process_create_checks": 0, "process_create_blocked": 0,
+            "callback_mask": callback_mask,
+            "callback_names": ag._flag_names(callback_mask, ag.CB_NAMES),
+            "anchor_pid": self.mock_api_guard_anchor_pid,
+            "last_error": 0, "last_error_hex": "0x00000000",
+            "read_only": False,
+        }
+
+    def _api_guard_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "status":
+            return self._api_guard_status()
+        if not self.api_guard_available:
+            raise _err("api_guard", action, "mock DreamAVApiGuard is not available")
+        from ..r0 import api_guard_client as ag
+        if action in ("clear_rules", "clear_events"):
+            _require_confirm(params)
+        if action == "version":
+            return {
+                "ok": True, "backend": "dreamav-api-guard", "mock": True,
+                "abi_version": ag.ABI_VERSION,
+                "driver_version": ag.DRIVER_VERSION_TEXT,
+                "driver_version_code": ag.DRIVER_VERSION,
+                "max_rules": ag.MAX_RULES, "max_events": ag.MAX_EVENTS,
+                "event_batch": ag.EVENT_BATCH, "callback_mask": 0xF,
+                "callback_names": ag._flag_names(0xF, ag.CB_NAMES),
+            }
+        if action == "set_mode":
+            mode = params.get("mode")
+            if isinstance(mode, bool) or not isinstance(mode, (str, int)):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, "mode must be monitor or block")
+            if isinstance(mode, str):
+                key = mode.strip().lower()
+                if key not in ag.MODE_VALUES:
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS, "mode must be monitor or block")
+                self.mock_api_guard_mode = key
+            else:
+                if mode not in ag.MODE_NAMES:
+                    raise p.ProtocolError(p.ERR_INVALID_PARAMS, "mode must be monitor or block")
+                self.mock_api_guard_mode = ag.MODE_NAMES[mode]
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    **self._api_guard_status()}
+        if action == "set_rules":
+            raw_rules = params.get("rules")
+            if not isinstance(raw_rules, list):
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "rules must be a list (use [] to clear explicitly)")
+            try:
+                normalized = ag.normalize_rules(raw_rules)
+            except ValueError as exc:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
+            self.mock_api_guard_rules = copy.deepcopy(normalized)
+            self.mock_api_guard_generation += 1
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    **self._api_guard_status()}
+        if action in ("get_rules", "rules"):
+            views = [_api_guard_rule_view(row, index)
+                     for index, row in enumerate(self.mock_api_guard_rules)]
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    "count": len(views), "generation": self.mock_api_guard_generation,
+                    "rules": views}
+        if action == "clear_rules":
+            self.mock_api_guard_rules = []
+            self.mock_api_guard_generation += 1
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    **self._api_guard_status()}
+        if action == "events":
+            limit = _optional_int(params.get("limit", _API_GUARD_EVENT_BATCH),
+                                  "limit", 1, _API_GUARD_MAX_EVENTS)
+            rows = self.mock_api_guard_events[:limit]
+            del self.mock_api_guard_events[:len(rows)]
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    "events": rows, "count": len(rows), "dropped": 0}
+        if action == "clear_events":
+            self.mock_api_guard_events.clear()
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    **self._api_guard_status()}
+        if action == "set_anchor":
+            raw_pid = params.get("process_id", "loader")
+            if raw_pid == "loader":
+                pid = os.getpid()
+            elif isinstance(raw_pid, bool) or not isinstance(raw_pid, int) \
+                    or not 0 <= raw_pid <= 0xFFFFFFFF:
+                raise p.ProtocolError(p.ERR_INVALID_PARAMS,
+                                      "process_id must be an integer in 0..4294967295 or 'loader'")
+            else:
+                pid = raw_pid
+            self.mock_api_guard_anchor_pid = pid
+            return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
+                    **self._api_guard_status()}
+        raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown api_guard action")
 
     def _arp_status(self) -> dict[str, Any]:
         if not self.arp_available:

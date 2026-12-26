@@ -2,7 +2,7 @@
 
 本模块只做三件事，全部结果都按实际探测如实返回：
 
-1. ``probe_setup``：只读探测 DreamAVKernel / DreamAVWfp / DreamAVFilter 是否就绪；
+1. ``probe_setup``：只读探测 DreamAVKernel / DreamAVWfp / DreamAVFilter / DreamAVArp / DreamAVApiGuard 是否就绪；
 2. ``install_drivers``：在已提权进程中调用 driver/ 下的安装脚本（UAC 由调用方请求）；
 3. ``enable_runtime_protection``：对 DreamAVKernel 启用 self-only PPL-like 自保护
    与关键进程句柄保护，供独立诊断/首次指引使用。
@@ -30,13 +30,15 @@ from .config import DATA_DIR, PROJECT_ROOT
 from .elevation import is_admin
 
 COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter")
-# Partner loader owns the full active-defense stack, including the NDIS ARP guard.
-PARTNER_COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter", "arp")
+# Partner loader owns the full active-defense stack, including the NDIS ARP guard
+# and the kernel API interception driver (DreamAVApiGuard).
+PARTNER_COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter", "arp", "api_guard")
 COMPONENT_LABELS = {
     "kernel": "DreamAVKernel 内核控制驱动（注册表/进程阻止、BYOVD 哈希、self-PPL、句柄保护）",
     "wfp": "DreamAVWfp 网络过滤驱动（WFP ALE callout）",
     "filter": "DreamAVFilter 文件微过滤器（执行门控/文件事件）",
     "arp": "DreamAVArp NDIS 轻量筛选器（ARP 欺骗检测与阻断）",
+    "api_guard": "DreamAVApiGuard 内核态 API 拦截驱动（进程/线程句柄、注册表写、进程创建）",
 }
 MARKER_RELATIVE = Path("guard") / "onboarding.json"
 INSTALL_SCRIPTS = {
@@ -44,6 +46,7 @@ INSTALL_SCRIPTS = {
     "wfp": ("install-wfp.ps1", ["-Configuration", "Release"]),
     "filter": ("install-filter-test.ps1", ["-Configuration", "Release", "-Load"]),
     "arp": ("install-arp.ps1", ["-Configuration", "Release"]),
+    "api_guard": ("install-api-guard.ps1", ["-Configuration", "Release", "-Start"]),
 }
 
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
@@ -172,6 +175,24 @@ def probe_setup(project_root: Path | str | None = None) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         components["arp"] = {"installed": False, "ready": False, "available": False,
                              "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        from .r0 import api_guard_client
+
+        guard = api_guard_client.probe()
+        components["api_guard"] = {
+            "installed": bool(guard.get("available")),
+            "ready": bool(guard.get("available")),
+            "available": bool(guard.get("available")),
+            "driver_version": guard.get("driver_version"),
+            "abi_version": guard.get("abi_version"),
+            "mode": guard.get("mode"),
+            "rule_count": guard.get("rule_count"),
+            "callback_names": list(guard.get("callback_names") or []),
+            "error": str(guard.get("error") or ""),
+        }
+    except Exception as exc:  # noqa: BLE001
+        components["api_guard"] = {"installed": False, "ready": False, "available": False,
+                                   "error": f"{type(exc).__name__}: {exc}"}
     missing = [name for name in COMPONENTS if not components[name].get("ready")]
     result["missing"] = missing
     result["ready"] = not missing

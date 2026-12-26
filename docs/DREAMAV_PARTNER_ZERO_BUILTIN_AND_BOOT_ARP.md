@@ -3,6 +3,13 @@
 > 本文档是 `DREAMAV_INTERNAL_PROTOCOL.md` 与 `DREAMAV_PARTNER_LOADER.md` 的**现行补充**；
 > 与旧文档冲突处（尤其是旧版 33 条 `builtin.*` 规则、`builtin_policy.json`、
 > `catalog_version=6`、五驱动列表）以本文档和 `drivers.catalog` 的实时返回为准。
+>
+> **2026-12-26 更新**：`drivers.catalog` 已升级 `catalog_version=8`，
+> `driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`；
+> 在本文档基础上新增 DreamAVApiGuard 1.0.0 内核态 API 拦截驱动，`drivers.invoke(api_guard, ...)`
+> 全动作与启动/退出约定见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 13 节与
+> `docs/DREAMAV_PARTNER_LOADER.md` 第 11 节；`load-driver` 默认组件更新为
+> `kernel,filter,wfp,arp,api_guard`。本文档其余内容继续适用于零内置规则、BootGuard 与 DreamAVArp。
 
 ## 1. 变更摘要
 
@@ -20,8 +27,8 @@
 4. **DreamAVKernel 0.16.0 新增 BootGuard**：MBR/GPT/启动扇区写保护。
 5. **新增 DreamAVArp 1.0.0**：NDIS 6.30 轻量过滤驱动（LWF），检测并可阻断 ARP
    欺骗/网关冒充/静态 IP-MAC 冲突；与 DreamAVWfp 的 WFP ALE 层互补且独立。
-6. **驱动目录升级为 `catalog_version=7`**：
-   `driver_order=["kernel","filter","wfp","arp","guard","wesp"]`。
+6. **驱动目录升级为 `catalog_version=8`**（2026-12-26 续增 `api_guard`）：
+   `driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`。
 7. **许可证边界**：`driver/` 为闭源专有（`driver/LICENSE`，发布包不携带驱动源码）；
    `dreamav/partner/` 为 MIT 开源（`dreamav/partner/LICENSE`）。
 8. **驱动事件接入规则引擎**：`drivers.invoke(kernel,"boot_guard_events",...)` 与
@@ -43,7 +50,7 @@
    用 `rules.create` 写入**，加载器启动时只加载已有合作方规则，不加载任何内置规则。
 2. 加载器打开/绑定所需驱动与端口；若启用自保护，则登记加载器的
    `owner="loader"` 保护声明（`--self-protect-ppl` 时附带 PPL）。可选 `--load-driver`
-   默认安装并加载 `kernel,filter,wfp,arp` 全部组件（ARP 走 `driver/install-arp.ps1`）。
+   默认安装并加载 `kernel,filter,wfp,arp,api_guard` 全部组件（ARP 走 `driver/install-arp.ps1`，API 内核拦截驱动走 `driver/install-api-guard.ps1`）。
 3. `protection.restore()` 校验并恢复合作方声明；`file_protect.reapply()` 与
    `network.reapply()` 只合并**合作方层**。
 4. BootGuard 与 DreamAVArp 默认 `OFF`，**加载器启动时不会自动启用**；由合作方
@@ -215,7 +222,7 @@ sender_mac, sender_ip, target_mac, target_ip`。
 ```text
 你正在接入 DreamAV 合作加载器（内部协议 v1.1，Partner Loader 零内置规则）。
 1. 通过命名管道完成 session.hello/authenticate/ready 握手；不要直接打开 \\.\DreamAV* 设备或 WESP 句柄。
-2. 先调用 system.capabilities 与 drivers.catalog（catalog_version=7，driver_order=[kernel,filter,wfp,arp,guard,wesp]），以实时返回为准，不要硬编码动作。
+2. 先调用 system.capabilities 与 drivers.catalog（catalog_version=8，driver_order=[kernel,filter,wfp,arp,guard,wesp,api_guard]），以实时返回为准，不要硬编码动作。
 3. 所有事件规则由本合作方用 dreamav.rule.v1 自行创建：rules.validate -> rules.simulate -> rules.create/update/delete/set_enabled。
 4. 加载器没有内置规则；rules.builtins 仅返回 count=0 且 deprecated，不得使用 builtin. 前缀创建规则，rules.evaluate 的 include_builtin 不产生任何规则。
 5. 事件字段可用 subject.parent_image、object.thread_id 等；BootGuard/DreamAVArp 事件字段见下条；拦截/终止需 rules.write + response.request，否则降级为 alert。

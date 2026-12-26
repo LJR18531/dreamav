@@ -1,0 +1,194 @@
+/*
+ * DreamAVApiGuard 内核态 API 拦截驱动 ABI。
+ *
+ * 本驱动只使用微软公开支持的内核回调进行 API 级拦截：
+ *   - ObRegisterCallbacks：进程/线程句柄创建与复制（NtOpenProcess / NtOpenThread
+ *     等价路径，可在句柄返回给调用方前按规则剥离危险访问权限）；
+ *   - CmRegisterCallbackEx：注册表写入/删除/创建/重命名/安全描述符/恢复（内核
+ *     NtSetValueKey / NtDeleteValueKey / NtCreateKey 等路径）；
+ *   - PsSetCreateProcessNotifyRoutineEx：进程创建（CreateProcess / NtCreateUserProcess）。
+ *
+ * 不修改 SSDT、KiServiceTable、ntoskrnl 代码或内核只读页，不绕过
+ * PatchGuard/HVCI。规则由合作方经合作加载器写入；驱动不内置任何规则。
+ *
+ * 固定 wire layout 必须与 dreamav/r0/api_guard_client.py 保持一致。
+ */
+#pragma once
+
+#define DREAMAV_APIG_DEVICE_NAME L"\\Device\\DreamAVApiGuard"
+#define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
+#define DREAMAV_APIG_ABI_VERSION 1u
+/* 0x00MMmmpp：1.0.0 */
+#define DREAMAV_APIG_DRIVER_VERSION 0x00010000u
+#define DREAMAV_APIG_MAX_RULES 32u
+#define DREAMAV_APIG_MAX_EVENTS 128u
+#define DREAMAV_APIG_EVENT_BATCH 16u
+#define DREAMAV_APIG_MAX_PATTERN 260u
+#define DREAMAV_APIG_MAX_VALUE 128u
+
+/* 规则类型 */
+#define DREAMAV_APIG_RULE_PROCESS_ACCESS 1u
+#define DREAMAV_APIG_RULE_REGISTRY 2u
+#define DREAMAV_APIG_RULE_PROCESS_CREATE 3u
+
+/* 规则动作 */
+#define DREAMAV_APIG_ACTION_MONITOR 1u
+#define DREAMAV_APIG_ACTION_BLOCK 2u
+
+/* 全局模式 */
+#define DREAMAV_APIG_MODE_MONITOR 0u
+#define DREAMAV_APIG_MODE_BLOCK 1u
+
+/* process_access operations */
+#define DREAMAV_APIG_PROC_OP_CREATE 0x1u
+#define DREAMAV_APIG_PROC_OP_DUPLICATE 0x2u
+#define DREAMAV_APIG_PROC_OP_ALL 0x3u
+
+/* registry operations */
+#define DREAMAV_APIG_REG_OP_SET_VALUE 0x1u
+#define DREAMAV_APIG_REG_OP_DELETE_VALUE 0x2u
+#define DREAMAV_APIG_REG_OP_CREATE_KEY 0x4u
+#define DREAMAV_APIG_REG_OP_DELETE_KEY 0x8u
+#define DREAMAV_APIG_REG_OP_RENAME_KEY 0x10u
+#define DREAMAV_APIG_REG_OP_SET_SECURITY 0x20u
+#define DREAMAV_APIG_REG_OP_RESTORE 0x40u
+#define DREAMAV_APIG_REG_OP_ALL 0x7Fu
+
+/* process_access 默认剥离的访问位（与 DreamAVKernel 的 Ob 允许集合一致） */
+#define DREAMAV_APIG_PROC_STRIP_MASK 0x00001FFBu
+#define DREAMAV_APIG_THREAD_STRIP_MASK 0x000007B3u
+
+/* 事件标志 */
+#define DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK 0x1u
+#define DREAMAV_APIG_EVENT_FLAG_THREAD_TARGET 0x2u
+#define DREAMAV_APIG_EVENT_FLAG_DUPLICATE 0x4u
+
+/* 回调注册位图（DREAMAV_APIG_VERSION.CallbackMask / STATUS.CallbackMask） */
+#define DREAMAV_APIG_CB_PROCESS_HANDLE 0x1u
+#define DREAMAV_APIG_CB_THREAD_HANDLE 0x2u
+#define DREAMAV_APIG_CB_REGISTRY 0x4u
+#define DREAMAV_APIG_CB_PROCESS_CREATE 0x8u
+
+#define DREAMAV_APIG_CTL_BASE 0x880u
+#define DREAMAV_APIG_IOCTL_GET_VERSION \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 0, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_APIG_IOCTL_GET_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 1, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_APIG_IOCTL_SET_MODE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 2, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_APIG_IOCTL_SET_RULES \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 3, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_APIG_IOCTL_GET_RULES \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 4, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_APIG_IOCTL_CLEAR_RULES \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 5, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_APIG_IOCTL_GET_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 6, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_APIG_IOCTL_CLEAR_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 7, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_APIG_IOCTL_SET_ANCHOR \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, DREAMAV_APIG_CTL_BASE + 8, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+
+typedef struct _DREAMAV_APIG_VERSION {
+    ULONG AbiVersion;
+    ULONG DriverVersion;
+    ULONG MaxRules;
+    ULONG MaxEvents;
+    ULONG EventBatch;
+    ULONG CallbackMask;
+    ULONG Reserved0;
+    ULONG Reserved1;
+} DREAMAV_APIG_VERSION, *PDREAMAV_APIG_VERSION;
+
+typedef struct _DREAMAV_APIG_STATUS {
+    ULONG AbiVersion;
+    ULONG DriverVersion;
+    ULONG Enabled;
+    ULONG Mode;
+    ULONG RuleCount;
+    ULONG RuleGeneration;
+    ULONG ProcessRuleCount;
+    ULONG RegistryRuleCount;
+    ULONG ProcessCreateRuleCount;
+    ULONG EventCount;
+    ULONG EventCapacity;
+    ULONG EventDropped;
+    ULONG ProcessAccessChecks;
+    ULONG ProcessAccessBlocked;
+    ULONG RegistryChecks;
+    ULONG RegistryBlocked;
+    ULONG ProcessCreateChecks;
+    ULONG ProcessCreateBlocked;
+    ULONG CallbackMask;
+    ULONG AnchorPid;
+    ULONG LastError;
+    ULONG Reserved;
+} DREAMAV_APIG_STATUS, *PDREAMAV_APIG_STATUS;
+
+typedef struct _DREAMAV_APIG_RULE {
+    ULONG Type;
+    ULONG Action;
+    ULONG Operations;
+    ULONG AccessMask;
+    ULONG Flags;
+    ULONG Reserved;
+    WCHAR Caller[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR Target[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR Value[DREAMAV_APIG_MAX_VALUE];
+} DREAMAV_APIG_RULE, *PDREAMAV_APIG_RULE;
+
+typedef struct _DREAMAV_APIG_SET_RULES_INPUT {
+    ULONG Count;
+    ULONG Flags;
+    DREAMAV_APIG_RULE Rules[DREAMAV_APIG_MAX_RULES];
+} DREAMAV_APIG_SET_RULES_INPUT, *PDREAMAV_APIG_SET_RULES_INPUT;
+
+typedef struct _DREAMAV_APIG_GET_RULES_OUTPUT {
+    ULONG Count;
+    ULONG Generation;
+    DREAMAV_APIG_RULE Rules[DREAMAV_APIG_MAX_RULES];
+} DREAMAV_APIG_GET_RULES_OUTPUT, *PDREAMAV_APIG_GET_RULES_OUTPUT;
+
+typedef struct _DREAMAV_APIG_MODE_INPUT {
+    ULONG Mode;
+    ULONG Flags;
+} DREAMAV_APIG_MODE_INPUT, *PDREAMAV_APIG_MODE_INPUT;
+
+typedef struct _DREAMAV_APIG_ANCHOR_INPUT {
+    ULONG ProcessId;
+    ULONG Flags;
+} DREAMAV_APIG_ANCHOR_INPUT, *PDREAMAV_APIG_ANCHOR_INPUT;
+
+typedef struct _DREAMAV_APIG_EVENT {
+    LARGE_INTEGER Timestamp;
+    ULONG Type;
+    ULONG Action;
+    ULONG Operation;
+    ULONG RuleIndex;
+    ULONG CallerPid;
+    ULONG TargetPid;
+    ULONG OriginalAccess;
+    ULONG AppliedAccess;
+    ULONG ResultStatus;
+    ULONG Flags;
+    WCHAR Caller[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR Target[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR Extra[DREAMAV_APIG_MAX_PATTERN];
+} DREAMAV_APIG_EVENT, *PDREAMAV_APIG_EVENT;
+
+typedef struct _DREAMAV_APIG_EVENTS_INPUT {
+    ULONG Limit;
+    ULONG Flags;
+} DREAMAV_APIG_EVENTS_INPUT, *PDREAMAV_APIG_EVENTS_INPUT;
+
+typedef struct _DREAMAV_APIG_EVENTS_OUTPUT {
+    ULONG Count;
+    ULONG Dropped;
+    DREAMAV_APIG_EVENT Events[DREAMAV_APIG_EVENT_BATCH];
+} DREAMAV_APIG_EVENTS_OUTPUT, *PDREAMAV_APIG_EVENTS_OUTPUT;

@@ -1,0 +1,990 @@
+/*
+ * DreamAVApiGuard: kernel-mode API interception driver control plane.
+ *
+ * The driver exposes a small control device for the partner loader:
+ *   - rule snapshot upload (max 32 rules, partner-authored, no built-ins);
+ *   - monitor/block mode and anchor PID self-protection;
+ *   - bounded event ring for matched API primitive interceptions.
+ *
+ * Interception itself lives in Intercept.c and uses only documented Windows
+ * kernel callbacks (ObRegisterCallbacks / CmRegisterCallbackEx /
+ * PsSetCreateProcessNotifyRoutineEx). No SSDT or ntoskrnl code patching.
+ */
+#include "Driver.h"
+
+#pragma warning(disable: 4996) /* ExAllocatePoolWithTag for older Win10 support */
+
+DECLARE_CONST_UNICODE_STRING(ApigDeviceSddl,
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)");
+
+C_ASSERT(sizeof(DREAMAV_APIG_VERSION) == 32);
+C_ASSERT(sizeof(DREAMAV_APIG_STATUS) == 88);
+C_ASSERT(sizeof(DREAMAV_APIG_RULE) == 1320);
+C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 42248);
+C_ASSERT(sizeof(DREAMAV_APIG_GET_RULES_OUTPUT) == 42248);
+C_ASSERT(sizeof(DREAMAV_APIG_MODE_INPUT) == 8);
+C_ASSERT(sizeof(DREAMAV_APIG_ANCHOR_INPUT) == 8);
+C_ASSERT(sizeof(DREAMAV_APIG_EVENT) == 1608);
+C_ASSERT(sizeof(DREAMAV_APIG_EVENTS_INPUT) == 8);
+C_ASSERT(sizeof(DREAMAV_APIG_EVENTS_OUTPUT) == 25736);
+C_ASSERT(FIELD_OFFSET(DREAMAV_APIG_EVENT, Caller) == 48);
+C_ASSERT(FIELD_OFFSET(DREAMAV_APIG_EVENT, Target) == 568);
+C_ASSERT(FIELD_OFFSET(DREAMAV_APIG_EVENT, Extra) == 1088);
+
+PDEVICE_OBJECT g_ApiGuardDevice = NULL;
+EX_PUSH_LOCK g_ApigRuleLock;
+DREAMAV_APIG_RULE g_ApigRules[DREAMAV_APIG_MAX_RULES];
+volatile LONG g_ApigRuleCount = 0;
+volatile LONG g_ApigProcessRuleCount = 0;
+volatile LONG g_ApigRegistryRuleCount = 0;
+volatile LONG g_ApigProcessCreateRuleCount = 0;
+volatile LONG g_ApigRuleGeneration = 0;
+volatile LONG g_ApigMode = DREAMAV_APIG_MODE_MONITOR;
+volatile LONG g_ApigAnchorPid = 0;
+volatile LONG g_ApigProcessAccessChecks = 0;
+volatile LONG g_ApigProcessAccessBlocked = 0;
+volatile LONG g_ApigRegistryChecks = 0;
+volatile LONG g_ApigRegistryBlocked = 0;
+volatile LONG g_ApigProcessCreateChecks = 0;
+volatile LONG g_ApigProcessCreateBlocked = 0;
+volatile LONG g_ApigCallbackMask = 0;
+volatile LONG g_ApigLastError = 0;
+
+static KSPIN_LOCK g_ApigEventLock;
+static PDREAMAV_APIG_EVENT g_ApigEvents = NULL;
+static ULONG g_ApigEventHead = 0;
+static ULONG g_ApigEventTail = 0;
+static volatile LONG g_ApigEventCount = 0;
+static volatile LONG g_ApigEventDropped = 0;
+static UNICODE_STRING g_ApigDeviceName;
+static UNICODE_STRING g_ApigSymbolicLinkName;
+static const GUID g_ApigDeviceClassGuid =
+    {0x6d2f0ea1, 0x7b3c, 0x4f52, {0x9f, 0x2a, 0x51, 0x6c, 0x3d, 0x72, 0x84, 0x25}};
+
+ULONG ApigRead32(_In_ volatile LONG *Value)
+{
+    return (ULONG)InterlockedCompareExchange(Value, 0, 0);
+}
+
+ULONG ApigWideLength(_In_opt_ PCWSTR Text, _In_ ULONG MaxChars)
+{
+    ULONG index = 0;
+    if (Text == NULL) {
+        return 0;
+    }
+    while (index < MaxChars && Text[index] != L'\0') {
+        index++;
+    }
+    return index;
+}
+
+VOID ApigCopyChars(_Out_writes_(Cch) PWCHAR Destination, _In_ ULONG Cch,
+                   _In_opt_ PCWSTR Source, _In_ ULONG SourceChars)
+{
+    ULONG count;
+    if (Destination == NULL || Cch == 0) {
+        return;
+    }
+    if (Source == NULL) {
+        SourceChars = 0;
+    }
+    count = SourceChars;
+    if (count >= Cch) {
+        count = Cch - 1;
+    }
+    if (count != 0) {
+        RtlCopyMemory(Destination, Source, count * sizeof(WCHAR));
+    }
+    Destination[count] = L'\0';
+}
+
+VOID ApigCopyUnicode(_Out_writes_(Cch) PWCHAR Destination, _In_ ULONG Cch,
+                     _In_opt_ PCUNICODE_STRING Source)
+{
+    ULONG chars = 0;
+    if (Source != NULL && Source->Buffer != NULL) {
+        chars = Source->Length / sizeof(WCHAR);
+    }
+    ApigCopyChars(Destination, Cch, Source != NULL ? Source->Buffer : NULL, chars);
+}
+
+static BOOLEAN ApigTerminated(_In_ const WCHAR *Text, _In_ ULONG MaxChars)
+{
+    return ApigWideLength(Text, MaxChars) < MaxChars;
+}
+
+static WCHAR ApigUpcase(_In_ WCHAR Ch)
+{
+    return (WCHAR)RtlUpcaseUnicodeChar(Ch);
+}
+
+static BOOLEAN ApigCharEqual(_In_ WCHAR Left, _In_ WCHAR Right)
+{
+    return ApigUpcase(Left) == ApigUpcase(Right);
+}
+
+BOOLEAN ApigWildcardMatch(_In_ PCWSTR Pattern, _In_ ULONG PatternChars,
+                          _In_ PCWSTR Text, _In_ ULONG TextChars)
+{
+    ULONG pi = 0;
+    ULONG ti = 0;
+    ULONG star = 0xFFFFFFFFu;
+    ULONG mark = 0;
+    if (Pattern == NULL || PatternChars == 0) {
+        return TRUE;
+    }
+    if (Text == NULL) {
+        TextChars = 0;
+    }
+    while (ti < TextChars) {
+        if (pi < PatternChars && Pattern[pi] == L'*') {
+            star = pi++;
+            mark = ti;
+        } else if (pi < PatternChars &&
+                   (Pattern[pi] == L'?' || ApigCharEqual(Pattern[pi], Text[ti]))) {
+            pi++;
+            ti++;
+        } else if (star != 0xFFFFFFFFu) {
+            pi = star + 1;
+            ti = ++mark;
+        } else {
+            return FALSE;
+        }
+    }
+    while (pi < PatternChars && Pattern[pi] == L'*') {
+        pi++;
+    }
+    return pi == PatternChars;
+}
+
+BOOLEAN ApigMatchTextPattern(_In_ PCWSTR Pattern, _In_opt_ PCWSTR Text)
+{
+    ULONG patternChars = ApigWideLength(Pattern, DREAMAV_APIG_MAX_PATTERN);
+    ULONG textChars;
+    if (patternChars == 0) {
+        return TRUE;
+    }
+    if (Text == NULL) {
+        Text = L"";
+    }
+    textChars = ApigWideLength(Text, DREAMAV_APIG_MAX_PATTERN);
+    return ApigWildcardMatch(Pattern, patternChars, Text, textChars);
+}
+
+static PCWSTR ApigBaseName(_In_opt_ PCWSTR Path)
+{
+    PCWSTR base = Path;
+    PCWSTR cursor;
+    if (Path == NULL) {
+        return L"";
+    }
+    for (cursor = Path; *cursor != L'\0'; cursor++) {
+        if (*cursor == L'\\' || *cursor == L'/') {
+            base = cursor + 1;
+        }
+    }
+    return base;
+}
+
+BOOLEAN ApigMatchProcessPattern(_In_ PCWSTR Pattern, _In_ PCWSTR FullPath)
+{
+    ULONG patternChars = ApigWideLength(Pattern, DREAMAV_APIG_MAX_PATTERN);
+    ULONG index;
+    BOOLEAN hasSeparator = FALSE;
+    if (patternChars == 0) {
+        return TRUE;
+    }
+    for (index = 0; index < patternChars; index++) {
+        if (Pattern[index] == L'\\' || Pattern[index] == L'/' || Pattern[index] == L':') {
+            hasSeparator = TRUE;
+            break;
+        }
+    }
+    if (!hasSeparator) {
+        PCWSTR base = ApigBaseName(FullPath);
+        return ApigWildcardMatch(Pattern, patternChars, base,
+                                 ApigWideLength(base, DREAMAV_APIG_MAX_PATTERN));
+    }
+    if (FullPath == NULL) {
+        FullPath = L"";
+    }
+    return ApigWildcardMatch(Pattern, patternChars, FullPath,
+                             ApigWideLength(FullPath, DREAMAV_APIG_MAX_PATTERN));
+}
+
+BOOLEAN ApigDosPathToNative(_In_ PCWSTR DosPath, _Out_writes_(Cch) PWCHAR Out, _In_ ULONG Cch)
+{
+    WCHAR linkBuffer[8];
+    UNICODE_STRING linkName;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE handle = NULL;
+    WCHAR targetBuffer[DREAMAV_APIG_MAX_PATTERN];
+    UNICODE_STRING target;
+    NTSTATUS status;
+    ULONG chars;
+
+    if (Out == NULL || Cch < 4 || DosPath == NULL) {
+        return FALSE;
+    }
+    Out[0] = L'\0';
+    if (DosPath[0] == L'\0' || DosPath[1] != L':' || DosPath[2] != L'\\') {
+        return FALSE;
+    }
+    if (DosPath[0] == L'\\' || DosPath[0] == L'?') {
+        return FALSE;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    linkBuffer[0] = L'\\';
+    linkBuffer[1] = L'?';
+    linkBuffer[2] = L'?';
+    linkBuffer[3] = L'\\';
+    linkBuffer[4] = (WCHAR)RtlUpcaseUnicodeChar(DosPath[0]);
+    linkBuffer[5] = L':';
+    linkBuffer[6] = L'\0';
+    RtlInitUnicodeString(&linkName, linkBuffer);
+    InitializeObjectAttributes(&attributes, &linkName,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenSymbolicLinkObject(&handle, SYMBOLIC_LINK_QUERY, &attributes);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    target.Buffer = targetBuffer;
+    target.Length = 0;
+    target.MaximumLength = (USHORT)((DREAMAV_APIG_MAX_PATTERN - 1) * sizeof(WCHAR));
+    status = ZwQuerySymbolicLinkObject(handle, &target, NULL);
+    ZwClose(handle);
+    if (!NT_SUCCESS(status) || target.Length == 0) {
+        return FALSE;
+    }
+    chars = target.Length / sizeof(WCHAR);
+    if (chars + 2 >= Cch) {
+        chars = Cch - 3;
+    }
+    RtlCopyMemory(Out, targetBuffer, chars * sizeof(WCHAR));
+    Out[chars] = L'\0';
+    {
+        ULONG restChars = ApigWideLength(DosPath + 2, DREAMAV_APIG_MAX_PATTERN);
+        if (chars + 1 + restChars >= Cch) {
+            restChars = Cch - chars - 2;
+        }
+        RtlCopyMemory(Out + chars, DosPath + 2, restChars * sizeof(WCHAR));
+        Out[chars + restChars] = L'\0';
+    }
+    return TRUE;
+}
+
+VOID ApigNormalizeImagePath(_Inout_updates_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
+{
+    WCHAR converted[DREAMAV_APIG_MAX_PATTERN];
+    ULONG length;
+    if (Buffer == NULL || Cch == 0) {
+        return;
+    }
+    if (Buffer[0] == L'\\' && Buffer[1] == L'?' && Buffer[2] == L'?' && Buffer[3] == L'\\') {
+        length = ApigWideLength(Buffer + 4, DREAMAV_APIG_MAX_PATTERN - 4);
+        ApigCopyChars(Buffer, Cch, Buffer + 4, length);
+    }
+    if (Buffer[0] != L'\0' && Buffer[1] == L':' && Buffer[2] == L'\\') {
+        if (ApigDosPathToNative(Buffer, converted, DREAMAV_APIG_MAX_PATTERN)) {
+            ApigCopyChars(Buffer, Cch, converted, ApigWideLength(converted, DREAMAV_APIG_MAX_PATTERN));
+        }
+    }
+}
+
+VOID ApigGetProcessImagePath(_In_opt_ PEPROCESS Process,
+                             _Out_writes_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
+{
+    PUNICODE_STRING imageName = NULL;
+    ULONG chars;
+    NTSTATUS status;
+    if (Buffer == NULL || Cch == 0) {
+        return;
+    }
+    Buffer[0] = L'\0';
+    if (Process == NULL) {
+        return;
+    }
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        status = SeLocateProcessImageName(Process, &imageName);
+        if (NT_SUCCESS(status) && imageName != NULL && imageName->Buffer != NULL) {
+            chars = imageName->Length / sizeof(WCHAR);
+            ApigCopyChars(Buffer, Cch, imageName->Buffer, chars);
+            ExFreePool(imageName);
+            ApigNormalizeImagePath(Buffer, Cch);
+            if (Buffer[0] != L'\0') {
+                return;
+            }
+        } else if (imageName != NULL) {
+            ExFreePool(imageName);
+        }
+    }
+    }
+
+BOOLEAN ApigFindProcessRule(_In_ ULONG OperationBit, _In_ PCWSTR CallerPath,
+                            _In_ PCWSTR TargetPath, _In_ BOOLEAN ThreadTarget,
+                            _Out_ PULONG RuleIndex, _Out_ PULONG RuleAction,
+                            _Out_ PULONG RuleAccessMask)
+{
+    BOOLEAN found = FALSE;
+    ULONG count;
+    ULONG index;
+    ACCESS_MASK allowedMask = ThreadTarget ? DREAMAV_APIG_THREAD_STRIP_MASK
+                                           : DREAMAV_APIG_PROC_STRIP_MASK;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_ApigRuleLock);
+    count = ApigRead32(&g_ApigRuleCount);
+    if (count > DREAMAV_APIG_MAX_RULES) {
+        count = DREAMAV_APIG_MAX_RULES;
+    }
+    for (index = 0; index < count; index++) {
+        const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
+        if (rule->Type != DREAMAV_APIG_RULE_PROCESS_ACCESS) {
+            continue;
+        }
+        if ((rule->Operations & OperationBit) == 0) {
+            continue;
+        }
+        if (!ApigMatchProcessPattern(rule->Caller, CallerPath)) {
+            continue;
+        }
+        if (!ApigMatchProcessPattern(rule->Target, TargetPath)) {
+            continue;
+        }
+        *RuleIndex = index;
+        *RuleAction = rule->Action;
+        *RuleAccessMask = (rule->AccessMask != 0 ? rule->AccessMask
+                                                 : (ULONG)allowedMask) & allowedMask;
+        found = TRUE;
+        break;
+    }
+    ExReleasePushLockShared(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
+    return found;
+}
+
+BOOLEAN ApigFindRegistryRule(_In_ ULONG OperationBit, _In_ PCWSTR CallerPath,
+                             _In_ PCWSTR KeyPath, _In_ PCWSTR ValueName,
+                             _Out_ PULONG RuleIndex, _Out_ PULONG RuleAction)
+{
+    BOOLEAN found = FALSE;
+    ULONG count;
+    ULONG index;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_ApigRuleLock);
+    count = ApigRead32(&g_ApigRuleCount);
+    if (count > DREAMAV_APIG_MAX_RULES) {
+        count = DREAMAV_APIG_MAX_RULES;
+    }
+    for (index = 0; index < count; index++) {
+        const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
+        if (rule->Type != DREAMAV_APIG_RULE_REGISTRY) {
+            continue;
+        }
+        if ((rule->Operations & OperationBit) == 0) {
+            continue;
+        }
+        if (!ApigMatchProcessPattern(rule->Caller, CallerPath)) {
+            continue;
+        }
+        if (rule->Target[0] != L'\0' &&
+            !ApigWildcardMatch(rule->Target, ApigWideLength(rule->Target, DREAMAV_APIG_MAX_PATTERN),
+                               KeyPath, ApigWideLength(KeyPath, DREAMAV_APIG_MAX_PATTERN))) {
+            continue;
+        }
+        if (!ApigMatchTextPattern(rule->Value, ValueName)) {
+            continue;
+        }
+        *RuleIndex = index;
+        *RuleAction = rule->Action;
+        found = TRUE;
+        break;
+    }
+    ExReleasePushLockShared(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
+    return found;
+}
+
+BOOLEAN ApigFindProcessCreateRule(_In_ PCWSTR CallerPath, _In_ PCWSTR ImagePath,
+                                  _In_ PCWSTR CommandLine,
+                                  _Out_ PULONG RuleIndex, _Out_ PULONG RuleAction)
+{
+    BOOLEAN found = FALSE;
+    ULONG count;
+    ULONG index;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_ApigRuleLock);
+    count = ApigRead32(&g_ApigRuleCount);
+    if (count > DREAMAV_APIG_MAX_RULES) {
+        count = DREAMAV_APIG_MAX_RULES;
+    }
+    for (index = 0; index < count; index++) {
+        const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
+        if (rule->Type != DREAMAV_APIG_RULE_PROCESS_CREATE) {
+            continue;
+        }
+        if (!ApigMatchProcessPattern(rule->Caller, CallerPath)) {
+            continue;
+        }
+        if (!ApigMatchProcessPattern(rule->Target, ImagePath)) {
+            continue;
+        }
+        if (!ApigMatchTextPattern(rule->Value, CommandLine)) {
+            continue;
+        }
+        *RuleIndex = index;
+        *RuleAction = rule->Action;
+        found = TRUE;
+        break;
+    }
+    ExReleasePushLockShared(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
+    return found;
+}
+
+VOID ApigPushEvent(_In_ ULONG Type, _In_ ULONG Action, _In_ ULONG Operation,
+                   _In_ ULONG RuleIndex, _In_ ULONG CallerPid, _In_ ULONG TargetPid,
+                   _In_ ULONG OriginalAccess, _In_ ULONG AppliedAccess,
+                   _In_ NTSTATUS ResultStatus, _In_ ULONG Flags,
+                   _In_opt_ PCWSTR Caller, _In_opt_ PCWSTR Target, _In_opt_ PCWSTR Extra)
+{
+    DREAMAV_APIG_EVENT event;
+    KIRQL oldIrql;
+    RtlZeroMemory(&event, sizeof(event));
+    KeQuerySystemTime(&event.Timestamp);
+    event.Type = Type;
+    event.Action = Action;
+    event.Operation = Operation;
+    event.RuleIndex = RuleIndex;
+    event.CallerPid = CallerPid;
+    event.TargetPid = TargetPid;
+    event.OriginalAccess = OriginalAccess;
+    event.AppliedAccess = AppliedAccess;
+    event.ResultStatus = (ULONG)ResultStatus;
+    event.Flags = Flags;
+    ApigCopyChars(event.Caller, DREAMAV_APIG_MAX_PATTERN, Caller,
+                  ApigWideLength(Caller, DREAMAV_APIG_MAX_PATTERN));
+    ApigCopyChars(event.Target, DREAMAV_APIG_MAX_PATTERN, Target,
+                  ApigWideLength(Target, DREAMAV_APIG_MAX_PATTERN));
+    ApigCopyChars(event.Extra, DREAMAV_APIG_MAX_PATTERN, Extra,
+                  ApigWideLength(Extra, DREAMAV_APIG_MAX_PATTERN));
+
+    KeAcquireSpinLock(&g_ApigEventLock, &oldIrql);
+    if (g_ApigEvents == NULL || g_ApigEventCount >= (LONG)DREAMAV_APIG_MAX_EVENTS) {
+        InterlockedIncrement(&g_ApigEventDropped);
+    } else {
+        RtlCopyMemory(&g_ApigEvents[g_ApigEventTail], &event, sizeof(event));
+        g_ApigEventTail = (g_ApigEventTail + 1) % DREAMAV_APIG_MAX_EVENTS;
+        g_ApigEventCount++;
+    }
+    KeReleaseSpinLock(&g_ApigEventLock, oldIrql);
+}
+
+static ULONG ApigPopEvents(_In_ ULONG Limit, _Out_ PDREAMAV_APIG_EVENTS_OUTPUT Output)
+{
+    KIRQL oldIrql;
+    ULONG count = 0;
+    ULONG capacity;
+    if (Limit > DREAMAV_APIG_EVENT_BATCH) {
+        capacity = DREAMAV_APIG_EVENT_BATCH;
+    } else {
+        capacity = Limit;
+    }
+    Output->Count = 0;
+    Output->Dropped = 0;
+    KeAcquireSpinLock(&g_ApigEventLock, &oldIrql);
+    while (count < capacity && g_ApigEvents != NULL && g_ApigEventCount > 0) {
+        RtlCopyMemory(&Output->Events[count], &g_ApigEvents[g_ApigEventHead],
+                      sizeof(DREAMAV_APIG_EVENT));
+        g_ApigEventHead = (g_ApigEventHead + 1) % DREAMAV_APIG_MAX_EVENTS;
+        g_ApigEventCount--;
+        count++;
+    }
+    Output->Count = count;
+    Output->Dropped = ApigRead32(&g_ApigEventDropped);
+    KeReleaseSpinLock(&g_ApigEventLock, oldIrql);
+    return count;
+}
+
+static VOID ApigClearEvents(VOID)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&g_ApigEventLock, &oldIrql);
+    g_ApigEventHead = 0;
+    g_ApigEventTail = 0;
+    g_ApigEventCount = 0;
+    KeReleaseSpinLock(&g_ApigEventLock, oldIrql);
+}
+
+static VOID ApigFillVersion(_Out_ PDREAMAV_APIG_VERSION Version)
+{
+    RtlZeroMemory(Version, sizeof(*Version));
+    Version->AbiVersion = DREAMAV_APIG_ABI_VERSION;
+    Version->DriverVersion = DREAMAV_APIG_DRIVER_VERSION;
+    Version->MaxRules = DREAMAV_APIG_MAX_RULES;
+    Version->MaxEvents = DREAMAV_APIG_MAX_EVENTS;
+    Version->EventBatch = DREAMAV_APIG_EVENT_BATCH;
+    Version->CallbackMask = ApigRead32(&g_ApigCallbackMask);
+}
+
+static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status)
+{
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->AbiVersion = DREAMAV_APIG_ABI_VERSION;
+    Status->DriverVersion = DREAMAV_APIG_DRIVER_VERSION;
+    Status->Enabled = 1;
+    Status->Mode = ApigRead32(&g_ApigMode);
+    Status->RuleCount = ApigRead32(&g_ApigRuleCount);
+    Status->RuleGeneration = ApigRead32(&g_ApigRuleGeneration);
+    Status->ProcessRuleCount = ApigRead32(&g_ApigProcessRuleCount);
+    Status->RegistryRuleCount = ApigRead32(&g_ApigRegistryRuleCount);
+    Status->ProcessCreateRuleCount = ApigRead32(&g_ApigProcessCreateRuleCount);
+    Status->EventCount = ApigRead32(&g_ApigEventCount);
+    Status->EventCapacity = DREAMAV_APIG_MAX_EVENTS;
+    Status->EventDropped = ApigRead32(&g_ApigEventDropped);
+    Status->ProcessAccessChecks = ApigRead32(&g_ApigProcessAccessChecks);
+    Status->ProcessAccessBlocked = ApigRead32(&g_ApigProcessAccessBlocked);
+    Status->RegistryChecks = ApigRead32(&g_ApigRegistryChecks);
+    Status->RegistryBlocked = ApigRead32(&g_ApigRegistryBlocked);
+    Status->ProcessCreateChecks = ApigRead32(&g_ApigProcessCreateChecks);
+    Status->ProcessCreateBlocked = ApigRead32(&g_ApigProcessCreateBlocked);
+    Status->CallbackMask = ApigRead32(&g_ApigCallbackMask);
+    Status->AnchorPid = ApigRead32(&g_ApigAnchorPid);
+    Status->LastError = ApigRead32(&g_ApigLastError);
+}
+
+static NTSTATUS ApigRequireMutationAllowed(VOID)
+{
+    ULONG anchor = ApigRead32(&g_ApigAnchorPid);
+    ULONG current = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    if (anchor != 0 && anchor != current) {
+        return STATUS_ACCESS_DENIED;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ApigValidateRule(_In_ const DREAMAV_APIG_RULE *Rule, _Out_ PULONG Operations)
+{
+    ULONG ops;
+    if (Rule->Type < DREAMAV_APIG_RULE_PROCESS_ACCESS ||
+        Rule->Type > DREAMAV_APIG_RULE_PROCESS_CREATE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Rule->Action != DREAMAV_APIG_ACTION_MONITOR &&
+        Rule->Action != DREAMAV_APIG_ACTION_BLOCK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Rule->Flags != 0 || Rule->Reserved != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!ApigTerminated(Rule->Caller, DREAMAV_APIG_MAX_PATTERN) ||
+        !ApigTerminated(Rule->Target, DREAMAV_APIG_MAX_PATTERN) ||
+        !ApigTerminated(Rule->Value, DREAMAV_APIG_MAX_VALUE)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Rule->Target[0] == L'\0') {
+        return STATUS_INVALID_PARAMETER;
+    }
+    switch (Rule->Type) {
+    case DREAMAV_APIG_RULE_PROCESS_ACCESS:
+        ops = Rule->Operations != 0 ? Rule->Operations : DREAMAV_APIG_PROC_OP_ALL;
+        if ((ops & ~DREAMAV_APIG_PROC_OP_ALL) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if ((Rule->AccessMask &
+             ~(DREAMAV_APIG_PROC_STRIP_MASK | DREAMAV_APIG_THREAD_STRIP_MASK)) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        break;
+    case DREAMAV_APIG_RULE_REGISTRY:
+        if (Rule->AccessMask != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ops = Rule->Operations != 0 ? Rule->Operations : DREAMAV_APIG_REG_OP_ALL;
+        if ((ops & ~DREAMAV_APIG_REG_OP_ALL) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        break;
+    case DREAMAV_APIG_RULE_PROCESS_CREATE:
+        if (Rule->AccessMask != 0 || Rule->Operations != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        ops = 0;
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Operations = ops;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ApigSetRules(_In_ const DREAMAV_APIG_SET_RULES_INPUT *Input,
+                             _In_ ULONG InputLength)
+{
+    ULONG required;
+    ULONG index;
+    ULONG processCount = 0;
+    ULONG registryCount = 0;
+    ULONG createCount = 0;
+    NTSTATUS status;
+
+    if (Input == NULL ||
+        InputLength < (ULONG)FIELD_OFFSET(DREAMAV_APIG_SET_RULES_INPUT, Rules)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Input->Flags != 0 || Input->Count > DREAMAV_APIG_MAX_RULES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    required = FIELD_OFFSET(DREAMAV_APIG_SET_RULES_INPUT, Rules) +
+               Input->Count * (ULONG)sizeof(DREAMAV_APIG_RULE);
+    if (InputLength < required) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (index = 0; index < Input->Count; index++) {
+        ULONG normalizedOps = 0;
+        status = ApigValidateRule(&Input->Rules[index], &normalizedOps);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        if (Input->Rules[index].Type == DREAMAV_APIG_RULE_PROCESS_ACCESS) {
+            processCount++;
+        } else if (Input->Rules[index].Type == DREAMAV_APIG_RULE_REGISTRY) {
+            registryCount++;
+        } else {
+            createCount++;
+        }
+    }
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_ApigRuleLock);
+    RtlZeroMemory(g_ApigRules, sizeof(g_ApigRules));
+    for (index = 0; index < Input->Count; index++) {
+        ULONG normalizedOps = 0;
+        RtlCopyMemory(&g_ApigRules[index], &Input->Rules[index], sizeof(DREAMAV_APIG_RULE));
+        (VOID)ApigValidateRule(&g_ApigRules[index], &normalizedOps);
+        g_ApigRules[index].Operations = normalizedOps;
+    }
+    InterlockedExchange(&g_ApigRuleCount, (LONG)Input->Count);
+    InterlockedExchange(&g_ApigProcessRuleCount, (LONG)processCount);
+    InterlockedExchange(&g_ApigRegistryRuleCount, (LONG)registryCount);
+    InterlockedExchange(&g_ApigProcessCreateRuleCount, (LONG)createCount);
+    InterlockedIncrement(&g_ApigRuleGeneration);
+    ExReleasePushLockExclusive(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
+    return STATUS_SUCCESS;
+}
+
+static VOID ApigGetRules(_Out_ PDREAMAV_APIG_GET_RULES_OUTPUT Output)
+{
+    ULONG count;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_ApigRuleLock);
+    count = ApigRead32(&g_ApigRuleCount);
+    if (count > DREAMAV_APIG_MAX_RULES) {
+        count = DREAMAV_APIG_MAX_RULES;
+    }
+    RtlZeroMemory(Output, sizeof(*Output));
+    Output->Count = count;
+    Output->Generation = ApigRead32(&g_ApigRuleGeneration);
+    if (count != 0) {
+        RtlCopyMemory(Output->Rules, g_ApigRules, count * sizeof(DREAMAV_APIG_RULE));
+    }
+    ExReleasePushLockShared(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
+}
+
+static VOID ApigClearRules(VOID)
+{
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_ApigRuleLock);
+    RtlZeroMemory(g_ApigRules, sizeof(g_ApigRules));
+    InterlockedExchange(&g_ApigRuleCount, 0);
+    InterlockedExchange(&g_ApigProcessRuleCount, 0);
+    InterlockedExchange(&g_ApigRegistryRuleCount, 0);
+    InterlockedExchange(&g_ApigProcessCreateRuleCount, 0);
+    InterlockedIncrement(&g_ApigRuleGeneration);
+    ExReleasePushLockExclusive(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
+}
+
+static NTSTATUS ApigSetMode(_In_ const DREAMAV_APIG_MODE_INPUT *Input)
+{
+    NTSTATUS status;
+    if (Input->Flags != 0 ||
+        (Input->Mode != DREAMAV_APIG_MODE_MONITOR && Input->Mode != DREAMAV_APIG_MODE_BLOCK)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    status = ApigRequireMutationAllowed();
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    InterlockedExchange(&g_ApigMode, (LONG)Input->Mode);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ApigSetAnchor(_In_ const DREAMAV_APIG_ANCHOR_INPUT *Input)
+{
+    ULONG anchor = ApigRead32(&g_ApigAnchorPid);
+    ULONG current = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    if (Input->Flags != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (anchor != 0 && anchor != current) {
+        return STATUS_ACCESS_DENIED;
+    }
+    if (Input->ProcessId == 0) {
+        if (anchor == 0 || anchor == current) {
+            InterlockedExchange(&g_ApigAnchorPid, 0);
+            return STATUS_SUCCESS;
+        }
+        return STATUS_ACCESS_DENIED;
+    }
+    if (anchor == 0 || anchor == current) {
+        InterlockedExchange(&g_ApigAnchorPid, (LONG)Input->ProcessId);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_ACCESS_DENIED;
+}
+
+static NTSTATUS ApigCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ApigUnsupported(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS ApigDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    PIO_STACK_LOCATION stack;
+    ULONG code;
+    ULONG inputLength;
+    ULONG outputLength;
+    PVOID buffer;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG information = 0;
+    DREAMAV_APIG_VERSION version;
+    DREAMAV_APIG_STATUS snapshot;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    stack = IoGetCurrentIrpStackLocation(Irp);
+    code = stack->Parameters.DeviceIoControl.IoControlCode;
+    inputLength = stack->Parameters.DeviceIoControl.InputBufferLength;
+    outputLength = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    buffer = Irp->AssociatedIrp.SystemBuffer;
+
+    switch (code) {
+    case DREAMAV_APIG_IOCTL_GET_VERSION:
+        if (buffer == NULL || outputLength < sizeof(version)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            ApigFillVersion(&version);
+            RtlCopyMemory(buffer, &version, sizeof(version));
+            information = sizeof(version);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case DREAMAV_APIG_IOCTL_GET_STATUS:
+        if (buffer == NULL || outputLength < sizeof(snapshot)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            ApigFillStatus(&snapshot);
+            RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+            information = sizeof(snapshot);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case DREAMAV_APIG_IOCTL_SET_MODE: {
+        DREAMAV_APIG_MODE_INPUT input;
+        if (inputLength < sizeof(input) || buffer == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            RtlCopyMemory(&input, buffer, sizeof(input));
+            status = ApigSetMode(&input);
+            if (NT_SUCCESS(status) && outputLength >= sizeof(snapshot)) {
+                ApigFillStatus(&snapshot);
+                RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+                information = sizeof(snapshot);
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_APIG_IOCTL_SET_RULES: {
+        if (buffer == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = ApigSetRules((const DREAMAV_APIG_SET_RULES_INPUT *)buffer, inputLength);
+            if (NT_SUCCESS(status) && outputLength >= sizeof(snapshot)) {
+                ApigFillStatus(&snapshot);
+                RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+                information = sizeof(snapshot);
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_APIG_IOCTL_GET_RULES:
+        if (buffer == NULL || outputLength < sizeof(DREAMAV_APIG_GET_RULES_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            ApigGetRules((PDREAMAV_APIG_GET_RULES_OUTPUT)buffer);
+            information = sizeof(DREAMAV_APIG_GET_RULES_OUTPUT);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case DREAMAV_APIG_IOCTL_CLEAR_RULES:
+        status = ApigRequireMutationAllowed();
+        if (NT_SUCCESS(status)) {
+            ApigClearRules();
+            if (outputLength >= sizeof(snapshot) && buffer != NULL) {
+                ApigFillStatus(&snapshot);
+                RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+                information = sizeof(snapshot);
+            }
+        }
+        break;
+
+    case DREAMAV_APIG_IOCTL_GET_EVENTS: {
+        DREAMAV_APIG_EVENTS_INPUT input;
+        if (buffer == NULL || inputLength < sizeof(input)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (outputLength < sizeof(DREAMAV_APIG_EVENTS_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(&input, buffer, sizeof(input));
+            if (input.Flags != 0 || input.Limit == 0 ||
+                input.Limit > DREAMAV_APIG_MAX_EVENTS) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                (VOID)ApigPopEvents(input.Limit, (PDREAMAV_APIG_EVENTS_OUTPUT)buffer);
+                information = sizeof(DREAMAV_APIG_EVENTS_OUTPUT);
+                status = STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+
+    case DREAMAV_APIG_IOCTL_CLEAR_EVENTS:
+        ApigClearEvents();
+        if (outputLength >= sizeof(snapshot) && buffer != NULL) {
+            ApigFillStatus(&snapshot);
+            RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+            information = sizeof(snapshot);
+        }
+        status = STATUS_SUCCESS;
+        break;
+
+    case DREAMAV_APIG_IOCTL_SET_ANCHOR: {
+        DREAMAV_APIG_ANCHOR_INPUT input;
+        if (inputLength < sizeof(input) || buffer == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            RtlCopyMemory(&input, buffer, sizeof(input));
+            status = ApigSetAnchor(&input);
+            if (NT_SUCCESS(status) && outputLength >= sizeof(snapshot)) {
+                ApigFillStatus(&snapshot);
+                RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+                information = sizeof(snapshot);
+            }
+        }
+        break;
+    }
+
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = information;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
+}
+
+static VOID ApigUnload(_In_ PDRIVER_OBJECT DriverObject)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+    ApigUnregisterInterceptors();
+    if (g_ApiGuardDevice != NULL) {
+        IoDeleteSymbolicLink(&g_ApigSymbolicLinkName);
+        IoDeleteDevice(g_ApiGuardDevice);
+        g_ApiGuardDevice = NULL;
+    }
+    if (g_ApigEvents != NULL) {
+        ExFreePoolWithTag(g_ApigEvents, DREAMAV_APIG_TAG);
+        g_ApigEvents = NULL;
+    }
+}
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    NTSTATUS status;
+    ULONG majorFunction;
+
+    UNREFERENCED_PARAMETER(RegistryPath);
+    ExInitializePushLock(&g_ApigRuleLock);
+    KeInitializeSpinLock(&g_ApigEventLock);
+    InterlockedExchange(&g_ApigMode, DREAMAV_APIG_MODE_MONITOR);
+    InterlockedExchange(&g_ApigAnchorPid, 0);
+    InterlockedExchange(&g_ApigRuleGeneration, 0);
+
+    g_ApigEvents = (PDREAMAV_APIG_EVENT)ExAllocatePoolWithTag(
+        NonPagedPool,
+        (SIZE_T)DREAMAV_APIG_MAX_EVENTS * sizeof(DREAMAV_APIG_EVENT),
+        DREAMAV_APIG_TAG);
+    if (g_ApigEvents == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(g_ApigEvents,
+                  (SIZE_T)DREAMAV_APIG_MAX_EVENTS * sizeof(DREAMAV_APIG_EVENT));
+
+    RtlInitUnicodeString(&g_ApigDeviceName, DREAMAV_APIG_DEVICE_NAME);
+    RtlInitUnicodeString(&g_ApigSymbolicLinkName, DREAMAV_APIG_SYMLINK_NAME);
+
+    for (majorFunction = 0; majorFunction <= IRP_MJ_MAXIMUM_FUNCTION; majorFunction++) {
+        DriverObject->MajorFunction[majorFunction] = ApigUnsupported;
+    }
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = ApigCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = ApigCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = ApigCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = ApigDeviceControl;
+    DriverObject->DriverUnload = ApigUnload;
+
+    status = IoCreateDeviceSecure(DriverObject, 0, &g_ApigDeviceName,
+                                  FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
+                                  FALSE, &ApigDeviceSddl, &g_ApigDeviceClassGuid,
+                                  &g_ApiGuardDevice);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(g_ApigEvents, DREAMAV_APIG_TAG);
+        g_ApigEvents = NULL;
+        return status;
+    }
+
+    ApigRegisterInterceptors(DriverObject);
+
+    status = IoCreateSymbolicLink(&g_ApigSymbolicLinkName, &g_ApigDeviceName);
+    if (!NT_SUCCESS(status)) {
+        ApigUnregisterInterceptors();
+        IoDeleteDevice(g_ApiGuardDevice);
+        g_ApiGuardDevice = NULL;
+        ExFreePoolWithTag(g_ApigEvents, DREAMAV_APIG_TAG);
+        g_ApigEvents = NULL;
+        return status;
+    }
+    return STATUS_SUCCESS;
+}
