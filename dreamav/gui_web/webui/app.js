@@ -3032,8 +3032,72 @@
   let guardAlertInitialized = false;
   let guardAlertPageBaselineDone = false;
   const guardWarningBuckets = new Map();
+  const GUARD_QUIET_KEY = 'dreamav.guardQuiet.v1';
+  let guardQuietMode = 'off';
+  let guardQuietActive = false;
+  let guardQuietSuppressed = 0;
+  let guardQuietEnv = null;
   const guardAlertSeen = new Set();
   const guardAlertPromptSeen = new Set();
+
+  function clearPendingGuardWarnings(markSuppressed = false) {
+    let cancelled = 0;
+    for (const bucket of guardWarningBuckets.values()) {
+      clearTimeout(bucket.timer);
+      cancelled += Number(bucket.count) || 0;
+    }
+    guardWarningBuckets.clear();
+    if (markSuppressed) guardQuietSuppressed += cancelled;
+  }
+
+  function updateGuardQuietStatus() {
+    const box = $('#guard-quiet-status');
+    if (!box) return;
+    const countText = guardQuietSuppressed ? `；已静默 ${guardQuietSuppressed} 条低优先级警告（仍保留在日志）` : '';
+    let text;
+    if (guardQuietMode === 'off') {
+      text = guardQuietSuppressed
+        ? `通知正常：免打扰期间曾静默 ${guardQuietSuppressed} 条低优先级警告（已保留日志）。`
+        : '通知正常：紧急事件立即提醒，低优先级警告同类折叠。';
+    } else if (guardQuietMode === 'manual') {
+      text = `手动免打扰中：低优先级警告仅写日志${countText}；待处置询问、恶意/隔离/阻断等紧急事件仍会提醒。`;
+    } else if (!guardQuietEnv) {
+      text = '自动免打扰已启用：等待检测全屏/游戏/演示/系统勿扰状态…（检测失败时按正常提醒）';
+    } else if (guardQuietEnv.ok === false) {
+      text = `自动免打扰探测失败，当前按正常提醒：${guardQuietEnv.error || '未知错误'}`;
+    } else if (!guardQuietEnv.supported) {
+      text = `自动免打扰不可用，当前按正常提醒：${guardQuietEnv.note || '仅支持 Windows'}`;
+    } else if (guardQuietEnv.quiet) {
+      const proc = guardQuietEnv.foreground_process ? ` · 前台 ${guardQuietEnv.foreground_process}` : '';
+      text = `自动免打扰中：${guardQuietEnv.state_label || guardQuietEnv.state || '系统勿扰'}${proc}${countText}；低优先级警告仅写日志，紧急事件仍提醒。`;
+    } else {
+      const proc = guardQuietEnv.foreground_process ? ` · 前台 ${guardQuietEnv.foreground_process}` : '';
+      text = `自动免打扰已启用：当前${guardQuietEnv.state_label || '可接收通知'}${proc}，提醒正常。`;
+    }
+    box.textContent = text;
+  }
+
+  function applyGuardQuietMode(value, { persist = false } = {}) {
+    const mode = ['off', 'auto', 'manual'].includes(value) ? value : 'off';
+    const changed = mode !== guardQuietMode;
+    guardQuietMode = mode;
+    if (changed) guardQuietSuppressed = 0;
+    if (mode !== 'auto') guardQuietEnv = null;
+    if (mode === 'manual') {
+      if (!guardQuietActive) clearPendingGuardWarnings(true);
+      guardQuietActive = true;
+    } else if (mode === 'off') {
+      guardQuietActive = false;
+    } else {
+      // auto：保留上次结果直到本轮环境探测返回，避免闪烁；每次轮询重新计算。
+      guardQuietActive = false;
+    }
+    if (persist) {
+      try { localStorage.setItem(GUARD_QUIET_KEY, mode); } catch { /* localStorage 不可用时仅本次生效 */ }
+    }
+    updateGuardQuietStatus();
+    if (mode === 'auto') void pollGuardAlerts();
+  }
 
   const GUARD_URGENT_ACTIONS = new Set([
     'quarantined', 'terminated', 'suspended', 'blocked', 'removed',
@@ -3198,8 +3262,7 @@
     };
     if (packet.level === 'urgent') {
       // 紧急事件优先：丢掉还没发出的折叠摘要，避免过时警告干扰处置。
-      for (const bucket of guardWarningBuckets.values()) clearTimeout(bucket.timer);
-      guardWarningBuckets.clear();
+      clearPendingGuardWarnings(false);
       dispatchDesktopAlert(packet);
       return;
     }
@@ -3247,6 +3310,20 @@
       ]);
       const events = (eventsResp && Array.isArray(eventsResp.events)) ? eventsResp.events : [];
       const prompts = (promptsResp && Array.isArray(promptsResp.prompts)) ? promptsResp.prompts : [];
+      let quietNow = guardQuietMode === 'manual';
+      if (guardQuietMode === 'auto') {
+        try {
+          const env = await callApi('notify_environment');
+          guardQuietEnv = env && typeof env === 'object' ? env : null;
+          quietNow = Boolean(env && env.ok && env.supported && env.quiet);
+        } catch (error) {
+          guardQuietEnv = { ok: false, error: error.message || String(error) };
+          quietNow = false;  // 探测失败 fail-open：不能因探测异常长期静音
+        }
+      }
+      if (quietNow && !guardQuietActive) clearPendingGuardWarnings(true);
+      guardQuietActive = quietNow;
+      updateGuardQuietStatus();
       if (!guardAlertInitialized) {
         guardAlertInitialized = true;
         if (!guardAlertPageBaselineDone) {
@@ -3260,6 +3337,7 @@
           guardAlertBaselineTs = Math.max(0, startedAt - 1);
         }
       } else if (events.length) {
+        let suppressedThisPoll = 0;
         for (const event of events) {
           const ts = Number(event.ts) || 0;
           if (ts <= guardAlertBaselineTs) continue;
@@ -3268,6 +3346,12 @@
           guardAlertSeen.add(key);
           const level = guardAlertLevel(event);
           if (!level) continue;
+          if (level === 'warning' && guardQuietActive) {
+            // 免打扰只抑制低优先级桌面警告；事件已在上方写入 seen，日志/审计未受影响。
+            guardQuietSuppressed += 1;
+            suppressedThisPoll += 1;
+            continue;
+          }
           const text = guardAlertText(event);
           const groupKey = [event.kind || '', event.rule || event.correlation || event.action || '', event.action || ''].join('|');
           sendDesktopAlert(
@@ -3275,6 +3359,7 @@
             { coalesce: level === 'warning', groupKey, notifyMode: event.notify_mode || 'default' },
           );
         }
+        if (suppressedThisPoll) updateGuardQuietStatus();
         guardAlertBaselineTs = Math.max(
           guardAlertBaselineTs,
           ...events.map((item) => Number(item.ts) || 0),
@@ -6368,6 +6453,14 @@
     syncGuardRuleActions();
     if ($('#guard-filter')) $('#guard-filter').addEventListener('change', loadGuard);
     $('#guard-event-search')?.addEventListener('input', () => renderGuardEvents(state.guardEvents || []));
+    let savedQuietMode = 'off';
+    try { savedQuietMode = localStorage.getItem(GUARD_QUIET_KEY) || 'off'; } catch { savedQuietMode = 'off'; }
+    if (!['off', 'auto', 'manual'].includes(savedQuietMode)) savedQuietMode = 'off';
+    if ($('#guard-quiet-mode')) $('#guard-quiet-mode').value = savedQuietMode;
+    applyGuardQuietMode(savedQuietMode);
+    $('#guard-quiet-mode')?.addEventListener('change', (event) => {
+      applyGuardQuietMode(event.target.value, { persist: true });
+    });
     $('#btn-t-add-file').addEventListener('click', addTrustFile);
     $('#btn-t-remove').addEventListener('click', removeTrust);
     $('#btn-t-export')?.addEventListener('click', exportTrustCsv);

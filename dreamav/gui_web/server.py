@@ -116,6 +116,7 @@ _ALLOWED = {
     "mcp_ai", "mcp_ai_poll", "mcp_ai_cancel",
     "deep_capabilities", "deep_start", "deep_poll",
     "guard_start", "guard_stop", "guard_memory_configure", "guard_status", "guard_events", "guard_clear_events",
+    "notify_environment",
     "onboarding_status", "onboarding_apply", "onboarding_decline", "onboarding_guide_complete",
     "amsi_start", "amsi_stop", "amsi_status",
     "guard_decoys", "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",

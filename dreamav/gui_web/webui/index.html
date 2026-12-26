@@ -1479,8 +1479,14 @@
                 <option value="system">系统</option>
               </select>
               <span class="panel-note guard-event-count" id="guard-event-count"></span>
+              <select class="select guard-quiet-select" id="guard-quiet-mode" aria-label="通知免打扰模式" title="免打扰只抑制低优先级警告弹窗；待处置询问与恶意/阻断等紧急事件仍提醒，所有事件仍写入日志">
+                <option value="off">提醒：正常</option>
+                <option value="auto">全屏/游戏时仅记录</option>
+                <option value="manual">手动免打扰</option>
+              </select>
               <button class="btn btn-ghost btn-sm" type="button" id="guard-clear">清空事件</button>
             </div>
+            <p class="panel-note guard-quiet-status" id="guard-quiet-status" role="status">通知正常：紧急事件立即提醒，低优先级警告同类折叠。</p>
             <div class="guard-events" id="guard-events"><p class="panel-note">还没有事件。</p></div>
           </div>
         </section>

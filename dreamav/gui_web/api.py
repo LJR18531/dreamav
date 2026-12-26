@@ -1733,6 +1733,17 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     # ------------------------------------------------------------ 邮件附件扫描
+    def notify_environment(self) -> dict[str, Any]:
+        """只读探测全屏/游戏/演示/系统勿扰状态；失败时 fail-open。"""
+        try:
+            from ..notify_quiet import query_notification_environment
+
+            return query_notification_environment()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "supported": False, "quiet": False,
+                    "state_code": -1, "state": "unknown", "state_label": "探测失败",
+                    "foreground_process": "", "error": f"{type(exc).__name__}: {exc}"}
+
     def privacy_audit(self) -> dict[str, Any]:
         try:
             from ..privacy import audit_privacy

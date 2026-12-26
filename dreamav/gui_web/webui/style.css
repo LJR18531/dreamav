@@ -1417,6 +1417,8 @@ td.col-num { text-align: right; }
 .guard-event .g-rule-hint { color: var(--ink-3); font-size: 11px; margin-right: 2px; }
 .guard-event .g-rule-actions .btn { padding: 2px 8px; line-height: 1.5; font-size: 11px; }
 .guard-event .g-rule-disable { color: #b42318; }
+.guard-quiet-select { max-width: 190px; }
+.guard-quiet-status { margin: 2px 0 6px; font-size: 11px; }
 
 /* ============================================================ 目录树多选 */
 .dirpicker {
