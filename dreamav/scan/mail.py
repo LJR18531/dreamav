@@ -5,9 +5,12 @@
 * 支持标准 RFC 822 / MIME ``.eml``（含嵌套 ``message/rfc822`` 中的附件）。
 * **不直接接入** Outlook/Thunderbird/Foxmail/网易邮箱大师/PWA 的邮箱数据库；用户需从
   客户端导出/另存为 ``.eml``。Outlook 二进制 ``.msg`` 暂不支持，会明确报错而不是假装扫描。
-* 只扫描 MIME 附件（有文件名或 Content-Disposition: attachment 的叶部件），不分析正文
-  钓鱼链接、SPF/DKIM/DMARC；不执行附件，不将附件解包到磁盘，只在内存中交给现有
-  `ScanEngine.scan_bytes`。引擎自身的压缩包/脚本/机器学习检测仍适用。
+* 扫描 MIME 附件（有文件名或 Content-Disposition: attachment 的叶部件）；同时从正文
+  text/plain / text/html 提取 HTTP(S) 链接并去重，可选交给调用方的本地 URL 库查询
+  回调比对（白名单优先）。**不访问/不点开链接、不加载远程图片**，不做 SPF/DKIM/DMARC、
+  发件人信誉或钓鱼页面启发式；未命中本地库只表示“未知”，不代表安全。
+* 不执行附件，不将附件解包到磁盘，只在内存中交给现有 `ScanEngine.scan_bytes`。
+  引擎自身的压缩包/脚本/机器学习检测仍适用。
 * 附件数与解码后总字节/单附件字节/整封邮件大小都有硬上限；超限项进入 ``skipped``
   并标记 ``limits_hit``，不会静默当成干净。
 """
@@ -15,12 +18,16 @@
 from __future__ import annotations
 
 import hashlib
+import html
+import re
 import stat
 import time
 from email import policy
 from email.parser import BytesParser
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 __all__ = [
     "MailError",
@@ -29,6 +36,7 @@ __all__ = [
     "MAX_TOTAL_ATTACHMENT_BYTES",
     "MAX_ATTACHMENTS",
     "extract_attachments",
+    "extract_body_urls",
     "scan_email_file",
     "capabilities",
 ]
@@ -38,6 +46,11 @@ MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 64 * 1024 * 1024
 MAX_ATTACHMENTS = 64
 MAX_MIME_DEPTH = 20
+MAX_BODY_URLS = 100
+MAX_BODY_BYTES = 1024 * 1024
+MAX_URL_LENGTH = 2048
+_URL_RE = re.compile(r"(?i)\b(?:https?|hxxps?)://[^\s<>\"'`]+")
+_DEFANG_RE = re.compile(r"\[\.\]|\(\.\)|\{\.\}")
 
 
 class MailError(ValueError):
@@ -63,7 +76,7 @@ def capabilities() -> dict[str, Any]:
             {"name": "网易邮箱大师", "mode": "版本支持导出 .eml 时可用；未做原生插件"},
             {"name": "Foxmail", "mode": "版本支持导出/另存为 .eml 时可用；未做原生插件"},
         ],
-        "note": "首版只支持标准 .eml 的附件扫描，不执行附件、不落盘解包，也不扫描邮件正文链接。",
+        "note": "支持标准 .eml 的附件内存扫描与正文 HTTP(S) 链接提取；链接仅交给本地恶意网址库/白名单比对，不访问、不点开、不加载远程内容，也不做邮件认证/钓鱼启发式。",
     }
 
 
@@ -211,13 +224,181 @@ def _normalize_verdict(result: dict[str, Any]) -> str:
     return verdict if verdict in ("clean", "suspicious", "malicious", "error") else "error"
 
 
+def _normalize_url_candidate(raw: Any) -> dict[str, Any] | None:
+    """安全规范化正文候选链接；仅接受 http(s)，移除凭据，不发起任何请求。"""
+    text = html.unescape(str(raw or "")).strip()
+    text = "".join(ch for ch in text if ch >= " " and ch != "\x7f").strip()
+    text = text.strip("\"'")
+    if not text:
+        return None
+    defanged = False
+    if text.startswith("//"):
+        text = "https:" + text
+    if re.match(r"(?i)^hxxps?://", text):
+        scheme = "https" if text[:5].lower() == "hxxps" else "http"
+        text = scheme + text[text.find("://"):]
+        defanged = True
+    if _DEFANG_RE.search(text):
+        text = _DEFANG_RE.sub(".", text)
+        defanged = True
+    text = text.rstrip(".,;:!?")
+    if not text or len(text) > MAX_URL_LENGTH:
+        return None
+    try:
+        parts = urlsplit(text)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname.lower().rstrip(".")
+    if not host or len(host) > 253 or any(ch.isspace() for ch in host):
+        return None
+    try:
+        if any(ord(ch) > 127 for ch in host):
+            host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    if not re.fullmatch(r"[a-z0-9._:\[\]-]+", host):
+        return None
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    # 丢弃 URL 中的 user:password@，避免在报告中扩散凭据。
+    normalized = f"{parts.scheme.lower()}://{authority}{parts.path}"
+    if parts.query:
+        normalized += "?" + parts.query
+    if len(normalized) > MAX_URL_LENGTH:
+        return None
+    return {"url": normalized, "domain": host, "defanged": defanged}
+
+
+class _HtmlUrlParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hrefs: list[str] = []
+        self.texts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, value in attrs:
+            if name.lower() == "href" and value:
+                self.hrefs.append(value)
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self.texts.append(data)
+
+
+def extract_body_urls(data: bytes, *, max_urls: int = MAX_BODY_URLS,
+                      max_body_bytes: int = MAX_BODY_BYTES) -> tuple[list[dict[str, Any]], bool]:
+    """从非附件正文提取 HTTP(S) 链接，返回 (去重后链接, 是否截断)。
+
+    仅解析 text/plain 与 text/html 的可见文本及 href；不抓取远程资源、不执行脚本。
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) > MAX_MESSAGE_BYTES:
+        raise MailError(f"邮件超过 {MAX_MESSAGE_BYTES // (1024 * 1024)} MiB 上限")
+    raw = bytes(data)
+    try:
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+    except Exception as exc:  # noqa: BLE001
+        raise MailError(f"邮件格式无法解析：{type(exc).__name__}") from exc
+    limit_urls = max(1, min(int(max_urls), 500))
+    limit_body = max(1024, min(int(max_body_bytes), MAX_MESSAGE_BYTES))
+    urls: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    truncated = False
+    body_bytes = 0
+
+    def add(raw_url: Any, source: str) -> None:
+        nonlocal truncated
+        if len(urls) >= limit_urls:
+            truncated = True
+            return
+        normalized = _normalize_url_candidate(raw_url)
+        if normalized is None:
+            return
+        key = normalized["url"]
+        if key in seen:
+            return
+        seen.add(key)
+        urls.append({**normalized, "source": source})
+
+    stack: list[tuple[Any, int]] = [(message, 0)]
+    while stack and not truncated:
+        part, depth = stack.pop()
+        if depth > MAX_MIME_DEPTH:
+            truncated = True
+            break
+        try:
+            is_multi = bool(part.is_multipart())
+        except Exception:  # noqa: BLE001
+            is_multi = False
+        if is_multi:
+            try:
+                children = list(part.get_payload() or [])
+            except Exception:  # noqa: BLE001
+                children = []
+            for child in reversed(children):
+                if hasattr(child, "get_content_type"):
+                    stack.append((child, depth + 1))
+            continue
+        if _is_attachment(part):
+            continue
+        try:
+            ctype = str(part.get_content_type()).lower()
+        except Exception:  # noqa: BLE001
+            continue
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            payload = part.get_payload(decode=True)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(payload, (bytes, bytearray)):
+            continue
+        payload = bytes(payload)
+        remaining = limit_body - body_bytes
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(payload) > remaining:
+            payload = payload[:remaining]
+            truncated = True
+        body_bytes += len(payload)
+        if not payload:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            text = payload.decode(charset, "replace")
+        except LookupError:
+            text = payload.decode("utf-8", "replace")
+        if ctype == "text/html":
+            parser = _HtmlUrlParser()
+            try:
+                parser.feed(text)
+                parser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            for href in parser.hrefs:
+                add(href, "html_href")
+            text_for_regex = " ".join(parser.texts)
+        else:
+            text_for_regex = text
+        for match in _URL_RE.finditer(html.unescape(text_for_regex)):
+            add(match.group(0), "text")
+    return urls, truncated
+
+
 def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
                     max_message_bytes: int = MAX_MESSAGE_BYTES,
                     max_attachment_bytes: int = MAX_ATTACHMENT_BYTES,
                     max_total_attachment_bytes: int = MAX_TOTAL_ATTACHMENT_BYTES,
                     max_attachments: int = MAX_ATTACHMENTS,
-                    max_depth: int = MAX_MIME_DEPTH) -> dict[str, Any]:
-    """读取一封邮件并在内存中扫描附件；不把附件解包到磁盘、不执行它们。"""
+                    max_depth: int = MAX_MIME_DEPTH,
+                    max_urls: int = MAX_BODY_URLS,
+                    max_body_bytes: int = MAX_BODY_BYTES,
+                    url_lookup: Callable[[str, str], dict[str, Any]] | None = None) -> dict[str, Any]:
+    """读取一封邮件并在内存中扫描附件/提取正文链接；不解包到磁盘、不执行或访问链接。"""
     target = Path(path)
     suffix = target.suffix.lower()
     if suffix == ".msg":
@@ -268,18 +449,64 @@ def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
                          "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
         results.append(item)
     verdicts = [item["verdict"] for item in results]
-    overall = ("malicious" if "malicious" in verdicts else
+    raw_urls, urls_truncated = extract_body_urls(
+        data, max_urls=max_urls, max_body_bytes=max_body_bytes)
+    urls: list[dict[str, Any]] = []
+    for raw_url in raw_urls:
+        entry = dict(raw_url)
+        if url_lookup is None:
+            entry["verdict"] = "unchecked"
+        else:
+            try:
+                looked = url_lookup(entry["url"], entry["domain"])
+                if not isinstance(looked, dict):
+                    raise TypeError("URL 查询未返回对象")
+                verdict = str(looked.get("verdict") or "error").lower()
+                if verdict not in ("malicious", "allowed", "unknown", "error"):
+                    verdict = "error"
+                entry["verdict"] = verdict
+                for key in ("categories", "sources", "allow_pattern", "matched_domain",
+                            "match_type", "error"):
+                    if key in looked and looked[key] is not None:
+                        value = looked[key]
+                        if isinstance(value, list):
+                            entry[key] = [str(item)[:160] for item in value[:8]]
+                        else:
+                            entry[key] = str(value)[:300]
+            except Exception as exc:  # noqa: BLE001 - 单个链接查询失败不影响附件结果
+                entry.update({"verdict": "error",
+                              "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
+        urls.append(entry)
+    url_verdicts = [item["verdict"] for item in urls]
+    url_malicious = url_verdicts.count("malicious")
+    url_allowed = url_verdicts.count("allowed")
+    url_unknown = url_verdicts.count("unknown")
+    url_error = url_verdicts.count("error")
+    overall = ("malicious" if "malicious" in verdicts or url_malicious else
                "suspicious" if "suspicious" in verdicts else
-               "error" if "error" in verdicts else
-               "partial" if skipped else "clean")
+               "error" if "error" in verdicts or url_error else
+               "partial" if skipped or urls_truncated else "clean")
     note = "仅在内存中解码并交引擎扫描，未执行附件、未将附件解包到磁盘。"
     if skipped:
         note += f" 有 {len(skipped)} 个附件因超限或解码失败被跳过，详见 skipped。"
-    if not attachments and not skipped:
-        note = "未发现 MIME 附件（正文与邮件头未做钓鱼链接/认证分析）。"
+    if urls:
+        note += (f" 正文提取 {len(urls)} 个去重 HTTP(S) 链接：本地库恶意 {url_malicious}、"
+                 f"白名单 {url_allowed}、未命中 {url_unknown}"
+                 + ("、未检查" if "unchecked" in url_verdicts else "")
+                 + ("、查询失败 " + str(url_error) if url_error else "")
+                 + "；没有访问或点开这些链接。")
+    if urls_truncated:
+        note += " 正文长度或链接数量达到上限，其余内容/链接未检查。"
+    if not attachments and not skipped and not urls:
+        note = "未发现 MIME 附件或正文 HTTP(S) 链接（邮件头、认证与发件人信誉未分析）。"
+    limits_hit = bool(skipped or urls_truncated)
     return {
         "ok": True, "path": str(target), "message": headers, "size": len(data),
         "attachment_count": len(attachments), "attachments": results,
-        "skipped": skipped, "limits_hit": bool(skipped), "verdict": overall,
+        "skipped": skipped, "verdict": overall,
+        "url_count": len(urls), "urls": urls, "urls_truncated": bool(urls_truncated),
+        "url_malicious_count": url_malicious, "url_allowed_count": url_allowed,
+        "url_unknown_count": url_unknown, "url_error_count": url_error,
+        "limits_hit": limits_hit,
         "scanned_at": time.time(), "note": note,
     }

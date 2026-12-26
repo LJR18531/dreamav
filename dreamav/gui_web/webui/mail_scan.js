@@ -8,8 +8,12 @@
   const state = { busy: false };
 
   const VERDICT_LABELS = {
-    clean: '未发现恶意附件', malicious: '发现恶意附件',
-    suspicious: '发现可疑附件', error: '部分附件无法判定', partial: '有附件被跳过，未完整扫描',
+    clean: '未发现本地库命中的恶意内容', malicious: '发现恶意内容',
+    suspicious: '发现可疑附件', error: '部分内容无法判定', partial: '有内容被跳过，未完整扫描',
+  };
+  const URL_VERDICT_LABELS = {
+    malicious: '本地恶意网址库命中', allowed: '白名单排除',
+    unknown: '本地库未命中（不代表安全）', error: '本地查询失败', unchecked: '未查询本地库',
   };
 
   function status(text, tone) {
@@ -63,14 +67,15 @@
       const message = data.message || {};
       summary.innerHTML = `<div class="entry-title">${bridge.escapeHtml(VERDICT_LABELS[data.verdict] || data.verdict || '扫描完成')}</div>` +
         `<div class="mail-attachment-meta">${bridge.escapeHtml(message.subject || '（无主题）')} · 发件人：${bridge.escapeHtml(message.from || '—')}</div>` +
-        `<div class="mail-attachment-meta">邮件大小 ${bridge.escapeHtml(formatBytes(data.size))} · 解码附件 ${data.attachment_count || 0} 个 · 跳过 ${(data.skipped || []).length} 个</div>` +
+        `<div class="mail-attachment-meta">邮件大小 ${bridge.escapeHtml(formatBytes(data.size))} · 解码附件 ${data.attachment_count || 0} 个 · 跳过 ${(data.skipped || []).length} 个 · 正文链接 ${data.url_count || 0} 个（恶意 ${data.url_malicious_count || 0} / 白名单 ${data.url_allowed_count || 0} / 未命中 ${data.url_unknown_count || 0}）</div>` +
         `<div class="mail-attachment-meta">${bridge.escapeHtml(data.note || '')}</div>`;
     }
     if (!box) return;
     const items = Array.isArray(data.attachments) ? data.attachments : [];
     const skipped = Array.isArray(data.skipped) ? data.skipped : [];
-    if (!items.length && !skipped.length) {
-      box.innerHTML = '<p class="panel-note">这封邮件没有发现 MIME 附件。正文链接与邮件头认证不在本功能扫描范围。</p>';
+    const urls = Array.isArray(data.urls) ? data.urls : [];
+    if (!items.length && !skipped.length && !urls.length) {
+      box.innerHTML = '<p class="panel-note">这封邮件没有发现 MIME 附件或正文 HTTP(S) 链接。</p>';
       return;
     }
     const rows = items.map((item) => `<div class="mail-attachment">` +
@@ -84,7 +89,17 @@
       `<div class="mail-attachment-name">已跳过：${bridge.escapeHtml(item.filename || '附件')}</div>` +
       `<div class="mail-attachment-meta">${bridge.escapeHtml(item.reason || '超出安全限制')}${item.size ? ` · ${bridge.escapeHtml(formatBytes(item.size))}` : ''}</div>` +
       `</div></div>`).join('');
-    box.innerHTML = rows + skippedRows;
+    const urlRows = urls.map((item) => `<div class="mail-attachment"><div class="mail-attachment-main">` +
+      `<div class="mail-attachment-name">${bridge.escapeHtml(item.url || '')}</div>` +
+      `<div class="mail-attachment-meta">${bridge.escapeHtml(URL_VERDICT_LABELS[item.verdict] || item.verdict || '未查询')} · 域名 ${bridge.escapeHtml(item.domain || '—')} · 来源 ${bridge.escapeHtml(item.source || '正文')}${item.defanged ? ' · 已还原混淆写法' : ''}</div>` +
+      (item.matched_domain ? `<div class="mail-attachment-meta">本地库命中：${bridge.escapeHtml(item.matched_domain)}${item.match_type === 'suffix' ? '（父域匹配）' : ''}</div>` : '') +
+      (item.allow_pattern ? `<div class="mail-attachment-meta">白名单规则：${bridge.escapeHtml(item.allow_pattern)}</div>` : '') +
+      ((item.categories || []).length ? `<div class="mail-attachment-meta">分类：${bridge.escapeHtml(item.categories.join('；'))}</div>` : '') +
+      ((item.sources || []).length ? `<div class="mail-attachment-meta">名单来源：${bridge.escapeHtml(item.sources.join('；'))}</div>` : '') +
+      (item.error ? `<div class="mail-attachment-meta">错误：${bridge.escapeHtml(item.error)}</div>` : '') +
+      `</div></div>`).join('');
+    const truncatedNote = data.urls_truncated ? '<p class="panel-note">正文长度或链接数量达到上限，其余内容/链接未检查。</p>' : '';
+    box.innerHTML = rows + skippedRows + (urlRows ? `<div class="mail-attachment-meta" style="margin-top:8px"><b>正文链接（仅本地库比对，未访问链接）</b></div>` + urlRows : '') + truncatedNote;
   }
 
   async function scanMail() {
@@ -95,7 +110,7 @@
     state.busy = true;
     const button = $('#mail-scan');
     if (button) button.disabled = true;
-    status('正在读取邮件、解码附件并交给扫描引擎…', 'info');
+    status('正在读取邮件、扫描附件并在本地比对正文链接…', 'info');
     if ($('#mail-results')) $('#mail-results').innerHTML = '';
     if ($('#mail-summary')) $('#mail-summary').hidden = true;
     try {
@@ -104,7 +119,7 @@
       renderReport(data);
       const verdict = data.verdict || 'clean';
       const tone = verdict === 'malicious' || verdict === 'suspicious' ? 'error' : verdict === 'clean' ? 'info' : 'error';
-      status(`${VERDICT_LABELS[verdict] || verdict}：扫描 ${data.attachment_count || 0} 个附件，跳过 ${(data.skipped || []).length} 个。`, tone);
+      status(`${VERDICT_LABELS[verdict] || verdict}：扫描 ${data.attachment_count || 0} 个附件，跳过 ${(data.skipped || []).length} 个；正文链接 ${data.url_count || 0} 个，本地库命中恶意 ${data.url_malicious_count || 0} 个。`, tone);
       if (verdict === 'malicious') bridge.toast('邮件附件扫描发现恶意内容', 'error');
     } catch (error) {
       status(`邮件扫描失败：${error.message || error}`, 'error');

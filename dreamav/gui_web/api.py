@@ -1779,7 +1779,7 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
 
     def mail_scan(self, path: str) -> dict[str, Any]:
-        """在内存中解码 .eml 附件并交给扫描引擎；不执行/不落盘解包。"""
+        """在内存中解码 .eml 附件并交给引擎；正文链接只做本地 URL 库/白名单比对。"""
         try:
             from ..scan import mail
 
@@ -1796,7 +1796,23 @@ class WebApi:
             def scanner(data: bytes, label: str) -> Any:
                 return engine.scan_bytes(data, label=label, detached=True)
 
-            return mail.scan_email_file(target, scanner)
+            def local_url_lookup(url: str, host: str) -> dict[str, Any]:
+                from ..scan import url_allowlist, url_library
+
+                allowed = url_allowlist.match_domain(host)
+                if allowed is not None:
+                    return {"verdict": "allowed",
+                            "allow_pattern": str((allowed or {}).get("pattern") or "")}
+                item = url_library.lookup_domain(host)
+                if item is not None:
+                    return {"verdict": "malicious",
+                            "matched_domain": str(item.get("matched_domain") or item.get("domain") or host),
+                            "match_type": str(item.get("match_type") or "exact"),
+                            "categories": item.get("categories") or [],
+                            "sources": item.get("sources") or []}
+                return {"verdict": "unknown"}
+
+            return mail.scan_email_file(target, scanner, url_lookup=local_url_lookup)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc), "verdict": "error", "attachments": []}
 

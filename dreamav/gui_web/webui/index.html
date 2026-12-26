@@ -647,7 +647,7 @@
 
         <!-- 邮件附件扫描 -->
         <section class="panel-view" data-view="mail" hidden>
-          <p class="panel-desc">在内存中解码标准 <code>.eml</code> 邮件的 MIME 附件，并交给现有扫描引擎检测。不会执行附件，也不会把附件解包落盘。</p>
+          <p class="panel-desc">在内存中解码标准 <code>.eml</code> 邮件的 MIME 附件并交现有引擎检测；同时提取正文 HTTP(S) 链接，仅在本地与恶意网址库/白名单比对。不会执行附件、解包落盘、访问链接，也不做邮件认证或发件人信誉判定。</p>
           <div class="panel-card">
             <div class="card-title">扫描一封邮件</div>
             <div class="mail-scan-row">
