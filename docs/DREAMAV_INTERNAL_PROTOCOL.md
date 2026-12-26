@@ -1,4 +1,4 @@
-# DreamAV 内部协作通信协议 v1.1（2026-12-25 修订）
+# DreamAV 内部协作通信协议 v1.1（2026-12-26 修订）
 
 > **2026-12-25 修订（Partner Loader Profile 现行语义）**：合作加载器**不再内置任何事件规则/策略层**；`rules.builtins` 仅兼容保留并恒返回 `count=0`、`deprecated=true`；`include_builtin` 仍接受布尔值但不注入任何规则；`builtin.` 仍是保留前缀（合作方不得创建/修改）。`drivers.catalog` 升级为 `catalog_version=7`、`driver_order=["kernel","filter","wfp","arp","guard","wesp"]`，新增 DreamAVKernel 0.16.0 `boot_guard_*` 动作与 DreamAVArp 1.0.0 `arp` 动作。详见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`；下文旧的内置规则/五驱动描述如与本文冲突，以新文档和 `drivers.catalog` 实时返回为准。
 
@@ -787,5 +787,20 @@ while True:
 - `api_guard.evaluate`（权限 `events.publish`）：参数 `{"event": <API 事件>, "synchronous"?: bool}`。输入事件由 `normalize_api_call` 归一化为 `event="api_call"` 上下文，并评估所有已启用合作方的 `event="api_call"` 规则；非法 API 事件返回 `ERR_INVALID_PARAMS`。返回 `enabled/mode/synchronous/event/matched/rules/alerts_queued/matched_rule_sets/decision`。
 - 决策 `decision={action,block,terminate,enforcement,matched_rules,action_result,reason}`：`action ∈ allow|record|alert|block|terminate`；多合作方命中按 `record < alert < block < terminate` 取最强有效动作；`matched_rules` 只含调用方自己的规则 ID，告警只入队给规则所属合作方。若同时命中其他合作方的同步 `block` 规则与 `terminate` 规则（含终止被受保护进程策略拒绝），在 `terminate=true` 时仍返回 `decision.block=true`、`action_result.block=true`、`block_enforced_by="api_guard_caller"`，调用方钩子仍须在调用前拒绝。
 - 主动执行约束：仅 `mode="protect"` 且规则所属合作方具备 `response.request` 时保留 `block/terminate`；`block` 只在 `synchronous=true` 时返回 `decision.block=true` 由调用前 API 钩子拒绝，异步事件返回 `reason="post_call_event_cannot_block"`；`terminate` 终止调用方 `subject.pid`（携带 `subject.create_time` 校验），拒绝 PID≤4、加载器自身/锚点 PID 与已声明受保护进程。
-- 规则字段：`RULE_FIELD_PATHS` 已新增 `subject.create_time/kernel_caller`、`object.target_pid/target_image/target_create_time/desired_access/remote/protection/size/address/synchronous/blocked/command_line/hook_id/thread_id/module/registry_path/value_name/value_data/service_name/service_binary/creation_flags/parent_pid`、`api.name/operation/family/remote/protection/protection_executable/protection_writable/size/address`。模板 `api_call_guard` 参数：`apis`、`operations`（含新增 `token_use/process_create/section/registry_set/service`）、`remote_only`（默认 true）、`trusted`。
-- 加载器版本 `1.4.0`；`system.capabilities.methods` 包含上述三方法，features 含 `api_guard/api_guard_rules/api_guard_synchronous_block/api_guard_terminate`。完整事件字段、8 个检测器、策略与 Rust 后端说明见 `docs/API_ACTIVE_DEFENSE_20261225.md`。
+- 规则字段：`RULE_FIELD_PATHS` 已新增 `subject.create_time/kernel_caller`、`object.target_pid/target_image/target_create_time/desired_access/remote/protection/size/address/synchronous/blocked/command_line/hook_id/thread_id/module/registry_path/value_name/value_data/service_name/service_binary/creation_flags/parent_pid`、`api.name/operation/family/remote/protection/protection_executable/protection_writable/size/address`。模板 `api_call_guard` 参数：`apis`、`operations`（含新增 `token_use/process_create/section/registry_set/service`）、`remote_only`（默认 true；评估本地 `hook/process_create/registry_set/service/token_use` 事件时必须设为 false）、`trusted`、`targets`（可选，`object.target_image` 路径通配列表，生成 `path_match` 条件）。
+- 加载器版本 `1.4.0`；`system.capabilities.methods` 包含上述三方法，features 含 `api_guard/api_guard_rules/api_guard_synchronous_block/api_guard_terminate`。完整事件字段、10 个检测器、策略与 Rust 后端说明见 `docs/API_ACTIVE_DEFENSE_20261225.md`。
+
+## 12. 原生 API Hook 客户端接入（2026-12-26 补充）
+
+DreamAV 提供 x64 原生 DLL `DreamAVApiHook.dll`（源码 `native/api_hook/`，配置模板 `native/api_hook/DreamAVApiHook.ini.example`），供业务进程进程内加载后按 v1.1 协议自动完成握手并同步调用 `api_guard.evaluate`：
+
+1. 在加载器侧以合作方身份登记 `peers.json`（授予 `events.publish`；规则需要 `block` 时还需 `response.request`），编写 `events=["api_call"]` 规则（可用 `api_call_guard` 模板，`operations`、`apis`、`targets`、`remote_only=false` 视场景选择），通过 `api_guard.set_policy` `{"mode":"protect","confirm":true}` 开启强制模式。
+2. 将 `DreamAVApiHook.dll` 与 `DreamAVApiHook.ini` 放到目标进程可读目录，INI 配置 `pipe`、`peer_id`、`secret_hex`（64 hex，对应 `peers.json` 共享密钥）、`timeout_ms`、`connect_timeout_ms`、重连间隔与 `fail_mode=open|closed`。DLL 加载时自动安装 Win32 Hook（最多 23 个；`MiniDumpWriteDump` 仅在进程已加载 `dbghelp.dll` 时安装）并连接管道；也可由宿主显式调用 `DreamAVApiHookStart(L"<config>")`。
+3. 拦截同步请求示例（帧序列见第 2 节，`method="api_guard.evaluate"`，`params` 内 `event` 为 `dreamav.api_call.v1` 字段）：
+
+```json
+{"method":"api_guard.evaluate","params":{"event":{"api":"WriteProcessMemory","pid":1234,"image":"C:\\work\\sample.exe","target_pid":5678,"target_image":"C:\\Windows\\System32\\cmd.exe","desired_access":31,"size":4096,"address":"0x1F0000","synchronous":true},"synchronous":true}}
+```
+
+响应 `result.decision.block=true` 时，DLL 在调用原 API 前返回失败（`ERROR_ACCESS_DENIED`）；`action="allow"` 或 `block=false` 时放行原调用。非同步事件（`synchronous=false`，如 ETW-TI 事后遥测）不会返回可阻断结果。
+4. `api_guard.evaluate` 未启用、加载器正在关闭或握手失败时：`fail_mode=open` 放行原 API 并递增 `fail_open_allows`/`ipc_errors`；`fail_mode=closed` 拒绝原 API 并递增 `fail_closed_blocks`。排障时可设 `DREAMAV_API_HOOK_DEBUG=1` 查看 stderr 日志。`DreamAVApiHookGetStatus` 返回 `hooks_installed/hooks_failed/connected/calls_intercepted/ipc_allows/ipc_blocks/ipc_errors/fail_open_allows/fail_closed_blocks`。

@@ -329,6 +329,10 @@ def _api_call_guard(params: dict[str, Any]) -> dict[str, Any]:
     trusted = _pattern_list(params.get("trusted"), "trusted", required=False) \
         if params.get("trusted") is not None else []
     parts.extend(_guard_actor("subject.image", trusted))
+    targets = _pattern_list(params.get("targets"), "targets", required=False) \
+        if params.get("targets") is not None else []
+    if targets:
+        parts.append(_any_path("object.target_image", targets))
     condition: dict[str, Any] = parts[0] if len(parts) == 1 else {"all": parts}
     return {"events": ["api_call"], "condition": condition}
 
@@ -494,6 +498,8 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
                             "description": "是否仅匹配跨进程调用（默认 true；同进程自身调用不触发）。"},
             "trusted": {"type": "path_list", "required": False,
                         "description": "允许调用这些 API 的信任进程镜像通配列表（subject.image）。"},
+            "targets": {"type": "path_list", "required": False,
+                        "description": "仅匹配目标进程镜像通配列表（object.target_image），如 lsass.exe、*\\winlogon.exe。"},
         },
         _api_call_guard,
         default_severity="high", default_enforcement="alert",

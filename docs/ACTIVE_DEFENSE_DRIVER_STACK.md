@@ -82,6 +82,7 @@
 | C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定/出口速度守卫/入站扫描守卫/出站端口扫描守卫、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain`，速度 monitor 链 `scenario.egress_velocity_chain`，入站扫描链 `scenario.inbound_sweep_chain`，出站扫描链 `scenario.outbound_scan_chain` |
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
+| API 调用级主动防御（用户态） | `DreamAVApiHook.dll` 内联 Hook 23 个 Win32 API（内存/线程/进程/令牌/注册表/服务） | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 10 类 API 滥用 |
 
 **降噪与误报控制**：
 - WFP 事件在 Guard 中按五元组/规则/方向做 15 秒窗口聚合，附带 `occurrences`，不重复刷审计；
@@ -103,6 +104,7 @@
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
 - **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=7` 开放全部驱动（含 DreamAVArp 与 BootGuard）运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
+- **原生 API Hook DLL（用户态补充层）**：`native/api_hook/DreamAVApiHook.dll` 不直接打开驱动设备，只通过加载器命名管道调用 `api_guard.evaluate`；由合作方自有 `api_call` 规则驱动同步阻断，不自带规则、不替代内核/微过滤/WFP 驱动。实现与接入细节见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节和 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 12 节。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
 ## 6. 兼容性与验证边界

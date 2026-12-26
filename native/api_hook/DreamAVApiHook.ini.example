@@ -1,0 +1,25 @@
+# DreamAVApiHook DLL 配置示例（与 DreamAVApiHook.dll 放在同一目录时自动加载）
+# 复制为 DreamAVApiHook.ini 并填写真实 peer_id / secret_hex。
+# 生产环境务必限制该文件 ACL 为 SYSTEM + Administrators，避免密钥泄露。
+
+# 合作加载器命名管道（与 peers.json / 加载器监听名一致）
+pipe=\\.\pipe\DreamAV.Internal.v1
+# 合作方 peer_id（需在 peers.json 中登记并具备 events.publish 权限）
+peer_id=partner.example
+# 32 字节共享密钥的十六进制（64 个十六进制字符）；也支持 secret=<文本>（不推荐）
+secret_hex=0000000000000000000000000000000000000000000000000000000000000000
+
+# 单次 api_guard.evaluate 响应超时（毫秒，默认 150）
+timeout_ms=150
+# 首次连接加载器超时（毫秒，默认 500）
+connect_timeout_ms=500
+# 断线重连间隔（毫秒，默认 1000）
+reconnect_interval_ms=1000
+# 加载器不可用或请求失败时的策略：
+#   open   = 放行原 API（默认，可用性优先）
+#   closed = 拒绝原 API（安全性优先；请确认加载器高可用后再启用）
+fail_mode=open
+# 设为 0/false 可禁用 DLL 自动加载（此时 DllMain 不会安装 Hook）
+enabled=1
+
+# 排障开关：设置环境变量 DREAMAV_API_HOOK_DEBUG=1 后，Hook 安装/评估日志输出到 stderr。

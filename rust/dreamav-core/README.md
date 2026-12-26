@@ -1,6 +1,6 @@
 # dreamav-core
 
-DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DSA-65）、后量子证书、高速扫描原语、结构化 JSONL 日志查询与 API 级主动防御行为链引擎。
+DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DSA-65）、后量子证书、高速扫描原语、结构化 JSONL 日志查询、API 级主动防御行为链引擎，以及合作方原生 API Hook DLL 的 Rust 检测核心。
 通过 `dreamav_core.dll` 由 Python `dreamav/rust_core.py` 用 ctypes 直接加载；同一份代码也构建为
 诊断 CLI `dreamav-core-cli`。
 
@@ -31,8 +31,8 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 
 ### API 级主动防御（`apiguard`）
 
-- `src/apiguard.rs`：把 ETW-TI / API 钩子事件归一化为 `dreamav.api_call.v1`，用有界状态机检测 8 类行为链：`remote_injection`、`thread_hijack`、`process_hollowing`、`credential_access`、`exec_memory`、`token_abuse`、`global_hook`、`shadow_copy_abuse`。
-- 覆盖 22 个 API 操作族、85 个规范 API 名（97 个别名，含注入、令牌、进程创建、注册表与服务写入），支持 `monitor/protect`、调用方白名单、凭据/敏感目标 glob、含目标创建时间的冷却去重和同步阻断/异步终止建议。
+- `src/apiguard.rs`：把 ETW-TI / API 钩子事件归一化为 `dreamav.api_call.v1`，用有界状态机检测 10 类行为链：`remote_injection`、`thread_hijack`、`process_hollowing`、`credential_access`、`exec_memory`、`token_abuse`、`global_hook`、`shadow_copy_abuse`、`persistence_abuse`、`defense_tamper`。
+- 覆盖 22 个 API 操作族、85 个规范 API 名（含注入、令牌、进程创建、注册表与服务写入、自启动持久化与安全防护篡改），支持 `monitor/protect`、调用方白名单、凭据/敏感目标 glob、含目标创建时间的冷却去重和同步阻断/异步终止建议；非跨进程事件仅评估 `hook/process_create/registry_set/service/token_use`。
 - JSON 操作：`apiguard.info / normalize / create / configure / ingest / status / reset / destroy`；全局句柄上限 128、每引擎独立互斥锁。Python `ApiBehaviorGuard(backend="auto")` 默认使用该后端，缺失/异常时回退纯 Python；`DREAMAV_API_GUARD_BACKEND=python|rust` 可覆盖。
 - 严格保留 100ns FILETIME 精度（纯整数运算）；只读 `protect` 不触发 `remote_injection` 误报；数字地址归一化为 `0x...`。
 

@@ -1,0 +1,208 @@
+// DreamAV Native API Hook - end-to-end probe used by automated tests.
+#include "dreamav_api_hook.h"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::wstring ModuleDir() {
+    wchar_t path[1024]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, 1024);
+    std::wstring result(path, length);
+    const size_t slash = result.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        result.resize(slash);
+    }
+    return result;
+}
+
+bool WriteUtf8(const std::wstring& path, const std::string& content) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD wrote = 0;
+    const bool ok = WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &wrote,
+                              nullptr) && wrote == content.size();
+    CloseHandle(file);
+    return ok;
+}
+
+std::string ToUtf8(const std::wstring& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size,
+                        nullptr, nullptr);
+    return out;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    std::wstring pipe = L"\\\\.\\pipe\\DreamAV.ApiHookProbe";
+    std::wstring peer_id;
+    std::wstring secret_hex;
+    std::wstring operation = L"write";
+    int timeout_ms = 400;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const std::wstring key = argv[i];
+        if (key == L"--pipe") pipe = argv[i + 1];
+        else if (key == L"--peer") peer_id = argv[i + 1];
+        else if (key == L"--secret-hex") secret_hex = argv[i + 1];
+        else if (key == L"--operation") operation = argv[i + 1];
+        else if (key == L"--timeout-ms") timeout_ms = _wtoi(argv[i + 1]);
+    }
+    if (peer_id.empty() || secret_hex.empty()) {
+        std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
+                              L"--secret-hex <hex> [--operation write|alloc|regset]\n");
+        return 2;
+    }
+
+    // Create a suspended child before hooks are installed.
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    wchar_t child_cmd[] = L"cmd.exe /c exit";
+    const BOOL child_ok = CreateProcessW(nullptr, child_cmd, nullptr, nullptr, FALSE,
+                                         CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr,
+                                         &startup, &child);
+    if (!child_ok) {
+        std::printf("{\"error\":\"spawn_child_failed\",\"last_error\":%lu}\n", GetLastError());
+        return 3;
+    }
+
+    const std::wstring dll_path = ModuleDir() + L"\\DreamAVApiHook.dll";
+    HMODULE module = LoadLibraryW(dll_path.c_str());
+    if (module == nullptr) {
+        std::printf("{\"error\":\"load_dll_failed\",\"last_error\":%lu}\n", GetLastError());
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        return 4;
+    }
+    using StartFn = int(__stdcall*)(const wchar_t*);
+    using StopFn = int(__stdcall*)();
+    using StatusFn = int(__stdcall*)(DreamAVApiHookStatus*);
+    auto start_fn = reinterpret_cast<StartFn>(reinterpret_cast<void*>(
+        GetProcAddress(module, "DreamAVApiHookStart")));
+    auto stop_fn = reinterpret_cast<StopFn>(reinterpret_cast<void*>(
+        GetProcAddress(module, "DreamAVApiHookStop")));
+    auto status_fn = reinterpret_cast<StatusFn>(reinterpret_cast<void*>(
+        GetProcAddress(module, "DreamAVApiHookGetStatus")));
+    if (start_fn == nullptr || stop_fn == nullptr || status_fn == nullptr) {
+        std::printf("{\"error\":\"missing_exports\"}\n");
+        FreeLibrary(module);
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        return 5;
+    }
+
+    wchar_t temp_dir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp_dir);
+    const std::wstring config_path = std::wstring(temp_dir) + L"DreamAVApiHookProbe_"
+        + std::to_wstring(GetCurrentProcessId()) + L".ini";
+    const std::string config =
+        "pipe=" + ToUtf8(pipe) + "\n"
+        "peer_id=" + ToUtf8(peer_id) + "\n"
+        "secret_hex=" + ToUtf8(secret_hex) + "\n"
+        "timeout_ms=" + std::to_string(timeout_ms) + "\n"
+        "connect_timeout_ms=1000\n"
+        "fail_mode=open\n";
+    if (!WriteUtf8(config_path, config)) {
+        std::printf("{\"error\":\"write_config_failed\"}\n");
+        FreeLibrary(module);
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        return 6;
+    }
+
+    const int start_code = start_fn(config_path.c_str());
+    BOOL ok = FALSE;
+    DWORD last_error = 0;
+    if (start_code == 0) {
+        if (operation == L"alloc") {
+            SIZE_T size = 0x1000;
+            void* memory = VirtualAllocEx(child.hProcess, nullptr, size, MEM_COMMIT | MEM_RESERVE,
+                                          PAGE_READWRITE);
+            ok = memory != nullptr;
+            last_error = ok ? 0 : GetLastError();
+            if (ok) {
+                VirtualFreeEx(child.hProcess, memory, 0, MEM_RELEASE);
+            }
+        } else if (operation == L"regset") {
+            HKEY key = nullptr;
+            const wchar_t* subkey = L"Software\\DreamAVApiHookProbe";
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                                &key, nullptr) == ERROR_SUCCESS) {
+                const wchar_t data[] = L"C:\\Users\\Public\\evil.exe";
+                const LONG result = RegSetValueExW(key, L"ProbeValue", 0, REG_SZ,
+                                                   reinterpret_cast<const BYTE*>(data),
+                                                   sizeof(data));
+                ok = result == ERROR_SUCCESS;
+                last_error = result == ERROR_SUCCESS ? 0 : static_cast<DWORD>(result);
+                RegCloseKey(key);
+                RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+            } else {
+                last_error = GetLastError();
+            }
+        } else if (operation == L"process") {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            wchar_t cmd[] = L"powershell -NoProfile -Command \"Set-MpPreference -DisableRealtimeMonitoring $true\"";
+            ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                                nullptr, &si, &pi);
+            last_error = ok ? 0 : GetLastError();
+            if (ok) {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } else {
+            void* remote = VirtualAllocEx(child.hProcess, nullptr, 0x1000,
+                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (remote == nullptr) {
+                last_error = GetLastError();
+            } else {
+                const unsigned char payload[2] = {0x90, 0xC3};
+                SIZE_T written = 0;
+                ok = WriteProcessMemory(child.hProcess, remote, payload, sizeof(payload), &written);
+                last_error = ok ? 0 : GetLastError();
+                VirtualFreeEx(child.hProcess, remote, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    DreamAVApiHookStatus status{};
+    status.size = sizeof(status);
+    if (status_fn != nullptr) {
+        status_fn(&status);
+    }
+    const int stop_code = start_code == 0 && stop_fn != nullptr ? stop_fn() : 0;
+    const bool blocked = start_code == 0 && !ok && last_error == ERROR_ACCESS_DENIED;
+    std::printf("{\"start\":%d,\"stop\":%d,\"hooks\":%u,\"failed\":%u,\"connected\":%u,"
+                "\"calls\":%llu,\"blocks\":%llu,\"operation\":\"%s\",\"ok\":%d,"
+                "\"last_error\":%lu,\"blocked\":%d}\n",
+                start_code, stop_code, status.hooks_installed, status.hooks_failed,
+                status.connected, static_cast<unsigned long long>(status.calls_intercepted),
+                static_cast<unsigned long long>(status.ipc_blocks), ToUtf8(operation).c_str(),
+                ok ? 1 : 0, last_error, blocked ? 1 : 0);
+    DeleteFileW(config_path.c_str());
+    FreeLibrary(module);
+    TerminateProcess(child.hProcess, 1);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return 0;
+}

@@ -1,0 +1,1582 @@
+// DreamAV Native API Hook - in-process API hooks wired to the DreamAV internal
+// protocol (v1.1) through the partner loader's api_guard.evaluate method.
+//
+// This is an original implementation. It intentionally intercepts the Win32
+// layer (kernel32/kernelbase/advapi32/user32/dbghelp) so partner products can
+// enforce their own rules synchronously before dangerous API calls execute.
+#include "dreamav_api_hook.h"
+
+#include "hook_engine.h"
+#include "loader_client.h"
+
+#include <tlhelp32.h>
+#include <winternl.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr const char* kVersion = "1.0.0";
+constexpr int kMaxHooks = 32;
+
+LoaderClient g_client;
+std::mutex g_lifecycle_mutex;
+std::atomic<bool> g_running{false};
+std::atomic<bool> g_fail_closed{false};
+std::atomic<uint64_t> g_calls{0};
+std::atomic<uint64_t> g_blocks{0};
+std::atomic<uint64_t> g_ipc_errors{0};
+std::atomic<uint64_t> g_fail_open{0};
+std::atomic<uint64_t> g_fail_closed_blocks{0};
+std::wstring g_last_error;
+HMODULE g_module = nullptr;
+thread_local int t_in_hook = 0;
+
+HookEntry g_entries[kMaxHooks];
+int g_entry_count = 0;
+uint32_t g_hooks_installed = 0;
+uint32_t g_hooks_failed = 0;
+
+uint32_t g_self_pid = 0;
+uint64_t g_self_create_time = 0;
+std::wstring g_self_image;
+
+struct HookGuard {
+    HookGuard() { ++t_in_hook; }
+    ~HookGuard() { --t_in_hook; }
+};
+
+void SetLastErrorText(const std::string& text) {
+    std::wstring wide(text.begin(), text.end());
+    g_last_error = wide;
+}
+
+void SetLastErrorText(const std::wstring& text) {
+    g_last_error = text;
+}
+
+std::wstring ToWide(const std::string& text, UINT codepage = CP_UTF8) {
+    if (text.empty()) {
+        return std::wstring();
+    }
+    const int size = MultiByteToWideChar(codepage, 0, text.data(), static_cast<int>(text.size()),
+                                        nullptr, 0);
+    if (size <= 0) {
+        return std::wstring();
+    }
+    std::wstring result(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(codepage, 0, text.data(), static_cast<int>(text.size()),
+                        result.data(), size);
+    return result;
+}
+
+std::string ToUtf8(const std::wstring& text) {
+    if (text.empty()) {
+        return std::string();
+    }
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return std::string();
+    }
+    std::string result(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        result.data(), size, nullptr, nullptr);
+    return result;
+}
+
+std::wstring LimitText(const std::wstring& text, size_t max_chars) {
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    return text.substr(0, max_chars);
+}
+
+std::string LimitUtf8(const std::string& text, size_t max_chars) {
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    size_t end = max_chars;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+        --end;
+    }
+    return text.substr(0, end);
+}
+
+std::string JsonEscape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (unsigned char ch : text) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    char buffer[8];
+                    std::snprintf(buffer, sizeof(buffer), "\\u%04x", ch);
+                    out += buffer;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string JsonString(const std::string& utf8) {
+    return "\"" + JsonEscape(utf8) + "\"";
+}
+
+std::string JsonStringW(const std::wstring& text, size_t max_chars = 2048) {
+    return JsonString(LimitUtf8(ToUtf8(LimitText(text, max_chars)), max_chars * 4));
+}
+
+void AppendUtf8Field(std::string& event, const char* key, const std::string& utf8) {
+    event += ",\"";
+    event += key;
+    event += "\":";
+    event += JsonString(utf8);
+}
+
+void AppendWideField(std::string& event, const char* key, const std::wstring& text,
+                     size_t max_chars = 2048) {
+    if (text.empty()) {
+        return;
+    }
+    event += ",\"";
+    event += key;
+    event += "\":";
+    event += JsonStringW(text, max_chars);
+}
+
+void AppendU64Field(std::string& event, const char* key, uint64_t value) {
+    event += ",\"";
+    event += key;
+    event += "\":";
+    event += std::to_string(value);
+}
+
+void AppendBoolField(std::string& event, const char* key, bool value) {
+    event += ",\"";
+    event += key;
+    event += "\":";
+    event += value ? "true" : "false";
+}
+
+void AppendHexField(std::string& event, const char* key, uint64_t value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "0x%llX", static_cast<unsigned long long>(value));
+    AppendUtf8Field(event, key, buffer);
+}
+
+uint64_t FileTimeToU64(const FILETIME& ft) {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
+std::wstring ModuleDirectory() {
+    wchar_t path[1024]{};
+    HMODULE module = g_module;
+    if (module == nullptr) {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&ModuleDirectory), &module);
+    }
+    const DWORD length = GetModuleFileNameW(module, path, 1024);
+    if (length == 0 || length >= 1024) {
+        return std::wstring();
+    }
+    std::wstring result(path, length);
+    const size_t slash = result.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        result.resize(slash);
+    }
+    return result;
+}
+
+bool FileExists(const std::wstring& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool ReadTextFile(const std::wstring& path, std::string* content) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+    content->resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    const bool ok = content->empty()
+        || (ReadFile(file, content->data(), static_cast<DWORD>(content->size()), &read, nullptr)
+            && read == content->size());
+    CloseHandle(file);
+    return ok;
+}
+
+std::string Trim(const std::string& value) {
+    size_t start = 0;
+    while (start < value.size()
+           && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r'
+               || value[start] == '\n')) {
+        ++start;
+    }
+    size_t end = value.size();
+    while (end > start
+           && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r'
+               || value[end - 1] == '\n')) {
+        --end;
+    }
+    return value.substr(start, end - start);
+}
+
+bool ParseHexBytes(const std::string& text, std::vector<uint8_t>* out) {
+    if (text.empty() || (text.size() % 2) != 0) {
+        return false;
+    }
+    out->clear();
+    out->reserve(text.size() / 2);
+    auto nibble = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < text.size(); i += 2) {
+        const int high = nibble(text[i]);
+        const int low = nibble(text[i + 1]);
+        if (high < 0 || low < 0) {
+            return false;
+        }
+        out->push_back(static_cast<uint8_t>((high << 4) | low));
+    }
+    return !out->empty();
+}
+
+bool LoadConfigFile(const std::wstring& path, LoaderClientConfig* config, bool* fail_closed,
+                    bool* enabled) {
+    std::string content;
+    if (!ReadTextFile(path, &content)) {
+        SetLastErrorText(std::wstring(L"cannot read config: ") + path);
+        return false;
+    }
+    if (content.size() >= 3 && static_cast<unsigned char>(content[0]) == 0xEF
+        && static_cast<unsigned char>(content[1]) == 0xBB
+        && static_cast<unsigned char>(content[2]) == 0xBF) {
+        content.erase(0, 3);
+    }
+    std::string pipe_name = "\\\\.\\pipe\\DreamAV.Internal.v1";
+    std::string peer_id;
+    std::string secret_hex;
+    std::string secret_text;
+    int timeout_ms = 150;
+    int connect_timeout_ms = 500;
+    int reconnect_interval_ms = 1000;
+    bool fail_closed_value = false;
+    bool enabled_value = true;
+
+    size_t line_start = 0;
+    while (line_start <= content.size()) {
+        const size_t line_end = content.find('\n', line_start);
+        std::string line = Trim(content.substr(line_start,
+            line_end == std::string::npos ? std::string::npos : line_end - line_start));
+        if (!line.empty() && line[0] != '#' && line[0] != ';') {
+            const size_t equals = line.find('=');
+            if (equals != std::string::npos) {
+                const std::string key = Trim(line.substr(0, equals));
+                std::string value = Trim(line.substr(equals + 1));
+                if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"')
+                                          || (value.front() == '\'' && value.back() == '\''))) {
+                    value = value.substr(1, value.size() - 2);
+                }
+                std::string lower_key = key;
+                std::transform(lower_key.begin(), lower_key.end(), lower_key.begin(),
+                               [](unsigned char ch) { return static_cast<char>(::tolower(ch)); });
+                auto parse_int = [&](int* target) {
+                    try {
+                        const int parsed = std::stoi(value);
+                        if (parsed > 0) {
+                            *target = parsed;
+                        }
+                    } catch (...) {
+                    }
+                };
+                if (lower_key == "pipe") {
+                    pipe_name = value;
+                } else if (lower_key == "peer_id") {
+                    peer_id = value;
+                } else if (lower_key == "secret_hex") {
+                    secret_hex = value;
+                } else if (lower_key == "secret") {
+                    secret_text = value;
+                } else if (lower_key == "timeout_ms") {
+                    parse_int(&timeout_ms);
+                } else if (lower_key == "connect_timeout_ms") {
+                    parse_int(&connect_timeout_ms);
+                } else if (lower_key == "reconnect_interval_ms") {
+                    parse_int(&reconnect_interval_ms);
+                } else if (lower_key == "fail_mode") {
+                    fail_closed_value = (value == "closed" || value == "fail_closed"
+                                         || value == "1" || value == "true");
+                } else if (lower_key == "fail_closed") {
+                    fail_closed_value = (value == "1" || value == "true" || value == "yes");
+                } else if (lower_key == "enabled" || lower_key == "autostart") {
+                    enabled_value = !(value == "0" || value == "false" || value == "no");
+                }
+            }
+        }
+        if (line_end == std::string::npos) {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    if (enabled != nullptr) {
+        *enabled = enabled_value;
+    }
+    if (peer_id.empty()) {
+        SetLastErrorText(L"config missing peer_id");
+        return false;
+    }
+    config->pipe_name = ToWide(pipe_name);
+    config->peer_id = peer_id;
+    if (!secret_hex.empty()) {
+        if (!ParseHexBytes(secret_hex, &config->secret)) {
+            SetLastErrorText(L"config secret_hex is invalid");
+            return false;
+        }
+    } else if (!secret_text.empty()) {
+        config->secret.assign(secret_text.begin(), secret_text.end());
+    } else {
+        SetLastErrorText(L"config missing secret_hex or secret");
+        return false;
+    }
+    config->timeout_ms = timeout_ms;
+    config->connect_timeout_ms = connect_timeout_ms;
+    config->reconnect_interval_ms = reconnect_interval_ms;
+    config->fail_closed = fail_closed_value;
+    if (fail_closed != nullptr) {
+        *fail_closed = fail_closed_value;
+    }
+    return true;
+}
+
+void CacheSelfIdentity() {
+    g_self_pid = GetCurrentProcessId();
+    wchar_t image[1024]{};
+    DWORD length = 1024;
+    if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, image, &length)) {
+        g_self_image.assign(image, length);
+    }
+    FILETIME creation{}, exit_time{}, kernel{}, user{};
+    if (GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user)) {
+        g_self_create_time = FileTimeToU64(creation);
+    }
+}
+
+struct ProcessInfo {
+    uint32_t pid = 0;
+    std::wstring image;
+    uint64_t create_time = 0;
+};
+
+void QueryProcessInfoFromHandle(HANDLE process, uint32_t fallback_pid, ProcessInfo* info) {
+    if (info == nullptr) {
+        return;
+    }
+    info->pid = fallback_pid;
+    if (process == nullptr) {
+        return;
+    }
+    const DWORD pid = GetProcessId(process);
+    if (pid != 0) {
+        info->pid = pid;
+    }
+    wchar_t image[1024]{};
+    DWORD length = 1024;
+    if (QueryFullProcessImageNameW(process, 0, image, &length)) {
+        info->image.assign(image, length);
+    }
+    FILETIME creation{}, exit_time{}, kernel{}, user{};
+    if (GetProcessTimes(process, &creation, &exit_time, &kernel, &user)) {
+        info->create_time = FileTimeToU64(creation);
+    }
+}
+
+void QueryProcessInfoByPid(uint32_t pid, ProcessInfo* info) {
+    if (info == nullptr) {
+        return;
+    }
+    info->pid = pid;
+    if (pid == 0 || pid == 4) {
+        return;
+    }
+    // Under t_in_hook > 0 the OpenProcess detour passes straight through.
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process != nullptr) {
+        QueryProcessInfoFromHandle(process, pid, info);
+        CloseHandle(process);
+    }
+}
+
+uint32_t ThreadIdToProcessId(uint32_t thread_id) {
+    if (thread_id == 0) {
+        return 0;
+    }
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    uint32_t pid = 0;
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32ThreadID == thread_id) {
+                pid = entry.th32OwnerProcessID;
+                break;
+            }
+        } while (Thread32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return pid;
+}
+
+const wchar_t* RootKeyName(HKEY key) {
+    if (key == HKEY_CLASSES_ROOT) return L"HKEY_CLASSES_ROOT";
+    if (key == HKEY_CURRENT_USER) return L"HKEY_CURRENT_USER";
+    if (key == HKEY_LOCAL_MACHINE) return L"HKEY_LOCAL_MACHINE";
+    if (key == HKEY_USERS) return L"HKEY_USERS";
+    if (key == HKEY_CURRENT_CONFIG) return L"HKEY_CURRENT_CONFIG";
+    return L"";
+}
+
+using NtQueryKeyFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+std::wstring QueryRegistryPath(HKEY key) {
+    static NtQueryKeyFn query_key = reinterpret_cast<NtQueryKeyFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryKey")));
+    std::wstring subkey;
+    if (query_key != nullptr && key != nullptr) {
+        // KeyNameInformation = 3
+        struct KeyNameBuffer {
+            ULONG name_length;
+            wchar_t name[1];
+        };
+        std::vector<uint8_t> buffer(4096, 0);
+        ULONG returned = 0;
+        const LONG status = query_key(key, 3, buffer.data(),
+                                      static_cast<ULONG>(buffer.size()), &returned);
+        if (status >= 0) {
+            const auto* info = reinterpret_cast<const KeyNameBuffer*>(buffer.data());
+            const size_t chars = std::min<size_t>(info->name_length / sizeof(wchar_t), 2000);
+            subkey.assign(info->name, chars);
+        }
+    }
+    const wchar_t* root = RootKeyName(key);
+    if (root[0] == L'\0') {
+        return subkey;
+    }
+    if (subkey.empty()) {
+        return root;
+    }
+    if (subkey.size() >= wcslen(root) && _wcsnicmp(subkey.c_str(), root, wcslen(root)) == 0) {
+        return subkey;
+    }
+    return std::wstring(root) + L"\\" + subkey;
+}
+
+std::wstring RegistryValueData(DWORD type, const BYTE* data, DWORD size) {
+    if (data == nullptr || size == 0) {
+        return std::wstring();
+    }
+    if (type == REG_SZ || type == REG_EXPAND_SZ) {
+        const auto* text = reinterpret_cast<const wchar_t*>(data);
+        size_t chars = size / sizeof(wchar_t);
+        while (chars > 0 && text[chars - 1] == L'\0') {
+            --chars;
+        }
+        return LimitText(std::wstring(text, chars), 512);
+    }
+    if (type == REG_MULTI_SZ) {
+        const auto* text = reinterpret_cast<const wchar_t*>(data);
+        size_t chars = size / sizeof(wchar_t);
+        size_t end = 0;
+        while (end < chars && text[end] != L'\0') {
+            ++end;
+        }
+        return LimitText(std::wstring(text, end), 512);
+    }
+    if (type == REG_DWORD && size >= sizeof(DWORD)) {
+        DWORD value = 0;
+        std::memcpy(&value, data, sizeof(value));
+        return std::to_wstring(value);
+    }
+    if (type == REG_QWORD && size >= sizeof(uint64_t)) {
+        uint64_t value = 0;
+        std::memcpy(&value, data, sizeof(value));
+        return std::to_wstring(value);
+    }
+    std::wstring hex = L"hex:";
+    const size_t limit = std::min<size_t>(size, 24);
+    wchar_t chunk[4]{};
+    for (size_t i = 0; i < limit; ++i) {
+        std::swprintf(chunk, 4, L"%02x", data[i]);
+        hex += chunk;
+    }
+    return hex;
+}
+
+std::string BuildEvent(const char* api, const ProcessInfo* target = nullptr, bool remote = false) {
+    std::string event = "{\"api\":" + JsonString(api);
+    AppendU64Field(event, "pid", g_self_pid);
+    AppendWideField(event, "image", g_self_image, 512);
+    AppendU64Field(event, "create_time", g_self_create_time);
+    event += ",\"source\":\"native-api-hook\",\"synchronous\":true";
+    if (target != nullptr && target->pid != 0) {
+        AppendU64Field(event, "target_pid", target->pid);
+        AppendWideField(event, "target_image", target->image, 512);
+        AppendU64Field(event, "target_create_time", target->create_time);
+        AppendBoolField(event, "remote", remote);
+    }
+    return event;
+}
+
+bool OperationIsEvaluatedLocally(const char* operation) {
+    return std::strcmp(operation, "hook") == 0
+        || std::strcmp(operation, "process_create") == 0
+        || std::strcmp(operation, "registry_set") == 0
+        || std::strcmp(operation, "service") == 0
+        || std::strcmp(operation, "token_use") == 0;
+}
+
+bool DebugEnabled();
+
+bool EvaluateEvent(const std::string& event, const char* operation, bool remote) {
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] eval enter op=%hs remote=%d t=%d\n", operation,
+                      remote ? 1 : 0, t_in_hook);
+        std::fflush(stderr);
+    }
+    if (!g_running.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!remote && !OperationIsEvaluatedLocally(operation)) {
+        return false;
+    }
+    g_calls.fetch_add(1, std::memory_order_relaxed);
+    bool block = false;
+    std::string error;
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] eval ipc done t=%d\n", t_in_hook);
+        std::fflush(stderr);
+    }
+    if (!g_client.Evaluate(event, &block, &error)) {
+        if (DebugEnabled()) {
+            std::fwprintf(stderr, L"[hook] eval ipc error\n");
+            std::fflush(stderr);
+        }
+        g_ipc_errors.fetch_add(1, std::memory_order_relaxed);
+        if (g_fail_closed.load(std::memory_order_relaxed)) {
+            g_fail_closed_blocks.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        g_fail_open.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (block) {
+        g_blocks.fetch_add(1, std::memory_order_relaxed);
+    }
+    return block;
+}
+
+void AppendTargetFields(std::string& event, const ProcessInfo& target, bool remote) {
+    AppendU64Field(event, "target_pid", target.pid);
+    AppendWideField(event, "target_image", target.image, 512);
+    AppendU64Field(event, "target_create_time", target.create_time);
+    AppendBoolField(event, "remote", remote);
+}
+
+// ------------------------------------------------------------------ function pointers
+using FnVirtualAllocEx = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
+using FnVirtualProtectEx = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
+using FnWriteProcessMemory = BOOL(WINAPI*)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T*);
+using FnReadProcessMemory = BOOL(WINAPI*)(HANDLE, LPCVOID, LPVOID, SIZE_T, SIZE_T*);
+using FnCreateRemoteThread = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, SIZE_T,
+                                             LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+using FnCreateRemoteThreadEx = HANDLE(WINAPI*)(HANDLE, LPSECURITY_ATTRIBUTES, SIZE_T,
+                                               LPTHREAD_START_ROUTINE, LPVOID, DWORD,
+                                               LPPROC_THREAD_ATTRIBUTE_LIST, LPDWORD);
+using FnOpenProcess = HANDLE(WINAPI*)(DWORD, BOOL, DWORD);
+using FnQueueUserAPC = DWORD(WINAPI*)(PAPCFUNC, HANDLE, ULONG_PTR);
+using FnThreadSimple = DWORD(WINAPI*)(HANDLE);
+using FnSetThreadContext = BOOL(WINAPI*)(HANDLE, const CONTEXT*);
+using FnSetWindowsHookEx = HHOOK(WINAPI*)(int, HOOKPROC, HINSTANCE, DWORD);
+using FnCreateProcessW = BOOL(WINAPI*)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES,
+                                      LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR,
+                                      LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using FnCreateProcessA = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES,
+                                      LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCSTR,
+                                      LPSTARTUPINFOA, LPPROCESS_INFORMATION);
+using FnWinExec = UINT(WINAPI*)(LPCSTR, UINT);
+using FnOpenProcessToken = BOOL(WINAPI*)(HANDLE, DWORD, PHANDLE);
+using FnRegSetValueExW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
+using FnRegSetValueExA = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
+using FnCreateServiceW = SC_HANDLE(WINAPI*)(SC_HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD,
+                                           DWORD, LPCWSTR, LPCWSTR, LPDWORD, LPCWSTR, LPCWSTR,
+                                           LPCWSTR);
+using FnCreateServiceA = SC_HANDLE(WINAPI*)(SC_HANDLE, LPCSTR, LPCSTR, DWORD, DWORD, DWORD,
+                                           DWORD, LPCSTR, LPCSTR, LPDWORD, LPCSTR, LPCSTR,
+                                           LPCSTR);
+using FnCreateProcessWithTokenW = BOOL(WINAPI*)(HANDLE, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID,
+                                               LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+
+FnVirtualAllocEx p_VirtualAllocEx = nullptr;
+FnVirtualProtectEx p_VirtualProtectEx = nullptr;
+FnWriteProcessMemory p_WriteProcessMemory = nullptr;
+FnReadProcessMemory p_ReadProcessMemory = nullptr;
+FnCreateRemoteThread p_CreateRemoteThread = nullptr;
+FnCreateRemoteThreadEx p_CreateRemoteThreadEx = nullptr;
+FnOpenProcess p_OpenProcess = nullptr;
+FnQueueUserAPC p_QueueUserAPC = nullptr;
+FnThreadSimple p_SuspendThread = nullptr;
+FnThreadSimple p_ResumeThread = nullptr;
+FnSetThreadContext p_SetThreadContext = nullptr;
+FnSetWindowsHookEx p_SetWindowsHookExW = nullptr;
+FnSetWindowsHookEx p_SetWindowsHookExA = nullptr;
+FnCreateProcessW p_CreateProcessW = nullptr;
+FnCreateProcessA p_CreateProcessA = nullptr;
+FnWinExec p_WinExec = nullptr;
+FnOpenProcessToken p_OpenProcessToken = nullptr;
+FnRegSetValueExW p_RegSetValueExW = nullptr;
+FnRegSetValueExA p_RegSetValueExA = nullptr;
+FnCreateServiceW p_CreateServiceW = nullptr;
+FnCreateServiceA p_CreateServiceA = nullptr;
+FnCreateProcessWithTokenW p_CreateProcessWithTokenW = nullptr;
+FnMiniDumpWriteDump p_MiniDumpWriteDump = nullptr;
+
+// ------------------------------------------------------------------ memory / thread detours
+LPVOID WINAPI Detour_VirtualAllocEx(HANDLE hProcess, LPVOID lpAddress, SIZE_T dwSize,
+                                    DWORD flAllocationType, DWORD flProtect) {
+    if (t_in_hook > 0 || p_VirtualAllocEx == nullptr) {
+        return p_VirtualAllocEx != nullptr
+            ? p_VirtualAllocEx(hProcess, lpAddress, dwSize, flAllocationType, flProtect)
+            : nullptr;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("VirtualAllocEx", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(lpAddress));
+    AppendU64Field(event, "size", dwSize);
+    AppendU64Field(event, "desired_access", flAllocationType);
+    AppendU64Field(event, "protection", flProtect);
+    event += "}";
+    if (EvaluateEvent(event, "alloc", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_VirtualAllocEx(hProcess, lpAddress, dwSize, flAllocationType, flProtect);
+}
+
+BOOL WINAPI Detour_VirtualProtectEx(HANDLE hProcess, LPVOID lpAddress, SIZE_T dwSize,
+                                    DWORD flNewProtect, PDWORD lpflOldProtect) {
+    if (t_in_hook > 0 || p_VirtualProtectEx == nullptr) {
+        return p_VirtualProtectEx != nullptr
+            ? p_VirtualProtectEx(hProcess, lpAddress, dwSize, flNewProtect, lpflOldProtect)
+            : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("VirtualProtectEx", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(lpAddress));
+    AppendU64Field(event, "size", dwSize);
+    AppendU64Field(event, "protection", flNewProtect);
+    event += "}";
+    if (EvaluateEvent(event, "protect", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_VirtualProtectEx(hProcess, lpAddress, dwSize, flNewProtect, lpflOldProtect);
+}
+
+BOOL WINAPI Detour_WriteProcessMemory(HANDLE hProcess, LPVOID lpBaseAddress, LPCVOID lpBuffer,
+                                      SIZE_T nSize, SIZE_T* lpNumberOfBytesWritten) {
+    if (t_in_hook > 0 || p_WriteProcessMemory == nullptr) {
+        return p_WriteProcessMemory != nullptr
+            ? p_WriteProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesWritten)
+            : FALSE;
+    }
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] write enter t=%d\n", t_in_hook);
+        std::fflush(stderr);
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, 0, &target);
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] write info pid=%u self=%u t=%d\n", target.pid, g_self_pid,
+                      t_in_hook);
+        std::fflush(stderr);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("WriteProcessMemory", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(lpBaseAddress));
+    AppendU64Field(event, "size", nSize);
+    event += "}";
+    if (EvaluateEvent(event, "write", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] write calling original\n");
+        std::fflush(stderr);
+    }
+    const BOOL result = p_WriteProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize,
+                                             lpNumberOfBytesWritten);
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] write original returned ok=%d\n", result);
+        std::fflush(stderr);
+    }
+    return result;
+}
+
+BOOL WINAPI Detour_ReadProcessMemory(HANDLE hProcess, LPCVOID lpBaseAddress, LPVOID lpBuffer,
+                                     SIZE_T nSize, SIZE_T* lpNumberOfBytesRead) {
+    if (t_in_hook > 0 || p_ReadProcessMemory == nullptr) {
+        return p_ReadProcessMemory != nullptr
+            ? p_ReadProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead)
+            : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("ReadProcessMemory", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(lpBaseAddress));
+    AppendU64Field(event, "size", nSize);
+    event += "}";
+    if (EvaluateEvent(event, "read", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ReadProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize,
+                               lpNumberOfBytesRead);
+}
+
+HANDLE WINAPI Detour_CreateRemoteThread(HANDLE hProcess, LPSECURITY_ATTRIBUTES lpThreadAttributes,
+                                        SIZE_T dwStackSize, LPTHREAD_START_ROUTINE lpStartAddress,
+                                        LPVOID lpParameter, DWORD dwCreationFlags,
+                                        LPDWORD lpThreadId) {
+    if (t_in_hook > 0 || p_CreateRemoteThread == nullptr) {
+        return p_CreateRemoteThread != nullptr
+            ? p_CreateRemoteThread(hProcess, lpThreadAttributes, dwStackSize, lpStartAddress,
+                                   lpParameter, dwCreationFlags, lpThreadId)
+            : nullptr;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("CreateRemoteThread", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(lpStartAddress));
+    AppendU64Field(event, "size", dwStackSize);
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    event += "}";
+    if (EvaluateEvent(event, "thread_create", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_CreateRemoteThread(hProcess, lpThreadAttributes, dwStackSize, lpStartAddress,
+                                lpParameter, dwCreationFlags, lpThreadId);
+}
+
+HANDLE WINAPI Detour_CreateRemoteThreadEx(HANDLE hProcess,
+                                          LPSECURITY_ATTRIBUTES lpThreadAttributes,
+                                          SIZE_T dwStackSize,
+                                          LPTHREAD_START_ROUTINE lpStartAddress,
+                                          LPVOID lpParameter, DWORD dwCreationFlags,
+                                          LPPROC_THREAD_ATTRIBUTE_LIST lpAttributeList,
+                                          LPDWORD lpThreadId) {
+    if (t_in_hook > 0 || p_CreateRemoteThreadEx == nullptr) {
+        return p_CreateRemoteThreadEx != nullptr
+            ? p_CreateRemoteThreadEx(hProcess, lpThreadAttributes, dwStackSize, lpStartAddress,
+                                     lpParameter, dwCreationFlags, lpAttributeList, lpThreadId)
+            : nullptr;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("CreateRemoteThreadEx", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(lpStartAddress));
+    AppendU64Field(event, "size", dwStackSize);
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    event += "}";
+    if (EvaluateEvent(event, "thread_create", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_CreateRemoteThreadEx(hProcess, lpThreadAttributes, dwStackSize, lpStartAddress,
+                                  lpParameter, dwCreationFlags, lpAttributeList, lpThreadId);
+}
+
+HANDLE WINAPI Detour_OpenProcess(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId) {
+    if (t_in_hook > 0 || p_OpenProcess == nullptr) {
+        return p_OpenProcess != nullptr
+            ? p_OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId)
+            : nullptr;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoByPid(dwProcessId, &target);
+    const bool remote = dwProcessId != 0 && dwProcessId != g_self_pid;
+    std::string event = BuildEvent("OpenProcess", &target, remote);
+    AppendU64Field(event, "desired_access", dwDesiredAccess);
+    event += "}";
+    if (EvaluateEvent(event, "open_process", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId);
+}
+
+DWORD WINAPI Detour_QueueUserAPC(PAPCFUNC pfnAPC, HANDLE hThread, ULONG_PTR dwData) {
+    if (t_in_hook > 0 || p_QueueUserAPC == nullptr) {
+        return p_QueueUserAPC != nullptr
+            ? p_QueueUserAPC(pfnAPC, hThread, dwData) : 0;
+    }
+    HookGuard guard;
+    (void)dwData;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(nullptr, ThreadIdToProcessId(GetThreadId(hThread)), &target);
+    if (target.pid != 0) {
+        QueryProcessInfoByPid(target.pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("QueueUserAPC", &target, remote);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(pfnAPC));
+    event += "}";
+    if (EvaluateEvent(event, "apc", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    return p_QueueUserAPC(pfnAPC, hThread, dwData);
+}
+
+DWORD WINAPI Detour_SuspendThread(HANDLE hThread) {
+    if (t_in_hook > 0 || p_SuspendThread == nullptr) {
+        return p_SuspendThread != nullptr ? p_SuspendThread(hThread) : static_cast<DWORD>(-1);
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(GetThreadId(hThread));
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("SuspendThread", &target, remote);
+    AppendU64Field(event, "thread_id", GetThreadId(hThread));
+    event += "}";
+    if (EvaluateEvent(event, "suspend", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return static_cast<DWORD>(-1);
+    }
+    return p_SuspendThread(hThread);
+}
+
+DWORD WINAPI Detour_ResumeThread(HANDLE hThread) {
+    if (t_in_hook > 0 || p_ResumeThread == nullptr) {
+        return p_ResumeThread != nullptr ? p_ResumeThread(hThread) : static_cast<DWORD>(-1);
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(GetThreadId(hThread));
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("ResumeThread", &target, remote);
+    AppendU64Field(event, "thread_id", GetThreadId(hThread));
+    event += "}";
+    if (EvaluateEvent(event, "resume", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return static_cast<DWORD>(-1);
+    }
+    return p_ResumeThread(hThread);
+}
+
+BOOL WINAPI Detour_SetThreadContext(HANDLE hThread, const CONTEXT* lpContext) {
+    if (t_in_hook > 0 || p_SetThreadContext == nullptr) {
+        return p_SetThreadContext != nullptr ? p_SetThreadContext(hThread, lpContext) : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(GetThreadId(hThread));
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("SetThreadContext", &target, remote);
+    AppendU64Field(event, "thread_id", GetThreadId(hThread));
+    event += "}";
+    if (EvaluateEvent(event, "set_context", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_SetThreadContext(hThread, lpContext);
+}
+
+// ------------------------------------------------------------------ hook / process detours
+HHOOK WINAPI Detour_SetWindowsHookExW(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId) {
+    if (t_in_hook > 0 || p_SetWindowsHookExW == nullptr) {
+        return p_SetWindowsHookExW != nullptr
+            ? p_SetWindowsHookExW(idHook, lpfn, hmod, dwThreadId) : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("SetWindowsHookExW");
+    AppendU64Field(event, "hook_id", static_cast<uint32_t>(idHook));
+    AppendU64Field(event, "thread_id", dwThreadId);
+    if (hmod != nullptr) {
+        wchar_t module[1024]{};
+        const DWORD length = GetModuleFileNameW(hmod, module, 1024);
+        if (length > 0 && length < 1024) {
+            AppendWideField(event, "module", std::wstring(module, length), 512);
+        }
+    }
+    event += "}";
+    if (EvaluateEvent(event, "hook", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_SetWindowsHookExW(idHook, lpfn, hmod, dwThreadId);
+}
+
+HHOOK WINAPI Detour_SetWindowsHookExA(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId) {
+    if (t_in_hook > 0 || p_SetWindowsHookExA == nullptr) {
+        return p_SetWindowsHookExA != nullptr
+            ? p_SetWindowsHookExA(idHook, lpfn, hmod, dwThreadId) : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("SetWindowsHookExA");
+    AppendU64Field(event, "hook_id", static_cast<uint32_t>(idHook));
+    AppendU64Field(event, "thread_id", dwThreadId);
+    if (hmod != nullptr) {
+        wchar_t module[1024]{};
+        const DWORD length = GetModuleFileNameW(hmod, module, 1024);
+        if (length > 0 && length < 1024) {
+            AppendWideField(event, "module", std::wstring(module, length), 512);
+        }
+    }
+    event += "}";
+    if (EvaluateEvent(event, "hook", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_SetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
+}
+
+BOOL WINAPI Detour_CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
+                                  LPSECURITY_ATTRIBUTES lpProcessAttributes,
+                                  LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles,
+                                  DWORD dwCreationFlags, LPVOID lpEnvironment,
+                                  LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo,
+                                  LPPROCESS_INFORMATION lpProcessInformation) {
+    if (t_in_hook > 0 || p_CreateProcessW == nullptr) {
+        return p_CreateProcessW != nullptr
+            ? p_CreateProcessW(lpApplicationName, lpCommandLine, lpProcessAttributes,
+                               lpThreadAttributes, bInheritHandles, dwCreationFlags, lpEnvironment,
+                               lpCurrentDirectory, lpStartupInfo, lpProcessInformation)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateProcessW");
+    const wchar_t* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
+    if (command != nullptr) {
+        AppendWideField(event, "command_line", std::wstring(command), 2048);
+    }
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CreateProcessW(lpApplicationName, lpCommandLine, lpProcessAttributes,
+                            lpThreadAttributes, bInheritHandles, dwCreationFlags, lpEnvironment,
+                            lpCurrentDirectory, lpStartupInfo, lpProcessInformation);
+}
+
+BOOL WINAPI Detour_CreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine,
+                                  LPSECURITY_ATTRIBUTES lpProcessAttributes,
+                                  LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles,
+                                  DWORD dwCreationFlags, LPVOID lpEnvironment,
+                                  LPCSTR lpCurrentDirectory, LPSTARTUPINFOA lpStartupInfo,
+                                  LPPROCESS_INFORMATION lpProcessInformation) {
+    if (t_in_hook > 0 || p_CreateProcessA == nullptr) {
+        return p_CreateProcessA != nullptr
+            ? p_CreateProcessA(lpApplicationName, lpCommandLine, lpProcessAttributes,
+                               lpThreadAttributes, bInheritHandles, dwCreationFlags, lpEnvironment,
+                               lpCurrentDirectory, lpStartupInfo, lpProcessInformation)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateProcessA");
+    const char* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
+    if (command != nullptr) {
+        AppendWideField(event, "command_line", ToWide(std::string(command), CP_ACP), 2048);
+    }
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CreateProcessA(lpApplicationName, lpCommandLine, lpProcessAttributes,
+                            lpThreadAttributes, bInheritHandles, dwCreationFlags, lpEnvironment,
+                            lpCurrentDirectory, lpStartupInfo, lpProcessInformation);
+}
+
+UINT WINAPI Detour_WinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
+    if (t_in_hook > 0 || p_WinExec == nullptr) {
+        return p_WinExec != nullptr ? p_WinExec(lpCmdLine, uCmdShow) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("WinExec");
+    if (lpCmdLine != nullptr) {
+        AppendWideField(event, "command_line", ToWide(std::string(lpCmdLine), CP_ACP), 2048);
+    }
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_WinExec(lpCmdLine, uCmdShow);
+}
+
+// ------------------------------------------------------------------ token / registry / service detours
+BOOL WINAPI Detour_OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, PHANDLE TokenHandle) {
+    if (t_in_hook > 0 || p_OpenProcessToken == nullptr) {
+        return p_OpenProcessToken != nullptr
+            ? p_OpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle) : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("OpenProcessToken", &target, remote);
+    AppendU64Field(event, "desired_access", DesiredAccess);
+    event += "}";
+    if (EvaluateEvent(event, "token", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_OpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+}
+
+std::string BuildRegistryEvent(const char* api, HKEY key, const std::wstring& value_name,
+                               DWORD type, const BYTE* data, DWORD size) {
+    std::string event = BuildEvent(api);
+    AppendWideField(event, "registry_path", QueryRegistryPath(key), 512);
+    AppendWideField(event, "value_name", value_name, 256);
+    AppendWideField(event, "value_data", RegistryValueData(type, data, size), 512);
+    event += "}";
+    return event;
+}
+
+LSTATUS WINAPI Detour_RegSetValueExW(HKEY hKey, LPCWSTR lpValueName, DWORD Reserved, DWORD dwType,
+                                     const BYTE* lpData, DWORD cbData) {
+    if (t_in_hook > 0 || p_RegSetValueExW == nullptr) {
+        return p_RegSetValueExW != nullptr
+            ? p_RegSetValueExW(hKey, lpValueName, Reserved, dwType, lpData, cbData)
+            : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring value_name = lpValueName != nullptr ? lpValueName : L"";
+    std::string event = BuildRegistryEvent("RegSetValueExW", hKey, value_name, dwType, lpData, cbData);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegSetValueExW(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+}
+
+LSTATUS WINAPI Detour_RegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwType,
+                                     const BYTE* lpData, DWORD cbData) {
+    if (t_in_hook > 0 || p_RegSetValueExA == nullptr) {
+        return p_RegSetValueExA != nullptr
+            ? p_RegSetValueExA(hKey, lpValueName, Reserved, dwType, lpData, cbData)
+            : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    std::wstring value_name;
+    if (lpValueName != nullptr) {
+        value_name = ToWide(std::string(lpValueName), CP_ACP);
+    }
+    std::vector<wchar_t> converted;
+    const BYTE* data = lpData;
+    DWORD size = cbData;
+    if ((dwType == REG_SZ || dwType == REG_EXPAND_SZ || dwType == REG_MULTI_SZ)
+        && lpData != nullptr && cbData > 0) {
+        const std::wstring text = ToWide(
+            std::string(reinterpret_cast<const char*>(lpData), cbData), CP_ACP);
+        converted.assign(text.begin(), text.end());
+        converted.push_back(L'\0');
+        if (dwType == REG_MULTI_SZ) {
+            converted.push_back(L'\0');
+        }
+        data = reinterpret_cast<const BYTE*>(converted.data());
+        size = static_cast<DWORD>(converted.size() * sizeof(wchar_t));
+    }
+    std::string event = BuildRegistryEvent("RegSetValueExA", hKey, value_name, dwType, data, size);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegSetValueExA(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+}
+
+SC_HANDLE WINAPI Detour_CreateServiceW(SC_HANDLE hSCManager, LPCWSTR lpServiceName,
+                                       LPCWSTR lpDisplayName, DWORD dwDesiredAccess,
+                                       DWORD dwServiceType, DWORD dwStartType,
+                                       DWORD dwErrorControl, LPCWSTR lpBinaryPathName,
+                                       LPCWSTR lpLoadOrderGroup, LPDWORD lpdwTagId,
+                                       LPCWSTR lpDependencies, LPCWSTR lpServiceStartName,
+                                       LPCWSTR lpPassword) {
+    if (t_in_hook > 0 || p_CreateServiceW == nullptr) {
+        return p_CreateServiceW != nullptr
+            ? p_CreateServiceW(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
+                               dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName,
+                               lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName,
+                               lpPassword)
+            : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateServiceW");
+    if (lpServiceName != nullptr) AppendWideField(event, "service_name", std::wstring(lpServiceName), 256);
+    if (lpBinaryPathName != nullptr) AppendWideField(event, "service_binary", std::wstring(lpBinaryPathName), 1024);
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_CreateServiceW(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
+                            dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName,
+                            lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName,
+                            lpPassword);
+}
+
+SC_HANDLE WINAPI Detour_CreateServiceA(SC_HANDLE hSCManager, LPCSTR lpServiceName,
+                                       LPCSTR lpDisplayName, DWORD dwDesiredAccess,
+                                       DWORD dwServiceType, DWORD dwStartType,
+                                       DWORD dwErrorControl, LPCSTR lpBinaryPathName,
+                                       LPCSTR lpLoadOrderGroup, LPDWORD lpdwTagId,
+                                       LPCSTR lpDependencies, LPCSTR lpServiceStartName,
+                                       LPCSTR lpPassword) {
+    if (t_in_hook > 0 || p_CreateServiceA == nullptr) {
+        return p_CreateServiceA != nullptr
+            ? p_CreateServiceA(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
+                               dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName,
+                               lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName,
+                               lpPassword)
+            : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateServiceA");
+    if (lpServiceName != nullptr) AppendWideField(event, "service_name", ToWide(lpServiceName, CP_ACP), 256);
+    if (lpBinaryPathName != nullptr) AppendWideField(event, "service_binary", ToWide(lpBinaryPathName, CP_ACP), 1024);
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_CreateServiceA(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
+                            dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName,
+                            lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName,
+                            lpPassword);
+}
+
+BOOL WINAPI Detour_CreateProcessWithTokenW(HANDLE hToken, DWORD dwLogonFlags,
+                                           LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
+                                           DWORD dwCreationFlags, LPVOID lpEnvironment,
+                                           LPCWSTR lpCurrentDirectory,
+                                           LPSTARTUPINFOW lpStartupInfo,
+                                           LPPROCESS_INFORMATION lpProcessInformation) {
+    if (t_in_hook > 0 || p_CreateProcessWithTokenW == nullptr) {
+        return p_CreateProcessWithTokenW != nullptr
+            ? p_CreateProcessWithTokenW(hToken, dwLogonFlags, lpApplicationName, lpCommandLine,
+                                        dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                                        lpStartupInfo, lpProcessInformation)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateProcessWithTokenW");
+    const wchar_t* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
+    if (command != nullptr) {
+        AppendWideField(event, "command_line", std::wstring(command), 2048);
+    }
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "token_use", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CreateProcessWithTokenW(hToken, dwLogonFlags, lpApplicationName, lpCommandLine,
+                                     dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                                     lpStartupInfo, lpProcessInformation);
+}
+
+BOOL WINAPI Detour_MiniDumpWriteDump(HANDLE hProcess, DWORD ProcessId, HANDLE hFile,
+                                     int DumpType, void* ExceptionParam, void* UserStreamParam,
+                                     void* CallbackParam) {
+    if (t_in_hook > 0 || p_MiniDumpWriteDump == nullptr) {
+        return p_MiniDumpWriteDump != nullptr
+            ? p_MiniDumpWriteDump(hProcess, ProcessId, hFile, DumpType, ExceptionParam,
+                                  UserStreamParam, CallbackParam)
+            : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(hProcess, ProcessId, &target);
+    if (target.pid == 0) {
+        target.pid = ProcessId;
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    std::string event = BuildEvent("MiniDumpWriteDump", &target, remote);
+    AppendU64Field(event, "desired_access", static_cast<uint32_t>(DumpType));
+    event += "}";
+    if (EvaluateEvent(event, "dump", remote)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_MiniDumpWriteDump(hProcess, ProcessId, hFile, DumpType, ExceptionParam,
+                               UserStreamParam, CallbackParam);
+}
+
+bool DebugEnabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = GetEnvironmentVariableW(L"DREAMAV_API_HOOK_DEBUG", nullptr, 0) > 0 ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+bool InstallOne(const char* name, const wchar_t* module_name, const char* procedure,
+                void* detour, void** original_slot) {
+    HookGuard guard;
+    if (g_entry_count >= kMaxHooks) {
+        ++g_hooks_failed;
+        return false;
+    }
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] installing %hs\n", name);
+        std::fflush(stderr);
+    }
+    HMODULE module = GetModuleHandleW(module_name);
+    if (module == nullptr) {
+        module = LoadLibraryW(module_name);
+    }
+    if (module == nullptr) {
+        if (DebugEnabled()) {
+            std::fwprintf(stderr, L"[hook] %hs: module load failed\n", name);
+            std::fflush(stderr);
+        }
+        ++g_hooks_failed;
+        return false;
+    }
+    FARPROC proc = GetProcAddress(module, procedure);
+    if (proc == nullptr) {
+        if (DebugEnabled()) {
+            std::fwprintf(stderr, L"[hook] %hs: GetProcAddress failed\n", name);
+            std::fflush(stderr);
+        }
+        ++g_hooks_failed;
+        return false;
+    }
+    HookEntry& entry = g_entries[g_entry_count];
+    entry = HookEntry{};
+    entry.name = name;
+    entry.target = reinterpret_cast<void*>(proc);
+    entry.detour = detour;
+    if (!HookInstall(entry)) {
+        if (DebugEnabled()) {
+            std::fwprintf(stderr, L"[hook] %hs: HookInstall failed\n", name);
+            std::fflush(stderr);
+        }
+        ++g_hooks_failed;
+        return false;
+    }
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] %hs: installed\n", name);
+        std::fflush(stderr);
+    }
+    ++g_entry_count;
+    ++g_hooks_installed;
+    *original_slot = entry.trampoline;
+    return true;
+}
+
+void InstallAllHooks() {
+    g_entry_count = 0;
+    g_hooks_installed = 0;
+    g_hooks_failed = 0;
+    InstallOne("VirtualAllocEx", L"kernel32.dll", "VirtualAllocEx",
+               reinterpret_cast<void*>(&Detour_VirtualAllocEx),
+               reinterpret_cast<void**>(&p_VirtualAllocEx));
+    InstallOne("VirtualProtectEx", L"kernel32.dll", "VirtualProtectEx",
+               reinterpret_cast<void*>(&Detour_VirtualProtectEx),
+               reinterpret_cast<void**>(&p_VirtualProtectEx));
+    InstallOne("WriteProcessMemory", L"kernel32.dll", "WriteProcessMemory",
+               reinterpret_cast<void*>(&Detour_WriteProcessMemory),
+               reinterpret_cast<void**>(&p_WriteProcessMemory));
+    InstallOne("ReadProcessMemory", L"kernel32.dll", "ReadProcessMemory",
+               reinterpret_cast<void*>(&Detour_ReadProcessMemory),
+               reinterpret_cast<void**>(&p_ReadProcessMemory));
+    InstallOne("CreateRemoteThread", L"kernel32.dll", "CreateRemoteThread",
+               reinterpret_cast<void*>(&Detour_CreateRemoteThread),
+               reinterpret_cast<void**>(&p_CreateRemoteThread));
+    InstallOne("CreateRemoteThreadEx", L"kernel32.dll", "CreateRemoteThreadEx",
+               reinterpret_cast<void*>(&Detour_CreateRemoteThreadEx),
+               reinterpret_cast<void**>(&p_CreateRemoteThreadEx));
+    InstallOne("OpenProcess", L"kernel32.dll", "OpenProcess",
+               reinterpret_cast<void*>(&Detour_OpenProcess),
+               reinterpret_cast<void**>(&p_OpenProcess));
+    InstallOne("QueueUserAPC", L"kernel32.dll", "QueueUserAPC",
+               reinterpret_cast<void*>(&Detour_QueueUserAPC),
+               reinterpret_cast<void**>(&p_QueueUserAPC));
+    InstallOne("SuspendThread", L"kernel32.dll", "SuspendThread",
+               reinterpret_cast<void*>(&Detour_SuspendThread),
+               reinterpret_cast<void**>(&p_SuspendThread));
+    InstallOne("ResumeThread", L"kernel32.dll", "ResumeThread",
+               reinterpret_cast<void*>(&Detour_ResumeThread),
+               reinterpret_cast<void**>(&p_ResumeThread));
+    InstallOne("SetThreadContext", L"kernel32.dll", "SetThreadContext",
+               reinterpret_cast<void*>(&Detour_SetThreadContext),
+               reinterpret_cast<void**>(&p_SetThreadContext));
+    InstallOne("SetWindowsHookExW", L"user32.dll", "SetWindowsHookExW",
+               reinterpret_cast<void*>(&Detour_SetWindowsHookExW),
+               reinterpret_cast<void**>(&p_SetWindowsHookExW));
+    InstallOne("SetWindowsHookExA", L"user32.dll", "SetWindowsHookExA",
+               reinterpret_cast<void*>(&Detour_SetWindowsHookExA),
+               reinterpret_cast<void**>(&p_SetWindowsHookExA));
+    InstallOne("CreateProcessW", L"kernel32.dll", "CreateProcessW",
+               reinterpret_cast<void*>(&Detour_CreateProcessW),
+               reinterpret_cast<void**>(&p_CreateProcessW));
+    InstallOne("CreateProcessA", L"kernel32.dll", "CreateProcessA",
+               reinterpret_cast<void*>(&Detour_CreateProcessA),
+               reinterpret_cast<void**>(&p_CreateProcessA));
+    InstallOne("WinExec", L"kernel32.dll", "WinExec",
+               reinterpret_cast<void*>(&Detour_WinExec),
+               reinterpret_cast<void**>(&p_WinExec));
+    InstallOne("OpenProcessToken", L"advapi32.dll", "OpenProcessToken",
+               reinterpret_cast<void*>(&Detour_OpenProcessToken),
+               reinterpret_cast<void**>(&p_OpenProcessToken));
+    InstallOne("RegSetValueExW", L"advapi32.dll", "RegSetValueExW",
+               reinterpret_cast<void*>(&Detour_RegSetValueExW),
+               reinterpret_cast<void**>(&p_RegSetValueExW));
+    InstallOne("RegSetValueExA", L"advapi32.dll", "RegSetValueExA",
+               reinterpret_cast<void*>(&Detour_RegSetValueExA),
+               reinterpret_cast<void**>(&p_RegSetValueExA));
+    InstallOne("CreateServiceW", L"advapi32.dll", "CreateServiceW",
+               reinterpret_cast<void*>(&Detour_CreateServiceW),
+               reinterpret_cast<void**>(&p_CreateServiceW));
+    InstallOne("CreateServiceA", L"advapi32.dll", "CreateServiceA",
+               reinterpret_cast<void*>(&Detour_CreateServiceA),
+               reinterpret_cast<void**>(&p_CreateServiceA));
+    InstallOne("CreateProcessWithTokenW", L"advapi32.dll", "CreateProcessWithTokenW",
+               reinterpret_cast<void*>(&Detour_CreateProcessWithTokenW),
+               reinterpret_cast<void**>(&p_CreateProcessWithTokenW));
+    if (GetModuleHandleW(L"dbghelp.dll") != nullptr) {
+        InstallOne("MiniDumpWriteDump", L"dbghelp.dll", "MiniDumpWriteDump",
+                   reinterpret_cast<void*>(&Detour_MiniDumpWriteDump),
+                   reinterpret_cast<void**>(&p_MiniDumpWriteDump));
+    }
+}
+
+void ClearFunctionPointers() {
+    p_VirtualAllocEx = nullptr;
+    p_VirtualProtectEx = nullptr;
+    p_WriteProcessMemory = nullptr;
+    p_ReadProcessMemory = nullptr;
+    p_CreateRemoteThread = nullptr;
+    p_CreateRemoteThreadEx = nullptr;
+    p_OpenProcess = nullptr;
+    p_QueueUserAPC = nullptr;
+    p_SuspendThread = nullptr;
+    p_ResumeThread = nullptr;
+    p_SetThreadContext = nullptr;
+    p_SetWindowsHookExW = nullptr;
+    p_SetWindowsHookExA = nullptr;
+    p_CreateProcessW = nullptr;
+    p_CreateProcessA = nullptr;
+    p_WinExec = nullptr;
+    p_OpenProcessToken = nullptr;
+    p_RegSetValueExW = nullptr;
+    p_RegSetValueExA = nullptr;
+    p_CreateServiceW = nullptr;
+    p_CreateServiceA = nullptr;
+    p_CreateProcessWithTokenW = nullptr;
+    p_MiniDumpWriteDump = nullptr;
+}
+
+void UninstallAllHooks(bool suspend_threads) {
+    for (int i = g_entry_count - 1; i >= 0; --i) {
+        HookUninstall(g_entries[i], suspend_threads);
+    }
+    g_entry_count = 0;
+    g_hooks_installed = 0;
+    ClearFunctionPointers();
+}
+
+DWORD WINAPI AutoStartThread(LPVOID) {
+    const std::wstring directory = ModuleDirectory();
+    if (directory.empty()) {
+        return 0;
+    }
+    const std::wstring path = directory + L"\\DreamAVApiHook.ini";
+    if (!FileExists(path)) {
+        return 0;
+    }
+    DreamAVApiHookStart(path.c_str());
+    return 0;
+}
+
+int StartLocked(const std::wstring& config_path) {
+    HookGuard guard;
+    if (g_running.load()) {
+        return 0;
+    }
+    LoaderClientConfig config;
+    bool fail_closed = false;
+    bool enabled = true;
+    if (!LoadConfigFile(config_path, &config, &fail_closed, &enabled)) {
+        return -1;
+    }
+    if (!enabled) {
+        SetLastErrorText(L"disabled by config");
+        return -3;
+    }
+    CacheSelfIdentity();
+    g_fail_closed.store(fail_closed);
+    g_client.Configure(config);
+    g_calls = 0;
+    g_blocks = 0;
+    g_ipc_errors = 0;
+    g_fail_open = 0;
+    g_fail_closed_blocks = 0;
+    g_last_error.clear();
+    g_running.store(true);
+    InstallAllHooks();
+    if (g_hooks_installed == 0) {
+        g_running.store(false);
+        SetLastErrorText(L"no hooks could be installed");
+        return -2;
+    }
+    std::string connect_error;
+    if (!g_client.Connect(&connect_error)) {
+        SetLastErrorText("loader connect pending: " + connect_error);
+    }
+    return 0;
+}
+
+} // namespace
+
+extern "C" int __stdcall DreamAVApiHookStart(const wchar_t* config_path) {
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    std::wstring path;
+    if (config_path != nullptr && config_path[0] != L'\0') {
+        path = config_path;
+    } else {
+        const std::wstring directory = ModuleDirectory();
+        if (directory.empty()) {
+            SetLastErrorText(L"cannot resolve DLL directory");
+            return -1;
+        }
+        path = directory + L"\\DreamAVApiHook.ini";
+    }
+    return StartLocked(path);
+}
+
+extern "C" int __stdcall DreamAVApiHookStop(void) {
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    HookGuard guard;
+    if (!g_running.load()) {
+        return 0;
+    }
+    g_running.store(false);
+    UninstallAllHooks(true);
+    g_client.Close();
+    return 0;
+}
+
+extern "C" int __stdcall DreamAVApiHookGetStatus(DreamAVApiHookStatus* status) {
+    if (status == nullptr || status->size != sizeof(DreamAVApiHookStatus)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    const LoaderClientStats stats = g_client.stats();
+    status->hooks_installed = g_hooks_installed;
+    status->hooks_failed = g_hooks_failed;
+    status->connected = g_client.connected() ? 1 : 0;
+    status->fail_closed = g_fail_closed.load() ? 1 : 0;
+    status->calls_intercepted = g_calls.load();
+    status->ipc_allows = stats.allows;
+    status->ipc_blocks = stats.blocks;
+    status->ipc_errors = g_ipc_errors.load();
+    status->fail_open_allows = g_fail_open.load();
+    status->fail_closed_blocks = g_fail_closed_blocks.load();
+    const size_t chars = std::min<size_t>(g_last_error.size(), 255);
+    std::wmemcpy(status->last_error, g_last_error.c_str(), chars);
+    status->last_error[chars] = L'\0';
+    return 0;
+}
+
+extern "C" const char* __stdcall DreamAVApiHookVersion(void) {
+    return kVersion;
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = instance;
+        DisableThreadLibraryCalls(instance);
+        HANDLE thread = CreateThread(nullptr, 0, AutoStartThread, nullptr, 0, nullptr);
+        if (thread != nullptr) {
+            CloseHandle(thread);
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_running.store(false);
+        for (int i = g_entry_count - 1; i >= 0; --i) {
+            HookUninstall(g_entries[i], false);
+        }
+        g_entry_count = 0;
+        g_hooks_installed = 0;
+        ClearFunctionPointers();
+    }
+    return TRUE;
+}

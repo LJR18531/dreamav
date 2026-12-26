@@ -872,3 +872,96 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
         assert field in p.RULE_FIELD_PATHS
     caps = service.handle_request(peer, "system.capabilities", {})
     assert "api_guard.evaluate" in caps["methods"]
+    targeted = instantiate_template(
+        "api_call_guard",
+        {"operations": ["write"], "apis": ["WriteProcessMemory"],
+         "targets": [r"*\cmd.exe", r"*\lsass.exe"]},
+        enforcement="block", rule_id="partner.alpha.api_targeted")
+    target_conditions = [part for part in targeted["condition"]["all"]
+                         if isinstance(part, dict) and "any" in part
+                         and any(row.get("field") == "object.target_image"
+                                 for row in part["any"])]
+    assert target_conditions and target_conditions[0]["any"][0] == {
+        "field": "object.target_image", "op": "path_match", "value": r"*\cmd.exe"}
+
+
+def test_api_guard_persistence_defense_tamper_and_token_parity():
+    cases = [
+        ("cred_token",
+         {"api": "OpenProcessToken", "pid": 1111, "create_time": 10,
+          "target_pid": 2222, "image": r"C:\Users\Public\dropper.exe",
+          "target_image": r"C:\Windows\System32\lsass.exe", "synchronous": True},
+         ["credential_access"]),
+        ("persist_run",
+         {"api": "RegSetValueExW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+          "value_name": "Updater",
+          "value_data": r"C:\Users\Public\AppData\Local\Temp\evil.exe",
+          "synchronous": True},
+         ["persistence_abuse"]),
+        ("persist_service",
+         {"api": "RegSetValueExW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKLM\SYSTEM\CurrentControlSet\Services\EvilSvc",
+          "value_name": "ImagePath", "value_data": r"C:\Windows\Temp\svc.exe",
+          "synchronous": True},
+         ["persistence_abuse"]),
+        ("tamper_defender",
+         {"api": "RegSetValueExW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender",
+          "value_name": "DisableAntiSpyware", "value_data": "1", "synchronous": True},
+         ["defense_tamper"]),
+        ("tamper_sc",
+         {"api": "CreateProcessW", "pid": 1111, "create_time": 10, "target_pid": 0,
+          "image": r"C:\Users\Public\dropper.exe",
+          "command_line": "cmd /c sc stop WinDefend", "synchronous": True},
+         ["defense_tamper"]),
+        ("tamper_ps",
+         {"api": "CreateProcessW", "pid": 1111, "create_time": 10, "target_pid": 0,
+          "image": r"C:\Users\Public\dropper.exe",
+          "command_line": "powershell -NoProfile -Command "
+                          "Set-MpPreference -DisableRealtimeMonitoring $true",
+          "synchronous": True},
+         ["defense_tamper"]),
+    ]
+    backends = ["python"]
+    if "rust" in _guard_backends():
+        backends.append("rust")
+    for name, event, expected in cases:
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert [row["detector"] for row in res["findings"]] == expected, (
+                name, backend, res)
+            assert res["decision"]["action"] == "block", (name, backend, res)
+            assert res["decision"]["block"] is True
+    benign = [
+        {"api": "RegSetValueExW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+         "image": r"C:\Users\Public\dropper.exe",
+         "registry_path": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+         "value_name": "OneDrive",
+         "value_data": r"C:\Program Files\Microsoft OneDrive\OneDrive.exe /background",
+         "synchronous": True},
+        {"api": "RegSetValueExW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+         "image": r"C:\Users\Public\dropper.exe",
+         "registry_path": r"HKCU\Software\Vendor\App",
+         "value_name": "Theme", "value_data": "dark", "synchronous": True},
+    ]
+    for event in benign:
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert res["findings"] == [], (backend, res)
+            assert res["decision"]["action"] == "allow"

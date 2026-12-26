@@ -1,4 +1,4 @@
-# DreamAV 合作加载器（Partner Loader）接入规范 v1.1（2026-12-25 修订）
+# DreamAV 合作加载器（Partner Loader）接入规范 v1.1（2026-12-26 修订）
 
 > **重要：2026-12-25 零内置规则修订（优先于本文旧内容）**
 > - 合作加载器**不内置任何规则/策略**：旧版 33 条 `builtin.*` 规则已全部移除，`builtin_rules()` 恒为空；`builtin_policy.json` 不再读取，`--builtin-policy`、`builtin_policy`、`builtin_policy_path` 已移除/拒绝；`rules.builtins` 仅兼容保留（`count=0`、`deprecated=true`）；合作方必须通过 `rules.create` 等自行编写全部规则；`include_builtin` 为无操作兼容项。
@@ -1087,10 +1087,11 @@ client.bye()
 
 ---
 
-## 10. API 级主动防御网关（2026-12-25）
+## 10. API 级主动防御网关（2026-12-26 更新）
 
 - 加载器新增 `api_guard.status`（`protection.read`）、`api_guard.set_policy`（`protection.write`）、`api_guard.evaluate`（`events.publish`）三个方法；**加载器不内置任何 API 规则**，判定规则全部由合作方以 `dreamav.rule.v1` 编写（`events=["api_call"]`，可用 `rules.templates` 的 `api_call_guard` 模板生成）。
 - `api_guard.evaluate` 接收 ETW-TI 原始事件、`threat_intel` 命中字典或通用 API 钩子上报（`{"api","pid","target_pid","image","target_image","desired_access","protection","size","address","synchronous",...}`）；`synchronous=true` 表示调用前钩子，`decision.block=true` 时钩子必须在调用原 API 前拒绝；异步事件只告警/按规则终止调用方，不能回滚调用。
 - `mode` 默认 `monitor`，切到 `protect` 必须 `confirm=true`；只有 `protect` 下且规则所属合作方具备 `response.request` 时才执行 `block/terminate`。`terminate` 终止调用方 PID（非目标进程），拒绝 PID≤4、加载器自身/锚点 PID 与任何已声明受保护进程。若同步事件同时命中 `block` 与其他合作方的 `terminate`，终止被拒时 `decision.block` 仍为 `true`（`action_result.block=true`、`block_enforced_by="api_guard_caller"`），调用方钩子必须拦截本次调用。
-- 事件扩展字段 `command_line/hook_id/thread_id/module/registry_path/value_name/value_data/service_name/service_binary/creation_flags/parent_pid` 已纳入归一化与规则字段；`api_call_guard` 模板 `operations` 支持 `token_use/process_create/section/registry_set/service`。
-- 规则字段与模板参数详见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 5 节；协议级摘要见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 11 节。测试：`tests/test_api_guard.py`。
+- 事件扩展字段 `command_line/hook_id/thread_id/module/registry_path/value_name/value_data/service_name/service_binary/creation_flags/parent_pid` 已纳入归一化与规则字段；`api_call_guard` 模板 `operations` 支持 `token_use/process_create/section/registry_set/service`，并新增可选 `targets`（`object.target_image` 路径通配）以限定保护/阻断的目标进程。非跨进程的 `hook/process_create/registry_set/service/token_use` 事件也会进入评估（模板需设置 `remote_only=false`）。
+- **原生客户对接入**：合作方业务进程可加载 `DreamAVApiHook.dll`（`native/api_hook/`，配置示例 `DreamAVApiHook.ini.example`），DLL 自动完成 v1.1 HMAC 握手并同步调用 `api_guard.evaluate`，对最多 23 个 Win32 API（内存写入/远程线程/进程创建/令牌/注册表与服务写入等）实现调用前阻断。加载器侧只需登记该合作方 `peer_id`、密钥与自有 `api_call` 规则，并在 `api_guard.set_policy` 中显式开启 `protect`；DLL 在加载器不可用或请求失败时按 `fail_mode=open|closed` 选择放行/拒绝（默认 `open`），排障开关 `DREAMAV_API_HOOK_DEBUG=1`。
+- 规则字段与模板参数详见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 5 节；协议级摘要与原生接入示例见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 11、12 节。测试：`tests/test_api_guard.py`、`tests/test_native_api_hook.py`。

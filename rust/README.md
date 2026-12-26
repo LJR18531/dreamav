@@ -4,7 +4,7 @@
 
 - **`dreamav-core`**（2026-12-25 新增，2026-12-26 扩展）：真实后量子密码（ML-KEM-768 / ML-DSA-65）、
   DER X.509 后量子证书、高速扫描原语、结构化 JSONL 日志查询与 API 级主动防御行为链引擎
-  （`apiguard.*`，8 个检测器/22 个 API 操作族）；构建为 `dreamav_core.dll` 由 Python 进程内
+  （`apiguard.*`，10 个检测器/22 个 API 操作族，支持原生 API Hook DLL 的同步评估）；构建为 `dreamav_core.dll` 由 Python 进程内
   ctypes 加载，同时提供 `dreamav-core-cli.exe` 诊断 CLI。详见
   [`dreamav-core/README.md`](dreamav-core/README.md) 与
   [`docs/RUST_PQ_20261225.md`](../docs/RUST_PQ_20261225.md)。

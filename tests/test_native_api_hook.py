@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+import uuid
+
+import pytest
+
+from dreamav.ipc import protocol as p
+from dreamav.partner.backend import MockBackend
+from dreamav.partner.config import AuthLimiter, PeerRegistry
+from dreamav.partner.pipe_server import WindowsPipeServer
+from dreamav.partner.rules import RuleStore
+from dreamav.partner.server import serve_stream
+from dreamav.partner.service import LoaderService
+from dreamav.partner.templates import instantiate_template
+from pathlib import Path
+
+SECRET_A = "aa" * 32
+PEER_A = "partner.alpha"
+ALL_PERMS = [
+    "system.read", "events.read", "events.publish", "rules.read", "rules.simulate",
+    "rules.write", "response.request", "protection.read", "protection.write",
+    "ppl.read", "ppl.write", "driver.read", "driver.write",
+    "file_protect.read", "file_protect.write", "network.read", "network.write",
+]
+
+ROOT = Path(__file__).resolve().parents[1]
+RELEASE = ROOT / "bin" / "api_hook" / "Release"
+PROBE = RELEASE / "api_hook_probe.exe"
+DLL = RELEASE / "DreamAVApiHook.dll"
+
+
+def _require_binary() -> None:
+    if not (PROBE.is_file() and DLL.is_file()):
+        pytest.skip("native API hook binaries are not built")
+
+
+def _service(tmp_path):
+    registry_path = tmp_path / "peers.json"
+    registry_path.write_text(json.dumps({
+        "schema": "dreamav.peers.v1",
+        "peers": [{
+            "peer_id": PEER_A, "name": "Alpha", "secret_hex": SECRET_A,
+            "enabled": True, "permissions": ALL_PERMS,
+        }],
+    }), encoding="utf-8")
+    registry = PeerRegistry(registry_path)
+    backend = MockBackend()
+    service = LoaderService(
+        registry, RuleStore(tmp_path / "rules"), backend,
+        audit_path=tmp_path / "logs" / "audit.jsonl",
+        feature_dir=tmp_path / "features")
+    return service, registry
+
+
+def _run_probe(pipe: str, operation: str = "write", timeout_ms: int = 400):
+    proc = subprocess.run(
+        [str(PROBE), "--pipe", pipe, "--peer", PEER_A, "--secret-hex", SECRET_A,
+         "--operation", operation, "--timeout-ms", str(timeout_ms)],
+        capture_output=True, text=True, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    return payload
+
+
+def _start_loader(tmp_path):
+    service, registry = _service(tmp_path)
+    pipe_name = rf"\\.\pipe\DreamAV.NativeApiHook.Test.{uuid.uuid4().hex}"
+    limiter = AuthLimiter()
+
+    def handler(stream, client_pid):
+        serve_stream(stream, service, registry, limiter, client_pid=client_pid)
+
+    server = WindowsPipeServer(
+        pipe_name, handler, sddl="D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+    return service, registry, server, thread, pipe_name
+
+
+def _stop_loader(server, thread):
+    server.stop()
+    thread.join(timeout=5.0)
+    server.join(timeout=2.0)
+
+
+def test_native_api_hook_fail_open_without_loader():
+    _require_binary()
+    payload = _run_probe(rf"\\.\pipe\DreamAV.NoSuchPipe.{uuid.uuid4().hex}")
+    assert payload["start"] == 0
+    assert payload["stop"] == 0
+    assert payload["hooks"] == 23
+    assert payload["failed"] == 0
+    assert payload["connected"] == 0
+    assert payload["operation"] == "write"
+    assert payload["ok"] == 1
+    assert payload["blocked"] == 0
+    assert payload["calls"] >= 2
+
+
+def test_native_api_hook_synchronous_block_through_loader_rule(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["write"], "apis": ["WriteProcessMemory"],
+             "targets": ["*cmd.exe"]},
+            enforcement="block", rule_id="partner.alpha.native_write_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="write")
+        assert payload["start"] == 0
+        assert payload["hooks"] == 23
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["calls"] >= 2
+        assert payload["blocks"] == 1
+        assert payload["operation"] == "write"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5  # ERROR_ACCESS_DENIED
+        assert payload["blocked"] == 1
+
+        status = service.handle_request(peer, "api_guard.status", {})
+        assert status["stats"]["blocked"] == 1
+        recent = status["recent"][-1]
+        assert recent["api"] == "WriteProcessMemory"
+        assert recent["operation"] == "write"
+        assert recent["synchronous"] is True
+        assert recent["block"] is True
+        assert recent["rule_ids"] == ["partner.alpha.native_write_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts and alerts[-1]["event"]["object"]["matched_rules"] == [
+            "partner.alpha.native_write_block"]
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_api_hook_local_registry_event_can_be_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["registry_set"], "apis": ["RegSetValueExW"],
+             "remote_only": False},
+            enforcement="block", rule_id="partner.alpha.native_reg_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="regset")
+        assert payload["start"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "regset"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+        recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+        assert recent["api"] == "RegSetValueExW"
+        assert recent["operation"] == "registry_set"
+        assert recent["block"] is True
+    finally:
+        _stop_loader(server, thread)

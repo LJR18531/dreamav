@@ -62,6 +62,8 @@ DETECTORS = (
     "token_abuse",
     "global_hook",
     "shadow_copy_abuse",
+    "persistence_abuse",
+    "defense_tamper",
 )
 _DEFAULT_PRIVILEGED_TARGETS = ("lsass.exe", "winlogon.exe", "services.exe", "wininit.exe")
 _HIGH_RISK_HOOK_IDS = frozenset({2, 3, 5, 7, 13, 14})
@@ -69,6 +71,21 @@ _SUSPICIOUS_HOOK_PATH_PARTS = (
     "\\temp\\", "\\appdata\\local\\temp\\", "\\appdata\\roaming\\",
     "\\programdata\\", "\\users\\public\\", "\\downloads\\",
 )
+_SECURITY_SERVICES = frozenset({
+    "windefend", "wdnissvc", "wdfilter", "wdnisdrv", "securityhealthservice",
+    "sense", "wscsvc", "mpssvc", "msmpeng", "mssense",
+})
+_SECURITY_PROCESSES = ("msmpeng.exe", "securityhealthservice.exe", "senseir.exe",
+                       "nissrv.exe", "mpcmdrun.exe")
+_LOLBIN_MARKERS = (
+    "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32",
+    "regsvr32", "msiexec", "cmd.exe /c", "cmd.exe /k", "http://", "https://",
+)
+_DEFENDER_DISABLE_VALUES = frozenset({
+    "disableantispyware", "disableantivirus", "disablerealtimemonitoring",
+    "disablebehaviormonitoring", "disableioavprotection",
+    "disableintrusionpreventionsystem", "disableblockatfirstsight",
+})
 _ISO_CREATE_TIME_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
     r"(?:\.(\d+))?(?:([Zz])|([+-])(\d{2})(?::?(\d{2}))?)?$"
@@ -338,6 +355,11 @@ def _destructive_shadow_command(command_line: str) -> bool:
     if has_contains("wbadmin") and has_delete and (
             has_contains("catalog") or has_contains("systemstatebackup")):
         return True
+    if has_contains("reagentc") and has_contains("disable"):
+        return True
+    if has_contains("powershell") and has_contains("shadowcopy") and (
+            has_delete or has_contains("remove-")):
+        return True
     if has_contains("bcdedit"):
         if has_contains("recoveryenabled") and has_token("no"):
             return True
@@ -347,6 +369,156 @@ def _destructive_shadow_command(command_line: str) -> bool:
                 has_contains("recoveryenabled") or has_contains("bootstatuspolicy")):
             return True
     return False
+
+
+def _normalize_path_text(value: Any) -> str:
+    return str(value or "").strip().replace("/", "\\").lower()
+
+
+def _payload_is_suspicious(value: Any) -> bool:
+    """Path/command heuristics shared by persistence rules (low-noise)."""
+    text = _normalize_path_text(value)
+    if not text:
+        return False
+    if any(part in text for part in _SUSPICIOUS_HOOK_PATH_PARTS):
+        return True
+    if "\\windows\\temp\\" in text or "\\$recycle.bin\\" in text:
+        return True
+    return any(marker in text for marker in _LOLBIN_MARKERS)
+
+
+def _persistence_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect high-confidence autostart / service persistence writes."""
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    if operation == "registry_set":
+        path = _normalize_path_text(obj.get("registry_path"))
+        value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+        data = str(obj.get("value_data") or "")
+        suspicious = _payload_is_suspicious(data)
+        if not path:
+            return None
+        if path.endswith("\\winlogon") and value in ("shell", "userinit", "taskman", "vmapplet"):
+            if suspicious or (value == "shell" and data.strip().lower() not in ("explorer.exe", "")) \
+                    or (value == "userinit" and "userinit.exe" not in data.lower()) \
+                    or (value == "taskman" and data.strip()):
+                return ("critical", "登录进程劫持持久化",
+                        f"写入 Winlogon\\{value} 启动项且内容异常：{data or '(空)'}")
+        if "\\image file execution options\\" in path and value == "debugger":
+            if suspicious or any(marker in data.lower() for marker in (
+                    "cmd.exe", "powershell", "wscript", "cscript", "mshta",
+                    "rundll32", "regsvr32", "msiexec", "explorer.exe")):
+                return ("critical", "IFEO 调试器劫持持久化",
+                        f"写入 IFEO Debugger 指向高风险载荷：{data or '(空)'}")
+        if path.endswith("\\windows nt\\currentversion\\windows") and value == "appinit_dlls":
+            if data.strip():
+                return ("high", "AppInit_DLLs 注入持久化",
+                        f"写入 AppInit_DLLs：{data}")
+        if path.endswith("\\environment") and value == "userinitmprlogonscript":
+            if suspicious:
+                return ("high", "登录脚本环境变量持久化",
+                        f"写入 UserInitMprLogonScript：{data}")
+        if re.search(r"\\currentversion\\(?:policies\\explorer\\)?run"
+                     r"(?:once|services|servicesonce)?(?:\\|$)", path):
+            if suspicious:
+                return ("high", "运行键自启动持久化",
+                        f"写入自启动运行键 {obj.get('registry_path')}\\{obj.get('value_name')}：{data}")
+        if "\\currentversion\\windows" in path and value in ("load", "run") and suspicious:
+            return ("high", "Win.ini 兼容自启动持久化",
+                    f"写入 {value} 启动项：{data}")
+        if "\\currentcontrolset\\services\\" in path and value in ("servicedll", "imagepath"):
+            if suspicious:
+                return ("high", "服务配置持久化",
+                        f"写入服务 {path} 的 {obj.get('value_name')}：{data}")
+        return None
+    if operation == "service":
+        binary = str(obj.get("service_binary") or "")
+        if _payload_is_suspicious(binary):
+            return ("high", "可疑服务持久化",
+                    f"创建/配置服务 {obj.get('service_name') or '(未知)'} 指向可疑载荷：{binary}")
+    return None
+
+
+def _destructive_security_command(command_line: str) -> bool:
+    lower = " ".join(str(command_line or "").lower().strip().split())
+    if not lower:
+        return False
+    tokens = [token.strip("\"'") for token in lower.split()]
+    has_token = lambda needle: any(token == needle for token in tokens)  # noqa: E731
+    has_contains = lambda needle: any(needle in token for token in tokens)  # noqa: E731
+    security_hit = any(
+        _normalize_path_text(token).removesuffix(".exe") in _SECURITY_SERVICES
+        or token.removesuffix(".exe") in _SECURITY_SERVICES
+        for token in tokens
+    ) or any(proc in lower for proc in _SECURITY_PROCESSES)
+    if has_contains("sc") and (has_token("stop") or has_token("delete")
+                               or has_token("config") or has_token("failure")) and security_hit:
+        return True
+    if (has_token("net") or has_token("net.exe") or has_contains("net.exe")) \
+            and has_token("stop") and security_hit:
+        return True
+    if has_contains("taskkill") and any(proc in lower for proc in _SECURITY_PROCESSES):
+        return True
+    if has_contains("reg") and has_token("add") and (
+            "windows defender" in lower or any(name in lower for name in _DEFENDER_DISABLE_VALUES)
+            or "\\exclusions\\" in lower or "enablelua" in lower and " /d 0" in lower):
+        return True
+    if (has_contains("powershell") or has_contains("pwsh")) and (
+            "set-mppreference" in lower or "add-mppreference" in lower) and any(
+                marker in lower for marker in (
+                    "disable", "exclusion", "-mapreporting", "disableantispyware")):
+        return True
+    return False
+
+
+def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect attempts to weaken Windows security controls."""
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    if operation == "registry_set":
+        path = _normalize_path_text(obj.get("registry_path"))
+        value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+        data = str(obj.get("value_data") or "").strip().lower()
+        if not path:
+            return None
+        if "\\windows defender" in path:
+            if "\\exclusions\\" in path or value in _DEFENDER_DISABLE_VALUES:
+                return ("critical", "Windows Defender 配置篡改",
+                        f"写入安全防护禁用/排除项 {obj.get('registry_path')}\\{obj.get('value_name')}={data}")
+        if "\\currentcontrolset\\services\\" in path:
+            for service in _SECURITY_SERVICES:
+                if f"\\services\\{service}" in path:
+                    return ("critical", "安全服务配置篡改",
+                            f"修改安全服务注册表配置：{obj.get('registry_path')}")
+        if ("\\policies\\microsoft\\windowsfirewall" in path
+                or "\\currentcontrolset\\services\\sharedaccess\\parameters\\firewallpolicy" in path):
+            if value.startswith("disable") or (value == "enablefirewall" and data in ("0", "false")):
+                return ("critical", "防火墙配置篡改",
+                        f"尝试关闭防火墙策略：{obj.get('registry_path')}\\{obj.get('value_name')}={data}")
+        if "\\policies\\microsoft\\windows\\system" in path or "\\currentversion\\policies\\system" in path:
+            if value == "enablelua" and data in ("0", "false"):
+                return ("critical", "UAC 配置篡改",
+                        "尝试通过 EnableLUA=0 关闭用户账户控制。")
+            if value == "enablesmartscreen" and data in ("0", "false"):
+                return ("high", "SmartScreen 配置篡改",
+                        "尝试关闭 SmartScreen 应用与浏览器防护。")
+        if "\\currentcontrolset\\control\\lsa" in path and value == "runasppl" and data in ("0", "false"):
+            return ("critical", "LSA 保护降级",
+                    "尝试通过 RunAsPPL=0 关闭 LSA 进程保护。")
+        return None
+    if operation == "service":
+        name = str(obj.get("service_name") or "").strip().strip("\"").lower()
+        if name in _SECURITY_SERVICES:
+            return ("critical", "安全服务被创建/重配",
+                    f"尝试通过服务 API 操作系统安全服务：{name}")
+        return None
+    if operation == "process_create" and _destructive_security_command(
+            str(obj.get("command_line") or "")):
+        return ("critical", "安全防护组件被命令停用",
+                f"通过进程创建 API 尝试停用/篡改安全防护：{obj.get('command_line') or ''}")
+    return None
 
 
 def _first(mapping: dict[str, Any], *names: str) -> Any:
@@ -959,12 +1131,12 @@ class _PythonApiBehaviorGuard:
                 "挂起或卸载目标映像后写入内存并恢复/重设线程上下文，符合进程镂空 API 链。")
         if "credential_access" in enabled:
             credential_hit = _pattern_matches(basename, self._credential_targets) and (
-                bool(ops & {"read", "write", "dump"})
+                bool(ops & {"read", "write", "dump", "token"})
                 or ("open_process" in ops and bool(desired_access & CREDENTIAL_ACCESS_MASK))
             )
             if credential_hit:
-                add("credential_access", "critical", 97.0, "凭据进程内存访问",
-                    f"主体访问受保护凭据目标 {basename}，读取/写入/转储或请求了进程内存权限。")
+                add("credential_access", "critical", 97.0, "凭据进程内存/令牌访问",
+                    f"主体访问受保护凭据目标 {basename}，读取/写入/转储/打开令牌或请求了进程内存权限。")
         if "exec_memory" in enabled:
             exec_memory = False
             for row in history:
@@ -1003,6 +1175,18 @@ class _PythonApiBehaviorGuard:
             add("shadow_copy_abuse", "critical", 96.0, "卷影副本/恢复环境破坏命令",
                 "主体通过进程创建 API 执行破坏性卷影副本/恢复环境命令："
                 f"{obj.get('command_line') or ''}")
+        if "persistence_abuse" in enabled:
+            persistence = _persistence_finding(context)
+            if persistence is not None:
+                severity, title, reason = persistence
+                add("persistence_abuse", severity, 92.0 if severity == "critical" else 84.0,
+                    title, reason)
+        if "defense_tamper" in enabled:
+            tamper = _defense_tamper_finding(context)
+            if tamper is not None:
+                severity, title, reason = tamper
+                add("defense_tamper", severity, 98.0 if severity == "critical" else 88.0,
+                    title, reason)
         return findings
 
     def _ingest_context(self, context: dict[str, Any], *, current: float) -> dict[str, Any]:
@@ -1016,7 +1200,8 @@ class _PythonApiBehaviorGuard:
             operation = context["api"]["operation"]
             if operation == "local" or (
                     not context["object"].get("remote")
-                    and operation not in ("hook", "process_create")):
+                    and operation not in ("hook", "process_create", "registry_set",
+                                          "service", "token_use")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):
