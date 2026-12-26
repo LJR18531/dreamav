@@ -365,6 +365,41 @@ static VOID DreamAVArpAppendNbl(_Inout_ PNET_BUFFER_LIST *Head,
     }
 }
 
+/* NDIS send and receive flags use different bit layouts.  Preserve the
+ * queue/source metadata when completing or returning buffers so NDIS does
+ * not attribute an NBL to the wrong queue or switch source. */
+static ULONG DreamAVArpSendCompleteFlags(_In_ ULONG SendFlags)
+{
+    ULONG flags = 0;
+    if ((SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) != 0 ||
+        KeGetCurrentIrql() >= DISPATCH_LEVEL) {
+        flags |= NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL;
+    }
+    if ((SendFlags & NDIS_SEND_FLAGS_SINGLE_QUEUE) != 0) {
+        flags |= NDIS_SEND_COMPLETE_FLAGS_SINGLE_QUEUE;
+    }
+    if ((SendFlags & NDIS_SEND_FLAGS_SWITCH_SINGLE_SOURCE) != 0) {
+        flags |= NDIS_SEND_COMPLETE_FLAGS_SWITCH_SINGLE_SOURCE;
+    }
+    return flags;
+}
+
+static ULONG DreamAVArpReceiveReturnFlags(_In_ ULONG ReceiveFlags)
+{
+    ULONG flags = 0;
+    if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0 ||
+        KeGetCurrentIrql() >= DISPATCH_LEVEL) {
+        flags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+    }
+    if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_SINGLE_QUEUE) != 0) {
+        flags |= NDIS_RETURN_FLAGS_SINGLE_QUEUE;
+    }
+    if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_SWITCH_SINGLE_SOURCE) != 0) {
+        flags |= NDIS_RETURN_FLAGS_SWITCH_SINGLE_SOURCE;
+    }
+    return flags;
+}
+
 static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
                                          _In_ PNET_BUFFER_LIST NetBufferList,
                                          _In_ NDIS_PORT_NUMBER PortNumber,
@@ -385,8 +420,7 @@ static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
         return;
     }
     ifIndex = (ctx->IfIndex != 0) ? (ULONG)ctx->IfIndex : (ULONG)ctx->BaseMiniportIfIndex;
-    completeFlags = (KeGetCurrentIrql() >= DISPATCH_LEVEL) ?
-        NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0u;
+    completeFlags = DreamAVArpSendCompleteFlags(SendFlags);
     while (current != NULL) {
         PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
         if (DreamAVArpInspectNetBufferList(ifIndex, DREAMAV_ARP_DIR_OUTBOUND,
@@ -443,10 +477,18 @@ static VOID DreamAVArpReceiveNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext
                                            PortNumber, NumberOfNetBufferLists, ReceiveFlags);
         return;
     }
-    ifIndex = (ctx->IfIndex != 0) ? (ULONG)ctx->IfIndex : (ULONG)ctx->BaseMiniportIfIndex;
-    if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0) {
-        returnFlags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+    if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_RESOURCES) != 0) {
+        /* NDIS owns the original NBL chain and reclaims it as soon as this
+         * callback returns.  Relinking the chain to drop individual buffers
+         * or calling NdisFReturnNetBufferLists here violates that ownership.
+         * Pass the complete indication through unchanged; this low-resource
+         * path is fail-open and deliberately does not inspect ARP frames. */
+        NdisFIndicateReceiveNetBufferLists(ctx->NdisFilterHandle, NetBufferLists,
+                                           PortNumber, NumberOfNetBufferLists, ReceiveFlags);
+        return;
     }
+    ifIndex = (ctx->IfIndex != 0) ? (ULONG)ctx->IfIndex : (ULONG)ctx->BaseMiniportIfIndex;
+    returnFlags = DreamAVArpReceiveReturnFlags(ReceiveFlags);
     while (current != NULL) {
         PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
         if (DreamAVArpInspectNetBufferList(ifIndex, DREAMAV_ARP_DIR_INBOUND,
@@ -485,64 +527,6 @@ static VOID DreamAVArpCancelSend(_In_ NDIS_HANDLE FilterModuleContext, _In_ PVOI
     PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
     if (ctx != NULL) {
         NdisFCancelSendNetBufferLists(ctx->NdisFilterHandle, CancelId);
-    }
-}
-
-static NDIS_STATUS DreamAVArpOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                        _In_ PNDIS_OID_REQUEST OidRequest)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx == NULL) {
-        return NDIS_STATUS_FAILURE;
-    }
-    return NdisFOidRequest(ctx->NdisFilterHandle, OidRequest);
-}
-
-static VOID DreamAVArpOidRequestComplete(_In_ NDIS_HANDLE FilterModuleContext,
-                                         _In_ PNDIS_OID_REQUEST OidRequest,
-                                         _In_ NDIS_STATUS Status)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFOidRequestComplete(ctx->NdisFilterHandle, OidRequest, Status);
-    }
-}
-
-static VOID DreamAVArpCancelOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                       _In_ PVOID RequestId)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFCancelOidRequest(ctx->NdisFilterHandle, RequestId);
-    }
-}
-
-static NDIS_STATUS DreamAVArpDirectOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                              _In_ PNDIS_OID_REQUEST OidRequest)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx == NULL) {
-        return NDIS_STATUS_FAILURE;
-    }
-    return NdisFDirectOidRequest(ctx->NdisFilterHandle, OidRequest);
-}
-
-static VOID DreamAVArpDirectOidRequestComplete(_In_ NDIS_HANDLE FilterModuleContext,
-                                               _In_ PNDIS_OID_REQUEST OidRequest,
-                                               _In_ NDIS_STATUS Status)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFDirectOidRequestComplete(ctx->NdisFilterHandle, OidRequest, Status);
-    }
-}
-
-static VOID DreamAVArpCancelDirectOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                             _In_ PVOID RequestId)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFCancelDirectOidRequest(ctx->NdisFilterHandle, RequestId);
     }
 }
 
@@ -999,15 +983,21 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     characteristics.CancelSendNetBufferListsHandler = DreamAVArpCancelSend;
     characteristics.ReceiveNetBufferListsHandler = DreamAVArpReceiveNetBufferLists;
     characteristics.ReturnNetBufferListsHandler = DreamAVArpReturnNetBufferLists;
-    characteristics.OidRequestHandler = DreamAVArpOidRequest;
-    characteristics.OidRequestCompleteHandler = DreamAVArpOidRequestComplete;
-    characteristics.CancelOidRequestHandler = DreamAVArpCancelOidRequest;
     characteristics.DevicePnPEventNotifyHandler = DreamAVArpDevicePnPEventNotify;
     characteristics.NetPnPEventHandler = DreamAVArpNetPnPEvent;
     characteristics.StatusHandler = DreamAVArpStatus;
-    characteristics.DirectOidRequestHandler = DreamAVArpDirectOidRequest;
-    characteristics.DirectOidRequestCompleteHandler = DreamAVArpDirectOidRequestComplete;
-    characteristics.CancelDirectOidRequestHandler = DreamAVArpCancelDirectOidRequest;
+    /* This driver only inspects Ethernet frames; it neither consumes nor
+     * originates OID requests.  Leave all regular/direct/synchronous OID
+     * callbacks NULL so NDIS bypasses this filter for OID traffic.
+     *
+     * Do not forward the caller's NDIS_OID_REQUEST through NdisFOidRequest
+     * or NdisFDirectOidRequest directly.  NDIS requires a request allocated
+     * with NdisAllocateCloneOidRequest and the result copied back to the
+     * original before completing it.  Passing the original request violates
+     * the NDIS filter contract; the 2026-12-26 host bugcheck (0x1E in
+     * ndis!ndisOidRequestComplete while completing OID_GEN_STATISTICS)
+     * occurred on exactly that path.  Any future OID interception must use
+     * the documented clone/copy-back/complete workflow. */
 
     DriverObject->DriverUnload = DreamAVArpDriverUnload;
     status = NdisFRegisterFilterDriver(DriverObject, NULL, &characteristics,

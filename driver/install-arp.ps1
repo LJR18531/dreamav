@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   Install and start the DreamAVArp NDIS lightweight filter (test-signed package).
