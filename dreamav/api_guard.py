@@ -1663,7 +1663,13 @@ class ApiBehaviorGuard:
 
     def event_for(self, assessment: dict[str, Any],
                   finding: dict[str, Any] | None = None) -> dict[str, Any] | None:
-        return _event_for(assessment, finding)
+        if self._backend == "python":
+            return _event_for(assessment, finding)
+        try:
+            return self._rust_call("apiguard.event_for", assessment=assessment,
+                                   finding=finding)
+        except Exception:  # noqa: BLE001 - audit event generation never breaks callers
+            return _event_for(assessment, finding)
 
     def status(self) -> dict[str, Any]:
         if self._backend == "python":

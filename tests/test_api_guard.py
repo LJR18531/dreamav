@@ -341,6 +341,38 @@ def test_event_for_produces_valid_dreamav_event():
     assert event["object"]["detector"] == "remote_injection"
 
 
+def test_event_for_rust_python_parity_and_manual_finding():
+    backends = ["python"]
+    if "rust" in _guard_backends():
+        backends.append("rust")
+    events: dict[str, dict[str, Any]] = {}
+    for backend in backends:
+        guard = ApiBehaviorGuard(backend=backend)
+        try:
+            guard.ingest(_api("WriteProcessMemory"))
+            result = guard.ingest(_api("CreateRemoteThread"))
+            event = guard.event_for(result)
+            assert event is not None
+            p.validate_event(event)
+            events[backend] = event
+            manual = guard.event_for(
+                result, {"detector": "manual", "severity": "low", "reason": "test"})
+            assert manual is not None
+            assert manual["object"]["detector"] == "manual"
+            assert manual["object"]["api"] == "CreateRemoteThread"
+            assert manual["verdict"] == "suspicious"
+            assert "detector:manual" in manual["labels"]
+            assert "dreamav-api-guard" in manual["labels"]
+            assert guard.event_for({"event": result["event"], "findings": []}) is None
+        finally:
+            guard.close()
+    if len(events) == 2:
+        left, right = dict(events["python"]), dict(events["rust"])
+        left.pop("ts")
+        right.pop("ts")
+        assert left == right
+
+
 def test_api_defense_manager_emits_events_from_etw_ti_hits():
     emitted: list[dict[str, Any]] = []
     manager = ApiDefenseManager(on_event=emitted.append)

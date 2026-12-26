@@ -3098,6 +3098,160 @@ fn now_from_req(req: &Value) -> Result<f64, String> {
     Ok(now)
 }
 
+fn json_truthy_text(value: Option<&Value>, default: &str) -> String {
+    match value {
+        None | Some(Value::Null) => default.to_string(),
+        Some(Value::String(text)) if text.is_empty() => default.to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Bool(true)) => "True".to_string(),
+        Some(Value::Bool(false)) => default.to_string(),
+        Some(Value::Number(number)) => {
+            if number.as_f64() == Some(0.0) {
+                default.to_string()
+            } else {
+                number.to_string()
+            }
+        }
+        Some(Value::Array(rows)) if rows.is_empty() => default.to_string(),
+        Some(Value::Object(map)) if map.is_empty() => default.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn json_truthy_i64(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64))
+            .unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+        Some(Value::Bool(true)) => 1,
+        _ => 0,
+    }
+}
+
+fn utc_timestamp_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
+    )
+}
+
+/// Build a `dreamav.event.v1` audit event from an assessment result.
+/// Returns JSON null when the assessment has no normalized event or finding.
+pub fn event_for_json(assessment: &Value, finding: &Value) -> Value {
+    let Some(assessment_obj) = assessment.as_object() else {
+        return Value::Null;
+    };
+    let Some(context) = assessment_obj.get("event").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let row = if finding.is_object() {
+        Some(finding)
+    } else {
+        assessment_obj
+            .get("findings")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+    };
+    let Some(row) = row.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+
+    let detector = json_truthy_text(row.get("detector"), "");
+    let severity = json_truthy_text(row.get("severity"), "high");
+    let verdict = if severity == "high" || severity == "critical" {
+        "malicious"
+    } else {
+        "suspicious"
+    };
+    let mut object = context
+        .get("object")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let api = context.get("api").and_then(Value::as_object);
+    object.insert(
+        "api".to_string(),
+        json!(json_truthy_text(
+            api.and_then(|map| map.get("name")),
+            ""
+        )),
+    );
+    object.insert(
+        "api_operation".to_string(),
+        json!(json_truthy_text(
+            api.and_then(|map| map.get("operation")),
+            ""
+        )),
+    );
+    object.insert("detector".to_string(), json!(detector));
+    object.insert(
+        "reason".to_string(),
+        json!(json_truthy_text(row.get("reason"), "")),
+    );
+
+    let mut labels: Vec<String> = context
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .take(20)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    labels.push(format!("detector:{detector}"));
+    labels.push("dreamav-api-guard".to_string());
+    labels.truncate(32);
+
+    let mut subject = context
+        .get("subject")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let pid = json_truthy_i64(subject.get("pid"));
+    subject.insert("pid".to_string(), json!(pid));
+    let sequence_id = json_truthy_i64(assessment_obj.get("sequence_id"));
+
+    json!({
+        "schema": "dreamav.event.v1",
+        "event_id": format!("api-guard:{pid}:{sequence_id}:{detector}"),
+        "ts": utc_timestamp_now(),
+        "source": "dreamav-api-guard",
+        "event": API_CALL_EVENT,
+        "category": json_truthy_text(context.get("category"), "memory"),
+        "action": json_truthy_text(context.get("action"), API_CALL_EVENT),
+        "severity": severity,
+        "verdict": verdict,
+        "subject": Value::Object(subject),
+        "object": Value::Object(object),
+        "labels": labels,
+    })
+}
+
 pub fn info_json() -> Value {
     let active = lock(registry()).engines.len();
     json!({
@@ -3106,7 +3260,8 @@ pub fn info_json() -> Value {
         "backend": "rust",
         "ops": [
             "apiguard.info", "apiguard.normalize", "apiguard.create", "apiguard.configure",
-            "apiguard.ingest", "apiguard.status", "apiguard.reset", "apiguard.destroy"
+            "apiguard.ingest", "apiguard.status", "apiguard.reset", "apiguard.destroy",
+            "apiguard.event_for"
         ],
         "detectors": DETECTORS,
         "operations": API_OPERATIONS,
@@ -3122,6 +3277,11 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         "apiguard.normalize" => {
             let event = req.get("event").cloned().unwrap_or(Value::Null);
             normalize(&event)
+        }
+        "apiguard.event_for" => {
+            let assessment = req.get("assessment").cloned().unwrap_or(Value::Null);
+            let finding = req.get("finding").cloned().unwrap_or(Value::Null);
+            Ok(event_for_json(&assessment, &finding))
         }
         "apiguard.create" => {
             let engine = Engine::new(req.get("policy"))?;
@@ -3456,5 +3616,45 @@ mod tests {
         assert_eq!(destroyed["destroyed"], true);
         assert!(dispatch("apiguard.status", &json!({"handle": handle})).is_err());
         assert!(dispatch("apiguard.configure", &json!({"handle": handle, "patch": {"mode": "bad"}})).is_err());
+    }
+
+    #[test]
+    fn event_for_builds_dreamav_event_and_handles_missing() {
+        let mut engine = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        engine.ingest_raw(&api("WriteProcessMemory", 1000, 2000, json!({})), 1.0);
+        let assessment = engine.ingest_raw(&api("CreateRemoteThread", 1000, 2000, json!({})), 2.0);
+        let event = event_for_json(&assessment, &Value::Null);
+        assert_eq!(event["schema"], "dreamav.event.v1");
+        assert_eq!(event["source"], "dreamav-api-guard");
+        assert_eq!(event["event"], "api_call");
+        assert_eq!(event["object"]["detector"], "remote_injection");
+        assert_eq!(event["object"]["api"], "CreateRemoteThread");
+        assert_eq!(event["severity"], "critical");
+        assert_eq!(event["verdict"], "malicious");
+        let stamp = event["ts"].as_str().unwrap();
+        assert_eq!(stamp.len(), 20);
+        assert!(stamp.ends_with('Z'));
+
+        let manual = event_for_json(
+            &assessment,
+            &json!({"detector": "manual", "severity": "low", "reason": "test"}),
+        );
+        assert_eq!(manual["object"]["detector"], "manual");
+        assert_eq!(manual["verdict"], "suspicious");
+        assert!(manual["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label == "detector:manual"));
+        assert_eq!(
+            event_for_json(&json!({"findings": []}), &Value::Null),
+            Value::Null
+        );
+        let via_dispatch = dispatch(
+            "apiguard.event_for",
+            &json!({"assessment": assessment, "finding": Value::Null}),
+        )
+        .unwrap();
+        assert_eq!(via_dispatch["schema"], "dreamav.event.v1");
     }
 }

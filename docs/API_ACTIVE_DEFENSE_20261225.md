@@ -9,7 +9,7 @@
 - **ETW-TI（Microsoft-Windows-Threat-Intelligence）** 事件在 API 调用完成后到达，属于事后遥测：可以告警、可按规则在 `protect` 模式终止调用方，但**不能回滚**已完成的调用。
 - **API 钩子 / 合作方调用前监控** 在调用 API 之前同步上报 `synchronous=true` 时，返回的 `decision.block=true` 表示“请在真正调用前拒绝本次调用”，由钩子或合作加载器调用方执行拒绝。
 - 合作加载器**不内置任何 API 检测规则**；它只提供归一化、规则匹配、同步阻断建议与主动响应网关。所有判定规则由合作方以 `dreamav.rule.v1` 编写（`events=["api_call"]`）。
-- 行为链引擎把 API 调用归一化与检测放在进程内 Rust 核心（`dreamav_core.dll` 的 `apiguard.*` 操作）；Python 侧保留完整回退实现。不新增常驻进程和额外 DLL 打包入口。
+- 行为链引擎把 API 调用归一化、检测与 `dreamav.event.v1` 审计事件构造（`apiguard.event_for`）放在进程内 Rust 核心（`dreamav_core.dll` 的 `apiguard.*` 操作）；Python 侧保留完整回退实现。不新增常驻进程和额外 DLL 打包入口。
 
 ## 2. 事件归一化（`dreamav.api_guard.normalize_api_call`）
 
@@ -80,7 +80,7 @@
 | `detectors` | 全部 13 个 | 启用的检测器列表（原有 5 个核心检测器、5 个扩展检测器与 `uac_bypass/scheduled_task_abuse/com_hijack`；旧链路上的行为不会因新增检测器被额外告警） |
 | `allow_kernel_callers` | `false` | `false` 时内核调用方事件默认跳过行为链以压低误报；设为 `true` 才把内核调用方事件纳入检测 |
 
-决策对象：`{"action": "allow|alert|block|terminate", "detector", "severity", "reason", "block", "terminate", "enforce", "matched"}`。`event_for(assessment, finding)` 可把命中转成合法的 `dreamav.event.v1` 审计事件（`event="api_call"`、`source="dreamav-api-guard"`、`labels` 附带 `detector:*`）。
+决策对象：`{"action": "allow|alert|block|terminate", "detector", "severity", "reason", "block", "terminate", "enforce", "matched"}`。`event_for(assessment, finding)` 可把命中转成合法的 `dreamav.event.v1` 审计事件（`event="api_call"`、`source="dreamav-api-guard"`、`labels` 附带 `detector:*`）；Rust 后端通过 `apiguard.event_for` 在原生层直接构造审计事件（UTC 时间戳、字段/标签截断、手工 finding 覆盖），Python 回退与 Rust 输出字段完全一致。
 
 ### 3.2 Rust 原生核心与后端选择
 
