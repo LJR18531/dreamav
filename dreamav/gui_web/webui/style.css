@@ -1411,6 +1411,12 @@ td.col-num { text-align: right; }
 .guard-event .g-body { flex: 1 1 auto; min-width: 0; }
 .guard-event .g-path { color: #202124; word-break: break-all; }
 .guard-event .g-detail { margin-top: 2px; color: var(--ink-3); font-size: 11px; word-break: break-all; }
+.guard-event-search { width: 240px; max-width: 42vw; padding: 4px 8px; font-size: 12px; }
+.guard-event-count { white-space: nowrap; }
+.guard-event .g-rule-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; padding-top: 5px; border-top: 1px dashed var(--line-soft); }
+.guard-event .g-rule-hint { color: var(--ink-3); font-size: 11px; margin-right: 2px; }
+.guard-event .g-rule-actions .btn { padding: 2px 8px; line-height: 1.5; font-size: 11px; }
+.guard-event .g-rule-disable { color: #b42318; }
 
 /* ============================================================ 目录树多选 */
 .dirpicker {

@@ -1424,6 +1424,7 @@
 
           <div class="panel-card">
             <div class="card-title">事件
+              <input class="path-input guard-event-search" id="guard-event-search" placeholder="搜索应用名 / PID / 地址 / 规则 / 路径…" spellcheck="false" aria-label="搜索主动防御事件" />
               <select class="select guard-filter" id="guard-filter">
                 <option value="">全部</option>
                 <option value="file">文件</option>
@@ -1438,6 +1439,7 @@
                 <option value="self">自我保护</option>
                 <option value="system">系统</option>
               </select>
+              <span class="panel-note guard-event-count" id="guard-event-count"></span>
               <button class="btn btn-ghost btn-sm" type="button" id="guard-clear">清空事件</button>
             </div>
             <div class="guard-events" id="guard-events"><p class="panel-note">还没有事件。</p></div>

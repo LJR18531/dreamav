@@ -127,3 +127,50 @@ def test_notification_ui_exposes_modes_and_grouped_buckets() -> None:
         assert token in js
     assert "guardWarningPending" not in js and "guardWarningTimer" not in js
     assert "notify_mode: notifyMode" in js
+
+
+def test_guard_event_log_search_and_inline_rule_actions_are_wired(tmp_path: Path) -> None:
+    from dreamav.gui_web import server
+
+    # 日志快速处置复用受保护的规则编辑 API：仅记录/折叠不改检测，停用需确认。
+    api = WebApi(project_root=tmp_path)
+    api._guard_ruleset = _rules(tmp_path)
+    added = api.guard_rule_add("刷屏来源规则", "file", str(tmp_path / "spam.log"), "alert",
+                               "high", "来自日志的快捷处置测试")
+    assert added["ok"]
+    rule_id = added["rule"]["id"]
+    for mode in ("log_only", "fold", "default"):
+        changed = api.guard_rule_update(rule_id, {"notify_mode": mode})
+        assert changed["ok"] and changed["rule"]["notify_mode"] == mode
+        assert changed["rule"]["enabled"] is True and changed["rule"]["action"] == "alert"
+    disabled = api.guard_rule_update(rule_id, {"enabled": False})
+    assert disabled["ok"] and disabled["rule"]["enabled"] is False
+    assert api._ruleset().match_file_rule(tmp_path / "spam.log") is None
+    for name in ("guard_rule_update", "guard_events", "guard_clear_events"):
+        assert name in server._ALLOWED
+    for name in ("guard_rule_update", "guard_clear_events"):
+        assert name in server._GUARD_WRITES
+
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "dreamav" / "gui_web" / "webui" / "index.html").read_text(encoding="utf-8")
+    js = (root / "dreamav" / "gui_web" / "webui" / "app.js").read_text(encoding="utf-8")
+    css = (root / "dreamav" / "gui_web" / "webui" / "style.css").read_text(encoding="utf-8")
+    for token in ('id="guard-event-search"', 'id="guard-event-count"', '搜索应用名 / PID / 地址 / 规则 / 路径'):
+        assert token in html
+    for token in (
+        "const terms = query.split(/\\s+/).filter(Boolean)",
+        "haystack = JSON.stringify(event).toLowerCase()",
+        "terms.every((term) => haystack.includes(term))",
+        'data-rule-quick="log_only"', 'data-rule-quick="fold"', 'data-rule-quick="default"',
+        'data-rule-quick="disable"', "quickGuardRuleAction", "state.guardEvents =",
+        "event.rule && item.source === 'user'",
+        "callApi('guard_rule_update', ruleId, fields)",
+        "停用「${rule.name || rule.id}」后，后续命中将不再检测、告警或处置",
+        "此规则已设为仅记录：检测/处置不变",
+        "#guard-event-search')?.addEventListener('input'",
+    ):
+        assert token in js
+    # 日志内只对自定义规则展示快捷处置；内置规则不会被此入口更新。
+    assert "item.id === event.rule && item.source === 'user'" in js
+    assert "const rule = (state.guardRules || []).find((item) => item.id === event.rule && item.source === 'user');" in js
+    assert ".guard-event .g-rule-actions" in css and ".guard-event .g-rule-disable" in css

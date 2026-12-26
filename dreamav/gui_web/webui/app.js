@@ -3927,9 +3927,22 @@
     const box = $('#guard-events');
     if (!box) return;
     const filter = ($('#guard-filter') && $('#guard-filter').value) || '';
-    const list = (items || []).filter((event) => !filter || event.kind === filter);
+    const query = ($('#guard-event-search') && $('#guard-event-search').value || '').trim().toLowerCase();
+    const terms = query.split(/\s+/).filter(Boolean);
+    const all = items || [];
+    const list = all.filter((event) => {
+      if (filter && event.kind !== filter) return false;
+      if (!terms.length) return true;
+      let haystack = '';
+      try { haystack = JSON.stringify(event).toLowerCase(); } catch { haystack = String(event.detail || '').toLowerCase(); }
+      return terms.every((term) => haystack.includes(term));
+    });
+    const count = $('#guard-event-count');
+    if (count) count.textContent = (filter || terms.length) ? `匹配 ${list.length} / ${all.length}` : `${all.length} 条`;
     if (!list.length) {
-      box.innerHTML = '<p class="panel-note">还没有事件。</p>';
+      box.innerHTML = all.length
+        ? '<p class="panel-note">没有匹配当前搜索/筛选条件的事件。</p>'
+        : '<p class="panel-note">还没有事件。</p>';
       return;
     }
     box.innerHTML = list.slice(-200).map((event) => {
@@ -3950,13 +3963,64 @@
       const score = event.score ? ` · ${Number(event.score).toFixed(2)}` : '';
       const confidenceText = verdict === 'malicious' ? '恶意判定' : verdict === 'suspicious' ? '可疑判定'
         : verdict === 'error' ? '错误' : '观察';
+      const rule = (state.guardRules || []).find((item) => item.id === event.rule && item.source === 'user');
+      let ruleActions = '';
+      if (rule) {
+        const ruleId = escapeHtml(rule.id);
+        const mode = rule.notify_mode || 'default';
+        if (rule.enabled === false) {
+          ruleActions = `<div class="g-rule-actions"><span class="g-rule-hint">自定义规则「${escapeHtml(rule.name || rule.id)}」已停用，后续命中不再告警或处置。</span></div>`;
+        } else {
+          const buttons = [];
+          if (mode !== 'log_only') buttons.push(`<button class="btn btn-ghost btn-sm" type="button" data-rule-quick="log_only" data-rule-id="${ruleId}" title="保留检测/处置与日志，只关闭此规则的桌面弹窗">仅记录此规则</button>`);
+          if (mode !== 'fold') buttons.push(`<button class="btn btn-ghost btn-sm" type="button" data-rule-quick="fold" data-rule-id="${ruleId}" title="同一规则的告警聚合为一条摘要">折叠通知</button>`);
+          if (mode !== 'default') buttons.push(`<button class="btn btn-ghost btn-sm" type="button" data-rule-quick="default" data-rule-id="${ruleId}" title="恢复此规则的默认弹窗">默认通知</button>`);
+          buttons.push(`<button class="btn btn-ghost btn-sm g-rule-disable" type="button" data-rule-quick="disable" data-rule-id="${ruleId}" title="停用整条规则；之后不再检测或处置此规则">停用规则</button>`);
+          ruleActions = `<div class="g-rule-actions"><span class="g-rule-hint">事件来自自定义规则「${escapeHtml(rule.name || rule.id)}」 · 当前${escapeHtml(GUARD_NOTIFY_LABELS[mode] || mode)}</span>${buttons.join('')}</div>`;
+        }
+      }
       return `<div class="guard-event">` +
         `<span class="g-time">${escapeHtml((event.time || '').slice(11) || '—')}</span>` +
         `<span class="g-badge ${cls}">${escapeHtml(`${kind} ${action} · ${confidenceText}${severityText ? ' · 严重度 ' + severityText : ''}`)}</span>` +
         `<span class="g-body"><div class="g-path">${escapeHtml(pathText)}</div>` +
         (details ? `<div class="g-detail">${escapeHtml(details + score)}</div>` : '') +
-        `</span></div>`;
+        ruleActions + `</span></div>`;
     }).join('');
+    box.querySelectorAll('[data-rule-quick]').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void quickGuardRuleAction(button.dataset.ruleId, button.dataset.ruleQuick);
+      });
+    });
+  }
+
+  async function quickGuardRuleAction(ruleId, mode) {
+    const rule = (state.guardRules || []).find((item) => item.id === ruleId && item.source === 'user');
+    if (!rule) { toast('只有可编辑的自定义规则支持此操作'); return; }
+    let fields;
+    let successText;
+    if (mode === 'disable') {
+      if (!await secureConfirm('停用自定义规则',
+        `停用「${rule.name || rule.id}」后，后续命中将不再检测、告警或处置；已有规则文件仍保留，可在规则列表重新启用。`, '停用规则', true)) return;
+      fields = { enabled: false };
+      successText = '自定义规则已停用';
+    } else if (['default', 'fold', 'log_only'].includes(mode)) {
+      fields = { notify_mode: mode };
+      successText = mode === 'log_only' ? '此规则已设为仅记录：检测/处置不变，后续只写入事件日志'
+        : mode === 'fold' ? '此规则已设为同类折叠通知' : '此规则已恢复默认通知';
+    } else {
+      return;
+    }
+    try {
+      const response = await callApi('guard_rule_update', ruleId, fields);
+      if (!response || !response.ok) { toast((response && response.error) || '更新规则失败'); return; }
+      toast(successText);
+      await refreshGuardRules();
+      renderGuardEvents(state.guardEvents || []);
+    } catch (error) {
+      toast(`更新规则失败：${error.message || error}`);
+    }
   }
 
   function renderGuardPrompts(items) {
@@ -4558,8 +4622,11 @@
       renderGuardStatus();
       const events = await callApi('guard_events', 200);
       if (refreshId !== guardRefreshId) return;
-      if (events?.ok) renderGuardEvents(events.events);
-      if (events?.ok) renderMemoryEvents(events.events);
+      if (events?.ok) {
+        state.guardEvents = Array.isArray(events.events) ? events.events : [];
+        renderGuardEvents(state.guardEvents);
+        renderMemoryEvents(state.guardEvents);
+      }
       if (guardSnapshot.details_pending || guardStarting || guardStopping) return;
       const prompts = await callApi('guard_prompts');
       if (refreshId !== guardRefreshId) return;
@@ -4733,6 +4800,7 @@
   async function clearGuardEvents() {
     try {
       await callApi('guard_clear_events');
+      state.guardEvents = [];
       renderGuardEvents([]);
     } catch (error) {
       toast(`清空失败：${error.message}`);
@@ -6296,6 +6364,7 @@
     if ($('#guard-rule-target')) $('#guard-rule-target').addEventListener('change', syncGuardRuleActions);
     syncGuardRuleActions();
     if ($('#guard-filter')) $('#guard-filter').addEventListener('change', loadGuard);
+    $('#guard-event-search')?.addEventListener('input', () => renderGuardEvents(state.guardEvents || []));
     $('#btn-t-add-file').addEventListener('click', addTrustFile);
     $('#btn-t-remove').addEventListener('click', removeTrust);
     $('#btn-t-export')?.addEventListener('click', exportTrustCsv);
