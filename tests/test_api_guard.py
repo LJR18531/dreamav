@@ -781,6 +781,46 @@ def test_api_guard_new_detectors_and_remote_injection_precision(backend):
 
 
 @pytest.mark.parametrize("backend", _guard_backends())
+def test_api_guard_token_privilege_abuse_detector(backend):
+    winlogon = r"C:\Windows\System32\winlogon.exe"
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        result = guard.ingest(_api(
+            "AdjustTokenPrivileges", pid=1111, target=2222, target_image=winlogon,
+            privilege_mask=1, privilege_count=1, disable_all=False, synchronous=True))
+        assert [row["detector"] for row in result["findings"]] == [
+            "token_privilege_abuse"]
+        assert result["decision"]["action"] == "block"
+        assert result["decision"]["severity"] == "critical"
+        assert result["event"]["object"]["privilege_mask"] == 1
+        assert result["event"]["object"]["privilege_count"] == 1
+        assert result["event"]["object"]["disable_all"] is False
+
+        benign = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        disabled = benign.ingest(_api(
+            "AdjustTokenPrivileges", pid=1111, target=2222, target_image=winlogon,
+            privilege_mask=1, privilege_count=1, disable_all=True, synchronous=True))
+        assert not disabled["findings"]
+        zero = benign.ingest(_api(
+            "NtAdjustPrivilegesToken", pid=1111, target=2223, target_image=winlogon,
+            privilege_mask=0, privilege_count=0, disable_all=False, synchronous=True))
+        assert not zero["findings"]
+        benign.close()
+
+        info = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        info_hit = info.ingest(_api(
+            "SetTokenInformation", pid=1111, target=2222, target_image=winlogon,
+            token_information_class=25, synchronous=True))
+        assert [row["detector"] for row in info_hit["findings"]] == [
+            "token_privilege_abuse"]
+        assert info_hit["decision"]["action"] == "block"
+        assert info_hit["event"]["object"]["token_information_class"] == 25
+        info.close()
+    finally:
+        guard.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
 def test_api_guard_policy_normalization_globs_cooldown_and_prune(backend):
     trusted = ApiBehaviorGuard({"allow_images": ["C:/Windows/System32/*"]}, backend=backend)
     assert trusted.policy()["allow_images"] == ["c:\\windows\\system32\\*"]

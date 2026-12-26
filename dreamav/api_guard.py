@@ -60,6 +60,7 @@ DETECTORS = (
     "credential_access",
     "exec_memory",
     "token_abuse",
+    "token_privilege_abuse",
     "global_hook",
     "shadow_copy_abuse",
     "persistence_abuse",
@@ -69,6 +70,8 @@ DETECTORS = (
     "com_hijack",
 )
 _DEFAULT_PRIVILEGED_TARGETS = ("lsass.exe", "winlogon.exe", "services.exe", "wininit.exe")
+_TOKEN_HIGH_RISK_PRIVILEGE_MASK = 0x3FF
+_DANGEROUS_TOKEN_INFO_CLASSES = frozenset({2, 3, 4, 5, 6, 12, 25})
 _HIGH_RISK_HOOK_IDS = frozenset({2, 3, 5, 7, 13, 14})
 _SUSPICIOUS_HOOK_PATH_PARTS = (
     "\\temp\\", "\\appdata\\local\\temp\\", "\\appdata\\roaming\\",
@@ -182,6 +185,9 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "openprocesstoken": ("OpenProcessToken", "token", "token"),
     "duplicatetokenex": ("DuplicateTokenEx", "token", "token"),
     "adjusttokenprivileges": ("AdjustTokenPrivileges", "token", "token"),
+    "settokeninformation": ("SetTokenInformation", "token", "token"),
+    "ntadjustprivilegestoken": ("NtAdjustPrivilegesToken", "token", "token"),
+    "ntsetinformationtoken": ("NtSetInformationToken", "token", "token"),
     "ntallocatevirtualmemoryex": ("NtAllocateVirtualMemoryEx", "alloc", "memory"),
     "ntwow64writevirtualmemory64": ("NtWow64WriteVirtualMemory64", "write", "memory"),
     "ntwow64readvirtualmemory64": ("NtWow64ReadVirtualMemory64", "read", "memory"),
@@ -917,6 +923,11 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
                                  max_len=1024)
     creation_flags = _to_uint(_extra("creation_flags"), name="creation_flags", bits=32)
     parent_pid = _to_uint(_extra("parent_pid"), name="parent_pid", bits=32)
+    privilege_mask = _to_uint(_extra("privilege_mask"), name="privilege_mask", bits=32)
+    privilege_count = _to_uint(_extra("privilege_count"), name="privilege_count", bits=32)
+    disable_all = _extra("disable_all") is True
+    token_information_class = _to_uint(_extra("token_information_class"),
+                                       name="token_information_class", bits=32)
 
     if caller_pid == 0 and not kernel_caller and operation != "local":
         raise ApiEventError("API event missing calling pid")
@@ -973,6 +984,10 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
             "service_binary": service_binary,
             "creation_flags": creation_flags,
             "parent_pid": parent_pid,
+            "privilege_mask": privilege_mask,
+            "privilege_count": privilege_count,
+            "disable_all": disable_all,
+            "token_information_class": token_information_class,
         },
         "api": {
             "name": api_name,
@@ -1324,6 +1339,24 @@ class _PythonApiBehaviorGuard:
             add("token_abuse", "critical", 95.0, "敏感进程令牌窃取/冒用",
                 f"主体访问敏感目标 {basename} 的令牌并尝试冒用或以令牌启动进程，"
                 "符合令牌窃取 API 链。")
+        if "token_privilege_abuse" in enabled \
+                and _pattern_matches(basename, self._privileged_targets):
+            api_name = str(context["api"].get("name") or "")
+            if api_name in ("AdjustTokenPrivileges", "NtAdjustPrivilegesToken"):
+                privilege_mask = int(obj.get("privilege_mask") or 0)
+                if not bool(obj.get("disable_all")) \
+                        and privilege_mask & _TOKEN_HIGH_RISK_PRIVILEGE_MASK:
+                    add("token_privilege_abuse", "critical", 96.0,
+                        "敏感进程令牌特权修改",
+                        f"主体修改敏感目标 {basename} 的令牌特权并启用高风险权限"
+                        f"（privilege_mask=0x{privilege_mask:X}），可能用于凭据窃取或权限提升。")
+            elif api_name in ("SetTokenInformation", "NtSetInformationToken"):
+                info_class = int(obj.get("token_information_class") or 0)
+                if info_class in _DANGEROUS_TOKEN_INFO_CLASSES:
+                    add("token_privilege_abuse", "critical", 96.0,
+                        "敏感进程令牌安全信息篡改",
+                        f"主体修改敏感目标 {basename} 的令牌安全信息"
+                        f"（class={info_class}），可能用于提升权限或伪造身份。")
         if "global_hook" in enabled and context["api"]["operation"] == "hook":
             hook_id = int(obj.get("hook_id") or 0)
             thread_id = int(obj.get("thread_id") or 0)

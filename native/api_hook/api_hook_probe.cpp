@@ -65,7 +65,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|ntwrite|ntregset]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset]\n");
         return 2;
     }
 
@@ -195,6 +195,40 @@ int wmain(int argc, wchar_t** argv) {
                     CloseHandle(pi.hThread);
                     CloseHandle(pi.hProcess);
                 }
+            }
+            if (duplicated_token != nullptr) {
+                CloseHandle(duplicated_token);
+            }
+            if (raw_token != nullptr) {
+                CloseHandle(raw_token);
+            }
+        } else if (operation == L"tokenpriv" || operation == L"tokeninfo") {
+            HANDLE raw_token = nullptr;
+            HANDLE duplicated_token = nullptr;
+            if (!OpenProcessToken(child.hProcess,
+                                  TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES
+                                      | TOKEN_ASSIGN_PRIMARY,
+                                  &raw_token)) {
+                last_error = GetLastError();
+            } else if (!DuplicateTokenEx(raw_token, TOKEN_ALL_ACCESS, nullptr,
+                                         SecurityImpersonation, TokenPrimary,
+                                         &duplicated_token)) {
+                last_error = GetLastError();
+            } else if (operation == L"tokenpriv") {
+                TOKEN_PRIVILEGES privileges{};
+                privileges.PrivilegeCount = 1;
+                if (!LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME,
+                                           &privileges.Privileges[0].Luid)) {
+                    last_error = GetLastError();
+                } else {
+                    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                    ok = AdjustTokenPrivileges(duplicated_token, FALSE, &privileges,
+                                               sizeof(privileges), nullptr, nullptr);
+                    last_error = ok ? 0 : GetLastError();
+                }
+            } else {
+                ok = SetTokenInformation(duplicated_token, TokenIntegrityLevel, nullptr, 0);
+                last_error = ok ? 0 : GetLastError();
             }
             if (duplicated_token != nullptr) {
                 CloseHandle(duplicated_token);

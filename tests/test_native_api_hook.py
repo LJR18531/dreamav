@@ -276,6 +276,98 @@ def test_native_token_provenance_attaches_source_process_to_token_use(tmp_path):
         _stop_loader(server, thread)
 
 
+def test_native_token_privilege_adjust_audited_and_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["token"], "apis": ["AdjustTokenPrivileges"],
+             "targets": ["*cmd.exe"]},
+            enforcement="block", rule_id="partner.alpha.native_token_priv_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="tokenpriv")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["hooks"] >= 46
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "tokenpriv"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+
+        status = service.handle_request(peer, "api_guard.status", {})
+        recent = status["recent"][-1]
+        assert recent["api"] == "AdjustTokenPrivileges"
+        assert recent["operation"] == "token"
+        assert recent["remote"] is True
+        assert recent["synchronous"] is True
+        assert recent["block"] is True
+        assert recent["target_pid"] > 0
+        assert recent["target_pid"] != recent["caller_pid"]
+        assert recent["rule_ids"] == ["partner.alpha.native_token_priv_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts
+        obj = alerts[-1]["event"]["object"]
+        assert obj["target_image"].lower().endswith("cmd.exe")
+        assert obj["privilege_mask"] == 1
+        assert obj["privilege_count"] == 1
+        assert obj["disable_all"] is False
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_token_information_set_audited_and_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["token"], "apis": ["SetTokenInformation"],
+             "targets": ["*cmd.exe"]},
+            enforcement="block", rule_id="partner.alpha.native_token_info_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="tokeninfo")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["hooks"] >= 46
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "tokeninfo"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+
+        status = service.handle_request(peer, "api_guard.status", {})
+        recent = status["recent"][-1]
+        assert recent["api"] == "SetTokenInformation"
+        assert recent["operation"] == "token"
+        assert recent["remote"] is True
+        assert recent["synchronous"] is True
+        assert recent["block"] is True
+        assert recent["target_pid"] > 0
+        assert recent["target_pid"] != recent["caller_pid"]
+        assert recent["rule_ids"] == ["partner.alpha.native_token_info_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts
+        obj = alerts[-1]["event"]["object"]
+        assert obj["target_image"].lower().endswith("cmd.exe")
+        assert obj["token_information_class"] == 25
+    finally:
+        _stop_loader(server, thread)
+
+
 def test_native_ntdll_registry_set_blocked_locally(tmp_path):
     _require_binary()
     service, registry, server, thread, pipe_name = _start_loader(tmp_path)

@@ -36,6 +36,8 @@ const PROTECTION_BASE_MASK: u32 = 0xFF;
 const EXEC_PROTECTIONS: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const WRITE_PROTECTIONS: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 const HIGH_RISK_HOOK_IDS: [u32; 6] = [2, 3, 5, 7, 13, 14];
+const TOKEN_HIGH_RISK_PRIVILEGE_MASK: u32 = 0x3FF;
+const DANGEROUS_TOKEN_INFO_CLASSES: [u32; 7] = [2, 3, 4, 5, 6, 12, 25];
 
 pub const API_OPERATIONS: &[&str] = &[
     "alloc",
@@ -69,6 +71,7 @@ pub const DETECTORS: &[&str] = &[
     "credential_access",
     "exec_memory",
     "token_abuse",
+    "token_privilege_abuse",
     "global_hook",
     "shadow_copy_abuse",
     "persistence_abuse",
@@ -151,6 +154,9 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "duplicatetoken" => ("DuplicateToken", "token", "token"),
         "duplicatetokenex" => ("DuplicateTokenEx", "token", "token"),
         "adjusttokenprivileges" => ("AdjustTokenPrivileges", "token", "token"),
+        "settokeninformation" => ("SetTokenInformation", "token", "token"),
+        "ntadjustprivilegestoken" => ("NtAdjustPrivilegesToken", "token", "token"),
+        "ntsetinformationtoken" => ("NtSetInformationToken", "token", "token"),
         "logonuserw" => ("LogonUserW", "token", "token"),
         "logonusera" => ("LogonUserA", "token", "token"),
         "createprocesswithtokenw" => ("CreateProcessWithTokenW", "token_use", "token"),
@@ -273,7 +279,10 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "Wow64SetThreadContext",
         "WriteProcessMemory",
         "AdjustTokenPrivileges",
+        "NtAdjustPrivilegesToken",
+        "NtSetInformationToken",
         "QueueUserAPC",
+        "SetTokenInformation",
     ];
     names.sort_unstable();
     names.dedup();
@@ -288,6 +297,7 @@ pub enum Detector {
     CredentialAccess,
     ExecMemory,
     TokenAbuse,
+    TokenPrivilegeAbuse,
     GlobalHook,
     ShadowCopyAbuse,
     PersistenceAbuse,
@@ -306,6 +316,7 @@ impl Detector {
             Self::CredentialAccess => "credential_access",
             Self::ExecMemory => "exec_memory",
             Self::TokenAbuse => "token_abuse",
+            Self::TokenPrivilegeAbuse => "token_privilege_abuse",
             Self::GlobalHook => "global_hook",
             Self::ShadowCopyAbuse => "shadow_copy_abuse",
             Self::PersistenceAbuse => "persistence_abuse",
@@ -324,13 +335,14 @@ impl Detector {
             Self::CredentialAccess => 3,
             Self::ExecMemory => 4,
             Self::TokenAbuse => 5,
-            Self::GlobalHook => 6,
-            Self::ShadowCopyAbuse => 7,
-            Self::PersistenceAbuse => 8,
-            Self::DefenseTamper => 9,
-            Self::UacBypass => 10,
-            Self::ScheduledTaskAbuse => 11,
-            Self::ComHijack => 12,
+            Self::TokenPrivilegeAbuse => 6,
+            Self::GlobalHook => 7,
+            Self::ShadowCopyAbuse => 8,
+            Self::PersistenceAbuse => 9,
+            Self::DefenseTamper => 10,
+            Self::UacBypass => 11,
+            Self::ScheduledTaskAbuse => 12,
+            Self::ComHijack => 13,
         }
     }
 
@@ -342,6 +354,7 @@ impl Detector {
             "credential_access" => Some(Self::CredentialAccess),
             "exec_memory" => Some(Self::ExecMemory),
             "token_abuse" => Some(Self::TokenAbuse),
+            "token_privilege_abuse" => Some(Self::TokenPrivilegeAbuse),
             "global_hook" => Some(Self::GlobalHook),
             "shadow_copy_abuse" => Some(Self::ShadowCopyAbuse),
             "persistence_abuse" => Some(Self::PersistenceAbuse),
@@ -930,6 +943,10 @@ struct Normalized {
     service_binary: String,
     creation_flags: u32,
     parent_pid: u32,
+    privilege_mask: u32,
+    privilege_count: u32,
+    disable_all: bool,
+    token_information_class: u32,
 }
 
 impl Normalized {
@@ -981,6 +998,10 @@ impl Normalized {
                 "service_binary": self.service_binary,
                 "creation_flags": self.creation_flags,
                 "parent_pid": self.parent_pid,
+                "privilege_mask": self.privilege_mask,
+                "privilege_count": self.privilege_count,
+                "disable_all": self.disable_all,
+                "token_information_class": self.token_information_class,
             },
             "api": {
                 "name": self.api_name,
@@ -1409,6 +1430,27 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         32,
         "parent_pid",
     )? as u32;
+    let privilege_mask = uint_value(
+        first_truthy(&object_map, &["privilege_mask"])
+            .or_else(|| first_truthy(nested_object, &["privilege_mask"])),
+        32,
+        "privilege_mask",
+    )? as u32;
+    let privilege_count = uint_value(
+        first_truthy(&object_map, &["privilege_count"])
+            .or_else(|| first_truthy(nested_object, &["privilege_count"])),
+        32,
+        "privilege_count",
+    )? as u32;
+    let disable_all = first_truthy(&object_map, &["disable_all"])
+        .or_else(|| first_truthy(nested_object, &["disable_all"]))
+        == Some(&Value::Bool(true));
+    let token_information_class = uint_value(
+        first_truthy(&object_map, &["token_information_class"])
+            .or_else(|| first_truthy(nested_object, &["token_information_class"])),
+        32,
+        "token_information_class",
+    )? as u32;
 
     let protection_base = protection & PROTECTION_BASE_MASK;
     let api_executable = protection_base & EXEC_PROTECTIONS != 0;
@@ -1447,6 +1489,10 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         service_binary,
         creation_flags,
         parent_pid,
+        privilege_mask,
+        privilege_count,
+        disable_all,
+        token_information_class,
     })
 }
 
@@ -1493,6 +1539,7 @@ impl Default for Policy {
                 Detector::CredentialAccess,
                 Detector::ExecMemory,
                 Detector::TokenAbuse,
+                Detector::TokenPrivilegeAbuse,
                 Detector::GlobalHook,
                 Detector::ShadowCopyAbuse,
                 Detector::PersistenceAbuse,
@@ -1713,7 +1760,7 @@ struct Stats {
     suppressed_allowlisted: u64,
     suppressed_cooldown: u64,
     findings: u64,
-    detector_counts: [u64; 13],
+    detector_counts: [u64; 14],
 }
 
 impl Stats {
@@ -1726,6 +1773,7 @@ impl Stats {
             Detector::CredentialAccess,
             Detector::ExecMemory,
             Detector::TokenAbuse,
+            Detector::TokenPrivilegeAbuse,
             Detector::GlobalHook,
             Detector::ShadowCopyAbuse,
             Detector::PersistenceAbuse,
@@ -3010,6 +3058,44 @@ impl Engine {
                 ),
             ));
         }
+        if enabled(Detector::TokenPrivilegeAbuse)
+            && basename_matches(&target_image, &self.policy.privileged_targets)
+        {
+            if matches!(
+                context.api_name.as_str(),
+                "AdjustTokenPrivileges" | "NtAdjustPrivilegesToken"
+            ) {
+                if !context.disable_all
+                    && context.privilege_mask & TOKEN_HIGH_RISK_PRIVILEGE_MASK != 0
+                {
+                    findings.push(make(
+                        Detector::TokenPrivilegeAbuse,
+                        "critical",
+                        96.0,
+                        "敏感进程令牌特权修改",
+                        format!(
+                            "主体修改敏感目标 {basename} 的令牌特权并启用高风险权限（privilege_mask=0x{:X}），可能用于凭据窃取或权限提升。",
+                            context.privilege_mask
+                        ),
+                    ));
+                }
+            } else if matches!(
+                context.api_name.as_str(),
+                "SetTokenInformation" | "NtSetInformationToken"
+            ) && DANGEROUS_TOKEN_INFO_CLASSES.contains(&context.token_information_class)
+            {
+                findings.push(make(
+                    Detector::TokenPrivilegeAbuse,
+                    "critical",
+                    96.0,
+                    "敏感进程令牌安全信息篡改",
+                    format!(
+                        "主体修改敏感目标 {basename} 的令牌安全信息（class={}），可能用于提升权限或伪造身份。",
+                        context.token_information_class
+                    ),
+                ));
+            }
+        }
         if enabled(Detector::GlobalHook)
             && context.operation == "hook"
             && HIGH_RISK_HOOK_IDS.contains(&context.hook_id)
@@ -3623,6 +3709,64 @@ mod tests {
         );
         assert_eq!(shadow_result["findings"][0]["detector"], "shadow_copy_abuse");
         assert_eq!(shadow_result["decision"]["action"], "block");
+    }
+
+    #[test]
+    fn engine_token_privilege_abuse_detector() {
+        let mut engine = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let result = engine.ingest_raw(
+            &api(
+                "AdjustTokenPrivileges",
+                1000,
+                2000,
+                json!({
+                    "target_image": r"C:\Windows\System32\winlogon.exe",
+                    "privilege_mask": 1,
+                    "privilege_count": 1,
+                    "disable_all": false,
+                    "synchronous": true,
+                }),
+            ),
+            1.0,
+        );
+        assert_eq!(result["findings"][0]["detector"], "token_privilege_abuse");
+        assert_eq!(result["decision"]["action"], "block");
+        assert_eq!(result["event"]["object"]["privilege_mask"], 1);
+
+        let mut benign = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let disabled = benign.ingest_raw(
+            &api(
+                "AdjustTokenPrivileges",
+                1000,
+                2000,
+                json!({
+                    "target_image": r"C:\Windows\System32\winlogon.exe",
+                    "privilege_mask": 1,
+                    "privilege_count": 1,
+                    "disable_all": true,
+                    "synchronous": true,
+                }),
+            ),
+            2.0,
+        );
+        assert_eq!(disabled["findings"], json!([]));
+
+        let mut info = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let info_result = info.ingest_raw(
+            &api(
+                "SetTokenInformation",
+                1000,
+                2000,
+                json!({
+                    "target_image": r"C:\Windows\System32\winlogon.exe",
+                    "token_information_class": 25,
+                    "synchronous": true,
+                }),
+            ),
+            3.0,
+        );
+        assert_eq!(info_result["findings"][0]["detector"], "token_privilege_abuse");
+        assert_eq!(info_result["decision"]["action"], "block");
     }
 
     #[test]

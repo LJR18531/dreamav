@@ -119,7 +119,7 @@
 
 以下只作为后续可以独立设计的方向记录，当前未引入第三方实现或规则数据：
 
-- **令牌来源链追踪（已落地第一步）**：参考 360 二进制中“令牌比较/权限存在性检查”的思路，DreamAVApiHook 1.2.0 原创实现了 `TokenId` 校验的令牌句柄来源链：`OpenProcessToken/NtOpenProcessToken(Ex)` 记录的来源进程经 `DuplicateTokenEx/DuplicateToken` 传播，并在 `CreateProcessWithTokenW/ImpersonateLoggedOnUser/SetThreadToken` 事件中写入真实 `target_pid/target_image/remote=true`，使既有 `token_abuse` 检测链能够命中；后续仍可扩展 `AdjustTokenPrivileges` / `SetTokenInformation` 的特权变更审计，未复制第三方任何规则或字段。
+- **令牌操作审计（已落地两步）**：参考商业主动防御对令牌句柄与权限变更的检查思路，DreamAVApiHook 原创实现了两步审计。第一步（v1.2.0）为 `TokenId` 校验的令牌来源链：`OpenProcessToken/NtOpenProcessToken(Ex)` 记录的来源进程经 `DuplicateTokenEx/DuplicateToken` 传播，并在 `CreateProcessWithTokenW/ImpersonateLoggedOnUser/SetThreadToken` 事件中写入真实 `target_pid/target_image/remote=true`，使既有 `token_abuse` 链命中。第二步（v1.3.0）为令牌特权修改审计：`AdjustTokenPrivileges/NtAdjustPrivilegesToken` 解析 `TOKEN_PRIVILEGES` 获取高风险特权位掩码与启用计数，`SetTokenInformation/NtSetInformationToken` 携带信息类与长度；仅在来源链指向远程进程时构造事件，由合作方规则同步阻断，并由 `token_privilege_abuse` 检测器对敏感目标给出 critical 判定。未复制第三方任何代码、规则文本或私有字段。
 - **RPC / 命名管道访问监控**：观察进程对高风险命名管道端点的访问和异常跨会话调用；需先补充用户态 Hook 与协议字段设计，避免影响系统命名管道性能。
 - **子进程行为上下文传播**：将父进程已有的高风险行为标记有界传播到子进程并带衰减，用于捕获 fork/注入后的二次执行链。
 

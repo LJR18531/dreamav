@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.2.0";
+constexpr const char* kVersion = "1.3.0";
 constexpr int kMaxHooks = 64;
 constexpr NTSTATUS kStatusAccessDenied = static_cast<NTSTATUS>(0xC0000022u);
 
@@ -722,6 +722,63 @@ void ClearTokenProvenance() {
     g_token_provenance.clear();
 }
 
+// Bit positions in the DreamAV high-risk privilege mask emitted in token
+// modification events. Only bits 0..9 are defined; the detector normalizes the
+// value so future extensions remain compatible.
+uint32_t HighRiskPrivilegeBit(DWORD luid_low) {
+    switch (luid_low) {
+        case 20: return 1u << 0;  // debug privilege
+        case 7: return 1u << 1;   // trusted computer base
+        case 3: return 1u << 2;   // assign primary token
+        case 2: return 1u << 3;   // create token
+        case 10: return 1u << 4;  // load driver
+        case 29: return 1u << 5;  // impersonate
+        case 9: return 1u << 6;   // take ownership
+        case 17: return 1u << 7;  // backup
+        case 18: return 1u << 8;  // restore
+        case 5: return 1u << 9;   // increase quota
+        default: return 0;
+    }
+}
+
+uint32_t ExtractHighRiskPrivilegeMask(const TOKEN_PRIVILEGES* state, DWORD buffer_length,
+                                      uint32_t* enabled_count) {
+    if (enabled_count != nullptr) {
+        *enabled_count = 0;
+    }
+    if (state == nullptr || buffer_length < sizeof(DWORD)) {
+        return 0;
+    }
+    uint32_t mask = 0;
+    uint32_t count_enabled = 0;
+    __try {
+        DWORD count = state->PrivilegeCount;
+        if (count > 64) {
+            count = 64;
+        }
+        const SIZE_T required = sizeof(DWORD) + static_cast<SIZE_T>(count) * sizeof(LUID_AND_ATTRIBUTES);
+        if (required > buffer_length) {
+            return 0;
+        }
+        for (DWORD i = 0; i < count; ++i) {
+            const LUID_AND_ATTRIBUTES& item = state->Privileges[i];
+            if ((item.Attributes & SE_PRIVILEGE_ENABLED) == 0) {
+                continue;
+            }
+            ++count_enabled;
+            if (item.Luid.HighPart == 0) {
+                mask |= HighRiskPrivilegeBit(item.Luid.LowPart);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    if (enabled_count != nullptr) {
+        *enabled_count = count_enabled;
+    }
+    return mask;
+}
+
 // ------------------------------------------------------------------ function pointers
 using FnVirtualAllocEx = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
 using FnVirtualProtectEx = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
@@ -760,6 +817,9 @@ using FnDuplicateTokenEx = BOOL(WINAPI*)(HANDLE, DWORD, LPSECURITY_ATTRIBUTES,
 using FnDuplicateToken = HANDLE(WINAPI*)(HANDLE, SECURITY_IMPERSONATION_LEVEL);
 using FnImpersonateLoggedOnUser = BOOL(WINAPI*)(HANDLE);
 using FnSetThreadToken = BOOL(WINAPI*)(PHANDLE, HANDLE);
+using FnAdjustTokenPrivileges = BOOL(WINAPI*)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD,
+                                               PTOKEN_PRIVILEGES, PDWORD);
+using FnSetTokenInformation = BOOL(WINAPI*)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD);
 using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
 
 struct NativeClientId {
@@ -784,6 +844,9 @@ using FnNtThreadControl = NTSTATUS(NTAPI*)(HANDLE, PULONG);
 using FnNtOpenProcessToken = NTSTATUS(NTAPI*)(HANDLE, DWORD, PHANDLE);
 using FnNtOpenProcessTokenEx = NTSTATUS(NTAPI*)(HANDLE, DWORD, ULONG, PHANDLE);
 using FnNtOpenThreadToken = NTSTATUS(NTAPI*)(HANDLE, DWORD, BOOLEAN, PHANDLE);
+using FnNtAdjustPrivilegesToken = NTSTATUS(NTAPI*)(HANDLE, BOOLEAN, PTOKEN_PRIVILEGES, ULONG,
+                                                    PTOKEN_PRIVILEGES, PULONG);
+using FnNtSetInformationToken = NTSTATUS(NTAPI*)(HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG);
 using FnNtSetValueKey = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
 using FnNtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T,
                                               PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
@@ -815,6 +878,8 @@ FnDuplicateTokenEx p_DuplicateTokenEx = nullptr;
 FnDuplicateToken p_DuplicateToken = nullptr;
 FnImpersonateLoggedOnUser p_ImpersonateLoggedOnUser = nullptr;
 FnSetThreadToken p_SetThreadToken = nullptr;
+FnAdjustTokenPrivileges p_AdjustTokenPrivileges = nullptr;
+FnSetTokenInformation p_SetTokenInformation = nullptr;
 FnMiniDumpWriteDump p_MiniDumpWriteDump = nullptr;
 FnNtAllocateVirtualMemory p_NtAllocateVirtualMemory = nullptr;
 FnNtProtectVirtualMemory p_NtProtectVirtualMemory = nullptr;
@@ -829,6 +894,8 @@ FnNtThreadControl p_NtResumeThread = nullptr;
 FnNtOpenProcessToken p_NtOpenProcessToken = nullptr;
 FnNtOpenProcessTokenEx p_NtOpenProcessTokenEx = nullptr;
 FnNtOpenThreadToken p_NtOpenThreadToken = nullptr;
+FnNtAdjustPrivilegesToken p_NtAdjustPrivilegesToken = nullptr;
+FnNtSetInformationToken p_NtSetInformationToken = nullptr;
 FnNtSetValueKey p_NtSetValueKey = nullptr;
 FnNtMapViewOfSection p_NtMapViewOfSection = nullptr;
 FnNtUnmapViewOfSection p_NtUnmapViewOfSection = nullptr;
@@ -1511,6 +1578,127 @@ BOOL WINAPI Detour_SetThreadToken(PHANDLE Thread, HANDLE Token) {
         return FALSE;
     }
     return p_SetThreadToken(Thread, Token);
+}
+
+BOOL WINAPI Detour_AdjustTokenPrivileges(HANDLE TokenHandle, BOOL DisableAllPrivileges,
+                                         PTOKEN_PRIVILEGES NewState, DWORD BufferLength,
+                                         PTOKEN_PRIVILEGES PreviousState, PDWORD ReturnLength) {
+    if (t_in_hook > 0 || p_AdjustTokenPrivileges == nullptr) {
+        return p_AdjustTokenPrivileges != nullptr
+            ? p_AdjustTokenPrivileges(TokenHandle, DisableAllPrivileges, NewState, BufferLength,
+                                      PreviousState, ReturnLength)
+            : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    if (!LookupTokenProvenance(TokenHandle, &source) || source.pid == g_self_pid) {
+        return p_AdjustTokenPrivileges(TokenHandle, DisableAllPrivileges, NewState, BufferLength,
+                                       PreviousState, ReturnLength);
+    }
+    uint32_t enabled_count = 0;
+    const uint32_t mask = DisableAllPrivileges
+        ? 0
+        : ExtractHighRiskPrivilegeMask(NewState, BufferLength, &enabled_count);
+    std::string event = BuildEvent("AdjustTokenPrivileges", &source, true);
+    AppendBoolField(event, "disable_all", DisableAllPrivileges != FALSE);
+    AppendU64Field(event, "privilege_mask", mask);
+    AppendU64Field(event, "privilege_count", enabled_count);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_AdjustTokenPrivileges(TokenHandle, DisableAllPrivileges, NewState, BufferLength,
+                                   PreviousState, ReturnLength);
+}
+
+BOOL WINAPI Detour_SetTokenInformation(HANDLE TokenHandle,
+                                       TOKEN_INFORMATION_CLASS TokenInformationClass,
+                                       LPVOID TokenInformation, DWORD TokenInformationLength) {
+    if (t_in_hook > 0 || p_SetTokenInformation == nullptr) {
+        return p_SetTokenInformation != nullptr
+            ? p_SetTokenInformation(TokenHandle, TokenInformationClass, TokenInformation,
+                                    TokenInformationLength)
+            : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    if (!LookupTokenProvenance(TokenHandle, &source) || source.pid == g_self_pid) {
+        return p_SetTokenInformation(TokenHandle, TokenInformationClass, TokenInformation,
+                                     TokenInformationLength);
+    }
+    std::string event = BuildEvent("SetTokenInformation", &source, true);
+    AppendU64Field(event, "token_information_class",
+                   static_cast<uint64_t>(TokenInformationClass));
+    AppendU64Field(event, "token_information_length", TokenInformationLength);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_SetTokenInformation(TokenHandle, TokenInformationClass, TokenInformation,
+                                 TokenInformationLength);
+}
+
+NTSTATUS NTAPI Detour_NtAdjustPrivilegesToken(HANDLE TokenHandle, BOOLEAN DisableAllPrivileges,
+                                               PTOKEN_PRIVILEGES NewState, ULONG BufferLength,
+                                               PTOKEN_PRIVILEGES PreviousState,
+                                               PULONG ReturnLength) {
+    if (t_in_hook > 0 || p_NtAdjustPrivilegesToken == nullptr) {
+        return p_NtAdjustPrivilegesToken != nullptr
+            ? p_NtAdjustPrivilegesToken(TokenHandle, DisableAllPrivileges, NewState, BufferLength,
+                                        PreviousState, ReturnLength)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    if (!LookupTokenProvenance(TokenHandle, &source) || source.pid == g_self_pid) {
+        return p_NtAdjustPrivilegesToken(TokenHandle, DisableAllPrivileges, NewState, BufferLength,
+                                         PreviousState, ReturnLength);
+    }
+    uint32_t enabled_count = 0;
+    const uint32_t mask = DisableAllPrivileges
+        ? 0
+        : ExtractHighRiskPrivilegeMask(NewState, BufferLength, &enabled_count);
+    std::string event = BuildEvent("NtAdjustPrivilegesToken", &source, true);
+    AppendBoolField(event, "disable_all", DisableAllPrivileges != FALSE);
+    AppendU64Field(event, "privilege_mask", mask);
+    AppendU64Field(event, "privilege_count", enabled_count);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtAdjustPrivilegesToken(TokenHandle, DisableAllPrivileges, NewState, BufferLength,
+                                     PreviousState, ReturnLength);
+}
+
+NTSTATUS NTAPI Detour_NtSetInformationToken(HANDLE TokenHandle,
+                                            TOKEN_INFORMATION_CLASS TokenInformationClass,
+                                            PVOID TokenInformation, ULONG TokenInformationLength) {
+    if (t_in_hook > 0 || p_NtSetInformationToken == nullptr) {
+        return p_NtSetInformationToken != nullptr
+            ? p_NtSetInformationToken(TokenHandle, TokenInformationClass, TokenInformation,
+                                      TokenInformationLength)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    if (!LookupTokenProvenance(TokenHandle, &source) || source.pid == g_self_pid) {
+        return p_NtSetInformationToken(TokenHandle, TokenInformationClass, TokenInformation,
+                                       TokenInformationLength);
+    }
+    std::string event = BuildEvent("NtSetInformationToken", &source, true);
+    AppendU64Field(event, "token_information_class",
+                   static_cast<uint64_t>(TokenInformationClass));
+    AppendU64Field(event, "token_information_length", TokenInformationLength);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtSetInformationToken(TokenHandle, TokenInformationClass, TokenInformation,
+                                   TokenInformationLength);
 }
 
 BOOL WINAPI Detour_MiniDumpWriteDump(HANDLE hProcess, DWORD ProcessId, HANDLE hFile,
@@ -2197,6 +2385,12 @@ void InstallAllHooks() {
     InstallOne("SetThreadToken", L"advapi32.dll", "SetThreadToken",
                reinterpret_cast<void*>(&Detour_SetThreadToken),
                reinterpret_cast<void**>(&p_SetThreadToken));
+    InstallOne("AdjustTokenPrivileges", L"advapi32.dll", "AdjustTokenPrivileges",
+               reinterpret_cast<void*>(&Detour_AdjustTokenPrivileges),
+               reinterpret_cast<void**>(&p_AdjustTokenPrivileges));
+    InstallOne("SetTokenInformation", L"advapi32.dll", "SetTokenInformation",
+               reinterpret_cast<void*>(&Detour_SetTokenInformation),
+               reinterpret_cast<void**>(&p_SetTokenInformation));
     InstallOne("NtAllocateVirtualMemory", L"ntdll.dll", "NtAllocateVirtualMemory",
                reinterpret_cast<void*>(&Detour_NtAllocateVirtualMemory),
                reinterpret_cast<void**>(&p_NtAllocateVirtualMemory));
@@ -2236,6 +2430,12 @@ void InstallAllHooks() {
     InstallOne("NtOpenThreadToken", L"ntdll.dll", "NtOpenThreadToken",
                reinterpret_cast<void*>(&Detour_NtOpenThreadToken),
                reinterpret_cast<void**>(&p_NtOpenThreadToken));
+    InstallOne("NtAdjustPrivilegesToken", L"ntdll.dll", "NtAdjustPrivilegesToken",
+               reinterpret_cast<void*>(&Detour_NtAdjustPrivilegesToken),
+               reinterpret_cast<void**>(&p_NtAdjustPrivilegesToken));
+    InstallOne("NtSetInformationToken", L"ntdll.dll", "NtSetInformationToken",
+               reinterpret_cast<void*>(&Detour_NtSetInformationToken),
+               reinterpret_cast<void**>(&p_NtSetInformationToken));
     InstallOne("NtSetValueKey", L"ntdll.dll", "NtSetValueKey",
                reinterpret_cast<void*>(&Detour_NtSetValueKey),
                reinterpret_cast<void**>(&p_NtSetValueKey));
@@ -2294,6 +2494,8 @@ void ClearFunctionPointers() {
     p_DuplicateToken = nullptr;
     p_ImpersonateLoggedOnUser = nullptr;
     p_SetThreadToken = nullptr;
+    p_AdjustTokenPrivileges = nullptr;
+    p_SetTokenInformation = nullptr;
     p_MiniDumpWriteDump = nullptr;
     p_NtAllocateVirtualMemory = nullptr;
     p_NtProtectVirtualMemory = nullptr;
@@ -2308,6 +2510,8 @@ void ClearFunctionPointers() {
     p_NtOpenProcessToken = nullptr;
     p_NtOpenProcessTokenEx = nullptr;
     p_NtOpenThreadToken = nullptr;
+    p_NtAdjustPrivilegesToken = nullptr;
+    p_NtSetInformationToken = nullptr;
     p_NtSetValueKey = nullptr;
     p_NtMapViewOfSection = nullptr;
     p_NtUnmapViewOfSection = nullptr;
