@@ -185,6 +185,15 @@ bool DecodeInsn(const uint8_t* code, int max, DecodedInsn& out) {
         if (op2 == 0xBA) {
             return modrm() && imm(1) && set();
         }
+        // Common SSE/MMX register-to-register and memory instructions used
+        // by Windows CRT/API prologues (for example xorps in RegDeleteKeyA).
+        // All of these carry a ModRM operand and no immediate.
+        if ((op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2F)
+            || (op2 >= 0x50 && op2 <= 0x6F) || (op2 >= 0x74 && op2 <= 0x76)
+            || op2 == 0x7E || op2 == 0x7F || (op2 >= 0xD0 && op2 <= 0xDF)
+            || op2 == 0xEF) {
+            return modrm() && set();
+        }
         if (op2 == 0x1F || (op2 >= 0x40 && op2 <= 0x4F) || op2 == 0x1E
             || op2 == 0xA3 || op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAB
             || op2 == 0xAC || op2 == 0xAD || op2 == 0xAE || op2 == 0xAF

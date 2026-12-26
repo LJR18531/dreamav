@@ -326,7 +326,12 @@ def _api_call_guard(params: dict[str, Any]) -> dict[str, Any]:
     if pipes:
         full_patterns = [item if "\\" in item else f"\\\\.\\pipe\\{item}" for item in pipes]
         parts.append(_any_path("object.pipe_name", full_patterns))
-    remote_only = params.get("remote_only", not pipes)
+    drivers = _pattern_list(params.get("drivers"), "drivers", required=False) \
+        if params.get("drivers") is not None else []
+    if drivers:
+        driver_patterns = [item if "\\" in item else f"*\\{item}" for item in drivers]
+        parts.append(_any_path("object.driver_path", driver_patterns))
+    remote_only = params.get("remote_only", not (pipes or drivers))
     if not isinstance(remote_only, bool):
         raise _invalid("remote_only must be a boolean")
     if remote_only:
@@ -532,11 +537,13 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
                      "description": "API 名称通配列表（如 NtWriteVirtualMemory、VirtualAllocEx、NtCreateThreadEx），支持 * ?；省略表示任意 API。"},
             "operations": {"type": "choice_list", "choices": list(API_OPERATIONS),
                            "required": False,
-                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token/token_use/process_create/section/registry_set/service/pipe_open/pipe_create 等。"},
+                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token/token_use/process_create/section/registry_set/registry_delete/service/pipe_open/pipe_create/process_terminate/driver_load 等。"},
             "pipes": {"type": "path_list", "required": False,
                       "description": "仅匹配命名管道通配列表（object.pipe_name 规范化路径）。不含反斜杠的模式自动匹配 \\\\.\\pipe\\ 下的同名管道，如 msagent_*、lsass；也可写完整/带路径模式如 *\\spoolss、\\\\.\\pipe\\lsass。"},
+            "drivers": {"type": "path_list", "required": False,
+                        "description": "仅匹配 NtLoadDriver 解析出的驱动映像路径通配列表（object.driver_path）。不含反斜杠的模式自动匹配任意目录下的同名文件，如 evil.sys 等价于 *\\evil.sys；也可写完整/带路径模式如 *\\Temp\\*.sys、*\\system32\\drivers\\*。"},
             "remote_only": {"type": "bool", "required": False, "default": True,
-                            "description": "是否仅匹配跨进程调用（默认 true；设置 pipes 时为 false，同进程自身调用不触发）。"},
+                            "description": "是否仅匹配跨进程调用（默认 true；设置 pipes 或 drivers 时为 false，同进程自身调用不触发）。"},
             "trusted": {"type": "path_list", "required": False,
                         "description": "允许调用这些 API 的信任进程镜像通配列表（subject.image）。"},
             "targets": {"type": "path_list", "required": False,

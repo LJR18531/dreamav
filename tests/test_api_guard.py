@@ -880,6 +880,95 @@ def test_api_guard_named_pipe_abuse_detector(backend):
 
 
 @pytest.mark.parametrize("backend", _guard_backends())
+def test_api_guard_process_termination_driver_load_and_registry_delete_detectors(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        killed = guard.ingest(_api(
+            "TerminateProcess", pid=1300, target=2000,
+            image=r"C:\Users\Public\drop.exe",
+            target_image=r"C:\Windows\System32\lsass.exe", synchronous=True))
+        assert [row["detector"] for row in killed["findings"]] == [
+            "process_termination_abuse"]
+        assert killed["decision"]["action"] == "block"
+        assert killed["decision"]["severity"] == "critical"
+        assert killed["event"]["api"]["operation"] == "process_terminate"
+
+        nt_killed = guard.ingest(_api(
+            "NtTerminateProcess", pid=1301, target=2001,
+            image=r"C:\Users\Public\drop.exe",
+            target_image=r"C:\Program Files\Windows Defender\MsMpEng.exe",
+            synchronous=True))
+        assert [row["detector"] for row in nt_killed["findings"]] == [
+            "process_termination_abuse"]
+
+        benign_target = guard.ingest(_api(
+            "TerminateProcess", pid=1302, target=2002,
+            image=r"C:\Users\Public\drop.exe",
+            target_image=r"C:\Windows\System32\notepad.exe", synchronous=True))
+        assert not benign_target["findings"]
+
+        trusted_controller = guard.ingest(_api(
+            "TerminateProcess", pid=1303, target=2003,
+            image=r"C:\Windows\System32\services.exe",
+            target_image=r"C:\Program Files\Windows Defender\MsMpEng.exe",
+            synchronous=True))
+        assert not trusted_controller["findings"]
+
+        loaded = guard.ingest(_api(
+            "NtLoadDriver", pid=1400, target=0,
+            image=r"C:\Windows\System32\svchost.exe",
+            driver_service="evil",
+            driver_path=r"C:\Users\Public\evil.sys", synchronous=True))
+        assert [row["detector"] for row in loaded["findings"]] == ["driver_load_abuse"]
+        assert loaded["decision"]["action"] == "block"
+        assert loaded["decision"]["severity"] == "critical"
+        assert loaded["event"]["api"]["operation"] == "driver_load"
+        assert loaded["event"]["object"]["driver_path"] == r"C:\Users\Public\evil.sys"
+        assert loaded["event"]["object"]["driver_service"] == "evil"
+
+        legit_driver = guard.ingest(_api(
+            "NtLoadDriver", pid=1401, target=0,
+            image=r"C:\Windows\System32\svchost.exe",
+            driver_service="disk",
+            driver_path=r"C:\Windows\System32\drivers\disk.sys", synchronous=True))
+        assert not legit_driver["findings"]
+
+        suspicious_loader = guard.ingest(_api(
+            "NtLoadDriver", pid=1402, target=0,
+            image=r"C:\Users\Public\drop.exe",
+            driver_service="disk",
+            driver_path=r"C:\Windows\System32\drivers\disk.sys", synchronous=True))
+        assert [row["detector"] for row in suspicious_loader["findings"]] == [
+            "driver_load_abuse"]
+
+        deleted = guard.ingest(_api(
+            "RegDeleteValueW", pid=1500, target=1500,
+            image=r"C:\Users\Public\drop.exe",
+            registry_path=r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend",
+            value_name="Start", synchronous=True))
+        assert [row["detector"] for row in deleted["findings"]] == ["defense_tamper"]
+        assert deleted["decision"]["action"] == "block"
+        assert deleted["event"]["api"]["operation"] == "registry_delete"
+        assert deleted["event"]["object"]["registry_path"] == (
+            r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend")
+
+        deleted_nt = guard.ingest(_api(
+            "NtDeleteValueKey", pid=1501, target=1501,
+            image=r"C:\Users\Public\drop.exe",
+            registry_path=r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
+            value_name="RunAsPPL", synchronous=True))
+        assert [row["detector"] for row in deleted_nt["findings"]] == ["defense_tamper"]
+
+        benign_delete = guard.ingest(_api(
+            "RegDeleteKeyW", pid=1502, target=1502,
+            image=r"C:\Program Files\Vendor\app.exe",
+            registry_path=r"HKCU\Software\Vendor\App", synchronous=True))
+        assert not benign_delete["findings"]
+    finally:
+        guard.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
 def test_api_guard_policy_normalization_globs_cooldown_and_prune(backend):
     trusted = ApiBehaviorGuard({"allow_images": ["C:/Windows/System32/*"]}, backend=backend)
     assert trusted.policy()["allow_images"] == ["c:\\windows\\system32\\*"]
@@ -991,7 +1080,8 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
     peer = registry.get(PEER_A)
     rule = instantiate_template(
         "api_call_guard",
-        {"operations": ["token", "token_use", "process_create", "registry_set", "service"],
+        {"operations": ["token", "token_use", "process_create", "registry_set", "service",
+                        "registry_delete", "process_terminate", "driver_load"],
          "apis": ["CreateProcessWithTokenW", "CreateProcessW", "RegSetValueExW"],
          "remote_only": False},
         enforcement="alert", rule_id="partner.alpha.api_extended")
@@ -1001,7 +1091,8 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
                   "object.value_data", "object.service_binary",
                   "object.creation_flags", "object.parent_pid", "object.pipe_name",
                   "object.privilege_mask", "object.privilege_count",
-                  "object.disable_all", "object.token_information_class"):
+                  "object.disable_all", "object.token_information_class",
+                  "object.driver_path", "object.driver_service"):
         assert field in p.RULE_FIELD_PATHS
     caps = service.handle_request(peer, "system.capabilities", {})
     assert "api_guard.evaluate" in caps["methods"]
@@ -1031,6 +1122,20 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
     assert pipe_conditions
     assert [row["value"] for row in pipe_conditions[0]["any"]] == [
         r"\\.\pipe\msagent_*", r"*\spoolss"]
+
+    driver_rule = instantiate_template(
+        "api_call_guard",
+        {"operations": ["driver_load"], "drivers": ["evil.sys", r"*\Temp\*.sys"]},
+        enforcement="block", rule_id="partner.alpha.api_driver")
+    driver_parts = driver_rule["condition"]["all"]
+    assert not any(part.get("field") == "object.remote" for part in driver_parts)
+    driver_conditions = [part for part in driver_parts
+                         if isinstance(part, dict) and "any" in part
+                         and any(row.get("field") == "object.driver_path"
+                                 for row in part["any"])]
+    assert driver_conditions
+    assert [row["value"] for row in driver_conditions[0]["any"]] == [
+        r"*\evil.sys", r"*\Temp\*.sys"]
 
 
 def test_api_guard_persistence_defense_tamper_and_token_parity():

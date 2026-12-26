@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -492,5 +493,167 @@ def test_native_ntdll_registry_set_blocked_locally(tmp_path):
         assert recent["operation"] == "registry_set"
         assert recent["block"] is True
         assert recent["rule_ids"] == ["partner.alpha.native_ntreg_block"]
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_process_terminate_win32_and_ntdll_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["process_terminate"],
+             "apis": ["TerminateProcess", "NtTerminateProcess"],
+             "targets": ["*cmd.exe"]},
+            enforcement="block", rule_id="partner.alpha.native_terminate_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        for operation, api_name in (("terminate", "TerminateProcess"),
+                                    ("ntterminate", "NtTerminateProcess")):
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0
+            assert payload["stop"] == 0
+            assert payload["hooks"] >= 62
+            assert payload["failed"] == 0
+            assert payload["connected"] == 1
+            assert payload["operation"] == operation
+            assert payload["ok"] == 0
+            assert payload["last_error"] == 5
+            assert payload["blocked"] == 1
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name
+            assert recent["operation"] == "process_terminate"
+            assert recent["remote"] is True
+            assert recent["synchronous"] is True
+            assert recent["block"] is True
+            assert recent["rule_ids"] == ["partner.alpha.native_terminate_block"]
+            alerts = service.handle_request(peer, "alerts.list", {})["events"]
+            assert alerts
+            assert alerts[-1]["event"]["object"]["target_image"].lower().endswith(
+                "cmd.exe")
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_registry_delete_win32_and_ntdll_blocked_locally(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["registry_delete"],
+             "apis": ["RegDeleteValueW", "RegDeleteKeyExW",
+                      "NtDeleteValueKey", "NtDeleteKey"],
+             "remote_only": False},
+            enforcement="block", rule_id="partner.alpha.native_regdelete_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        cases = (
+            ("regdelete", "RegDeleteValueW", "DreamAVApiHookProbeDeleteValue", "ProbeValue"),
+            ("regdeletekey", "RegDeleteKeyExW", "DreamAVApiHookProbeDelete\\Child", None),
+            ("ntregdelete", "NtDeleteValueKey",
+             "DreamAVApiHookProbeNtDeleteValue", "ProbeValue"),
+            ("ntregdeletekey", "NtDeleteKey", "DreamAVApiHookProbeNtDelete\\Child", None),
+        )
+        for operation, api_name, suffix, value_name in cases:
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0
+            assert payload["stop"] == 0
+            assert payload["hooks"] >= 62
+            assert payload["failed"] == 0
+            assert payload["connected"] == 1
+            assert payload["operation"] == operation
+            assert payload["ok"] == 0
+            assert payload["last_error"] == 5
+            assert payload["blocked"] == 1
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name
+            assert recent["operation"] == "registry_delete"
+            assert recent["remote"] is False
+            assert recent["block"] is True
+            assert recent["rule_ids"] == ["partner.alpha.native_regdelete_block"]
+            alerts = service.handle_request(peer, "alerts.list", {})["events"]
+            assert alerts
+            obj = alerts[-1]["event"]["object"]
+            assert obj["registry_path"].lower().endswith(suffix.lower())
+            if value_name is not None:
+                assert obj["value_name"] == value_name
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_driver_load_blocked_and_reports_service(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["driver_load"], "apis": ["NtLoadDriver"],
+             "remote_only": False},
+            enforcement="block", rule_id="partner.alpha.native_driverload_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="driverload")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["hooks"] >= 62
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "driverload"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+        recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+        assert recent["api"] == "NtLoadDriver"
+        assert recent["operation"] == "driver_load"
+        assert recent["remote"] is False
+        assert recent["block"] is True
+        assert recent["rule_ids"] == ["partner.alpha.native_driverload_block"]
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        assert alerts
+        obj = alerts[-1]["event"]["object"]
+        assert obj["driver_service"] == "DreamAVApiHookProbeDriver"
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_hook_reports_caller_ppid(tmp_path, monkeypatch):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    from dreamav.partner import service as partner_service
+
+    captured: list[dict] = []
+    original = partner_service.normalize_api_call
+
+    def spy(raw):
+        captured.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(partner_service, "normalize_api_call", spy)
+    try:
+        payload = _run_probe(pipe_name, operation="write")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        matches = [event for event in captured
+                   if event.get("api") == "WriteProcessMemory" and "ppid" in event]
+        assert matches, captured
+        assert all(int(event["ppid"]) == os.getpid() for event in matches)
+        assert any("api_hook_probe" in str(event.get("image", "")).lower()
+                   for event in matches)
     finally:
         _stop_loader(server, thread)

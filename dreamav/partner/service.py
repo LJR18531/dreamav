@@ -32,7 +32,7 @@ from .rules import RuleStore, RuleStoreError
 from .templates import TEMPLATE_SCHEMA, instantiate_template, list_templates
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.4.0"
+LOADER_VERSION = "1.5.0"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 

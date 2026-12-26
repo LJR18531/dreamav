@@ -52,6 +52,7 @@ API_OPERATIONS = (
     "set_context", "open_process", "suspend", "resume", "unmap", "hook",
     "dump", "token", "call", "local", "token_use", "process_create",
     "section", "registry_set", "service", "pipe_open", "pipe_create",
+    "process_terminate", "registry_delete", "driver_load",
 )
 DETECTORS = (
     "remote_injection",
@@ -69,7 +70,17 @@ DETECTORS = (
     "scheduled_task_abuse",
     "com_hijack",
     "named_pipe_abuse",
+    "process_termination_abuse",
+    "driver_load_abuse",
+    "behavior_context_chain",
 )
+# 子进程行为上下文传播：有界 TTL/条目数、按跳衰减、限制继承深度。
+CONTEXT_TTL_S = 600.0
+CONTEXT_DECAY_FACTOR = 0.65
+CONTEXT_MIN_SCORE = 35.0
+CONTEXT_MAX_DEPTH = 3
+CONTEXT_MAX_ENTRIES = 256
+CONTEXT_MAX_DETECTORS = 8
 _DEFAULT_PRIVILEGED_TARGETS = ("lsass.exe", "winlogon.exe", "services.exe", "wininit.exe")
 _TOKEN_HIGH_RISK_PRIVILEGE_MASK = 0x3FF
 _DANGEROUS_TOKEN_INFO_CLASSES = frozenset({2, 3, 4, 5, 6, 12, 25})
@@ -84,6 +95,22 @@ _SECURITY_SERVICES = frozenset({
 })
 _SECURITY_PROCESSES = ("msmpeng.exe", "securityhealthservice.exe", "senseir.exe",
                        "nissrv.exe", "mpcmdrun.exe")
+_CRITICAL_SYSTEM_PROCESSES = ("lsass.exe", "winlogon.exe", "wininit.exe",
+                              "services.exe", "csrss.exe", "smss.exe")
+_PROCESS_TERMINATION_CONTROLLERS = frozenset({
+    "services.exe", "wininit.exe", "winlogon.exe", "csrss.exe", "smss.exe", "svchost.exe",
+})
+_SECURITY_PROCESS_TERMINATION_CALLERS = (
+    _PROCESS_TERMINATION_CONTROLLERS | frozenset(_SECURITY_PROCESSES)
+)
+_DRIVER_SUSPICIOUS_PATH_PARTS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\programdata\\",
+    "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
+)
+_DRIVER_SUSPICIOUS_CALLER_PARTS = (
+    "\\temp\\", "\\appdata\\", "\\programdata\\", "\\users\\public\\",
+    "\\$recycle.bin\\", "\\recycler\\",
+)
 _LOLBIN_MARKERS = (
     "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32",
     "regsvr32", "msiexec", "cmd.exe /c", "cmd.exe /k", "http://", "https://",
@@ -143,6 +170,8 @@ _FAMILY_CATEGORY = {
     "other": "system",
     "local": "system",
     "pipe": "system",
+    "registry": "system",
+    "driver": "system",
 }
 
 # canonical name, operation, family
@@ -235,10 +264,25 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "shellexecuteexw": ("ShellExecuteExW", "process_create", "process"),
     "ntcreateuserprocess": ("NtCreateUserProcess", "process_create", "process"),
     "rtlcreateuserprocess": ("RtlCreateUserProcess", "process_create", "process"),
+    "terminateprocess": ("TerminateProcess", "process_terminate", "process"),
+    "ntterminateprocess": ("NtTerminateProcess", "process_terminate", "process"),
+    "zwterminateprocess": ("NtTerminateProcess", "process_terminate", "process"),
     "regsetvalueexa": ("RegSetValueExA", "registry_set", "registry"),
     "regsetvalueexw": ("RegSetValueExW", "registry_set", "registry"),
     "ntsetvaluekey": ("NtSetValueKey", "registry_set", "registry"),
     "zwnsetvaluekey": ("NtSetValueKey", "registry_set", "registry"),
+    "regdeletevaluea": ("RegDeleteValueA", "registry_delete", "registry"),
+    "regdeletevaluew": ("RegDeleteValueW", "registry_delete", "registry"),
+    "regdeletekeya": ("RegDeleteKeyA", "registry_delete", "registry"),
+    "regdeletekeyw": ("RegDeleteKeyW", "registry_delete", "registry"),
+    "regdeletekeyexa": ("RegDeleteKeyExA", "registry_delete", "registry"),
+    "regdeletekeyexw": ("RegDeleteKeyExW", "registry_delete", "registry"),
+    "ntdeletevaluekey": ("NtDeleteValueKey", "registry_delete", "registry"),
+    "zwdeletevaluekey": ("NtDeleteValueKey", "registry_delete", "registry"),
+    "ntdeletekey": ("NtDeleteKey", "registry_delete", "registry"),
+    "zwdeletekey": ("NtDeleteKey", "registry_delete", "registry"),
+    "ntloaddriver": ("NtLoadDriver", "driver_load", "driver"),
+    "zwloaddriver": ("NtLoadDriver", "driver_load", "driver"),
     "createservicea": ("CreateServiceA", "service", "service"),
     "createservicew": ("CreateServiceW", "service", "service"),
     "changeserviceconfiga": ("ChangeServiceConfigA", "service", "service"),
@@ -598,6 +642,24 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
             return ("critical", "LSA 保护降级",
                     "尝试通过 RunAsPPL=0 关闭 LSA 进程保护。")
         return None
+    if operation == "registry_delete":
+        path = _normalize_path_text(obj.get("registry_path"))
+        value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+        if not path:
+            return None
+        if "\\currentcontrolset\\services\\" in path:
+            for service in _SECURITY_SERVICES:
+                if f"\\services\\{service}" in path:
+                    target = f"{obj.get('registry_path')}" + (f"\\{value}" if value else "")
+                    return ("critical", "安全服务注册项被删除",
+                            f"删除安全服务注册表配置：{target}。")
+        if "\\currentcontrolset\\control\\lsa" in path:
+            if path.rstrip("\\").endswith("\\currentcontrolset\\control\\lsa") \
+                    or value == "runasppl":
+                return ("critical", "LSA 保护配置被删除",
+                        f"删除 LSA 进程保护注册表配置：{obj.get('registry_path')}"
+                        + (f"\\{value}" if value else "") + "。")
+        return None
     if operation == "service":
         name = str(obj.get("service_name") or "").strip().strip("\"").lower()
         if name in _SECURITY_SERVICES:
@@ -782,6 +844,71 @@ def _pipe_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
             "敏感命名管道异常访问",
             f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
             f"访问敏感系统命名管道 {pipe_name}。",
+        )
+    return None
+
+
+def _process_termination_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect high-confidence termination of security or critical system processes."""
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "process_terminate":
+        return None
+    target = _normalize_path_text(obj.get("target_image"))
+    if not target:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    target_name = target.rsplit("\\", 1)[-1]
+    caller_name = caller.rsplit("\\", 1)[-1] if caller else ""
+    api_name = str(api.get("name") or "TerminateProcess")
+    if target_name in _SECURITY_PROCESSES:
+        if caller_name in _SECURITY_PROCESS_TERMINATION_CALLERS:
+            return None
+        return (
+            "critical",
+            "安全进程被终止",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 终止安全防护进程 {target_name}。",
+        )
+    if target_name in _CRITICAL_SYSTEM_PROCESSES:
+        if caller_name in _PROCESS_TERMINATION_CONTROLLERS:
+            return None
+        return (
+            "critical",
+            "关键系统进程被终止",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 终止关键系统进程 {target_name}。",
+        )
+    return None
+
+
+def _driver_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect kernel driver loads from user-writable paths or untrusted loaders."""
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "driver_load":
+        return None
+    raw_path = str(obj.get("driver_path") or "").strip().replace("/", "\\")
+    service = str(obj.get("driver_service") or "").strip()
+    caller = _normalize_path_text(context["subject"].get("image"))
+    driver_path = _normalize_path_text(raw_path)
+    for prefix in ("\\??\\", "\\\\?\\"):
+        if driver_path.startswith(prefix):
+            driver_path = driver_path[len(prefix):]
+    api_name = str(api.get("name") or "NtLoadDriver")
+    if driver_path and any(part in driver_path for part in _DRIVER_SUSPICIOUS_PATH_PARTS):
+        return (
+            "critical",
+            "可疑路径驱动加载",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 加载位于可疑路径的内核驱动 "
+            f"{service or '(未知服务)'}：{raw_path}",
+        )
+    suspicious_caller = not caller or any(
+        part in caller for part in _DRIVER_SUSPICIOUS_CALLER_PARTS)
+    if suspicious_caller:
+        return (
+            "critical",
+            "可疑进程加载内核驱动",
+            f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api_name} 加载内核驱动 "
+            f"{raw_path or service or '(未知驱动)'}。",
         )
     return None
 
@@ -1012,12 +1139,20 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
                                  max_len=1024)
     creation_flags = _to_uint(_extra("creation_flags"), name="creation_flags", bits=32)
     parent_pid = _to_uint(_extra("parent_pid"), name="parent_pid", bits=32)
+    raw_subject = raw.get("subject") if isinstance(raw.get("subject"), dict) else {}
+    caller_ppid = _to_uint(
+        _first(raw, "ppid", "caller_parent_pid", "subject_parent_pid")
+        or _first(extra_source, "ppid", "caller_parent_pid")
+        or _first(raw_subject, "ppid", "parent_pid"),
+        name="ppid", bits=32)
     privilege_mask = _to_uint(_extra("privilege_mask"), name="privilege_mask", bits=32)
     privilege_count = _to_uint(_extra("privilege_count"), name="privilege_count", bits=32)
     disable_all = _extra("disable_all") is True
     token_information_class = _to_uint(_extra("token_information_class"),
                                        name="token_information_class", bits=32)
     pipe_name = _canonical_pipe_name(_extra("pipe_name", "named_pipe", "pipe"))
+    driver_service = _clean_text(_extra("driver_service"), max_len=256)
+    driver_path = _clean_text(_extra("driver_path", "image_path"), max_len=1024)
 
     if caller_pid == 0 and not kernel_caller and operation != "local":
         raise ApiEventError("API event missing calling pid")
@@ -1051,6 +1186,7 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
             "image": caller_image,
             "create_time": caller_create_time,
             "kernel_caller": kernel_caller,
+            "ppid": caller_ppid,
         },
         "object": {
             "target_pid": target_pid,
@@ -1079,6 +1215,8 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
             "disable_all": disable_all,
             "token_information_class": token_information_class,
             "pipe_name": pipe_name,
+            "driver_service": driver_service,
+            "driver_path": driver_path,
         },
         "api": {
             "name": api_name,
@@ -1148,6 +1286,7 @@ class _PythonApiBehaviorGuard:
         self._seq = 0
         self._actors: OrderedDict[tuple[int, int], OrderedDict[int, deque[dict[str, Any]]]] = \
             OrderedDict()
+        self._contexts: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self._last_alert: OrderedDict[tuple[int, int, int, int, str], float] = OrderedDict()
         self._stats: dict[str, Any] = {}
         self._mode = "monitor"
@@ -1270,6 +1409,7 @@ class _PythonApiBehaviorGuard:
         with self._lock:
             self._seq = 0
             self._actors.clear()
+            self._contexts.clear()
             self._last_alert.clear()
             self._stats = {
                 "events": 0, "invalid": 0, "allowlisted": 0,
@@ -1351,8 +1491,102 @@ class _PythonApiBehaviorGuard:
             "desired_access": int(obj.get("desired_access") or 0),
         }
 
+    @staticmethod
+    def _round1(value: float) -> float:
+        return math.floor(float(value) * 10.0 + 0.5) / 10.0
+
+    @staticmethod
+    def _context_high_risk(finding: dict[str, Any]) -> bool:
+        return (str(finding.get("severity") or "") in ("high", "critical")
+                or float(finding.get("score") or 0.0) >= 85.0)
+
+    def _prune_contexts_locked(self, now: float) -> None:
+        expired = [pid for pid, ctx in self._contexts.items()
+                   if float(ctx.get("expires_at") or 0.0) <= now]
+        for pid in expired:
+            self._contexts.pop(pid, None)
+
+    def _store_context_locked(self, pid: int, ctx: dict[str, Any]) -> None:
+        self._contexts.pop(pid, None)
+        while len(self._contexts) >= CONTEXT_MAX_ENTRIES:
+            self._contexts.popitem(last=False)
+        self._contexts[pid] = ctx
+
+    def _inherited_context_locked(self, ppid: int, caller_pid: int,
+                                  caller_image: str, now: float) -> dict[str, Any] | None:
+        if ppid <= 0 or ppid == caller_pid:
+            return None
+        parent = self._contexts.get(ppid)
+        if parent is None:
+            return None
+        if float(parent["expires_at"]) <= now or int(parent["depth"]) >= CONTEXT_MAX_DEPTH:
+            return None
+        score = self._round1(float(parent["score"]) * CONTEXT_DECAY_FACTOR)
+        if score < CONTEXT_MIN_SCORE:
+            return None
+        self._contexts.move_to_end(ppid)
+        return {
+            "pid": caller_pid,
+            "score": score,
+            "depth": int(parent["depth"]) + 1,
+            "root_pid": int(parent["root_pid"]),
+            "detectors": list(parent["detectors"]),
+            "image": caller_image,
+            "expires_at": min(float(parent["expires_at"]), now + CONTEXT_TTL_S),
+        }
+
+    def _remember_inherited_locked(self, pid: int, inherited: dict[str, Any],
+                                   now: float) -> None:
+        if pid <= 0:
+            return
+        existing = self._contexts.get(pid)
+        if existing is not None and float(existing["expires_at"]) > now:
+            return
+        if existing is not None:
+            self._contexts.pop(pid, None)
+        self._store_context_locked(pid, dict(inherited))
+
+    def _record_context_locked(self, subject: dict[str, Any],
+                               findings: list[dict[str, Any]], now: float) -> None:
+        own = [row for row in findings
+               if row.get("detector") != "behavior_context_chain"
+               and self._context_high_risk(row)]
+        if not own:
+            return
+        pid = int(subject.get("pid") or 0)
+        if pid <= 0:
+            return
+        names = sorted({str(row["detector"]) for row in own})[:CONTEXT_MAX_DETECTORS]
+        score = self._round1(max(float(row["score"]) for row in own))
+        image = str(subject.get("image") or "")
+        existing = self._contexts.get(pid)
+        if existing is not None and float(existing["expires_at"]) > now:
+            merged = sorted(set(existing["detectors"]) | set(names))[:CONTEXT_MAX_DETECTORS]
+            updated = {
+                **existing,
+                "detectors": merged,
+                "score": max(float(existing["score"]), score),
+                "image": image,
+                "expires_at": now + CONTEXT_TTL_S,
+            }
+            self._contexts.pop(pid, None)
+            self._contexts[pid] = updated
+            return
+        if existing is not None:
+            self._contexts.pop(pid, None)
+        self._store_context_locked(pid, {
+            "pid": pid,
+            "score": score,
+            "depth": 0,
+            "root_pid": pid,
+            "detectors": names,
+            "image": image,
+            "expires_at": now + CONTEXT_TTL_S,
+        })
+
     def _detect(self, ops: set[str], history: list[dict[str, Any]],
-                context: dict[str, Any]) -> list[dict[str, Any]]:
+                context: dict[str, Any],
+                inherited: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         target_image = str(context["object"].get("target_image") or "").replace("/", "\\")
         basename = target_image.rsplit("\\", 1)[-1].lower()
         desired_access = int(context["object"].get("desired_access") or 0)
@@ -1505,6 +1739,39 @@ class _PythonApiBehaviorGuard:
                 severity, title, reason = pipe
                 add("named_pipe_abuse", severity, 96.0 if severity == "critical" else 88.0,
                     title, reason)
+        if "process_termination_abuse" in enabled:
+            termination = _process_termination_finding(context)
+            if termination is not None:
+                severity, title, reason = termination
+                add("process_termination_abuse", severity, 96.0, title, reason)
+        if "driver_load_abuse" in enabled:
+            driver = _driver_load_finding(context)
+            if driver is not None:
+                severity, title, reason = driver
+                add("driver_load_abuse", severity, 96.0, title, reason)
+        if "behavior_context_chain" in enabled and inherited is not None:
+            own = [row for row in findings
+                   if row["detector"] != "behavior_context_chain"
+                   and self._context_high_risk(row)]
+            if own:
+                top = max(own, key=lambda row: (
+                    _SEVERITY_ORDER.get(str(row["severity"]), 0),
+                    float(row["score"]), str(row["detector"])))
+                inherited_score = float(inherited["score"])
+                severity = "critical" if inherited_score >= 60.0 else "high"
+                score = min(99.0, self._round1(max(float(top["score"]),
+                                                   inherited_score + 18.0)))
+                detectors_text = "、".join(str(item) for item in inherited["detectors"])
+                image_text = str(context["subject"].get("image") or "") or "未知镜像"
+                ppid = int(context["subject"].get("ppid") or 0)
+                reason = (
+                    f"子进程 PID {caller_pid}（{image_text}，PPID {ppid}）继承了祖先 PID "
+                    f"{int(inherited['root_pid'])} 的高风险行为上下文（{detectors_text}；"
+                    f"衰减后 {inherited_score:.1f} 分，继承深度 {int(inherited['depth'])}），"
+                    f"并在本次调用中触发 {top['detector']}"
+                    f"（{top['severity']}/{float(top['score']):.1f}），构成二次执行链。")
+                add("behavior_context_chain", severity, score,
+                    "子进程继承高风险行为上下文", reason)
         return findings
 
     def _ingest_context(self, context: dict[str, Any], *, current: float) -> dict[str, Any]:
@@ -1520,7 +1787,7 @@ class _PythonApiBehaviorGuard:
                     not context["object"].get("remote")
                     and operation not in ("hook", "process_create", "registry_set",
                                           "service", "token_use", "pipe_open",
-                                          "pipe_create")):
+                                          "pipe_create", "registry_delete", "driver_load")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):
@@ -1533,12 +1800,19 @@ class _PythonApiBehaviorGuard:
                          int(subject.get("create_time") or 0))
             target_pid = int(context["object"].get("target_pid") or 0)
             target_create_time = int(context["object"].get("target_create_time") or 0)
+            self._prune_contexts_locked(current)
+            inherited = self._inherited_context_locked(
+                int(subject.get("ppid") or 0), actor_key[0],
+                str(subject.get("image") or ""), current)
+            if inherited is not None:
+                self._remember_inherited_locked(actor_key[0], inherited, current)
             history = self._prune_actor_locked(actor_key, target_pid, current)
             entry = self._entry_from_context(context, current)
             history.append(entry)
             recent = list(history)
             ops = {row["op"] for row in recent}
-            findings = self._detect(ops, recent, context)
+            findings = self._detect(ops, recent, context, inherited)
+            self._record_context_locked(subject, findings, current)
 
             emitted: list[dict[str, Any]] = []
             suppressed = 0

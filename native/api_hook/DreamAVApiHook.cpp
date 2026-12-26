@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.4.0";
+constexpr const char* kVersion = "1.5.0";
 constexpr int kMaxHooks = 64;
 constexpr NTSTATUS kStatusAccessDenied = static_cast<NTSTATUS>(0xC0000022u);
 
@@ -50,6 +50,7 @@ bool g_preparing_hooks = false;
 void** g_pending_slots[kMaxHooks]{};
 
 uint32_t g_self_pid = 0;
+uint32_t g_self_ppid = 0;
 uint64_t g_self_create_time = 0;
 std::wstring g_self_image;
 
@@ -384,6 +385,21 @@ bool LoadConfigFile(const std::wstring& path, LoaderClientConfig* config, bool* 
 
 void CacheSelfIdentity() {
     g_self_pid = GetCurrentProcessId();
+    g_self_ppid = 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (entry.th32ProcessID == g_self_pid) {
+                    g_self_ppid = entry.th32ParentProcessID;
+                    break;
+                }
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
     wchar_t image[1024]{};
     DWORD length = 1024;
     if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, image, &length)) {
@@ -551,6 +567,7 @@ std::wstring RegistryValueData(DWORD type, const BYTE* data, DWORD size) {
 std::string BuildEvent(const char* api, const ProcessInfo* target = nullptr, bool remote = false) {
     std::string event = "{\"api\":" + JsonString(api);
     AppendU64Field(event, "pid", g_self_pid);
+    AppendU64Field(event, "ppid", g_self_ppid);
     AppendWideField(event, "image", g_self_image, 512);
     AppendU64Field(event, "create_time", g_self_create_time);
     event += ",\"source\":\"native-api-hook\",\"synchronous\":true";
@@ -570,7 +587,9 @@ bool OperationIsEvaluatedLocally(const char* operation) {
         || std::strcmp(operation, "service") == 0
         || std::strcmp(operation, "token_use") == 0
         || std::strcmp(operation, "pipe_open") == 0
-        || std::strcmp(operation, "pipe_create") == 0;
+        || std::strcmp(operation, "pipe_create") == 0
+        || std::strcmp(operation, "registry_delete") == 0
+        || std::strcmp(operation, "driver_load") == 0;
 }
 
 bool DebugEnabled();
@@ -929,9 +948,16 @@ using FnCreateProcessA = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES,
                                       LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCSTR,
                                       LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 using FnWinExec = UINT(WINAPI*)(LPCSTR, UINT);
+using FnTerminateProcess = BOOL(WINAPI*)(HANDLE, UINT);
 using FnOpenProcessToken = BOOL(WINAPI*)(HANDLE, DWORD, PHANDLE);
 using FnRegSetValueExW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
 using FnRegSetValueExA = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
+using FnRegDeleteValueW = LSTATUS(WINAPI*)(HKEY, LPCWSTR);
+using FnRegDeleteValueA = LSTATUS(WINAPI*)(HKEY, LPCSTR);
+using FnRegDeleteKeyW = LSTATUS(WINAPI*)(HKEY, LPCWSTR);
+using FnRegDeleteKeyA = LSTATUS(WINAPI*)(HKEY, LPCSTR);
+using FnRegDeleteKeyExW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, REGSAM, DWORD);
+using FnRegDeleteKeyExA = LSTATUS(WINAPI*)(HKEY, LPCSTR, REGSAM, DWORD);
 using FnCreateServiceW = SC_HANDLE(WINAPI*)(SC_HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD,
                                            DWORD, LPCWSTR, LPCWSTR, LPDWORD, LPCWSTR, LPCWSTR,
                                            LPCWSTR);
@@ -987,6 +1013,10 @@ using FnNtCreateFile = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES
                                         PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG,
                                         ULONG, PVOID, ULONG);
 using FnNtSetValueKey = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
+using FnNtDeleteValueKey = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING);
+using FnNtDeleteKey = NTSTATUS(NTAPI*)(HANDLE);
+using FnNtLoadDriver = NTSTATUS(NTAPI*)(PUNICODE_STRING);
+using FnNtTerminateProcess = NTSTATUS(NTAPI*)(HANDLE, NTSTATUS);
 using FnNtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T,
                                               PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
 using FnNtUnmapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, PVOID);
@@ -1007,9 +1037,16 @@ FnSetWindowsHookEx p_SetWindowsHookExA = nullptr;
 FnCreateProcessW p_CreateProcessW = nullptr;
 FnCreateProcessA p_CreateProcessA = nullptr;
 FnWinExec p_WinExec = nullptr;
+FnTerminateProcess p_TerminateProcess = nullptr;
 FnOpenProcessToken p_OpenProcessToken = nullptr;
 FnRegSetValueExW p_RegSetValueExW = nullptr;
 FnRegSetValueExA p_RegSetValueExA = nullptr;
+FnRegDeleteValueW p_RegDeleteValueW = nullptr;
+FnRegDeleteValueA p_RegDeleteValueA = nullptr;
+FnRegDeleteKeyW p_RegDeleteKeyW = nullptr;
+FnRegDeleteKeyA p_RegDeleteKeyA = nullptr;
+FnRegDeleteKeyExW p_RegDeleteKeyExW = nullptr;
+FnRegDeleteKeyExA p_RegDeleteKeyExA = nullptr;
 FnCreateServiceW p_CreateServiceW = nullptr;
 FnCreateServiceA p_CreateServiceA = nullptr;
 FnCreateProcessWithTokenW p_CreateProcessWithTokenW = nullptr;
@@ -1041,6 +1078,10 @@ FnNtAdjustPrivilegesToken p_NtAdjustPrivilegesToken = nullptr;
 FnNtSetInformationToken p_NtSetInformationToken = nullptr;
 FnNtCreateFile p_NtCreateFile = nullptr;
 FnNtSetValueKey p_NtSetValueKey = nullptr;
+FnNtDeleteValueKey p_NtDeleteValueKey = nullptr;
+FnNtDeleteKey p_NtDeleteKey = nullptr;
+FnNtLoadDriver p_NtLoadDriver = nullptr;
+FnNtTerminateProcess p_NtTerminateProcess = nullptr;
 FnNtMapViewOfSection p_NtMapViewOfSection = nullptr;
 FnNtUnmapViewOfSection p_NtUnmapViewOfSection = nullptr;
 
@@ -1448,6 +1489,29 @@ UINT WINAPI Detour_WinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
     return p_WinExec(lpCmdLine, uCmdShow);
 }
 
+BOOL WINAPI Detour_TerminateProcess(HANDLE hProcess, UINT uExitCode) {
+    if (t_in_hook > 0 || p_TerminateProcess == nullptr) {
+        return p_TerminateProcess != nullptr
+            ? p_TerminateProcess(hProcess, uExitCode) : FALSE;
+    }
+    HookGuard guard;
+    // Self termination is normal exit behavior; only audit termination of
+    // another process (including protected/system targets).
+    if (hProcess != nullptr && hProcess != GetCurrentProcess()) {
+        ProcessInfo target;
+        QueryProcessInfoFromHandle(hProcess, 0, &target);
+        if (target.pid != 0 && target.pid != g_self_pid) {
+            std::string event = BuildEvent("TerminateProcess", &target, true);
+            event += "}";
+            if (EvaluateEvent(event, "process_terminate", true)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+    }
+    return p_TerminateProcess(hProcess, uExitCode);
+}
+
 // ------------------------------------------------------------------ token / registry / service detours
 BOOL WINAPI Detour_OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, PHANDLE TokenHandle) {
     if (t_in_hook > 0 || p_OpenProcessToken == nullptr) {
@@ -1478,6 +1542,37 @@ std::string BuildRegistryEvent(const char* api, HKEY key, const std::wstring& va
     AppendWideField(event, "registry_path", QueryRegistryPath(key), 512);
     AppendWideField(event, "value_name", value_name, 256);
     AppendWideField(event, "value_data", RegistryValueData(type, data, size), 512);
+    event += "}";
+    return event;
+}
+
+std::wstring JoinRegistryPath(HKEY key, const std::wstring& subkey) {
+    const std::wstring base = QueryRegistryPath(key);
+    if (subkey.empty()) {
+        return base;
+    }
+    if (base.empty()) {
+        return subkey;
+    }
+    if (base.back() == L'\\') {
+        return base + subkey;
+    }
+    return base + L"\\" + subkey;
+}
+
+std::string BuildRegistryDeleteEvent(const char* api, HKEY key, const std::wstring& value_name) {
+    std::string event = BuildEvent(api);
+    AppendWideField(event, "registry_path", QueryRegistryPath(key), 512);
+    if (!value_name.empty()) {
+        AppendWideField(event, "value_name", value_name, 256);
+    }
+    event += "}";
+    return event;
+}
+
+std::string BuildRegistryDeleteKeyEvent(const char* api, HKEY key, const std::wstring& subkey) {
+    std::string event = BuildEvent(api);
+    AppendWideField(event, "registry_path", JoinRegistryPath(key, subkey), 512);
     event += "}";
     return event;
 }
@@ -1532,6 +1627,109 @@ LSTATUS WINAPI Detour_RegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserv
         return ERROR_ACCESS_DENIED;
     }
     return p_RegSetValueExA(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+}
+
+LSTATUS WINAPI Detour_RegDeleteValueW(HKEY hKey, LPCWSTR lpValueName) {
+    if (t_in_hook > 0 || p_RegDeleteValueW == nullptr) {
+        return p_RegDeleteValueW != nullptr
+            ? p_RegDeleteValueW(hKey, lpValueName) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring value_name = lpValueName != nullptr ? lpValueName : L"";
+    std::string event = BuildRegistryDeleteEvent("RegDeleteValueW", hKey, value_name);
+    if (EvaluateEvent(event, "registry_delete", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegDeleteValueW(hKey, lpValueName);
+}
+
+LSTATUS WINAPI Detour_RegDeleteValueA(HKEY hKey, LPCSTR lpValueName) {
+    if (t_in_hook > 0 || p_RegDeleteValueA == nullptr) {
+        return p_RegDeleteValueA != nullptr
+            ? p_RegDeleteValueA(hKey, lpValueName) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    std::wstring value_name;
+    if (lpValueName != nullptr) {
+        value_name = ToWide(std::string(lpValueName), CP_ACP);
+    }
+    std::string event = BuildRegistryDeleteEvent("RegDeleteValueA", hKey, value_name);
+    if (EvaluateEvent(event, "registry_delete", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegDeleteValueA(hKey, lpValueName);
+}
+
+LSTATUS WINAPI Detour_RegDeleteKeyW(HKEY hKey, LPCWSTR lpSubKey) {
+    if (t_in_hook > 0 || p_RegDeleteKeyW == nullptr) {
+        return p_RegDeleteKeyW != nullptr
+            ? p_RegDeleteKeyW(hKey, lpSubKey) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    if (lpSubKey != nullptr) {
+        std::string event = BuildRegistryDeleteKeyEvent(
+            "RegDeleteKeyW", hKey, std::wstring(lpSubKey));
+        if (EvaluateEvent(event, "registry_delete", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return ERROR_ACCESS_DENIED;
+        }
+    }
+    return p_RegDeleteKeyW(hKey, lpSubKey);
+}
+
+LSTATUS WINAPI Detour_RegDeleteKeyA(HKEY hKey, LPCSTR lpSubKey) {
+    if (t_in_hook > 0 || p_RegDeleteKeyA == nullptr) {
+        return p_RegDeleteKeyA != nullptr
+            ? p_RegDeleteKeyA(hKey, lpSubKey) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    if (lpSubKey != nullptr) {
+        std::string event = BuildRegistryDeleteKeyEvent(
+            "RegDeleteKeyA", hKey, ToWide(std::string(lpSubKey), CP_ACP));
+        if (EvaluateEvent(event, "registry_delete", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return ERROR_ACCESS_DENIED;
+        }
+    }
+    return p_RegDeleteKeyA(hKey, lpSubKey);
+}
+
+LSTATUS WINAPI Detour_RegDeleteKeyExW(HKEY hKey, LPCWSTR lpSubKey, REGSAM samDesired,
+                                      DWORD Reserved) {
+    if (t_in_hook > 0 || p_RegDeleteKeyExW == nullptr) {
+        return p_RegDeleteKeyExW != nullptr
+            ? p_RegDeleteKeyExW(hKey, lpSubKey, samDesired, Reserved) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    if (lpSubKey != nullptr) {
+        std::string event = BuildRegistryDeleteKeyEvent(
+            "RegDeleteKeyExW", hKey, std::wstring(lpSubKey));
+        if (EvaluateEvent(event, "registry_delete", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return ERROR_ACCESS_DENIED;
+        }
+    }
+    return p_RegDeleteKeyExW(hKey, lpSubKey, samDesired, Reserved);
+}
+
+LSTATUS WINAPI Detour_RegDeleteKeyExA(HKEY hKey, LPCSTR lpSubKey, REGSAM samDesired,
+                                      DWORD Reserved) {
+    if (t_in_hook > 0 || p_RegDeleteKeyExA == nullptr) {
+        return p_RegDeleteKeyExA != nullptr
+            ? p_RegDeleteKeyExA(hKey, lpSubKey, samDesired, Reserved) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    if (lpSubKey != nullptr) {
+        std::string event = BuildRegistryDeleteKeyEvent(
+            "RegDeleteKeyExA", hKey, ToWide(std::string(lpSubKey), CP_ACP));
+        if (EvaluateEvent(event, "registry_delete", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return ERROR_ACCESS_DENIED;
+        }
+    }
+    return p_RegDeleteKeyExA(hKey, lpSubKey, samDesired, Reserved);
 }
 
 SC_HANDLE WINAPI Detour_CreateServiceW(SC_HANDLE hSCManager, LPCWSTR lpServiceName,
@@ -2457,6 +2655,133 @@ NTSTATUS NTAPI Detour_NtSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName,
     return p_NtSetValueKey(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize);
 }
 
+NTSTATUS NTAPI Detour_NtDeleteValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName) {
+    if (t_in_hook > 0 || p_NtDeleteValueKey == nullptr) {
+        return p_NtDeleteValueKey != nullptr
+            ? p_NtDeleteValueKey(KeyHandle, ValueName) : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring value_name;
+    ReadNativeUnicodeString(ValueName, &value_name);
+    std::string event = BuildRegistryDeleteEvent("NtDeleteValueKey",
+                                                  reinterpret_cast<HKEY>(KeyHandle), value_name);
+    if (EvaluateEvent(event, "registry_delete", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtDeleteValueKey(KeyHandle, ValueName);
+}
+
+NTSTATUS NTAPI Detour_NtDeleteKey(HANDLE KeyHandle) {
+    if (t_in_hook > 0 || p_NtDeleteKey == nullptr) {
+        return p_NtDeleteKey != nullptr ? p_NtDeleteKey(KeyHandle) : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::string event = BuildRegistryDeleteEvent("NtDeleteKey",
+                                                  reinterpret_cast<HKEY>(KeyHandle), L"");
+    if (EvaluateEvent(event, "registry_delete", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtDeleteKey(KeyHandle);
+}
+
+NTSTATUS NTAPI Detour_NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus) {
+    if (t_in_hook > 0 || p_NtTerminateProcess == nullptr) {
+        return p_NtTerminateProcess != nullptr
+            ? p_NtTerminateProcess(ProcessHandle, ExitStatus) : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    if (ProcessHandle != nullptr && ProcessHandle != GetCurrentProcess()) {
+        ProcessInfo target;
+        QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+        if (target.pid != 0 && target.pid != g_self_pid) {
+            std::string event = BuildEvent("NtTerminateProcess", &target, true);
+            event += "}";
+            if (EvaluateEvent(event, "process_terminate", true)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return kStatusAccessDenied;
+            }
+        }
+    }
+    return p_NtTerminateProcess(ProcessHandle, ExitStatus);
+}
+
+std::wstring ExtractServiceLeaf(const std::wstring& path) {
+    std::wstring trimmed = path;
+    while (!trimmed.empty() && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+        trimmed.pop_back();
+    }
+    if (trimmed.empty()) {
+        return L"";
+    }
+    if (trimmed.find(L'\\') == std::wstring::npos && trimmed.find(L'/') == std::wstring::npos) {
+        return LimitText(trimmed, 256);
+    }
+    const size_t pos = trimmed.find_last_of(L"\\/");
+    if (pos == std::wstring::npos || pos + 1 >= trimmed.size()) {
+        return L"";
+    }
+    return LimitText(trimmed.substr(pos + 1), 256);
+}
+
+std::wstring QueryServiceImagePath(const std::wstring& service_name) {
+    if (service_name.empty() || service_name.find_first_of(L"\\/") != std::wstring::npos) {
+        return L"";
+    }
+    const std::wstring key_path = L"SYSTEM\\CurrentControlSet\\Services\\" + service_name;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_path.c_str(), 0, KEY_QUERY_VALUE, &key)
+        != ERROR_SUCCESS) {
+        return L"";
+    }
+    wchar_t buffer[1024]{};
+    DWORD size = sizeof(buffer);
+    DWORD type = 0;
+    const LONG result = RegQueryValueExW(key, L"ImagePath", nullptr, &type,
+                                         reinterpret_cast<BYTE*>(buffer), &size);
+    RegCloseKey(key);
+    if (result != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        return L"";
+    }
+    size_t chars = size / sizeof(wchar_t);
+    if (chars > 1023) {
+        chars = 1023;
+    }
+    while (chars > 0 && buffer[chars - 1] == L'\0') {
+        --chars;
+    }
+    return LimitText(std::wstring(buffer, chars), 1024);
+}
+
+NTSTATUS NTAPI Detour_NtLoadDriver(PUNICODE_STRING DriverServiceName) {
+    if (t_in_hook > 0 || p_NtLoadDriver == nullptr) {
+        return p_NtLoadDriver != nullptr
+            ? p_NtLoadDriver(DriverServiceName) : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring raw;
+    ReadNativeUnicodeString(DriverServiceName, &raw);
+    const std::wstring service = ExtractServiceLeaf(raw);
+    std::wstring image_path;
+    if (!service.empty() && service.find_first_of(L"\\/") == std::wstring::npos) {
+        image_path = QueryServiceImagePath(service);
+    }
+    std::string event = BuildEvent("NtLoadDriver");
+    if (!service.empty()) {
+        AppendWideField(event, "driver_service", service, 256);
+    }
+    if (!image_path.empty()) {
+        AppendWideField(event, "driver_path", image_path, 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "driver_load", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtLoadDriver(DriverServiceName);
+}
+
 NTSTATUS NTAPI Detour_NtMapViewOfSection(HANDLE SectionHandle, HANDLE ProcessHandle,
                                          PVOID* BaseAddress, ULONG_PTR ZeroBits, SIZE_T CommitSize,
                                          PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize,
@@ -2646,6 +2971,9 @@ void InstallAllHooks() {
     InstallOne("WinExec", L"kernel32.dll", "WinExec",
                reinterpret_cast<void*>(&Detour_WinExec),
                reinterpret_cast<void**>(&p_WinExec));
+    InstallOne("TerminateProcess", L"kernel32.dll", "TerminateProcess",
+               reinterpret_cast<void*>(&Detour_TerminateProcess),
+               reinterpret_cast<void**>(&p_TerminateProcess));
     InstallOne("OpenProcessToken", L"advapi32.dll", "OpenProcessToken",
                reinterpret_cast<void*>(&Detour_OpenProcessToken),
                reinterpret_cast<void**>(&p_OpenProcessToken));
@@ -2655,6 +2983,24 @@ void InstallAllHooks() {
     InstallOne("RegSetValueExA", L"advapi32.dll", "RegSetValueExA",
                reinterpret_cast<void*>(&Detour_RegSetValueExA),
                reinterpret_cast<void**>(&p_RegSetValueExA));
+    InstallOne("RegDeleteValueW", L"advapi32.dll", "RegDeleteValueW",
+               reinterpret_cast<void*>(&Detour_RegDeleteValueW),
+               reinterpret_cast<void**>(&p_RegDeleteValueW));
+    InstallOne("RegDeleteValueA", L"advapi32.dll", "RegDeleteValueA",
+               reinterpret_cast<void*>(&Detour_RegDeleteValueA),
+               reinterpret_cast<void**>(&p_RegDeleteValueA));
+    InstallOne("RegDeleteKeyW", L"advapi32.dll", "RegDeleteKeyW",
+               reinterpret_cast<void*>(&Detour_RegDeleteKeyW),
+               reinterpret_cast<void**>(&p_RegDeleteKeyW));
+    InstallOne("RegDeleteKeyA", L"advapi32.dll", "RegDeleteKeyA",
+               reinterpret_cast<void*>(&Detour_RegDeleteKeyA),
+               reinterpret_cast<void**>(&p_RegDeleteKeyA));
+    InstallOne("RegDeleteKeyExW", L"advapi32.dll", "RegDeleteKeyExW",
+               reinterpret_cast<void*>(&Detour_RegDeleteKeyExW),
+               reinterpret_cast<void**>(&p_RegDeleteKeyExW));
+    InstallOne("RegDeleteKeyExA", L"advapi32.dll", "RegDeleteKeyExA",
+               reinterpret_cast<void*>(&Detour_RegDeleteKeyExA),
+               reinterpret_cast<void**>(&p_RegDeleteKeyExA));
     InstallOne("CreateServiceW", L"advapi32.dll", "CreateServiceW",
                reinterpret_cast<void*>(&Detour_CreateServiceW),
                reinterpret_cast<void**>(&p_CreateServiceW));
@@ -2745,6 +3091,18 @@ void InstallAllHooks() {
     InstallOne("NtSetValueKey", L"ntdll.dll", "NtSetValueKey",
                reinterpret_cast<void*>(&Detour_NtSetValueKey),
                reinterpret_cast<void**>(&p_NtSetValueKey));
+    InstallOne("NtDeleteValueKey", L"ntdll.dll", "NtDeleteValueKey",
+               reinterpret_cast<void*>(&Detour_NtDeleteValueKey),
+               reinterpret_cast<void**>(&p_NtDeleteValueKey));
+    InstallOne("NtDeleteKey", L"ntdll.dll", "NtDeleteKey",
+               reinterpret_cast<void*>(&Detour_NtDeleteKey),
+               reinterpret_cast<void**>(&p_NtDeleteKey));
+    InstallOne("NtLoadDriver", L"ntdll.dll", "NtLoadDriver",
+               reinterpret_cast<void*>(&Detour_NtLoadDriver),
+               reinterpret_cast<void**>(&p_NtLoadDriver));
+    InstallOne("NtTerminateProcess", L"ntdll.dll", "NtTerminateProcess",
+               reinterpret_cast<void*>(&Detour_NtTerminateProcess),
+               reinterpret_cast<void**>(&p_NtTerminateProcess));
     InstallOne("NtMapViewOfSection", L"ntdll.dll", "NtMapViewOfSection",
                reinterpret_cast<void*>(&Detour_NtMapViewOfSection),
                reinterpret_cast<void**>(&p_NtMapViewOfSection));
@@ -2760,6 +3118,11 @@ void InstallAllHooks() {
     HookFreezeState* freeze = HookFreezeBegin();
     for (int i = 0; i < g_entry_count; ++i) {
         if (!HookInstall(g_entries[i], g_pending_slots[i], freeze)) {
+            if (DebugEnabled()) {
+                std::fwprintf(stderr, L"[hook] %hs: HookInstall failed\n",
+                              g_entries[i].name);
+                std::fflush(stderr);
+            }
             ++g_hooks_failed;
             continue;
         }
@@ -2790,9 +3153,16 @@ void ClearFunctionPointers() {
     p_CreateProcessW = nullptr;
     p_CreateProcessA = nullptr;
     p_WinExec = nullptr;
+    p_TerminateProcess = nullptr;
     p_OpenProcessToken = nullptr;
     p_RegSetValueExW = nullptr;
     p_RegSetValueExA = nullptr;
+    p_RegDeleteValueW = nullptr;
+    p_RegDeleteValueA = nullptr;
+    p_RegDeleteKeyW = nullptr;
+    p_RegDeleteKeyA = nullptr;
+    p_RegDeleteKeyExW = nullptr;
+    p_RegDeleteKeyExA = nullptr;
     p_CreateServiceW = nullptr;
     p_CreateServiceA = nullptr;
     p_CreateProcessWithTokenW = nullptr;
@@ -2824,6 +3194,10 @@ void ClearFunctionPointers() {
     p_NtSetInformationToken = nullptr;
     p_NtCreateFile = nullptr;
     p_NtSetValueKey = nullptr;
+    p_NtDeleteValueKey = nullptr;
+    p_NtDeleteKey = nullptr;
+    p_NtLoadDriver = nullptr;
+    p_NtTerminateProcess = nullptr;
     p_NtMapViewOfSection = nullptr;
     p_NtUnmapViewOfSection = nullptr;
 }

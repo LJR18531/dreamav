@@ -75,6 +75,46 @@ const PIPE_CALLER_SUSPICIOUS_PARTS: [&str; 8] = [
     "\\$recycle.bin\\",
     "\\recycler\\",
 ];
+const SECURITY_PROCESSES: [&str; 5] = [
+    "msmpeng.exe",
+    "securityhealthservice.exe",
+    "senseir.exe",
+    "nissrv.exe",
+    "mpcmdrun.exe",
+];
+const CRITICAL_SYSTEM_PROCESSES: [&str; 6] = [
+    "lsass.exe",
+    "winlogon.exe",
+    "wininit.exe",
+    "services.exe",
+    "csrss.exe",
+    "smss.exe",
+];
+const PROCESS_TERMINATION_CONTROLLERS: [&str; 6] = [
+    "services.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "csrss.exe",
+    "smss.exe",
+    "svchost.exe",
+];
+const DRIVER_SUSPICIOUS_PATH_PARTS: [&str; 8] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const DRIVER_SUSPICIOUS_CALLER_PARTS: [&str; 5] = [
+    "\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\$recycle.bin\\",
+];
 
 pub const API_OPERATIONS: &[&str] = &[
     "alloc",
@@ -101,6 +141,9 @@ pub const API_OPERATIONS: &[&str] = &[
     "service",
     "pipe_open",
     "pipe_create",
+    "process_terminate",
+    "registry_delete",
+    "driver_load",
 ];
 
 pub const DETECTORS: &[&str] = &[
@@ -119,7 +162,18 @@ pub const DETECTORS: &[&str] = &[
     "scheduled_task_abuse",
     "com_hijack",
     "named_pipe_abuse",
+    "process_termination_abuse",
+    "driver_load_abuse",
+    "behavior_context_chain",
 ];
+
+// 子进程行为上下文传播：有界 TTL/条目数、按跳衰减、限制继承深度。
+const CONTEXT_TTL_S: f64 = 600.0;
+const CONTEXT_DECAY_FACTOR: f64 = 0.65;
+const CONTEXT_MIN_SCORE: f64 = 35.0;
+const CONTEXT_MAX_DEPTH: u32 = 3;
+const CONTEXT_MAX_ENTRIES: usize = 256;
+const CONTEXT_MAX_DETECTORS: usize = 8;
 
 const ETW_TI_LOCAL: &[&str] = &[
     "6", "7", "8", "11", "12", "15", "16", "17", "18", "19", "20", "26", "27", "28",
@@ -216,10 +270,25 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "shellexecuteexw" => ("ShellExecuteExW", "process_create", "process"),
         "ntcreateuserprocess" => ("NtCreateUserProcess", "process_create", "process"),
         "rtlcreateuserprocess" => ("RtlCreateUserProcess", "process_create", "process"),
+        "terminateprocess" => ("TerminateProcess", "process_terminate", "process"),
+        "ntterminateprocess" => ("NtTerminateProcess", "process_terminate", "process"),
+        "zwterminateprocess" => ("NtTerminateProcess", "process_terminate", "process"),
         "regsetvalueexa" => ("RegSetValueExA", "registry_set", "registry"),
         "regsetvalueexw" => ("RegSetValueExW", "registry_set", "registry"),
         "ntsetvaluekey" => ("NtSetValueKey", "registry_set", "registry"),
         "zwnsetvaluekey" => ("NtSetValueKey", "registry_set", "registry"),
+        "regdeletevaluea" => ("RegDeleteValueA", "registry_delete", "registry"),
+        "regdeletevaluew" => ("RegDeleteValueW", "registry_delete", "registry"),
+        "regdeletekeya" => ("RegDeleteKeyA", "registry_delete", "registry"),
+        "regdeletekeyw" => ("RegDeleteKeyW", "registry_delete", "registry"),
+        "regdeletekeyexa" => ("RegDeleteKeyExA", "registry_delete", "registry"),
+        "regdeletekeyexw" => ("RegDeleteKeyExW", "registry_delete", "registry"),
+        "ntdeletevaluekey" => ("NtDeleteValueKey", "registry_delete", "registry"),
+        "zwdeletevaluekey" => ("NtDeleteValueKey", "registry_delete", "registry"),
+        "ntdeletekey" => ("NtDeleteKey", "registry_delete", "registry"),
+        "zwdeletekey" => ("NtDeleteKey", "registry_delete", "registry"),
+        "ntloaddriver" => ("NtLoadDriver", "driver_load", "driver"),
+        "zwloaddriver" => ("NtLoadDriver", "driver_load", "driver"),
         "createservicea" => ("CreateServiceA", "service", "service"),
         "createservicew" => ("CreateServiceW", "service", "service"),
         "changeserviceconfiga" => ("ChangeServiceConfigA", "service", "service"),
@@ -333,6 +402,17 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "CreateNamedPipeA",
         "CreateNamedPipeW",
         "NtCreateFile",
+        "TerminateProcess",
+        "NtTerminateProcess",
+        "RegDeleteValueA",
+        "RegDeleteValueW",
+        "RegDeleteKeyA",
+        "RegDeleteKeyW",
+        "RegDeleteKeyExA",
+        "RegDeleteKeyExW",
+        "NtDeleteValueKey",
+        "NtDeleteKey",
+        "NtLoadDriver",
     ];
     names.sort_unstable();
     names.dedup();
@@ -356,6 +436,9 @@ pub enum Detector {
     ScheduledTaskAbuse,
     ComHijack,
     NamedPipeAbuse,
+    ProcessTerminationAbuse,
+    DriverLoadAbuse,
+    BehaviorContextChain,
 }
 
 impl Detector {
@@ -376,6 +459,9 @@ impl Detector {
             Self::ScheduledTaskAbuse => "scheduled_task_abuse",
             Self::ComHijack => "com_hijack",
             Self::NamedPipeAbuse => "named_pipe_abuse",
+            Self::ProcessTerminationAbuse => "process_termination_abuse",
+            Self::DriverLoadAbuse => "driver_load_abuse",
+            Self::BehaviorContextChain => "behavior_context_chain",
         }
     }
 
@@ -396,6 +482,9 @@ impl Detector {
             Self::ScheduledTaskAbuse => 12,
             Self::ComHijack => 13,
             Self::NamedPipeAbuse => 14,
+            Self::ProcessTerminationAbuse => 15,
+            Self::DriverLoadAbuse => 16,
+            Self::BehaviorContextChain => 17,
         }
     }
 
@@ -416,6 +505,9 @@ impl Detector {
             "scheduled_task_abuse" => Some(Self::ScheduledTaskAbuse),
             "com_hijack" => Some(Self::ComHijack),
             "named_pipe_abuse" => Some(Self::NamedPipeAbuse),
+            "process_termination_abuse" => Some(Self::ProcessTerminationAbuse),
+            "driver_load_abuse" => Some(Self::DriverLoadAbuse),
+            "behavior_context_chain" => Some(Self::BehaviorContextChain),
             _ => None,
         }
     }
@@ -972,6 +1064,7 @@ struct Normalized {
     caller_pid: u32,
     caller_image: String,
     caller_create_time: u64,
+    caller_ppid: u32,
     kernel_caller: bool,
     target_pid: u32,
     target_image: String,
@@ -1002,6 +1095,8 @@ struct Normalized {
     disable_all: bool,
     token_information_class: u32,
     pipe_name: String,
+    driver_service: String,
+    driver_path: String,
 }
 
 impl Normalized {
@@ -1030,6 +1125,7 @@ impl Normalized {
                 "image": self.caller_image,
                 "create_time": self.caller_create_time,
                 "kernel_caller": self.kernel_caller,
+                "ppid": self.caller_ppid,
             },
             "object": {
                 "target_pid": self.target_pid,
@@ -1058,6 +1154,8 @@ impl Normalized {
                 "disable_all": self.disable_all,
                 "token_information_class": self.token_information_class,
                 "pipe_name": self.pipe_name,
+                "driver_service": self.driver_service,
+                "driver_path": self.driver_path,
             },
             "api": {
                 "name": self.api_name,
@@ -1423,6 +1521,12 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         .get("object")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
+    let caller_ppid = uint_value(
+        first_truthy(&object_map, &["ppid", "caller_parent_pid", "subject_parent_pid"])
+            .or_else(|| first_truthy(subject, &["ppid", "parent_pid"])),
+        32,
+        "ppid",
+    )? as u32;
     let command_line = clean_text(
         first_truthy(
             &object_map,
@@ -1512,6 +1616,16 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         .and_then(Value::as_str)
         .map(|text| canonical_pipe_name(text))
         .unwrap_or_default();
+    let driver_service = first_truthy(&object_map, &["driver_service"])
+        .or_else(|| first_truthy(nested_object, &["driver_service"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 256))
+        .unwrap_or_default();
+    let driver_path = first_truthy(&object_map, &["driver_path", "image_path"])
+        .or_else(|| first_truthy(nested_object, &["driver_path"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 1024))
+        .unwrap_or_default();
 
     let protection_base = protection & PROTECTION_BASE_MASK;
     let api_executable = protection_base & EXEC_PROTECTIONS != 0;
@@ -1525,6 +1639,7 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         caller_pid,
         caller_image,
         caller_create_time,
+        caller_ppid,
         kernel_caller,
         target_pid,
         target_image,
@@ -1555,6 +1670,8 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         disable_all,
         token_information_class,
         pipe_name,
+        driver_service,
+        driver_path,
     })
 }
 
@@ -1610,6 +1727,9 @@ impl Default for Policy {
                 Detector::ScheduledTaskAbuse,
                 Detector::ComHijack,
                 Detector::NamedPipeAbuse,
+                Detector::ProcessTerminationAbuse,
+                Detector::DriverLoadAbuse,
+                Detector::BehaviorContextChain,
             ],
             allow_kernel_callers: false,
         }
@@ -1815,6 +1935,16 @@ struct ActorState {
     last_used: u64,
 }
 
+#[derive(Clone)]
+struct BehaviorContext {
+    score: f64,
+    depth: u32,
+    root_pid: u32,
+    detectors: Vec<String>,
+    expires: f64,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct Stats {
     events: u64,
@@ -1823,7 +1953,7 @@ struct Stats {
     suppressed_allowlisted: u64,
     suppressed_cooldown: u64,
     findings: u64,
-    detector_counts: [u64; 15],
+    detector_counts: [u64; 18],
 }
 
 impl Stats {
@@ -1845,6 +1975,9 @@ impl Stats {
             Detector::ScheduledTaskAbuse,
             Detector::ComHijack,
             Detector::NamedPipeAbuse,
+            Detector::ProcessTerminationAbuse,
+            Detector::DriverLoadAbuse,
+            Detector::BehaviorContextChain,
         ] {
             counts.insert(
                 detector.name().to_string(),
@@ -2412,6 +2545,51 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
         }
         return None;
     }
+    if context.operation == "registry_delete" {
+        let path = normalize_path_text(&context.registry_path);
+        let value = context
+            .value_name
+            .trim()
+            .trim_matches('"')
+            .to_lowercase();
+        if path.is_empty() {
+            return None;
+        }
+        if path.contains("\\currentcontrolset\\services\\") {
+            for service in SECURITY_SERVICES {
+                if path.contains(&format!("\\services\\{service}")) {
+                    let target = if value.is_empty() {
+                        context.registry_path.clone()
+                    } else {
+                        format!("{}\\{}", context.registry_path, value)
+                    };
+                    return Some((
+                        "critical",
+                        "安全服务注册项被删除",
+                        format!("删除安全服务注册表配置：{target}。"),
+                    ));
+                }
+            }
+        }
+        if path.contains("\\currentcontrolset\\control\\lsa")
+            && (path
+                .trim_end_matches('\\')
+                .ends_with("\\currentcontrolset\\control\\lsa")
+                || value == "runasppl")
+        {
+            let target = if value.is_empty() {
+                context.registry_path.clone()
+            } else {
+                format!("{}\\{}", context.registry_path, value)
+            };
+            return Some((
+                "critical",
+                "LSA 保护配置被删除",
+                format!("删除 LSA 进程保护注册表配置：{target}。"),
+            ));
+        }
+        return None;
+    }
     if context.operation == "service" {
         let name = context
             .service_name
@@ -2786,6 +2964,127 @@ fn named_pipe_abuse_finding(
     None
 }
 
+fn process_termination_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_terminate" {
+        return None;
+    }
+    let target = normalize_path_text(&context.target_image);
+    if target.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let target_name = target.rsplit('\\').next().unwrap_or("");
+    let caller_name = if caller.is_empty() {
+        ""
+    } else {
+        caller.rsplit('\\').next().unwrap_or("")
+    };
+    if SECURITY_PROCESSES.contains(&target_name) {
+        if PROCESS_TERMINATION_CONTROLLERS.contains(&caller_name)
+            || SECURITY_PROCESSES.contains(&caller_name)
+        {
+            return None;
+        }
+        let shown = if caller.is_empty() {
+            "(未知映像)"
+        } else {
+            caller.as_str()
+        };
+        return Some((
+            "critical",
+            "安全进程被终止",
+            format!(
+                "进程 {shown} 通过 {} 终止安全防护进程 {target_name}。",
+                context.api_name
+            ),
+        ));
+    }
+    if CRITICAL_SYSTEM_PROCESSES.contains(&target_name) {
+        if PROCESS_TERMINATION_CONTROLLERS.contains(&caller_name) {
+            return None;
+        }
+        let shown = if caller.is_empty() {
+            "(未知映像)"
+        } else {
+            caller.as_str()
+        };
+        return Some((
+            "critical",
+            "关键系统进程被终止",
+            format!(
+                "进程 {shown} 通过 {} 终止关键系统进程 {target_name}。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
+fn driver_load_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "driver_load" {
+        return None;
+    }
+    let raw_path = context.driver_path.trim().replace('/', "\\");
+    let service = context.driver_service.trim();
+    let caller = normalize_path_text(&context.caller_image);
+    let mut driver_path = normalize_path_text(&raw_path);
+    if let Some(stripped) = driver_path.strip_prefix("\\??\\") {
+        driver_path = stripped.to_string();
+    } else if let Some(stripped) = driver_path.strip_prefix("\\\\?\\") {
+        driver_path = stripped.to_string();
+    }
+    let shown_caller = if caller.is_empty() {
+        "(未知映像)"
+    } else {
+        caller.as_str()
+    };
+    if !driver_path.is_empty()
+        && DRIVER_SUSPICIOUS_PATH_PARTS
+            .iter()
+            .any(|part| driver_path.contains(part))
+    {
+        let shown_service = if service.is_empty() {
+            "(未知服务)"
+        } else {
+            service
+        };
+        return Some((
+            "critical",
+            "可疑路径驱动加载",
+            format!(
+                "进程 {shown_caller} 通过 {} 加载位于可疑路径的内核驱动 {shown_service}：{raw_path}",
+                context.api_name
+            ),
+        ));
+    }
+    let suspicious_caller = caller.is_empty()
+        || DRIVER_SUSPICIOUS_CALLER_PARTS
+            .iter()
+            .any(|part| caller.contains(part));
+    if suspicious_caller {
+        let target = if !raw_path.is_empty() {
+            raw_path.as_str()
+        } else if !service.is_empty() {
+            service
+        } else {
+            "(未知驱动)"
+        };
+        return Some((
+            "critical",
+            "可疑进程加载内核驱动",
+            format!(
+                "来自可疑/未知路径的进程 {shown_caller} 通过 {} 加载内核驱动 {target}。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct AlertKey {
     caller_pid: u32,
@@ -2800,6 +3099,7 @@ pub struct Engine {
     seq: u64,
     access_tick: u64,
     actors: HashMap<(u32, u64), ActorState>,
+    contexts: HashMap<u32, BehaviorContext>,
     last_alert: HashMap<AlertKey, (f64, u64)>,
     alert_order: VecDeque<(AlertKey, u64)>,
     stats: Stats,
@@ -2812,6 +3112,7 @@ impl Engine {
             seq: 0,
             access_tick: 0,
             actors: HashMap::new(),
+            contexts: HashMap::new(),
             last_alert: HashMap::new(),
             alert_order: VecDeque::new(),
             stats: Stats::default(),
@@ -2832,6 +3133,7 @@ impl Engine {
         self.seq = 0;
         self.access_tick = 0;
         self.actors.clear();
+        self.contexts.clear();
         self.last_alert.clear();
         self.alert_order.clear();
         self.stats = Stats::default();
@@ -2933,7 +3235,7 @@ impl Engine {
                 && !matches!(
                     context.operation.as_str(),
                     "hook" | "process_create" | "registry_set" | "service" | "token_use"
-                        | "pipe_open" | "pipe_create"
+                        | "pipe_open" | "pipe_create" | "registry_delete" | "driver_load"
                 ))
         {
             return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
@@ -2945,6 +3247,11 @@ impl Engine {
         }
 
         let actor_key = (context.caller_pid, context.caller_create_time);
+        self.prune_contexts(now);
+        let inherited = self.inherited_context(context, now);
+        if let Some(parent_context) = inherited.as_ref() {
+            self.remember_inherited(context.caller_pid, parent_context, now);
+        }
         let target_key = context.target_pid;
         self.access_tick += 1;
         let tick = self.access_tick;
@@ -2988,7 +3295,8 @@ impl Engine {
         }
         let history: Vec<HistEvent> = target.history.iter().cloned().collect();
 
-        let findings = self.detect(context, &history);
+        let findings = self.detect(context, &history, inherited.as_ref());
+        self.record_context(context, &findings, now);
         let mut emitted: Vec<Finding> = Vec::new();
         let mut suppressed = 0u64;
         for finding in &findings {
@@ -3077,7 +3385,131 @@ impl Engine {
         self.result(context, &emitted, decision, deduplicated, sequence)
     }
 
-    fn detect(&self, context: &Normalized, history: &[HistEvent]) -> Vec<Finding> {
+    fn round1(value: f64) -> f64 {
+        (value * 10.0 + 0.5).floor() / 10.0
+    }
+
+    fn is_context_high_risk(finding: &Finding) -> bool {
+        matches!(finding.severity, "high" | "critical") || finding.score >= 85.0
+    }
+
+    fn prune_contexts(&mut self, now: f64) {
+        self.contexts.retain(|_, item| item.expires > now);
+    }
+
+    fn insert_context(&mut self, pid: u32, context: BehaviorContext) {
+        self.contexts.remove(&pid);
+        while self.contexts.len() >= CONTEXT_MAX_ENTRIES {
+            let Some(old_pid) = self
+                .contexts
+                .iter()
+                .min_by_key(|(_, item)| item.last_used)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            self.contexts.remove(&old_pid);
+        }
+        self.contexts.insert(pid, context);
+    }
+
+    fn inherited_context(&mut self, context: &Normalized, now: f64) -> Option<BehaviorContext> {
+        let ppid = context.caller_ppid;
+        if ppid == 0 || ppid == context.caller_pid {
+            return None;
+        }
+        self.access_tick += 1;
+        let tick = self.access_tick;
+        let parent = self.contexts.get_mut(&ppid)?;
+        if parent.expires <= now || parent.depth >= CONTEXT_MAX_DEPTH {
+            return None;
+        }
+        let score = Self::round1(parent.score * CONTEXT_DECAY_FACTOR);
+        if score < CONTEXT_MIN_SCORE {
+            return None;
+        }
+        parent.last_used = tick;
+        Some(BehaviorContext {
+            score,
+            depth: parent.depth + 1,
+            root_pid: parent.root_pid,
+            detectors: parent.detectors.clone(),
+            expires: parent.expires.min(now + CONTEXT_TTL_S),
+            last_used: tick,
+        })
+    }
+
+    fn remember_inherited(&mut self, pid: u32, inherited: &BehaviorContext, now: f64) {
+        if pid == 0 {
+            return;
+        }
+        if let Some(existing) = self.contexts.get(&pid) {
+            if existing.expires > now {
+                return;
+            }
+        }
+        self.insert_context(pid, inherited.clone());
+    }
+
+    fn record_context(&mut self, context: &Normalized, findings: &[Finding], now: f64) {
+        let own: Vec<&Finding> = findings
+            .iter()
+            .filter(|row| {
+                row.detector != Detector::BehaviorContextChain
+                    && Self::is_context_high_risk(row)
+            })
+            .collect();
+        if own.is_empty() || context.caller_pid == 0 {
+            return;
+        }
+        let mut detectors: Vec<String> = own
+            .iter()
+            .map(|row| row.detector.name().to_string())
+            .collect();
+        detectors.sort();
+        detectors.dedup();
+        detectors.truncate(CONTEXT_MAX_DETECTORS);
+        let score = Self::round1(own.iter().map(|row| row.score).fold(0.0_f64, f64::max));
+        self.access_tick += 1;
+        let tick = self.access_tick;
+        if let Some(existing) = self.contexts.get(&context.caller_pid) {
+            if existing.expires > now {
+                let mut merged = existing.detectors.clone();
+                merged.extend(detectors);
+                merged.sort();
+                merged.dedup();
+                merged.truncate(CONTEXT_MAX_DETECTORS);
+                let updated = BehaviorContext {
+                    score: existing.score.max(score),
+                    depth: existing.depth,
+                    root_pid: existing.root_pid,
+                    detectors: merged,
+                    expires: now + CONTEXT_TTL_S,
+                    last_used: tick,
+                };
+                self.insert_context(context.caller_pid, updated);
+                return;
+            }
+        }
+        self.insert_context(
+            context.caller_pid,
+            BehaviorContext {
+                score,
+                depth: 0,
+                root_pid: context.caller_pid,
+                detectors,
+                expires: now + CONTEXT_TTL_S,
+                last_used: tick,
+            },
+        );
+    }
+
+    fn detect(
+        &self,
+        context: &Normalized,
+        history: &[HistEvent],
+        inherited: Option<&BehaviorContext>,
+    ) -> Vec<Finding> {
         let enabled = |detector: Detector| self.policy.detectors.contains(&detector);
         let has_op = |op: &str| history.iter().any(|row| row.op == op);
         let mut operations: Vec<String> = history.iter().map(|row| row.op.clone()).collect();
@@ -3372,6 +3804,91 @@ impl Engine {
                     title,
                     reason,
                 ));
+            }
+        }
+        if enabled(Detector::ProcessTerminationAbuse) {
+            if let Some((severity, title, reason)) = process_termination_finding(context) {
+                findings.push(make(
+                    Detector::ProcessTerminationAbuse,
+                    severity,
+                    96.0,
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::DriverLoadAbuse) {
+            if let Some((severity, title, reason)) = driver_load_finding(context) {
+                findings.push(make(
+                    Detector::DriverLoadAbuse,
+                    severity,
+                    96.0,
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::BehaviorContextChain) {
+            if let Some(inherited) = inherited {
+                let mut top: Option<&Finding> = None;
+                for row in &findings {
+                    if row.detector == Detector::BehaviorContextChain
+                        || !Self::is_context_high_risk(row)
+                    {
+                        continue;
+                    }
+                    let better = match top {
+                        None => true,
+                        Some(current) => {
+                            (severity_rank(row.severity), row.score, row.detector.name())
+                                > (
+                                    severity_rank(current.severity),
+                                    current.score,
+                                    current.detector.name(),
+                                )
+                        }
+                    };
+                    if better {
+                        top = Some(row);
+                    }
+                }
+                if let Some(top) = top {
+                    let inherited_score = inherited.score;
+                    let severity = if inherited_score >= 60.0 {
+                        "critical"
+                    } else {
+                        "high"
+                    };
+                    let score = Self::round1(top.score.max(inherited_score + 18.0)).min(99.0);
+                    let detectors_text = inherited.detectors.join("、");
+                    let image_text = if context.caller_image.is_empty() {
+                        "未知镜像"
+                    } else {
+                        context.caller_image.as_str()
+                    };
+                    let inherited_score_text = format!("{:.1}", inherited_score);
+                    let top_score_text = format!("{:.1}", top.score);
+                    let reason = format!(
+                        "子进程 PID {}（{}，PPID {}）继承了祖先 PID {} 的高风险行为上下文（{}；衰减后 {} 分，继承深度 {}），并在本次调用中触发 {}（{}/{}），构成二次执行链。",
+                        context.caller_pid,
+                        image_text,
+                        context.caller_ppid,
+                        inherited.root_pid,
+                        detectors_text,
+                        inherited_score_text,
+                        inherited.depth,
+                        top.detector.name(),
+                        top.severity,
+                        top_score_text,
+                    );
+                    findings.push(make(
+                        Detector::BehaviorContextChain,
+                        severity,
+                        score,
+                        "子进程继承高风险行为上下文",
+                        reason,
+                    ));
+                }
             }
         }
         findings
@@ -4039,6 +4556,187 @@ mod tests {
         assert_eq!(created["decision"]["action"], "block");
         assert_eq!(created["decision"]["severity"], "critical");
         assert_eq!(created["event"]["api"]["operation"], "pipe_create");
+    }
+
+    #[test]
+    fn engine_process_termination_driver_load_and_registry_delete_detectors() {
+        let mut engine = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let killed = engine.ingest_raw(
+            &api(
+                "TerminateProcess",
+                1300,
+                2000,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "target_image": r"C:\Windows\System32\lsass.exe",
+                    "synchronous": true,
+                }),
+            ),
+            1.0,
+        );
+        assert_eq!(
+            killed["findings"][0]["detector"],
+            "process_termination_abuse"
+        );
+        assert_eq!(killed["decision"]["action"], "block");
+        assert_eq!(killed["decision"]["severity"], "critical");
+        assert_eq!(killed["event"]["api"]["operation"], "process_terminate");
+
+        let nt_killed = engine.ingest_raw(
+            &api(
+                "NtTerminateProcess",
+                1301,
+                2001,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "target_image": r"C:\Program Files\Windows Defender\MsMpEng.exe",
+                    "synchronous": true,
+                }),
+            ),
+            2.0,
+        );
+        assert_eq!(
+            nt_killed["findings"][0]["detector"],
+            "process_termination_abuse"
+        );
+
+        let benign_target = engine.ingest_raw(
+            &api(
+                "TerminateProcess",
+                1302,
+                2002,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "target_image": r"C:\Windows\System32\notepad.exe",
+                    "synchronous": true,
+                }),
+            ),
+            3.0,
+        );
+        assert_eq!(benign_target["findings"], json!([]));
+
+        let trusted_controller = engine.ingest_raw(
+            &api(
+                "TerminateProcess",
+                1303,
+                2003,
+                json!({
+                    "image": r"C:\Windows\System32\services.exe",
+                    "target_image": r"C:\Program Files\Windows Defender\MsMpEng.exe",
+                    "synchronous": true,
+                }),
+            ),
+            4.0,
+        );
+        assert_eq!(trusted_controller["findings"], json!([]));
+
+        let loaded = engine.ingest_raw(
+            &api(
+                "NtLoadDriver",
+                1400,
+                0,
+                json!({
+                    "image": r"C:\Windows\System32\svchost.exe",
+                    "driver_service": "evil",
+                    "driver_path": r"C:\Users\Public\evil.sys",
+                    "synchronous": true,
+                }),
+            ),
+            5.0,
+        );
+        assert_eq!(loaded["findings"][0]["detector"], "driver_load_abuse");
+        assert_eq!(loaded["decision"]["action"], "block");
+        assert_eq!(loaded["decision"]["severity"], "critical");
+        assert_eq!(loaded["event"]["api"]["operation"], "driver_load");
+        assert_eq!(
+            loaded["event"]["object"]["driver_path"],
+            r"C:\Users\Public\evil.sys"
+        );
+        assert_eq!(loaded["event"]["object"]["driver_service"], "evil");
+
+        let legit_driver = engine.ingest_raw(
+            &api(
+                "NtLoadDriver",
+                1401,
+                0,
+                json!({
+                    "image": r"C:\Windows\System32\svchost.exe",
+                    "driver_service": "disk",
+                    "driver_path": r"C:\Windows\System32\drivers\disk.sys",
+                    "synchronous": true,
+                }),
+            ),
+            6.0,
+        );
+        assert_eq!(legit_driver["findings"], json!([]));
+
+        let suspicious_loader = engine.ingest_raw(
+            &api(
+                "NtLoadDriver",
+                1402,
+                0,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "driver_service": "disk",
+                    "driver_path": r"C:\Windows\System32\drivers\disk.sys",
+                    "synchronous": true,
+                }),
+            ),
+            7.0,
+        );
+        assert_eq!(
+            suspicious_loader["findings"][0]["detector"],
+            "driver_load_abuse"
+        );
+
+        let deleted = engine.ingest_raw(
+            &api(
+                "RegDeleteValueW",
+                1500,
+                1500,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "registry_path": r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend",
+                    "value_name": "Start",
+                    "synchronous": true,
+                }),
+            ),
+            8.0,
+        );
+        assert_eq!(deleted["findings"][0]["detector"], "defense_tamper");
+        assert_eq!(deleted["decision"]["action"], "block");
+        assert_eq!(deleted["event"]["api"]["operation"], "registry_delete");
+
+        let deleted_nt = engine.ingest_raw(
+            &api(
+                "NtDeleteValueKey",
+                1501,
+                1501,
+                json!({
+                    "image": r"C:\Users\Public\drop.exe",
+                    "registry_path": r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
+                    "value_name": "RunAsPPL",
+                    "synchronous": true,
+                }),
+            ),
+            9.0,
+        );
+        assert_eq!(deleted_nt["findings"][0]["detector"], "defense_tamper");
+
+        let benign_delete = engine.ingest_raw(
+            &api(
+                "RegDeleteKeyW",
+                1502,
+                1502,
+                json!({
+                    "image": r"C:\Program Files\Vendor\app.exe",
+                    "registry_path": r"HKCU\Software\Vendor\App",
+                    "synchronous": true,
+                }),
+            ),
+            10.0,
+        );
+        assert_eq!(benign_delete["findings"], json!([]));
     }
 
     #[test]

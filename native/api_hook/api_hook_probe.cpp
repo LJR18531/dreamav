@@ -65,7 +65,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe|terminate|ntterminate|regdelete|regdeletekey|ntregdelete|ntregdeletekey|driverload]\n");
         return 2;
     }
 
@@ -154,7 +154,6 @@ int wmain(int argc, wchar_t** argv) {
                 ok = result == ERROR_SUCCESS;
                 last_error = result == ERROR_SUCCESS ? 0 : static_cast<DWORD>(result);
                 RegCloseKey(key);
-                RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
             } else {
                 last_error = GetLastError();
             }
@@ -290,7 +289,6 @@ int wmain(int argc, wchar_t** argv) {
                     ? ERROR_ACCESS_DENIED
                     : (ok ? 0 : static_cast<DWORD>(status));
                 RegCloseKey(key);
-                RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
             }
         } else if (operation == L"pipeopen") {
             HANDLE pipe_handle = CreateFileW(L"\\\\.\\pipe\\DreamAVApiHookProbePipe",
@@ -350,6 +348,137 @@ int wmain(int argc, wchar_t** argv) {
                         : ERROR_FILE_NOT_FOUND;
                 }
             }
+        } else if (operation == L"terminate") {
+            ok = TerminateProcess(child.hProcess, 1);
+            last_error = ok ? 0 : GetLastError();
+        } else if (operation == L"ntterminate") {
+            using NtTerminateProcessFn = NTSTATUS(NTAPI*)(HANDLE, NTSTATUS);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_terminate = ntdll != nullptr
+                ? reinterpret_cast<NtTerminateProcessFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtTerminateProcess")))
+                : nullptr;
+            if (nt_terminate == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                const NTSTATUS status = nt_terminate(child.hProcess, 1);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+            }
+        } else if (operation == L"regdelete") {
+            HKEY key = nullptr;
+            const wchar_t* subkey = L"Software\\DreamAVApiHookProbeDeleteValue";
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_ALL_ACCESS,
+                                nullptr, &key, nullptr) != ERROR_SUCCESS) {
+                last_error = GetLastError();
+            } else {
+                const wchar_t data[] = L"1";
+                RegSetValueExW(key, L"ProbeValue", 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(data), sizeof(data));
+                const LSTATUS result = RegDeleteValueW(key, L"ProbeValue");
+                ok = result == ERROR_SUCCESS;
+                last_error = ok ? 0 : static_cast<DWORD>(result);
+                RegCloseKey(key);
+            }
+        } else if (operation == L"regdeletekey") {
+            const wchar_t* full = L"Software\\DreamAVApiHookProbeDelete\\Child";
+            HKEY key = nullptr;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, full, 0, nullptr, 0, KEY_ALL_ACCESS,
+                                nullptr, &key, nullptr) != ERROR_SUCCESS) {
+                last_error = GetLastError();
+            } else {
+                RegCloseKey(key);
+                const LSTATUS result = RegDeleteKeyExW(HKEY_CURRENT_USER, full,
+                                                       KEY_WOW64_64KEY, 0);
+                ok = result == ERROR_SUCCESS;
+                last_error = ok ? 0 : static_cast<DWORD>(result);
+            }
+        } else if (operation == L"ntregdelete") {
+            using NtDeleteValueKeyFn = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_delete_value = ntdll != nullptr
+                ? reinterpret_cast<NtDeleteValueKeyFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtDeleteValueKey")))
+                : nullptr;
+            HKEY key = nullptr;
+            const wchar_t* subkey = L"Software\\DreamAVApiHookProbeNtDeleteValue";
+            if (nt_delete_value == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_ALL_ACCESS,
+                                       nullptr, &key, nullptr) != ERROR_SUCCESS) {
+                last_error = GetLastError();
+            } else {
+                const wchar_t data[] = L"1";
+                RegSetValueExW(key, L"ProbeValue", 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(data), sizeof(data));
+                const wchar_t name_chars[] = L"ProbeValue";
+                UNICODE_STRING name{};
+                name.Buffer = const_cast<PWSTR>(name_chars);
+                name.Length = static_cast<USHORT>(wcslen(name_chars) * sizeof(wchar_t));
+                name.MaximumLength = static_cast<USHORT>(name.Length + sizeof(wchar_t));
+                const NTSTATUS status = nt_delete_value(reinterpret_cast<HANDLE>(key), &name);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+                RegCloseKey(key);
+            }
+        } else if (operation == L"ntregdeletekey") {
+            using NtDeleteKeyFn = NTSTATUS(NTAPI*)(HANDLE);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_delete_key = ntdll != nullptr
+                ? reinterpret_cast<NtDeleteKeyFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtDeleteKey")))
+                : nullptr;
+            HKEY key = nullptr;
+            const wchar_t* full = L"Software\\DreamAVApiHookProbeNtDelete\\Child";
+            if (nt_delete_key == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else if (RegCreateKeyExW(HKEY_CURRENT_USER, full, 0, nullptr, 0, KEY_ALL_ACCESS,
+                                       nullptr, &key, nullptr) != ERROR_SUCCESS) {
+                last_error = GetLastError();
+            } else {
+                RegCloseKey(key);
+                key = nullptr;
+                const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, full, 0, DELETE, &key);
+                if (opened != ERROR_SUCCESS) {
+                    last_error = static_cast<DWORD>(opened);
+                } else {
+                    const NTSTATUS status = nt_delete_key(reinterpret_cast<HANDLE>(key));
+                    ok = status >= 0;
+                    last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                        ? ERROR_ACCESS_DENIED
+                        : (ok ? 0 : static_cast<DWORD>(status));
+                    RegCloseKey(key);
+                }
+            }
+        } else if (operation == L"driverload") {
+            using NtLoadDriverFn = NTSTATUS(NTAPI*)(PUNICODE_STRING);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_load_driver = ntdll != nullptr
+                ? reinterpret_cast<NtLoadDriverFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtLoadDriver")))
+                : nullptr;
+            if (nt_load_driver == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                const wchar_t raw_name[] =
+                    L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\"
+                    L"DreamAVApiHookProbeDriver";
+                UNICODE_STRING service_name{};
+                service_name.Buffer = const_cast<PWSTR>(raw_name);
+                service_name.Length =
+                    static_cast<USHORT>(wcslen(raw_name) * sizeof(wchar_t));
+                service_name.MaximumLength =
+                    static_cast<USHORT>(service_name.Length + sizeof(wchar_t));
+                const NTSTATUS status = nt_load_driver(&service_name);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+            }
         } else {
             void* remote = VirtualAllocEx(child.hProcess, nullptr, 0x1000,
                                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -371,6 +500,13 @@ int wmain(int argc, wchar_t** argv) {
         status_fn(&status);
     }
     const int stop_code = start_code == 0 && stop_fn != nullptr ? stop_fn() : 0;
+    if (start_code == 0 && stop_fn != nullptr) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbe");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeDelete");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeDeleteValue");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeNtDelete");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeNtDeleteValue");
+    }
     const bool blocked = start_code == 0 && !ok && last_error == ERROR_ACCESS_DENIED;
     std::printf("{\"start\":%d,\"stop\":%d,\"hooks\":%u,\"failed\":%u,\"connected\":%u,"
                 "\"calls\":%llu,\"blocks\":%llu,\"operation\":\"%s\",\"ok\":%d,"

@@ -84,7 +84,7 @@
 | C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定/出口速度守卫/入站扫描守卫/出站端口扫描守卫、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain`，速度 monitor 链 `scenario.egress_velocity_chain`，入站扫描链 `scenario.inbound_sweep_chain`，出站扫描链 `scenario.outbound_scan_chain` |
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
-| API 调用级主动防御（用户态） | `DreamAVApiHook.dll`（v1.4.0）内联 Hook 最多 52 个原生 API：33 个 Win32 API + 19 个 ntdll `Nt*`（内存/线程/进程/令牌/令牌特权审计/注册表/服务/节映射/命名管道访问与创建），覆盖 Win32 与直调 ntdll 两条路径；令牌来源链追踪将敏感进程令牌来源带入 `CreateProcessWithTokenW` 等事件，命名管道事件携带规范化 `pipe_name` 并支持本地同步阻断 | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 15 类 API 滥用；两阶段批量冻结安装/卸载 + 加载器离线重连节流 |
+| API 调用级主动防御（用户态） | `DreamAVApiHook.dll`（v1.5.0）内联 Hook 最多 63 个原生 API：40 个 Win32 API + 23 个 ntdll `Nt*`（内存/线程/进程/令牌/令牌特权审计/注册表写与删除/服务/节映射/命名管道访问与创建/进程终止/驱动加载），覆盖 Win32 与直调 ntdll 两条路径；令牌来源链追踪将敏感进程令牌来源带入 `CreateProcessWithTokenW` 等事件，命名管道事件携带规范化 `pipe_name`，驱动加载事件携带 `driver_service`/`driver_path` 并支持本地同步阻断 | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 17 类 API 滥用；两阶段批量冻结安装/卸载 + 加载器离线重连节流 |
 | API 拦截（内核态） | `DreamAVApiGuard.sys`（v1.3.0，多租户：owner 0 主程序直连、owner 1 合作加载器；驱动本身无内置规则）：`ObRegisterCallbacks`（进程/线程句柄创建与复制访问剥离）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）、`PsSetCreateProcessNotifyRoutineEx`（进程创建） | 两租户各自规则/模式/锚点/64 条事件环，共享 256 条总池且互不驱逐；主程序上传 224 条原创内置系统规则（45 block + 179 monitor）并接入 `ApiBehaviorGuard` 与 Guard 审计；合作方经 `drivers.invoke(api_guard, ...)` 上传的规则占用共享 256 条池的剩余 32 槽；内核按 owner/type 索引规则降低匹配开销；`monitor` 仅记录，`block` 按规则剥离危险句柄权限/拒绝注册表写/拒绝进程创建；不修改 SSDT/KiServiceTable/ntoskrnl，不使用未公开内核技巧 |
 
 **降噪与误报控制**：
@@ -107,7 +107,7 @@
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
 - **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=8` 开放全部驱动（含 DreamAVArp、DreamAVApiGuard 与 BootGuard）运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
-- **原生 API Hook DLL（用户态补充层）**：`native/api_hook/DreamAVApiHook.dll`（v1.4.0，最多 52 个 Win32 + ntdll `Nt*` 钩子，含令牌来源链追踪、令牌特权修改审计与命名管道访问/创建审计）不直接打开驱动设备，只通过加载器命名管道调用 `api_guard.evaluate`；由合作方自有 `api_call` 规则驱动同步阻断（可直接用 `NtWriteVirtualMemory/NtSetValueKey/AdjustTokenPrivileges/NtSetInformationToken/CreateFileW/CreateNamedPipeW/NtCreateFile` 等原生 API 名匹配，或用 `pipes` 匹配规范化管道名），不自带规则、不替代内核/微过滤/WFP 驱动。实现与接入细节见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节和 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 12 节。
+- **原生 API Hook DLL（用户态补充层）**：`native/api_hook/DreamAVApiHook.dll`（v1.5.0，最多 63 个 Win32 + ntdll `Nt*` 钩子，含令牌来源链追踪、令牌特权修改审计、命名管道访问/创建审计与破坏性操作审计）不直接打开驱动设备，只通过加载器命名管道调用 `api_guard.evaluate`；由合作方自有 `api_call` 规则驱动同步阻断（可直接用 `NtWriteVirtualMemory/NtSetValueKey/AdjustTokenPrivileges/NtSetInformationToken/CreateFileW/CreateNamedPipeW/NtCreateFile/TerminateProcess/NtTerminateProcess/RegDeleteValueW/NtDeleteValueKey/NtLoadDriver` 等原生 API 名匹配，或用 `pipes`/`drivers` 匹配规范化管道名与驱动路径），不自带规则、不替代内核/微过滤/WFP 驱动。实现与接入细节见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节和 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 12 节。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
 ## 6. 兼容性与验证边界
