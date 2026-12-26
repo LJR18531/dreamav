@@ -4,7 +4,7 @@
 
 > 原创边界：360/火绒等商业产品仅做只读静态观察与架构层面借鉴（R0 多驱动分工、R3 编排、声明式策略、设备 ACL、回调 rundown 安全卸载）；**不复制任何第三方代码、二进制、私有规则或字符串，不新增旁路/免检设备**。每项能力均在 DreamAV 自研驱动与自研 ABI 中重新设计并保持可验证的 fail-closed 语义。
 
-> **2026-12-26 现行更新（DreamAVApiGuard 1.2.0 多租户 + 主程序直连）**：`DreamAVApiGuard.sys` 已升级为 1.2.0 多租户（owner 0 = DreamAV 主程序系统租户，owner 1 = 合作加载器租户），ABI 1 wire layout 兼容；每租户独立规则子集/模式/锚点/64 条事件环，共享 32 条规则总池，池满返回冲突且不驱逐。DreamAV 主程序通过 `dreamav/guard/kernel_api_guard.py` 直连 owner 0 并自动上传 13 条内置系统规则（`ApiDefenseManager`/`Guard` 已接线，内核事件进入 API 行为链并写 `kernel_api_guard_event` 审计日志）；合作加载器固定使用 owner 1，旧单租户驱动或池满返回 `ERR_CONFLICT`。详见新增文档 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文第 12 节为 1.1.0 历史实现与验证记录，1.2.0 变更以新文档与本页顶部说明为准。
+> **2026-12-26 现行更新（DreamAVApiGuard 1.2.0 多租户 + 主程序直连）**：`DreamAVApiGuard.sys` 已升级为 1.2.0 多租户（owner 0 = DreamAV 主程序系统租户，owner 1 = 合作加载器租户），ABI 1 wire layout 兼容；每租户独立规则子集/模式/锚点/64 条事件环，共享 32 条规则总池，池满返回冲突且不驱逐。DreamAV 主程序通过 `dreamav/guard/kernel_api_guard.py` 直连 owner 0 并自动上传 20 条内置系统规则（`ApiDefenseManager`/`Guard` 已接线，内核事件进入 API 行为链并写 `kernel_api_guard_event` 审计日志）；合作加载器固定使用 owner 1，旧单租户驱动或池满返回 `ERR_CONFLICT`。详见新增文档 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文第 12 节为 1.1.0 历史实现与验证记录，1.2.0 变更以新文档与本页顶部说明为准。
 
 ## 1. 分层架构
 
@@ -85,7 +85,7 @@
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
 | API 调用级主动防御（用户态） | `DreamAVApiHook.dll`（v1.1.0）内联 Hook 最多 39 个原生 API：23 个 Win32 API + 16 个 ntdll `Nt*`（内存/线程/进程/令牌/注册表/服务/节映射），覆盖 Win32 与直调 ntdll 两条路径 | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 10 类 API 滥用；两阶段批量冻结安装/卸载 + 加载器离线重连节流 |
-| API 拦截（内核态） | `DreamAVApiGuard.sys`（v1.2.0，多租户：owner 0 主程序直连、owner 1 合作加载器；驱动本身无内置规则）：`ObRegisterCallbacks`（进程/线程句柄创建与复制访问剥离）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）、`PsSetCreateProcessNotifyRoutineEx`（进程创建） | 两租户各自规则/模式/锚点/64 条事件环，共享 32 条总池且互不驱逐；主程序上传 13 条内置系统规则并接入 `ApiBehaviorGuard` 与 Guard 审计；合作方经 `drivers.invoke(api_guard, ...)` 上传最多 32 条规则（占用池剩余容量）；`monitor` 仅记录，`block` 按规则剥离危险句柄权限/拒绝注册表写/拒绝进程创建；不修改 SSDT/KiServiceTable/ntoskrnl，不使用未公开内核技巧 |
+| API 拦截（内核态） | `DreamAVApiGuard.sys`（v1.2.0，多租户：owner 0 主程序直连、owner 1 合作加载器；驱动本身无内置规则）：`ObRegisterCallbacks`（进程/线程句柄创建与复制访问剥离）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）、`PsSetCreateProcessNotifyRoutineEx`（进程创建） | 两租户各自规则/模式/锚点/64 条事件环，共享 32 条总池且互不驱逐；主程序上传 20 条内置系统规则并接入 `ApiBehaviorGuard` 与 Guard 审计；合作方经 `drivers.invoke(api_guard, ...)` 上传的规则占用共享 32 条池的剩余 12 槽；`monitor` 仅记录，`block` 按规则剥离危险句柄权限/拒绝注册表写/拒绝进程创建；不修改 SSDT/KiServiceTable/ntoskrnl，不使用未公开内核技巧 |
 
 **降噪与误报控制**：
 - WFP 事件在 Guard 中按五元组/规则/方向做 15 秒窗口聚合，附带 `occurrences`，不重复刷审计；
@@ -190,6 +190,6 @@
 ### 12.1 1.2.0 多租户升级摘要（2026-12-26，当前版本）
 
 - **多租户隔离**：`Protocol.h` 新增 `DREAMAV_APIG_OWNER_INPUT`，`Version.MaxOwners=2`、`EventsPerOwner=64`，`Rules.OwnerId`、`Status.BlockOwnerMask`，事件 flags 高 8 位编码 owner；`SET_RULES/GET_RULES/CLEAR_RULES/SET_MODE/SET_ANCHOR/GET_EVENTS/CLEAR_EVENTS/GET_STATUS` 均支持按 owner 作用域，具体语义见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。
-- **主程序直连**：新增 `dreamav/guard/kernel_api_guard.py`；`ApiDefenseManager` 新增 `kernel_guard_enabled/mode/anchor/builtin_rules/poll_interval` 策略、`start_kernel_guard/stop_kernel_guard/refresh_kernel_rules/ingest_kernel_event`；`Guard` 启停自动接线并在状态中输出 `api_defense`。主程序内置 13 条系统规则（6 条 block + 7 条 monitor），驱动事件映射为 `NtOpenProcess/NtSetValueKey/NtCreateUserProcess` 进入现有行为链，同时写 `event="kernel_api_guard_event"` 审计事件。
+- **主程序直连**：新增 `dreamav/guard/kernel_api_guard.py`；`ApiDefenseManager` 新增 `kernel_guard_enabled/mode/anchor/builtin_rules/poll_interval` 策略、`start_kernel_guard/stop_kernel_guard/refresh_kernel_rules/ingest_kernel_event`；`Guard` 启停自动接线并在状态中输出 `api_defense`。主程序内置 20 条系统规则（9 条 block + 11 条 monitor；覆盖 LSASS 句柄、IFEO、UAC ms-settings/mscfile、卷影/备份/恢复环境/计划任务滥用及 LSA/Defender/Run/Services/CLSID/Winlogon 等观测面），共享 32 规则池对合作租户保留剩余 12 槽。驱动事件映射为 `NtOpenProcess/NtSetValueKey/NtCreateUserProcess` 进入现有行为链（内核注册表事件无 value_data 时由 `uac_bypass`/`persistence_abuse`/`com_hijack` 的专用分支判定），同时写 `event="kernel_api_guard_event"` 审计事件。
 - **冲突保护**：旧单租户驱动（`max_owners<2`）拒绝使用；系统租户锚点被其他 PID 占用时仅报告冲突不修改；共享 32 条池满（WinError 1450）回滚仅本租户并返回 `ERR_CONFLICT/rule_capacity_exhausted`；停止时只恢复本租户（monitor/清规则/清事件/锚点 0）。
 - **构建与实机验证**：驱动 Release 签名包 `.sys` SHA256 `7C9F1B7D05669B3B373A41F645CD52FB0B42CA44572EB2D8EDBE3BDF8002037B`，`.sys`/`.cat` 均 `Valid`；本机 Windows 11 10.0.26200 管理员 + testsigning 安装启动成功（1.2.0、`callback_mask=0xF`）。`tests/test_kernel_api_guard_live.py` 9 passed（含新增多租户隔离与共享池满用例）；主程序 owner 0 真实写注册表被阻断并产出审计事件、合作租户 owner 1 规则保留且不串事件。`tests/test_kernel_api_guard.py` 14 passed、`tests/test_guard_kernel_api.py` 9 passed。

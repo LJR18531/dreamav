@@ -47,28 +47,64 @@ _BUILTIN_SYSTEM_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "registry", "action": "block", "caller": "*",
-        "target": r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
+        # 同时覆盖 x64 与 WOW6432Node 的 IFEO Debugger 劫持。
+        "target": r"HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
         "value": "Debugger", "operations": ["set_value"],
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        # 不带尾随 \*，同时覆盖 Lsa 键自身与子键（Secrets 等）。
+        "target": r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa*",
+        "value": "", "operations": "all",
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        "target": r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender*",
+        "value": "", "operations": "all",
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        # Run* 覆盖 Run/RunOnce/RunServices 等启动项键。
+        "target": r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run*",
+        "value": "", "operations": ["set_value", "delete_value"],
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        "target": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run*",
+        "value": "", "operations": ["set_value", "delete_value"],
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        "target": r"HKLM\SYSTEM\CurrentControlSet\Services\*",
+        "value": "ImagePath", "operations": "all",
     },
     {
         "type": "registry", "action": "block", "caller": "*",
-        "target": r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
-        "value": "Debugger", "operations": ["set_value"],
+        "target": r"HKCU\Software\Classes\ms-settings\Shell\Open\command",
+        "value": "", "operations": "all",
     },
     {
-        "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa\*",
+        "type": "registry", "action": "block", "caller": "*",
+        "target": r"HKCU\Software\Classes\mscfile\Shell\Open\command",
         "value": "", "operations": "all",
     },
     {
         "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\*",
+        "target": r"HKCU\Software\Classes\CLSID\*\*Server32",
         "value": "", "operations": "all",
     },
     {
         "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\*",
-        "value": "", "operations": ["set_value", "delete_value"],
+        "target": r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        "value": "", "operations": "all",
+    },
+    {
+        "type": "process_create", "action": "block", "caller": "*",
+        "target": "schtasks.exe", "value": "* -enc*",
+    },
+    {
+        "type": "process_create", "action": "block", "caller": "*",
+        "target": "schtasks.exe", "value": r"*\users\public\*",
     },
     {
         "type": "process_create", "action": "block", "caller": "*",

@@ -417,6 +417,7 @@ def _persistence_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
     api = context["api"]
     obj = context["object"]
     operation = str(api.get("operation") or "")
+    kernel_event = str(context.get("source") or "") == "dreamav-api-guard-kernel"
     if operation == "registry_set":
         path = _normalize_path_text(obj.get("registry_path"))
         value = str(obj.get("value_name") or "").strip().strip("\"").lower()
@@ -425,12 +426,18 @@ def _persistence_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
         if not path:
             return None
         if path.endswith("\\winlogon") and value in ("shell", "userinit", "taskman", "vmapplet"):
+            if kernel_event:
+                return ("high", "登录进程配置变更（内核 API 拦截）",
+                        f"内核 API 拦截到 Winlogon\\{value} 写入")
             if suspicious or (value == "shell" and data.strip().lower() not in ("explorer.exe", "")) \
                     or (value == "userinit" and "userinit.exe" not in data.lower()) \
                     or (value == "taskman" and data.strip()):
                 return ("critical", "登录进程劫持持久化",
                         f"写入 Winlogon\\{value} 启动项且内容异常：{data or '(空)'}")
         if "\\image file execution options\\" in path and value == "debugger":
+            if kernel_event:
+                return ("critical", "IFEO 调试器劫持持久化",
+                        "内核 API 拦截到 IFEO Debugger 写入")
             if suspicious or any(marker in data.lower() for marker in (
                     "cmd.exe", "powershell", "wscript", "cscript", "mshta",
                     "rundll32", "regsvr32", "msiexec", "explorer.exe")):
@@ -446,6 +453,9 @@ def _persistence_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
                         f"写入 UserInitMprLogonScript：{data}")
         if re.search(r"\\currentversion\\(?:policies\\explorer\\)?run"
                      r"(?:once|services|servicesonce)?(?:\\|$)", path):
+            if kernel_event:
+                return ("high", "运行键自启动持久化",
+                        f"内核 API 拦截到自启动运行键写入 {obj.get('registry_path')}\\{obj.get('value_name')}")
             if suspicious:
                 return ("high", "运行键自启动持久化",
                         f"写入自启动运行键 {obj.get('registry_path')}\\{obj.get('value_name')}：{data}")
@@ -453,6 +463,9 @@ def _persistence_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
             return ("high", "Win.ini 兼容自启动持久化",
                     f"写入 {value} 启动项：{data}")
         if "\\currentcontrolset\\services\\" in path and value in ("servicedll", "imagepath"):
+            if kernel_event:
+                return ("high", "服务配置持久化",
+                        f"内核 API 拦截到服务 {path} 的 {obj.get('value_name')} 写入")
             if suspicious:
                 return ("high", "服务配置持久化",
                         f"写入服务 {path} 的 {obj.get('value_name')}：{data}")
@@ -558,17 +571,23 @@ def _uac_bypass_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
     value = str(obj.get("value_name") or "").strip().strip("\"").lower()
     data = str(obj.get("value_data") or "").strip()
     lower_data = data.lower()
-    if not data and value != "delegateexecute":
+    kernel_event = str(context.get("source") or "") == "dreamav-api-guard-kernel"
+    if not kernel_event and not data and value != "delegateexecute":
         return None
     if any(path.endswith(suffix) for suffix in _UAC_COMMAND_SUFFIXES):
         suspicious = _payload_is_suspicious(data) or any(
             marker in lower_data for marker in _UAC_SUSPICIOUS_MARKERS)
-        severity = "critical" if suspicious or value == "delegateexecute" else "high"
+        if kernel_event and not data:
+            severity = "critical" if ("ms-settings" in path or "mscfile" in path) else "high"
+            shown = "(内核事件未携带值数据)"
+        else:
+            severity = "critical" if suspicious or value == "delegateexecute" else "high"
+            shown = data or "(空)"
         return (
             severity,
             "UAC 绕过注册表劫持",
             f"写入自动提权命令键 {obj.get('registry_path')}"
-            f"\\{obj.get('value_name') or '(默认)'}={data or '(空)'}",
+            f"\\{obj.get('value_name') or '(默认)'}={shown}",
         )
     if path.endswith(_UAC_RUNAS_SUFFIX) and value in ("", "(default)"):
         baseline = lower_data.replace(" ", "")
@@ -647,9 +666,16 @@ def _com_hijack_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
             path.endswith("\\inprocserver32") or path.endswith("\\localserver32")):
         return None
     value = str(obj.get("value_name") or "").strip().strip("\"").lower()
-    if value not in ("", "(default)"):
-        return None
     data = str(obj.get("value_data") or "").strip()
+    kernel_event = str(context.get("source") or "") == "dreamav-api-guard-kernel"
+    if not kernel_event and value not in ("", "(default)"):
+        return None
+    if kernel_event and not data:
+        return (
+            "high",
+            "COM 服务器劫持",
+            f"内核 API 拦截到 COM 注册项 {obj.get('registry_path')} 写入",
+        )
     if not data or not _payload_is_suspicious(data):
         return None
     lower_data = _normalize_path_text(data)

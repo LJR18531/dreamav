@@ -1102,7 +1102,7 @@ client.bye()
 
 ## 11. 内核态 API 拦截驱动网关（`drivers.invoke(driver="api_guard")`，2026-12-26，驱动 1.2.0 多租户）
 
-> **1.2.0 多租户（当前）**：合作加载器只使用合作租户 owner 1，DreamAV 主程序直接使用系统租户 owner 0（主程序内置 13 条系统规则由主程序进程上传，加载器仍零内置规则）。每租户独立规则/模式/锚点/64 条事件环，共享 32 条规则总池；旧单租户驱动返回 `ERR_CONFLICT(driver_version_conflict)`，池满返回 `ERR_CONFLICT(rule_capacity_exhausted)` 不驱逐；`events` limit 1..64 并返回 `owner_id/owner`。详见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。下文 1.1.0 的历史参数/数量（如 limit 1..128、单数 128 环）按此更新理解。
+> **1.2.0 多租户（当前）**：合作加载器只使用合作租户 owner 1，DreamAV 主程序直接使用系统租户 owner 0（主程序内置 20 条系统规则由主程序进程上传，加载器仍零内置规则）。每租户独立规则/模式/锚点/64 条事件环，共享 32 条规则总池（主程序常驻 20 条后，合作方可上传的剩余容量以 `api_guard` 状态为准）；旧单租户驱动返回 `ERR_CONFLICT(driver_version_conflict)`，池满返回 `ERR_CONFLICT(rule_capacity_exhausted)` 不驱逐；`events` limit 1..64 并返回 `owner_id/owner`。详见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。下文 1.1.0 的历史参数/数量（如 limit 1..128、单数 128 环）按此更新理解。
 
 - 与第 10 节**用户态** `api_guard.status/set_policy/evaluate` 不同，本节是通过 `drivers.invoke` 调用内核驱动 `DreamAVApiGuard.sys`（设备 `\\.\DreamAVApiGuard`，ABI 1 / 1.1.0）：使用公开 `ObRegisterCallbacks`（进程/线程句柄创建与复制）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）和 `PsSetCreateProcessNotifyRoutineEx`（进程创建）回调；不改 SSDT/KiServiceTable/ntoskrnl，无内置规则。
 - 动作与权限：`status/version/get_rules/rules`（`driver.read`；1.1.0 起 `get_rules/rules` 的驱动 IOCTL 要求管理员读写权限，只读 Users 句柄返回 `ERROR_ACCESS_DENIED`）、`set_mode/set_rules/clear_rules/set_anchor`（`driver.write`，`clear_rules` 需 `confirm=true`）、`events`（`events.read`）、`clear_events`（`driver.write`，`confirm=true`）。`drivers.status.api_guard` 反映驱动是否可打开；驱动未加载时调用返回 `ERR_BACKEND_UNAVAILABLE`；锚点不匹配/权限不足返回 `ERR_FORBIDDEN`（`details.reason="anchor_or_access_denied"`）。

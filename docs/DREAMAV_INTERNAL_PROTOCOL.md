@@ -811,7 +811,7 @@ DreamAV 提供 x64 原生 DLL `DreamAVApiHook.dll`（源码 `native/api_hook/`�
 
 ## 13. 内核态 API 拦截驱动网关：`drivers.invoke(driver="api_guard")`（2026-12-26，驱动 1.2.0 多租户；1.1.0 历史说明见本节末尾）
 
-> **1.2.0 多租户要点**：合作加载器固定使用合作租户 owner 1，DreamAV 主程序直接使用系统租户 owner 0；每租户独立规则子集/模式/锚点/64 条事件环，共享 32 条规则总池且池满不驱逐。`version` 新增 `max_owners=2/events_per_owner=64`，网关新增 `tenant_ready` 与 `tenant/owner_id` 标记；旧单租户驱动返回 `ERR_CONFLICT(driver_version_conflict)`，池满返回 `ERR_CONFLICT(rule_capacity_exhausted)`；`events` limit 上限 64 且返回 `owner_id/owner`。完整 ABI/语义/主程序内置 13 条规则与实机结果见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文 1.1.0 的"最多 32 条合作方规则/128 条事件/零内置规则"描述按多租户语义理解（驱动仍不内置规则，系统租户规则由主程序上传；每租户 64 条事件，总池 128）。
+> **1.2.0 多租户要点**：合作加载器固定使用合作租户 owner 1，DreamAV 主程序直接使用系统租户 owner 0；每租户独立规则子集/模式/锚点/64 条事件环，共享 32 条规则总池且池满不驱逐。`version` 新增 `max_owners=2/events_per_owner=64`，网关新增 `tenant_ready` 与 `tenant/owner_id` 标记；旧单租户驱动返回 `ERR_CONFLICT(driver_version_conflict)`，池满返回 `ERR_CONFLICT(rule_capacity_exhausted)`；`events` limit 上限 64 且返回 `owner_id/owner`。完整 ABI/语义/主程序内置 20 条规则与实机结果见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文 1.1.0 的"最多 32 条合作方规则/128 条事件/零内置规则"描述按多租户语义理解（驱动仍不内置规则，系统租户规则由主程序上传；每租户 64 条事件，总池 128）。
 
 - **与第 11/12 节的区别**：第 11 节 `api_guard.status/set_policy/evaluate` 是**用户态** API 行为规则评估网关（供 `DreamAVApiHook.dll` 或 ETW-TI 上报调用）；本节 `drivers.invoke(driver="api_guard", ...)` 调用**内核驱动** `DreamAVApiGuard.sys`（设备 `\\.\DreamAVApiGuard`，ABI 1，版本 1.1.0）。二者名称同属 `api_guard` 命名空间，但动作集、权限和底层完全不同，互不替代。驱动零内置规则，只保存合作方上传的内核拦截规则；规则匹配由驱动在回调内完成。
 - **动作表**（`drivers.catalog.drivers.api_guard` 实时返回）：

@@ -13,7 +13,7 @@ DreamAV 主程序自己直接打开 `\\.\DreamAVApiGuard`，合作方则通过 D
 | system（系统租户） | `0` | DreamAV 主程序 | `KernelApiGuardService` 直接打开设备，上传主程序内置系统规则并使用独立模式/锚点/事件环 |
 | partner（合作租户） | `1` | DreamAV 合作加载器 | 加载器独占该租户；合作方经内部通信协议 `drivers.invoke(driver="api_guard", ...)` 间接调用，零内置规则 |
 
-驱动仍然**不内置任何规则**：主程序的 13 条系统规则由主程序在启动时上传到 owner 0；合作方规则由合作方通过加载器上传到 owner 1。
+驱动仍然**不内置任何规则**：主程序的 20 条系统规则由主程序在启动时上传到 owner 0；合作方规则由合作方通过加载器上传到 owner 1（共享 32 条池扣除系统规则后剩余 12 槽）。
 
 ## 2. ABI 与 wire layout（ABI 1 不变大小，字段语义扩展）
 
@@ -51,27 +51,38 @@ DreamAV 主程序自己直接打开 `\\.\DreamAVApiGuard`，合作方则通过 D
   - `kernel_guard_enabled`（默认 `true`）
   - `kernel_guard_mode`（`auto|monitor|block`，默认 `auto`：行为链 `mode=protect` -> 驱动 `block`，`mode=monitor` -> 驱动 `monitor`）
   - `kernel_guard_anchor`（默认 `true`，锚定到主程序自身 PID）
-  - `kernel_guard_builtin_rules`（默认 `true`，上传 13 条内置系统规则）
+  - `kernel_guard_builtin_rules`（默认 `true`，上传 20 条内置系统规则）
   - `kernel_guard_poll_interval`（默认 `0.2` 秒，范围 0.05–5.0）
 - `dreamav/guard/core.py`：`Guard` 启动时调用 `_start_api_defense()`（位于 `_start_wfp_telemetry()` 之后），关闭时 `_shutdown()` 最先调用 `_stop_api_defense()`；`status()["api_defense"]` 暴露管理器状态（`guard`、`kernel_guard`、`kernel_policy`、`stats`）。`Guard` 不额外启动 `ThreatIntelWatcher`；ETW-TI 命中在 `_on_threat_intel` 中喂给同一个 `ApiDefenseManager` 行为链。
 - 主程序主动调用接口：`KernelApiGuardService` 支持 `start(mode, anchor, use_builtin_rules, rules, poll_interval, on_events, start_thread)`、`stop()`、`poll_once()`、`apply_mode()`、`refresh_rules(rules|use_builtin)`、`set_use_builtin()`、`status()`；`ApiDefenseManager` 支持 `start_kernel_guard()`、`stop_kernel_guard()`、`kernel_guard_status()`、`set_kernel_guard_mode()`、`refresh_kernel_rules(rules|use_builtin)`、`ingest_kernel_event()`。
 
-### 3.2 主程序内置系统规则（13 条，仅 owner 0）
+### 3.2 主程序内置系统规则（20 条：9 条 block + 11 条 monitor，仅 owner 0）
 
 | 类型 | 动作（规则级） | 目标 | 说明 |
 | --- | --- | --- | --- |
 | process_access | block | `lsass.exe`（`create/duplicate`，access 0x7A：`TERMINATE|VM_READ|VM_WRITE|VM_OPERATION|CREATE_THREAD`） | 阻止窃取凭据/终止 LSASS 的高危句柄 |
 | process_access | monitor | `winlogon.exe`、`services.exe` | 只观测：避免误伤无障碍/系统维护工具 |
-| registry | block | `HKLM\...\Image File Execution Options\*\Debugger`（64 位与 WOW64） | 阻止 IFEO 劫持/调试器替换 |
-| registry | monitor | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\*` | 观测 LSA 篡改，压误报 |
-| registry | monitor | `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\*` | 观测篡改 Defender 策略 |
-| registry | monitor | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\*` | 观测 Run 键修改 |
+| registry | block | `HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*`，value `Debugger`，`set_value`（覆盖 x64 与 WOW6432Node） | 阻止 IFEO 劫持/调试器替换 |
+| registry | block | `HKCU\Software\Classes\ms-settings\Shell\Open\command`（默认值，任意操作） | 阻止 ms-settings UAC 绕过（fodhelper） |
+| registry | block | `HKCU\Software\Classes\mscfile\Shell\Open\command`（默认值，任意操作） | 阻止 mscfile UAC 绕过（eventvwr） |
+| registry | monitor | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa*` | 观测 LSA 篡改（含键自身），压误报 |
+| registry | monitor | `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender*` | 观测篡改 Defender 策略（含键自身） |
+| registry | monitor | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run*`，`set/delete` | 观测 Run 键修改（含键自身及子键） |
+| registry | monitor | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run*`，`set/delete` | 观测当前用户 Run 键修改 |
+| registry | monitor | `HKLM\SYSTEM\CurrentControlSet\Services\*`，value `ImagePath`，任意操作 | 观测服务二进制路径篡改 |
+| registry | monitor | `HKCU\Software\Classes\CLSID\*\*Server32`（InprocServer32/LocalServer32） | 观测 COM 服务器劫持注册 |
+| registry | monitor | `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`，任意操作 | 观测 Winlogon 配置篡改 |
 | process_create | block | `vssadmin.exe`，命令行 `*delete*shadows*` | 阻止删除卷影副本勒索/破坏行为 |
 | process_create | block | `wbadmin.exe`，命令行 `*delete*catalog*` | 阻止删除备份目录 |
 | process_create | block | `bcdedit.exe`，命令行 `*recoveryenabled*no*` | 阻止关闭恢复环境 |
-| process_create | monitor | `powershell.exe` / `pwsh.exe`，命令行 `* -enc*`（2 条） | 仅观测编码命令，低误报 |
+| process_create | block | `schtasks.exe`，命令行 `* -enc*` | 阻止借计划任务执行编码/混淆载荷 |
+| process_create | block | `schtasks.exe`，命令行 `*\users\public\*` | 阻止计划任务指向公共目录载荷 |
+| process_create | monitor | `powershell.exe`，命令行 `* -enc*` | 仅观测编码命令，低误报 |
+| process_create | monitor | `pwsh.exe`，命令行 `* -enc*` | 仅观测编码命令，低误报 |
 
-内置规则在 `monitor` 模式只产生 `would_block`/观测事件；主程序行为链切到 `protect` 且 `kernel_guard_mode=auto`（或显式 `block`）时，驱动规则级 `block` 才在 API 生效前真正拒绝。主程序调用 `refresh_kernel_rules(custom)` 时只替换 owner 0 规则并自动关闭 `builtin_rules` 标记；之后仅改变模式不会把自定义规则重置回内置规则，显式 `configure({"kernel_guard_builtin_rules": true})` 或 `refresh_kernel_rules(use_builtin=True)` 才会恢复 13 条内置规则。
+> 规则总量上限 32：主程序 20 条系统规则占 owner 0，合作租户 owner 1 可用剩余 12 槽；池满返回 `ERR_CONFLICT(rule_capacity_exhausted)`，任何一方都不会驱逐另一方规则。
+
+内置规则在 `monitor` 模式只产生 `would_block`/观测事件；主程序行为链切到 `protect` 且 `kernel_guard_mode=auto`（或显式 `block`）时，驱动规则级 `block` 才在 API 生效前真正拒绝。主程序调用 `refresh_kernel_rules(custom)` 时只替换 owner 0 规则并自动关闭 `builtin_rules` 标记；之后仅改变模式不会把自定义规则重置回内置规则，显式 `configure({"kernel_guard_builtin_rules": true})` 或 `refresh_kernel_rules(use_builtin=True)` 才会恢复 20 条内置规则。内核事件除写 `kernel_api_guard_event` 审计外，还会进入 API 行为链；内核注册表事件不携带 `value_data` 时，`uac_bypass`/`persistence_abuse`/`com_hijack` 均识别 `source="dreamav-api-guard-kernel"` 并给出高置信告警（Rust 与 Python 后端一致）。
 
 ### 3.3 启动、冲突检测与退出顺序
 
@@ -127,7 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\driver\install-api-guard.p
 - 驱动 Release 签名构建成功：包目录 `bin/x64/Release/DreamAVApiGuardPackage/`，`.sys` 与 `.cat` 签名 `Valid`，`.sys` SHA256 `7C9F1B7D05669B3B373A41F645CD52FB0B42CA44572EB2D8EDBE3BDF8002037B`。
 - 本机（Windows 11 10.0.26200 x64，管理员 + testsigning）安装并启动成功：`version=1.2.0`、`max_owners=2`、`events_per_owner=64`、`callback_mask=0xF`。
 - 实机测试 `tests/test_kernel_api_guard_live.py`（`DREAMAV_LIVE_API_GUARD=1`，管理员）**9 passed**：新增 `test_live_multi_tenant_isolation_and_shared_capacity` 验证两租户规则/模式/锚点独立、替换/清空只影响自己、全局聚合计数、事件 owner 标记不串环、32 条共享池满返回错误且不驱逐。
-- 主程序系统租户实机集成验证通过：`KernelApiGuardService`/`ApiDefenseManager` 启动后 owner 0 锚定当前进程、13 条内置规则生效；真实写入被 `block` 拒绝（`WinError 5`），产生 `kernel_api_guard_blocked` 审计事件；同时 owner 1 的合作规则保持不变、互不串事件；停止后 owner 0 恢复 monitor/0 规则/锚点 0，owner 1 仍保留原规则。
+- 主程序系统租户实机集成验证通过：`KernelApiGuardService`/`ApiDefenseManager` 启动后 owner 0 锚定当前进程、20 条内置规则生效；真实写入被 `block` 拒绝（`WinError 5`），产生 `kernel_api_guard_blocked` 审计事件；同时 owner 1 的合作规则保持不变、互不串事件；停止后 owner 0 恢复 monitor/0 规则/锚点 0，owner 1 仍保留原规则。
 - 单元回归：`tests/test_guard_kernel_api.py`（9 项：内置规则边界、锚点占用拒绝、旧驱动拒绝、打不开设备、共享池满回滚、轮询/模式/规则/停止清理、事件映射与审计校验、auto 模式同步与自定义规则持久化、管理器事件接入）、`tests/test_kernel_api_guard.py`（14 项：ABI/客户端/网关租户归属/旧驱动与池满错误映射/Mock/模板/onboarding）、`tests/test_api_guard.py` 等全部通过。
 - 未在实体 Windows 10 主机重复实机加载；驱动仅使用 Win7+ 公开回调与 `ExAllocatePoolWithTag` 等传统内核 API，Windows 10 x64 设计兼容。
 

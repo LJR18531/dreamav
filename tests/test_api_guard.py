@@ -1102,3 +1102,53 @@ def test_api_guard_uac_scheduled_task_com_hijack_parity():
                     close()
             assert res["findings"] == [], (backend, res)
             assert res["decision"]["action"] == "allow"
+
+
+def test_api_guard_kernel_registry_event_detectors_rust_python_parity():
+    base = {"api": "NtSetValueKey", "pid": 1600, "image": r"C:\Users\Public\x.exe",
+            "source": "dreamav-api-guard-kernel", "synchronous": False,
+            "blocked": False, "value_name": "", "value_data": ""}
+    cases = [
+        (dict(registry_path=r"HKCU\Software\Classes\ms-settings\Shell\Open\command"),
+         "uac_bypass", "critical"),
+        (dict(registry_path=r"HKCU\Software\Classes\mscfile\Shell\Open\command"),
+         "uac_bypass", "critical"),
+        (dict(registry_path=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+              value_name="Shell"), "persistence_abuse", "high"),
+        (dict(registry_path=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe",
+              value_name="Debugger"), "persistence_abuse", "critical"),
+        (dict(registry_path=r"HKCU\Software\Classes\CLSID\{44444444-4444-4444-4444-444444444444}\InprocServer32"),
+         "com_hijack", "high"),
+        (dict(registry_path=r"HKLM\SYSTEM\CurrentControlSet\Services\evil", value_name="ImagePath"),
+         "persistence_abuse", "high"),
+    ]
+    backends = ["python"]
+    if "rust" in _guard_backends():
+        backends.append("rust")
+    for fields, detector, severity in cases:
+        event = dict(base, **fields)
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert [row["detector"] for row in res["findings"]] == [detector], (
+                detector, backend, res)
+            assert res["findings"][0]["severity"] == severity, (detector, backend, res)
+    # Without the kernel source marker and without value_data the same registry
+    # write must not be heuristically flagged (user-mode hook carries data).
+    plain = dict(base, registry_path=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                 value_name="Shell")
+    plain.pop("source")
+    for backend in backends:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(plain, now=100.0)
+        finally:
+            close = getattr(guard, "close", None)
+            if callable(close):
+                close()
+        assert res["findings"] == [], (backend, res)

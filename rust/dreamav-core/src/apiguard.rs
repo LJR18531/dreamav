@@ -1904,6 +1904,7 @@ fn payload_is_suspicious(value: &str) -> bool {
 }
 
 fn persistence_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    let kernel_event = context.source == "dreamav-api-guard-kernel";
     if context.operation == "registry_set" {
         let path = normalize_path_text(&context.registry_path);
         let value = context
@@ -1920,6 +1921,13 @@ fn persistence_finding(context: &Normalized) -> Option<(&'static str, &'static s
         if path.ends_with("\\winlogon")
             && matches!(value.as_str(), "shell" | "userinit" | "taskman" | "vmapplet")
         {
+            if kernel_event {
+                return Some((
+                    "high",
+                    "登录进程配置变更（内核 API 拦截）",
+                    format!("内核 API 拦截到 Winlogon\\{value} 写入"),
+                ));
+            }
             let abnormal = suspicious
                 || (value == "shell" && !lower_data.is_empty() && lower_data != "explorer.exe")
                 || (value == "userinit" && !lower_data.contains("userinit.exe"))
@@ -1934,6 +1942,13 @@ fn persistence_finding(context: &Normalized) -> Option<(&'static str, &'static s
             }
         }
         if path.contains("\\image file execution options\\") && value == "debugger" {
+            if kernel_event {
+                return Some((
+                    "critical",
+                    "IFEO 调试器劫持持久化",
+                    "内核 API 拦截到 IFEO Debugger 写入".to_string(),
+                ));
+            }
             let high_risk = suspicious
                 || [
                     "cmd.exe",
@@ -1982,15 +1997,27 @@ fn persistence_finding(context: &Normalized) -> Option<(&'static str, &'static s
             || path.contains("\\currentversion\\runservices")
             || path.contains("\\currentversion\\runservicesonce")
             || path.contains("\\policies\\explorer\\run");
-        if run_key && suspicious {
-            return Some((
-                "high",
-                "运行键自启动持久化",
-                format!(
-                    "写入自启动运行键 {}\\{}：{data}",
-                    context.registry_path, context.value_name
-                ),
-            ));
+        if run_key {
+            if kernel_event {
+                return Some((
+                    "high",
+                    "运行键自启动持久化",
+                    format!(
+                        "内核 API 拦截到自启动运行键写入 {}\\{}",
+                        context.registry_path, context.value_name
+                    ),
+                ));
+            }
+            if suspicious {
+                return Some((
+                    "high",
+                    "运行键自启动持久化",
+                    format!(
+                        "写入自启动运行键 {}\\{}：{data}",
+                        context.registry_path, context.value_name
+                    ),
+                ));
+            }
         }
         if path.contains("\\currentversion\\windows")
             && matches!(value.as_str(), "load" | "run")
@@ -2004,16 +2031,27 @@ fn persistence_finding(context: &Normalized) -> Option<(&'static str, &'static s
         }
         if path.contains("\\currentcontrolset\\services\\")
             && matches!(value.as_str(), "servicedll" | "imagepath")
-            && suspicious
         {
-            return Some((
-                "high",
-                "服务配置持久化",
-                format!(
-                    "写入服务 {path} 的 {}：{data}",
-                    context.value_name
-                ),
-            ));
+            if kernel_event {
+                return Some((
+                    "high",
+                    "服务配置持久化",
+                    format!(
+                        "内核 API 拦截到服务 {path} 的 {} 写入",
+                        context.value_name
+                    ),
+                ));
+            }
+            if suspicious {
+                return Some((
+                    "high",
+                    "服务配置持久化",
+                    format!(
+                        "写入服务 {path} 的 {}：{data}",
+                        context.value_name
+                    ),
+                ));
+            }
         }
         return None;
     }
@@ -2270,7 +2308,8 @@ fn uac_bypass_finding(context: &Normalized) -> Option<(&'static str, &'static st
         .to_lowercase();
     let data = context.value_data.trim();
     let lower_data = data.to_lowercase();
-    if data.is_empty() && value != "delegateexecute" {
+    let kernel_event = context.source == "dreamav-api-guard-kernel";
+    if !kernel_event && data.is_empty() && value != "delegateexecute" {
         return None;
     }
     let suspicious = payload_is_suspicious(data)
@@ -2297,12 +2336,22 @@ fn uac_bypass_finding(context: &Normalized) -> Option<(&'static str, &'static st
         .iter()
         .any(|suffix| path.ends_with(suffix))
     {
-        let severity = if suspicious || value == "delegateexecute" {
-            "critical"
+        let (severity, shown) = if kernel_event && data.is_empty() {
+            let severity = if path.contains("ms-settings") || path.contains("mscfile") {
+                "critical"
+            } else {
+                "high"
+            };
+            (severity, "(内核事件未携带值数据)")
         } else {
-            "high"
+            let severity = if suspicious || value == "delegateexecute" {
+                "critical"
+            } else {
+                "high"
+            };
+            let shown = if data.is_empty() { "(空)" } else { data };
+            (severity, shown)
         };
-        let shown = if data.is_empty() { "(空)" } else { data };
         let value_name = if context.value_name.is_empty() {
             "(默认)"
         } else {
@@ -2468,10 +2517,21 @@ fn com_hijack_finding(context: &Normalized) -> Option<(&'static str, &'static st
         .trim()
         .trim_matches('"')
         .to_lowercase();
-    if !(value.is_empty() || value == "(default)") {
+    let kernel_event = context.source == "dreamav-api-guard-kernel";
+    if !kernel_event && !(value.is_empty() || value == "(default)") {
         return None;
     }
     let data = context.value_data.trim();
+    if kernel_event && data.is_empty() {
+        return Some((
+            "high",
+            "COM 服务器劫持",
+            format!(
+                "内核 API 拦截到 COM 注册项 {} 写入",
+                context.registry_path
+            ),
+        ));
+    }
     if data.is_empty() || !payload_is_suspicious(data) {
         return None;
     }

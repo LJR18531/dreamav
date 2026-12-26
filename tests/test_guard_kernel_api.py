@@ -140,6 +140,25 @@ class FakeApiGuardClient:
         return {"events": rows, "count": len(rows), "dropped": 0}
 
 
+def _kernel_registry_event(**overrides):
+    row = {
+        "unix_ms": 1700000000000, "time": "2023-11-14T22:13:20Z",
+        "type": "registry", "type_code": ag.RULE_REGISTRY,
+        "action": "block", "action_code": ag.ACTION_BLOCK,
+        "operation": ag.REG_OP_SET_VALUE, "operation_names": ["set_value"],
+        "rule_index": 9, "owner_id": 0, "owner": "system",
+        "caller_pid": 4321, "target_pid": 0,
+        "original_access": 0, "applied_access": 0,
+        "result_status": ag.STATUS_ACCESS_DENIED, "blocked": True,
+        "flags": 0, "flag_names": [],
+        "caller": r"C:\Users\Public\dropper.exe",
+        "target": r"HKCU\Software\Classes\ms-settings\Shell\Open\command",
+        "extra": "", "caller_native": "", "target_native": "",
+    }
+    row.update(overrides)
+    return row
+
+
 def _kernel_process_event(**overrides):
     row = {
         "unix_ms": 1700000000000, "time": "2023-11-14T22:13:20Z",
@@ -161,15 +180,29 @@ def _kernel_process_event(**overrides):
 
 def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     rules = builtin_system_rules()
-    assert len(rules) == len(builtin_rule_summaries()) == 13
-    assert sum(1 for r in rules if r["action"] == "block") == 6
+    assert len(rules) == len(builtin_rule_summaries()) == 20
+    assert sum(1 for r in rules if r["action"] == "block") == 9
     normalized = ag.normalize_rules(rules)
-    assert len(normalized) == 13
+    assert len(normalized) == 20
     # Each block rule is a high-confidence single-action target.
     blocked_targets = {str(r["target"]).lower() for r in rules if r["action"] == "block"}
     assert "lsass.exe" in blocked_targets
     assert any("image file execution options" in t.lower() for t in blocked_targets)
+    assert any(t.endswith(r"\ms-settings\shell\open\command") for t in blocked_targets)
+    assert any(t.endswith(r"\mscfile\shell\open\command") for t in blocked_targets)
+    assert sum(1 for r in rules if r["action"] == "block"
+               and str(r["target"]).lower() == "schtasks.exe") == 2
     assert "vssadmin.exe" in blocked_targets
+    # Registry value rules must target the value's owning key (no stray trailing \*),
+    # otherwise driver wildcard matching never sees Run/Winlogon/Lsa writes.
+    targets = {str(r["target"]) for r in rules}
+    assert r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa*" in targets
+    assert r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender*" in targets
+    assert r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run*" in targets
+    assert r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run*" in targets
+    assert r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" in targets
+    assert r"HKLM\SYSTEM\CurrentControlSet\Services\*" in targets
+    assert r"HKCU\Software\Classes\CLSID\*\*Server32" in targets
     # Defensive copy: caller mutations never leak into module state.
     rules[0]["target"] = "tampered.exe"
     assert builtin_system_rules()[0]["target"] == "lsass.exe"
@@ -184,10 +217,10 @@ def test_service_start_claims_system_tenant_and_uploads_builtin_rules():
     assert fake.open_fallback is False
     assert fake.anchor_pid == os.getpid()
     assert fake.mode == "monitor"
-    assert len(fake.rules) == 13
+    assert len(fake.rules) == 20
     assert fake.rules[0]["owner_id"] == ag.OWNER_SYSTEM
-    assert status["builtin_rule_count"] == 13
-    assert status["rule_count"] == 13
+    assert status["builtin_rule_count"] == 20
+    assert status["rule_count"] == 20
     assert status["events_per_owner"] == 64
     assert status["callback_mask"] == 0xF
     # start must drain stale events of its own tenant only after uploading rules.
@@ -349,9 +382,9 @@ def test_manager_auto_mode_tracks_guard_mode_and_ingests_kernel_events():
     assert len(fake.rules) == 1 and manager.status()["kernel_policy"]["builtin_rules"] is False
     manager.set_kernel_guard_mode("auto")
     assert fake.mode == "block" and len(fake.rules) == 1
-    # Explicit builtin toggle re-installs DreamAV's 13 built-in system rules.
+    # Explicit builtin toggle re-installs DreamAV's 20 built-in system rules.
     manager.configure({"kernel_guard_builtin_rules": True})
-    assert len(fake.rules) == 13 and manager.status()["kernel_policy"]["builtin_rules"] is True
+    assert len(fake.rules) == 20 and manager.status()["kernel_policy"]["builtin_rules"] is True
     with pytest.raises(ValueError):
         manager.configure({"kernel_guard_mode": "off"})
     with pytest.raises(ValueError):
@@ -381,3 +414,45 @@ def test_manager_auto_mode_tracks_guard_mode_and_ingests_kernel_events():
     assert stopped["owned"] is False and stopped["running"] is False
     assert fake.mode == "monitor" and fake.rules == [] and fake.anchor_pid == 0
     assert manager.start_kernel_guard()["owned"] is False
+
+
+def test_kernel_registry_and_process_events_close_behavior_chain_loop():
+    fake = FakeApiGuardClient()
+    manager = ApiDefenseManager(
+        {"mode": "monitor", "kernel_guard_poll_interval": 0.1},
+        kernel_client_factory=lambda: fake)
+    cases = [
+        (_kernel_registry_event(), "uac_bypass"),
+        (_kernel_registry_event(
+            type="registry", action="monitor", blocked=False, result_status=0,
+            target=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            extra="Shell"), "persistence_abuse"),
+        (_kernel_registry_event(
+            type="registry", action="monitor", blocked=False, result_status=0,
+            target=r"HKCU\Software\Classes\CLSID\{11111111-2222-3333-4444-555555555555}\InprocServer32",
+            extra="(Default)"), "com_hijack"),
+        (_kernel_registry_event(
+            type="registry", action="monitor", blocked=False, result_status=0,
+            target=r"HKLM\SYSTEM\CurrentControlSet\Services\EvilSvc",
+            extra="ImagePath"), "persistence_abuse"),
+        (_kernel_registry_event(
+            type="registry", action="block", blocked=True,
+            target=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe",
+            extra="Debugger"), "persistence_abuse"),
+        (_kernel_process_event(
+            type="process_create", action="block",
+            target=r"C:\Windows\System32\schtasks.exe",
+            extra='schtasks.exe /create /tn X /tr "powershell.exe -EncodedCommand AAAA"'),
+         "scheduled_task_abuse"),
+    ]
+    for index, (row, expected_detector) in enumerate(cases):
+        row["caller_pid"] = 4300 + index  # avoid same-process cooldown dedupe
+        result = manager.ingest_kernel_event(row)
+        assert result["ok"] is True, row
+        assert result["audit"]["event"] == "kernel_api_guard_event"
+        detectors = {e.get("object", {}).get("detector")
+                     for e in result["events"] if e.get("event") == "api_call"}
+        assert expected_detector in detectors, (expected_detector, result["events"])
+    stats = manager.status()["stats"]
+    assert stats["kernel_events"] == len(cases)
+    assert stats["kernel_findings"] >= len(cases)
