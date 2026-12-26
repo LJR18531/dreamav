@@ -64,6 +64,9 @@ DETECTORS = (
     "shadow_copy_abuse",
     "persistence_abuse",
     "defense_tamper",
+    "uac_bypass",
+    "scheduled_task_abuse",
+    "com_hijack",
 )
 _DEFAULT_PRIVILEGED_TARGETS = ("lsass.exe", "winlogon.exe", "services.exe", "wininit.exe")
 _HIGH_RISK_HOOK_IDS = frozenset({2, 3, 5, 7, 13, 14})
@@ -80,6 +83,28 @@ _SECURITY_PROCESSES = ("msmpeng.exe", "securityhealthservice.exe", "senseir.exe"
 _LOLBIN_MARKERS = (
     "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32",
     "regsvr32", "msiexec", "cmd.exe /c", "cmd.exe /k", "http://", "https://",
+)
+_TASK_SUSPICIOUS_PATH_PARTS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\programdata\\",
+    "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
+)
+_TASK_ENCODED_MARKERS = (
+    " -enc", "-encodedcommand", "frombase64string", "downloadstring",
+    "invoke-expression", "iex(", "iex ", "http://", "https://",
+    "-w hidden", "-windowstyle hidden",
+)
+_TASK_LOLBIN_MARKERS = (
+    "mshta", "rundll32", "regsvr32", "wscript", "cscript", "bitsadmin", "certutil",
+)
+_UAC_COMMAND_SUFFIXES = (
+    "\\ms-settings\\shell\\open\\command",
+    "\\mscfile\\shell\\open\\command",
+    "\\folder\\shell\\open\\command",
+)
+_UAC_RUNAS_SUFFIX = "\\exefile\\shell\\runas\\command"
+_UAC_SUSPICIOUS_MARKERS = (
+    "cmd.exe", "cmd /c", "powershell", "pwsh", "mshta", "rundll32",
+    "regsvr32", "wscript", "cscript", "ms-settings:",
 )
 _DEFENDER_DISABLE_VALUES = frozenset({
     "disableantispyware", "disableantivirus", "disablerealtimemonitoring",
@@ -519,6 +544,125 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
         return ("critical", "安全防护组件被命令停用",
                 f"通过进程创建 API 尝试停用/篡改安全防护：{obj.get('command_line') or ''}")
     return None
+
+
+def _uac_bypass_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect auto-elevated binary hijack / ms-settings UAC bypass registry writes."""
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or "\\software\\classes\\" not in path:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    data = str(obj.get("value_data") or "").strip()
+    lower_data = data.lower()
+    if not data and value != "delegateexecute":
+        return None
+    if any(path.endswith(suffix) for suffix in _UAC_COMMAND_SUFFIXES):
+        suspicious = _payload_is_suspicious(data) or any(
+            marker in lower_data for marker in _UAC_SUSPICIOUS_MARKERS)
+        severity = "critical" if suspicious or value == "delegateexecute" else "high"
+        return (
+            severity,
+            "UAC 绕过注册表劫持",
+            f"写入自动提权命令键 {obj.get('registry_path')}"
+            f"\\{obj.get('value_name') or '(默认)'}={data or '(空)'}",
+        )
+    if path.endswith(_UAC_RUNAS_SUFFIX) and value in ("", "(default)"):
+        baseline = lower_data.replace(" ", "")
+        if baseline in ("\"%1\"%*", "%1%*", "%1") or not data:
+            return None
+        suspicious = _payload_is_suspicious(data) or any(
+            marker in lower_data for marker in _UAC_SUSPICIOUS_MARKERS) \
+            or "\\users\\" in lower_data
+        severity = "critical" if suspicious else "high"
+        return (
+            severity,
+            "UAC 绕过 runas 命令劫持",
+            f"写入 runas 自动提权命令 {obj.get('registry_path')}={data}",
+        )
+    return None
+
+
+def _scheduled_task_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect scheduled-task persistence created via schtasks/PowerShell APIs."""
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "process_create":
+        return None
+    raw = str(obj.get("command_line") or "")
+    lower = " ".join(raw.lower().strip().split())
+    if not lower:
+        return None
+    tokens = [token.strip("\"'") for token in lower.split()]
+    has_token = lambda needle: any(token == needle for token in tokens)  # noqa: E731
+    is_schtasks = any(
+        token in ("schtasks", "schtasks.exe")
+        or token.endswith("\\schtasks") or token.endswith("\\schtasks.exe")
+        for token in tokens)
+    suspicious_path = any(part in lower for part in _TASK_SUSPICIOUS_PATH_PARTS)
+    encoded = any(marker in lower for marker in _TASK_ENCODED_MARKERS)
+    lolbin = any(marker in lower for marker in _TASK_LOLBIN_MARKERS)
+    ps_suspicious = (
+        ("powershell" in lower or "pwsh" in lower)
+        and (encoded or "download" in lower or "iex" in lower or "hidden" in lower
+             or "bypass" in lower or "frombase64" in lower)
+    )
+    if not (suspicious_path or encoded or lolbin or ps_suspicious):
+        return None
+    if is_schtasks and (has_token("/create") or has_token("-create")):
+        severity = "critical" if (
+            encoded or lolbin or ps_suspicious
+            or "http://" in lower or "https://" in lower) else "high"
+        return (
+            severity,
+            "计划任务持久化",
+            f"通过 schtasks 创建指向可疑载荷的计划任务：{raw}",
+        )
+    if ("register-scheduledtask" in lower
+            and ("powershell" in lower or "pwsh" in lower)
+            and any(marker in lower for marker in (
+                "-action", "-execute", "new-scheduledtaskaction"))):
+        severity = "critical" if (
+            encoded or "http://" in lower or "https://" in lower
+            or "downloadstring" in lower or "iex" in lower) else "high"
+        return (
+            severity,
+            "计划任务持久化",
+            f"通过计划任务 PowerShell API 注册可疑任务：{raw}",
+        )
+    return None
+
+
+def _com_hijack_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Detect HKCU COM server hijack writes pointing to suspicious payloads."""
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if "\\classes\\clsid\\" not in path or not (
+            path.endswith("\\inprocserver32") or path.endswith("\\localserver32")):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value not in ("", "(default)"):
+        return None
+    data = str(obj.get("value_data") or "").strip()
+    if not data or not _payload_is_suspicious(data):
+        return None
+    lower_data = _normalize_path_text(data)
+    severity = "critical" if any(
+        part in lower_data for part in (
+            "\\windows\\temp\\", "\\users\\public\\", "\\appdata\\",
+            "\\programdata\\",
+        )) else "high"
+    return (
+        severity,
+        "COM 服务器劫持",
+        f"写入 COM 注册项 {obj.get('registry_path')} 指向可疑载荷：{data}",
+    )
 
 
 def _first(mapping: dict[str, Any], *names: str) -> Any:
@@ -1186,6 +1330,24 @@ class _PythonApiBehaviorGuard:
             if tamper is not None:
                 severity, title, reason = tamper
                 add("defense_tamper", severity, 98.0 if severity == "critical" else 88.0,
+                    title, reason)
+        if "uac_bypass" in enabled:
+            bypass = _uac_bypass_finding(context)
+            if bypass is not None:
+                severity, title, reason = bypass
+                add("uac_bypass", severity, 96.0 if severity == "critical" else 86.0,
+                    title, reason)
+        if "scheduled_task_abuse" in enabled:
+            task = _scheduled_task_finding(context)
+            if task is not None:
+                severity, title, reason = task
+                add("scheduled_task_abuse", severity,
+                    94.0 if severity == "critical" else 84.0, title, reason)
+        if "com_hijack" in enabled:
+            com = _com_hijack_finding(context)
+            if com is not None:
+                severity, title, reason = com
+                add("com_hijack", severity, 92.0 if severity == "critical" else 84.0,
                     title, reason)
         return findings
 

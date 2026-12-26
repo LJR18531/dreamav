@@ -73,6 +73,9 @@ pub const DETECTORS: &[&str] = &[
     "shadow_copy_abuse",
     "persistence_abuse",
     "defense_tamper",
+    "uac_bypass",
+    "scheduled_task_abuse",
+    "com_hijack",
 ];
 
 const ETW_TI_LOCAL: &[&str] = &[
@@ -289,6 +292,9 @@ pub enum Detector {
     ShadowCopyAbuse,
     PersistenceAbuse,
     DefenseTamper,
+    UacBypass,
+    ScheduledTaskAbuse,
+    ComHijack,
 }
 
 impl Detector {
@@ -304,6 +310,9 @@ impl Detector {
             Self::ShadowCopyAbuse => "shadow_copy_abuse",
             Self::PersistenceAbuse => "persistence_abuse",
             Self::DefenseTamper => "defense_tamper",
+            Self::UacBypass => "uac_bypass",
+            Self::ScheduledTaskAbuse => "scheduled_task_abuse",
+            Self::ComHijack => "com_hijack",
         }
     }
 
@@ -319,6 +328,9 @@ impl Detector {
             Self::ShadowCopyAbuse => 7,
             Self::PersistenceAbuse => 8,
             Self::DefenseTamper => 9,
+            Self::UacBypass => 10,
+            Self::ScheduledTaskAbuse => 11,
+            Self::ComHijack => 12,
         }
     }
 
@@ -334,6 +346,9 @@ impl Detector {
             "shadow_copy_abuse" => Some(Self::ShadowCopyAbuse),
             "persistence_abuse" => Some(Self::PersistenceAbuse),
             "defense_tamper" => Some(Self::DefenseTamper),
+            "uac_bypass" => Some(Self::UacBypass),
+            "scheduled_task_abuse" => Some(Self::ScheduledTaskAbuse),
+            "com_hijack" => Some(Self::ComHijack),
             _ => None,
         }
     }
@@ -1482,6 +1497,9 @@ impl Default for Policy {
                 Detector::ShadowCopyAbuse,
                 Detector::PersistenceAbuse,
                 Detector::DefenseTamper,
+                Detector::UacBypass,
+                Detector::ScheduledTaskAbuse,
+                Detector::ComHijack,
             ],
             allow_kernel_callers: false,
         }
@@ -1695,7 +1713,7 @@ struct Stats {
     suppressed_allowlisted: u64,
     suppressed_cooldown: u64,
     findings: u64,
-    detector_counts: [u64; 10],
+    detector_counts: [u64; 13],
 }
 
 impl Stats {
@@ -1712,6 +1730,9 @@ impl Stats {
             Detector::ShadowCopyAbuse,
             Detector::PersistenceAbuse,
             Detector::DefenseTamper,
+            Detector::UacBypass,
+            Detector::ScheduledTaskAbuse,
+            Detector::ComHijack,
         ] {
             counts.insert(
                 detector.name().to_string(),
@@ -2233,6 +2254,251 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
     None
 }
 
+fn uac_bypass_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() || !path.contains("\\software\\classes\\") {
+        return None;
+    }
+    let value = context
+        .value_name
+        .trim()
+        .trim_matches('"')
+        .to_lowercase();
+    let data = context.value_data.trim();
+    let lower_data = data.to_lowercase();
+    if data.is_empty() && value != "delegateexecute" {
+        return None;
+    }
+    let suspicious = payload_is_suspicious(data)
+        || [
+            "cmd.exe",
+            "cmd /c",
+            "powershell",
+            "pwsh",
+            "mshta",
+            "rundll32",
+            "regsvr32",
+            "wscript",
+            "cscript",
+            "ms-settings:",
+        ]
+        .iter()
+        .any(|marker| lower_data.contains(marker));
+    const COMMAND_SUFFIXES: [&str; 3] = [
+        "\\ms-settings\\shell\\open\\command",
+        "\\mscfile\\shell\\open\\command",
+        "\\folder\\shell\\open\\command",
+    ];
+    if COMMAND_SUFFIXES
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+    {
+        let severity = if suspicious || value == "delegateexecute" {
+            "critical"
+        } else {
+            "high"
+        };
+        let shown = if data.is_empty() { "(空)" } else { data };
+        let value_name = if context.value_name.is_empty() {
+            "(默认)"
+        } else {
+            context.value_name.as_str()
+        };
+        return Some((
+            severity,
+            "UAC 绕过注册表劫持",
+            format!(
+                "写入自动提权命令键 {}\\{value_name}={shown}",
+                context.registry_path
+            ),
+        ));
+    }
+    if path.ends_with("\\exefile\\shell\\runas\\command")
+        && (value.is_empty() || value == "(default)")
+    {
+        let baseline = lower_data.replace(' ', "");
+        if baseline == "\"%1\"%*" || baseline == "%1%*" || baseline == "%1" || data.is_empty() {
+            return None;
+        }
+        let suspicious = suspicious || lower_data.contains("\\users\\");
+        let severity = if suspicious { "critical" } else { "high" };
+        return Some((
+            severity,
+            "UAC 绕过 runas 命令劫持",
+            format!(
+                "写入 runas 自动提权命令 {}={data}",
+                context.registry_path
+            ),
+        ));
+    }
+    None
+}
+
+fn scheduled_task_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let lower = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if lower.is_empty() {
+        return None;
+    }
+    let tokens: Vec<String> = lower
+        .split_whitespace()
+        .map(|token| token.trim_matches('"').trim_matches('\'').to_string())
+        .collect();
+    let has_token = |needle: &str| tokens.iter().any(|token| token == needle);
+    let is_schtasks = tokens.iter().any(|token| {
+        token == "schtasks"
+            || token == "schtasks.exe"
+            || token.ends_with("\\schtasks")
+            || token.ends_with("\\schtasks.exe")
+    });
+    let suspicious_path = [
+        "\\temp\\",
+        "\\windows\\temp\\",
+        "\\appdata\\",
+        "\\programdata\\",
+        "\\users\\public\\",
+        "\\downloads\\",
+        "\\$recycle.bin\\",
+        "\\recycler\\",
+    ]
+    .iter()
+    .any(|part| lower.contains(part));
+    let encoded = [
+        " -enc",
+        "-encodedcommand",
+        "frombase64string",
+        "downloadstring",
+        "invoke-expression",
+        "iex(",
+        "iex ",
+        "http://",
+        "https://",
+        "-w hidden",
+        "-windowstyle hidden",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    let lolbin = [
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "wscript",
+        "cscript",
+        "bitsadmin",
+        "certutil",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    let ps_suspicious = (lower.contains("powershell") || lower.contains("pwsh"))
+        && (encoded
+            || lower.contains("download")
+            || lower.contains("iex")
+            || lower.contains("hidden")
+            || lower.contains("bypass")
+            || lower.contains("frombase64"));
+    if !(suspicious_path || encoded || lolbin || ps_suspicious) {
+        return None;
+    }
+    if is_schtasks && (has_token("/create") || has_token("-create")) {
+        let severity = if encoded
+            || lolbin
+            || ps_suspicious
+            || lower.contains("http://")
+            || lower.contains("https://")
+        {
+            "critical"
+        } else {
+            "high"
+        };
+        return Some((
+            severity,
+            "计划任务持久化",
+            format!("通过 schtasks 创建指向可疑载荷的计划任务：{raw}"),
+        ));
+    }
+    if lower.contains("register-scheduledtask")
+        && (lower.contains("powershell") || lower.contains("pwsh"))
+        && ["-action", "-execute", "new-scheduledtaskaction"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    {
+        let severity = if encoded
+            || lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("downloadstring")
+            || lower.contains("iex")
+        {
+            "critical"
+        } else {
+            "high"
+        };
+        return Some((
+            severity,
+            "计划任务持久化",
+            format!("通过计划任务 PowerShell API 注册可疑任务：{raw}"),
+        ));
+    }
+    None
+}
+
+fn com_hijack_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if !path.contains("\\classes\\clsid\\")
+        || !(path.ends_with("\\inprocserver32") || path.ends_with("\\localserver32"))
+    {
+        return None;
+    }
+    let value = context
+        .value_name
+        .trim()
+        .trim_matches('"')
+        .to_lowercase();
+    if !(value.is_empty() || value == "(default)") {
+        return None;
+    }
+    let data = context.value_data.trim();
+    if data.is_empty() || !payload_is_suspicious(data) {
+        return None;
+    }
+    let lower_data = normalize_path_text(data);
+    let severity = if [
+        "\\windows\\temp\\",
+        "\\users\\public\\",
+        "\\appdata\\",
+        "\\programdata\\",
+    ]
+    .iter()
+    .any(|part| lower_data.contains(part))
+    {
+        "critical"
+    } else {
+        "high"
+    };
+    Some((
+        severity,
+        "COM 服务器劫持",
+        format!(
+            "写入 COM 注册项 {} 指向可疑载荷：{data}",
+            context.registry_path
+        ),
+    ))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct AlertKey {
     caller_pid: u32,
@@ -2733,6 +2999,39 @@ impl Engine {
                     Detector::DefenseTamper,
                     severity,
                     if severity == "critical" { 98.0 } else { 88.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::UacBypass) {
+            if let Some((severity, title, reason)) = uac_bypass_finding(context) {
+                findings.push(make(
+                    Detector::UacBypass,
+                    severity,
+                    if severity == "critical" { 96.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ScheduledTaskAbuse) {
+            if let Some((severity, title, reason)) = scheduled_task_finding(context) {
+                findings.push(make(
+                    Detector::ScheduledTaskAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 84.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ComHijack) {
+            if let Some((severity, title, reason)) = com_hijack_finding(context) {
+                findings.push(make(
+                    Detector::ComHijack,
+                    severity,
+                    if severity == "critical" { 92.0 } else { 84.0 },
                     title,
                     reason,
                 ));

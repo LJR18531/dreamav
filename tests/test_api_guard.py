@@ -965,3 +965,108 @@ def test_api_guard_persistence_defense_tamper_and_token_parity():
                     close()
             assert res["findings"] == [], (backend, res)
             assert res["decision"]["action"] == "allow"
+
+
+def test_api_guard_uac_scheduled_task_com_hijack_parity():
+    cases = [
+        ("uac_ms_settings",
+         {"api": "RegSetValueExW", "pid": 1201, "create_time": 10, "target_pid": 1201,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKCU\Software\Classes\ms-settings\Shell\Open\command",
+          "value_name": "", "value_data": "cmd.exe /c powershell -enc SQBFAFgA",
+          "synchronous": True},
+         ["uac_bypass"], "critical"),
+        ("uac_delegate",
+         {"api": "NtSetValueKey", "pid": 1202, "create_time": 10, "target_pid": 1202,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKCU\Software\Classes\ms-settings\Shell\Open\command",
+          "value_name": "DelegateExecute", "value_data": "", "synchronous": True},
+         ["uac_bypass"], "critical"),
+        ("uac_runas",
+         {"api": "RegSetValueExW", "pid": 1203, "create_time": 10, "target_pid": 1203,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKCU\Software\Classes\exefile\shell\runas\command",
+          "value_name": "", "value_data": r"C:\Windows\System32\cmd.exe /c calc",
+          "synchronous": True},
+         ["uac_bypass"], "critical"),
+        ("task_schtasks_encoded",
+         {"api": "CreateProcessW", "pid": 1301, "create_time": 10, "target_pid": 0,
+          "image": r"C:\Users\Public\dropper.exe",
+          "command_line": 'schtasks.exe /create /tn Updater /tr "powershell.exe '
+                          '-EncodedCommand SQBFAFgA" /sc onlogon',
+          "synchronous": True},
+         ["scheduled_task_abuse"], "critical"),
+        ("task_schtasks_public",
+         {"api": "CreateProcessW", "pid": 1302, "create_time": 10, "target_pid": 0,
+          "image": r"C:\Users\Public\dropper.exe",
+          "command_line": 'schtasks /create /tn Updater /tr "C:\\Users\\Public\\evil.exe" '
+                          "/sc daily",
+          "synchronous": True},
+         ["scheduled_task_abuse"], "high"),
+        ("task_register_ps",
+         {"api": "CreateProcessW", "pid": 1303, "create_time": 10, "target_pid": 0,
+          "image": r"C:\Users\Public\dropper.exe",
+          "command_line": "powershell.exe -NoProfile -Command "
+                          "Register-ScheduledTask -TaskName X -Action "
+                          "(New-ScheduledTaskAction -Execute 'C:\\Users\\Public\\evil.exe')",
+          "synchronous": True},
+         ["scheduled_task_abuse"], "high"),
+        ("com_inproc",
+         {"api": "RegSetValueExW", "pid": 1401, "create_time": 10, "target_pid": 1401,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKCU\Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}\InprocServer32",
+          "value_name": "", "value_data": r"C:\Users\Public\evil.dll",
+          "synchronous": True},
+         ["com_hijack"], "critical"),
+        ("com_localserver",
+         {"api": "RegSetValueExW", "pid": 1402, "create_time": 10, "target_pid": 1402,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKCU\Software\Classes\CLSID\{22222222-2222-2222-2222-222222222222}\LocalServer32",
+          "value_name": "", "value_data": r"C:\Temp\evil.exe -Embedding",
+          "synchronous": True},
+         ["com_hijack"], "high"),
+    ]
+    benign = [
+        {"api": "RegSetValueExW", "pid": 1501, "create_time": 10, "target_pid": 1501,
+         "image": r"C:\Users\Public\dropper.exe",
+         "registry_path": r"HKCU\Software\Classes\exefile\shell\runas\command",
+         "value_name": "", "value_data": '"%1" %*', "synchronous": True},
+        {"api": "CreateProcessW", "pid": 1502, "create_time": 10, "target_pid": 0,
+         "image": r"C:\Users\Public\dropper.exe",
+         "command_line": 'schtasks /create /tn Backup /tr "C:\\Program Files\\Backup\\backup.exe" '
+                         "/sc daily",
+         "synchronous": True},
+        {"api": "RegSetValueExW", "pid": 1503, "create_time": 10, "target_pid": 1503,
+         "image": r"C:\Users\Public\dropper.exe",
+         "registry_path": r"HKCU\Software\Classes\CLSID\{33333333-3333-3333-3333-333333333333}\InprocServer32",
+         "value_name": "", "value_data": r"C:\Program Files\Vendor\app.dll",
+         "synchronous": True},
+    ]
+    backends = ["python"]
+    if "rust" in _guard_backends():
+        backends.append("rust")
+    for name, event, expected, severity in cases:
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert [row["detector"] for row in res["findings"]] == expected, (
+                name, backend, res)
+            assert res["findings"][0]["severity"] == severity, (name, backend, res)
+            assert res["decision"]["action"] == "block", (name, backend, res)
+            assert res["decision"]["block"] is True
+    for event in benign:
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert res["findings"] == [], (backend, res)
+            assert res["decision"]["action"] == "allow"

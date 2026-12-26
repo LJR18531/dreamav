@@ -59,8 +59,11 @@
 | `shadow_copy_abuse` | `process_create` 命令行执行 `vssadmin delete shadow*`、`wmic shadowcopy delete`、`wbadmin delete catalog/systemstatebackup`、`bcdedit recoveryenabled no` / `bootstatuspolicy ignoreallfailures` / `deletevalue`、`reagentc disable`、PowerShell 删除/移除 ShadowCopy 等破坏行为 | critical |
 | `persistence_abuse` | 高置信度自启动/服务持久化写入：Winlogon `Shell/UserInit/TaskMan/VmApplet` 异常、IFEO `Debugger` 指向高风险载荷、`AppInit_DLLs` 非空、`UserInitMprLogonScript`、`CurrentVersion\Run(Once/Services...)` 指向 Temp/AppData/Public/Downloads 或 LOLBin/URL 载荷、Win.ini `Load/Run`、服务 `ImagePath/ServiceDll` 指向可疑路径、`CreateService*` 二进制指向可疑路径 | high / critical |
 | `defense_tamper` | 篡改 Windows 安全防护：Windows Defender 排除项/禁用值、安全服务（`WinDefend/WdNisSvc/WdFilter/WdNisDrv/SecurityHealthService/Sense/WscSvc/MpSvc/MsMpEng/MsSense`）注册表或服务配置、防火墙/UAC `EnableLUA=0`/SmartScreen/LSA `RunAsPPL=0`、以及 `sc/net/taskkill/reg/powershell` 停用安全服务或 `Set-MpPreference -Disable*/Add-MpPreference -Exclusion*` 等命令 | high / critical |
+| `uac_bypass` | 写入 UAC 自动提权命令键：`HKCU/HKLM\Software\Classes\ms-settings\Shell\Open\command`、`mscfile\shell\open\command`、`folder\shell\open\command`（含 `DelegateExecute`）或 `exefile\shell\runas\command` 被改为可疑命令；普通 `"%1" %*` 基线值与空写入放行 | high / critical |
+| `scheduled_task_abuse` | 通过 `schtasks /create` 或 PowerShell `Register-ScheduledTask`/`New-ScheduledTaskAction` 创建计划任务，且命令指向 Temp/AppData/ProgramData/Public/Downloads 等可疑路径、编码/隐藏 PowerShell、LOLBin（mshta/rundll32/regsvr32/wscript/cscript/bitsadmin/certutil）或 HTTP(S) 载荷；正常 `C:\Program Files\...` 任务放行 | high / critical |
+| `com_hijack` | 写入 `HKCU/HKLM\Software\Classes\CLSID\{...}\InprocServer32` 或 `LocalServer32` 默认值，且 DLL/EXE 位于 Temp/AppData/ProgramData/Users\Public 或 LOLBin/URL 等可疑载荷路径；普通 Program Files 注册放行 | high / critical |
 
-低误报设计：`persistence_abuse` 仅在注册表/服务写入内容命中可疑路径（Temp/AppData/Public/Downloads/ProgramData）或 LOLBin/URL 标记时触发，正常 `Run=OneDrive` 等启动项放行；`defense_tamper` 只在明确安全防护禁用/排除或安全服务被改写时触发，普通注册表写入不命中。
+低误报设计：`persistence_abuse` 仅在注册表/服务写入内容命中可疑路径（Temp/AppData/Public/Downloads/ProgramData）或 LOLBin/URL 标记时触发，正常 `Run=OneDrive` 等启动项放行；`defense_tamper` 只在明确安全防护禁用/排除或安全服务被改写时触发，普通注册表写入不命中；`uac_bypass`、`scheduled_task_abuse`、`com_hijack` 仅在命中已知劫持键或可疑计划任务/COM 载荷时触发，并保留正常系统基线与 Program Files 路径作为良性对照。
 
 ### 3.1 策略键（`configure` / `policy`）
 
@@ -74,7 +77,7 @@
 | `allow_pids` | `[]` | 调用方 PID 白名单（最多 256 个；注意 PID 复用风险，优先用 `allow_images`） |
 | `credential_targets` | `["lsass.exe"]` | 凭据目标映像名 glob 策略（非空） |
 | `privileged_targets` | `["lsass.exe","winlogon.exe","services.exe","wininit.exe"]` | 敏感令牌目标映像名 glob 策略（非空） |
-| `detectors` | 全部 10 个 | 启用的检测器列表；原有 5 个检测器在旧链路上不会被新检测器额外触发 |
+| `detectors` | 全部 13 个 | 启用的检测器列表（原有 5 个核心检测器、5 个扩展检测器与 `uac_bypass/scheduled_task_abuse/com_hijack`；旧链路上的行为不会因新增检测器被额外告警） |
 | `allow_kernel_callers` | `false` | `false` 时内核调用方事件默认跳过行为链以压低误报；设为 `true` 才把内核调用方事件纳入检测 |
 
 决策对象：`{"action": "allow|alert|block|terminate", "detector", "severity", "reason", "block", "terminate", "enforce", "matched"}`。`event_for(assessment, finding)` 可把命中转成合法的 `dreamav.event.v1` 审计事件（`event="api_call"`、`source="dreamav-api-guard"`、`labels` 附带 `detector:*`）。
@@ -129,7 +132,7 @@ manager.stop_watcher()
 - 默认策略为 **monitor**；内置检测器默认开启，但不自行杀进程。主程序要执行阻断/终止时由调用方按 `decision.block` / `decision.terminate` 完成，并自行做 PID/创建时间校验。
 - `configure(patch)` 原子校验，未知键/非法值抛 `ValueError`；`status()` 返回 `guard` 完整策略与统计（含后端）、`watcher` 状态、管理器统计（`events/ignored/invalid/findings/events_emitted/watcher_hits/callback_errors`）。`findings/events_emitted` 在审计回调触发前累加，回调中读取状态可见本轮计数。
 - `ThreatIntelWatcher` 的 start/stop 已用生命周期锁串行化，重复 `start()` 不会泄漏第二个 self-PPL sidecar；回调异常只记录 `callback_errors`，不会杀死消费线程。
-- 模块通过 `dreamav.guard` 导出；尚未自动挂入 `Guard` 主循环的 UI/Web 事件流，宿主可直接实例化并接入自身事件总线。
+- 模块通过 `dreamav.guard` 导出；`Guard` 已接入 `ApiDefenseManager`（`api_defense` 配置、启动时 `_start_api_defense()`、退出时 `_stop_api_defense()`，`status.api_defense` 暴露管理器/内核租户/策略/统计，内核事件与 ETW-TI 命中统一写入 Guard 审计）；宿主也可直接实例化 `ApiDefenseManager` 接入自身事件总线。
 
 ## 5. 合作加载器 API 网关
 
