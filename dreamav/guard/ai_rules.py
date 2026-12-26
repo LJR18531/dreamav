@@ -61,7 +61,7 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_RECORDS = 240
 PROPOSAL_TTL_S = 24 * 3600
 _RULE_FIELDS = ("name", "target", "pattern", "action", "severity", "category",
-                "note", "layer", "enabled")
+                "note", "layer", "enabled", "notify_mode")
 _SEVERITIES = ("info", "low", "medium", "high", "critical")
 _PROVENANCE = ("manual", "import", "ai")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,119}$")
@@ -358,7 +358,7 @@ class AiRuleAdvisor:
             "\"changes\":{...},\"enabled\":true|false,\"reason\":\"...\","
             "\"evidence\":[\"...\"]}]}。\n"
             "add.rule 支持 name,target,pattern,action,severity,category,note,layer,"
-            "enabled；target 仅 file/registry/process/command；不要用 allow/trust "
+            "enabled,notify_mode(default/fold/log_only)；target 仅 file/registry/process/command；不要用 allow/trust "
             "绕过安全验证，除非用户明确要求且说明影响。update 仅改用户规则；"
             "delete 只能删用户规则；builtin 仅允许 toggle。最多 8 条提案。"
             "每条必须给出 reason；证据不足就少提或不提。"
@@ -486,6 +486,11 @@ class AiRuleAdvisor:
                 if type(value) is not bool:
                     raise AIRuleError("AI 提案的 enabled 必须是布尔值")
                 result[key] = value
+            elif key == "notify_mode":
+                mode = cls._text(value, key, 16).lower()
+                if mode not in ("default", "fold", "log_only"):
+                    raise AIRuleError("AI 提案的 notify_mode 无效")
+                result[key] = mode
         if not result and not add:
             raise AIRuleError("AI 更新提案没有任何可修改字段")
         if add:
@@ -510,6 +515,7 @@ class AiRuleAdvisor:
             result.setdefault("category", "AI 建议")
             result.setdefault("note", "")
             result.setdefault("layer", "prompt")
+            result.setdefault("notify_mode", "default")
             # 保守默认：未明确 enabled 的新增建议不启用；由确认预览决定启用状态。
             result.setdefault("enabled", False)
         return result
@@ -575,6 +581,8 @@ class AiRuleAdvisor:
             if (changes.get("severity", current.severity) not in _SEVERITIES
                     or changes.get("layer", current.layer) not in ("", "silent", "prompt", "trust")):
                 raise AIRuleError("AI 更新后的严重度或 layer 无效")
+            if changes.get("notify_mode", current.notify_mode) not in ("default", "fold", "log_only"):
+                raise AIRuleError("AI 更新后的 notify_mode 无效")
             for item in self.ruleset.all_rules():
                 if item.id != rule_id and (item.target, item.action, item.pattern.lower()) == (
                         target, action, str(candidate["pattern"]).lower()):
@@ -679,7 +687,7 @@ class AiRuleAdvisor:
                     rule["name"], rule["target"], rule["pattern"], rule["action"],
                     rule.get("severity", "medium"), rule.get("note", ""),
                     rule.get("layer", "prompt"), enabled=bool(rule.get("enabled", False)),
-                    provenance="ai")
+                    provenance="ai", notify_mode=rule.get("notify_mode", "default"))
                 result, error = self._apply(change)
             elif op == "update":
                 changes = dict(record.get("changes") or {})

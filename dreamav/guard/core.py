@@ -2181,9 +2181,11 @@ class Guard:
         return self.rules.test_rule(str(target), str(sample))
 
     def add_rule(self, name: str, target: str, pattern: str, action: str,
-                 severity: str = "medium", note: str = "", layer: str = "") -> dict[str, Any]:
+                 severity: str = "medium", note: str = "", layer: str = "",
+                 notify_mode: str = "default") -> dict[str, Any]:
         return self._change_rules(lambda: self.rules.add_rule(
-            name, target, pattern, action, severity, note, layer), "rule")
+            name, target, pattern, action, severity, note, layer,
+            notify_mode=notify_mode), "rule")
 
     def update_rule(self, rule_id: str, **changes: Any) -> dict[str, Any]:
         """编辑用户规则并刷新正在运行的 Guard 订阅。"""
@@ -4910,6 +4912,17 @@ class Guard:
                 except Exception:
                     json_ok = False
                 event[key] = value if json_ok else str(value)
+        notify_mode = str(extra.get("notify_mode") or "").strip().lower()
+        if not notify_mode and event.get("rule") and hasattr(self, "rules"):
+            try:
+                rule = self.rules.find_rule(str(event["rule"]))
+                if rule is not None:
+                    notify_mode = str(getattr(rule, "notify_mode", "default") or "default")
+            except Exception:  # noqa: BLE001 - 通知策略查找失败不能阻断安全事件
+                notify_mode = ""
+        if notify_mode not in ("default", "fold", "log_only"):
+            notify_mode = "default"
+        event["notify_mode"] = notify_mode
         with self._lock:
             self._counts["events"] += 0 if extra.get("silent") else 1
         return self.audit.emit(event, mode=self.mode, persist=not bool(extra.get("silent")))

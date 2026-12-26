@@ -2989,6 +2989,7 @@
     tampered: '诱饵被改写',
   };
   const GUARD_TARGET_LABELS = { file: '文件', registry: '注册表', process: '进程', command: '命令行' };
+  const GUARD_NOTIFY_LABELS = { default: '默认通知', fold: '同类折叠通知', log_only: '仅记录不弹通知' };
   const GUARD_ACTION_NAMES = {
     restore: '还原', alert: '只告警', block_new: '禁止新增可执行', quarantine: '隔离',
     suspend: '挂起', terminate: '终止', remove: '移除自启动', delete_service: '删除服务',
@@ -3025,8 +3026,7 @@
   let guardAlertBaselineTs = 0;
   let guardAlertInitialized = false;
   let guardAlertPageBaselineDone = false;
-  let guardWarningPending = null;
-  let guardWarningTimer = null;
+  const guardWarningBuckets = new Map();
   const guardAlertSeen = new Set();
   const guardAlertPromptSeen = new Set();
 
@@ -3043,6 +3043,7 @@
   }
 
   function guardAlertLevel(event) {
+    if (event.notify_mode === 'log_only') return '';
     const action = String(event.action || '');
     const severity = String(event.severity || '').toLowerCase();
     const verdict = String(event.verdict || '');
@@ -3164,15 +3165,14 @@
     showInPageAlert(packet);
   }
 
-  function flushGuardWarning() {
-    const pending = guardWarningPending;
-    guardWarningPending = null;
-    guardWarningTimer = null;
-    if (!pending) return;
-    const packet = { ...pending.packet };
-    if (pending.count > 1) {
-      packet.title = `${packet.title}（${pending.count} 个事件）`;
-      packet.message = `${packet.message}\n…另有 ${pending.count - 1} 个同类事件`;
+  function flushGuardWarning(groupKey) {
+    const bucket = guardWarningBuckets.get(groupKey);
+    if (!bucket) return;
+    guardWarningBuckets.delete(groupKey);
+    const packet = { ...bucket.packet };
+    if (bucket.count > 1) {
+      packet.title = `${packet.title}（${bucket.count} 条同类事件已折叠）`;
+      packet.message = `${packet.message}\n…另外 ${bucket.count - 1} 条同类事件已折叠；完整明细可在主动防御日志查看`;
     }
     dispatchDesktopAlert(packet);
   }
@@ -3192,22 +3192,26 @@
         : [],
     };
     if (packet.level === 'urgent') {
-      // 紧急事件优先：丢掉还没发出去的低级警告，避免先弹一个马上被覆盖的提示。
-      guardWarningPending = null;
-      if (guardWarningTimer) clearTimeout(guardWarningTimer);
-      guardWarningTimer = null;
+      // 紧急事件优先：丢掉还没发出的折叠摘要，避免过时警告干扰处置。
+      for (const bucket of guardWarningBuckets.values()) clearTimeout(bucket.timer);
+      guardWarningBuckets.clear();
       dispatchDesktopAlert(packet);
       return;
     }
     if (options.coalesce) {
-      if (!guardWarningPending) {
-        guardWarningPending = { packet, count: 1 };
+      const groupKey = String(options.groupKey || 'guard-warning');
+      const folded = options.notifyMode === 'fold';
+      const existing = guardWarningBuckets.get(groupKey);
+      if (existing) {
+        existing.packet = packet;
+        existing.count += 1;
       } else {
-        guardWarningPending.packet = packet;
-        guardWarningPending.count += 1;
+        const bucket = {
+          packet, count: 1, folded,
+          timer: setTimeout(() => flushGuardWarning(groupKey), folded ? 5000 : 1200),
+        };
+        guardWarningBuckets.set(groupKey, bucket);
       }
-      if (guardWarningTimer) clearTimeout(guardWarningTimer);
-      guardWarningTimer = setTimeout(flushGuardWarning, 1200);
       return;
     }
     dispatchDesktopAlert(packet);
@@ -3260,9 +3264,10 @@
           const level = guardAlertLevel(event);
           if (!level) continue;
           const text = guardAlertText(event);
+          const groupKey = [event.kind || '', event.rule || event.correlation || event.action || '', event.action || ''].join('|');
           sendDesktopAlert(
             { level, title: text.title, message: text.message },
-            { coalesce: level === 'warning' },
+            { coalesce: level === 'warning', groupKey, notifyMode: event.notify_mode || 'default' },
           );
         }
         guardAlertBaselineTs = Math.max(
@@ -4073,6 +4078,8 @@
           const target = GUARD_TARGET_LABELS[rule.target] || rule.target;
           const action = GUARD_ACTION_NAMES[rule.action] || rule.action;
           const hitText = rule.source === 'user' ? ` · 命中 ${rule.hits || 0}` : '';
+          const notifyText = rule.source === 'user' && rule.notify_mode && rule.notify_mode !== 'default'
+            ? ` · ${GUARD_NOTIFY_LABELS[rule.notify_mode] || rule.notify_mode}` : '';
           const remove = rule.source === 'user'
             ? `<button class="btn btn-ghost btn-sm" type="button" data-rule-remove="${escapeHtml(rule.id)}">删除</button>` : '';
           const edit = rule.source === 'user' && GUARD_RULE_ACTIONS[rule.target]
@@ -4080,7 +4087,7 @@
           return `<div class="guard-rule">` +
             `<input type="checkbox" data-rule-toggle="${escapeHtml(rule.id)}" ${enabled ? 'checked' : ''} title="启用/停用" />` +
             `<div class="rule-main"><div class="rule-name">${escapeHtml(rule.name)}</div>` +
-            `<div class="rule-meta">${escapeHtml(`${source}${provenance} · ${target} · ${action} · ${SEVERITY_LABELS[rule.severity] || rule.severity || '中'}${hitText}`)}</div>` +
+            `<div class="rule-meta">${escapeHtml(`${source}${provenance} · ${target} · ${action} · ${SEVERITY_LABELS[rule.severity] || rule.severity || '中'}${hitText}${notifyText}`)}</div>` +
             `<div class="rule-pattern">${escapeHtml(rule.pattern || '')}</div>` +
             (rule.note ? `<div class="rule-meta">${escapeHtml(`备注：${rule.note}`)}</div>` : '') + `</div>` +
             `<div class="rule-actions">${edit}${remove}</div></div>`;
@@ -4787,11 +4794,12 @@
     const severity = ($('#guard-rule-severity') && $('#guard-rule-severity').value) || 'medium';
     const note = ($('#guard-rule-note') && $('#guard-rule-note').value.trim()) || '';
     const layer = ($('#guard-rule-layer') && $('#guard-rule-layer').value) || '';
+    const notifyMode = ($('#guard-rule-notify') && $('#guard-rule-notify').value) || 'default';
     if (!pattern) { toast('请填写匹配内容'); return; }
     if (guardRuleEditingId) {
       if (!await secureConfirm('修改防御规则', `将更新规则「${name}」的匹配范围或处置方式；未修改字段保持不变。`, '保存', true)) return;
       const response = await callApi('guard_rule_update', guardRuleEditingId,
-        { name, target, pattern, action, severity, note, layer });
+        { name, target, pattern, action, severity, note, layer, notify_mode: notifyMode });
       if (!response.ok) { toast(response.error || '修改失败'); return; }
       toast('规则已修改并刷新主动防御');
       resetGuardRuleEditor();
@@ -4799,7 +4807,7 @@
       return;
     }
     if (!await secureConfirm('添加防御规则', `规则「${name}」会改变主动防御匹配行为。`, '添加', true)) return;
-    const response = await callApi('guard_rule_add', name, target, pattern, action, severity, note, layer);
+    const response = await callApi('guard_rule_add', name, target, pattern, action, severity, note, layer, notifyMode);
     if (!response.ok) { toast(response.error || '添加失败'); return; }
     toast('规则已添加');
     resetGuardRuleEditor();
@@ -4812,6 +4820,7 @@
       if ($(selector)) $(selector).value = '';
     });
     if ($('#guard-rule-layer')) $('#guard-rule-layer').value = 'prompt';
+    if ($('#guard-rule-notify')) $('#guard-rule-notify').value = 'default';
     if ($('#guard-rule-add')) $('#guard-rule-add').textContent = '添加规则';
     if ($('#guard-rule-cancel')) $('#guard-rule-cancel').hidden = true;
   }
@@ -4831,6 +4840,7 @@
     if ($('#guard-rule-action')) $('#guard-rule-action').value = rule.action || 'alert';
     if ($('#guard-rule-severity')) $('#guard-rule-severity').value = rule.severity || 'medium';
     if ($('#guard-rule-layer')) $('#guard-rule-layer').value = rule.layer || '';
+    if ($('#guard-rule-notify')) $('#guard-rule-notify').value = rule.notify_mode || 'default';
     if ($('#guard-rule-pattern')) $('#guard-rule-pattern').value = rule.pattern || '';
     if ($('#guard-rule-note')) $('#guard-rule-note').value = rule.note || '';
     if ($('#guard-rule-add')) $('#guard-rule-add').textContent = '保存修改';

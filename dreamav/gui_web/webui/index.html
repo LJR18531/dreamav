@@ -1331,6 +1331,11 @@
                 <option value="trust">信任放行</option>
                 <option value="">按默认推断</option>
               </select>
+              <select class="select" id="guard-rule-notify" aria-label="规则命中时的通知方式">
+                <option value="default">默认通知</option>
+                <option value="fold">同类折叠通知</option>
+                <option value="log_only">仅记录（不弹通知）</option>
+              </select>
               <input class="path-input" id="guard-rule-note" maxlength="200" placeholder="备注（可选，写清用途和风险）" />
               <button class="btn btn-secondary btn-sm" type="button" id="guard-rule-add">添加规则</button>
               <button class="btn btn-ghost btn-sm" type="button" id="guard-rule-cancel" hidden>取消编辑</button>

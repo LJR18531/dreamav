@@ -2880,17 +2880,18 @@ class WebApi:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def guard_rule_add(self, name: str, target: str, pattern: str, action: str,
-                       severity: str = "medium", note: str = "", layer: str = "") -> dict[str, Any]:
+                       severity: str = "medium", note: str = "", layer: str = "",
+                       notify_mode: str = "default") -> dict[str, Any]:
         with self._guard_lock:
             return self._guard_for_rules().add_rule(name, target, pattern, action,
-                                                    severity, note, layer)
+                                                    severity, note, layer, notify_mode)
 
     def guard_rule_update(self, rule_id: str, fields: Any = None) -> dict[str, Any]:
         """编辑用户规则；只接受白名单字段，不修改内置规则和受保护资源。"""
         if not isinstance(fields, dict) or not fields:
             return {"ok": False, "error": "缺少要修改的规则字段"}
         allowed = {"name", "target", "pattern", "action", "severity", "category",
-                   "note", "layer", "enabled"}
+                   "note", "layer", "enabled", "notify_mode"}
         unknown = sorted(set(fields) - allowed)
         if unknown:
             return {"ok": False, "error": "不支持编辑的字段：" + ", ".join(unknown[:8])}

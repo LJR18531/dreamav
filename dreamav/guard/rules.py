@@ -1018,6 +1018,12 @@ ACTION_LABELS = {
 # prompt：有可执行处置时走 PromptManager；未启用询问时仍按 action 执行
 # trust：命中即按信任放行并记录（与 allow 动作一致）
 VALID_LAYERS = ("silent", "prompt", "trust")
+VALID_NOTIFY_MODES = ("default", "fold", "log_only")
+NOTIFY_MODE_LABELS = {
+    "default": "默认通知",
+    "fold": "同类折叠通知",
+    "log_only": "仅记录（不弹通知）",
+}
 LAYER_LABELS = {
     "silent": "静默处置",
     "prompt": "询问用户",
@@ -1091,6 +1097,7 @@ class Rule:
     provenance: str = "manual"   # manual|import|ai
     revision: int = 1
     updated: float = 0.0
+    notify_mode: str = "default"   # default|fold|log_only；只影响桌面通知，不改处置
 
     def resolved_layer(self) -> str:
         """解析实际生效的分层。
@@ -1252,6 +1259,9 @@ def compile_guard_policy(data: object) -> GuardPolicy:
                             ("manual", "import", "ai") else "manual"),
                 revision=int(raw.get("revision") or 1),
                 updated=float(raw.get("updated") or 0.0),
+                notify_mode=(str(raw.get("notify_mode") or "default")
+                             if str(raw.get("notify_mode") or "default") in VALID_NOTIFY_MODES
+                             else "default"),
             )
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("自定义规则包含无效数值") from exc
@@ -1450,7 +1460,8 @@ class RuleSet:
             effective_layer = rule.resolved_layer()
             haystack = " ".join((rule.id, rule.name, rule.pattern, rule.category,
                                  rule.target, rule.severity, rule.source, rule.note,
-                                 rule.layer, effective_layer, rule.provenance)).lower()
+                                 rule.layer, effective_layer, rule.provenance,
+                                 rule.notify_mode)).lower()
             if any(token not in haystack for token in tokens):
                 continue
             if filters["target"] and rule.target.lower() != filters["target"]:
@@ -1523,6 +1534,9 @@ class RuleSet:
                 severity=severity, category=str(raw.get("category") or "导入规则"),
                 source="user", enabled=False, note=str(raw.get("note") or ""),
                 layer=layer, provenance="import", revision=1, updated=time.time(),
+                notify_mode=(str(raw.get("notify_mode") or "default")
+                             if str(raw.get("notify_mode") or "default") in VALID_NOTIFY_MODES
+                             else "default"),
             ))
         return out, "", warnings
 
@@ -1599,7 +1613,8 @@ class RuleSet:
     def add_rule(self, name: str, target: str, pattern: str, action: str,
                  severity: str = "medium", note: str = "", layer: str = "",
                  *, enabled: bool = True,
-                 provenance: str = "manual") -> tuple[Rule | None, str]:
+                 provenance: str = "manual",
+                 notify_mode: str = "default") -> tuple[Rule | None, str]:
         target = str(target or "").strip().lower()
         action = str(action or "").strip().lower()
         pattern = str(pattern or "").strip()
@@ -1610,6 +1625,9 @@ class RuleSet:
             return None, "enabled 必须是布尔值"
         if provenance not in ("manual", "import", "ai"):
             return None, "无效的规则来源标记"
+        notify_mode = str(notify_mode or "default").strip().lower()
+        if notify_mode not in VALID_NOTIFY_MODES:
+            return None, "通知方式必须是 default / fold / log_only"
         error = rule_validation_error(target, action, pattern)
         if error:
             return None, error
@@ -1624,6 +1642,7 @@ class RuleSet:
             severity=severity, source="user", enabled=bool(enabled),
             note=str(note or "")[:200], created=time.time(), layer=layer,
             provenance=provenance, revision=1, updated=time.time(),
+            notify_mode=notify_mode,
         )
         with self._lock:
             _, current = self.snapshot
@@ -1638,7 +1657,8 @@ class RuleSet:
                     action: str | None = None, severity: str | None = None,
                     category: str | None = None, note: str | None = None,
                     layer: str | None = None, enabled: bool | None = None,
-                    provenance: str | None = None) -> tuple[Rule | None, str]:
+                    provenance: str | None = None,
+                    notify_mode: str | None = None) -> tuple[Rule | None, str]:
         """编辑一条用户规则；内置规则和受保护资源不能经此入口修改。
 
         所有字段完整校验后在规则锁内一次替换并原子保存，失败不会留下半条更新。
@@ -1694,6 +1714,12 @@ class RuleSet:
                 new_enabled = enabled
             else:
                 return None, "enabled 必须是布尔值"
+            if notify_mode is None:
+                new_notify_mode = existing.notify_mode
+            else:
+                new_notify_mode = str(notify_mode).strip().lower()
+                if new_notify_mode not in VALID_NOTIFY_MODES:
+                    return None, "通知方式必须是 default / fold / log_only"
             for item in current.rules:
                 if (item.id != rule_id
                         and (item.target, item.action, item.pattern.lower())
@@ -1706,6 +1732,7 @@ class RuleSet:
                 existing, name=new_name, target=new_target, pattern=new_pattern,
                 action=new_action, severity=new_severity, category=new_category,
                 note=new_note, layer=new_layer, enabled=new_enabled,
+                notify_mode=new_notify_mode,
                 provenance=provenance if provenance is not None else existing.provenance,
                 revision=existing.revision + 1, updated=time.time(),
                 # 命中数绑定旧的语义；修改 pattern/action/layer/target 后清零，
@@ -1718,7 +1745,7 @@ class RuleSet:
             rules = tuple(updated_rule if rule.id == rule_id else rule
                           for rule in current.rules)
             ok, save_error = self._save(current._replace(rules=rules))
-            return (updated_rule, "") if ok else (None, save_error)
+            return (self._with_hits(updated_rule), "") if ok else (None, save_error)
 
     def remove_rule(self, rule_id: str) -> tuple[bool, str]:
         with self._lock:
