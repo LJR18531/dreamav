@@ -272,7 +272,8 @@
     'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength',
     'access_configure', 'access_verify_password', 'access_verify_windows', 'access_revoke_tokens',
     'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program',
-    'ai_rules_save_config', 'ai_rules_propose', 'ai_rules_confirm', 'ai_rules_reject']);
+    'ai_rules_save_config', 'ai_rules_propose', 'ai_rules_confirm', 'ai_rules_reject',
+    'url_allowlist_add', 'url_allowlist_update', 'url_allowlist_remove']);
   const r0Session = readR0Session();
   const ACCESS_TOKEN_KEY = 'dreamav.access.token';
   let accessToken = readAccessToken();

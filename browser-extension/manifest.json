@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DreamAV 网站访问拦截",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "按本地维护/火绒导出的域名规则阻止主页面导航，并显示本地告警。",
   "permissions": ["declarativeNetRequestWithHostAccess", "storage", "webNavigation", "tabs"],
   "optional_host_permissions": [

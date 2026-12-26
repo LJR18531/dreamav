@@ -1,0 +1,8 @@
+.url-allow-form { align-items: stretch; }
+.url-allow-rule { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line-soft); }
+.url-allow-rule:first-child { border-top: 0; }
+.url-allow-main { flex: 1; min-width: 0; }
+.url-allow-pattern { font-family: ui-monospace, Consolas, monospace; font-weight: 700; overflow-wrap: anywhere; }
+.url-allow-meta { color: var(--muted); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+.url-allow-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.url-allow-rule input[type="checkbox"] { margin-top: 4px; }

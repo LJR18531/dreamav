@@ -1661,11 +1661,64 @@ class WebApi:
     def url_lookup(self, domain: str) -> dict[str, Any]:
         try:
             from ..scan import url_library
+            from ..scan import url_allowlist
 
-            item = url_library.lookup_domain(str(domain or ""))
+            query = str(domain or "")
+            allowed = url_allowlist.match_domain(query)
+            if allowed is not None:
+                return {"ok": True, "found": False, "allowed": True,
+                        "allow_rule": allowed,
+                        "domain": url_library.normalize_domain(query)}
+            item = url_library.lookup_domain(query)
             return {"ok": True, "found": item is not None, "item": item}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def url_allowlist_status(self) -> dict[str, Any]:
+        try:
+            from ..scan import url_allowlist
+
+            return {"ok": True, **url_allowlist.status()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def url_allowlist_add(self, pattern: str, note: str = "") -> dict[str, Any]:
+        try:
+            from ..scan import url_allowlist
+
+            rule = url_allowlist.add_rule(str(pattern or ""), str(note or ""))
+            return {"ok": True, "rule": rule,
+                    "count": url_allowlist.status().get("enabled_count", 0)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def url_allowlist_update(self, rule_id: str, pattern: Any = None, note: Any = None,
+                             enabled: Any = None,
+                             expected_revision: Any = None) -> dict[str, Any]:
+        try:
+            from ..scan import url_allowlist
+
+            rule = url_allowlist.update_rule(
+                str(rule_id or ""), pattern=pattern, note=note, enabled=enabled,
+                expected_revision=expected_revision)
+            return {"ok": True, "rule": rule,
+                    "count": url_allowlist.status().get("enabled_count", 0)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def url_allowlist_remove(self, rule_id: str,
+                             expected_revision: Any = None) -> dict[str, Any]:
+        try:
+            from ..scan import url_allowlist
+
+            removed = url_allowlist.remove_rule(str(rule_id or ""),
+                                                expected_revision=expected_revision)
+            if not removed:
+                return {"ok": False, "error": "Web 白名单规则不存在"}
+            return {"ok": True, "removed": str(rule_id),
+                    "count": url_allowlist.status().get("enabled_count", 0)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
 
     def url_clear(self) -> dict[str, Any]:
         try:

@@ -1,6 +1,9 @@
 const RULE_ID_BASE = 1000;
 const RULE_ID_MIN = 1000;
 const RULE_ID_LIMIT = 5999;
+const ALLOW_ID_BASE = 6000;
+const ALLOW_ID_LIMIT = 6999;
+const MAX_ALLOW_RULES = ALLOW_ID_LIMIT - ALLOW_ID_BASE + 1;
 const STORAGE_KEY = "blockedDomains";
 
 function normalizeDomain(input) {
@@ -52,6 +55,41 @@ async function syncRules(domains) {
     removeRuleIds: ownedRules.map((rule) => rule.id),
     addRules: rules
   });
+}
+
+// 本地 DreamAV 白名单同步为更高优先级的 DNR allow 规则；requestDomains
+// 同时覆盖该域与其子域，因此 *.dp.cleanip.io 能覆盖随机前缀 URL。
+function ruleForAllowDomain(domain, id) {
+  return {
+    id,
+    priority: 2,
+    action: { type: "allow" },
+    condition: {
+      requestDomains: [domain],
+      resourceTypes: ["main_frame"]
+    }
+  };
+}
+
+async function syncAllowPatterns(patterns) {
+  const domains = [];
+  for (const raw of Array.isArray(patterns) ? patterns : []) {
+    try {
+      const domain = normalizeDomain(String(raw || ""));
+      if (domain && !domains.includes(domain)) domains.push(domain);
+    } catch {
+      // 服务端已校验；对单条异常容错，不阻断其它白名单。
+    }
+    if (domains.length >= MAX_ALLOW_RULES) break;
+  }
+  const oldRules = await chrome.declarativeNetRequest.getDynamicRules();
+  const ownedRules = oldRules.filter((rule) => rule.id >= ALLOW_ID_BASE && rule.id <= ALLOW_ID_LIMIT);
+  const rules = domains.map((domain, index) => ruleForAllowDomain(domain, ALLOW_ID_BASE + index));
+  await chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds: ownedRules.map((rule) => rule.id),
+    addRules: rules
+  });
+  return domains;
 }
 
 async function addDomain(input) {
@@ -106,6 +144,38 @@ async function importDomains(rawDomains, { replace = false } = {}) {
 const BRIDGE_KEY = "localBridge";
 const BRIDGE_DEFAULT = "http://127.0.0.1:17890";
 const bridgeCache = new Map();
+const ALLOW_SYNC_TTL_MS = 15000;
+let allowSyncAt = 0;
+let allowSyncPromise = null;
+
+async function refreshAllowPatterns(config, force = false) {
+  if (!config?.enabled) return [];
+  if (!force && Date.now() - allowSyncAt < ALLOW_SYNC_TTL_MS) return [];
+  if (allowSyncPromise) return allowSyncPromise;
+  allowSyncPromise = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
+    try {
+      const response = await fetch(`${config.url}/api/url_allowlist`, {
+        cache: "no-store", signal: controller.signal
+      });
+      if (!response.ok) return [];
+      const data = await response.json().catch(() => null);
+      if (!data || !data.ok || !Array.isArray(data.patterns || data.domains)) return [];
+      const patterns = Array.isArray(data.patterns) ? data.patterns : data.domains;
+      const synced = await syncAllowPatterns(patterns);
+      allowSyncAt = Date.now();
+      return synced;
+    } catch {
+      // DreamAV 未运行/暂时离线时保留上次有效的 allow 规则；导航仍会实时查询。
+      return [];
+    } finally {
+      clearTimeout(timer);
+      allowSyncPromise = null;
+    }
+  })();
+  return allowSyncPromise;
+}
 
 async function getBridgeConfig() {
   const stored = await chrome.storage.local.get(BRIDGE_KEY);
@@ -122,6 +192,12 @@ async function setBridgeConfig(config) {
     url: String(config.url || BRIDGE_DEFAULT).replace(/\/+$/, "")
   };
   await chrome.storage.local.set({ [BRIDGE_KEY]: value });
+  if (value.enabled) {
+    await refreshAllowPatterns(value, true);
+  } else {
+    await syncAllowPatterns([]);
+    allowSyncAt = 0;
+  }
   return value;
 }
 
@@ -140,8 +216,9 @@ function domainFromUrl(rawUrl) {
 async function lookupLocalBridge(domain, config) {
   const now = Date.now();
   const cached = bridgeCache.get(domain);
-  if (cached && now - cached.at < (cached.found ? 600000 : 60000)) {
-    return cached.found;
+  const ttl = cached ? (cached.allowed ? 5000 : cached.found ? 600000 : 60000) : 0;
+  if (cached && now - cached.at < ttl) {
+    return { found: cached.found, allowed: Boolean(cached.allowed) };
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
@@ -150,16 +227,17 @@ async function lookupLocalBridge(domain, config) {
       `${config.url}/api/url_lookup?domain=${encodeURIComponent(domain)}`,
       { cache: "no-store", signal: controller.signal }
     );
-    if (!response.ok) return false;
+    if (!response.ok) return { found: false, allowed: false };
     const data = await response.json();
-    const found = Boolean(data && data.ok && data.found);
-    bridgeCache.set(domain, { found, at: now });
+    const found = Boolean(data && data.ok && data.found) && !Boolean(data && data.allowed);
+    const allowed = Boolean(data && data.ok && data.allowed);
+    bridgeCache.set(domain, { found, allowed, at: now });
     while (bridgeCache.size > 1200) {
       bridgeCache.delete(bridgeCache.keys().next().value);
     }
-    return found;
+    return { found, allowed };
   } catch {
-    return false;
+    return { found: false, allowed: false };
   } finally {
     clearTimeout(timer);
   }
@@ -172,7 +250,10 @@ async function handleBridgeNavigation(details) {
   if (!config.enabled) return;
   const domain = domainFromUrl(details.url);
   if (!domain) return;
-  if (await lookupLocalBridge(domain, config)) {
+  await refreshAllowPatterns(config);
+  const lookup = await lookupLocalBridge(domain, config);
+  if (lookup.allowed) return;
+  if (lookup.found) {
     try {
       await chrome.tabs.update(details.tabId, {
         url: chrome.runtime.getURL(`blocked.html?domain=${encodeURIComponent(domain)}`)
@@ -194,8 +275,17 @@ chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(BRIDGE_KEY);
   if (!current[BRIDGE_KEY]) {
     await setBridgeConfig({ enabled: false, url: BRIDGE_DEFAULT });
+  } else if (current[BRIDGE_KEY].enabled) {
+    await refreshAllowPatterns(current[BRIDGE_KEY], true);
   }
 });
+
+if (chrome.runtime.onStartup?.addListener) {
+  chrome.runtime.onStartup.addListener(async () => {
+    const config = await getBridgeConfig();
+    if (config.enabled) await refreshAllowPatterns(config, true);
+  });
+}
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "bridge_config") {

@@ -52,6 +52,7 @@ _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
                  "guard_rule_add", "guard_rule_update", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
                  "ai_rules_save_config", "ai_rules_propose", "ai_rules_confirm", "ai_rules_reject",
+                 "url_allowlist_add", "url_allowlist_update", "url_allowlist_remove",
                  "guard_protected_add", "guard_protected_remove", "backend_set",
                  "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength"}
 _ACCESS_WRITES = {"access_configure", "access_verify_password", "access_verify_windows",
@@ -74,6 +75,7 @@ _ACCESS_PROTECTED = {
     "quarantine_add", "quarantine_restore", "quarantine_delete",
     "trust_add", "trust_add_file", "trust_remove",
     "exclusions_add", "exclusions_remove", "url_import_text", "url_clear", "url_feeds_update",
+    "url_allowlist_add", "url_allowlist_update", "url_allowlist_remove",
     "startup_disable", "startup_enable", "schedule_add", "schedule_remove",
     "schedule_toggle", "schedule_run_now", "clear_log",
     "shell_menu_enable", "shell_menu_disable", "network_terminate",
@@ -115,6 +117,7 @@ _ALLOWED = {
     "url_library_status", "url_import_text", "url_export", "url_clear",
     "url_search", "url_lookup", "url_feeds_status", "url_feeds_update",
     "url_feeds_auto", "memory_scan", "network_connections", "network_terminate", "network_export",
+    "url_allowlist_status", "url_allowlist_add", "url_allowlist_update", "url_allowlist_remove",
     "wfp_status", "wfp_block", "wfp_unblock", "wfp_clear",
     "etw_status", "etw_start", "etw_stop", "etw_events",
     "exclusions_status", "exclusions_add", "exclusions_remove",
@@ -300,6 +303,18 @@ class _LookupHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             self._json(200, {"ok": True, "service": "dreamav-url-lookup"})
+            return
+        if parsed.path == "/api/url_allowlist":
+            try:
+                result = self.api.url_allowlist_status()
+                self._json(200, {
+                    "ok": bool(result.get("ok")),
+                    "domains": [row["domain"] for row in (result.get("rules") or [])
+                                if row.get("enabled")],
+                    "patterns": list(result.get("patterns") or []),
+                })
+            except Exception as exc:  # noqa: BLE001
+                self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return
         if parsed.path != "/api/url_lookup":
             self._json(404, {"ok": False, "error": "not found"})
