@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import os
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -48,7 +50,8 @@ CREDENTIAL_ACCESS_MASK = 0x0008 | 0x0010 | 0x0020 | 0x0040  # VM_OPERATION|VM_RE
 API_OPERATIONS = (
     "alloc", "protect", "mapview", "write", "read", "thread_create", "apc",
     "set_context", "open_process", "suspend", "resume", "unmap", "hook",
-    "dump", "token", "call", "local",
+    "dump", "token", "call", "local", "token_use", "process_create",
+    "section", "registry_set", "service",
 )
 DETECTORS = (
     "remote_injection",
@@ -56,6 +59,19 @@ DETECTORS = (
     "process_hollowing",
     "credential_access",
     "exec_memory",
+    "token_abuse",
+    "global_hook",
+    "shadow_copy_abuse",
+)
+_DEFAULT_PRIVILEGED_TARGETS = ("lsass.exe", "winlogon.exe", "services.exe", "wininit.exe")
+_HIGH_RISK_HOOK_IDS = frozenset({2, 3, 5, 7, 13, 14})
+_SUSPICIOUS_HOOK_PATH_PARTS = (
+    "\\temp\\", "\\appdata\\local\\temp\\", "\\appdata\\roaming\\",
+    "\\programdata\\", "\\users\\public\\", "\\downloads\\",
+)
+_ISO_CREATE_TIME_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d+))?(?:([Zz])|([+-])(\d{2})(?::?(\d{2}))?)?$"
 )
 _SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _FAMILY_CATEGORY = {
@@ -124,6 +140,50 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "openprocesstoken": ("OpenProcessToken", "token", "token"),
     "duplicatetokenex": ("DuplicateTokenEx", "token", "token"),
     "adjusttokenprivileges": ("AdjustTokenPrivileges", "token", "token"),
+    "ntallocatevirtualmemoryex": ("NtAllocateVirtualMemoryEx", "alloc", "memory"),
+    "ntwow64writevirtualmemory64": ("NtWow64WriteVirtualMemory64", "write", "memory"),
+    "ntwow64readvirtualmemory64": ("NtWow64ReadVirtualMemory64", "read", "memory"),
+    "ntcreatethread": ("NtCreateThread", "thread_create", "thread"),
+    "ntqueueapcthreadex2": ("NtQueueApcThreadEx2", "apc", "thread"),
+    "mapviewoffileex": ("MapViewOfFileEx", "mapview", "memory"),
+    "ntcreatesection": ("NtCreateSection", "section", "memory"),
+    "zwcreatesection": ("NtCreateSection", "section", "memory"),
+    "openthreadtoken": ("OpenThreadToken", "token", "token"),
+    "openthreadtokenex": ("OpenThreadTokenEx", "token", "token"),
+    "ntopenthreadtoken": ("NtOpenThreadToken", "token", "token"),
+    "ntopenthreadtokenex": ("NtOpenThreadTokenEx", "token", "token"),
+    "duplicatetoken": ("DuplicateToken", "token", "token"),
+    "logonuserw": ("LogonUserW", "token", "token"),
+    "logonusera": ("LogonUserA", "token", "token"),
+    "createprocesswithtokenw": ("CreateProcessWithTokenW", "token_use", "token"),
+    "createprocesswithtokena": ("CreateProcessWithTokenA", "token_use", "token"),
+    "impersonateloggedonuser": ("ImpersonateLoggedOnUser", "token_use", "token"),
+    "setthreadtoken": ("SetThreadToken", "token_use", "token"),
+    "createprocessa": ("CreateProcessA", "process_create", "process"),
+    "createprocessw": ("CreateProcessW", "process_create", "process"),
+    "createprocessasuserw": ("CreateProcessAsUserW", "process_create", "process"),
+    "createprocessasusera": ("CreateProcessAsUserA", "process_create", "process"),
+    "createprocesswithlogonw": ("CreateProcessWithLogonW", "process_create", "process"),
+    "createprocesswithlogona": ("CreateProcessWithLogonA", "process_create", "process"),
+    "winexec": ("WinExec", "process_create", "process"),
+    "shellexecutea": ("ShellExecuteA", "process_create", "process"),
+    "shellexecutew": ("ShellExecuteW", "process_create", "process"),
+    "shellexecuteexa": ("ShellExecuteExA", "process_create", "process"),
+    "shellexecuteexw": ("ShellExecuteExW", "process_create", "process"),
+    "ntcreateuserprocess": ("NtCreateUserProcess", "process_create", "process"),
+    "rtlcreateuserprocess": ("RtlCreateUserProcess", "process_create", "process"),
+    "regsetvalueexa": ("RegSetValueExA", "registry_set", "registry"),
+    "regsetvalueexw": ("RegSetValueExW", "registry_set", "registry"),
+    "ntsetvaluekey": ("NtSetValueKey", "registry_set", "registry"),
+    "zwnsetvaluekey": ("NtSetValueKey", "registry_set", "registry"),
+    "createservicea": ("CreateServiceA", "service", "service"),
+    "createservicew": ("CreateServiceW", "service", "service"),
+    "changeserviceconfiga": ("ChangeServiceConfigA", "service", "service"),
+    "changeserviceconfigw": ("ChangeServiceConfigW", "service", "service"),
+    "startservicea": ("StartServiceA", "service", "service"),
+    "startservicew": ("StartServiceW", "service", "service"),
+    "openscmanagera": ("OpenSCManagerA", "service", "service"),
+    "openscmanagerw": ("OpenSCManagerW", "service", "service"),
 }
 
 API_ALIASES: dict[str, tuple[str, str, str]] = _API_TABLE
@@ -195,11 +255,11 @@ def _to_uint(value: Any, *, bits: int = 64, name: str = "value") -> int:
 
 
 def _create_time(value: Any) -> int:
-    """Parse a process creation time as FILETIME; invalid/empty values return 0.
+    """Parse a process creation time as FILETIME with exact 100 ns precision.
 
     ETW-TI reports ISO-8601 timestamps while API hooks usually report Windows
-    FILETIME integers.  A malformed creation time must never drop the API event
-    (enforcement simply falls back to PID-only matching with create_time=0).
+    FILETIME integers.  All date arithmetic below uses integers so a 100 ns
+    tick is never lost through float multiplication; malformed values return 0.
     """
     if value is None or value == "":
         return 0
@@ -217,31 +277,76 @@ def _create_time(value: Any) -> int:
         return _to_uint(text, bits=64, name="create_time")
     except ApiEventError:
         pass
-    iso = text
-    if iso.endswith("Z"):
-        iso = iso[:-1] + "+00:00"
-    # Python fromisoformat accepts at most microseconds.
-    if "." in iso:
-        head, _, tail = iso.partition(".")
-        digits = ""
-        rest = ""
-        for index, ch in enumerate(tail):
-            if ch.isdigit():
-                digits += ch
-            else:
-                rest = tail[index:]
-                break
-        iso = f"{head}.{digits[:6].ljust(6, '0')}{rest}" if digits else head + rest
+    match = _ISO_CREATE_TIME_RE.match(text)
+    if match is None:
+        return 0
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    fraction = match.group(7) or ""
+    frac_ticks = int((fraction[:7]).ljust(7, "0")) if fraction else 0
+    offset_seconds = 0
+    if match.group(9):
+        off_hour = int(match.group(10))
+        off_minute = int(match.group(11) or "0")
+        if off_hour > 23 or off_minute > 59:
+            return 0
+        offset_seconds = (off_hour * 3600 + off_minute * 60) * (
+            -1 if match.group(9) == "-" else 1)
     try:
-        dt = datetime.fromisoformat(iso)
+        local = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
     except ValueError:
         return 0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
     epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
-    seconds = (dt.astimezone(timezone.utc) - epoch).total_seconds()
-    filetime = int(seconds * 10_000_000)
+    delta_days = (local - epoch).days
+    total_seconds = delta_days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds
+    if total_seconds < 0:
+        return 0
+    filetime = total_seconds * 10_000_000 + frac_ticks
     return filetime if 0 <= filetime < (1 << 64) else 0
+
+
+def _address_text(value: Any, *, max_len: int = 32) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return _clean_text(value, max_len=max_len)
+    if isinstance(value, (int, float)):
+        try:
+            parsed = _to_uint(value, bits=64, name="address")
+        except ApiEventError:
+            return ""
+        return f"0x{parsed:X}"
+    return ""
+
+
+def _pattern_matches(text: str, patterns: Iterable[str]) -> bool:
+    lowered = text.lower()
+    return any(fnmatch.fnmatchcase(lowered, pattern) for pattern in patterns)
+
+
+def _destructive_shadow_command(command_line: str) -> bool:
+    lower = command_line.lower()
+    tokens = [token.strip("\"'") for token in lower.split()]
+    if not tokens:
+        return False
+    has_token = lambda needle: any(token == needle for token in tokens)  # noqa: E731
+    has_contains = lambda needle: any(needle in token for token in tokens)  # noqa: E731
+    has_delete = has_token("delete")
+    if has_contains("vssadmin") and has_delete and has_contains("shadow"):
+        return True
+    if has_contains("wmic") and has_contains("shadowcopy") and has_delete:
+        return True
+    if has_contains("wbadmin") and has_delete and (
+            has_contains("catalog") or has_contains("systemstatebackup")):
+        return True
+    if has_contains("bcdedit"):
+        if has_contains("recoveryenabled") and has_token("no"):
+            return True
+        if has_contains("bootstatuspolicy") and has_contains("ignoreallfailures"):
+            return True
+        if has_token("deletevalue") and (
+                has_contains("recoveryenabled") or has_contains("bootstatuspolicy")):
+            return True
+    return False
 
 
 def _first(mapping: dict[str, Any], *names: str) -> Any:
@@ -373,7 +478,7 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
         protection = _to_uint(
             _field(fields, "ProtectionMask", "Protection"), name="ProtectionMask", bits=32)
         size = _to_uint(_field(fields, "RegionSize", "Size"), name="RegionSize", bits=64)
-        address = _clean_text(_field(fields, "BaseAddress", "Address"), max_len=32)
+        address = _address_text(_first(fields, "BaseAddress", "Address"))
         caller_type = _field(fields, "CallerType").strip().lower()
         if caller_type in ("kernel", "kernelmode", "system", "1", "true", "yes"):
             kernel_caller = True
@@ -428,9 +533,48 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
         size = _to_uint(
             _first(raw, "size", "region_size") or _first(obj, "size"),
             name="size", bits=64)
-        address = _clean_text(_first(raw, "address", "base_address") or _first(obj, "address"),
-                              max_len=32)
+        raw_address = _first(raw, "address", "base_address")
+        if raw_address is None:
+            raw_address = _first(obj, "address")
+        address = _address_text(raw_address)
         kernel_caller = raw.get("kernel_caller", False) is True
+
+    extra_source: dict[str, Any] = {}
+    extra_object: dict[str, Any] = {}
+    if is_etw_ti and isinstance(raw.get("fields"), dict):
+        extra_source = raw["fields"]
+    else:
+        extra_object = raw.get("object") if isinstance(raw.get("object"), dict) else {}
+
+    def _extra(*names: str) -> Any:
+        value = _first(raw, *names)
+        if value is not None:
+            return value
+        value = _first(extra_source, *names)
+        if value is not None:
+            return value
+        value = _first(extra_object, *names)
+        if value is not None:
+            return value
+        subject_map = raw.get("subject") if isinstance(raw.get("subject"), dict) else {}
+        return _first(subject_map, *names)
+
+    command_line = _clean_text(_extra("command_line", "cmdline", "command",
+                                      "process_command_line"), max_len=2048)
+    hook_id = _to_uint(_extra("hook_id", "id_hook"), name="hook_id", bits=32)
+    thread_id = _to_uint(_extra("thread_id", "hook_thread_id", "tid"),
+                         name="thread_id", bits=32)
+    module = _clean_text(_extra("module", "module_path", "dll", "hook_module"),
+                         max_len=MAX_IMAGE_CHARS)
+    registry_path = _clean_text(_extra("registry_path", "key_path"),
+                                max_len=MAX_IMAGE_CHARS)
+    value_name = _clean_text(_extra("value_name"), max_len=256)
+    value_data = _clean_text(_extra("value_data"), max_len=1024)
+    service_name = _clean_text(_extra("service_name"), max_len=256)
+    service_binary = _clean_text(_extra("service_binary", "binary_path", "service_path"),
+                                 max_len=1024)
+    creation_flags = _to_uint(_extra("creation_flags"), name="creation_flags", bits=32)
+    parent_pid = _to_uint(_extra("parent_pid"), name="parent_pid", bits=32)
 
     if caller_pid == 0 and not kernel_caller and operation != "local":
         raise ApiEventError("API event missing calling pid")
@@ -476,6 +620,17 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
             "address": address,
             "blocked": blocked,
             "synchronous": synchronous,
+            "command_line": command_line,
+            "hook_id": hook_id,
+            "thread_id": thread_id,
+            "module": module,
+            "registry_path": registry_path,
+            "value_name": value_name,
+            "value_data": value_data,
+            "service_name": service_name,
+            "service_binary": service_binary,
+            "creation_flags": creation_flags,
+            "parent_pid": parent_pid,
         },
         "api": {
             "name": api_name,
@@ -531,20 +686,21 @@ def _normalize_patterns(value: Any, name: str) -> tuple[str, ...]:
         text = _clean_text(item, max_len=MAX_IMAGE_CHARS)
         if not text:
             raise ValueError(f"{name} contains an empty pattern")
-        if text.lower() not in result:
-            result.append(text.lower())
+        normalized = text.replace("/", "\\").lower()
+        if normalized not in result:
+            result.append(normalized)
     return tuple(result)
 
 
-class ApiBehaviorGuard:
+class _PythonApiBehaviorGuard:
     """有界 API 行为链检测器（monitor 仅告警，protect 可建议阻断/终止）。"""
 
     def __init__(self, policy: dict[str, Any] | None = None) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._seq = 0
         self._actors: OrderedDict[tuple[int, int], OrderedDict[int, deque[dict[str, Any]]]] = \
             OrderedDict()
-        self._last_alert: OrderedDict[tuple[int, int, int, str], float] = OrderedDict()
+        self._last_alert: OrderedDict[tuple[int, int, int, int, str], float] = OrderedDict()
         self._stats: dict[str, Any] = {}
         self._mode = "monitor"
         self._window_s = 15.0
@@ -553,6 +709,7 @@ class ApiBehaviorGuard:
         self._allow_images: tuple[str, ...] = ()
         self._allow_pids: tuple[int, ...] = ()
         self._credential_targets: tuple[str, ...] = ("lsass.exe",)
+        self._privileged_targets: tuple[str, ...] = _DEFAULT_PRIVILEGED_TARGETS
         self._detectors: tuple[str, ...] = DETECTORS
         self._allow_kernel_callers = False
         self.configure(policy or {})
@@ -566,67 +723,74 @@ class ApiBehaviorGuard:
             raise ValueError("API guard policy must be an object")
         allowed = {
             "mode", "window_s", "cooldown_s", "auto_terminate", "allow_images",
-            "allow_pids", "credential_targets", "detectors", "allow_kernel_callers",
+            "allow_pids", "credential_targets", "privileged_targets", "detectors",
+            "allow_kernel_callers",
         }
         unknown = sorted(set(patch) - allowed)
         if unknown:
             raise ValueError(f"unknown API guard policy keys: {unknown}")
-        mode = self._mode
-        window_s = self._window_s
-        cooldown_s = self._cooldown_s
-        auto_terminate = self._auto_terminate
-        allow_images = self._allow_images
-        allow_pids = self._allow_pids
-        credential_targets = self._credential_targets
-        detectors = self._detectors
-        allow_kernel_callers = self._allow_kernel_callers
-        if "mode" in patch:
-            mode = str(patch["mode"]).strip().lower()
-            if mode not in ("monitor", "protect"):
-                raise ValueError("mode must be monitor or protect")
-        if "window_s" in patch:
-            window_s = _bounded_number(patch["window_s"], "window_s", 1.0, MAX_WINDOW_SECONDS)
-        if "cooldown_s" in patch:
-            cooldown_s = _bounded_number(patch["cooldown_s"], "cooldown_s", 0.0,
-                                         MAX_COOLDOWN_SECONDS)
-        if "auto_terminate" in patch:
-            auto_terminate = _as_bool(patch["auto_terminate"], "auto_terminate")
-        if "allow_kernel_callers" in patch:
-            allow_kernel_callers = _as_bool(patch["allow_kernel_callers"],
-                                            "allow_kernel_callers")
-        if "allow_images" in patch:
-            allow_images = _normalize_patterns(patch["allow_images"], "allow_images")
-        if "credential_targets" in patch:
-            credential_targets = _normalize_patterns(patch["credential_targets"],
-                                                     "credential_targets")
-            if not credential_targets:
-                raise ValueError("credential_targets must not be empty")
-        if "allow_pids" in patch:
-            raw = patch["allow_pids"]
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                raw = [raw]
-            if not isinstance(raw, (list, tuple)) or len(raw) > 256:
-                raise ValueError("allow_pids must be a list of <=256 PIDs")
-            pids: list[int] = []
-            for item in raw:
-                pid = _bounded_int(item, "allow_pids entry", 1, 0xFFFFFFFF)
-                if pid not in pids:
-                    pids.append(pid)
-            allow_pids = tuple(pids)
-        if "detectors" in patch:
-            raw = patch["detectors"]
-            if isinstance(raw, str):
-                raw = [raw]
-            if not isinstance(raw, (list, tuple)) or not raw:
-                raise ValueError("detectors must be a non-empty list")
-            selected: list[str] = []
-            for item in raw:
-                if item not in DETECTORS:
-                    raise ValueError(f"unknown detector {item!r}")
-                if item not in selected:
-                    selected.append(item)
-            detectors = tuple(selected)
         with self._lock:
+            mode = self._mode
+            window_s = self._window_s
+            cooldown_s = self._cooldown_s
+            auto_terminate = self._auto_terminate
+            allow_images = self._allow_images
+            allow_pids = self._allow_pids
+            credential_targets = self._credential_targets
+            privileged_targets = self._privileged_targets
+            detectors = self._detectors
+            allow_kernel_callers = self._allow_kernel_callers
+            if "mode" in patch:
+                mode = str(patch["mode"]).strip().lower()
+                if mode not in ("monitor", "protect"):
+                    raise ValueError("mode must be monitor or protect")
+            if "window_s" in patch:
+                window_s = _bounded_number(patch["window_s"], "window_s", 1.0, MAX_WINDOW_SECONDS)
+            if "cooldown_s" in patch:
+                cooldown_s = _bounded_number(patch["cooldown_s"], "cooldown_s", 0.0,
+                                             MAX_COOLDOWN_SECONDS)
+            if "auto_terminate" in patch:
+                auto_terminate = _as_bool(patch["auto_terminate"], "auto_terminate")
+            if "allow_kernel_callers" in patch:
+                allow_kernel_callers = _as_bool(patch["allow_kernel_callers"],
+                                                "allow_kernel_callers")
+            if "allow_images" in patch:
+                allow_images = _normalize_patterns(patch["allow_images"], "allow_images")
+            if "credential_targets" in patch:
+                credential_targets = _normalize_patterns(patch["credential_targets"],
+                                                         "credential_targets")
+                if not credential_targets:
+                    raise ValueError("credential_targets must not be empty")
+            if "privileged_targets" in patch:
+                privileged_targets = _normalize_patterns(patch["privileged_targets"],
+                                                         "privileged_targets")
+                if not privileged_targets:
+                    raise ValueError("privileged_targets must not be empty")
+            if "allow_pids" in patch:
+                raw = patch["allow_pids"]
+                if isinstance(raw, int) and not isinstance(raw, bool):
+                    raw = [raw]
+                if not isinstance(raw, (list, tuple)) or len(raw) > 256:
+                    raise ValueError("allow_pids must be a list of <=256 PIDs")
+                pids: list[int] = []
+                for item in raw:
+                    pid = _bounded_int(item, "allow_pids entry", 1, 0xFFFFFFFF)
+                    if pid not in pids:
+                        pids.append(pid)
+                allow_pids = tuple(pids)
+            if "detectors" in patch:
+                raw = patch["detectors"]
+                if isinstance(raw, str):
+                    raw = [raw]
+                if not isinstance(raw, (list, tuple)) or not raw:
+                    raise ValueError("detectors must be a non-empty list")
+                selected: list[str] = []
+                for item in raw:
+                    if item not in DETECTORS:
+                        raise ValueError(f"unknown detector {item!r}")
+                    if item not in selected:
+                        selected.append(item)
+                detectors = tuple(selected)
             self._mode = mode
             self._window_s = window_s
             self._cooldown_s = cooldown_s
@@ -634,9 +798,10 @@ class ApiBehaviorGuard:
             self._allow_images = allow_images
             self._allow_pids = allow_pids
             self._credential_targets = credential_targets
+            self._privileged_targets = privileged_targets
             self._detectors = detectors
             self._allow_kernel_callers = allow_kernel_callers
-        return self.policy()
+            return self.policy()
 
     def policy(self) -> dict[str, Any]:
         with self._lock:
@@ -648,6 +813,7 @@ class ApiBehaviorGuard:
                 "allow_images": list(self._allow_images),
                 "allow_pids": list(self._allow_pids),
                 "credential_targets": list(self._credential_targets),
+                "privileged_targets": list(self._privileged_targets),
                 "detectors": list(self._detectors),
                 "allow_kernel_callers": self._allow_kernel_callers,
             }
@@ -715,8 +881,11 @@ class ApiBehaviorGuard:
         else:
             actor.move_to_end(target_key)
         cutoff = now - self._window_s
-        while history and history[0]["time"] < cutoff:
-            history.popleft()
+        if any(row["time"] < cutoff for row in history):
+            pruned = deque((row for row in history if row["time"] >= cutoff),
+                           maxlen=MAX_EVENTS_PER_TARGET)
+            actor[target_key] = pruned
+            history = pruned
         return history
 
     @staticmethod
@@ -765,10 +934,17 @@ class ApiBehaviorGuard:
             })
 
         enabled = set(self._detectors)
-        memory_ops = ops & _WRITE_OPS
+        obj = context["object"]
+        memory_ops = set(ops & {"alloc", "write", "mapview"})
+        if any(row["op"] == "protect" and (row["writable"] or row["executable"])
+               for row in history):
+            memory_ops.add("protect")
         exec_ops = ops & _EXEC_OPS
         if "remote_injection" in enabled and memory_ops and exec_ops:
-            severity = "critical" if (ops & {"write", "protect"}) and exec_ops else "high"
+            critical_memory = "write" in ops or any(
+                row["op"] == "protect" and (row["writable"] or row["executable"])
+                for row in history)
+            severity = "critical" if critical_memory else "high"
             add("remote_injection", severity, 96.0 if severity == "critical" else 88.0,
                 "跨进程内存写入并触发远程执行",
                 f"同一主体在窗口内对目标进程组合调用 {sorted(memory_ops)} 与 {sorted(exec_ops)}，"
@@ -782,7 +958,7 @@ class ApiBehaviorGuard:
             add("process_hollowing", "critical", 95.0, "进程镂空/映像替换",
                 "挂起或卸载目标映像后写入内存并恢复/重设线程上下文，符合进程镂空 API 链。")
         if "credential_access" in enabled:
-            credential_hit = basename in self._credential_targets and (
+            credential_hit = _pattern_matches(basename, self._credential_targets) and (
                 bool(ops & {"read", "write", "dump"})
                 or ("open_process" in ops and bool(desired_access & CREDENTIAL_ACCESS_MASK))
             )
@@ -800,6 +976,33 @@ class ApiBehaviorGuard:
             if exec_memory:
                 add("exec_memory", "high", 86.0, "跨进程可执行内存写入",
                     "目标进程被分配/改为可执行（含可写）内存并伴随写入或远程执行准备。")
+        if "token_abuse" in enabled \
+                and _pattern_matches(basename, self._privileged_targets) \
+                and "token" in ops and "token_use" in ops:
+            add("token_abuse", "critical", 95.0, "敏感进程令牌窃取/冒用",
+                f"主体访问敏感目标 {basename} 的令牌并尝试冒用或以令牌启动进程，"
+                "符合令牌窃取 API 链。")
+        if "global_hook" in enabled and context["api"]["operation"] == "hook":
+            hook_id = int(obj.get("hook_id") or 0)
+            thread_id = int(obj.get("thread_id") or 0)
+            module = str(obj.get("module") or "").strip().replace("/", "\\").lower()
+            suspicious_module = (
+                not module
+                or any(part in module for part in _SUSPICIOUS_HOOK_PATH_PARTS)
+                or not (module.startswith("\\\\") or (
+                    len(module) >= 3 and module[0].isalpha()
+                    and module[1:3] == ":\\"))
+            )
+            if hook_id in _HIGH_RISK_HOOK_IDS and thread_id == 0 and suspicious_module:
+                add("global_hook", "high", 90.0, "全局高风险钩子安装",
+                    f"主体安装全局高风险钩子（hook_id={hook_id}），模块位于可疑路径或为空，"
+                    "可能用于键盘记录/消息劫持。")
+        if "shadow_copy_abuse" in enabled \
+                and context["api"]["operation"] == "process_create" \
+                and _destructive_shadow_command(str(obj.get("command_line") or "")):
+            add("shadow_copy_abuse", "critical", 96.0, "卷影副本/恢复环境破坏命令",
+                "主体通过进程创建 API 执行破坏性卷影副本/恢复环境命令："
+                f"{obj.get('command_line') or ''}")
         return findings
 
     def _ingest_context(self, context: dict[str, Any], *, current: float) -> dict[str, Any]:
@@ -810,7 +1013,10 @@ class ApiBehaviorGuard:
                 "action": "allow", "detector": "", "severity": "info", "reason": "",
                 "block": False, "terminate": False, "enforce": False, "matched": False,
             }
-            if context["api"]["operation"] == "local" or not context["object"].get("remote"):
+            operation = context["api"]["operation"]
+            if operation == "local" or (
+                    not context["object"].get("remote")
+                    and operation not in ("hook", "process_create")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):
@@ -822,6 +1028,7 @@ class ApiBehaviorGuard:
             actor_key = (int(subject.get("pid") or 0),
                          int(subject.get("create_time") or 0))
             target_pid = int(context["object"].get("target_pid") or 0)
+            target_create_time = int(context["object"].get("target_create_time") or 0)
             history = self._prune_actor_locked(actor_key, target_pid, current)
             entry = self._entry_from_context(context, current)
             history.append(entry)
@@ -832,7 +1039,8 @@ class ApiBehaviorGuard:
             emitted: list[dict[str, Any]] = []
             suppressed = 0
             for finding in findings:
-                key = (actor_key[0], actor_key[1], target_pid, finding["detector"])
+                key = (actor_key[0], actor_key[1], target_pid, target_create_time,
+                       finding["detector"])
                 last = self._last_alert.get(key)
                 if last is not None and self._cooldown_s > 0 \
                         and current - last < self._cooldown_s:
@@ -895,47 +1103,7 @@ class ApiBehaviorGuard:
     def event_for(self, assessment: dict[str, Any],
                   finding: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """把评估结果转成 ``dreamav.event.v1`` 审计事件（可选）。"""
-        context = assessment.get("event")
-        if not isinstance(context, dict):
-            return None
-        row = finding
-        if row is None:
-            rows = assessment.get("findings") or []
-            if not rows:
-                return None
-            row = rows[0]
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        obj = dict(context.get("object") or {})
-        api = context.get("api") or {}
-        obj.update({
-            "api": str(api.get("name") or ""),
-            "api_operation": str(api.get("operation") or ""),
-            "detector": str(row.get("detector") or ""),
-            "reason": str(row.get("reason") or ""),
-        })
-        labels = [str(item) for item in (context.get("labels") or [])
-                  if isinstance(item, str)][:20]
-        labels.extend([f"detector:{row.get('detector', '')}",
-                       "dreamav-api-guard"])
-        subject = dict(context.get("subject") or {})
-        subject["pid"] = int(subject.get("pid") or 0)
-        return {
-            "schema": "dreamav.event.v1",
-            "event_id": f"api-guard:{int(subject.get('pid') or 0)}:"
-                        f"{int(assessment.get('sequence_id') or 0)}:"
-                        f"{row.get('detector', '')}",
-            "ts": ts,
-            "source": "dreamav-api-guard",
-            "event": API_CALL_EVENT,
-            "category": str(context.get("category") or "memory"),
-            "action": str(context.get("action") or API_CALL_EVENT),
-            "severity": str(row.get("severity") or "high"),
-            "verdict": "malicious" if row.get("severity") in ("high", "critical")
-                       else "suspicious",
-            "subject": subject,
-            "object": obj,
-            "labels": labels[:32],
-        }
+        return _event_for(assessment, finding)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -948,6 +1116,7 @@ class ApiBehaviorGuard:
                 "allow_images": list(self._allow_images),
                 "allow_pids": list(self._allow_pids),
                 "credential_targets": list(self._credential_targets),
+                "privileged_targets": list(self._privileged_targets),
                 "allow_kernel_callers": self._allow_kernel_callers,
                 "active_actors": len(self._actors),
                 "schema": API_CALL_SCHEMA,
@@ -956,6 +1125,221 @@ class ApiBehaviorGuard:
                     "detector_counts": dict(self._stats.get("detector_counts") or {}),
                 },
             }
+
+
+def _event_for(assessment: dict[str, Any],
+               finding: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    context = assessment.get("event")
+    if not isinstance(context, dict):
+        return None
+    row = finding
+    if row is None:
+        rows = assessment.get("findings") or []
+        if not rows:
+            return None
+        row = rows[0]
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    obj = dict(context.get("object") or {})
+    api = context.get("api") or {}
+    obj.update({
+        "api": str(api.get("name") or ""),
+        "api_operation": str(api.get("operation") or ""),
+        "detector": str(row.get("detector") or ""),
+        "reason": str(row.get("reason") or ""),
+    })
+    labels = [str(item) for item in (context.get("labels") or [])
+              if isinstance(item, str)][:20]
+    labels.extend([f"detector:{row.get('detector', '')}", "dreamav-api-guard"])
+    subject = dict(context.get("subject") or {})
+    subject["pid"] = int(subject.get("pid") or 0)
+    return {
+        "schema": "dreamav.event.v1",
+        "event_id": f"api-guard:{int(subject.get('pid') or 0)}:"
+                    f"{int(assessment.get('sequence_id') or 0)}:"
+                    f"{row.get('detector', '')}",
+        "ts": ts,
+        "source": "dreamav-api-guard",
+        "event": API_CALL_EVENT,
+        "category": str(context.get("category") or "memory"),
+        "action": str(context.get("action") or API_CALL_EVENT),
+        "severity": str(row.get("severity") or "high"),
+        "verdict": "malicious" if row.get("severity") in ("high", "critical")
+                   else "suspicious",
+        "subject": subject,
+        "object": obj,
+        "labels": labels[:32],
+    }
+
+
+_POLICY_KEYS = (
+    "mode", "window_s", "cooldown_s", "auto_terminate", "allow_images",
+    "allow_pids", "credential_targets", "privileged_targets", "detectors",
+    "allow_kernel_callers",
+)
+
+
+def _policy_from_status(status: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key in _POLICY_KEYS:
+        value = status.get(key)
+        if key in ("allow_images", "allow_pids", "credential_targets",
+                   "privileged_targets", "detectors"):
+            result[key] = list(value or [])
+        else:
+            result[key] = value
+    return result
+
+
+def _rust_core_module() -> Any:
+    try:
+        from . import rust_core
+        return rust_core
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _destroy_rust_handle(handle: int) -> None:
+    try:
+        core = _rust_core_module()
+        if core is not None and core.available():
+            core.call("apiguard.destroy", handle=int(handle))
+    except Exception:  # noqa: BLE001 - finalizer must never raise
+        pass
+
+
+class ApiBehaviorGuard:
+    """API 行为链检测门面：优先使用 Rust 核心，缺失时回退纯 Python。
+
+    ``backend="auto"`` 在 ``dreamav_core`` 提供 ``apiguard`` 能力时使用进程内
+    Rust 引擎（零额外进程/零 Python 热路径开销），否则回退 Python。可用
+    ``backend="python"`` / ``"rust"`` 显式选择；``backend`` 属性给出实际后端。
+    """
+
+    def __init__(self, policy: dict[str, Any] | None = None, *,
+                 backend: str = "auto") -> None:
+        if backend not in ("auto", "rust", "python"):
+            raise ValueError("backend must be auto, rust or python")
+        if backend == "auto":
+            env_backend = os.environ.get("DREAMAV_API_GUARD_BACKEND", "").strip().lower()
+            if env_backend in ("rust", "python"):
+                backend = env_backend
+        self._backend = "python"
+        self._python: _PythonApiBehaviorGuard | None = None
+        self._rust_core: Any = None
+        self._rust_handle = 0
+        self._finalizer: Any = None
+        if backend in ("auto", "rust"):
+            core = _rust_core_module()
+            supported = False
+            if core is not None:
+                try:
+                    supported = bool((core.info().get("apiguard") or {}).get(
+                        "backend") == "rust")
+                except Exception:  # noqa: BLE001
+                    supported = False
+            if supported:
+                try:
+                    status = core.call("apiguard.create",
+                                       policy=policy if policy is not None else {})
+                    handle = int(status.get("handle") or 0)
+                    if handle <= 0:
+                        raise core.RustCoreError("Rust API guard did not return a handle")
+                except Exception as exc:  # noqa: BLE001
+                    if backend == "rust":
+                        raise ValueError(str(exc)) from None
+                    # An old/incompatible Rust library falls back to Python.
+                    if isinstance(exc, core.RustCoreError) and "unknown" not in str(exc).lower():
+                        raise ValueError(str(exc)) from None
+                else:
+                    self._rust_core = core
+                    self._rust_handle = handle
+                    self._backend = "rust"
+                    import weakref
+                    self._finalizer = weakref.finalize(self, _destroy_rust_handle, handle)
+                    return
+            if backend == "rust":
+                raise RuntimeError("Rust API guard backend is unavailable")
+        self._python = _PythonApiBehaviorGuard(policy)
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    def _rust_call(self, op: str, **fields: Any) -> Any:
+        if self._backend != "rust" or self._rust_core is None:
+            raise RuntimeError("Rust API guard backend is not active")
+        return self._rust_core.call(op, handle=self._rust_handle, **fields)
+
+    def _fallback_python(self) -> _PythonApiBehaviorGuard:
+        if self._python is None:
+            try:
+                policy = self.policy()
+            except Exception:  # noqa: BLE001
+                policy = {}
+            self._python = _PythonApiBehaviorGuard(policy)
+        return self._python
+
+    def configure(self, patch: dict[str, Any] | None = None) -> dict[str, Any]:
+        if patch is None:
+            patch = {}
+        if self._backend == "python":
+            assert self._python is not None
+            return self._python.configure(patch)
+        try:
+            status = self._rust_call("apiguard.configure", patch=patch)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(str(exc)) from None
+        return _policy_from_status(status)
+
+    def policy(self) -> dict[str, Any]:
+        if self._backend == "python":
+            assert self._python is not None
+            return self._python.policy()
+        return _policy_from_status(self._rust_call("apiguard.status"))
+
+    def reset(self) -> None:
+        if self._backend == "python":
+            assert self._python is not None
+            self._python.reset()
+            return
+        self._rust_call("apiguard.reset")
+
+    def ingest(self, raw: Any, *, now: float | None = None) -> dict[str, Any]:
+        if self._backend == "python":
+            assert self._python is not None
+            return self._python.ingest(raw, now=now)
+        current = time.monotonic() if now is None else float(now)
+        try:
+            return self._rust_call("apiguard.ingest", event=raw, now=current)
+        except Exception:  # noqa: BLE001 - never leak backend failures into callers
+            return self._fallback_python().ingest(raw, now=current)
+
+    def event_for(self, assessment: dict[str, Any],
+                  finding: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        return _event_for(assessment, finding)
+
+    def status(self) -> dict[str, Any]:
+        if self._backend == "python":
+            assert self._python is not None
+            status = dict(self._python.status())
+        else:
+            status = dict(self._rust_call("apiguard.status"))
+            status.pop("handle", None)
+        status["backend"] = self._backend
+        return status
+
+    def close(self) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            _destroy_rust_handle(self._rust_handle)
+        self._rust_handle = 0
+        self._rust_core = None
+
+    def __enter__(self) -> "ApiBehaviorGuard":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
 
 
 __all__ = [

@@ -1,0 +1,2718 @@
+//! API 调用级主动防御核心（Rust 实现）。
+//!
+//! 与 Python 侧 `dreamav/api_guard.py` 保持同一份 schema 与检测语义：
+//! - 归一化 ETW-TI / API 钩子事件为 `dreamav.api_call.v1` 规则上下文；
+//! - 有界行为链状态机（跨进程注入/线程劫持/进程镂空/凭据访问/可执行内存，
+//!   以及令牌窃取、全局高风险钩子、卷影副本删除命令）；
+//! - 通过 `apiguard.*` JSON 操作向 `dreamav-core` C ABI/CLI 与 Python ctypes 桥
+//!   暴露有状态引擎。
+//!
+//! 这里仍是判定/建议层：同步阻断由调用方钩子在调用原 API 前执行，
+//! ETW-TI 为调用后遥测，不能回滚已完成的调用。
+
+#![allow(clippy::collapsible_if)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use serde_json::{Map, Value, json};
+
+pub const API_CALL_SCHEMA: &str = "dreamav.api_call.v1";
+pub const API_CALL_EVENT: &str = "api_call";
+pub const PROVIDER_THREAT_INTEL: &str = "Microsoft-Windows-Threat-Intelligence";
+
+pub const MAX_IMAGE_CHARS: usize = 512;
+pub const MAX_API_CHARS: usize = 128;
+pub const MAX_COMMAND_CHARS: usize = 2048;
+pub const MAX_TABLE_ACTORS: usize = 4096;
+pub const MAX_TARGETS_PER_ACTOR: usize = 64;
+pub const MAX_EVENTS_PER_TARGET: usize = 64;
+pub const MAX_WINDOW_SECONDS: f64 = 120.0;
+pub const MAX_COOLDOWN_SECONDS: f64 = 3600.0;
+pub const MAX_HANDLES: usize = 128;
+pub const CREDENTIAL_ACCESS_MASK: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040;
+
+const PROTECTION_BASE_MASK: u32 = 0xFF;
+const EXEC_PROTECTIONS: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+const WRITE_PROTECTIONS: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+const HIGH_RISK_HOOK_IDS: [u32; 6] = [2, 3, 5, 7, 13, 14];
+
+pub const API_OPERATIONS: &[&str] = &[
+    "alloc",
+    "protect",
+    "mapview",
+    "write",
+    "read",
+    "thread_create",
+    "apc",
+    "set_context",
+    "open_process",
+    "suspend",
+    "resume",
+    "unmap",
+    "hook",
+    "dump",
+    "token",
+    "call",
+    "local",
+    "token_use",
+    "process_create",
+    "section",
+    "registry_set",
+    "service",
+];
+
+pub const DETECTORS: &[&str] = &[
+    "remote_injection",
+    "thread_hijack",
+    "process_hollowing",
+    "credential_access",
+    "exec_memory",
+    "token_abuse",
+    "global_hook",
+    "shadow_copy_abuse",
+];
+
+const ETW_TI_LOCAL: &[&str] = &[
+    "6", "7", "8", "11", "12", "15", "16", "17", "18", "19", "20", "26", "27", "28",
+];
+
+// canonical name, operation, family
+fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let row = match name.to_ascii_lowercase().as_str() {
+        "virtualallocex" => ("VirtualAllocEx", "alloc", "memory"),
+        "virtualalloc" => ("VirtualAlloc", "alloc", "memory"),
+        "ntallocatevirtualmemory" => ("NtAllocateVirtualMemory", "alloc", "memory"),
+        "zwallocatevirtualmemory" => ("NtAllocateVirtualMemory", "alloc", "memory"),
+        "ntallocatevirtualmemoryex" => ("NtAllocateVirtualMemoryEx", "alloc", "memory"),
+        "virtualprotectex" => ("VirtualProtectEx", "protect", "memory"),
+        "virtualprotect" => ("VirtualProtect", "protect", "memory"),
+        "ntprotectvirtualmemory" => ("NtProtectVirtualMemory", "protect", "memory"),
+        "zwprotectvirtualmemory" => ("NtProtectVirtualMemory", "protect", "memory"),
+        "writeprocessmemory" => ("WriteProcessMemory", "write", "memory"),
+        "ntwritevirtualmemory" => ("NtWriteVirtualMemory", "write", "memory"),
+        "zwwritevirtualmemory" => ("NtWriteVirtualMemory", "write", "memory"),
+        "ntwow64writevirtualmemory64" => ("NtWow64WriteVirtualMemory64", "write", "memory"),
+        "readprocessmemory" => ("ReadProcessMemory", "read", "memory"),
+        "ntreadvirtualmemory" => ("NtReadVirtualMemory", "read", "memory"),
+        "zwreadvirtualmemory" => ("NtReadVirtualMemory", "read", "memory"),
+        "ntwow64readvirtualmemory64" => ("NtWow64ReadVirtualMemory64", "read", "memory"),
+        "createremotethread" => ("CreateRemoteThread", "thread_create", "thread"),
+        "createremotethreadex" => ("CreateRemoteThreadEx", "thread_create", "thread"),
+        "ntcreatethreadex" => ("NtCreateThreadEx", "thread_create", "thread"),
+        "zwcreatethreadex" => ("NtCreateThreadEx", "thread_create", "thread"),
+        "ntcreatethread" => ("NtCreateThread", "thread_create", "thread"),
+        "rtlcreateuserthread" => ("RtlCreateUserThread", "thread_create", "thread"),
+        "queueuserapc" => ("QueueUserAPC", "apc", "thread"),
+        "ntqueueapcthread" => ("NtQueueApcThread", "apc", "thread"),
+        "zwqueueapcthread" => ("NtQueueApcThread", "apc", "thread"),
+        "ntqueueapcthreadex" => ("NtQueueApcThreadEx", "apc", "thread"),
+        "ntqueueapcthreadex2" => ("NtQueueApcThreadEx2", "apc", "thread"),
+        "setthreadcontext" => ("SetThreadContext", "set_context", "thread"),
+        "wow64setthreadcontext" => ("Wow64SetThreadContext", "set_context", "thread"),
+        "ntsetcontextthread" => ("NtSetContextThread", "set_context", "thread"),
+        "zwsetcontextthread" => ("NtSetContextThread", "set_context", "thread"),
+        "mapviewoffile" => ("MapViewOfFile", "mapview", "memory"),
+        "mapviewoffileex" => ("MapViewOfFileEx", "mapview", "memory"),
+        "ntmapviewofsection" => ("NtMapViewOfSection", "mapview", "memory"),
+        "zwmapviewofsection" => ("NtMapViewOfSection", "mapview", "memory"),
+        "unmapviewoffile" => ("UnmapViewOfFile", "unmap", "memory"),
+        "ntunmapviewofsection" => ("NtUnmapViewOfSection", "unmap", "memory"),
+        "zwunmapviewofsection" => ("NtUnmapViewOfSection", "unmap", "memory"),
+        "ntcreatesection" => ("NtCreateSection", "section", "memory"),
+        "zwcreatesection" => ("NtCreateSection", "section", "memory"),
+        "openprocess" => ("OpenProcess", "open_process", "process"),
+        "ntopenprocess" => ("NtOpenProcess", "open_process", "process"),
+        "zwopenprocess" => ("NtOpenProcess", "open_process", "process"),
+        "suspendthread" => ("SuspendThread", "suspend", "thread"),
+        "ntsuspendthread" => ("NtSuspendThread", "suspend", "thread"),
+        "suspendprocess" => ("SuspendProcess", "suspend", "process"),
+        "ntsuspendprocess" => ("NtSuspendProcess", "suspend", "process"),
+        "resumethread" => ("ResumeThread", "resume", "thread"),
+        "ntresumethread" => ("NtResumeThread", "resume", "thread"),
+        "resumeprocess" => ("ResumeProcess", "resume", "process"),
+        "ntresumeprocess" => ("NtResumeProcess", "resume", "process"),
+        "setwindowshookexa" => ("SetWindowsHookExA", "hook", "hook"),
+        "setwindowshookexw" => ("SetWindowsHookExW", "hook", "hook"),
+        "ntsetwindowshookex" => ("NtSetWindowsHookEx", "hook", "hook"),
+        "minidumpwritedump" => ("MiniDumpWriteDump", "dump", "dump"),
+        "ntopenprocesstoken" => ("NtOpenProcessToken", "token", "token"),
+        "ntopenprocesstokenex" => ("NtOpenProcessTokenEx", "token", "token"),
+        "openprocesstoken" => ("OpenProcessToken", "token", "token"),
+        "openthreadtoken" => ("OpenThreadToken", "token", "token"),
+        "openthreadtokenex" => ("OpenThreadTokenEx", "token", "token"),
+        "ntopenthreadtoken" => ("NtOpenThreadToken", "token", "token"),
+        "ntopenthreadtokenex" => ("NtOpenThreadTokenEx", "token", "token"),
+        "duplicatetoken" => ("DuplicateToken", "token", "token"),
+        "duplicatetokenex" => ("DuplicateTokenEx", "token", "token"),
+        "adjusttokenprivileges" => ("AdjustTokenPrivileges", "token", "token"),
+        "logonuserw" => ("LogonUserW", "token", "token"),
+        "logonusera" => ("LogonUserA", "token", "token"),
+        "createprocesswithtokenw" => ("CreateProcessWithTokenW", "token_use", "token"),
+        "createprocesswithtokena" => ("CreateProcessWithTokenA", "token_use", "token"),
+        "impersonateloggedonuser" => ("ImpersonateLoggedOnUser", "token_use", "token"),
+        "setthreadtoken" => ("SetThreadToken", "token_use", "token"),
+        "createprocessa" => ("CreateProcessA", "process_create", "process"),
+        "createprocessw" => ("CreateProcessW", "process_create", "process"),
+        "createprocessasuserw" => ("CreateProcessAsUserW", "process_create", "process"),
+        "createprocessasusera" => ("CreateProcessAsUserA", "process_create", "process"),
+        "createprocesswithlogonw" => ("CreateProcessWithLogonW", "process_create", "process"),
+        "createprocesswithlogona" => ("CreateProcessWithLogonA", "process_create", "process"),
+        "winexec" => ("WinExec", "process_create", "process"),
+        "shellexecutea" => ("ShellExecuteA", "process_create", "process"),
+        "shellexecutew" => ("ShellExecuteW", "process_create", "process"),
+        "shellexecuteexa" => ("ShellExecuteExA", "process_create", "process"),
+        "shellexecuteexw" => ("ShellExecuteExW", "process_create", "process"),
+        "ntcreateuserprocess" => ("NtCreateUserProcess", "process_create", "process"),
+        "rtlcreateuserprocess" => ("RtlCreateUserProcess", "process_create", "process"),
+        "regsetvalueexa" => ("RegSetValueExA", "registry_set", "registry"),
+        "regsetvalueexw" => ("RegSetValueExW", "registry_set", "registry"),
+        "ntsetvaluekey" => ("NtSetValueKey", "registry_set", "registry"),
+        "zwnsetvaluekey" => ("NtSetValueKey", "registry_set", "registry"),
+        "createservicea" => ("CreateServiceA", "service", "service"),
+        "createservicew" => ("CreateServiceW", "service", "service"),
+        "changeserviceconfiga" => ("ChangeServiceConfigA", "service", "service"),
+        "changeserviceconfigw" => ("ChangeServiceConfigW", "service", "service"),
+        "startservicea" => ("StartServiceA", "service", "service"),
+        "startservicew" => ("StartServiceW", "service", "service"),
+        "openscmanagera" => ("OpenSCManagerA", "service", "service"),
+        "openscmanagerw" => ("OpenSCManagerW", "service", "service"),
+        _ => return None,
+    };
+    Some(row)
+}
+
+pub fn supported_api_names() -> Vec<&'static str> {
+    let mut names = vec![
+        "CreateProcessA",
+        "CreateProcessAsUserA",
+        "CreateProcessAsUserW",
+        "CreateProcessWithLogonA",
+        "CreateProcessWithLogonW",
+        "CreateProcessWithTokenA",
+        "CreateProcessWithTokenW",
+        "CreateProcessW",
+        "CreateRemoteThread",
+        "CreateRemoteThreadEx",
+        "CreateServiceA",
+        "CreateServiceW",
+        "ChangeServiceConfigA",
+        "ChangeServiceConfigW",
+        "DuplicateToken",
+        "DuplicateTokenEx",
+        "ImpersonateLoggedOnUser",
+        "LogonUserA",
+        "LogonUserW",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "MiniDumpWriteDump",
+        "NtAllocateVirtualMemory",
+        "NtAllocateVirtualMemoryEx",
+        "NtCreateSection",
+        "NtCreateThread",
+        "NtCreateThreadEx",
+        "NtCreateUserProcess",
+        "NtMapViewOfSection",
+        "NtOpenProcess",
+        "NtOpenProcessToken",
+        "NtOpenProcessTokenEx",
+        "NtOpenThreadToken",
+        "NtOpenThreadTokenEx",
+        "NtProtectVirtualMemory",
+        "NtQueueApcThread",
+        "NtQueueApcThreadEx",
+        "NtQueueApcThreadEx2",
+        "NtReadVirtualMemory",
+        "NtResumeProcess",
+        "NtResumeThread",
+        "NtSetContextThread",
+        "NtSetValueKey",
+        "NtSetWindowsHookEx",
+        "NtSuspendProcess",
+        "NtSuspendThread",
+        "NtUnmapViewOfSection",
+        "NtWow64ReadVirtualMemory64",
+        "NtWow64WriteVirtualMemory64",
+        "NtWriteVirtualMemory",
+        "OpenProcess",
+        "OpenProcessToken",
+        "OpenSCManagerA",
+        "OpenSCManagerW",
+        "OpenThreadToken",
+        "OpenThreadTokenEx",
+        "ReadProcessMemory",
+        "RegSetValueExA",
+        "RegSetValueExW",
+        "ResumeProcess",
+        "ResumeThread",
+        "RtlCreateUserProcess",
+        "RtlCreateUserThread",
+        "SetThreadContext",
+        "SetThreadToken",
+        "SetWindowsHookExA",
+        "SetWindowsHookExW",
+        "ShellExecuteA",
+        "ShellExecuteExA",
+        "ShellExecuteExW",
+        "ShellExecuteW",
+        "StartServiceA",
+        "StartServiceW",
+        "SuspendProcess",
+        "SuspendThread",
+        "UnmapViewOfFile",
+        "VirtualAlloc",
+        "VirtualAllocEx",
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "WinExec",
+        "Wow64SetThreadContext",
+        "WriteProcessMemory",
+        "AdjustTokenPrivileges",
+        "QueueUserAPC",
+    ];
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Detector {
+    RemoteInjection,
+    ThreadHijack,
+    ProcessHollowing,
+    CredentialAccess,
+    ExecMemory,
+    TokenAbuse,
+    GlobalHook,
+    ShadowCopyAbuse,
+}
+
+impl Detector {
+    fn name(self) -> &'static str {
+        match self {
+            Self::RemoteInjection => "remote_injection",
+            Self::ThreadHijack => "thread_hijack",
+            Self::ProcessHollowing => "process_hollowing",
+            Self::CredentialAccess => "credential_access",
+            Self::ExecMemory => "exec_memory",
+            Self::TokenAbuse => "token_abuse",
+            Self::GlobalHook => "global_hook",
+            Self::ShadowCopyAbuse => "shadow_copy_abuse",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::RemoteInjection => 0,
+            Self::ThreadHijack => 1,
+            Self::ProcessHollowing => 2,
+            Self::CredentialAccess => 3,
+            Self::ExecMemory => 4,
+            Self::TokenAbuse => 5,
+            Self::GlobalHook => 6,
+            Self::ShadowCopyAbuse => 7,
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "remote_injection" => Some(Self::RemoteInjection),
+            "thread_hijack" => Some(Self::ThreadHijack),
+            "process_hollowing" => Some(Self::ProcessHollowing),
+            "credential_access" => Some(Self::CredentialAccess),
+            "exec_memory" => Some(Self::ExecMemory),
+            "token_abuse" => Some(Self::TokenAbuse),
+            "global_hook" => Some(Self::GlobalHook),
+            "shadow_copy_abuse" => Some(Self::ShadowCopyAbuse),
+            _ => None,
+        }
+    }
+}
+
+fn severity_rank(value: &str) -> u8 {
+    match value {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "critical" => 4,
+        _ => 0,
+    }
+}
+
+fn category_for(family: &str) -> &'static str {
+    match family {
+        "memory" => "memory",
+        "thread" => "thread",
+        "process" | "hook" | "token" => "process",
+        "dump" => "memory",
+        _ => "system",
+    }
+}
+
+// ------------------------------------------------------------------ text utils
+
+fn clean_text_str(value: &str, max_len: usize) -> String {
+    let filtered: String = value
+        .chars()
+        .filter(|ch| (*ch as u32) >= 0x20 && *ch != '\x7f')
+        .collect();
+    filtered.trim().chars().take(max_len).collect()
+}
+
+fn clean_text(value: Option<&Value>, max_len: usize) -> String {
+    match value {
+        Some(Value::String(text)) => clean_text_str(text, max_len),
+        _ => String::new(),
+    }
+}
+
+fn py_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Bool(flag) => {
+            if *flag {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Value::Number(number) => number.to_string(),
+        Value::Array(_) | Value::Object(_) => value.to_string(),
+    }
+}
+
+fn is_empty_value(value: &Value) -> bool {
+    matches!(value, Value::Null) || matches!(value, Value::String(text) if text.is_empty())
+}
+
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::String(text) => !text.is_empty(),
+        Value::Number(number) => number.as_f64().map(|v| v != 0.0).unwrap_or(true),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn first_value<'a>(map: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    // Python builds one lowered dict, so a later key with the same lowercase
+    // spelling wins; preserve that behavior.
+    let mut lowered: HashMap<String, &'a Value> = HashMap::with_capacity(map.len());
+    for (key, value) in map {
+        lowered.insert(key.to_lowercase(), value);
+    }
+    for name in names {
+        if let Some(value) = lowered.get(&name.to_lowercase()) {
+            if !is_empty_value(value) {
+                return Some(*value);
+            }
+        }
+    }
+    None
+}
+
+fn first_truthy<'a>(map: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    first_value(map, names).filter(|value| is_truthy(value))
+}
+
+fn field_text(fields: &Map<String, Value>, names: &[&str]) -> String {
+    match first_value(fields, names) {
+        None => String::new(),
+        Some(value) => {
+            let text = py_string(value);
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "-" {
+                String::new()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+fn parse_uint_text(text: &str, bits: u32, name: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return Ok(0);
+    }
+    let cleaned: String = trimmed.chars().filter(|ch| *ch != '_').collect();
+    let (negative, rest) = if let Some(rest) = cleaned.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = cleaned.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, cleaned.as_str())
+    };
+    if rest.is_empty() {
+        return Err(format!("{name} must be an integer"));
+    }
+    let lower = rest.to_ascii_lowercase();
+    let (radix, digits) = if let Some(rest) = lower.strip_prefix("0x") {
+        (16u32, rest.to_string())
+    } else if let Some(rest) = lower.strip_prefix("0o") {
+        (8u32, rest.to_string())
+    } else if let Some(rest) = lower.strip_prefix("0b") {
+        (2u32, rest.to_string())
+    } else {
+        (10u32, lower.clone())
+    };
+    if digits.is_empty() {
+        return Err(format!("{name} must be an integer"));
+    }
+    let parsed = u128::from_str_radix(&digits, radix)
+        .map_err(|_| format!("{name} must be an integer"))?;
+    if negative && parsed != 0 {
+        return Err(format!("{name} is out of range"));
+    }
+    let limit: u128 = 1u128 << bits;
+    if parsed >= limit {
+        return Err(format!("{name} is out of range"));
+    }
+    Ok(parsed as u64)
+}
+
+fn uint_value(value: Option<&Value>, bits: u32, name: &str) -> Result<u64, String> {
+    let range_limit: u128 = 1u128 << bits;
+    match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Bool(_)) => Err(format!("{name} must be an integer")),
+        Some(Value::String(text)) => parse_uint_text(text, bits, name),
+        Some(Value::Number(number)) => {
+            if let Some(unsigned) = number.as_u64() {
+                if u128::from(unsigned) >= range_limit {
+                    return Err(format!("{name} is out of range"));
+                }
+                return Ok(unsigned);
+            }
+            if let Some(signed) = number.as_i64() {
+                if signed < 0 {
+                    return Err(format!("{name} is out of range"));
+                }
+                let unsigned = signed as u128;
+                if unsigned >= range_limit {
+                    return Err(format!("{name} is out of range"));
+                }
+                return Ok(unsigned as u64);
+            }
+            let Some(float) = number.as_f64() else {
+                return Err(format!("{name} must be an integer"));
+            };
+            if !float.is_finite() || float.fract() != 0.0 {
+                return Err(format!("{name} must be an integer"));
+            }
+            if float < 0.0 {
+                return Err(format!("{name} is out of range"));
+            }
+            let unsigned = float as u128;
+            if unsigned >= range_limit {
+                return Err(format!("{name} is out of range"));
+            }
+            Ok(unsigned as u64)
+        }
+        Some(_) => Err(format!("{name} must be an integer")),
+    }
+}
+
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn parse_two_digits(bytes: &[u8], start: usize) -> Option<i64> {
+    let first = *bytes.get(start)?;
+    let second = *bytes.get(start + 1)?;
+    if !first.is_ascii_digit() || !second.is_ascii_digit() {
+        return None;
+    }
+    Some(i64::from(first - b'0') * 10 + i64::from(second - b'0'))
+}
+
+fn parse_four_digits(bytes: &[u8], start: usize) -> Option<i64> {
+    let first = parse_two_digits(bytes, start)?;
+    let second = parse_two_digits(bytes, start + 2)?;
+    Some(first * 100 + second)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Parse ISO-8601 to Windows FILETIME with 100 ns precision (no float math).
+pub fn iso_to_filetime(text: &str) -> u64 {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 19 {
+        return 0;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+        return 0;
+    }
+    if !(bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ') {
+        return 0;
+    }
+    let Some(year) = parse_four_digits(bytes, 0) else {
+        return 0;
+    };
+    let Some(month) = parse_two_digits(bytes, 5) else {
+        return 0;
+    };
+    let Some(day) = parse_two_digits(bytes, 8) else {
+        return 0;
+    };
+    let Some(hour) = parse_two_digits(bytes, 11) else {
+        return 0;
+    };
+    let Some(minute) = parse_two_digits(bytes, 14) else {
+        return 0;
+    };
+    let Some(second) = parse_two_digits(bytes, 17) else {
+        return 0;
+    };
+    let mut index = 19usize;
+    let mut frac_ticks = 0i64;
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start {
+            return 0;
+        }
+        let mut digits: String = trimmed[start..index].chars().take(7).collect();
+        while digits.len() < 7 {
+            digits.push('0');
+        }
+        frac_ticks = digits.parse::<i64>().unwrap_or(0);
+    }
+    let mut offset_seconds = 0i64;
+    if index < bytes.len() {
+        let rest = &trimmed[index..];
+        if rest.eq_ignore_ascii_case("z") {
+            offset_seconds = 0;
+        } else if rest.starts_with('+') || rest.starts_with('-') {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let zone = &rest[1..];
+            let zone_bytes = zone.as_bytes();
+            let (zone_hour, zone_minute) = if zone_bytes.len() == 5 && zone_bytes[2] == b':' {
+                let Some(h) = parse_two_digits(zone_bytes, 0) else {
+                    return 0;
+                };
+                let Some(m) = parse_two_digits(zone_bytes, 3) else {
+                    return 0;
+                };
+                (h, m)
+            } else if zone_bytes.len() == 4 {
+                let Some(h) = parse_two_digits(zone_bytes, 0) else {
+                    return 0;
+                };
+                let Some(m) = parse_two_digits(zone_bytes, 2) else {
+                    return 0;
+                };
+                (h, m)
+            } else if zone_bytes.len() == 2 {
+                let Some(h) = parse_two_digits(zone_bytes, 0) else {
+                    return 0;
+                };
+                (h, 0)
+            } else {
+                return 0;
+            };
+            if zone_hour > 23 || zone_minute > 59 {
+                return 0;
+            }
+            offset_seconds = sign * (zone_hour * 3600 + zone_minute * 60);
+        } else {
+            return 0;
+        }
+    }
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return 0;
+    }
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return 0,
+    };
+    if !(1..=month_days).contains(&day) || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute) || !(0..=59).contains(&second)
+    {
+        return 0;
+    }
+    let days_1601 = days_from_civil(1601, 1, 1);
+    let days = days_from_civil(year, month, day) - days_1601;
+    if days < 0 {
+        return 0;
+    }
+    let total_seconds = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add(hour * 3600 + minute * 60 + second))
+        .and_then(|v| v.checked_sub(offset_seconds));
+    let Some(total_seconds) = total_seconds else {
+        return 0;
+    };
+    if total_seconds < 0 {
+        return 0;
+    }
+    let Some(ticks) = total_seconds
+        .checked_mul(10_000_000)
+        .and_then(|v| v.checked_add(frac_ticks))
+    else {
+        return 0;
+    };
+    if ticks < 0 || (ticks as u128) > u128::from(u64::MAX) {
+        return 0;
+    }
+    ticks as u64
+}
+
+fn create_time_value(value: Option<&Value>) -> u64 {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => 0,
+        Some(Value::Number(_)) => uint_value(value, 64, "create_time").unwrap_or(0),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "-" {
+                return 0;
+            }
+            if let Ok(parsed) = parse_uint_text(trimmed, 64, "create_time") {
+                return parsed;
+            }
+            iso_to_filetime(trimmed)
+        }
+        Some(_) => 0,
+    }
+}
+
+fn address_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => String::new(),
+        Some(Value::String(text)) => clean_text_str(text, 32),
+        Some(Value::Number(number)) => {
+            let parsed = if let Some(unsigned) = number.as_u64() {
+                Some(unsigned)
+            } else if let Some(signed) = number.as_i64() {
+                if signed >= 0 { Some(signed as u64) } else { None }
+            } else {
+                number.as_f64().and_then(|float| {
+                    if float.is_finite() && float >= 0.0 && float.fract() == 0.0
+                        && float <= u64::MAX as f64
+                    {
+                        Some(float as u64)
+                    } else {
+                        None
+                    }
+                })
+            };
+            parsed.map(|value| format!("0x{value:X}")).unwrap_or_default()
+        }
+        Some(_) => String::new(),
+    }
+}
+
+fn normalize_api_name(text: &str) -> Result<String, String> {
+    let cleaned = clean_text_str(text, MAX_API_CHARS);
+    if cleaned.is_empty() {
+        return Err("API event missing api name".to_string());
+    }
+    if !cleaned
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':'))
+    {
+        return Err("api name contains unsupported characters".to_string());
+    }
+    Ok(cleaned)
+}
+
+// ------------------------------------------------------------------ glob match
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo: HashMap<(usize, usize), bool> = HashMap::new();
+    fn go(
+        p: &[char],
+        t: &[char],
+        pi: usize,
+        ti: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(value) = memo.get(&(pi, ti)) {
+            return *value;
+        }
+        let result = if pi == p.len() {
+            ti == t.len()
+        } else {
+            match p[pi] {
+                '*' => {
+                    let mut matched = go(p, t, pi + 1, ti, memo);
+                    if !matched && ti < t.len() {
+                        matched = go(p, t, pi, ti + 1, memo);
+                    }
+                    matched
+                }
+                '?' => ti < t.len() && go(p, t, pi + 1, ti + 1, memo),
+                '[' => {
+                    if let Some(end) = find_class_end(p, pi + 1) {
+                        if ti < t.len() && class_match(p, pi + 1, end, t[ti]) {
+                            go(p, t, end + 1, ti + 1, memo)
+                        } else {
+                            false
+                        }
+                    } else {
+                        ti < t.len() && t[ti] == '[' && go(p, t, pi + 1, ti + 1, memo)
+                    }
+                }
+                other => ti < t.len() && t[ti] == other && go(p, t, pi + 1, ti + 1, memo),
+            }
+        };
+        memo.insert((pi, ti), result);
+        result
+    }
+    fn find_class_end(pattern: &[char], start: usize) -> Option<usize> {
+        let mut index = start;
+        if index < pattern.len() && (pattern[index] == '!' || pattern[index] == '^') {
+            index += 1;
+        }
+        if index < pattern.len() && pattern[index] == ']' {
+            index += 1;
+        }
+        while index < pattern.len() {
+            if pattern[index] == ']' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+    fn class_match(pattern: &[char], start: usize, end: usize, ch: char) -> bool {
+        let mut index = start;
+        let negate = if index < end && (pattern[index] == '!' || pattern[index] == '^') {
+            index += 1;
+            true
+        } else {
+            false
+        };
+        let mut matched = false;
+        while index < end {
+            if index + 2 < end && pattern[index + 1] == '-' {
+                if pattern[index] <= ch && ch <= pattern[index + 2] {
+                    matched = true;
+                }
+                index += 3;
+            } else {
+                if pattern[index] == ch {
+                    matched = true;
+                }
+                index += 1;
+            }
+        }
+        if negate { !matched } else { matched }
+    }
+    go(&p, &t, 0, 0, &mut memo)
+}
+
+fn basename_matches(image: &str, patterns: &[String]) -> bool {
+    let normalized = image.replace('/', "\\");
+    let basename = normalized.rsplit('\\').next().unwrap_or("").to_lowercase();
+    if basename.is_empty() {
+        return false;
+    }
+    patterns.iter().any(|pattern| glob_match(pattern, &basename))
+}
+
+fn normalize_patterns(value: Option<&Value>, name: &str) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<&Value> = match value {
+        Value::String(_) => vec![value],
+        Value::Array(rows) => rows.iter().collect(),
+        _ => return Err(format!("{name} must be a string or list of strings")),
+    };
+    if items.len() > 128 {
+        return Err(format!("{name} has too many entries"));
+    }
+    let mut result: Vec<String> = Vec::new();
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return Err(format!("{name} must be a string or list of strings"));
+        };
+        let cleaned = clean_text_str(text, MAX_IMAGE_CHARS).replace('/', "\\").to_lowercase();
+        if cleaned.is_empty() {
+            return Err(format!("{name} contains an empty pattern"));
+        }
+        if !result.contains(&cleaned) {
+            result.push(cleaned);
+        }
+    }
+    Ok(result)
+}
+
+// ------------------------------------------------------------------ context
+
+#[derive(Debug, Clone)]
+struct Normalized {
+    source: String,
+    time: String,
+    blocked: bool,
+    synchronous: bool,
+    caller_pid: u32,
+    caller_image: String,
+    caller_create_time: u64,
+    kernel_caller: bool,
+    target_pid: u32,
+    target_image: String,
+    target_create_time: u64,
+    desired_access: u32,
+    remote: bool,
+    protection: u32,
+    size: u64,
+    address: String,
+    api_name: String,
+    operation: String,
+    family: String,
+    api_executable: bool,
+    api_writable: bool,
+    command_line: String,
+    hook_id: u32,
+    thread_id: u32,
+    module: String,
+    registry_path: String,
+    value_name: String,
+    value_data: String,
+    service_name: String,
+    service_binary: String,
+    creation_flags: u32,
+    parent_pid: u32,
+}
+
+impl Normalized {
+    fn to_json(&self) -> Value {
+        let mut labels = vec![
+            json!("api-guard"),
+            json!(format!("api:{}", self.api_name)),
+            json!(format!("op:{}", self.operation)),
+        ];
+        if self.remote {
+            labels.push(json!("remote"));
+        }
+        if self.api_executable && self.api_writable {
+            labels.push(json!("rwx"));
+        }
+        if self.kernel_caller {
+            labels.push(json!("kernel-caller"));
+        }
+        json!({
+            "event": API_CALL_EVENT,
+            "source": self.source,
+            "category": category_for(&self.family),
+            "action": if self.blocked { "api_blocked" } else { "api_call" },
+            "subject": {
+                "pid": self.caller_pid,
+                "image": self.caller_image,
+                "create_time": self.caller_create_time,
+                "kernel_caller": self.kernel_caller,
+            },
+            "object": {
+                "target_pid": self.target_pid,
+                "target_image": self.target_image,
+                "target_create_time": self.target_create_time,
+                "desired_access": self.desired_access,
+                "remote": self.remote,
+                "protection": self.protection,
+                "size": self.size,
+                "address": self.address,
+                "blocked": self.blocked,
+                "synchronous": self.synchronous,
+                "command_line": self.command_line,
+                "hook_id": self.hook_id,
+                "thread_id": self.thread_id,
+                "module": self.module,
+                "registry_path": self.registry_path,
+                "value_name": self.value_name,
+                "value_data": self.value_data,
+                "service_name": self.service_name,
+                "service_binary": self.service_binary,
+                "creation_flags": self.creation_flags,
+                "parent_pid": self.parent_pid,
+            },
+            "api": {
+                "name": self.api_name,
+                "operation": self.operation,
+                "family": self.family,
+                "remote": self.remote,
+                "protection": self.protection,
+                "protection_executable": self.api_executable,
+                "protection_writable": self.api_writable,
+                "size": self.size,
+                "address": self.address,
+            },
+            "labels": labels,
+            "time": self.time,
+        })
+    }
+}
+
+#[allow(unused_assignments)]
+fn normalize_event(raw: &Value) -> Result<Normalized, String> {
+    let Some(original) = raw.as_object() else {
+        return Err("API event must be an object".to_string());
+    };
+    let mut object_map: Map<String, Value> = original.clone();
+    if let Some(Value::Object(hit)) = original.get("threat_intel") {
+        let mut merged = hit.clone();
+        merged.insert(
+            "synchronous".to_string(),
+            original.get("synchronous").cloned().unwrap_or(json!(false)),
+        );
+        merged.insert(
+            "blocked".to_string(),
+            original.get("blocked").cloned().unwrap_or(json!(false)),
+        );
+        object_map = merged;
+    }
+    for flag in ["synchronous", "blocked", "kernel_caller"] {
+        if let Some(value) = object_map.get(flag) {
+            if !value.is_boolean() {
+                return Err(format!("{flag} must be a boolean"));
+            }
+        }
+    }
+    let provider = clean_text(object_map.get("provider"), 256);
+    let has_api_escape = ["api", "api_name", "operation"]
+        .iter()
+        .any(|key| object_map.contains_key(*key));
+    let is_etw_ti = provider == PROVIDER_THREAT_INTEL
+        || (object_map
+            .get("fields")
+            .map(Value::is_object)
+            .unwrap_or(false)
+            && object_map.contains_key("event_id")
+            && !has_api_escape);
+    let source = {
+        let explicit = clean_text(object_map.get("source"), 64);
+        if explicit.is_empty() {
+            if is_etw_ti {
+                "etw-ti".to_string()
+            } else {
+                "api-monitor".to_string()
+            }
+        } else {
+            explicit
+        }
+    };
+    let raw_time = first_value(&object_map, &["time", "ts", "timestamp"]);
+    let time_text = match raw_time {
+        Some(Value::String(_)) => clean_text(raw_time, 64),
+        _ => String::new(),
+    };
+    let blocked = object_map.get("blocked") == Some(&Value::Bool(true));
+    let synchronous = object_map.get("synchronous") == Some(&Value::Bool(true));
+
+    let mut caller_pid: u32 = 0;
+    let mut target_pid: u32 = 0;
+    let mut caller_image = String::new();
+    let mut target_image = String::new();
+    let mut caller_create_time: u64 = 0;
+    let mut target_create_time: u64 = 0;
+    let mut desired_access: u32 = 0;
+    let mut protection: u32 = 0;
+    let mut size: u64 = 0;
+    let mut address = String::new();
+    let mut operation = String::new();
+    let mut family = "other".to_string();
+    let mut api_name = String::new();
+    let mut kernel_caller = object_map.get("kernel_caller") == Some(&Value::Bool(true));
+    let declared_remote = object_map.get("remote").and_then(Value::as_bool);
+
+    if is_etw_ti {
+        let event_id = py_string(object_map.get("event_id").unwrap_or(&Value::Null))
+            .trim()
+            .to_string();
+        let mut fields_owned: Option<Map<String, Value>> = None;
+        let mut remote_row: Option<(&'static str, &'static str, &'static str, bool)> = None;
+        let cleaned_event_id = event_id.as_str();
+        if ETW_TI_LOCAL.contains(&cleaned_event_id) {
+            operation = "local".to_string();
+            family = "local".to_string();
+            api_name = "LocalApiCall".to_string();
+        } else {
+            remote_row = match cleaned_event_id {
+                "1" => Some(("NtAllocateVirtualMemory", "alloc", "memory", false)),
+                "2" => Some(("NtProtectVirtualMemory", "protect", "memory", false)),
+                "3" => Some(("NtMapViewOfSection", "mapview", "memory", false)),
+                "4" => Some(("NtQueueApcThread", "apc", "thread", false)),
+                "5" => Some(("NtSetContextThread", "set_context", "thread", false)),
+                "13" => Some(("NtReadVirtualMemory", "read", "memory", false)),
+                "14" => Some(("NtWriteVirtualMemory", "write", "memory", false)),
+                "21" => Some(("NtAllocateVirtualMemory", "alloc", "memory", true)),
+                "22" => Some(("NtProtectVirtualMemory", "protect", "memory", true)),
+                "23" => Some(("NtMapViewOfSection", "mapview", "memory", true)),
+                "24" => Some(("NtQueueApcThread", "apc", "thread", true)),
+                "25" => Some(("NtSetContextThread", "set_context", "thread", true)),
+                _ => None,
+            };
+            if let Some((canonical, op, fam, is_kernel)) = remote_row {
+                api_name = canonical.to_string();
+                operation = op.to_string();
+                family = fam.to_string();
+                kernel_caller = is_kernel;
+            } else {
+                return Err(format!("unsupported ETW-TI event_id {event_id:?}"));
+            }
+        }
+        let fields: &Map<String, Value> =
+            if let Some(value) = object_map.get("fields").and_then(Value::as_object) {
+                value
+            } else if ["calling_pid", "target_pid", "operation"]
+                .iter()
+                .any(|key| object_map.contains_key(*key))
+            {
+                let mut built = Map::new();
+                built.insert(
+                    "CallingProcessId".to_string(),
+                    object_map.get("calling_pid").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "TargetProcessId".to_string(),
+                    object_map.get("target_pid").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "CallingProcessName".to_string(),
+                    object_map.get("calling_process").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "TargetProcessName".to_string(),
+                    object_map.get("target_process").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "CallingProcessCreateTime".to_string(),
+                    object_map
+                        .get("calling_create_time")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "TargetProcessCreateTime".to_string(),
+                    object_map
+                        .get("target_create_time")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "BaseAddress".to_string(),
+                    object_map.get("address").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "RegionSize".to_string(),
+                    object_map.get("size").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "ProtectionMask".to_string(),
+                    object_map.get("protection").cloned().unwrap_or(Value::Null),
+                );
+                built.insert(
+                    "DesiredAccess".to_string(),
+                    object_map.get("desired_access").cloned().unwrap_or(Value::Null),
+                );
+                fields_owned = Some(built);
+                fields_owned.as_ref().unwrap()
+            } else {
+                return Err("ETW-TI event missing fields object".to_string());
+            };
+        let caller_value = first_truthy(
+            fields,
+            &["CallingProcessId", "CallerProcessId", "SourceProcessId"],
+        )
+        .or_else(|| first_truthy(&object_map, &["process_id"]));
+        caller_pid = uint_value(caller_value, 32, "CallingProcessId")? as u32;
+        let target_text = field_text(fields, &["TargetProcessId", "TargetPID"]);
+        target_pid = parse_uint_text(&target_text, 32, "TargetProcessId")? as u32;
+        caller_image = clean_text_str(
+            &field_text(fields, &["CallingProcessName", "SourceImage"]),
+            MAX_IMAGE_CHARS,
+        );
+        target_image = clean_text_str(
+            &field_text(fields, &["TargetProcessName", "TargetImage"]),
+            MAX_IMAGE_CHARS,
+        );
+        target_create_time = create_time_value(Some(&Value::String(field_text(
+            fields,
+            &["TargetProcessCreateTime"],
+        ))));
+        caller_create_time = create_time_value(Some(&Value::String(field_text(
+            fields,
+            &["CallingProcessCreateTime", "CallerProcessCreateTime"],
+        ))));
+        desired_access = parse_uint_text(
+            &field_text(fields, &["DesiredAccess", "GrantedAccess", "AccessMask"]),
+            32,
+            "DesiredAccess",
+        )? as u32;
+        protection = parse_uint_text(
+            &field_text(fields, &["ProtectionMask", "Protection"]),
+            32,
+            "ProtectionMask",
+        )? as u32;
+        size = parse_uint_text(
+            &field_text(fields, &["RegionSize", "Size"]),
+            64,
+            "RegionSize",
+        )?;
+        address = clean_text(
+            Some(&Value::String(field_text(
+                fields,
+                &["BaseAddress", "Address"],
+            ))),
+            32,
+        );
+        let caller_type = field_text(fields, &["CallerType"]).trim().to_lowercase();
+        if matches!(
+            caller_type.as_str(),
+            "kernel" | "kernelmode" | "system" | "1" | "true" | "yes"
+        ) {
+            kernel_caller = true;
+        }
+    } else {
+        let empty_map = Map::new();
+        let subject = object_map
+            .get("subject")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+        let object = object_map
+            .get("object")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_map);
+        let api_raw = first_truthy(&object_map, &["api", "api_name", "name"])
+            .or_else(|| first_truthy(subject, &["api"]));
+        let api_value = match api_raw {
+            Some(Value::Object(map)) => {
+                first_truthy(map, &["name", "api"]).unwrap_or(api_raw.unwrap())
+            }
+            other => other.unwrap_or(&Value::Null),
+        };
+        let api_text = clean_text(Some(api_value), MAX_API_CHARS);
+        if api_text.is_empty() {
+            return Err("API event missing api name".to_string());
+        }
+        if let Some((canonical, op, fam)) = lookup_api(&api_text) {
+            api_name = canonical.to_string();
+            operation = op.to_string();
+            family = fam.to_string();
+        } else {
+            api_name = normalize_api_name(&api_text)?;
+            let raw_op = first_truthy(&object_map, &["operation", "op"])
+                .or_else(|| first_truthy(object, &["operation"]));
+            let op_text = clean_text(raw_op, 32).to_lowercase();
+            operation = if op_text.is_empty() {
+                "call".to_string()
+            } else {
+                op_text
+            };
+            if !API_OPERATIONS.contains(&operation.as_str()) {
+                return Err(format!("unsupported API operation {operation:?}"));
+            }
+        }
+        let explicit_op =
+            clean_text(first_truthy(&object_map, &["operation", "op"]), 32).to_lowercase();
+        if !explicit_op.is_empty()
+            && API_OPERATIONS.contains(&explicit_op.as_str())
+            && explicit_op != operation
+        {
+            return Err(format!(
+                "operation {explicit_op:?} conflicts with API {api_name} ({operation})"
+            ));
+        }
+        let caller_value = first_truthy(
+            &object_map,
+            &["calling_pid", "caller_pid", "pid", "process_id"],
+        )
+        .or_else(|| first_truthy(subject, &["pid"]));
+        caller_pid = uint_value(caller_value, 32, "pid")? as u32;
+        let target_value = first_truthy(&object_map, &["target_pid", "target_process_id"])
+            .or_else(|| first_truthy(object, &["target_pid"]));
+        target_pid = uint_value(target_value, 32, "target_pid")? as u32;
+        caller_image = clean_text(
+            first_truthy(
+                &object_map,
+                &["process_image", "image", "process_name", "caller_image"],
+            )
+            .or_else(|| first_truthy(subject, &["image"])),
+            MAX_IMAGE_CHARS,
+        );
+        target_image = clean_text(
+            first_truthy(&object_map, &["target_image", "target_name"])
+                .or_else(|| first_truthy(object, &["target_image"])),
+            MAX_IMAGE_CHARS,
+        );
+        target_create_time = create_time_value(
+            first_truthy(&object_map, &["target_create_time"])
+                .or_else(|| first_truthy(object, &["target_create_time"])),
+        );
+        caller_create_time = create_time_value(
+            first_truthy(&object_map, &["create_time", "caller_create_time"])
+                .or_else(|| first_truthy(subject, &["create_time"])),
+        );
+        desired_access = uint_value(
+            first_truthy(&object_map, &["desired_access", "access"])
+                .or_else(|| first_truthy(object, &["desired_access"])),
+            32,
+            "desired_access",
+        )? as u32;
+        protection = uint_value(
+            first_truthy(&object_map, &["protection", "protection_mask"])
+                .or_else(|| first_truthy(object, &["protection"])),
+            32,
+            "protection",
+        )? as u32;
+        size = uint_value(
+            first_truthy(&object_map, &["size", "region_size"])
+                .or_else(|| first_truthy(object, &["size"])),
+            64,
+            "size",
+        )?;
+        address = address_text(
+            first_truthy(&object_map, &["address", "base_address"])
+                .or_else(|| first_truthy(object, &["address"])),
+        );
+        kernel_caller = object_map.get("kernel_caller") == Some(&Value::Bool(true));
+    }
+
+    if caller_pid == 0 && !kernel_caller && operation != "local" {
+        return Err("API event missing calling pid".to_string());
+    }
+    let mut remote = match declared_remote {
+        Some(flag) => flag,
+        None => target_pid != 0 && caller_pid != 0 && target_pid != caller_pid,
+    };
+    if operation == "local"
+        || (caller_pid != 0 && target_pid != 0 && caller_pid == target_pid)
+    {
+        remote = false;
+    }
+
+    let empty_map = Map::new();
+    let subject = object_map
+        .get("subject")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let nested_object = object_map
+        .get("object")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let command_line = clean_text(
+        first_truthy(
+            &object_map,
+            &["command_line", "cmdline", "command", "process_command_line"],
+        )
+        .or_else(|| first_truthy(nested_object, &["command_line"]))
+        .or_else(|| first_truthy(subject, &["command_line"])),
+        MAX_COMMAND_CHARS,
+    );
+    let hook_id = uint_value(
+        first_truthy(&object_map, &["hook_id", "id_hook"])
+            .or_else(|| first_truthy(nested_object, &["hook_id"])),
+        32,
+        "hook_id",
+    )? as u32;
+    let thread_id = uint_value(
+        first_truthy(&object_map, &["thread_id", "hook_thread_id", "tid"])
+            .or_else(|| first_truthy(nested_object, &["thread_id"])),
+        32,
+        "thread_id",
+    )? as u32;
+    let module = clean_text(
+        first_truthy(&object_map, &["module", "module_path", "dll", "hook_module"])
+            .or_else(|| first_truthy(nested_object, &["module"])),
+        MAX_IMAGE_CHARS,
+    );
+    let registry_path = clean_text(
+        first_truthy(&object_map, &["registry_path", "key_path"])
+            .or_else(|| first_truthy(nested_object, &["registry_path"])),
+        MAX_IMAGE_CHARS,
+    );
+    let value_name = clean_text(
+        first_truthy(&object_map, &["value_name"])
+            .or_else(|| first_truthy(nested_object, &["value_name"])),
+        256,
+    );
+    let value_data = clean_text(
+        first_truthy(&object_map, &["value_data"])
+            .or_else(|| first_truthy(nested_object, &["value_data"])),
+        1024,
+    );
+    let service_name = clean_text(
+        first_truthy(&object_map, &["service_name"])
+            .or_else(|| first_truthy(nested_object, &["service_name"])),
+        256,
+    );
+    let service_binary = clean_text(
+        first_truthy(&object_map, &["service_binary", "binary_path", "service_path"])
+            .or_else(|| first_truthy(nested_object, &["service_binary"])),
+        1024,
+    );
+    let creation_flags = uint_value(
+        first_truthy(&object_map, &["creation_flags"])
+            .or_else(|| first_truthy(nested_object, &["creation_flags"])),
+        32,
+        "creation_flags",
+    )? as u32;
+    let parent_pid = uint_value(
+        first_truthy(&object_map, &["parent_pid"])
+            .or_else(|| first_truthy(nested_object, &["parent_pid"])),
+        32,
+        "parent_pid",
+    )? as u32;
+
+    let protection_base = protection & PROTECTION_BASE_MASK;
+    let api_executable = protection_base & EXEC_PROTECTIONS != 0;
+    let api_writable = protection_base & WRITE_PROTECTIONS != 0;
+
+    Ok(Normalized {
+        source,
+        time: time_text,
+        blocked,
+        synchronous,
+        caller_pid,
+        caller_image,
+        caller_create_time,
+        kernel_caller,
+        target_pid,
+        target_image,
+        target_create_time,
+        desired_access,
+        remote,
+        protection,
+        size,
+        address,
+        api_name,
+        operation,
+        family,
+        api_executable,
+        api_writable,
+        command_line,
+        hook_id,
+        thread_id,
+        module,
+        registry_path,
+        value_name,
+        value_data,
+        service_name,
+        service_binary,
+        creation_flags,
+        parent_pid,
+    })
+}
+
+pub fn normalize(raw: &Value) -> Result<Value, String> {
+    Ok(normalize_event(raw)?.to_json())
+}
+
+// ------------------------------------------------------------------ engine
+
+#[derive(Debug, Clone)]
+struct Policy {
+    mode: String,
+    window_s: f64,
+    cooldown_s: f64,
+    auto_terminate: bool,
+    allow_images: Vec<String>,
+    allow_pids: Vec<u32>,
+    credential_targets: Vec<String>,
+    privileged_targets: Vec<String>,
+    detectors: Vec<Detector>,
+    allow_kernel_callers: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            mode: "monitor".to_string(),
+            window_s: 15.0,
+            cooldown_s: 60.0,
+            auto_terminate: false,
+            allow_images: Vec::new(),
+            allow_pids: Vec::new(),
+            credential_targets: vec!["lsass.exe".to_string()],
+            privileged_targets: vec![
+                "lsass.exe".to_string(),
+                "winlogon.exe".to_string(),
+                "services.exe".to_string(),
+                "wininit.exe".to_string(),
+            ],
+            detectors: vec![
+                Detector::RemoteInjection,
+                Detector::ThreadHijack,
+                Detector::ProcessHollowing,
+                Detector::CredentialAccess,
+                Detector::ExecMemory,
+                Detector::TokenAbuse,
+                Detector::GlobalHook,
+                Detector::ShadowCopyAbuse,
+            ],
+            allow_kernel_callers: false,
+        }
+    }
+}
+
+impl Policy {
+    fn to_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "window_s": self.window_s,
+            "cooldown_s": self.cooldown_s,
+            "auto_terminate": self.auto_terminate,
+            "allow_images": self.allow_images,
+            "allow_pids": self.allow_pids,
+            "credential_targets": self.credential_targets,
+            "privileged_targets": self.privileged_targets,
+            "detectors": self.detectors.iter().map(|item| item.name()).collect::<Vec<_>>(),
+            "allow_kernel_callers": self.allow_kernel_callers,
+        })
+    }
+
+    fn configure(&mut self, patch: &Value) -> Result<(), String> {
+        let Some(patch) = patch.as_object() else {
+            return Err("API guard policy must be an object".to_string());
+        };
+        let allowed = [
+            "mode",
+            "window_s",
+            "cooldown_s",
+            "auto_terminate",
+            "allow_images",
+            "allow_pids",
+            "credential_targets",
+            "privileged_targets",
+            "detectors",
+            "allow_kernel_callers",
+        ];
+        let unknown: Vec<String> = patch
+            .keys()
+            .filter(|key| !allowed.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            let mut sorted = unknown;
+            sorted.sort();
+            return Err(format!("unknown API guard policy keys: {sorted:?}"));
+        }
+        let mut next = self.clone();
+        if let Some(value) = patch.get("mode") {
+            let mode = py_string(value).trim().to_lowercase();
+            if mode != "monitor" && mode != "protect" {
+                return Err("mode must be monitor or protect".to_string());
+            }
+            next.mode = mode;
+        }
+        if let Some(value) = patch.get("window_s") {
+            next.window_s = bounded_number(value, "window_s", 1.0, MAX_WINDOW_SECONDS)?;
+        }
+        if let Some(value) = patch.get("cooldown_s") {
+            next.cooldown_s = bounded_number(value, "cooldown_s", 0.0, MAX_COOLDOWN_SECONDS)?;
+        }
+        if let Some(value) = patch.get("auto_terminate") {
+            next.auto_terminate = require_bool(value, "auto_terminate")?;
+        }
+        if let Some(value) = patch.get("allow_kernel_callers") {
+            next.allow_kernel_callers = require_bool(value, "allow_kernel_callers")?;
+        }
+        if let Some(value) = patch.get("allow_images") {
+            next.allow_images = normalize_patterns(Some(value), "allow_images")?;
+        }
+        if let Some(value) = patch.get("credential_targets") {
+            let patterns = normalize_patterns(Some(value), "credential_targets")?;
+            if patterns.is_empty() {
+                return Err("credential_targets must not be empty".to_string());
+            }
+            next.credential_targets = patterns;
+        }
+        if let Some(value) = patch.get("privileged_targets") {
+            let patterns = normalize_patterns(Some(value), "privileged_targets")?;
+            if patterns.is_empty() {
+                return Err("privileged_targets must not be empty".to_string());
+            }
+            next.privileged_targets = patterns;
+        }
+        if let Some(value) = patch.get("allow_pids") {
+            next.allow_pids = parse_allow_pids(value)?;
+        }
+        if let Some(value) = patch.get("detectors") {
+            next.detectors = parse_detectors(value)?;
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+fn bounded_number(value: &Value, name: &str, minimum: f64, maximum: f64) -> Result<f64, String> {
+    let number = match value {
+        Value::Number(number) => number.as_f64(),
+        _ => None,
+    }
+    .ok_or_else(|| format!("{name} must be a number"))?;
+    if !number.is_finite() || number < minimum || number > maximum {
+        return Err(format!("{name} must be in [{minimum}, {maximum}]"));
+    }
+    Ok(number)
+}
+
+fn require_bool(value: &Value, name: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("{name} must be a boolean"))
+}
+
+fn parse_allow_pids(value: &Value) -> Result<Vec<u32>, String> {
+    let items: Vec<&Value> = match value {
+        Value::Number(_) => vec![value],
+        Value::Array(rows) => rows.iter().collect(),
+        _ => return Err("allow_pids must be a list of <=256 PIDs".to_string()),
+    };
+    if items.len() > 256 {
+        return Err("allow_pids must be a list of <=256 PIDs".to_string());
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    for item in items {
+        let parsed = match item {
+            Value::Number(number) if number.is_u64() => number.as_u64().unwrap_or(0),
+            Value::Number(number) if number.is_i64() => {
+                let signed = number.as_i64().unwrap_or(0);
+                if signed < 1 {
+                    return Err("allow_pids entry must be an integer in [1, 4294967295]".to_string());
+                }
+                signed as u64
+            }
+            _ => {
+                return Err("allow_pids entry must be an integer in [1, 4294967295]".to_string());
+            }
+        };
+        if parsed == 0 || parsed > u64::from(u32::MAX) {
+            return Err("allow_pids entry must be an integer in [1, 4294967295]".to_string());
+        }
+        if !pids.contains(&(parsed as u32)) {
+            pids.push(parsed as u32);
+        }
+    }
+    Ok(pids)
+}
+
+fn parse_detectors(value: &Value) -> Result<Vec<Detector>, String> {
+    let items: Vec<&Value> = match value {
+        Value::String(_) => vec![value],
+        Value::Array(rows) => rows.iter().collect(),
+        _ => return Err("detectors must be a non-empty list".to_string()),
+    };
+    if items.is_empty() {
+        return Err("detectors must be a non-empty list".to_string());
+    }
+    let mut selected: Vec<Detector> = Vec::new();
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err("detectors entries must be strings".to_string());
+        };
+        let Some(detector) = Detector::parse(name) else {
+            return Err(format!("unknown detector {name:?}"));
+        };
+        if !selected.contains(&detector) {
+            selected.push(detector);
+        }
+    }
+    Ok(selected)
+}
+
+#[derive(Debug, Clone)]
+struct HistEvent {
+    time: f64,
+    op: String,
+    api: String,
+    executable: bool,
+    writable: bool,
+}
+
+impl HistEvent {
+    fn from_context(context: &Normalized, now: f64) -> Self {
+        Self {
+            time: now,
+            op: context.operation.clone(),
+            api: context.api_name.clone(),
+            executable: context.api_executable,
+            writable: context.api_writable,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TargetState {
+    history: VecDeque<HistEvent>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ActorState {
+    targets: HashMap<u32, TargetState>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct Stats {
+    events: u64,
+    invalid: u64,
+    allowlisted: u64,
+    suppressed_allowlisted: u64,
+    suppressed_cooldown: u64,
+    findings: u64,
+    detector_counts: [u64; 8],
+}
+
+impl Stats {
+    fn to_json(&self) -> Value {
+        let mut counts = Map::new();
+        for detector in [
+            Detector::RemoteInjection,
+            Detector::ThreadHijack,
+            Detector::ProcessHollowing,
+            Detector::CredentialAccess,
+            Detector::ExecMemory,
+            Detector::TokenAbuse,
+            Detector::GlobalHook,
+            Detector::ShadowCopyAbuse,
+        ] {
+            counts.insert(
+                detector.name().to_string(),
+                json!(self.detector_counts[detector.index()]),
+            );
+        }
+        json!({
+            "events": self.events,
+            "invalid": self.invalid,
+            "allowlisted": self.allowlisted,
+            "suppressed_allowlisted": self.suppressed_allowlisted,
+            "suppressed_cooldown": self.suppressed_cooldown,
+            "findings": self.findings,
+            "detector_counts": counts,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Finding {
+    detector: Detector,
+    severity: &'static str,
+    score: f64,
+    title: &'static str,
+    reason: String,
+    caller_pid: u32,
+    target_pid: u32,
+    target_image: String,
+    operations: Vec<String>,
+    api_names: Vec<String>,
+}
+
+impl Finding {
+    fn to_json(&self) -> Value {
+        json!({
+            "detector": self.detector.name(),
+            "severity": self.severity,
+            "score": self.score,
+            "title": self.title,
+            "reason": self.reason,
+            "caller_pid": self.caller_pid,
+            "target_pid": self.target_pid,
+            "target_image": self.target_image,
+            "operations": self.operations,
+            "api_names": self.api_names,
+        })
+    }
+}
+
+fn py_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("'{item}'")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn suspicious_hook_module(module: &str) -> bool {
+    let normalized = module.trim().replace('/', "\\").to_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    const NEEDLES: [&str; 6] = [
+        "\\temp\\",
+        "\\appdata\\local\\temp\\",
+        "\\appdata\\roaming\\",
+        "\\programdata\\",
+        "\\users\\public\\",
+        "\\downloads\\",
+    ];
+    if NEEDLES.iter().any(|needle| normalized.contains(needle)) {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    let absolute_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\';
+    let unc = normalized.starts_with("\\\\");
+    !(absolute_drive || unc)
+}
+
+fn destructive_shadow_command(command_line: &str) -> bool {
+    let lower = command_line.to_lowercase();
+    let tokens: Vec<String> = lower
+        .split_whitespace()
+        .map(|token| token.trim_matches('"').trim_matches('\'').to_string())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let has_token = |needle: &str| tokens.iter().any(|token| token == needle);
+    let has_contains = |needle: &str| tokens.iter().any(|token| token.contains(needle));
+    let has_delete = has_token("delete");
+    if has_contains("vssadmin") && has_delete && has_contains("shadow") {
+        return true;
+    }
+    if has_contains("wmic") && has_contains("shadowcopy") && has_delete {
+        return true;
+    }
+    if has_contains("wbadmin")
+        && has_delete
+        && (has_contains("catalog") || has_contains("systemstatebackup"))
+    {
+        return true;
+    }
+    if has_contains("bcdedit") {
+        if has_contains("recoveryenabled") && has_token("no") {
+            return true;
+        }
+        if has_contains("bootstatuspolicy") && has_contains("ignoreallfailures") {
+            return true;
+        }
+        if has_token("deletevalue")
+            && (has_contains("recoveryenabled") || has_contains("bootstatuspolicy"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AlertKey {
+    caller_pid: u32,
+    caller_create_time: u64,
+    target_pid: u32,
+    target_create_time: u64,
+    detector: Detector,
+}
+
+pub struct Engine {
+    policy: Policy,
+    seq: u64,
+    access_tick: u64,
+    actors: HashMap<(u32, u64), ActorState>,
+    last_alert: HashMap<AlertKey, (f64, u64)>,
+    alert_order: VecDeque<(AlertKey, u64)>,
+    stats: Stats,
+}
+
+impl Engine {
+    pub fn new(policy: Option<&Value>) -> Result<Self, String> {
+        let mut engine = Self {
+            policy: Policy::default(),
+            seq: 0,
+            access_tick: 0,
+            actors: HashMap::new(),
+            last_alert: HashMap::new(),
+            alert_order: VecDeque::new(),
+            stats: Stats::default(),
+        };
+        if let Some(policy) = policy {
+            if !policy.is_null() {
+                engine.configure(policy)?;
+            }
+        }
+        Ok(engine)
+    }
+
+    pub fn configure(&mut self, patch: &Value) -> Result<(), String> {
+        self.policy.configure(patch)
+    }
+
+    pub fn reset(&mut self) {
+        self.seq = 0;
+        self.access_tick = 0;
+        self.actors.clear();
+        self.last_alert.clear();
+        self.alert_order.clear();
+        self.stats = Stats::default();
+    }
+
+    pub fn policy_json(&self) -> Value {
+        self.policy.to_json()
+    }
+
+    pub fn status(&self) -> Value {
+        let mut status = self.policy.to_json();
+        if let Some(map) = status.as_object_mut() {
+            map.insert("active_actors".to_string(), json!(self.actors.len()));
+            map.insert("schema".to_string(), json!(API_CALL_SCHEMA));
+            map.insert("stats".to_string(), self.stats.to_json());
+        }
+        status
+    }
+
+    pub fn ingest_raw(&mut self, raw: &Value, now: f64) -> Value {
+        match normalize_event(raw) {
+            Err(error) => {
+                self.stats.invalid += 1;
+                json!({
+                    "ok": false,
+                    "error": error,
+                    "event": Value::Null,
+                    "findings": [],
+                    "decision": {
+                        "action": "allow",
+                        "detector": "",
+                        "severity": "info",
+                        "reason": error,
+                        "block": false,
+                        "terminate": false,
+                        "enforce": false,
+                    },
+                    "deduplicated": false,
+                })
+            }
+            Ok(context) => self.ingest_context(&context, now),
+        }
+    }
+
+    fn allowlisted(&self, context: &Normalized) -> bool {
+        if self.policy.allow_pids.contains(&context.caller_pid) {
+            return true;
+        }
+        if context.kernel_caller && !self.policy.allow_kernel_callers {
+            return true;
+        }
+        let image = context.caller_image.replace('/', "\\").to_lowercase();
+        !image.is_empty()
+            && self
+                .policy
+                .allow_images
+                .iter()
+                .any(|pattern| glob_match(pattern, &image))
+    }
+
+    fn result(
+        &self,
+        context: &Normalized,
+        findings: &[Finding],
+        decision: Value,
+        deduplicated: bool,
+        sequence: Vec<String>,
+    ) -> Value {
+        json!({
+            "ok": true,
+            "error": "",
+            "event": context.to_json(),
+            "findings": findings.iter().map(Finding::to_json).collect::<Vec<_>>(),
+            "decision": decision,
+            "deduplicated": deduplicated,
+            "sequence": sequence,
+            "sequence_id": self.seq,
+        })
+    }
+
+    fn allow_decision(reason: &str) -> Value {
+        json!({
+            "action": "allow",
+            "detector": "",
+            "severity": "info",
+            "reason": reason,
+            "block": false,
+            "terminate": false,
+            "enforce": false,
+            "matched": false,
+        })
+    }
+
+    fn ingest_context(&mut self, context: &Normalized, now: f64) -> Value {
+        self.stats.events += 1;
+        self.seq += 1;
+        if context.operation == "local"
+            || (!context.remote
+                && context.operation != "hook"
+                && context.operation != "process_create")
+        {
+            return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
+        }
+        if self.allowlisted(context) {
+            self.stats.allowlisted += 1;
+            self.stats.suppressed_allowlisted += 1;
+            return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
+        }
+
+        let actor_key = (context.caller_pid, context.caller_create_time);
+        let target_key = context.target_pid;
+        self.access_tick += 1;
+        let tick = self.access_tick;
+        if !self.actors.contains_key(&actor_key) {
+            if self.actors.len() >= MAX_TABLE_ACTORS {
+                if let Some(old_key) = self
+                    .actors
+                    .iter()
+                    .min_by_key(|(_, actor)| actor.last_used)
+                    .map(|(key, _)| *key)
+                {
+                    self.actors.remove(&old_key);
+                }
+            }
+            self.actors.insert(actor_key, ActorState::default());
+        }
+        let actor = self.actors.get_mut(&actor_key).unwrap();
+        actor.last_used = tick;
+        if !actor.targets.contains_key(&target_key) {
+            if actor.targets.len() >= MAX_TARGETS_PER_ACTOR {
+                if let Some(old_target) = actor
+                    .targets
+                    .iter()
+                    .min_by_key(|(_, target)| target.last_used)
+                    .map(|(key, _)| *key)
+                {
+                    actor.targets.remove(&old_target);
+                }
+            }
+            actor.targets.insert(target_key, TargetState::default());
+        }
+        let target = actor.targets.get_mut(&target_key).unwrap();
+        target.last_used = tick;
+        let cutoff = now - self.policy.window_s;
+        target.history.retain(|row| row.time >= cutoff);
+        target
+            .history
+            .push_back(HistEvent::from_context(context, now));
+        while target.history.len() > MAX_EVENTS_PER_TARGET {
+            target.history.pop_front();
+        }
+        let history: Vec<HistEvent> = target.history.iter().cloned().collect();
+
+        let findings = self.detect(context, &history);
+        let mut emitted: Vec<Finding> = Vec::new();
+        let mut suppressed = 0u64;
+        for finding in &findings {
+            let key = AlertKey {
+                caller_pid: context.caller_pid,
+                caller_create_time: context.caller_create_time,
+                target_pid: context.target_pid,
+                target_create_time: context.target_create_time,
+                detector: finding.detector,
+            };
+            self.access_tick += 1;
+            let stamp = self.access_tick;
+            if let Some((last, _)) = self.last_alert.get(&key).copied() {
+                if self.policy.cooldown_s > 0.0 && now - last < self.policy.cooldown_s {
+                    suppressed += 1;
+                    continue;
+                }
+            }
+            self.last_alert.insert(key, (now, stamp));
+            self.alert_order.push_back((key, stamp));
+            while self.last_alert.len() > MAX_TABLE_ACTORS * 4 {
+                let Some((old_key, old_stamp)) = self.alert_order.pop_front() else {
+                    break;
+                };
+                if self
+                    .last_alert
+                    .get(&old_key)
+                    .map(|(_, current)| *current == old_stamp)
+                    .unwrap_or(false)
+                {
+                    self.last_alert.remove(&old_key);
+                }
+            }
+            emitted.push(finding.clone());
+            self.stats.findings += 1;
+            self.stats.detector_counts[finding.detector.index()] += 1;
+        }
+        if suppressed > 0 {
+            self.stats.suppressed_cooldown += suppressed;
+        }
+
+        let mut sequence: Vec<String> = history.iter().map(|row| row.op.clone()).collect();
+        sequence.sort();
+        sequence.dedup();
+
+        let decision = if findings.is_empty() {
+            Self::allow_decision("")
+        } else {
+            let mut top = &findings[0];
+            for finding in &findings[1..] {
+                let left = (
+                    severity_rank(finding.severity),
+                    finding.score,
+                );
+                let right = (
+                    severity_rank(top.severity),
+                    top.score,
+                );
+                if left > right {
+                    top = finding;
+                }
+            }
+            let action = if self.policy.mode == "protect" {
+                if context.synchronous {
+                    "block"
+                } else if self.policy.auto_terminate && top.severity == "critical" {
+                    "terminate"
+                } else {
+                    "alert"
+                }
+            } else {
+                "alert"
+            };
+            json!({
+                "action": action,
+                "detector": top.detector.name(),
+                "severity": top.severity,
+                "reason": top.reason,
+                "block": action == "block",
+                "terminate": action == "terminate",
+                "enforce": self.policy.mode == "protect",
+                "matched": true,
+            })
+        };
+        let deduplicated = !findings.is_empty() && emitted.is_empty();
+        self.result(context, &emitted, decision, deduplicated, sequence)
+    }
+
+    fn detect(&self, context: &Normalized, history: &[HistEvent]) -> Vec<Finding> {
+        let enabled = |detector: Detector| self.policy.detectors.contains(&detector);
+        let has_op = |op: &str| history.iter().any(|row| row.op == op);
+        let mut operations: Vec<String> = history.iter().map(|row| row.op.clone()).collect();
+        operations.sort();
+        operations.dedup();
+        let mut api_names: Vec<String> = Vec::new();
+        for row in history {
+            if !api_names.contains(&row.api) {
+                api_names.push(row.api.clone());
+                if api_names.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        let target_image = context.target_image.replace('/', "\\");
+        let basename = target_image
+            .rsplit('\\')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        let caller_pid = context.caller_pid;
+        let target_pid = context.target_pid;
+        let mut findings: Vec<Finding> = Vec::new();
+
+        let make = |detector: Detector,
+                    severity: &'static str,
+                    score: f64,
+                    title: &'static str,
+                    reason: String| Finding {
+            detector,
+            severity,
+            score,
+            title,
+            reason,
+            caller_pid,
+            target_pid,
+            target_image: target_image.clone(),
+            operations: operations.clone(),
+            api_names: api_names.clone(),
+        };
+
+        let memory_ops: Vec<String> = ["alloc", "write", "mapview"]
+            .iter()
+            .filter(|op| has_op(op))
+            .map(|op| op.to_string())
+            .chain(
+                history
+                    .iter()
+                    .any(|row| row.op == "protect" && (row.writable || row.executable))
+                    .then(|| "protect".to_string()),
+            )
+            .collect::<Vec<_>>();
+        let mut memory_ops_sorted = memory_ops.clone();
+        memory_ops_sorted.sort();
+        memory_ops_sorted.dedup();
+        let exec_ops: Vec<String> = ["thread_create", "apc", "set_context"]
+            .iter()
+            .filter(|op| has_op(op))
+            .map(|op| op.to_string())
+            .collect::<Vec<_>>();
+        let mut exec_ops_sorted = exec_ops.clone();
+        exec_ops_sorted.sort();
+        exec_ops_sorted.dedup();
+        if enabled(Detector::RemoteInjection) && !memory_ops_sorted.is_empty() && !exec_ops.is_empty() {
+            let critical_memory = has_op("write")
+                || history
+                    .iter()
+                    .any(|row| row.op == "protect" && (row.writable || row.executable));
+            let severity = if critical_memory { "critical" } else { "high" };
+            findings.push(make(
+                Detector::RemoteInjection,
+                severity,
+                if critical_memory { 96.0 } else { 88.0 },
+                "跨进程内存写入并触发远程执行",
+                format!(
+                    "同一主体在窗口内对目标进程组合调用 {} 与 {}，符合远程线程/APC/上下文注入链。",
+                    py_list(&memory_ops_sorted),
+                    py_list(&exec_ops_sorted)
+                ),
+            ));
+        }
+        if enabled(Detector::ThreadHijack)
+            && has_op("set_context")
+            && (has_op("write") || has_op("suspend") || has_op("alloc") || has_op("mapview"))
+        {
+            findings.push(make(
+                Detector::ThreadHijack,
+                "critical",
+                94.0,
+                "远程线程上下文劫持",
+                "修改另一进程线程上下文并伴随内存写入/挂起，符合线程劫持 API 行为链。".to_string(),
+            ));
+        }
+        if enabled(Detector::ProcessHollowing)
+            && (has_op("suspend") || has_op("unmap"))
+            && has_op("write")
+            && (has_op("set_context") || has_op("resume") || has_op("thread_create"))
+        {
+            findings.push(make(
+                Detector::ProcessHollowing,
+                "critical",
+                95.0,
+                "进程镂空/映像替换",
+                "挂起或卸载目标映像后写入内存并恢复/重设线程上下文，符合进程镂空 API 链。".to_string(),
+            ));
+        }
+        if enabled(Detector::CredentialAccess) {
+            let credential_hit = basename_matches(&target_image, &self.policy.credential_targets)
+                && (has_op("read")
+                    || has_op("write")
+                    || has_op("dump")
+                    || (has_op("open_process")
+                        && context.desired_access & CREDENTIAL_ACCESS_MASK != 0));
+            if credential_hit {
+                findings.push(make(
+                    Detector::CredentialAccess,
+                    "critical",
+                    97.0,
+                    "凭据进程内存访问",
+                    format!("主体访问受保护凭据目标 {basename}，读取/写入/转储或请求了进程内存权限。"),
+                ));
+            }
+        }
+        if enabled(Detector::ExecMemory) {
+            let has_write = has_op("write");
+            let has_exec = !exec_ops.is_empty();
+            let exec_memory = history.iter().any(|row| {
+                (row.op == "alloc" || row.op == "protect" || row.op == "mapview")
+                    && row.executable
+                    && (row.writable || has_write)
+                    && (has_exec || has_write)
+            });
+            if exec_memory {
+                findings.push(make(
+                    Detector::ExecMemory,
+                    "high",
+                    86.0,
+                    "跨进程可执行内存写入",
+                    "目标进程被分配/改为可执行（含可写）内存并伴随写入或远程执行准备。".to_string(),
+                ));
+            }
+        }
+        if enabled(Detector::TokenAbuse)
+            && basename_matches(&target_image, &self.policy.privileged_targets)
+            && has_op("token")
+            && has_op("token_use")
+        {
+            findings.push(make(
+                Detector::TokenAbuse,
+                "critical",
+                95.0,
+                "敏感进程令牌窃取/冒用",
+                format!(
+                    "主体访问敏感目标 {basename} 的令牌并尝试冒用或以令牌启动进程，符合令牌窃取 API 链。"
+                ),
+            ));
+        }
+        if enabled(Detector::GlobalHook)
+            && context.operation == "hook"
+            && HIGH_RISK_HOOK_IDS.contains(&context.hook_id)
+            && context.thread_id == 0
+            && suspicious_hook_module(&context.module)
+        {
+            findings.push(make(
+                Detector::GlobalHook,
+                "high",
+                90.0,
+                "全局高风险钩子安装",
+                format!(
+                    "主体安装全局高风险钩子（hook_id={}），模块位于可疑路径或为空，可能用于键盘记录/消息劫持。",
+                    context.hook_id
+                ),
+            ));
+        }
+        if enabled(Detector::ShadowCopyAbuse)
+            && context.operation == "process_create"
+            && destructive_shadow_command(&context.command_line)
+        {
+            findings.push(make(
+                Detector::ShadowCopyAbuse,
+                "critical",
+                96.0,
+                "卷影副本/恢复环境破坏命令",
+                format!(
+                    "主体通过进程创建 API 执行破坏性卷影副本/恢复环境命令：{}",
+                    context.command_line
+                ),
+            ));
+        }
+        findings
+    }
+}
+
+// ------------------------------------------------------------------ registry/dispatch
+
+struct Registry {
+    next_handle: u64,
+    engines: HashMap<u64, Arc<Mutex<Engine>>>,
+}
+
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<Registry> {
+    REGISTRY.get_or_init(|| {
+        Mutex::new(Registry {
+            next_handle: 1,
+            engines: HashMap::new(),
+        })
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn handle_from_req(req: &Value) -> Result<u64, String> {
+    req.get("handle")
+        .and_then(Value::as_u64)
+        .filter(|handle| *handle > 0)
+        .ok_or_else(|| "缺少有效的 handle 字段".to_string())
+}
+
+fn engine_by_handle(handle: u64) -> Result<Arc<Mutex<Engine>>, String> {
+    lock(registry())
+        .engines
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| format!("未知的 API guard handle: {handle}"))
+}
+
+fn with_handle_status(handle: u64, mut status: Value) -> Value {
+    if let Some(map) = status.as_object_mut() {
+        map.insert("handle".to_string(), json!(handle));
+    }
+    status
+}
+
+fn now_from_req(req: &Value) -> Result<f64, String> {
+    let Some(value) = req.get("now") else {
+        return Err("缺少 now 字段".to_string());
+    };
+    let Some(now) = value.as_f64() else {
+        return Err("now must be a finite number".to_string());
+    };
+    if !now.is_finite() {
+        return Err("now must be a finite number".to_string());
+    }
+    Ok(now)
+}
+
+pub fn info_json() -> Value {
+    let active = lock(registry()).engines.len();
+    json!({
+        "schema": API_CALL_SCHEMA,
+        "event": API_CALL_EVENT,
+        "backend": "rust",
+        "ops": [
+            "apiguard.info", "apiguard.normalize", "apiguard.create", "apiguard.configure",
+            "apiguard.ingest", "apiguard.status", "apiguard.reset", "apiguard.destroy"
+        ],
+        "detectors": DETECTORS,
+        "operations": API_OPERATIONS,
+        "supported_api_count": supported_api_names().len(),
+        "active_handles": active,
+        "max_handles": MAX_HANDLES,
+    })
+}
+
+pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
+    match op {
+        "apiguard.info" => Ok(info_json()),
+        "apiguard.normalize" => {
+            let event = req.get("event").cloned().unwrap_or(Value::Null);
+            normalize(&event)
+        }
+        "apiguard.create" => {
+            let engine = Engine::new(req.get("policy"))?;
+            let status = engine.status();
+            let mut guard = lock(registry());
+            if guard.engines.len() >= MAX_HANDLES {
+                return Err(format!(
+                    "too many API guard handles (max {MAX_HANDLES}); destroy unused handles first"
+                ));
+            }
+            let handle = guard.next_handle;
+            guard.next_handle = guard.next_handle.saturating_add(1).max(1);
+            guard.engines.insert(handle, Arc::new(Mutex::new(engine)));
+            Ok(with_handle_status(handle, status))
+        }
+        "apiguard.configure" => {
+            let handle = handle_from_req(req)?;
+            let engine = engine_by_handle(handle)?;
+            let mut guard = lock(&engine);
+            let patch = req.get("patch").cloned().unwrap_or(json!({}));
+            guard.configure(&patch)?;
+            let status = guard.status();
+            Ok(with_handle_status(handle, status))
+        }
+        "apiguard.ingest" => {
+            let handle = handle_from_req(req)?;
+            let engine = engine_by_handle(handle)?;
+            let now = now_from_req(req)?;
+            let event = req.get("event").cloned().unwrap_or(Value::Null);
+            let mut guard = lock(&engine);
+            Ok(guard.ingest_raw(&event, now))
+        }
+        "apiguard.status" => {
+            let handle = handle_from_req(req)?;
+            let engine = engine_by_handle(handle)?;
+            let guard = lock(&engine);
+            Ok(with_handle_status(handle, guard.status()))
+        }
+        "apiguard.reset" => {
+            let handle = handle_from_req(req)?;
+            let engine = engine_by_handle(handle)?;
+            let mut guard = lock(&engine);
+            guard.reset();
+            let status = guard.status();
+            Ok(with_handle_status(handle, status))
+        }
+        "apiguard.destroy" => {
+            let handle = handle_from_req(req)?;
+            let removed = lock(registry()).engines.remove(&handle).is_some();
+            Ok(json!({"handle": handle, "destroyed": removed}))
+        }
+        other => Err(format!("未知操作：{other}")),
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ti(event_id: &str, extra: &[(&str, &str)]) -> Value {
+        let mut fields = serde_json::Map::new();
+        fields.insert("CallingProcessId".into(), json!("4242"));
+        fields.insert(
+            "CallingProcessCreateTime".into(),
+            json!("2026-12-12T12:00:00.000000000Z"),
+        );
+        fields.insert("TargetProcessId".into(), json!("99"));
+        fields.insert(
+            "TargetProcessCreateTime".into(),
+            json!("2026-12-12T11:00:00.000000000Z"),
+        );
+        fields.insert("BaseAddress".into(), json!("0x7FF600000000"));
+        fields.insert("RegionSize".into(), json!("0x1000"));
+        fields.insert("ProtectionMask".into(), json!("64"));
+        for (key, value) in extra {
+            fields.insert((*key).into(), json!(value));
+        }
+        json!({
+            "provider": PROVIDER_THREAT_INTEL,
+            "event_id": event_id,
+            "time": "2026-12-12T12:00:01.000000000Z",
+            "process_id": "4242",
+            "fields": fields,
+        })
+    }
+
+    fn api(name: &str, pid: u32, target: u32, extra: Value) -> Value {
+        let mut base = json!({
+            "api": name,
+            "pid": pid,
+            "create_time": 10,
+            "target_pid": target,
+            "image": r"C:\Users\Public\dropper.exe",
+            "target_image": r"C:\Windows\System32\victim.exe",
+        });
+        if let (Some(base_map), Some(extra_map)) = (base.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra_map {
+                base_map.insert(key.clone(), value.clone());
+            }
+        }
+        base
+    }
+
+    #[test]
+    fn normalize_etw_ti_write_and_exact_filetime() {
+        let context = normalize(&ti("14", &[])).unwrap();
+        assert_eq!(context["api"]["name"], "NtWriteVirtualMemory");
+        assert_eq!(context["api"]["operation"], "write");
+        assert_eq!(context["subject"]["pid"], 4242);
+        assert_eq!(context["object"]["remote"], true);
+        assert_eq!(context["object"]["synchronous"], false);
+        assert_eq!(context["category"], "memory");
+        // Exact 100ns FILETIME, without float precision loss.
+        let parsed = create_time_value(Some(&json!("2026-12-12T12:00:00.123456789Z")));
+        let expected = create_time_value(Some(&json!(
+            (days_from_civil(2026, 12, 12) - days_from_civil(1601, 1, 1)) * 86_400 * 10_000_000i64
+                + 12 * 3600 * 10_000_000
+                + 1_234_567
+        )));
+        assert_eq!(parsed, expected);
+        assert_eq!(
+            iso_to_filetime("2026-12-12T12:00:00.123456789+00:00"),
+            parsed
+        );
+        assert_eq!(
+            iso_to_filetime("2026-12-12T20:00:00.123456789+08:00"),
+            parsed
+        );
+        assert_eq!(iso_to_filetime("not-a-date"), 0);
+    }
+
+    #[test]
+    fn normalize_generic_numeric_address_and_extra_fields() {
+        let raw = api(
+            "SetWindowsHookExW",
+            100,
+            0,
+            json!({
+                "hook_id": 13,
+                "thread_id": 0,
+                "module": "",
+                "address": 140737488355328u64,
+            }),
+        );
+        let context = normalize(&raw).unwrap();
+        assert_eq!(context["api"]["name"], "SetWindowsHookExW");
+        assert_eq!(context["api"]["operation"], "hook");
+        assert_eq!(context["object"]["hook_id"], 13);
+        assert_eq!(context["object"]["address"], "0x800000000000");
+        assert_eq!(context["object"]["remote"], false);
+
+        let bad = json!({"api": "VirtualAllocEx", "pid": 1, "target_pid": 2, "operation": "local"});
+        assert!(normalize(&bad).is_err());
+    }
+
+    #[test]
+    fn engine_remote_injection_and_protect_readonly_fp_fix() {
+        let mut engine = Engine::new(Some(&json!({"mode": "monitor"}))).unwrap();
+        engine.ingest_raw(
+            &api("VirtualAllocEx", 1000, 2000, json!({"protection": 0x40})),
+            1.0,
+        );
+        engine.ingest_raw(
+            &api("WriteProcessMemory", 1000, 2000, json!({})),
+            2.0,
+        );
+        let result = engine.ingest_raw(&api("CreateRemoteThread", 1000, 2000, json!({})), 3.0);
+        assert_eq!(result["ok"], true);
+        let detectors: Vec<&str> = result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["detector"].as_str().unwrap())
+            .collect();
+        assert!(detectors.contains(&"remote_injection"));
+        assert_eq!(result["decision"]["action"], "alert");
+
+        let mut protect = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        protect.ingest_raw(
+            &api(
+                "VirtualProtectEx",
+                1000,
+                2000,
+                json!({"protection": 0x02, "synchronous": true}),
+            ),
+            1.0,
+        );
+        let readonly = protect.ingest_raw(
+            &api(
+                "CreateRemoteThread",
+                1000,
+                2000,
+                json!({"synchronous": true}),
+            ),
+            2.0,
+        );
+        assert_eq!(readonly["findings"], json!([]));
+        assert_eq!(readonly["decision"]["block"], false);
+    }
+
+    #[test]
+    fn engine_new_detectors() {
+        let mut token = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        token.ingest_raw(
+            &api(
+                "OpenProcessToken",
+                1000,
+                2000,
+                json!({"target_image": r"C:\Windows\System32\lsass.exe", "synchronous": true}),
+            ),
+            1.0,
+        );
+        let result = token.ingest_raw(
+            &api(
+                "ImpersonateLoggedOnUser",
+                1000,
+                2000,
+                json!({"target_image": r"C:\Windows\System32\lsass.exe", "synchronous": true}),
+            ),
+            2.0,
+        );
+        let detectors: Vec<&str> = result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["detector"].as_str().unwrap())
+            .collect();
+        assert!(detectors.contains(&"token_abuse"));
+        assert_eq!(result["decision"]["action"], "block");
+
+        let mut hook = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let hook_result = hook.ingest_raw(
+            &api(
+                "SetWindowsHookExW",
+                1000,
+                0,
+                json!({
+                    "hook_id": 13,
+                    "thread_id": 0,
+                    "module": r"C:\Users\Public\hook.dll",
+                    "synchronous": true,
+                }),
+            ),
+            3.0,
+        );
+        assert_eq!(hook_result["findings"][0]["detector"], "global_hook");
+        assert_eq!(hook_result["decision"]["action"], "block");
+        // A system DLL global hook is not flagged by the built-in heuristic.
+        let benign_hook = hook.ingest_raw(
+            &api(
+                "SetWindowsHookExW",
+                1001,
+                0,
+                json!({
+                    "hook_id": 13,
+                    "thread_id": 0,
+                    "module": r"C:\Windows\System32\user32.dll",
+                    "synchronous": true,
+                }),
+            ),
+            4.0,
+        );
+        assert_eq!(benign_hook["findings"], json!([]));
+
+        let mut shadow = Engine::new(Some(&json!({"mode": "protect"}))).unwrap();
+        let shadow_result = shadow.ingest_raw(
+            &api(
+                "CreateProcessW",
+                1000,
+                0,
+                json!({
+                    "command_line": "vssadmin.exe delete shadows /all /quiet",
+                    "synchronous": true,
+                }),
+            ),
+            5.0,
+        );
+        assert_eq!(shadow_result["findings"][0]["detector"], "shadow_copy_abuse");
+        assert_eq!(shadow_result["decision"]["action"], "block");
+    }
+
+    #[test]
+    fn engine_cooldown_key_includes_target_create_time() {
+        let mut engine = Engine::new(Some(&json!({
+            "mode": "protect",
+            "cooldown_s": 60,
+        })))
+        .unwrap();
+        engine.ingest_raw(&api("WriteProcessMemory", 1000, 2000, json!({"synchronous": true})), 100.0);
+        let first = engine.ingest_raw(&api("QueueUserAPC", 1000, 2000, json!({"synchronous": true})), 101.0);
+        assert_ne!(first["findings"], json!([]));
+        // Same target PID, different target process create time: must not be deduplicated.
+        let second = engine.ingest_raw(
+            &api(
+                "QueueUserAPC",
+                1000,
+                2000,
+                json!({"synchronous": true, "target_create_time": 999}),
+            ),
+            102.0,
+        );
+        assert_ne!(second["findings"], json!([]));
+    }
+
+    #[test]
+    fn handle_lifecycle_and_errors() {
+        let created = dispatch("apiguard.create", &json!({"policy": {"mode": "monitor"}})).unwrap();
+        let handle = created["handle"].as_u64().unwrap();
+        let status = dispatch("apiguard.status", &json!({"handle": handle})).unwrap();
+        assert_eq!(status["schema"], API_CALL_SCHEMA);
+        assert_eq!(status["mode"], "monitor");
+        assert_eq!(status["stats"]["invalid"], 0);
+
+        let configured = dispatch(
+            "apiguard.configure",
+            &json!({"handle": handle, "patch": {"mode": "protect"}}),
+        )
+        .unwrap();
+        assert_eq!(configured["mode"], "protect");
+
+        let invalid = dispatch(
+            "apiguard.ingest",
+            &json!({"handle": handle, "event": {"api": "VirtualAllocEx"}, "now": 1.0}),
+        )
+        .unwrap();
+        assert_eq!(invalid["ok"], false);
+        assert_eq!(invalid["decision"]["action"], "allow");
+
+        let destroyed = dispatch("apiguard.destroy", &json!({"handle": handle})).unwrap();
+        assert_eq!(destroyed["destroyed"], true);
+        assert!(dispatch("apiguard.status", &json!({"handle": handle})).is_err());
+        assert!(dispatch("apiguard.configure", &json!({"handle": handle, "patch": {"mode": "bad"}})).is_err());
+    }
+}

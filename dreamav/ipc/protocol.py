@@ -742,8 +742,11 @@ RULE_FIELD_PATHS = {
     "object.target_mac", "object.target_ip", "object.gateway_mismatch",
     "object.static_mismatch", "object.duplicate_claim", "object.invalid_sender",
     # DreamAV API-level active defense normalized ``api_call`` event fields.
-    "subject.create_time", "object.target_create_time", "object.protection",
-    "object.size", "object.address", "object.synchronous",
+    "subject.create_time", "subject.kernel_caller", "object.target_create_time",
+    "object.protection", "object.size", "object.address", "object.synchronous",
+    "object.command_line", "object.hook_id", "object.thread_id", "object.module",
+    "object.registry_path", "object.value_data", "object.service_binary",
+    "object.creation_flags", "object.parent_pid",
     "api.name", "api.operation", "api.family", "api.remote", "api.protection",
     "api.protection_executable", "api.protection_writable", "api.size", "api.address",
 }

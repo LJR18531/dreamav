@@ -33,6 +33,7 @@ DEFAULT_API_DEFENSE_POLICY: dict[str, Any] = {
     "allow_images": [],
     "allow_pids": [],
     "credential_targets": ["lsass.exe"],
+    "privileged_targets": ["lsass.exe", "winlogon.exe", "services.exe", "wininit.exe"],
     "detectors": list(DETECTORS),
     "allow_kernel_callers": False,
 }
@@ -121,12 +122,12 @@ class ApiDefenseManager:
             event = self._guard.event_for(assessment, finding)
             if event is not None:
                 events.append(event)
-        if findings:
-            for event in events:
-                self._emit(event)
         with self._lock:
             self._stats["findings"] += len(findings)
             self._stats["events_emitted"] += len(events)
+        if findings:
+            for event in events:
+                self._emit(event)
         return {
             "ok": True,
             "enabled": True,

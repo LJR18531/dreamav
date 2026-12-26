@@ -1,0 +1,108 @@
+# dreamav-core
+
+DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DSA-65）、后量子证书、高速扫描原语、结构化 JSONL 日志查询与 API 级主动防御行为链引擎。
+通过 `dreamav_core.dll` 由 Python `dreamav/rust_core.py` 用 ctypes 直接加载；同一份代码也构建为
+诊断 CLI `dreamav-core-cli`。
+
+## 能力
+
+### 后量子密码（FIPS 203 / FIPS 204）
+
+- **混合 KEM**：`x25519+mlkem768/hkdf-sha256/aes-256-gcm`
+  - X25519（32 字节私钥/公钥）+ ML-KEM-768（64 字节种子私钥、1184 字节公钥、1088 字节密文）
+  - HKDF-SHA256（info = `DreamAV-Hybrid-KEM-v1`）+ AES-256-GCM
+  - 信封字段与 Python `dreamav/crypto/pq.py` 完全一致，可双向交叉解封
+- **ML-DSA-65**：32 字节种子私钥、1952 字节公钥、3309 字节签名
+- **后量子证书**（DER X.509 v3 结构，可解析/验签/签发）
+  - `signatureAlgorithm` = `2.16.840.1.101.3.4.3.18`（ML-DSA-65）
+  - `subjectPublicKeyInfo` = ML-DSA-65 公钥
+  - 可选扩展 `1.3.6.1.4.1.57264.1.1`：OCTET STRING 包裹 ML-KEM-768 SubjectPublicKeyInfo
+    （`2.16.840.1.101.3.4.4.2`，1184 字节公钥）
+  - 支持自签、CA 签发、解析、验签与有效期判断（`valid` 同时要求签名有效且在有效期内，
+    `signature_valid` 单独给出签名结果）
+
+### 扫描原语
+
+- 流式整文件 SHA-256 + 前缀读取（`read_file_capped_into`）。
+- 4 MiB 前缀 / 64 KiB 尾部 Shannon 熵、PE32/PE32+ 头/区段/overlay/overlay 熵解析。
+- ASCII 与 UTF-16LE 字符串提取及 URL / IP / 注册表计数；最多 4 线程并行批处理。
+- C ABI：`dreamav_core_call_json`、`dreamav_core_free_string`、`dreamav_read_file_capped`、
+  `dreamav_sha256_hex`、`dreamav_core_version`。
+
+### API 级主动防御（`apiguard`）
+
+- `src/apiguard.rs`：把 ETW-TI / API 钩子事件归一化为 `dreamav.api_call.v1`，用有界状态机检测 8 类行为链：`remote_injection`、`thread_hijack`、`process_hollowing`、`credential_access`、`exec_memory`、`token_abuse`、`global_hook`、`shadow_copy_abuse`。
+- 覆盖 22 个 API 操作族、85 个规范 API 名（97 个别名，含注入、令牌、进程创建、注册表与服务写入），支持 `monitor/protect`、调用方白名单、凭据/敏感目标 glob、含目标创建时间的冷却去重和同步阻断/异步终止建议。
+- JSON 操作：`apiguard.info / normalize / create / configure / ingest / status / reset / destroy`；全局句柄上限 128、每引擎独立互斥锁。Python `ApiBehaviorGuard(backend="auto")` 默认使用该后端，缺失/异常时回退纯 Python；`DREAMAV_API_GUARD_BACKEND=python|rust` 可覆盖。
+- 严格保留 100ns FILETIME 精度（纯整数运算）；只读 `protect` 不触发 `remote_injection` 误报；数字地址归一化为 `0x...`。
+
+### 结构化日志
+
+- `src/logs.rs` 提供 `log.query_jsonl`：按 `guard/scan/ops/network` 格式读取 JSONL，支持文本、级别、类别与时间范围过滤，供主程序日志中心查询。
+
+## 构建
+
+需要 Rust 1.100+（x64 Windows MSVC 工具链）。
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo test --offline --manifest-path rust\dreamav-core\Cargo.toml
+cargo clippy --offline --all-targets --manifest-path rust\dreamav-core\Cargo.toml
+cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
+```
+
+产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
+release 配置启用 `opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积。
+
+## CLI
+
+```text
+dreamav-core-cli info
+dreamav-core-cli version
+dreamav-core-cli call '{"op":"system.info"}'
+dreamav-core-cli serve              # stdin/stdout NDJSON 常驻
+dreamav-core-cli hash <file> [...]
+dreamav-core-cli features <file> [...]
+dreamav-core-cli self-sign <subject> [days] [--no-mlkem]
+```
+
+## JSON 协议
+
+响应外层：`{"ok":true,"backend":"rust","result":{...}}` 或 `{"ok":false,"backend":"rust","error":"..."}`。
+
+| op | 说明 |
+|----|------|
+| `system.info` | 版本、ABI、后量子与扫描能力 |
+| `pq.keygen` | 生成 X25519 + ML-KEM-768 + ML-DSA-65 密钥材料（base64） |
+| `pq.hybrid_seal` / `pq.hybrid_open` | 混合 KEM 封装 / 解封 |
+| `pq.mldsa_keygen` / `pq.mldsa_sign` / `pq.mldsa_verify` | ML-DSA-65 密钥、签名、验签 |
+| `pq.cert_issue` / `pq.cert_self_sign` / `pq.cert_parse` / `pq.cert_verify` | 后量子证书 |
+| `scan.features` / `scan.batch_features` / `scan.hash` | 文件特征 / 并行批处理 / 哈希 |
+| `log.query_jsonl` | 结构化 JSONL 日志查询（guard/scan/ops/network） |
+| `apiguard.*` | API 级主动防御：`info/normalize/create/configure/ingest/status/reset/destroy` |
+
+`dreamav_read_file_capped` 返回写入字节数，错误码：`-1` 打开失败、`-2` 读失败、
+`-3` 输出缓冲区不足、`-4` SHA 缓冲区不足、`-5` 参数无效。
+
+## Python 接入与回退
+
+- `dreamav/rust_core.py`：ctypes 加载与调用；候选路径包含 `DREAMAV_RUST_CORE_LIB`、
+  `DREAMAV_RUST_CORE_DIR`、冻结包 exe 旁 `rust/dreamav-core/`、`DREAMAV_ROOT`、
+  仓库 `target/release|debug` 与 `dreamav/native/`。
+- `dreamav/crypto/pq.py`：默认 `auto` 优先 Rust，不可用时回退 Python
+  `cryptography`；可用 `DREAMAV_PQ_BACKEND=python` 强制 Python。
+- `dreamav/crypto/pq_cert.py`：PEM/DER/Base64 证书封装与 CA 链。
+- `dreamav/scan/engine.py::_read_capped_with_sha256`：优先 Rust 读取+整文件哈希，
+  失败或 `DREAMAV_SCAN_RUST=0` 时回退 Python。
+- 高级防护中心 `encrypted` 域：查询 `pq_status`、`pq_selftest`、`cert_parse`、
+  `cert_verify`；写动作 `cert_self_sign`、`cert_issue`；`inspect_certificate`
+  返回结构化证书与自签验签结果。
+
+## 边界
+
+- 本证书是 DreamAV 自主实现、可完整签发与校验的后量子证书格式，不宣称可被主流
+  TLS 栈或浏览器直接信任。
+- 仅提供证书解析/验签与后量子算法能力，不终止或解密真实 TLS 流量。
+- 不包含任何第三方安全厂商品牌、驱动名或规则常量。
+
+许可证：MIT。第三方依赖声明见 `THIRD_PARTY_NOTICES.md`。

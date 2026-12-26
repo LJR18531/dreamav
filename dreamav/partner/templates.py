@@ -489,7 +489,7 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
                      "description": "API 名称通配列表（如 NtWriteVirtualMemory、VirtualAllocEx、NtCreateThreadEx），支持 * ?；省略表示任意 API。"},
             "operations": {"type": "choice_list", "choices": list(API_OPERATIONS),
                            "required": False,
-                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token 等。"},
+                           "description": "API 操作族列表：alloc/protect/write/read/mapview/apc/set_context/thread_create/open_process/suspend/resume/unmap/hook/dump/token/token_use/process_create/section/registry_set/service 等。"},
             "remote_only": {"type": "bool", "required": False, "default": True,
                             "description": "是否仅匹配跨进程调用（默认 true；同进程自身调用不触发）。"},
             "trusted": {"type": "path_list", "required": False,

@@ -694,3 +694,181 @@ def test_response_request_refuses_declared_protected_and_loader_pid(tmp_path):
             "params": {"process_id": 999}})
     assert excinfo.value.code == p.ERR_FORBIDDEN
     assert backend.terminated == []
+
+# ---------------------------------------------------------------------------
+# Rust-backend / Python-fallback parity and new defensive coverage
+
+
+def _guard_backends():
+    backends = ["python"]
+    try:
+        probe = ApiBehaviorGuard(backend="rust")
+        probe.close()
+        backends.append("rust")
+    except Exception:  # noqa: BLE001 - CI may not have a built Rust DLL
+        pass
+    return backends
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_api_guard_new_detectors_and_remote_injection_precision(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        lsass = r"C:\Windows\System32\lsass.exe"
+        guard.ingest(_api("OpenProcessToken", pid=1111, target=2222,
+                          target_image=lsass, create_time=111, target_create_time=222))
+        token_hit = guard.ingest(_api("CreateProcessWithTokenW", pid=1111, target=2222,
+                                      target_image=lsass, create_time=111,
+                                      target_create_time=222))
+        assert {row["detector"] for row in token_hit["findings"]} == {"token_abuse"}
+        assert token_hit["decision"]["severity"] == "critical"
+
+        hook = guard.ingest(_api("SetWindowsHookExW", pid=3333, target=0, hook_id=13,
+                                 thread_id=0, module=r"C:\Users\Public\hook.dll",
+                                 synchronous=True))
+        assert [row["detector"] for row in hook["findings"]] == ["global_hook"]
+        assert hook["decision"]["action"] == "block"
+        benign_hook = guard.ingest(_api("SetWindowsHookExW", pid=4444, target=0,
+                                        hook_id=5, thread_id=0,
+                                        module=r"C:\Windows\System32\user32.dll"))
+        assert not benign_hook["findings"]
+
+        shadow = guard.ingest(_api("CreateProcessW", pid=5555, target=0,
+                                   command_line="vssadmin delete shadows /all /quiet"))
+        assert [row["detector"] for row in shadow["findings"]] == ["shadow_copy_abuse"]
+        assert shadow["decision"]["severity"] == "critical"
+
+        readonly = ApiBehaviorGuard({"window_s": 20}, backend=backend)
+        readonly.ingest(_api("VirtualProtectEx", pid=6666, target=7777,
+                             protection=0x02, synchronous=True))
+        armed = readonly.ingest(_api("QueueUserAPC", pid=6666, target=7777,
+                                     synchronous=True))
+        assert "remote_injection" not in {row["detector"] for row in armed["findings"]}
+    finally:
+        guard.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_api_guard_policy_normalization_globs_cooldown_and_prune(backend):
+    trusted = ApiBehaviorGuard({"allow_images": ["C:/Windows/System32/*"]}, backend=backend)
+    assert trusted.policy()["allow_images"] == ["c:\\windows\\system32\\*"]
+    trusted.ingest(_api("WriteProcessMemory", pid=7100, target=7101,
+                        image=r"C:\Windows\System32\app.exe"))
+    allowed = trusted.ingest(_api("QueueUserAPC", pid=7100, target=7101,
+                                  image=r"C:\Windows\System32\app.exe"))
+    assert not allowed["findings"]
+
+    guard = ApiBehaviorGuard({"window_s": 60, "cooldown_s": 60, "mode": "protect"},
+                             backend=backend)
+    guard.configure({"credential_targets": ["lsass*.exe"],
+                     "privileged_targets": ["ls*.exe"]})
+    cred = guard.ingest(_api("OpenProcess", pid=7001, target=7002,
+                             desired_access=0x1010,
+                             target_image=r"C:\Windows\System32\lsass.exe"))
+    assert [row["detector"] for row in cred["findings"]] == ["credential_access"]
+
+    reused = ApiBehaviorGuard({"window_s": 60, "cooldown_s": 60}, backend=backend)
+    reused.ingest(_api("WriteProcessMemory", pid=8001, target=8002,
+                       target_create_time=111), now=100.0)
+    first = reused.ingest(_api("QueueUserAPC", pid=8001, target=8002,
+                               target_create_time=111), now=101.0)
+    assert first["findings"]
+    new_process = reused.ingest(_api("QueueUserAPC", pid=8001, target=8002,
+                                     target_create_time=222), now=102.0)
+    assert new_process["findings"] and not new_process["deduplicated"]
+
+    out_of_order = ApiBehaviorGuard({"window_s": 5}, backend=backend)
+    out_of_order.ingest(_api("CreateRemoteThread", pid=9001, target=9002), now=100.0)
+    out_of_order.ingest(_api("WriteProcessMemory", pid=9001, target=9002), now=10.0)
+    result = out_of_order.ingest(_api("CreateRemoteThread", pid=9001, target=9002),
+                                 now=20.0)
+    assert "remote_injection" not in {row["detector"] for row in result["findings"]}
+
+
+def test_api_guard_exact_filetime_and_numeric_address():
+    base = normalize_api_call(_ti(
+        "14", CallingProcessCreateTime="2026-12-12T12:00:00.000000000Z"))
+    precise = normalize_api_call(_ti(
+        "14", CallingProcessCreateTime="2026-12-12T12:00:00.698681300Z"))
+    assert precise["subject"]["create_time"] - base["subject"]["create_time"] == 6_986_813
+    numeric = normalize_api_call(_api("OpenProcess", address=0x7FF600001234))
+    assert numeric["object"]["address"] == "0x7FF600001234"
+    etw_numeric = normalize_api_call(_ti("14", BaseAddress=0x7FF600001234))
+    assert etw_numeric["object"]["address"] == "0x7FF600001234"
+
+
+def test_api_guard_reports_backend_and_rust_parity():
+    assert ApiBehaviorGuard().status()["backend"] in ("rust", "python")
+    if "rust" not in _guard_backends():
+        pytest.skip("Rust dreamav-core DLL not built")
+    py_guard = ApiBehaviorGuard({"mode": "protect"}, backend="python")
+    rust_guard = ApiBehaviorGuard({"mode": "protect"}, backend="rust")
+    events = [
+        _api("VirtualAllocEx", pid=1000, target=2000, protection=0x40, synchronous=True),
+        _api("WriteProcessMemory", pid=1000, target=2000, synchronous=True),
+        _api("CreateRemoteThread", pid=1000, target=2000, synchronous=True),
+        _api("OpenProcessToken", pid=1111, target=2222,
+             target_image=r"C:\Windows\System32\lsass.exe"),
+        _api("CreateProcessWithTokenW", pid=1111, target=2222,
+             target_image=r"C:\Windows\System32\lsass.exe"),
+        _api("SetWindowsHookExW", pid=3333, target=0, hook_id=13, thread_id=0,
+             module=r"C:\Users\Public\hook.dll", synchronous=True),
+        _api("CreateProcessW", pid=5555, target=0,
+             command_line="bcdedit /set recoveryenabled no"),
+    ]
+    for event in events:
+        py_res = py_guard.ingest(event, now=100.0)
+        rust_res = rust_guard.ingest(event, now=100.0)
+        assert [row["detector"] for row in py_res["findings"]] == \
+            [row["detector"] for row in rust_res["findings"]]
+        assert py_res["decision"] == rust_res["decision"]
+        assert py_res["sequence"] == rust_res["sequence"]
+    assert py_guard.status()["stats"]["findings"] == rust_guard.status()["stats"]["findings"]
+    rust_guard.close()
+
+
+def test_partner_api_guard_sync_block_survives_terminate_refusal(tmp_path):
+    service, registry, backend = _service_with_protection(
+        tmp_path, {999: r"C:\Protected\app.exe"})
+    peer_a = registry.get(PEER_A)
+    peer_b = registry.get(PEER_B)
+    for peer, enforcement, rule_id in (
+            (peer_a, "block", "partner.alpha.api_block"),
+            (peer_b, "terminate", "partner.beta.api_kill")):
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["write"], "apis": ["NtWriteVirtualMemory"]},
+            enforcement=enforcement, rule_id=rule_id)
+        _write_rule(service, peer, rule)
+    service.handle_request(peer_a, "protection.protect_process",
+                           {"process_id": 999, "image": r"C:\Protected\app.exe"})
+    service.handle_request(peer_a, "api_guard.set_policy",
+                           {"mode": "protect", "confirm": True})
+    res = service.handle_request(peer_a, "api_guard.evaluate", {
+        "event": {"api": "NtWriteVirtualMemory", "pid": 999, "create_time": 123,
+                  "target_pid": 99, "synchronous": True}})
+    assert res["decision"]["terminate"] is True
+    assert res["decision"]["block"] is True
+    assert res["decision"]["action_result"].get("block") is True
+    assert res["decision"]["action_result"].get("terminated") is False
+    assert res["decision"]["action_result"].get("block_enforced_by") == "api_guard_caller"
+    assert backend.terminated == []
+
+
+def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
+    service, registry, _ = _service(tmp_path)
+    peer = registry.get(PEER_A)
+    rule = instantiate_template(
+        "api_call_guard",
+        {"operations": ["token", "token_use", "process_create", "registry_set", "service"],
+         "apis": ["CreateProcessWithTokenW", "CreateProcessW", "RegSetValueExW"],
+         "remote_only": False},
+        enforcement="alert", rule_id="partner.alpha.api_extended")
+    assert "api_call" in rule["events"]
+    for field in ("subject.kernel_caller", "object.command_line", "object.hook_id",
+                  "object.thread_id", "object.module", "object.registry_path",
+                  "object.value_data", "object.service_binary",
+                  "object.creation_flags", "object.parent_pid"):
+        assert field in p.RULE_FIELD_PATHS
+    caps = service.handle_request(peer, "system.capabilities", {})
+    assert "api_guard.evaluate" in caps["methods"]

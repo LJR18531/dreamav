@@ -947,6 +947,13 @@ class LoaderService:
                     decision_result = dict(row["action_result"])
                     if row["action"] == "terminated":
                         break
+            if block_requested:
+                # A synchronous block rule must still fail the call even when a
+                # stronger terminate rule also matched (including when the
+                # terminate was refused for a protected process).
+                decision_block = True
+                decision_result = {**decision_result, "block": True,
+                                   "block_enforced_by": "api_guard_caller"}
         elif strongest == "block":
             if block_requested:
                 decision_action = "block"
