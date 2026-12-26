@@ -37,7 +37,11 @@ a = Analysis(
     [str(ROOT / "packaging" / "partner_loader_launcher.py")],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[],
+    datas=[
+        # MIT + NO CLAUDE（MITNC-1.0）要求所有副本附带完整许可与 NO CLAUDE 条款；
+        # onedir 布局下落到 _internal/LICENSE。
+        (str(ROOT / "dreamav" / "partner" / "LICENSE"), "."),
+    ],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

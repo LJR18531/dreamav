@@ -14,5 +14,6 @@ Public or partner distributions must ship only the compiled, signed driver
 packages together with this license notice. Driver source code must not be
 included in any public or partner source release.
 
-The DreamAV Partner Loader (dreamav/partner/) is separate open-source software
-under its own MIT license; that license does not extend to this directory.
+The DreamAV Partner Loader (dreamav/partner/) is separate source-available
+software under its own MIT + NO CLAUDE License (MITNC-1.0); that license is
+not an OSI open-source license and does not extend to this directory.
