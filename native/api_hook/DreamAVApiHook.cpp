@@ -10,6 +10,9 @@
 #include "loader_client.h"
 
 #include <tlhelp32.h>
+#include <shellapi.h>
+#include <wininet.h>
+#include <wincrypt.h>
 #include <winternl.h>
 
 #include <algorithm>
@@ -25,8 +28,8 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.5.0";
-constexpr int kMaxHooks = 64;
+constexpr const char* kVersion = "1.6.0";
+constexpr int kMaxHooks = 160;
 constexpr NTSTATUS kStatusAccessDenied = static_cast<NTSTATUS>(0xC0000022u);
 
 LoaderClient g_client;
@@ -589,7 +592,18 @@ bool OperationIsEvaluatedLocally(const char* operation) {
         || std::strcmp(operation, "pipe_open") == 0
         || std::strcmp(operation, "pipe_create") == 0
         || std::strcmp(operation, "registry_delete") == 0
-        || std::strcmp(operation, "driver_load") == 0;
+        || std::strcmp(operation, "driver_load") == 0
+        || std::strcmp(operation, "file_delete") == 0
+        || std::strcmp(operation, "file_move") == 0
+        || std::strcmp(operation, "device_open") == 0
+        || std::strcmp(operation, "device_control") == 0
+        || std::strcmp(operation, "network_download") == 0
+        || std::strcmp(operation, "network_connect") == 0
+        || std::strcmp(operation, "module_load") == 0
+        || std::strcmp(operation, "defense_evasion") == 0
+        || std::strcmp(operation, "driver_unload") == 0
+        || std::strcmp(operation, "dpapi_decrypt") == 0
+        || std::strcmp(operation, "section") == 0;
 }
 
 bool DebugEnabled();
@@ -926,6 +940,138 @@ bool ExtractNamedPipeFromObjectAttributes(POBJECT_ATTRIBUTES attributes,
     return ExtractNamedPipeFromWide(buffer, chars, canonical);
 }
 
+bool ExtractRawDeviceFromWide(const wchar_t* raw, size_t length, std::wstring* canonical) {
+    if (raw == nullptr || canonical == nullptr || length == 0) {
+        return false;
+    }
+    std::wstring text;
+    text.reserve(std::min<size_t>(length, 512));
+    for (size_t i = 0; i < length && text.size() < 512; ++i) {
+        wchar_t ch = raw[i];
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+        if (ch < 0x20 || ch == 0x7F) {
+            continue;
+        }
+        text.push_back(ch);
+    }
+    static const wchar_t* const kPrefixes[] = {
+        L"\\\\?\\globalroot\\device\\",
+        L"\\\\.\\globalroot\\device\\",
+        L"\\??\\globalroot\\device\\",
+        L"\\dosdevices\\device\\",
+        L"\\??\\device\\",
+        L"\\device\\",
+        L"\\dosdevices\\",
+        L"\\\\.\\",
+        L"\\\\?\\",
+        L"\\??\\",
+    };
+    size_t rest_offset = 0;
+    for (const wchar_t* prefix : kPrefixes) {
+        if (PrefixIgnoreCasePath(text.c_str(), text.size(), prefix)) {
+            rest_offset = std::wcslen(prefix);
+            break;
+        }
+    }
+    if (rest_offset == 0 || rest_offset >= text.size()) {
+        return false;
+    }
+    std::wstring rest = text.substr(rest_offset);
+    if (rest.find(L'\\') != std::wstring::npos) {
+        return false;
+    }
+    std::wstring lower;
+    lower.reserve(rest.size());
+    for (wchar_t ch : rest) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+        }
+        lower.push_back(ch);
+    }
+    const bool device_name = lower.rfind(L"physicaldrive", 0) == 0
+        || lower.rfind(L"harddisk", 0) == 0
+        || lower.rfind(L"volume", 0) == 0;
+    if (!device_name) {
+        return false;
+    }
+    canonical->assign(L"\\\\.\\");
+    canonical->append(rest);
+    return true;
+}
+
+bool ExtractRawDeviceFromObjectAttributes(POBJECT_ATTRIBUTES attributes,
+                                          std::wstring* canonical) {
+    if (attributes == nullptr || canonical == nullptr) {
+        return false;
+    }
+    wchar_t buffer[513]{};
+    size_t chars = 0;
+    __try {
+        UNICODE_STRING* name = attributes->ObjectName;
+        if (name != nullptr && name->Buffer != nullptr && name->Length > 0) {
+            chars = std::min<size_t>(name->Length / sizeof(wchar_t), 512);
+            std::memcpy(buffer, name->Buffer, chars * sizeof(wchar_t));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (chars == 0) {
+        return false;
+    }
+    return ExtractRawDeviceFromWide(buffer, chars, canonical);
+}
+
+std::wstring QueryFilePathFromHandle(HANDLE handle) {
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+        return std::wstring();
+    }
+    wchar_t buffer[1024]{};
+    DWORD length = GetFinalPathNameByHandleW(
+        handle, buffer, static_cast<DWORD>(std::size(buffer) - 1), FILE_NAME_NORMALIZED);
+    if (length == 0 || length >= std::size(buffer)) {
+        return std::wstring();
+    }
+    std::wstring path(buffer, length);
+    if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        path = L"\\\\" + path.substr(8);
+    } else if (path.rfind(L"\\\\?\\", 0) == 0 && path.size() > 5 && path[5] == L':') {
+        path = path.substr(4);
+    }
+    return LimitText(path, 512);
+}
+
+std::string BuildDeviceEvent(const char* api, const char* operation, const char* family,
+                             const std::wstring& path, DWORD desired_access) {
+    std::string event = BuildEvent(api);
+    event += ",\"operation\":";
+    event += JsonString(operation);
+    event += ",\"file_path\":";
+    event += JsonString(ToUtf8(path));
+    AppendU64Field(event, "desired_access", desired_access);
+    event += ",\"family\":";
+    event += JsonString(family);
+    return event;
+}
+
+std::string BuildFileDeleteEvent(const char* api, const std::wstring& path) {
+    std::string event = BuildEvent(api);
+    event += ",\"operation\":\"file_delete\",\"file_path\":";
+    event += JsonString(ToUtf8(path));
+    return event;
+}
+
+std::string BuildFileMoveEvent(const char* api, const std::wstring& source,
+                               const std::wstring& target) {
+    std::string event = BuildEvent(api);
+    event += ",\"operation\":\"file_move\",\"file_path\":";
+    event += JsonString(ToUtf8(source));
+    event += ",\"file_target\":";
+    event += JsonString(ToUtf8(target));
+    return event;
+}
+
 // ------------------------------------------------------------------ function pointers
 using FnVirtualAllocEx = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
 using FnVirtualProtectEx = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
@@ -1021,6 +1167,78 @@ using FnNtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR,
                                               PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
 using FnNtUnmapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, PVOID);
 
+// Extended execution / native / service / registry / file / network hooks.
+using FnCreateProcessAsUserW = BOOL(WINAPI*)(HANDLE, LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES,
+                                            LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID,
+                                            LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using FnCreateProcessAsUserA = BOOL(WINAPI*)(HANDLE, LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES,
+                                            LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID,
+                                            LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
+using FnCreateProcessWithLogonW = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPCWSTR,
+                                               LPWSTR, DWORD, LPVOID, LPCWSTR,
+                                               LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using FnShellExecuteExW = BOOL(WINAPI*)(SHELLEXECUTEINFOW*);
+using FnShellExecuteExA = BOOL(WINAPI*)(SHELLEXECUTEINFOA*);
+using FnNtCreateUserProcess = NTSTATUS(NTAPI*)(PHANDLE, PHANDLE, ACCESS_MASK, ACCESS_MASK,
+                                               POBJECT_ATTRIBUTES, POBJECT_ATTRIBUTES, ULONG,
+                                               ULONG, PVOID, PVOID, PVOID);
+using FnRtlCreateUserThread = NTSTATUS(NTAPI*)(HANDLE, PVOID, BOOLEAN, ULONG, SIZE_T, SIZE_T,
+                                               PVOID, PVOID, PHANDLE, PVOID);
+using FnNtCreateSection = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                           PLARGE_INTEGER, ULONG, ULONG, HANDLE);
+using FnNtSetInformationThread = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using FnNtSetInformationProcess = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using FnOpenServiceW = SC_HANDLE(WINAPI*)(SC_HANDLE, LPCWSTR, DWORD);
+using FnOpenServiceA = SC_HANDLE(WINAPI*)(SC_HANDLE, LPCSTR, DWORD);
+using FnCloseServiceHandle = BOOL(WINAPI*)(SC_HANDLE);
+using FnStartServiceW = BOOL(WINAPI*)(SC_HANDLE, DWORD, LPCWSTR*);
+using FnStartServiceA = BOOL(WINAPI*)(SC_HANDLE, DWORD, LPCSTR*);
+using FnChangeServiceConfigW = BOOL(WINAPI*)(SC_HANDLE, DWORD, DWORD, DWORD, LPCWSTR, LPCWSTR,
+                                            LPDWORD, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
+using FnChangeServiceConfigA = BOOL(WINAPI*)(SC_HANDLE, DWORD, DWORD, DWORD, LPCSTR, LPCSTR,
+                                            LPDWORD, LPCSTR, LPCSTR, LPCSTR, LPCSTR);
+using FnChangeServiceConfig2W = BOOL(WINAPI*)(SC_HANDLE, DWORD, LPVOID);
+using FnChangeServiceConfig2A = BOOL(WINAPI*)(SC_HANDLE, DWORD, LPVOID);
+using FnDeleteService = BOOL(WINAPI*)(SC_HANDLE);
+using FnControlService = BOOL(WINAPI*)(SC_HANDLE, DWORD, LPSERVICE_STATUS);
+using FnRegCreateKeyExW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, REGSAM,
+                                          const LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+using FnRegCreateKeyExA = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM,
+                                          const LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+using FnRegSetKeyValueW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPCVOID, DWORD);
+using FnRegSetKeyValueA = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPCSTR, DWORD, LPCVOID, DWORD);
+using FnRegRenameKey = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPCWSTR);
+using FnRegRestoreKeyW = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD);
+using FnRegRestoreKeyA = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD);
+using FnNtCreateKey = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG,
+                                       PUNICODE_STRING, ULONG, PULONG);
+using FnNtRenameKey = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING);
+using FnNtRestoreKey = NTSTATUS(NTAPI*)(HANDLE, HANDLE, ULONG);
+using FnDeleteFileW = BOOL(WINAPI*)(LPCWSTR);
+using FnDeleteFileA = BOOL(WINAPI*)(LPCSTR);
+using FnMoveFileExW = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
+using FnMoveFileExA = BOOL(WINAPI*)(LPCSTR, LPCSTR, DWORD);
+using FnSetFileInformationByHandle = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+using FnNtSetInformationFile = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+using FnNtOpenFile = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                      PIO_STATUS_BLOCK, ULONG, ULONG);
+using FnDeviceIoControl = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD,
+                                       LPOVERLAPPED);
+using FnNtDeviceIoControlFile = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID, PVOID,
+                                                 PIO_STATUS_BLOCK, ULONG, PVOID, ULONG, PVOID,
+                                                 ULONG);
+using FnNtUnloadDriver = NTSTATUS(NTAPI*)(PUNICODE_STRING);
+using FnUrlDownloadToFileW = HRESULT(WINAPI*)(void*, LPCWSTR, LPCWSTR, DWORD, void*);
+using FnUrlDownloadToFileA = HRESULT(WINAPI*)(void*, LPCSTR, LPCSTR, DWORD, void*);
+using FnInternetOpenUrlW = HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, LPCWSTR, DWORD, DWORD,
+                                              DWORD_PTR);
+using FnInternetOpenUrlA = HINTERNET(WINAPI*)(HINTERNET, LPCSTR, LPCSTR, DWORD, DWORD,
+                                              DWORD_PTR);
+using FnWinHttpConnect = HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+using FnLdrLoadDll = NTSTATUS(NTAPI*)(PWSTR, PULONG, PUNICODE_STRING, PVOID*);
+using FnCryptUnprotectData = BOOL(WINAPI*)(DATA_BLOB*, LPWSTR*, DATA_BLOB*, LPVOID,
+                                           CRYPTPROTECT_PROMPTSTRUCT*, DWORD, DATA_BLOB*);
+
 FnVirtualAllocEx p_VirtualAllocEx = nullptr;
 FnVirtualProtectEx p_VirtualProtectEx = nullptr;
 FnWriteProcessMemory p_WriteProcessMemory = nullptr;
@@ -1084,6 +1302,54 @@ FnNtLoadDriver p_NtLoadDriver = nullptr;
 FnNtTerminateProcess p_NtTerminateProcess = nullptr;
 FnNtMapViewOfSection p_NtMapViewOfSection = nullptr;
 FnNtUnmapViewOfSection p_NtUnmapViewOfSection = nullptr;
+FnCreateProcessAsUserW p_CreateProcessAsUserW = nullptr;
+FnCreateProcessAsUserA p_CreateProcessAsUserA = nullptr;
+FnCreateProcessWithLogonW p_CreateProcessWithLogonW = nullptr;
+FnShellExecuteExW p_ShellExecuteExW = nullptr;
+FnShellExecuteExA p_ShellExecuteExA = nullptr;
+FnNtCreateUserProcess p_NtCreateUserProcess = nullptr;
+FnRtlCreateUserThread p_RtlCreateUserThread = nullptr;
+FnNtCreateSection p_NtCreateSection = nullptr;
+FnNtSetInformationThread p_NtSetInformationThread = nullptr;
+FnNtSetInformationProcess p_NtSetInformationProcess = nullptr;
+FnOpenServiceW p_OpenServiceW = nullptr;
+FnOpenServiceA p_OpenServiceA = nullptr;
+FnCloseServiceHandle p_CloseServiceHandle = nullptr;
+FnStartServiceW p_StartServiceW = nullptr;
+FnStartServiceA p_StartServiceA = nullptr;
+FnChangeServiceConfigW p_ChangeServiceConfigW = nullptr;
+FnChangeServiceConfigA p_ChangeServiceConfigA = nullptr;
+FnChangeServiceConfig2W p_ChangeServiceConfig2W = nullptr;
+FnChangeServiceConfig2A p_ChangeServiceConfig2A = nullptr;
+FnDeleteService p_DeleteService = nullptr;
+FnControlService p_ControlService = nullptr;
+FnRegCreateKeyExW p_RegCreateKeyExW = nullptr;
+FnRegCreateKeyExA p_RegCreateKeyExA = nullptr;
+FnRegSetKeyValueW p_RegSetKeyValueW = nullptr;
+FnRegSetKeyValueA p_RegSetKeyValueA = nullptr;
+FnRegRenameKey p_RegRenameKey = nullptr;
+FnRegRestoreKeyW p_RegRestoreKeyW = nullptr;
+FnRegRestoreKeyA p_RegRestoreKeyA = nullptr;
+FnNtCreateKey p_NtCreateKey = nullptr;
+FnNtRenameKey p_NtRenameKey = nullptr;
+FnNtRestoreKey p_NtRestoreKey = nullptr;
+FnDeleteFileW p_DeleteFileW = nullptr;
+FnDeleteFileA p_DeleteFileA = nullptr;
+FnMoveFileExW p_MoveFileExW = nullptr;
+FnMoveFileExA p_MoveFileExA = nullptr;
+FnSetFileInformationByHandle p_SetFileInformationByHandle = nullptr;
+FnNtSetInformationFile p_NtSetInformationFile = nullptr;
+FnNtOpenFile p_NtOpenFile = nullptr;
+FnDeviceIoControl p_DeviceIoControl = nullptr;
+FnNtDeviceIoControlFile p_NtDeviceIoControlFile = nullptr;
+FnNtUnloadDriver p_NtUnloadDriver = nullptr;
+FnUrlDownloadToFileW p_UrlDownloadToFileW = nullptr;
+FnUrlDownloadToFileA p_UrlDownloadToFileA = nullptr;
+FnInternetOpenUrlW p_InternetOpenUrlW = nullptr;
+FnInternetOpenUrlA p_InternetOpenUrlA = nullptr;
+FnWinHttpConnect p_WinHttpConnect = nullptr;
+FnLdrLoadDll p_LdrLoadDll = nullptr;
+FnCryptUnprotectData p_CryptUnprotectData = nullptr;
 
 // ------------------------------------------------------------------ memory / thread detours
 LPVOID WINAPI Detour_VirtualAllocEx(HANDLE hProcess, LPVOID lpAddress, SIZE_T dwSize,
@@ -1577,6 +1843,67 @@ std::string BuildRegistryDeleteKeyEvent(const char* api, HKEY key, const std::ws
     return event;
 }
 
+// Service handles are cached so follow-up operations on an opened service can
+// carry the service name without repeatedly querying the SCM.
+struct ServiceHandleEntry {
+    SC_HANDLE handle;
+    std::wstring name;
+};
+std::mutex g_service_handle_mutex;
+std::vector<ServiceHandleEntry> g_service_handles;
+constexpr size_t kMaxServiceHandles = 128;
+
+void RememberServiceHandle(SC_HANDLE handle, const std::wstring& name) {
+    if (handle == nullptr || name.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_service_handle_mutex);
+    for (auto it = g_service_handles.begin(); it != g_service_handles.end(); ++it) {
+        if (it->handle == handle) {
+            it->name = name;
+            return;
+        }
+    }
+    if (g_service_handles.size() >= kMaxServiceHandles) {
+        g_service_handles.erase(g_service_handles.begin());
+    }
+    g_service_handles.push_back({handle, name});
+}
+
+std::wstring LookupServiceHandle(SC_HANDLE handle) {
+    if (handle == nullptr) {
+        return std::wstring();
+    }
+    std::lock_guard<std::mutex> lock(g_service_handle_mutex);
+    for (auto it = g_service_handles.rbegin(); it != g_service_handles.rend(); ++it) {
+        if (it->handle == handle) {
+            return it->name;
+        }
+    }
+    return std::wstring();
+}
+
+void ForgetServiceHandle(SC_HANDLE handle) {
+    if (handle == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_service_handle_mutex);
+    g_service_handles.erase(
+        std::remove_if(g_service_handles.begin(), g_service_handles.end(),
+                       [handle](const ServiceHandleEntry& entry) { return entry.handle == handle; }),
+        g_service_handles.end());
+}
+
+void ClearServiceHandles() {
+    std::lock_guard<std::mutex> lock(g_service_handle_mutex);
+    g_service_handles.clear();
+}
+
+void AppendServiceAction(std::string& event, const wchar_t* action) {
+    event += ",\"service_action\":";
+    event += JsonString(ToUtf8(std::wstring(action)));
+}
+
 LSTATUS WINAPI Detour_RegSetValueExW(HKEY hKey, LPCWSTR lpValueName, DWORD Reserved, DWORD dwType,
                                      const BYTE* lpData, DWORD cbData) {
     if (t_in_hook > 0 || p_RegSetValueExW == nullptr) {
@@ -1751,15 +2078,20 @@ SC_HANDLE WINAPI Detour_CreateServiceW(SC_HANDLE hSCManager, LPCWSTR lpServiceNa
     std::string event = BuildEvent("CreateServiceW");
     if (lpServiceName != nullptr) AppendWideField(event, "service_name", std::wstring(lpServiceName), 256);
     if (lpBinaryPathName != nullptr) AppendWideField(event, "service_binary", std::wstring(lpBinaryPathName), 1024);
+    AppendServiceAction(event, L"create");
     event += "}";
     if (EvaluateEvent(event, "service", false)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return nullptr;
     }
-    return p_CreateServiceW(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
-                            dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName,
-                            lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName,
-                            lpPassword);
+    SC_HANDLE created = p_CreateServiceW(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
+                                         dwServiceType, dwStartType, dwErrorControl,
+                                         lpBinaryPathName, lpLoadOrderGroup, lpdwTagId,
+                                         lpDependencies, lpServiceStartName, lpPassword);
+    if (created != nullptr && lpServiceName != nullptr) {
+        RememberServiceHandle(created, std::wstring(lpServiceName));
+    }
+    return created;
 }
 
 SC_HANDLE WINAPI Detour_CreateServiceA(SC_HANDLE hSCManager, LPCSTR lpServiceName,
@@ -1781,15 +2113,20 @@ SC_HANDLE WINAPI Detour_CreateServiceA(SC_HANDLE hSCManager, LPCSTR lpServiceNam
     std::string event = BuildEvent("CreateServiceA");
     if (lpServiceName != nullptr) AppendWideField(event, "service_name", ToWide(lpServiceName, CP_ACP), 256);
     if (lpBinaryPathName != nullptr) AppendWideField(event, "service_binary", ToWide(lpBinaryPathName, CP_ACP), 1024);
+    AppendServiceAction(event, L"create");
     event += "}";
     if (EvaluateEvent(event, "service", false)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return nullptr;
     }
-    return p_CreateServiceA(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
-                            dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName,
-                            lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName,
-                            lpPassword);
+    SC_HANDLE created = p_CreateServiceA(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess,
+                                         dwServiceType, dwStartType, dwErrorControl,
+                                         lpBinaryPathName, lpLoadOrderGroup, lpdwTagId,
+                                         lpDependencies, lpServiceStartName, lpPassword);
+    if (created != nullptr && lpServiceName != nullptr) {
+        RememberServiceHandle(created, ToWide(lpServiceName, CP_ACP));
+    }
+    return created;
 }
 
 BOOL WINAPI Detour_CreateProcessWithTokenW(HANDLE hToken, DWORD dwLogonFlags,
@@ -2095,6 +2432,16 @@ HANDLE WINAPI Detour_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWOR
             return INVALID_HANDLE_VALUE;
         }
     }
+    std::wstring device_name;
+    if (length > 0 && ExtractRawDeviceFromWide(buffer, length, &device_name)) {
+        std::string event = BuildDeviceEvent(
+            "CreateFileW", "device_open", "device", device_name, dwDesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "device_open", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     return p_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                          dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
@@ -2121,6 +2468,16 @@ HANDLE WINAPI Detour_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD
             AppendU64Field(event, "desired_access", dwDesiredAccess);
             event += "}";
             if (EvaluateEvent(event, "pipe_open", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+        std::wstring device_name;
+        if (ExtractRawDeviceFromWide(wide.c_str(), wide.size(), &device_name)) {
+            std::string event = BuildDeviceEvent(
+                "CreateFileA", "device_open", "device", device_name, dwDesiredAccess);
+            event += "}";
+            if (EvaluateEvent(event, "device_open", false)) {
                 SetLastError(ERROR_ACCESS_DENIED);
                 return INVALID_HANDLE_VALUE;
             }
@@ -2630,9 +2987,55 @@ NTSTATUS NTAPI Detour_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess
             return kStatusAccessDenied;
         }
     }
+    std::wstring device_name;
+    if (ExtractRawDeviceFromObjectAttributes(ObjectAttributes, &device_name)) {
+        std::string event = BuildDeviceEvent(
+            "NtCreateFile", "device_open", "device", device_name, DesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "device_open", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
     return p_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
                           AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
                           CreateOptions, EaBuffer, EaLength);
+}
+
+NTSTATUS NTAPI Detour_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+                                 POBJECT_ATTRIBUTES ObjectAttributes,
+                                 PIO_STATUS_BLOCK IoStatusBlock, ULONG ShareAccess,
+                                 ULONG OpenOptions) {
+    if (t_in_hook > 0 || p_NtOpenFile == nullptr) {
+        return p_NtOpenFile != nullptr
+            ? p_NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                           ShareAccess, OpenOptions)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring pipe_name;
+    if (ExtractNamedPipeFromObjectAttributes(ObjectAttributes, &pipe_name)) {
+        std::string event = BuildEvent("NtOpenFile");
+        AppendWideField(event, "pipe_name", pipe_name, 512);
+        AppendU64Field(event, "desired_access", DesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "pipe_open", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    std::wstring device_name;
+    if (ExtractRawDeviceFromObjectAttributes(ObjectAttributes, &device_name)) {
+        std::string event = BuildDeviceEvent(
+            "NtOpenFile", "device_open", "device", device_name, DesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "device_open", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                        ShareAccess, OpenOptions);
 }
 
 NTSTATUS NTAPI Detour_NtSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG TitleIndex,
@@ -2844,6 +3247,1469 @@ NTSTATUS NTAPI Detour_NtUnmapViewOfSection(HANDLE ProcessHandle, PVOID BaseAddre
     return p_NtUnmapViewOfSection(ProcessHandle, BaseAddress);
 }
 
+// ------------------------------------------------------------------ extended active-defense detours
+struct FileRenameInfoPrefix {
+    DWORD ReplaceIfExists;
+    DWORD Padding;
+    HANDLE RootDirectory;
+    ULONG FileNameLength;
+    WCHAR FileName[1];
+};
+
+bool ParseFileRenameTarget(PVOID info, ULONG length, std::wstring* target) {
+    if (info == nullptr || target == nullptr || length < 20) {
+        return false;
+    }
+    wchar_t buffer[513]{};
+    size_t chars = 0;
+    __try {
+        const auto* prefix = static_cast<const FileRenameInfoPrefix*>(info);
+        const ULONG name_bytes = prefix->FileNameLength;
+        if (name_bytes >= sizeof(wchar_t)) {
+            const size_t max_bytes = std::min<size_t>(
+                static_cast<size_t>(length) - 20, sizeof(buffer) - sizeof(wchar_t));
+            const size_t bytes = std::min<size_t>(name_bytes, max_bytes);
+            chars = bytes / sizeof(wchar_t);
+            if (chars > 0) {
+                std::memcpy(buffer, prefix->FileName, chars * sizeof(wchar_t));
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (chars == 0) {
+        return false;
+    }
+    target->assign(buffer, chars);
+    return true;
+}
+
+bool ReadDispositionFlags(PVOID info, ULONG length, bool extended, uint64_t* flags) {
+    if (info == nullptr || flags == nullptr) {
+        return false;
+    }
+    *flags = 0;
+    __try {
+        if (extended) {
+            if (length < sizeof(ULONG)) {
+                return false;
+            }
+            *flags = *static_cast<const ULONG*>(info);
+        } else {
+            if (length < sizeof(BYTE)) {
+                return false;
+            }
+            *flags = *static_cast<const BYTE*>(info);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool ReadUlongInfo(PVOID info, ULONG length, ULONG offset, uint64_t* out) {
+    if (info == nullptr || out == nullptr) {
+        return false;
+    }
+    *out = 0;
+    if (length < offset + sizeof(ULONG)) {
+        return false;
+    }
+    __try {
+        *out = *reinterpret_cast<const ULONG*>(static_cast<const BYTE*>(info) + offset);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool ReadPointerInfo(PVOID info, ULONG length, ULONG offset, uint64_t* out) {
+    if (info == nullptr || out == nullptr) {
+        return false;
+    }
+    *out = 0;
+    if (length < offset + sizeof(PVOID)) {
+        return false;
+    }
+    __try {
+        *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+            *reinterpret_cast<const PVOID*>(static_cast<const BYTE*>(info) + offset)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool ReadObjectAttributesName(POBJECT_ATTRIBUTES attributes, std::wstring* name,
+                              HANDLE* root) {
+    if (attributes == nullptr || name == nullptr) {
+        return false;
+    }
+    PUNICODE_STRING object_name = nullptr;
+    HANDLE root_dir = nullptr;
+    __try {
+        object_name = attributes->ObjectName;
+        root_dir = attributes->RootDirectory;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (root != nullptr) {
+        *root = root_dir;
+    }
+    ReadNativeUnicodeString(object_name, name);
+    return !name->empty();
+}
+
+std::wstring NormalizeRegistryUnicodePath(const std::wstring& raw, HANDLE root) {
+    std::wstring path = raw;
+    for (wchar_t& ch : path) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    static const wchar_t* const kMachine = L"\\registry\\machine\\";
+    static const wchar_t* const kUser = L"\\registry\\user\\";
+    if (PrefixIgnoreCasePath(path.c_str(), path.size(), kMachine)) {
+        return L"HKEY_LOCAL_MACHINE\\" + path.substr(std::wcslen(kMachine));
+    }
+    if (PrefixIgnoreCasePath(path.c_str(), path.size(), kUser)) {
+        return L"HKEY_USERS\\" + path.substr(std::wcslen(kUser));
+    }
+    if (_wcsicmp(path.c_str(), L"\\registry\\machine") == 0) {
+        return L"HKEY_LOCAL_MACHINE";
+    }
+    if (_wcsicmp(path.c_str(), L"\\registry\\user") == 0) {
+        return L"HKEY_USERS";
+    }
+    if (path.empty()) {
+        return QueryRegistryPath(reinterpret_cast<HKEY>(root));
+    }
+    if (path.front() == L'\\' && root != nullptr) {
+        const std::wstring base = QueryRegistryPath(reinterpret_cast<HKEY>(root));
+        if (!base.empty()) {
+            return base + L"\\" + path.substr(1);
+        }
+    }
+    return path;
+}
+
+bool BuildFileInfoEvent(const char* api, HANDLE handle, DWORD info_class, PVOID info,
+                        DWORD length, std::string* event, const char** operation) {
+    if (event == nullptr || operation == nullptr) {
+        return false;
+    }
+    const bool win32 = std::strcmp(api, "SetFileInformationByHandle") == 0;
+    bool delete_info = false;
+    bool rename_info = false;
+    bool extended = false;
+    if (win32) {
+        if (info_class == 4) {
+            delete_info = true;
+        } else if (info_class == 21) {
+            delete_info = true;
+            extended = true;
+        } else if (info_class == 3) {
+            rename_info = true;
+        } else if (info_class == 22) {
+            rename_info = true;
+            extended = true;
+        }
+    } else {
+        // Native FILE_INFORMATION_CLASS values.
+        if (info_class == 13) {
+            delete_info = true;
+        } else if (info_class == 64) {
+            delete_info = true;
+            extended = true;
+        } else if (info_class == 10) {
+            rename_info = true;
+        } else if (info_class == 65) {
+            rename_info = true;
+            extended = true;
+        }
+    }
+    if (delete_info) {
+        uint64_t flags = 0;
+        if (!ReadDispositionFlags(info, length, extended, &flags) || (flags & 0x1) == 0) {
+            return false;
+        }
+        *event = BuildFileDeleteEvent(api, QueryFilePathFromHandle(handle));
+        *operation = "file_delete";
+        return true;
+    }
+    if (rename_info) {
+        std::wstring target;
+        if (!ParseFileRenameTarget(info, length, &target)) {
+            return false;
+        }
+        *event = BuildFileMoveEvent(api, QueryFilePathFromHandle(handle), target);
+        *operation = "file_move";
+        return true;
+    }
+    return false;
+}
+
+bool IsDestructiveDiskIoctl(ULONG code) {
+    switch (code) {
+        case 0x00070004:  // IOCTL_DISK_WRITE_DATA
+        case 0x00070048:  // IOCTL_DISK_SET_PARTITION_INFO_EX
+        case 0x00070054:  // IOCTL_DISK_SET_DRIVE_LAYOUT_EX
+        case 0x0007C018:  // IOCTL_DISK_FORMAT_TRACKS
+        case 0x0007C02C:  // IOCTL_DISK_FORMAT_TRACKS_EX
+        case 0x0007C058:  // IOCTL_DISK_CREATE_DISK
+        case 0x0007C080:  // IOCTL_DISK_DELETE_DRIVE_LAYOUT
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::string BuildDeviceControlEvent(const char* api, HANDLE device, ULONG ioctl_code) {
+    std::string event = BuildEvent(api);
+    event += ",\"operation\":\"device_control\"";
+    AppendU64Field(event, "ioctl_code", ioctl_code);
+    AppendWideField(event, "file_path", QueryFilePathFromHandle(device), 512);
+    return event;
+}
+
+std::string BuildRegistryRawSetEvent(const char* api, const std::wstring& path,
+                                     const std::wstring& value_name, DWORD type,
+                                     const BYTE* data, DWORD size) {
+    std::string event = BuildEvent(api);
+    AppendWideField(event, "registry_path", path, 512);
+    if (!value_name.empty()) {
+        AppendWideField(event, "value_name", value_name, 256);
+    }
+    AppendWideField(event, "value_data", RegistryValueData(type, data, size), 512);
+    event += "}";
+    return event;
+}
+
+std::string BuildServiceActionEvent(const char* api, const std::wstring& service_name,
+                                    const wchar_t* action) {
+    std::string event = BuildEvent(api);
+    if (!service_name.empty()) {
+        AppendWideField(event, "service_name", service_name, 256);
+    }
+    AppendServiceAction(event, action);
+    return event;
+}
+
+std::string BuildRegistryRenameEvent(const char* api, const std::wstring& path,
+                                     const std::wstring& new_name) {
+    std::string event = BuildEvent(api);
+    AppendWideField(event, "registry_path", path, 512);
+    AppendWideField(event, "registry_target", new_name, 256);
+    event += "}";
+    return event;
+}
+
+bool IsAbsoluteNonSystemModulePath(const std::wstring& path) {
+    if (path.empty()) {
+        return false;
+    }
+    std::wstring lower;
+    lower.reserve(path.size());
+    for (wchar_t ch : path) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+        }
+        lower.push_back(ch);
+    }
+    if (lower.rfind(L"\\\\?\\", 0) == 0) {
+        lower = lower.substr(4);
+    }
+    const bool absolute = (lower.size() >= 3 && lower[1] == L':' && lower[2] == L'\\')
+        || lower.rfind(L"\\\\", 0) == 0;
+    if (!absolute) {
+        return false;
+    }
+    auto is_under = [](const std::wstring& value, const std::wstring& dir) {
+        if (dir.empty()) {
+            return false;
+        }
+        if (value.compare(0, dir.size(), dir) != 0) {
+            return false;
+        }
+        return value.size() == dir.size() || value[dir.size()] == L'\\';
+    };
+    wchar_t win_dir[260]{};
+    const UINT win_len = GetWindowsDirectoryW(win_dir, 260);
+    if (win_len > 0 && win_len < 260) {
+        std::wstring trimmed(win_dir, win_len);
+        for (wchar_t& ch : trimmed) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+            }
+        }
+        if (is_under(lower, trimmed)) {
+            return false;
+        }
+    }
+    const wchar_t* env_names[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432"};
+    for (const wchar_t* env_name : env_names) {
+        wchar_t dir_buf[260]{};
+        const DWORD len = GetEnvironmentVariableW(env_name, dir_buf, 260);
+        if (len > 0 && len < 260) {
+            std::wstring dir(dir_buf, len);
+            for (wchar_t& ch : dir) {
+                if (ch == L'/') {
+                    ch = L'\\';
+                }
+                if (ch >= L'A' && ch <= L'Z') {
+                    ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+                }
+            }
+            if (is_under(lower, dir)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- process execution detours
+BOOL WINAPI Detour_CreateProcessAsUserW(HANDLE hToken, LPCWSTR lpApplicationName,
+                                        LPWSTR lpCommandLine,
+                                        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+                                        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+                                        BOOL bInheritHandles, DWORD dwCreationFlags,
+                                        LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory,
+                                        LPSTARTUPINFOW lpStartupInfo,
+                                        LPPROCESS_INFORMATION lpProcessInformation) {
+    if (t_in_hook > 0 || p_CreateProcessAsUserW == nullptr) {
+        return p_CreateProcessAsUserW != nullptr
+            ? p_CreateProcessAsUserW(hToken, lpApplicationName, lpCommandLine,
+                                     lpProcessAttributes, lpThreadAttributes, bInheritHandles,
+                                     dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                                     lpStartupInfo, lpProcessInformation)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateProcessAsUserW");
+    const wchar_t* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
+    if (command != nullptr) {
+        AppendWideField(event, "command_line", std::wstring(command), 2048);
+    }
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CreateProcessAsUserW(hToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
+                                  lpThreadAttributes, bInheritHandles, dwCreationFlags,
+                                  lpEnvironment, lpCurrentDirectory, lpStartupInfo,
+                                  lpProcessInformation);
+}
+
+BOOL WINAPI Detour_CreateProcessAsUserA(HANDLE hToken, LPCSTR lpApplicationName,
+                                        LPSTR lpCommandLine,
+                                        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+                                        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+                                        BOOL bInheritHandles, DWORD dwCreationFlags,
+                                        LPVOID lpEnvironment, LPCSTR lpCurrentDirectory,
+                                        LPSTARTUPINFOA lpStartupInfo,
+                                        LPPROCESS_INFORMATION lpProcessInformation) {
+    if (t_in_hook > 0 || p_CreateProcessAsUserA == nullptr) {
+        return p_CreateProcessAsUserA != nullptr
+            ? p_CreateProcessAsUserA(hToken, lpApplicationName, lpCommandLine,
+                                     lpProcessAttributes, lpThreadAttributes, bInheritHandles,
+                                     dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                                     lpStartupInfo, lpProcessInformation)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateProcessAsUserA");
+    const char* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
+    if (command != nullptr) {
+        AppendWideField(event, "command_line", ToWide(std::string(command), CP_ACP), 2048);
+    }
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CreateProcessAsUserA(hToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
+                                  lpThreadAttributes, bInheritHandles, dwCreationFlags,
+                                  lpEnvironment, lpCurrentDirectory, lpStartupInfo,
+                                  lpProcessInformation);
+}
+
+BOOL WINAPI Detour_CreateProcessWithLogonW(LPCWSTR lpUsername, LPCWSTR lpDomain,
+                                           LPCWSTR lpPassword, DWORD dwLogonFlags,
+                                           LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
+                                           DWORD dwCreationFlags, LPVOID lpEnvironment,
+                                           LPCWSTR lpCurrentDirectory,
+                                           LPSTARTUPINFOW lpStartupInfo,
+                                           LPPROCESS_INFORMATION lpProcessInformation) {
+    if (t_in_hook > 0 || p_CreateProcessWithLogonW == nullptr) {
+        return p_CreateProcessWithLogonW != nullptr
+            ? p_CreateProcessWithLogonW(lpUsername, lpDomain, lpPassword, dwLogonFlags,
+                                        lpApplicationName, lpCommandLine, dwCreationFlags,
+                                        lpEnvironment, lpCurrentDirectory, lpStartupInfo,
+                                        lpProcessInformation)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CreateProcessWithLogonW");
+    if (lpUsername != nullptr) {
+        AppendWideField(event, "user_name", std::wstring(lpUsername), 256);
+    }
+    const wchar_t* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
+    if (command != nullptr) {
+        AppendWideField(event, "command_line", std::wstring(command), 2048);
+    }
+    AppendU64Field(event, "creation_flags", dwCreationFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CreateProcessWithLogonW(lpUsername, lpDomain, lpPassword, dwLogonFlags,
+                                     lpApplicationName, lpCommandLine, dwCreationFlags,
+                                     lpEnvironment, lpCurrentDirectory, lpStartupInfo,
+                                     lpProcessInformation);
+}
+
+BOOL WINAPI Detour_ShellExecuteExW(SHELLEXECUTEINFOW* lpExecInfo) {
+    if (t_in_hook > 0 || p_ShellExecuteExW == nullptr) {
+        return p_ShellExecuteExW != nullptr ? p_ShellExecuteExW(lpExecInfo) : FALSE;
+    }
+    HookGuard guard;
+    if (lpExecInfo != nullptr && lpExecInfo->lpFile != nullptr) {
+        std::wstring command(lpExecInfo->lpFile);
+        if (lpExecInfo->lpParameters != nullptr && lpExecInfo->lpParameters[0] != L'\0') {
+            command += L" ";
+            command += lpExecInfo->lpParameters;
+        }
+        std::string event = BuildEvent("ShellExecuteExW");
+        AppendWideField(event, "command_line", command, 2048);
+        if (lpExecInfo->lpVerb != nullptr) {
+            AppendWideField(event, "value_name", std::wstring(lpExecInfo->lpVerb), 64);
+        }
+        AppendU64Field(event, "parent_pid", g_self_pid);
+        event += "}";
+        if (EvaluateEvent(event, "process_create", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return p_ShellExecuteExW(lpExecInfo);
+}
+
+BOOL WINAPI Detour_ShellExecuteExA(SHELLEXECUTEINFOA* lpExecInfo) {
+    if (t_in_hook > 0 || p_ShellExecuteExA == nullptr) {
+        return p_ShellExecuteExA != nullptr ? p_ShellExecuteExA(lpExecInfo) : FALSE;
+    }
+    HookGuard guard;
+    if (lpExecInfo != nullptr && lpExecInfo->lpFile != nullptr) {
+        std::wstring command = ToWide(std::string(lpExecInfo->lpFile), CP_ACP);
+        if (lpExecInfo->lpParameters != nullptr && lpExecInfo->lpParameters[0] != '\0') {
+            command += L" ";
+            command += ToWide(std::string(lpExecInfo->lpParameters), CP_ACP);
+        }
+        std::string event = BuildEvent("ShellExecuteExA");
+        AppendWideField(event, "command_line", command, 2048);
+        if (lpExecInfo->lpVerb != nullptr) {
+            AppendWideField(event, "value_name", ToWide(std::string(lpExecInfo->lpVerb), CP_ACP), 64);
+        }
+        AppendU64Field(event, "parent_pid", g_self_pid);
+        event += "}";
+        if (EvaluateEvent(event, "process_create", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return p_ShellExecuteExA(lpExecInfo);
+}
+
+NTSTATUS NTAPI Detour_NtCreateUserProcess(PHANDLE ProcessHandle, PHANDLE ThreadHandle,
+                                          ACCESS_MASK ProcessDesiredAccess,
+                                          ACCESS_MASK ThreadDesiredAccess,
+                                          POBJECT_ATTRIBUTES ProcessObjectAttributes,
+                                          POBJECT_ATTRIBUTES ThreadObjectAttributes,
+                                          ULONG ProcessFlags, ULONG ThreadFlags,
+                                          PVOID ProcessParameters, PVOID CreateInfo,
+                                          PVOID AttributeList) {
+    if (t_in_hook > 0 || p_NtCreateUserProcess == nullptr) {
+        return p_NtCreateUserProcess != nullptr
+            ? p_NtCreateUserProcess(ProcessHandle, ThreadHandle, ProcessDesiredAccess,
+                                    ThreadDesiredAccess, ProcessObjectAttributes,
+                                    ThreadObjectAttributes, ProcessFlags, ThreadFlags,
+                                    ProcessParameters, CreateInfo, AttributeList)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring image_path;
+    std::wstring command_line;
+    if (ProcessParameters != nullptr) {
+        const BYTE* base = static_cast<const BYTE*>(ProcessParameters);
+        ReadNativeUnicodeString(reinterpret_cast<PUNICODE_STRING>(const_cast<BYTE*>(base + 0x60)),
+                                &image_path);
+        ReadNativeUnicodeString(reinterpret_cast<PUNICODE_STRING>(const_cast<BYTE*>(base + 0x70)),
+                                &command_line);
+    }
+    std::string event = BuildEvent("NtCreateUserProcess");
+    if (!command_line.empty()) {
+        AppendWideField(event, "command_line", command_line, 2048);
+    } else if (!image_path.empty()) {
+        AppendWideField(event, "command_line", image_path, 2048);
+    }
+    AppendU64Field(event, "creation_flags", ProcessFlags);
+    AppendU64Field(event, "parent_pid", g_self_pid);
+    event += "}";
+    if (EvaluateEvent(event, "process_create", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtCreateUserProcess(ProcessHandle, ThreadHandle, ProcessDesiredAccess,
+                                 ThreadDesiredAccess, ProcessObjectAttributes,
+                                 ThreadObjectAttributes, ProcessFlags, ThreadFlags,
+                                 ProcessParameters, CreateInfo, AttributeList);
+}
+
+NTSTATUS NTAPI Detour_RtlCreateUserThread(HANDLE ProcessHandle, PVOID ProcessSecurityDescriptor,
+                                          BOOLEAN CreateSuspended, ULONG StackZeroBits,
+                                          SIZE_T StackReserved, SIZE_T StackCommit,
+                                          PVOID StartAddress, PVOID Parameter,
+                                          PHANDLE ThreadHandle, PVOID ClientId) {
+    if (t_in_hook > 0 || p_RtlCreateUserThread == nullptr) {
+        return p_RtlCreateUserThread != nullptr
+            ? p_RtlCreateUserThread(ProcessHandle, ProcessSecurityDescriptor, CreateSuspended,
+                                    StackZeroBits, StackReserved, StackCommit, StartAddress,
+                                    Parameter, ThreadHandle, ClientId)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    if (ProcessHandle != nullptr) {
+        ProcessInfo target;
+        QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+        const bool remote = target.pid != 0 && target.pid != g_self_pid;
+        if (remote) {
+            std::string event = BuildEvent("RtlCreateUserThread", &target, true);
+            AppendHexField(event, "address", reinterpret_cast<uintptr_t>(StartAddress));
+            event += "}";
+            if (EvaluateEvent(event, "thread_create", true)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return kStatusAccessDenied;
+            }
+        }
+    }
+    return p_RtlCreateUserThread(ProcessHandle, ProcessSecurityDescriptor, CreateSuspended,
+                                 StackZeroBits, StackReserved, StackCommit, StartAddress,
+                                 Parameter, ThreadHandle, ClientId);
+}
+
+NTSTATUS NTAPI Detour_NtCreateSection(PHANDLE SectionHandle, ACCESS_MASK DesiredAccess,
+                                      POBJECT_ATTRIBUTES ObjectAttributes,
+                                      PLARGE_INTEGER MaximumSize, ULONG SectionPageProtection,
+                                      ULONG AllocationAttributes, HANDLE FileHandle) {
+    if (t_in_hook > 0 || p_NtCreateSection == nullptr) {
+        return p_NtCreateSection != nullptr
+            ? p_NtCreateSection(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize,
+                                SectionPageProtection, AllocationAttributes, FileHandle)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    const bool executable_protection = (SectionPageProtection & 0xF0u) != 0;
+    if (executable_protection) {
+        std::string event = BuildEvent("NtCreateSection");
+        AppendU64Field(event, "protection", SectionPageProtection);
+        AppendU64Field(event, "creation_flags", AllocationAttributes);
+        AppendU64Field(event, "desired_access", DesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "section", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            if (SectionHandle != nullptr) {
+                *SectionHandle = nullptr;
+            }
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtCreateSection(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize,
+                             SectionPageProtection, AllocationAttributes, FileHandle);
+}
+
+NTSTATUS NTAPI Detour_NtSetInformationThread(HANDLE ThreadHandle, ULONG ThreadInformationClass,
+                                             PVOID ThreadInformation,
+                                             ULONG ThreadInformationLength) {
+    if (t_in_hook > 0 || p_NtSetInformationThread == nullptr) {
+        return p_NtSetInformationThread != nullptr
+            ? p_NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation,
+                                       ThreadInformationLength)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    if (ThreadInformationClass == 17 || ThreadInformationClass == 29) {
+        uint64_t value = 0;
+        if (ThreadInformationClass == 29) {
+            ReadUlongInfo(ThreadInformation, ThreadInformationLength, 0, &value);
+        }
+        std::string event = BuildEvent("NtSetInformationThread");
+        event += ",\"operation\":\"defense_evasion\"";
+        AppendU64Field(event, "information_class", ThreadInformationClass);
+        AppendU64Field(event, "information_value", value);
+        AppendU64Field(event, "thread_id", GetThreadId(ThreadHandle));
+        event += "}";
+        if (EvaluateEvent(event, "defense_evasion", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation,
+                                    ThreadInformationLength);
+}
+
+NTSTATUS NTAPI Detour_NtSetInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                              PVOID ProcessInformation,
+                                              ULONG ProcessInformationLength) {
+    if (t_in_hook > 0 || p_NtSetInformationProcess == nullptr) {
+        return p_NtSetInformationProcess != nullptr
+            ? p_NtSetInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation,
+                                        ProcessInformationLength)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    if (ProcessInformationClass == 29 || ProcessInformationClass == 40) {
+        uint64_t value = 0;
+        if (ProcessInformationClass == 29) {
+            ReadUlongInfo(ProcessInformation, ProcessInformationLength, 0, &value);
+        } else {
+            ReadPointerInfo(ProcessInformation, ProcessInformationLength, 8, &value);
+        }
+        std::string event = BuildEvent("NtSetInformationProcess");
+        event += ",\"operation\":\"defense_evasion\"";
+        AppendU64Field(event, "information_class", ProcessInformationClass);
+        AppendU64Field(event, "information_value", value);
+        event += "}";
+        if (EvaluateEvent(event, "defense_evasion", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtSetInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation,
+                                     ProcessInformationLength);
+}
+
+// ---------------------------------------------------------------- service control detours
+SC_HANDLE WINAPI Detour_OpenServiceW(SC_HANDLE hSCManager, LPCWSTR lpServiceName,
+                                     DWORD dwDesiredAccess) {
+    if (t_in_hook > 0 || p_OpenServiceW == nullptr) {
+        return p_OpenServiceW != nullptr
+            ? p_OpenServiceW(hSCManager, lpServiceName, dwDesiredAccess) : nullptr;
+    }
+    HookGuard guard;
+    SC_HANDLE handle = p_OpenServiceW(hSCManager, lpServiceName, dwDesiredAccess);
+    if (handle != nullptr && lpServiceName != nullptr) {
+        RememberServiceHandle(handle, std::wstring(lpServiceName));
+    }
+    return handle;
+}
+
+SC_HANDLE WINAPI Detour_OpenServiceA(SC_HANDLE hSCManager, LPCSTR lpServiceName,
+                                     DWORD dwDesiredAccess) {
+    if (t_in_hook > 0 || p_OpenServiceA == nullptr) {
+        return p_OpenServiceA != nullptr
+            ? p_OpenServiceA(hSCManager, lpServiceName, dwDesiredAccess) : nullptr;
+    }
+    HookGuard guard;
+    SC_HANDLE handle = p_OpenServiceA(hSCManager, lpServiceName, dwDesiredAccess);
+    if (handle != nullptr && lpServiceName != nullptr) {
+        RememberServiceHandle(handle, ToWide(std::string(lpServiceName), CP_ACP));
+    }
+    return handle;
+}
+
+BOOL WINAPI Detour_CloseServiceHandle(SC_HANDLE hSCObject) {
+    if (t_in_hook > 0 || p_CloseServiceHandle == nullptr) {
+        return p_CloseServiceHandle != nullptr ? p_CloseServiceHandle(hSCObject) : FALSE;
+    }
+    HookGuard guard;
+    ForgetServiceHandle(hSCObject);
+    return p_CloseServiceHandle(hSCObject);
+}
+
+BOOL WINAPI Detour_StartServiceW(SC_HANDLE hService, DWORD dwNumServiceArgs,
+                                 LPCWSTR* lpServiceArgVectors) {
+    if (t_in_hook > 0 || p_StartServiceW == nullptr) {
+        return p_StartServiceW != nullptr
+            ? p_StartServiceW(hService, dwNumServiceArgs, lpServiceArgVectors) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("StartServiceW", LookupServiceHandle(hService),
+                                                L"start");
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_StartServiceW(hService, dwNumServiceArgs, lpServiceArgVectors);
+}
+
+BOOL WINAPI Detour_StartServiceA(SC_HANDLE hService, DWORD dwNumServiceArgs,
+                                 LPCSTR* lpServiceArgVectors) {
+    if (t_in_hook > 0 || p_StartServiceA == nullptr) {
+        return p_StartServiceA != nullptr
+            ? p_StartServiceA(hService, dwNumServiceArgs, lpServiceArgVectors) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("StartServiceA", LookupServiceHandle(hService),
+                                                L"start");
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_StartServiceA(hService, dwNumServiceArgs, lpServiceArgVectors);
+}
+
+BOOL WINAPI Detour_ChangeServiceConfigW(SC_HANDLE hService, DWORD dwServiceType,
+                                        DWORD dwStartType, DWORD dwErrorControl,
+                                        LPCWSTR lpBinaryPathName, LPCWSTR lpLoadOrderGroup,
+                                        LPDWORD lpdwTagId, LPCWSTR lpDependencies,
+                                        LPCWSTR lpServiceStartName, LPCWSTR lpPassword,
+                                        LPCWSTR lpDisplayName) {
+    if (t_in_hook > 0 || p_ChangeServiceConfigW == nullptr) {
+        return p_ChangeServiceConfigW != nullptr
+            ? p_ChangeServiceConfigW(hService, dwServiceType, dwStartType, dwErrorControl,
+                                     lpBinaryPathName, lpLoadOrderGroup, lpdwTagId,
+                                     lpDependencies, lpServiceStartName, lpPassword,
+                                     lpDisplayName)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("ChangeServiceConfigW",
+                                                LookupServiceHandle(hService), L"config");
+    if (lpBinaryPathName != nullptr) {
+        AppendWideField(event, "service_binary", std::wstring(lpBinaryPathName), 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ChangeServiceConfigW(hService, dwServiceType, dwStartType, dwErrorControl,
+                                  lpBinaryPathName, lpLoadOrderGroup, lpdwTagId, lpDependencies,
+                                  lpServiceStartName, lpPassword, lpDisplayName);
+}
+
+BOOL WINAPI Detour_ChangeServiceConfigA(SC_HANDLE hService, DWORD dwServiceType,
+                                        DWORD dwStartType, DWORD dwErrorControl,
+                                        LPCSTR lpBinaryPathName, LPCSTR lpLoadOrderGroup,
+                                        LPDWORD lpdwTagId, LPCSTR lpDependencies,
+                                        LPCSTR lpServiceStartName, LPCSTR lpPassword,
+                                        LPCSTR lpDisplayName) {
+    if (t_in_hook > 0 || p_ChangeServiceConfigA == nullptr) {
+        return p_ChangeServiceConfigA != nullptr
+            ? p_ChangeServiceConfigA(hService, dwServiceType, dwStartType, dwErrorControl,
+                                     lpBinaryPathName, lpLoadOrderGroup, lpdwTagId,
+                                     lpDependencies, lpServiceStartName, lpPassword,
+                                     lpDisplayName)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("ChangeServiceConfigA",
+                                                LookupServiceHandle(hService), L"config");
+    if (lpBinaryPathName != nullptr) {
+        AppendWideField(event, "service_binary",
+                        ToWide(std::string(lpBinaryPathName), CP_ACP), 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ChangeServiceConfigA(hService, dwServiceType, dwStartType, dwErrorControl,
+                                  lpBinaryPathName, lpLoadOrderGroup, lpdwTagId, lpDependencies,
+                                  lpServiceStartName, lpPassword, lpDisplayName);
+}
+
+BOOL WINAPI Detour_ChangeServiceConfig2W(SC_HANDLE hService, DWORD dwInfoLevel,
+                                         LPVOID lpInfo) {
+    if (t_in_hook > 0 || p_ChangeServiceConfig2W == nullptr) {
+        return p_ChangeServiceConfig2W != nullptr
+            ? p_ChangeServiceConfig2W(hService, dwInfoLevel, lpInfo) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("ChangeServiceConfig2W",
+                                                LookupServiceHandle(hService), L"config");
+    AppendU64Field(event, "information_class", dwInfoLevel);
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ChangeServiceConfig2W(hService, dwInfoLevel, lpInfo);
+}
+
+BOOL WINAPI Detour_ChangeServiceConfig2A(SC_HANDLE hService, DWORD dwInfoLevel,
+                                         LPVOID lpInfo) {
+    if (t_in_hook > 0 || p_ChangeServiceConfig2A == nullptr) {
+        return p_ChangeServiceConfig2A != nullptr
+            ? p_ChangeServiceConfig2A(hService, dwInfoLevel, lpInfo) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("ChangeServiceConfig2A",
+                                                LookupServiceHandle(hService), L"config");
+    AppendU64Field(event, "information_class", dwInfoLevel);
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ChangeServiceConfig2A(hService, dwInfoLevel, lpInfo);
+}
+
+BOOL WINAPI Detour_DeleteService(SC_HANDLE hService) {
+    if (t_in_hook > 0 || p_DeleteService == nullptr) {
+        return p_DeleteService != nullptr ? p_DeleteService(hService) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("DeleteService", LookupServiceHandle(hService),
+                                                L"delete");
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_DeleteService(hService);
+}
+
+BOOL WINAPI Detour_ControlService(SC_HANDLE hService, DWORD dwControl,
+                                  LPSERVICE_STATUS lpServiceStatus) {
+    if (t_in_hook > 0 || p_ControlService == nullptr) {
+        return p_ControlService != nullptr
+            ? p_ControlService(hService, dwControl, lpServiceStatus) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildServiceActionEvent("ControlService", LookupServiceHandle(hService),
+                                                L"control");
+    AppendU64Field(event, "service_control", dwControl);
+    event += "}";
+    if (EvaluateEvent(event, "service", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ControlService(hService, dwControl, lpServiceStatus);
+}
+
+// ---------------------------------------------------------------- registry mutation detours
+LSTATUS WINAPI Detour_RegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD Reserved,
+                                      LPWSTR lpClass, DWORD dwOptions, REGSAM samDesired,
+                                      const LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                      PHKEY phkResult, LPDWORD lpdwDisposition) {
+    if (t_in_hook > 0 || p_RegCreateKeyExW == nullptr) {
+        return p_RegCreateKeyExW != nullptr
+            ? p_RegCreateKeyExW(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
+                                lpSecurityAttributes, phkResult, lpdwDisposition)
+            : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring subkey = lpSubKey != nullptr ? lpSubKey : L"";
+    std::string event = BuildRegistryRawSetEvent(
+        "RegCreateKeyExW", JoinRegistryPath(hKey, subkey), L"", REG_NONE, nullptr, 0);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegCreateKeyExW(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
+                             lpSecurityAttributes, phkResult, lpdwDisposition);
+}
+
+LSTATUS WINAPI Detour_RegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD Reserved,
+                                      LPSTR lpClass, DWORD dwOptions, REGSAM samDesired,
+                                      const LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                      PHKEY phkResult, LPDWORD lpdwDisposition) {
+    if (t_in_hook > 0 || p_RegCreateKeyExA == nullptr) {
+        return p_RegCreateKeyExA != nullptr
+            ? p_RegCreateKeyExA(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
+                                lpSecurityAttributes, phkResult, lpdwDisposition)
+            : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring subkey = lpSubKey != nullptr
+        ? ToWide(std::string(lpSubKey), CP_ACP) : std::wstring();
+    std::string event = BuildRegistryRawSetEvent(
+        "RegCreateKeyExA", JoinRegistryPath(hKey, subkey), L"", REG_NONE, nullptr, 0);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegCreateKeyExA(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired,
+                             lpSecurityAttributes, phkResult, lpdwDisposition);
+}
+
+LSTATUS WINAPI Detour_RegSetKeyValueW(HKEY hKey, LPCWSTR lpSubKey, LPCWSTR lpValueName,
+                                      DWORD dwType, LPCVOID lpData, DWORD cbData) {
+    if (t_in_hook > 0 || p_RegSetKeyValueW == nullptr) {
+        return p_RegSetKeyValueW != nullptr
+            ? p_RegSetKeyValueW(hKey, lpSubKey, lpValueName, dwType, lpData, cbData)
+            : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring subkey = lpSubKey != nullptr ? lpSubKey : L"";
+    const std::wstring value_name = lpValueName != nullptr ? lpValueName : L"";
+    std::string event = BuildRegistryRawSetEvent(
+        "RegSetKeyValueW", JoinRegistryPath(hKey, subkey), value_name, dwType,
+        static_cast<const BYTE*>(lpData), cbData);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegSetKeyValueW(hKey, lpSubKey, lpValueName, dwType, lpData, cbData);
+}
+
+LSTATUS WINAPI Detour_RegSetKeyValueA(HKEY hKey, LPCSTR lpSubKey, LPCSTR lpValueName,
+                                      DWORD dwType, LPCVOID lpData, DWORD cbData) {
+    if (t_in_hook > 0 || p_RegSetKeyValueA == nullptr) {
+        return p_RegSetKeyValueA != nullptr
+            ? p_RegSetKeyValueA(hKey, lpSubKey, lpValueName, dwType, lpData, cbData)
+            : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring subkey = lpSubKey != nullptr
+        ? ToWide(std::string(lpSubKey), CP_ACP) : std::wstring();
+    const std::wstring value_name = lpValueName != nullptr
+        ? ToWide(std::string(lpValueName), CP_ACP) : std::wstring();
+    const BYTE* data = static_cast<const BYTE*>(lpData);
+    DWORD size = cbData;
+    std::vector<wchar_t> converted;
+    if ((dwType == REG_SZ || dwType == REG_EXPAND_SZ || dwType == REG_MULTI_SZ)
+        && lpData != nullptr && cbData > 0) {
+        const std::wstring text = ToWide(
+            std::string(reinterpret_cast<const char*>(lpData), cbData), CP_ACP);
+        converted.assign(text.begin(), text.end());
+        converted.push_back(L'\0');
+        if (dwType == REG_MULTI_SZ) {
+            converted.push_back(L'\0');
+        }
+        data = reinterpret_cast<const BYTE*>(converted.data());
+        size = static_cast<DWORD>(converted.size() * sizeof(wchar_t));
+    }
+    std::string event = BuildRegistryRawSetEvent(
+        "RegSetKeyValueA", JoinRegistryPath(hKey, subkey), value_name, dwType, data, size);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegSetKeyValueA(hKey, lpSubKey, lpValueName, dwType, lpData, cbData);
+}
+
+LSTATUS WINAPI Detour_RegRenameKey(HKEY hKey, LPCWSTR lpSubKey, LPCWSTR lpNewName) {
+    if (t_in_hook > 0 || p_RegRenameKey == nullptr) {
+        return p_RegRenameKey != nullptr
+            ? p_RegRenameKey(hKey, lpSubKey, lpNewName) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    const std::wstring subkey = lpSubKey != nullptr ? lpSubKey : L"";
+    const std::wstring new_name = lpNewName != nullptr ? lpNewName : L"";
+    std::string event = BuildRegistryRenameEvent(
+        "RegRenameKey", JoinRegistryPath(hKey, subkey), new_name);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegRenameKey(hKey, lpSubKey, lpNewName);
+}
+
+LSTATUS WINAPI Detour_RegRestoreKeyW(HKEY hKey, LPCWSTR lpFile, DWORD dwFlags) {
+    if (t_in_hook > 0 || p_RegRestoreKeyW == nullptr) {
+        return p_RegRestoreKeyW != nullptr
+            ? p_RegRestoreKeyW(hKey, lpFile, dwFlags) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("RegRestoreKeyW");
+    AppendWideField(event, "registry_path", QueryRegistryPath(hKey), 512);
+    if (lpFile != nullptr) {
+        std::wstring file_path = lpFile;
+        std::string expanded;
+        if (ExpandEnvironmentStringsW(lpFile, nullptr, 0) > 0) {
+            std::vector<wchar_t> buffer(32768);
+            DWORD len = ExpandEnvironmentStringsW(lpFile, buffer.data(),
+                                                  static_cast<DWORD>(buffer.size()));
+            if (len > 0 && len <= buffer.size()) {
+                file_path.assign(buffer.data(), len > 0 ? len - 1 : 0);
+            }
+        }
+        AppendWideField(event, "file_path", file_path, 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegRestoreKeyW(hKey, lpFile, dwFlags);
+}
+
+LSTATUS WINAPI Detour_RegRestoreKeyA(HKEY hKey, LPCSTR lpFile, DWORD dwFlags) {
+    if (t_in_hook > 0 || p_RegRestoreKeyA == nullptr) {
+        return p_RegRestoreKeyA != nullptr
+            ? p_RegRestoreKeyA(hKey, lpFile, dwFlags) : ERROR_ACCESS_DENIED;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("RegRestoreKeyA");
+    AppendWideField(event, "registry_path", QueryRegistryPath(hKey), 512);
+    if (lpFile != nullptr) {
+        AppendWideField(event, "file_path", ToWide(std::string(lpFile), CP_ACP), 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return ERROR_ACCESS_DENIED;
+    }
+    return p_RegRestoreKeyA(hKey, lpFile, dwFlags);
+}
+
+NTSTATUS NTAPI Detour_NtCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
+                                  POBJECT_ATTRIBUTES ObjectAttributes, ULONG TitleIndex,
+                                  PUNICODE_STRING Class, ULONG CreateOptions,
+                                  PULONG Disposition) {
+    if (t_in_hook > 0 || p_NtCreateKey == nullptr) {
+        return p_NtCreateKey != nullptr
+            ? p_NtCreateKey(KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex, Class,
+                            CreateOptions, Disposition)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring raw_name;
+    HANDLE root = nullptr;
+    ReadObjectAttributesName(ObjectAttributes, &raw_name, &root);
+    const std::wstring path = NormalizeRegistryUnicodePath(raw_name, root);
+    std::string event = BuildRegistryRawSetEvent("NtCreateKey", path, L"", REG_NONE, nullptr, 0);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtCreateKey(KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex, Class,
+                         CreateOptions, Disposition);
+}
+
+NTSTATUS NTAPI Detour_NtRenameKey(HANDLE KeyHandle, PUNICODE_STRING NewName) {
+    if (t_in_hook > 0 || p_NtRenameKey == nullptr) {
+        return p_NtRenameKey != nullptr ? p_NtRenameKey(KeyHandle, NewName)
+                                        : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring new_name;
+    ReadNativeUnicodeString(NewName, &new_name);
+    std::string event = BuildRegistryRenameEvent(
+        "NtRenameKey", QueryRegistryPath(reinterpret_cast<HKEY>(KeyHandle)), new_name);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtRenameKey(KeyHandle, NewName);
+}
+
+NTSTATUS NTAPI Detour_NtRestoreKey(HANDLE KeyHandle, HANDLE FileHandle, ULONG Flags) {
+    if (t_in_hook > 0 || p_NtRestoreKey == nullptr) {
+        return p_NtRestoreKey != nullptr ? p_NtRestoreKey(KeyHandle, FileHandle, Flags)
+                                         : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("NtRestoreKey");
+    AppendWideField(event, "registry_path",
+                    QueryRegistryPath(reinterpret_cast<HKEY>(KeyHandle)), 512);
+    AppendWideField(event, "file_path", QueryFilePathFromHandle(FileHandle), 1024);
+    event += "}";
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtRestoreKey(KeyHandle, FileHandle, Flags);
+}
+
+// ---------------------------------------------------------------- file / disk / driver detours
+BOOL WINAPI Detour_DeleteFileW(LPCWSTR lpFileName) {
+    if (t_in_hook > 0 || p_DeleteFileW == nullptr) {
+        return p_DeleteFileW != nullptr ? p_DeleteFileW(lpFileName) : FALSE;
+    }
+    HookGuard guard;
+    if (lpFileName != nullptr) {
+        std::string event = BuildFileDeleteEvent("DeleteFileW", std::wstring(lpFileName));
+        event += "}";
+        if (EvaluateEvent(event, "file_delete", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return p_DeleteFileW(lpFileName);
+}
+
+BOOL WINAPI Detour_DeleteFileA(LPCSTR lpFileName) {
+    if (t_in_hook > 0 || p_DeleteFileA == nullptr) {
+        return p_DeleteFileA != nullptr ? p_DeleteFileA(lpFileName) : FALSE;
+    }
+    HookGuard guard;
+    if (lpFileName != nullptr) {
+        std::string event = BuildFileDeleteEvent(
+            "DeleteFileA", ToWide(std::string(lpFileName), CP_ACP));
+        event += "}";
+        if (EvaluateEvent(event, "file_delete", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return p_DeleteFileA(lpFileName);
+}
+
+BOOL WINAPI Detour_MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileName,
+                               DWORD dwFlags) {
+    if (t_in_hook > 0 || p_MoveFileExW == nullptr) {
+        return p_MoveFileExW != nullptr
+            ? p_MoveFileExW(lpExistingFileName, lpNewFileName, dwFlags) : FALSE;
+    }
+    HookGuard guard;
+    if (lpExistingFileName != nullptr) {
+        if (lpNewFileName == nullptr) {
+            std::string event = BuildFileDeleteEvent(
+                "MoveFileExW", std::wstring(lpExistingFileName));
+            event += "}";
+            if (EvaluateEvent(event, "file_delete", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        } else {
+            std::string event = BuildFileMoveEvent(
+                "MoveFileExW", std::wstring(lpExistingFileName), std::wstring(lpNewFileName));
+            event += "}";
+            if (EvaluateEvent(event, "file_move", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+    }
+    return p_MoveFileExW(lpExistingFileName, lpNewFileName, dwFlags);
+}
+
+BOOL WINAPI Detour_MoveFileExA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName, DWORD dwFlags) {
+    if (t_in_hook > 0 || p_MoveFileExA == nullptr) {
+        return p_MoveFileExA != nullptr
+            ? p_MoveFileExA(lpExistingFileName, lpNewFileName, dwFlags) : FALSE;
+    }
+    HookGuard guard;
+    if (lpExistingFileName != nullptr) {
+        const std::wstring source = ToWide(std::string(lpExistingFileName), CP_ACP);
+        if (lpNewFileName == nullptr) {
+            std::string event = BuildFileDeleteEvent("MoveFileExA", source);
+            event += "}";
+            if (EvaluateEvent(event, "file_delete", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        } else {
+            std::string event = BuildFileMoveEvent(
+                "MoveFileExA", source, ToWide(std::string(lpNewFileName), CP_ACP));
+            event += "}";
+            if (EvaluateEvent(event, "file_move", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+    }
+    return p_MoveFileExA(lpExistingFileName, lpNewFileName, dwFlags);
+}
+
+BOOL WINAPI Detour_SetFileInformationByHandle(HANDLE hFile, int FileInformationClass,
+                                              LPVOID lpFileInformation,
+                                              DWORD dwBufferSize) {
+    if (t_in_hook > 0 || p_SetFileInformationByHandle == nullptr) {
+        return p_SetFileInformationByHandle != nullptr
+            ? p_SetFileInformationByHandle(hFile, FileInformationClass, lpFileInformation,
+                                           dwBufferSize)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event;
+    const char* operation = nullptr;
+    if (BuildFileInfoEvent("SetFileInformationByHandle", hFile,
+                           static_cast<DWORD>(FileInformationClass), lpFileInformation,
+                           dwBufferSize, &event, &operation)) {
+        event += "}";
+        if (EvaluateEvent(event, operation, false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return p_SetFileInformationByHandle(hFile, FileInformationClass, lpFileInformation,
+                                        dwBufferSize);
+}
+
+NTSTATUS NTAPI Detour_NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock,
+                                           PVOID FileInformation, ULONG Length,
+                                           ULONG FileInformationClass) {
+    if (t_in_hook > 0 || p_NtSetInformationFile == nullptr) {
+        return p_NtSetInformationFile != nullptr
+            ? p_NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length,
+                                     FileInformationClass)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::string event;
+    const char* operation = nullptr;
+    if (BuildFileInfoEvent("NtSetInformationFile", FileHandle, FileInformationClass,
+                           FileInformation, Length, &event, &operation)) {
+        event += "}";
+        if (EvaluateEvent(event, operation, false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length,
+                                  FileInformationClass);
+}
+
+BOOL WINAPI Detour_DeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpInBuffer,
+                                   DWORD nInBufferSize, LPVOID lpOutBuffer, DWORD nOutBufferSize,
+                                   LPDWORD lpBytesReturned, LPOVERLAPPED lpOverlapped) {
+    if (t_in_hook > 0 || p_DeviceIoControl == nullptr) {
+        return p_DeviceIoControl != nullptr
+            ? p_DeviceIoControl(hDevice, dwIoControlCode, lpInBuffer, nInBufferSize,
+                                lpOutBuffer, nOutBufferSize, lpBytesReturned, lpOverlapped)
+            : FALSE;
+    }
+    HookGuard guard;
+    if (IsDestructiveDiskIoctl(dwIoControlCode)) {
+        std::string event = BuildDeviceControlEvent("DeviceIoControl", hDevice,
+                                                    dwIoControlCode);
+        event += "}";
+        if (EvaluateEvent(event, "device_control", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return p_DeviceIoControl(hDevice, dwIoControlCode, lpInBuffer, nInBufferSize, lpOutBuffer,
+                             nOutBufferSize, lpBytesReturned, lpOverlapped);
+}
+
+NTSTATUS NTAPI Detour_NtDeviceIoControlFile(HANDLE FileHandle, HANDLE Event,
+                                            PVOID ApcRoutine, PVOID ApcContext,
+                                            PIO_STATUS_BLOCK IoStatusBlock,
+                                            ULONG IoControlCode, PVOID InputBuffer,
+                                            ULONG InputBufferLength, PVOID OutputBuffer,
+                                            ULONG OutputBufferLength) {
+    if (t_in_hook > 0 || p_NtDeviceIoControlFile == nullptr) {
+        return p_NtDeviceIoControlFile != nullptr
+            ? p_NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+                                      IoControlCode, InputBuffer, InputBufferLength, OutputBuffer,
+                                      OutputBufferLength)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    if (IsDestructiveDiskIoctl(IoControlCode)) {
+        std::string event = BuildDeviceControlEvent("NtDeviceIoControlFile", FileHandle,
+                                                    IoControlCode);
+        event += "}";
+        if (EvaluateEvent(event, "device_control", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+                                   IoControlCode, InputBuffer, InputBufferLength, OutputBuffer,
+                                   OutputBufferLength);
+}
+
+NTSTATUS NTAPI Detour_NtUnloadDriver(PUNICODE_STRING DriverServiceName) {
+    if (t_in_hook > 0 || p_NtUnloadDriver == nullptr) {
+        return p_NtUnloadDriver != nullptr ? p_NtUnloadDriver(DriverServiceName)
+                                           : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring raw;
+    ReadNativeUnicodeString(DriverServiceName, &raw);
+    const std::wstring service = ExtractServiceLeaf(raw);
+    std::wstring image_path;
+    if (!service.empty() && service.find_first_of(L"\\/") == std::wstring::npos) {
+        image_path = QueryServiceImagePath(service);
+    }
+    std::string event = BuildEvent("NtUnloadDriver");
+    if (!service.empty()) {
+        AppendWideField(event, "driver_service", service, 256);
+    }
+    if (!image_path.empty()) {
+        AppendWideField(event, "driver_path", image_path, 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "driver_unload", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtUnloadDriver(DriverServiceName);
+}
+
+// ---------------------------------------------------------------- network / module / credential detours
+HRESULT WINAPI Detour_URLDownloadToFileW(void* pCaller, LPCWSTR szURL, LPCWSTR szFileName,
+                                         DWORD dwReserved, void* lpfnCB) {
+    if (t_in_hook > 0 || p_UrlDownloadToFileW == nullptr) {
+        return p_UrlDownloadToFileW != nullptr
+            ? p_UrlDownloadToFileW(pCaller, szURL, szFileName, dwReserved, lpfnCB)
+            : static_cast<HRESULT>(0x80070005L);
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("URLDownloadToFileW");
+    event += ",\"operation\":\"network_download\"";
+    if (szURL != nullptr) {
+        AppendWideField(event, "url", std::wstring(szURL), 2048);
+    }
+    if (szFileName != nullptr) {
+        AppendWideField(event, "file_path", std::wstring(szFileName), 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "network_download", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    return p_UrlDownloadToFileW(pCaller, szURL, szFileName, dwReserved, lpfnCB);
+}
+
+HRESULT WINAPI Detour_URLDownloadToFileA(void* pCaller, LPCSTR szURL, LPCSTR szFileName,
+                                         DWORD dwReserved, void* lpfnCB) {
+    if (t_in_hook > 0 || p_UrlDownloadToFileA == nullptr) {
+        return p_UrlDownloadToFileA != nullptr
+            ? p_UrlDownloadToFileA(pCaller, szURL, szFileName, dwReserved, lpfnCB)
+            : static_cast<HRESULT>(0x80070005L);
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("URLDownloadToFileA");
+    event += ",\"operation\":\"network_download\"";
+    if (szURL != nullptr) {
+        AppendWideField(event, "url", ToWide(std::string(szURL), CP_ACP), 2048);
+    }
+    if (szFileName != nullptr) {
+        AppendWideField(event, "file_path", ToWide(std::string(szFileName), CP_ACP), 1024);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "network_download", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    return p_UrlDownloadToFileA(pCaller, szURL, szFileName, dwReserved, lpfnCB);
+}
+
+HINTERNET WINAPI Detour_InternetOpenUrlW(HINTERNET hInternet, LPCWSTR lpszUrl,
+                                         LPCWSTR lpszHeaders, DWORD dwHeadersLength,
+                                         DWORD dwFlags, DWORD_PTR dwContext) {
+    if (t_in_hook > 0 || p_InternetOpenUrlW == nullptr) {
+        return p_InternetOpenUrlW != nullptr
+            ? p_InternetOpenUrlW(hInternet, lpszUrl, lpszHeaders, dwHeadersLength, dwFlags,
+                                 dwContext)
+            : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("InternetOpenUrlW");
+    event += ",\"operation\":\"network_download\"";
+    if (lpszUrl != nullptr) {
+        AppendWideField(event, "url", std::wstring(lpszUrl), 2048);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "network_download", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_InternetOpenUrlW(hInternet, lpszUrl, lpszHeaders, dwHeadersLength, dwFlags,
+                              dwContext);
+}
+
+HINTERNET WINAPI Detour_InternetOpenUrlA(HINTERNET hInternet, LPCSTR lpszUrl,
+                                         LPCSTR lpszHeaders, DWORD dwHeadersLength,
+                                         DWORD dwFlags, DWORD_PTR dwContext) {
+    if (t_in_hook > 0 || p_InternetOpenUrlA == nullptr) {
+        return p_InternetOpenUrlA != nullptr
+            ? p_InternetOpenUrlA(hInternet, lpszUrl, lpszHeaders, dwHeadersLength, dwFlags,
+                                 dwContext)
+            : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("InternetOpenUrlA");
+    event += ",\"operation\":\"network_download\"";
+    if (lpszUrl != nullptr) {
+        AppendWideField(event, "url", ToWide(std::string(lpszUrl), CP_ACP), 2048);
+    }
+    event += "}";
+    if (EvaluateEvent(event, "network_download", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_InternetOpenUrlA(hInternet, lpszUrl, lpszHeaders, dwHeadersLength, dwFlags,
+                              dwContext);
+}
+
+HINTERNET WINAPI Detour_WinHttpConnect(HINTERNET hSession, LPCWSTR pswzServerName,
+                                       INTERNET_PORT nServerPort, DWORD dwReserved) {
+    if (t_in_hook > 0 || p_WinHttpConnect == nullptr) {
+        return p_WinHttpConnect != nullptr
+            ? p_WinHttpConnect(hSession, pswzServerName, nServerPort, dwReserved) : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("WinHttpConnect");
+    event += ",\"operation\":\"network_connect\"";
+    if (pswzServerName != nullptr) {
+        AppendWideField(event, "network_host", std::wstring(pswzServerName), 512);
+    }
+    AppendU64Field(event, "network_port", nServerPort);
+    event += "}";
+    if (EvaluateEvent(event, "network_connect", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_WinHttpConnect(hSession, pswzServerName, nServerPort, dwReserved);
+}
+
+NTSTATUS NTAPI Detour_LdrLoadDll(PWSTR PathToFile, PULONG Flags,
+                                 PUNICODE_STRING ModuleFileName, PVOID* ModuleHandle) {
+    if (t_in_hook > 0 || p_LdrLoadDll == nullptr) {
+        return p_LdrLoadDll != nullptr
+            ? p_LdrLoadDll(PathToFile, Flags, ModuleFileName, ModuleHandle)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring module_path;
+    ReadNativeUnicodeString(ModuleFileName, &module_path);
+    if (IsAbsoluteNonSystemModulePath(module_path)) {
+        std::string event = BuildEvent("LdrLoadDll");
+        event += ",\"operation\":\"module_load\"";
+        AppendWideField(event, "module", module_path, 1024);
+        event += "}";
+        if (EvaluateEvent(event, "module_load", false)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return kStatusAccessDenied;
+        }
+    }
+    return p_LdrLoadDll(PathToFile, Flags, ModuleFileName, ModuleHandle);
+}
+
+BOOL WINAPI Detour_CryptUnprotectData(DATA_BLOB* pDataIn, LPWSTR* ppszDataDescr,
+                                      DATA_BLOB* pOptionalEntropy, PVOID pvReserved,
+                                      CRYPTPROTECT_PROMPTSTRUCT* pPromptStruct,
+                                      DWORD dwFlags, DATA_BLOB* pDataOut) {
+    if (t_in_hook > 0 || p_CryptUnprotectData == nullptr) {
+        return p_CryptUnprotectData != nullptr
+            ? p_CryptUnprotectData(pDataIn, ppszDataDescr, pOptionalEntropy, pvReserved,
+                                   pPromptStruct, dwFlags, pDataOut)
+            : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("CryptUnprotectData");
+    event += ",\"operation\":\"dpapi_decrypt\"";
+    AppendU64Field(event, "size", pDataIn != nullptr ? pDataIn->cbData : 0);
+    event += "}";
+    if (EvaluateEvent(event, "dpapi_decrypt", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_CryptUnprotectData(pDataIn, ppszDataDescr, pOptionalEntropy, pvReserved,
+                                pPromptStruct, dwFlags, pDataOut);
+}
+
 bool DebugEnabled() {
     static int cached = -1;
     if (cached < 0) {
@@ -2914,11 +4780,24 @@ bool InstallOne(const char* name, const wchar_t* module_name, const char* proced
     return true;
 }
 
+bool InstallOptional(const char* name, const wchar_t* module_name, const char* procedure,
+                     void* detour, void** original_slot) {
+    if (GetModuleHandleW(module_name) == nullptr) {
+        if (DebugEnabled()) {
+            std::fwprintf(stderr, L"[hook] %hs: optional module not loaded, skipped\n", name);
+            std::fflush(stderr);
+        }
+        return false;
+    }
+    return InstallOne(name, module_name, procedure, detour, original_slot);
+}
+
 void InstallAllHooks() {
     g_entry_count = 0;
     g_hooks_installed = 0;
     g_hooks_failed = 0;
     ClearTokenProvenance();
+    ClearServiceHandles();
     // Phase 1: resolve every module and export while the process is fully
     // running (loader lock / heap are safe). Phase 2 freezes other threads once
     // and performs only minimal trampoline allocation and patch copies.
@@ -3109,6 +4988,155 @@ void InstallAllHooks() {
     InstallOne("NtUnmapViewOfSection", L"ntdll.dll", "NtUnmapViewOfSection",
                reinterpret_cast<void*>(&Detour_NtUnmapViewOfSection),
                reinterpret_cast<void**>(&p_NtUnmapViewOfSection));
+    // Extended execution and defense-evasion coverage.
+    InstallOne("CreateProcessAsUserW", L"advapi32.dll", "CreateProcessAsUserW",
+               reinterpret_cast<void*>(&Detour_CreateProcessAsUserW),
+               reinterpret_cast<void**>(&p_CreateProcessAsUserW));
+    InstallOne("CreateProcessAsUserA", L"advapi32.dll", "CreateProcessAsUserA",
+               reinterpret_cast<void*>(&Detour_CreateProcessAsUserA),
+               reinterpret_cast<void**>(&p_CreateProcessAsUserA));
+    InstallOne("CreateProcessWithLogonW", L"advapi32.dll", "CreateProcessWithLogonW",
+               reinterpret_cast<void*>(&Detour_CreateProcessWithLogonW),
+               reinterpret_cast<void**>(&p_CreateProcessWithLogonW));
+    InstallOptional("ShellExecuteExW", L"shell32.dll", "ShellExecuteExW",
+                    reinterpret_cast<void*>(&Detour_ShellExecuteExW),
+                    reinterpret_cast<void**>(&p_ShellExecuteExW));
+    InstallOptional("ShellExecuteExA", L"shell32.dll", "ShellExecuteExA",
+                    reinterpret_cast<void*>(&Detour_ShellExecuteExA),
+                    reinterpret_cast<void**>(&p_ShellExecuteExA));
+    InstallOne("NtCreateUserProcess", L"ntdll.dll", "NtCreateUserProcess",
+               reinterpret_cast<void*>(&Detour_NtCreateUserProcess),
+               reinterpret_cast<void**>(&p_NtCreateUserProcess));
+    InstallOne("RtlCreateUserThread", L"ntdll.dll", "RtlCreateUserThread",
+               reinterpret_cast<void*>(&Detour_RtlCreateUserThread),
+               reinterpret_cast<void**>(&p_RtlCreateUserThread));
+    InstallOne("NtCreateSection", L"ntdll.dll", "NtCreateSection",
+               reinterpret_cast<void*>(&Detour_NtCreateSection),
+               reinterpret_cast<void**>(&p_NtCreateSection));
+    InstallOne("NtSetInformationThread", L"ntdll.dll", "NtSetInformationThread",
+               reinterpret_cast<void*>(&Detour_NtSetInformationThread),
+               reinterpret_cast<void**>(&p_NtSetInformationThread));
+    InstallOne("NtSetInformationProcess", L"ntdll.dll", "NtSetInformationProcess",
+               reinterpret_cast<void*>(&Detour_NtSetInformationProcess),
+               reinterpret_cast<void**>(&p_NtSetInformationProcess));
+    // Service control coverage.
+    InstallOne("OpenServiceW", L"advapi32.dll", "OpenServiceW",
+               reinterpret_cast<void*>(&Detour_OpenServiceW),
+               reinterpret_cast<void**>(&p_OpenServiceW));
+    InstallOne("OpenServiceA", L"advapi32.dll", "OpenServiceA",
+               reinterpret_cast<void*>(&Detour_OpenServiceA),
+               reinterpret_cast<void**>(&p_OpenServiceA));
+    InstallOne("CloseServiceHandle", L"advapi32.dll", "CloseServiceHandle",
+               reinterpret_cast<void*>(&Detour_CloseServiceHandle),
+               reinterpret_cast<void**>(&p_CloseServiceHandle));
+    InstallOne("StartServiceW", L"advapi32.dll", "StartServiceW",
+               reinterpret_cast<void*>(&Detour_StartServiceW),
+               reinterpret_cast<void**>(&p_StartServiceW));
+    InstallOne("StartServiceA", L"advapi32.dll", "StartServiceA",
+               reinterpret_cast<void*>(&Detour_StartServiceA),
+               reinterpret_cast<void**>(&p_StartServiceA));
+    InstallOne("ChangeServiceConfigW", L"advapi32.dll", "ChangeServiceConfigW",
+               reinterpret_cast<void*>(&Detour_ChangeServiceConfigW),
+               reinterpret_cast<void**>(&p_ChangeServiceConfigW));
+    InstallOne("ChangeServiceConfigA", L"advapi32.dll", "ChangeServiceConfigA",
+               reinterpret_cast<void*>(&Detour_ChangeServiceConfigA),
+               reinterpret_cast<void**>(&p_ChangeServiceConfigA));
+    InstallOne("ChangeServiceConfig2W", L"advapi32.dll", "ChangeServiceConfig2W",
+               reinterpret_cast<void*>(&Detour_ChangeServiceConfig2W),
+               reinterpret_cast<void**>(&p_ChangeServiceConfig2W));
+    InstallOne("ChangeServiceConfig2A", L"advapi32.dll", "ChangeServiceConfig2A",
+               reinterpret_cast<void*>(&Detour_ChangeServiceConfig2A),
+               reinterpret_cast<void**>(&p_ChangeServiceConfig2A));
+    InstallOne("DeleteService", L"advapi32.dll", "DeleteService",
+               reinterpret_cast<void*>(&Detour_DeleteService),
+               reinterpret_cast<void**>(&p_DeleteService));
+    InstallOne("ControlService", L"advapi32.dll", "ControlService",
+               reinterpret_cast<void*>(&Detour_ControlService),
+               reinterpret_cast<void**>(&p_ControlService));
+    // Registry mutation coverage.
+    InstallOne("RegCreateKeyExW", L"advapi32.dll", "RegCreateKeyExW",
+               reinterpret_cast<void*>(&Detour_RegCreateKeyExW),
+               reinterpret_cast<void**>(&p_RegCreateKeyExW));
+    InstallOne("RegCreateKeyExA", L"advapi32.dll", "RegCreateKeyExA",
+               reinterpret_cast<void*>(&Detour_RegCreateKeyExA),
+               reinterpret_cast<void**>(&p_RegCreateKeyExA));
+    InstallOne("RegSetKeyValueW", L"advapi32.dll", "RegSetKeyValueW",
+               reinterpret_cast<void*>(&Detour_RegSetKeyValueW),
+               reinterpret_cast<void**>(&p_RegSetKeyValueW));
+    InstallOne("RegSetKeyValueA", L"advapi32.dll", "RegSetKeyValueA",
+               reinterpret_cast<void*>(&Detour_RegSetKeyValueA),
+               reinterpret_cast<void**>(&p_RegSetKeyValueA));
+    InstallOne("RegRenameKey", L"advapi32.dll", "RegRenameKey",
+               reinterpret_cast<void*>(&Detour_RegRenameKey),
+               reinterpret_cast<void**>(&p_RegRenameKey));
+    InstallOne("RegRestoreKeyW", L"advapi32.dll", "RegRestoreKeyW",
+               reinterpret_cast<void*>(&Detour_RegRestoreKeyW),
+               reinterpret_cast<void**>(&p_RegRestoreKeyW));
+    InstallOne("RegRestoreKeyA", L"advapi32.dll", "RegRestoreKeyA",
+               reinterpret_cast<void*>(&Detour_RegRestoreKeyA),
+               reinterpret_cast<void**>(&p_RegRestoreKeyA));
+    InstallOne("NtCreateKey", L"ntdll.dll", "NtCreateKey",
+               reinterpret_cast<void*>(&Detour_NtCreateKey),
+               reinterpret_cast<void**>(&p_NtCreateKey));
+    InstallOne("NtRenameKey", L"ntdll.dll", "NtRenameKey",
+               reinterpret_cast<void*>(&Detour_NtRenameKey),
+               reinterpret_cast<void**>(&p_NtRenameKey));
+    InstallOne("NtRestoreKey", L"ntdll.dll", "NtRestoreKey",
+               reinterpret_cast<void*>(&Detour_NtRestoreKey),
+               reinterpret_cast<void**>(&p_NtRestoreKey));
+    // File, raw disk and driver unload coverage.
+    InstallOne("DeleteFileW", L"kernel32.dll", "DeleteFileW",
+               reinterpret_cast<void*>(&Detour_DeleteFileW),
+               reinterpret_cast<void**>(&p_DeleteFileW));
+    InstallOne("DeleteFileA", L"kernel32.dll", "DeleteFileA",
+               reinterpret_cast<void*>(&Detour_DeleteFileA),
+               reinterpret_cast<void**>(&p_DeleteFileA));
+    InstallOne("MoveFileExW", L"kernel32.dll", "MoveFileExW",
+               reinterpret_cast<void*>(&Detour_MoveFileExW),
+               reinterpret_cast<void**>(&p_MoveFileExW));
+    InstallOne("MoveFileExA", L"kernel32.dll", "MoveFileExA",
+               reinterpret_cast<void*>(&Detour_MoveFileExA),
+               reinterpret_cast<void**>(&p_MoveFileExA));
+    InstallOne("SetFileInformationByHandle", L"kernel32.dll", "SetFileInformationByHandle",
+               reinterpret_cast<void*>(&Detour_SetFileInformationByHandle),
+               reinterpret_cast<void**>(&p_SetFileInformationByHandle));
+    InstallOne("NtSetInformationFile", L"ntdll.dll", "NtSetInformationFile",
+               reinterpret_cast<void*>(&Detour_NtSetInformationFile),
+               reinterpret_cast<void**>(&p_NtSetInformationFile));
+    InstallOne("NtOpenFile", L"ntdll.dll", "NtOpenFile",
+               reinterpret_cast<void*>(&Detour_NtOpenFile),
+               reinterpret_cast<void**>(&p_NtOpenFile));
+    InstallOne("DeviceIoControl", L"kernel32.dll", "DeviceIoControl",
+               reinterpret_cast<void*>(&Detour_DeviceIoControl),
+               reinterpret_cast<void**>(&p_DeviceIoControl));
+    InstallOne("NtDeviceIoControlFile", L"ntdll.dll", "NtDeviceIoControlFile",
+               reinterpret_cast<void*>(&Detour_NtDeviceIoControlFile),
+               reinterpret_cast<void**>(&p_NtDeviceIoControlFile));
+    InstallOne("NtUnloadDriver", L"ntdll.dll", "NtUnloadDriver",
+               reinterpret_cast<void*>(&Detour_NtUnloadDriver),
+               reinterpret_cast<void**>(&p_NtUnloadDriver));
+    // Network, module load and DPAPI credential access coverage.
+    InstallOptional("URLDownloadToFileW", L"urlmon.dll", "URLDownloadToFileW",
+                    reinterpret_cast<void*>(&Detour_URLDownloadToFileW),
+                    reinterpret_cast<void**>(&p_UrlDownloadToFileW));
+    InstallOptional("URLDownloadToFileA", L"urlmon.dll", "URLDownloadToFileA",
+                    reinterpret_cast<void*>(&Detour_URLDownloadToFileA),
+                    reinterpret_cast<void**>(&p_UrlDownloadToFileA));
+    InstallOptional("InternetOpenUrlW", L"wininet.dll", "InternetOpenUrlW",
+                    reinterpret_cast<void*>(&Detour_InternetOpenUrlW),
+                    reinterpret_cast<void**>(&p_InternetOpenUrlW));
+    InstallOptional("InternetOpenUrlA", L"wininet.dll", "InternetOpenUrlA",
+                    reinterpret_cast<void*>(&Detour_InternetOpenUrlA),
+                    reinterpret_cast<void**>(&p_InternetOpenUrlA));
+    InstallOptional("WinHttpConnect", L"winhttp.dll", "WinHttpConnect",
+                    reinterpret_cast<void*>(&Detour_WinHttpConnect),
+                    reinterpret_cast<void**>(&p_WinHttpConnect));
+    InstallOne("LdrLoadDll", L"ntdll.dll", "LdrLoadDll",
+               reinterpret_cast<void*>(&Detour_LdrLoadDll),
+               reinterpret_cast<void**>(&p_LdrLoadDll));
+    InstallOptional("CryptUnprotectData", L"crypt32.dll", "CryptUnprotectData",
+                    reinterpret_cast<void*>(&Detour_CryptUnprotectData),
+                    reinterpret_cast<void**>(&p_CryptUnprotectData));
     if (GetModuleHandleW(L"dbghelp.dll") != nullptr) {
         InstallOne("MiniDumpWriteDump", L"dbghelp.dll", "MiniDumpWriteDump",
                    reinterpret_cast<void*>(&Detour_MiniDumpWriteDump),
@@ -3200,6 +5228,55 @@ void ClearFunctionPointers() {
     p_NtTerminateProcess = nullptr;
     p_NtMapViewOfSection = nullptr;
     p_NtUnmapViewOfSection = nullptr;
+    p_CreateProcessAsUserW = nullptr;
+    p_CreateProcessAsUserA = nullptr;
+    p_CreateProcessWithLogonW = nullptr;
+    p_ShellExecuteExW = nullptr;
+    p_ShellExecuteExA = nullptr;
+    p_NtCreateUserProcess = nullptr;
+    p_RtlCreateUserThread = nullptr;
+    p_NtCreateSection = nullptr;
+    p_NtSetInformationThread = nullptr;
+    p_NtSetInformationProcess = nullptr;
+    p_OpenServiceW = nullptr;
+    p_OpenServiceA = nullptr;
+    p_CloseServiceHandle = nullptr;
+    p_StartServiceW = nullptr;
+    p_StartServiceA = nullptr;
+    p_ChangeServiceConfigW = nullptr;
+    p_ChangeServiceConfigA = nullptr;
+    p_ChangeServiceConfig2W = nullptr;
+    p_ChangeServiceConfig2A = nullptr;
+    p_DeleteService = nullptr;
+    p_ControlService = nullptr;
+    p_RegCreateKeyExW = nullptr;
+    p_RegCreateKeyExA = nullptr;
+    p_RegSetKeyValueW = nullptr;
+    p_RegSetKeyValueA = nullptr;
+    p_RegRenameKey = nullptr;
+    p_RegRestoreKeyW = nullptr;
+    p_RegRestoreKeyA = nullptr;
+    p_NtCreateKey = nullptr;
+    p_NtRenameKey = nullptr;
+    p_NtRestoreKey = nullptr;
+    p_DeleteFileW = nullptr;
+    p_DeleteFileA = nullptr;
+    p_MoveFileExW = nullptr;
+    p_MoveFileExA = nullptr;
+    p_SetFileInformationByHandle = nullptr;
+    p_NtSetInformationFile = nullptr;
+    p_NtOpenFile = nullptr;
+    p_DeviceIoControl = nullptr;
+    p_NtDeviceIoControlFile = nullptr;
+    p_NtUnloadDriver = nullptr;
+    p_UrlDownloadToFileW = nullptr;
+    p_UrlDownloadToFileA = nullptr;
+    p_InternetOpenUrlW = nullptr;
+    p_InternetOpenUrlA = nullptr;
+    p_WinHttpConnect = nullptr;
+    p_LdrLoadDll = nullptr;
+    p_CryptUnprotectData = nullptr;
+    ClearServiceHandles();
 }
 
 void UninstallAllHooks(bool suspend_threads) {

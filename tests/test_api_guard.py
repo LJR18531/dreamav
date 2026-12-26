@@ -1373,3 +1373,179 @@ def test_api_guard_kernel_registry_event_detectors_rust_python_parity():
             if callable(close):
                 close()
         assert res["findings"] == [], (backend, res)
+
+
+def test_api_guard_extended_operations_normalize_parity():
+    from dreamav import rust_core
+
+    raw = _api(
+        "CreateFileW", pid=1901, target=1901,
+        operation="device_open",
+        file_path=r"\\.\PhysicalDrive0",
+        desired_access=0xC0000000,
+        synchronous=False,
+    )
+    py_ctx = normalize_api_call(raw)
+    assert py_ctx["api"]["name"] == "CreateFileW"
+    assert py_ctx["api"]["operation"] == "device_open"
+    assert py_ctx["object"]["file_path"] == r"\\.\PhysicalDrive0"
+    assert py_ctx["object"]["desired_access"] == 0xC0000000
+    if rust_core.available():
+        rust_ctx = rust_core.call("apiguard.normalize", event=raw)
+        assert rust_ctx == py_ctx
+    # Explicit operation override is only accepted for multi-operation APIs.
+    with pytest.raises(ApiEventError):
+        normalize_api_call(_api("WriteProcessMemory", operation="device_open"))
+    # Newly added structured object fields survive normalization on both backends.
+    registry_raw = _api(
+        "RegRestoreKeyW", pid=1902, target=1902,
+        operation="registry_set",
+        registry_path=r"HKLM\SYSTEM\CurrentControlSet\Services\WdNisSvc",
+        registry_target="",
+        file_path=r"C:\Users\Public\evil.hiv",
+        service_action="config",
+        service_control=0,
+        ioctl_code=0x00070004,
+        information_class=17,
+        information_value=0x7FF600001234,
+        url="http://example.invalid/payload.exe",
+        network_host="example.invalid",
+        network_port=8443,
+        user_name="probe",
+        synchronous=False,
+    )
+    reg_ctx = normalize_api_call(registry_raw)
+    obj = reg_ctx["object"]
+    assert obj["file_path"] == r"C:\Users\Public\evil.hiv"
+    assert obj["ioctl_code"] == 0x00070004
+    assert obj["information_class"] == 17
+    assert obj["information_value"] == 0x7FF600001234
+    assert obj["network_port"] == 8443
+    assert obj["service_action"] == "config"
+    assert obj["user_name"] == "probe"
+    if rust_core.available():
+        assert rust_core.call("apiguard.normalize", event=registry_raw) == reg_ctx
+
+
+def test_api_guard_extended_api_detectors_rust_python_parity():
+    cases = [
+        ("file_delete_critical", {
+            "api": "DeleteFileW", "pid": 2101, "create_time": 10, "target_pid": 2101,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "file_delete",
+            "file_path": r"C:\Windows\System32\drivers\evil.sys", "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("file_move_system", {
+            "api": "MoveFileExW", "pid": 2102, "create_time": 10, "target_pid": 2102,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "file_move",
+            "file_path": r"C:\Windows\System32\kernel32.dll",
+            "file_target": r"C:\Users\Public\k.dll", "synchronous": True,
+        }, "file_tamper_abuse", "high"),
+        ("raw_disk_open", {
+            "api": "CreateFileW", "pid": 2103, "create_time": 10, "target_pid": 2103,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_open",
+            "file_path": r"\\.\PhysicalDrive0", "desired_access": 0xC0000000,
+            "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("disk_ioctl", {
+            "api": "DeviceIoControl", "pid": 2104, "create_time": 10, "target_pid": 2104,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_control",
+            "ioctl_code": 0x00070004, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("dll_sideload", {
+            "api": "LdrLoadDll", "pid": 2105, "create_time": 10, "target_pid": 2105,
+            "image": r"C:\Windows\System32\trusted.exe", "operation": "module_load",
+            "module": r"C:\Users\Public\version.dll", "synchronous": True,
+        }, "dll_side_load_abuse", "critical"),
+        ("thread_hide", {
+            "api": "NtSetInformationThread", "pid": 2106, "create_time": 10, "target_pid": 2106,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "defense_evasion",
+            "information_class": 17, "synchronous": False,
+        }, "evasion_abuse", "high"),
+        ("break_on_termination", {
+            "api": "NtSetInformationProcess", "pid": 2107, "create_time": 10, "target_pid": 2107,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "defense_evasion",
+            "information_class": 29, "synchronous": False,
+        }, "evasion_abuse", "high"),
+        ("download_lolbin", {
+            "api": "URLDownloadToFileW", "pid": 2108, "create_time": 10, "target_pid": 2108,
+            "image": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "operation": "network_download", "url": "http://example.invalid/x.exe",
+            "file_path": r"C:\Users\Public\x.exe", "synchronous": True,
+        }, "network_download_abuse", "critical"),
+        ("connect_odd_port", {
+            "api": "WinHttpConnect", "pid": 2109, "create_time": 10, "target_pid": 2109,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "network_connect",
+            "network_host": "example.invalid", "network_port": 4444, "synchronous": True,
+        }, "network_download_abuse", "high"),
+        ("security_service_stop", {
+            "api": "ControlService", "pid": 2110, "create_time": 10, "target_pid": 2110,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "service",
+            "service_name": "windefend", "service_action": "control",
+            "service_control": 1, "synchronous": True,
+        }, "defense_tamper", "critical"),
+        ("security_driver_unload", {
+            "api": "NtUnloadDriver", "pid": 2111, "create_time": 10, "target_pid": 2111,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "driver_unload",
+            "driver_service": "wdfilter", "synchronous": True,
+        }, "defense_tamper", "critical"),
+        ("security_hive_restore", {
+            "api": "RegRestoreKeyW", "pid": 2112, "create_time": 10, "target_pid": 2112,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "registry_set",
+            "registry_path": r"HKLM\SYSTEM\CurrentControlSet\Services\WdNisSvc",
+            "file_path": r"C:\Users\Public\evil.hiv", "synchronous": True,
+        }, "defense_tamper", "critical"),
+        ("dpapi_decrypt", {
+            "api": "CryptUnprotectData", "pid": 2113, "create_time": 10, "target_pid": 2113,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "dpapi_decrypt",
+            "synchronous": True,
+        }, "credential_access", "high"),
+    ]
+    benign = [
+        {"api": "DeleteFileW", "pid": 2201, "create_time": 10, "target_pid": 2201,
+         "image": r"C:\Program Files\App\cleanup.exe", "operation": "file_delete",
+         "file_path": r"C:\Windows\Temp\app.tmp", "synchronous": True},
+        {"api": "CreateFileW", "pid": 2202, "create_time": 10, "target_pid": 2202,
+         "image": r"C:\Windows\System32\svchost.exe", "operation": "device_open",
+         "file_path": r"\\.\PhysicalDrive0", "desired_access": 0, "synchronous": True},
+        {"api": "NtSetInformationThread", "pid": 2203, "create_time": 10, "target_pid": 2203,
+         "image": r"C:\Windows\System32\svchost.exe", "operation": "defense_evasion",
+         "information_class": 17, "synchronous": False},
+        {"api": "ControlService", "pid": 2204, "create_time": 10, "target_pid": 2204,
+         "image": r"C:\Windows\System32\services.exe", "operation": "service",
+         "service_name": "windefend", "service_action": "start", "synchronous": True},
+        {"api": "NtUnloadDriver", "pid": 2205, "create_time": 10, "target_pid": 2205,
+         "image": r"C:\Windows\System32\svchost.exe", "operation": "driver_unload",
+         "driver_service": "myvpn", "synchronous": True},
+        {"api": "URLDownloadToFileW", "pid": 2206, "create_time": 10, "target_pid": 2206,
+         "image": r"C:\Program Files\Browser\browser.exe", "operation": "network_download",
+         "url": "https://example.invalid/setup.exe",
+         "file_path": r"C:\Users\Public\setup.exe", "synchronous": True},
+        {"api": "CryptUnprotectData", "pid": 2207, "create_time": 10, "target_pid": 2207,
+         "image": r"C:\Windows\System32\svchost.exe", "operation": "dpapi_decrypt",
+         "synchronous": True},
+    ]
+    backends = ["python"]
+    if "rust" in _guard_backends():
+        backends.append("rust")
+    for name, event, detector, severity in cases:
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert [row["detector"] for row in res["findings"]] == [detector], (
+                name, backend, res)
+            assert res["findings"][0]["severity"] == severity, (name, backend, res)
+    for event in benign:
+        for backend in backends:
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(event, now=100.0)
+            finally:
+                close = getattr(guard, "close", None)
+                if callable(close):
+                    close()
+            assert res["findings"] == [], (backend, event["api"], res)

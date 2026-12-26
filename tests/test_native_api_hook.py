@@ -655,5 +655,120 @@ def test_native_hook_reports_caller_ppid(tmp_path, monkeypatch):
         assert all(int(event["ppid"]) == os.getpid() for event in matches)
         assert any("api_hook_probe" in str(event.get("image", "")).lower()
                    for event in matches)
+        from dreamav.api_guard import normalize_api_call
+        normalized = normalize_api_call(matches[0])
+        assert normalized["subject"]["ppid"] == os.getpid()
+        assert normalized["subject"]["pid"] == int(matches[0]["pid"])
+    finally:
+        _stop_loader(server, thread)
+
+
+def _create_api_block_rule(service, peer, params, rule_id):
+    rule = instantiate_template("api_call_guard", params, enforcement="block",
+                                rule_id=rule_id)
+    service.handle_request(peer, "rules.create", {"rule": rule})
+    service.handle_request(peer, "api_guard.set_policy",
+                           {"mode": "protect", "confirm": True})
+
+
+def _alerts_by_api(alerts):
+    by_api = {}
+    for alert in alerts:
+        event = alert["event"]
+        for label in event.get("labels", []):
+            if label.startswith("api:"):
+                by_api.setdefault(label[4:], event["object"])
+                break
+    return by_api
+
+
+def test_native_file_and_device_operation_hooks_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["file_delete", "file_move"],
+            "apis": ["DeleteFileW", "MoveFileExW", "SetFileInformationByHandle",
+                     "NtSetInformationFile"],
+            "remote_only": False,
+        }, "partner.alpha.native_file_ops_block")
+        service.handle_request(peer, "rules.create", {"rule": instantiate_template(
+            "api_call_guard", {
+                "operations": ["device_open", "device_control"],
+                "apis": ["CreateFileW", "DeviceIoControl", "NtDeviceIoControlFile"],
+                "remote_only": False,
+            }, enforcement="block", rule_id="partner.alpha.native_device_ops_block")})
+        cases = [
+            ("deletefile", "DeleteFileW", "file_delete"),
+            ("movefile", "MoveFileExW", "file_move"),
+            ("fileinfo", "SetFileInformationByHandle", "file_delete"),
+            ("ntfileinfo", "NtSetInformationFile", "file_delete"),
+            ("devopen", "CreateFileW", "device_open"),
+            ("deviceio", "DeviceIoControl", "device_control"),
+            ("ntdeviceio", "NtDeviceIoControlFile", "device_control"),
+        ]
+        for operation, api_name, normalized_op in cases:
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == normalized_op, (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+            assert recent["rule_ids"], (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        assert by_api["DeleteFileW"]["file_path"].endswith("_source.tmp")
+        assert by_api["MoveFileExW"]["file_target"].endswith("_target.tmp")
+        assert by_api["CreateFileW"]["file_path"] == r"\\.\PhysicalDrive0"
+        assert by_api["DeviceIoControl"]["ioctl_code"] == 0x00070004
+        assert by_api["NtDeviceIoControlFile"]["ioctl_code"] == 0x00070004
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_extended_management_hooks_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["driver_unload", "defense_evasion", "section",
+                           "module_load", "registry_set"],
+            "apis": ["NtUnloadDriver", "NtSetInformationThread", "NtCreateSection",
+                     "LdrLoadDll", "RegCreateKeyExW", "RegSetKeyValueW"],
+            "remote_only": False,
+        }, "partner.alpha.native_extended_ops_block")
+        cases = [
+            ("driverunload", "NtUnloadDriver", "driver_unload"),
+            ("threadhide", "NtSetInformationThread", "defense_evasion"),
+            ("section", "NtCreateSection", "section"),
+            ("ldrload", "LdrLoadDll", "module_load"),
+            ("regcreate", "RegCreateKeyExW", "registry_set"),
+            ("regsetkey", "RegSetKeyValueW", "registry_set"),
+        ]
+        for operation, api_name, normalized_op in cases:
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == normalized_op, (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        assert by_api["NtUnloadDriver"]["driver_service"].endswith("DreamAVApiHookProbeUnloadDriver")
+        assert by_api["NtSetInformationThread"]["information_class"] == 17
+        assert by_api["NtCreateSection"]["protection"] & 0xF0
+        assert by_api["LdrLoadDll"]["module"].lower().endswith("dreamavprobefake.dll")
+        assert "DreamAVApiHookProbeRegCreate" in by_api["RegCreateKeyExW"]["registry_path"]
+        assert by_api["RegSetKeyValueW"]["value_name"] == "ProbeValue"
     finally:
         _stop_loader(server, thread)

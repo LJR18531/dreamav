@@ -65,7 +65,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe|terminate|ntterminate|regdelete|regdeletekey|ntregdelete|ntregdeletekey|driverload]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe|terminate|ntterminate|regdelete|regdeletekey|ntregdelete|ntregdeletekey|driverload|deletefile|movefile|fileinfo|ntfileinfo|devopen|deviceio|ntdeviceio|driverunload|ldrload|threadhide|section|regcreate|regsetkey]\n");
         return 2;
     }
 
@@ -132,6 +132,10 @@ int wmain(int argc, wchar_t** argv) {
     const int start_code = start_fn(config_path.c_str());
     BOOL ok = FALSE;
     DWORD last_error = 0;
+    std::wstring cleanup_file1;
+    std::wstring cleanup_file2;
+    std::wstring cleanup_key1;
+    std::wstring cleanup_key2;
     if (start_code == 0) {
         if (operation == L"alloc") {
             SIZE_T size = 0x1000;
@@ -479,6 +483,219 @@ int wmain(int argc, wchar_t** argv) {
                     ? ERROR_ACCESS_DENIED
                     : (ok ? 0 : static_cast<DWORD>(status));
             }
+        } else if (operation == L"deletefile" || operation == L"movefile" ||
+                   operation == L"fileinfo" || operation == L"ntfileinfo") {
+            wchar_t op_temp_dir[MAX_PATH]{};
+            GetTempPathW(MAX_PATH, op_temp_dir);
+            const std::wstring prefix = std::wstring(op_temp_dir) + L"DreamAVApiHookProbe_"
+                + std::to_wstring(GetCurrentProcessId());
+            cleanup_file1 = prefix + L"_source.tmp";
+            cleanup_file2 = prefix + L"_target.tmp";
+            HANDLE setup = CreateFileW(cleanup_file1.c_str(), GENERIC_WRITE, 0, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+            if (setup == INVALID_HANDLE_VALUE) {
+                last_error = GetLastError();
+            } else {
+                CloseHandle(setup);
+                if (operation == L"deletefile") {
+                    ok = DeleteFileW(cleanup_file1.c_str());
+                    last_error = ok ? 0 : GetLastError();
+                } else if (operation == L"movefile") {
+                    ok = MoveFileExW(cleanup_file1.c_str(), cleanup_file2.c_str(),
+                                     MOVEFILE_REPLACE_EXISTING);
+                    last_error = ok ? 0 : GetLastError();
+                } else if (operation == L"fileinfo") {
+                    HANDLE file = CreateFileW(cleanup_file1.c_str(),
+                                              DELETE | FILE_READ_ATTRIBUTES,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE
+                                                  | FILE_SHARE_DELETE,
+                                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                              nullptr);
+                    if (file == INVALID_HANDLE_VALUE) {
+                        last_error = GetLastError();
+                    } else {
+                        FILE_DISPOSITION_INFO disposition{};
+                        disposition.DeleteFile = TRUE;
+                        ok = SetFileInformationByHandle(
+                            file, FileDispositionInfo, &disposition, sizeof(disposition));
+                        last_error = ok ? 0 : GetLastError();
+                        CloseHandle(file);
+                    }
+                } else {
+                    using NtSetInformationFileFn = NTSTATUS(NTAPI*)(
+                        HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+                    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+                    auto nt_set_info = ntdll != nullptr
+                        ? reinterpret_cast<NtSetInformationFileFn>(reinterpret_cast<void*>(
+                              GetProcAddress(ntdll, "NtSetInformationFile")))
+                        : nullptr;
+                    HANDLE file = CreateFileW(cleanup_file1.c_str(),
+                                              DELETE | FILE_READ_ATTRIBUTES,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE
+                                                  | FILE_SHARE_DELETE,
+                                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                              nullptr);
+                    if (nt_set_info == nullptr) {
+                        last_error = ERROR_PROC_NOT_FOUND;
+                    } else if (file == INVALID_HANDLE_VALUE) {
+                        last_error = GetLastError();
+                    } else {
+                        FILE_DISPOSITION_INFO disposition{};
+                        disposition.DeleteFile = TRUE;
+                        IO_STATUS_BLOCK io_status{};
+                        const NTSTATUS status = nt_set_info(
+                            file, &io_status, &disposition, sizeof(disposition), 13);
+                        ok = status >= 0;
+                        last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                            ? ERROR_ACCESS_DENIED
+                            : (ok ? 0 : static_cast<DWORD>(status));
+                        CloseHandle(file);
+                    }
+                }
+            }
+        } else if (operation == L"devopen") {
+            HANDLE device = CreateFileW(L"\\\\.\\PhysicalDrive0", 0,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                        OPEN_EXISTING, 0, nullptr);
+            ok = device != INVALID_HANDLE_VALUE;
+            last_error = ok ? 0 : GetLastError();
+            if (ok) {
+                CloseHandle(device);
+            }
+        } else if (operation == L"deviceio") {
+            DWORD returned = 0;
+            ok = DeviceIoControl(reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(0x1234)),
+                                 0x00070004, nullptr, 0, nullptr, 0, &returned, nullptr);
+            last_error = ok ? 0 : GetLastError();
+        } else if (operation == L"ntdeviceio") {
+            using NtDeviceIoControlFileFn = NTSTATUS(NTAPI*)(
+                HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, ULONG, PVOID, ULONG, PVOID,
+                ULONG);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_device_io = ntdll != nullptr
+                ? reinterpret_cast<NtDeviceIoControlFileFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtDeviceIoControlFile")))
+                : nullptr;
+            if (nt_device_io == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                IO_STATUS_BLOCK io_status{};
+                const NTSTATUS status = nt_device_io(
+                    reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(0x1234)), nullptr, nullptr,
+                    nullptr, &io_status, 0x00070004, nullptr, 0, nullptr, 0);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+            }
+        } else if (operation == L"driverunload") {
+            using NtUnloadDriverFn = NTSTATUS(NTAPI*)(PUNICODE_STRING);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_unload_driver = ntdll != nullptr
+                ? reinterpret_cast<NtUnloadDriverFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtUnloadDriver")))
+                : nullptr;
+            if (nt_unload_driver == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                const wchar_t raw_name[] =
+                    L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\"
+                    L"DreamAVApiHookProbeUnloadDriver";
+                UNICODE_STRING service_name{};
+                service_name.Buffer = const_cast<PWSTR>(raw_name);
+                service_name.Length =
+                    static_cast<USHORT>(wcslen(raw_name) * sizeof(wchar_t));
+                service_name.MaximumLength =
+                    static_cast<USHORT>(service_name.Length + sizeof(wchar_t));
+                const NTSTATUS status = nt_unload_driver(&service_name);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+            }
+        } else if (operation == L"ldrload") {
+            using LdrLoadDllFn = NTSTATUS(NTAPI*)(PWSTR, PULONG, PUNICODE_STRING, PVOID*);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto ldr_load_dll = ntdll != nullptr
+                ? reinterpret_cast<LdrLoadDllFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "LdrLoadDll")))
+                : nullptr;
+            if (ldr_load_dll == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                wchar_t op_temp_dir[MAX_PATH]{};
+                GetTempPathW(MAX_PATH, op_temp_dir);
+                std::wstring module_path = std::wstring(op_temp_dir) + L"DreamAVProbeFake.dll";
+                UNICODE_STRING module_name{};
+                module_name.Buffer = module_path.data();
+                module_name.Length =
+                    static_cast<USHORT>(module_path.size() * sizeof(wchar_t));
+                module_name.MaximumLength =
+                    static_cast<USHORT>(module_name.Length + sizeof(wchar_t));
+                PVOID base = nullptr;
+                const NTSTATUS status = ldr_load_dll(nullptr, nullptr, &module_name, &base);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+            }
+        } else if (operation == L"threadhide") {
+            using NtSetInformationThreadFn = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_set_thread = ntdll != nullptr
+                ? reinterpret_cast<NtSetInformationThreadFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtSetInformationThread")))
+                : nullptr;
+            if (nt_set_thread == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                const NTSTATUS status = nt_set_thread(GetCurrentThread(), 17, nullptr, 0);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+            }
+        } else if (operation == L"section") {
+            using NtCreateSectionFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                                       PLARGE_INTEGER, ULONG, ULONG, HANDLE);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_create_section = ntdll != nullptr
+                ? reinterpret_cast<NtCreateSectionFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "NtCreateSection")))
+                : nullptr;
+            if (nt_create_section == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else {
+                HANDLE section = nullptr;
+                const NTSTATUS status = nt_create_section(
+                    &section, SECTION_ALL_ACCESS, nullptr, nullptr, PAGE_EXECUTE_READWRITE,
+                    SEC_COMMIT, nullptr);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+                if (section != nullptr) {
+                    CloseHandle(section);
+                }
+            }
+        } else if (operation == L"regcreate") {
+            cleanup_key1 = L"Software\\DreamAVApiHookProbeRegCreate";
+            HKEY key = nullptr;
+            const LSTATUS result = RegCreateKeyExW(HKEY_CURRENT_USER, cleanup_key1.c_str(), 0,
+                                                   nullptr, 0, KEY_ALL_ACCESS, nullptr, &key,
+                                                   nullptr);
+            ok = result == ERROR_SUCCESS;
+            last_error = ok ? 0 : static_cast<DWORD>(result);
+            if (key != nullptr) {
+                RegCloseKey(key);
+            }
+        } else if (operation == L"regsetkey") {
+            cleanup_key1 = L"Software\\DreamAVApiHookProbeRegSetKey";
+            const wchar_t data[] = L"x";
+            const LSTATUS result = RegSetKeyValueW(HKEY_CURRENT_USER, cleanup_key1.c_str(),
+                                                   L"ProbeValue", REG_SZ, data, sizeof(data));
+            ok = result == ERROR_SUCCESS;
+            last_error = ok ? 0 : static_cast<DWORD>(result);
         } else {
             void* remote = VirtualAllocEx(child.hProcess, nullptr, 0x1000,
                                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -506,6 +723,18 @@ int wmain(int argc, wchar_t** argv) {
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeDeleteValue");
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeNtDelete");
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DreamAVApiHookProbeNtDeleteValue");
+    }
+    if (!cleanup_file1.empty()) {
+        DeleteFileW(cleanup_file1.c_str());
+    }
+    if (!cleanup_file2.empty()) {
+        DeleteFileW(cleanup_file2.c_str());
+    }
+    if (!cleanup_key1.empty()) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, cleanup_key1.c_str());
+    }
+    if (!cleanup_key2.empty()) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, cleanup_key2.c_str());
     }
     const bool blocked = start_code == 0 && !ok && last_error == ERROR_ACCESS_DENIED;
     std::printf("{\"start\":%d,\"stop\":%d,\"hooks\":%u,\"failed\":%u,\"connected\":%u,"

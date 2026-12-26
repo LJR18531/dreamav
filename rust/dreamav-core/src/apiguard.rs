@@ -115,6 +115,119 @@ const DRIVER_SUSPICIOUS_CALLER_PARTS: [&str; 5] = [
     "\\users\\public\\",
     "\\$recycle.bin\\",
 ];
+const SUSPICIOUS_HOOK_PATH_PARTS: [&str; 6] = [
+    "\\temp\\",
+    "\\appdata\\local\\temp\\",
+    "\\appdata\\roaming\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+];
+const SUSPICIOUS_CALLER_PARTS: [&str; 8] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const RAW_DEVICE_PREFIXES: [&str; 3] = ["\\\\.\\physicaldrive", "\\\\.\\harddisk", "\\\\.\\volume"];
+const CRITICAL_FILE_PARTS: [&str; 9] = [
+    "\\windows\\system32\\config\\",
+    "\\windows\\system32\\drivers\\",
+    "\\windows\\defender\\",
+    "\\programdata\\microsoft\\windows defender\\",
+    "\\program files\\windows defender\\",
+    "\\boot\\",
+    "\\efi\\microsoft\\boot\\",
+    "\\recovery\\",
+    "\\system volume information\\",
+];
+const SYSTEM_FILE_PARTS: [&str; 4] = [
+    "\\windows\\system32\\",
+    "\\windows\\syswow64\\",
+    "\\windows\\winsxs\\",
+    "\\windows\\",
+];
+const SECURITY_PRODUCT_PARTS: [&str; 4] = [
+    "\\windows defender\\",
+    "\\microsoft security client\\",
+    "\\securityhealth\\",
+    "\\antimalware\\",
+];
+const SIDELOAD_DLL_NAMES: [&str; 20] = [
+    "version.dll",
+    "winmm.dll",
+    "dbghelp.dll",
+    "cryptbase.dll",
+    "uxtheme.dll",
+    "profapi.dll",
+    "wldp.dll",
+    "comctl32.dll",
+    "msimg32.dll",
+    "textinputframework.dll",
+    "twain_32.dll",
+    "mfplat.dll",
+    "avifil32.dll",
+    "wininet.dll",
+    "iertutil.dll",
+    "urlmon.dll",
+    "dwrite.dll",
+    "edputil.dll",
+    "ksuser.dll",
+    "secur32.dll",
+];
+const EXECUTABLE_FILE_SUFFIXES: [&str; 18] = [
+    ".exe", ".dll", ".scr", ".com", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".hta", ".bat",
+    ".cmd", ".msi", ".lnk", ".wsf", ".wsh", ".cpl", ".ocx",
+];
+const DOWNLOAD_LOLBINS: [&str; 13] = [
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "curl.exe",
+    "wget.exe",
+    "installutil.exe",
+    "msiexec.exe",
+];
+const DESTRUCTIVE_DISK_IOCTLS: [u32; 7] = [
+    0x00070004, 0x00070048, 0x00070054, 0x0007C018, 0x0007C02C, 0x0007C058, 0x0007C080,
+];
+const SECURITY_SERVICES: [&str; 10] = [
+    "windefend",
+    "wdnissvc",
+    "wdfilter",
+    "wdnisdrv",
+    "securityhealthservice",
+    "sense",
+    "wscsvc",
+    "mpssvc",
+    "msmpeng",
+    "mssense",
+];
+const SECURITY_DRIVER_SERVICES: [&str; 13] = [
+    "wdnissvc",
+    "wdfilter",
+    "wdnisdrv",
+    "mpsdrv",
+    "mssecflt",
+    "wdf01000",
+    "tcpip",
+    "ndis",
+    "afd",
+    "netio",
+    "wfplwfs",
+    "fileinfo",
+    "fltmgr",
+];
 
 pub const API_OPERATIONS: &[&str] = &[
     "alloc",
@@ -144,6 +257,16 @@ pub const API_OPERATIONS: &[&str] = &[
     "process_terminate",
     "registry_delete",
     "driver_load",
+    "file_delete",
+    "file_move",
+    "device_open",
+    "device_control",
+    "network_download",
+    "network_connect",
+    "module_load",
+    "defense_evasion",
+    "driver_unload",
+    "dpapi_decrypt",
 ];
 
 pub const DETECTORS: &[&str] = &[
@@ -165,7 +288,23 @@ pub const DETECTORS: &[&str] = &[
     "process_termination_abuse",
     "driver_load_abuse",
     "behavior_context_chain",
+    "file_tamper_abuse",
+    "dll_side_load_abuse",
+    "evasion_abuse",
+    "network_download_abuse",
 ];
+
+fn allowed_multi_operation(api_name: &str, operation: &str) -> bool {
+    match api_name {
+        "CreateFileA" | "CreateFileW" | "NtCreateFile" | "NtOpenFile" => {
+            operation == "pipe_open" || operation == "device_open"
+        }
+        "SetFileInformationByHandle" | "NtSetInformationFile" => {
+            operation == "file_delete" || operation == "file_move"
+        }
+        _ => false,
+    }
+}
 
 // 子进程行为上下文传播：有界 TTL/条目数、按跳衰减、限制继承深度。
 const CONTEXT_TTL_S: f64 = 600.0;
@@ -262,7 +401,6 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "createprocessasuserw" => ("CreateProcessAsUserW", "process_create", "process"),
         "createprocessasusera" => ("CreateProcessAsUserA", "process_create", "process"),
         "createprocesswithlogonw" => ("CreateProcessWithLogonW", "process_create", "process"),
-        "createprocesswithlogona" => ("CreateProcessWithLogonA", "process_create", "process"),
         "winexec" => ("WinExec", "process_create", "process"),
         "shellexecutea" => ("ShellExecuteA", "process_create", "process"),
         "shellexecutew" => ("ShellExecuteW", "process_create", "process"),
@@ -300,8 +438,53 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "createfilea" => ("CreateFileA", "pipe_open", "pipe"),
         "createfilew" => ("CreateFileW", "pipe_open", "pipe"),
         "ntcreatefile" => ("NtCreateFile", "pipe_open", "pipe"),
+        "ntopenfile" => ("NtOpenFile", "pipe_open", "pipe"),
+        "zwopenfile" => ("NtOpenFile", "pipe_open", "pipe"),
         "createnamedpipea" => ("CreateNamedPipeA", "pipe_create", "pipe"),
         "createnamedpipew" => ("CreateNamedPipeW", "pipe_create", "pipe"),
+        "regcreatekeyexa" => ("RegCreateKeyExA", "registry_set", "registry"),
+        "regcreatekeyexw" => ("RegCreateKeyExW", "registry_set", "registry"),
+        "regsetkeyvaluea" => ("RegSetKeyValueA", "registry_set", "registry"),
+        "regsetkeyvaluew" => ("RegSetKeyValueW", "registry_set", "registry"),
+        "regrenamekey" => ("RegRenameKey", "registry_set", "registry"),
+        "regrestorekeya" => ("RegRestoreKeyA", "registry_set", "registry"),
+        "regrestorekeyw" => ("RegRestoreKeyW", "registry_set", "registry"),
+        "ntcreatekey" => ("NtCreateKey", "registry_set", "registry"),
+        "zwcreatekey" => ("NtCreateKey", "registry_set", "registry"),
+        "ntrenamekey" => ("NtRenameKey", "registry_set", "registry"),
+        "zwrenamekey" => ("NtRenameKey", "registry_set", "registry"),
+        "ntrestorekey" => ("NtRestoreKey", "registry_set", "registry"),
+        "zwrestorekey" => ("NtRestoreKey", "registry_set", "registry"),
+        "openservicea" => ("OpenServiceA", "service", "service"),
+        "openservicew" => ("OpenServiceW", "service", "service"),
+        "closeservicehandle" => ("CloseServiceHandle", "service", "service"),
+        "changeserviceconfig2a" => ("ChangeServiceConfig2A", "service", "service"),
+        "changeserviceconfig2w" => ("ChangeServiceConfig2W", "service", "service"),
+        "deleteservice" => ("DeleteService", "service", "service"),
+        "controlservice" => ("ControlService", "service", "service"),
+        "deletefilea" => ("DeleteFileA", "file_delete", "file"),
+        "deletefilew" => ("DeleteFileW", "file_delete", "file"),
+        "movefileexa" => ("MoveFileExA", "file_move", "file"),
+        "movefileexw" => ("MoveFileExW", "file_move", "file"),
+        "setfileinformationbyhandle" => ("SetFileInformationByHandle", "file_delete", "file"),
+        "ntsetinformationfile" => ("NtSetInformationFile", "file_delete", "file"),
+        "zwnsetinformationfile" => ("NtSetInformationFile", "file_delete", "file"),
+        "deviceiocontrol" => ("DeviceIoControl", "device_control", "device"),
+        "ntdeviceiocontrolfile" => ("NtDeviceIoControlFile", "device_control", "device"),
+        "zwdeviceiocontrolfile" => ("NtDeviceIoControlFile", "device_control", "device"),
+        "ntunloaddriver" => ("NtUnloadDriver", "driver_unload", "driver"),
+        "zwunloaddriver" => ("NtUnloadDriver", "driver_unload", "driver"),
+        "urldownloadtofilea" => ("URLDownloadToFileA", "network_download", "network"),
+        "urldownloadtofilew" => ("URLDownloadToFileW", "network_download", "network"),
+        "internetopenurla" => ("InternetOpenUrlA", "network_download", "network"),
+        "internetopenurlw" => ("InternetOpenUrlW", "network_download", "network"),
+        "winhttpconnect" => ("WinHttpConnect", "network_connect", "network"),
+        "ldrloaddll" => ("LdrLoadDll", "module_load", "module"),
+        "cryptunprotectdata" => ("CryptUnprotectData", "dpapi_decrypt", "credential"),
+        "ntsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
+        "zwnsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
+        "ntsetinformationprocess" => ("NtSetInformationProcess", "defense_evasion", "other"),
+        "zwnsetinformationprocess" => ("NtSetInformationProcess", "defense_evasion", "other"),
         _ => return None,
     };
     Some(row)
@@ -413,6 +596,42 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "NtDeleteValueKey",
         "NtDeleteKey",
         "NtLoadDriver",
+        "OpenServiceA",
+        "OpenServiceW",
+        "CloseServiceHandle",
+        "ChangeServiceConfig2A",
+        "ChangeServiceConfig2W",
+        "DeleteService",
+        "ControlService",
+        "RegCreateKeyExA",
+        "RegCreateKeyExW",
+        "RegSetKeyValueA",
+        "RegSetKeyValueW",
+        "RegRenameKey",
+        "RegRestoreKeyA",
+        "RegRestoreKeyW",
+        "NtCreateKey",
+        "NtRenameKey",
+        "NtRestoreKey",
+        "DeleteFileA",
+        "DeleteFileW",
+        "MoveFileExA",
+        "MoveFileExW",
+        "SetFileInformationByHandle",
+        "NtSetInformationFile",
+        "NtOpenFile",
+        "DeviceIoControl",
+        "NtDeviceIoControlFile",
+        "NtUnloadDriver",
+        "URLDownloadToFileA",
+        "URLDownloadToFileW",
+        "InternetOpenUrlA",
+        "InternetOpenUrlW",
+        "WinHttpConnect",
+        "LdrLoadDll",
+        "CryptUnprotectData",
+        "NtSetInformationThread",
+        "NtSetInformationProcess",
     ];
     names.sort_unstable();
     names.dedup();
@@ -439,6 +658,10 @@ pub enum Detector {
     ProcessTerminationAbuse,
     DriverLoadAbuse,
     BehaviorContextChain,
+    FileTamperAbuse,
+    DllSideLoadAbuse,
+    EvasionAbuse,
+    NetworkDownloadAbuse,
 }
 
 impl Detector {
@@ -462,6 +685,10 @@ impl Detector {
             Self::ProcessTerminationAbuse => "process_termination_abuse",
             Self::DriverLoadAbuse => "driver_load_abuse",
             Self::BehaviorContextChain => "behavior_context_chain",
+            Self::FileTamperAbuse => "file_tamper_abuse",
+            Self::DllSideLoadAbuse => "dll_side_load_abuse",
+            Self::EvasionAbuse => "evasion_abuse",
+            Self::NetworkDownloadAbuse => "network_download_abuse",
         }
     }
 
@@ -485,6 +712,10 @@ impl Detector {
             Self::ProcessTerminationAbuse => 15,
             Self::DriverLoadAbuse => 16,
             Self::BehaviorContextChain => 17,
+            Self::FileTamperAbuse => 18,
+            Self::DllSideLoadAbuse => 19,
+            Self::EvasionAbuse => 20,
+            Self::NetworkDownloadAbuse => 21,
         }
     }
 
@@ -508,6 +739,10 @@ impl Detector {
             "process_termination_abuse" => Some(Self::ProcessTerminationAbuse),
             "driver_load_abuse" => Some(Self::DriverLoadAbuse),
             "behavior_context_chain" => Some(Self::BehaviorContextChain),
+            "file_tamper_abuse" => Some(Self::FileTamperAbuse),
+            "dll_side_load_abuse" => Some(Self::DllSideLoadAbuse),
+            "evasion_abuse" => Some(Self::EvasionAbuse),
+            "network_download_abuse" => Some(Self::NetworkDownloadAbuse),
             _ => None,
         }
     }
@@ -529,6 +764,8 @@ fn category_for(family: &str) -> &'static str {
         "thread" => "thread",
         "process" | "hook" | "token" => "process",
         "dump" => "memory",
+        "network" => "network",
+        "credential" => "credential",
         _ => "system",
     }
 }
@@ -1097,6 +1334,18 @@ struct Normalized {
     pipe_name: String,
     driver_service: String,
     driver_path: String,
+    file_path: String,
+    file_target: String,
+    registry_target: String,
+    ioctl_code: u32,
+    information_class: u32,
+    information_value: u64,
+    url: String,
+    network_host: String,
+    network_port: u16,
+    service_action: String,
+    service_control: u32,
+    user_name: String,
 }
 
 impl Normalized {
@@ -1156,6 +1405,18 @@ impl Normalized {
                 "pipe_name": self.pipe_name,
                 "driver_service": self.driver_service,
                 "driver_path": self.driver_path,
+                "file_path": self.file_path,
+                "file_target": self.file_target,
+                "registry_target": self.registry_target,
+                "ioctl_code": self.ioctl_code,
+                "information_class": self.information_class,
+                "information_value": self.information_value,
+                "url": self.url,
+                "network_host": self.network_host,
+                "network_port": self.network_port,
+                "service_action": self.service_action,
+                "service_control": self.service_control,
+                "user_name": self.user_name,
             },
             "api": {
                 "name": self.api_name,
@@ -1434,15 +1695,23 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
                 return Err(format!("unsupported API operation {operation:?}"));
             }
         }
-        let explicit_op =
-            clean_text(first_truthy(&object_map, &["operation", "op"]), 32).to_lowercase();
+        let explicit_op = clean_text(
+            first_truthy(&object_map, &["operation", "op"])
+                .or_else(|| first_truthy(object, &["operation"])),
+            32,
+        )
+        .to_lowercase();
         if !explicit_op.is_empty()
             && API_OPERATIONS.contains(&explicit_op.as_str())
             && explicit_op != operation
         {
-            return Err(format!(
-                "operation {explicit_op:?} conflicts with API {api_name} ({operation})"
-            ));
+            if allowed_multi_operation(&api_name, &explicit_op) {
+                operation = explicit_op;
+            } else {
+                return Err(format!(
+                    "operation {explicit_op:?} conflicts with API {api_name} ({operation})"
+                ));
+            }
         }
         let caller_value = first_truthy(
             &object_map,
@@ -1614,7 +1883,7 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
     let pipe_name = first_truthy(&object_map, &["pipe_name", "named_pipe", "pipe"])
         .or_else(|| first_truthy(nested_object, &["pipe_name"]))
         .and_then(Value::as_str)
-        .map(|text| canonical_pipe_name(text))
+        .map(canonical_pipe_name)
         .unwrap_or_default();
     let driver_service = first_truthy(&object_map, &["driver_service"])
         .or_else(|| first_truthy(nested_object, &["driver_service"]))
@@ -1625,6 +1894,71 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         .or_else(|| first_truthy(nested_object, &["driver_path"]))
         .and_then(Value::as_str)
         .map(|text| clean_text_str(text, 1024))
+        .unwrap_or_default();
+    let file_path = first_truthy(&object_map, &["file_path"])
+        .or_else(|| first_truthy(nested_object, &["file_path"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 1024))
+        .unwrap_or_default();
+    let file_target = first_truthy(&object_map, &["file_target"])
+        .or_else(|| first_truthy(nested_object, &["file_target"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 1024))
+        .unwrap_or_default();
+    let registry_target = first_truthy(&object_map, &["registry_target"])
+        .or_else(|| first_truthy(nested_object, &["registry_target"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 512))
+        .unwrap_or_default();
+    let ioctl_code = uint_value(
+        first_truthy(&object_map, &["ioctl_code"])
+            .or_else(|| first_truthy(nested_object, &["ioctl_code"])),
+        32,
+        "ioctl_code",
+    )? as u32;
+    let information_class = uint_value(
+        first_truthy(&object_map, &["information_class"])
+            .or_else(|| first_truthy(nested_object, &["information_class"])),
+        32,
+        "information_class",
+    )? as u32;
+    let information_value = uint_value(
+        first_truthy(&object_map, &["information_value"])
+            .or_else(|| first_truthy(nested_object, &["information_value"])),
+        64,
+        "information_value",
+    )?;
+    let url = first_truthy(&object_map, &["url"])
+        .or_else(|| first_truthy(nested_object, &["url"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 2048))
+        .unwrap_or_default();
+    let network_host = first_truthy(&object_map, &["network_host"])
+        .or_else(|| first_truthy(nested_object, &["network_host"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 512))
+        .unwrap_or_default();
+    let network_port = uint_value(
+        first_truthy(&object_map, &["network_port"])
+            .or_else(|| first_truthy(nested_object, &["network_port"])),
+        16,
+        "network_port",
+    )? as u16;
+    let service_action = first_truthy(&object_map, &["service_action"])
+        .or_else(|| first_truthy(nested_object, &["service_action"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 32).to_lowercase())
+        .unwrap_or_default();
+    let service_control = uint_value(
+        first_truthy(&object_map, &["service_control"])
+            .or_else(|| first_truthy(nested_object, &["service_control"])),
+        32,
+        "service_control",
+    )? as u32;
+    let user_name = first_truthy(&object_map, &["user_name"])
+        .or_else(|| first_truthy(nested_object, &["user_name"]))
+        .and_then(Value::as_str)
+        .map(|text| clean_text_str(text, 256))
         .unwrap_or_default();
 
     let protection_base = protection & PROTECTION_BASE_MASK;
@@ -1672,6 +2006,18 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         pipe_name,
         driver_service,
         driver_path,
+        file_path,
+        file_target,
+        registry_target,
+        ioctl_code,
+        information_class,
+        information_value,
+        url,
+        network_host,
+        network_port,
+        service_action,
+        service_control,
+        user_name,
     })
 }
 
@@ -1730,6 +2076,10 @@ impl Default for Policy {
                 Detector::ProcessTerminationAbuse,
                 Detector::DriverLoadAbuse,
                 Detector::BehaviorContextChain,
+                Detector::FileTamperAbuse,
+                Detector::DllSideLoadAbuse,
+                Detector::EvasionAbuse,
+                Detector::NetworkDownloadAbuse,
             ],
             allow_kernel_callers: false,
         }
@@ -1953,7 +2303,7 @@ struct Stats {
     suppressed_allowlisted: u64,
     suppressed_cooldown: u64,
     findings: u64,
-    detector_counts: [u64; 18],
+    detector_counts: [u64; 22],
 }
 
 impl Stats {
@@ -1978,6 +2328,10 @@ impl Stats {
             Detector::ProcessTerminationAbuse,
             Detector::DriverLoadAbuse,
             Detector::BehaviorContextChain,
+            Detector::FileTamperAbuse,
+            Detector::DllSideLoadAbuse,
+            Detector::EvasionAbuse,
+            Detector::NetworkDownloadAbuse,
         ] {
             counts.insert(
                 detector.name().to_string(),
@@ -2445,19 +2799,387 @@ fn destructive_security_command(command_line: &str) -> bool {
     false
 }
 
+fn is_under_windows_dir(path: &str) -> bool {
+    let normalized_text = normalize_path_text(path);
+    let normalized = strip_drive_prefix(&normalized_text);
+    normalized.starts_with("\\windows\\")
+}
+
+fn strip_drive_prefix(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+        return &path[2..];
+    }
+    path
+}
+
+fn is_windows_owned_path(path: &str) -> bool {
+    let normalized_text = normalize_path_text(path);
+    let normalized = strip_drive_prefix(&normalized_text);
+    normalized.starts_with("\\windows\\")
+        || normalized.starts_with("\\program files\\")
+        || normalized.starts_with("\\program files (x86)\\")
+}
+
+fn is_suspicious_caller_path(caller: &str) -> bool {
+    caller.is_empty() || SUSPICIOUS_CALLER_PARTS.iter().any(|part| caller.contains(part))
+}
+
+fn is_raw_device_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    for prefix in RAW_DEVICE_PREFIXES {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if prefix.ends_with("volume") {
+                let first = rest.chars().next();
+                if first.is_some()
+                    && !matches!(first, Some('{') | Some('0'..='9'))
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    path.starts_with("\\device\\physicaldrive") || path.starts_with("\\device\\harddisk")
+}
+
+fn is_security_registry_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    if path.contains("\\windows defender") || path.contains("\\currentcontrolset\\control\\lsa") {
+        return true;
+    }
+    if path.contains("\\currentcontrolset\\services\\") {
+        for service in SECURITY_SERVICES
+            .iter()
+            .chain(SECURITY_DRIVER_SERVICES.iter())
+        {
+            if path.contains(&format!("\\services\\{service}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn leaf_name(path: &str) -> String {
+    path.rsplit('\\').next().unwrap_or(path).to_string()
+}
+
+fn file_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    let operation = context.operation.as_str();
+    let api_name = context.api_name.as_str();
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    if operation == "file_delete" || operation == "file_move" {
+        let source = normalize_path_text(&context.file_path);
+        let target = normalize_path_text(&context.file_target);
+        let mut paths: Vec<String> = Vec::new();
+        if !source.is_empty() {
+            paths.push(source.clone());
+        }
+        if !target.is_empty() {
+            paths.push(target.clone());
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        let critical_hit = paths.iter().any(|path| {
+            CRITICAL_FILE_PARTS.iter().any(|part| path.contains(part))
+                || SECURITY_PRODUCT_PARTS
+                    .iter()
+                    .any(|part| path.contains(part))
+        });
+        let system_hit = paths.iter().any(|path| {
+            SYSTEM_FILE_PARTS.iter().any(|part| path.contains(part))
+        });
+        if critical_hit && suspicious_caller {
+            return Some((
+                "critical",
+                "关键系统/安全文件被篡改",
+                format!(
+                    "进程 {} 通过 {api_name} 对关键系统或安全文件执行 {operation}：{}",
+                    if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                    paths[0]
+                ),
+            ));
+        }
+        if system_hit && suspicious_caller {
+            let action_text = if operation == "file_move" { "移动" } else { "删除" };
+            return Some((
+                "high",
+                "系统文件被删除或移动",
+                format!(
+                    "来自可疑/未知路径的进程 {} 通过 {api_name} {action_text}系统文件：{}",
+                    if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                    paths.join(" / ")
+                ),
+            ));
+        }
+        if operation == "file_move"
+            && suspicious_caller
+            && is_windows_owned_path(&source)
+            && !target.is_empty()
+            && SUSPICIOUS_CALLER_PARTS
+                .iter()
+                .any(|part| target.contains(part))
+        {
+            return Some((
+                "high",
+                "系统文件被移出受保护目录",
+                format!(
+                    "进程 {} 通过 {api_name} 将系统文件 {source} 移动到可疑路径 {target}。",
+                    if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                ),
+            ));
+        }
+        return None;
+    }
+    if operation == "device_open" {
+        let path = normalize_path_text(&context.file_path);
+        if !is_raw_device_path(&path) {
+            return None;
+        }
+        let under_windows = is_under_windows_dir(&caller);
+        if under_windows && !suspicious_caller {
+            return None;
+        }
+        let write_intent = (context.desired_access & 0xC0000002) != 0;
+        let severity = if suspicious_caller || write_intent {
+            "critical"
+        } else {
+            "high"
+        };
+        return Some((
+            severity,
+            "原始磁盘设备直接访问",
+            format!(
+                "进程 {} 通过 {api_name} 打开原始磁盘/卷设备 {path}（desired_access=0x{:X}），可能尝试绕过文件系统读写磁盘扇区。",
+                if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                context.desired_access
+            ),
+        ));
+    }
+    if operation == "device_control" {
+        if !DESTRUCTIVE_DISK_IOCTLS.contains(&context.ioctl_code) {
+            return None;
+        }
+        if is_under_windows_dir(&caller) && !suspicious_caller {
+            return None;
+        }
+        return Some((
+            "critical",
+            "破坏性磁盘控制码调用",
+            format!(
+                "进程 {} 通过 {api_name} 发送破坏性磁盘控制码 0x{:08X}，可能改写分区表、引导扇区或磁盘布局。",
+                if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                context.ioctl_code
+            ),
+        ));
+    }
+    None
+}
+
+fn dll_side_load_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "module_load" {
+        return None;
+    }
+    let mut module = normalize_path_text(&context.module);
+    if module.is_empty() {
+        return None;
+    }
+    for prefix in ["\\\\?\\", "\\??\\"] {
+        if let Some(stripped) = module.strip_prefix(prefix) {
+            module = stripped.to_string();
+            break;
+        }
+    }
+    if !SUSPICIOUS_HOOK_PATH_PARTS
+        .iter()
+        .any(|part| module.contains(part))
+    {
+        return None;
+    }
+    let leaf = leaf_name(&module);
+    let caller = normalize_path_text(&context.caller_image);
+    let trusted = !caller.is_empty() && is_windows_owned_path(&caller);
+    let severity;
+    let title;
+    if SIDELOAD_DLL_NAMES.iter().any(|name| *name == leaf.as_str()) {
+        severity = if trusted { "critical" } else { "high" };
+        title = "DLL 侧加载（已知可劫持模块名）";
+    } else if trusted {
+        severity = "critical";
+        title = "可信进程从可疑目录加载 DLL";
+    } else {
+        return None;
+    }
+    Some((
+        severity,
+        title,
+        format!(
+            "进程 {} 通过 {} 从可疑目录加载模块 {module}。",
+            if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+            context.api_name
+        ),
+    ))
+}
+
+fn evasion_abuse_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "defense_evasion" {
+        return None;
+    }
+    let api_name = context.api_name.as_str();
+    let info_class = context.information_class;
+    let info_value = context.information_value;
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() { "(未知映像)" } else { caller.as_str() };
+    if api_name == "NtSetInformationThread" && info_class == 17 {
+        if !suspicious_caller {
+            return None;
+        }
+        return Some((
+            "high",
+            "隐藏线程以规避调试/监控",
+            format!(
+                "来自可疑/未知路径的进程 {caller_display} 调用 NtSetInformationThread(ThreadHideFromDebugger) 隐藏线程，可能用于反调试或规避行为监控。"
+            ),
+        ));
+    }
+    if api_name == "NtSetInformationThread" && info_class == 29 {
+        if is_under_windows_dir(&caller) && !suspicious_caller {
+            return None;
+        }
+        return Some((
+            "high",
+            "线程防终止保护设置",
+            format!(
+                "进程 {caller_display} 设置线程 BreakOnTermination，可能导致调试器/安全工具终止线程时触发系统崩溃。"
+            ),
+        ));
+    }
+    if api_name == "NtSetInformationProcess" && info_class == 29 {
+        if is_under_windows_dir(&caller) && !suspicious_caller {
+            return None;
+        }
+        return Some((
+            "high",
+            "进程防终止保护设置",
+            format!(
+                "进程 {caller_display} 设置 ProcessBreakOnTermination，可能用于对抗安全软件终止处置。"
+            ),
+        ));
+    }
+    if api_name == "NtSetInformationProcess" && info_class == 40 {
+        if info_value == 0 {
+            if is_under_windows_dir(&caller) && !suspicious_caller {
+                return None;
+            }
+            return Some((
+                "high",
+                "清除进程插桩回调",
+                format!(
+                    "进程 {caller_display} 通过 NtSetInformationProcess 清除进程插桩回调，可能试图摆脱安全产品/遥测监控。"
+                ),
+            ));
+        }
+        if suspicious_caller {
+            return Some((
+                "high",
+                "设置异常进程插桩回调",
+                format!(
+                    "来自可疑/未知路径的进程 {caller_display} 设置进程插桩回调地址 0x{info_value:X}，可能用于拦截或篡改进程执行流。"
+                ),
+            ));
+        }
+    }
+    None
+}
+
+fn network_abuse_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    let operation = context.operation.as_str();
+    let caller = normalize_path_text(&context.caller_image);
+    let caller_name = leaf_name(&caller).to_lowercase();
+    let caller_display = if caller.is_empty() { "(未知映像)" } else { caller.as_str() };
+    if operation == "network_download" {
+        let url = context.url.trim().to_lowercase();
+        let file_path = normalize_path_text(&context.file_path);
+        if url.is_empty() {
+            return None;
+        }
+        let suspicious_caller = is_suspicious_caller_path(&caller)
+            || DOWNLOAD_LOLBINS.contains(&caller_name.as_str());
+        let target_suspicious = !file_path.is_empty()
+            && (SUSPICIOUS_HOOK_PATH_PARTS
+                .iter()
+                .any(|part| file_path.contains(part))
+                || EXECUTABLE_FILE_SUFFIXES
+                    .iter()
+                    .any(|suffix| file_path.to_lowercase().ends_with(suffix)));
+        if suspicious_caller {
+            let severity = if target_suspicious
+                || DOWNLOAD_LOLBINS.contains(&caller_name.as_str())
+            {
+                "critical"
+            } else {
+                "high"
+            };
+            let target_text = if file_path.is_empty() {
+                String::new()
+            } else {
+                format!(" 到 {file_path}")
+            };
+            return Some((
+                severity,
+                "可疑网络载荷下载",
+                format!(
+                    "进程 {caller_display} 通过 {} 下载 {url}{target_text}。",
+                    context.api_name
+                ),
+            ));
+        }
+        if target_suspicious && url.starts_with("http://") {
+            return Some((
+                "high",
+                "明文协议下载可执行载荷",
+                format!(
+                    "进程 {caller_display} 通过 {} 使用非加密 HTTP 下载可执行/脚本载荷到 {file_path}：{url}",
+                    context.api_name
+                ),
+            ));
+        }
+        return None;
+    }
+    if operation == "network_connect" {
+        if !is_suspicious_caller_path(&caller) {
+            return None;
+        }
+        let port = context.network_port;
+        if port == 0 || port == 80 || port == 443 {
+            return None;
+        }
+        let host = if context.network_host.is_empty() {
+            "(未知主机)"
+        } else {
+            context.network_host.as_str()
+        };
+        return Some((
+            "high",
+            "可疑进程外联非常规端口",
+            format!(
+                "来自可疑/未知路径的进程 {caller_display} 通过 {} 连接 {host}:{port}。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
 fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
-    const SECURITY_SERVICES: [&str; 10] = [
-        "windefend",
-        "wdnissvc",
-        "wdfilter",
-        "wdnisdrv",
-        "securityhealthservice",
-        "sense",
-        "wscsvc",
-        "mpssvc",
-        "msmpeng",
-        "mssense",
-    ];
     const DISABLE_VALUES: [&str; 7] = [
         "disableantispyware",
         "disableantivirus",
@@ -2477,6 +3199,30 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
         let data = context.value_data.trim().to_lowercase();
         if path.is_empty() {
             return None;
+        }
+        if is_security_registry_path(&path) {
+            let restored_file = normalize_path_text(&context.file_path);
+            if !restored_file.is_empty() {
+                return Some((
+                    "critical",
+                    "安全注册表配置被整体恢复",
+                    format!(
+                        "通过 {} 从文件 {restored_file} 恢复安全相关注册表项 {}。",
+                        context.api_name, context.registry_path
+                    ),
+                ));
+            }
+            let renamed_target = context.registry_target.trim();
+            if !renamed_target.is_empty() {
+                return Some((
+                    "critical",
+                    "安全注册表项被重命名",
+                    format!(
+                        "通过 {} 将安全注册表项 {} 重命名为 {renamed_target}。",
+                        context.api_name, context.registry_path
+                    ),
+                ));
+            }
         }
         if path.contains("\\windows defender")
             && (path.contains("\\exclusions\\") || DISABLE_VALUES.contains(&value.as_str()))
@@ -2596,11 +3342,82 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
             .trim()
             .trim_matches('"')
             .to_lowercase();
+        let action = if context.service_action.trim().is_empty() {
+            "create".to_string()
+        } else {
+            context.service_action.trim().to_lowercase()
+        };
+        let control = context.service_control;
         if SECURITY_SERVICES.contains(&name.as_str()) {
+            if matches!(action.as_str(), "create" | "config" | "delete") {
+                return Some((
+                    "critical",
+                    "安全服务被创建/重配/删除",
+                    format!("尝试通过服务 API 对安全服务执行 {action} 操作：{name}"),
+                ));
+            }
+            if action == "control" && matches!(control, 1 | 2 | 3) {
+                let forbidden = match control {
+                    1 => "STOP",
+                    2 => "PAUSE",
+                    3 => "CONTINUE",
+                    _ => "",
+                };
+                return Some((
+                    "critical",
+                    "安全服务被控制",
+                    format!("尝试通过 ControlService({forbidden}) 干扰安全服务：{name}"),
+                ));
+            }
+            return None;
+        }
+        if matches!(action.as_str(), "config" | "delete")
+            && !context.service_binary.trim().is_empty()
+            && payload_is_suspicious(&context.service_binary)
+        {
+            let display = if name.is_empty() { "(未知)" } else { name.as_str() };
             return Some((
                 "critical",
-                "安全服务被创建/重配",
-                format!("尝试通过服务 API 操作系统安全服务：{name}"),
+                "安全相关服务被指向可疑载荷",
+                format!(
+                    "服务 {display} 的配置被修改为可疑载荷：{}",
+                    context.service_binary
+                ),
+            ));
+        }
+        return None;
+    }
+    if context.operation == "driver_unload" {
+        let service = context.driver_service.trim().to_lowercase();
+        let caller = normalize_path_text(&context.caller_image);
+        let caller_display = if caller.is_empty() {
+            "(未知映像)"
+        } else {
+            caller.as_str()
+        };
+        if SECURITY_DRIVER_SERVICES.contains(&service.as_str()) {
+            return Some((
+                "critical",
+                "安全/核心驱动被卸载",
+                format!(
+                    "进程 {caller_display} 通过 {} 尝试卸载安全或核心驱动 {service}。",
+                    context.api_name
+                ),
+            ));
+        }
+        if is_suspicious_caller_path(&caller) {
+            let service_display = if service.is_empty() {
+                "(未知服务)"
+            } else {
+                service.as_str()
+            };
+            return Some((
+                "high",
+                "可疑进程卸载内核驱动",
+                format!(
+                    "来自可疑/未知路径的进程 {caller_display} 通过 {} 卸载内核驱动 {service_display}。",
+                    context.api_name
+                ),
             ));
         }
         return None;
@@ -3236,6 +4053,9 @@ impl Engine {
                     context.operation.as_str(),
                     "hook" | "process_create" | "registry_set" | "service" | "token_use"
                         | "pipe_open" | "pipe_create" | "registry_delete" | "driver_load"
+                        | "file_delete" | "file_move" | "device_open" | "device_control"
+                        | "network_download" | "network_connect" | "module_load"
+                        | "defense_evasion" | "driver_unload" | "dpapi_decrypt" | "section"
                 ))
         {
             return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
@@ -3634,6 +4454,25 @@ impl Engine {
                         "主体访问受保护凭据目标 {basename}，读取/写入/转储/打开令牌或请求了进程内存权限。"
                     ),
                 ));
+            } else if context.operation == "dpapi_decrypt" {
+                let caller = normalize_path_text(&context.caller_image);
+                if is_suspicious_caller_path(&caller) {
+                    let caller_display = if caller.is_empty() {
+                        "(未知映像)"
+                    } else {
+                        caller.as_str()
+                    };
+                    findings.push(make(
+                        Detector::CredentialAccess,
+                        "high",
+                        88.0,
+                        "可疑进程调用 DPAPI 解密",
+                        format!(
+                            "来自可疑/未知路径的进程 {caller_display} 通过 {} 调用 DPAPI 解密受保护数据，可能尝试窃取保存的凭据。",
+                            context.api_name
+                        ),
+                    ));
+                }
             }
         }
         if enabled(Detector::ExecMemory) {
@@ -3823,6 +4662,50 @@ impl Engine {
                     Detector::DriverLoadAbuse,
                     severity,
                     96.0,
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::FileTamperAbuse) {
+            if let Some((severity, title, reason)) = file_tamper_finding(context) {
+                findings.push(make(
+                    Detector::FileTamperAbuse,
+                    severity,
+                    if severity == "critical" { 97.0 } else { 88.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::DllSideLoadAbuse) {
+            if let Some((severity, title, reason)) = dll_side_load_finding(context) {
+                findings.push(make(
+                    Detector::DllSideLoadAbuse,
+                    severity,
+                    if severity == "critical" { 95.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::EvasionAbuse) {
+            if let Some((severity, title, reason)) = evasion_abuse_finding(context) {
+                findings.push(make(
+                    Detector::EvasionAbuse,
+                    severity,
+                    if severity == "high" { 92.0 } else { 78.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::NetworkDownloadAbuse) {
+            if let Some((severity, title, reason)) = network_abuse_finding(context) {
+                findings.push(make(
+                    Detector::NetworkDownloadAbuse,
+                    severity,
+                    if severity == "critical" { 95.0 } else { 86.0 },
                     title,
                     reason,
                 ));
@@ -4830,5 +5713,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(via_dispatch["schema"], "dreamav.event.v1");
+    }
+
+    #[test]
+    fn engine_behavior_context_chain_detector() {
+        let mut engine = Engine::new(None).unwrap();
+        let detectors = |result: &Value| -> Vec<String> {
+            result["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["detector"].as_str().map(str::to_string))
+                .collect()
+        };
+        engine.ingest_raw(&api("WriteProcessMemory", 1000, 2000, json!({})), 10.0);
+        engine.ingest_raw(&api("CreateRemoteThread", 1000, 2000, json!({})), 10.5);
+        let quiet = engine.ingest_raw(
+            &api("WriteProcessMemory", 3000, 2001, json!({"ppid": 1000})),
+            11.0,
+        );
+        assert!(quiet["findings"].as_array().unwrap().is_empty());
+        let child = engine.ingest_raw(
+            &api("CreateRemoteThread", 3000, 2001, json!({"ppid": 1000})),
+            11.5,
+        );
+        assert_eq!(
+            detectors(&child),
+            vec!["remote_injection".to_string(), "behavior_context_chain".to_string()]
+        );
+        let chain = &child["findings"][1];
+        assert_eq!(chain["severity"], "critical");
+        assert_eq!(chain["score"], 96.0);
+        assert_eq!(chain["title"], "子进程继承高风险行为上下文");
+        let reason = chain["reason"].as_str().unwrap();
+        assert!(reason.contains("PPID 1000"));
+        assert!(reason.contains("衰减后 62.4 分，继承深度 1"));
+        assert!(reason.contains("构成二次执行链"));
+        assert_eq!(
+            engine.status()["stats"]["detector_counts"]["behavior_context_chain"],
+            1
+        );
+        let no_ppid = engine.ingest_raw(
+            &api("CreateRemoteThread", 4000, 2002, json!({})),
+            12.0,
+        );
+        assert!(!detectors(&no_ppid).contains(&"behavior_context_chain".to_string()));
+        engine.reset();
+        assert!(engine.contexts.is_empty());
+        let after_reset = engine.ingest_raw(
+            &api("CreateRemoteThread", 3000, 2001, json!({"ppid": 1000})),
+            13.0,
+        );
+        assert!(!detectors(&after_reset).contains(&"behavior_context_chain".to_string()));
     }
 }

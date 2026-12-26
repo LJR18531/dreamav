@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 //! DreamAV Rust core: real post-quantum cryptography (ML-KEM-768, ML-DSA-65,
 //! hybrid X25519+ML-KEM envelopes, PQ certificates) and fast scan primitives.
 //!

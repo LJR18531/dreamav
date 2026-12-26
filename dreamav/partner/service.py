@@ -32,7 +32,7 @@ from .rules import RuleStore, RuleStoreError
 from .templates import TEMPLATE_SCHEMA, instantiate_template, list_templates
 from .wesp_runtime import wesp_os_warning, wesp_platform_summary
 
-LOADER_VERSION = "1.5.0"
+LOADER_VERSION = "1.6.0"
 ALERT_QUEUE_LIMIT = 512
 MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
@@ -1236,7 +1236,8 @@ class LoaderService:
                     "kernel_api_guard_events_in_rules": True,
                     "kernel_api_guard_background_poll": True,
                     "kernel_api_guard_callbacks": [
-                        "process_handle", "thread_handle", "registry", "process_create"],
+                        "process_handle", "thread_handle", "registry", "process_create",
+                        "image_load", "thread_create"],
                     "background_poll": bool(
                         self._background_thread is not None
                         and self._background_thread.is_alive()),

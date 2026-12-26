@@ -755,6 +755,10 @@ RULE_FIELD_PATHS = {
     "object.creation_flags", "object.parent_pid",
     "object.privilege_mask", "object.privilege_count", "object.disable_all",
     "object.token_information_class", "object.driver_path", "object.driver_service",
+    "object.file_path", "object.file_target", "object.registry_target", "object.ioctl_code",
+    "object.information_class", "object.information_value", "object.url",
+    "object.network_host", "object.network_port", "object.service_action",
+    "object.service_control", "object.user_name",
     "api.name", "api.operation", "api.family", "api.remote", "api.protection",
     "api.protection_executable", "api.protection_writable", "api.size", "api.address",
 }

@@ -53,6 +53,9 @@ API_OPERATIONS = (
     "dump", "token", "call", "local", "token_use", "process_create",
     "section", "registry_set", "service", "pipe_open", "pipe_create",
     "process_terminate", "registry_delete", "driver_load",
+    "file_delete", "file_move", "device_open", "device_control",
+    "network_download", "network_connect", "module_load", "defense_evasion",
+    "driver_unload", "dpapi_decrypt",
 )
 DETECTORS = (
     "remote_injection",
@@ -73,7 +76,20 @@ DETECTORS = (
     "process_termination_abuse",
     "driver_load_abuse",
     "behavior_context_chain",
+    "file_tamper_abuse",
+    "dll_side_load_abuse",
+    "evasion_abuse",
+    "network_download_abuse",
 )
+# 一个 API 可按事件显式选择多种操作族（例如 CreateFile 的管道/原始磁盘）。
+_MULTI_OPERATION_APIS: dict[str, frozenset[str]] = {
+    "CreateFileA": frozenset({"pipe_open", "device_open"}),
+    "CreateFileW": frozenset({"pipe_open", "device_open"}),
+    "NtCreateFile": frozenset({"pipe_open", "device_open"}),
+    "NtOpenFile": frozenset({"pipe_open", "device_open"}),
+    "SetFileInformationByHandle": frozenset({"file_delete", "file_move"}),
+    "NtSetInformationFile": frozenset({"file_delete", "file_move"}),
+}
 # 子进程行为上下文传播：有界 TTL/条目数、按跳衰减、限制继承深度。
 CONTEXT_TTL_S = 600.0
 CONTEXT_DECAY_FACTOR = 0.65
@@ -140,6 +156,44 @@ _PIPE_CALLER_SUSPICIOUS_PARTS = (
     "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\programdata\\",
     "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
 )
+_SUSPICIOUS_CALLER_PARTS = _PIPE_CALLER_SUSPICIOUS_PARTS
+_RAW_DEVICE_PREFIXES = ("\\\\.\\physicaldrive", "\\\\.\\harddisk", "\\\\.\\volume")
+_CRITICAL_FILE_PARTS = (
+    "\\windows\\system32\\config\\", "\\windows\\system32\\drivers\\",
+    "\\windows\\defender\\", "\\programdata\\microsoft\\windows defender\\",
+    "\\program files\\windows defender\\", "\\boot\\", "\\efi\\microsoft\\boot\\",
+    "\\recovery\\", "\\system volume information\\",
+)
+_SYSTEM_FILE_PARTS = (
+    "\\windows\\system32\\", "\\windows\\syswow64\\", "\\windows\\winsxs\\",
+    "\\windows\\",
+)
+_SECURITY_PRODUCT_PARTS = (
+    "\\windows defender\\", "\\microsoft security client\\",
+    "\\securityhealth\\", "\\antimalware\\",
+)
+_SIDELOAD_DLL_NAMES = frozenset({
+    "version.dll", "winmm.dll", "dbghelp.dll", "cryptbase.dll", "uxtheme.dll",
+    "profapi.dll", "wldp.dll", "comctl32.dll", "msimg32.dll", "textinputframework.dll",
+    "twain_32.dll", "mfplat.dll", "avifil32.dll", "wininet.dll", "iertutil.dll",
+    "urlmon.dll", "dwrite.dll", "edputil.dll", "ksuser.dll", "secur32.dll",
+})
+_EXECUTABLE_FILE_SUFFIXES = (
+    ".exe", ".dll", ".scr", ".com", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+    ".hta", ".bat", ".cmd", ".msi", ".lnk", ".wsf", ".wsh", ".cpl", ".ocx",
+)
+_DOWNLOAD_LOLBINS = frozenset({
+    "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+    "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+    "curl.exe", "wget.exe", "installutil.exe", "msiexec.exe",
+})
+_DESTRUCTIVE_DISK_IOCTLS = frozenset({
+    0x00070004, 0x00070048, 0x00070054, 0x0007C018, 0x0007C02C, 0x0007C058, 0x0007C080,
+})
+_SECURITY_DRIVER_SERVICES = frozenset({
+    "wdnissvc", "wdfilter", "wdnisdrv", "mpsdrv", "mssecflt", "wdf01000",
+    "tcpip", "ndis", "afd", "netio", "wfplwfs", "fileinfo", "fltmgr",
+})
 _UAC_COMMAND_SUFFIXES = (
     "\\ms-settings\\shell\\open\\command",
     "\\mscfile\\shell\\open\\command",
@@ -172,6 +226,11 @@ _FAMILY_CATEGORY = {
     "pipe": "system",
     "registry": "system",
     "driver": "system",
+    "file": "system",
+    "device": "system",
+    "network": "network",
+    "module": "system",
+    "credential": "credential",
 }
 
 # canonical name, operation, family
@@ -256,7 +315,6 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "createprocessasuserw": ("CreateProcessAsUserW", "process_create", "process"),
     "createprocessasusera": ("CreateProcessAsUserA", "process_create", "process"),
     "createprocesswithlogonw": ("CreateProcessWithLogonW", "process_create", "process"),
-    "createprocesswithlogona": ("CreateProcessWithLogonA", "process_create", "process"),
     "winexec": ("WinExec", "process_create", "process"),
     "shellexecutea": ("ShellExecuteA", "process_create", "process"),
     "shellexecutew": ("ShellExecuteW", "process_create", "process"),
@@ -294,8 +352,53 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "createfilea": ("CreateFileA", "pipe_open", "pipe"),
     "createfilew": ("CreateFileW", "pipe_open", "pipe"),
     "ntcreatefile": ("NtCreateFile", "pipe_open", "pipe"),
+    "ntopenfile": ("NtOpenFile", "pipe_open", "pipe"),
+    "zwopenfile": ("NtOpenFile", "pipe_open", "pipe"),
     "createnamedpipea": ("CreateNamedPipeA", "pipe_create", "pipe"),
     "createnamedpipew": ("CreateNamedPipeW", "pipe_create", "pipe"),
+    "regcreatekeyexa": ("RegCreateKeyExA", "registry_set", "registry"),
+    "regcreatekeyexw": ("RegCreateKeyExW", "registry_set", "registry"),
+    "regsetkeyvaluea": ("RegSetKeyValueA", "registry_set", "registry"),
+    "regsetkeyvaluew": ("RegSetKeyValueW", "registry_set", "registry"),
+    "regrenamekey": ("RegRenameKey", "registry_set", "registry"),
+    "regrestorekeya": ("RegRestoreKeyA", "registry_set", "registry"),
+    "regrestorekeyw": ("RegRestoreKeyW", "registry_set", "registry"),
+    "ntcreatekey": ("NtCreateKey", "registry_set", "registry"),
+    "zwcreatekey": ("NtCreateKey", "registry_set", "registry"),
+    "ntrenamekey": ("NtRenameKey", "registry_set", "registry"),
+    "zwrenamekey": ("NtRenameKey", "registry_set", "registry"),
+    "ntrestorekey": ("NtRestoreKey", "registry_set", "registry"),
+    "zwrestorekey": ("NtRestoreKey", "registry_set", "registry"),
+    "openservicea": ("OpenServiceA", "service", "service"),
+    "openservicew": ("OpenServiceW", "service", "service"),
+    "closeservicehandle": ("CloseServiceHandle", "service", "service"),
+    "changeserviceconfig2a": ("ChangeServiceConfig2A", "service", "service"),
+    "changeserviceconfig2w": ("ChangeServiceConfig2W", "service", "service"),
+    "deleteservice": ("DeleteService", "service", "service"),
+    "controlservice": ("ControlService", "service", "service"),
+    "deletefilea": ("DeleteFileA", "file_delete", "file"),
+    "deletefilew": ("DeleteFileW", "file_delete", "file"),
+    "movefileexa": ("MoveFileExA", "file_move", "file"),
+    "movefileexw": ("MoveFileExW", "file_move", "file"),
+    "setfileinformationbyhandle": ("SetFileInformationByHandle", "file_delete", "file"),
+    "ntsetinformationfile": ("NtSetInformationFile", "file_delete", "file"),
+    "zwnsetinformationfile": ("NtSetInformationFile", "file_delete", "file"),
+    "deviceiocontrol": ("DeviceIoControl", "device_control", "device"),
+    "ntdeviceiocontrolfile": ("NtDeviceIoControlFile", "device_control", "device"),
+    "zwdeviceiocontrolfile": ("NtDeviceIoControlFile", "device_control", "device"),
+    "ntunloaddriver": ("NtUnloadDriver", "driver_unload", "driver"),
+    "zwunloaddriver": ("NtUnloadDriver", "driver_unload", "driver"),
+    "urldownloadtofilea": ("URLDownloadToFileA", "network_download", "network"),
+    "urldownloadtofilew": ("URLDownloadToFileW", "network_download", "network"),
+    "internetopenurla": ("InternetOpenUrlA", "network_download", "network"),
+    "internetopenurlw": ("InternetOpenUrlW", "network_download", "network"),
+    "winhttpconnect": ("WinHttpConnect", "network_connect", "network"),
+    "ldrloaddll": ("LdrLoadDll", "module_load", "module"),
+    "cryptunprotectdata": ("CryptUnprotectData", "dpapi_decrypt", "credential"),
+    "ntsetinformationthread": ("NtSetInformationThread", "defense_evasion", "other"),
+    "zwnsetinformationthread": ("NtSetInformationThread", "defense_evasion", "other"),
+    "ntsetinformationprocess": ("NtSetInformationProcess", "defense_evasion", "other"),
+    "zwnsetinformationprocess": ("NtSetInformationProcess", "defense_evasion", "other"),
 }
 
 API_ALIASES: dict[str, tuple[str, str, str]] = _API_TABLE
@@ -617,6 +720,17 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
         data = str(obj.get("value_data") or "").strip().lower()
         if not path:
             return None
+        if _is_security_registry_path(path):
+            restored_file = _normalize_path_text(obj.get("file_path"))
+            if restored_file:
+                return ("critical", "安全注册表配置被整体恢复",
+                        f"通过 {api.get('name')} 从文件 {restored_file} 恢复安全相关注册表项 "
+                        f"{obj.get('registry_path')}。")
+            renamed_target = str(obj.get("registry_target") or "").strip()
+            if renamed_target:
+                return ("critical", "安全注册表项被重命名",
+                        f"通过 {api.get('name')} 将安全注册表项 {obj.get('registry_path')} "
+                        f"重命名为 {renamed_target}。")
         if "\\windows defender" in path:
             if "\\exclusions\\" in path or value in _DEFENDER_DISABLE_VALUES:
                 return ("critical", "Windows Defender 配置篡改",
@@ -662,9 +776,33 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
         return None
     if operation == "service":
         name = str(obj.get("service_name") or "").strip().strip("\"").lower()
+        action = str(obj.get("service_action") or "create").strip().lower() or "create"
+        control = int(obj.get("service_control") or 0)
         if name in _SECURITY_SERVICES:
-            return ("critical", "安全服务被创建/重配",
-                    f"尝试通过服务 API 操作系统安全服务：{name}")
+            if action in ("create", "config", "delete"):
+                return ("critical", "安全服务被创建/重配/删除",
+                        f"尝试通过服务 API 对安全服务执行 {action} 操作：{name}")
+            if action == "control" and control in (1, 2, 3):
+                forbidden = {1: "STOP", 2: "PAUSE", 3: "CONTINUE"}.get(control, str(control))
+                return ("critical", "安全服务被控制",
+                        f"尝试通过 ControlService({forbidden}) 干扰安全服务：{name}")
+            return None
+        if action in ("config", "delete") and str(obj.get("service_binary") or "").strip() \
+                and _payload_is_suspicious(obj.get("service_binary")):
+            return ("critical", "安全相关服务被指向可疑载荷",
+                    f"服务 {name or '(未知)'} 的配置被修改为可疑载荷：{obj.get('service_binary')}")
+        return None
+    if operation == "driver_unload":
+        service = str(obj.get("driver_service") or "").strip().lower()
+        caller = _normalize_path_text(context["subject"].get("image"))
+        if service in _SECURITY_DRIVER_SERVICES:
+            return ("critical", "安全/核心驱动被卸载",
+                    f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} 尝试卸载安全或核心驱动 "
+                    f"{service}。")
+        if _is_suspicious_caller_path(caller):
+            return ("high", "可疑进程卸载内核驱动",
+                    f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+                    f"卸载内核驱动 {service or '(未知服务)'}。")
         return None
     if operation == "process_create" and _destructive_security_command(
             str(obj.get("command_line") or "")):
@@ -913,6 +1051,252 @@ def _driver_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
     return None
 
 
+def _is_suspicious_caller_path(caller: str) -> bool:
+    return not caller or any(part in caller for part in _SUSPICIOUS_CALLER_PARTS)
+
+
+def _strip_drive_prefix(path: str) -> str:
+    if len(path) >= 3 and path[1] == ":" and path[2] == "\\":
+        return path[2:]
+    return path
+
+
+def _is_under_windows_dir(path: str) -> bool:
+    return _strip_drive_prefix(path).startswith("\\windows\\")
+
+
+def _is_windows_owned_path(path: str) -> bool:
+    normalized = _strip_drive_prefix(path)
+    return normalized.startswith("\\windows\\") or normalized.startswith("\\program files\\") \
+        or normalized.startswith("\\program files (x86)\\")
+
+
+def _is_raw_device_path(path: str) -> bool:
+    if not path:
+        return False
+    for prefix in _RAW_DEVICE_PREFIXES:
+        if path.startswith(prefix):
+            rest = path[len(prefix):]
+            if prefix.endswith("volume") and rest and rest[0] not in "{0123456789":
+                continue
+            return True
+    if path.startswith("\\device\\physicaldrive") or path.startswith("\\device\\harddisk"):
+        return True
+    return False
+
+
+def _is_security_registry_path(path: str) -> bool:
+    if not path:
+        return False
+    if "\\windows defender" in path or "\\currentcontrolset\\control\\lsa" in path:
+        return True
+    if "\\currentcontrolset\\services\\" in path:
+        for service in _SECURITY_SERVICES | _SECURITY_DRIVER_SERVICES:
+            if f"\\services\\{service}" in path:
+                return True
+    return False
+
+
+def _file_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    api_name = str(api.get("name") or "")
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    if operation in ("file_delete", "file_move"):
+        paths = [p for p in (
+            _normalize_path_text(obj.get("file_path")),
+            _normalize_path_text(obj.get("file_target")),
+        ) if p]
+        if not paths:
+            return None
+        critical_hit = any(
+            any(part in path for part in _CRITICAL_FILE_PARTS)
+            or any(part in path for part in _SECURITY_PRODUCT_PARTS)
+            for path in paths)
+        system_hit = any(
+            any(part in path for part in _SYSTEM_FILE_PARTS) for path in paths)
+        if critical_hit and suspicious_caller:
+            return (
+                "critical", "关键系统/安全文件被篡改",
+                f"进程 {caller or '(未知映像)'} 通过 {api_name} 对关键系统或安全文件执行 "
+                f"{operation}：{paths[0]}",
+            )
+        if system_hit and suspicious_caller:
+            action_text = "移动" if operation == "file_move" else "删除"
+            return (
+                "high", "系统文件被删除或移动",
+                f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api_name} "
+                f"{action_text}系统文件：{' / '.join(paths)}",
+            )
+        source = _normalize_path_text(obj.get("file_path"))
+        target = _normalize_path_text(obj.get("file_target"))
+        if operation == "file_move" and suspicious_caller \
+                and _is_windows_owned_path(source) and target \
+                and any(part in target for part in _SUSPICIOUS_CALLER_PARTS):
+            return (
+                "high", "系统文件被移出受保护目录",
+                f"进程 {caller or '(未知映像)'} 通过 {api_name} 将系统文件 {source} "
+                f"移动到可疑路径 {target}。",
+            )
+        return None
+    if operation == "device_open":
+        path = _normalize_path_text(obj.get("file_path"))
+        if not _is_raw_device_path(path):
+            return None
+        under_windows = _is_under_windows_dir(caller)
+        if under_windows and not suspicious_caller:
+            return None
+        desired_access = int(obj.get("desired_access") or 0)
+        write_intent = bool(desired_access & 0xC0000002)  # GENERIC_WRITE/ALL | FILE_WRITE_DATA
+        severity = "critical" if suspicious_caller or write_intent else "high"
+        return (
+            severity, "原始磁盘设备直接访问",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 打开原始磁盘/卷设备 {path}"
+            f"（desired_access=0x{desired_access:X}），可能尝试绕过文件系统读写磁盘扇区。",
+        )
+    if operation == "device_control":
+        ioctl_code = int(obj.get("ioctl_code") or 0)
+        if ioctl_code not in _DESTRUCTIVE_DISK_IOCTLS:
+            return None
+        if _is_under_windows_dir(caller) and not suspicious_caller:
+            return None
+        return (
+            "critical", "破坏性磁盘控制码调用",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 发送破坏性磁盘控制码 "
+            f"0x{ioctl_code:08X}，可能改写分区表、引导扇区或磁盘布局。",
+        )
+    return None
+
+
+def _dll_side_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "module_load":
+        return None
+    module = _normalize_path_text(obj.get("module"))
+    if not module:
+        return None
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if module.startswith(prefix):
+            module = module[len(prefix):]
+    if not any(part in module for part in _SUSPICIOUS_HOOK_PATH_PARTS):
+        return None
+    leaf = module.rsplit("\\", 1)[-1]
+    caller = _normalize_path_text(context["subject"].get("image"))
+    trusted = bool(caller) and _is_windows_owned_path(caller)
+    if leaf in _SIDELOAD_DLL_NAMES:
+        severity = "critical" if trusted else "high"
+        title = "DLL 侧加载（已知可劫持模块名）"
+    elif trusted:
+        severity = "critical"
+        title = "可信进程从可疑目录加载 DLL"
+    else:
+        return None
+    return (
+        severity, title,
+        f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} 从可疑目录加载模块 {module}。",
+    )
+
+
+def _evasion_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "defense_evasion":
+        return None
+    api_name = str(api.get("name") or "")
+    info_class = int(obj.get("information_class") or 0)
+    info_value = int(obj.get("information_value") or 0)
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    if api_name == "NtSetInformationThread" and info_class == 17:
+        if not suspicious_caller:
+            return None
+        return (
+            "high", "隐藏线程以规避调试/监控",
+            f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 调用 "
+            "NtSetInformationThread(ThreadHideFromDebugger) 隐藏线程，可能用于反调试或规避行为监控。",
+        )
+    if api_name == "NtSetInformationThread" and info_class == 29:
+        if _is_under_windows_dir(caller) and not suspicious_caller:
+            return None
+        return (
+            "high", "线程防终止保护设置",
+            f"进程 {caller or '(未知映像)'} 设置线程 BreakOnTermination，"
+            "可能导致调试器/安全工具终止线程时触发系统崩溃。",
+        )
+    if api_name == "NtSetInformationProcess" and info_class == 29:
+        if _is_under_windows_dir(caller) and not suspicious_caller:
+            return None
+        return (
+            "high", "进程防终止保护设置",
+            f"进程 {caller or '(未知映像)'} 设置 ProcessBreakOnTermination，"
+            "可能用于对抗安全软件终止处置。",
+        )
+    if api_name == "NtSetInformationProcess" and info_class == 40:
+        if info_value == 0:
+            if _is_under_windows_dir(caller) and not suspicious_caller:
+                return None
+            return (
+                "high", "清除进程插桩回调",
+                f"进程 {caller or '(未知映像)'} 通过 NtSetInformationProcess 清除进程插桩回调，"
+                "可能试图摆脱安全产品/遥测监控。",
+            )
+        if suspicious_caller:
+            return (
+                "high", "设置异常进程插桩回调",
+                f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 设置进程插桩回调地址 "
+                f"0x{info_value:X}，可能用于拦截或篡改进程执行流。",
+            )
+    return None
+
+
+def _network_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    caller = _normalize_path_text(context["subject"].get("image"))
+    caller_name = caller.rsplit("\\", 1)[-1] if caller else ""
+    if operation == "network_download":
+        url = str(obj.get("url") or "").strip().lower()
+        file_path = _normalize_path_text(obj.get("file_path"))
+        suspicious_caller = _is_suspicious_caller_path(caller) \
+            or caller_name in _DOWNLOAD_LOLBINS
+        target_suspicious = bool(file_path) and (
+            any(part in file_path for part in _SUSPICIOUS_HOOK_PATH_PARTS)
+            or file_path.endswith(_EXECUTABLE_FILE_SUFFIXES))
+        if not url:
+            return None
+        if suspicious_caller:
+            severity = "critical" if target_suspicious or caller_name in _DOWNLOAD_LOLBINS else "high"
+            return (
+                severity, "可疑网络载荷下载",
+                f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} 下载 {url}"
+                + (f" 到 {file_path}" if file_path else "") + "。",
+            )
+        if target_suspicious and url.startswith("http://"):
+            return (
+                "high", "明文协议下载可执行载荷",
+                f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} 使用非加密 HTTP 下载"
+                f"可执行/脚本载荷到 {file_path}：{url}",
+            )
+        return None
+    if operation == "network_connect":
+        if not _is_suspicious_caller_path(caller):
+            return None
+        port = int(obj.get("network_port") or 0)
+        if port in (0, 80, 443):
+            return None
+        host = str(obj.get("network_host") or "") or "(未知主机)"
+        return (
+            "high", "可疑进程外联非常规端口",
+            f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+            f"连接 {host}:{port}。",
+        )
+    return None
+
+
 def _first(mapping: dict[str, Any], *names: str) -> Any:
     """Case-insensitive first present/non-empty value lookup."""
     lowered = {str(key).lower(): value for key, value in mapping.items()}
@@ -1067,11 +1451,19 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
                 operation = "call"
             if operation not in API_OPERATIONS:
                 raise ApiEventError(f"unsupported API operation {operation!r}")
-        # 显式提供的 operation 在已知 API 上只允许与内置族一致，避免伪造成本地调用。
-        explicit_op = _clean_text(_first(raw, "operation", "op"), max_len=32).lower()
+        # 显式提供的 operation 在已知 API 上只允许与内置族一致；多操作族 API
+# （如 CreateFile 的 pipe_open/device_open）允许显式选择其合法集合内的操作，
+# 防止把其它 API 伪造成本地调用。
+        explicit_op = _clean_text(
+            _first(raw, "operation", "op") or _first(obj, "operation"),
+            max_len=32).lower()
         if explicit_op and explicit_op in API_OPERATIONS and explicit_op != operation:
-            raise ApiEventError(
-                f"operation {explicit_op!r} conflicts with API {api_name} ({operation})")
+            allowed_ops = _MULTI_OPERATION_APIS.get(api_name)
+            if allowed_ops is not None and explicit_op in allowed_ops:
+                operation = explicit_op
+            else:
+                raise ApiEventError(
+                    f"operation {explicit_op!r} conflicts with API {api_name} ({operation})")
         caller_pid = _to_uint(
             _first(raw, "calling_pid", "caller_pid", "pid", "process_id")
             or _first(subject, "pid"), name="pid", bits=32)
@@ -1153,6 +1545,20 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
     pipe_name = _canonical_pipe_name(_extra("pipe_name", "named_pipe", "pipe"))
     driver_service = _clean_text(_extra("driver_service"), max_len=256)
     driver_path = _clean_text(_extra("driver_path", "image_path"), max_len=1024)
+    file_path = _clean_text(_extra("file_path"), max_len=1024)
+    file_target = _clean_text(_extra("file_target"), max_len=1024)
+    registry_target = _clean_text(_extra("registry_target"), max_len=512)
+    ioctl_code = _to_uint(_extra("ioctl_code"), name="ioctl_code", bits=32)
+    information_class = _to_uint(_extra("information_class"),
+                                 name="information_class", bits=32)
+    information_value = _to_uint(_extra("information_value"),
+                                 name="information_value", bits=64)
+    url = _clean_text(_extra("url"), max_len=2048)
+    network_host = _clean_text(_extra("network_host"), max_len=512)
+    network_port = _to_uint(_extra("network_port"), name="network_port", bits=16)
+    service_action = _clean_text(_extra("service_action"), max_len=32).lower()
+    service_control = _to_uint(_extra("service_control"), name="service_control", bits=32)
+    user_name = _clean_text(_extra("user_name"), max_len=256)
 
     if caller_pid == 0 and not kernel_caller and operation != "local":
         raise ApiEventError("API event missing calling pid")
@@ -1217,6 +1623,18 @@ def normalize_api_call(raw: Any) -> dict[str, Any]:
             "pipe_name": pipe_name,
             "driver_service": driver_service,
             "driver_path": driver_path,
+            "file_path": file_path,
+            "file_target": file_target,
+            "registry_target": registry_target,
+            "ioctl_code": ioctl_code,
+            "information_class": information_class,
+            "information_value": information_value,
+            "url": url,
+            "network_host": network_host,
+            "network_port": network_port,
+            "service_action": service_action,
+            "service_control": service_control,
+            "user_name": user_name,
         },
         "api": {
             "name": api_name,
@@ -1647,6 +2065,12 @@ class _PythonApiBehaviorGuard:
             if credential_hit:
                 add("credential_access", "critical", 97.0, "凭据进程内存/令牌访问",
                     f"主体访问受保护凭据目标 {basename}，读取/写入/转储/打开令牌或请求了进程内存权限。")
+            elif context["api"]["operation"] == "dpapi_decrypt":
+                caller = _normalize_path_text(context["subject"].get("image"))
+                if _is_suspicious_caller_path(caller):
+                    add("credential_access", "high", 88.0, "可疑进程调用 DPAPI 解密",
+                        f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 "
+                        f"{context['api']['name']} 调用 DPAPI 解密受保护数据，可能尝试窃取保存的凭据。")
         if "exec_memory" in enabled:
             exec_memory = False
             for row in history:
@@ -1749,6 +2173,30 @@ class _PythonApiBehaviorGuard:
             if driver is not None:
                 severity, title, reason = driver
                 add("driver_load_abuse", severity, 96.0, title, reason)
+        if "file_tamper_abuse" in enabled:
+            tamper = _file_tamper_finding(context)
+            if tamper is not None:
+                severity, title, reason = tamper
+                add("file_tamper_abuse", severity,
+                    97.0 if severity == "critical" else 88.0, title, reason)
+        if "dll_side_load_abuse" in enabled:
+            sideload = _dll_side_load_finding(context)
+            if sideload is not None:
+                severity, title, reason = sideload
+                add("dll_side_load_abuse", severity,
+                    95.0 if severity == "critical" else 86.0, title, reason)
+        if "evasion_abuse" in enabled:
+            evasion = _evasion_abuse_finding(context)
+            if evasion is not None:
+                severity, title, reason = evasion
+                add("evasion_abuse", severity,
+                    92.0 if severity == "high" else 78.0, title, reason)
+        if "network_download_abuse" in enabled:
+            network = _network_abuse_finding(context)
+            if network is not None:
+                severity, title, reason = network
+                add("network_download_abuse", severity,
+                    95.0 if severity == "critical" else 86.0, title, reason)
         if "behavior_context_chain" in enabled and inherited is not None:
             own = [row for row in findings
                    if row["detector"] != "behavior_context_chain"
@@ -1787,7 +2235,12 @@ class _PythonApiBehaviorGuard:
                     not context["object"].get("remote")
                     and operation not in ("hook", "process_create", "registry_set",
                                           "service", "token_use", "pipe_open",
-                                          "pipe_create", "registry_delete", "driver_load")):
+                                          "pipe_create", "registry_delete", "driver_load",
+                                          "file_delete", "file_move", "device_open",
+                                          "device_control", "network_download",
+                                          "network_connect", "module_load",
+                                          "defense_evasion", "driver_unload",
+                                          "dpapi_decrypt", "section")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):
