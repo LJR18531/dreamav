@@ -21,6 +21,7 @@
 <link rel="stylesheet" href="url_allowlist.css" />
 <link rel="stylesheet" href="vault.css" />
 <link rel="stylesheet" href="mail_scan.css" />
+<link rel="stylesheet" href="privacy.css" />
 </head>
 <body>
 <!-- 线性图标：全部内联 SVG，无外部字体/图标/CDN -->
@@ -107,6 +108,9 @@
       </button>
       <button class="rail-btn" type="button" data-panel="mail" data-tip="邮件附件扫描" aria-label="邮件附件扫描">
         <svg class="icon"><use href="#i-report"/></svg>
+      </button>
+      <button class="rail-btn" type="button" data-panel="privacy" data-tip="隐私设备与权限" aria-label="隐私设备与权限">
+        <svg class="icon"><use href="#i-eye"/></svg>
       </button>
       <button class="rail-btn" type="button" data-panel="log" data-tip="日志" aria-label="日志">
         <svg class="icon"><use href="#i-log"/></svg>
@@ -642,6 +646,23 @@
               <summary>支持范围与邮件客户端</summary>
               <div id="mail-capabilities"><p class="panel-note">正在读取能力范围…</p></div>
             </details>
+          </div>
+        </section>
+
+        <!-- 隐私权限只读审计 -->
+        <section class="panel-view" data-view="privacy" hidden>
+          <p class="panel-desc">只读查看当前 Windows 用户对摄像头、麦克风、位置等设备的同意存储快照，以及近 30 天有使用时间戳的允许应用。不会修改系统权限、不会阻止设备、不会把应用路径或使用时间写入日志或上传。</p>
+          <div class="panel-card">
+            <div class="card-title">隐私权限快照
+              <button class="btn btn-ghost btn-sm" type="button" id="privacy-refresh">重新读取</button>
+            </div>
+            <p class="panel-note" id="privacy-status" role="status">正在读取 Windows ConsentStore…</p>
+            <div class="privacy-summary" id="privacy-summary"></div>
+            <div id="privacy-observations"></div>
+          </div>
+          <div id="privacy-caps" class="privacy-caps"></div>
+          <div class="panel-card">
+            <p class="panel-note"><b>如何真正修改权限：</b>请打开 Windows「设置 → 隐私和安全性 → 相机 / 麦克风 / 位置 / 其他权限」，在系统界面调整开关。DreamAV 本页仅做只读提示，不写入 ConsentStore，也不声称能阻止设备采集。时间戳只是 Windows 记录的使用线索，不代表正在采集；Stop 为 0 只表示“可能仍在使用或未观察到停止”。</p>
           </div>
         </section>
 
@@ -1653,5 +1674,6 @@
 <script src="vault.js"></script>
 <script src="vault_backups.js"></script>
 <script src="mail_scan.js"></script>
+<script src="privacy.js"></script>
 </body>
 </html>

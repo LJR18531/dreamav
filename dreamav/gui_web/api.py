@@ -1733,6 +1733,15 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     # ------------------------------------------------------------ 邮件附件扫描
+    def privacy_audit(self) -> dict[str, Any]:
+        try:
+            from ..privacy import audit_privacy
+
+            return audit_privacy()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "supported": False, "read_only": True,
+                    "error": f"{type(exc).__name__}: {exc}", "capabilities": []}
+
     def mail_capabilities(self) -> dict[str, Any]:
         try:
             from ..scan import mail

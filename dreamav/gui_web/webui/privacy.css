@@ -1,0 +1,24 @@
+.privacy-summary { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.privacy-observations { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface-2); }
+.privacy-obs-title { font-weight: 700; margin-bottom: 5px; }
+.privacy-obs-item { font-size: 12px; line-height: 1.7; color: var(--ink-3); }
+.privacy-caps { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
+.privacy-cap { padding: 0; }
+.privacy-cap-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; cursor: pointer; list-style: none; }
+.privacy-cap-summary::-webkit-details-marker { display: none; }
+.privacy-cap-summary::before { content: '▸'; color: var(--muted); }
+.privacy-cap[open] > .privacy-cap-summary::before { content: '▾'; }
+.privacy-pill { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-soft); color: var(--ink-3); font-size: 11px; font-weight: 500; }
+.privacy-pill.allow { color: #137333; border-color: #b7dfc0; background: #eef8f0; }
+.privacy-pill.sensitive { color: #8a4b08; border-color: #f0d4a8; background: #fff7ea; }
+.privacy-cap-body { padding: 0 14px 12px; border-top: 1px solid var(--line-soft); }
+.privacy-kv { display: flex; justify-content: space-between; gap: 16px; padding: 5px 0; font-size: 12px; color: var(--ink-3); }
+.privacy-kv b { color: var(--ink); font-weight: 600; }
+.privacy-counts { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; padding: 7px 10px; border-radius: 8px; background: var(--surface-2); font-size: 12px; color: var(--ink-3); }
+.privacy-allowed-title { margin: 12px 0 4px; font-size: 12px; font-weight: 700; }
+.privacy-app-list { max-height: 320px; overflow: auto; border-top: 1px solid var(--line-soft); }
+.privacy-app { display: flex; gap: 8px; align-items: flex-start; padding: 7px 0; border-bottom: 1px solid var(--line-soft); }
+.privacy-kind { flex: 0 0 auto; margin-top: 1px; padding: 1px 6px; border-radius: 5px; background: var(--surface-2); color: var(--ink-3); font-size: 10px; }
+.privacy-app-main { flex: 1 1 auto; min-width: 0; }
+.privacy-app-name { font-size: 12px; overflow-wrap: anywhere; }
+.privacy-app-meta { color: var(--muted); font-size: 11px; margin-top: 2px; overflow-wrap: anywhere; }
