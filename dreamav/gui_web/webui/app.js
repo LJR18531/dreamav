@@ -283,6 +283,8 @@
     'user_vault_backups_status', 'user_vault_backup_pick_folder',
     'user_vault_backup_add', 'user_vault_backup_update',
     'user_vault_backup_remove', 'user_vault_backup_run',
+    'user_vault_snapshot_pick_folder', 'user_vault_snapshot_export',
+    'user_vault_snapshot_verify',
     'mail_capabilities', 'mail_pick_file', 'mail_scan', 'privacy_audit']);
   const r0Session = readR0Session();
   const ACCESS_TOKEN_KEY = 'dreamav.access.token';

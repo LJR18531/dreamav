@@ -712,3 +712,9 @@ class UserVault:
                 except OSError as exc:
                     warnings.append(f"清理 {name} 失败：{type(exc).__name__}")
             return {"ok": True, "removed": item_id, "warnings": warnings}
+
+    def export_snapshot(self, destination_root: Path | str, *, read_only: bool = True) -> dict[str, Any]:
+        """导出已加密保险库快照；可在锁定状态执行，不需要口令。"""
+        from .vault_snapshot import export_snapshot
+
+        return export_snapshot(self, destination_root, read_only=read_only)

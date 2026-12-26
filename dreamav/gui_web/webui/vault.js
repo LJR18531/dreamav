@@ -82,10 +82,12 @@
 
   function renderStatus(data) {
     if (!data.initialized) {
+      if ($('#vault-snapshot-card')) $('#vault-snapshot-card').hidden = true;
       showOnly('#vault-uninitialized');
       status('保险库尚未初始化。请设置独立口令；口令遗失后无法恢复资料。', 'info');
       return;
     }
+    if ($('#vault-snapshot-card')) $('#vault-snapshot-card').hidden = false;
     if (!data.unlocked) {
       showOnly('#vault-locked');
       if ($('#vault-locked-summary')) {

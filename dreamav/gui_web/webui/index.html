@@ -535,6 +535,24 @@
               </details>
             </div>
           </div>
+          <div class="panel-card" id="vault-snapshot-card" hidden>
+            <div class="card-title">加密保险库快照（第二位置灾备副本）</div>
+            <p class="panel-note">把已加密的清单与密文复制到另一个文件夹；不需要解锁、不导出口令或明文。默认给快照文件设置只读属性，防止误改/误删，但这不是不可变存储；建议复制到移动盘或另一台机器后下线并保留多份。快照与主库共用同一口令。</p>
+            <label class="vault-label" for="vault-snapshot-dest">目标文件夹（建议移动盘或独立目录，不能是保险库自身或其上级）</label>
+            <div class="vault-inline">
+              <input class="path-input" id="vault-snapshot-dest" placeholder="选择已有文件夹保存加密快照" spellcheck="false" />
+              <button class="btn btn-ghost btn-sm" type="button" id="vault-snapshot-pick">选择文件夹…</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="vault-snapshot-export">导出加密快照</button>
+            </div>
+            <p class="panel-note" id="vault-snapshot-status" role="status">尚未导出快照。</p>
+            <label class="vault-label" for="vault-snapshot-verify-path">校验已有快照目录（复制回本机后核对接完整性与哈希）</label>
+            <div class="vault-inline">
+              <input class="path-input" id="vault-snapshot-verify-path" placeholder="例如 E:\备份\DreamAV-Vault-Snapshot-…" spellcheck="false" />
+              <button class="btn btn-ghost btn-sm" type="button" id="vault-snapshot-verify">校验快照</button>
+            </div>
+            <div id="vault-snapshot-result"></div>
+            <p class="panel-note">恢复方式：把快照中的 <code>manifest.json</code> 与 <code>items</code> 复制到一个全新空目录，再用原保险库口令解锁该目录。完整性校验用于发现缺失/损坏/误改，不具备数字签名；能改写整个快照目录的人也能改写校验清单，因此请配合离线/受控不可变存储。</p>
+          </div>
         </section>
 
         <!-- 隔离区 -->
@@ -1673,6 +1691,7 @@
 <script src="url_allowlist.js"></script>
 <script src="vault.js"></script>
 <script src="vault_backups.js"></script>
+<script src="vault_snapshot.js"></script>
 <script src="mail_scan.js"></script>
 <script src="privacy.js"></script>
 </body>

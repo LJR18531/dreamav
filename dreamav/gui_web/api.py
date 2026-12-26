@@ -3227,6 +3227,31 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
+    def user_vault_snapshot_pick_folder(self) -> dict[str, Any]:
+        try:
+            from .folder_picker import pick_folders
+
+            paths = pick_folders("选择保存加密保险库快照的第二位置文件夹", multiple=False)
+            return {"ok": True, "paths": [str(item) for item in paths]}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
+
+    def user_vault_snapshot_export(self, destination_root: str) -> dict[str, Any]:
+        try:
+            return self._user_vault_service().export_snapshot(str(destination_root or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_snapshot_verify(self, snapshot_dir: str) -> dict[str, Any]:
+        try:
+            from ..vault_snapshot import verify_snapshot
+
+            if not str(snapshot_dir or "").strip():
+                return {"ok": False, "error": "请填写要校验的快照目录", "errors": []}
+            return verify_snapshot(str(snapshot_dir))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "errors": [str(exc)]}
+
     def guard_protected_add(self, kind: str, path: str, action: str = "restore") -> dict[str, Any]:
         with self._guard_lock:
             return self._guard_for_rules().add_protected(kind, path, action)
