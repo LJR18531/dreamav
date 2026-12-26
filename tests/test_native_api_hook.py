@@ -90,16 +90,30 @@ def _stop_loader(server, thread):
 
 def test_native_api_hook_fail_open_without_loader():
     _require_binary()
-    payload = _run_probe(rf"\\.\pipe\DreamAV.NoSuchPipe.{uuid.uuid4().hex}")
+    pipe = rf"\\.\pipe\DreamAV.NoSuchPipe.{uuid.uuid4().hex}"
+    payload = _run_probe(pipe)
     assert payload["start"] == 0
     assert payload["stop"] == 0
-    assert payload["hooks"] == 23
+    assert payload["hooks"] >= 38
     assert payload["failed"] == 0
     assert payload["connected"] == 0
     assert payload["operation"] == "write"
     assert payload["ok"] == 1
     assert payload["blocked"] == 0
     assert payload["calls"] >= 2
+
+    # Direct ntdll NtWriteVirtualMemory call must also pass through the native
+    # hook trampoline when no loader is reachable (fail-open).
+    nt_payload = _run_probe(pipe, operation="ntwrite")
+    assert nt_payload["start"] == 0
+    assert nt_payload["stop"] == 0
+    assert nt_payload["hooks"] >= 38
+    assert nt_payload["failed"] == 0
+    assert nt_payload["connected"] == 0
+    assert nt_payload["operation"] == "ntwrite"
+    assert nt_payload["ok"] == 1
+    assert nt_payload["blocked"] == 0
+    assert nt_payload["calls"] >= 2
 
 
 def test_native_api_hook_synchronous_block_through_loader_rule(tmp_path):
@@ -119,7 +133,7 @@ def test_native_api_hook_synchronous_block_through_loader_rule(tmp_path):
 
         payload = _run_probe(pipe_name, operation="write")
         assert payload["start"] == 0
-        assert payload["hooks"] == 23
+        assert payload["hooks"] >= 38
         assert payload["failed"] == 0
         assert payload["connected"] == 1
         assert payload["calls"] >= 2
@@ -170,5 +184,77 @@ def test_native_api_hook_local_registry_event_can_be_blocked(tmp_path):
         assert recent["api"] == "RegSetValueExW"
         assert recent["operation"] == "registry_set"
         assert recent["block"] is True
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_ntdll_write_blocked_through_loader_rule(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["write"], "apis": ["NtWriteVirtualMemory"],
+             "targets": ["*cmd.exe"]},
+            enforcement="block", rule_id="partner.alpha.native_ntwrite_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="ntwrite")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["hooks"] >= 38
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "ntwrite"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+        assert payload["blocks"] == 1
+
+        status = service.handle_request(peer, "api_guard.status", {})
+        recent = status["recent"][-1]
+        assert recent["api"] == "NtWriteVirtualMemory"
+        assert recent["operation"] == "write"
+        assert recent["synchronous"] is True
+        assert recent["block"] is True
+        assert recent["rule_ids"] == ["partner.alpha.native_ntwrite_block"]
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_ntdll_registry_set_blocked_locally(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        assert peer is not None
+        rule = instantiate_template(
+            "api_call_guard",
+            {"operations": ["registry_set"], "apis": ["NtSetValueKey"],
+             "remote_only": False},
+            enforcement="block", rule_id="partner.alpha.native_ntreg_block")
+        service.handle_request(peer, "rules.create", {"rule": rule})
+        service.handle_request(peer, "api_guard.set_policy",
+                                {"mode": "protect", "confirm": True})
+
+        payload = _run_probe(pipe_name, operation="ntregset")
+        assert payload["start"] == 0
+        assert payload["stop"] == 0
+        assert payload["hooks"] >= 38
+        assert payload["failed"] == 0
+        assert payload["connected"] == 1
+        assert payload["operation"] == "ntregset"
+        assert payload["ok"] == 0
+        assert payload["last_error"] == 5
+        assert payload["blocked"] == 1
+        recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+        assert recent["api"] == "NtSetValueKey"
+        assert recent["operation"] == "registry_set"
+        assert recent["block"] is True
+        assert recent["rule_ids"] == ["partner.alpha.native_ntreg_block"]
     finally:
         _stop_loader(server, thread)

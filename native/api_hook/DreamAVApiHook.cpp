@@ -25,8 +25,9 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.0.0";
-constexpr int kMaxHooks = 32;
+constexpr const char* kVersion = "1.1.0";
+constexpr int kMaxHooks = 64;
+constexpr NTSTATUS kStatusAccessDenied = static_cast<NTSTATUS>(0xC0000022u);
 
 LoaderClient g_client;
 std::mutex g_lifecycle_mutex;
@@ -45,6 +46,8 @@ HookEntry g_entries[kMaxHooks];
 int g_entry_count = 0;
 uint32_t g_hooks_installed = 0;
 uint32_t g_hooks_failed = 0;
+bool g_preparing_hooks = false;
+void** g_pending_slots[kMaxHooks]{};
 
 uint32_t g_self_pid = 0;
 uint64_t g_self_create_time = 0;
@@ -650,6 +653,33 @@ using FnCreateProcessWithTokenW = BOOL(WINAPI*)(HANDLE, DWORD, LPCWSTR, LPWSTR, 
                                                LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
 using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
 
+struct NativeClientId {
+    HANDLE UniqueProcess;
+    HANDLE UniqueThread;
+};
+
+// Native ntdll layer hooks: block direct syscall-stub calls before they reach
+// the kernel even when a caller bypasses kernel32/advapi32.
+using FnNtAllocateVirtualMemory = NTSTATUS(NTAPI*)(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG,
+                                                   ULONG);
+using FnNtProtectVirtualMemory = NTSTATUS(NTAPI*)(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG);
+using FnNtWriteVirtualMemory = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+using FnNtReadVirtualMemory = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+using FnNtOpenProcess = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                         NativeClientId*);
+using FnNtCreateThreadEx = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, HANDLE,
+                                           PVOID, PVOID, ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+using FnNtQueueApcThread = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, PVOID, PVOID);
+using FnNtSetContextThread = NTSTATUS(NTAPI*)(HANDLE, const CONTEXT*);
+using FnNtThreadControl = NTSTATUS(NTAPI*)(HANDLE, PULONG);
+using FnNtOpenProcessToken = NTSTATUS(NTAPI*)(HANDLE, DWORD, PHANDLE);
+using FnNtOpenProcessTokenEx = NTSTATUS(NTAPI*)(HANDLE, DWORD, ULONG, PHANDLE);
+using FnNtOpenThreadToken = NTSTATUS(NTAPI*)(HANDLE, DWORD, BOOLEAN, PHANDLE);
+using FnNtSetValueKey = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
+using FnNtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T,
+                                              PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
+using FnNtUnmapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, PVOID);
+
 FnVirtualAllocEx p_VirtualAllocEx = nullptr;
 FnVirtualProtectEx p_VirtualProtectEx = nullptr;
 FnWriteProcessMemory p_WriteProcessMemory = nullptr;
@@ -673,6 +703,22 @@ FnCreateServiceW p_CreateServiceW = nullptr;
 FnCreateServiceA p_CreateServiceA = nullptr;
 FnCreateProcessWithTokenW p_CreateProcessWithTokenW = nullptr;
 FnMiniDumpWriteDump p_MiniDumpWriteDump = nullptr;
+FnNtAllocateVirtualMemory p_NtAllocateVirtualMemory = nullptr;
+FnNtProtectVirtualMemory p_NtProtectVirtualMemory = nullptr;
+FnNtWriteVirtualMemory p_NtWriteVirtualMemory = nullptr;
+FnNtReadVirtualMemory p_NtReadVirtualMemory = nullptr;
+FnNtOpenProcess p_NtOpenProcess = nullptr;
+FnNtCreateThreadEx p_NtCreateThreadEx = nullptr;
+FnNtQueueApcThread p_NtQueueApcThread = nullptr;
+FnNtSetContextThread p_NtSetContextThread = nullptr;
+FnNtThreadControl p_NtSuspendThread = nullptr;
+FnNtThreadControl p_NtResumeThread = nullptr;
+FnNtOpenProcessToken p_NtOpenProcessToken = nullptr;
+FnNtOpenProcessTokenEx p_NtOpenProcessTokenEx = nullptr;
+FnNtOpenThreadToken p_NtOpenThreadToken = nullptr;
+FnNtSetValueKey p_NtSetValueKey = nullptr;
+FnNtMapViewOfSection p_NtMapViewOfSection = nullptr;
+FnNtUnmapViewOfSection p_NtUnmapViewOfSection = nullptr;
 
 // ------------------------------------------------------------------ memory / thread detours
 LPVOID WINAPI Detour_VirtualAllocEx(HANDLE hProcess, LPVOID lpAddress, SIZE_T dwSize,
@@ -1278,6 +1324,497 @@ BOOL WINAPI Detour_MiniDumpWriteDump(HANDLE hProcess, DWORD ProcessId, HANDLE hF
                                UserStreamParam, CallbackParam);
 }
 
+// ------------------------------------------------------------------ native ntdll detours
+bool ReadNativeClientPid(const NativeClientId* client_id, uint32_t* pid) {
+    if (client_id == nullptr || pid == nullptr) {
+        return false;
+    }
+    __try {
+        *pid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(client_id->UniqueProcess));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ReadNativeUnicodeString(PUNICODE_STRING value, std::wstring* out) {
+    if (value == nullptr || out == nullptr) {
+        return;
+    }
+    wchar_t buffer[257]{};
+    size_t chars = 0;
+    __try {
+        if (value->Buffer != nullptr && value->Length > 0) {
+            chars = std::min<size_t>(value->Length / sizeof(wchar_t), 256);
+            std::memcpy(buffer, value->Buffer, chars * sizeof(wchar_t));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (chars > 0) {
+        out->assign(buffer, chars);
+    }
+}
+
+NTSTATUS NTAPI Detour_NtAllocateVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress,
+                                              ULONG_PTR ZeroBits, PSIZE_T RegionSize,
+                                              ULONG AllocationType, ULONG Protect) {
+    if (t_in_hook > 0 || p_NtAllocateVirtualMemory == nullptr) {
+        return p_NtAllocateVirtualMemory != nullptr
+            ? p_NtAllocateVirtualMemory(ProcessHandle, BaseAddress, ZeroBits, RegionSize,
+                                        AllocationType, Protect)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtAllocateVirtualMemory(ProcessHandle, BaseAddress, ZeroBits, RegionSize,
+                                         AllocationType, Protect);
+    }
+    std::string event = BuildEvent("NtAllocateVirtualMemory", &target, true);
+    AppendU64Field(event, "protection", Protect);
+    if (RegionSize != nullptr) {
+        AppendU64Field(event, "size", static_cast<uint64_t>(*RegionSize));
+    }
+    if (BaseAddress != nullptr && *BaseAddress != nullptr) {
+        AppendHexField(event, "address", reinterpret_cast<uintptr_t>(*BaseAddress));
+    }
+    event += "}";
+    if (EvaluateEvent(event, "alloc", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtAllocateVirtualMemory(ProcessHandle, BaseAddress, ZeroBits, RegionSize,
+                                     AllocationType, Protect);
+}
+
+NTSTATUS NTAPI Detour_NtProtectVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress,
+                                             PSIZE_T RegionSize, ULONG NewProtect,
+                                             PULONG OldProtect) {
+    if (t_in_hook > 0 || p_NtProtectVirtualMemory == nullptr) {
+        return p_NtProtectVirtualMemory != nullptr
+            ? p_NtProtectVirtualMemory(ProcessHandle, BaseAddress, RegionSize, NewProtect,
+                                       OldProtect)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtProtectVirtualMemory(ProcessHandle, BaseAddress, RegionSize, NewProtect,
+                                        OldProtect);
+    }
+    std::string event = BuildEvent("NtProtectVirtualMemory", &target, true);
+    AppendU64Field(event, "protection", NewProtect);
+    if (RegionSize != nullptr) {
+        AppendU64Field(event, "size", static_cast<uint64_t>(*RegionSize));
+    }
+    if (BaseAddress != nullptr && *BaseAddress != nullptr) {
+        AppendHexField(event, "address", reinterpret_cast<uintptr_t>(*BaseAddress));
+    }
+    event += "}";
+    if (EvaluateEvent(event, "protect", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtProtectVirtualMemory(ProcessHandle, BaseAddress, RegionSize, NewProtect,
+                                    OldProtect);
+}
+
+NTSTATUS NTAPI Detour_NtWriteVirtualMemory(HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer,
+                                           SIZE_T NumberOfBytesToWrite,
+                                           PSIZE_T NumberOfBytesWritten) {
+    if (t_in_hook > 0 || p_NtWriteVirtualMemory == nullptr) {
+        return p_NtWriteVirtualMemory != nullptr
+            ? p_NtWriteVirtualMemory(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToWrite,
+                                     NumberOfBytesWritten)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtWriteVirtualMemory(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToWrite,
+                                      NumberOfBytesWritten);
+    }
+    std::string event = BuildEvent("NtWriteVirtualMemory", &target, true);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(BaseAddress));
+    AppendU64Field(event, "size", static_cast<uint64_t>(NumberOfBytesToWrite));
+    event += "}";
+    if (EvaluateEvent(event, "write", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtWriteVirtualMemory(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToWrite,
+                                  NumberOfBytesWritten);
+}
+
+NTSTATUS NTAPI Detour_NtReadVirtualMemory(HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer,
+                                          SIZE_T NumberOfBytesToRead,
+                                          PSIZE_T NumberOfBytesRead) {
+    if (t_in_hook > 0 || p_NtReadVirtualMemory == nullptr) {
+        return p_NtReadVirtualMemory != nullptr
+            ? p_NtReadVirtualMemory(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToRead,
+                                    NumberOfBytesRead)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtReadVirtualMemory(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToRead,
+                                     NumberOfBytesRead);
+    }
+    std::string event = BuildEvent("NtReadVirtualMemory", &target, true);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(BaseAddress));
+    AppendU64Field(event, "size", static_cast<uint64_t>(NumberOfBytesToRead));
+    event += "}";
+    if (EvaluateEvent(event, "read", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtReadVirtualMemory(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToRead,
+                                 NumberOfBytesRead);
+}
+
+NTSTATUS NTAPI Detour_NtOpenProcess(PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess,
+                                    POBJECT_ATTRIBUTES ObjectAttributes,
+                                    NativeClientId* ClientId) {
+    if (t_in_hook > 0 || p_NtOpenProcess == nullptr) {
+        return p_NtOpenProcess != nullptr
+            ? p_NtOpenProcess(ProcessHandle, DesiredAccess, ObjectAttributes, ClientId)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    uint32_t pid = 0;
+    ReadNativeClientPid(ClientId, &pid);
+    ProcessInfo target;
+    QueryProcessInfoByPid(pid, &target);
+    const bool remote = pid != 0 && pid != g_self_pid;
+    if (!remote) {
+        return p_NtOpenProcess(ProcessHandle, DesiredAccess, ObjectAttributes, ClientId);
+    }
+    std::string event = BuildEvent("NtOpenProcess", &target, true);
+    AppendU64Field(event, "desired_access", DesiredAccess);
+    event += "}";
+    if (EvaluateEvent(event, "open_process", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtOpenProcess(ProcessHandle, DesiredAccess, ObjectAttributes, ClientId);
+}
+
+NTSTATUS NTAPI Detour_NtCreateThreadEx(PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess,
+                                       POBJECT_ATTRIBUTES ObjectAttributes, HANDLE ProcessHandle,
+                                       PVOID StartRoutine, PVOID Argument, ULONG CreateFlags,
+                                       SIZE_T ZeroBits, SIZE_T StackSize,
+                                       SIZE_T MaximumStackSize, PVOID AttributeList) {
+    if (t_in_hook > 0 || p_NtCreateThreadEx == nullptr) {
+        return p_NtCreateThreadEx != nullptr
+            ? p_NtCreateThreadEx(ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle,
+                                 StartRoutine, Argument, CreateFlags, ZeroBits, StackSize,
+                                 MaximumStackSize, AttributeList)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtCreateThreadEx(ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle,
+                                  StartRoutine, Argument, CreateFlags, ZeroBits, StackSize,
+                                  MaximumStackSize, AttributeList);
+    }
+    std::string event = BuildEvent("NtCreateThreadEx", &target, true);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(StartRoutine));
+    AppendU64Field(event, "desired_access", DesiredAccess);
+    event += "}";
+    if (EvaluateEvent(event, "thread_create", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtCreateThreadEx(ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle,
+                              StartRoutine, Argument, CreateFlags, ZeroBits, StackSize,
+                              MaximumStackSize, AttributeList);
+}
+
+NTSTATUS NTAPI Detour_NtQueueApcThread(HANDLE ThreadHandle, PVOID ApcRoutine,
+                                       PVOID ApcArgument1, PVOID ApcArgument2,
+                                       PVOID ApcArgument3) {
+    if (t_in_hook > 0 || p_NtQueueApcThread == nullptr) {
+        return p_NtQueueApcThread != nullptr
+            ? p_NtQueueApcThread(ThreadHandle, ApcRoutine, ApcArgument1, ApcArgument2,
+                                 ApcArgument3)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    const uint32_t thread_id = GetThreadId(ThreadHandle);
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(thread_id);
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtQueueApcThread(ThreadHandle, ApcRoutine, ApcArgument1, ApcArgument2,
+                                  ApcArgument3);
+    }
+    std::string event = BuildEvent("NtQueueApcThread", &target, true);
+    AppendU64Field(event, "thread_id", thread_id);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(ApcRoutine));
+    event += "}";
+    if (EvaluateEvent(event, "apc", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtQueueApcThread(ThreadHandle, ApcRoutine, ApcArgument1, ApcArgument2, ApcArgument3);
+}
+
+NTSTATUS NTAPI Detour_NtSetContextThread(HANDLE ThreadHandle, const CONTEXT* ContextRecord) {
+    if (t_in_hook > 0 || p_NtSetContextThread == nullptr) {
+        return p_NtSetContextThread != nullptr
+            ? p_NtSetContextThread(ThreadHandle, ContextRecord)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    const uint32_t thread_id = GetThreadId(ThreadHandle);
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(thread_id);
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtSetContextThread(ThreadHandle, ContextRecord);
+    }
+    std::string event = BuildEvent("NtSetContextThread", &target, true);
+    AppendU64Field(event, "thread_id", thread_id);
+    event += "}";
+    if (EvaluateEvent(event, "set_context", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtSetContextThread(ThreadHandle, ContextRecord);
+}
+
+NTSTATUS NTAPI Detour_NtSuspendThread(HANDLE ThreadHandle, PULONG PreviousSuspendCount) {
+    if (t_in_hook > 0 || p_NtSuspendThread == nullptr) {
+        return p_NtSuspendThread != nullptr
+            ? p_NtSuspendThread(ThreadHandle, PreviousSuspendCount)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    const uint32_t thread_id = GetThreadId(ThreadHandle);
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(thread_id);
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtSuspendThread(ThreadHandle, PreviousSuspendCount);
+    }
+    std::string event = BuildEvent("NtSuspendThread", &target, true);
+    AppendU64Field(event, "thread_id", thread_id);
+    event += "}";
+    if (EvaluateEvent(event, "suspend", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtSuspendThread(ThreadHandle, PreviousSuspendCount);
+}
+
+NTSTATUS NTAPI Detour_NtResumeThread(HANDLE ThreadHandle, PULONG PreviousSuspendCount) {
+    if (t_in_hook > 0 || p_NtResumeThread == nullptr) {
+        return p_NtResumeThread != nullptr
+            ? p_NtResumeThread(ThreadHandle, PreviousSuspendCount)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    const uint32_t thread_id = GetThreadId(ThreadHandle);
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(thread_id);
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtResumeThread(ThreadHandle, PreviousSuspendCount);
+    }
+    std::string event = BuildEvent("NtResumeThread", &target, true);
+    AppendU64Field(event, "thread_id", thread_id);
+    event += "}";
+    if (EvaluateEvent(event, "resume", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtResumeThread(ThreadHandle, PreviousSuspendCount);
+}
+
+NTSTATUS NTAPI Detour_NtOpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess,
+                                         PHANDLE TokenHandle) {
+    if (t_in_hook > 0 || p_NtOpenProcessToken == nullptr) {
+        return p_NtOpenProcessToken != nullptr
+            ? p_NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+    }
+    std::string event = BuildEvent("NtOpenProcessToken", &target, true);
+    AppendU64Field(event, "desired_access", DesiredAccess);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+}
+
+NTSTATUS NTAPI Detour_NtOpenProcessTokenEx(HANDLE ProcessHandle, DWORD DesiredAccess,
+                                           ULONG HandleAttributes, PHANDLE TokenHandle) {
+    if (t_in_hook > 0 || p_NtOpenProcessTokenEx == nullptr) {
+        return p_NtOpenProcessTokenEx != nullptr
+            ? p_NtOpenProcessTokenEx(ProcessHandle, DesiredAccess, HandleAttributes, TokenHandle)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtOpenProcessTokenEx(ProcessHandle, DesiredAccess, HandleAttributes, TokenHandle);
+    }
+    std::string event = BuildEvent("NtOpenProcessTokenEx", &target, true);
+    AppendU64Field(event, "desired_access", DesiredAccess);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtOpenProcessTokenEx(ProcessHandle, DesiredAccess, HandleAttributes, TokenHandle);
+}
+
+NTSTATUS NTAPI Detour_NtOpenThreadToken(HANDLE ThreadHandle, DWORD DesiredAccess,
+                                        BOOLEAN OpenAsSelf, PHANDLE TokenHandle) {
+    if (t_in_hook > 0 || p_NtOpenThreadToken == nullptr) {
+        return p_NtOpenThreadToken != nullptr
+            ? p_NtOpenThreadToken(ThreadHandle, DesiredAccess, OpenAsSelf, TokenHandle)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    const uint32_t thread_id = GetThreadId(ThreadHandle);
+    ProcessInfo target;
+    const uint32_t pid = ThreadIdToProcessId(thread_id);
+    if (pid != 0) {
+        QueryProcessInfoByPid(pid, &target);
+    }
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtOpenThreadToken(ThreadHandle, DesiredAccess, OpenAsSelf, TokenHandle);
+    }
+    std::string event = BuildEvent("NtOpenThreadToken", &target, true);
+    AppendU64Field(event, "desired_access", DesiredAccess);
+    AppendU64Field(event, "thread_id", thread_id);
+    event += "}";
+    if (EvaluateEvent(event, "token", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtOpenThreadToken(ThreadHandle, DesiredAccess, OpenAsSelf, TokenHandle);
+}
+
+NTSTATUS NTAPI Detour_NtSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG TitleIndex,
+                                    ULONG Type, PVOID Data, ULONG DataSize) {
+    if (t_in_hook > 0 || p_NtSetValueKey == nullptr) {
+        return p_NtSetValueKey != nullptr
+            ? p_NtSetValueKey(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    std::wstring value_name;
+    ReadNativeUnicodeString(ValueName, &value_name);
+    std::string event = BuildRegistryEvent("NtSetValueKey", reinterpret_cast<HKEY>(KeyHandle),
+                                           value_name, Type, static_cast<const BYTE*>(Data),
+                                           DataSize);
+    if (EvaluateEvent(event, "registry_set", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtSetValueKey(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize);
+}
+
+NTSTATUS NTAPI Detour_NtMapViewOfSection(HANDLE SectionHandle, HANDLE ProcessHandle,
+                                         PVOID* BaseAddress, ULONG_PTR ZeroBits, SIZE_T CommitSize,
+                                         PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize,
+                                         ULONG InheritDisposition, ULONG AllocationType,
+                                         ULONG Win32Protect) {
+    if (t_in_hook > 0 || p_NtMapViewOfSection == nullptr) {
+        return p_NtMapViewOfSection != nullptr
+            ? p_NtMapViewOfSection(SectionHandle, ProcessHandle, BaseAddress, ZeroBits, CommitSize,
+                                   SectionOffset, ViewSize, InheritDisposition, AllocationType,
+                                   Win32Protect)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtMapViewOfSection(SectionHandle, ProcessHandle, BaseAddress, ZeroBits,
+                                    CommitSize, SectionOffset, ViewSize, InheritDisposition,
+                                    AllocationType, Win32Protect);
+    }
+    std::string event = BuildEvent("NtMapViewOfSection", &target, true);
+    AppendU64Field(event, "protection", Win32Protect);
+    if (ViewSize != nullptr) {
+        AppendU64Field(event, "size", static_cast<uint64_t>(*ViewSize));
+    }
+    if (BaseAddress != nullptr && *BaseAddress != nullptr) {
+        AppendHexField(event, "address", reinterpret_cast<uintptr_t>(*BaseAddress));
+    }
+    event += "}";
+    if (EvaluateEvent(event, "mapview", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtMapViewOfSection(SectionHandle, ProcessHandle, BaseAddress, ZeroBits, CommitSize,
+                                SectionOffset, ViewSize, InheritDisposition, AllocationType,
+                                Win32Protect);
+}
+
+NTSTATUS NTAPI Detour_NtUnmapViewOfSection(HANDLE ProcessHandle, PVOID BaseAddress) {
+    if (t_in_hook > 0 || p_NtUnmapViewOfSection == nullptr) {
+        return p_NtUnmapViewOfSection != nullptr
+            ? p_NtUnmapViewOfSection(ProcessHandle, BaseAddress)
+            : kStatusAccessDenied;
+    }
+    HookGuard guard;
+    ProcessInfo target;
+    QueryProcessInfoFromHandle(ProcessHandle, 0, &target);
+    const bool remote = target.pid != 0 && target.pid != g_self_pid;
+    if (!remote) {
+        return p_NtUnmapViewOfSection(ProcessHandle, BaseAddress);
+    }
+    std::string event = BuildEvent("NtUnmapViewOfSection", &target, true);
+    AppendHexField(event, "address", reinterpret_cast<uintptr_t>(BaseAddress));
+    event += "}";
+    if (EvaluateEvent(event, "unmap", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return kStatusAccessDenied;
+    }
+    return p_NtUnmapViewOfSection(ProcessHandle, BaseAddress);
+}
+
 bool DebugEnabled() {
     static int cached = -1;
     if (cached < 0) {
@@ -1292,10 +1829,6 @@ bool InstallOne(const char* name, const wchar_t* module_name, const char* proced
     if (g_entry_count >= kMaxHooks) {
         ++g_hooks_failed;
         return false;
-    }
-    if (DebugEnabled()) {
-        std::fwprintf(stderr, L"[hook] installing %hs\n", name);
-        std::fflush(stderr);
     }
     HMODULE module = GetModuleHandleW(module_name);
     if (module == nullptr) {
@@ -1323,7 +1856,16 @@ bool InstallOne(const char* name, const wchar_t* module_name, const char* proced
     entry.name = name;
     entry.target = reinterpret_cast<void*>(proc);
     entry.detour = detour;
-    if (!HookInstall(entry)) {
+    if (g_preparing_hooks) {
+        g_pending_slots[g_entry_count] = original_slot;
+        ++g_entry_count;
+        if (DebugEnabled()) {
+            std::fwprintf(stderr, L"[hook] prepared %hs\n", name);
+            std::fflush(stderr);
+        }
+        return true;
+    }
+    if (!HookInstall(entry, original_slot)) {
         if (DebugEnabled()) {
             std::fwprintf(stderr, L"[hook] %hs: HookInstall failed\n", name);
             std::fflush(stderr);
@@ -1337,7 +1879,9 @@ bool InstallOne(const char* name, const wchar_t* module_name, const char* proced
     }
     ++g_entry_count;
     ++g_hooks_installed;
-    *original_slot = entry.trampoline;
+    if (original_slot != nullptr) {
+        *original_slot = entry.trampoline;
+    }
     return true;
 }
 
@@ -1345,6 +1889,10 @@ void InstallAllHooks() {
     g_entry_count = 0;
     g_hooks_installed = 0;
     g_hooks_failed = 0;
+    // Phase 1: resolve every module and export while the process is fully
+    // running (loader lock / heap are safe). Phase 2 freezes other threads once
+    // and performs only minimal trampoline allocation and patch copies.
+    g_preparing_hooks = true;
     InstallOne("VirtualAllocEx", L"kernel32.dll", "VirtualAllocEx",
                reinterpret_cast<void*>(&Detour_VirtualAllocEx),
                reinterpret_cast<void**>(&p_VirtualAllocEx));
@@ -1411,10 +1959,73 @@ void InstallAllHooks() {
     InstallOne("CreateProcessWithTokenW", L"advapi32.dll", "CreateProcessWithTokenW",
                reinterpret_cast<void*>(&Detour_CreateProcessWithTokenW),
                reinterpret_cast<void**>(&p_CreateProcessWithTokenW));
+    InstallOne("NtAllocateVirtualMemory", L"ntdll.dll", "NtAllocateVirtualMemory",
+               reinterpret_cast<void*>(&Detour_NtAllocateVirtualMemory),
+               reinterpret_cast<void**>(&p_NtAllocateVirtualMemory));
+    InstallOne("NtProtectVirtualMemory", L"ntdll.dll", "NtProtectVirtualMemory",
+               reinterpret_cast<void*>(&Detour_NtProtectVirtualMemory),
+               reinterpret_cast<void**>(&p_NtProtectVirtualMemory));
+    InstallOne("NtWriteVirtualMemory", L"ntdll.dll", "NtWriteVirtualMemory",
+               reinterpret_cast<void*>(&Detour_NtWriteVirtualMemory),
+               reinterpret_cast<void**>(&p_NtWriteVirtualMemory));
+    InstallOne("NtReadVirtualMemory", L"ntdll.dll", "NtReadVirtualMemory",
+               reinterpret_cast<void*>(&Detour_NtReadVirtualMemory),
+               reinterpret_cast<void**>(&p_NtReadVirtualMemory));
+    InstallOne("NtOpenProcess", L"ntdll.dll", "NtOpenProcess",
+               reinterpret_cast<void*>(&Detour_NtOpenProcess),
+               reinterpret_cast<void**>(&p_NtOpenProcess));
+    InstallOne("NtCreateThreadEx", L"ntdll.dll", "NtCreateThreadEx",
+               reinterpret_cast<void*>(&Detour_NtCreateThreadEx),
+               reinterpret_cast<void**>(&p_NtCreateThreadEx));
+    InstallOne("NtQueueApcThread", L"ntdll.dll", "NtQueueApcThread",
+               reinterpret_cast<void*>(&Detour_NtQueueApcThread),
+               reinterpret_cast<void**>(&p_NtQueueApcThread));
+    InstallOne("NtSetContextThread", L"ntdll.dll", "NtSetContextThread",
+               reinterpret_cast<void*>(&Detour_NtSetContextThread),
+               reinterpret_cast<void**>(&p_NtSetContextThread));
+    InstallOne("NtSuspendThread", L"ntdll.dll", "NtSuspendThread",
+               reinterpret_cast<void*>(&Detour_NtSuspendThread),
+               reinterpret_cast<void**>(&p_NtSuspendThread));
+    InstallOne("NtResumeThread", L"ntdll.dll", "NtResumeThread",
+               reinterpret_cast<void*>(&Detour_NtResumeThread),
+               reinterpret_cast<void**>(&p_NtResumeThread));
+    InstallOne("NtOpenProcessToken", L"ntdll.dll", "NtOpenProcessToken",
+               reinterpret_cast<void*>(&Detour_NtOpenProcessToken),
+               reinterpret_cast<void**>(&p_NtOpenProcessToken));
+    InstallOne("NtOpenProcessTokenEx", L"ntdll.dll", "NtOpenProcessTokenEx",
+               reinterpret_cast<void*>(&Detour_NtOpenProcessTokenEx),
+               reinterpret_cast<void**>(&p_NtOpenProcessTokenEx));
+    InstallOne("NtOpenThreadToken", L"ntdll.dll", "NtOpenThreadToken",
+               reinterpret_cast<void*>(&Detour_NtOpenThreadToken),
+               reinterpret_cast<void**>(&p_NtOpenThreadToken));
+    InstallOne("NtSetValueKey", L"ntdll.dll", "NtSetValueKey",
+               reinterpret_cast<void*>(&Detour_NtSetValueKey),
+               reinterpret_cast<void**>(&p_NtSetValueKey));
+    InstallOne("NtMapViewOfSection", L"ntdll.dll", "NtMapViewOfSection",
+               reinterpret_cast<void*>(&Detour_NtMapViewOfSection),
+               reinterpret_cast<void**>(&p_NtMapViewOfSection));
+    InstallOne("NtUnmapViewOfSection", L"ntdll.dll", "NtUnmapViewOfSection",
+               reinterpret_cast<void*>(&Detour_NtUnmapViewOfSection),
+               reinterpret_cast<void**>(&p_NtUnmapViewOfSection));
     if (GetModuleHandleW(L"dbghelp.dll") != nullptr) {
         InstallOne("MiniDumpWriteDump", L"dbghelp.dll", "MiniDumpWriteDump",
                    reinterpret_cast<void*>(&Detour_MiniDumpWriteDump),
                    reinterpret_cast<void**>(&p_MiniDumpWriteDump));
+    }
+    g_preparing_hooks = false;
+    HookFreezeState* freeze = HookFreezeBegin();
+    for (int i = 0; i < g_entry_count; ++i) {
+        if (!HookInstall(g_entries[i], g_pending_slots[i], freeze)) {
+            ++g_hooks_failed;
+            continue;
+        }
+        ++g_hooks_installed;
+    }
+    HookFreezeEnd(freeze);
+    if (DebugEnabled()) {
+        std::fwprintf(stderr, L"[hook] installed=%u failed=%u\n",
+                      g_hooks_installed, g_hooks_failed);
+        std::fflush(stderr);
     }
 }
 
@@ -1442,14 +2053,32 @@ void ClearFunctionPointers() {
     p_CreateServiceA = nullptr;
     p_CreateProcessWithTokenW = nullptr;
     p_MiniDumpWriteDump = nullptr;
+    p_NtAllocateVirtualMemory = nullptr;
+    p_NtProtectVirtualMemory = nullptr;
+    p_NtWriteVirtualMemory = nullptr;
+    p_NtReadVirtualMemory = nullptr;
+    p_NtOpenProcess = nullptr;
+    p_NtCreateThreadEx = nullptr;
+    p_NtQueueApcThread = nullptr;
+    p_NtSetContextThread = nullptr;
+    p_NtSuspendThread = nullptr;
+    p_NtResumeThread = nullptr;
+    p_NtOpenProcessToken = nullptr;
+    p_NtOpenProcessTokenEx = nullptr;
+    p_NtOpenThreadToken = nullptr;
+    p_NtSetValueKey = nullptr;
+    p_NtMapViewOfSection = nullptr;
+    p_NtUnmapViewOfSection = nullptr;
 }
 
 void UninstallAllHooks(bool suspend_threads) {
+    HookFreezeState* freeze = suspend_threads ? HookFreezeBegin() : nullptr;
     for (int i = g_entry_count - 1; i >= 0; --i) {
-        HookUninstall(g_entries[i], suspend_threads);
+        HookUninstall(g_entries[i], false);
     }
     g_entry_count = 0;
     g_hooks_installed = 0;
+    HookFreezeEnd(freeze);
     ClearFunctionPointers();
 }
 

@@ -82,7 +82,7 @@
 | C2/横向移动/数据外传 | WFP 规则/租约/流追断/应急锁定/出口速度守卫/入站扫描守卫/出站端口扫描守卫、Guard 网络控制 | WFP 事件 → Guard `scenario.network_c2_chain` / `lateral_movement_chain`，速度 monitor 链 `scenario.egress_velocity_chain`，入站扫描链 `scenario.inbound_sweep_chain`，出站扫描链 `scenario.outbound_scan_chain` |
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
-| API 调用级主动防御（用户态） | `DreamAVApiHook.dll` 内联 Hook 23 个 Win32 API（内存/线程/进程/令牌/注册表/服务） | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 10 类 API 滥用 |
+| API 调用级主动防御（用户态） | `DreamAVApiHook.dll`（v1.1.0）内联 Hook 最多 39 个原生 API：23 个 Win32 API + 16 个 ntdll `Nt*`（内存/线程/进程/令牌/注册表/服务/节映射），覆盖 Win32 与直调 ntdll 两条路径 | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 10 类 API 滥用；两阶段批量冻结安装/卸载 + 加载器离线重连节流 |
 
 **降噪与误报控制**：
 - WFP 事件在 Guard 中按五元组/规则/方向做 15 秒窗口聚合，附带 `occurrences`，不重复刷审计；
@@ -104,7 +104,7 @@
 
 - **主程序/组件内部**：各驱动通过独立 IOCTL/端口与用户态客户端交互；版本/能力位显式协商，旧驱动/旧客户端不支持时 fail-closed 并给出明确错误。
 - **合作方加载器**：合作方不直接打开任何驱动设备/端口/WESP 句柄；通过命名管道上的 DreamAV 内部协议 v1.1 调用 `drivers.catalog/status/invoke`，加载器独占设备、校验权限/参数/冲突并记审计。`catalog_version=7` 开放全部驱动（含 DreamAVArp 与 BootGuard）运行时动作（含 Kernel 0.15.0 句柄审计/线程防护 2.0 与 WFP 1.8.0 出口速度守卫、入站扫描守卫、出站端口扫描守卫、应急锁定）。
-- **原生 API Hook DLL（用户态补充层）**：`native/api_hook/DreamAVApiHook.dll` 不直接打开驱动设备，只通过加载器命名管道调用 `api_guard.evaluate`；由合作方自有 `api_call` 规则驱动同步阻断，不自带规则、不替代内核/微过滤/WFP 驱动。实现与接入细节见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节和 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 12 节。
+- **原生 API Hook DLL（用户态补充层）**：`native/api_hook/DreamAVApiHook.dll`（v1.1.0，最多 39 个 Win32 + ntdll `Nt*` 钩子）不直接打开驱动设备，只通过加载器命名管道调用 `api_guard.evaluate`；由合作方自有 `api_call` 规则驱动同步阻断（可直接用 `NtWriteVirtualMemory/NtSetValueKey` 等原生 API 名匹配），不自带规则、不替代内核/微过滤/WFP 驱动。实现与接入细节见 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节和 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 12 节。
 - 详细线格式、握手、权限与会话安全见 `docs/DREAMAV_INTERNAL_PROTOCOL.md`；合作方接入、启动/退出顺序、动作表与错误语义见 `docs/DREAMAV_PARTNER_LOADER.md`。
 
 ## 6. 兼容性与验证边界
@@ -167,4 +167,4 @@
 - 新增 `dreamav/guard/api_defense.py` 并由 `dreamav.guard` 导出 `ApiDefenseManager`：提供 `ingest_event` / `handle_api_call` / `configure` / `status` / `reset` 与 ETW-TI `ThreatIntelWatcher` 托管（旧系统或无 sidecar 时 fail-closed 返回 False）。当前为独立模块，未自动挂入主 Guard UI/Web 事件流；审计回调前先累加 `findings/events_emitted` 统计。
 - 合作加载器新增 `api_guard.status/set_policy/evaluate` 网关与 `api_call_guard` 规则模板；零内置规则，规则由合作方以 `dreamav.rule.v1`（`events=["api_call"]`）编写。`protect` 模式切需 `confirm=true`；同步事件可返回 `decision.block=true` 交由调用前钩子拒绝；异步遥测只告警/按规则终止调用方，不能回滚已完成调用。终止调用方前统一拒绝系统 PID、加载器自身/锚点 PID 与已声明受保护进程；同步 `block` 与其他合作方 `terminate` 同时命中时保留 `decision.block=true`。
 - 本轮额外修复：ISO-8601 创建时间纯整数 100ns 精度；只读 `protect` 被 `remote_injection` 误判 critical；冷却键补目标创建时间；窗口按 cutoff 过滤全部过期事件；路径通配 `/`→`\` 规范化与目标 glob；数字地址归一化 `0x...`；Python `configure` 全程持锁原子更新；Rust 与 Python 双后端回归 41 项测试均通过。
-- 验证边界：API 事件归一化 + 行为链判定 + 合作加载器同步/事后网关；未附原生 API Hook DLL 或内核拦截驱动。ETW-TI 事件 ID 以 Windows 11 26100 清单为准。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`，测试 `tests/test_api_guard.py`。
+- 验证边界：API 事件归一化 + 行为链判定 + 合作加载器同步/事后网关；本节阶段尚未附原生 API Hook DLL 或内核拦截驱动（后续已新增 `DreamAVApiHook.dll`，见第 3 节链路表与 `docs/API_ACTIVE_DEFENSE_20261225.md` 第 3.3 节）。ETW-TI 事件 ID 以 Windows 11 26100 清单为准。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`，测试 `tests/test_api_guard.py`。

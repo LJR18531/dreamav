@@ -8,6 +8,7 @@
 #include <tlhelp32.h>
 
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace {
@@ -370,6 +371,19 @@ struct ThreadFreezer {
 
 } // namespace
 
+struct HookFreezeState {
+    ThreadFreezer freezer;
+    HookFreezeState() : freezer(true) {}
+};
+
+HookFreezeState* HookFreezeBegin() {
+    return new (std::nothrow) HookFreezeState();
+}
+
+void HookFreezeEnd(HookFreezeState* state) {
+    delete state;
+}
+
 void* HookResolveTarget(void* address) {
     void* current = address;
     for (int depth = 0; depth < 4 && current != nullptr; ++depth) {
@@ -417,7 +431,7 @@ void* HookResolveTarget(void* address) {
     return current;
 }
 
-bool HookInstall(HookEntry& hook) {
+bool HookInstall(HookEntry& hook, void** original_slot, HookFreezeState* frozen) {
     if (hook.installed || hook.target == nullptr || hook.detour == nullptr) {
         return false;
     }
@@ -493,15 +507,24 @@ bool HookInstall(HookEntry& hook) {
         VirtualFree(trampoline, 0, MEM_RELEASE);
         return false;
     }
-    {
+    // Publish the trampoline before freezing/patching: ThreadFreezer itself
+    // calls ntdll NtResumeThread, which may be the very function being hooked
+    // here. The detour can then safely forward through the trampoline while
+    // t_in_hook > 0.
+    hook.trampoline = trampoline;
+    if (original_slot != nullptr) {
+        *original_slot = trampoline;
+    }
+    if (frozen == nullptr) {
         ThreadFreezer freezer(true);
+        std::memcpy(target_code, patch, kJumpStubSize);
+    } else {
         std::memcpy(target_code, patch, kJumpStubSize);
     }
     FlushInstructionCache(GetCurrentProcess(), target_code, total);
     DWORD restored = 0;
     VirtualProtect(target_code, total, old_protect, &restored);
     hook.stolen_len = total;
-    hook.trampoline = trampoline;
     hook.installed = true;
     return true;
 }

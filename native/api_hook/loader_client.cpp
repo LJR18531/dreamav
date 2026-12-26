@@ -601,8 +601,11 @@ bool LoaderClient::EnsureConnected(std::string* error) {
         if (error) *error = "loader connection unavailable";
         return false;
     }
-    last_connect_attempt_ = now;
-    return Connect(error);
+    const bool connected = Connect(error);
+    // Record completion time of a failed attempt so a burst of intercepted API
+    // calls does not each pay connect_timeout_ms while the loader is offline.
+    last_connect_attempt_ = connected ? 0 : GetTickCount64();
+    return connected;
 }
 
 bool LoaderClient::Evaluate(const std::string& event_json, bool* block, std::string* error) {

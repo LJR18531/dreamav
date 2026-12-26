@@ -2,6 +2,7 @@
 #include "dreamav_api_hook.h"
 
 #include <windows.h>
+#include <winternl.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -64,7 +65,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|regset]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|regset|process|ntwrite|ntregset]\n");
         return 2;
     }
 
@@ -169,6 +170,62 @@ int wmain(int argc, wchar_t** argv) {
                 TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
+            }
+        } else if (operation == L"ntwrite") {
+            using NtWriteVirtualMemoryFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_write = ntdll != nullptr
+                ? reinterpret_cast<NtWriteVirtualMemoryFn>(
+                      reinterpret_cast<void*>(GetProcAddress(ntdll, "NtWriteVirtualMemory")))
+                : nullptr;
+            void* remote = VirtualAllocEx(child.hProcess, nullptr, 0x1000,
+                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (nt_write == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else if (remote == nullptr) {
+                last_error = GetLastError();
+            } else {
+                unsigned char payload[2] = {0x90, 0xC3};
+                SIZE_T written = 0;
+                const NTSTATUS status = nt_write(child.hProcess, remote, payload, sizeof(payload),
+                                                 &written);
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+                VirtualFreeEx(child.hProcess, remote, 0, MEM_RELEASE);
+            }
+        } else if (operation == L"ntregset") {
+            using NtSetValueKeyFn = NTSTATUS(NTAPI*)(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID,
+                                                     ULONG);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto nt_set_value = ntdll != nullptr
+                ? reinterpret_cast<NtSetValueKeyFn>(
+                      reinterpret_cast<void*>(GetProcAddress(ntdll, "NtSetValueKey")))
+                : nullptr;
+            HKEY key = nullptr;
+            const wchar_t* subkey = L"Software\\DreamAVApiHookProbe";
+            if (nt_set_value == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE,
+                                       nullptr, &key, nullptr) != ERROR_SUCCESS) {
+                last_error = GetLastError();
+            } else {
+                const wchar_t name_chars[] = L"ProbeValue";
+                const wchar_t data[] = L"C:\\Users\\Public\\evil.exe";
+                UNICODE_STRING name{};
+                name.Buffer = const_cast<PWSTR>(name_chars);
+                name.Length = static_cast<USHORT>((wcslen(name_chars)) * sizeof(wchar_t));
+                name.MaximumLength = static_cast<USHORT>(name.Length + sizeof(wchar_t));
+                const NTSTATUS status = nt_set_value(
+                    reinterpret_cast<HANDLE>(key), &name, 0, REG_SZ,
+                    const_cast<wchar_t*>(data), sizeof(data));
+                ok = status >= 0;
+                last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                    ? ERROR_ACCESS_DENIED
+                    : (ok ? 0 : static_cast<DWORD>(status));
+                RegCloseKey(key);
+                RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
             }
         } else {
             void* remote = VirtualAllocEx(child.hProcess, nullptr, 0x1000,
