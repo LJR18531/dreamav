@@ -79,3 +79,30 @@
 - 本次复验仍是解压目录，不是最终发布 ZIP；新增隐私/免打扰/保险库快照/邮件扫描仅验证
   “模块已打包”与相关源码测试，未在冻结产物的真实 WebView2 界面逐项点击或在冻结进程内
   调用这些 Web API。
+
+## 最终功能集复验（2026-12-26，源码 `5a1a1a0`）
+
+在最新功能集（临时 IP 封禁手动解除、邮件正文链接本地 URL 防护比对）之后再次完整构建：
+
+| 项目 | 最初基线 | 上一轮 `c78b76a` | 最新 `5a1a1a0` |
+|---|---:|---:|---:|
+| 文件数 | 844 | 453 | 453 |
+| 字节数 | 334,671,542 | 307,079,716 | 307,106,780 |
+| MiB | 319.17 | 292.85 | 292.88 |
+
+- 相对最初基线：-391 文件、-27,564,762 字节（-8.24%）；比上一轮仅 +27,064 字节，来自
+  最新安全/邮件代码与 webui 更新，未引入新的第三方运行时。
+- PYZ TOC 确认新增/既有模块均在包内：`dreamav.privacy`、`dreamav.notify_quiet`、
+  `dreamav.vault_snapshot`、`dreamav.user_vault`、`dreamav.vault_backup`、`dreamav.scan.mail`、
+  `dreamav.network.app_protocol`、`dreamav.guard.core`、`dreamav.guard.bruteforce`、
+  `dreamav.guard.lateral`。
+- webui：`privacy.js`、`privacy.css`、`vault_snapshot.js`、`mail_scan.js`、`vault_backups.js`、
+  `url_allowlist.js`、`ai_rules.js` 均在包内；`_internal/onnxruntime` 仍仅含 `capi`；
+  `PIL/webview/gevent/pythonnet/pytest/_pytest` 均未带入；Rust vaultctl/ETW 大小与
+  SHA-256 与上表一致。
+- 最新冻结 CLI 实测：tree（exit 0，clean，0.002672）、CNN（exit 0，clean，0.004491）、
+  YARA（exit 0，clean，无 error）；构建后源目录为 453 文件 / 307,106,780 字节，冒烟运行
+  生成的日志/缓存文件不计入包体。
+- 同轮相关源码回归 127 passed（Guard 临时解封、暴破/横向、通知/免打扰、隐私、保险库快照/
+  备份/核心、邮件附件与正文链接、URL 白名单/库、TLS 协商、网络控制、AI 规则与构建静态）。
+- 仍不是最终发布 ZIP，也未在冻结产物真实 WebView2 界面逐项点击或调用新增 Web API。
