@@ -73,6 +73,64 @@ def _source_commit(root: Path) -> str:
         return ""
 
 
+def _find_signtool() -> str:
+    override = os.environ.get("DREAMAV_SIGNTOOL", "").strip()
+    if override and Path(override).is_file():
+        return override
+    found = shutil.which("signtool")
+    if found:
+        return found
+    candidates: list[Path] = []
+    for root in (Path(r"C:\Program Files (x86)\Windows Kits\10\bin"),
+        Path(r"C:\Program Files\Windows Kits\10\bin")):
+        if root.is_dir():
+            candidates.extend(path for path in root.rglob("signtool.exe") if path.parent.name.lower() == "x64")
+    if candidates:
+        return str(sorted(candidates, key=lambda item: item.as_posix())[-1])
+    raise ReleaseVerificationError("未找到 signtool.exe；可设置 DREAMAV_SIGNTOOL 或省略 --sign-thumbprint")
+
+
+def _sign_binaries(app: Path, thumbprint: str) -> dict[str, Any]:
+    """用当前用户证书库中的证书对 DreamAV 自有用户态二进制做 Authenticode 签名。"""
+    thumb = str(thumbprint or "").strip().replace(" ", "").upper()
+    if not re.fullmatch(r"[0-9A-F]{40}", thumb):
+        raise ReleaseVerificationError("签名证书指纹必须是 40 位十六进制 SHA-1 指纹")
+    signtool = _find_signtool()
+    targets = [
+        "DreamAV.exe", "DreamAV.BrewTotal.exe",
+        "webhost/DreamAV.WebHost.exe", "webhost/DreamAV.WebHost.dll",
+        "rust/dreamav-vaultctl/dreamav-vaultctl.exe", "rust/dreamav-etw/dreamav-etw.exe",
+    ]
+    signed: list[dict[str, str]] = []
+    for rel in targets:
+        path = app / rel
+        if not path.is_file():
+            continue
+        proc = subprocess.run(
+            [signtool, "sign", "/fd", "SHA256", "/sha1", thumb, "/s", "My",
+             "/d", "DreamAV internal verification build", str(path)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90, check=False)
+        if proc.returncode != 0:
+            raise ReleaseVerificationError(f"签名失败：{rel}：{(proc.stdout or '').strip()[:300]}")
+        quote = str(path).replace("'", "''")
+        verify = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             f"(Get-AuthenticodeSignature -LiteralPath '{quote}').Status.ToString()"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False)
+        status = (verify.stdout or "").strip()
+        if verify.returncode != 0 or status != "Valid":
+            raise ReleaseVerificationError(f"签名验证未通过：{rel}：status={status or verify.returncode}")
+        signed.append({"path": rel, "status": status, "sha256": _sha256_file(path)})
+    if not signed:
+        raise ReleaseVerificationError("没有找到可签名的 DreamAV 自有二进制")
+    return {
+        "applied": True, "algorithm": "SHA256", "thumbprint": thumb,
+        "verified_status": "Valid", "signed_files": signed,
+        "note": "使用本机证书库中的指定证书签名并在本机验证；若为自签名/测试证书，"
+                "不等于公共 CA 正式发布签名，其他机器信任需由发布方另行配置与验证。",
+    }
+
+
 def _layout_inventory(app: Path) -> tuple[int, int, str, list[dict[str, Any]]]:
     rows: list[dict[str, Any]] = []
     for root, dirs, files in os.walk(app):
@@ -93,7 +151,8 @@ def _layout_inventory(app: Path) -> tuple[int, int, str, list[dict[str, Any]]]:
 def assemble_verification_release(app_dir: Path | str, output_dir: Path | str, *,
                                   source_root: Path | str, companions_root: Path | str | None = None,
                                   version: str = "", make_zip: bool = True,
-                                  now: float | None = None) -> dict[str, Any]:
+                                  now: float | None = None,
+                                  sign_thumbprint: str = "") -> dict[str, Any]:
     app_src = Path(app_dir).resolve()
     out_root = Path(output_dir).resolve()
     source = Path(source_root).resolve()
@@ -142,6 +201,9 @@ def assemble_verification_release(app_dir: Path | str, output_dir: Path | str, *
     shutil.copy2(exe, brew)
     if _sha256_file(exe) != _sha256_file(brew):
         raise ReleaseVerificationError("DreamAV.BrewTotal.exe 与主程序哈希不一致")
+    signature: dict[str, Any] | None = None
+    if sign_thumbprint:
+        signature = _sign_binaries(app, sign_thumbprint)
     resolved_version = version or read_version(source)
     file_count, total_bytes, layout_sha, rows = _layout_inventory(app)
     manifest: dict[str, Any] = {
@@ -152,7 +214,8 @@ def assemble_verification_release(app_dir: Path | str, output_dir: Path | str, *
         "source_commit": _source_commit(source),
         "source_root": str(source),
         "companions_root": str(companions),
-        "signed": False,
+        "signed": bool(signature),
+        "signature": signature,
         "driver_binaries_included": False,
         "layout": {
             "path": "DreamAV", "file_count": file_count, "total_bytes": total_bytes,
@@ -205,11 +268,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="提供 docs/、packaging/使用说明.txt、csharp/dist/webhost-fd 的完整检出（默认同 source-root）")
     parser.add_argument("--version", default="")
     parser.add_argument("--no-zip", action="store_true")
+    parser.add_argument("--sign-thumbprint", default="",
+                        help="可选：本机证书库中代码签名证书 SHA-1 指纹（仅签 DreamAV 自有用户态二进制）")
     args = parser.parse_args(argv)
     try:
         result = assemble_verification_release(
             args.app, args.output_dir, source_root=args.source_root,
-            companions_root=args.companions_root, version=args.version, make_zip=not args.no_zip)
+            companions_root=args.companions_root, version=args.version, make_zip=not args.no_zip,
+            sign_thumbprint=args.sign_thumbprint)
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

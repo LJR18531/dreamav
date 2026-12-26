@@ -135,3 +135,28 @@ def test_main_cli_returns_json_and_nonzero_on_error(tmp_path: Path, capsys) -> N
     bad = module.main(["--app", str(tmp_path / "missing"), "--output-dir", str(tmp_path / "bad-output"),
                        "--source-root", str(source)])
     assert bad == 1 and '"ok": false' in capsys.readouterr().err
+
+
+def test_optional_signing_metadata_and_thumbprint_validation(tmp_path: Path, monkeypatch) -> None:
+    module = _module()
+    source, main, app = _fixture(tmp_path)
+    seen: list[tuple[str, str]] = []
+
+    def fake_sign(target: Path, thumbprint: str):
+        seen.append((str(target), thumbprint))
+        return {"applied": True, "algorithm": "SHA256", "thumbprint": thumbprint.upper(),
+                "verified_status": "Valid",
+                "signed_files": [{"path": "DreamAV.exe", "status": "Valid", "sha256": "0" * 64}],
+                "note": "mocked local certificate"}
+
+    original_sign = module._sign_binaries
+    monkeypatch.setattr(module, "_sign_binaries", fake_sign)
+    thumb = "a" * 40
+    result = module.assemble_verification_release(
+        app, tmp_path / "signed", source_root=source, companions_root=main,
+        make_zip=False, sign_thumbprint=thumb)
+    assert result["signed"] is True and result["signature"]["thumbprint"] == thumb.upper()
+    assert seen == [(str(tmp_path / "signed" / "DreamAV"), thumb)]
+    assert "zip" not in result
+    with pytest.raises(module.ReleaseVerificationError, match="40 位十六进制"):
+        original_sign(app, "not-a-thumbprint")
