@@ -895,6 +895,14 @@ class BruteForceMonitor:
             for key in [item for item in self._alerted if item[0] == ip]:
                 self._alerted.discard(key)
 
+    def forget_block(self, ip: str) -> bool:
+        """用户手动解除封禁后同步清理本地封禁/计数状态（不调用后端）。"""
+        name = str(ip or "")
+        with self._lock:
+            present = name in self._blocks
+            self._forget_ip(name)
+            return present
+
     def _note_error(self, message: str) -> None:
         text = str(message or "").strip()
         if not text:

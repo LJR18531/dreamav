@@ -58,7 +58,7 @@ _VAULT_ENDPOINTS = {
 _MAIL_ENDPOINTS = {"mail_capabilities", "mail_pick_file", "mail_scan"}
 _PRIVACY_ENDPOINTS = {"privacy_audit", "privacy_open_settings"}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
-                 "guard_clear_events", "guard_decide",
+                 "guard_clear_events", "guard_decide", "guard_release_temp_block",
                  "onboarding_apply", "onboarding_decline",
                  "amsi_start", "amsi_stop",
                  "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
@@ -75,7 +75,7 @@ _NETWORK_WRITES = {"network_control_apply", "network_control_disable",
 _ACCESS_PROTECTED = {
     "guard_start", "guard_stop", "guard_memory_configure",
     "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
-    "guard_clear_events", "guard_decide",
+    "guard_clear_events", "guard_decide", "guard_release_temp_block",
     "guard_rule_add", "guard_rule_update", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
     "ai_rules_save_config", "ai_rules_propose", "ai_rules_confirm", "ai_rules_reject",
     "guard_protected_add", "guard_protected_remove", "guard_rule_pack_import",
@@ -122,6 +122,7 @@ _ALLOWED = {
     "guard_decoys", "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
     *_R0_READS, *_R0_WRITES,
     "guard_prompts", "guard_decide", "guard_rules", "guard_rules_search", "guard_rule_add",
+    "guard_release_temp_block",
     "guard_rule_pack_export", "guard_rule_pack_preview", "guard_rule_pack_import",
     "guard_rule_update", "guard_rule_remove", "guard_rule_toggle", "guard_rule_test", "guard_protected_add",
     "guard_protected_remove", "guard_rule_reload",

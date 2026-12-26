@@ -780,6 +780,12 @@ class LateralMonitor:
             "source": source_status,
         }
 
+    def forget_block(self, ip: str) -> bool:
+        """用户手动解除封禁后清除该 IP 的冷却记录（不调用后端）。"""
+        name = str(ip or "")
+        with self._lock:
+            return self._blocked.pop(name, None) is not None
+
     # ------------------------------------------------------------ 错误/封禁
     def _note_error(self, message: str) -> None:
         text = _text(message) or "未知错误"

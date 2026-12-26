@@ -2888,6 +2888,16 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    def guard_release_temp_block(self, ip: str) -> dict[str, Any]:
+        """手动解除 Guard 记录的临时 IP 封禁（仅临时封禁，不动手工网络规则）。"""
+        guard = self._guard
+        if guard is None:
+            return {"ok": False, "error": "主动防御未启动"}
+        try:
+            return guard.release_temporary_block(str(ip or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def _guard_for_rules(self) -> Any:
         if self._guard is not None:
             return self._guard

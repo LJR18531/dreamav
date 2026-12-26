@@ -269,7 +269,7 @@
   const HTTP_MODE = /^https?:$/.test(location.protocol);
   const SESSION_WRITES = new Set(['r0_file_start', 'r0_file_set_gate', 'r0_file_set_protected_root', 'r0_file_stop',
   'r0_protect_self', 'r0_protect_system_processes', 'amsi_start', 'amsi_stop',
-    'wfp_block', 'wfp_unblock', 'wfp_clear', 'guard_start', 'guard_stop', 'guard_memory_configure', 'guard_clear_events', 'guard_decide',
+    'wfp_block', 'wfp_unblock', 'wfp_clear', 'guard_start', 'guard_stop', 'guard_memory_configure', 'guard_clear_events', 'guard_decide', 'guard_release_temp_block',
     'guard_decoys_enable', 'guard_decoys_disable', 'guard_decoys_repair', 'guard_rule_add', 'guard_rule_update', 'guard_rule_remove',
     'guard_rule_toggle', 'guard_rule_reload', 'guard_protected_add', 'guard_protected_remove', 'backend_set',
     'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength',
@@ -4011,6 +4011,34 @@
     guardControlsSynced = true;
   }
 
+  function activeTemporaryBlockIps() {
+    const ips = new Set();
+    const status = guardSnapshot || {};
+    for (const item of ((status.lateral && status.lateral.blocked_ips) || [])) {
+      const ip = typeof item === 'string' ? item : (item && item.ip);
+      if (ip) ips.add(String(ip));
+    }
+    for (const ip of ((status.bruteforce && status.bruteforce.blocked_ips) || [])) {
+      if (typeof ip === 'string' && ip) ips.add(ip);
+    }
+    return ips;
+  }
+
+  async function releaseGuardTempBlock(ip) {
+    if (!ip) return;
+    if (!await secureConfirm('解除临时 IP 封禁',
+      `即将解除主动防御对 ${ip} 的临时入站封禁，并清理其短时计数/冷却。\n\n仅影响 Guard 记录的临时封禁，不影响手工 WFP/网络控制规则；再次触发规则可能重新封禁。`,
+      '解除封禁', true)) return;
+    try {
+      const response = await callApi('guard_release_temp_block', ip);
+      if (!response || !response.ok) { toast((response && response.error) || '解除临时封禁失败'); return; }
+      toast(response.already_released ? `临时封禁 ${ip} 已解除` : `已解除临时封禁 ${ip}`);
+      await loadGuard();
+    } catch (error) {
+      toast(`解除临时封禁失败：${error.message || error}`);
+    }
+  }
+
   function renderGuardEvents(items) {
     const box = $('#guard-events');
     if (!box) return;
@@ -4027,6 +4055,7 @@
     });
     const count = $('#guard-event-count');
     if (count) count.textContent = (filter || terms.length) ? `匹配 ${list.length} / ${all.length}` : `${all.length} 条`;
+    const activeBlockIps = activeTemporaryBlockIps();
     if (!list.length) {
       box.innerHTML = all.length
         ? '<p class="panel-note">没有匹配当前搜索/筛选条件的事件。</p>'
@@ -4067,18 +4096,32 @@
           ruleActions = `<div class="g-rule-actions"><span class="g-rule-hint">事件来自自定义规则「${escapeHtml(rule.name || rule.id)}」 · 当前${escapeHtml(GUARD_NOTIFY_LABELS[mode] || mode)}</span>${buttons.join('')}</div>`;
         }
       }
+      let tempBlockActions = '';
+      if (event.kind === 'network' && event.action === 'blocked' && event.ip
+          && (event.rule === 'lateral.block_ip' || event.source === 'bruteforce')
+          && activeBlockIps.has(String(event.ip))) {
+        tempBlockActions = `<div class="g-rule-actions"><span class="g-rule-hint">主动防御临时封禁中（来源 IP ${escapeHtml(String(event.ip))}）</span>` +
+          `<button class="btn btn-ghost btn-sm g-rule-disable" type="button" data-release-temp-ip="${escapeHtml(String(event.ip))}" title="仅解除 Guard 记录的临时封禁；不影响手工 WFP/网络控制规则">解除临时封禁</button></div>`;
+      }
       return `<div class="guard-event">` +
         `<span class="g-time">${escapeHtml((event.time || '').slice(11) || '—')}</span>` +
         `<span class="g-badge ${cls}">${escapeHtml(`${kind} ${action} · ${confidenceText}${severityText ? ' · 严重度 ' + severityText : ''}`)}</span>` +
         `<span class="g-body"><div class="g-path">${escapeHtml(pathText)}</div>` +
         (details ? `<div class="g-detail">${escapeHtml(details + score)}</div>` : '') +
-        ruleActions + `</span></div>`;
+        ruleActions + tempBlockActions + `</span></div>`;
     }).join('');
     box.querySelectorAll('[data-rule-quick]').forEach((button) => {
       button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
         void quickGuardRuleAction(button.dataset.ruleId, button.dataset.ruleQuick);
+      });
+    });
+    box.querySelectorAll('[data-release-temp-ip]').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void releaseGuardTempBlock(button.dataset.releaseTempIp);
       });
     });
   }

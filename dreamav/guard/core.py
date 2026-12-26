@@ -1444,6 +1444,69 @@ class Guard:
                        rule="lateral.block_ip")
         return result
 
+    def release_temporary_block(self, ip: str) -> dict[str, Any]:
+        """手动解除由 Guard 记录的临时 IP 封禁；不触碰手工 WFP/网络控制规则。
+
+        仅解除 ``_ip_blocks`` 中确实存在的封禁，后端确认成功后才移除记录并同步
+        暴破/横向监控器状态；失败时保留记录，让到期回收仍可重试。
+        """
+        from ..network import wfp_backend
+        import ipaddress
+
+        raw = str(ip or "").strip()
+        try:
+            wanted = ipaddress.ip_address(raw)
+        except ValueError:
+            return {"ok": False, "error": "IP 地址格式无效"}
+        with self._lock:
+            key_ip = raw
+            entry = self._ip_blocks.get(key_ip)
+            if entry is None:
+                for candidate, value in self._ip_blocks.items():
+                    try:
+                        if ipaddress.ip_address(str(candidate)) == wanted:
+                            key_ip, entry = str(candidate), value
+                            break
+                    except ValueError:
+                        continue
+        if entry is None:
+            return {"ok": False, "ip": str(wanted),
+                    "error": "没有由主动防御记录的临时封禁（可能已到期/解除，或属于手工 WFP/网络控制规则）"}
+        _stamp, rule_key, backend = self._normalize_ip_block(entry)
+        if not rule_key:
+            return {"ok": False, "ip": key_ip, "error": "临时封禁记录缺少后端规则键，无法解除"}
+        try:
+            result = wfp_backend.unblock(rule_key)
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if not isinstance(result, dict) or not result.get("ok"):
+            with self._lock:
+                still_tracked = self._ip_blocks.get(key_ip) == entry
+            if not still_tracked:
+                return {"ok": True, "ip": key_ip, "already_released": True,
+                        "note": "该临时封禁已由到期回收或其他操作解除"}
+            error = str(result.get("error") if isinstance(result, dict) else "后端未确认解除") or "后端未确认解除"
+            return {"ok": False, "ip": key_ip, "error": f"解除临时封禁失败：{error}"}
+        with self._lock:
+            if self._ip_blocks.get(key_ip) == entry:
+                self._ip_blocks.pop(key_ip, None)
+        for name, monitor in (("bruteforce", self._bruteforce_monitor),
+                              ("lateral", self._lateral_monitor)):
+            forget = getattr(monitor, "forget_block", None)
+            if callable(forget):
+                try:
+                    forget(key_ip)
+                    if str(wanted) != key_ip:
+                        forget(str(wanted))
+                except Exception as exc:  # noqa: BLE001 - 状态清理失败不撤销已成功的后端解封
+                    self._note_error(f"{name} 手动解封状态清理", f"{type(exc).__name__}: {exc}")
+        self._emit("network", "unblocked", key_ip, "info",
+                   detail=(f"用户手动解除主动防御临时封禁来源 IP {key_ip}"
+                           f"（后端 {backend or 'unknown'}）；再次触发规则可能重新封禁"),
+                   rule="manual.release_temp_block", backend=backend)
+        return {"ok": True, "ip": key_ip, "backend": backend, "rule_key": rule_key,
+                "note": "已解除主动防御临时封禁；不影响手工 WFP/网络控制规则；如再次触发规则可能重新封禁。"}
+
     def _release_ip_blocks(self, *, force: bool = False) -> list[str]:
         from ..network import wfp_backend
 
