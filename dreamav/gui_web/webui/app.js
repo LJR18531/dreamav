@@ -267,11 +267,12 @@
   const SESSION_WRITES = new Set(['r0_file_start', 'r0_file_set_gate', 'r0_file_set_protected_root', 'r0_file_stop',
   'r0_protect_self', 'r0_protect_system_processes', 'amsi_start', 'amsi_stop',
     'wfp_block', 'wfp_unblock', 'wfp_clear', 'guard_start', 'guard_stop', 'guard_memory_configure', 'guard_clear_events', 'guard_decide',
-    'guard_decoys_enable', 'guard_decoys_disable', 'guard_decoys_repair', 'guard_rule_add', 'guard_rule_remove',
+    'guard_decoys_enable', 'guard_decoys_disable', 'guard_decoys_repair', 'guard_rule_add', 'guard_rule_update', 'guard_rule_remove',
     'guard_rule_toggle', 'guard_rule_reload', 'guard_protected_add', 'guard_protected_remove', 'backend_set',
     'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength',
     'access_configure', 'access_verify_password', 'access_verify_windows', 'access_revoke_tokens',
-    'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program']);
+    'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program',
+    'ai_rules_save_config', 'ai_rules_propose', 'ai_rules_confirm', 'ai_rules_reject']);
   const r0Session = readR0Session();
   const ACCESS_TOKEN_KEY = 'dreamav.access.token';
   let accessToken = readAccessToken();
@@ -2952,6 +2953,7 @@
   /* ---------------------------------------------------------------- 主动防御（R3） */
   let guardTimer = null;
   let guardRulesLoaded = false;
+  let guardRuleEditingId = '';
   let guardControlsSynced = false;
   let guardSnapshot = { details_pending: true };
   let guardRefreshId = 0;
@@ -4027,7 +4029,7 @@
         if (filters.source && String(rule.source || '').toLowerCase() !== filters.source) return false;
         if (filters.enabled !== null && Boolean(rule.enabled) !== filters.enabled) return false;
         if (!terms.length) return true;
-        const haystack = `${rule.name || ''} ${rule.id || ''} ${rule.pattern || ''} ${rule.category || ''} ${rule.note || ''} ${rule.target || ''} ${rule.severity || ''} ${rule.source || ''}`.toLowerCase();
+        const haystack = `${rule.name || ''} ${rule.id || ''} ${rule.pattern || ''} ${rule.category || ''} ${rule.note || ''} ${rule.target || ''} ${rule.severity || ''} ${rule.source || ''} ${rule.provenance || ''}`.toLowerCase();
         return terms.every((term) => haystack.includes(term));
       });
       const summary = $('#guard-rules-summary');
@@ -4058,17 +4060,22 @@
         const renderRule = (rule) => {
           const enabled = rule.enabled !== false;
           const source = rule.source === 'builtin' ? '内置' : '自定义';
+          const provenance = rule.source === 'user' && rule.provenance === 'ai' ? ' · AI 提案（已人工确认）'
+            : rule.source === 'user' && rule.provenance === 'import' ? ' · 导入' : '';
           const target = GUARD_TARGET_LABELS[rule.target] || rule.target;
           const action = GUARD_ACTION_NAMES[rule.action] || rule.action;
           const hitText = rule.source === 'user' ? ` · 命中 ${rule.hits || 0}` : '';
           const remove = rule.source === 'user'
             ? `<button class="btn btn-ghost btn-sm" type="button" data-rule-remove="${escapeHtml(rule.id)}">删除</button>` : '';
+          const edit = rule.source === 'user' && GUARD_RULE_ACTIONS[rule.target]
+            ? `<button class="btn btn-ghost btn-sm" type="button" data-rule-edit="${escapeHtml(rule.id)}">编辑</button>` : '';
           return `<div class="guard-rule">` +
             `<input type="checkbox" data-rule-toggle="${escapeHtml(rule.id)}" ${enabled ? 'checked' : ''} title="启用/停用" />` +
             `<div class="rule-main"><div class="rule-name">${escapeHtml(rule.name)}</div>` +
-            `<div class="rule-meta">${escapeHtml(`${source} · ${target} · ${action} · ${SEVERITY_LABELS[rule.severity] || rule.severity || '中'}${hitText}`)}</div>` +
-            `<div class="rule-pattern">${escapeHtml(rule.pattern || '')}</div></div>` +
-            `<div class="rule-actions">${remove}</div></div>`;
+            `<div class="rule-meta">${escapeHtml(`${source}${provenance} · ${target} · ${action} · ${SEVERITY_LABELS[rule.severity] || rule.severity || '中'}${hitText}`)}</div>` +
+            `<div class="rule-pattern">${escapeHtml(rule.pattern || '')}</div>` +
+            (rule.note ? `<div class="rule-meta">${escapeHtml(`备注：${rule.note}`)}</div>` : '') + `</div>` +
+            `<div class="rule-actions">${edit}${remove}</div></div>`;
         };
         rulesBox.innerHTML = [...groups.entries()].map(([key, items], index) => {
           const [target, category] = key.split('\u0000');
@@ -4082,6 +4089,9 @@
       });
       rulesBox.querySelectorAll('[data-rule-remove]').forEach((button) => {
         button.addEventListener('click', () => removeGuardRule(button.dataset.ruleRemove));
+      });
+      rulesBox.querySelectorAll('[data-rule-edit]').forEach((button) => {
+        button.addEventListener('click', () => editGuardRule(button.dataset.ruleEdit));
       });
     }
     if (protectedBox) {
@@ -4767,13 +4777,58 @@
     const pattern = ($('#guard-rule-pattern') && $('#guard-rule-pattern').value.trim()) || '';
     const action = ($('#guard-rule-action') && $('#guard-rule-action').value) || 'alert';
     const severity = ($('#guard-rule-severity') && $('#guard-rule-severity').value) || 'medium';
+    const note = ($('#guard-rule-note') && $('#guard-rule-note').value.trim()) || '';
+    const layer = ($('#guard-rule-layer') && $('#guard-rule-layer').value) || '';
     if (!pattern) { toast('请填写匹配内容'); return; }
+    if (guardRuleEditingId) {
+      if (!await secureConfirm('修改防御规则', `将更新规则「${name}」的匹配范围或处置方式；未修改字段保持不变。`, '保存', true)) return;
+      const response = await callApi('guard_rule_update', guardRuleEditingId,
+        { name, target, pattern, action, severity, note, layer });
+      if (!response.ok) { toast(response.error || '修改失败'); return; }
+      toast('规则已修改并刷新主动防御');
+      resetGuardRuleEditor();
+      await refreshGuardRules();
+      return;
+    }
     if (!await secureConfirm('添加防御规则', `规则「${name}」会改变主动防御匹配行为。`, '添加', true)) return;
-    const response = await callApi('guard_rule_add', name, target, pattern, action, severity, '');
+    const response = await callApi('guard_rule_add', name, target, pattern, action, severity, note, layer);
     if (!response.ok) { toast(response.error || '添加失败'); return; }
     toast('规则已添加');
-    if ($('#guard-rule-pattern')) $('#guard-rule-pattern').value = '';
+    resetGuardRuleEditor();
     await refreshGuardRules();
+  }
+
+  function resetGuardRuleEditor() {
+    guardRuleEditingId = '';
+    ['#guard-rule-name', '#guard-rule-pattern', '#guard-rule-note', '#guard-rule-sample'].forEach((selector) => {
+      if ($(selector)) $(selector).value = '';
+    });
+    if ($('#guard-rule-layer')) $('#guard-rule-layer').value = 'prompt';
+    if ($('#guard-rule-add')) $('#guard-rule-add').textContent = '添加规则';
+    if ($('#guard-rule-cancel')) $('#guard-rule-cancel').hidden = true;
+  }
+
+  function editGuardRule(ruleId) {
+    const rule = (state.guardRules || []).find((item) => item.id === ruleId);
+    if (!rule || rule.source !== 'user' || !GUARD_RULE_ACTIONS[rule.target]) {
+      toast('只有当前界面支持的自定义规则可以编辑');
+      return;
+    }
+    guardRuleEditingId = rule.id;
+    const details = $('#guard-rule-add')?.closest('details');
+    if (details) details.open = true;
+    if ($('#guard-rule-name')) $('#guard-rule-name').value = rule.name || '';
+    if ($('#guard-rule-target')) $('#guard-rule-target').value = rule.target || 'file';
+    syncGuardRuleActions();
+    if ($('#guard-rule-action')) $('#guard-rule-action').value = rule.action || 'alert';
+    if ($('#guard-rule-severity')) $('#guard-rule-severity').value = rule.severity || 'medium';
+    if ($('#guard-rule-layer')) $('#guard-rule-layer').value = rule.layer || '';
+    if ($('#guard-rule-pattern')) $('#guard-rule-pattern').value = rule.pattern || '';
+    if ($('#guard-rule-note')) $('#guard-rule-note').value = rule.note || '';
+    if ($('#guard-rule-add')) $('#guard-rule-add').textContent = '保存修改';
+    if ($('#guard-rule-cancel')) $('#guard-rule-cancel').hidden = false;
+    $('#guard-rule-name')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    toast('正在编辑规则；核对后点击“保存修改”');
   }
 
   async function exportRulePack() {
@@ -6212,6 +6267,7 @@
     if ($('#guard-prot-add')) $('#guard-prot-add').addEventListener('click', addGuardProtected);
     if ($('#guard-reg-add')) $('#guard-reg-add').addEventListener('click', addGuardRegistry);
     if ($('#guard-rule-add')) $('#guard-rule-add').addEventListener('click', addGuardRule);
+    if ($('#guard-rule-cancel')) $('#guard-rule-cancel').addEventListener('click', resetGuardRuleEditor);
     if ($('#guard-rule-reload')) $('#guard-rule-reload').addEventListener('click', reloadGuardRules);
     $('#guard-pack-export')?.addEventListener('click', exportRulePack);
     $('#guard-pack-import')?.addEventListener('click', () => $('#guard-pack-file')?.click());
@@ -7854,5 +7910,7 @@
     input.select();
   });
 
+  // 独立模块（例如 AI 规则治理 UI）复用现有鉴权/访问密码验证与提示。
+  window.DreamAV = Object.freeze({ api: callApi, toast, escapeHtml });
   boot();
 })();

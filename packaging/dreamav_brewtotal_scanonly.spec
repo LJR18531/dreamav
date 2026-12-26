@@ -138,8 +138,12 @@ for pkg in ("lightgbm", "onnxruntime", "yara", "capstone", "unicorn",
             "py7zr", "pefile", "pyzipper"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
-        datas += pkg_datas
-        binaries += pkg_binaries
+        # 编译头文件/静态库/PDB 不属于运行时；在进入 Analysis 前就过滤，
+        # 避免 collect_all 把 .lib/.h 打进发布包后再靠脚本删除。
+        datas += [entry for entry in pkg_datas
+                  if Path(entry[0]).suffix.lower() not in (".lib", ".h", ".hpp", ".pdb")]
+        binaries += [entry for entry in pkg_binaries
+                     if Path(entry[0]).suffix.lower() not in (".lib", ".h", ".hpp", ".pdb")]
         hiddenimports += pkg_hidden
     except Exception as exc:  # pragma: no cover - build-time fallback
         print(f"[spec] collect_all({pkg}) skipped: {exc}")
@@ -154,6 +158,13 @@ excludes = [
     "PyQt5", "PyQt6", "PySide2", "PySide6",
     "pandas", "sklearn", "matplotlib", "IPython", "notebook", "jupyter",
     "tkinter", "webview", "gevent", "pythonnet", "PIL",
+    # 推理只需要 scipy.sparse；排除其它子模块和 onnx 导出/训练工具。
+    "onnx",
+    "scipy.cluster", "scipy.constants", "scipy.datasets", "scipy.differentiate",
+    "scipy.fft", "scipy.fftpack", "scipy.integrate", "scipy.interpolate",
+    "scipy.io", "scipy.linalg", "scipy.ndimage", "scipy.odr", "scipy.optimize",
+    "scipy.signal", "scipy.special", "scipy.spatial", "scipy.stats",
+    "scipy.sparse.linalg", "scipy.sparse.csgraph", "scipy.sparse.tests",
     # Active defense / network policy / kernel / GUI.
     "dreamav.guard", "dreamav.wesp", "dreamav.r0", "dreamav.network",
     "dreamav.gui", "dreamav.gui_web", "dreamav.cli", "dreamav.crypto",

@@ -1,0 +1,20 @@
+[package]
+name = "dreamav-vaultctl"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "DreamAV user vault streaming AEAD and password-wrapping backend"
+
+[dependencies]
+aes-gcm = "=0.10.3"
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+rand = "=0.8.8"
+zeroize = "=1.9.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

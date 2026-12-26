@@ -125,6 +125,11 @@ if etw_exe.exists():
     if ferrisetw_license.exists():
         datas.append((str(ferrisetw_license), "rust/dreamav-etw/vendor/ferrisetw"))
 
+# 用户保险库 Rust 后端（独立口令加密；缺失时核心会明确报错，不静默回退明文）。
+vault_exe = ROOT / "rust" / "dreamav-vaultctl" / "target" / "release" / "dreamav-vaultctl.exe"
+if vault_exe.exists():
+    datas.append((str(vault_exe), "rust/dreamav-vaultctl"))
+
 hiddenimports = [
     "dreamav.cli.__main__",
     "dreamav.gui_web.api",
@@ -165,11 +170,25 @@ hiddenimports = [
 ]
 
 binaries = []
+# 只保留运行时需要的二进制/资源：collect_all 会把 .lib、.h、.hpp、.pdb 等
+# 编译/调试产物一并带入包，其中 unicorn.lib 单项约 50 MB。过滤规则只影响
+# 打包清单，不改变运行库；不要删除 .dll/.pyd/.so/.dylib/数据文件。
+_BUNDLE_DROP_SUFFIXES = (".lib", ".h", ".hpp", ".pdb")
+
+
+def _runtime_asset(entry):
+    try:
+        source = Path(entry[0])
+    except (TypeError, IndexError):
+        return True
+    return source.suffix.lower() not in _BUNDLE_DROP_SUFFIXES
+
+
 for pkg in ("lightgbm", "onnxruntime", "yara", "capstone", "unicorn", "py7zr", "pefile"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
-        datas += pkg_datas
-        binaries += pkg_binaries
+        datas += [entry for entry in pkg_datas if _runtime_asset(entry)]
+        binaries += [entry for entry in pkg_binaries if _runtime_asset(entry)]
         hiddenimports += pkg_hidden
     except Exception as exc:  # 某个包没有 hook 就只退化成普通 import
         print(f"[spec] collect_all({pkg}) 跳过: {exc}")
@@ -186,6 +205,14 @@ excludes = [
     "pandas", "sklearn", "matplotlib", "IPython", "notebook", "jupyter",
     "dreamav.cli.etf_signal", "third_party.etf_dual_momentum_core",
     "tkinter",
+    # LightGBM 只需要 scipy.sparse；其它 scipy 子模块（统计/FFT/插值/优化等）
+    # 及 onnx 训练/导出工具不属于推理运行时。逐子模块排除，避免误删整个 scipy。
+    "onnx",
+    "scipy.cluster", "scipy.constants", "scipy.datasets", "scipy.differentiate",
+    "scipy.fft", "scipy.fftpack", "scipy.integrate", "scipy.interpolate",
+    "scipy.io", "scipy.linalg", "scipy.ndimage", "scipy.odr", "scipy.optimize",
+    "scipy.signal", "scipy.special", "scipy.spatial", "scipy.stats",
+    "scipy.sparse.linalg", "scipy.sparse.csgraph", "scipy.sparse.tests",
 ]
 
 a = Analysis(

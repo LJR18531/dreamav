@@ -63,6 +63,8 @@
 /csharp/.vs/
 /rust/dreamav-etw/target/
 /rust/dreamav-etw/target-*/
+/rust/dreamav-vaultctl/target/
+/rust/dreamav-vaultctl/target-*/
 __pycache__/
 *.py[cod]
 .pytest_cache/

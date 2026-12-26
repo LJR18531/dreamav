@@ -1086,6 +1086,11 @@ class Rule:
     hits: int = 0
     last_hit: float = 0.0
     layer: str = ""        # silent|prompt|trust；空 = 按内置/用户规则默认推断
+    # 来源治理：source 表示内置/用户归属；provenance 说明谁创建了用户规则。
+    # AI 仅生成待确认提案，人工确认并成功落盘时才写 ai 并递增 revision。
+    provenance: str = "manual"   # manual|import|ai
+    revision: int = 1
+    updated: float = 0.0
 
     def resolved_layer(self) -> str:
         """解析实际生效的分层。
@@ -1242,6 +1247,11 @@ def compile_guard_policy(data: object) -> GuardPolicy:
                 hits=int(raw.get("hits") or 0),
                 last_hit=float(raw.get("last_hit") or 0.0),
                 layer=layer,
+                provenance=(str(raw.get("provenance") or "manual")
+                            if str(raw.get("provenance") or "manual") in
+                            ("manual", "import", "ai") else "manual"),
+                revision=int(raw.get("revision") or 1),
+                updated=float(raw.get("updated") or 0.0),
             )
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("自定义规则包含无效数值") from exc
@@ -1249,7 +1259,9 @@ def compile_guard_policy(data: object) -> GuardPolicy:
         if error:
             raise ValueError(f"规则 {rule.name} 未加载：{error}")
         if (type(rule.enabled) is not bool or rule.hits < 0 or '\x00' in rule.pattern
-                or not math.isfinite(rule.created) or not math.isfinite(rule.last_hit)):
+                or not math.isfinite(rule.created) or not math.isfinite(rule.last_hit)
+                or type(rule.revision) is not int or rule.revision < 1
+                or not math.isfinite(rule.updated) or rule.updated < 0):
             raise ValueError(f"规则 {rule.name} 包含无效字段")
         user_rules.append(rule)
     for raw in protected:
@@ -1438,7 +1450,7 @@ class RuleSet:
             effective_layer = rule.resolved_layer()
             haystack = " ".join((rule.id, rule.name, rule.pattern, rule.category,
                                  rule.target, rule.severity, rule.source, rule.note,
-                                 rule.layer, effective_layer)).lower()
+                                 rule.layer, effective_layer, rule.provenance)).lower()
             if any(token not in haystack for token in tokens):
                 continue
             if filters["target"] and rule.target.lower() != filters["target"]:
@@ -1510,7 +1522,7 @@ class RuleSet:
                 id=rid, name=name, target=target, pattern=pattern, action=action,
                 severity=severity, category=str(raw.get("category") or "导入规则"),
                 source="user", enabled=False, note=str(raw.get("note") or ""),
-                layer=layer,
+                layer=layer, provenance="import", revision=1, updated=time.time(),
             ))
         return out, "", warnings
 
@@ -1565,12 +1577,18 @@ class RuleSet:
                 return rule
         return None
 
-    def set_enabled(self, rule_id: str, enabled: bool) -> tuple[bool, str]:
+    def set_enabled(self, rule_id: str, enabled: bool, *,
+                    provenance: str | None = None) -> tuple[bool, str]:
+        if provenance is not None and provenance not in ("manual", "import", "ai"):
+            return False, "无效的规则来源标记"
         with self._lock:
             _, current = self.snapshot
             user = next((rule for rule in current.rules if rule.id == rule_id), None)
             if user is not None:
-                rules = tuple(replace(rule, enabled=bool(enabled)) if rule is user else rule
+                rules = tuple(replace(rule, enabled=bool(enabled),
+                                      revision=rule.revision + 1, updated=time.time(),
+                                      provenance=(provenance if provenance is not None
+                                                  else rule.provenance)) if rule is user else rule
                               for rule in current.rules)
                 return self._save(current._replace(rules=rules))
             if not any(rule.id == rule_id for rule in self.builtin_rules()):
@@ -1579,13 +1597,19 @@ class RuleSet:
             return self._save(current._replace(disabled=disabled))
 
     def add_rule(self, name: str, target: str, pattern: str, action: str,
-                 severity: str = "medium", note: str = "", layer: str = "") -> tuple[Rule | None, str]:
+                 severity: str = "medium", note: str = "", layer: str = "",
+                 *, enabled: bool = True,
+                 provenance: str = "manual") -> tuple[Rule | None, str]:
         target = str(target or "").strip().lower()
         action = str(action or "").strip().lower()
         pattern = str(pattern or "").strip()
         layer = str(layer or "").strip().lower()
         if layer and layer not in VALID_LAYERS:
             return None, f"不支持的 layer「{layer}」，可用：silent / prompt / trust"
+        if type(enabled) is not bool:
+            return None, "enabled 必须是布尔值"
+        if provenance not in ("manual", "import", "ai"):
+            return None, "无效的规则来源标记"
         error = rule_validation_error(target, action, pattern)
         if error:
             return None, error
@@ -1597,8 +1621,9 @@ class RuleSet:
         rule = Rule(
             id=f"user-{uuid.uuid4().hex[:8]}", name=str(name or "自定义规则").strip()[:80],
             target=target, pattern=pattern, action=action,
-            severity=severity, source="user", enabled=True,
+            severity=severity, source="user", enabled=bool(enabled),
             note=str(note or "")[:200], created=time.time(), layer=layer,
+            provenance=provenance, revision=1, updated=time.time(),
         )
         with self._lock:
             _, current = self.snapshot
@@ -1607,6 +1632,93 @@ class RuleSet:
                 return None, "相同类型/匹配/动作的规则已存在"
             ok, error = self._save(current._replace(rules=(*current.rules, rule)))
             return (rule, "") if ok else (None, error)
+
+    def update_rule(self, rule_id: str, *, name: str | None = None,
+                    target: str | None = None, pattern: str | None = None,
+                    action: str | None = None, severity: str | None = None,
+                    category: str | None = None, note: str | None = None,
+                    layer: str | None = None, enabled: bool | None = None,
+                    provenance: str | None = None) -> tuple[Rule | None, str]:
+        """编辑一条用户规则；内置规则和受保护资源不能经此入口修改。
+
+        所有字段完整校验后在规则锁内一次替换并原子保存，失败不会留下半条更新。
+        revision/updated 用于审计及识别过期的 AI 提案。
+        """
+        if provenance is not None and provenance not in ("manual", "import", "ai"):
+            return None, "无效的规则来源标记"
+        with self._lock:
+            _, current = self.snapshot
+            existing = next((rule for rule in current.rules if rule.id == rule_id), None)
+            if existing is None:
+                if any(item.id == rule_id for item in self.builtin_rules()):
+                    return None, "内置规则不能编辑，只能停用或调整处置策略"
+                return None, "规则不存在"
+            new_name = existing.name if name is None else str(name).strip()
+            if not new_name or len(new_name) > 80:
+                return None, "规则名长度必须为 1 到 80 个字符"
+            new_target = (existing.target if target is None
+                          else str(target).strip().lower())
+            new_action = (existing.action if action is None
+                          else str(action).strip().lower())
+            new_pattern = (existing.pattern if pattern is None
+                           else str(pattern).strip())
+            if len(new_pattern) > 1024 or "\x00" in new_pattern:
+                return None, "匹配内容最长 1024 个字符且不能包含 NUL"
+            error = rule_validation_error(new_target, new_action, new_pattern)
+            if error:
+                return None, error
+            if new_target == "registry":
+                new_pattern, reg_error = _normalize_reg_pattern(new_pattern)
+                if reg_error:
+                    return None, reg_error
+            new_severity = (existing.severity if severity is None
+                            else str(severity).strip().lower())
+            if new_severity not in ("info", "low", "medium", "high", "critical"):
+                return None, "不支持的严重度"
+            new_category = (existing.category if category is None
+                            else str(category).strip())
+            if not new_category or len(new_category) > 40 or "\x00" in new_category:
+                return None, "分类长度必须为 1 到 40 个字符"
+            new_note = existing.note if note is None else str(note).strip()
+            if len(new_note) > 200 or "\x00" in new_note:
+                return None, "备注最长 200 个字符"
+            if layer is None:
+                new_layer = existing.layer
+            else:
+                new_layer = str(layer).strip().lower()
+                if new_layer and new_layer not in VALID_LAYERS:
+                    return None, f"不支持的 layer「{new_layer}」，可用：silent / prompt / trust"
+            if enabled is None:
+                new_enabled = existing.enabled
+            elif type(enabled) is bool:
+                new_enabled = enabled
+            else:
+                return None, "enabled 必须是布尔值"
+            for item in current.rules:
+                if (item.id != rule_id
+                        and (item.target, item.action, item.pattern.lower())
+                        == (new_target, new_action, new_pattern.lower())):
+                    return None, "相同类型/匹配/动作的规则已存在"
+            semantic_changed = (
+                new_target != existing.target or new_pattern.lower() != existing.pattern.lower()
+                or new_action != existing.action or new_layer != existing.layer)
+            updated_rule = replace(
+                existing, name=new_name, target=new_target, pattern=new_pattern,
+                action=new_action, severity=new_severity, category=new_category,
+                note=new_note, layer=new_layer, enabled=new_enabled,
+                provenance=provenance if provenance is not None else existing.provenance,
+                revision=existing.revision + 1, updated=time.time(),
+                # 命中数绑定旧的语义；修改 pattern/action/layer/target 后清零，
+                # 防止历史统计被写到一条含义已经不同的新规则上。
+                hits=0 if semantic_changed else existing.hits,
+                last_hit=0.0 if semantic_changed else existing.last_hit,
+            )
+            if semantic_changed:
+                self._stats.pop(rule_id, None)
+            rules = tuple(updated_rule if rule.id == rule_id else rule
+                          for rule in current.rules)
+            ok, save_error = self._save(current._replace(rules=rules))
+            return (updated_rule, "") if ok else (None, save_error)
 
     def remove_rule(self, rule_id: str) -> tuple[bool, str]:
         with self._lock:

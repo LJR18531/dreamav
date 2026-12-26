@@ -174,6 +174,7 @@ class WebApi:
         self._guard_starting = False
         self._guard_wesp_stop_error = ""
         self._guard_ruleset: Any = None
+        self._ai_rule_advisor: Any = None
         self._access = AccessControl()
         self._network_control = NetworkControl()
         self._timeline_store: Any = None
@@ -2824,6 +2825,18 @@ class WebApi:
             return self._guard_for_rules().add_rule(name, target, pattern, action,
                                                     severity, note, layer)
 
+    def guard_rule_update(self, rule_id: str, fields: Any = None) -> dict[str, Any]:
+        """编辑用户规则；只接受白名单字段，不修改内置规则和受保护资源。"""
+        if not isinstance(fields, dict) or not fields:
+            return {"ok": False, "error": "缺少要修改的规则字段"}
+        allowed = {"name", "target", "pattern", "action", "severity", "category",
+                   "note", "layer", "enabled"}
+        unknown = sorted(set(fields) - allowed)
+        if unknown:
+            return {"ok": False, "error": "不支持编辑的字段：" + ", ".join(unknown[:8])}
+        with self._guard_lock:
+            return self._guard_for_rules().update_rule(str(rule_id), **fields)
+
     def guard_rule_remove(self, rule_id: str) -> dict[str, Any]:
         with self._guard_lock:
             return self._guard_for_rules().remove_rule(str(rule_id))
@@ -2842,6 +2855,60 @@ class WebApi:
             return {"ok": True, **guard.test_rule(str(target), str(sample))}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ------------------------------------------------------------ AI 规则治理
+    def _ai_advisor(self) -> Any:
+        with self._guard_lock:
+            if self._ai_rule_advisor is None:
+                from ..guard.ai_rules import AiRuleAdvisor
+
+                def apply(change: Any) -> tuple[Any, str]:
+                    guard = self._guard
+                    if guard is not None and getattr(guard, "rules", None) is self._ruleset():
+                        return guard.apply_rule_transaction(change)
+                    return change()
+
+                self._ai_rule_advisor = AiRuleAdvisor(self._ruleset(), apply=apply)
+            return self._ai_rule_advisor
+
+    def ai_rules_status(self) -> dict[str, Any]:
+        try:
+            return self._ai_advisor().status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def ai_rules_save_config(self, provider: str, endpoint: str, model: str,
+                             api_key: str = "", timeout_s: float = 60.0,
+                             clear_api_key: bool = False) -> dict[str, Any]:
+        try:
+            from ..guard.ai_rules import save_ai_config
+
+            cfg = save_ai_config(provider, endpoint, model, api_key=api_key or "",
+                                 timeout_s=timeout_s, clear_api_key=bool(clear_api_key))
+            return {"ok": True, "config": cfg.public(),
+                    "note": "API key 仅保存到本机配置，不会在状态/日志中回显。"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def ai_rules_propose(self, request: str, context: Any = None) -> dict[str, Any]:
+        try:
+            return self._ai_advisor().propose(str(request or ""), context=context)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def ai_rules_confirm(self, proposal_id: str, digest: str,
+                         confirm: bool = False) -> dict[str, Any]:
+        try:
+            return self._ai_advisor().confirm(str(proposal_id or ""), str(digest or ""),
+                                              confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def ai_rules_reject(self, proposal_id: str, confirm: bool = False) -> dict[str, Any]:
+        try:
+            return self._ai_advisor().reject(str(proposal_id or ""), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
 
     def guard_protected_add(self, kind: str, path: str, action: str = "restore") -> dict[str, Any]:
         with self._guard_lock:

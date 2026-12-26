@@ -17,6 +17,7 @@
 </script>
 <title>DreamAV</title>
 <link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="ai_rules.css" />
 </head>
 <body>
 <!-- 线性图标：全部内联 SVG，无外部字体/图标/CDN -->
@@ -1214,7 +1215,15 @@
                 <option value="high">高</option>
                 <option value="critical">严重</option>
               </select>
+              <select class="select" id="guard-rule-layer" aria-label="命中后的处理层级">
+                <option value="prompt">询问用户</option>
+                <option value="silent">静默处置</option>
+                <option value="trust">信任放行</option>
+                <option value="">按默认推断</option>
+              </select>
+              <input class="path-input" id="guard-rule-note" maxlength="200" placeholder="备注（可选，写清用途和风险）" />
               <button class="btn btn-secondary btn-sm" type="button" id="guard-rule-add">添加规则</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="guard-rule-cancel" hidden>取消编辑</button>
             </div>
             <div class="guard-form">
               <input class="path-input" id="guard-rule-sample" placeholder="测试样例：路径或 HKCU\...\Value" spellcheck="false" />
@@ -1223,6 +1232,35 @@
             </details>
             <p class="panel-note" id="guard-rule-test-result">输入样例可测试会命中哪些规则。</p>
             <div class="guard-rules" id="guard-rules"><p class="panel-note">加载中…</p></div>
+          </div>
+
+          <div class="panel-card" id="ai-rules-card">
+            <div class="card-head-row">
+              <div class="card-title">AI 规则助手 <span class="guard-count" id="ai-rules-pending-count">0</span></div>
+              <button class="btn btn-ghost btn-sm" type="button" id="ai-rules-refresh">刷新</button>
+            </div>
+            <p class="panel-note">AI 只提出规则建议，绝不直接改规则；每条都必须由你核对内容后点击确认。可使用本机 Ollama 或自己的兼容 API。</p>
+            <details class="rule-editor" id="ai-rules-config-details">
+              <summary>AI 接口设置（API key 不会回显）</summary>
+              <div class="guard-form ai-rules-form">
+                <select class="select" id="ai-provider" aria-label="AI 提供商">
+                  <option value="ollama">Ollama（本机）</option>
+                  <option value="openai">OpenAI 兼容接口</option>
+                </select>
+                <input class="path-input" id="ai-endpoint" placeholder="http://127.0.0.1:11434/api/chat" spellcheck="false" />
+                <input class="path-input" id="ai-model" placeholder="模型名，例如 qwen2.5:7b" spellcheck="false" />
+                <input class="path-input" id="ai-api-key" type="password" autocomplete="new-password" placeholder="API key（留空保留旧值）" />
+                <input class="path-input" id="ai-timeout" type="number" min="5" max="180" value="60" aria-label="超时秒数" />
+                <button class="btn btn-secondary btn-sm" type="button" id="ai-config-save">保存接口设置</button>
+              </div>
+              <p class="panel-note" id="ai-config-status" role="status"></p>
+            </details>
+            <div class="guard-form ai-rules-form">
+              <textarea class="path-input ai-rules-request" id="ai-rules-request" rows="4" maxlength="4000" placeholder="例如：为 C:\\Users\\Public\\demo.exe 添加一条仅告警的文件规则，说明风险和原因。"></textarea>
+              <button class="btn btn-secondary btn-sm" type="button" id="ai-rules-propose">生成待审提案</button>
+            </div>
+            <p class="panel-note" id="ai-rules-status" role="status">尚未加载 AI 规则状态。</p>
+            <div class="ai-rule-proposals" id="ai-rule-proposals"><p class="panel-note">没有待审提案。</p></div>
           </div>
 
           <div class="panel-card">
@@ -1467,5 +1505,6 @@
   <span class="toast-text" id="toast-text"></span>
 </div>
 <script src="app.js"></script>
+<script src="ai_rules.js"></script>
 </body>
 </html>

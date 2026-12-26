@@ -2181,6 +2181,29 @@ class Guard:
         return self._change_rules(lambda: self.rules.add_rule(
             name, target, pattern, action, severity, note, layer), "rule")
 
+    def update_rule(self, rule_id: str, **changes: Any) -> dict[str, Any]:
+        """编辑用户规则并刷新正在运行的 Guard 订阅。"""
+        return self._change_rules(
+            lambda: self.rules.update_rule(str(rule_id), **changes), "rule")
+
+    def apply_rule_transaction(self, change: Callable[[], tuple[Any, str]]) -> tuple[Any, str]:
+        """供受控治理链路（例如 AI 已人工确认的提案）复用的原子变更入口。
+
+        规则写入和 Guard 运行时重载在同一生命周期锁内完成；返回底层
+        ``(value, error)``，调用方必须检查 error，不得把调用成功当作已生效。
+        """
+        outcome: list[tuple[Any, str]] = []
+
+        def wrapped() -> tuple[Any, str]:
+            result = change()
+            outcome.append(result)
+            return result
+
+        response = self._change_rules(wrapped)
+        if outcome:
+            return outcome[0]
+        return None, str(response.get("error") or "规则变更未执行")
+
     def remove_rule(self, rule_id: str) -> dict[str, Any]:
         return self._change_rules(lambda: self.rules.remove_rule(str(rule_id)))
 
