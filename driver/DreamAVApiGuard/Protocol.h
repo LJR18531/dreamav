@@ -1,5 +1,5 @@
 /*
- * DreamAVApiGuard 内核态 API 拦截驱动 ABI（1.2.0，wire layout 与 ABI 1 兼容）。
+ * DreamAVApiGuard 内核态 API 拦截驱动 ABI（1.3.0，wire layout 随 MAX_RULES 扩展）。
  *
  * 本驱动只使用微软公开支持的内核回调进行 API 级拦截：
  *   - ObRegisterCallbacks：进程/线程句柄创建与复制（NtOpenProcess / NtOpenThread
@@ -13,10 +13,13 @@
  *
  * 1.2.0 多租户隔离：
  *   - 两个租户 owner：0 = DreamAV 主程序（系统租户），1 = 合作加载器（合作租户）；
- *   - 每个租户拥有独立的规则子集、模式、锚点 PID 与 64 条事件环；底层仍共享
- *     32 条规则/128 条事件的总容量，任一租户的 SET_RULES 仅替换自己的规则，
+ *   - 每个租户拥有独立的规则子集、模式、锚点 PID 与 64 条事件环；底层共享
+ *     256 条规则/128 条事件的总容量，任一租户的 SET_RULES 仅替换自己的规则，
  *     CLEAR_RULES/CLEAR_EVENTS 仅清理自己的子集，池满时返回资源不足而不驱逐
  *     另一租户规则；
+ *   - 1.3.0 将共享规则池从 32 扩展到 256：DreamAV 系统租户占用 224 条，
+ *     合作租户保留 32 条规则槽位；驱动按租户/类型索引规则，避免逐条扫描
+ *     无关规则；
  *   - Flags 低 8 位 = OwnerId（0..MAX_OWNERS-1），高位必须为 0；
  *   - 规则 OwnerId 由驱动按输入 Flags 强制写入，调用方传入 0 或同租户值均可；
  *   - 事件 Flags 高 8 位（>>8）编码所属 OwnerId；
@@ -29,9 +32,9 @@
 #define DREAMAV_APIG_DEVICE_NAME L"\\Device\\DreamAVApiGuard"
 #define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
 #define DREAMAV_APIG_ABI_VERSION 1u
-/* 0x00MMmmpp：1.2.0 */
-#define DREAMAV_APIG_DRIVER_VERSION 0x00010200u
-#define DREAMAV_APIG_MAX_RULES 32u
+/* 0x00MMmmpp：1.3.0 */
+#define DREAMAV_APIG_DRIVER_VERSION 0x00010300u
+#define DREAMAV_APIG_MAX_RULES 256u
 #define DREAMAV_APIG_MAX_EVENTS 128u
 #define DREAMAV_APIG_MAX_OWNERS 2u
 #define DREAMAV_APIG_EVENTS_PER_OWNER 64u

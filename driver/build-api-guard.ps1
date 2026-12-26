@@ -114,7 +114,7 @@ Write-Host '[5/5] 生成 build-info.json' -ForegroundColor Cyan
 $hash = (Get-FileHash -LiteralPath $sys -Algorithm SHA256).Hash
 $info = [ordered]@{
     driver = 'DreamAVApiGuard'
-    driver_version = '1.2.0'
+    driver_version = '1.3.0'
     abi = 1
     built_at = (Get-Date).ToString('o')
     configuration = $Configuration
@@ -133,7 +133,7 @@ $info = [ordered]@{
     limits = @(
         'Uses documented kernel callbacks (ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx); no SSDT/ntoskrnl patching',
         'No built-in rules; partner loader must upload rules via IOCTL',
-        'Fixed in-memory rule table (32 rules) and bounded event ring (128 events)',
+        'Fixed in-memory rule table (256 rules; 224 system tenant slots + 32 partner tenant slots) and bounded event ring (128 events)',
         'Requires test signing or a production-signed package to load'
     )
 }

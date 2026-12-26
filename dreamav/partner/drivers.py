@@ -66,7 +66,7 @@ _BOOT_GUARD_MAX_ALLOW_PIDS = 8
 _KERNEL_MAX_BOOT_EVENTS = 128
 _ARP_MAX_BINDINGS = 16
 _ARP_MAX_EVENTS = 128
-_API_GUARD_MAX_RULES = 32
+_API_GUARD_MAX_RULES = 256
 _API_GUARD_MAX_EVENTS = 64
 _API_GUARD_EVENT_BATCH = 16
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
@@ -654,7 +654,7 @@ DRIVER_CATALOG["api_guard"] = {
     "name": "DreamAVApiGuard",
     "kind": "kernel-api-interception",
     "device": r"\\.\DreamAVApiGuard",
-    "backend": "DreamAVApiGuard.sys 1.2.0（多租户隔离；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
+    "backend": "DreamAVApiGuard.sys 1.3.0（多租户隔离 + 256 规则池/租户类型索引；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
     "driver_version_min": "1.2.0",
     "related_methods": ["drivers.invoke(driver=api_guard, ...)"],
     "actions": {
@@ -664,7 +664,7 @@ DRIVER_CATALOG["api_guard"] = {
         },
         "version": {
             "permission": "driver.read", "params": {},
-            "description": "ABI/驱动版本（1.2.0+）、max_owners/events_per_owner、tenant_ready、规则与事件容量、已注册回调位图（GET_VERSION）",
+            "description": "ABI/驱动版本（1.2.0+ 多租户、1.3.0 起 256 规则池）、max_owners/events_per_owner、tenant_ready、规则与事件容量、已注册回调位图（GET_VERSION）",
         },
         "set_mode": {
             "permission": "driver.write",
@@ -674,7 +674,7 @@ DRIVER_CATALOG["api_guard"] = {
         "set_rules": {
             "permission": "driver.write",
             "params": {
-                "rules": "必填规则数组（最多 32 条，与系统租户共享 32 条总容量；仅全量替换合作租户 owner=1 自己的规则）",
+                "rules": "必填规则数组（共享 256 条总容量；DreamAV 主程序常驻 224 条内置规则时合作租户保留 32 槽；仅全量替换合作租户 owner=1 自己的规则）",
                 "rule.type": "process_access|registry|process_create",
                 "rule.action": "monitor|block（默认 block）",
                 "rule.caller": "可选调用方镜像通配符，默认 *（可写 DOS 路径/原生 NT 路径/文件名）",

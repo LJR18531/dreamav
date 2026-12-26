@@ -564,7 +564,7 @@ def test_live_multi_tenant_isolation_and_shared_capacity():
         assert system.get_rules()["count"] == 1
         assert partner.get_rules()["count"] == 0
         assert system.status(owner_id=None)["rule_count"] == 1
-        # Shared 32-rule pool: 3 system + 29 partner fits; 30 partner fails without
+        # Shared 256-rule pool: 3 system + 253 partner fits; 254 partner fails without
         # touching system or existing partner rules.
         system.set_rules([sys_rule] + [
             {"type": "registry", "action": "monitor", "caller": "*",
@@ -573,16 +573,16 @@ def test_live_multi_tenant_isolation_and_shared_capacity():
         partner.set_rules([
             {"type": "registry", "action": "monitor", "caller": "*",
              "target": rf"HKCU\Software\DreamAVApiGuardP{i}",
-             "operations": ["set_value"]} for i in range(29)])
-        assert system.status(owner_id=None)["rule_count"] == 32
+             "operations": ["set_value"]} for i in range(ag.MAX_RULES - 3)])
+        assert system.status(owner_id=None)["rule_count"] == ag.MAX_RULES
         with pytest.raises(ag.ApiGuardError):
             partner.set_rules([
                 {"type": "registry", "action": "monitor", "caller": "*",
                  "target": rf"HKCU\Software\DreamAVApiGuardQ{i}",
-                 "operations": ["set_value"]} for i in range(30)])
+                 "operations": ["set_value"]} for i in range(ag.MAX_RULES - 2)])
         assert system.get_rules()["count"] == 3
-        assert partner.get_rules()["count"] == 29
-        assert system.status(owner_id=None)["rule_count"] == 32
+        assert partner.get_rules()["count"] == ag.MAX_RULES - 3
+        assert system.status(owner_id=None)["rule_count"] == ag.MAX_RULES
         # Events carry owner in flags; each tenant drains only its own ring.
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
                                r"Software\DreamAVApiGuardTenantSystem", 0,

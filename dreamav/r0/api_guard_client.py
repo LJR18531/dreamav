@@ -1,13 +1,15 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.2.0,
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.3.0,
 multi-tenant). The driver uses documented Windows kernel callbacks only
 (ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx);
 no SSDT or ntoskrnl patching is performed. The driver contains no built-in
 rules: DreamAV itself directly owns tenant 0 (system), while the partner loader
 owns tenant 1 (partner). Rules, enforcement modes, anchors and event rings are
 isolated per tenant; clearing or polling one tenant never consumes or clears the
-other's state.
+other's state. 1.3.0 expands the shared rule pool to 256 entries (system tenant
+uses 224, partner tenant keeps 32 reserved slots) and indexes rules per tenant
+and type in the kernel for low-overhead matching.
 
 Paths in rules may use local DOS drive paths or native ``\\Device\\...`` paths;
 registry rules may use ``HKLM``/``HKCU``/``HKCR``/``HKU``/``HKCC`` aliases or
@@ -26,9 +28,9 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010200
-DRIVER_VERSION_TEXT = "1.2.0"
-MAX_RULES = 32
+DRIVER_VERSION = 0x00010300
+DRIVER_VERSION_TEXT = "1.3.0"
+MAX_RULES = 256
 MAX_EVENTS = 128
 MAX_OWNERS = 2
 EVENTS_PER_OWNER = 64
@@ -228,7 +230,7 @@ class _EventsOutput(ctypes.Structure):
 
 _STRUCT_SIZES = {
     "_Version": (_Version, 32), "_Status": (_Status, 88), "_Rule": (_Rule, 1320),
-    "_SetRulesInput": (_SetRulesInput, 42248), "_GetRulesOutput": (_GetRulesOutput, 42248),
+    "_SetRulesInput": (_SetRulesInput, 337928), "_GetRulesOutput": (_GetRulesOutput, 337928),
     "_ModeInput": (_ModeInput, 8), "_AnchorInput": (_AnchorInput, 8),
     "_OwnerInput": (_OwnerInput, 8),
     "_Event": (_Event, 1608), "_EventsInput": (_EventsInput, 8),

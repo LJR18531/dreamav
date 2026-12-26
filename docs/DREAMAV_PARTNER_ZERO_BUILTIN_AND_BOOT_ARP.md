@@ -6,7 +6,7 @@
 >
 > **2026-12-26 更新**：`drivers.catalog` 已升级 `catalog_version=8`，
 > `driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`；
-> 在本文档基础上新增 DreamAVApiGuard 1.2.0 多租户内核态 API 拦截驱动，合作加载器固定使用合作租户 owner 1（DreamAV 主程序直接使用系统租户 owner 0），两租户规则/模式/锚点/事件环隔离、共享 32 条规则总池；`drivers.invoke(api_guard, ...)`
+> 在本文档基础上新增 DreamAVApiGuard 1.3.0 多租户内核态 API 拦截驱动，合作加载器固定使用合作租户 owner 1（DreamAV 主程序直接使用系统租户 owner 0，上传 224 条原创内置系统规则），两租户规则/模式/锚点/事件环隔离、共享 256 条规则总池（合作租户保留 32 槽）；`drivers.invoke(api_guard, ...)`
 > 全动作与启动/退出约定见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 13 节与
 > `docs/DREAMAV_PARTNER_LOADER.md` 第 11 节；1.1.0 起 `GET_RULES` 仅管理员读写句柄可读、锚点 PID 同时约束事件读取/清空，驱动事件经 `normalize_api_guard_event` 归一化为 `api_guard_event` 并由加载器后台轮询/`events.poll` 自动送入合作方规则引擎（可用 `kernel_api_guard` 模板）；`load-driver` 默认组件更新为
 > `kernel,filter,wfp,arp,api_guard`。本文档其余内容继续适用于零内置规则、BootGuard 与 DreamAVArp。

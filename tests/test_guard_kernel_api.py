@@ -29,7 +29,7 @@ class FakeApiGuardClient:
     def __init__(self, *, version=None, anchor_pid: int = 0,
                  fail_open: int | None = None, fail_set_rules: int | None = None):
         self.version_info = {
-            "abi_version": 1, "driver_version": "1.2.0", "max_rules": 32,
+            "abi_version": 1, "driver_version": "1.3.0", "max_rules": 256,
             "max_events": 128, "event_batch": 16, "callback_mask": 0xF,
             "max_owners": 2, "events_per_owner": 64,
         }
@@ -179,11 +179,34 @@ def _kernel_process_event(**overrides):
 
 
 def test_builtin_rules_are_bounded_low_noise_and_normalizable():
+    from collections import Counter
+
     rules = builtin_system_rules()
-    assert len(rules) == len(builtin_rule_summaries()) == 20
-    assert sum(1 for r in rules if r["action"] == "block") == 9
+    assert len(rules) == len(builtin_rule_summaries()) == 224
+    assert sum(1 for r in rules if r["action"] == "block") == 45
+    counts = Counter((r["type"], r["action"]) for r in rules)
+    assert counts[("process_access", "block")] == 2
+    assert counts[("registry", "block")] == 6
+    assert counts[("process_create", "block")] == 37
+    assert counts[("process_access", "monitor")] == 24
+    assert counts[("registry", "monitor")] == 108
+    assert counts[("process_create", "monitor")] == 47
     normalized = ag.normalize_rules(rules)
-    assert len(normalized) == 20
+    assert len(normalized) == 224
+    signatures = {
+        (r["type"], r["action"], r["caller"], r["target"], r["value"],
+         r.get("operations"), r.get("access_mask"))
+        for r in normalized
+    }
+    assert len(signatures) == 224
+    # block rules stay ahead of monitor rules within each type so narrow blocks
+    # are never shadowed by broader monitor rules of the same type.
+    for rule_type in ("process_access", "registry", "process_create"):
+        indices = [i for i, r in enumerate(rules) if r["type"] == rule_type]
+        block_indices = [i for i in indices if rules[i]["action"] == "block"]
+        monitor_indices = [i for i in indices if rules[i]["action"] == "monitor"]
+        assert block_indices and monitor_indices
+        assert max(block_indices) < min(monitor_indices)
     # Each block rule is a high-confidence single-action target.
     blocked_targets = {str(r["target"]).lower() for r in rules if r["action"] == "block"}
     assert "lsass.exe" in blocked_targets
@@ -217,10 +240,10 @@ def test_service_start_claims_system_tenant_and_uploads_builtin_rules():
     assert fake.open_fallback is False
     assert fake.anchor_pid == os.getpid()
     assert fake.mode == "monitor"
-    assert len(fake.rules) == 20
+    assert len(fake.rules) == 224
     assert fake.rules[0]["owner_id"] == ag.OWNER_SYSTEM
-    assert status["builtin_rule_count"] == 20
-    assert status["rule_count"] == 20
+    assert status["builtin_rule_count"] == 224
+    assert status["rule_count"] == 224
     assert status["events_per_owner"] == 64
     assert status["callback_mask"] == 0xF
     # start must drain stale events of its own tenant only after uploading rules.
@@ -382,9 +405,9 @@ def test_manager_auto_mode_tracks_guard_mode_and_ingests_kernel_events():
     assert len(fake.rules) == 1 and manager.status()["kernel_policy"]["builtin_rules"] is False
     manager.set_kernel_guard_mode("auto")
     assert fake.mode == "block" and len(fake.rules) == 1
-    # Explicit builtin toggle re-installs DreamAV's 20 built-in system rules.
+    # Explicit builtin toggle re-installs DreamAV's 224 built-in system rules.
     manager.configure({"kernel_guard_builtin_rules": True})
-    assert len(fake.rules) == 20 and manager.status()["kernel_policy"]["builtin_rules"] is True
+    assert len(fake.rules) == 224 and manager.status()["kernel_policy"]["builtin_rules"] is True
     with pytest.raises(ValueError):
         manager.configure({"kernel_guard_mode": "off"})
     with pytest.raises(ValueError):

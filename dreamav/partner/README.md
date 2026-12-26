@@ -45,7 +45,7 @@ Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.ava
 `confirm=true`；终止调用方前拒绝系统/加载器/已声明保护进程。加载器本身不内置任何
 API 检测规则。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`。
 
-内核态拦截由 `drivers.invoke(driver="api_guard", ...)` 调用 `DreamAVApiGuard.sys` 1.2.0
+内核态拦截由 `drivers.invoke(driver="api_guard", ...)` 调用 `DreamAVApiGuard.sys` 1.3.0
 多租户驱动（合作加载器固定使用合作租户 owner 1；DreamAV 主程序直接使用系统租户 owner 0，
 两租户规则/模式/锚点/事件环相互隔离，共享 32 条规则总池且池满返回冲突不驱逐）。旧单租户
 驱动返回 `ERR_CONFLICT(driver_version_conflict)`；完整多租户与主程序直连说明见

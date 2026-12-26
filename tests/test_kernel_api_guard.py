@@ -52,8 +52,8 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ctypes.sizeof(ag._Version) == 32
     assert ctypes.sizeof(ag._Status) == 88
     assert ctypes.sizeof(ag._Rule) == 1320
-    assert ctypes.sizeof(ag._SetRulesInput) == 42248
-    assert ctypes.sizeof(ag._GetRulesOutput) == 42248
+    assert ctypes.sizeof(ag._SetRulesInput) == 337928
+    assert ctypes.sizeof(ag._GetRulesOutput) == 337928
     assert ctypes.sizeof(ag._ModeInput) == 8
     assert ctypes.sizeof(ag._AnchorInput) == 8
     assert ctypes.sizeof(ag._Event) == 1608
@@ -72,8 +72,9 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ag._Event.extra.offset == 1088
     assert ag.MAX_OWNERS == 2 and ag.EVENTS_PER_OWNER == 64
     assert ag.OWNER_SYSTEM == 0 and ag.OWNER_PARTNER == 1
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010200
-    assert ag.DRIVER_VERSION_TEXT == "1.2.0"
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010300
+    assert ag.DRIVER_VERSION_TEXT == "1.3.0"
+    assert ag.MAX_RULES == 256
     # CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x880+n, METHOD_BUFFERED=0, access)
     assert ag.IOCTL_GET_VERSION == 0x226200
     assert ag.IOCTL_GET_STATUS == 0x226204
@@ -136,8 +137,8 @@ def test_native_paths_are_preserved_and_value_limits_enforced():
     assert normalized["target"].endswith(r"\Windows\System32\*.exe")
     assert normalized["access_mask"] == 0x1FFB
 
-    with pytest.raises(ValueError, match="at most 32"):
-        ag.normalize_rules([{"type": "process_create", "target": "x.exe"}] * 33)
+    with pytest.raises(ValueError, match="at most 256"):
+        ag.normalize_rules([{"type": "process_create", "target": "x.exe"}] * 257)
     with pytest.raises(ValueError, match="target is required"):
         ag.normalize_rule({"type": "process_create", "target": "  "})
     with pytest.raises(ValueError, match="unknown fields"):
@@ -234,7 +235,7 @@ def test_mock_gateway_catalog_actions_and_validation(tmp_path):
 
     version = _invoke(service, peer, "api_guard", "version")
     assert version["ok"] is True
-    assert version["result"]["max_rules"] == 32
+    assert version["result"]["max_rules"] == 256
     assert version["result"]["max_owners"] == 2
     assert version["result"]["events_per_owner"] == 64
     assert version["result"]["tenant_ready"] is True
@@ -403,8 +404,8 @@ def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkey
 
     class FullPoolClient(LegacyClient):
         def version(self):
-            return {"driver_version": "1.2.0", "max_owners": 2,
-                    "events_per_owner": 64, "max_rules": 32}
+            return {"driver_version": "1.3.0", "max_owners": 2,
+                    "events_per_owner": 64, "max_rules": 256}
 
         def set_rules(self, rules):
             raise ag.ApiGuardError("insufficient resources", winerror=1450)
@@ -431,7 +432,7 @@ def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {"available": True})
     monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {"available": True})
     monkeypatch.setattr(ag, "probe", lambda *a, **k: {
-        "available": True, "driver_version": "1.2.0", "abi_version": 1,
+        "available": True, "driver_version": "1.3.0", "abi_version": 1,
         "max_owners": 2, "events_per_owner": 64, "tenant_ready": True,
         "mode": "monitor", "rule_count": 2, "callback_names": ["registry"],
     })

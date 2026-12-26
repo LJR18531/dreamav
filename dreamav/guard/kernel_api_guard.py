@@ -1,8 +1,8 @@
 """DreamAV 主程序直连 DreamAVApiGuard 的系统租户（owner 0）客户端。
 
 主程序自己直接打开 ``\\\\.\\DreamAVApiGuard`` 设备，拥有系统租户的规则、模式、
-事件环与锚点；合作加载器只使用合作租户（owner 1），两者在驱动内由 1.2.0
-多租户协议隔离，互不清空规则、事件、模式或锚点。
+事件环与锚点；合作加载器只使用合作租户（owner 1），两者在驱动内由 1.2.0+ 多租户
+协议隔离，互不清空规则、事件、模式或锚点。
 
 主程序内置的系统规则只由本模块上传（驱动本身不内置规则）。``mode="monitor"``
 时 block 规则只产生 would_block 事件；``mode="block"`` 时由内核在 API 生效前
@@ -20,113 +20,18 @@ from collections.abc import Callable
 from typing import Any
 
 from ..r0 import api_guard_client as ag
+from .apiguard_rulepack import BUILTIN_SYSTEM_RULES as _BUILTIN_SYSTEM_RULES_SOURCE
 
 KERNEL_GUARD_TENANT = "system"
 KERNEL_GUARD_OWNER_ID = ag.OWNER_SYSTEM
 POLL_BATCH_ROUNDS = 4
 
 # DreamAV 主程序内置的内核 API 拦截规则（仅上传到系统租户 owner 0）。
-# 设计目标：默认 monitor 只告警；切到 block 时只让高置信度规则真正阻断，
-# 其余规则保持 monitor 以压低误报。规则总数占用共享 32 槽的一部分，剩余槽
-# 留给合作租户；set_rules 池满时驱动返回资源不足且不会驱逐对方规则。
-_BUILTIN_SYSTEM_RULES: tuple[dict[str, Any], ...] = (
-    {
-        "type": "process_access", "action": "block", "caller": "*",
-        "target": "lsass.exe", "operations": ["create", "duplicate"],
-        "access_mask": 0x2 | 0x8 | 0x10 | 0x20 | 0x40,
-    },
-    {
-        "type": "process_access", "action": "monitor", "caller": "*",
-        "target": "winlogon.exe", "operations": ["create", "duplicate"],
-        "access_mask": 0x2 | 0x8 | 0x10 | 0x20 | 0x40,
-    },
-    {
-        "type": "process_access", "action": "monitor", "caller": "*",
-        "target": "services.exe", "operations": ["create", "duplicate"],
-        "access_mask": 0x2 | 0x8 | 0x10 | 0x20 | 0x40,
-    },
-    {
-        "type": "registry", "action": "block", "caller": "*",
-        # 同时覆盖 x64 与 WOW6432Node 的 IFEO Debugger 劫持。
-        "target": r"HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
-        "value": "Debugger", "operations": ["set_value"],
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        # 不带尾随 \*，同时覆盖 Lsa 键自身与子键（Secrets 等）。
-        "target": r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa*",
-        "value": "", "operations": "all",
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender*",
-        "value": "", "operations": "all",
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        # Run* 覆盖 Run/RunOnce/RunServices 等启动项键。
-        "target": r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run*",
-        "value": "", "operations": ["set_value", "delete_value"],
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run*",
-        "value": "", "operations": ["set_value", "delete_value"],
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKLM\SYSTEM\CurrentControlSet\Services\*",
-        "value": "ImagePath", "operations": "all",
-    },
-    {
-        "type": "registry", "action": "block", "caller": "*",
-        "target": r"HKCU\Software\Classes\ms-settings\Shell\Open\command",
-        "value": "", "operations": "all",
-    },
-    {
-        "type": "registry", "action": "block", "caller": "*",
-        "target": r"HKCU\Software\Classes\mscfile\Shell\Open\command",
-        "value": "", "operations": "all",
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKCU\Software\Classes\CLSID\*\*Server32",
-        "value": "", "operations": "all",
-    },
-    {
-        "type": "registry", "action": "monitor", "caller": "*",
-        "target": r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-        "value": "", "operations": "all",
-    },
-    {
-        "type": "process_create", "action": "block", "caller": "*",
-        "target": "schtasks.exe", "value": "* -enc*",
-    },
-    {
-        "type": "process_create", "action": "block", "caller": "*",
-        "target": "schtasks.exe", "value": r"*\users\public\*",
-    },
-    {
-        "type": "process_create", "action": "block", "caller": "*",
-        "target": "vssadmin.exe", "value": "*delete*shadows*",
-    },
-    {
-        "type": "process_create", "action": "block", "caller": "*",
-        "target": "wbadmin.exe", "value": "*delete*catalog*",
-    },
-    {
-        "type": "process_create", "action": "block", "caller": "*",
-        "target": "bcdedit.exe", "value": "*recoveryenabled*no*",
-    },
-    {
-        "type": "process_create", "action": "monitor", "caller": "*",
-        "target": "powershell.exe", "value": "* -enc*",
-    },
-    {
-        "type": "process_create", "action": "monitor", "caller": "*",
-        "target": "pwsh.exe", "value": "* -enc*",
-    },
-)
+# 规则包位于 apiguard_rulepack.py：224 条原创规则（45 条高置信 block + 179 条
+# monitor），系统租户占用共享 256 规则池中的 224 槽，合作租户保留 32 槽。
+# 驱动本身不内置任何规则，由主程序启动时上传到 owner 0；set_rules 池满时
+# 驱动返回资源不足且不会驱逐对方规则。
+_BUILTIN_SYSTEM_RULES = _BUILTIN_SYSTEM_RULES_SOURCE
 
 
 def builtin_system_rules() -> list[dict[str, Any]]:
@@ -504,7 +409,7 @@ class KernelApiGuardService:
                     self._conflict = "shared_rule_capacity_exhausted"
                     self._available = True
                     self._record_error_locked(
-                        "DreamAVApiGuard shared 32-rule pool is full; system tenant rules "
+                        "DreamAVApiGuard shared 256-rule pool is full; system tenant rules "
                         "were not installed (other tenant rules left untouched)", conflict="")
                 elif winerror == ag.ERROR_ACCESS_DENIED:
                     self._conflict = "anchor_or_access_denied"

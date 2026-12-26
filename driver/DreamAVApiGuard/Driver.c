@@ -2,7 +2,7 @@
  * DreamAVApiGuard: kernel-mode API interception driver control plane.
  *
  * The driver exposes a small control device for the partner loader:
- *   - rule snapshot upload (max 32 rules, partner-authored, no built-ins);
+ *   - rule snapshot upload (max 256 rules in the shared pool, no built-ins);
  *   - monitor/block mode and anchor PID self-protection;
  *   - bounded event ring for matched API primitive interceptions.
  *
@@ -20,8 +20,8 @@ DECLARE_CONST_UNICODE_STRING(ApigDeviceSddl,
 C_ASSERT(sizeof(DREAMAV_APIG_VERSION) == 32);
 C_ASSERT(sizeof(DREAMAV_APIG_STATUS) == 88);
 C_ASSERT(sizeof(DREAMAV_APIG_RULE) == 1320);
-C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 42248);
-C_ASSERT(sizeof(DREAMAV_APIG_GET_RULES_OUTPUT) == 42248);
+C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 337928);
+C_ASSERT(sizeof(DREAMAV_APIG_GET_RULES_OUTPUT) == 337928);
 C_ASSERT(sizeof(DREAMAV_APIG_MODE_INPUT) == 8);
 C_ASSERT(sizeof(DREAMAV_APIG_ANCHOR_INPUT) == 8);
 C_ASSERT(sizeof(DREAMAV_APIG_OWNER_INPUT) == 8);
@@ -35,6 +35,11 @@ C_ASSERT(FIELD_OFFSET(DREAMAV_APIG_EVENT, Extra) == 1088);
 PDEVICE_OBJECT g_ApiGuardDevice = NULL;
 EX_PUSH_LOCK g_ApigRuleLock;
 DREAMAV_APIG_RULE g_ApigRules[DREAMAV_APIG_MAX_RULES];
+#define APIG_RULE_TYPE_SLOTS 3u
+static ULONG g_ApigTypeRuleIndex[DREAMAV_APIG_MAX_OWNERS][APIG_RULE_TYPE_SLOTS]
+                                [DREAMAV_APIG_MAX_RULES];
+static ULONG g_ApigTypeRuleCount[DREAMAV_APIG_MAX_OWNERS][APIG_RULE_TYPE_SLOTS];
+static ULONG g_ApigRuleLocalIndex[DREAMAV_APIG_MAX_RULES];
 volatile LONG g_ApigRuleCount = 0;
 volatile LONG g_ApigProcessRuleCount = 0;
 volatile LONG g_ApigRegistryRuleCount = 0;
@@ -336,30 +341,32 @@ BOOLEAN ApigFindProcessRule(_In_ ULONG Owner, _In_ ULONG OperationBit,
 {
     BOOLEAN found = FALSE;
     ULONG count;
-    ULONG index;
-    ULONG localIndex = 0;
+    ULONG listIndex;
     ACCESS_MASK allowedMask = ThreadTarget ? DREAMAV_APIG_THREAD_STRIP_MASK
                                            : DREAMAV_APIG_PROC_STRIP_MASK;
+    if (!ApigOwnerValid(Owner)) {
+        return FALSE;
+    }
     KeEnterCriticalRegion();
     ExAcquirePushLockShared(&g_ApigRuleLock);
-    count = ApigRead32(&g_ApigRuleCount);
+    count = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_PROCESS_ACCESS - 1u];
     if (count > DREAMAV_APIG_MAX_RULES) {
         count = DREAMAV_APIG_MAX_RULES;
     }
-    for (index = 0; index < count; index++) {
-        const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
-        ULONG thisIndex;
-        if (rule->OwnerId != Owner) {
+    for (listIndex = 0; listIndex < count; listIndex++) {
+        ULONG globalIndex =
+            g_ApigTypeRuleIndex[Owner][DREAMAV_APIG_RULE_PROCESS_ACCESS - 1u][listIndex];
+        const DREAMAV_APIG_RULE *rule;
+        if (globalIndex >= DREAMAV_APIG_MAX_RULES) {
             continue;
         }
-        thisIndex = localIndex++;
-        if (rule->Type != DREAMAV_APIG_RULE_PROCESS_ACCESS ||
-            (rule->Operations & OperationBit) == 0 ||
+        rule = &g_ApigRules[globalIndex];
+        if ((rule->Operations & OperationBit) == 0 ||
             !ApigMatchProcessPattern(rule->Caller, CallerPath) ||
             !ApigMatchProcessPattern(rule->Target, TargetPath)) {
             continue;
         }
-        *RuleIndex = thisIndex;
+        *RuleIndex = g_ApigRuleLocalIndex[globalIndex];
         *RuleAction = rule->Action;
         *RuleAccessMask = (rule->AccessMask != 0 ? rule->AccessMask
                                                  : (ULONG)allowedMask) & allowedMask;
@@ -378,23 +385,25 @@ BOOLEAN ApigFindRegistryRule(_In_ ULONG Owner, _In_ ULONG OperationBit,
 {
     BOOLEAN found = FALSE;
     ULONG count;
-    ULONG index;
-    ULONG localIndex = 0;
+    ULONG listIndex;
+    if (!ApigOwnerValid(Owner)) {
+        return FALSE;
+    }
     KeEnterCriticalRegion();
     ExAcquirePushLockShared(&g_ApigRuleLock);
-    count = ApigRead32(&g_ApigRuleCount);
+    count = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_REGISTRY - 1u];
     if (count > DREAMAV_APIG_MAX_RULES) {
         count = DREAMAV_APIG_MAX_RULES;
     }
-    for (index = 0; index < count; index++) {
-        const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
-        ULONG thisIndex;
-        if (rule->OwnerId != Owner) {
+    for (listIndex = 0; listIndex < count; listIndex++) {
+        ULONG globalIndex =
+            g_ApigTypeRuleIndex[Owner][DREAMAV_APIG_RULE_REGISTRY - 1u][listIndex];
+        const DREAMAV_APIG_RULE *rule;
+        if (globalIndex >= DREAMAV_APIG_MAX_RULES) {
             continue;
         }
-        thisIndex = localIndex++;
-        if (rule->Type != DREAMAV_APIG_RULE_REGISTRY ||
-            (rule->Operations & OperationBit) == 0 ||
+        rule = &g_ApigRules[globalIndex];
+        if ((rule->Operations & OperationBit) == 0 ||
             !ApigMatchProcessPattern(rule->Caller, CallerPath)) {
             continue;
         }
@@ -406,7 +415,7 @@ BOOLEAN ApigFindRegistryRule(_In_ ULONG Owner, _In_ ULONG OperationBit,
         if (!ApigMatchTextPattern(rule->Value, ValueName)) {
             continue;
         }
-        *RuleIndex = thisIndex;
+        *RuleIndex = g_ApigRuleLocalIndex[globalIndex];
         *RuleAction = rule->Action;
         found = TRUE;
         break;
@@ -422,28 +431,30 @@ BOOLEAN ApigFindProcessCreateRule(_In_ ULONG Owner, _In_ PCWSTR CallerPath,
 {
     BOOLEAN found = FALSE;
     ULONG count;
-    ULONG index;
-    ULONG localIndex = 0;
+    ULONG listIndex;
+    if (!ApigOwnerValid(Owner)) {
+        return FALSE;
+    }
     KeEnterCriticalRegion();
     ExAcquirePushLockShared(&g_ApigRuleLock);
-    count = ApigRead32(&g_ApigRuleCount);
+    count = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_PROCESS_CREATE - 1u];
     if (count > DREAMAV_APIG_MAX_RULES) {
         count = DREAMAV_APIG_MAX_RULES;
     }
-    for (index = 0; index < count; index++) {
-        const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
-        ULONG thisIndex;
-        if (rule->OwnerId != Owner) {
+    for (listIndex = 0; listIndex < count; listIndex++) {
+        ULONG globalIndex =
+            g_ApigTypeRuleIndex[Owner][DREAMAV_APIG_RULE_PROCESS_CREATE - 1u][listIndex];
+        const DREAMAV_APIG_RULE *rule;
+        if (globalIndex >= DREAMAV_APIG_MAX_RULES) {
             continue;
         }
-        thisIndex = localIndex++;
-        if (rule->Type != DREAMAV_APIG_RULE_PROCESS_CREATE ||
-            !ApigMatchProcessPattern(rule->Caller, CallerPath) ||
+        rule = &g_ApigRules[globalIndex];
+        if (!ApigMatchProcessPattern(rule->Caller, CallerPath) ||
             !ApigMatchProcessPattern(rule->Target, ImagePath) ||
             !ApigMatchTextPattern(rule->Value, CommandLine)) {
             continue;
         }
-        *RuleIndex = thisIndex;
+        *RuleIndex = g_ApigRuleLocalIndex[globalIndex];
         *RuleAction = rule->Action;
         found = TRUE;
         break;
@@ -599,31 +610,18 @@ static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status, _In_ ULONG Owner, 
     Status->BlockOwnerMask = ApigBlockOwnerMask();
 
     if (Scoped && ApigOwnerValid(Owner)) {
-        ULONG count = 0;
-        ULONG processCount = 0;
-        ULONG registryCount = 0;
-        ULONG createCount = 0;
-        ULONG index;
+        ULONG processCount;
+        ULONG registryCount;
+        ULONG createCount;
         KeEnterCriticalRegion();
         ExAcquirePushLockShared(&g_ApigRuleLock);
-        for (index = 0; index < totalCount; index++) {
-            const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
-            if (rule->OwnerId != Owner) {
-                continue;
-            }
-            count++;
-            if (rule->Type == DREAMAV_APIG_RULE_PROCESS_ACCESS) {
-                processCount++;
-            } else if (rule->Type == DREAMAV_APIG_RULE_REGISTRY) {
-                registryCount++;
-            } else if (rule->Type == DREAMAV_APIG_RULE_PROCESS_CREATE) {
-                createCount++;
-            }
-        }
+        processCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_PROCESS_ACCESS - 1u];
+        registryCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_REGISTRY - 1u];
+        createCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_PROCESS_CREATE - 1u];
         ExReleasePushLockShared(&g_ApigRuleLock);
         KeLeaveCriticalRegion();
         Status->Mode = ApigRead32(&g_ApigOwnerModes[Owner]);
-        Status->RuleCount = count;
+        Status->RuleCount = processCount + registryCount + createCount;
         Status->ProcessRuleCount = processCount;
         Status->RegistryRuleCount = registryCount;
         Status->ProcessCreateRuleCount = createCount;
@@ -719,21 +717,40 @@ static NTSTATUS ApigValidateRule(_In_ const DREAMAV_APIG_RULE *Rule, _In_ ULONG 
 static VOID ApigRecalcRuleCountsLocked(VOID)
 {
     ULONG index;
+    ULONG owner;
+    ULONG slot;
+    ULONG localPerOwner[DREAMAV_APIG_MAX_OWNERS];
     ULONG total = 0;
     ULONG processCount = 0;
     ULONG registryCount = 0;
     ULONG createCount = 0;
+    RtlZeroMemory(localPerOwner, sizeof(localPerOwner));
+    RtlZeroMemory(g_ApigTypeRuleCount, sizeof(g_ApigTypeRuleCount));
+    RtlZeroMemory(g_ApigTypeRuleIndex, sizeof(g_ApigTypeRuleIndex));
+    RtlZeroMemory(g_ApigRuleLocalIndex, sizeof(g_ApigRuleLocalIndex));
     for (index = 0; index < DREAMAV_APIG_MAX_RULES; index++) {
         const DREAMAV_APIG_RULE *rule = &g_ApigRules[index];
+        ULONG position;
+        if (rule->Type < DREAMAV_APIG_RULE_PROCESS_ACCESS ||
+            rule->Type > DREAMAV_APIG_RULE_PROCESS_CREATE ||
+            !ApigOwnerValid(rule->OwnerId)) {
+            continue;
+        }
+        total++;
         if (rule->Type == DREAMAV_APIG_RULE_PROCESS_ACCESS) {
-            total++;
             processCount++;
         } else if (rule->Type == DREAMAV_APIG_RULE_REGISTRY) {
-            total++;
             registryCount++;
-        } else if (rule->Type == DREAMAV_APIG_RULE_PROCESS_CREATE) {
-            total++;
+        } else {
             createCount++;
+        }
+        owner = rule->OwnerId;
+        g_ApigRuleLocalIndex[index] = localPerOwner[owner]++;
+        slot = rule->Type - 1u;
+        position = g_ApigTypeRuleCount[owner][slot];
+        if (position < DREAMAV_APIG_MAX_RULES) {
+            g_ApigTypeRuleIndex[owner][slot][position] = index;
+            g_ApigTypeRuleCount[owner][slot] = position + 1u;
         }
     }
     InterlockedExchange(&g_ApigRuleCount, (LONG)total);
