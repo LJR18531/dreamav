@@ -106,3 +106,28 @@
 - 同轮相关源码回归 127 passed（Guard 临时解封、暴破/横向、通知/免打扰、隐私、保险库快照/
   备份/核心、邮件附件与正文链接、URL 白名单/库、TLS 协商、网络控制、AI 规则与构建静态）。
 - 仍不是最终发布 ZIP，也未在冻结产物真实 WebView2 界面逐项点击或调用新增 Web API。
+
+## 内部验证 ZIP 组装与解压冒烟（2026-12-26，源码 `5a1a1a0`）
+
+为验证 `build.ps1` 的发布布局，在独立临时目录复制 `out5` 冻结应用并按构建脚本补齐：
+`使用说明.txt`、`browser-extension/`、`docs/`、`driver/` 源码、`config.json`（高召回辅助树
+配置）、`DreamAV.BrewTotal.exe`（与主 exe 同 SHA-256）以及 `webhost/`（主工程已有框架依赖版
+WebView2 宿主，排除 .pdb）。说明、文档与宿主来自主工程检出，扩展/驱动源码来自当前工作树。
+
+- 清理冒烟日志/缓存后、压缩前的布局：**910 个文件，366,219,760 字节（349.26 MiB）**。
+- 验证 ZIP：`DreamAV-0.37.1-verification-win64.zip`
+  - 大小：**129,257,157 字节（约 123.26 MiB）**
+  - 条目：910；`ZipFile.testzip()` 返回 `None`（全部 CRC 通过）
+  - SHA-256：`C2686BF7E985FD4363ECB4F617F6A675AEBEDF9534067D56A290128971EDB45C`
+  - 临时路径：`C:\Users\Lenovo\AppData\Local\Temp\dreamav-release-verify-ac3bfe04c751438d872f91f1d2589cc9\DreamAV-0.37.1-verification-win64.zip`
+- 组装后冻结 CLI 实测（高召回 `config.json` 生效）：
+  - tree：exit 0，clean，score 0.002672，engines 包含 `tree_aux` 与 `tree`
+  - CNN：exit 0，clean，score 0.004491，无 error
+  - YARA：exit 0，clean，无 error
+  - `status`：主树已加载；辅助树已加载（300 棵，阈值 0.85）；无 `tree_v28` 缺失提示。
+- 将 ZIP 解压到全新临时目录后再次运行冻结 tree 扫描：exit 0、clean、score 0.002672，
+  `tree_aux`/`tree` 均参与；解压后首次运行日志/缓存由 910 增至 913 个文件，不计入 ZIP。
+
+边界：这是**内部可复现验证 ZIP**，未做代码签名/时间戳/安装器，不是正式对外发布；宿主与文档
+来自主工程已有产出，未重新发布 C# 宿主；未在验证 ZIP 中实际点击 WebView2 窗口或调用新增
+Web API；驱动仅随源码、不附带或加载任何未签名 `.sys`。ZIP 仅存于临时目录，不提交进仓库。
