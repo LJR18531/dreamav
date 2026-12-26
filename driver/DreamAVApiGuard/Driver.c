@@ -293,11 +293,15 @@ VOID ApigNormalizeImagePath(_Inout_updates_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
     if (Buffer == NULL || Cch == 0) {
         return;
     }
-    if (Buffer[0] == L'\\' && Buffer[1] == L'?' && Buffer[2] == L'?' && Buffer[3] == L'\\') {
-        length = ApigWideLength(Buffer + 4, DREAMAV_APIG_MAX_PATTERN - 4);
-        ApigCopyChars(Buffer, Cch, Buffer + 4, length);
+    if (Cch >= 4 && Buffer[0] == L'\\' && Buffer[1] == L'?' &&
+        Buffer[2] == L'?' && Buffer[3] == L'\\') {
+        /* Source and destination overlap.  RtlCopyMemory does not allow that;
+         * move the tail down explicitly and keep the result bounded by Cch. */
+        length = ApigWideLength(Buffer + 4, Cch - 4);
+        RtlMoveMemory(Buffer, Buffer + 4, (SIZE_T)length * sizeof(WCHAR));
+        Buffer[length] = L'\0';
     }
-    if (Buffer[0] != L'\0' && Buffer[1] == L':' && Buffer[2] == L'\\') {
+    if (Cch >= 3 && Buffer[0] != L'\0' && Buffer[1] == L':' && Buffer[2] == L'\\') {
         if (ApigDosPathToNative(Buffer, converted, DREAMAV_APIG_MAX_PATTERN)) {
             ApigCopyChars(Buffer, Cch, converted, ApigWideLength(converted, DREAMAV_APIG_MAX_PATTERN));
         }
@@ -527,8 +531,10 @@ static ULONG ApigPopEvents(_In_ ULONG Owner, _In_ ULONG Limit,
     } else {
         capacity = Limit;
     }
-    Output->Count = 0;
-    Output->Dropped = 0;
+    /* GET_EVENTS returns the whole fixed-size structure.  Zero the tail too,
+     * otherwise unused Events[] slots would copy stale kernel pool contents
+     * back to the caller. */
+    RtlZeroMemory(Output, sizeof(*Output));
     base = Owner * DREAMAV_APIG_EVENTS_PER_OWNER;
     KeAcquireSpinLock(&g_ApigEventLock, &oldIrql);
     while (count < capacity && g_ApigEvents != NULL && g_ApigEventCount[Owner] > 0) {
@@ -1212,7 +1218,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     InterlockedExchange(&g_ApigRuleGeneration, 0);
 
     g_ApigEvents = (PDREAMAV_APIG_EVENT)ExAllocatePoolWithTag(
-        NonPagedPool,
+        NonPagedPoolNx,
         (SIZE_T)DREAMAV_APIG_MAX_OWNERS * DREAMAV_APIG_EVENTS_PER_OWNER *
             sizeof(DREAMAV_APIG_EVENT),
         DREAMAV_APIG_TAG);

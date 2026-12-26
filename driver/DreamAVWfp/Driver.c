@@ -1468,7 +1468,9 @@ static VOID EvictFlowsForRemote(UINT32 sourceFamily,
         if (flow->Loopback) continue;
         if (flow->Mapped) {
             flowFamily = 4;
-            flowAddress = flow->RemoteAddress + 12;
+            /* CaptureAddress stores a mapped IPv4 address in the first four
+             * bytes of the normalized flow tuple; the tail is zero. */
+            flowAddress = flow->RemoteAddress;
         } else {
             flowFamily = flow->Family;
             flowAddress = flow->RemoteAddress;
@@ -1649,7 +1651,7 @@ static VOID PortScanGuardEvaluate(UINT64 pid, UINT32 hostFamily,
 {
     KIRQL irql;
     UINT32 i, mode;
-    PORT_SCAN_BUCKET *slot = NULL, *oldest = NULL;
+    PORT_SCAN_BUCKET *slot = NULL, *oldest = NULL, *empty = NULL;
     UINT64 windowTicks, cooldownTicks;
     BOOLEAN hostSeen;
 
@@ -1683,22 +1685,21 @@ static VOID PortScanGuardEvaluate(UINT64 pid, UINT32 hostFamily,
             break;
         }
         if (candidate->Pid == 0) {
-            if (oldest == NULL || oldest->Pid != 0) oldest = candidate;
+            if (empty == NULL) empty = candidate;
             continue;
         }
         if ((candidate->BrakeUntil == 0 || now >= candidate->BrakeUntil) &&
-            (oldest == NULL || oldest->Pid == 0 ||
-             candidate->LastSeen < oldest->LastSeen)) {
+            (oldest == NULL || candidate->LastSeen < oldest->LastSeen)) {
             oldest = candidate;
         }
     }
     if (slot == NULL) {
-        if (oldest == NULL) {
+        slot = (empty != NULL) ? empty : oldest;
+        if (slot == NULL) {
             InterlockedIncrement64(&g_PortScanDropped);
             KeReleaseSpinLock(&g_PortScanLock, irql);
             return;
         }
-        slot = oldest;
         RtlZeroMemory(slot, sizeof(*slot));
         slot->Pid = pid;
         slot->WindowStart = now;
@@ -2481,7 +2482,11 @@ static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 proto
             if (g_FlowCount > 0) g_FlowCount -= 1;
         }
         KeReleaseSpinLock(&g_FlowLock, irql);
-        ExFreePoolWithTag(flow, WFP_TAG);
+        /* Drop only the list's reference.  A concurrent eviction may already
+         * have taken its own reference to this flow before association
+         * failed; freeing unconditionally left that eviction with a dangling
+         * pointer. */
+        ReleaseFlow(flow);
         InterlockedIncrement64(&g_FlowsDropped);
         return;
     }
@@ -2495,6 +2500,8 @@ static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
     LARGE_INTEGER now;
     LEASE_ENTRY *entry = NULL;
     UINT32 i, j, slot, candidate, attempt;
+    UINT32 leaseFlags;
+    UINT64 createdAt, expiresAt;
 
     if (request->Size != sizeof(*request) || request->Reserved != 0 ||
         (request->Flags != DREAMAV_WFP_LEASE_OUTBOUND &&
@@ -2502,6 +2509,7 @@ static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
          request->Flags != DREAMAV_WFP_LEASE_BOTH) ||
         request->TtlSeconds > DREAMAV_WFP_LEASE_TTL_MAX ||
         request->AppIdBytes > sizeof(request->AppId) ||
+        request->ProcessId > 0xffffffffULL ||
         (request->ProcessId == 0 && request->AppIdBytes == 0) ||
         !ValidNameText(request->Name) ||
         !AllZero(request->AppId + request->AppIdBytes, sizeof(request->AppId) - request->AppIdBytes)) {
@@ -2510,6 +2518,10 @@ static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
     if (g_Leases == NULL) return STATUS_DEVICE_NOT_READY;
 
     KeQuerySystemTime(&now);
+    leaseFlags = request->Flags;
+    createdAt = (UINT64)now.QuadPart;
+    expiresAt = request->TtlSeconds ?
+        createdAt + (UINT64)request->TtlSeconds * 10000000ULL : 0;
     KeAcquireSpinLock(&g_LeaseLock, &irql);
     PurgeExpiredLeasesLocked((UINT64)now.QuadPart);
     slot = DREAMAV_WFP_MAX_LEASES;
@@ -2550,12 +2562,11 @@ static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
     RtlZeroMemory(entry, sizeof(*entry));
     entry->Active = TRUE;
     entry->LeaseId = candidate;
-    entry->Flags = request->Flags;
+    entry->Flags = leaseFlags;
     entry->AppIdBytes = request->AppIdBytes;
     entry->ProcessId = request->ProcessId;
-    entry->CreatedAt = (UINT64)now.QuadPart;
-    entry->ExpiresAt = request->TtlSeconds ?
-        (UINT64)now.QuadPart + (UINT64)request->TtlSeconds * 10000000ULL : 0;
+    entry->CreatedAt = createdAt;
+    entry->ExpiresAt = expiresAt;
     if (request->AppIdBytes != 0) {
         RtlCopyMemory(entry->AppId, request->AppId, request->AppIdBytes);
     }
@@ -2566,14 +2577,17 @@ static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
     }
     g_LeaseActive += 1;
 
+    KeReleaseSpinLock(&g_LeaseLock, irql);
+    /* Dispatch passes the same SystemBuffer as request and response.  Evict
+     * before filling the response, otherwise the 32-byte answer overwrites
+     * request->Flags/ProcessId/AppIdBytes and no existing flow matches. */
+    EvictFlowsForLease(request, candidate);
     response->Size = sizeof(*response);
     response->Version = DREAMAV_WFP_ABI_VERSION;
-    response->LeaseId = entry->LeaseId;
-    response->Flags = entry->Flags;
-    response->CreatedAt = entry->CreatedAt;
-    response->ExpiresAt = entry->ExpiresAt;
-    KeReleaseSpinLock(&g_LeaseLock, irql);
-    EvictFlowsForLease(request, candidate);
+    response->LeaseId = candidate;
+    response->Flags = leaseFlags;
+    response->CreatedAt = createdAt;
+    response->ExpiresAt = expiresAt;
     return STATUS_SUCCESS;
 }
 

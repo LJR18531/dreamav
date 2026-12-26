@@ -14,10 +14,14 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [string]$OutputRoot = '',
-    [switch]$TrustTestCertificate
+    [switch]$TrustTestCertificate,
+    [switch]$ConfirmIsolatedTestVM
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $ConfirmIsolatedTestVM) {
+    throw '拒绝安装：DreamAVArp 是尚未完成隔离 VM 验收的内核 NDIS 过滤器，本脚本默认不执行任何安装或加载。只在一次性快照/可回滚隔离 VM 中，由操作者显式传入 -ConfirmIsolatedTestVM 后才允许继续。不要在正在使用的真实主机上运行。'
+}
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw '需要管理员权限。请用“以管理员身份运行”的 PowerShell 执行。'
@@ -42,11 +46,18 @@ foreach ($file in @($sys, $inf, $cat)) {
     }
 }
 
+# Never let an old, still-staged 1.0.0 package (the build that crashed the host)
+# pass through this installer merely because it has a valid test signature.
+$infText = Get-Content -LiteralPath $inf -Raw -Encoding UTF8
+$driverVer = [regex]::Match($infText, 'DriverVer\s*=\s*[^,]+,\s*([0-9]+(?:\.[0-9]+){3})')
+if (-not $driverVer.Success -or [version]$driverVer.Groups[1].Value -lt [version]'1.0.1.0') {
+    throw '拒绝安装：DreamAVArp 包版本低于 1.0.1.0（包含 NDIS OID/RESOURCES 修复）。请重新构建并签名修复版，不要复用旧 oem199/1.0.0 包。'
+}
+
 $service = 'DreamAVArp'
 $existing = Get-Service -Name $service -ErrorAction SilentlyContinue
 if ($existing -and $existing.Status -eq 'Running') {
-    Write-Host 'DreamAVArp 已安装并处于 RUNNING 状态，跳过重复安装。'
-    exit 0
+    throw '拒绝操作：DreamAVArp 服务已在运行。请先在隔离 VM 中核对已加载镜像路径、版本与 SHA-256，并显式停止旧服务后再决定是否升级；本脚本不会把 Running 等同于已验证。'
 }
 
 $secureBoot = $null

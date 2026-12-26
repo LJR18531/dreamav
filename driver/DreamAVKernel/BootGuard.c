@@ -548,15 +548,19 @@ static NTSTATUS DreamAVBootGuardDeviceControl(_In_ PIRP Irp,
     return IoCallDriver(extension->LowerDevice, Irp);
 }
 
-static NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+/* Top-level dispatch (Driver.c) routes every non-control device created by
+ * this driver here.  The control device and the disk filter devices share one
+ * DRIVER_OBJECT, so installing DreamAVDeviceControl directly in MajorFunction[]
+ * made every disk IRP fail with STATUS_INVALID_DEVICE_REQUEST.  Keep all disk
+ * filtering behind this separate entry point. */
+NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    PDEVICE_OBJECT filterDevice = stack->DeviceObject;
+    PDEVICE_OBJECT filterDevice = DeviceObject;
     PDREAMAV_BOOT_FILTER_EXTENSION extension =
         (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(DeviceObject);
     status = IoAcquireRemoveLock(&extension->RemoveLock, Irp);
     if (!NT_SUCCESS(status)) {
         Irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
@@ -564,6 +568,55 @@ static NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PI
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
+
+    /* A disk that is removed or disabled by PnP must also remove this filter.
+     * Claim the slot exactly once with an interlocked exchange: the control
+     * path (DreamAVBootDetachAllLocked) uses the same claim, so only one side
+     * performs IoReleaseRemoveLockAndWait/detach/delete.  Do not take
+     * g_BootLifecycleLock here: the control path holds it while waiting for
+     * this dispatch's remove-lock acquisition, which would deadlock. */
+    if (stack->MajorFunction == IRP_MJ_PNP &&
+        stack->MinorFunction == IRP_MN_REMOVE_DEVICE) {
+        PDEVICE_OBJECT lowerDevice = extension->LowerDevice;
+        PDEVICE_OBJECT claimed = NULL;
+
+        if (lowerDevice == NULL) {
+            IoReleaseRemoveLock(&extension->RemoveLock, Irp);
+            Irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_DEVICE_NOT_CONNECTED;
+        }
+        if (extension->DiskIndex < DREAMAV_BOOT_MAX_DISKS) {
+            claimed = (PDEVICE_OBJECT)InterlockedCompareExchangePointer(
+                (PVOID volatile *)&g_BootFilters[extension->DiskIndex],
+                NULL, filterDevice);
+        }
+        if (claimed == filterDevice) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
+            if (g_BootAttachedDisks > 0) {
+                g_BootAttachedDisks -= 1;
+            }
+            KeReleaseSpinLock(&g_BootStateLock, oldIrql);
+
+            /* Releases this dispatch's acquisition and waits for every other
+             * in-flight IRP.  PnP remove IRPs arrive at PASSIVE_LEVEL. */
+            IoReleaseRemoveLockAndWait(&extension->RemoveLock, Irp);
+            if (extension->LowerDevice != NULL) {
+                IoDetachDevice(extension->LowerDevice);
+                extension->LowerDevice = NULL;
+            }
+            IoDeleteDevice(filterDevice);
+        } else {
+            /* The control path already owns teardown and is waiting for this
+             * remove-lock acquisition.  Only use the saved lower pointer. */
+            IoReleaseRemoveLock(&extension->RemoveLock, Irp);
+        }
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(lowerDevice, Irp);
+    }
+
     switch (stack->MajorFunction) {
     case IRP_MJ_WRITE:
         status = DreamAVBootGuardWrite(Irp, filterDevice, stack);
@@ -630,6 +683,12 @@ static NTSTATUS DreamAVBootAttachDisk(_In_ ULONG DiskIndex)
     extension->LowerDevice = lowerDevice;
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
     g_BootFilters[DiskIndex] = filterDevice;
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
+        g_BootAttachedDisks += 1;
+        KeReleaseSpinLock(&g_BootStateLock, oldIrql);
+    }
     ObDereferenceObject(fileObject);
     return STATUS_SUCCESS;
 }
@@ -639,11 +698,11 @@ static VOID DreamAVBootDetachAllLocked(VOID)
     ULONG i;
     KIRQL oldIrql;
     for (i = 0; i < DREAMAV_BOOT_MAX_DISKS; i++) {
-        PDEVICE_OBJECT filterDevice = g_BootFilters[i];
+        PDEVICE_OBJECT filterDevice = (PDEVICE_OBJECT)InterlockedExchangePointer(
+            (PVOID volatile *)&g_BootFilters[i], NULL);
         if (filterDevice != NULL) {
             PDREAMAV_BOOT_FILTER_EXTENSION extension =
                 (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
-            g_BootFilters[i] = NULL;
             /* Mark removal pending with one acquisition so ordinary dispatch
              * calls fail fast, then wait for every in-flight IRP to release. */
             (VOID)IoAcquireRemoveLock(&extension->RemoveLock, filterDevice);
@@ -739,7 +798,6 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
     ULONG callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     NTSTATUS status = STATUS_SUCCESS;
     NTSTATUS firstError = STATUS_SUCCESS;
-    ULONG attached = 0;
     KIRQL oldIrql;
 
     if (Input == NULL || Status == NULL) {
@@ -813,15 +871,11 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
         for (i = 0; i < DREAMAV_BOOT_MAX_DISKS; i++) {
             if (g_BootFilters[i] == NULL) {
                 status = DreamAVBootAttachDisk(i);
-                if (NT_SUCCESS(status)) {
-                    attached++;
-                } else if (firstError == STATUS_SUCCESS &&
+                if (!NT_SUCCESS(status) && firstError == STATUS_SUCCESS &&
                            status != STATUS_OBJECT_NAME_NOT_FOUND &&
                            status != STATUS_OBJECT_PATH_NOT_FOUND) {
                     firstError = status;
                 }
-            } else {
-                attached++;
             }
         }
         KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
@@ -832,7 +886,6 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
             g_BootAllowPids[i] = allowPids[i];
         }
         g_BootEnablePid = callerPid;
-        g_BootAttachedDisks = attached;
         g_BootLastError = (ULONG)(firstError < 0 ? firstError : 0);
         KeReleaseSpinLock(&g_BootStateLock, oldIrql);
     }

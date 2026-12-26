@@ -1962,6 +1962,30 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
     return status;
 }
 
+/* One DRIVER_OBJECT is shared by the control device and every BootGuard disk
+ * filter device.  Windows selects a single MajorFunction table per driver
+ * object, so route by device here: control IRPs keep the exact old semantics,
+ * and every other device created by this driver (the attached disk filters)
+ * goes through the BootGuard pass-through/inspection path. */
+static NTSTATUS DreamAVDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+
+    if (DeviceObject == g_DeviceObject) {
+        switch (stack->MajorFunction) {
+        case IRP_MJ_CREATE:
+        case IRP_MJ_CLEANUP:
+        case IRP_MJ_CLOSE:
+            return DreamAVCreateClose(DeviceObject, Irp);
+        case IRP_MJ_DEVICE_CONTROL:
+            return DreamAVDeviceControl(DeviceObject, Irp);
+        default:
+            return DreamAVUnsupportedRequest(DeviceObject, Irp);
+        }
+    }
+    return DreamAVBootDispatch(DeviceObject, Irp);
+}
+
 static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
@@ -2017,12 +2041,8 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     }
 
     for (majorFunction = 0; majorFunction <= IRP_MJ_MAXIMUM_FUNCTION; majorFunction++) {
-        DriverObject->MajorFunction[majorFunction] = DreamAVUnsupportedRequest;
+        DriverObject->MajorFunction[majorFunction] = DreamAVDispatch;
     }
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = DreamAVCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = DreamAVCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DreamAVCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DreamAVDeviceControl;
     DriverObject->DriverUnload = DreamAVUnload;
     DreamAVKernelSelfProtectionInitialize(DriverObject);
     DreamAVProcessPplInitialize();

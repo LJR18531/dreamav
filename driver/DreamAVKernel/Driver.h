@@ -182,6 +182,7 @@ NTSTATUS DreamAVTerminateThread(_In_ const DREAMAV_THREAD_TERMINATE_INPUT *Input
                                 _Out_ PDREAMAV_THREAD_TERMINATE_OUTPUT Output);
 
 /* BootGuard.c */
+NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp);
 VOID DreamAVBootGuardInitialize(_In_ PDRIVER_OBJECT DriverObject);
 VOID DreamAVBootGuardShutdown(VOID);
 NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
