@@ -10,6 +10,7 @@ from dreamav.r0 import bridge
 from dreamav.r0.client import (
     DRIVER_HASH_BATCH,
     DRIVER_HASH_LEGACY_MAX,
+    DRIVER_HASH_MAX,
     IOCTL_ADD_DRIVER_HASHES,
     IOCTL_BEGIN_DRIVER_HASHES,
     IOCTL_COMMIT_DRIVER_HASHES,
@@ -172,7 +173,7 @@ def test_set_driver_hashes_chunks_lists_above_legacy_limit() -> None:
     assert DRIVER_HASH_BATCH == 1016
 
 
-def test_set_driver_hashes_dedupes_and_has_no_fixed_capacity() -> None:
+def test_set_driver_hashes_dedupes_and_uses_staged_capacity() -> None:
     calls: list[int] = []
 
     def fake_ioctl(code, input_obj=None, output_size=0):
@@ -187,7 +188,7 @@ def test_set_driver_hashes_dedupes_and_has_no_fixed_capacity() -> None:
     client.set_driver_hashes([digest, digest])
     assert calls == [IOCTL_SET_DRIVER_HASHES]
     assert DRIVER_HASH_LEGACY_MAX == 1024
-    # 超过旧 8192 槽的名单也必须能上传（无固定上限）。
+    # 超过旧 8192 槽的名单仍可分块上传，但受驱动总量上限保护。
     calls.clear()
     many = [index.to_bytes(32, "little") for index in range(9000)]
     client.set_driver_hashes(many)
@@ -195,6 +196,18 @@ def test_set_driver_hashes_dedupes_and_has_no_fixed_capacity() -> None:
     assert len(add_calls) == 9  # 8*1016 + 872
     assert calls[0] == IOCTL_BEGIN_DRIVER_HASHES
     assert calls[-1] == IOCTL_COMMIT_DRIVER_HASHES
+    assert DRIVER_HASH_MAX == 65536
+
+
+def test_set_driver_hashes_rejects_driver_pool_exhaustion_input() -> None:
+    client = R0Client.__new__(R0Client)
+    client._require_write = lambda _action: None  # type: ignore[method-assign]
+    client._ioctl = lambda *args, **kwargs: b""  # type: ignore[method-assign]
+    client.driver_policy = lambda: {}  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match=str(DRIVER_HASH_MAX)):
+        client.set_driver_hashes(
+            (index.to_bytes(32, "little") for index in range(DRIVER_HASH_MAX + 1))
+        )
 
 
 def test_protocol_struct_sizes_match_driver() -> None:
@@ -282,6 +295,16 @@ def test_kernel_terminate_parses_output(monkeypatch: pytest.MonkeyPatch) -> None
     assert result["process_id"] == 4321
 
 
+def test_kernel_terminate_requires_create_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = R0Client()
+    client._handle = 123
+    calls: list[int] = []
+    monkeypatch.setattr(client, "_ioctl", lambda *args, **kwargs: calls.append(1) or b"")
+    with pytest.raises(ValueError, match="创建时间"):
+        client.terminate_process(4321, create_time=0)
+    assert calls == []
+
+
 def test_kernel_terminate_thread_parses_output(monkeypatch: pytest.MonkeyPatch) -> None:
     output = _ThreadTerminateOutput()
     output.process_id = 4321
@@ -333,19 +356,23 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
         raw.max_events = 512
         return bytes(raw)
 
-    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D0F))
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D10))
     latest = client.version()
-    assert latest["driver_version_text"] == "0.13.15"
+    assert latest["driver_version_text"] == "0.13.16"
     assert latest["self_protection"] is False
     assert latest["thread_terminate"] is False
     assert latest["self_protection_ioctl"] is True
-    assert latest["driver_hash_unlimited"] is True
+    assert latest["driver_hash_unlimited"] is False
+    assert latest["driver_hash_bounded"] is True
+    assert latest["driver_hash_max"] == DRIVER_HASH_MAX
 
     monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D0E))
     legacy = client.version()
     assert legacy["self_protection"] is True
     assert legacy["thread_terminate"] is True
     assert legacy["self_protection_ioctl"] is True
+    assert legacy["driver_hash_unlimited"] is True
+    assert legacy["driver_hash_bounded"] is False
 
 
 def test_native_registry_path() -> None:

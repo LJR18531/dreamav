@@ -693,6 +693,144 @@ static BOOLEAN DreamAVStartsWithI(_In_reads_(Chars) PCWSTR Text, _In_ ULONG Char
     return TRUE;
 }
 
+static BOOLEAN DreamAVStartsWithSystemRootPath(_In_reads_(Chars) PCWSTR Text,
+                                               _In_ ULONG Chars,
+                                               _In_ PCWSTR SystemRoot,
+                                               _In_ PCWSTR Suffix)
+{
+    ULONG index;
+    ULONG rootChars = 0;
+    if (Text == NULL || SystemRoot == NULL || Suffix == NULL) {
+        return FALSE;
+    }
+    while (SystemRoot[rootChars] != L'\0') {
+        if (rootChars >= Chars ||
+            RtlUpcaseUnicodeChar(Text[rootChars]) !=
+                RtlUpcaseUnicodeChar(SystemRoot[rootChars])) {
+            return FALSE;
+        }
+        rootChars++;
+    }
+    for (index = 0; Suffix[index] != L'\0'; index++) {
+        if (rootChars + index >= Chars ||
+            RtlUpcaseUnicodeChar(Text[rootChars + index]) !=
+                RtlUpcaseUnicodeChar(Suffix[index])) {
+            return FALSE;
+        }
+    }
+    return rootChars + index < Chars;
+}
+
+static BOOLEAN DreamAVHasDotPathComponent(_In_reads_(Chars) PCWSTR Text,
+                                         _In_ ULONG Chars)
+{
+    ULONG start = 0;
+    ULONG index;
+    for (index = 0; index <= Chars; index++) {
+        if (index == Chars || Text[index] == L'\\') {
+            ULONG componentChars = index - start;
+            if (index != 0 && componentChars == 0) {
+                return TRUE;
+            }
+            if ((componentChars == 1 && Text[start] == L'.') ||
+                (componentChars == 2 && Text[start] == L'.' &&
+                 Text[start + 1] == L'.') ||
+                (componentChars != 0 &&
+                 (Text[index - 1] == L'.' || Text[index - 1] == L' '))) {
+                return TRUE;
+            }
+            start = index + 1;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN DreamAVIsApprovedDriverDirectoryPath(
+    _In_reads_(Chars) PCWSTR Text, _In_ ULONG Chars)
+{
+    static const WCHAR systemRootDrivers[] = L"\\SystemRoot\\System32\\drivers\\";
+    static const WCHAR systemRootStore[] =
+        L"\\SystemRoot\\System32\\DriverStore\\FileRepository\\";
+    static const WCHAR relativeDrivers[] = L"System32\\drivers\\";
+    static const WCHAR relativeStore[] =
+        L"System32\\DriverStore\\FileRepository\\";
+    PCWSTR systemRoot;
+    ULONG rootChars = 0;
+    ULONG prefixChars;
+
+    if (Text == NULL || Chars == 0) {
+        return FALSE;
+    }
+    /* Service ImagePath values commonly use the NT object-manager alias for
+     * a DOS path. Strip the alias before comparing against the live system
+     * root so C:\\Windows\\System32 paths are handled as expected. */
+    if (Chars >= 4 && DreamAVStartsWithI(Text, Chars, L"\\??\\")) {
+        Text += 4;
+        Chars -= 4;
+        if (Chars == 0) {
+            return FALSE;
+        }
+    }
+    if (DreamAVHasDotPathComponent(Text, Chars)) {
+        return FALSE;
+    }
+    if (Text[Chars - 1] == L'\\') {
+        return FALSE;
+    }
+    for (prefixChars = 0; prefixChars < Chars; prefixChars++) {
+        if (Text[prefixChars] == L':' &&
+            !(prefixChars == 1 &&
+              ((Text[0] >= L'A' && Text[0] <= L'Z') ||
+               (Text[0] >= L'a' && Text[0] <= L'z')))) {
+            /* Alternate data streams and device-style path tricks are not
+             * accepted as trusted driver files. */
+            return FALSE;
+        }
+    }
+    /* Only accept a driver directory at the beginning of the path, with a
+     * component boundary and no . / .. traversal. The old substring test
+     * accepted lookalikes such as C:\\attacker\\System32\\drivers\\evil.sys. */
+    prefixChars = RTL_NUMBER_OF(systemRootDrivers) - 1;
+    if (Chars > prefixChars && DreamAVStartsWithI(Text, Chars, systemRootDrivers)) {
+        return TRUE;
+    }
+    prefixChars = RTL_NUMBER_OF(systemRootStore) - 1;
+    if (Chars > prefixChars && DreamAVStartsWithI(Text, Chars, systemRootStore)) {
+        return TRUE;
+    }
+    /* The path builder maps these relative service paths beneath SystemRoot,
+     * so allow only the same exact driver directories here. */
+    prefixChars = RTL_NUMBER_OF(relativeDrivers) - 1;
+    if (Chars > prefixChars && DreamAVStartsWithI(Text, Chars, relativeDrivers)) {
+        return TRUE;
+    }
+    prefixChars = RTL_NUMBER_OF(relativeStore) - 1;
+    if (Chars > prefixChars && DreamAVStartsWithI(Text, Chars, relativeStore)) {
+        return TRUE;
+    }
+    /* RtlGetNtSystemRoot returns the installation root (for example,
+     * C:\\Windows). Compare against that exact root instead of allowing any
+     * path containing the directory name. */
+    systemRoot = RtlGetNtSystemRoot();
+    if (systemRoot == NULL) {
+        return FALSE;
+    }
+    while (rootChars < DREAMAV_MAX_PATH_CHARS - 1 && systemRoot[rootChars] != L'\0') {
+        rootChars++;
+    }
+    if (rootChars == 0 || rootChars >= DREAMAV_MAX_PATH_CHARS - 1) {
+        return FALSE;
+    }
+    prefixChars = rootChars + (ULONG)(RTL_NUMBER_OF(L"\\System32\\drivers\\") - 1);
+    if (Chars > prefixChars && DreamAVStartsWithSystemRootPath(
+            Text, Chars, systemRoot, L"\\System32\\drivers\\")) {
+        return TRUE;
+    }
+    prefixChars = rootChars + (ULONG)(RTL_NUMBER_OF(L"\\System32\\DriverStore\\FileRepository\\") - 1);
+    return Chars > prefixChars && DreamAVStartsWithSystemRootPath(
+        Text, Chars, systemRoot, L"\\System32\\DriverStore\\FileRepository\\");
+}
+
 static BOOLEAN DreamAVCopyWithPrefix(_Out_writes_(Cch) PWCHAR Out, _In_ ULONG Cch,
                                      _In_ PCWSTR Prefix,
                                      _In_reads_(Chars) PCWSTR Text, _In_ ULONG Chars)
@@ -903,26 +1041,61 @@ BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
     base.Length = 0;
     base.MaximumLength = 0;
 
-    if (!DreamAVDriverPolicyActive() || ImagePath == NULL ||
-        ImagePath->Buffer == NULL || ImagePath->Length == 0 ||
-        ImagePath->Length >= sizeof(buffer)) {
+    if (!DreamAVDriverPolicyActive()) {
         return FALSE;
+    }
+    if (ImagePath == NULL || ImagePath->Buffer == NULL || ImagePath->Length == 0 ||
+        ImagePath->Length >= sizeof(buffer) ||
+        ImagePath->Length % sizeof(WCHAR) != 0) {
+        return TRUE;
     }
     chars = ImagePath->Length / sizeof(WCHAR);
     RtlCopyMemory(buffer, ImagePath->Buffer, chars * sizeof(WCHAR));
     buffer[chars] = L'\0';
-    while (chars > 0 && (buffer[chars - 1] == L' ' || buffer[chars - 1] == L'\t' ||
-                         buffer[chars - 1] == L'\r' || buffer[chars - 1] == L'\n' ||
-                         buffer[chars - 1] == L'\0' || buffer[chars - 1] == L'"')) {
+    while (chars > 0 && buffer[chars - 1] == L'\0') {
         buffer[--chars] = L'\0';
     }
-    while (start < chars && (buffer[start] == L' ' || buffer[start] == L'\t' || buffer[start] == L'"')) {
-        start++;
+    if (chars == 0 || buffer[0] == L' ' || buffer[0] == L'\t' ||
+        buffer[chars - 1] == L' ' || buffer[chars - 1] == L'\t' ||
+        buffer[chars - 1] == L'\r' || buffer[chars - 1] == L'\n') {
+        return TRUE;
     }
-    if (start >= chars) {
-        return FALSE;
+    if (buffer[start] == L'"') {
+        if (chars <= start + 1 || buffer[chars - 1] != L'"') {
+            return TRUE;
+        }
+        ++start;
+        buffer[--chars] = L'\0';
     }
     trimStart = start;
+    /* REG_EXPAND_SZ is delivered to the callback before SCM expands it.  Turn
+     * the one supported system variable into the same NT spelling used by the
+     * file hash helper; do not approve an unexpanded environment path whose
+     * bytes cannot be hashed exactly. */
+    for (index = start; index < chars; index++) {
+        if (buffer[index] == L'"' || buffer[index] < L' ') {
+            /* ImagePath is a path value, not a command line; do not allow
+             * embedded quoting/control characters to change its interpretation. */
+            return TRUE;
+        }
+        if (buffer[index] == L'/') {
+            buffer[index] = L'\\';
+        }
+    }
+    /* Apply component checks before both basename rules and hash lookup. This
+     * closes ambiguous spellings (traversal, doubled separators, trailing dot
+     * or space) even when the path is not under an approved system directory. */
+    if (DreamAVHasDotPathComponent(&buffer[start], chars - start)) {
+        return TRUE;
+    }
+    if (DreamAVStartsWithI(&buffer[start], chars - start, L"%SystemRoot%\\")) {
+        const ULONG envChars = RTL_NUMBER_OF(L"%SystemRoot%") - 1;
+        const ULONG ntChars = RTL_NUMBER_OF(L"\\SystemRoot") - 1;
+        RtlCopyMemory(&buffer[start], L"\\SystemRoot", ntChars * sizeof(WCHAR));
+        RtlMoveMemory(&buffer[start + ntChars], &buffer[start + envChars],
+                      (chars - start - envChars + 1) * sizeof(WCHAR));
+        chars -= envChars - ntChars;
+    }
     for (index = start; index < chars; index++) {
         if (buffer[index] == L'\\' || buffer[index] == L'/') {
             base.Buffer = &buffer[index + 1];
@@ -932,7 +1105,7 @@ BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
         }
     }
     if (start >= chars) {
-        return FALSE;
+        return TRUE;
     }
     if (base.Buffer == NULL) {
         base.Buffer = &buffer[start];
@@ -940,7 +1113,7 @@ BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
         base.MaximumLength = base.Length;
     }
     if (base.Length == 0) {
-        return FALSE;
+        return TRUE;
     }
     image.Buffer = buffer;
     image.Length = (USHORT)(chars * sizeof(WCHAR));
@@ -960,14 +1133,14 @@ BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
     if (DreamAVHashBlockedImage(&buffer[trimStart], chars - trimStart)) {
         return TRUE;
     }
-    if (DreamAVContainsText(&image, L"\\system32\\drivers\\") ||
-        DreamAVContainsText(&image, L"\\system32\\driverstore\\") ||
-        DreamAVContainsText(&image, L"system32\\drivers\\") ||
-        DreamAVContainsText(&image, L"system32\\driverstore\\")) {
+    if (DreamAVIsApprovedDriverDirectoryPath(&buffer[trimStart], chars - trimStart)) {
         return FALSE;
     }
-    /* A bare file name is resolved by the kernel inside System32\drivers. */
-    if (!DreamAVContainsText(&image, L"\\")) {
+    /* A bare file name is resolved by the kernel inside System32\drivers.
+     * Do not mistake drive-relative ``C:foo.sys`` or an ADS-like name for a
+     * bare basename; neither has a backslash, but both are paths. */
+    if (!DreamAVContainsText(&image, L"\\") &&
+        !DreamAVContainsText(&image, L":")) {
         return FALSE;
     }
     return TRUE;
@@ -1048,9 +1221,7 @@ VOID DreamAVGetDriverPolicyStatus(_Out_ PDREAMAV_DRIVER_POLICY_STATUS Status)
     Status->HashBlocked = (ULONG)InterlockedCompareExchange(
         (volatile LONG *)&g_DriverHashBlocked, 0, 0);
     Status->MaxRules = DREAMAV_MAX_DRIVER_RULES;
-    /* 0 means no fixed capacity limit: the hash table is a paged-pool linked
-     * list bounded only by available memory. */
-    Status->MaxHashes = 0;
+    Status->MaxHashes = DREAMAV_DRIVER_HASH_MAX;
 }
 
 static VOID DreamAVFreeHashChain(_In_ PLIST_ENTRY First, _In_ PLIST_ENTRY Stop)
@@ -1145,8 +1316,9 @@ NTSTATUS DreamAVBeginDriverHashes(_In_ const DREAMAV_DRIVER_HASH_BEGIN_INPUT *In
     if (Input == NULL || InputLength < sizeof(DREAMAV_DRIVER_HASH_BEGIN_INPUT)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    /* Input->Total is an informational hint only. Capacity is unbounded. */
-    UNREFERENCED_PARAMETER(Input);
+    if (Input->Total > DREAMAV_DRIVER_HASH_MAX) {
+        return STATUS_QUOTA_EXCEEDED;
+    }
     DreamAVAcquireExclusiveLock(&g_DriverPolicyLock);
     /* Starting a new upload discards any incomplete staging list. The active
      * table keeps blocking with the previous complete list until commit. */
@@ -1186,6 +1358,11 @@ NTSTATUS DreamAVAddDriverHashes(_In_ const DREAMAV_DRIVER_HASH_BATCH_INPUT *Inpu
         DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
         ExFreePoolWithTag(block, DREAMAV_TAG);
         return STATUS_INTEGER_OVERFLOW;
+    }
+    if (g_DriverStagingCount > DREAMAV_DRIVER_HASH_MAX - Input->Count) {
+        DreamAVReleaseExclusiveLock(&g_DriverPolicyLock);
+        ExFreePoolWithTag(block, DREAMAV_TAG);
+        return STATUS_QUOTA_EXCEEDED;
     }
     InsertTailList(g_DriverStagingList, &block->List);
     g_DriverStagingCount += Input->Count;

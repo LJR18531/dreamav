@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00000D0F  # 0.13.15
+DRIVER_VERSION = 0x00000D10  # 0.13.16
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -31,10 +31,11 @@ MAX_IMAGE_EVENTS = 64
 MAX_THREAD_EVENTS = 64
 MAX_DRIVER_RULES = 64
 DRIVER_NAME_CHARS = 64
-# 0.13.14 起驱动哈希表为无固定上限的分页池链表（0x81D begin / 0x81E add /
-# 0x81F commit）。旧 0x81C 仍保留 1024 条上限以兼容 METHOD_BUFFERED 64 KiB 限制。
+# 0.13.14+ 驱动哈希表使用分页池链表（0x81D begin / 0x81E add / 0x81F commit）；
+# 0.13.16 起总量硬限制 65536，旧 0x81C 仍受 METHOD_BUFFERED 64 KiB 限制。
 DRIVER_HASH_LEGACY_MAX = 1024
 DRIVER_HASH_BATCH = 1016
+DRIVER_HASH_MAX = 65536
 DRIVER_HASH_BEGIN_INPUT_SIZE = 8
 DRIVER_HASH_BATCH_INPUT_SIZE = 8 + DRIVER_HASH_BATCH * 32
 IMAGE_PATH_TRUNCATED = 1
@@ -748,7 +749,11 @@ class R0Client:
             "driver_block": bool(value.driver_version >= 0x00000D0B),
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
             "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
-            "driver_hash_unlimited": bool(value.driver_version >= 0x00000D0E),
+            "driver_hash_unlimited": bool(
+                0x00000D0E <= value.driver_version < 0x00000D10),
+            "driver_hash_bounded": bool(value.driver_version >= 0x00000D10),
+            "driver_hash_max": (DRIVER_HASH_MAX
+                                if value.driver_version >= 0x00000D10 else 0),
         }
 
     def status(self) -> dict[str, Any]:
@@ -955,13 +960,16 @@ class R0Client:
             "ntstatus": ntstatus,
         }
 
-    def terminate_process(self, process_id: int, *, create_time: int = 0) -> dict[str, Any]:
-        """Ask the driver to terminate a process, optionally pinning its create time."""
+    def terminate_process(self, process_id: int, *, create_time: int) -> dict[str, Any]:
+        """Terminate only the process instance matching its scan create time."""
         pid = int(process_id)
         if pid <= 0 or pid > 0xFFFFFFFF:
             raise ValueError("PID 必须在 1 到 4294967295 之间")
+        process_create_time = int(create_time)
+        if process_create_time <= 0:
+            raise ValueError("终止进程必须提供有效的进程创建时间")
         self._require_write("通过内核结束进程")
-        request = _MemoryTerminateInput(pid, 0, int(create_time or 0))
+        request = _MemoryTerminateInput(pid, 0, process_create_time)
         raw = self._ioctl(IOCTL_TERMINATE_PROCESS, request,
                           output_size=ctypes.sizeof(_MemoryTerminateOutput))
         if len(raw) < ctypes.sizeof(_MemoryTerminateOutput):
@@ -1142,12 +1150,12 @@ class R0Client:
         return self.driver_policy()
 
     def set_driver_hashes(self, hashes: Any) -> dict[str, Any]:
-        """设置 BYOVD SHA-256 哈希名单（每条 32 字节，无固定条数上限）。
+        """设置 BYOVD SHA-256 哈希名单（每条 32 字节，最多 65536 条）。
 
         不超过 1024 条时继续走旧 ``0x81C``（兼容旧驱动）；更大的名单用
         ``0x81D`` 开始暂存、按 1016 条一批用 ``0x81E`` 追加到驱动分页池链表，
         最后用 ``0x81F`` 提交；提交时内核在独占锁内一次性切换到新表。上传
-        中途失败不会清空旧名单。容量只受内核分页池/内存约束。
+        中途失败不会清空旧名单。驱动硬上限为 65536 条，避免异常配置耗尽分页池。
         """
         digests: list[bytes] = []
         seen: set[bytes] = set()
@@ -1158,6 +1166,8 @@ class R0Client:
             if value not in seen:
                 seen.add(value)
                 digests.append(value)
+                if len(digests) > DRIVER_HASH_MAX:
+                    raise ValueError(f"驱动哈希名单最多 {DRIVER_HASH_MAX} 条")
         self._require_write("设置驱动哈希拦截名单")
         if len(digests) > DRIVER_HASH_LEGACY_MAX:
             begin = _DriverHashBeginInput()

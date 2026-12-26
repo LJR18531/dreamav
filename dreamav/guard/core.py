@@ -1887,13 +1887,19 @@ class Guard:
         kernel_attempted = str(finding.get("backend") or "") == "kernel"
         kernel_mismatch = False
         if kernel_attempted:
-            kernel_result = kernel_terminate(pid, create_time=create_time)
-            if kernel_result.get("ok"):
-                cleared = True
-                clear_method = "内核驱动"
+            if create_time <= 0:
+                kernel_error = "内核扫描结果缺少有效进程创建时间，拒绝按 PID 终止"
+                # Do not fall back to an unpinned PID termination if the scan
+                # result has no creation-time identity to carry across.
+                kernel_mismatch = True
             else:
-                kernel_error = str(kernel_result.get("error") or "内核终止失败")
-                kernel_mismatch = int(kernel_result.get("ntstatus") or 0) == 0xC0000225
+                kernel_result = kernel_terminate(pid, create_time=create_time)
+                if kernel_result.get("ok"):
+                    cleared = True
+                    clear_method = "内核驱动"
+                else:
+                    kernel_error = str(kernel_result.get("error") or "内核终止失败")
+                    kernel_mismatch = int(kernel_result.get("ntstatus") or 0) == 0xC0000225
         if not cleared and not kernel_mismatch:
             if psutil is None:
                 error = "psutil 不可用，无法结束进程"

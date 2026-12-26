@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00000D0Fu /* 0.13.15: Win10 RTM+ pool API; self-PPL/thread-terminate stubs */
+#define DREAMAV_DRIVER_VERSION 0x00000D10u /* 0.13.16: static safety and bounded hash policy */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -18,13 +18,13 @@
 #define DREAMAV_MAX_EVENTS 512u
 #define DREAMAV_MAX_DRIVER_RULES 64u
 #define DREAMAV_DRIVER_NAME_CHARS 64u
-/* There is NO fixed capacity for the SHA-256 table. 0x81C is METHOD_BUFFERED
- * and must stay below the 64 KiB I/O limit, so it carries at most 1024 hashes
- * for backwards compatibility. Larger (or unbounded) lists are staged as a
- * paged-pool linked list in 1016-entry batches via 0x81D (begin) + 0x81E
- * (add) + 0x81F (commit); commit atomically swaps the active list. */
+/* 0x81C is METHOD_BUFFERED and carries at most 1024 hashes for compatibility.
+ * Larger lists use staged 1016-entry batches via 0x81D/0x81E/0x81F. The active
+ * and staging lists are paged-pool linked lists, with a hard total-entry cap
+ * to prevent an authenticated but faulty broker from exhausting pool. */
 #define DREAMAV_DRIVER_HASH_LEGACY_MAX 1024u
 #define DREAMAV_DRIVER_HASH_BATCH 1016u
+#define DREAMAV_DRIVER_HASH_MAX 65536u
 
 #define DREAMAV_MODE_MONITOR 0u
 #define DREAMAV_MODE_BLOCK 1u
@@ -351,7 +351,7 @@ typedef struct _DREAMAV_DRIVER_POLICY_STATUS {
     ULONG MaxRules;
     ULONG HashCount;
     ULONG HashBlocked;
-    ULONG MaxHashes;   /* 0 = no fixed limit (bounded only by paged pool) */
+    ULONG MaxHashes;   /* 65536 on 0.13.16+; zero on older unbounded drivers */
 } DREAMAV_DRIVER_POLICY_STATUS, *PDREAMAV_DRIVER_POLICY_STATUS;
 
 typedef struct _DREAMAV_PATH_INPUT {

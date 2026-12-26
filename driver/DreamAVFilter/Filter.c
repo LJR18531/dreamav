@@ -1,9 +1,9 @@
 #include <ntifs.h>
 #include <fltkernel.h>
-#include "FilterProtocol.h"
-/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
- * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
-#pragma warning(disable: 4996)
+#include "FilterProtocol.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
 
 
 #define DREAMAV_FILTER_TAG 'lADm'
@@ -61,23 +61,30 @@ static VOID DreamAVUnlock(VOID)
     KeLeaveCriticalRegion();
 }
 
-static VOID DreamAVClearProtectedRoot(VOID)
+static PFLT_INSTANCE DreamAVClearProtectedRoot(VOID)
 {
+    PFLT_INSTANCE instance = g_ProtectedInstance;
     WriteULongRelease(&g_Status.ProtectedRootEnabled, 0);
     g_ProtectedInstance = NULL;
     g_ProtectedRootBytes = 0;
     ++g_ProtectedGeneration;
+    /* The returned reference must be released after the state lock is dropped.
+     * Some Filter Manager teardown paths can synchronously wait on callbacks,
+     * so dereferencing an instance while holding g_StateLock risks a lock
+     * inversion. */
+    return instance;
 }
 
-static VOID DreamAVResetPolicy(VOID)
+static PFLT_INSTANCE DreamAVResetPolicy(VOID)
 {
-    DreamAVClearProtectedRoot();
+    PFLT_INSTANCE instance = DreamAVClearProtectedRoot();
     g_Status.GateEnabled = 0;
     g_Status.FailClosed = 0;
     g_Status.TestMode = 0;
     g_Status.TimeoutMs = DREAMAV_GATE_TIMEOUT_MS;
     g_TestPath[0] = L'\0';
     ++g_Status.Generation;
+    return instance;
 }
 
 static BOOLEAN DreamAVCaptureProtection(
@@ -476,6 +483,7 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreCreate(
     BOOLEAN deleteOnClose = FlagOn(options, FILE_DELETE_ON_CLOSE) != 0;
     ULONG generation;
     NTSTATUS status;
+    PFLT_INSTANCE releaseInstance = NULL;
     BOOLEAN block = FALSE;
     BOOLEAN fallback = TRUE;
     enum { GateReply, GateName, GateBusy } stage;
@@ -593,9 +601,12 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreCreate(
         ++g_Status.SendErrors;
         g_Status.LastStatus = status;
         g_Status.LastRequestId = requestId;
-        DreamAVResetPolicy();
+        releaseInstance = DreamAVResetPolicy();
     }
     DreamAVUnlock();
+    if (releaseInstance != NULL) {
+        FltObjectDereference(releaseInstance);
+    }
     ExReleaseRundownProtection(&connection->Rundown);
     return block ? FLT_PREOP_COMPLETE : FLT_PREOP_SUCCESS_WITH_CALLBACK;
 }
@@ -619,6 +630,7 @@ static NTSTATUS FLTAPI DreamAVConnect(
     _Outptr_result_maybenull_ PVOID *ConnectionCookie)
 {
     PDREAMAV_CONNECTION connection;
+    PFLT_INSTANCE releaseInstance = NULL;
     NTSTATUS status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(ConnectionContext);
     UNREFERENCED_PARAMETER(SizeOfContext);
@@ -639,12 +651,15 @@ static NTSTATUS FLTAPI DreamAVConnect(
         if (g_Unloading || g_Broker != NULL) {
             status = STATUS_DEVICE_BUSY;
         } else {
-            DreamAVResetPolicy();
+            releaseInstance = DreamAVResetPolicy();
             g_Broker = connection;
             g_Status.Connected = 1;
             g_Status.BrokerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
         }
         DreamAVUnlock();
+    }
+    if (releaseInstance != NULL) {
+        FltObjectDereference(releaseInstance);
     }
     if (NT_SUCCESS(status)) {
         *ConnectionCookie = connection;
@@ -658,6 +673,7 @@ static NTSTATUS FLTAPI DreamAVConnect(
 static VOID FLTAPI DreamAVDisconnect(_In_opt_ PVOID ConnectionCookie)
 {
     PDREAMAV_CONNECTION connection = ConnectionCookie;
+    PFLT_INSTANCE releaseInstance = NULL;
     if (connection == NULL) {
         return;
     }
@@ -667,9 +683,12 @@ static VOID FLTAPI DreamAVDisconnect(_In_opt_ PVOID ConnectionCookie)
             g_Broker = NULL;
             g_Status.Connected = 0;
             ++g_Status.Disconnects;
-            DreamAVResetPolicy();
+            releaseInstance = DreamAVResetPolicy();
         }
         DreamAVUnlock();
+    }
+    if (releaseInstance != NULL) {
+        FltObjectDereference(releaseInstance);
     }
     FltCloseClientPort(g_Filter, &connection->Port);
     ExWaitForRundownProtectionRelease(&connection->Rundown);
@@ -701,6 +720,7 @@ static VOID FLTAPI DreamAVInstanceTeardownStart(
     _In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ FLT_INSTANCE_TEARDOWN_FLAGS Reason)
 {
     PFLT_CONTEXT context = NULL;
+    PFLT_INSTANCE releaseInstance = NULL;
     NTSTATUS status;
     UNREFERENCED_PARAMETER(Reason);
     status = FltGetInstanceContext(FltObjects->Instance, &context);
@@ -709,9 +729,12 @@ static VOID FLTAPI DreamAVInstanceTeardownStart(
         ((PDREAMAV_INSTANCE)context)->Detaching = TRUE;
     }
     if (g_ProtectedInstance == FltObjects->Instance) {
-        DreamAVClearProtectedRoot();
+        releaseInstance = DreamAVClearProtectedRoot();
     }
     DreamAVUnlock();
+    if (releaseInstance != NULL) {
+        FltObjectDereference(releaseInstance);
+    }
     if (NT_SUCCESS(status)) {
         FltReleaseContext(context);
     }
@@ -733,6 +756,7 @@ static NTSTATUS DreamAVSetProtectedRoot(
     PFLT_VOLUME volume;
     PFLT_INSTANCE instance;
     PFLT_CONTEXT context;
+    PFLT_INSTANCE previousInstance = NULL;
     ULONG index;
     NTSTATUS status;
 
@@ -740,12 +764,16 @@ static NTSTATUS DreamAVSetProtectedRoot(
         return STATUS_ACCESS_DENIED;
     }
     if (Control->PathChars == 0) {
+        PFLT_INSTANCE releaseInstance = NULL;
         DreamAVLock();
         status = DreamAVOwnsBroker(Connection) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
         if (NT_SUCCESS(status)) {
-            DreamAVClearProtectedRoot();
+            releaseInstance = DreamAVClearProtectedRoot();
         }
         DreamAVUnlock();
+        if (releaseInstance != NULL) {
+            FltObjectDereference(releaseInstance);
+        }
         return status;
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Control->PathChars <= prefixChars + 2 ||
@@ -783,16 +811,27 @@ static NTSTATUS DreamAVSetProtectedRoot(
         } else if (((PDREAMAV_INSTANCE)context)->Detaching) {
             status = STATUS_FLT_DELETING_OBJECT;
         } else {
+            previousInstance = g_ProtectedInstance;
             g_ProtectedRootBytes = (USHORT)(Control->PathChars * sizeof(WCHAR));
             RtlCopyMemory(g_ProtectedRoot, Control->Path, g_ProtectedRootBytes);
+            /* Transfer the reference returned by FltGetVolumeInstanceFromName
+             * to the protected-root state.  The unconditional dereference at
+             * the end of this function then must not consume this reference. */
             g_ProtectedInstance = instance;
             ++g_ProtectedGeneration;
             WriteULongRelease(&g_Status.ProtectedRootEnabled, 1);
+            /* The replaced reference is released after dropping g_StateLock. */
+            instance = NULL;
         }
         DreamAVUnlock();
         FltReleaseContext(context);
+        if (NT_SUCCESS(status) && previousInstance != NULL) {
+            FltObjectDereference(previousInstance);
+        }
     }
-    FltObjectDereference(instance);
+    if (instance != NULL) {
+        FltObjectDereference(instance);
+    }
     return status;
 }
 
@@ -854,14 +893,20 @@ static NTSTATUS FLTAPI DreamAVMessage(
             control.TestMode || control.TimeoutMs) {
             return STATUS_INVALID_PARAMETER;
         }
+        {
+        PFLT_INSTANCE releaseInstance = NULL;
         DreamAVLock();
         if (DreamAVOwnsBroker(connection)) {
-            DreamAVResetPolicy();
+            releaseInstance = DreamAVResetPolicy();
         } else {
             status = STATUS_ACCESS_DENIED;
         }
         DreamAVUnlock();
+        if (releaseInstance != NULL) {
+            FltObjectDereference(releaseInstance);
+        }
         return status;
+        }
     case DREAMAV_CONTROL_SET_POLICY:
         if (control.GateEnabled > 1 || control.FailClosed > control.GateEnabled ||
             control.TestMode > control.GateEnabled ||
@@ -892,11 +937,15 @@ static NTSTATUS FLTAPI DreamAVMessage(
 
 static NTSTATUS FLTAPI DreamAVFilterUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
+    PFLT_INSTANCE releaseInstance;
     UNREFERENCED_PARAMETER(Flags);
     DreamAVLock();
     g_Unloading = TRUE;
-    DreamAVResetPolicy();
+    releaseInstance = DreamAVResetPolicy();
     DreamAVUnlock();
+    if (releaseInstance != NULL) {
+        FltObjectDereference(releaseInstance);
+    }
     if (g_StatusPort != NULL) {
         FltCloseCommunicationPort(g_StatusPort);
         g_StatusPort = NULL;

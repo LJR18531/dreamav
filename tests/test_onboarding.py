@@ -25,8 +25,9 @@ def test_probe_setup_combines_kernel_wfp_and_filter(monkeypatch) -> None:
     from dreamav.r0 import filter_client
 
     monkeypatch.setattr(r0_client, "probe", lambda *a, **k: {
-        "available": True, "driver_version": 0xD0E, "driver_version_text": "0.13.14",
-        "driver_hash_unlimited": True, "self_protection": True})
+        "available": True, "driver_version": 0xD10, "driver_version_text": "0.13.16",
+        "driver_hash_unlimited": False, "driver_hash_bounded": True,
+        "driver_hash_max": 65536, "self_protection": False})
     monkeypatch.setattr(wfp_client, "driver_status", lambda: {
         "loaded": True, "ready": True, "version": "1.2.0", "abi": 2,
         "capabilities": {"default_deny": True, "cidr": True}})
@@ -35,7 +36,9 @@ def test_probe_setup_combines_kernel_wfp_and_filter(monkeypatch) -> None:
     status = onboarding.probe_setup()
     assert status["ready"] is True
     assert status["missing"] == []
-    assert status["components"]["kernel"]["hash_unlimited"] is True
+    assert status["components"]["kernel"]["hash_unlimited"] is False
+    assert status["components"]["kernel"]["hash_bounded"] is True
+    assert status["components"]["kernel"]["hash_capacity"] == 65536
     assert status["components"]["wfp"]["ready"] is True
     assert status["components"]["filter"]["ready"] is True
 

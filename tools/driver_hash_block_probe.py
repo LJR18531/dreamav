@@ -1,4 +1,4 @@
-"""真机探针：BYOVD SHA-256 哈希拦截（含无固定上限的分块名单）是否真的在 R0 生效。
+"""真机探针：BYOVD SHA-256 哈希拦截（含 65536 条上限的分块名单）是否在 R0 生效。
 
 加载 DreamAVKernel 0.13.14，把 System32\\drivers 下一个**真实驱动副本**的
 SHA-256 加入驱动哈希名单，再写服务的 ImagePath：
@@ -7,7 +7,7 @@ SHA-256 加入驱动哈希名单，再写服务的 ImagePath：
 2. 加入哈希：同一 ImagePath 被内核拒绝（PermissionError）；
 3. 清空哈希：写入恢复成功；
 4. 在线全量名单（微软 + LOLDrivers，>1024 条）：分块 begin/add/commit 下发，
-   内核 hash_count 与名单一致、max_hashes=0（无固定上限）；故意把探针哈希放在
+   内核 hash_count 与名单一致、max_hashes=65536；故意把探针哈希放在
    末尾，确认第 1024 条之后仍真实命中并拒绝；未提交的暂存名单不影响旧表。
 
 全程使用独立测试服务键，结束后删除；不加载测试驱动。
@@ -134,8 +134,9 @@ def main() -> int:
         if not checks["version"].get("driver_hash_chunked"):
             errors.append("驱动版本不支持 driver_hash_chunked（需要 0.13.13+）")
             return 1
-        if not checks["version"].get("driver_hash_unlimited"):
-            errors.append("驱动版本不支持 driver_hash_unlimited（需要 0.13.14）")
+        if not (checks["version"].get("driver_hash_chunked")
+                or checks["version"].get("driver_hash_bounded")):
+            errors.append("驱动版本不支持分块驱动哈希（需要 0.13.13+）")
             return 1
 
         _delete_test_key()
@@ -177,9 +178,9 @@ def main() -> int:
             if int(full_status.get("hash_count") or 0) != len(full):
                 errors.append(
                     f"在线名单未完整下发：{full_status.get('hash_count')}/{len(full)}")
-            if int(full_status.get("max_hashes") or 0) != 0:
+            if int(full_status.get("max_hashes") or 0) != 65536:
                 errors.append(
-                    f"驱动仍报告固定上限 max_hashes={full_status.get('max_hashes')}")
+                    f"驱动上限不匹配 max_hashes={full_status.get('max_hashes')}，预期 65536")
             checks["full_listed_before_block"] = client.driver_policy()
             checks["blocked_tail_write"] = _write_image_path(
                 f"System32\\drivers\\{HASH_FILE}")

@@ -62,18 +62,61 @@ static BOOLEAN DreamAVValueIsImagePath(_In_opt_ PCUNICODE_STRING ValueName)
     return RtlEqualUnicodeString(ValueName, &expected, TRUE);
 }
 
+static BOOLEAN DreamAVCaptureValueName(_In_opt_ PCUNICODE_STRING Source,
+                                       _Out_writes_(Cch) PWCHAR Buffer,
+                                       _In_ ULONG Cch,
+                                       _Out_ PUNICODE_STRING Destination,
+                                       _Out_ PBOOLEAN TooLong)
+{
+    USHORT length;
+    PWCHAR sourceBuffer;
+    ULONG chars;
+
+    RtlZeroMemory(Destination, sizeof(*Destination));
+    *TooLong = FALSE;
+    if (Source == NULL) {
+        return TRUE;
+    }
+    __try {
+        length = Source->Length;
+        sourceBuffer = Source->Buffer;
+        if ((length % sizeof(WCHAR)) != 0 ||
+            (length != 0 && sourceBuffer == NULL)) {
+            return FALSE;
+        }
+        if (length > (Cch - 1) * sizeof(WCHAR)) {
+            *TooLong = TRUE;
+            return TRUE;
+        }
+        chars = length / sizeof(WCHAR);
+        if (chars != 0) {
+            RtlCopyMemory(Buffer, sourceBuffer, length);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+    Buffer[chars] = L'\0';
+    Destination->Buffer = Buffer;
+    Destination->Length = length;
+    Destination->MaximumLength = (USHORT)(Cch * sizeof(WCHAR));
+    return TRUE;
+}
+
 NTSTATUS DreamAVRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument1,
                                  _In_ PVOID Argument2)
 {
     REG_NOTIFY_CLASS notifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)Argument1;
     PCUNICODE_STRING keyName = NULL;
     PCUNICODE_STRING valueName = NULL;
+    UNICODE_STRING valueNameStorage = { 0 };
+    WCHAR valueNameBuffer[DREAMAV_MAX_VALUE_CHARS];
     UNICODE_STRING keyNameStorage;
     ULONG protectFlags = 0;
     ULONG action = DREAMAV_ACTION_OBSERVED;
     NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN mutating = FALSE;
     BOOLEAN checkValue = FALSE;
+    BOOLEAN valueNameTooLong = FALSE;
     PVOID valueData = NULL;
     ULONG valueDataSize = 0;
     ULONG valueType = 0;
@@ -165,7 +208,20 @@ NTSTATUS DreamAVRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument
         return STATUS_SUCCESS;
     }
 
+    /* CmCallbackGetKeyObjectIDEx gives us a callback-owned, stable name buffer;
+     * retain its reference through the checks and release it on every path. */
     keyNameStorage = *keyName;
+    if (checkValue &&
+        !DreamAVCaptureValueName(valueName, valueNameBuffer,
+                                 RTL_NUMBER_OF(valueNameBuffer),
+                                 &valueNameStorage, &valueNameTooLong)) {
+        CmCallbackReleaseKeyObjectIDEx(keyName);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (checkValue) {
+        valueName = (!valueNameTooLong && valueNameStorage.Buffer != NULL)
+            ? &valueNameStorage : NULL;
+    }
     if (DreamAVCurrentProcessAllowed()) {
         CmCallbackReleaseKeyObjectIDEx(keyName);
         return STATUS_SUCCESS;
@@ -174,29 +230,48 @@ NTSTATUS DreamAVRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument
     /* BYOVD: reject driver-service ImagePath writes while the driver policy is
      * enabled. This runs before the driver is loaded (NtLoadDriver reads
      * ImagePath), so the .sys never reaches PsSetLoadImageNotifyRoutine. */
-    if (checkValue && valueData != NULL && valueDataSize > 0 &&
-        valueDataSize < DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR) &&
-        (valueType == REG_SZ || valueType == REG_EXPAND_SZ) &&
-        DreamAVDriverPolicyActive() && DreamAVIsServiceKey(&keyNameStorage) &&
-        DreamAVValueIsImagePath(valueName)) {
+    if (checkValue && DreamAVDriverPolicyActive() &&
+        DreamAVIsServiceKey(&keyNameStorage) && DreamAVValueIsImagePath(valueName)) {
         WCHAR imageBuffer[DREAMAV_MAX_PATH_CHARS];
         UNICODE_STRING image;
-        ULONG chars = valueDataSize / sizeof(WCHAR);
-        RtlCopyMemory(imageBuffer, valueData, valueDataSize);
-        while (chars > 0 && imageBuffer[chars - 1] == L'\0') {
-            chars--;
+        ULONG chars;
+        if (valueData == NULL || valueDataSize == 0 ||
+            valueDataSize >= DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR) ||
+            valueDataSize % sizeof(WCHAR) != 0 ||
+            (valueType != REG_SZ && valueType != REG_EXPAND_SZ)) {
+            /* Malformed/oversized service ImagePath writes must not bypass the
+             * early BYOVD gate merely because they cannot be parsed here. */
+            CmCallbackReleaseKeyObjectIDEx(keyName);
+            return STATUS_ACCESS_DENIED;
         }
-        if (chars > 0) {
-            image.Buffer = imageBuffer;
-            image.Length = (USHORT)(chars * sizeof(WCHAR));
-            image.MaximumLength = image.Length;
-            if (DreamAVShouldBlockDriverImage(&image)) {
-                InterlockedIncrement((volatile LONG *)&g_DriverBlockedLoads);
-                DreamAVQueueRegistryEvent(DREAMAV_ACTION_BLOCKED,
-                                          &keyNameStorage, valueName);
-                CmCallbackReleaseKeyObjectIDEx(keyName);
-                return STATUS_ACCESS_DENIED;
-            }
+        __try {
+            /* REG_SET_VALUE_KEY_INFORMATION::Data can refer to caller memory.
+             * Probe/copy under SEH because another thread may unmap or change
+             * the buffer after Configuration Manager's validation. */
+            RtlCopyMemory(imageBuffer, valueData, valueDataSize);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+            CmCallbackReleaseKeyObjectIDEx(keyName);
+            return status;
+        }
+        /* Match the string the service loader will observe; ignore any bytes
+         * following the first terminator rather than treating them as path. */
+        for (chars = 0; chars < valueDataSize / sizeof(WCHAR) &&
+             imageBuffer[chars] != L'\0'; chars++) {
+        }
+        if (chars == 0) {
+            CmCallbackReleaseKeyObjectIDEx(keyName);
+            return STATUS_ACCESS_DENIED;
+        }
+        image.Buffer = imageBuffer;
+        image.Length = (USHORT)(chars * sizeof(WCHAR));
+        image.MaximumLength = image.Length;
+        if (DreamAVShouldBlockDriverImage(&image)) {
+            InterlockedIncrement((volatile LONG *)&g_DriverBlockedLoads);
+            DreamAVQueueRegistryEvent(DREAMAV_ACTION_BLOCKED,
+                                      &keyNameStorage, valueName);
+            CmCallbackReleaseKeyObjectIDEx(keyName);
+            return STATUS_ACCESS_DENIED;
         }
     }
 
@@ -231,4 +306,3 @@ VOID DreamAVRegistryShutdown(VOID)
         g_CmRegistered = FALSE;
     }
 }
-

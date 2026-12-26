@@ -112,6 +112,8 @@ def probe_setup(project_root: Path | str | None = None) -> dict[str, Any]:
             "driver_version": r0.get("driver_version"),
             "driver_version_text": r0.get("driver_version_text", ""),
             "hash_unlimited": bool(r0.get("driver_hash_unlimited")),
+            "hash_bounded": bool(r0.get("driver_hash_bounded")),
+            "hash_capacity": int(r0.get("driver_hash_max") or 0),
             "self_ppl": bool(r0.get("self_protection")),
             "error": str(r0.get("error") or ""),
         }

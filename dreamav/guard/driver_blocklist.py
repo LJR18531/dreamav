@@ -22,8 +22,8 @@ SHA-1 一律丢弃。
 - ``fetch`` 是唯一联网入口；``update`` 的 ``fetcher`` 可注入，测试不碰网络。
 - 下载结果写到 ``data/guard/vulnerable_drivers.json``：先写同目录临时文件，再
   ``os.replace`` 原子替换；进程中断或磁盘写满不会留下半截 JSON。
-- 内核 0.13.14 起哈希表为无固定上限的分页池链表；``hashes()`` 返回完整名单，
-  不再按固定条数截断（``MAX_HASHES`` 保留为 ``None`` 仅作兼容/语义说明）。
+- 内核哈希表使用分页池链表，当前驱动硬上限为 65536 条；超大名单不静默截断，
+  ``hashes()`` 返回完整来源数据，由 R0 客户端在下发前执行上限校验并报告失败。
 - 名单数据不随安装包分发，也不在测试中联网；更新由用户或上层显式调用。
 
 JSON 结构（version 1）
@@ -90,8 +90,8 @@ SOURCES: tuple[dict[str, str], ...] = (
 # 落盘位置：<repo>/data/guard/vulnerable_drivers.json（可用 DREAMAV_ROOT 改写）。
 DEFAULT_PATH: Path = Path(_DATA_DIR) / "guard" / "vulnerable_drivers.json"
 USER_AGENT = "DreamAV-blocklist/0.35"
-# DreamAVKernel 0.13.14+ 无固定容量上限；``None`` 表示不截断。
-MAX_HASHES: int | None = None
+# 内核与 R0 客户端共同执行的总量上限；哈希源解析不会静默截断数据。
+MAX_HASHES: int | None = 65536
 # 真实 ZIP 约 0.33MB；给镜像/未来扩容留足余量，同时防止无限读取。
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 
@@ -678,8 +678,8 @@ def load(path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
 def hashes(path: Path | str = DEFAULT_PATH) -> list[bytes]:
     """返回名单中的全部 SHA-256 原始摘要（32 字节，去重，不截断）。
 
-    读取失败或文档不合法时返回空列表。0.13.14 起驱动哈希表无固定上限，这里
-    也不再按 8192 等固定条数截断；实际可下发量受内核分页池/内存约束。
+    读取失败或文档不合法时返回空列表。结果不静默截断；如果来源条数超过驱动
+    当前 65536 条硬上限，R0 客户端会拒绝下发并报告，而不是暗中部署不完整名单。
     """
     document = load(path)
     output: list[bytes] = []

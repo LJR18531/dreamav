@@ -96,6 +96,25 @@ def test_guard_memory_kernel_clear_uses_driver(tmp_path: Path, monkeypatch: Any)
     assert events[0]["args"][1] == "cleared"
 
 
+def test_guard_kernel_memory_clear_rejects_missing_create_time(
+        tmp_path: Path, monkeypatch: Any) -> None:
+    from dreamav.guard import core
+
+    guard = _guard(tmp_path)
+    guard.memory_policy = MemoryPolicy(
+        enabled=True, sensitivity="high", action="auto", quarantine_backup=False)
+    calls: list[int] = []
+    monkeypatch.setattr(core, "kernel_terminate", lambda *_a, **_k: calls.append(1))
+    monkeypatch.setattr("dreamav.guard.core.psutil", None)
+    guard._clear_memory_threat({
+        "pid": 4321, "name": "victim.exe", "path": "",
+        "address": 0x10000000, "signature": "MZ/PE in private executable memory",
+        "confidence": "high", "note": "test", "backend": "kernel",
+        "create_time": 0,
+    }, layer="auto")
+    assert calls == []
+
+
 def test_self_ppl_ui_and_api_are_wired() -> None:
     from dreamav.gui_web import server
 

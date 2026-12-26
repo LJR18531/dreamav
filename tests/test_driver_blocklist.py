@@ -155,7 +155,7 @@ def workdir() -> Iterator[Path]:
 # ---------------------------------------------------------------- 常量与解析
 def test_defaults_match_spec() -> None:
     assert DEFAULT_URL == "https://aka.ms/VulnerableDriverBlockList"
-    assert MAX_HASHES is None  # 无固定条数上限
+    assert MAX_HASHES == 65536  # 与内核分页池硬上限保持一致；不静默截断
     assert USER_AGENT == "DreamAV-blocklist/0.35"
     normalized = str(DEFAULT_PATH).replace("\\", "/")
     assert normalized.endswith("data/guard/vulnerable_drivers.json")

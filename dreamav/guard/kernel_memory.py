@@ -321,8 +321,11 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
     }
 
 
-def kernel_terminate(pid: int, *, create_time: int = 0) -> dict[str, Any]:
-    """Terminate one process via the kernel driver, pinning create time."""
+def kernel_terminate(pid: int, *, create_time: int) -> dict[str, Any]:
+    """Terminate one process via the kernel driver, requiring its create time."""
+    if int(create_time) <= 0:
+        return {"ok": False, "available": False, "backend": "kernel",
+                "error": "终止进程必须提供有效的进程创建时间"}
     status = kernel_status()
     if not status.get("available"):
         return {

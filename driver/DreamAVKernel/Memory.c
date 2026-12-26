@@ -337,8 +337,6 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
     NTSTATUS scanStatus = STATUS_SUCCESS;
     HANDLE processHandle = NULL;
     PEPROCESS process = NULL;
-    CLIENT_ID clientId;
-    OBJECT_ATTRIBUTES objectAttributes;
     PUCHAR buffer = NULL;
     ULONG maxRegions;
     ULONG maxFindings;
@@ -368,14 +366,11 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
     }
 
     KeQuerySystemTime(&started);
-    InitializeObjectAttributes(&objectAttributes, NULL, OBJ_KERNEL_HANDLE,
-                               NULL, NULL);
-    clientId.UniqueProcess = (HANDLE)(ULONG_PTR)Input->ProcessId;
-    clientId.UniqueThread = NULL;
-    openStatus = ZwOpenProcess(&processHandle,
-                               DREAMAV_PROCESS_QUERY_INFORMATION |
-                                   DREAMAV_PROCESS_VM_READ,
-                               &objectAttributes, &clientId);
+    /* Keep the process object used for address-space reads identical to the
+     * object behind the handle used for region enumeration. A separate PID
+     * lookup here could cross a PID reuse window. */
+    openStatus = PsLookupProcessByProcessId(
+        (HANDLE)(ULONG_PTR)Input->ProcessId, &process);
     if (!NT_SUCCESS(openStatus)) {
         Output->Flags |= DREAMAV_MEMORY_FLAG_DENIED;
         Output->NtStatus = (ULONG)openStatus;
@@ -383,8 +378,10 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
         InterlockedIncrement(&g_MemoryDeniedProcesses);
         goto Finish;
     }
-    openStatus = PsLookupProcessByProcessId(
-        (HANDLE)(ULONG_PTR)Input->ProcessId, &process);
+    openStatus = ObOpenObjectByPointer(
+        process, OBJ_KERNEL_HANDLE, NULL,
+        DREAMAV_PROCESS_QUERY_INFORMATION | DREAMAV_PROCESS_VM_READ,
+        *PsProcessType, KernelMode, &processHandle);
     if (!NT_SUCCESS(openStatus)) {
         Output->Flags |= DREAMAV_MEMORY_FLAG_DENIED;
         Output->NtStatus = (ULONG)openStatus;
@@ -532,8 +529,6 @@ NTSTATUS DreamAVMemoryTerminate(_In_ const DREAMAV_MEMORY_TERMINATE_INPUT *Input
     NTSTATUS status;
     PEPROCESS process = NULL;
     HANDLE processHandle = NULL;
-    CLIENT_ID clientId;
-    OBJECT_ATTRIBUTES objectAttributes;
 
     if (Input == NULL || Output == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -541,7 +536,8 @@ NTSTATUS DreamAVMemoryTerminate(_In_ const DREAMAV_MEMORY_TERMINATE_INPUT *Input
     RtlZeroMemory(Output, sizeof(*Output));
     Output->ProcessId = Input->ProcessId;
     if (Input->ProcessId == 0 || Input->ProcessId == 4 ||
-        Input->ProcessId == (ULONG)(ULONG_PTR)PsGetCurrentProcessId()) {
+        Input->ProcessId == (ULONG)(ULONG_PTR)PsGetCurrentProcessId() ||
+        Input->CreateTime == 0) {
         Output->NtStatus = (ULONG)STATUS_INVALID_PARAMETER;
         return STATUS_SUCCESS;
     }
@@ -552,19 +548,17 @@ NTSTATUS DreamAVMemoryTerminate(_In_ const DREAMAV_MEMORY_TERMINATE_INPUT *Input
         Output->NtStatus = (ULONG)status;
         return STATUS_SUCCESS;
     }
-    if (Input->CreateTime != 0 &&
-        (ULONG64)PsGetProcessCreateTimeQuadPart(process) != Input->CreateTime) {
+    if ((ULONG64)PsGetProcessCreateTimeQuadPart(process) != Input->CreateTime) {
         ObDereferenceObject(process);
         Output->NtStatus = (ULONG)STATUS_NOT_FOUND;
         return STATUS_SUCCESS;
     }
 
-    InitializeObjectAttributes(&objectAttributes, NULL, OBJ_KERNEL_HANDLE,
-                               NULL, NULL);
-    clientId.UniqueProcess = (HANDLE)(ULONG_PTR)Input->ProcessId;
-    clientId.UniqueThread = NULL;
-    status = ZwOpenProcess(&processHandle, DREAMAV_PROCESS_TERMINATE,
-                           &objectAttributes, &clientId);
+    /* Open a handle from the referenced object itself; do not perform a
+     * second PID lookup that could cross an exit/reuse window. */
+    status = ObOpenObjectByPointer(process, OBJ_KERNEL_HANDLE, NULL,
+                                   DREAMAV_PROCESS_TERMINATE, *PsProcessType,
+                                   KernelMode, &processHandle);
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(process);
         Output->NtStatus = (ULONG)status;

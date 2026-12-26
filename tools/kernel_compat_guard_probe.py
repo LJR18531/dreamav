@@ -1,8 +1,8 @@
-"""真机探针：Guard 在 DreamAVKernel 0.13.15（无 self-PPL 私有字段补丁）下的降级。
+"""真机探针：Guard 在 DreamAVKernel 0.13.16（无 self-PPL 私有字段补丁）下的降级。
 
-需要管理员权限、DreamAVKernel 0.13.15 已加载。设置 ``self_ppl=true`` +
+需要管理员权限、DreamAVKernel 0.13.16 已加载。设置 ``self_ppl=true`` +
 ``key_process_protection=true`` 启动真实 Guard，核对：
-  * 启动不失败，告警明确写出 self-PPL 未启用（驱动 0.13.15 不再提供）；
+  * 启动不失败，告警明确写出 self-PPL 未启用（驱动 0.13.16 不再提供）；
   * status().self_ppl 为 requested=True / supported=False / applied=False / active=False；
   * watchdog 正常复核关键进程等已启用能力，但不会检查/重试/报错 self_ppl；
   * 停止 Guard 后驱动恢复到干净状态（protected_processes=0、mode=monitor）。
@@ -91,7 +91,7 @@ def main() -> int:
         version = guard._r0_client.version() if guard._r0_client is not None else {}
         steps["driver_version"] = version
         checks["kernel_0_13_15"] = (
-            version.get("driver_version_text") == "0.13.15"
+            version.get("driver_version_text") == "0.13.16"
             and version.get("self_protection") is False)
         self_ppl = initial.get("self_ppl") or {}
         checks["self_ppl_marked_unsupported"] = (

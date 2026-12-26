@@ -252,14 +252,14 @@ def test_r0_self_guard_failure_is_deduplicated(tmp_path) -> None:
 
 
 class _UnsupportedSelfPplR0(FakeR0):
-    """0.13.15 驱动：保留 IOCTL 但 self-PPL/线程终止返回 NOT_SUPPORTED。"""
+    """0.13.16 驱动：保留 IOCTL 但 self-PPL/线程终止返回 NOT_SUPPORTED。"""
 
     def version(self) -> dict:
         return {"self_protection": False, "thread_terminate": False,
-                "self_protection_ioctl": True, "driver_version_text": "0.13.15"}
+                "self_protection_ioctl": True, "driver_version_text": "0.13.16"}
 
     def set_self_protection(self, enable: bool) -> dict:
-        raise AssertionError("0.13.15 驱动不应再调用 set_self_protection")
+        raise AssertionError("0.13.16 驱动不应再调用 set_self_protection")
 
 
 def test_r0_self_guard_skips_self_ppl_when_driver_unsupported(tmp_path, monkeypatch) -> None:
@@ -282,6 +282,7 @@ def test_r0_self_guard_skips_self_ppl_when_driver_unsupported(tmp_path, monkeypa
         assert status["requested"] is True
         assert status["supported"] is False
         assert status["applied"] is False and status["active"] is False
+        # self-PPL was removed in 0.13.15; 0.13.16 retains that limitation.
         assert "0.13.15" in status["error"]
         assert any("self-PPL 未启用" in item for item in guard.status()["warnings"])
         before = guard.status()["r0_self_guard"]["components"]["self_ppl"]["checks"]

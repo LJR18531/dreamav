@@ -147,6 +147,22 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI PreOperation(PFLT_CALLBACK_DATA Data,
         }
         case FileDispositionInformation:
         case FileDispositionInformationEx:
+            if (io->Parameters.SetFileInformation.FileInformationClass ==
+                FileDispositionInformation) {
+                PFILE_DISPOSITION_INFORMATION disposition =
+                    io->Parameters.SetFileInformation.InfoBuffer;
+                if (io->Parameters.SetFileInformation.Length < sizeof(*disposition) ||
+                    !disposition->DeleteFile) {
+                    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+                }
+            } else {
+                PFILE_DISPOSITION_INFORMATION_EX dispositionEx =
+                    io->Parameters.SetFileInformation.InfoBuffer;
+                if (io->Parameters.SetFileInformation.Length < sizeof(*dispositionEx) ||
+                    !FlagOn(dispositionEx->Flags, FILE_DISPOSITION_DELETE)) {
+                    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+                }
+            }
             ancestors = TRUE;
             break;
         default:

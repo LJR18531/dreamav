@@ -1,7 +1,7 @@
-"""Verify DreamAVKernel 0.13.15 Win10-compatible / safe-stub behaviour.
+"""Verify DreamAVKernel 0.13.16 Win10-compatible / safe-stub behaviour.
 
 Checks that the loaded driver:
-  * reports 0.13.15 with self_protection/thread_terminate capabilities off;
+  * reports 0.13.16 with self_protection/thread_terminate capabilities off;
   * keeps the ABI: GET/SET_SELF_PROTECTION and TERMINATE_THREAD return
     STATUS_NOT_SUPPORTED (0xC00000BB) instead of touching private EPROCESS
     fields or unexported kernel routines;
@@ -41,11 +41,13 @@ def main() -> int:
         client.open()
         version = client.version()
         report["version"] = version
-        checks["driver_version_0_13_15"] = version.get("driver_version_text") == "0.13.15"
+        checks["driver_version_0_13_16"] = version.get("driver_version_text") == "0.13.16"
         checks["self_protection_capability_off"] = version.get("self_protection") is False
         checks["thread_terminate_capability_off"] = version.get("thread_terminate") is False
         checks["self_protection_ioctl_kept"] = version.get("self_protection_ioctl") is True
-        checks["hash_unlimited_kept"] = version.get("driver_hash_unlimited") is True
+        checks["hash_capacity_bounded"] = (
+            version.get("driver_hash_bounded") is True
+            and version.get("driver_hash_max") == 65536)
 
         status = client.status()
         report["status"] = status
