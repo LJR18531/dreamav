@@ -134,16 +134,31 @@ hiddenimports = [
 ]
 
 binaries = []
+_ONNX_DROP = ("onnxruntime/quantization", "onnxruntime/tools", "onnxruntime/transformers",
+              "onnxruntime/backend", "onnxruntime/datasets")
+
+
+def _keep_asset(pkg, entry):
+    if Path(entry[0]).suffix.lower() in (".lib", ".h", ".hpp", ".pdb"):
+        return False
+    if pkg == "onnxruntime":
+        dest = str(entry[1] if len(entry) > 1 else entry[0]).replace("\\", "/").lstrip("/").rstrip("/")
+        if any(dest == prefix or dest.startswith(prefix + "/") for prefix in _ONNX_DROP):
+            return False
+    return True
+
+
 for pkg in ("lightgbm", "onnxruntime", "yara", "capstone", "unicorn",
             "py7zr", "pefile", "pyzipper"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
+        if pkg == "onnxruntime":
+            pkg_hidden = [name for name in pkg_hidden if not name.startswith(
+                tuple(prefix.replace("/", ".") for prefix in _ONNX_DROP))]
         # 编译头文件/静态库/PDB 不属于运行时；在进入 Analysis 前就过滤，
         # 避免 collect_all 把 .lib/.h 打进发布包后再靠脚本删除。
-        datas += [entry for entry in pkg_datas
-                  if Path(entry[0]).suffix.lower() not in (".lib", ".h", ".hpp", ".pdb")]
-        binaries += [entry for entry in pkg_binaries
-                     if Path(entry[0]).suffix.lower() not in (".lib", ".h", ".hpp", ".pdb")]
+        datas += [entry for entry in pkg_datas if _keep_asset(pkg, entry)]
+        binaries += [entry for entry in pkg_binaries if _keep_asset(pkg, entry)]
         hiddenimports += pkg_hidden
     except Exception as exc:  # pragma: no cover - build-time fallback
         print(f"[spec] collect_all({pkg}) skipped: {exc}")
@@ -157,7 +172,7 @@ excludes = [
     "torch", "torchvision", "torchaudio",
     "PyQt5", "PyQt6", "PySide2", "PySide6",
     "pandas", "sklearn", "matplotlib", "IPython", "notebook", "jupyter",
-    "tkinter", "webview", "gevent", "pythonnet", "PIL",
+    "tkinter", "webview", "gevent", "pythonnet", "clr_loader", "clr", "PIL", "pytest", "_pytest",
     # 推理只需要 scipy.sparse；排除其它子模块和 onnx 导出/训练工具。
     "onnx",
     "scipy.cluster", "scipy.constants", "scipy.datasets", "scipy.differentiate",

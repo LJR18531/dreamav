@@ -184,11 +184,38 @@ def _runtime_asset(entry):
     return source.suffix.lower() not in _BUNDLE_DROP_SUFFIXES
 
 
+# onnxruntime 的推理只需要 capi 与顶层包；量化/转换/工具/训练辅助脚本
+# 不会被扫描运行时导入，却被 collect_all 当作数据文件和 hiddenimports 带入。
+# 保留 capi 的 pyd/DLL 和顶层 API，过滤纯 Python 工具目录。
+_ONNX_DROP_PREFIXES = (
+    "onnxruntime/quantization/", "onnxruntime/tools/", "onnxruntime/transformers/",
+    "onnxruntime/backend/", "onnxruntime/datasets/",
+)
+_ONNX_DROP_MODULES = (
+    "onnxruntime.quantization", "onnxruntime.tools", "onnxruntime.transformers",
+    "onnxruntime.backend", "onnxruntime.datasets",
+)
+
+
+def _package_asset(pkg, entry):
+    if not _runtime_asset(entry):
+        return False
+    if pkg == "onnxruntime":
+        destination = str(entry[1] if len(entry) > 1 else entry[0]).replace("\\", "/").lstrip("/").rstrip("/")
+        if any(destination == prefix.rstrip("/") or destination.startswith(prefix)
+               for prefix in _ONNX_DROP_PREFIXES):
+            return False
+    return True
+
+
 for pkg in ("lightgbm", "onnxruntime", "yara", "capstone", "unicorn", "py7zr", "pefile"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
-        datas += [entry for entry in pkg_datas if _runtime_asset(entry)]
-        binaries += [entry for entry in pkg_binaries if _runtime_asset(entry)]
+        if pkg == "onnxruntime":
+            pkg_hidden = [name for name in pkg_hidden
+                          if not name.startswith(_ONNX_DROP_MODULES)]
+        datas += [entry for entry in pkg_datas if _package_asset(pkg, entry)]
+        binaries += [entry for entry in pkg_binaries if _package_asset(pkg, entry)]
         hiddenimports += pkg_hidden
     except Exception as exc:  # 某个包没有 hook 就只退化成普通 import
         print(f"[spec] collect_all({pkg}) 跳过: {exc}")
@@ -205,6 +232,9 @@ excludes = [
     "pandas", "sklearn", "matplotlib", "IPython", "notebook", "jupyter",
     "dreamav.cli.etf_signal", "third_party.etf_dual_momentum_core",
     "tkinter",
+    # 当前 WebView2 宿主由 C# 提供；pywebview/gevent/pythonnet 不属于运行时，
+    # PIL/pytest 也不是 DreamAV 运行依赖（只在可选图片处理或测试中使用）。
+    "webview", "gevent", "pythonnet", "clr_loader", "clr", "PIL", "pytest", "_pytest",
     # LightGBM 只需要 scipy.sparse；其它 scipy 子模块（统计/FFT/插值/优化等）
     # 及 onnx 训练/导出工具不属于推理运行时。逐子模块排除，避免误删整个 scipy。
     "onnx",

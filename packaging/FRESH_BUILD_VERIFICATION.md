@@ -1,0 +1,54 @@
+# 冻结构建体积与冒烟验证（2026-12-26）
+
+## 范围
+
+- 源码基线：`7daf4bf`（本轮仅修改 `packaging/dreamav.spec`、scan-only spec、静态构建测试与本记录）。
+- 环境：Windows 11 10.0.26200、Python 3.12.4、PyInstaller 6.22.3。
+- 工作树缺少 `data/models` 与 `tools`，在临时 staging 目录以只读 junction 挂载
+  主工程 `E:\le\0Safe\my2dream\data`、`tools\anvil-sams`、`tools\unpack_tools`、`tools\upx`，
+  并复制当前工作树的 `dreamav/`、`packaging/` 与 Rust release 二进制后执行完整 PyInstaller
+  Analysis/COLLECT。模型/工具资产未提交到仓库。
+- 这是**实际 PyInstaller 冻结目录**，不是最终发布 ZIP：未执行 `build.ps1` 中复制
+  `使用说明.txt`、browser-extension、docs 与签名/压缩步骤；未在 Win10 虚拟机验证。
+
+## 实测体积（同一 staging、同一数据/工具资产）
+
+| 版本 | 文件数 | 字节数 | MiB |
+|---|---:|---:|---:|
+| 本轮优化前 full spec | 844 | 334,671,542 | 319.17 |
+| 本轮优化后 full spec | 450 | 307,017,204 | 292.80 |
+| 差值 | -394 | -27,654,338（-7.97%） | -26.37 |
+
+本轮优化内容：
+
+1. full spec 排除当前 C# WebView2 宿主不使用的 `webview`、`gevent`、`pythonnet`、
+   `clr_loader`、`clr`，以及非运行时 `PIL`、`pytest`、`_pytest`。
+2. full 与 scan-only spec 过滤 `collect_all("onnxruntime")` 带入的纯 Python
+   量化/转换/工具/训练辅助目录与 hiddenimports，只保留 `capi` 与顶层 API；
+   同时正确处理 `collect_all` 对目录内直接文件使用无尾斜杠目标路径的情况。
+3. 构建后确认 `_internal/PIL`、`webview`、`gevent`、`pythonnet`、`pytest`、`_pytest`
+   均不存在，`_internal/onnxruntime` 仅保留 `capi` 目录。
+
+## 冻结产物冒烟
+
+最终解压目录中 `data/`、`tools/`、`rust/` 已按 `build.ps1` 的位置移到 `DreamAV.exe` 旁。
+所有扫描通过 `Start-Process -Wait -RedirectStandardOutput/-RedirectStandardError` 执行，
+避免 PowerShell 在窗口化 exe + 管道下提前返回。
+
+| 检查 | 结果 |
+|---|---|
+| `DreamAV.exe scan C:\Windows\System32\notepad.exe --engines tree --quiet --json-out ...` | 退出码 0，verdict=clean，score=0.002672，tree 得分存在 |
+| 同上 `--engines cnn` | 退出码 0，verdict=clean，score=0.004491，cnn 得分存在，无 error |
+| 同上 `--engines yara` | 退出码 0，verdict=clean，score=0.0，无 error |
+| 打包的 Rust vaultctl | 存在，193,024 B，SHA-256 `EEBCDD50DBA65DD2002296AD1BDD65A00DF4E6580A9FFC8C369CAAE7A0DA6486` |
+| 打包的 Rust ETW sidecar | 存在，295,936 B，SHA-256 `FA7D2BDF1F4C320BEB8121DFC8D8EC7CE453FC8CF5A4EB0560E08ADC70291A7E` |
+| PYZ / Analysis TOC | 包含 `dreamav.scan.mail`、`dreamav.user_vault`、`dreamav.vault_backup`、`dreamav.guard.ai_rules` |
+| webui 资源 | 包含 `mail_scan.js`、`vault_backups.js`、`url_allowlist.js`、`ai_rules.js` |
+
+## 仍未验证 / 边界
+
+- 未在最终冻结包内实际点击 WebView2 GUI、触发保险库加密/解密或执行 `.eml` 扫描；
+  以上仅验证模块已打包、冻结 CLI 的 tree/CNN/YARA 扫描真实运行成功。
+- `status` 显示辅助树 `tree_v28.txt` 不存在，主树模型已加载；这是当前数据资产/配置状态，
+  不是本轮裁剪造成。
+- 未执行管理员 ETW soak/内存测量、驱动加载、蓝屏、Win10 兼容验证，也未生成签名发布 ZIP。
