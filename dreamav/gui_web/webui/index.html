@@ -647,12 +647,12 @@
 
         <!-- 邮件附件扫描 -->
         <section class="panel-view" data-view="mail" hidden>
-          <p class="panel-desc">在内存中解码标准 <code>.eml</code> 邮件的 MIME 附件并交现有引擎检测；同时提取正文 HTTP(S) 链接，仅在本地与恶意网址库/白名单比对。不会执行附件、解包落盘、访问链接，也不做邮件认证或发件人信誉判定。</p>
+          <p class="panel-desc">在内存中解码标准 <code>.eml</code> 与 Outlook <code>.msg</code> 邮件的基础属性和附件并交现有引擎检测；同时提取正文 HTTP(S) 链接，仅在本地与恶意网址库/白名单比对。.msg 的嵌入/引用附件与加密消息不解析并会提示；不会执行附件、解包落盘、访问链接，也不做邮件认证或发件人信誉判定。</p>
           <div class="panel-card">
             <div class="card-title">扫描一封邮件</div>
             <div class="mail-scan-row">
-              <input class="path-input" id="mail-path" placeholder="选择或输入本地 .eml 文件路径" spellcheck="false" />
-              <button class="btn btn-ghost btn-sm" type="button" id="mail-pick">选择 .eml…</button>
+              <input class="path-input" id="mail-path" placeholder="选择或输入本地 .eml / .msg 文件路径" spellcheck="false" />
+              <button class="btn btn-ghost btn-sm" type="button" id="mail-pick">选择邮件…</button>
               <button class="btn btn-primary btn-sm" type="button" id="mail-scan">扫描附件</button>
             </div>
             <p class="panel-note" id="mail-status" role="status">请选择一封标准 .eml 邮件。</p>

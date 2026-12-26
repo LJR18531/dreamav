@@ -2,9 +2,11 @@
 
 能力边界
 --------
-* 支持标准 RFC 822 / MIME ``.eml``（含嵌套 ``message/rfc822`` 中的附件）。
+* 支持标准 RFC 822 / MIME ``.eml``（含嵌套 ``message/rfc822`` 中的附件）与 Outlook
+  二进制 ``.msg`` 的基础属性/附件流解析（见 ``outlook_msg.py``；不完整支持嵌入 MSG/
+  引用型附件/加密消息，跳过项会明确报告）。
 * **不直接接入** Outlook/Thunderbird/Foxmail/网易邮箱大师/PWA 的邮箱数据库；用户需从
-  客户端导出/另存为 ``.eml``。Outlook 二进制 ``.msg`` 暂不支持，会明确报错而不是假装扫描。
+  客户端导出/另存为 ``.eml`` 或 ``.msg``。PST/OLM 邮箱库暂不支持。
 * 扫描 MIME 附件（有文件名或 Content-Disposition: attachment 的叶部件）；同时从正文
   text/plain / text/html 提取 HTTP(S) 链接并去重，可选交给调用方的本地 URL 库查询
   回调比对（白名单优先）。**不访问/不点开链接、不加载远程图片**，不做 SPF/DKIM/DMARC、
@@ -61,22 +63,23 @@ def capabilities() -> dict[str, Any]:
     """只读能力声明，供界面展示真实支持范围。"""
     return {
         "ok": True,
-        "supported_formats": [".eml"],
+        "supported_formats": [".eml", ".msg"],
         "unsupported_formats": {
-            ".msg": "Outlook 二进制 MSG 尚未实现原生解析；请在 Outlook 中另存为 .eml 后扫描。",
+            ".pst": "Outlook PST 邮箱数据库尚未直接解析；请把目标邮件另存为 .msg/.eml 后扫描。",
+            ".olm": "Outlook for Mac OLM 邮箱库尚未直接解析；请导出目标邮件后扫描。",
         },
         "max_message_bytes": MAX_MESSAGE_BYTES,
         "max_attachment_bytes": MAX_ATTACHMENT_BYTES,
         "max_total_attachment_bytes": MAX_TOTAL_ATTACHMENT_BYTES,
         "max_attachments": MAX_ATTACHMENTS,
         "clients": [
-            {"name": "Outlook Classic", "mode": "需客户端支持导出/另存为 .eml；未做原生插件"},
+            {"name": "Outlook Classic", "mode": "支持仅基础的 .msg 解析（嵌入/引用/加密消息跳过）；也可另存为 .eml；未做原生插件"},
             {"name": "Outlook PWA", "mode": "需先下载标准 .eml；未做浏览器扩展正文采集"},
             {"name": "Mozilla Thunderbird", "mode": "使用“另存为 .eml”；未直接读取邮箱库"},
             {"name": "网易邮箱大师", "mode": "版本支持导出 .eml 时可用；未做原生插件"},
             {"name": "Foxmail", "mode": "版本支持导出/另存为 .eml 时可用；未做原生插件"},
         ],
-        "note": "支持标准 .eml 的附件内存扫描与正文 HTTP(S) 链接提取；链接仅交给本地恶意网址库/白名单比对，不访问、不点开、不加载远程内容，也不做邮件认证/钓鱼启发式。",
+        "note": "支持标准 .eml 与 Outlook .msg 基础属性/附件的内存扫描与正文 HTTP(S) 链接提取；.msg 的嵌入/引用附件与加密消息不解析并明确提示；链接仅交本地恶意网址库/白名单比对，不访问、不加载远程内容，也不做邮件认证/钓鱼启发式。",
     }
 
 
@@ -289,25 +292,13 @@ class _HtmlUrlParser(HTMLParser):
             self.texts.append(data)
 
 
-def extract_body_urls(data: bytes, *, max_urls: int = MAX_BODY_URLS,
-                      max_body_bytes: int = MAX_BODY_BYTES) -> tuple[list[dict[str, Any]], bool]:
-    """从非附件正文提取 HTTP(S) 链接，返回 (去重后链接, 是否截断)。
-
-    仅解析 text/plain 与 text/html 的可见文本及 href；不抓取远程资源、不执行脚本。
-    """
-    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) > MAX_MESSAGE_BYTES:
-        raise MailError(f"邮件超过 {MAX_MESSAGE_BYTES // (1024 * 1024)} MiB 上限")
-    raw = bytes(data)
-    try:
-        message = BytesParser(policy=policy.default).parsebytes(raw)
-    except Exception as exc:  # noqa: BLE001
-        raise MailError(f"邮件格式无法解析：{type(exc).__name__}") from exc
+def extract_urls_from_parts(parts: list[tuple[str, str]], *, max_urls: int = MAX_BODY_URLS
+                            ) -> tuple[list[dict[str, Any]], bool]:
+    """从 ``(content_type, decoded_text)`` 列表提取并去重 HTTP(S) 链接。"""
     limit_urls = max(1, min(int(max_urls), 500))
-    limit_body = max(1024, min(int(max_body_bytes), MAX_MESSAGE_BYTES))
     urls: list[dict[str, Any]] = []
     seen: set[str] = set()
     truncated = False
-    body_bytes = 0
 
     def add(raw_url: Any, source: str) -> None:
         nonlocal truncated
@@ -322,6 +313,46 @@ def extract_body_urls(data: bytes, *, max_urls: int = MAX_BODY_URLS,
             return
         seen.add(key)
         urls.append({**normalized, "source": source})
+
+    for ctype, text in parts:
+        if not text or truncated:
+            continue
+        if ctype == "text/html":
+            parser = _HtmlUrlParser()
+            try:
+                parser.feed(text)
+                parser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            for href in parser.hrefs:
+                add(href, "html_href")
+            text_for_regex = " ".join(parser.texts)
+        else:
+            text_for_regex = text
+        for match in _URL_RE.finditer(html.unescape(text_for_regex)):
+            add(match.group(0), "text")
+            if truncated:
+                break
+    return urls, truncated
+
+
+def extract_body_urls(data: bytes, *, max_urls: int = MAX_BODY_URLS,
+                      max_body_bytes: int = MAX_BODY_BYTES) -> tuple[list[dict[str, Any]], bool]:
+    """从非附件正文提取 HTTP(S) 链接，返回 (去重后链接, 是否截断)。
+
+    仅解析 text/plain 与 text/html 的可见文本及 href；不抓取远程资源、不执行脚本。
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) > MAX_MESSAGE_BYTES:
+        raise MailError(f"邮件超过 {MAX_MESSAGE_BYTES // (1024 * 1024)} MiB 上限")
+    raw = bytes(data)
+    try:
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+    except Exception as exc:  # noqa: BLE001
+        raise MailError(f"邮件格式无法解析：{type(exc).__name__}") from exc
+    limit_body = max(1024, min(int(max_body_bytes), MAX_MESSAGE_BYTES))
+    truncated = False
+    body_bytes = 0
+    text_parts: list[tuple[str, str]] = []
 
     stack: list[tuple[Any, int]] = [(message, 0)]
     while stack and not truncated:
@@ -372,21 +403,9 @@ def extract_body_urls(data: bytes, *, max_urls: int = MAX_BODY_URLS,
             text = payload.decode(charset, "replace")
         except LookupError:
             text = payload.decode("utf-8", "replace")
-        if ctype == "text/html":
-            parser = _HtmlUrlParser()
-            try:
-                parser.feed(text)
-                parser.close()
-            except Exception:  # noqa: BLE001
-                pass
-            for href in parser.hrefs:
-                add(href, "html_href")
-            text_for_regex = " ".join(parser.texts)
-        else:
-            text_for_regex = text
-        for match in _URL_RE.finditer(html.unescape(text_for_regex)):
-            add(match.group(0), "text")
-    return urls, truncated
+        text_parts.append((ctype, text))
+    urls, urls_truncated = extract_urls_from_parts(text_parts, max_urls=max_urls)
+    return urls, bool(truncated or urls_truncated)
 
 
 def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
@@ -401,17 +420,15 @@ def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
     """读取一封邮件并在内存中扫描附件/提取正文链接；不解包到磁盘、不执行或访问链接。"""
     target = Path(path)
     suffix = target.suffix.lower()
-    if suffix == ".msg":
-        raise MailError("Outlook 二进制 .msg 暂不支持；请另存为 .eml 后扫描")
-    if suffix and suffix not in (".eml", ".email"):
-        raise MailError("邮件附件扫描首版只接受 .eml（标准 MIME 邮件）")
+    if suffix and suffix not in (".eml", ".email", ".msg"):
+        raise MailError("邮件扫描只接受标准 .eml 或 Outlook .msg")
     try:
         info = target.lstat()
     except OSError as exc:
         raise MailError("邮件文件不存在或无法访问") from exc
     if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
             stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
-        raise MailError("只支持扫描普通本地 .eml 文件")
+        raise MailError("只支持扫描普通本地 .eml / .msg 文件")
     if info.st_size > max_message_bytes:
         raise MailError(f"邮件超过 {max_message_bytes // (1024 * 1024)} MiB 上限")
     try:
@@ -420,11 +437,32 @@ def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
         raise MailError("邮件文件无法读取") from exc
     if len(data) > max_message_bytes:
         raise MailError(f"邮件超过 {max_message_bytes // (1024 * 1024)} MiB 上限")
-    headers, attachments, skipped = extract_attachments(
-        data, max_message_bytes=max_message_bytes,
-        max_attachment_bytes=max_attachment_bytes,
-        max_total_attachment_bytes=max_total_attachment_bytes,
-        max_attachments=max_attachments, max_depth=max_depth)
+    is_msg = suffix == ".msg"
+    if is_msg:
+        from .outlook_msg import MsgError, extract_msg
+
+        try:
+            parsed_msg = extract_msg(
+                target, max_message_bytes=max_message_bytes,
+                max_attachment_bytes=max_attachment_bytes,
+                max_total_attachment_bytes=max_total_attachment_bytes,
+                max_attachments=max_attachments, max_body_bytes=max_body_bytes)
+        except MsgError as exc:
+            raise MailError(str(exc)) from exc
+        headers = parsed_msg["headers"]
+        attachments = parsed_msg["attachments"]
+        skipped = parsed_msg["skipped"]
+        raw_urls, urls_truncated = extract_urls_from_parts(
+            [("text/plain", parsed_msg["body_plain"]), ("text/html", parsed_msg["body_html"])],
+            max_urls=max_urls)
+    else:
+        headers, attachments, skipped = extract_attachments(
+            data, max_message_bytes=max_message_bytes,
+            max_attachment_bytes=max_attachment_bytes,
+            max_total_attachment_bytes=max_total_attachment_bytes,
+            max_attachments=max_attachments, max_depth=max_depth)
+        raw_urls, urls_truncated = extract_body_urls(
+            data, max_urls=max_urls, max_body_bytes=max_body_bytes)
     results: list[dict[str, Any]] = []
     for attachment in attachments:
         label = f"{target.name}!{attachment['filename']}"
@@ -449,8 +487,6 @@ def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
                          "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
         results.append(item)
     verdicts = [item["verdict"] for item in results]
-    raw_urls, urls_truncated = extract_body_urls(
-        data, max_urls=max_urls, max_body_bytes=max_body_bytes)
     urls: list[dict[str, Any]] = []
     for raw_url in raw_urls:
         entry = dict(raw_url)
@@ -498,10 +534,12 @@ def scan_email_file(path: Path | str, scanner: Callable[[bytes, str], Any], *,
     if urls_truncated:
         note += " 正文长度或链接数量达到上限，其余内容/链接未检查。"
     if not attachments and not skipped and not urls:
-        note = "未发现 MIME 附件或正文 HTTP(S) 链接（邮件头、认证与发件人信誉未分析）。"
+        note = ("未发现邮件附件或正文 HTTP(S) 链接（邮件头、认证与发件人信誉未分析）。"
+                if is_msg else "未发现 MIME 附件或正文 HTTP(S) 链接（邮件头、认证与发件人信誉未分析）。")
     limits_hit = bool(skipped or urls_truncated)
     return {
         "ok": True, "path": str(target), "message": headers, "size": len(data),
+        "format": "outlook-msg" if is_msg else "mime-eml",
         "attachment_count": len(attachments), "attachments": results,
         "skipped": skipped, "verdict": overall,
         "url_count": len(urls), "urls": urls, "urls_truncated": bool(urls_truncated),

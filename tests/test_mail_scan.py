@@ -130,11 +130,11 @@ def test_attachment_count_size_total_limits_are_explicit_partial(tmp_path: Path)
 def test_invalid_formats_scanner_errors_and_empty_attachments_are_reported(tmp_path: Path) -> None:
     msg_path = tmp_path / "outlook.msg"
     msg_path.write_bytes(b"not eml")
-    with pytest.raises(MailError, match="\\.msg"):
+    with pytest.raises(MailError, match="MSG"):
         scan_email_file(msg_path, FakeScanner())
     txt = tmp_path / "mail.txt"
     txt.write_text("x", encoding="utf-8")
-    with pytest.raises(MailError, match="只接受 \\.eml"):
+    with pytest.raises(MailError, match="只接受.*\\.msg"):
         scan_email_file(txt, FakeScanner())
     folder = tmp_path / "folder.eml"
     folder.mkdir()
@@ -175,7 +175,8 @@ def test_web_api_mail_scan_capabilities_and_ui_gates(tmp_path: Path, monkeypatch
     api = WebApi(project_root=tmp_path)
     api.engine = Engine()
     caps = api.mail_capabilities()
-    assert caps["ok"] and ".eml" in caps["supported_formats"] and ".msg" in caps["unsupported_formats"]
+    assert caps["ok"] and ".eml" in caps["supported_formats"] and ".msg" in caps["supported_formats"]
+    assert ".pst" in caps["unsupported_formats"] and ".msg" not in caps["unsupported_formats"]
     assert any(item["name"] == "Outlook Classic" for item in caps["clients"])
     path = _write_eml(tmp_path, _basic_mail())
     report = api.mail_scan(str(path))

@@ -1773,7 +1773,7 @@ class WebApi:
         try:
             from .folder_picker import pick_files
 
-            paths = pick_files("选择要扫描附件的标准 .eml 邮件", multiple=False)
+            paths = pick_files("选择要扫描的 .eml 或 Outlook .msg 邮件", multiple=False)
             return {"ok": True, "paths": [str(item) for item in paths]}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
