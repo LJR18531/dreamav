@@ -741,6 +741,12 @@ RULE_FIELD_PATHS = {
     "object.reason_names", "object.sender_mac", "object.sender_ip",
     "object.target_mac", "object.target_ip", "object.gateway_mismatch",
     "object.static_mismatch", "object.duplicate_claim", "object.invalid_sender",
+    # DreamAVApiGuard kernel interception event fields.
+    "object.operation_name", "object.operation_names", "object.rule_index",
+    "object.rule_action", "object.original_access", "object.applied_access",
+    "object.result_status", "object.result_status_hex", "object.would_block",
+    "object.thread_target", "object.duplicate", "object.flag_names",
+    "object.target_path", "object.caller_native", "object.target_native",
     # DreamAV API-level active defense normalized ``api_call`` event fields.
     "subject.create_time", "subject.kernel_caller", "object.target_create_time",
     "object.protection", "object.size", "object.address", "object.synchronous",

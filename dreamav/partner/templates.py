@@ -337,6 +337,40 @@ def _api_call_guard(params: dict[str, Any]) -> dict[str, Any]:
     return {"events": ["api_call"], "condition": condition}
 
 
+def _build_kernel_api_guard(params: dict[str, Any]) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = []
+    types = params.get("types")
+    if types is not None:
+        if isinstance(types, str):
+            types = [types]
+        if not isinstance(types, list) or not 1 <= len(types) <= 3 or any(
+                item not in ("process_access", "registry", "process_create")
+                for item in types):
+            raise _invalid("types must contain process_access, registry and/or process_create")
+        parts.append({"field": "object.type", "op": "in", "value": list(types)})
+    callers = _pattern_list(params.get("callers"), "callers", required=False) \
+        if params.get("callers") is not None else []
+    if callers:
+        parts.append(_any_path("subject.image", callers))
+    targets = _pattern_list(params.get("targets"), "targets", required=False) \
+        if params.get("targets") is not None else []
+    if targets:
+        parts.append(_any_path("object.path", targets))
+    only_blocked = params.get("only_blocked", False)
+    if not isinstance(only_blocked, bool):
+        raise _invalid("only_blocked must be a boolean")
+    if only_blocked:
+        parts.append({"field": "object.blocked", "op": "equals", "value": True})
+    if not parts:
+        condition: dict[str, Any] = {
+            "field": "event", "op": "equals", "value": "api_guard_event"}
+    elif len(parts) == 1:
+        condition = parts[0]
+    else:
+        condition = {"all": parts}
+    return {"events": ["api_guard_event"], "condition": condition}
+
+
 def _template(template_id: str, name: str, category: str, summary: str,
               parameters: dict[str, dict[str, Any]], builder: Any, *,
               default_severity: str = "high", default_enforcement: str = "alert",
@@ -505,6 +539,26 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
         default_severity="high", default_enforcement="alert",
         events=["api_call"], mitre=["T1055", "T1134"],
         description="与 api_guard.evaluate 配合：调用前同步钩子传 synchronous=true 可接收 block=true 并拒绝 API；调用后遥测在 protect 模式下可告警或终止调用方。",
+    ),
+    _template(
+        "kernel_api_guard", "内核 API 拦截守卫", "api",
+        "匹配 DreamAVApiGuard 内核回调事件（进程/线程句柄访问剥离、注册表写/建/删/改权限拒绝、进程创建拒绝），仅告警不重复阻断。",
+        {
+            "types": {"type": "choice_list",
+                      "choices": ["process_access", "registry", "process_create"],
+                      "required": False,
+                      "description": "回调事件类型：process_access/registry/process_create；省略表示全部。"},
+            "callers": {"type": "path_list", "required": False,
+                        "description": "调用方镜像路径通配列表（subject.image）。"},
+            "targets": {"type": "path_list", "required": False,
+                        "description": "目标进程镜像或注册表键路径通配列表（object.path）。"},
+            "only_blocked": {"type": "bool", "required": False, "default": False,
+                             "description": "仅匹配已被内核实际拦截的事件（object.blocked=true）。"},
+        },
+        _build_kernel_api_guard,
+        default_severity="high", default_enforcement="alert",
+        events=["api_guard_event"], mitre=["T1055", "T1112", "T1106"],
+        description="由驱动在回调中完成同步拦截，事件经 normalize_api_guard_event 归一化后进入规则引擎；可用于告警、审计或按合作方策略终止调用方。",
     ),
 ]}
 

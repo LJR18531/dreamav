@@ -14,7 +14,7 @@ import subprocess
 import pytest
 
 from dreamav.ipc import protocol as p
-from dreamav.partner.backend import MockBackend
+from dreamav.partner.backend import MockBackend, normalize_api_guard_event
 from dreamav.partner.config import PeerRegistry
 from dreamav.partner.drivers import RealDriverGateway
 from dreamav.partner.rules import RuleStore
@@ -65,13 +65,14 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ag._Event.caller.offset == 48
     assert ag._Event.target.offset == 568
     assert ag._Event.extra.offset == 1088
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010000
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010100
+    assert ag.DRIVER_VERSION_TEXT == "1.1.0"
     # CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x880+n, METHOD_BUFFERED=0, access)
     assert ag.IOCTL_GET_VERSION == 0x226200
     assert ag.IOCTL_GET_STATUS == 0x226204
     assert ag.IOCTL_SET_MODE == 0x22E208
     assert ag.IOCTL_SET_RULES == 0x22E20C
-    assert ag.IOCTL_GET_RULES == 0x226210
+    assert ag.IOCTL_GET_RULES == 0x22E210  # 1.1.0: requires RW access
     assert ag.IOCTL_CLEAR_RULES == 0x22E214
     assert ag.IOCTL_GET_EVENTS == 0x22E218
     assert ag.IOCTL_CLEAR_EVENTS == 0x22E21C
@@ -188,6 +189,17 @@ def test_wide_array_roundtrip_and_event_decoding(monkeypatch):
     assert decoded["caller_native"] == r"\Device\HarddiskVolume3\Windows\cmd.exe"
     assert decoded["target_native"] == r"\Registry\Machine\Software\Test"
     assert decoded["extra"] == "Updater"
+    assert decoded["operation_names"] == ["set_value"]
+    assert decoded["unix_ms"] == -11644473600000
+
+    process_event = ag._Event()
+    process_event.type = ag.RULE_PROCESS_ACCESS
+    process_event.operation = ag.PROC_OP_ALL
+    process_event.flags = (ag.EVENT_FLAG_THREAD_TARGET | ag.EVENT_FLAG_DUPLICATE
+                           | ag.EVENT_FLAG_WOULD_BLOCK)
+    decoded_pa = ag._event_to_dict(process_event)
+    assert decoded_pa["operation_names"] == ["create", "duplicate"]
+    assert decoded_pa["flag_names"] == ["would_block", "thread_target", "duplicate"]
 
 
 def test_mock_gateway_catalog_actions_and_validation(tmp_path):
@@ -215,7 +227,7 @@ def test_mock_gateway_catalog_actions_and_validation(tmp_path):
 
     version = _invoke(service, peer, "api_guard", "version")
     assert version["ok"] is True
-    assert version["result"]["driver_version"] == "1.0.0"
+    assert version["result"]["driver_version"] == "1.1.0"
     assert version["result"]["max_rules"] == 32
     assert version["result"]["callback_names"] == [
         "process_handle", "thread_handle", "registry", "process_create"]
@@ -272,17 +284,6 @@ def test_mock_gateway_rules_events_anchor_and_permissions(tmp_path):
     with pytest.raises(p.ProtocolError):
         _invoke(service, peer, "api_guard", "events", {"limit": 0})
 
-    anchor = _invoke(service, peer, "api_guard", "set_anchor")["result"]
-    assert anchor["anchor_pid"] == os.getpid()
-    cleared = _invoke(service, peer, "api_guard", "set_anchor",
-                      {"process_id": 0})["result"]
-    assert cleared["anchor_pid"] == 0
-    explicit = _invoke(service, peer, "api_guard", "set_anchor",
-                       {"process_id": 4321})["result"]
-    assert explicit["anchor_pid"] == 4321
-    with pytest.raises(p.ProtocolError):
-        _invoke(service, peer, "api_guard", "set_anchor", {"process_id": True})
-
     with pytest.raises(p.ProtocolError):
         _invoke(service, peer, "api_guard", "clear_rules")
     cleared_rules = _invoke(service, peer, "api_guard", "clear_rules",
@@ -292,6 +293,36 @@ def test_mock_gateway_rules_events_anchor_and_permissions(tmp_path):
         _invoke(service, peer, "api_guard", "clear_events")
     _invoke(service, peer, "api_guard", "clear_events", {"confirm": True})
     assert service.drivers.mock_api_guard_events == []
+
+    # The anchor is self-protection: after binding to the loader PID the
+    # loader can still operate; after binding to another PID only that PID may
+    # mutate rules/mode/anchor or consume events.
+    anchor = _invoke(service, peer, "api_guard", "set_anchor")["result"]
+    assert anchor["anchor_pid"] == os.getpid()
+    assert _invoke(service, peer, "api_guard", "set_mode",
+                   {"mode": "monitor"})["result"]["anchor_pid"] == os.getpid()
+    explicit = _invoke(service, peer, "api_guard", "set_anchor",
+                       {"process_id": 4321})["result"]
+    assert explicit["anchor_pid"] == 4321
+    for action, params in (
+            ("set_mode", {"mode": "block"}),
+            ("set_rules", {"rules": []}),
+            ("clear_rules", {"confirm": True}),
+            ("events", {"limit": 1}),
+            ("clear_events", {"confirm": True}),
+            ("set_anchor", {"process_id": 0})):
+        with pytest.raises(p.ProtocolError) as exc_info:
+            _invoke(service, peer, "api_guard", action, params)
+        assert exc_info.value.code == p.ERR_FORBIDDEN
+    # Direct state inspection (status/get_rules) remains available for diagnostics.
+    assert _invoke(service, peer, "api_guard", "status")["ok"] is True
+    assert _invoke(service, peer, "api_guard", "get_rules")["ok"] is True
+    service.drivers.mock_api_guard_anchor_pid = 0
+    cleared = _invoke(service, peer, "api_guard", "set_anchor",
+                      {"process_id": 0})["result"]
+    assert cleared["anchor_pid"] == 0
+    with pytest.raises(p.ProtocolError):
+        _invoke(service, peer, "api_guard", "set_anchor", {"process_id": True})
 
     service.drivers.api_guard_available = False
     status = service.handle_request(peer, "drivers.status", {})
@@ -331,7 +362,7 @@ def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {"available": True})
     monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {"available": True})
     monkeypatch.setattr(ag, "probe", lambda *a, **k: {
-        "available": True, "driver_version": "1.0.0", "abi_version": 1,
+        "available": True, "driver_version": "1.1.0", "abi_version": 1,
         "mode": "monitor", "rule_count": 2, "callback_names": ["registry"],
     })
     status = onboarding.probe_setup()
@@ -363,6 +394,147 @@ def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     assert "-Start" in calls[0] and "-TrustTestCertificate" in calls[0]
     marker = onboarding.load_marker(tmp_path)
     assert marker["components"]["api_guard"] is True
+
+
+def test_normalize_api_guard_events_for_rule_engine():
+    registry = {
+        "unix_ms": 1700000000123, "type": "registry", "type_code": ag.RULE_REGISTRY,
+        "action": "block", "action_code": ag.ACTION_BLOCK, "operation": ag.REG_OP_SET_VALUE,
+        "operation_names": ["set_value"], "rule_index": 3, "caller_pid": 111,
+        "target_pid": 0, "original_access": 0, "applied_access": 0,
+        "result_status": ag.STATUS_ACCESS_DENIED, "result_status_hex": "0xC0000022",
+        "blocked": True, "flags": 0, "flag_names": [],
+        "caller": r"C:\Windows\System32\cmd.exe", "target": r"HKLM\Software\Test",
+        "extra": "Updater", "caller_native": r"\Device\HarddiskVolume3\Windows\System32\cmd.exe",
+        "target_native": r"\Registry\Machine\Software\Test",
+    }
+    context = normalize_api_guard_event(registry)
+    assert context is not None
+    assert context["event"] == "api_guard_event"
+    assert context["source"] == "dreamav-api-guard-kernel"
+    assert context["category"] == "registry"
+    assert context["action"] == "blocked"
+    assert context["time"] == 1700000000123
+    assert context["subject"] == {"pid": 111, "image": r"C:\Windows\System32\cmd.exe"}
+    obj = context["object"]
+    assert obj["type"] == "registry"
+    assert obj["registry_path"] == r"HKLM\Software\Test"
+    assert obj["path"] == r"HKLM\Software\Test"
+    assert obj["value_name"] == "Updater"
+    assert obj["operation_name"] == "set_value"
+    assert obj["rule_index"] == 3 and obj["rule_action"] == "block"
+    assert obj["blocked"] is True and obj["would_block"] is False
+    assert "guard:api_guard" in context["labels"]
+
+    monitor = normalize_api_guard_event({
+        "unix_ms": 5, "type": "process_access", "type_code": ag.RULE_PROCESS_ACCESS,
+        "action": "block", "operation": ag.PROC_OP_CREATE | ag.PROC_OP_DUPLICATE,
+        "operation_names": ["create", "duplicate"], "rule_index": 1,
+        "caller_pid": 200, "target_pid": 300, "result_status": 0, "blocked": False,
+        "flags": ag.EVENT_FLAG_WOULD_BLOCK | ag.EVENT_FLAG_THREAD_TARGET,
+        "flag_names": ["would_block", "thread_target"],
+        "caller": r"C:\a.exe", "target": r"C:\lsass.exe", "extra": "",
+    })
+    assert monitor is not None
+    assert monitor["category"] == "process" and monitor["action"] == "would_block"
+    assert monitor["object"]["target_pid"] == 300
+    assert monitor["object"]["target_image"] == r"C:\lsass.exe"
+    assert monitor["object"]["thread_target"] is True
+    assert monitor["object"]["duplicate"] is False
+    assert monitor["object"]["would_block"] is True
+
+    create = normalize_api_guard_event({
+        "unix_ms": 9, "type": "process_create", "type_code": ag.RULE_PROCESS_CREATE,
+        "action": "block", "operation": 0, "rule_index": 2,
+        "caller_pid": 500, "target_pid": 600,
+        "result_status": ag.STATUS_ACCESS_DENIED, "blocked": True,
+        "flags": 0, "flag_names": [], "caller": r"C:\a.exe",
+        "target": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "extra": r"powershell.exe -enc AAAA",
+    })
+    assert create is not None
+    assert create["category"] == "process" and create["action"] == "blocked"
+    assert create["object"]["target_pid"] == 600
+    assert create["object"]["command_line"] == r"powershell.exe -enc AAAA"
+
+    assert normalize_api_guard_event({"event": "arp_guard_event"}) is None
+    assert normalize_api_guard_event({"type": "unknown", "caller_pid": 1}) is None
+
+
+def test_api_guard_events_flow_into_partner_rules_and_background_poll(tmp_path):
+    service, peer = _make_service(tmp_path)
+    service.rules.create_rule(PEER_A, {
+        "schema": "dreamav.rule.v1", "id": "partner.alpha.kernel_api_reg",
+        "title": "Kernel registry interception", "severity": "high",
+        "action_hint": "alert", "enforcement": "alert",
+        "events": ["api_guard_event"], "enabled": True,
+        "condition": {"all": [
+            {"field": "object.type", "op": "equals", "value": "registry"},
+            {"field": "object.blocked", "op": "equals", "value": True},
+            {"field": "object.registry_path", "op": "path_match",
+             "value": r"HKLM\Software\Test*"},
+        ]},
+    })
+    service.drivers.mock_api_guard_events.append({
+        "unix_ms": 1700000000456, "type": "registry", "type_code": ag.RULE_REGISTRY,
+        "action": "block", "operation": ag.REG_OP_SET_VALUE,
+        "operation_names": ["set_value"], "rule_index": 0,
+        "caller_pid": 777, "target_pid": 0, "result_status": ag.STATUS_ACCESS_DENIED,
+        "result_status_hex": "0xC0000022", "blocked": True, "flags": 0,
+        "flag_names": [], "caller": r"C:\Windows\System32\cmd.exe",
+        "target": r"HKLM\Software\Test\Run", "extra": "Updater",
+        "caller_native": r"\Device\HarddiskVolume3\Windows\System32\cmd.exe",
+        "target_native": r"\Registry\Machine\Software\Test\Run",
+    })
+    polled = service.handle_request(peer, "events.poll", {"since_seq": 0})
+    assert len(polled["events"]) == 1
+    alert = polled["events"][0]["event"]
+    assert alert["object"]["matched_rules"] == ["partner.alpha.kernel_api_reg"]
+    assert alert["object"]["source_event"] == "api_guard_event"
+    assert alert["category"] == "registry"
+    assert alert["subject"]["pid"] == 777
+    assert alert["object"]["event_data"]["registry_path"] == r"HKLM\Software\Test\Run"
+    assert alert["object"]["event_data"]["value_name"] == "Updater"
+    assert alert["object"]["event_data"]["blocked"] is True
+    guard = service.handle_request(peer, "driver.status", {})["last_guard_poll"]
+    assert guard["ok"] is True and guard["processed"] == 1
+    assert guard["api_guard"] == {"ok": True, "processed": 1, "available": True,
+                                  "error": ""}
+    caps = service.handle_request(peer, "system.capabilities", {})["features"]
+    assert caps["kernel_api_guard_events_in_rules"] is True
+    assert caps["kernel_api_guard_background_poll"] is True
+
+
+def test_api_guard_unavailable_driver_does_not_fail_guard_poll(tmp_path):
+    service, peer = _make_service(tmp_path)
+    service.drivers.api_guard_available = False
+    service.handle_request(peer, "events.poll", {"since_seq": 0})
+    status = service.handle_request(peer, "driver.status", {})
+    assert status["last_guard_poll"]["ok"] is True
+    assert status["last_guard_poll"]["api_guard"]["ok"] is True
+    assert status["last_guard_poll"]["api_guard"]["available"] is False
+    assert status["last_guard_poll"]["api_guard"]["processed"] == 0
+
+
+def test_kernel_api_guard_template_instantiates():
+    from dreamav.partner.templates import instantiate_template, list_templates
+    assert any(row["id"] == "kernel_api_guard" for row in list_templates())
+    rule = instantiate_template("kernel_api_guard", {
+        "types": ["registry", "process_create"],
+        "callers": [r"*cmd.exe"],
+        "targets": [r"HKLM\Software\*", r"*powershell.exe"],
+        "only_blocked": True,
+    })
+    assert rule["events"] == ["api_guard_event"]
+    assert rule["schema"] == "dreamav.rule.v1"
+    condition = rule["condition"]
+    dumped = json.dumps(condition)
+    assert '"object.type"' in dumped and '"object.blocked"' in dumped
+    assert "HKLM\\\\Software\\\\*" in dumped
+    with pytest.raises(p.ProtocolError):
+        instantiate_template("kernel_api_guard", {"types": ["bogus"]})
+    with pytest.raises(p.ProtocolError):
+        instantiate_template("kernel_api_guard", {"only_blocked": "yes"})
 
 
 def test_driver_sources_use_documented_callbacks_only():

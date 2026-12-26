@@ -1,6 +1,6 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.0.0).
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.1.0).
 The driver uses documented Windows kernel callbacks only (ObRegisterCallbacks,
 CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx); no SSDT or ntoskrnl
 patching is performed. Rules are partner-authored and uploaded by the partner
@@ -23,8 +23,8 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010000
-DRIVER_VERSION_TEXT = "1.0.0"
+DRIVER_VERSION = 0x00010100
+DRIVER_VERSION_TEXT = "1.1.0"
 MAX_RULES = 32
 MAX_EVENTS = 128
 EVENT_BATCH = 16
@@ -128,7 +128,7 @@ IOCTL_GET_VERSION = _ctl_code(0x880, FILE_READ_DATA)
 IOCTL_GET_STATUS = _ctl_code(0x881, FILE_READ_DATA)
 IOCTL_SET_MODE = _ctl_code(0x882)
 IOCTL_SET_RULES = _ctl_code(0x883)
-IOCTL_GET_RULES = _ctl_code(0x884, FILE_READ_DATA)
+IOCTL_GET_RULES = _ctl_code(0x884)  # 1.1.0: rules are sensitive, require RW access
 IOCTL_CLEAR_RULES = _ctl_code(0x885)
 IOCTL_GET_EVENTS = _ctl_code(0x886)
 IOCTL_CLEAR_EVENTS = _ctl_code(0x887)
@@ -639,10 +639,26 @@ def _filetime_to_iso(timestamp: int) -> str:
         return ""
 
 
+def _filetime_to_unix_ms(timestamp: int) -> int:
+    try:
+        return int(timestamp // 10_000 - 11_644_473_600_000)
+    except (OverflowError, ValueError):
+        return 0
+
+
+def _operation_names(type_code: int, operation: int) -> list[str]:
+    if type_code == RULE_PROCESS_ACCESS:
+        return _flag_names(operation, PROC_OP_NAMES)
+    if type_code == RULE_REGISTRY:
+        return _flag_names(operation, REG_OP_NAMES)
+    return []
+
+
 def _event_to_dict(value: _Event) -> dict[str, Any]:
     type_code = int(value.type)
     action_code = int(value.action)
     flags = int(value.flags)
+    operation = int(value.operation)
     caller_native = str(value.caller)
     target_native = str(value.target)
     extra_native = str(value.extra)
@@ -657,12 +673,14 @@ def _event_to_dict(value: _Event) -> dict[str, Any]:
     result_status = int(value.result_status)
     return {
         "timestamp": int(value.timestamp),
+        "unix_ms": _filetime_to_unix_ms(int(value.timestamp)),
         "time": _filetime_to_iso(int(value.timestamp)),
         "type": RULE_TYPE_NAMES.get(type_code, f"unknown:{type_code}"),
         "type_code": type_code,
         "action": ACTION_NAMES.get(action_code, f"unknown:{action_code}"),
         "action_code": action_code,
-        "operation": int(value.operation),
+        "operation": operation,
+        "operation_names": _operation_names(type_code, operation),
         "rule_index": int(value.rule_index),
         "caller_pid": int(value.caller_pid),
         "target_pid": int(value.target_pid),

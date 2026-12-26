@@ -6,7 +6,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=12/26/2026,1.0.0.0
+DriverVer=12/26/2026,1.1.0.0
 CatalogFile=DreamAVApiGuard.cat
 PnpLockdown=1
 
@@ -49,7 +49,7 @@ ServiceBinary = %12%\DreamAVApiGuard.sys
 AddReg = DreamAVApiGuard_Service.AddReg
 
 [DreamAVApiGuard_Service.AddReg]
-HKR,"Parameters",DreamAVPackageId,0x00000000,"DreamAVApiGuard-1.0.0"
+HKR,"Parameters",DreamAVPackageId,0x00000000,"DreamAVApiGuard-1.1.0"
 
 [Strings]
 ProviderName="DreamAV Project"

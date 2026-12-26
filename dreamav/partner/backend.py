@@ -101,6 +101,19 @@ _ARP_REASON_FLAGS = (
     ("duplicate_claim", 0x4),
     ("invalid_sender", 0x8),
 )
+_API_GUARD_PROC_OPS = {0x1: "create", 0x2: "duplicate"}
+_API_GUARD_REG_OPS = {
+    0x1: "set_value", 0x2: "delete_value", 0x4: "create_key", 0x8: "delete_key",
+    0x10: "rename_key", 0x20: "set_security", 0x40: "restore",
+}
+
+
+def _api_guard_operation_names(type_name: str, operation: int) -> list[str]:
+    if type_name == "process_access":
+        return [name for bit, name in _API_GUARD_PROC_OPS.items() if operation & bit]
+    if type_name == "registry":
+        return [name for bit, name in _API_GUARD_REG_OPS.items() if operation & bit]
+    return []
 
 
 def _safe_int(value: Any) -> int:
@@ -182,6 +195,96 @@ def normalize_arp_event(raw: Any) -> dict[str, Any] | None:
         "object": obj,
         "time": _safe_int(raw.get("time")),
         "labels": ["source:dreamav-arp", "guard:arp_guard"],
+    }
+
+
+def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
+    """Convert a ``DreamAVApiGuard`` kernel event row into a rule context."""
+    if not isinstance(raw, dict):
+        return None
+    if not any(key in raw for key in ("type_code", "caller_pid", "flag_names")):
+        return None
+    type_code = _safe_int(raw.get("type_code"))
+    type_name = str(raw.get("type") or {
+        1: "process_access", 2: "registry", 3: "process_create",
+    }.get(type_code, ""))
+    if type_name not in ("process_access", "registry", "process_create"):
+        return None
+    operation = _safe_int(raw.get("operation"))
+    operation_names = raw.get("operation_names")
+    if isinstance(operation_names, list) and all(
+            isinstance(item, str) for item in operation_names):
+        op_names = list(operation_names)
+    else:
+        op_names = _api_guard_operation_names(type_name, operation)
+    flags = _safe_int(raw.get("flags"))
+    flag_names = raw.get("flag_names")
+    if isinstance(flag_names, list) and all(
+            isinstance(item, str) for item in flag_names):
+        clean_flags = list(flag_names)
+    else:
+        clean_flags = []
+        if flags & 0x1:
+            clean_flags.append("would_block")
+        if flags & 0x2:
+            clean_flags.append("thread_target")
+        if flags & 0x4:
+            clean_flags.append("duplicate")
+    blocked = bool(raw.get("blocked"))
+    would_block = bool(flags & 0x1) or "would_block" in clean_flags
+    thread_target = bool(flags & 0x2) or "thread_target" in clean_flags
+    duplicate = bool(flags & 0x4) or "duplicate" in clean_flags
+    caller_pid = _safe_int(raw.get("caller_pid"))
+    target_pid = _safe_int(raw.get("target_pid"))
+    caller = str(raw.get("caller") or "")
+    target = str(raw.get("target") or "")
+    extra = str(raw.get("extra") or "")
+    result_status = _safe_int(raw.get("result_status"))
+    rule_action = str(raw.get("action") or "monitor")
+    obj: dict[str, Any] = {
+        "type": type_name,
+        "path": target,
+        "target_path": target,
+        "target_pid": target_pid,
+        "target_image": target if type_name != "registry" else "",
+        "operation": operation,
+        "operation_name": op_names[0] if op_names else "",
+        "operation_names": op_names,
+        "rule_index": _safe_int(raw.get("rule_index")),
+        "rule_action": rule_action,
+        "original_access": _safe_int(raw.get("original_access")),
+        "applied_access": _safe_int(raw.get("applied_access")),
+        "result_status": result_status,
+        "result_status_hex": str(raw.get("result_status_hex")
+                                 or f"0x{result_status & 0xFFFFFFFF:08X}"),
+        "blocked": blocked,
+        "would_block": would_block,
+        "thread_target": thread_target,
+        "duplicate": duplicate,
+        "flags": flags,
+        "flag_names": clean_flags,
+        "caller_native": str(raw.get("caller_native") or ""),
+        "target_native": str(raw.get("target_native") or ""),
+    }
+    if type_name == "registry":
+        obj["registry_path"] = target
+        obj["value_name"] = extra
+    elif type_name == "process_create":
+        obj["command_line"] = extra
+    action = "blocked" if blocked else ("would_block" if would_block else "observed")
+    labels = ["source:dreamav-api-guard-kernel", "guard:api_guard",
+              f"api_guard_type:{type_name}"]
+    if op_names:
+        labels.append(f"api_guard_op:{op_names[0]}"[:64])
+    return {
+        "event": "api_guard_event",
+        "source": "dreamav-api-guard-kernel",
+        "category": "registry" if type_name == "registry" else "process",
+        "action": action,
+        "subject": {"pid": caller_pid, "image": caller},
+        "object": obj,
+        "time": _safe_int(raw.get("unix_ms") or raw.get("timestamp")),
+        "labels": labels,
     }
 
 

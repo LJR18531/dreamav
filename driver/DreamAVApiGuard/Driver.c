@@ -449,32 +449,37 @@ VOID ApigPushEvent(_In_ ULONG Type, _In_ ULONG Action, _In_ ULONG Operation,
                    _In_ NTSTATUS ResultStatus, _In_ ULONG Flags,
                    _In_opt_ PCWSTR Caller, _In_opt_ PCWSTR Target, _In_opt_ PCWSTR Extra)
 {
-    DREAMAV_APIG_EVENT event;
+    DREAMAV_APIG_EVENT *event;
+    LARGE_INTEGER timestamp;
     KIRQL oldIrql;
-    RtlZeroMemory(&event, sizeof(event));
-    KeQuerySystemTime(&event.Timestamp);
-    event.Type = Type;
-    event.Action = Action;
-    event.Operation = Operation;
-    event.RuleIndex = RuleIndex;
-    event.CallerPid = CallerPid;
-    event.TargetPid = TargetPid;
-    event.OriginalAccess = OriginalAccess;
-    event.AppliedAccess = AppliedAccess;
-    event.ResultStatus = (ULONG)ResultStatus;
-    event.Flags = Flags;
-    ApigCopyChars(event.Caller, DREAMAV_APIG_MAX_PATTERN, Caller,
-                  ApigWideLength(Caller, DREAMAV_APIG_MAX_PATTERN));
-    ApigCopyChars(event.Target, DREAMAV_APIG_MAX_PATTERN, Target,
-                  ApigWideLength(Target, DREAMAV_APIG_MAX_PATTERN));
-    ApigCopyChars(event.Extra, DREAMAV_APIG_MAX_PATTERN, Extra,
-                  ApigWideLength(Extra, DREAMAV_APIG_MAX_PATTERN));
+    ULONG callerChars = Caller != NULL
+                            ? ApigWideLength(Caller, DREAMAV_APIG_MAX_PATTERN) : 0;
+    ULONG targetChars = Target != NULL
+                            ? ApigWideLength(Target, DREAMAV_APIG_MAX_PATTERN) : 0;
+    ULONG extraChars = Extra != NULL
+                           ? ApigWideLength(Extra, DREAMAV_APIG_MAX_PATTERN) : 0;
 
+    KeQuerySystemTime(&timestamp);
     KeAcquireSpinLock(&g_ApigEventLock, &oldIrql);
     if (g_ApigEvents == NULL || g_ApigEventCount >= (LONG)DREAMAV_APIG_MAX_EVENTS) {
         InterlockedIncrement(&g_ApigEventDropped);
     } else {
-        RtlCopyMemory(&g_ApigEvents[g_ApigEventTail], &event, sizeof(event));
+        event = &g_ApigEvents[g_ApigEventTail];
+        RtlZeroMemory(event, sizeof(*event));
+        event->Timestamp = timestamp;
+        event->Type = Type;
+        event->Action = Action;
+        event->Operation = Operation;
+        event->RuleIndex = RuleIndex;
+        event->CallerPid = CallerPid;
+        event->TargetPid = TargetPid;
+        event->OriginalAccess = OriginalAccess;
+        event->AppliedAccess = AppliedAccess;
+        event->ResultStatus = (ULONG)ResultStatus;
+        event->Flags = Flags;
+        ApigCopyChars(event->Caller, DREAMAV_APIG_MAX_PATTERN, Caller, callerChars);
+        ApigCopyChars(event->Target, DREAMAV_APIG_MAX_PATTERN, Target, targetChars);
+        ApigCopyChars(event->Extra, DREAMAV_APIG_MAX_PATTERN, Extra, extraChars);
         g_ApigEventTail = (g_ApigEventTail + 1) % DREAMAV_APIG_MAX_EVENTS;
         g_ApigEventCount++;
     }
@@ -632,6 +637,10 @@ static NTSTATUS ApigSetRules(_In_ const DREAMAV_APIG_SET_RULES_INPUT *Input,
     if (Input == NULL ||
         InputLength < (ULONG)FIELD_OFFSET(DREAMAV_APIG_SET_RULES_INPUT, Rules)) {
         return STATUS_INVALID_PARAMETER;
+    }
+    status = ApigRequireMutationAllowed();
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
     if (Input->Flags != 0 || Input->Count > DREAMAV_APIG_MAX_RULES) {
         return STATUS_INVALID_PARAMETER;
@@ -861,6 +870,10 @@ static NTSTATUS ApigDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Ir
 
     case DREAMAV_APIG_IOCTL_GET_EVENTS: {
         DREAMAV_APIG_EVENTS_INPUT input;
+        status = ApigRequireMutationAllowed();
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
         if (buffer == NULL || inputLength < sizeof(input)) {
             status = STATUS_INVALID_PARAMETER;
         } else if (outputLength < sizeof(DREAMAV_APIG_EVENTS_OUTPUT)) {
@@ -880,13 +893,16 @@ static NTSTATUS ApigDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Ir
     }
 
     case DREAMAV_APIG_IOCTL_CLEAR_EVENTS:
-        ApigClearEvents();
-        if (outputLength >= sizeof(snapshot) && buffer != NULL) {
-            ApigFillStatus(&snapshot);
-            RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
-            information = sizeof(snapshot);
+        status = ApigRequireMutationAllowed();
+        if (NT_SUCCESS(status)) {
+            ApigClearEvents();
+            if (outputLength >= sizeof(snapshot) && buffer != NULL) {
+                ApigFillStatus(&snapshot);
+                RtlCopyMemory(buffer, &snapshot, sizeof(snapshot));
+                information = sizeof(snapshot);
+            }
+            status = STATUS_SUCCESS;
         }
-        status = STATUS_SUCCESS;
         break;
 
     case DREAMAV_APIG_IOCTL_SET_ANCHOR: {

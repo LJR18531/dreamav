@@ -6,7 +6,10 @@
   Development/test installer. Requires an elevated PowerShell, a signed package
   under bin\x64\<Configuration>\DreamAVApiGuardPackage, and test signing enabled
   (or a production-signed package). Refuses to overwrite a service that is not
-  managed by DreamAV. Does not change boot configuration.
+  managed by DreamAV (image path/type/start and DreamAVApiGuard-x.y.z marker).
+  Existing DreamAV-managed older packages upgrade in place with -Start: the
+  binary is replaced and the DreamAVPackageId marker is updated. Does not
+  change boot configuration.
 #>
 [CmdletBinding()]
 param(
@@ -40,7 +43,7 @@ foreach ($file in @($sys, $inf, $cat)) {
 }
 
 $service = 'DreamAVApiGuard'
-$expectedPackageId = 'DreamAVApiGuard-1.0.0'
+$expectedPackageId = 'DreamAVApiGuard-1.1.0'
 $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
 $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
 $targetSys = Join-Path $env:SystemRoot 'System32\drivers\DreamAVApiGuard.sys'
@@ -97,16 +100,16 @@ if (Test-Path -LiteralPath $serviceKey) {
         $imagePath -eq [IO.Path]::GetFullPath($targetSys) -and
         [int]$serviceItem.Type -eq 1 -and
         [int]$serviceItem.Start -eq 3 -and
-        $existingPackageId -eq $expectedPackageId
+        $existingPackageId -match '^DreamAVApiGuard-\d+\.\d+\.\d+$'
     )
     if (-not $managedByDreamAV) {
         throw "服务名 $service 已被非 DreamAV 管理的映像占用；为避免覆盖其他驱动，未修改服务。"
     }
     $existing = Get-Service -Name $service -ErrorAction Stop
     $installedHash = (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash
-    if ($installedHash -ne $packageHash) {
+    if ($installedHash -ne $packageHash -or $existingPackageId -ne $expectedPackageId) {
         if (-not $Start) {
-            throw "$service 已安装但二进制与当前包不同；升级/替换已安装驱动必须显式加 -Start。"
+            throw "$service 已安装但二进制或包标记与当前包不同；升级/替换已安装驱动必须显式加 -Start。"
         }
         if ($existing.Status -eq 'Running') {
             & $sc stop $service | Out-Host
@@ -117,10 +120,18 @@ if (Test-Path -LiteralPath $serviceKey) {
             }
             if (-not $stopped) { throw "无法在 15 秒内停止 $service；未覆盖驱动文件。" }
         }
-        Copy-Item -LiteralPath $sys -Destination $targetSys -Force
-        if ((Get-FileHash -LiteralPath $targetSys -Algorithm SHA256).Hash -ne $packageHash) {
-            throw "升级后 $targetSys 哈希与包不一致。"
+        if ($installedHash -ne $packageHash) {
+            Copy-Item -LiteralPath $sys -Destination $targetSys -Force
+            if ((Get-FileHash -LiteralPath $targetSys -Algorithm SHA256).Hash -ne $packageHash) {
+                throw "升级后 $targetSys 哈希与包不一致。"
+            }
         }
+        $parametersKey = Join-Path $serviceKey 'Parameters'
+        Set-ItemProperty -LiteralPath $parametersKey -Name DreamAVPackageId -Value $expectedPackageId
+        if ([string](Get-ItemProperty -LiteralPath $parametersKey -ErrorAction Stop).DreamAVPackageId -ne $expectedPackageId) {
+            throw "升级后 $service 的 DreamAVPackageId 包标记更新失败。"
+        }
+        Write-Host "已升级/修复 $service（旧包标记：$existingPackageId）"
     } elseif ($existing.Status -eq 'Running') {
         if (-not $Start) { throw "$service 已运行；本脚本不停止或替换已加载驱动。" }
         $alreadyRunning = $true

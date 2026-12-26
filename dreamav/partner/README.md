@@ -31,9 +31,9 @@ Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.ava
 完整协议、启动/退出顺序、BootGuard（MBR/GPT/启动扇区）、DreamAVArp（ARP 欺骗防护）、DreamAVApiGuard（内核态 API 拦截）
 和权限矩阵见上述文档。
 
-后台轮询（默认 0.05 秒）会同时排空内核通用事件与 BootGuard/ARP 事件环并送入合作方
-规则引擎；`events.poll` 也会同步排空并返回 `guard_poll` 状态。`serve --load-driver` /
-`load-driver` 默认安装 `kernel,filter,wfp,arp,api_guard` 五个组件（ARP 通过
+后台轮询（默认 0.05 秒）会同时排空内核通用事件与 BootGuard/ARP/DreamAVApiGuard 事件环并送入合作方
+规则引擎（API Guard 事件归一化为 `api_guard_event`，驱动未加载时仅该项 `available=false` 不使 poll 失败）；`events.poll` 也会同步排空并返回 `guard_poll` 状态。
+`serve --load-driver` / `load-driver` 默认安装 `kernel,filter,wfp,arp,api_guard` 五个组件（ARP 通过
 `driver/install-arp.ps1` 的 `netcfg` 流程，API 内核拦截驱动通过 `driver/install-api-guard.ps1`），`DreamAVGuard` 仍按 WFP 构建脚本单独安装。
 
 ## API 级主动防御（零内置规则）
@@ -45,7 +45,8 @@ Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.ava
 `confirm=true`；终止调用方前拒绝系统/加载器/已声明保护进程。加载器本身不内置任何
 API 检测规则。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`。
 
-内核态拦截由 `drivers.invoke(driver="api_guard", ...)` 调用 `DreamAVApiGuard.sys`
+内核态拦截由 `drivers.invoke(driver="api_guard", ...)` 调用 `DreamAVApiGuard.sys` 1.1.0
 （零内置规则，最多 32 条合作方规则：进程/线程句柄权限剥离、注册表写/删/建/重命名/安全/恢复、
-进程创建拒绝；`set_anchor` 建议绑定 `"loader"`，详细动作与启动/退出顺序见
-`docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 13 节）。
+进程创建拒绝；`set_anchor` 建议绑定 `"loader"`，同时锁定事件读取/清空；`GET_RULES` 仅管理员读写句柄可读；
+事件由后台轮询与 `events.poll` 自动归一化为 `api_guard_event` 进入规则引擎，可用 `kernel_api_guard` 模板；
+详细动作、权限与启动/退出顺序见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 13 节；实机验证 8 项通过）。

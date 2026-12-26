@@ -16,8 +16,8 @@ from typing import Any
 from ..api_guard import ApiEventError, normalize_api_call
 from ..ipc import protocol as p
 from .api_guard import PartnerApiGuard
-from .backend import (BackendError, MockBackend, normalize_arp_event,
-                      normalize_boot_guard_event)
+from .backend import (BackendError, MockBackend, normalize_api_guard_event,
+                      normalize_arp_event, normalize_boot_guard_event)
 from .config import Peer, PeerRegistry
 from .drivers import MockDriverGateway, RealDriverGateway
 from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, VelocityEngine,
@@ -420,21 +420,28 @@ class LoaderService:
         return evaluated
 
     def _poll_guard_events_locked(self, limit: int = 128) -> dict[str, Any]:
-        """Drain BootGuard and DreamAVArp event rings in the background poller.
+        """Drain BootGuard, DreamAVArp and DreamAVApiGuard event rings in the background poller.
 
         Missing/unavailable drivers are reported in the returned status but never
-        abort legacy kernel event polling or kill the background thread.
+        abort legacy kernel event polling or kill the background thread.  An
+        absent optional DreamAVApiGuard driver is reported as ``available=false``
+        instead of failing the whole poll.
         """
         window = max(1, min(int(limit), 128))
         report: dict[str, Any] = {"ok": True, "processed": 0, "error": "",
-                                  "boot_guard": {}, "arp": {}}
+                                  "boot_guard": {}, "arp": {}, "api_guard": {}}
         for key, driver, action, normalizer in (
             ("boot_guard", "kernel", "boot_guard_events", normalize_boot_guard_event),
             ("arp", "arp", "events", normalize_arp_event),
+            ("api_guard", "api_guard", "events", normalize_api_guard_event),
         ):
             try:
                 wrapper = self.drivers.invoke(driver, action, {"limit": window}, peer=None)
             except p.ProtocolError as exc:
+                if key == "api_guard" and exc.code == p.ERR_BACKEND_UNAVAILABLE:
+                    report[key] = {"ok": True, "processed": 0, "available": False,
+                                   "error": ""}
+                    continue
                 message = exc.message[:240]
                 report[key] = {"ok": False, "processed": 0, "error": message}
                 report["ok"] = False
@@ -461,6 +468,8 @@ class LoaderService:
                 continue
             evaluated = self._evaluate_guard_payload_locked(payload, normalizer)
             report[key] = {"ok": True, "processed": evaluated, "error": ""}
+            if key == "api_guard":
+                report[key]["available"] = True
             report["processed"] += evaluated
         return report
 
@@ -1221,6 +1230,8 @@ class LoaderService:
                     "api_guard_terminate": True,
                     "kernel_api_guard": True,
                     "kernel_api_guard_rules": True,
+                    "kernel_api_guard_events_in_rules": True,
+                    "kernel_api_guard_background_poll": True,
                     "kernel_api_guard_callbacks": [
                         "process_handle", "thread_handle", "registry", "process_create"],
                     "background_poll": bool(

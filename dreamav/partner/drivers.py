@@ -654,8 +654,8 @@ DRIVER_CATALOG["api_guard"] = {
     "name": "DreamAVApiGuard",
     "kind": "kernel-api-interception",
     "device": r"\\.\DreamAVApiGuard",
-    "backend": "DreamAVApiGuard.sys（ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
-    "driver_version_min": "1.0.0",
+    "backend": "DreamAVApiGuard.sys 1.1.0（ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
+    "driver_version_min": "1.1.0",
     "related_methods": ["drivers.invoke(driver=api_guard, ...)"],
     "actions": {
         "status": {
@@ -687,7 +687,7 @@ DRIVER_CATALOG["api_guard"] = {
         },
         "get_rules": {
             "permission": "driver.read", "params": {},
-            "description": "读取当前驱动规则快照与代数（native 路径原样返回）",
+            "description": "读取当前驱动规则快照与代数（native 路径原样返回；1.1.0 起 IOCTL 要求读写权限，仅管理员可用）",
         },
         "clear_rules": {
             "permission": "driver.write", "params": {"confirm": "必填 true"},
@@ -696,7 +696,7 @@ DRIVER_CATALOG["api_guard"] = {
         "events": {
             "permission": "events.read",
             "params": {"limit": f"可选 int 1..{_API_GUARD_MAX_EVENTS}，默认 {_API_GUARD_EVENT_BATCH}"},
-            "description": "读取并移除 API 拦截事件（进程/线程句柄访问剥离、注册表写、进程创建；每批最多 16 条，自动分批）",
+            "description": "读取并移除 API 拦截事件（进程/线程句柄访问剥离、注册表写、进程创建；每批最多 16 条，自动分批）；事件同时经 normalize_api_guard_event 归一化为 api_guard_event 进入合作方规则与后台轮询",
         },
         "clear_events": {
             "permission": "driver.write", "params": {"confirm": "必填 true"},
@@ -705,7 +705,7 @@ DRIVER_CATALOG["api_guard"] = {
         "set_anchor": {
             "permission": "driver.write",
             "params": {"process_id": "int 0..4294967295，0=清除；或字符串 loader 表示当前加载器 PID（推荐）"},
-            "description": "设置修改自保护锚点：非 0 时只有锚点 PID 能改模式/规则/锚点（加载器执行 IOCTL，应设为加载器进程 PID）",
+            "description": "设置修改自保护锚点：非 0 时只有锚点 PID 能改模式/规则/锚点并读取/清空事件环（加载器执行 IOCTL，应设为加载器进程 PID）",
         },
         "rules": {
             "permission": "driver.read", "params": {},
@@ -1935,6 +1935,17 @@ class DriverGateway:
                 return {"backend": "dreamav-api-guard", **client.set_anchor(pid)}
         except p.ProtocolError:
             raise
+        except ag.ApiGuardError as exc:
+            if exc.winerror == ag.ERROR_ACCESS_DENIED or "需要管理员写权限" in str(exc):
+                raise p.ProtocolError(
+                    p.ERR_FORBIDDEN,
+                    f"DreamAVApiGuard denied {action}: anchor mismatch or insufficient access",
+                    details={"driver": "api_guard", "action": action,
+                             "reason": "anchor_or_access_denied",
+                             "winerror": exc.winerror}) from exc
+            raise _err("api_guard", action,
+                       f"DreamAVApiGuard call failed: {type(exc).__name__}: {exc}",
+                       retryable=True) from exc
         except ValueError as exc:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -2072,6 +2083,17 @@ class MockDriverGateway(DriverGateway):
             "read_only": False,
         }
 
+    def _mock_api_guard_anchor_denied(self, action: str) -> None:
+        anchor = self.mock_api_guard_anchor_pid
+        if anchor and anchor != os.getpid() and action in (
+                "set_mode", "set_rules", "clear_rules", "set_anchor",
+                "events", "clear_events"):
+            raise p.ProtocolError(
+                p.ERR_FORBIDDEN,
+                f"DreamAVApiGuard anchor PID {anchor} rejected {action}",
+                details={"driver": "api_guard", "action": action,
+                         "reason": "anchor_or_access_denied"})
+
     def _api_guard_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action == "status":
             return self._api_guard_status()
@@ -2080,6 +2102,7 @@ class MockDriverGateway(DriverGateway):
         from ..r0 import api_guard_client as ag
         if action in ("clear_rules", "clear_events"):
             _require_confirm(params)
+        self._mock_api_guard_anchor_denied(action)
         if action == "version":
             return {
                 "ok": True, "backend": "dreamav-api-guard", "mock": True,
