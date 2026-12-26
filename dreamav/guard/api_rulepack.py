@@ -22,7 +22,7 @@ from typing import Any
 
 from ..partner.engine import match_condition
 
-API_RULEPACK_VERSION = "1.0.0"
+API_RULEPACK_VERSION = "1.1.0"
 API_RULEPACK_NAMESPACE = "dreamav.api"
 
 _SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -89,7 +89,7 @@ _SUSPICIOUS_CALLER_PATTERNS = (
     r"*\AppData\*",
     r"*\Downloads\*",
     r"*\Windows\Temp\*",
-    r"*\Recycle*\*",
+    r"*Recycle*\*",
 )
 # 不含 AppData 的高风险路径：用于更新器、按用户安装应用也会频繁触发的操作，
 # 避免把 AppData\Local\Programs 下的正常应用误判为恶意。
@@ -98,12 +98,12 @@ _HIGH_RISK_CALLER_PATTERNS = (
     r"*\Users\Public\*",
     r"*\Downloads\*",
     r"*\Windows\Temp\*",
-    r"*\Recycle*\*",
+    r"*Recycle*\*",
 )
 _SUSPICIOUS_TARGET_PATTERNS = _HIGH_RISK_CALLER_PATTERNS
 _SEVERE_CALLER_PATTERNS = (
     r"*\Users\Public\*",
-    r"*\Recycle*\*",
+    r"*Recycle*\*",
     r"*\Windows\Temp\*",
 )
 # 文件落地/启动项载荷中的可疑路径（不含 AppData，避免拦截按用户安装应用）。
@@ -149,6 +149,10 @@ _BROWSER_OFFICE_CALLER = _any_path("subject.image", _BROWSER_OFFICE_PATTERNS)
 _DREAMAV_PATTERNS = (r"*\dreamav*",)
 _NOT_KERNEL_OWNED_CALLER = _not(_KERNEL_OWNED_CALLER)
 _NOT_DREAMAV_CALLER = _not(_any_path("subject.image", _DREAMAV_PATTERNS))
+# 非 Windows/Program Files 且不在 AppData 下的调用方：用于通用网络外联告警，
+# 避免按用户安装应用（Electron/数据库客户端/更新器）连接内网 IP 或非常见端口时产生噪声。
+_NON_APPDATA_CALLER = _all(_NOT_KERNEL_OWNED_CALLER,
+                           _not(_path("subject.image", r"*\AppData\*")))
 
 _SECURITY_PROCESS_PATTERNS = {
     "lsass": r"*\lsass.exe",
@@ -316,22 +320,24 @@ _PROCESS_WRITE_ACCESS = 0x0000026A  # CREATE_THREAD|VM_OPERATION|VM_WRITE|DUP_HA
 
 _add("open_lsass_write_access", "以写入/线程权限打开 lsass", "critical", "block",
      "credential_access", ["T1003.001", "T1055"],
-     _all(_eq("api.operation", "open_process"), _eq("object.target_image", "*"),
+     _all(_eq("api.operation", "open_process"), _path("object.target_image", "*"),
           _mask("object.desired_access", _HIGH_PROCESS_ACCESS),
-          _path("object.target_image", _SECURITY_PROCESS_PATTERNS["lsass"])),
+          _path("object.target_image", _SECURITY_PROCESS_PATTERNS["lsass"]),
+          _NOT_KERNEL_OWNED_CALLER),
      "以内存写、远程线程、复制句柄等敏感权限打开 lsass 进程。", 98.0, operation="open_process")
 
 _add("open_security_core_write_access", "以写入/线程权限打开关键系统进程", "critical", "block",
      "memory_injection", ["T1055", "T1562.001"],
      _all(_eq("api.operation", "open_process"),
           _any_path("object.target_image", tuple(_SECURITY_CORE_PATTERNS.values())),
-          _mask("object.desired_access", _PROCESS_WRITE_ACCESS)),
+          _mask("object.desired_access", _PROCESS_WRITE_ACCESS),
+          _NOT_KERNEL_OWNED_CALLER),
      "以远程线程、内存写、复制句柄等权限打开关键系统进程。", 96.0, operation="open_process")
 
 _add("open_dreamav_write_access", "以写入/线程权限打开 DreamAV 进程", "critical", "block",
      "defense_evasion", ["T1562.001"],
      _all(_eq("api.operation", "open_process"), _any_path("object.target_image", _DREAMAV_PATTERNS),
-          _mask("object.desired_access", _PROCESS_WRITE_ACCESS)),
+          _mask("object.desired_access", _PROCESS_WRITE_ACCESS), _NOT_DREAMAV_CALLER),
      "以注入或篡改相关权限打开 DreamAV 进程句柄。", 98.0, operation="open_process")
 
 _add("open_process_suspicious_caller", "高风险目录进程申请高权限进程句柄", "high", "block",
@@ -797,7 +803,7 @@ _add("service_create_suspicious_binary", "创建指向可疑目录的服务", "c
 _add("service_create_public_binary", "创建指向公共目录的服务", "critical", "block",
      "service", ["T1543.003"],
      _all(_eq(_SERVICE_ACTION, "create"), _any_path(_SERVICE_BINARY, (
-         r"*\Users\Public\*", r"*\AppData\*", r"*\Downloads\*", r"*\Recycle*\*"))),
+         r"*\Users\Public\*", r"*\AppData\*", r"*\Downloads\*", r"*Recycle*\*"))),
      "CreateService 的服务二进制路径位于公共/用户可写目录。", 96.0, operation="service")
 _add("service_create_script_payload", "创建脚本宿主服务", "critical", "block",
      "service", ["T1543.003", "T1059"],
@@ -1463,7 +1469,7 @@ _add("module_load_temp_alert", "从 Temp 加载非系统模块", "medium", "aler
 _add("module_load_suspicious_public", "从公共/下载目录加载非系统模块", "critical", "block",
      "persistence", ["T1574.001"],
      _all(_eq("api.operation", "module_load"),
-          _any_path(_MODULE, (r"*\Users\Public\*", r"*\Downloads\*", r"*\Recycle*\*")),
+          _any_path(_MODULE, (r"*\Users\Public\*", r"*\Downloads\*", r"*Recycle*\*")),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录进程从公共目录、下载目录或回收站加载模块。", 94.0, operation="module_load")
 _add("module_load_severe_caller_appdata", "高风险目录进程加载 AppData 模块", "high", "alert",
@@ -1523,7 +1529,7 @@ _add("driver_load_public", "从公共/用户目录加载内核驱动", "critical
      "rootkit", ["T1014", "T1543.003"],
      _all(_eq("api.operation", "driver_load"),
           _any_path(_DRIVER_PATH, (r"*\Users\Public\*", r"*\AppData\*", r"*\Downloads\*",
-                                   r"*\Recycle*\*"))),
+                                   r"*Recycle*\*"))),
      "驱动映像路径位于公共目录、AppData 或下载目录。", 97.0, operation="driver_load")
 _add("driver_load_suspicious_caller", "可疑目录进程加载内核驱动", "critical", "block",
      "rootkit", ["T1014", "T1543.003"],
@@ -1621,13 +1627,15 @@ _add("download_url_archive_or_script", "下载脚本/压缩包到可疑目录", 
 _add("download_url_raw_ip", "从裸 IP 地址下载文件", "high", "alert",
      "command_and_control", ["T1105"],
      _all(_eq("api.operation", "network_download"),
-          _regex(_URL, r"(?i)^https?://\d{1,3}(\.\d{1,3}){3}(:\d+)?(/|$)")),
-     "URL 使用裸 IP 地址下载文件，常见于恶意载荷投递。", 88.0, operation="network_download")
+          _regex(_URL, r"(?i)^https?://\d{1,3}(\.\d{1,3}){3}(:\d+)?(/|$)"),
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程从裸 IP 地址下载文件，常见于恶意载荷投递。", 88.0,
+     operation="network_download")
 _add("download_url_raw_ip_suspicious", "可疑目录进程从裸 IP 下载文件", "high", "block",
      "command_and_control", ["T1105"],
      _all(_eq("api.operation", "network_download"),
-          _regex(_URL, r"(?i)^https?://\d{1,3}(\.\d{1,3}){3}(:\d+)?(/|$)"), _SENSITIVE_CALLER),
-     "可疑目录进程从裸 IP 地址下载文件。", 93.0, operation="network_download")
+          _regex(_URL, r"(?i)^https?://\d{1,3}(\.\d{1,3}){3}(:\d+)?(/|$)"), _HIGH_RISK_CALLER),
+     "高风险目录进程从裸 IP 地址下载文件。", 93.0, operation="network_download")
 _add("download_url_onion", "从 Tor 隐藏服务下载文件", "high", "alert",
      "command_and_control", ["T1105", "T1090.003"],
      _all(_eq("api.operation", "network_download"), _regex(_URL, r"(?i)\.onion(/|$)")),
@@ -1664,66 +1672,69 @@ _RAW_IP_HOST_REGEX = r"(?i)^\d{1,3}(\.\d{1,3}){3}$"
 _add("connect_top_backdoor_port", "连接高危后门端口", "medium", "alert",
      "command_and_control", ["T1571"],
      _all(_eq("api.operation", "network_connect"), _in(_PORT, _TOP_BACKDOOR_PORTS),
-          _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录进程连接 4444/1337/31337/12345/27374 等常见后门端口。", 82.0,
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程连接 4444/1337/31337/12345/27374 等常见后门端口。", 82.0,
      operation="network_connect")
 _add("connect_top_backdoor_port_suspicious", "可疑目录进程连接高危后门端口", "high", "block",
      "command_and_control", ["T1571"],
      _all(_eq("api.operation", "network_connect"), _in(_PORT, _TOP_BACKDOOR_PORTS),
-          _SENSITIVE_CALLER),
-     "可疑目录进程连接常见后门端口。", 93.0, operation="network_connect")
+          _HIGH_RISK_CALLER),
+     "高风险目录进程连接常见后门端口。", 93.0, operation="network_connect")
 _add("connect_c2_port", "连接非常见端口", "medium", "alert",
      "command_and_control", ["T1571"],
      _all(_eq("api.operation", "network_connect"), _in(_PORT, _COMMON_C2_PORTS),
-          _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录进程连接非常见服务端口，可能为 C2 或代理通道。", 74.0, operation="network_connect")
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程连接非常见服务端口，可能为 C2 或代理通道。", 74.0,
+     operation="network_connect")
 _add("connect_c2_port_suspicious", "可疑目录进程连接非常见端口", "high", "block",
      "command_and_control", ["T1571"],
      _all(_eq("api.operation", "network_connect"), _in(_PORT, _COMMON_C2_PORTS),
-          _SENSITIVE_CALLER),
-     "可疑目录进程连接非常见端口。", 90.0, operation="network_connect")
+          _HIGH_RISK_CALLER),
+     "高风险目录进程连接非常见端口。", 90.0, operation="network_connect")
 _add("connect_raw_ip_host", "连接裸 IP 主机", "medium", "alert",
      "command_and_control", ["T1071"],
      _all(_eq("api.operation", "network_connect"), _regex(_HOST, _RAW_IP_HOST_REGEX),
-          _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录进程连接裸 IP 地址。", 74.0, operation="network_connect")
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程连接裸 IP 地址。", 74.0, operation="network_connect")
 _add("connect_raw_ip_host_suspicious", "可疑目录进程连接裸 IP 主机", "high", "block",
      "command_and_control", ["T1071"],
      _all(_eq("api.operation", "network_connect"), _regex(_HOST, _RAW_IP_HOST_REGEX),
-          _SENSITIVE_CALLER),
-     "可疑目录进程连接裸 IP 地址。", 90.0, operation="network_connect")
+          _HIGH_RISK_CALLER),
+     "高风险目录进程连接裸 IP 地址。", 90.0, operation="network_connect")
 _add("connect_suspicious_tunnel_domain", "连接动态 DNS/隧道域名", "medium", "alert",
      "command_and_control", ["T1071", "T1090"],
      _all(_eq("api.operation", "network_connect"), _regex(_HOST, _SUSPECT_HOST_REGEX),
-          _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录进程连接动态 DNS 或内网穿透隧道域名。", 78.0, operation="network_connect")
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程连接动态 DNS 或内网穿透隧道域名。", 78.0,
+     operation="network_connect")
 _add("connect_suspicious_tunnel_domain_caller", "可疑目录进程连接动态 DNS/隧道域名", "high", "block",
      "command_and_control", ["T1071", "T1090"],
      _all(_eq("api.operation", "network_connect"), _regex(_HOST, _SUSPECT_HOST_REGEX),
-          _SENSITIVE_CALLER),
-     "可疑目录进程连接动态 DNS 或隧道域名。", 91.0, operation="network_connect")
+          _HIGH_RISK_CALLER),
+     "高风险目录进程连接动态 DNS 或隧道域名。", 91.0, operation="network_connect")
 _add("connect_free_tld", "连接免费顶级域主机", "low", "alert",
      "command_and_control", ["T1071"],
      _all(_eq("api.operation", "network_connect"), _regex(_HOST, _FREE_TLD_REGEX),
-          _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录进程连接 .tk/.ml/.ga/.cf/.gq/.top/.xyz 等滥用较多的免费顶级域。", 62.0,
-     operation="network_connect")
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程连接 .tk/.ml/.ga/.cf/.gq/.top/.xyz 等滥用较多的免费顶级域。",
+     62.0, operation="network_connect")
 _add("connect_free_tld_suspicious", "可疑目录进程连接免费顶级域主机", "high", "alert",
      "command_and_control", ["T1071"],
      _all(_eq("api.operation", "network_connect"), _regex(_HOST, _FREE_TLD_REGEX),
-          _SENSITIVE_CALLER),
-     "可疑目录进程连接免费顶级域主机。", 84.0, operation="network_connect")
+          _HIGH_RISK_CALLER),
+     "高风险目录进程连接免费顶级域主机。", 84.0, operation="network_connect")
 _add("connect_remote_admin_port_suspicious", "可疑目录进程连接远程管理端口", "high", "block",
      "lateral_movement", ["T1021", "T1571"],
      _all(_eq("api.operation", "network_connect"), _in(_PORT, _REMOTE_ADMIN_PORTS),
-          _SENSITIVE_CALLER),
-     "可疑目录进程连接 SSH/SMB/RDP/WinRM/VNC 等远程管理端口。", 90.0, operation="network_connect")
+          _HIGH_RISK_CALLER),
+     "高风险目录进程连接 SSH/SMB/RDP/WinRM/VNC 等远程管理端口。", 90.0,
+     operation="network_connect")
 _add("connect_remote_admin_port_any", "连接远程管理端口", "medium", "alert",
      "lateral_movement", ["T1021"],
      _all(_eq("api.operation", "network_connect"), _in(_PORT, _REMOTE_ADMIN_PORTS),
-          _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录进程连接 SSH/SMB/RDP/WinRM/VNC 等远程管理端口，作为横向移动观测。", 72.0,
-     operation="network_connect")
+          _NON_APPDATA_CALLER),
+     "非 AppData 下的非受信目录进程连接 SSH/SMB/RDP/WinRM/VNC 等远程管理端口，作为横向移动观测。",
+     72.0, operation="network_connect")
 _add("connect_temp_unusual_port", "高风险目录进程连接非常见端口", "high", "alert",
      "command_and_control", ["T1571"],
      _all(_eq("api.operation", "network_connect"), _HIGH_RISK_CALLER,
@@ -1932,6 +1943,696 @@ _add("pipe_create_sensitive_browser_office", "浏览器/办公进程创建敏感
           _any(*[_path(_PIPE, f"*\\pipe\\{p}") for p in _SENSITIVE_PIPES]),
           _BROWSER_OFFICE_CALLER),
      "浏览器或办公进程创建系统 RPC 命名管道。", 90.0, operation="pipe_create")
+
+
+# ===========================================================================
+# 10. 扩展覆盖：命令行、注册表、服务、内存、网络、凭据、管道、文件与钩子
+#     （第二轮规则扩展，全部为原创高置信度条件）
+# ===========================================================================
+_PS_CMD = r"(?i)(powershell|pwsh)(\.exe)?\b"
+
+# ---- 10.1 进程命令行与 LOLBin（execution / defense_evasion / impact / 横向） ----
+_add("cmd_powershell_reflection_assembly", "PowerShell 通过反射加载程序集", "high", "block",
+     "execution", ["T1059.001", "T1620"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD),
+          _any_contains(_COMMAND_LINE, ("[reflection.assembly]", "system.reflection.assembly"))),
+     "PowerShell 命令行通过反射动态加载程序集，常见于无文件载荷执行。", 93.0,
+     operation="process_create")
+_add("cmd_powershell_addtype_dllimport", "PowerShell 动态编译 P/Invoke 代码", "high", "alert",
+     "execution", ["T1059.001", "T1620"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD), _contains(_COMMAND_LINE, "add-type"),
+          _contains(_COMMAND_LINE, "dllimport")),
+     "PowerShell Add-Type 配合 DllImport 在内存中编译调用原生 API。", 88.0,
+     operation="process_create")
+_add("cmd_powershell_securestring_marshal", "PowerShell 处理明文凭据字符串", "high", "alert",
+     "credential_access", ["T1059.001", "T1555"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD), _contains(_COMMAND_LINE, "securestring"),
+          _any_contains(_COMMAND_LINE, ("marshal", "zerofreehdglobal", "bstrtosecurestring"))),
+     "PowerShell 命令行转换/释放 SecureString 或 BSTR 凭据内容。", 86.0,
+     operation="process_create")
+_add("cmd_powershell_rest_download", "PowerShell 使用 HTTP 客户端下载", "high", "alert",
+     "execution", ["T1105", "T1059.001"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD),
+          _any_contains(_COMMAND_LINE, ("invoke-restmethod", "httpclient", "system.net.webrequest"))),
+     "PowerShell 通过 Invoke-RestMethod/HttpClient/WebRequest 发起网络下载，可能与下载执行链组合。", 88.0,
+     operation="process_create")
+_add("cmd_powershell_etw_patch", "PowerShell 尝试干扰 ETW 事件跟踪", "high", "alert",
+     "defense_evasion", ["T1562.006", "T1059.001"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD), _contains(_COMMAND_LINE, "etw"),
+          _any_contains(_COMMAND_LINE, ("patch", "hook", "bypass", "disable", "nttraceevent"))),
+     "PowerShell 命令行引用 ETW 补丁、钩子或禁用操作，疑似规避行为遥测。", 88.0,
+     operation="process_create")
+_add("cmd_powershell_clear_eventlog", "PowerShell 清除事件日志", "high", "alert",
+     "defense_evasion", ["T1070.001", "T1059.001"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD), _contains(_COMMAND_LINE, "clear-eventlog")),
+     "PowerShell 调用 Clear-EventLog 清除 Windows 事件日志。", 90.0, operation="process_create")
+_add("cmd_powershell_disable_firewall", "PowerShell 关闭防火墙配置", "high", "block",
+     "defense_evasion", ["T1562.004", "T1059.001"],
+     _regex(_COMMAND_LINE, r"(?i)set-netfirewallprofile[^\r\n]*-enabled\s+(\$false|false|0)"),
+     "PowerShell Set-NetFirewallProfile 关闭防火墙配置。", 94.0, operation="process_create")
+_add("cmd_powershell_defender_exclusion", "PowerShell 添加 Defender 排除项", "high", "alert",
+     "defense_evasion", ["T1562.001", "T1059.001"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD),
+          _regex(_COMMAND_LINE, r"(?i)(add|set)-mppreference[^\r\n]*-exclusion")),
+     "PowerShell 通过 Add-MpPreference/Set-MpPreference 添加 Defender 排除路径或进程。", 90.0,
+     operation="process_create")
+_add("cmd_powershell_defender_disable", "PowerShell 关闭 Defender 行为/脚本/IOAV 防护", "high", "block",
+     "defense_evasion", ["T1562.001", "T1059.001"],
+     _regex(_COMMAND_LINE, r"(?i)(set|add)-mppreference[^\r\n]*-disable"
+                           r"(behavior|script|ioav|antispyware|antivirus)\w*\s+(\$true|1|true)"),
+     "PowerShell 关闭 Defender 行为监控、脚本扫描、IOAV 或反间谍/反病毒开关。", 94.0,
+     operation="process_create")
+_add("cmd_powershell_scheduled_task", "PowerShell 注册计划任务", "high", "alert",
+     "persistence", ["T1053.005", "T1059.001"],
+     _all(_regex(_COMMAND_LINE, _PS_CMD),
+          _any_contains(_COMMAND_LINE, ("register-scheduledtask", "new-scheduledtaskaction"))),
+     "PowerShell 创建计划任务动作或注册计划任务。", 88.0, operation="process_create")
+_add("cmd_powershell_service_install", "PowerShell 安装指向可疑目录的服务", "critical", "block",
+     "service", ["T1543.003", "T1059.001"],
+     _all(_regex(_COMMAND_LINE, r"(?i)(new-service|sc\.exe\s+create)\b"),
+          _regex(_COMMAND_LINE, r"(?i)(\\users\\public\\|\\temp\\|\\windows\\temp\\)"),
+          _regex(_COMMAND_LINE, _EXECUTABLE_EXT_REGEX)),
+     "PowerShell New-Service/sc create 将服务二进制指向公共/Temp 目录。", 95.0,
+     operation="process_create")
+_add("cmd_powershell_kill_security", "PowerShell 终止安全或关键系统进程", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1489"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\b(stop-process|kill)\b"),
+          _regex(_COMMAND_LINE, r"(?i)(lsass|winlogon|services\.exe|windefend|msmpeng|"
+                              r"securityhealthservice|dreamav\w*)")),
+     "PowerShell Stop-Process/kill 针对安全软件或关键系统进程。", 95.0,
+     operation="process_create")
+_add("cmd_msiexec_remote", "msiexec 安装远程 MSI 包", "high", "block",
+     "execution", ["T1218.007", "T1105"],
+     _all(_regex(_COMMAND_LINE, r"(?i)msiexec(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("http://", "https://"))),
+     "msiexec 命令行从 HTTP/HTTPS 地址安装远程 MSI 包。", 93.0, operation="process_create")
+_add("cmd_regasm_remote", "regasm 加载远程程序集", "high", "block",
+     "execution", ["T1218", "T1218.009"],
+     _all(_regex(_COMMAND_LINE, r"(?i)regasm(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("http://", "https://", "scrobj.dll"))),
+     "regasm 加载远程 URL 或脚本组件程序集。", 93.0, operation="process_create")
+_add("cmd_cmstp_remote", "cmstp 执行 INF 或远程配置", "high", "block",
+     "execution", ["T1218.003"],
+     _all(_regex(_COMMAND_LINE, r"(?i)cmstp(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("/s", "http://", "https://", ".inf"))),
+     "cmstp 通过 /s、INF 或远程 URL 静默执行连接配置文件，常见 LOLBin 滥用。", 92.0,
+     operation="process_create")
+_add("cmd_odbcconf_remote", "odbcconf 执行远程或临时目录 DLL", "high", "alert",
+     "execution", ["T1218.008"],
+     _all(_regex(_COMMAND_LINE, r"(?i)odbcconf(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("http://", "https://", "\\temp\\", "\\users\\public\\"))),
+     "odbcconf 从远程地址或可疑目录加载 DLL 注册驱动。", 86.0, operation="process_create")
+_add("cmd_pcalua_remote", "pcalua 执行可疑文件", "high", "alert",
+     "execution", ["T1202"],
+     _all(_regex(_COMMAND_LINE, r"(?i)pcalua(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("http://", "https://", "\\users\\public\\", "\\temp\\"))),
+     "pcalua 命令行执行远程地址或可疑目录文件。", 86.0, operation="process_create")
+_add("cmd_wsh_cscript_remote", "Windows 脚本宿主执行远程脚本", "high", "block",
+     "execution", ["T1059.007", "T1105"],
+     _all(_regex(_COMMAND_LINE, r"(?i)(wscript|cscript)(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("http://", "https://", "\\\\"))),
+     "wscript/cscript 命令行包含 HTTP 或 UNC 远程脚本地址。", 93.0, operation="process_create")
+_add("cmd_forfiles_shell", "forfiles 调用脚本宿主执行命令", "high", "alert",
+     "execution", ["T1202"],
+     _all(_regex(_COMMAND_LINE, r"(?i)forfiles(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("cmd", "powershell", "cscript", "wscript"))),
+     "forfiles 配合 cmd/powershell/cscript 执行间接命令。", 86.0, operation="process_create")
+_add("cmd_curl_download_payload", "curl/wget 下载文件到可疑目录", "high", "alert",
+     "execution", ["T1105"],
+     _all(_regex(_COMMAND_LINE, r"(?i)(curl|wget)(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("-o ", "--output", "-outfile")),
+          _regex(_COMMAND_LINE, r"(?i)(\\users\\public\\|\\temp\\|\\windows\\temp\\)"),
+          _any_contains(_COMMAND_LINE, ("http://", "https://"))),
+     "curl/wget 将远程文件输出到公共/Temp 目录。", 88.0, operation="process_create")
+_add("cmd_bitsadmin_notify", "bitsadmin 设置完成通知命令", "high", "block",
+     "execution", ["T1197", "T1105"],
+     _all(_regex(_COMMAND_LINE, r"(?i)bitsadmin(\.exe)?\b"),
+          _contains(_COMMAND_LINE, "/setnotifycmdline")),
+     "bitsadmin 设置作业完成后的通知命令行，可持久化执行载荷。", 92.0,
+     operation="process_create")
+_add("cmd_wmic_shadowcopy_delete", "wmic 删除卷影副本", "critical", "block",
+     "impact", ["T1490"],
+     _all(_regex(_COMMAND_LINE, r"(?i)wmic(\.exe)?\b"), _contains(_COMMAND_LINE, "shadowcopy"),
+          _contains(_COMMAND_LINE, "delete")),
+     "wmic 调用 shadowcopy delete 删除卷影副本，典型勒索软件破坏行为。", 96.0,
+     operation="process_create")
+_add("cmd_bcdedit_delete", "bcdedit 删除启动配置项", "high", "block",
+     "impact", ["T1562.001", "T1490"],
+     _all(_regex(_COMMAND_LINE, r"(?i)bcdedit(\.exe)?\b"),
+          _any_contains(_COMMAND_LINE, ("/delete", "deletevalue"))),
+     "bcdedit 删除启动配置项或值，可能破坏启动恢复能力。", 91.0, operation="process_create")
+_add("cmd_vssadmin_resize_storage", "vssadmin 调整卷影存储空间", "high", "alert",
+     "impact", ["T1490"],
+     _regex(_COMMAND_LINE, r"(?i)vssadmin(\.exe)?\b[^\r\n]*resize\s+shadowstorage"),
+     "vssadmin 调整卷影副本存储上限，可能压缩恢复点空间。", 86.0, operation="process_create")
+_add("cmd_wevtutil_disable_channel", "wevtutil 禁用事件日志通道", "high", "alert",
+     "defense_evasion", ["T1562.002", "T1070.001"],
+     _regex(_COMMAND_LINE, r"(?i)wevtutil(\.exe)?\b[^\r\n]*\bsl\s[^\r\n]*(/e:false|/enabled:false)"),
+     "wevtutil sl 将事件日志通道设置为禁用，疑似规避审计。", 90.0, operation="process_create")
+_add("cmd_auditpol_clear", "auditpol 清除审核策略", "high", "alert",
+     "defense_evasion", ["T1562.002"],
+     _all(_regex(_COMMAND_LINE, r"(?i)auditpol(\.exe)?\b"), _contains(_COMMAND_LINE, "/clear")),
+     "auditpol /clear 清除本地审核策略配置，疑似清除审计痕迹。", 88.0, operation="process_create")
+_add("cmd_scsdset_sensitive", "sc sdset 修改安全/DreamAV 服务权限", "high", "block",
+     "defense_tamper", ["T1562.001"],
+     _all(_regex(_COMMAND_LINE, r"(?i)sc(\.exe)?\s+sdset\b"),
+          _regex(_COMMAND_LINE, r"(?i)(windefend|sense|wscsvc|securityhealthservice|mpssvc|bfe|"
+                              r"dreamav\w*|mpdefendercoreservice|nissrv|wdfilter)")),
+     "sc sdset 改写安全服务或 DreamAV 驱动的服务安全描述符，疑似削弱自保护。", 95.0,
+     operation="process_create")
+_add("cmd_icacls_dreamav", "icacls/cacls 修改 DreamAV 文件权限", "high", "block",
+     "defense_tamper", ["T1562.001", "T1222"],
+     _all(_regex(_COMMAND_LINE, r"(?i)(icacls|cacls)(\.exe)?\b"), _contains(_COMMAND_LINE, "dreamav")),
+     "icacls/cacls 针对 DreamAV 目录或文件修改 ACL，疑似强行取得控制权。", 95.0,
+     operation="process_create")
+_add("cmd_takeown_dreamav", "takeown 获取 DreamAV 文件所有权", "high", "block",
+     "defense_tamper", ["T1562.001", "T1222"],
+     _all(_regex(_COMMAND_LINE, r"(?i)takeown(\.exe)?\b"), _contains(_COMMAND_LINE, "dreamav")),
+     "takeown 针对 DreamAV 文件或目录获取所有权。", 94.0, operation="process_create")
+_add("cmd_icacls_defender", "icacls/cacls 修改 Defender 文件权限", "high", "alert",
+     "defense_tamper", ["T1562.001", "T1222"],
+     _all(_regex(_COMMAND_LINE, r"(?i)(icacls|cacls)(\.exe)?\b"),
+          _contains(_COMMAND_LINE, "windows defender")),
+     "icacls/cacls 针对 Windows Defender 目录修改 ACL。", 88.0, operation="process_create")
+_add("cmd_takeown_defender", "takeown 获取 Defender 文件所有权", "high", "alert",
+     "defense_tamper", ["T1562.001", "T1222"],
+     _all(_regex(_COMMAND_LINE, r"(?i)takeown(\.exe)?\b"), _contains(_COMMAND_LINE, "windows defender")),
+     "takeown 针对 Windows Defender 文件或目录获取所有权。", 88.0, operation="process_create")
+_add("cmd_whoami_privilege", "whoami 枚举令牌权限或组", "low", "alert",
+     "discovery", ["T1033", "T1069.001"],
+     _regex(_COMMAND_LINE, r"(?i)whoami(\.exe)?\b[^\r\n]*\s/(priv|groups|all)\b"),
+     "whoami 查询当前令牌特权、组或全部安全上下文信息。", 60.0, operation="process_create")
+_add("cmd_net_localgroup_admin", "枚举本地或域管理员组", "low", "alert",
+     "discovery", ["T1069.001", "T1069.002"],
+     _regex(_COMMAND_LINE, r"(?i)net(\.exe)?\s+(localgroup|group)\b[^\r\n]*(admin|administrators)"),
+     "net localgroup/group 枚举管理员组成员，作为侦察观测。", 58.0, operation="process_create")
+_add("cmd_nltest_domain", "nltest 探测域与控制器信息", "low", "alert",
+     "discovery", ["T1482"],
+     _regex(_COMMAND_LINE, r"(?i)nltest(\.exe)?\b[^\r\n]*(/domain|/dclist|/dsgetdc)"),
+     "nltest 查询域信任、域控制器或站点信息。", 58.0, operation="process_create")
+_add("cmd_dsquery_directory", "dsquery 查询目录服务对象", "low", "alert",
+     "discovery", ["T1069.002", "T1087.002"],
+     _regex(_COMMAND_LINE, r"(?i)dsquery(\.exe)?\b"),
+     "dsquery 查询 Active Directory 用户、组或计算机对象。", 56.0, operation="process_create")
+_add("cmd_recon_network_high_risk", "高风险目录进程执行网络侦察命令", "low", "alert",
+     "discovery", ["T1016", "T1049"],
+     _all(_HIGH_RISK_CALLER,
+          _regex(_COMMAND_LINE, r"(?i)\b(ipconfig|netstat|arp|route|nslookup)(\.exe)?\b")),
+     "临时/公共/下载目录进程执行网络配置、连接或路由侦察命令。", 62.0,
+     operation="process_create")
+_add("cmd_recon_system_high_risk", "高风险目录进程执行系统侦察命令", "low", "alert",
+     "discovery", ["T1082", "T1057"],
+     _all(_HIGH_RISK_CALLER,
+          _regex(_COMMAND_LINE, r"(?i)\b(systeminfo|tasklist|driverquery|wmic\s+(os|computersystem)\b)")),
+     "临时/公共/下载目录进程执行系统信息、进程或驱动查询命令。", 62.0,
+     operation="process_create")
+_add("cmd_schtasks_remote", "schtasks 操作远程主机计划任务", "high", "alert",
+     "lateral_movement", ["T1053.005", "T1021"],
+     _all(_regex(_COMMAND_LINE, r"(?i)schtasks(\.exe)?\b[^\r\n]*\s/s\s+\S+"),
+          _any_contains(_COMMAND_LINE, ("/create", "/run", "/change", "/delete"))),
+     "schtasks 使用 /s 指定远程主机创建/运行/修改/删除计划任务。", 88.0,
+     operation="process_create")
+_add("cmd_wmic_remote_node", "wmic 操作远程节点", "high", "alert",
+     "lateral_movement", ["T1047", "T1021"],
+     _all(_regex(_COMMAND_LINE, r"(?i)wmic(\.exe)?\b"), _contains(_COMMAND_LINE, "/node:")),
+     "wmic 通过 /node: 指定远程节点执行管理操作。", 88.0, operation="process_create")
+_add("cmd_sc_remote_computer", "sc 操作远程主机服务", "high", "alert",
+     "lateral_movement", ["T1543.003", "T1021"],
+     _regex(_COMMAND_LINE, r"(?i)\bsc(\.exe)?\s+\\\\"),
+     "sc 命令行通过 \\\\主机 远程创建、配置或启动服务。", 88.0, operation="process_create")
+_add("cmd_psexec_remote", "psexec 连接远程主机", "high", "alert",
+     "lateral_movement", ["T1021", "T1569.002"],
+     _regex(_COMMAND_LINE, r"(?i)psexec(64)?(\.exe)?\b[^\r\n]*\\\\"),
+     "psexec 命令行指定远程主机，疑似远程服务执行。", 88.0, operation="process_create")
+_add("cmd_winrs_remote", "winrs 执行远程命令", "high", "alert",
+     "lateral_movement", ["T1021", "T1059.003"],
+     _regex(_COMMAND_LINE, r"(?i)winrs(\.exe)?\b[^\r\n]*-r:"),
+     "winrs 使用 -r: 指定远程目标执行命令。", 88.0, operation="process_create")
+
+# ---- 10.2 注册表持久化与防御篡改补充 ---------------------------------------
+_add("reg_com_hijack_inprocserver32", "COM 劫持写入可疑 InprocServer32", "high", "block",
+     "persistence", ["T1546.015"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, r"\clsid\{"), _contains(_REG, r"\inprocserver32"),
+          _regex(_REG_DATA, _SUSPICIOUS_PAYLOAD_PATH_REGEX),
+          _regex(_REG_DATA, _EXECUTABLE_EXT_REGEX), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 CLSID\\InprocServer32 指向公共/下载/临时目录 DLL，疑似 COM 劫持持久化。", 92.0,
+     operation="registry_set")
+_add("reg_com_hijack_localserver32", "COM 劫持写入可疑 LocalServer32", "high", "block",
+     "persistence", ["T1546.015"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, r"\clsid\{"), _contains(_REG, r"\localserver32"),
+          _regex(_REG_DATA, _SUSPICIOUS_PAYLOAD_PATH_REGEX),
+          _regex(_REG_DATA, _EXECUTABLE_EXT_REGEX), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 CLSID\\LocalServer32 指向公共/下载/临时目录可执行文件，疑似 COM 劫持持久化。", 92.0,
+     operation="registry_set")
+_add("reg_services_imagepath_suspicious", "服务 ImagePath 指向可疑目录", "critical", "block",
+     "persistence", ["T1543.003"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, "\\currentcontrolset\\services\\"),
+          _leaf(_REG_VAL, "iequals", "imagepath"),
+          _regex(_REG_DATA, _SUSPICIOUS_PAYLOAD_PATH_REGEX), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将服务 ImagePath 写入公共/下载/临时目录路径。", 95.0,
+     operation="registry_set")
+_add("reg_services_servicedll_suspicious", "服务 ServiceDll 指向可疑目录", "critical", "block",
+     "persistence", ["T1543.003"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, "\\currentcontrolset\\services\\"),
+          _leaf(_REG_VAL, "iequals", "servicedll"),
+          _regex(_REG_DATA, _SUSPICIOUS_PAYLOAD_PATH_REGEX), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 svchost 服务 ServiceDll 指向公共/下载/临时目录。", 96.0,
+     operation="registry_set")
+_add("reg_services_failurecommand_suspicious", "服务 FailureCommand 写入可疑载荷", "high", "alert",
+     "persistence", ["T1543.003"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, "\\currentcontrolset\\services\\"),
+          _leaf(_REG_VAL, "iequals", "failurecommand"),
+          _any(_regex(_REG_DATA, _SUSPICIOUS_PAYLOAD_REGEX),
+               _regex(_REG_DATA, _SUSPICIOUS_PAYLOAD_PATH_REGEX)),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方设置服务失败恢复命令为脚本宿主或可疑目录程序。", 90.0,
+     operation="registry_set")
+_add("reg_netsh_helper_dll", "注册 Netsh 帮助程序 DLL", "high", "block",
+     "persistence", ["T1546.007"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\microsoft\netsh"),
+          _regex(_REG_DATA, r"(?i)\.dll\b"), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方在 NetSh 键下注册 helper DLL，可随 netsh 启动加载。", 92.0,
+     operation="registry_set")
+_add("reg_timeprovider_dll", "注册时间提供程序 DLL", "medium", "alert",
+     "persistence", ["T1546"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, "\\timeproviders\\"),
+          _regex(_REG_DATA, r"(?i)\.dll\b"), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方注册 W32Time TimeProviders DLL，可能实现延迟加载持久化。", 82.0,
+     operation="registry_set")
+_add("reg_print_monitor_dll", "注册打印监视器 DLL", "high", "alert",
+     "persistence", ["T1547"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, "\\control\\print\\monitors\\"),
+          _regex(_REG_DATA, r"(?i)\.dll\b"), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方注册打印监视器 DLL，可被 Print Spooler 加载。", 86.0,
+     operation="registry_set")
+_add("reg_winsock_catalog_write", "修改 Winsock 分层服务目录", "high", "alert",
+     "persistence", ["T1547"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, r"\winsock2\parameters\protocol_catalog9\catalog_entries"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 Winsock2 协议目录项，可能劫持网络流量或实现持久化。", 88.0,
+     operation="registry_set")
+_add("reg_credential_provider_write", "注册凭据提供程序", "high", "alert",
+     "credential_access", ["T1547", "T1556"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\credential providers"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 Credential Providers 注册项，可能截获登录凭据。", 90.0,
+     operation="registry_set")
+_add("reg_amsi_provider_write", "注册 AMSI 提供程序", "critical", "block",
+     "defense_evasion", ["T1562.001"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\microsoft\amsi\providers"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方写入 Microsoft\\AMSI\\Providers，可能伪造/干扰脚本反恶意软件扫描接口。", 94.0,
+     operation="registry_set")
+_add("reg_safeboot_modify", "修改安全模式启动配置", "high", "alert",
+     "defense_evasion", ["T1562.001"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\control\safeboot"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 SafeBoot 配置，可能隐藏启动项或禁用安全模式。", 86.0,
+     operation="registry_set")
+_add("reg_windows_update_disable", "关闭 Windows 自动更新策略", "medium", "alert",
+     "defense_evasion", ["T1562.001"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\windowsupdate\au"),
+          _leaf(_REG_VAL, "iequals", "noautoupdate"), _eq(_REG_DATA, "1"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 Windows Update AU\\NoAutoUpdate 设为 1，可能阻止补丁更新。", 82.0,
+     operation="registry_set")
+_add("reg_lsa_audit_disable", "修改 LSA 审核策略", "medium", "alert",
+     "defense_evasion", ["T1562.002"],
+     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\control\lsa"),
+          _any(*[_leaf(_REG_VAL, "iequals", name) for name in (
+              "auditbaseobjects", "scenoapplylegacyauditpolicy")]),
+          _eq(_REG_DATA, "0"), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方关闭 LSA 对象审核或旧版审核策略。", 82.0, operation="registry_set")
+_add("reg_delete_defender_key", "删除 Windows Defender 注册表键", "high", "block",
+     "defense_tamper", ["T1562.001", "T1112"],
+     _all(_eq("api.operation", "registry_delete"),
+          _contains(_REG, r"\software\microsoft\windows defender"), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方删除 Windows Defender 注册表键或值，疑似破坏安全软件配置。", 92.0,
+     operation="registry_delete")
+
+
+# ---- 10.3 服务/驱动/设备与自保护补充 ---------------------------------------
+_add("service_create_kernel_driver_suspicious", "创建指向可疑目录的内核驱动服务", "critical", "block",
+     "rootkit", ["T1014", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "create"), _regex(_SERVICE_BINARY, r"(?i)\.sys$"),
+          _any_path(_SERVICE_BINARY, _SUSPICIOUS_TARGET_PATTERNS)),
+     "CreateService 创建的内核驱动服务映像位于临时/公共/下载/回收站目录。", 96.0,
+     operation="service")
+_add("service_config_kernel_driver_suspicious", "修改内核驱动服务指向可疑目录", "critical", "block",
+     "rootkit", ["T1014", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "config"), _regex(_SERVICE_BINARY, r"(?i)\.sys$"),
+          _any_path(_SERVICE_BINARY, _SUSPICIOUS_TARGET_PATTERNS)),
+     "ChangeServiceConfig 将内核驱动服务映像改为临时/公共/下载/回收站目录。", 96.0,
+     operation="service")
+_add("service_create_dreamav_impersonation", "创建仿冒 DreamAV 名称的可疑服务", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "create"), _contains(_SERVICE_NAME, "dreamav"),
+          _any_path(_SERVICE_BINARY, _SUSPICIOUS_TARGET_PATTERNS), _NOT_DREAMAV_CALLER),
+     "外部调用方创建名称含 DreamAV 且指向可疑目录的服务，疑似仿冒安全服务。", 96.0,
+     operation="service")
+_add("service_config_protected_driver", "修改受保护驱动服务配置", "critical", "block",
+     "defense_tamper", ["T1562.001"],
+     _all(_eq(_SERVICE_ACTION, "config"),
+          _any(*[_leaf(_SERVICE_NAME, "iequals", name) for name in _PROTECTED_DRIVER_SERVICES]),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 DreamAV/Defender 驱动服务配置，疑似卸载或劫持保护驱动。", 96.0,
+     operation="service")
+_add("service_delete_protected_driver", "删除受保护驱动服务", "critical", "block",
+     "defense_tamper", ["T1562.001"],
+     _all(_eq(_SERVICE_ACTION, "delete"),
+          _any(*[_leaf(_SERVICE_NAME, "iequals", name) for name in _PROTECTED_DRIVER_SERVICES]),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方删除 DreamAV/Defender 驱动服务配置。", 96.0, operation="service")
+_add("driver_load_dreamav_impersonation", "非 DreamAV 路径加载 DreamAV 驱动服务名", "critical", "block",
+     "rootkit", ["T1014", "T1562.001"],
+     _all(_eq("api.operation", "driver_load"), _contains(_DRIVER_SERVICE, "dreamav"),
+          _not(_any_path(_DRIVER_PATH, _DREAMAV_PATTERNS)), _NOT_DREAMAV_CALLER),
+     "NtLoadDriver 使用含 DreamAV 的驱动服务名加载非 DreamAV 目录驱动，疑似仿冒自保护驱动。", 96.0,
+     operation="driver_load")
+_add("driver_load_security_name_impersonation", "非系统调用方加载安全驱动同名驱动", "critical", "block",
+     "defense_tamper", ["T1014", "T1562.001"],
+     _all(_eq("api.operation", "driver_load"),
+          _any(*[_leaf(_DRIVER_SERVICE, "iequals", name) for name in _PROTECTED_DRIVER_SERVICES]),
+          _NOT_KERNEL_OWNED_CALLER),
+     "Windows/Program Files 之外进程加载与安全/DreamAV 驱动同名的驱动服务。", 95.0,
+     operation="driver_load")
+_add("driver_unload_core_boot_driver", "卸载核心启动/文件系统驱动", "critical", "block",
+     "impact", ["T1562.001", "T1490"],
+     _all(_eq("api.operation", "driver_unload"),
+          _any(*[_leaf(_DRIVER_SERVICE, "iequals", name) for name in (
+              "disk", "volmgr", "volsnap", "mountmgr", "partmgr", "storport", "ntfs",
+              "refs", "fltmgr", "fileinfo", "cng", "acpi", "pci")]),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方卸载磁盘、卷、文件系统或总线核心驱动，可能导致系统蓝屏或数据不可用。", 95.0,
+     operation="driver_unload")
+_add("device_physical_memory_untrusted", "非受信进程打开物理内存设备", "critical", "block",
+     "rootkit", ["T1014", "T1562.001"],
+     _all(_eq("api.operation", "device_open"), _path(_FILE, r"*PhysicalMemory*"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "Windows/Program Files 之外的进程打开物理内存设备，疑似内核内存读写或绕过安全监控。", 94.0,
+     operation="device_open")
+_add("device_dreamav_open_untrusted", "外部进程打开 DreamAV 设备", "critical", "block",
+     "defense_tamper", ["T1562.001"],
+     _all(_eq("api.operation", "device_open"), _any_path(_FILE, _DREAMAV_PATTERNS),
+          _NOT_DREAMAV_CALLER),
+     "外部调用方打开 DreamAV 驱动控制设备，疑似探测或篡改安全驱动。", 96.0,
+     operation="device_open")
+
+# ---- 10.4 内存注入补充（Explorer/Svchost 目标与严重目录升级） ----------------
+_add("open_explorer_write_access_suspicious", "高风险目录进程以写入权限打开 explorer", "high", "block",
+     "memory_injection", ["T1055", "T1134"],
+     _all(_eq("api.operation", "open_process"), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\explorer.exe"),
+          _mask("object.desired_access", _HIGH_PROCESS_ACCESS)),
+     "临时/公共/下载目录进程以内存读写/远程线程/复制句柄权限打开 explorer.exe。", 92.0,
+     operation="open_process")
+_add("remote_write_explorer_suspicious", "高风险目录进程向 explorer 写入内存", "critical", "block",
+     "memory_injection", ["T1055"],
+     _all(_eq("api.operation", "write"), _eq("object.remote", True), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\explorer.exe")),
+     "临时/公共/下载目录进程远程写入 explorer.exe 内存，疑似桌面进程注入。", 95.0,
+     operation="write")
+_add("remote_thread_explorer_suspicious", "高风险目录进程在 explorer 创建远程线程", "critical", "block",
+     "memory_injection", ["T1055.002"],
+     _all(_eq("api.operation", "thread_create"), _eq("object.remote", True), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\explorer.exe")),
+     "临时/公共/下载目录进程在 explorer.exe 中创建远程线程。", 95.0, operation="thread_create")
+_add("remote_write_svchost_suspicious", "高风险目录进程向 svchost 写入内存", "critical", "block",
+     "memory_injection", ["T1055"],
+     _all(_eq("api.operation", "write"), _eq("object.remote", True), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\svchost.exe")),
+     "临时/公共/下载目录进程远程写入 svchost.exe 内存，疑似服务宿主注入。", 95.0,
+     operation="write")
+_add("remote_thread_svchost_suspicious", "高风险目录进程在 svchost 创建远程线程", "critical", "block",
+     "memory_injection", ["T1055.002"],
+     _all(_eq("api.operation", "thread_create"), _eq("object.remote", True), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\svchost.exe")),
+     "临时/公共/下载目录进程在 svchost.exe 中创建远程线程。", 95.0, operation="thread_create")
+_add("remote_apc_explorer_suspicious", "高风险目录进程向 explorer 排队 APC", "critical", "block",
+     "memory_injection", ["T1055.004"],
+     _all(_eq("api.operation", "apc"), _eq("object.remote", True), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\explorer.exe")),
+     "临时/公共/下载目录进程向 explorer.exe 线程排队 APC，疑似 APC 注入。", 94.0,
+     operation="apc")
+_add("set_context_explorer_suspicious", "高风险目录进程修改 explorer 线程上下文", "high", "block",
+     "memory_injection", ["T1055.003"],
+     _all(_eq("api.operation", "set_context"), _eq("object.remote", True), _HIGH_RISK_CALLER,
+          _path("object.target_image", r"*\explorer.exe")),
+     "临时/公共/下载目录进程修改 explorer.exe 线程上下文，疑似线程劫持。", 92.0,
+     operation="set_context")
+_add("section_exec_severe_caller", "公共/回收站/Windows Temp 进程创建可执行节", "critical", "block",
+     "memory_injection", ["T1055"],
+     _all(_eq("api.operation", "section"), _eq("api.protection_executable", True), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程创建可执行内存节，疑似反射加载。", 94.0,
+     operation="section")
+_add("alloc_exec_severe_caller", "公共/回收站/Windows Temp 进程申请可执行内存", "critical", "block",
+     "memory_injection", ["T1055.012"],
+     _all(_eq("api.operation", "alloc"), _eq("api.protection_executable", True), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程申请可执行内存区域。", 92.0, operation="alloc")
+_add("protect_exec_severe_caller", "公共/回收站/Windows Temp 进程设置可执行保护", "critical", "block",
+     "memory_injection", ["T1055"],
+     _all(_eq("api.operation", "protect"), _eq("api.protection_executable", True), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程将内存页设为可执行保护。", 92.0, operation="protect")
+_add("mapview_exec_severe_caller", "公共/回收站/Windows Temp 进程映射可执行节", "critical", "block",
+     "memory_injection", ["T1055"],
+     _all(_eq("api.operation", "mapview"), _eq("api.protection_executable", True), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程映射可执行内存节。", 92.0, operation="mapview")
+_add("unmap_dreamav", "从 DreamAV 进程解除内存映射", "critical", "block",
+     "memory_injection", ["T1055", "T1562.001"],
+     _all(_eq("api.operation", "unmap"), _path("object.target_image", r"*\dreamav*")),
+     "从 DreamAV 进程解除已映射内存区域，疑似篡改或破坏安全软件代码。", 97.0,
+     operation="unmap")
+
+# ---- 10.5 网络补充：数据库/明文服务端口、下载伪装与落地位置 ------------------
+_DB_SERVICE_PORTS = [1433, 1521, 3306, 5432, 6379, 11211, 27017, 9200, 9300, 5984, 9042]
+_LEGACY_CLEARTEXT_PORTS = [21, 69, 161, 512, 513, 514]
+_add("connect_database_service_port", "连接数据库/缓存服务端口", "medium", "alert",
+     "command_and_control", ["T1190", "T1046"],
+     _all(_eq("api.operation", "network_connect"), _in(_PORT, _DB_SERVICE_PORTS),
+          _NOT_KERNEL_OWNED_CALLER, _not(_path("subject.image", r"*\AppData\*"))),
+     "Windows/Program Files/AppData 之外进程连接 SQL Server、MySQL、PostgreSQL、Redis、Memcached、MongoDB、Elasticsearch 等服务端口。",
+     74.0, operation="network_connect")
+_add("connect_database_service_port_suspicious", "可疑目录进程连接数据库/缓存服务端口", "high", "block",
+     "command_and_control", ["T1190", "T1046"],
+     _all(_eq("api.operation", "network_connect"), _in(_PORT, _DB_SERVICE_PORTS),
+          _HIGH_RISK_CALLER),
+     "临时/公共/下载目录进程连接数据库或缓存服务端口，疑似凭据窃取或横向访问。", 90.0,
+     operation="network_connect")
+_add("connect_legacy_cleartext_port", "连接明文遗留服务端口", "medium", "alert",
+     "command_and_control", ["T1071", "T1046"],
+     _all(_eq("api.operation", "network_connect"), _in(_PORT, _LEGACY_CLEARTEXT_PORTS),
+          _NOT_KERNEL_OWNED_CALLER, _not(_path("subject.image", r"*\AppData\*"))),
+     "Windows/Program Files/AppData 之外进程连接 FTP/TFTP/SNMP/Rexec/Rlogin/Rsh 等明文遗留服务端口。", 74.0,
+     operation="network_connect")
+_add("connect_legacy_cleartext_port_suspicious", "可疑目录进程连接明文遗留服务端口", "high", "block",
+     "command_and_control", ["T1071", "T1046"],
+     _all(_eq("api.operation", "network_connect"), _in(_PORT, _LEGACY_CLEARTEXT_PORTS),
+          _HIGH_RISK_CALLER),
+     "临时/公共/下载目录进程连接 FTP/TFTP/SNMP 等明文遗留服务端口。", 88.0, operation="network_connect")
+_add("download_script_severe_caller", "公共/回收站/Windows Temp 进程下载脚本", "high", "block",
+     "execution", ["T1105"],
+     _all(_eq("api.operation", "network_download"), _SEVERE_CALLER,
+          _regex(_FILE, r"(?i)\.(ps1|vbs|vbe|js|jse|hta|bat|cmd|scr|lnk|reg)\b")),
+     "公共/回收站/Windows Temp 目录进程下载脚本、快捷方式或注册表文件。", 93.0,
+     operation="network_download")
+_add("download_url_unc_share", "从 UNC/SMB 路径下载文件", "high", "alert",
+     "lateral_movement", ["T1105", "T1021.002"],
+     _all(_eq("api.operation", "network_download"), _regex(_URL, r"(?i)^(\\\\|smb://|file://)")),
+     "通过 URLDownloadToFile/InternetOpenUrl 从 UNC、SMB 或 file 路径拉取文件。", 88.0,
+     operation="network_download")
+_add("download_url_double_extension", "下载双扩展名伪装文件", "critical", "block",
+     "execution", ["T1036.007", "T1105"],
+     _all(_eq("api.operation", "network_download"),
+          _regex(_URL, r"(?i)\.(pdf|docx?|xlsx?|pptx?|jpg|jpeg|png|gif|txt|rtf|zip)\."
+                       r"(exe|scr|com|bat|cmd|ps1|vbs|js|hta)(\?|$)")),
+     "下载 URL 使用文档/图片/压缩包扩展名包裹可执行或脚本扩展名（双扩展名伪装）。", 94.0,
+     operation="network_download")
+_add("download_url_punycode", "从 Punycode 域名下载文件", "high", "alert",
+     "command_and_control", ["T1071", "T1036"],
+     _all(_eq("api.operation", "network_download"), _regex(_URL, r"(?i)https?://[^/\s]*xn--")),
+     "下载 URL 使用 xn-- Punycode 国际化域名，可能用于仿冒域名欺骗。", 86.0,
+     operation="network_download")
+_add("download_to_recycle", "下载文件到回收站目录", "critical", "block",
+     "execution", ["T1105", "T1036"],
+     _all(_eq("api.operation", "network_download"), _path(_FILE, r"*Recycle*\*")),
+     "网络下载保存到回收站目录，正常软件不会向回收站目录下载载荷。", 94.0,
+     operation="network_download")
+_add("download_to_programdata_root", "下载可执行文件到 ProgramData 顶层", "medium", "alert",
+     "execution", ["T1105"],
+     _all(_eq("api.operation", "network_download"),
+          _regex(_FILE, r"(?i)\\programdata\\[^\\]+\.(exe|dll|scr|ps1|bat|cmd|vbs|js|hta)$")),
+     "下载可执行或脚本文件到 ProgramData 根目录顶层（非常规安装子目录）。", 78.0,
+     operation="network_download")
+_add("download_to_user_root", "下载可执行文件到用户目录顶层", "high", "alert",
+     "execution", ["T1105"],
+     _all(_eq("api.operation", "network_download"),
+          _regex(_FILE, r"(?i)\\users\\[^\\]+\\[^\\]+\.(exe|dll|scr|com|bat|cmd|ps1|vbs|js|hta)$")),
+     "下载可执行或脚本文件到用户目录顶层（非 Downloads/AppData 子目录）。", 86.0,
+     operation="network_download")
+_add("download_url_nonstandard_port", "从非标准端口下载文件", "high", "alert",
+     "command_and_control", ["T1105", "T1571"],
+     _all(_eq("api.operation", "network_download"),
+          _regex(_URL, r"(?i)^https?://[^/:\s]+:\d{2,5}(/|$)"),
+          _not(_regex(_URL, r"(?i)^https?://[^/\s]+:(80|443|8080|8443)(/|$)"))),
+     "下载 URL 使用 80/443/8080/8443 之外的非标准端口，疑似隐蔽 C2 投递。", 86.0,
+     operation="network_download")
+
+
+# ---- 10.6 凭据/令牌补充 ----------------------------------------------------
+_add("open_lsass_read_access_suspicious", "高风险目录进程以读取/查询权限打开 lsass", "high", "block",
+     "credential_access", ["T1003.001"],
+     _all(_eq("api.operation", "open_process"),
+          _path("object.target_image", _SECURITY_PROCESS_PATTERNS["lsass"]),
+          _mask("object.desired_access", 0x0410), _HIGH_RISK_CALLER),
+     "临时/公共/下载目录进程以 PROCESS_QUERY_INFORMATION/PROCESS_VM_READ 权限打开 lsass，疑似凭据读取。", 93.0,
+     operation="open_process")
+_add("token_privilege_severe_caller", "公共/回收站/Windows Temp 进程启用高危特权", "critical", "block",
+     "privilege_escalation", ["T1134.001"],
+     _all(_eq("api.operation", "token"),
+          _in("api.name", ["AdjustTokenPrivileges", "NtAdjustPrivilegesToken"]),
+          _mask(_PRIV_MASK, 0x1F), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程启用调试/系统/加载驱动等高危令牌特权。", 94.0,
+     operation="token")
+_add("token_privilege_many_any", "单次调整五项以上令牌特权", "medium", "alert",
+     "privilege_escalation", ["T1134.001"],
+     _all(_eq("api.operation", "token"),
+          _in("api.name", ["AdjustTokenPrivileges", "NtAdjustPrivilegesToken"]),
+          _gte("object.privilege_count", 5), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录进程一次调整 5 项以上令牌特权，疑似提权准备。", 76.0, operation="token")
+_add("token_set_information_severe_caller", "公共/回收站/Windows Temp 进程修改令牌信息", "critical", "block",
+     "privilege_escalation", ["T1134.001"],
+     _all(_eq("api.operation", "token"),
+          _in("api.name", ["SetTokenInformation", "NtSetInformationToken"]), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程调用 SetTokenInformation/NtSetInformationToken。", 94.0,
+     operation="token")
+_add("token_duplicate_severe_caller", "公共/回收站/Windows Temp 进程复制令牌", "critical", "block",
+     "privilege_escalation", ["T1134"],
+     _all(_eq("api.operation", "token"), _eq("api.name", "DuplicateTokenEx"), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程调用 DuplicateTokenEx 复制令牌。", 93.0,
+     operation="token")
+_add("token_use_severe_caller", "公共/回收站/Windows Temp 进程使用令牌操作", "critical", "block",
+     "privilege_escalation", ["T1134"],
+     _all(_eq("api.operation", "token_use"), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程冒用、复制令牌或使用令牌创建进程。", 94.0,
+     operation="token_use")
+_add("dpapi_severe_caller", "公共/回收站/Windows Temp 进程解密 DPAPI", "critical", "block",
+     "credential_access", ["T1555"],
+     _all(_eq("api.operation", "dpapi_decrypt"), _SEVERE_CALLER),
+     "公共/回收站/Windows Temp 目录进程调用 DPAPI 解密，疑似凭据窃取。", 95.0,
+     operation="dpapi_decrypt")
+_add("cmd_vssadmin_list_high_risk", "高风险目录进程枚举卷影副本", "low", "alert",
+     "discovery", ["T1490", "T1003"],
+     _all(_HIGH_RISK_CALLER,
+          _regex(_COMMAND_LINE, r"(?i)vssadmin(\.exe)?\b[^\r\n]*list\s+shadows")),
+     "临时/公共/下载目录进程使用 vssadmin list shadows 枚举历史卷影副本。", 64.0,
+     operation="process_create")
+
+# ---- 10.7 敏感命名管道扩展 ------------------------------------------------
+_EXTRA_SENSITIVE_PIPES = ("efsrpc", "drsuapi", "wkssvc", "srvsvc", "browser", "ntsvcs")
+for _pipe in _EXTRA_SENSITIVE_PIPES:
+    _add(f"pipe_open_{_pipe}_suspicious", f"可疑目录进程访问敏感 RPC 管道（{_pipe}）", "high", "block",
+         "lateral_movement", ["T1021.003"],
+         _all(_eq("api.operation", "pipe_open"), _path(_PIPE, f"*\\pipe\\{_pipe}"),
+              _SENSITIVE_CALLER),
+         f"可疑目录进程打开系统命名管道 \\\\.\\pipe\\{_pipe}。", 91.0, operation="pipe_open")
+    _add(f"pipe_create_{_pipe}_untrusted", f"非系统进程创建敏感 RPC 管道（{_pipe}）", "critical", "block",
+         "lateral_movement", ["T1021.003"],
+         _all(_eq("api.operation", "pipe_create"), _path(_PIPE, f"*\\pipe\\{_pipe}"),
+              _NOT_KERNEL_OWNED_CALLER),
+         f"非 Windows/Program Files 进程创建 \\\\.\\pipe\\{_pipe}，疑似命名管道仿冒或中继攻击。", 95.0,
+         operation="pipe_create")
+
+# ---- 10.8 模块加载补充 -----------------------------------------------------
+_add("module_load_unc_path", "从 UNC 网络路径加载模块", "high", "block",
+     "persistence", ["T1574.001", "T1021.002"],
+     _all(_eq("api.operation", "module_load"), _regex(_MODULE, r"(?i)^\\\\"),
+          _HIGH_RISK_CALLER),
+     "临时/公共/下载目录进程从 \\\\主机\\共享 路径加载 DLL，可能被用于远程侧加载。", 92.0,
+     operation="module_load")
+_add("module_load_explorer_suspicious", "explorer 从可疑目录加载模块", "high", "alert",
+     "defense_evasion", ["T1574.001"],
+     _all(_eq("api.operation", "module_load"), _path("subject.image", r"*\explorer.exe"),
+          _any_path(_MODULE, _SUSPICIOUS_TARGET_PATTERNS)),
+     "explorer.exe 从临时/公共/下载/回收站目录加载模块，疑似 Shell 扩展侧加载。", 89.0,
+     operation="module_load")
+_add("module_load_browser_office_suspicious", "浏览器/办公进程从可疑目录加载模块", "high", "alert",
+     "defense_evasion", ["T1574.001"],
+     _all(_eq("api.operation", "module_load"), _BROWSER_OFFICE_CALLER,
+          _any_path(_MODULE, _SUSPICIOUS_TARGET_PATTERNS)),
+     "浏览器或办公软件从临时/公共/下载/回收站目录加载模块，疑似非标准模块注入。", 89.0,
+     operation="module_load")
+
+# ---- 10.9 文件/启动配置补充 ------------------------------------------------
+_BCD_STORE_PATTERNS = (r"*\Boot\BCD", r"*\EFI\Microsoft\Boot\BCD")
+_EFI_LOADER_PATTERNS = (r"*\EFI\Microsoft\Boot\bootmgfw.efi", r"*\EFI\Microsoft\Boot\bootmgr.efi")
+_WINRE_PATTERNS = (r"*\Recovery\WindowsRE\WinRE.wim", r"*\Windows\System32\Recovery\WinRE.wim")
+_add("delete_bcd_store", "删除启动配置数据存储 BCD", "critical", "block",
+     "impact", ["T1490", "T1562.001"],
+     _all(_eq("api.operation", "file_delete"), _any_path(_FILE, _BCD_STORE_PATTERNS)),
+     "删除 BIOS/UEFI 启动配置数据库 BCD，可能导致系统无法启动。", 96.0, operation="file_delete")
+_add("delete_efi_bootloaders", "删除 UEFI 启动加载器", "critical", "block",
+     "impact", ["T1490", "T1562.001"],
+     _all(_eq("api.operation", "file_delete"), _any_path(_FILE, _EFI_LOADER_PATTERNS)),
+     "删除 EFI 分区 bootmgfw.efi/bootmgr.efi 启动加载器。", 96.0, operation="file_delete")
+_add("delete_winre_image", "删除 Windows 恢复环境映像", "high", "block",
+     "impact", ["T1490"],
+     _all(_eq("api.operation", "file_delete"), _any_path(_FILE, _WINRE_PATTERNS)),
+     "删除 WinRE.wim 恢复环境映像，破坏系统恢复能力。", 93.0, operation="file_delete")
+_add("move_bcd_store_away", "移动或重命名启动配置数据库 BCD", "critical", "block",
+     "impact", ["T1490", "T1562.001"],
+     _all(_eq("api.operation", "file_move"), _any_path(_FILE, _BCD_STORE_PATTERNS),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方移动 BCD 存储，可能导致系统无法引导。", 95.0, operation="file_move")
+_add("move_system32_to_public", "将 System32 文件移动到可疑目录", "high", "alert",
+     "impact", ["T1036", "T1070"],
+     _all(_eq("api.operation", "file_move"), _path(_FILE, r"*\Windows\System32\*"),
+          _any_path(_FILE_TARGET, _SUSPICIOUS_TARGET_PATTERNS), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 System32 文件移动到临时/公共/下载/回收站目录。", 89.0,
+     operation="file_move")
+_add("move_driver_out_of_system32", "将驱动文件移出 drivers 目录", "high", "alert",
+     "impact", ["T1036", "T1562.001"],
+     _all(_eq("api.operation", "file_move"), _path(_FILE, r"*\Windows\System32\drivers\*.sys"),
+          _any_path(_FILE_TARGET, _SUSPICIOUS_TARGET_PATTERNS), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 System32\\drivers 下的驱动文件移动到可疑目录。", 90.0,
+     operation="file_move")
+_add("delete_event_log_files", "删除 Windows 事件日志文件", "high", "block",
+     "defense_evasion", ["T1070.001"],
+     _all(_eq("api.operation", "file_delete"), _path(_FILE, r"*\winevt\Logs\*.evtx"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方直接删除 winevt\\Logs 事件日志文件，疑似清除审计痕迹。", 92.0,
+     operation="file_delete")
+_add("move_event_log_files", "移动 Windows 事件日志文件", "high", "alert",
+     "defense_evasion", ["T1070.001"],
+     _all(_eq("api.operation", "file_move"), _path(_FILE, r"*\winevt\Logs\*.evtx"),
+          _any_path(_FILE_TARGET, _SUSPICIOUS_TARGET_PATTERNS), _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方将 winevt\\Logs 事件日志文件移动到可疑目录，疑似移除审计痕迹。", 88.0,
+     operation="file_move")
+_add("delete_defender_files", "删除 Windows Defender 文件", "high", "block",
+     "defense_tamper", ["T1562.001"],
+     _all(_eq("api.operation", "file_delete"), _path(_FILE, r"*\Windows Defender\*"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方删除 Windows Defender 目录文件，疑似破坏安全软件。", 93.0,
+     operation="file_delete")
+_add("move_defender_files", "移动 Windows Defender 文件", "high", "block",
+     "defense_tamper", ["T1562.001"],
+     _all(_eq("api.operation", "file_move"), _path(_FILE, r"*\Windows Defender\*"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方移动 Windows Defender 目录文件，疑似破坏安全软件。", 93.0,
+     operation="file_move")
+
+# ---- 10.10 全局钩子补充 ----------------------------------------------------
+_add("hook_global_script_host", "脚本宿主安装全局高风险钩子", "high", "block",
+     "defense_evasion", ["T1056.001"],
+     _all(_eq("api.operation", "hook"), _eq("object.thread_id", 0),
+          _in("object.hook_id", list(_HIGH_RISK_HOOK_IDS)), _SCRIPT_HOST_CALLER),
+     "脚本宿主或命令行工具安装全局键盘/低级输入钩子，疑似键盘记录。", 93.0,
+     operation="hook")
 
 
 # ===========================================================================
