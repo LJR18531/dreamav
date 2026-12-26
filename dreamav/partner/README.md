@@ -12,7 +12,7 @@ DreamAV 内核能力上。
 
 - 文档：`docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`、`docs/DREAMAV_PARTNER_LOADER.md`
 - 协议：`docs/DREAMAV_INTERNAL_PROTOCOL.md`（v1.1 修订）
-- 许可证：**MIT + NO CLAUDE（MITNC-1.0，SPDX：`LicenseRef-MITNC-1.0`，源码可用、非 OSI 开源）**，见 `LICENSE`，仅覆盖本目录的合作加载器代码；`driver/` 为闭源专有，不在 MITNC 范围内。再分发源码或二进制时须完整附带 `LICENSE`（含第 2 节 NO CLAUDE 排除条款），不得移除版权与许可声明。
+- 许可证：**MIT + NO CLAUDE（MITNC-1.1，正式名 MIT + No Capture License，SPDX：`LicenseRef-MITNC-1.1`，源码可用、非 OSI 开源）**，见 `LICENSE`，仅覆盖本目录的合作加载器代码及其协议/接入文档、示例和规则模板；`driver/` 为闭源专有，不在 MITNC 范围内。再分发源码或二进制时须完整附带 `LICENSE`（含第 1 节声明与第 2 节 NO CAPTURE 排除条款），不得移除版权、许可或权利管理标识。
 
 ## 快速启动
 

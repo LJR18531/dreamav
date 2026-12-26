@@ -30,7 +30,7 @@
 6. **驱动目录升级为 `catalog_version=8`**（2026-12-26 续增 `api_guard`）：
    `driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`。
 7. **许可证边界**：`driver/` 为闭源专有（`driver/LICENSE`，发布包不携带驱动源码）；
-   `dreamav/partner/` 采用 **MIT + NO CLAUDE（MITNC-1.0，SPDX `LicenseRef-MITNC-1.0`，源码可用、非 OSI 开源）**（`dreamav/partner/LICENSE`）。
+   `dreamav/partner/` 采用 **MIT + NO CLAUDE（MITNC-1.1，正式名 MIT + No Capture License，SPDX `LicenseRef-MITNC-1.1`，源码可用、非 OSI 开源）**（`dreamav/partner/LICENSE`）。
 8. **驱动事件接入规则引擎**：`drivers.invoke(kernel,"boot_guard_events",...)` 与
    `drivers.invoke(arp,"events",...)` 在返回原始事件前会自动把每条事件规范化并交给
    规则引擎评估（不依赖内置规则）；返回结果新增 `evaluated` 条数，命中合作方规则时
@@ -236,7 +236,7 @@ sender_mac, sender_ip, target_mac, target_ip`。
 
 | 目录/产物 | 许可 | 分发要求 |
 | --- | --- | --- |
-| `dreamav/partner/` | MIT + NO CLAUDE（MITNC-1.0，`LicenseRef-MITNC-1.0`，`dreamav/partner/LICENSE`） | 源码可用（非 OSI 开源）；可随发布包提供源码；源码/二进制再分发必须完整附带 `LICENSE` 与 NO CLAUDE 条款，不得移除版权/许可声明 |
+| `dreamav/partner/` | MIT + NO CLAUDE（MITNC-1.1，`LicenseRef-MITNC-1.1`，`dreamav/partner/LICENSE`） | 源码可用（非 OSI 开源）；可随发布包提供源码；源码/二进制再分发必须完整附带 `LICENSE` 与 NO CAPTURE 排除条款及声明，不得移除版权/许可/权利管理标识 |
 | `driver/` 源码 | 专有（`driver/LICENSE`） | **不得**进入公开/合作方源码包；仓库构建脚本不再把 `driver/` 源码复制进发布包 |
 | 编译后的 `.sys/.inf/.cat` 驱动包 | 专有二进制许可 | 可随签名发布包/合作包分发，附带 `driver/LICENSE` 与协议文档 |
 

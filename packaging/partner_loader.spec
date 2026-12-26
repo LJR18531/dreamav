@@ -38,7 +38,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
-        # MIT + NO CLAUDE（MITNC-1.0）要求所有副本附带完整许可与 NO CLAUDE 条款；
+        # MIT + NO CLAUDE（MITNC-1.1，MIT + No Capture License）要求所有副本附带完整许可；
         # onedir 布局下落到 _internal/LICENSE。
         (str(ROOT / "dreamav" / "partner" / "LICENSE"), "."),
     ],
