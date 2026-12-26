@@ -206,6 +206,7 @@
     startup: { title: '启动项', topbar: '启动项管理' },
     schedule: { title: '计划与历史', topbar: '计划扫描与历史' },
     quarantine: { title: '隔离区', topbar: '隔离区' },
+    vault: { title: '加密保险库', topbar: '用户加密保险库' },
     trust: { title: '信任区', topbar: '信任区' },
     urls: { title: '恶意网址库', topbar: '恶意网址库' },
     log: { title: '日志', topbar: '日志' },
@@ -273,7 +274,10 @@
     'access_configure', 'access_verify_password', 'access_verify_windows', 'access_revoke_tokens',
     'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program',
     'ai_rules_save_config', 'ai_rules_propose', 'ai_rules_confirm', 'ai_rules_reject',
-    'url_allowlist_add', 'url_allowlist_update', 'url_allowlist_remove']);
+    'url_allowlist_add', 'url_allowlist_update', 'url_allowlist_remove',
+    'user_vault_status', 'user_vault_initialize', 'user_vault_unlock', 'user_vault_lock',
+    'user_vault_list', 'user_vault_pick_file', 'user_vault_add', 'user_vault_extract',
+    'user_vault_remove', 'user_vault_set_quota', 'user_vault_change_passphrase']);
   const r0Session = readR0Session();
   const ACCESS_TOKEN_KEY = 'dreamav.access.token';
   let accessToken = readAccessToken();

@@ -198,7 +198,8 @@ class Guard:
     def __init__(self, settings: dict[str, Any] | None = None,
                  engine_factory: Callable[[], Any] | None = None,
                  log_path: Path | None = None,
-                 data_dir: Path | None = None, rules: RuleSet | None = None) -> None:
+                 data_dir: Path | None = None, rules: RuleSet | None = None,
+                 ransomware_lock_callback: Callable[[str], Any] | None = None) -> None:
         cfg = dict(settings or {})
         self.data_dir = Path(data_dir) if data_dir else Path(DATA_DIR)
         self.mode = str(cfg.get("mode") or "monitor").lower()
@@ -348,6 +349,9 @@ class Guard:
         self.ransomware_threshold = max(5, int(cfg.get("ransomware_threshold", 30)))
         self.ransomware_window = max(2.0, float(cfg.get("ransomware_window", 10.0)))
         self.ransomware_cooldown = max(10.0, float(cfg.get("ransomware_cooldown", 60.0)))
+        # 可选联动：批量改写/诱饵被改只触发“锁库”这一可逆、低风险动作；
+        # 不解密、不删除、不自动放开锁，也不把启发式告警当作已确认加密。
+        self.ransomware_lock_callback = ransomware_lock_callback
         # 勒索诱饵：用户显式开启后才在 Documents 下建目录；默认继承上次状态，
         # 但仍要求用户在界面上点过「开启」，不会在首次启动时偷偷建目录。
         decoy_dir = cfg.get("decoy_dir")
@@ -2727,9 +2731,20 @@ class Guard:
             self._burst_alerts += 1
         self._emit("file", "observed", key, "critical",
                    detail=f"短时间内 {count} 个文档/图片/数据文件被改写，"
-                          f"疑似勒索软件批量加密；当前为只告警，未自动处置",
+                          f"疑似勒索软件批量加密；未终止进程或改动文件，"
+                          f"如保险库已解锁将自动锁定",
                    rule="ransomware.burst", count=count,
                    window_s=round(self.ransomware_window, 1))
+        self._lock_user_vault_on_ransomware(f"burst:{count}")
+
+    def _lock_user_vault_on_ransomware(self, reason: str) -> None:
+        callback = self.ransomware_lock_callback
+        if callback is None:
+            return
+        try:
+            callback(str(reason))
+        except Exception as exc:  # noqa: BLE001 - 联动失败不能拖垮文件监控线程
+            self._note_error("勒索联动保险库", f"{type(exc).__name__}: {exc}")
 
     def _file_scan_root(self, path: str) -> str | None:
         if not self.watch_file:
@@ -2765,10 +2780,13 @@ class Guard:
                     self._emit(
                         "file", "tampered" if decoy_state in ("changed", "missing") else "observed",
                         path, "critical",
-                        detail=f"勒索诱饵收到 {change.action} 通知；不能据此判断来源，未采取阻断。",
+                        detail=f"勒索诱饵收到 {change.action} 通知；不能据此判断来源，"
+                               f"未阻断写入；如保险库已解锁将自动锁定。",
                         rule="ransomware.decoy", change_action=change.action, root=change.root,
                         decoy_state=decoy_state,
                     )
+                    if decoy_state in ("changed", "missing"):
+                        self._lock_user_vault_on_ransomware("decoy")
                     return
             if self._handle_protected_change(path, change.action):
                 return

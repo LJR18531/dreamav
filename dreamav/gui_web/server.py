@@ -45,6 +45,11 @@ _R0_WRITES = {"r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root",
               "r0_protect_system_processes", "r0_self_protection_set"}
 _R0_READS = {"r0_file_status", "r0_file_events", "wfp_status",
              "r0_system_protection_status", "r0_self_protection_status"}
+_VAULT_ENDPOINTS = {
+    "user_vault_status", "user_vault_initialize", "user_vault_unlock", "user_vault_lock",
+    "user_vault_list", "user_vault_pick_file", "user_vault_add", "user_vault_extract",
+    "user_vault_remove", "user_vault_set_quota", "user_vault_change_passphrase",
+}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_clear_events", "guard_decide",
                  "onboarding_apply", "onboarding_decline",
@@ -54,7 +59,8 @@ _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "ai_rules_save_config", "ai_rules_propose", "ai_rules_confirm", "ai_rules_reject",
                  "url_allowlist_add", "url_allowlist_update", "url_allowlist_remove",
                  "guard_protected_add", "guard_protected_remove", "backend_set",
-                 "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength"}
+                 "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength",
+                 *_VAULT_ENDPOINTS}
 _ACCESS_WRITES = {"access_configure", "access_verify_password", "access_verify_windows",
                   "access_revoke_tokens"}
 _NETWORK_WRITES = {"network_control_apply", "network_control_disable",
@@ -80,6 +86,7 @@ _ACCESS_PROTECTED = {
     "schedule_toggle", "schedule_run_now", "clear_log",
     "shell_menu_enable", "shell_menu_disable", "network_terminate",
     "mcp_save_config", "mcp_start", "mcp_stop", "mcp_ai", "mcp_ai_cancel",
+    *_VAULT_ENDPOINTS,
 }
 _SESSION_HEADER = "X-DreamAV-R0-Session"
 _ACCESS_HEADER = "X-DreamAV-Auth"
@@ -129,6 +136,7 @@ _ALLOWED = {
     "log_tail", "clear_log", "export_report", "export_results_csv",
     "export_quarantine_csv", "export_trust_csv", "security_report", "overview", "open_path",
     "extract_reported_files",
+    *_VAULT_ENDPOINTS,
 }
 
 

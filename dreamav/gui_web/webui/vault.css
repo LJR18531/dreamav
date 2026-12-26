@@ -1,0 +1,14 @@
+.vault-label { display: block; margin: 10px 0 5px; color: var(--muted); font-size: 12px; }
+.vault-inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.vault-inline .path-input { flex: 1; min-width: 220px; }
+.vault-number-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-top: 10px; }
+.vault-number-row label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
+.vault-number-row .path-input { width: 140px; }
+.vault-actions { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+.vault-item { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line-soft); }
+.vault-item:first-child { border-top: 0; }
+.vault-item-main { flex: 1; min-width: 0; }
+.vault-item-name { font-weight: 700; overflow-wrap: anywhere; }
+.vault-item-meta { color: var(--muted); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+.vault-item-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.vault-item-mono { font-family: ui-monospace, Consolas, monospace; }

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -175,6 +176,8 @@ class WebApi:
         self._guard_wesp_stop_error = ""
         self._guard_ruleset: Any = None
         self._ai_rule_advisor: Any = None
+        self._user_vault: Any = None
+        self._user_vault_lock = threading.RLock()
         self._access = AccessControl()
         self._network_control = NetworkControl()
         self._timeline_store: Any = None
@@ -2093,6 +2096,9 @@ class WebApi:
                     if "dirs" in options and options["dirs"] is not None:
                         options["dirs"] = [str(p) for p in options["dirs"] if str(p).strip()]
                     guard = Guard(options, engine_factory=self._guard_engine, rules=self._ruleset())
+                    # 兼容只接受旧构造参数的测试/嵌入 Guard：联动回调通过公开属性挂接；
+                    # 真实 Guard 在构造后即可读取，未启动前设置，不存在竞态窗口。
+                    guard.ransomware_lock_callback = self._lock_user_vault_for_ransomware
                     self._guard = guard
                     result = guard.start(cancel=self._guard_stop_requested)
                     if not result["ok"]:
@@ -2960,6 +2966,130 @@ class WebApi:
     def ai_rules_reject(self, proposal_id: str, confirm: bool = False) -> dict[str, Any]:
         try:
             return self._ai_advisor().reject(str(proposal_id or ""), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    # ------------------------------------------------------------ 独立用户保险库
+    def _user_vault_service(self) -> Any:
+        with self._user_vault_lock:
+            if self._user_vault is None:
+                from ..user_vault import UserVault
+
+                self._user_vault = UserVault()
+            return self._user_vault
+
+    @staticmethod
+    def _vault_mb(value: Any, name: str, *, allow_none: bool = False) -> int | None:
+        if value is None and allow_none:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} 必须是整数（MB）")
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 1 or numeric > 1_048_576 or not numeric.is_integer():
+            raise ValueError(f"{name} 必须是 1 到 1048576 之间的整数（MB）")
+        return int(numeric) * 1024 * 1024
+
+    def _lock_user_vault_for_ransomware(self, reason: str) -> dict[str, Any]:
+        with self._user_vault_lock:
+            vault = self._user_vault
+            if vault is None or not vault.initialized():
+                return {"locked": False}
+            state = vault.status()
+            if not state.get("unlocked"):
+                return {"locked": False}
+            vault.lock()
+            self._emit({"type": "user_vault",
+                        "payload": {"action": "auto_locked", "reason": str(reason)}})
+            return {"locked": True}
+
+    def user_vault_status(self) -> dict[str, Any]:
+        try:
+            return self._user_vault_service().status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_initialize(self, passphrase: str, capacity_mb: float = 1024,
+                              max_file_mb: float = 64, max_items: int = 4096) -> dict[str, Any]:
+        try:
+            if isinstance(max_items, bool) or not isinstance(max_items, (int, float)) \
+                    or not math.isfinite(float(max_items)) or not float(max_items).is_integer():
+                raise ValueError("条目上限必须是整数")
+            return self._user_vault_service().initialize(
+                str(passphrase or ""),
+                capacity_bytes=int(self._vault_mb(capacity_mb, "保险库容量")),
+                max_file_bytes=int(self._vault_mb(max_file_mb, "单文件上限")),
+                max_items=int(max_items))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_unlock(self, passphrase: str) -> dict[str, Any]:
+        try:
+            return self._user_vault_service().unlock(str(passphrase or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_lock(self) -> dict[str, Any]:
+        try:
+            return self._user_vault_service().lock()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_list(self) -> dict[str, Any]:
+        try:
+            return {"ok": True, "items": self._user_vault_service().list_items()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "items": []}
+
+    def user_vault_pick_file(self) -> dict[str, Any]:
+        try:
+            from .folder_picker import pick_files
+
+            paths = pick_files("选择要加密加入保险库的文件", multiple=False)
+            return {"ok": True, "paths": [str(item) for item in paths]}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "paths": []}
+
+    def user_vault_add(self, file_path: str) -> dict[str, Any]:
+        try:
+            if not str(file_path or "").strip():
+                return {"ok": False, "error": "请先选择要加入保险库的文件"}
+            return self._user_vault_service().add_file(str(file_path))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_extract(self, item_id: str, destination: str) -> dict[str, Any]:
+        try:
+            if not str(destination or "").strip():
+                return {"ok": False, "error": "请填写提取到的新文件路径"}
+            return self._user_vault_service().extract(str(item_id or ""), str(destination))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_remove(self, item_id: str) -> dict[str, Any]:
+        try:
+            return self._user_vault_service().remove(str(item_id or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_set_quota(self, capacity_mb: Any = None, max_file_mb: Any = None,
+                             max_items: Any = None) -> dict[str, Any]:
+        try:
+            if max_items is not None and (
+                    isinstance(max_items, bool) or not isinstance(max_items, (int, float))
+                    or not math.isfinite(float(max_items)) or not float(max_items).is_integer()):
+                raise ValueError("条目上限必须是整数")
+            return self._user_vault_service().set_quota(
+                capacity_bytes=self._vault_mb(capacity_mb, "保险库容量", allow_none=True),
+                max_file_bytes=self._vault_mb(max_file_mb, "单文件上限", allow_none=True),
+                max_items=None if max_items is None else int(max_items))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def user_vault_change_passphrase(self, old_passphrase: str,
+                                     new_passphrase: str) -> dict[str, Any]:
+        try:
+            return self._user_vault_service().change_passphrase(
+                str(old_passphrase or ""), str(new_passphrase or ""))
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 

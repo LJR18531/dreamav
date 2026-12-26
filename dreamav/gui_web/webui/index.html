@@ -19,6 +19,7 @@
 <link rel="stylesheet" href="style.css" />
 <link rel="stylesheet" href="ai_rules.css" />
 <link rel="stylesheet" href="url_allowlist.css" />
+<link rel="stylesheet" href="vault.css" />
 </head>
 <body>
 <!-- 线性图标：全部内联 SVG，无外部字体/图标/CDN -->
@@ -93,6 +94,9 @@
       </button>
       <button class="rail-btn" type="button" data-panel="quarantine" data-tip="隔离区" aria-label="隔离区">
         <svg class="icon"><use href="#i-quarantine"/></svg>
+      </button>
+      <button class="rail-btn" type="button" data-panel="vault" data-tip="用户加密保险库" aria-label="用户加密保险库">
+        <svg class="icon"><use href="#i-lock"/></svg>
       </button>
       <button class="rail-btn rail-secondary" type="button" data-panel="trust" data-tip="信任区" aria-label="信任区">
         <svg class="icon"><use href="#i-trust"/></svg>
@@ -438,6 +442,80 @@
         </div>
       </div>
       <div class="panel-body">
+        <!-- 用户加密保险库 -->
+        <section class="panel-view" data-view="vault" hidden>
+          <p class="panel-desc">独立加密保险库用于你主动保存核心文档、照片等资料；与隔离区和 Guard 保护备份分开。锁定后仅显示条目数与密文占用，解锁需要独立的保险库口令。忘记口令无法恢复。</p>
+          <p class="panel-note" id="vault-status" role="status">正在读取保险库状态…</p>
+          <div class="panel-card" id="vault-uninitialized" hidden>
+            <div class="card-title">首次初始化保险库</div>
+            <label class="vault-label" for="vault-init-pass">设置独立保险库口令（至少 12 个字符）</label>
+            <input class="path-input" id="vault-init-pass" type="password" autocomplete="new-password" />
+            <label class="vault-label" for="vault-init-pass2">再次输入口令</label>
+            <input class="path-input" id="vault-init-pass2" type="password" autocomplete="new-password" />
+            <div class="vault-number-row">
+              <label>保险库容量（MB）<input class="path-input" id="vault-init-cap" type="number" min="1" value="1024" /></label>
+              <label>单文件上限（MB）<input class="path-input" id="vault-init-file" type="number" min="1" value="64" /></label>
+              <label>条数上限<input class="path-input" id="vault-init-items" type="number" min="1" max="100000" value="4096" /></label>
+            </div>
+            <p class="panel-note">口令只用于加密保险库密钥，不会保存明文，也没有找回后门；请自行保管。容量按加密后的实际占用计算。初始化后需要解锁才能加入或查看条目。</p>
+            <div class="vault-actions"><button class="btn btn-primary btn-sm" type="button" id="vault-init-btn">初始化加密保险库</button></div>
+          </div>
+          <div class="panel-card" id="vault-locked" hidden>
+            <div class="card-title">保险库已锁定</div>
+            <p class="panel-note" id="vault-locked-summary">—</p>
+            <label class="vault-label" for="vault-unlock-pass">保险库口令</label>
+            <div class="vault-inline">
+              <input class="path-input" id="vault-unlock-pass" type="password" autocomplete="current-password" placeholder="输入独立保险库口令" />
+              <button class="btn btn-primary btn-sm" type="button" id="vault-unlock-btn">解锁</button>
+            </div>
+            <p class="panel-note">锁定状态只显示条目数与密文占用；文件名、原始路径和 SHA-256 都在加密元数据内。批量加密文件或诱饵被改时，已解锁的保险库会自动锁定。</p>
+          </div>
+          <div id="vault-unlocked" hidden>
+            <div class="panel-card">
+              <div class="card-head-row">
+                <div class="card-title">解锁空间</div>
+                <button class="btn btn-secondary btn-sm" type="button" id="vault-lock-btn">立即锁定</button>
+              </div>
+              <p class="panel-note" id="vault-summary">—</p>
+            </div>
+            <div class="panel-card">
+              <div class="card-title">加密加入文件</div>
+              <label class="vault-label" for="vault-source">源文件路径（只加密复制，不删除原件）</label>
+              <div class="vault-inline">
+                <input class="path-input" id="vault-source" placeholder="选择或输入要保护的文件绝对路径" spellcheck="false" />
+                <button class="btn btn-ghost btn-sm" type="button" id="vault-pick-file">选择文件…</button>
+                <button class="btn btn-primary btn-sm" type="button" id="vault-add">加密加入</button>
+              </div>
+              <p class="panel-note">卸载或锁库不会自动删除保险库；加入后原始文件仍在原位置，请自行决定是否清理原件或保留副本。</p>
+            </div>
+            <div class="panel-card">
+              <div class="card-title">库内资料 <span class="guard-count" id="vault-item-count">0</span></div>
+              <div class="entry-list" id="vault-items"><p class="panel-note">还没有加入资料。</p></div>
+            </div>
+            <div class="panel-card">
+              <details class="rule-editor">
+                <summary>容量设置与修改口令</summary>
+                <div class="vault-number-row">
+                  <label>保险库容量（MB）<input class="path-input" id="vault-cap" type="number" min="1" /></label>
+                  <label>单文件上限（MB）<input class="path-input" id="vault-file" type="number" min="1" /></label>
+                  <label>条数上限<input class="path-input" id="vault-items-limit" type="number" min="1" max="100000" /></label>
+                  <button class="btn btn-secondary btn-sm" type="button" id="vault-quota-save">保存容量设置</button>
+                </div>
+                <p class="panel-note">缩容不能低于当前密文占用；已经加入的资料不会被自动删除或驱逐。</p>
+                <hr />
+                <label class="vault-label" for="vault-old-pass">当前保险库口令</label>
+                <input class="path-input" id="vault-old-pass" type="password" autocomplete="current-password" />
+                <label class="vault-label" for="vault-new-pass">新口令（至少 12 个字符）</label>
+                <input class="path-input" id="vault-new-pass" type="password" autocomplete="new-password" />
+                <label class="vault-label" for="vault-new-pass2">再次输入新口令</label>
+                <input class="path-input" id="vault-new-pass2" type="password" autocomplete="new-password" />
+                <div class="vault-actions"><button class="btn btn-secondary btn-sm" type="button" id="vault-change-pass">修改保险库口令</button></div>
+                <p class="panel-note">改密只更换口令包裹，不重写已加密文件；旧口令会立即失效。</p>
+              </details>
+            </div>
+          </div>
+        </section>
+
         <!-- 隔离区 -->
         <section class="panel-view" data-view="quarantine" hidden>
           <p class="panel-desc">被隔离的文件以加密形式保存在本机，确认安全后可还原。</p>
@@ -1526,5 +1604,6 @@
 <script src="app.js"></script>
 <script src="ai_rules.js"></script>
 <script src="url_allowlist.js"></script>
+<script src="vault.js"></script>
 </body>
 </html>
