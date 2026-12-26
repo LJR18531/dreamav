@@ -93,3 +93,34 @@
 - **DreamAVArp**：只读检查了火绒安装目录下的 NDIS 6.30 轻量过滤驱动 `hrndis6.sys` 及其 INF，归纳其“NDIS LWF + 独立控制设备 + INF NetService 安装”的通用架构约定；未复制任何第三方代码、规则、设备名、厂商字符串或私有常量。DreamAVArp 的 ARP 解析、双方向检测、网关/静态绑定/重复声明/非法发送方原因位、默认仅阻断网关与静态不匹配的低误报策略、事件环与 ABI 均为自有设计与实现。
 - **BootGuard**：仅在 DreamAVKernel 既有磁盘过滤/IRP 拦截框架上原创实现 MBR/GPT 启动区写保护、分区表 IOCTL 与 SCSI pass-through 拦截，未引入任何第三方代码或规则常量。
 - 商业产品仅作为“检测面与架构方向”的参考；所有实现、规则与协议字段均由 DreamAV 独立命名与编写。
+
+## 7. 2026-12-26 复核：360 主动防御面与 DreamAV 对应边界
+
+本轮按“只读观察、干净室借鉴”的原则，对 `ZhuDongFangYu.exe`、`dsark64.sys`、`qutmdrv.sys`、`360fsflt.sys` 的导入表、模块/路径字符串和能力面做了补充复核；未运行第三方程序，未复制任何代码、规则、常量、字符串或哈希库。本机未安装 Kaspersky，未联网下载其商业组件，也未提取任何第三方白/黑哈希数据。
+
+### 7.1 观察到的设计面
+
+1. **R3 服务编排 + 多域 R0 驱动**：`ZhuDongFangYu.exe` 中可见 Hook 启停、受保护文件清理、文件监控缓存回调、服务控制与 RPC 注册等导入/字符串；`dsark64.sys` 负责进程/注册表回调，`qutmdrv.sys` 组合文件过滤与进程/线程通知，`360fsflt.sys` 同时覆盖文件过滤、规则、例外、缓存与专项保护模块。整体是“用户态统一编排，内核按域分工”的分层结构。
+2. **API/对象级行为监控面**：`qutmdrv.sys` 的导入覆盖 `NtMapViewOfSection`、`NtProtectVirtualMemory`、`NtCreateSection`、`NtAllocateVirtualMemory`、`NtQueryInformationProcess` 等远程内存/进程查询路径；`dsark64.sys` 覆盖进程打开、终止与注册表键操作；`ZhuDongFangYu.exe` 同时使用进程、线程、令牌与窗口/钩子相关接口。说明商业主动防御将“句柄访问 + 注入相关 API + 进程/线程回调”作为同一行为面，而不是只依赖单一系统回调。
+3. **专项防护模块划分**：`360fsflt.sys` 的路径字符串暴露了规则、例外、文件缓存、COM 保护、RPC 阻断、MBR 写入防护与漏洞利用能力过滤等模块边界；二进制中还可观察到令牌比较、特权存在性判断与 fork/子进程消息传播等概念。这里仅借鉴“按攻击面拆分保护模块、在对象操作与系统调用层设卡”的架构思路，不读取或复用其规则数据。
+4. **自保护与受保护资源清单**：第三方用户态服务与内核过滤驱动都把自身服务、驱动文件、注册表键及关键系统对象纳入保护，并通过独立控制面接收管理指令；DreamAV 只采用“受限控制设备 + 能力位协商 + 内核托管状态”的自有模式，不引入其设备名或旁路接口。
+
+### 7.2 与 DreamAV 现有原创能力的对应
+
+| 参考观察（架构级） | DreamAV 现有原创落点 |
+| --- | --- |
+| R3 编排 + R0 多域回调 | `DreamAVGuard` 统一编排；`DreamAVKernel`（进程/线程/注册表/启动区）、`DreamAVFilter`（文件）、`DreamAVWfp`（网络）、`DreamAVArp`（ARP）、`DreamAVApiGuard`（API 规则）按域拆分；全部走 DreamAV 内部通信协议 v1 / ABI 2 与受限设备 |
+| 进程/线程/令牌/内存 API 行为面 | `DreamAVApiGuard` 1.3.0（224 条原创系统规则 + 合作租户 32 槽）、用户态原生 API Hook、Rust `dreamav-core` 行为链检测器；覆盖远程注入、线程劫持、进程镂空、凭据/令牌访问、可执行内存、全局钩子、UAC 绕过、计划任务、COM 劫持、防御规避与卷影破坏 |
+| 对象操作与内核热路径设卡 | `DreamAVKernel` 线程防护 2.0、注册表键护盾；`DreamAVWfp` 内核隔离租约、流追断、出口速度守卫、入站扫描守卫、出站端口扫描守卫；`DreamAVKernel` BootGuard 启动区写保护；`DreamAVArp` 双向 ARP 检测与阻断 |
+| 文件/规则/例外/缓存拆分 | DreamAV 以规则包、租户隔离、规则类型索引、事件环和合作方零内置规则网关实现同等“可配置、可观测、租户隔离”的边界，未使用第三方规则文本或常量 |
+| 自我保护与受保护资源 | DreamAV 自保护进程声明、加载器自保护、受限设备 ACL、驱动/服务/注册表键护盾；主程序直连系统租户，合作加载器固定合作租户，避免与第三方扩展冲突 |
+
+### 7.3 尚未照搬、留作后续原创方向的检测面
+
+以下只作为后续可以独立设计的方向记录，当前未引入第三方实现或规则数据：
+
+- **令牌来源链追踪（已落地第一步）**：参考 360 二进制中“令牌比较/权限存在性检查”的思路，DreamAVApiHook 1.2.0 原创实现了 `TokenId` 校验的令牌句柄来源链：`OpenProcessToken/NtOpenProcessToken(Ex)` 记录的来源进程经 `DuplicateTokenEx/DuplicateToken` 传播，并在 `CreateProcessWithTokenW/ImpersonateLoggedOnUser/SetThreadToken` 事件中写入真实 `target_pid/target_image/remote=true`，使既有 `token_abuse` 检测链能够命中；后续仍可扩展 `AdjustTokenPrivileges` / `SetTokenInformation` 的特权变更审计，未复制第三方任何规则或字段。
+- **RPC / 命名管道访问监控**：观察进程对高风险命名管道端点的访问和异常跨会话调用；需先补充用户态 Hook 与协议字段设计，避免影响系统命名管道性能。
+- **子进程行为上下文传播**：将父进程已有的高风险行为标记有界传播到子进程并带衰减，用于捕获 fork/注入后的二次执行链。
+
+上述方向若实施，必须继续遵守：只借鉴公开架构思路，所有字段、规则、名称与实现均由 DreamAV 原创编写，不复制第三方代码或私有数据。

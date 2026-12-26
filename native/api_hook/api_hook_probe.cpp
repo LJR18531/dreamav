@@ -65,7 +65,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|regset|process|ntwrite|ntregset]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|regset|process|token|ntwrite|ntregset]\n");
         return 2;
     }
 
@@ -170,6 +170,37 @@ int wmain(int argc, wchar_t** argv) {
                 TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
+            }
+        } else if (operation == L"token") {
+            HANDLE raw_token = nullptr;
+            HANDLE duplicated_token = nullptr;
+            if (!OpenProcessToken(child.hProcess,
+                                  TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                                  &raw_token)) {
+                last_error = GetLastError();
+            } else if (!DuplicateTokenEx(raw_token, TOKEN_ALL_ACCESS, nullptr,
+                                         SecurityImpersonation, TokenPrimary,
+                                         &duplicated_token)) {
+                last_error = GetLastError();
+            } else {
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                wchar_t cmd[] = L"cmd.exe /c exit";
+                ok = CreateProcessWithTokenW(duplicated_token, 0, nullptr, cmd,
+                                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                last_error = ok ? 0 : GetLastError();
+                if (ok) {
+                    TerminateProcess(pi.hProcess, 1);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            if (duplicated_token != nullptr) {
+                CloseHandle(duplicated_token);
+            }
+            if (raw_token != nullptr) {
+                CloseHandle(raw_token);
             }
         } else if (operation == L"ntwrite") {
             using NtWriteVirtualMemoryFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);

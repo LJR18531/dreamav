@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.1.0";
+constexpr const char* kVersion = "1.2.0";
 constexpr int kMaxHooks = 64;
 constexpr NTSTATUS kStatusAccessDenied = static_cast<NTSTATUS>(0xC0000022u);
 
@@ -618,6 +618,110 @@ void AppendTargetFields(std::string& event, const ProcessInfo& target, bool remo
     AppendBoolField(event, "remote", remote);
 }
 
+// Token provenance chain: when a process opens a token from another process,
+// remember the source process keyed by the token's kernel-maintained TokenId
+// LUID. Duplicating the token carries the source forward; later token-use calls
+// can then report the real source process instead of the current process.
+// The TokenId check prevents stale entries from misattributing a reused handle.
+constexpr size_t kMaxTokenProvenance = 128;
+constexpr uint64_t kTokenProvenanceTtlMs = 30ULL * 60ULL * 1000ULL;
+
+struct TokenProvenanceEntry {
+    HANDLE handle = nullptr;
+    uint64_t token_id = 0;
+    ProcessInfo source;
+    uint64_t seen_ms = 0;
+};
+
+std::mutex g_token_provenance_mutex;
+std::vector<TokenProvenanceEntry> g_token_provenance;
+
+bool QueryTokenId(HANDLE token, uint64_t* token_id) {
+    if (token == nullptr || token == INVALID_HANDLE_VALUE || token_id == nullptr) {
+        return false;
+    }
+    TOKEN_STATISTICS stats{};
+    DWORD returned = 0;
+    if (!GetTokenInformation(token, TokenStatistics, &stats, sizeof(stats), &returned)) {
+        return false;
+    }
+    const uint64_t value = (static_cast<uint64_t>(stats.TokenId.HighPart) << 32)
+        | static_cast<uint64_t>(stats.TokenId.LowPart);
+    if (value == 0) {
+        return false;
+    }
+    *token_id = value;
+    return true;
+}
+
+void PruneTokenProvenanceLocked(uint64_t now_ms) {
+    g_token_provenance.erase(
+        std::remove_if(g_token_provenance.begin(), g_token_provenance.end(),
+                       [now_ms](const TokenProvenanceEntry& entry) {
+                           return now_ms > entry.seen_ms
+                               && now_ms - entry.seen_ms > kTokenProvenanceTtlMs;
+                       }),
+        g_token_provenance.end());
+}
+
+void RememberTokenProvenance(HANDLE token, const ProcessInfo& target) {
+    if (target.pid == 0 || target.pid == g_self_pid) {
+        return;
+    }
+    uint64_t token_id = 0;
+    if (!QueryTokenId(token, &token_id)) {
+        return;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_token_provenance_mutex);
+    PruneTokenProvenanceLocked(now_ms);
+    for (auto& entry : g_token_provenance) {
+        if (entry.token_id == token_id) {
+            entry.handle = token;
+            entry.source = target;
+            entry.seen_ms = now_ms;
+            return;
+        }
+    }
+    if (g_token_provenance.size() >= kMaxTokenProvenance) {
+        g_token_provenance.erase(g_token_provenance.begin());
+    }
+    TokenProvenanceEntry entry;
+    entry.handle = token;
+    entry.token_id = token_id;
+    entry.source = target;
+    entry.seen_ms = now_ms;
+    g_token_provenance.push_back(std::move(entry));
+}
+
+bool LookupTokenProvenance(HANDLE token, ProcessInfo* source) {
+    if (source == nullptr) {
+        return false;
+    }
+    uint64_t token_id = 0;
+    if (!QueryTokenId(token, &token_id)) {
+        return false;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_token_provenance_mutex);
+    PruneTokenProvenanceLocked(now_ms);
+    for (auto& entry : g_token_provenance) {
+        if (entry.token_id != token_id) {
+            continue;
+        }
+        entry.handle = token;
+        entry.seen_ms = now_ms;
+        *source = entry.source;
+        return true;
+    }
+    return false;
+}
+
+void ClearTokenProvenance() {
+    std::lock_guard<std::mutex> lock(g_token_provenance_mutex);
+    g_token_provenance.clear();
+}
+
 // ------------------------------------------------------------------ function pointers
 using FnVirtualAllocEx = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
 using FnVirtualProtectEx = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
@@ -651,6 +755,11 @@ using FnCreateServiceA = SC_HANDLE(WINAPI*)(SC_HANDLE, LPCSTR, LPCSTR, DWORD, DW
                                            LPCSTR);
 using FnCreateProcessWithTokenW = BOOL(WINAPI*)(HANDLE, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID,
                                                LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using FnDuplicateTokenEx = BOOL(WINAPI*)(HANDLE, DWORD, LPSECURITY_ATTRIBUTES,
+                                         SECURITY_IMPERSONATION_LEVEL, TOKEN_TYPE, PHANDLE);
+using FnDuplicateToken = HANDLE(WINAPI*)(HANDLE, SECURITY_IMPERSONATION_LEVEL);
+using FnImpersonateLoggedOnUser = BOOL(WINAPI*)(HANDLE);
+using FnSetThreadToken = BOOL(WINAPI*)(PHANDLE, HANDLE);
 using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
 
 struct NativeClientId {
@@ -702,6 +811,10 @@ FnRegSetValueExA p_RegSetValueExA = nullptr;
 FnCreateServiceW p_CreateServiceW = nullptr;
 FnCreateServiceA p_CreateServiceA = nullptr;
 FnCreateProcessWithTokenW p_CreateProcessWithTokenW = nullptr;
+FnDuplicateTokenEx p_DuplicateTokenEx = nullptr;
+FnDuplicateToken p_DuplicateToken = nullptr;
+FnImpersonateLoggedOnUser p_ImpersonateLoggedOnUser = nullptr;
+FnSetThreadToken p_SetThreadToken = nullptr;
 FnMiniDumpWriteDump p_MiniDumpWriteDump = nullptr;
 FnNtAllocateVirtualMemory p_NtAllocateVirtualMemory = nullptr;
 FnNtProtectVirtualMemory p_NtProtectVirtualMemory = nullptr;
@@ -1141,7 +1254,11 @@ BOOL WINAPI Detour_OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, P
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    return p_OpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+    const BOOL result = p_OpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+    if (result && TokenHandle != nullptr) {
+        RememberTokenProvenance(*TokenHandle, target);
+    }
+    return result;
 }
 
 std::string BuildRegistryEvent(const char* api, HKEY key, const std::wstring& value_name,
@@ -1280,7 +1397,12 @@ BOOL WINAPI Detour_CreateProcessWithTokenW(HANDLE hToken, DWORD dwLogonFlags,
             : FALSE;
     }
     HookGuard guard;
-    std::string event = BuildEvent("CreateProcessWithTokenW");
+    ProcessInfo source;
+    const bool has_source = LookupTokenProvenance(hToken, &source);
+    const bool remote = has_source && source.pid != g_self_pid;
+    std::string event = has_source
+        ? BuildEvent("CreateProcessWithTokenW", &source, remote)
+        : BuildEvent("CreateProcessWithTokenW");
     const wchar_t* command = lpCommandLine != nullptr ? lpCommandLine : lpApplicationName;
     if (command != nullptr) {
         AppendWideField(event, "command_line", std::wstring(command), 2048);
@@ -1288,13 +1410,107 @@ BOOL WINAPI Detour_CreateProcessWithTokenW(HANDLE hToken, DWORD dwLogonFlags,
     AppendU64Field(event, "creation_flags", dwCreationFlags);
     AppendU64Field(event, "parent_pid", g_self_pid);
     event += "}";
-    if (EvaluateEvent(event, "token_use", false)) {
+    if (EvaluateEvent(event, "token_use", remote)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     return p_CreateProcessWithTokenW(hToken, dwLogonFlags, lpApplicationName, lpCommandLine,
                                      dwCreationFlags, lpEnvironment, lpCurrentDirectory,
                                      lpStartupInfo, lpProcessInformation);
+}
+
+BOOL WINAPI Detour_DuplicateTokenEx(HANDLE ExistingTokenHandle, DWORD DesiredAccess,
+                                    LPSECURITY_ATTRIBUTES TokenAttributes,
+                                    SECURITY_IMPERSONATION_LEVEL ImpersonationLevel,
+                                    TOKEN_TYPE TokenType, PHANDLE NewTokenHandle) {
+    if (t_in_hook > 0 || p_DuplicateTokenEx == nullptr) {
+        return p_DuplicateTokenEx != nullptr
+            ? p_DuplicateTokenEx(ExistingTokenHandle, DesiredAccess, TokenAttributes,
+                                 ImpersonationLevel, TokenType, NewTokenHandle)
+            : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    const bool has_source = LookupTokenProvenance(ExistingTokenHandle, &source);
+    const bool remote = has_source && source.pid != g_self_pid;
+    if (has_source && remote) {
+        std::string event = BuildEvent("DuplicateTokenEx", &source, true);
+        AppendU64Field(event, "desired_access", DesiredAccess);
+        event += "}";
+        if (EvaluateEvent(event, "token", true)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    const BOOL result = p_DuplicateTokenEx(ExistingTokenHandle, DesiredAccess, TokenAttributes,
+                                           ImpersonationLevel, TokenType, NewTokenHandle);
+    if (result && has_source && NewTokenHandle != nullptr && *NewTokenHandle != nullptr) {
+        RememberTokenProvenance(*NewTokenHandle, source);
+    }
+    return result;
+}
+
+HANDLE WINAPI Detour_DuplicateToken(HANDLE ExistingTokenHandle,
+                                    SECURITY_IMPERSONATION_LEVEL ImpersonationLevel) {
+    if (t_in_hook > 0 || p_DuplicateToken == nullptr) {
+        return p_DuplicateToken != nullptr
+            ? p_DuplicateToken(ExistingTokenHandle, ImpersonationLevel) : nullptr;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    const bool has_source = LookupTokenProvenance(ExistingTokenHandle, &source);
+    const bool remote = has_source && source.pid != g_self_pid;
+    if (has_source && remote) {
+        std::string event = BuildEvent("DuplicateToken", &source, true);
+        event += "}";
+        if (EvaluateEvent(event, "token", true)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return nullptr;
+        }
+    }
+    HANDLE result = p_DuplicateToken(ExistingTokenHandle, ImpersonationLevel);
+    if (result != nullptr && has_source) {
+        RememberTokenProvenance(result, source);
+    }
+    return result;
+}
+
+BOOL WINAPI Detour_ImpersonateLoggedOnUser(HANDLE hToken) {
+    if (t_in_hook > 0 || p_ImpersonateLoggedOnUser == nullptr) {
+        return p_ImpersonateLoggedOnUser != nullptr
+            ? p_ImpersonateLoggedOnUser(hToken) : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    if (!LookupTokenProvenance(hToken, &source) || source.pid == g_self_pid) {
+        return p_ImpersonateLoggedOnUser(hToken);
+    }
+    std::string event = BuildEvent("ImpersonateLoggedOnUser", &source, true);
+    event += "}";
+    if (EvaluateEvent(event, "token_use", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_ImpersonateLoggedOnUser(hToken);
+}
+
+BOOL WINAPI Detour_SetThreadToken(PHANDLE Thread, HANDLE Token) {
+    if (t_in_hook > 0 || p_SetThreadToken == nullptr) {
+        return p_SetThreadToken != nullptr ? p_SetThreadToken(Thread, Token) : FALSE;
+    }
+    HookGuard guard;
+    ProcessInfo source;
+    if (Token == nullptr || !LookupTokenProvenance(Token, &source)
+        || source.pid == g_self_pid) {
+        return p_SetThreadToken(Thread, Token);
+    }
+    std::string event = BuildEvent("SetThreadToken", &source, true);
+    event += "}";
+    if (EvaluateEvent(event, "token_use", true)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_SetThreadToken(Thread, Token);
 }
 
 BOOL WINAPI Detour_MiniDumpWriteDump(HANDLE hProcess, DWORD ProcessId, HANDLE hFile,
@@ -1677,7 +1893,11 @@ NTSTATUS NTAPI Detour_NtOpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAcce
         SetLastError(ERROR_ACCESS_DENIED);
         return kStatusAccessDenied;
     }
-    return p_NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+    const NTSTATUS status = p_NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle);
+    if (status >= 0 && TokenHandle != nullptr) {
+        RememberTokenProvenance(*TokenHandle, target);
+    }
+    return status;
 }
 
 NTSTATUS NTAPI Detour_NtOpenProcessTokenEx(HANDLE ProcessHandle, DWORD DesiredAccess,
@@ -1701,7 +1921,12 @@ NTSTATUS NTAPI Detour_NtOpenProcessTokenEx(HANDLE ProcessHandle, DWORD DesiredAc
         SetLastError(ERROR_ACCESS_DENIED);
         return kStatusAccessDenied;
     }
-    return p_NtOpenProcessTokenEx(ProcessHandle, DesiredAccess, HandleAttributes, TokenHandle);
+    const NTSTATUS status = p_NtOpenProcessTokenEx(ProcessHandle, DesiredAccess, HandleAttributes,
+                                                   TokenHandle);
+    if (status >= 0 && TokenHandle != nullptr) {
+        RememberTokenProvenance(*TokenHandle, target);
+    }
+    return status;
 }
 
 NTSTATUS NTAPI Detour_NtOpenThreadToken(HANDLE ThreadHandle, DWORD DesiredAccess,
@@ -1889,6 +2114,7 @@ void InstallAllHooks() {
     g_entry_count = 0;
     g_hooks_installed = 0;
     g_hooks_failed = 0;
+    ClearTokenProvenance();
     // Phase 1: resolve every module and export while the process is fully
     // running (loader lock / heap are safe). Phase 2 freezes other threads once
     // and performs only minimal trampoline allocation and patch copies.
@@ -1959,6 +2185,18 @@ void InstallAllHooks() {
     InstallOne("CreateProcessWithTokenW", L"advapi32.dll", "CreateProcessWithTokenW",
                reinterpret_cast<void*>(&Detour_CreateProcessWithTokenW),
                reinterpret_cast<void**>(&p_CreateProcessWithTokenW));
+    InstallOne("DuplicateTokenEx", L"advapi32.dll", "DuplicateTokenEx",
+               reinterpret_cast<void*>(&Detour_DuplicateTokenEx),
+               reinterpret_cast<void**>(&p_DuplicateTokenEx));
+    InstallOne("DuplicateToken", L"advapi32.dll", "DuplicateToken",
+               reinterpret_cast<void*>(&Detour_DuplicateToken),
+               reinterpret_cast<void**>(&p_DuplicateToken));
+    InstallOne("ImpersonateLoggedOnUser", L"advapi32.dll", "ImpersonateLoggedOnUser",
+               reinterpret_cast<void*>(&Detour_ImpersonateLoggedOnUser),
+               reinterpret_cast<void**>(&p_ImpersonateLoggedOnUser));
+    InstallOne("SetThreadToken", L"advapi32.dll", "SetThreadToken",
+               reinterpret_cast<void*>(&Detour_SetThreadToken),
+               reinterpret_cast<void**>(&p_SetThreadToken));
     InstallOne("NtAllocateVirtualMemory", L"ntdll.dll", "NtAllocateVirtualMemory",
                reinterpret_cast<void*>(&Detour_NtAllocateVirtualMemory),
                reinterpret_cast<void**>(&p_NtAllocateVirtualMemory));
@@ -2052,6 +2290,10 @@ void ClearFunctionPointers() {
     p_CreateServiceW = nullptr;
     p_CreateServiceA = nullptr;
     p_CreateProcessWithTokenW = nullptr;
+    p_DuplicateTokenEx = nullptr;
+    p_DuplicateToken = nullptr;
+    p_ImpersonateLoggedOnUser = nullptr;
+    p_SetThreadToken = nullptr;
     p_MiniDumpWriteDump = nullptr;
     p_NtAllocateVirtualMemory = nullptr;
     p_NtProtectVirtualMemory = nullptr;
@@ -2080,6 +2322,7 @@ void UninstallAllHooks(bool suspend_threads) {
     g_hooks_installed = 0;
     HookFreezeEnd(freeze);
     ClearFunctionPointers();
+    ClearTokenProvenance();
 }
 
 DWORD WINAPI AutoStartThread(LPVOID) {

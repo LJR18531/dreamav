@@ -797,9 +797,9 @@ while True:
 DreamAV 提供 x64 原生 DLL `DreamAVApiHook.dll`（源码 `native/api_hook/`，配置模板 `native/api_hook/DreamAVApiHook.ini.example`），供业务进程进程内加载后按 v1.1 协议自动完成握手并同步调用 `api_guard.evaluate`：
 
 1. 在加载器侧以合作方身份登记 `peers.json`（授予 `events.publish`；规则需要 `block` 时还需 `response.request`），编写 `events=["api_call"]` 规则（可用 `api_call_guard` 模板，`operations`、`apis`、`targets`、`remote_only=false` 视场景选择），通过 `api_guard.set_policy` `{"mode":"protect","confirm":true}` 开启强制模式。
-2. 将 `DreamAVApiHook.dll` 与 `DreamAVApiHook.ini` 放到目标进程可读目录，INI 配置 `pipe`、`peer_id`、`secret_hex`（64 hex，对应 `peers.json` 共享密钥）、`timeout_ms`、`connect_timeout_ms`、重连间隔与 `fail_mode=open|closed`。DLL 加载时自动安装最多 39 个原生 Hook（23 个 Win32 API + 16 个 ntdll `Nt*` 原生 API；`MiniDumpWriteDump` 仅在进程已加载 `dbghelp.dll` 时安装；`NtSetValueKey` 本地写入也会评估 `registry_set`）并连接管道；也可由宿主显式调用 `DreamAVApiHookStart(L"<config>")`。
+2. 将 `DreamAVApiHook.dll` 与 `DreamAVApiHook.ini` 放到目标进程可读目录，INI 配置 `pipe`、`peer_id`、`secret_hex`（64 hex，对应 `peers.json` 共享密钥）、`timeout_ms`、`connect_timeout_ms`、重连间隔与 `fail_mode=open|closed`。DLL 加载时自动安装最多 43 个原生 Hook（27 个 Win32 API + 16 个 ntdll `Nt*` 原生 API；`MiniDumpWriteDump` 仅在进程已加载 `dbghelp.dll` 时安装；`NtSetValueKey` 本地写入也会评估 `registry_set`；令牌来源链追踪会把来源进程写入 `target_pid/target_image`）并连接管道；也可由宿主显式调用 `DreamAVApiHookStart(L"<config>")`。
    - 16 个 ntdll 钩子：`NtAllocateVirtualMemory/NtProtectVirtualMemory/NtWriteVirtualMemory/NtReadVirtualMemory/NtOpenProcess/NtCreateThreadEx/NtQueueApcThread/NtSetContextThread/NtSuspendThread/NtResumeThread/NtOpenProcessToken/NtOpenProcessTokenEx/NtOpenThreadToken/NtSetValueKey/NtMapViewOfSection/NtUnmapViewOfSection`。绕过 Win32 直接调用 `ntdll!Nt*` 时仍使用同名 `api` 与对应 `operation` 进入合作方规则判定（如 `NtWriteVirtualMemory` → `write`），`api_call_guard` 可直接按 `apis=["NtWriteVirtualMemory"]` 匹配。
-   - 运行时通常安装 38 个（未加载 `dbghelp.dll`）或 39 个（已加载）；`hooks_failed` 记录失败项。安装采用“未冻结预解析 + 单次批量冻结补丁”，卸载单次冻结批量恢复；加载器离线时按 `reconnect_interval_ms` 节流失败重连，避免连续 API 调用重复等待 `connect_timeout_ms`。
+   - 运行时通常安装 42 个（未加载 `dbghelp.dll`）或 43 个（已加载）；`hooks_failed` 记录失败项。安装采用“未冻结预解析 + 单次批量冻结补丁”，卸载单次冻结批量恢复；加载器离线时按 `reconnect_interval_ms` 节流失败重连，避免连续 API 调用重复等待 `connect_timeout_ms`。
 3. 拦截同步请求示例（帧序列见第 2 节，`method="api_guard.evaluate"`，`params` 内 `event` 为 `dreamav.api_call.v1` 字段）：
 
 ```json
