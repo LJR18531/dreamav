@@ -241,7 +241,8 @@ class _Vector:
 
 def _tls_hello(data: bytes) -> dict:
     body = _Vector(data)
-    if body.take(2)[0] != 3:
+    legacy_version = body.take(2)
+    if legacy_version[0] != 3:
         raise ProtocolError("invalid TLS legacy version")
     body.take(32)
     session, suites, compression = body.vector(1), body.vector(2), body.vector(1)
@@ -252,24 +253,128 @@ def _tls_hello(data: bytes) -> dict:
         raise ProtocolError("trailing ClientHello bytes")
     seen = set()
     sni = None
+    versions: list[str] = []
+    groups: list[str] = []
+    key_share_groups: list[str] = []
+    alpn: list[str] = []
+    optional_extension_errors: list[str] = []
+    group_names = {
+        0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1",
+        0x001D: "x25519", 0x001E: "x448",
+        0x0100: "ffdhe2048", 0x0101: "ffdhe3072", 0x0102: "ffdhe4096",
+        0x11EC: "x25519_mlkem768", 0x6399: "x25519kyber768draft00",
+    }
+    pq_group_names = {"x25519_mlkem768", "x25519kyber768draft00"}
+    version_names = {0x0304: "tls1.3", 0x0303: "tls1.2", 0x0302: "tls1.1", 0x0301: "tls1.0"}
+
+    def group_name(value: int) -> str:
+        return group_names.get(value, f"0x{value:04x}")
+
+    def is_grease(value: int) -> bool:
+        return (value & 0x0F0F) == 0x0A0A
+
+    def u16_vector(payload: bytes, limit: int = 64) -> list[int]:
+        if len(payload) < 4:
+            raise ProtocolError("short TLS u16 vector")
+        inner = _Vector(payload)
+        raw = inner.vector(2)
+        if inner or not raw or len(raw) % 2:
+            raise ProtocolError("invalid TLS u16 vector")
+        values = [int.from_bytes(raw[i:i + 2], "big") for i in range(0, len(raw), 2)]
+        if len(values) > limit:
+            raise ProtocolError("TLS u16 vector limit")
+        return values
+
     while extensions:
         kind, payload = extensions.integer(2), _Vector(extensions.vector(2))
         if kind in seen:
             raise ProtocolError("duplicate TLS extension")
         seen.add(kind)
-        if kind != 0:
+        if kind == 0:
+            names = _Vector(payload.vector(2))
+            if payload or not names:
+                raise ProtocolError("invalid TLS server name list")
+            if names.integer(1) != 0:
+                raise ProtocolError("unsupported TLS server name type")
+            sni = domain(names.vector(2).decode("ascii"))
+            if names or sni.replace(".", "").isdigit():
+                raise ProtocolError("invalid TLS hostname")
             continue
-        names = _Vector(payload.vector(2))
-        if payload or not names:
-            raise ProtocolError("invalid TLS server name list")
-        if names.integer(1) != 0:
-            raise ProtocolError("unsupported TLS server name type")
-        sni = domain(names.vector(2).decode("ascii"))
-        if names or sni.replace(".", "").isdigit():
-            raise ProtocolError("invalid TLS hostname")
+        if kind not in (10, 16, 43, 51):
+            continue
+        try:
+            if kind == 10:
+                values = u16_vector(payload.data)
+                groups = [group_name(value) for value in values if not is_grease(value)]
+            elif kind == 43:
+                if len(payload.data) < 3:
+                    raise ProtocolError("short supported_versions")
+                raw_versions = _Vector(payload.data)
+                inner_versions = _Vector(raw_versions.vector(1))
+                if raw_versions or not inner_versions.data or len(inner_versions.data) % 2:
+                    raise ProtocolError("invalid supported_versions")
+                versions = []
+                while inner_versions:
+                    value = inner_versions.integer(2)
+                    if not is_grease(value):
+                        versions.append(version_names.get(value, f"0x{value:04x}"))
+                if len(versions) > 32:
+                    raise ProtocolError("supported_versions limit")
+            elif kind == 16:
+                if len(payload.data) < 3:
+                    raise ProtocolError("short alpn")
+                outer_alpn = _Vector(payload.data)
+                inner_alpn = _Vector(outer_alpn.vector(2))
+                if outer_alpn or not inner_alpn:
+                    raise ProtocolError("invalid alpn vector")
+                protocols = []
+                while inner_alpn:
+                    raw_protocol = inner_alpn.vector(1)
+                    if not raw_protocol or len(raw_protocol) > 32 or len(protocols) >= 16:
+                        raise ProtocolError("invalid alpn protocol")
+                    if all(32 <= byte < 127 for byte in raw_protocol):
+                        protocols.append(raw_protocol.decode("ascii"))
+                    else:
+                        protocols.append("hex:" + raw_protocol.hex()[:32])
+                alpn = protocols
+            elif kind == 51:
+                if len(payload.data) < 4:
+                    raise ProtocolError("short key_share")
+                outer_share = _Vector(payload.data)
+                share_entries = _Vector(outer_share.vector(2))
+                if outer_share or not share_entries:
+                    raise ProtocolError("invalid key_share vector")
+                shares = []
+                while share_entries:
+                    if len(shares) >= 32:
+                        raise ProtocolError("key_share limit")
+                    group = share_entries.integer(2)
+                    key_exchange = share_entries.vector(2)
+                    if not key_exchange:
+                        raise ProtocolError("empty key_share entry")
+                    if not is_grease(group):
+                        shares.append(group_name(group))
+                key_share_groups = shares
+        except ProtocolError:
+            # 可选扩展字段畸形时仍保留 SNI 与 ECH 的基础观测，并明确标记。
+            optional_extension_errors.append(f"0x{kind:04x}")
+            if kind == 10:
+                groups = []
+            elif kind == 16:
+                alpn = []
+            elif kind == 43:
+                versions = []
+            elif kind == 51:
+                key_share_groups = []
     ech = 0xFE0D in seen
     return {"protocol": "tls", "sni": None if ech else sni,
-            "outer_sni": sni if ech else None, "ech_offered": ech}
+            "outer_sni": sni if ech else None, "ech_offered": ech,
+            "legacy_version": f"0x{int.from_bytes(legacy_version, 'big'):04x}",
+            "supported_versions": versions, "supported_groups": groups,
+            "key_share_groups": key_share_groups, "alpn": alpn,
+            "pq_hybrid_offered": any(group in pq_group_names for group in
+                                     (groups + key_share_groups)),
+            "optional_extension_errors": optional_extension_errors}
 
 
 class ApplicationStream:
