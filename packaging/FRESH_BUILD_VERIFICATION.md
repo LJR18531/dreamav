@@ -52,3 +52,30 @@
 - `status` 显示辅助树 `tree_v28.txt` 不存在，主树模型已加载；这是当前数据资产/配置状态，
   不是本轮裁剪造成。
 - 未执行管理员 ETW soak/内存测量、驱动加载、蓝屏、Win10 兼容验证，也未生成签名发布 ZIP。
+
+## 最新源码复验（2026-12-26，源码 `c78b76a`）
+
+在新增隐私只读审计、通知免打扰、加密保险库快照、邮件附件、TLS 协商解析与通知治理后，
+以同一临时 staging（主工程 `data/tools` 只读挂载）重新执行完整 PyInstaller 构建：
+
+| 项目 | 本轮优化前基线 | 首轮优化后 | 最新源码复验 |
+|---|---:|---:|---:|
+| 文件数 | 844 | 450 | 453 |
+| 字节数 | 334,671,542 | 307,017,204 | 307,079,716 |
+| MiB | 319.17 | 292.80 | 292.85 |
+
+- 相对最初基线：文件数 -391，字节数 -27,591,826（-8.24%）；文件数比首轮优化后多 3 个，
+  来自新增 webui 资源与打包内容，体积仅增加 62,512 字节。
+- PYZ/Analysis TOC 确认包含：`dreamav.privacy`、`dreamav.notify_quiet`、
+  `dreamav.vault_snapshot`、`dreamav.user_vault`、`dreamav.vault_backup`、
+  `dreamav.scan.mail`、`dreamav.network.app_protocol`、`dreamav.guard.ai_rules`、
+  `dreamav.guard.core`。
+- webui 资源确认包含：`privacy.js`、`privacy.css`、`vault_snapshot.js`、`mail_scan.js`、
+  `vault_backups.js`、`url_allowlist.js`、`ai_rules.js`。
+- `_internal/PIL`、`webview`、`gevent`、`pythonnet`、`pytest`、`_pytest` 仍不存在；
+  `_internal/onnxruntime` 仅含 `capi`；Rust vaultctl/ETW 二进制大小与 SHA-256 与上表一致。
+- 最新冻结 CLI 实测：tree（exit 0，clean，0.002672）、CNN（exit 0，clean，0.004491）、
+  YARA（exit 0，clean，无 error）全部通过。
+- 本次复验仍是解压目录，不是最终发布 ZIP；新增隐私/免打扰/保险库快照/邮件扫描仅验证
+  “模块已打包”与相关源码测试，未在冻结产物的真实 WebView2 界面逐项点击或在冻结进程内
+  调用这些 Web API。
