@@ -154,10 +154,12 @@ def test_live_version_and_callbacks(client):
     assert status["anchor_pid"] == 0
     version = client.version()
     assert version["abi_version"] == ag.ABI_VERSION
-    assert version["driver_version"] == "1.1.0"
+    assert version["driver_version"] == ag.DRIVER_VERSION_TEXT
     assert version["max_rules"] == ag.MAX_RULES
     assert version["max_events"] == ag.MAX_EVENTS
     assert version["event_batch"] == ag.EVENT_BATCH
+    assert version["max_owners"] == ag.MAX_OWNERS
+    assert version["events_per_owner"] == ag.EVENTS_PER_OWNER
 
 
 def test_live_registry_block_and_monitor_events(client):
@@ -447,7 +449,7 @@ print(json.dumps(result))
         assert payload["status"]["anchor_pid"] == os.getpid()
         assert payload["status"]["mode"] == "block"
         assert payload["status"]["rule_count"] == 1
-        assert payload["version"] == "1.1.0"
+        assert payload["version"] == ag.DRIVER_VERSION_TEXT
         assert payload["rules"] == 1  # admin diagnostics remain readable
         assert payload["denied"] == {
             "set_mode": 5, "set_rules": 5, "clear_rules": 5,
@@ -473,11 +475,15 @@ def test_live_partner_driver_gateway_roundtrip(client):
         assert envelope["ok"] is True and envelope["driver"] == "api_guard"
         status = envelope["result"]
         assert status["available"] is True
-        assert status["driver_version"] == "1.1.0"
+        assert status["driver_version"] == ag.DRIVER_VERSION_TEXT
+        assert status["tenant"] == "partner"
+        assert status["owner_id"] == ag.OWNER_PARTNER
         assert status["callback_mask"] == 0xF
         version = gateway.invoke("api_guard", "version", {})["result"]
         assert version["backend"] == "dreamav-api-guard"
-        assert version["driver_version"] == "1.1.0"
+        assert version["driver_version"] == ag.DRIVER_VERSION_TEXT
+        assert version["tenant_ready"] is True
+        assert version["max_owners"] == ag.MAX_OWNERS
         assert gateway.invoke("api_guard", "set_mode", {"mode": "block"})["result"]["mode"] == "block"
         rules = [{
             "type": "process_access", "action": "monitor", "caller": "*",
@@ -487,6 +493,8 @@ def test_live_partner_driver_gateway_roundtrip(client):
         assert set_result["rule_count"] == 1
         got = gateway.invoke("api_guard", "get_rules", {})["result"]
         assert got["count"] == 1
+        assert got["owner_id"] == ag.OWNER_PARTNER
+        assert got["rules"][0]["owner_id"] == ag.OWNER_PARTNER
         assert got["rules"][0]["target"].lower().endswith("definitely-not-running.exe")
         events = gateway.invoke("api_guard", "events", {"limit": 16})["result"]
         assert events["backend"] == "dreamav-api-guard" and events["count"] == 0
@@ -502,3 +510,105 @@ def test_live_partner_driver_gateway_roundtrip(client):
         assert bad.value.code == p.ERR_INVALID_PARAMS
     finally:
         gateway.close()
+
+
+def test_live_multi_tenant_isolation_and_shared_capacity():
+    """System tenant (DreamAV main app) and partner tenant never clobber each other."""
+    system = ag.ApiGuardClient(owner_id=ag.OWNER_SYSTEM)
+    partner = ag.ApiGuardClient(owner_id=ag.OWNER_PARTNER)
+    system.open()
+    partner.open()
+    try:
+        for cli in (system, partner):
+            try:
+                cli.set_anchor(0)
+            except ag.ApiGuardError:
+                pass
+            cli.set_mode("monitor")
+            cli.clear_rules()
+            cli.clear_events()
+        sys_rule = {"type": "registry", "action": "monitor", "caller": "*",
+                    "target": r"HKCU\Software\DreamAVApiGuardTenantSystem",
+                    "operations": ["set_value"]}
+        partner_rule = {"type": "registry", "action": "monitor", "caller": "*",
+                        "target": r"HKCU\Software\DreamAVApiGuardTenantPartner",
+                        "operations": ["set_value"]}
+        system.set_rules([sys_rule])
+        partner.set_rules([partner_rule])
+        assert system.status()["rule_count"] == 1
+        assert partner.status()["rule_count"] == 1
+        # Global aggregate sees both rules.
+        assert system.status(owner_id=None)["rule_count"] == 2
+        system_rules = system.get_rules()
+        partner_rules = partner.get_rules()
+        assert system_rules["count"] == 1 and partner_rules["count"] == 1
+        assert system_rules["rules"][0]["owner_id"] == ag.OWNER_SYSTEM
+        assert partner_rules["rules"][0]["owner_id"] == ag.OWNER_PARTNER
+        assert system_rules["rules"][0]["index"] == 0
+        assert partner_rules["rules"][0]["index"] == 0
+        # Independent modes.
+        system.set_mode("block")
+        assert system.status()["mode"] == "block"
+        assert partner.status()["mode"] == "monitor"
+        # Independent anchors: anchoring partner does not anchor system.
+        system.set_anchor(os.getpid())
+        partner.set_anchor(os.getpid())
+        assert system.status()["anchor_pid"] == os.getpid()
+        assert partner.status()["anchor_pid"] == os.getpid()
+        # Replacing partner rules keeps system rules; clearing partner keeps system.
+        partner.set_rules([])
+        assert system.get_rules()["count"] == 1
+        assert partner.get_rules()["count"] == 0
+        partner.set_rules([partner_rule])
+        partner.clear_rules()
+        assert system.get_rules()["count"] == 1
+        assert partner.get_rules()["count"] == 0
+        assert system.status(owner_id=None)["rule_count"] == 1
+        # Shared 32-rule pool: 3 system + 29 partner fits; 30 partner fails without
+        # touching system or existing partner rules.
+        system.set_rules([sys_rule] + [
+            {"type": "registry", "action": "monitor", "caller": "*",
+             "target": rf"HKCU\Software\DreamAVApiGuardCap{i}",
+             "operations": ["set_value"]} for i in range(2)])
+        partner.set_rules([
+            {"type": "registry", "action": "monitor", "caller": "*",
+             "target": rf"HKCU\Software\DreamAVApiGuardP{i}",
+             "operations": ["set_value"]} for i in range(29)])
+        assert system.status(owner_id=None)["rule_count"] == 32
+        with pytest.raises(ag.ApiGuardError):
+            partner.set_rules([
+                {"type": "registry", "action": "monitor", "caller": "*",
+                 "target": rf"HKCU\Software\DreamAVApiGuardQ{i}",
+                 "operations": ["set_value"]} for i in range(30)])
+        assert system.get_rules()["count"] == 3
+        assert partner.get_rules()["count"] == 29
+        assert system.status(owner_id=None)["rule_count"] == 32
+        # Events carry owner in flags; each tenant drains only its own ring.
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
+                               r"Software\DreamAVApiGuardTenantSystem", 0,
+                               winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "V", 0, winreg.REG_SZ, "x")
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\DreamAVApiGuardTenantSystem")
+        except OSError:
+            pass
+        sys_events = _drain(system)
+        partner_events = _drain(partner)
+        assert any("DreamAVApiGuardTenantSystem" in e["target"] and e["owner"] == "system"
+                   and e["owner_id"] == 0 for e in sys_events), sys_events
+        assert all(e["owner"] == "partner" for e in partner_events), partner_events
+        system.clear_events()
+        partner.clear_events()
+        # Global status aggregates block owner mask.
+        assert system.status(owner_id=None)["block_owner_mask"] & 1
+    finally:
+        for cli in (system, partner):
+            try:
+                cli.set_mode("monitor")
+                cli.clear_rules()
+                cli.clear_events()
+                cli.set_anchor(0)
+            except ag.ApiGuardError:
+                pass
+            cli.close()

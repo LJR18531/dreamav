@@ -1,10 +1,13 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.1.0).
-The driver uses documented Windows kernel callbacks only (ObRegisterCallbacks,
-CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx); no SSDT or ntoskrnl
-patching is performed. Rules are partner-authored and uploaded by the partner
-loader; the driver contains no built-in rules.
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.2.0,
+multi-tenant). The driver uses documented Windows kernel callbacks only
+(ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx);
+no SSDT or ntoskrnl patching is performed. The driver contains no built-in
+rules: DreamAV itself directly owns tenant 0 (system), while the partner loader
+owns tenant 1 (partner). Rules, enforcement modes, anchors and event rings are
+isolated per tenant; clearing or polling one tenant never consumes or clears the
+other's state.
 
 Paths in rules may use local DOS drive paths or native ``\\Device\\...`` paths;
 registry rules may use ``HKLM``/``HKCU``/``HKCR``/``HKU``/``HKCC`` aliases or
@@ -23,13 +26,23 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010100
-DRIVER_VERSION_TEXT = "1.1.0"
+DRIVER_VERSION = 0x00010200
+DRIVER_VERSION_TEXT = "1.2.0"
 MAX_RULES = 32
 MAX_EVENTS = 128
+MAX_OWNERS = 2
+EVENTS_PER_OWNER = 64
 EVENT_BATCH = 16
 MAX_PATTERN_CHARS = 260
 MAX_VALUE_CHARS = 128
+
+OWNER_SYSTEM = 0
+OWNER_PARTNER = 1
+OWNER_NAMES = {OWNER_SYSTEM: "system", OWNER_PARTNER: "partner"}
+OWNER_VALUES = {name: value for value, name in OWNER_NAMES.items()}
+OWNER_MASK = 0xFF
+EVENT_OWNER_SHIFT = 8
+EVENT_OWNER_MASK = 0xFF00
 
 FILE_DEVICE_UNKNOWN = 0x22
 METHOD_BUFFERED = 0
@@ -141,7 +154,7 @@ class _Version(ctypes.Structure):
     _fields_ = [
         ("abi_version", U32), ("driver_version", U32),
         ("max_rules", U32), ("max_events", U32), ("event_batch", U32),
-        ("callback_mask", U32), ("reserved0", U32), ("reserved1", U32),
+        ("callback_mask", U32), ("max_owners", U32), ("events_per_owner", U32),
     ]
 
 
@@ -156,14 +169,14 @@ class _Status(ctypes.Structure):
         ("registry_checks", U32), ("registry_blocked", U32),
         ("process_create_checks", U32), ("process_create_blocked", U32),
         ("callback_mask", U32), ("anchor_pid", U32), ("last_error", U32),
-        ("reserved", U32),
+        ("block_owner_mask", U32),
     ]
 
 
 class _Rule(ctypes.Structure):
     _fields_ = [
         ("type", U32), ("action", U32), ("operations", U32), ("access_mask", U32),
-        ("flags", U32), ("reserved", U32),
+        ("flags", U32), ("owner_id", U32),
         ("caller", wintypes.WCHAR * MAX_PATTERN_CHARS),
         ("target", wintypes.WCHAR * MAX_PATTERN_CHARS),
         ("value", wintypes.WCHAR * MAX_VALUE_CHARS),
@@ -184,6 +197,10 @@ class _ModeInput(ctypes.Structure):
 
 class _AnchorInput(ctypes.Structure):
     _fields_ = [("process_id", U32), ("flags", U32)]
+
+
+class _OwnerInput(ctypes.Structure):
+    _fields_ = [("owner_id", U32), ("flags", U32)]
 
 
 class _Event(ctypes.Structure):
@@ -213,6 +230,7 @@ _STRUCT_SIZES = {
     "_Version": (_Version, 32), "_Status": (_Status, 88), "_Rule": (_Rule, 1320),
     "_SetRulesInput": (_SetRulesInput, 42248), "_GetRulesOutput": (_GetRulesOutput, 42248),
     "_ModeInput": (_ModeInput, 8), "_AnchorInput": (_AnchorInput, 8),
+    "_OwnerInput": (_OwnerInput, 8),
     "_Event": (_Event, 1608), "_EventsInput": (_EventsInput, 8),
     "_EventsOutput": (_EventsOutput, 25736),
 }
@@ -468,7 +486,7 @@ def normalize_rule(rule: dict[str, Any], index: int = 0) -> dict[str, Any]:
     if not isinstance(rule, dict):
         raise ValueError(f"rule[{index}] must be an object")
     allowed_keys = {"type", "action", "caller", "target", "value", "operations",
-                    "access_mask", "flags", "reserved"}
+                    "access_mask", "flags"}
     unknown = set(rule) - allowed_keys
     if unknown:
         raise ValueError(f"rule[{index}] has unknown fields: {sorted(unknown)}")
@@ -492,9 +510,8 @@ def normalize_rule(rule: dict[str, Any], index: int = 0) -> dict[str, Any]:
     target = target_raw.strip()
     value = value_raw.strip()
     flags = rule.get("flags", 0)
-    reserved = rule.get("reserved", 0)
-    if flags != 0 or reserved != 0:
-        raise ValueError(f"rule[{index}] flags/reserved must be 0")
+    if flags != 0:
+        raise ValueError(f"rule[{index}] flags must be 0")
     if not target:
         raise ValueError(f"rule[{index}] target is required")
     if rule_type == RULE_PROCESS_ACCESS:
@@ -595,6 +612,13 @@ def _status_dict(value: _Status, *, device: str | None = None,
         "anchor_pid": int(value.anchor_pid),
         "last_error": int(value.last_error),
         "last_error_hex": f"0x{int(value.last_error):08X}",
+        "block_owner_mask": int(value.block_owner_mask),
+        "block_owner_mask_hex": f"0x{int(value.block_owner_mask):08X}",
+        "block_owner_names": [
+            OWNER_NAMES.get(owner, f"owner{owner}")
+            for owner in OWNER_NAMES
+            if int(value.block_owner_mask) & (1 << owner)
+        ],
     }
     if device is not None:
         result["device"] = device
@@ -624,6 +648,8 @@ def _rule_to_dict(rule: _Rule, index: int) -> dict[str, Any]:
         "access_mask": int(rule.access_mask),
         "access_mask_hex": f"0x{int(rule.access_mask):08X}",
         "flags": int(rule.flags),
+        "owner_id": int(rule.owner_id),
+        "owner": OWNER_NAMES.get(int(rule.owner_id), f"owner{int(rule.owner_id)}"),
         "caller": str(rule.caller),
         "target": str(rule.target),
         "value": str(rule.value),
@@ -671,10 +697,13 @@ def _event_to_dict(value: _Event) -> dict[str, Any]:
         target_display = _native_to_dos_pattern(target_native)
         extra_display = extra_native
     result_status = int(value.result_status)
+    owner_id = (flags & EVENT_OWNER_MASK) >> EVENT_OWNER_SHIFT
     return {
         "timestamp": int(value.timestamp),
         "unix_ms": _filetime_to_unix_ms(int(value.timestamp)),
         "time": _filetime_to_iso(int(value.timestamp)),
+        "owner_id": owner_id,
+        "owner": OWNER_NAMES.get(owner_id, f"owner{owner_id}"),
         "type": RULE_TYPE_NAMES.get(type_code, f"unknown:{type_code}"),
         "type_code": type_code,
         "action": ACTION_NAMES.get(action_code, f"unknown:{action_code}"),
@@ -701,13 +730,29 @@ def _event_to_dict(value: _Event) -> dict[str, Any]:
     }
 
 
-class ApiGuardClient:
-    """Synchronous client for ``\\\\.\\DreamAVApiGuard``."""
+_UNSET = object()
 
-    def __init__(self, device: str = DEFAULT_DEVICE) -> None:
+
+class ApiGuardClient:
+    """Synchronous, tenant-scoped client for ``\\\\.\\DreamAVApiGuard``.
+
+    ``owner_id`` selects the isolated tenant: 0 = DreamAV 主程序系统租户，
+    1 = 合作加载器租户。所有规则、模式、事件、锚点操作都自动携带租户 ID，
+    不会读写、清空或消费其他租户的状态。
+    """
+
+    def __init__(self, device: str = DEFAULT_DEVICE,
+                 owner_id: int = OWNER_SYSTEM) -> None:
+        if isinstance(owner_id, bool) or owner_id not in OWNER_NAMES:
+            raise ValueError(f"owner_id must be one of {sorted(OWNER_NAMES)}")
         self.device = device
+        self.owner_id = int(owner_id)
+        self.owner = OWNER_NAMES[self.owner_id]
         self._handle: int | None = None
         self.read_only = False
+
+    def _owner_input(self) -> _OwnerInput:
+        return _OwnerInput(owner_id=self.owner_id, flags=0)
 
     @property
     def connected(self) -> bool:
@@ -779,8 +824,19 @@ class ApiGuardClient:
             raise ApiGuardError(f"DreamAVApiGuard {label} 返回长度无效: {len(raw)} < {size}")
         return cls.from_buffer_copy(raw)
 
-    def _status_from(self, raw: bytes, label: str) -> dict[str, Any]:
-        return _status_dict(self._decode(raw, _Status, label), read_only=self.read_only)
+    def _status_from(self, raw: bytes, label: str, *,
+                     owner_id: int | None = _UNSET) -> dict[str, Any]:
+        result = _status_dict(self._decode(raw, _Status, label), read_only=self.read_only)
+        scope = self.owner_id if owner_id is _UNSET else owner_id
+        if isinstance(scope, int) and scope in OWNER_NAMES:
+            result["owner_id"] = scope
+            result["owner"] = OWNER_NAMES[scope]
+            result["scope"] = "tenant"
+        else:
+            result["owner_id"] = None
+            result["owner"] = "global"
+            result["scope"] = "global"
+        return result
 
     def version(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_GET_VERSION, output_size=ctypes.sizeof(_Version))
@@ -792,15 +848,29 @@ class ApiGuardClient:
             "max_rules": int(value.max_rules),
             "max_events": int(value.max_events),
             "event_batch": int(value.event_batch),
+            "max_owners": int(value.max_owners),
+            "events_per_owner": int(value.events_per_owner),
             "callback_mask": int(value.callback_mask),
             "callback_names": _flag_names(int(value.callback_mask), CB_NAMES),
-            "reserved0": int(value.reserved0),
-            "reserved1": int(value.reserved1),
         }
 
-    def status(self) -> dict[str, Any]:
-        raw = self._ioctl(IOCTL_GET_STATUS, output_size=ctypes.sizeof(_Status))
-        return self._status_from(raw, "status")
+    def status(self, owner_id: int | None = _UNSET) -> dict[str, Any]:
+        """Read tenant-scoped status by default; ``None`` reads global aggregate."""
+        scope: int | None
+        if owner_id is _UNSET:
+            scope = self.owner_id
+        elif owner_id is None:
+            scope = None
+        elif not isinstance(owner_id, bool) and owner_id in OWNER_NAMES:
+            scope = int(owner_id)
+        else:
+            raise ValueError(f"owner_id must be one of {sorted(OWNER_NAMES)} or None")
+        if scope is None:
+            raw = self._ioctl(IOCTL_GET_STATUS, output_size=ctypes.sizeof(_Status))
+        else:
+            raw = self._ioctl(IOCTL_GET_STATUS, _OwnerInput(owner_id=scope, flags=0),
+                              ctypes.sizeof(_Status))
+        return self._status_from(raw, "status", owner_id=scope)
 
     def set_mode(self, mode: Any = "monitor") -> dict[str, Any]:
         if isinstance(mode, bool):
@@ -811,15 +881,15 @@ class ApiGuardClient:
             mode_value = MODE_VALUES[mode.strip().lower()]
         else:
             raise ValueError("mode must be monitor or block")
-        data = _ModeInput(mode=mode_value, flags=0)
+        data = _ModeInput(mode=mode_value, flags=self.owner_id)
         raw = self._ioctl(IOCTL_SET_MODE, data, ctypes.sizeof(_Status), writable=True)
-        return self._status_from(raw, "set_mode")
+        return self._status_from(raw, "set_mode", owner_id=self.owner_id)
 
     def set_rules(self, rules: Iterable[dict[str, Any]] | None) -> dict[str, Any]:
         normalized = normalize_rules(rules)
         data = _SetRulesInput()
         data.count = len(normalized)
-        data.flags = 0
+        data.flags = self.owner_id
         for index, rule in enumerate(normalized):
             target = data.rules[index]
             target.type = rule["type"]
@@ -827,61 +897,73 @@ class ApiGuardClient:
             target.operations = rule["operations"]
             target.access_mask = rule["access_mask"]
             target.flags = 0
-            target.reserved = 0
+            target.owner_id = self.owner_id
             _write_wide_array(target, "caller", rule["caller"], MAX_PATTERN_CHARS)
             _write_wide_array(target, "target", rule["target"], MAX_PATTERN_CHARS)
             _write_wide_array(target, "value", rule["value"], MAX_VALUE_CHARS)
         raw = self._ioctl(IOCTL_SET_RULES, data, ctypes.sizeof(_Status), writable=True)
-        return self._status_from(raw, "set_rules")
+        return self._status_from(raw, "set_rules", owner_id=self.owner_id)
 
     def get_rules(self) -> dict[str, Any]:
-        raw = self._ioctl(IOCTL_GET_RULES, output_size=ctypes.sizeof(_GetRulesOutput))
+        raw = self._ioctl(IOCTL_GET_RULES, self._owner_input(),
+                          ctypes.sizeof(_GetRulesOutput))
         value = self._decode(raw, _GetRulesOutput, "rules")
         count = min(int(value.count), MAX_RULES)
         return {
             "count": count,
             "generation": int(value.generation),
+            "owner_id": self.owner_id,
+            "owner": self.owner,
             "rules": [_rule_to_dict(value.rules[index], index) for index in range(count)],
         }
 
     def clear_rules(self) -> dict[str, Any]:
-        raw = self._ioctl(IOCTL_CLEAR_RULES, None, ctypes.sizeof(_Status), writable=True)
-        return self._status_from(raw, "clear_rules")
+        raw = self._ioctl(IOCTL_CLEAR_RULES, self._owner_input(),
+                          ctypes.sizeof(_Status), writable=True)
+        return self._status_from(raw, "clear_rules", owner_id=self.owner_id)
 
     def get_events(self, limit: int = EVENT_BATCH) -> dict[str, Any]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_EVENTS:
             raise ValueError(f"limit must be an integer in 1..{MAX_EVENTS}")
-        data = _EventsInput(limit=limit, flags=0)
+        data = _EventsInput(limit=limit, flags=self.owner_id)
         raw = self._ioctl(IOCTL_GET_EVENTS, data, ctypes.sizeof(_EventsOutput), writable=True)
         value = self._decode(raw, _EventsOutput, "events")
         count = min(int(value.count), EVENT_BATCH)
         return {
             "count": count,
             "dropped": int(value.dropped),
+            "owner_id": self.owner_id,
+            "owner": self.owner,
             "events": [_event_to_dict(value.events[index]) for index in range(count)],
         }
 
     def clear_events(self) -> dict[str, Any]:
-        raw = self._ioctl(IOCTL_CLEAR_EVENTS, None, ctypes.sizeof(_Status), writable=True)
+        raw = self._ioctl(IOCTL_CLEAR_EVENTS, self._owner_input(),
+                          ctypes.sizeof(_Status), writable=True)
         if len(raw) >= ctypes.sizeof(_Status):
-            return self._status_from(raw, "clear_events")
-        return {"cleared": True, "read_only": self.read_only}
+            return self._status_from(raw, "clear_events", owner_id=self.owner_id)
+        return {"cleared": True, "owner_id": self.owner_id, "owner": self.owner,
+                "read_only": self.read_only}
 
     def set_anchor(self, process_id: int) -> dict[str, Any]:
         if isinstance(process_id, bool) or not isinstance(process_id, int) \
                 or not 0 <= process_id <= 0xFFFFFFFF:
             raise ValueError("process_id must be an integer in 0..4294967295 (0 clears)")
-        data = _AnchorInput(process_id=process_id, flags=0)
+        data = _AnchorInput(process_id=process_id, flags=self.owner_id)
         raw = self._ioctl(IOCTL_SET_ANCHOR, data, ctypes.sizeof(_Status), writable=True)
-        return self._status_from(raw, "set_anchor")
+        return self._status_from(raw, "set_anchor", owner_id=self.owner_id)
 
 
-def probe(device: str = DEFAULT_DEVICE) -> dict[str, Any]:
-    """Return availability/status without raising when the driver is absent."""
-    client = ApiGuardClient(device)
+def probe(device: str = DEFAULT_DEVICE, owner_id: int | None = None) -> dict[str, Any]:
+    """Return availability/status without raising when the driver is absent.
+
+    With ``owner_id=None`` (default) the global aggregate is returned; pass 0 or 1
+    to inspect a single tenant without modifying anything.
+    """
+    client = ApiGuardClient(device, owner_id=OWNER_SYSTEM)
     try:
         client.open(fallback_read_only=True)
-        status = client.status()
+        status = client.status(owner_id=owner_id)
         version = client.version()
         return {**status, "device": device, "version": version,
                 "read_only": client.read_only}

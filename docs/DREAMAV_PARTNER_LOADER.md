@@ -3,7 +3,7 @@
 > **重要：2026-12-25 零内置规则修订（优先于本文旧内容）**
 > - 合作加载器**不内置任何规则/策略**：旧版 33 条 `builtin.*` 规则已全部移除，`builtin_rules()` 恒为空；`builtin_policy.json` 不再读取，`--builtin-policy`、`builtin_policy`、`builtin_policy_path` 已移除/拒绝；`rules.builtins` 仅兼容保留（`count=0`、`deprecated=true`）；合作方必须通过 `rules.create` 等自行编写全部规则；`include_builtin` 为无操作兼容项。
 > - `file_protect.status.builtin` 恒为 `{"enabled":false,"items":[]}`，`network.status.builtin` 恒为 `{"enabled":false,"policy":null}`；PPL/自保护声明只有合作方 `owner="partner"` 与加载器 `owner="loader"`，不再有 `owner="builtin"`。
-> - `drivers.catalog` 升级为 `catalog_version=8`、`driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`；在 DreamAVKernel 0.16.0 BootGuard（MBR/GPT/启动扇区）与 DreamAVArp 1.0.0（ARP 防欺骗）基础上，新增 DreamAVApiGuard 1.1.0 内核态 API 拦截驱动（进程/线程句柄、注册表、进程创建，最多 32 条合作方规则，零内置规则；动作 `status/version/set_mode/set_rules/get_rules/rules/clear_rules/events/clear_events/set_anchor`，见第 11 节）。1.1.0 加固：`GET_RULES` 仅管理员读写句柄可读，锚点 PID 同时约束事件读取/清空，事件直接写环降低内核栈占用。
+> - `drivers.catalog` 升级为 `catalog_version=8`、`driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`；在 DreamAVKernel 0.16.0 BootGuard（MBR/GPT/启动扇区）与 DreamAVArp 1.0.0（ARP 防欺骗）基础上，新增 DreamAVApiGuard 1.2.0 多租户内核态 API 拦截驱动（进程/线程句柄、注册表、进程创建）：合作加载器固定使用合作租户 owner 1（DreamAV 主程序直接使用系统租户 owner 0），两租户规则/模式/锚点/事件环相互隔离，共享 32 条规则总池且池满返回碰撞错误不驱逐；合作方仍零内置规则（动作 `status/version/set_mode/set_rules/get_rules/rules/clear_rules/events/clear_events/set_anchor`，见第 11 节）。旧单租户驱动（`max_owners<2`）会返回 `ERR_CONFLICT(driver_version_conflict)`，详见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。
 > - BootGuard/ARP 事件在 `drivers.invoke(kernel,"boot_guard_events",...)` / `drivers.invoke(arp,"events",...)` 返回前自动规范化并送入合作方规则引擎（事件名 `boot_raw_write|boot_partition_table|boot_scsi_passthrough|boot_guard_event`、`arp_guard_event`；返回含 `evaluated`），告警 `object.event_data` 保留裁剪后的详情；**加载器后台轮询每轮自动排空这两个事件环**，`events.poll` 同步排空并返回 `guard_poll`。ARP 配置与绑定需满足交叉校验（`gateway_mac`/`gateway_ip`/`learn_gateway` 联动、绑定 MAC 非零单播、`flags=0`、IP 唯一且不等于网关 IP）。
 > - DreamAVApiGuard 1.1.0 事件由加载器后台轮询与 `events.poll` 每轮自动排空，经 `normalize_api_guard_event` 归一化为 `event="api_guard_event"`（`source="dreamav-api-guard-kernel"`、`category=registry|process`、`action=blocked|would_block|observed`，`object` 含操作名/访问位/规则命中/阻断标志及 `registry_path/value_name` 或 `command_line`）送入所有已启用合作方规则引擎；可用 `kernel_api_guard` 模板生成规则。驱动未加载时 `guard_poll.api_guard={ok:true,processed:0,available:false}`，不使整次 poll 失败。
 > - 许可证边界：`driver/` 闭源专有，发布包不携带驱动源码；`dreamav/partner/` MIT 开源。
@@ -1100,7 +1100,9 @@ client.bye()
 
 ---
 
-## 11. 内核态 API 拦截驱动网关（`drivers.invoke(driver="api_guard")`，2026-12-26 新增，驱动 1.1.0）
+## 11. 内核态 API 拦截驱动网关（`drivers.invoke(driver="api_guard")`，2026-12-26，驱动 1.2.0 多租户）
+
+> **1.2.0 多租户（当前）**：合作加载器只使用合作租户 owner 1，DreamAV 主程序直接使用系统租户 owner 0（主程序内置 13 条系统规则由主程序进程上传，加载器仍零内置规则）。每租户独立规则/模式/锚点/64 条事件环，共享 32 条规则总池；旧单租户驱动返回 `ERR_CONFLICT(driver_version_conflict)`，池满返回 `ERR_CONFLICT(rule_capacity_exhausted)` 不驱逐；`events` limit 1..64 并返回 `owner_id/owner`。详见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。下文 1.1.0 的历史参数/数量（如 limit 1..128、单数 128 环）按此更新理解。
 
 - 与第 10 节**用户态** `api_guard.status/set_policy/evaluate` 不同，本节是通过 `drivers.invoke` 调用内核驱动 `DreamAVApiGuard.sys`（设备 `\\.\DreamAVApiGuard`，ABI 1 / 1.1.0）：使用公开 `ObRegisterCallbacks`（进程/线程句柄创建与复制）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）和 `PsSetCreateProcessNotifyRoutineEx`（进程创建）回调；不改 SSDT/KiServiceTable/ntoskrnl，无内置规则。
 - 动作与权限：`status/version/get_rules/rules`（`driver.read`；1.1.0 起 `get_rules/rules` 的驱动 IOCTL 要求管理员读写权限，只读 Users 句柄返回 `ERROR_ACCESS_DENIED`）、`set_mode/set_rules/clear_rules/set_anchor`（`driver.write`，`clear_rules` 需 `confirm=true`）、`events`（`events.read`）、`clear_events`（`driver.write`，`confirm=true`）。`drivers.status.api_guard` 反映驱动是否可打开；驱动未加载时调用返回 `ERR_BACKEND_UNAVAILABLE`；锚点不匹配/权限不足返回 `ERR_FORBIDDEN`（`details.reason="anchor_or_access_denied"`）。

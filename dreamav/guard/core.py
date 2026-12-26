@@ -288,6 +288,16 @@ class Guard:
         self._r0_blocked: set[str] = set()
         self._r0_error = ""
         self._r0_registry: dict[str, Any] = {}
+        # API 级主动防御：主程序直连 DreamAVApiGuard 系统租户（owner 0），
+        # 不与合作加载器的合作租户（owner 1）共享规则/模式/事件/锚点。
+        self.api_defense = bool(cfg.get("api_defense", True))
+        self.api_defense_kernel_guard = bool(cfg.get("api_defense_kernel_guard", True))
+        _api_mode = str(cfg.get("api_defense_mode") or "auto").strip().lower()
+        self.api_defense_mode = (
+            _api_mode if _api_mode in ("auto", "monitor", "block") else "auto")
+        self._api_defense: Any = None
+        self._api_defense_error = ""
+        self._api_defense_lock = threading.RLock()
         # 关键进程句柄保护：通过 R0 对象回调削减对 System32 关键进程的终止/
         # 写内存/创建线程等句柄权限；默认关闭，只保护 LSASS，可选保护自身。
         self.key_process_protection = bool(cfg.get("key_process_protection", False))
@@ -618,6 +628,8 @@ class Guard:
                 self._start_bruteforce()
             if self.wfp_telemetry:
                 self._start_wfp_telemetry()
+            if self.api_defense:
+                self._start_api_defense()
             threads = [
                 threading.Thread(target=self._file_loop, name="guard-file-dispatch", daemon=True),
                 threading.Thread(target=self._registry_loop, name="guard-registry-dispatch", daemon=True),
@@ -687,6 +699,7 @@ class Guard:
                 self._shutdown_thread = None
 
     def _shutdown(self) -> str:
+        self._stop_api_defense()
         with self._reg_cond:
             self._reg_cond.notify_all()
         pending = []
@@ -2509,6 +2522,7 @@ class Guard:
             "scenario_action": self.scenario_action,
             "sensitive_action": self.sensitive_action_status(),
             "threat_intel": threat_status,
+            "api_defense": self.api_defense_status(),
             "correlation": self._correlator.status(),
             "vulnerable_driver": self.vulnerable_driver_status(),
             "r0_block": self.r0_block_status(),
@@ -4316,6 +4330,135 @@ class Guard:
             technique="T1036.005" if trust.renamed_from else "T1036",
         )
 
+    def _start_api_defense(self) -> None:
+        """主程序直连 DreamAVApiGuard 系统租户 + API 行为链主动防御。"""
+        with self._api_defense_lock:
+            if not self.api_defense or self._api_defense is not None:
+                return
+            try:
+                from .api_defense import ApiDefenseManager
+
+                policy = {
+                    "enabled": True,
+                    "mode": "protect" if self.mode == "protect" else "monitor",
+                    "kernel_guard_enabled": bool(self.api_defense_kernel_guard),
+                    "kernel_guard_mode": self.api_defense_mode,
+                    "kernel_guard_anchor": True,
+                    "kernel_guard_builtin_rules": True,
+                    "kernel_guard_poll_interval": 0.2,
+                }
+                manager = ApiDefenseManager(
+                    policy=policy, on_event=self._on_api_defense_event)
+                with self._api_defense_lock:
+                    self._api_defense = manager
+                    self._api_defense_error = ""
+                if self.api_defense_kernel_guard:
+                    kernel_status = manager.start_kernel_guard()
+                    if kernel_status.get("last_error"):
+                        with self._api_defense_lock:
+                            self._api_defense_error = str(kernel_status.get("last_error") or "")
+            except Exception as exc:  # noqa: BLE001 - API 主动防御失败不能拖垮启动
+                with self._api_defense_lock:
+                    self._api_defense_error = f"{type(exc).__name__}: {exc}"
+                self._note_error("API 主动防御", self._api_defense_error)
+
+    def _stop_api_defense(self) -> None:
+        with self._api_defense_lock:
+            manager = self._api_defense
+        if manager is None:
+            return
+        try:
+            manager.stop_kernel_guard()
+        except Exception as exc:  # noqa: BLE001 - 驱动可能已卸载
+            self._note_error("API 主动防御内核租户释放", f"{type(exc).__name__}: {exc}")
+        try:
+            manager.stop_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+        with self._api_defense_lock:
+            if self._api_defense is manager:
+                self._api_defense = None
+
+    def api_defense_status(self) -> dict[str, Any]:
+        with self._api_defense_lock:
+            manager = self._api_defense
+            error = self._api_defense_error
+        if manager is None:
+            return {
+                "enabled": bool(self.api_defense),
+                "active": False,
+                "kernel_guard": {
+                    "tenant": "system", "owner_id": 0, "available": False,
+                    "compatible": False, "owned": False, "running": False,
+                    "conflict": "", "last_error": error,
+                },
+                "kernel_policy": {
+                    "enabled": bool(self.api_defense_kernel_guard),
+                    "mode": self.api_defense_mode,
+                    "anchor": True, "builtin_rules": True,
+                },
+                "guard": {}, "stats": {}, "error": error,
+            }
+        try:
+            result = manager.status()
+        except Exception as exc:  # noqa: BLE001
+            return {"enabled": bool(self.api_defense), "active": False,
+                    "kernel_guard": {}, "kernel_policy": {}, "guard": {}, "stats": {},
+                    "error": f"{type(exc).__name__}: {exc}"}
+        result = dict(result)
+        result["active"] = True
+        if error and not result.get("error"):
+            result["error"] = error
+        return result
+
+    def _on_api_defense_event(self, event: dict[str, Any]) -> None:
+        """把 API 主动防御/内核拦截事件接入 Guard 统一审计与通知。"""
+        if not isinstance(event, dict):
+            return
+        source = str(event.get("source") or "dreamav-api-guard")
+        action = str(event.get("action") or "api_call")
+        subject = event.get("subject") if isinstance(event.get("subject"), dict) else {}
+        obj = event.get("object") if isinstance(event.get("object"), dict) else {}
+        pid = int(subject.get("pid") or 0)
+        image = str(subject.get("image") or "")
+        api_name = str(event.get("api") or obj.get("api") or "")
+        target = str(obj.get("target_display") or obj.get("target") or "")
+        if not target:
+            target = " → ".join(part for part in (image, api_name or str(event.get("event") or "")) if part)
+        severity = str(event.get("severity") or "high")
+        verdict = str(event.get("verdict") or (
+            "malicious" if severity in ("high", "critical") else "suspicious"))
+        detail_parts = [f"API主动防御[{source}] {action}"]
+        if api_name:
+            detail_parts.append(f"API={api_name}")
+        if obj.get("operation_names"):
+            detail_parts.append("操作=" + ",".join(str(item) for item in obj["operation_names"]))
+        if obj.get("target"):
+            detail_parts.append(f"目标={obj['target']}")
+        if obj.get("rule_action"):
+            detail_parts.append(f"驱动规则动作={obj['rule_action']}")
+        if obj.get("blocked") is not None:
+            detail_parts.append("内核已阻断" if obj.get("blocked") else
+                                ("驱动将阻断" if obj.get("would_block") else "仅观测"))
+        extra: dict[str, Any] = {
+            "pid": pid, "image": image, "source": source,
+            "api_guard_event_id": str(event.get("event_id") or ""),
+            "api_defense": {
+                "event_id": str(event.get("event_id") or ""),
+                "source": source,
+                "action": action,
+                "severity": severity,
+                "verdict": verdict,
+                "labels": list(event.get("labels") or [])[:16],
+            },
+        }
+        if isinstance(obj, dict) and obj.get("target_pid") is not None:
+            extra["target_pid"] = int(obj.get("target_pid") or 0)
+        if obj.get("rule_action"):
+            extra["rule"] = "api_guard.kernel"
+        self._emit("threat", action, target, verdict,
+                   detail="；".join(detail_parts), **extra)
+
     def _on_threat_intel(self, hit: dict[str, Any]) -> None:
         """ETW-TI 跨进程操作告警；只告警，不做异步处置。
 
@@ -4325,6 +4468,14 @@ class Guard:
         if self._stop.is_set():
             return
         hit = dict(hit)
+        with self._api_defense_lock:
+            api_defense = self._api_defense
+        if api_defense is not None:
+            try:
+                api_defense.ingest_event(hit)
+            except Exception as exc:  # noqa: BLE001 - API 行为链失败不能中断 TI 主链
+                with self._api_defense_lock:
+                    self._api_defense_error = f"ETW-TI 接入 API 行为链: {type(exc).__name__}: {exc}"
         calling_pid = int(hit.get("calling_pid") or 0)
         target_pid = int(hit.get("target_pid") or 0)
         if calling_pid and not hit.get("calling_process"):

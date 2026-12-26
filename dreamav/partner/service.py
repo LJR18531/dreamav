@@ -436,7 +436,10 @@ class LoaderService:
             ("api_guard", "api_guard", "events", normalize_api_guard_event),
         ):
             try:
-                wrapper = self.drivers.invoke(driver, action, {"limit": window}, peer=None)
+                # DreamAVApiGuard 1.2.0 exposes 64-event rings per tenant; the
+                # partner gateway rejects limits >64 as invalid params.
+                request_limit = min(window, 64) if key == "api_guard" else window
+                wrapper = self.drivers.invoke(driver, action, {"limit": request_limit}, peer=None)
             except p.ProtocolError as exc:
                 if key == "api_guard" and exc.code == p.ERR_BACKEND_UNAVAILABLE:
                     report[key] = {"ok": True, "processed": 0, "available": False,

@@ -241,8 +241,14 @@ def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
     extra = str(raw.get("extra") or "")
     result_status = _safe_int(raw.get("result_status"))
     rule_action = str(raw.get("action") or "monitor")
+    owner_id = _safe_int(raw.get("owner_id")) if "owner_id" in raw else ((flags >> 8) & 0xFF)
+    owner = str(raw.get("owner") or {
+        0: "system", 1: "partner",
+    }.get(owner_id, f"owner{owner_id}"))
     obj: dict[str, Any] = {
         "type": type_name,
+        "owner_id": owner_id,
+        "owner": owner,
         "path": target,
         "target_path": target,
         "target_pid": target_pid,
@@ -273,6 +279,7 @@ def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
         obj["command_line"] = extra
     action = "blocked" if blocked else ("would_block" if would_block else "observed")
     labels = ["source:dreamav-api-guard-kernel", "guard:api_guard",
+              f"guard:api_guard:{owner}", f"owner:{owner}",
               f"api_guard_type:{type_name}"]
     if op_names:
         labels.append(f"api_guard_op:{op_names[0]}"[:64])

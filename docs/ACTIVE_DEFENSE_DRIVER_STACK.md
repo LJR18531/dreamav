@@ -4,6 +4,8 @@
 
 > 原创边界：360/火绒等商业产品仅做只读静态观察与架构层面借鉴（R0 多驱动分工、R3 编排、声明式策略、设备 ACL、回调 rundown 安全卸载）；**不复制任何第三方代码、二进制、私有规则或字符串，不新增旁路/免检设备**。每项能力均在 DreamAV 自研驱动与自研 ABI 中重新设计并保持可验证的 fail-closed 语义。
 
+> **2026-12-26 现行更新（DreamAVApiGuard 1.2.0 多租户 + 主程序直连）**：`DreamAVApiGuard.sys` 已升级为 1.2.0 多租户（owner 0 = DreamAV 主程序系统租户，owner 1 = 合作加载器租户），ABI 1 wire layout 兼容；每租户独立规则子集/模式/锚点/64 条事件环，共享 32 条规则总池，池满返回冲突且不驱逐。DreamAV 主程序通过 `dreamav/guard/kernel_api_guard.py` 直连 owner 0 并自动上传 13 条内置系统规则（`ApiDefenseManager`/`Guard` 已接线，内核事件进入 API 行为链并写 `kernel_api_guard_event` 审计日志）；合作加载器固定使用 owner 1，旧单租户驱动或池满返回 `ERR_CONFLICT`。详见新增文档 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文第 12 节为 1.1.0 历史实现与验证记录，1.2.0 变更以新文档与本页顶部说明为准。
+
 ## 1. 分层架构
 
 ```
@@ -83,7 +85,7 @@
 | 系统原生遥测 | WESP 事件归一化 + 原生 BLOCK 规则 | 内置+合作方规则引擎 |
 | 进程自保护 | Kernel 锚点自保护（句柄/控制面/卸载/注册表键） | 加载器与主程序存活保障 |
 | API 调用级主动防御（用户态） | `DreamAVApiHook.dll`（v1.1.0）内联 Hook 最多 39 个原生 API：23 个 Win32 API + 16 个 ntdll `Nt*`（内存/线程/进程/令牌/注册表/服务/节映射），覆盖 Win32 与直调 ntdll 两条路径 | 同步经加载器 `api_guard.evaluate` 交由合作方规则判定，`protect` 模式下调用前拒绝；Rust/Python 行为链检测 10 类 API 滥用；两阶段批量冻结安装/卸载 + 加载器离线重连节流 |
-| API 拦截（内核态） | `DreamAVApiGuard.sys`（v1.1.0，无内置规则）：`ObRegisterCallbacks`（进程/线程句柄创建与复制访问剥离）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）、`PsSetCreateProcessNotifyRoutineEx`（进程创建） | 合作方经 `drivers.invoke(api_guard, ...)` 上传最多 32 条规则；`monitor` 仅记录，`block` 模式按规则剥离危险句柄权限/拒绝注册表写/拒绝进程创建；1.1.0 起 `GET_RULES` 仅管理员读写、锚点保护规则/模式/事件读取与清空，事件直写环降低内核栈占用；不修改 SSDT/KiServiceTable/ntoskrnl，不使用未公开内核技巧 |
+| API 拦截（内核态） | `DreamAVApiGuard.sys`（v1.2.0，多租户：owner 0 主程序直连、owner 1 合作加载器；驱动本身无内置规则）：`ObRegisterCallbacks`（进程/线程句柄创建与复制访问剥离）、`CmRegisterCallbackEx`（注册表写/删/建/重命名/安全/恢复）、`PsSetCreateProcessNotifyRoutineEx`（进程创建） | 两租户各自规则/模式/锚点/64 条事件环，共享 32 条总池且互不驱逐；主程序上传 13 条内置系统规则并接入 `ApiBehaviorGuard` 与 Guard 审计；合作方经 `drivers.invoke(api_guard, ...)` 上传最多 32 条规则（占用池剩余容量）；`monitor` 仅记录，`block` 按规则剥离危险句柄权限/拒绝注册表写/拒绝进程创建；不修改 SSDT/KiServiceTable/ntoskrnl，不使用未公开内核技巧 |
 
 **降噪与误报控制**：
 - WFP 事件在 Guard 中按五元组/规则/方向做 15 秒窗口聚合，附带 `occurrences`，不重复刷审计；
@@ -184,3 +186,10 @@
 - **安装、签名构建与实机验证**：`driver/build-api-guard.ps1 -Configuration Release`（WDK 任务 17.0，`/INTEGRITYCHECK` + InfVerif + Inf2Cat + `dreamav.pfx` 签名）构建通过，包内 `.sys` 与 `.cat` 均 `Valid`，本次构建 SHA256 `5D074B8FAA43659447176FAE4A9EE84BD937C6E804BD9E754DB7EF57B69EF4FA`；`driver/install-api-guard.ps1 -Configuration Release -TrustTestCertificate -Start` 在本机（Windows 11 专业版 10.0.26200，testsigning=Yes、Secure Boot=Off）安装并加载成功，版本 `1.1.0`、`callback_mask=0xF`（进程/线程句柄、注册表、进程创建 4 类回调全部注册），INF 包标记 `DreamAVApiGuard-1.1.0`。验证后已 `sc stop` 确认设备消失、`sc start` 重载恢复干净状态（monitor/0 规则/锚点 0/0xF），最后停止并卸载服务、删除复制到 `System32\drivers` 的测试驱动文件，恢复测试前环境。安装脚本支持 DreamAV 管理的旧版 `DreamAVApiGuard-x.y.z` 服务原地升级（必须显式 `-Start`：停服、替换镜像、更新 `DreamAVPackageId` 并重启；已模拟旧 1.0.0 包标记+旧哈希升级到 1.1.0 并探测通过）。仅依赖 Win7+ 公开回调，Windows 10 x64 设计兼容，但本轮实机验证只在上述 Windows 11 主机执行，未在实体 Windows 10 主机重复加载。
 - **实机验证结果（`tests/test_kernel_api_guard_live.py`，需管理员并设置 `DREAMAV_LIVE_API_GUARD=1`，默认跳过）**：8 项全部通过——版本/状态/四回调掩码；注册表规则 `monitor` 记录 `would_block`、`block` 模式拒绝匹配值且不误伤其他值、事件字段与计数正确；进程句柄规则在 `block` 模式剥离 `PROCESS_TERMINATE` 但保留 `SYNCHRONIZE`（`TerminateProcess` 返回拒绝访问），`monitor` 记录 `would_block`；`DuplicateHandle` 触发 `duplicate` 操作事件；`process_create` 在 `monitor` 记录并在 `block` 拒绝 Python 子进程创建，且完整路径规则 `C:\Windows\System32\cmd.exe` 正常命中；锚点 PID 下非锚点进程的 `set_mode/set_rules/clear_rules/get_events/clear_events/set_anchor` 全部返回 `ERROR_ACCESS_DENIED(5)`，而状态/版本/`get_rules` 诊断仍可读；真实合作加载器 `RealDriverGateway` 状态/版本/模式/设置规则/读规则/事件/清空规则与确认校验往返通过。另在普通用户令牌下验证：只读探测可查询状态（`read_only=true`），写权限打开被拒（WinError 5），只读句柄调用 `GET_RULES` 与原始 `SET_MODE` IOCTL 均被驱动/IO 管理器拒绝访问（WinError 5）。
 - **回归测试**：`tests/test_kernel_api_guard.py` 13 项（ABI 尺寸/偏移/IOCTL、路径与规则归一化、事件解码含 `unix_ms/operation_names`、`normalize_api_guard_event` 三类事件与非法输入、事件进入合作方规则与后台轮询、驱动不可用降级、`kernel_api_guard` 模板、Mock 网关全动作/权限/锚点/清空确认、onboarding、源码仅使用公开回调静态检查）；与 `test_partner_drivers/test_partner_features/test_onboarding/test_partner_loader/test_ipc_protocol` 合计 96 passed；实机 8 项见上。
+
+### 12.1 1.2.0 多租户升级摘要（2026-12-26，当前版本）
+
+- **多租户隔离**：`Protocol.h` 新增 `DREAMAV_APIG_OWNER_INPUT`，`Version.MaxOwners=2`、`EventsPerOwner=64`，`Rules.OwnerId`、`Status.BlockOwnerMask`，事件 flags 高 8 位编码 owner；`SET_RULES/GET_RULES/CLEAR_RULES/SET_MODE/SET_ANCHOR/GET_EVENTS/CLEAR_EVENTS/GET_STATUS` 均支持按 owner 作用域，具体语义见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。
+- **主程序直连**：新增 `dreamav/guard/kernel_api_guard.py`；`ApiDefenseManager` 新增 `kernel_guard_enabled/mode/anchor/builtin_rules/poll_interval` 策略、`start_kernel_guard/stop_kernel_guard/refresh_kernel_rules/ingest_kernel_event`；`Guard` 启停自动接线并在状态中输出 `api_defense`。主程序内置 13 条系统规则（6 条 block + 7 条 monitor），驱动事件映射为 `NtOpenProcess/NtSetValueKey/NtCreateUserProcess` 进入现有行为链，同时写 `event="kernel_api_guard_event"` 审计事件。
+- **冲突保护**：旧单租户驱动（`max_owners<2`）拒绝使用；系统租户锚点被其他 PID 占用时仅报告冲突不修改；共享 32 条池满（WinError 1450）回滚仅本租户并返回 `ERR_CONFLICT/rule_capacity_exhausted`；停止时只恢复本租户（monitor/清规则/清事件/锚点 0）。
+- **构建与实机验证**：驱动 Release 签名包 `.sys` SHA256 `7C9F1B7D05669B3B373A41F645CD52FB0B42CA44572EB2D8EDBE3BDF8002037B`，`.sys`/`.cat` 均 `Valid`；本机 Windows 11 10.0.26200 管理员 + testsigning 安装启动成功（1.2.0、`callback_mask=0xF`）。`tests/test_kernel_api_guard_live.py` 9 passed（含新增多租户隔离与共享池满用例）；主程序 owner 0 真实写注册表被阻断并产出审计事件、合作租户 owner 1 规则保留且不串事件。`tests/test_kernel_api_guard.py` 14 passed、`tests/test_guard_kernel_api.py` 9 passed。

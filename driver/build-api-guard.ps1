@@ -114,7 +114,7 @@ Write-Host '[5/5] 生成 build-info.json' -ForegroundColor Cyan
 $hash = (Get-FileHash -LiteralPath $sys -Algorithm SHA256).Hash
 $info = [ordered]@{
     driver = 'DreamAVApiGuard'
-    driver_version = '1.1.0'
+    driver_version = '1.2.0'
     abi = 1
     built_at = (Get-Date).ToString('o')
     configuration = $Configuration

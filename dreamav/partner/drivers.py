@@ -67,7 +67,7 @@ _KERNEL_MAX_BOOT_EVENTS = 128
 _ARP_MAX_BINDINGS = 16
 _ARP_MAX_EVENTS = 128
 _API_GUARD_MAX_RULES = 32
-_API_GUARD_MAX_EVENTS = 128
+_API_GUARD_MAX_EVENTS = 64
 _API_GUARD_EVENT_BATCH = 16
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
 _WFP_RULE_KEYS = frozenset({
@@ -654,8 +654,8 @@ DRIVER_CATALOG["api_guard"] = {
     "name": "DreamAVApiGuard",
     "kind": "kernel-api-interception",
     "device": r"\\.\DreamAVApiGuard",
-    "backend": "DreamAVApiGuard.sys 1.1.0（ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
-    "driver_version_min": "1.1.0",
+    "backend": "DreamAVApiGuard.sys 1.2.0（多租户隔离；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
+    "driver_version_min": "1.2.0",
     "related_methods": ["drivers.invoke(driver=api_guard, ...)"],
     "actions": {
         "status": {
@@ -664,17 +664,17 @@ DRIVER_CATALOG["api_guard"] = {
         },
         "version": {
             "permission": "driver.read", "params": {},
-            "description": "ABI/驱动版本、规则与事件容量、已注册回调位图（GET_VERSION）",
+            "description": "ABI/驱动版本（1.2.0+）、max_owners/events_per_owner、tenant_ready、规则与事件容量、已注册回调位图（GET_VERSION）",
         },
         "set_mode": {
             "permission": "driver.write",
             "params": {"mode": "必填 monitor|block；monitor 只记录不拦截，block 应用规则动作"},
-            "description": "设置全局拦截模式（规则动作仍按每条规则的 monitor/block 执行）",
+            "description": "设置合作租户（owner=1）的拦截模式（规则动作仍按每条规则的 monitor/block 执行）；不影响 DreamAV 主程序的系统租户模式",
         },
         "set_rules": {
             "permission": "driver.write",
             "params": {
-                "rules": "必填规则数组（最多 32 条），全量替换；无内置规则",
+                "rules": "必填规则数组（最多 32 条，与系统租户共享 32 条总容量；仅全量替换合作租户 owner=1 自己的规则）",
                 "rule.type": "process_access|registry|process_create",
                 "rule.action": "monitor|block（默认 block）",
                 "rule.caller": "可选调用方镜像通配符，默认 *（可写 DOS 路径/原生 NT 路径/文件名）",
@@ -683,29 +683,29 @@ DRIVER_CATALOG["api_guard"] = {
                 "rule.operations": "可选：process_access=create|duplicate|all；registry=set_value|delete_value|create_key|delete_key|rename_key|set_security|restore|all",
                 "rule.access_mask": "可选：process_access 危险访问位掩码（0=默认集合，子集 0x1FFB）",
             },
-            "description": "上传合作方规则快照（全量替换驱动内规则表）；路径在用户态归一化为 native NT 形式",
+            "description": "上传合作方规则快照（仅替换合作租户 owner=1 的规则子集，保留系统租户规则；池满返回冲突错误不驱逐）；路径在用户态归一化为 native NT 形式",
         },
         "get_rules": {
             "permission": "driver.read", "params": {},
-            "description": "读取当前驱动规则快照与代数（native 路径原样返回；1.1.0 起 IOCTL 要求读写权限，仅管理员可用）",
+            "description": "读取合作租户（owner=1）规则子集、本地索引与代数（native 路径原样返回；IOCTL 要求读写权限，仅管理员可用；不影响系统租户规则）",
         },
         "clear_rules": {
             "permission": "driver.write", "params": {"confirm": "必填 true"},
-            "description": "清空驱动内全部规则（需要 confirm=true）",
+            "description": "清空合作租户（owner=1）自己的规则（需要 confirm=true）；永不清理系统租户规则",
         },
         "events": {
             "permission": "events.read",
             "params": {"limit": f"可选 int 1..{_API_GUARD_MAX_EVENTS}，默认 {_API_GUARD_EVENT_BATCH}"},
-            "description": "读取并移除 API 拦截事件（进程/线程句柄访问剥离、注册表写、进程创建；每批最多 16 条，自动分批）；事件同时经 normalize_api_guard_event 归一化为 api_guard_event 进入合作方规则与后台轮询",
+            "description": "读取并移除合作租户（owner=1）自身的 API 拦截事件（进程/线程句柄访问剥离、注册表写、进程创建；每批最多 16 条，自动分批至 64 条；事件带 owner_id=1 且不会读取系统租户事件）；事件同时经 normalize_api_guard_event 归一化为 api_guard_event 进入合作方规则与后台轮询",
         },
         "clear_events": {
             "permission": "driver.write", "params": {"confirm": "必填 true"},
-            "description": "清空 API 拦截事件环（需要 confirm=true）",
+            "description": "清空合作租户（owner=1）自己的事件环（需要 confirm=true）；不影响系统租户事件环",
         },
         "set_anchor": {
             "permission": "driver.write",
             "params": {"process_id": "int 0..4294967295，0=清除；或字符串 loader 表示当前加载器 PID（推荐）"},
-            "description": "设置修改自保护锚点：非 0 时只有锚点 PID 能改模式/规则/锚点并读取/清空事件环（加载器执行 IOCTL，应设为加载器进程 PID）",
+            "description": "设置合作租户（owner=1）修改自保护锚点：非 0 时只有锚点 PID 能改合作租户模式/规则/锚点并读取/清空合作租户事件环；不影响系统租户锚点",
         },
         "rules": {
             "permission": "driver.read", "params": {},
@@ -1263,6 +1263,8 @@ def _api_guard_rule_view(rule: dict[str, Any], index: int) -> dict[str, Any]:
         "access_mask": access_mask,
         "access_mask_hex": f"0x{access_mask:08X}",
         "flags": 0,
+        "owner_id": ag.OWNER_PARTNER,
+        "owner": ag.OWNER_NAMES[ag.OWNER_PARTNER],
         "caller": str(rule["caller"]),
         "target": str(rule["target"]),
         "value": str(rule["value"]),
@@ -1862,8 +1864,8 @@ class DriverGateway:
 
     def _api_guard_status(self) -> dict[str, Any]:
         try:
-            from ..r0 import api_guard_client
-            status = api_guard_client.probe()
+            from ..r0 import api_guard_client as ag
+            status = ag.probe(owner_id=ag.OWNER_PARTNER)
         except Exception as exc:  # noqa: BLE001
             raise _err("api_guard", "status",
                        f"DreamAVApiGuard query failed: {type(exc).__name__}: {exc}") from exc
@@ -1871,7 +1873,33 @@ class DriverGateway:
             error = status.get("error") if isinstance(status, dict) else ""
             raise _err("api_guard", "status",
                        f"DreamAVApiGuard is not available: {error or 'driver not installed'}")
-        return {"backend": "dreamav-api-guard", **status}
+        version = status.get("version") if isinstance(status.get("version"), dict) else {}
+        if int(version.get("max_owners", 0) or 0) < ag.MAX_OWNERS:
+            raise p.ProtocolError(
+                p.ERR_CONFLICT,
+                "DreamAVApiGuard 1.2.0+ multi-tenant driver is required for conflict-free "
+                "coexistence with DreamAV main program",
+                details={"driver": "api_guard", "action": "status",
+                         "reason": "driver_version_conflict",
+                         "driver_version": version.get("driver_version", ""),
+                         "required_version": ag.DRIVER_VERSION_TEXT})
+        return {"backend": "dreamav-api-guard", **status,
+                "tenant": "partner", "tenant_isolated": True,
+                "shared_rule_capacity": ag.MAX_RULES}
+
+    @staticmethod
+    def _require_api_guard_tenant(ag: Any, client: Any) -> dict[str, Any]:
+        version = client.version()
+        if int(version.get("max_owners", 0) or 0) < ag.MAX_OWNERS:
+            raise p.ProtocolError(
+                p.ERR_CONFLICT,
+                "DreamAVApiGuard 1.2.0+ multi-tenant driver is required; refusing to use "
+                "legacy global state that could conflict with DreamAV main program",
+                details={"driver": "api_guard", "action": "tenant_check",
+                         "reason": "driver_version_conflict",
+                         "driver_version": version.get("driver_version", ""),
+                         "required_version": ag.DRIVER_VERSION_TEXT})
+        return version
 
     def _api_guard_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action == "status":
@@ -1879,17 +1907,22 @@ class DriverGateway:
         from ..r0 import api_guard_client as ag
         if action in ("clear_rules", "clear_events"):
             _require_confirm(params)
-        client = ag.ApiGuardClient()
+        client = ag.ApiGuardClient(owner_id=ag.OWNER_PARTNER)
         try:
             client.open(fallback_read_only=True)
             if action == "version":
-                return {"backend": "dreamav-api-guard", **client.version()}
+                version = client.version()
+                return {"backend": "dreamav-api-guard", **version,
+                        "tenant": "partner",
+                        "tenant_ready": int(version.get("max_owners", 0) or 0) >= ag.MAX_OWNERS}
+            self._require_api_guard_tenant(ag, client)
             if action == "set_mode":
                 mode = params.get("mode")
                 if not isinstance(mode, str):
                     raise p.ProtocolError(p.ERR_INVALID_PARAMS,
                                           "mode must be monitor or block")
-                return {"backend": "dreamav-api-guard", **client.set_mode(mode)}
+                return {"backend": "dreamav-api-guard", **client.set_mode(mode),
+                        "tenant": "partner"}
             if action == "set_rules":
                 if "rules" not in params or not isinstance(params.get("rules"), list):
                     raise p.ProtocolError(p.ERR_INVALID_PARAMS,
@@ -1898,14 +1931,15 @@ class DriverGateway:
                     normalized = ag.normalize_rules(params.get("rules"))
                 except ValueError as exc:
                     raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
-                return {"backend": "dreamav-api-guard", **client.set_rules(normalized)}
+                return {"backend": "dreamav-api-guard", **client.set_rules(normalized),
+                        "tenant": "partner"}
             if action in ("get_rules", "rules"):
                 return {"backend": "dreamav-api-guard", **client.get_rules()}
             if action == "clear_rules":
                 return {"backend": "dreamav-api-guard", **client.clear_rules()}
             if action == "events":
                 limit = _optional_int(params.get("limit", _API_GUARD_EVENT_BATCH),
-                                      "limit", 1, _API_GUARD_MAX_EVENTS)
+                                      "limit", 1, ag.EVENTS_PER_OWNER)
                 events: list[dict[str, Any]] = []
                 dropped = 0
                 remaining = limit
@@ -1919,7 +1953,8 @@ class DriverGateway:
                     if len(rows) < batch_limit:
                         break
                 return {"backend": "dreamav-api-guard", "events": events,
-                        "count": len(events), "dropped": dropped}
+                        "count": len(events), "dropped": dropped,
+                        "owner_id": ag.OWNER_PARTNER, "owner": "partner"}
             if action == "clear_events":
                 return {"backend": "dreamav-api-guard", **client.clear_events()}
             if action == "set_anchor":
@@ -1932,7 +1967,8 @@ class DriverGateway:
                                           "process_id must be an integer in 0..4294967295 or 'loader'")
                 else:
                     pid = raw_pid
-                return {"backend": "dreamav-api-guard", **client.set_anchor(pid)}
+                return {"backend": "dreamav-api-guard", **client.set_anchor(pid),
+                        "tenant": "partner"}
         except p.ProtocolError:
             raise
         except ag.ApiGuardError as exc:
@@ -1942,6 +1978,14 @@ class DriverGateway:
                     f"DreamAVApiGuard denied {action}: anchor mismatch or insufficient access",
                     details={"driver": "api_guard", "action": action,
                              "reason": "anchor_or_access_denied",
+                             "winerror": exc.winerror}) from exc
+            if exc.winerror in (1450, 8, 14) or "insufficient" in str(exc).lower():
+                raise p.ProtocolError(
+                    p.ERR_CONFLICT,
+                    f"DreamAVApiGuard could not apply {action}: shared rule capacity or "
+                    "resource exhausted by coexisting tenants",
+                    details={"driver": "api_guard", "action": action,
+                             "reason": "rule_capacity_exhausted",
                              "winerror": exc.winerror}) from exc
             raise _err("api_guard", action,
                        f"DreamAVApiGuard call failed: {type(exc).__name__}: {exc}",
@@ -2072,7 +2116,7 @@ class MockDriverGateway(DriverGateway):
             "process_rule_count": process_count, "registry_rule_count": registry_count,
             "process_create_rule_count": create_count,
             "event_count": len(self.mock_api_guard_events),
-            "event_capacity": ag.MAX_EVENTS, "event_dropped": 0,
+            "event_capacity": ag.EVENTS_PER_OWNER, "event_dropped": 0,
             "process_access_checks": 0, "process_access_blocked": 0,
             "registry_checks": 0, "registry_blocked": 0,
             "process_create_checks": 0, "process_create_blocked": 0,
@@ -2081,6 +2125,11 @@ class MockDriverGateway(DriverGateway):
             "anchor_pid": self.mock_api_guard_anchor_pid,
             "last_error": 0, "last_error_hex": "0x00000000",
             "read_only": False,
+            "owner_id": ag.OWNER_PARTNER, "owner": "partner", "scope": "tenant",
+            "block_owner_mask": (1 << ag.OWNER_PARTNER)
+            if self.mock_api_guard_mode == "block" else 0,
+            "block_owner_mask_hex": f"0x{((1 << ag.OWNER_PARTNER) if self.mock_api_guard_mode == 'block' else 0):08X}",
+            "block_owner_names": ["partner"] if self.mock_api_guard_mode == "block" else [],
         }
 
     def _mock_api_guard_anchor_denied(self, action: str) -> None:
@@ -2110,8 +2159,10 @@ class MockDriverGateway(DriverGateway):
                 "driver_version": ag.DRIVER_VERSION_TEXT,
                 "driver_version_code": ag.DRIVER_VERSION,
                 "max_rules": ag.MAX_RULES, "max_events": ag.MAX_EVENTS,
+                "max_owners": ag.MAX_OWNERS, "events_per_owner": ag.EVENTS_PER_OWNER,
                 "event_batch": ag.EVENT_BATCH, "callback_mask": 0xF,
                 "callback_names": ag._flag_names(0xF, ag.CB_NAMES),
+                "tenant": "partner", "tenant_ready": True,
             }
         if action == "set_mode":
             mode = params.get("mode")
@@ -2146,6 +2197,7 @@ class MockDriverGateway(DriverGateway):
                      for index, row in enumerate(self.mock_api_guard_rules)]
             return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
                     "count": len(views), "generation": self.mock_api_guard_generation,
+                    "owner_id": ag.OWNER_PARTNER, "owner": "partner",
                     "rules": views}
         if action == "clear_rules":
             self.mock_api_guard_rules = []
@@ -2158,7 +2210,8 @@ class MockDriverGateway(DriverGateway):
             rows = self.mock_api_guard_events[:limit]
             del self.mock_api_guard_events[:len(rows)]
             return {"ok": True, "backend": "dreamav-api-guard", "mock": True,
-                    "events": rows, "count": len(rows), "dropped": 0}
+                    "events": rows, "count": len(rows), "dropped": 0,
+                    "owner_id": ag.OWNER_PARTNER, "owner": "partner"}
         if action == "clear_events":
             self.mock_api_guard_events.clear()
             return {"ok": True, "backend": "dreamav-api-guard", "mock": True,

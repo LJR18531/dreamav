@@ -59,14 +59,21 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ctypes.sizeof(ag._Event) == 1608
     assert ctypes.sizeof(ag._EventsInput) == 8
     assert ctypes.sizeof(ag._EventsOutput) == 25736
+    assert ctypes.sizeof(ag._OwnerInput) == 8
+    assert ag._Version.max_owners.offset == 24
+    assert ag._Version.events_per_owner.offset == 28
+    assert ag._Rule.owner_id.offset == 20
+    assert ag._Status.block_owner_mask.offset == 84
     assert ag._Rule.caller.offset == 24
     assert ag._Rule.target.offset == 544
     assert ag._Rule.value.offset == 1064
     assert ag._Event.caller.offset == 48
     assert ag._Event.target.offset == 568
     assert ag._Event.extra.offset == 1088
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010100
-    assert ag.DRIVER_VERSION_TEXT == "1.1.0"
+    assert ag.MAX_OWNERS == 2 and ag.EVENTS_PER_OWNER == 64
+    assert ag.OWNER_SYSTEM == 0 and ag.OWNER_PARTNER == 1
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010200
+    assert ag.DRIVER_VERSION_TEXT == "1.2.0"
     # CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x880+n, METHOD_BUFFERED=0, access)
     assert ag.IOCTL_GET_VERSION == 0x226200
     assert ag.IOCTL_GET_STATUS == 0x226204
@@ -227,8 +234,10 @@ def test_mock_gateway_catalog_actions_and_validation(tmp_path):
 
     version = _invoke(service, peer, "api_guard", "version")
     assert version["ok"] is True
-    assert version["result"]["driver_version"] == "1.1.0"
     assert version["result"]["max_rules"] == 32
+    assert version["result"]["max_owners"] == 2
+    assert version["result"]["events_per_owner"] == 64
+    assert version["result"]["tenant_ready"] is True
     assert version["result"]["callback_names"] == [
         "process_handle", "thread_handle", "registry", "process_create"]
 
@@ -349,6 +358,66 @@ def test_real_gateway_reports_api_guard_unavailable_without_raising():
     assert "api_guard" not in status["available"]
 
 
+def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkeypatch):
+    class LegacyClient:
+        instances = []
+
+        def __init__(self, *args, **kwargs):
+            self.owner_id = kwargs.get("owner_id")
+            self.closed = False
+            self.opened = False
+            LegacyClient.instances.append(self)
+
+        def open(self, fallback_read_only=True):
+            self.opened = True
+            return self
+
+        def close(self):
+            self.closed = True
+
+        def version(self):
+            return {"driver_version": "1.1.0", "max_owners": 1,
+                    "events_per_owner": 128, "max_rules": 32}
+
+    monkeypatch.setattr(ag, "probe", lambda owner_id=None: {
+        "available": True, "driver_version": "1.1.0", "abi_version": 1,
+        "version": {"driver_version": "1.1.0", "max_owners": 1,
+                    "events_per_owner": 128, "max_rules": 32},
+        "mode": "monitor", "rule_count": 0,
+    })
+    gateway = RealDriverGateway(MockBackend())
+    with pytest.raises(p.ProtocolError) as status_err:
+        gateway.invoke("api_guard", "status", {})
+    assert status_err.value.code == p.ERR_CONFLICT
+    assert status_err.value.details["reason"] == "driver_version_conflict"
+
+    monkeypatch.setattr(ag, "ApiGuardClient", LegacyClient)
+    legacy = gateway.invoke("api_guard", "version", {})["result"]
+    assert legacy["tenant"] == "partner" and legacy["tenant_ready"] is False
+    with pytest.raises(p.ProtocolError) as tenant_err:
+        gateway.invoke("api_guard", "set_mode", {"mode": "block"})
+    assert tenant_err.value.code == p.ERR_CONFLICT
+    assert tenant_err.value.details["reason"] == "driver_version_conflict"
+    assert LegacyClient.instances[-1].owner_id == ag.OWNER_PARTNER
+    assert LegacyClient.instances[-1].closed is True
+
+    class FullPoolClient(LegacyClient):
+        def version(self):
+            return {"driver_version": "1.2.0", "max_owners": 2,
+                    "events_per_owner": 64, "max_rules": 32}
+
+        def set_rules(self, rules):
+            raise ag.ApiGuardError("insufficient resources", winerror=1450)
+
+    monkeypatch.setattr(ag, "ApiGuardClient", FullPoolClient)
+    with pytest.raises(p.ProtocolError) as full_err:
+        gateway.invoke("api_guard", "set_rules", {"rules": []})
+    assert full_err.value.code == p.ERR_CONFLICT
+    assert full_err.value.details["reason"] == "rule_capacity_exhausted"
+    assert FullPoolClient.instances[-1].owner_id == ag.OWNER_PARTNER
+    assert FullPoolClient.instances[-1].closed is True
+
+
 def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     from dreamav import onboarding
     from dreamav.network import wfp_client, arp_client
@@ -362,7 +431,8 @@ def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {"available": True})
     monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {"available": True})
     monkeypatch.setattr(ag, "probe", lambda *a, **k: {
-        "available": True, "driver_version": "1.1.0", "abi_version": 1,
+        "available": True, "driver_version": "1.2.0", "abi_version": 1,
+        "max_owners": 2, "events_per_owner": 64, "tenant_ready": True,
         "mode": "monitor", "rule_count": 2, "callback_names": ["registry"],
     })
     status = onboarding.probe_setup()

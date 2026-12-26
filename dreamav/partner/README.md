@@ -45,8 +45,13 @@ Windows 10 / 低于 build 22000 的系统：`drivers.status` 会标记 `wesp.ava
 `confirm=true`；终止调用方前拒绝系统/加载器/已声明保护进程。加载器本身不内置任何
 API 检测规则。详见 `docs/API_ACTIVE_DEFENSE_20261225.md`。
 
-内核态拦截由 `drivers.invoke(driver="api_guard", ...)` 调用 `DreamAVApiGuard.sys` 1.1.0
-（零内置规则，最多 32 条合作方规则：进程/线程句柄权限剥离、注册表写/删/建/重命名/安全/恢复、
-进程创建拒绝；`set_anchor` 建议绑定 `"loader"`，同时锁定事件读取/清空；`GET_RULES` 仅管理员读写句柄可读；
-事件由后台轮询与 `events.poll` 自动归一化为 `api_guard_event` 进入规则引擎，可用 `kernel_api_guard` 模板；
-详细动作、权限与启动/退出顺序见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 13 节；实机验证 8 项通过）。
+内核态拦截由 `drivers.invoke(driver="api_guard", ...)` 调用 `DreamAVApiGuard.sys` 1.2.0
+多租户驱动（合作加载器固定使用合作租户 owner 1；DreamAV 主程序直接使用系统租户 owner 0，
+两租户规则/模式/锚点/事件环相互隔离，共享 32 条规则总池且池满返回冲突不驱逐）。旧单租户
+驱动返回 `ERR_CONFLICT(driver_version_conflict)`；完整多租户与主程序直连说明见
+`docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。
+（零内置规则，合作租户最多使用共享 32 条总池中剩余容量：进程/线程句柄权限剥离、注册表写/删/建/重命名/安全/恢复、
+进程创建拒绝；`set_anchor` 建议绑定 `"loader"`，同时锁定合作租户事件读取/清空；`GET_RULES` 仅管理员读写句柄可读；
+事件携带 `owner_id/owner`，由后台轮询与 `events.poll` 自动归一化为 `api_guard_event` 进入规则引擎，可用 `kernel_api_guard` 模板；
+池满返回 `ERR_CONFLICT(rule_capacity_exhausted)` 且不驱逐系统租户；
+详细动作、权限与启动/退出顺序见 `docs/DREAMAV_INTERNAL_PROTOCOL.md` 第 13 节；实机多租户/拦截/锚点测试 9 项通过）。

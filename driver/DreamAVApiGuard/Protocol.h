@@ -1,5 +1,5 @@
 /*
- * DreamAVApiGuard 内核态 API 拦截驱动 ABI。
+ * DreamAVApiGuard 内核态 API 拦截驱动 ABI（1.2.0，wire layout 与 ABI 1 兼容）。
  *
  * 本驱动只使用微软公开支持的内核回调进行 API 级拦截：
  *   - ObRegisterCallbacks：进程/线程句柄创建与复制（NtOpenProcess / NtOpenThread
@@ -9,7 +9,18 @@
  *   - PsSetCreateProcessNotifyRoutineEx：进程创建（CreateProcess / NtCreateUserProcess）。
  *
  * 不修改 SSDT、KiServiceTable、ntoskrnl 代码或内核只读页，不绕过
- * PatchGuard/HVCI。规则由合作方经合作加载器写入；驱动不内置任何规则。
+ * PatchGuard/HVCI。
+ *
+ * 1.2.0 多租户隔离：
+ *   - 两个租户 owner：0 = DreamAV 主程序（系统租户），1 = 合作加载器（合作租户）；
+ *   - 每个租户拥有独立的规则子集、模式、锚点 PID 与 64 条事件环；底层仍共享
+ *     32 条规则/128 条事件的总容量，任一租户的 SET_RULES 仅替换自己的规则，
+ *     CLEAR_RULES/CLEAR_EVENTS 仅清理自己的子集，池满时返回资源不足而不驱逐
+ *     另一租户规则；
+ *   - Flags 低 8 位 = OwnerId（0..MAX_OWNERS-1），高位必须为 0；
+ *   - 规则 OwnerId 由驱动按输入 Flags 强制写入，调用方传入 0 或同租户值均可；
+ *   - 事件 Flags 高 8 位（>>8）编码所属 OwnerId；
+ *   - 驱动不内置任何规则；主程序内置系统规则由主程序自己上传到 owner 0。
  *
  * 固定 wire layout 必须与 dreamav/r0/api_guard_client.py 保持一致。
  */
@@ -18,13 +29,20 @@
 #define DREAMAV_APIG_DEVICE_NAME L"\\Device\\DreamAVApiGuard"
 #define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
 #define DREAMAV_APIG_ABI_VERSION 1u
-/* 0x00MMmmpp：1.1.0 */
-#define DREAMAV_APIG_DRIVER_VERSION 0x00010100u
+/* 0x00MMmmpp：1.2.0 */
+#define DREAMAV_APIG_DRIVER_VERSION 0x00010200u
 #define DREAMAV_APIG_MAX_RULES 32u
 #define DREAMAV_APIG_MAX_EVENTS 128u
+#define DREAMAV_APIG_MAX_OWNERS 2u
+#define DREAMAV_APIG_EVENTS_PER_OWNER 64u
 #define DREAMAV_APIG_EVENT_BATCH 16u
 #define DREAMAV_APIG_MAX_PATTERN 260u
 #define DREAMAV_APIG_MAX_VALUE 128u
+
+/* 租户（owner） */
+#define DREAMAV_APIG_OWNER_SYSTEM 0u
+#define DREAMAV_APIG_OWNER_PARTNER 1u
+#define DREAMAV_APIG_OWNER_MASK 0xFFu
 
 /* 规则类型 */
 #define DREAMAV_APIG_RULE_PROCESS_ACCESS 1u
@@ -35,7 +53,7 @@
 #define DREAMAV_APIG_ACTION_MONITOR 1u
 #define DREAMAV_APIG_ACTION_BLOCK 2u
 
-/* 全局模式 */
+/* 每个租户独立的拦截模式 */
 #define DREAMAV_APIG_MODE_MONITOR 0u
 #define DREAMAV_APIG_MODE_BLOCK 1u
 
@@ -58,10 +76,12 @@
 #define DREAMAV_APIG_PROC_STRIP_MASK 0x00001FFBu
 #define DREAMAV_APIG_THREAD_STRIP_MASK 0x000007B3u
 
-/* 事件标志 */
+/* 事件标志；高 8 位（Flags >> 8）为 OwnerId */
 #define DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK 0x1u
 #define DREAMAV_APIG_EVENT_FLAG_THREAD_TARGET 0x2u
 #define DREAMAV_APIG_EVENT_FLAG_DUPLICATE 0x4u
+#define DREAMAV_APIG_EVENT_OWNER_SHIFT 8u
+#define DREAMAV_APIG_EVENT_OWNER_MASK 0xFF00u
 
 /* 回调注册位图（DREAMAV_APIG_VERSION.CallbackMask / STATUS.CallbackMask） */
 #define DREAMAV_APIG_CB_PROCESS_HANDLE 0x1u
@@ -103,22 +123,22 @@ typedef struct _DREAMAV_APIG_VERSION {
     ULONG MaxEvents;
     ULONG EventBatch;
     ULONG CallbackMask;
-    ULONG Reserved0;
-    ULONG Reserved1;
+    ULONG MaxOwners;        /* 1.2.0；1.1.0 客户端读取为 Reserved0 */
+    ULONG EventsPerOwner;   /* 1.2.0；1.1.0 客户端读取为 Reserved1 */
 } DREAMAV_APIG_VERSION, *PDREAMAV_APIG_VERSION;
 
 typedef struct _DREAMAV_APIG_STATUS {
     ULONG AbiVersion;
     ULONG DriverVersion;
     ULONG Enabled;
-    ULONG Mode;
-    ULONG RuleCount;
+    ULONG Mode;             /* 租户视图：该租户模式；全局视图：任一租户 block 即 block */
+    ULONG RuleCount;        /* 租户视图：该租户规则数；全局视图：总规则数 */
     ULONG RuleGeneration;
     ULONG ProcessRuleCount;
     ULONG RegistryRuleCount;
     ULONG ProcessCreateRuleCount;
     ULONG EventCount;
-    ULONG EventCapacity;
+    ULONG EventCapacity;    /* 租户视图 64；全局视图 128 */
     ULONG EventDropped;
     ULONG ProcessAccessChecks;
     ULONG ProcessAccessBlocked;
@@ -127,9 +147,9 @@ typedef struct _DREAMAV_APIG_STATUS {
     ULONG ProcessCreateChecks;
     ULONG ProcessCreateBlocked;
     ULONG CallbackMask;
-    ULONG AnchorPid;
+    ULONG AnchorPid;        /* 租户视图：该租户锚点；全局视图：系统租户锚点 */
     ULONG LastError;
-    ULONG Reserved;
+    ULONG BlockOwnerMask;   /* bit N = owner N 处于 block 模式 */
 } DREAMAV_APIG_STATUS, *PDREAMAV_APIG_STATUS;
 
 typedef struct _DREAMAV_APIG_RULE {
@@ -138,7 +158,7 @@ typedef struct _DREAMAV_APIG_RULE {
     ULONG Operations;
     ULONG AccessMask;
     ULONG Flags;
-    ULONG Reserved;
+    ULONG OwnerId;          /* 输入 0 或本租户 OwnerId；驱动强制写入并回读 */
     WCHAR Caller[DREAMAV_APIG_MAX_PATTERN];
     WCHAR Target[DREAMAV_APIG_MAX_PATTERN];
     WCHAR Value[DREAMAV_APIG_MAX_VALUE];
@@ -146,7 +166,7 @@ typedef struct _DREAMAV_APIG_RULE {
 
 typedef struct _DREAMAV_APIG_SET_RULES_INPUT {
     ULONG Count;
-    ULONG Flags;
+    ULONG Flags;            /* 低 8 位 OwnerId */
     DREAMAV_APIG_RULE Rules[DREAMAV_APIG_MAX_RULES];
 } DREAMAV_APIG_SET_RULES_INPUT, *PDREAMAV_APIG_SET_RULES_INPUT;
 
@@ -156,14 +176,19 @@ typedef struct _DREAMAV_APIG_GET_RULES_OUTPUT {
     DREAMAV_APIG_RULE Rules[DREAMAV_APIG_MAX_RULES];
 } DREAMAV_APIG_GET_RULES_OUTPUT, *PDREAMAV_APIG_GET_RULES_OUTPUT;
 
+typedef struct _DREAMAV_APIG_OWNER_INPUT {
+    ULONG OwnerId;
+    ULONG Flags;            /* 必须为 0 */
+} DREAMAV_APIG_OWNER_INPUT, *PDREAMAV_APIG_OWNER_INPUT;
+
 typedef struct _DREAMAV_APIG_MODE_INPUT {
     ULONG Mode;
-    ULONG Flags;
+    ULONG Flags;            /* 低 8 位 OwnerId */
 } DREAMAV_APIG_MODE_INPUT, *PDREAMAV_APIG_MODE_INPUT;
 
 typedef struct _DREAMAV_APIG_ANCHOR_INPUT {
     ULONG ProcessId;
-    ULONG Flags;
+    ULONG Flags;            /* 低 8 位 OwnerId */
 } DREAMAV_APIG_ANCHOR_INPUT, *PDREAMAV_APIG_ANCHOR_INPUT;
 
 typedef struct _DREAMAV_APIG_EVENT {
@@ -171,13 +196,13 @@ typedef struct _DREAMAV_APIG_EVENT {
     ULONG Type;
     ULONG Action;
     ULONG Operation;
-    ULONG RuleIndex;
+    ULONG RuleIndex;        /* 该租户规则子集内的本地索引（0 起） */
     ULONG CallerPid;
     ULONG TargetPid;
     ULONG OriginalAccess;
     ULONG AppliedAccess;
     ULONG ResultStatus;
-    ULONG Flags;
+    ULONG Flags;            /* 低 8 位事件标志；高 8 位 OwnerId */
     WCHAR Caller[DREAMAV_APIG_MAX_PATTERN];
     WCHAR Target[DREAMAV_APIG_MAX_PATTERN];
     WCHAR Extra[DREAMAV_APIG_MAX_PATTERN];
@@ -185,7 +210,7 @@ typedef struct _DREAMAV_APIG_EVENT {
 
 typedef struct _DREAMAV_APIG_EVENTS_INPUT {
     ULONG Limit;
-    ULONG Flags;
+    ULONG Flags;            /* 低 8 位 OwnerId */
 } DREAMAV_APIG_EVENTS_INPUT, *PDREAMAV_APIG_EVENTS_INPUT;
 
 typedef struct _DREAMAV_APIG_EVENTS_OUTPUT {

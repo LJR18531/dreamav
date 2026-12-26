@@ -29,16 +29,16 @@ static OB_PREOP_CALLBACK_STATUS ApigObjectPreOperation(
     PEPROCESS targetProcess;
     PACCESS_MASK desiredAccess;
     ACCESS_MASK originalAccess;
-    ACCESS_MASK ruleMask = 0;
-    ACCESS_MASK matched;
+    ACCESS_MASK blockMask = 0;
     BOOLEAN threadTarget;
     BOOLEAN isDuplicate;
     ULONG operationBit;
-    ULONG flags;
-    ULONG ruleIndex = 0;
-    ULONG ruleAction = 0;
     ULONG targetPid;
-    NTSTATUS resultStatus = STATUS_SUCCESS;
+    ULONG owner;
+    ULONG matchCount = 0;
+    ULONG matchOwners[DREAMAV_APIG_MAX_OWNERS];
+    ULONG ruleIndices[DREAMAV_APIG_MAX_OWNERS];
+    ULONG ruleActions[DREAMAV_APIG_MAX_OWNERS];
     WCHAR callerPath[DREAMAV_APIG_MAX_PATTERN];
     WCHAR targetPath[DREAMAV_APIG_MAX_PATTERN];
 
@@ -86,31 +86,60 @@ static OB_PREOP_CALLBACK_STATUS ApigObjectPreOperation(
     targetPath[0] = L'\0';
     ApigGetProcessImagePath(PsGetCurrentProcess(), callerPath, DREAMAV_APIG_MAX_PATTERN);
     ApigGetProcessImagePath(targetProcess, targetPath, DREAMAV_APIG_MAX_PATTERN);
-    if (!ApigFindProcessRule(operationBit, callerPath, targetPath, threadTarget,
-                             &ruleIndex, &ruleAction, &ruleMask)) {
-        return OB_PREOP_SUCCESS;
-    }
-    matched = *desiredAccess & ruleMask;
-    if (matched == 0) {
-        return OB_PREOP_SUCCESS;
-    }
-    flags = (threadTarget ? DREAMAV_APIG_EVENT_FLAG_THREAD_TARGET : 0u) |
-            (isDuplicate ? DREAMAV_APIG_EVENT_FLAG_DUPLICATE : 0u);
-    if (ruleAction == DREAMAV_APIG_ACTION_BLOCK) {
-        if (ApigRead32(&g_ApigMode) == DREAMAV_APIG_MODE_BLOCK) {
-            *desiredAccess &= ~matched;
-            InterlockedIncrement(&g_ApigProcessAccessBlocked);
-            resultStatus = STATUS_ACCESS_DENIED;
-        } else {
-            flags |= DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK;
+
+    for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
+        ULONG ruleIndex = 0;
+        ULONG ruleAction = 0;
+        ULONG ruleMask = 0;
+        ACCESS_MASK matched;
+        if (!ApigFindProcessRule(owner, operationBit, callerPath, targetPath, threadTarget,
+                                 &ruleIndex, &ruleAction, &ruleMask)) {
+            continue;
         }
+        matched = *desiredAccess & ruleMask;
+        if (matched == 0) {
+            continue;
+        }
+        matchOwners[matchCount] = owner;
+        ruleIndices[matchCount] = ruleIndex;
+        ruleActions[matchCount] = ruleAction;
+        if (ruleAction == DREAMAV_APIG_ACTION_BLOCK &&
+            ApigRead32(&g_ApigOwnerModes[owner]) == DREAMAV_APIG_MODE_BLOCK) {
+            blockMask |= matched;
+        }
+        matchCount++;
     }
-    InterlockedIncrement(&g_ApigProcessAccessChecks);
+    if (matchCount == 0) {
+        return OB_PREOP_SUCCESS;
+    }
+    if (blockMask != 0) {
+        *desiredAccess &= ~blockMask;
+        InterlockedIncrement(&g_ApigProcessAccessBlocked);
+    }
     targetPid = (ULONG)(ULONG_PTR)PsGetProcessId(targetProcess);
-    ApigPushEvent(DREAMAV_APIG_RULE_PROCESS_ACCESS, ruleAction, operationBit, ruleIndex,
-                  (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), targetPid,
-                  (ULONG)originalAccess, (ULONG)(*desiredAccess), resultStatus, flags,
-                  callerPath, targetPath, L"");
+    for (owner = 0; owner < matchCount; owner++) {
+        ULONG matchedOwner = matchOwners[owner];
+        BOOLEAN blocked = FALSE;
+        NTSTATUS resultStatus = STATUS_SUCCESS;
+        ULONG flags = (threadTarget ? DREAMAV_APIG_EVENT_FLAG_THREAD_TARGET : 0u) |
+                      (isDuplicate ? DREAMAV_APIG_EVENT_FLAG_DUPLICATE : 0u);
+        if (ruleActions[owner] == DREAMAV_APIG_ACTION_BLOCK) {
+            if (ApigRead32(&g_ApigOwnerModes[matchedOwner]) == DREAMAV_APIG_MODE_BLOCK) {
+                blocked = TRUE;
+            } else {
+                flags |= DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK;
+            }
+        }
+        if (blocked) {
+            resultStatus = STATUS_ACCESS_DENIED;
+        }
+        InterlockedIncrement(&g_ApigProcessAccessChecks);
+        ApigPushEvent(matchedOwner, DREAMAV_APIG_RULE_PROCESS_ACCESS,
+                      ruleActions[owner], operationBit, ruleIndices[owner],
+                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), targetPid,
+                      (ULONG)originalAccess, (ULONG)(*desiredAccess), resultStatus,
+                      flags, callerPath, targetPath, L"");
+    }
     return OB_PREOP_SUCCESS;
 }
 
@@ -123,9 +152,12 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
     PCUNICODE_STRING rawValueName = NULL;
     PVOID keyObject = NULL;
     ULONG operationBit = 0;
-    ULONG ruleIndex = 0;
-    ULONG ruleAction = 0;
-    ULONG flags = 0;
+    BOOLEAN blockActive = FALSE;
+    ULONG owner;
+    ULONG matchCount = 0;
+    ULONG matchOwners[DREAMAV_APIG_MAX_OWNERS];
+    ULONG ruleIndices[DREAMAV_APIG_MAX_OWNERS];
+    ULONG ruleActions[DREAMAV_APIG_MAX_OWNERS];
     NTSTATUS status = STATUS_SUCCESS;
     WCHAR keyBuffer[DREAMAV_APIG_MAX_PATTERN];
     WCHAR valueBuffer[DREAMAV_APIG_MAX_VALUE];
@@ -231,22 +263,42 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
         ApigCopyUnicode(valueBuffer, DREAMAV_APIG_MAX_VALUE, rawValueName);
     }
     ApigGetProcessImagePath(PsGetCurrentProcess(), callerPath, DREAMAV_APIG_MAX_PATTERN);
-    if (!ApigFindRegistryRule(operationBit, callerPath, keyBuffer, valueBuffer,
-                              &ruleIndex, &ruleAction)) {
+    for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
+        ULONG ruleIndex = 0;
+        ULONG ruleAction = 0;
+        if (!ApigFindRegistryRule(owner, operationBit, callerPath, keyBuffer, valueBuffer,
+                                  &ruleIndex, &ruleAction)) {
+            continue;
+        }
+        matchOwners[matchCount] = owner;
+        ruleIndices[matchCount] = ruleIndex;
+        ruleActions[matchCount] = ruleAction;
+        if (ruleAction == DREAMAV_APIG_ACTION_BLOCK &&
+            ApigRead32(&g_ApigOwnerModes[owner]) == DREAMAV_APIG_MODE_BLOCK) {
+            blockActive = TRUE;
+        }
+        matchCount++;
+    }
+    if (matchCount == 0) {
         return STATUS_SUCCESS;
     }
-    if (ruleAction == DREAMAV_APIG_ACTION_BLOCK) {
-        if (ApigRead32(&g_ApigMode) == DREAMAV_APIG_MODE_BLOCK) {
-            status = STATUS_ACCESS_DENIED;
-            InterlockedIncrement(&g_ApigRegistryBlocked);
-        } else {
+    if (blockActive) {
+        status = STATUS_ACCESS_DENIED;
+        InterlockedIncrement(&g_ApigRegistryBlocked);
+    }
+    for (owner = 0; owner < matchCount; owner++) {
+        ULONG matchedOwner = matchOwners[owner];
+        ULONG flags = 0;
+        if (ruleActions[owner] == DREAMAV_APIG_ACTION_BLOCK &&
+            ApigRead32(&g_ApigOwnerModes[matchedOwner]) != DREAMAV_APIG_MODE_BLOCK) {
             flags |= DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK;
         }
+        InterlockedIncrement(&g_ApigRegistryChecks);
+        ApigPushEvent(matchedOwner, DREAMAV_APIG_RULE_REGISTRY, ruleActions[owner],
+                      operationBit, ruleIndices[owner],
+                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0, 0, 0, status, flags,
+                      callerPath, keyBuffer, valueBuffer);
     }
-    InterlockedIncrement(&g_ApigRegistryChecks);
-    ApigPushEvent(DREAMAV_APIG_RULE_REGISTRY, ruleAction, operationBit, ruleIndex,
-                  (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0, 0, 0, status, flags,
-                  callerPath, keyBuffer, valueBuffer);
     return status;
 }
 
@@ -256,9 +308,12 @@ static VOID ApigProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
     WCHAR imagePath[DREAMAV_APIG_MAX_PATTERN];
     WCHAR callerPath[DREAMAV_APIG_MAX_PATTERN];
     WCHAR commandLine[DREAMAV_APIG_MAX_PATTERN];
-    ULONG ruleIndex = 0;
-    ULONG ruleAction = 0;
-    ULONG flags = 0;
+    BOOLEAN blockActive = FALSE;
+    ULONG owner;
+    ULONG matchCount = 0;
+    ULONG matchOwners[DREAMAV_APIG_MAX_OWNERS];
+    ULONG ruleIndices[DREAMAV_APIG_MAX_OWNERS];
+    ULONG ruleActions[DREAMAV_APIG_MAX_OWNERS];
     NTSTATUS resultStatus = STATUS_SUCCESS;
 
     UNREFERENCED_PARAMETER(Process);
@@ -291,24 +346,44 @@ static VOID ApigProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
     if (CreateInfo->CommandLine != NULL) {
         ApigCopyUnicode(commandLine, DREAMAV_APIG_MAX_PATTERN, CreateInfo->CommandLine);
     }
-    if (!ApigFindProcessCreateRule(callerPath, imagePath, commandLine,
-                                   &ruleIndex, &ruleAction)) {
+    for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
+        ULONG ruleIndex = 0;
+        ULONG ruleAction = 0;
+        if (!ApigFindProcessCreateRule(owner, callerPath, imagePath, commandLine,
+                                       &ruleIndex, &ruleAction)) {
+            continue;
+        }
+        matchOwners[matchCount] = owner;
+        ruleIndices[matchCount] = ruleIndex;
+        ruleActions[matchCount] = ruleAction;
+        if (ruleAction == DREAMAV_APIG_ACTION_BLOCK &&
+            ApigRead32(&g_ApigOwnerModes[owner]) == DREAMAV_APIG_MODE_BLOCK) {
+            blockActive = TRUE;
+        }
+        matchCount++;
+    }
+    if (matchCount == 0) {
         return;
     }
-    if (ruleAction == DREAMAV_APIG_ACTION_BLOCK) {
-        if (ApigRead32(&g_ApigMode) == DREAMAV_APIG_MODE_BLOCK) {
-            CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
-            resultStatus = STATUS_ACCESS_DENIED;
-            InterlockedIncrement(&g_ApigProcessCreateBlocked);
-        } else {
+    if (blockActive) {
+        CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
+        resultStatus = STATUS_ACCESS_DENIED;
+        InterlockedIncrement(&g_ApigProcessCreateBlocked);
+    }
+    for (owner = 0; owner < matchCount; owner++) {
+        ULONG matchedOwner = matchOwners[owner];
+        ULONG flags = 0;
+        if (ruleActions[owner] == DREAMAV_APIG_ACTION_BLOCK &&
+            ApigRead32(&g_ApigOwnerModes[matchedOwner]) != DREAMAV_APIG_MODE_BLOCK) {
             flags |= DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK;
         }
+        InterlockedIncrement(&g_ApigProcessCreateChecks);
+        ApigPushEvent(matchedOwner, DREAMAV_APIG_RULE_PROCESS_CREATE,
+                      ruleActions[owner], 0, ruleIndices[owner],
+                      (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId,
+                      (ULONG)(ULONG_PTR)ProcessId, 0, 0, resultStatus, flags,
+                      callerPath, imagePath, commandLine);
     }
-    InterlockedIncrement(&g_ApigProcessCreateChecks);
-    ApigPushEvent(DREAMAV_APIG_RULE_PROCESS_CREATE, ruleAction, 0, ruleIndex,
-                  (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId,
-                  (ULONG)(ULONG_PTR)ProcessId, 0, 0, resultStatus, flags,
-                  callerPath, imagePath, commandLine);
 }
 
 VOID ApigRegisterInterceptors(_In_ PDRIVER_OBJECT DriverObject)

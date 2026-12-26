@@ -1,6 +1,8 @@
 # DreamAV API 级主动防御（2026-12-26 更新）
 
-本文说明 API 调用级主动防御的输入归一化、行为链检测、Rust 原生核心、原生用户态 API Hook DLL、主程序管理器、合作加载器网关与接入边界。实现位于 `dreamav/api_guard.py`、`dreamav/rust_core.py`、`rust/dreamav-core/src/apiguard.rs`、`native/api_hook/`、`dreamav/guard/api_defense.py`、`dreamav/partner/api_guard.py`，回归测试位于 `tests/test_api_guard.py` 与 `tests/test_native_api_hook.py`。
+本文说明 API 调用级主动防御的输入归一化、行为链检测、Rust 原生核心、原生用户态 API Hook DLL、主程序管理器、合作加载器网关与接入边界。实现位于 `dreamav/api_guard.py`、`dreamav/rust_core.py`、`rust/dreamav-core/src/apiguard.rs`、`native/api_hook/`、`dreamav/guard/api_defense.py`、`dreamav/guard/kernel_api_guard.py`、`dreamav/partner/api_guard.py`，回归测试位于 `tests/test_api_guard.py`、`tests/test_guard_kernel_api.py` 与 `tests/test_native_api_hook.py`。
+
+> **2026-12-26 现行更新（DreamAVApiGuard 1.2.0 多租户 + 主程序直连）**：主程序现在直接打开 `\\.\DreamAVApiGuard` 系统租户（owner 0），自动上传 13 条内置系统规则并将内核拦截事件映射为 `NtOpenProcess/NtSetValueKey/NtCreateUserProcess` 送入本文的行为链，同时写 `kernel_api_guard_event` 审计事件；`ApiDefenseManager` 新增 `kernel_guard_*` 策略与启停接口并已接入 `Guard`（`status.api_defense`）。合作加载器固定使用合作租户（owner 1），旧单租户驱动或共享 32 规则池满返回 `ERR_CONFLICT`（`driver_version_conflict`/`rule_capacity_exhausted`）。详见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文涉及 1.1.0 单租户零内置规则的描述以新文档和实时 `drivers.catalog` 为准。
 
 ## 1. 能力边界（必须如实理解）
 

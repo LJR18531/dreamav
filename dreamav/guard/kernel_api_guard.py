@@ -1,0 +1,687 @@
+"""DreamAV 主程序直连 DreamAVApiGuard 的系统租户（owner 0）客户端。
+
+主程序自己直接打开 ``\\\\.\\DreamAVApiGuard`` 设备，拥有系统租户的规则、模式、
+事件环与锚点；合作加载器只使用合作租户（owner 1），两者在驱动内由 1.2.0
+多租户协议隔离，互不清空规则、事件、模式或锚点。
+
+主程序内置的系统规则只由本模块上传（驱动本身不内置规则）。``mode="monitor"``
+时 block 规则只产生 would_block 事件；``mode="block"`` 时由内核在 API 生效前
+真正拦截。事件会被映射为通用 ``api_call`` 输入，送入主程序 ``ApiBehaviorGuard``
+行为链做跨层关联，同时保留一条内核审计事件。
+"""
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import os
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from ..r0 import api_guard_client as ag
+
+KERNEL_GUARD_TENANT = "system"
+KERNEL_GUARD_OWNER_ID = ag.OWNER_SYSTEM
+POLL_BATCH_ROUNDS = 4
+
+# DreamAV 主程序内置的内核 API 拦截规则（仅上传到系统租户 owner 0）。
+# 设计目标：默认 monitor 只告警；切到 block 时只让高置信度规则真正阻断，
+# 其余规则保持 monitor 以压低误报。规则总数占用共享 32 槽的一部分，剩余槽
+# 留给合作租户；set_rules 池满时驱动返回资源不足且不会驱逐对方规则。
+_BUILTIN_SYSTEM_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "type": "process_access", "action": "block", "caller": "*",
+        "target": "lsass.exe", "operations": ["create", "duplicate"],
+        "access_mask": 0x2 | 0x8 | 0x10 | 0x20 | 0x40,
+    },
+    {
+        "type": "process_access", "action": "monitor", "caller": "*",
+        "target": "winlogon.exe", "operations": ["create", "duplicate"],
+        "access_mask": 0x2 | 0x8 | 0x10 | 0x20 | 0x40,
+    },
+    {
+        "type": "process_access", "action": "monitor", "caller": "*",
+        "target": "services.exe", "operations": ["create", "duplicate"],
+        "access_mask": 0x2 | 0x8 | 0x10 | 0x20 | 0x40,
+    },
+    {
+        "type": "registry", "action": "block", "caller": "*",
+        "target": r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
+        "value": "Debugger", "operations": ["set_value"],
+    },
+    {
+        "type": "registry", "action": "block", "caller": "*",
+        "target": r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
+        "value": "Debugger", "operations": ["set_value"],
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        "target": r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa\*",
+        "value": "", "operations": "all",
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        "target": r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\*",
+        "value": "", "operations": "all",
+    },
+    {
+        "type": "registry", "action": "monitor", "caller": "*",
+        "target": r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\*",
+        "value": "", "operations": ["set_value", "delete_value"],
+    },
+    {
+        "type": "process_create", "action": "block", "caller": "*",
+        "target": "vssadmin.exe", "value": "*delete*shadows*",
+    },
+    {
+        "type": "process_create", "action": "block", "caller": "*",
+        "target": "wbadmin.exe", "value": "*delete*catalog*",
+    },
+    {
+        "type": "process_create", "action": "block", "caller": "*",
+        "target": "bcdedit.exe", "value": "*recoveryenabled*no*",
+    },
+    {
+        "type": "process_create", "action": "monitor", "caller": "*",
+        "target": "powershell.exe", "value": "* -enc*",
+    },
+    {
+        "type": "process_create", "action": "monitor", "caller": "*",
+        "target": "pwsh.exe", "value": "* -enc*",
+    },
+)
+
+
+def builtin_system_rules() -> list[dict[str, Any]]:
+    """Return a defensive copy of DreamAV's own built-in system rules."""
+    return [dict(rule) for rule in copy.deepcopy(_BUILTIN_SYSTEM_RULES)]
+
+
+def builtin_rule_summaries() -> list[dict[str, Any]]:
+    return [
+        {"type": row.get("type"), "action": row.get("action"),
+         "target": row.get("target"), "value": row.get("value", ""),
+         "operations": copy.deepcopy(row.get("operations"))}
+        for row in _BUILTIN_SYSTEM_RULES
+    ]
+
+
+def _normalize_mode(mode: Any) -> str:
+    text = str(mode or "monitor").strip().lower()
+    if text not in ("monitor", "block"):
+        raise ValueError("kernel guard mode must be monitor or block")
+    return text
+
+
+def kernel_event_to_api_call(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Map a decoded DreamAVApiGuard event to the generic ``api_call`` input.
+
+    The returned dict is accepted by both the Python normalizer and (after JSON
+    serialization) the Rust API guard core, enabling kernel events to participate
+    in the same behavior-chain detectors as ETW-TI and user-mode hooks.
+    """
+    if not isinstance(event, dict):
+        return None
+    etype = str(event.get("type") or "")
+    caller = str(event.get("caller") or "")
+    extra = str(event.get("extra") or "")
+    caller_pid = int(event.get("caller_pid") or 0)
+    target_pid = int(event.get("target_pid") or 0)
+    owner = str(event.get("owner") or "system")
+    common_object = {
+        "kernel_guard_owner": owner,
+        "kernel_guard_owner_id": int(event.get("owner_id") or 0),
+        "kernel_guard_rule_index": int(event.get("rule_index") or 0),
+        "kernel_guard_rule_action": str(event.get("action") or ""),
+        "kernel_guard_operation": str(event.get("operation") or ""),
+        "kernel_guard_operation_names": list(event.get("operation_names") or []),
+        "kernel_guard_blocked": bool(event.get("blocked")),
+        "kernel_guard_would_block": "would_block" in (event.get("flag_names") or []),
+        "kernel_guard_result_status": int(event.get("result_status") or 0),
+    }
+    if etype == "process_access":
+        original = int(event.get("original_access") or 0)
+        applied = int(event.get("applied_access") or 0)
+        return {
+            "source": "dreamav-api-guard-kernel",
+            "api": "NtOpenProcess",
+            "pid": caller_pid,
+            "image": caller,
+            "target_pid": target_pid,
+            "target_image": str(event.get("target") or ""),
+            "desired_access": original,
+            "remote": bool(target_pid and caller_pid and target_pid != caller_pid),
+            "synchronous": False,
+            "blocked": bool(event.get("blocked")),
+            "object": {
+                **common_object,
+                "thread_target": "thread_target" in (event.get("flag_names") or []),
+                "duplicate": "duplicate" in (event.get("flag_names") or []),
+                "applied_access": applied,
+            },
+        }
+    if etype == "registry":
+        return {
+            "source": "dreamav-api-guard-kernel",
+            "api": "NtSetValueKey",
+            "pid": caller_pid,
+            "image": caller,
+            "registry_path": str(event.get("target") or ""),
+            "value_name": extra,
+            "synchronous": False,
+            "blocked": bool(event.get("blocked")),
+            "object": {
+                **common_object,
+                "registry_path": str(event.get("target") or ""),
+                "value_name": extra,
+                "operation_names": list(event.get("operation_names") or []),
+            },
+        }
+    if etype == "process_create":
+        return {
+            "source": "dreamav-api-guard-kernel",
+            "api": "NtCreateUserProcess",
+            "pid": caller_pid,
+            "image": caller,
+            "parent_pid": caller_pid,
+            "target_pid": target_pid,
+            "target_image": str(event.get("target") or ""),
+            "command_line": extra,
+            "remote": False,
+            "synchronous": False,
+            "blocked": bool(event.get("blocked")),
+            "object": {**common_object, "command_line": extra},
+        }
+    return None
+
+
+def kernel_event_audit(event: dict[str, Any]) -> dict[str, Any]:
+    """Build a ``dreamav.event.v1``-shaped audit event for one kernel guard event."""
+    flags = event.get("flag_names") or []
+    blocked = bool(event.get("blocked"))
+    would_block = "would_block" in flags
+    if blocked:
+        action = "kernel_api_guard_blocked"
+        severity = "high"
+        verdict = "malicious"
+    elif would_block:
+        action = "kernel_api_guard_would_block"
+        severity = "medium"
+        verdict = "suspicious"
+    else:
+        action = "kernel_api_guard_observed"
+        severity = "info"
+        verdict = "observed"
+    ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    owner = str(event.get("owner") or "system")
+    owner_id = int(event.get("owner_id") or 0)
+    etype = str(event.get("type") or "")
+    operation = str(event.get("operation") or "")
+    target = str(event.get("target") or "")
+    extra = str(event.get("extra") or "")
+    target_pid = int(event.get("target_pid") or 0)
+    caller_pid = int(event.get("caller_pid") or 0)
+    target_text = target
+    if etype == "registry" and extra:
+        target_text = f"{target}\\{extra}"
+    labels = [
+        "source:dreamav-api-guard-kernel",
+        f"guard:kernel_api_guard:{owner}",
+        f"api_guard_type:{etype}",
+        f"api_guard_operation:{operation}",
+        f"api_guard_action:{event.get('action') or ''}",
+        *[f"api_guard_flag:{name}" for name in flags if isinstance(name, str)],
+    ]
+    return {
+        "schema": "dreamav.event.v1",
+        "event_id": (
+            f"kernel-api-guard:{owner_id}:{int(event.get('rule_index') or 0)}:"
+            f"{int(event.get('unix_ms') or 0)}:{caller_pid}:{target_pid}"
+        ),
+        "ts": ts,
+        "time": str(event.get("time") or ""),
+        "unix_ms": int(event.get("unix_ms") or 0),
+        "source": "dreamav-api-guard-kernel",
+        "event": "kernel_api_guard_event",
+        "category": "process" if etype in ("process_access", "process_create") else "registry",
+        "action": action,
+        "severity": severity,
+        "verdict": verdict,
+        "subject": {"pid": caller_pid, "image": str(event.get("caller") or "")},
+        "object": {
+            "type": etype,
+            "owner_id": owner_id,
+            "owner": owner,
+            "operation": operation,
+            "operation_names": list(event.get("operation_names") or []),
+            "rule_index": int(event.get("rule_index") or 0),
+            "rule_action": str(event.get("action") or ""),
+            "target": target,
+            "target_display": target_text,
+            "target_pid": target_pid,
+            "extra": extra,
+            "original_access": int(event.get("original_access") or 0),
+            "applied_access": int(event.get("applied_access") or 0),
+            "result_status": int(event.get("result_status") or 0),
+            "blocked": blocked,
+            "would_block": would_block,
+            "flags": int(event.get("flags") or 0),
+            "flag_names": list(flags),
+            "caller_native": str(event.get("caller_native") or ""),
+            "target_native": str(event.get("target_native") or ""),
+        },
+        "labels": labels[:32],
+    }
+
+
+class KernelApiGuardService:
+    """Direct owner of DreamAVApiGuard tenant 0 (system) used by the main app."""
+
+    def __init__(self, *, client_factory: Callable[[], Any] | None = None,
+                 current_pid: int | None = None) -> None:
+        self._client_factory = client_factory or (
+            lambda: ag.ApiGuardClient(owner_id=KERNEL_GUARD_OWNER_ID))
+        self._pid = int(current_pid if current_pid is not None else os.getpid())
+        self._lock = threading.RLock()
+        self._client: Any | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._on_events: Callable[[list[dict[str, Any]]], None] | None = None
+        self._rules: list[dict[str, Any]] = []
+        self._use_builtin = True
+        self._poll_interval = 0.2
+        self._desired_mode = "monitor"
+        self._anchor_enabled = True
+        self._available = False
+        self._compatible = False
+        self._owned = False
+        self._conflict = ""
+        self._last_error = ""
+        self._driver_version = ""
+        self._max_owners = 0
+        self._events_per_owner = 0
+        self._driver_status: dict[str, Any] = {}
+        self._stats: dict[str, Any] = {
+            "polls": 0, "events": 0, "dropped": 0, "errors": 0,
+            "last_poll_ts": 0.0, "last_event_ts": 0.0,
+        }
+
+    # ------------------------------------------------------------- helpers
+    def _rules_for_upload(self) -> list[dict[str, Any]]:
+        if self._use_builtin:
+            return builtin_system_rules()
+        return copy.deepcopy(self._rules)
+
+    def _sync_from_driver_status(self, status: dict[str, Any]) -> None:
+        if not isinstance(status, dict):
+            return
+        self._driver_status = dict(status)
+        mode = str(status.get("mode") or "")
+        if mode in ("monitor", "block"):
+            self._desired_mode = mode
+        self._available = True
+
+    def _close_locked(self) -> None:
+        client = self._client
+        self._client = None
+        self._owned = False
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _record_error_locked(self, message: str, *, conflict: str = "") -> None:
+        self._stats["errors"] = int(self._stats.get("errors") or 0) + 1
+        self._last_error = message
+        if conflict:
+            self._conflict = conflict
+
+    def _rollback_own_tenant_locked(self, client: Any) -> None:
+        """Best-effort rollback of only tenant 0; never touches partner tenant."""
+        try:
+            client.set_mode("monitor")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client.clear_rules()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client.clear_events()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client.set_anchor(0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self, *, mode: str = "monitor", anchor: bool = True,
+              use_builtin_rules: bool | None = None,
+              rules: list[dict[str, Any]] | None = None,
+              poll_interval: float = 0.2,
+              on_events: Callable[[list[dict[str, Any]]], None] | None = None,
+              start_thread: bool = True) -> dict[str, Any]:
+        """Open the driver, claim system tenant and start kernel API defense."""
+        try:
+            desired = _normalize_mode(mode)
+            interval = float(poll_interval)
+        except (TypeError, ValueError) as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            return self.status()
+        if interval < 0.05 or interval > 5.0:
+            with self._lock:
+                self._last_error = "poll_interval must be in 0.05..5.0 seconds"
+            return self.status()
+        self.stop()
+        with self._lock:
+            self._stop = threading.Event()
+            self._available = False
+            self._compatible = False
+            self._owned = False
+            self._conflict = ""
+            self._last_error = ""
+            self._driver_status = {}
+            self._desired_mode = desired
+            self._anchor_enabled = bool(anchor)
+            if rules is not None:
+                self._rules = copy.deepcopy(rules)
+                self._use_builtin = False if use_builtin_rules is None else bool(use_builtin_rules)
+            else:
+                self._use_builtin = True if use_builtin_rules is None else bool(use_builtin_rules)
+            self._poll_interval = interval
+            self._on_events = on_events
+            try:
+                client = self._client_factory()
+            except Exception as exc:  # noqa: BLE001
+                self._record_error_locked(f"client init failed: {type(exc).__name__}: {exc}")
+                return self.status()
+            try:
+                client.open(fallback_read_only=False)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                winerror = getattr(exc, "winerror", None)
+                self._record_error_locked(
+                    f"DreamAVApiGuard open failed: {type(exc).__name__}: {exc}")
+                if winerror == ag.ERROR_ACCESS_DENIED:
+                    self._conflict = "driver_not_available_or_not_admin"
+                return self.status()
+            try:
+                version = client.version()
+                self._driver_version = str(version.get("driver_version") or "")
+                self._max_owners = int(version.get("max_owners") or 0)
+                self._events_per_owner = int(version.get("events_per_owner") or 0)
+                if self._max_owners < ag.MAX_OWNERS or \
+                        self._events_per_owner < ag.EVENTS_PER_OWNER:
+                    self._available = True
+                    self._compatible = False
+                    self._conflict = "driver_version_not_multi_tenant"
+                    self._last_error = (
+                        f"DreamAVApiGuard {self._driver_version or '?'} lacks multi-tenant "
+                        f"isolation; {ag.DRIVER_VERSION_TEXT}+ required")
+                    client.close()
+                    return self.status()
+                self._compatible = True
+                tenant_status = client.status()
+                anchor_pid = int(tenant_status.get("anchor_pid") or 0)
+                if anchor_pid not in (0, self._pid):
+                    self._available = True
+                    self._conflict = f"system_tenant_anchored_by_other_pid:{anchor_pid}"
+                    self._last_error = (
+                        f"system tenant anchor belongs to PID {anchor_pid}; refusing to "
+                        "modify or clear another owner's driver state")
+                    self._driver_status = dict(tenant_status)
+                    client.close()
+                    return self.status()
+                # Claim anchor first (only tenant 0), then upload own rules and mode.
+                if self._anchor_enabled and anchor_pid != self._pid:
+                    tenant_status = client.set_anchor(self._pid)
+                tenant_status = client.set_rules(self._rules_for_upload())
+                tenant_status = client.set_mode(desired)
+                # Drain stale events from a previous crash of this tenant only.
+                client.clear_events()
+                tenant_status = client.status()
+                self._client = client
+                self._owned = True
+                self._available = True
+                self._conflict = ""
+                self._sync_from_driver_status(tenant_status)
+                if start_thread:
+                    self._thread = threading.Thread(
+                        target=self._poll_loop, name="guard-kernel-api-guard", daemon=True)
+                    self._thread.start()
+                return self.status()
+            except Exception as exc:  # noqa: BLE001
+                self._rollback_own_tenant_locked(client)
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                winerror = getattr(exc, "winerror", None)
+                if winerror in (1450, 8, 14):
+                    self._conflict = "shared_rule_capacity_exhausted"
+                    self._available = True
+                    self._record_error_locked(
+                        "DreamAVApiGuard shared 32-rule pool is full; system tenant rules "
+                        "were not installed (other tenant rules left untouched)", conflict="")
+                elif winerror == ag.ERROR_ACCESS_DENIED:
+                    self._conflict = "anchor_or_access_denied"
+                    self._record_error_locked(
+                        f"DreamAVApiGuard access denied while claiming system tenant: {exc}")
+                else:
+                    self._record_error_locked(
+                        f"DreamAVApiGuard start failed: {type(exc).__name__}: {exc}")
+                return self.status()
+
+    def stop(self, timeout: float = 2.0) -> dict[str, Any]:
+        """Stop polling and release ONLY the system tenant's rules/mode/events/anchor."""
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
+            self._thread = None
+            self._on_events = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._lock:
+            client = self._client
+            owned = self._owned
+            self._client = None
+            self._owned = False
+            if client is not None:
+                if owned:
+                    try:
+                        client.set_mode("monitor")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        client.clear_rules()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        client.clear_events()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        client.set_anchor(0)
+                    except Exception as exc:  # noqa: BLE001
+                        self._last_error = f"stop cleanup: {type(exc).__name__}: {exc}"
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._driver_status = {}
+            return self.status()
+
+    def _poll_loop(self) -> None:
+        while not self._stop.wait(self._poll_interval):
+            events = self.poll_once()
+            if events:
+                callback = None
+                with self._lock:
+                    callback = self._on_events
+                if callback is not None:
+                    try:
+                        callback(events)
+                    except Exception as exc:  # noqa: BLE001
+                        with self._lock:
+                            self._record_error_locked(
+                                f"kernel guard callback failed: {type(exc).__name__}: {exc}")
+            with self._lock:
+                if not self._owned:
+                    break
+
+    def poll_once(self) -> list[dict[str, Any]]:
+        """Drain up to four batches from the system tenant ring and refresh status."""
+        with self._lock:
+            if not self._owned or self._client is None:
+                return []
+            client = self._client
+            events: list[dict[str, Any]] = []
+            try:
+                for _ in range(POLL_BATCH_ROUNDS):
+                    batch = client.get_events(ag.EVENT_BATCH)
+                    rows = list(batch.get("events") or [])
+                    events.extend(rows)
+                    if rows:
+                        now = time.time()
+                        self._stats["events"] = int(self._stats.get("events") or 0) + len(rows)
+                        self._stats["last_event_ts"] = now
+                    if len(rows) < ag.EVENT_BATCH:
+                        break
+                status = client.status()
+                self._stats["polls"] = int(self._stats.get("polls") or 0) + 1
+                self._stats["last_poll_ts"] = time.time()
+                self._stats["dropped"] = int(status.get("event_dropped") or 0)
+                self._sync_from_driver_status(status)
+                return events
+            except Exception as exc:  # noqa: BLE001
+                winerror = getattr(exc, "winerror", None)
+                if winerror == ag.ERROR_ACCESS_DENIED:
+                    self._conflict = "anchor_or_access_lost"
+                    self._record_error_locked(
+                        f"DreamAVApiGuard system tenant access lost: {type(exc).__name__}: {exc}")
+                elif winerror in (2, 6, 1168):
+                    self._available = False
+                    self._record_error_locked(
+                        f"DreamAVApiGuard device disappeared: {type(exc).__name__}: {exc}")
+                else:
+                    self._record_error_locked(
+                        f"DreamAVApiGuard poll failed: {type(exc).__name__}: {exc}")
+                self._close_locked()
+                return []
+
+    # -------------------------------------------------------------- controls
+    def apply_mode(self, mode: str) -> dict[str, Any]:
+        desired = _normalize_mode(mode)
+        with self._lock:
+            self._desired_mode = desired
+            if not self._owned or self._client is None:
+                return self.status()
+            try:
+                status = self._client.set_mode(desired)
+                self._sync_from_driver_status(status)
+            except Exception as exc:  # noqa: BLE001
+                self._record_error_locked(
+                    f"DreamAVApiGuard set_mode failed: {type(exc).__name__}: {exc}")
+            return self.status()
+
+    def refresh_rules(self, rules: list[dict[str, Any]] | None = None, *,
+                      use_builtin: bool | None = None) -> dict[str, Any]:
+        """Replace only tenant 0 rules. Keeps prior rules if driver rejects the snapshot."""
+        with self._lock:
+            old_use_builtin = self._use_builtin
+            old_rules = self._rules
+            if rules is not None:
+                self._rules = copy.deepcopy(rules)
+                if use_builtin is None:
+                    self._use_builtin = False
+            if use_builtin is not None:
+                self._use_builtin = bool(use_builtin)
+            if not self._owned or self._client is None:
+                return self.status()
+            try:
+                status = self._client.set_rules(self._rules_for_upload())
+                self._sync_from_driver_status(status)
+                self._conflict = ""
+            except Exception as exc:  # noqa: BLE001
+                self._use_builtin = old_use_builtin
+                self._rules = old_rules
+                winerror = getattr(exc, "winerror", None)
+                if winerror in (1450, 8, 14):
+                    self._conflict = "shared_rule_capacity_exhausted"
+                self._record_error_locked(
+                    f"DreamAVApiGuard set_rules failed: {type(exc).__name__}: {exc}")
+            return self.status()
+
+    def set_use_builtin(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            if bool(enabled) == self._use_builtin:
+                return self.status()
+        return self.refresh_rules(use_builtin=bool(enabled))
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            thread = self._thread
+            running = bool(thread is not None and thread.is_alive())
+            driver = dict(self._driver_status)
+            blocked_total = (
+                int(driver.get("process_access_blocked") or 0)
+                + int(driver.get("registry_blocked") or 0)
+                + int(driver.get("process_create_blocked") or 0)
+            )
+            checks_total = (
+                int(driver.get("process_access_checks") or 0)
+                + int(driver.get("registry_checks") or 0)
+                + int(driver.get("process_create_checks") or 0)
+            )
+            result: dict[str, Any] = {
+                "tenant": KERNEL_GUARD_TENANT,
+                "owner_id": KERNEL_GUARD_OWNER_ID,
+                "available": bool(self._available),
+                "compatible": bool(self._compatible),
+                "owned": bool(self._owned),
+                "running": running,
+                "driver_version": self._driver_version,
+                "max_owners": self._max_owners,
+                "events_per_owner": self._events_per_owner,
+                "conflict": self._conflict,
+                "last_error": self._last_error,
+                "mode": str(driver.get("mode") or self._desired_mode),
+                "requested_mode": self._desired_mode,
+                "anchor_enabled": bool(self._anchor_enabled),
+                "anchor_pid": int(driver.get("anchor_pid") or 0),
+                "rule_count": int(driver.get("rule_count") or 0),
+                "builtin_rule_count": len(builtin_system_rules()) if self._use_builtin
+                                      else len(self._rules),
+                "event_count": int(driver.get("event_count") or 0),
+                "event_capacity": int(driver.get("event_capacity")
+                                      or ag.EVENTS_PER_OWNER),
+                "event_dropped": int(driver.get("event_dropped") or 0),
+                "blocked_total": blocked_total,
+                "checks_total": checks_total,
+                "block_owner_mask": int(driver.get("block_owner_mask") or 0),
+                "callback_mask": int(driver.get("callback_mask") or 0),
+                "callback_names": list(driver.get("callback_names") or []),
+                "poll_interval": self._poll_interval,
+                "rules": builtin_rule_summaries() if self._use_builtin
+                         else copy.deepcopy(self._rules),
+                "stats": dict(self._stats),
+            }
+            return result
+
+
+__all__ = [
+    "KERNEL_GUARD_OWNER_ID",
+    "KERNEL_GUARD_TENANT",
+    "KernelApiGuardService",
+    "builtin_rule_summaries",
+    "builtin_system_rules",
+    "kernel_event_audit",
+    "kernel_event_to_api_call",
+]

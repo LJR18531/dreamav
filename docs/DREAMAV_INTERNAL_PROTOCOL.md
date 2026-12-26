@@ -1,6 +1,8 @@
 # DreamAV 内部协作通信协议 v1.1（2026-12-26 修订）
 
-> **2026-12-26 修订（Partner Loader Profile 现行语义）**：合作加载器**不再内置任何事件规则/策略层**；`rules.builtins` 仅兼容保留并恒返回 `count=0`、`deprecated=true`；`include_builtin` 仍接受布尔值但不注入任何规则；`builtin.` 仍是保留前缀（合作方不得创建/修改）。`drivers.catalog` 升级为 `catalog_version=8`、`driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`，在 DreamAVKernel 0.16.0 `boot_guard_*` 与 DreamAVArp 1.0.0 基础上新增内核态 API 拦截驱动 DreamAVApiGuard 1.1.0（`api_guard` 动作，见第 13 节；事件经 `normalize_api_guard_event` 进入合作方规则引擎并由后台轮询/`events.poll` 自动排空）。详见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md` 与 `docs/ACTIVE_DEFENSE_DRIVER_STACK.md` 第 12 节；下文旧的内置规则/五驱动描述如与本文冲突，以新文档和 `drivers.catalog` 实时返回为准。
+> **2026-12-26 修订（Partner Loader Profile 现行语义）**：合作加载器**不再内置任何事件规则/策略层**；`rules.builtins` 仅兼容保留并恒返回 `count=0`、`deprecated=true`；`include_builtin` 仍接受布尔值但不注入任何规则；`builtin.` 仍是保留前缀（合作方不得创建/修改）。`drivers.catalog` 升级为 `catalog_version=8`、`driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`，在 DreamAVKernel 0.16.0 `boot_guard_*` 与 DreamAVArp 1.0.0 基础上新增内核态 API 拦截驱动 DreamAVApiGuard 1.2.0（`api_guard` 动作，见第 13 节；事件经 `normalize_api_guard_event` 进入合作方规则引擎并由后台轮询/`events.poll` 自动排空）。详见 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md` 与 `docs/ACTIVE_DEFENSE_DRIVER_STACK.md` 第 12 节；下文旧的内置规则/五驱动描述如与本文冲突，以新文档和 `drivers.catalog` 实时返回为准。
+>
+> **DreamAVApiGuard 1.2.0 多租户（当前）**：合作加载器固定使用合作租户 `owner_id=1`（DreamAV 主程序直接使用系统租户 `owner_id=0`）；两租户各自拥有规则子集、模式、锚点与 64 条事件环，共享 32 条规则总池且池满不驱逐。对旧单租户驱动（`max_owners<2`）调用加载器 `api_guard` 动作返回 `ERR_CONFLICT`（`details.reason="driver_version_conflict"`）；`set_rules` 池满返回 `ERR_CONFLICT`（`details.reason="rule_capacity_exhausted"`）；`events` 返回 `owner_id/owner` 且 limit 上限 64。详见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`。
 
 状态：规范定稿（2026-12-19，v1.1 会话层与安全加固）；参考编解码实现：`dreamav/ipc/protocol.py`（本文件与代码保持逐字节一致）。
 适用对象：DreamAV 主程序、DreamAV 自研驱动/Guard 适配层，以及需要与 DreamAV 协作的**其他自制杀毒软件/EDR**（下称“合作方”）。合作方通常会让 AI 根据本规范直接生成接入代码，因此本文给出完整线格式、握手、鉴权、会话状态、方法、事件/规则模式、错误码、测试向量与接入检查表。
@@ -807,7 +809,9 @@ DreamAV 提供 x64 原生 DLL `DreamAVApiHook.dll`（源码 `native/api_hook/`�
 响应 `result.decision.block=true` 时，DLL 在调用原 API 前返回失败（`ERROR_ACCESS_DENIED`）；`action="allow"` 或 `block=false` 时放行原调用。非同步事件（`synchronous=false`，如 ETW-TI 事后遥测）不会返回可阻断结果。
 4. `api_guard.evaluate` 未启用、加载器正在关闭或握手失败时：`fail_mode=open` 放行原 API 并递增 `fail_open_allows`/`ipc_errors`；`fail_mode=closed` 拒绝原 API 并递增 `fail_closed_blocks`。排障时可设 `DREAMAV_API_HOOK_DEBUG=1` 查看 stderr 日志。`DreamAVApiHookGetStatus` 返回 `hooks_installed/hooks_failed/connected/calls_intercepted/ipc_allows/ipc_blocks/ipc_errors/fail_open_allows/fail_closed_blocks`。
 
-## 13. 内核态 API 拦截驱动网关：`drivers.invoke(driver="api_guard")`（2026-12-26 新增，驱动 1.1.0）
+## 13. 内核态 API 拦截驱动网关：`drivers.invoke(driver="api_guard")`（2026-12-26，驱动 1.2.0 多租户；1.1.0 历史说明见本节末尾）
+
+> **1.2.0 多租户要点**：合作加载器固定使用合作租户 owner 1，DreamAV 主程序直接使用系统租户 owner 0；每租户独立规则子集/模式/锚点/64 条事件环，共享 32 条规则总池且池满不驱逐。`version` 新增 `max_owners=2/events_per_owner=64`，网关新增 `tenant_ready` 与 `tenant/owner_id` 标记；旧单租户驱动返回 `ERR_CONFLICT(driver_version_conflict)`，池满返回 `ERR_CONFLICT(rule_capacity_exhausted)`；`events` limit 上限 64 且返回 `owner_id/owner`。完整 ABI/语义/主程序内置 13 条规则与实机结果见 `docs/DREAMAV_APIGUARD_1.2_MULTI_TENANT.md`；下文 1.1.0 的"最多 32 条合作方规则/128 条事件/零内置规则"描述按多租户语义理解（驱动仍不内置规则，系统租户规则由主程序上传；每租户 64 条事件，总池 128）。
 
 - **与第 11/12 节的区别**：第 11 节 `api_guard.status/set_policy/evaluate` 是**用户态** API 行为规则评估网关（供 `DreamAVApiHook.dll` 或 ETW-TI 上报调用）；本节 `drivers.invoke(driver="api_guard", ...)` 调用**内核驱动** `DreamAVApiGuard.sys`（设备 `\\.\DreamAVApiGuard`，ABI 1，版本 1.1.0）。二者名称同属 `api_guard` 命名空间，但动作集、权限和底层完全不同，互不替代。驱动零内置规则，只保存合作方上传的内核拦截规则；规则匹配由驱动在回调内完成。
 - **动作表**（`drivers.catalog.drivers.api_guard` 实时返回）：
