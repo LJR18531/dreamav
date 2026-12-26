@@ -14,7 +14,10 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +27,7 @@ from ..api_guard import (
     DETECTORS,
     ApiBehaviorGuard,
 )
+from . import api_rulepack
 from .kernel_api_guard import (
     KernelApiGuardService,
     kernel_event_audit,
@@ -35,6 +39,15 @@ _KERNEL_POLICY_KEYS = (
     "kernel_guard_enabled", "kernel_guard_mode", "kernel_guard_anchor",
     "kernel_guard_builtin_rules", "kernel_guard_poll_interval",
 )
+_LOCAL_POLICY_KEYS = ("builtin_api_rules",)
+_RULE_COOLDOWN_MAX_ENTRIES = 8192
+_RULE_EVALUABLE_OPERATIONS = frozenset({
+    "hook", "process_create", "registry_set", "service", "token_use",
+    "pipe_open", "pipe_create", "registry_delete", "driver_load",
+    "file_delete", "file_move", "device_open", "device_control",
+    "network_download", "network_connect", "module_load",
+    "defense_evasion", "driver_unload", "dpapi_decrypt", "section",
+})
 
 DEFAULT_API_DEFENSE_POLICY: dict[str, Any] = {
     "enabled": True,
@@ -48,6 +61,8 @@ DEFAULT_API_DEFENSE_POLICY: dict[str, Any] = {
     "privileged_targets": ["lsass.exe", "winlogon.exe", "services.exe", "wininit.exe"],
     "detectors": list(DETECTORS),
     "allow_kernel_callers": False,
+    # 主程序侧内置 API 行为规则包（dreamav.api.*），默认开启；不进入合作加载器。
+    "builtin_api_rules": True,
     # 主程序直连 DreamAVApiGuard 系统租户（owner 0）；不会触碰合作租户 owner 1。
     "kernel_guard_enabled": True,
     "kernel_guard_mode": "auto",  # auto: 行为链 monitor->驱动 monitor, protect->驱动 block
@@ -75,11 +90,15 @@ class ApiDefenseManager:
         self._kernel_anchor = True
         self._kernel_builtin_rules = True
         self._kernel_poll_interval = 0.2
+        self._builtin_rules = True
+        self._rule_last_alert: OrderedDict[tuple[int, int, int, str], float] = OrderedDict()
+        self._rule_counts: dict[str, int] = {}
         self._stats: dict[str, int] = {
             "events": 0, "ignored": 0, "invalid": 0, "findings": 0,
             "events_emitted": 0, "watcher_hits": 0, "callback_errors": 0,
             "kernel_events": 0, "kernel_invalid": 0, "kernel_findings": 0,
             "kernel_audit_events": 0,
+            "rule_matches": 0, "rule_findings": 0, "rule_suppressed_cooldown": 0,
         }
         self.configure(policy or {})
 
@@ -92,6 +111,7 @@ class ApiDefenseManager:
         guard_patch = {
             key: value for key, value in patch.items()
             if key != _ENABLED_KEY and key not in _KERNEL_POLICY_KEYS
+            and key not in _LOCAL_POLICY_KEYS
         }
         unknown = sorted(set(guard_patch) - set(DEFAULT_API_DEFENSE_POLICY) - set(
             (self._guard.policy() or {}).keys()))
@@ -99,6 +119,8 @@ class ApiDefenseManager:
             raise ValueError(f"unknown API defense policy keys: {unknown}")
         if _ENABLED_KEY in patch and not isinstance(patch[_ENABLED_KEY], bool):
             raise ValueError("enabled must be a boolean")
+        if "builtin_api_rules" in patch and not isinstance(patch["builtin_api_rules"], bool):
+            raise ValueError("builtin_api_rules must be a boolean")
         for key in ("kernel_guard_enabled", "kernel_guard_anchor",
                     "kernel_guard_builtin_rules"):
             if key in patch and not isinstance(patch[key], bool):
@@ -124,6 +146,8 @@ class ApiDefenseManager:
         with self._lock:
             if _ENABLED_KEY in patch:
                 self._enabled = bool(patch[_ENABLED_KEY])
+            if "builtin_api_rules" in patch:
+                self._builtin_rules = bool(patch["builtin_api_rules"])
             if "kernel_guard_enabled" in patch:
                 self._kernel_enabled = bool(patch["kernel_guard_enabled"])
             if "kernel_guard_anchor" in patch:
@@ -177,6 +201,8 @@ class ApiDefenseManager:
             watcher = self._watcher
             stats = dict(self._stats)
             enabled = self._enabled
+            builtin_rules = bool(self._builtin_rules)
+            rule_counts = dict(self._rule_counts)
             kernel_policy = {
                 "enabled": bool(self._kernel_enabled),
                 "mode": self._kernel_mode,
@@ -189,6 +215,19 @@ class ApiDefenseManager:
             "enabled": enabled,
             "schema": API_CALL_SCHEMA,
             "event": API_CALL_EVENT,
+            "builtin_api_rules": builtin_rules,
+            "api_rules": {
+                "enabled": builtin_rules,
+                "version": api_rulepack.API_RULEPACK_VERSION,
+                "namespace": api_rulepack.API_RULEPACK_NAMESPACE,
+                "count": len(api_rulepack.BUILTIN_API_RULES),
+                "stats": {
+                    "matches": int(stats.get("rule_matches") or 0),
+                    "findings": int(stats.get("rule_findings") or 0),
+                    "suppressed_cooldown": int(stats.get("rule_suppressed_cooldown") or 0),
+                    "rule_counts": rule_counts,
+                },
+            },
             "guard": self._guard.status(),
             "watcher": watcher.status() if watcher is not None else {"running": False},
             "kernel_guard": self._kernel.status(),
@@ -203,6 +242,8 @@ class ApiDefenseManager:
                             if key.startswith("kernel_")}
             self._stats = {key: 0 for key in self._stats}
             self._stats.update(kernel_stats)
+            self._rule_last_alert.clear()
+            self._rule_counts.clear()
 
     # ------------------------------------------------------- kernel guard (direct)
     def start_kernel_guard(self) -> dict[str, Any]:
@@ -270,6 +311,124 @@ class ApiDefenseManager:
                 "events": result.get("events") or [], "decision": result.get("decision") or {}}
 
     # ----------------------------------------------------------- ingestion
+    @staticmethod
+    def _rule_in_scope(context: dict[str, Any], policy: dict[str, Any]) -> bool:
+        api = context.get("api") if isinstance(context.get("api"), dict) else {}
+        obj = context.get("object") if isinstance(context.get("object"), dict) else {}
+        subject = context.get("subject") if isinstance(context.get("subject"), dict) else {}
+        operation = str(api.get("operation") or "")
+        if operation == "local":
+            return False
+        if not obj.get("remote") and operation not in _RULE_EVALUABLE_OPERATIONS:
+            return False
+        try:
+            pid = int(subject.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        allow_pids: set[int] = set()
+        for item in policy.get("allow_pids") or []:
+            try:
+                allow_pids.add(int(item))
+            except (TypeError, ValueError):
+                continue
+        if pid in allow_pids:
+            return False
+        if subject.get("kernel_caller") and not policy.get("allow_kernel_callers"):
+            return False
+        image = str(subject.get("image") or "").strip().replace("/", "\\").lower()
+        # 调用方镜像未知的 ETW-TI 事件仅由行为链检测器处理，规则层不重复告警。
+        if not image:
+            return False
+        for pattern in policy.get("allow_images") or []:
+            normalized = str(pattern).replace("/", "\\").lower()
+            if fnmatch.fnmatchcase(image, normalized):
+                return False
+        return True
+
+    def _collect_rule_findings(self, context: dict[str, Any], current: float,
+                               policy: dict[str, Any]) -> list[dict[str, Any]]:
+        matches = api_rulepack.evaluate_builtin_api_rules(context)
+        if not matches:
+            return []
+        with self._lock:
+            self._stats["rule_matches"] += len(matches)
+        subject = context.get("subject") if isinstance(context.get("subject"), dict) else {}
+        obj = context.get("object") if isinstance(context.get("object"), dict) else {}
+        try:
+            actor_pid = int(subject.get("pid") or 0)
+            create_time = int(subject.get("create_time") or 0)
+            target_pid = int(obj.get("target_pid") or 0)
+        except (TypeError, ValueError):
+            actor_pid, create_time, target_pid = 0, 0, 0
+        cooldown = float(policy.get("cooldown_s") or 0.0)
+        findings: list[dict[str, Any]] = []
+        for match in matches:
+            rule_id = str(match.get("rule_id") or "")
+            if not rule_id:
+                continue
+            key = (actor_pid, create_time, target_pid, rule_id)
+            with self._lock:
+                last = self._rule_last_alert.get(key)
+                if last is not None and cooldown > 0 and current - last < cooldown:
+                    self._stats["rule_suppressed_cooldown"] += 1
+                    continue
+                self._rule_last_alert[key] = current
+                self._rule_last_alert.move_to_end(key)
+                while len(self._rule_last_alert) > _RULE_COOLDOWN_MAX_ENTRIES:
+                    self._rule_last_alert.popitem(last=False)
+            title = str(match.get("title") or rule_id)
+            description = str(match.get("description") or "")
+            findings.append({
+                "detector": rule_id,
+                "severity": str(match.get("severity") or "high"),
+                "score": float(match.get("score") or 0.0),
+                "title": title,
+                "reason": f"[{rule_id}] {title}：{description}" if description else
+                          f"[{rule_id}] {title}",
+                "rule_id": rule_id,
+                "rule_title": title,
+                "enforcement": str(match.get("enforcement") or "alert"),
+                "category": str(match.get("category") or ""),
+                "mitre": list(match.get("mitre") or []),
+                "source": "builtin_api_rules",
+            })
+        return findings
+
+    @staticmethod
+    def _rule_decision(rule_findings: list[dict[str, Any]], context: dict[str, Any],
+                       policy: dict[str, Any]) -> dict[str, Any]:
+        top = rule_findings[0]
+        acting = top
+        mode = str(policy.get("mode") or "monitor")
+        auto_terminate = bool(policy.get("auto_terminate"))
+        obj = context.get("object") if isinstance(context.get("object"), dict) else {}
+        synchronous = bool(obj.get("synchronous"))
+        action = "alert"
+        if mode == "protect":
+            blockable = [row for row in rule_findings
+                         if str(row.get("enforcement") or "") in ("block", "terminate")]
+            if synchronous and blockable:
+                action = "block"
+                acting = blockable[0]
+            elif not synchronous and auto_terminate:
+                critical_blockable = [row for row in blockable
+                                      if str(row.get("severity") or "") == "critical"]
+                if critical_blockable:
+                    action = "terminate"
+                    acting = critical_blockable[0]
+        return {
+            "action": action,
+            "detector": str(acting.get("detector") or ""),
+            "severity": str(acting.get("severity") or "high"),
+            "reason": str(acting.get("reason") or ""),
+            "block": action == "block",
+            "terminate": action == "terminate",
+            "enforce": mode == "protect",
+            "matched": True,
+            "rule_id": str(acting.get("rule_id") or ""),
+            "rule_enforcement": str(acting.get("enforcement") or "alert"),
+        }
+
     def ingest_event(self, raw: Any, *, now: float | None = None) -> dict[str, Any]:
         """评估一条 ETW-TI / API 钩子事件并生成审计事件（不抛出输入异常）。"""
         with self._lock:
@@ -282,7 +441,8 @@ class ApiDefenseManager:
                     "assessment": None, "event": None, "events": [],
                     "decision": {"action": "allow", "block": False,
                                  "terminate": False, "matched": False}}
-        assessment = self._guard.ingest(raw, now=now)
+        current = time.monotonic() if now is None else float(now)
+        assessment = self._guard.ingest(raw, now=current)
         if not assessment.get("ok"):
             with self._lock:
                 self._stats["invalid"] += 1
@@ -291,14 +451,48 @@ class ApiDefenseManager:
                     "assessment": assessment, "event": None, "events": [],
                     "decision": assessment.get("decision")}
         findings = list(assessment.get("findings") or [])
+        context = assessment.get("event")
+        with self._lock:
+            builtin_rules = self._builtin_rules
+        policy: dict[str, Any] | None = None
+        if (builtin_rules and not findings and not assessment.get("deduplicated")
+                and isinstance(context, dict)):
+            policy = self._guard.policy()
+            if self._rule_in_scope(context, policy):
+                rule_findings = self._collect_rule_findings(context, current, policy)
+                if rule_findings:
+                    findings = findings + rule_findings
+                    decision = self._rule_decision(rule_findings, context, policy)
+                    assessment = {**assessment, "findings": findings, "decision": decision}
         events: list[dict[str, Any]] = []
         for finding in findings:
             event = self._guard.event_for(assessment, finding)
-            if event is not None:
-                events.append(event)
+            if event is None:
+                continue
+            if finding.get("source") == "builtin_api_rules":
+                obj = event.setdefault("object", {})
+                obj["rule_id"] = str(finding.get("rule_id") or "")
+                obj["rule_title"] = str(finding.get("rule_title") or "")
+                obj["rule_category"] = str(finding.get("category") or "")
+                obj["rule_enforcement"] = str(finding.get("enforcement") or "alert")
+                obj["rule_score"] = float(finding.get("score") or 0.0)
+                obj["rule_mitre"] = list(finding.get("mitre") or [])
+                labels = list(event.get("labels") or [])
+                labels.append(("rule:" + str(finding.get("rule_id") or ""))[:64])
+                labels.append("dreamav-api-rulepack")
+                event["labels"] = labels[:32]
+            events.append(event)
+        rule_emitted = [row for row in findings
+                        if row.get("source") == "builtin_api_rules"]
         with self._lock:
             self._stats["findings"] += len(findings)
             self._stats["events_emitted"] += len(events)
+            if rule_emitted:
+                self._stats["rule_findings"] += len(rule_emitted)
+                for row in rule_emitted:
+                    rule_id = str(row.get("rule_id") or "")
+                    if rule_id:
+                        self._rule_counts[rule_id] = self._rule_counts.get(rule_id, 0) + 1
         if findings:
             for event in events:
                 self._emit(event)
