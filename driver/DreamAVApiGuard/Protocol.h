@@ -41,10 +41,11 @@
 #define DREAMAV_APIG_DEVICE_NAME L"\\Device\\DreamAVApiGuard"
 #define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
 #define DREAMAV_APIG_ABI_VERSION 1u
-/* 0x00MMmmpp：1.7.2（wire layout/ABI 与 1.7.0/1.7.1 完全一致；process_create
- * 规则改用完整 CommandLine UNICODE_STRING 长度匹配，消除 260 字符截断绕过；
- * 事件输出仍保持 260 字符有界字段） */
-#define DREAMAV_APIG_DRIVER_VERSION 0x00010702u
+/* 0x00MMmmpp：1.7.3（wire layout/ABI 与 1.7.0/1.7.1/1.7.2 完全一致；
+ * 1.7.2 起 process_create 规则按完整 CommandLine UNICODE_STRING 长度匹配，
+ * 消除 260 字符截断绕过；1.7.3 起通配匹配中规则的反斜杠 '\' 同时匹配正斜杠 '/'，
+ * 正斜杠开关/URL 模式保持只匹配 '/'；事件输出仍保持 260 字符有界字段） */
+#define DREAMAV_APIG_DRIVER_VERSION 0x00010703u
 #define DREAMAV_APIG_MAX_RULES 256u
 #define DREAMAV_APIG_MAX_EVENTS 128u
 #define DREAMAV_APIG_MAX_OWNERS 2u

@@ -72,8 +72,8 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ag._Event.extra.offset == 1088
     assert ag.MAX_OWNERS == 2 and ag.EVENTS_PER_OWNER == 64
     assert ag.OWNER_SYSTEM == 0 and ag.OWNER_PARTNER == 1
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010702
-    assert ag.DRIVER_VERSION_TEXT == "1.7.2"
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010703
+    assert ag.DRIVER_VERSION_TEXT == "1.7.3"
     assert ag.REG_OP_ALL == 0x7FF
     assert ag.REG_OP_NAMES[ag.REG_OP_LOAD_KEY] == "load_key"
     assert ag.REG_OP_NAMES[ag.REG_OP_UNLOAD_KEY] == "unload_key"
@@ -766,10 +766,14 @@ def test_driver_sources_use_documented_callbacks_only():
         assert (root / name).is_file(), name
     source = (root / "Driver.c").read_text(encoding="utf-8") + "\n" + \
         (root / "Intercept.c").read_text(encoding="utf-8")
-    # 1.7.2: full-length command-line matching (no 260-char truncation bypass).
-    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010702u" in (
+    # 1.7.3: one-way wildcard separator matching: a rule '\' also matches
+    # text '/', while a rule '/' keeps matching only a real forward slash.
+    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010703u" in (
         root / "Protocol.h").read_text(encoding="utf-8")
     driver_src = (root / "Driver.c").read_text(encoding="utf-8")
+    assert "Left == L'\\\\' && Right == L'/'" in driver_src
+    assert "Left == L'/' && Right == L'\\\\'" not in driver_src
+    # 1.7.2: full-length command-line matching (no 260-char truncation bypass).
     assert "CommandLine->Length / sizeof(WCHAR)" in driver_src
     assert "ApigMatchTextPatternLength(rule->Value, commandLine" in driver_src
     assert "ApigFindProcessCreateRule(owner, callerPath, imagePath,\n" in source

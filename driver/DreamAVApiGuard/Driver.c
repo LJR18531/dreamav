@@ -140,6 +140,18 @@ static WCHAR ApigUpcase(_In_ WCHAR Ch)
 
 static BOOLEAN ApigCharEqual(_In_ WCHAR Left, _In_ WCHAR Right)
 {
+    if (Left == Right) {
+        return TRUE;
+    }
+    /* 1.7.3: a backslash in a rule pattern (path rules such as *\users\public\*)
+     * also matches a forward slash in the text, because Win32 command lines and
+     * image paths accept both separators.  The equivalence is deliberately
+     * one-way: a literal '/' in a rule (switch patterns such as *\/clear*, URL
+     * patterns such as *://*) keeps matching only a real forward slash and is
+     * never confused with a path backslash like C:\clear-backup.csv. */
+    if (Left == L'\\' && Right == L'/') {
+        return TRUE;
+    }
     return ApigUpcase(Left) == ApigUpcase(Right);
 }
 

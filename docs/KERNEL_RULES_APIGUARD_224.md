@@ -1,21 +1,21 @@
-# DreamAVApiGuard 内核层系统规则包（224 条，2026-12-27 十五次优化）
+# DreamAVApiGuard 内核层系统规则包（224 条，2026-12-27 十六次优化）
 
-规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1 / wire layout 均未变化）。合作租户仍保留 32 槽，规则总数仍为 224，不改变共享 256 槽布局。驱动随十五次优化升至 **1.7.2**：`ApigFindProcessCreateRule` 改为接收 `PCUNICODE_STRING CommandLine`，按 `Buffer` 与 `Length / sizeof(WCHAR)` 对完整命令行做通配匹配，修复超过 260 字符时恶意参数被截断绕过的问题；事件输出仍只拷贝前 260 字符，且仅在命中规则后拷贝，未命中热路径不再做命令行拷贝。1.7.1 的 `ApigFindProcessRule` `DesiredAccess` 交集过滤保持不变。
+规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1 / wire layout 均未变化）。合作租户仍保留 32 槽，规则总数仍为 224，不改变共享 256 槽布局。驱动随十六次优化升至 **1.7.3**：`ApigCharEqual` 增加**单向**路径分隔符匹配——规则中的反斜杠 `\` 同时匹配文本中的正斜杠 `/`，修复 `C:/Users/Public/...`、`//server/share/...` 等正斜杠写法绕过反斜杠路径规则的问题；规则中的正斜杠 `/` 仍只匹配文本中的 `/`，因此 `*/clear*` 等开关规则不会误伤 `C:\clear-backup.csv`。1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤保持不变。
 
-> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是本次规则优化前的计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**162 block / 62 monitor**）为准，驱动版本与 1.7.2 修复见第 19 节。
+> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是本次规则优化前的计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**164 block / 60 monitor**）为准，驱动版本与 1.7.3 修复见第 20 节。
 
 ## 1. 计数
 
-总计 **224** 条：**162 block + 62 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62）。
+总计 **224** 条：**164 block + 60 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60）。
 
 | 类型 | block | monitor | 小计 |
 | --- | ---: | ---: | ---: |
 | `process_access` | 54 | 1 | 55 |
 | `registry` | 20 | 27 | 47 |
-| `process_create` | 88 | 17 | 105 |
-| `kernel_image` | 0 | 7 | 7 |
+| `process_create` | 90 | 17 | 107 |
+| `kernel_image` | 0 | 5 | 5 |
 | `thread_create` | 0 | 10 | 10 |
-| **合计** | **162** | **62** | **224** |
+| **合计** | **164** | **60** | **224** |
 
 ## 2. 关键修复
 
@@ -463,3 +463,32 @@
 - 规则包 `py_compile` 通过；`BUILTIN_SYSTEM_RULES` 计数断言 224（162 block / 62 monitor，类型分布与上表一致）。
 - `tests/test_guard_kernel_api.py` 新增 1.7.2 驱动源码静态断言（完整 `CommandLine->Length / sizeof(WCHAR)` 长度匹配、`ApigMatchTextPatternLength(rule->Value, commandLine`、调用点传 `CreateInfo->CommandLine`）与第十五轮正反通配断言（mshta scheme/UNC、regsvr32 scheme/Public、certutil scheme、Stop-Service 显示名、MpPreference 排除项家族、net `/add` 融合、UserInit 退役）。
 - 8 文件相关回归：**148 passed**；本轮已重新构建并签名 1.7.2 驱动，但未在本机加载验证，未与第三方产品做实测对比；检出率与误报率改善来自规则/匹配缺陷修复，未做端到端样本量化。
+
+## 20. 十六次优化：修复正斜杠路径绕过 + UNC 远程执行与内核镜像监控融合（164 block / 60 monitor，仍为 224 条）
+
+### 20.1 驱动 1.7.3 修复：正斜杠路径绕过（规则 `\` 单向匹配文本 `/`）
+
+- **问题**：`ApigWildcardMatch` 的字符比较只做大小写折叠。内置大量路径规则的 `value` 使用反斜杠（如 `*\users\public\*`、`*\downloads\*`、`*\windows\temp\*`、`*\\*`），而 Win32 命令行与 image 路径允许用正斜杠书写（`mshta C:/Users/Public/evil.hta`、`regsvr32 //server/share/x.dll`）。此前这类写法不会命中反斜杠规则，构成规则绕过。
+- **修复**：`Driver.c` 的 `ApigCharEqual`（`ApigWildcardMatch` 统一字符比较函数）新增单向等价：`Left == L'\\' && Right == L'/'` 返回 TRUE。规则中的 `\` 可匹配文本中的 `/`，因此进程路径、命令行、注册表路径等全部路径型规则同时覆盖正反斜杠写法；规则中的 `/` **不**匹配文本中的 `\`，开关与 URL 规则保持原语义。
+- **误报治理**：由于等价是单向的，`auditpol.exe */clear*` 保持原样即可同时覆盖 `auditpol.exe /clear /y`、独立开关起始的 `/clear /y`，且不会命中 `auditpol /restore /file:C:\clear-backup.csv`（路径中 `clear` 前是 `\`，不是规则要求的 `/`）；`*://*`、`*?i:*://*`、`*urlcache*://*`、`net*.exe * /add*` 等带 `/` 的规则同样不会因路径反斜杠产生新误报。
+- **版本/签名**：`DREAMAV_APIG_DRIVER_VERSION=0x00010703`（1.7.3），客户端 `DRIVER_VERSION=0x00010703`，INF `DriverVer=12/27/2026,1.7.3.0` / `DreamAVPackageId=DreamAVApiGuard-1.7.3`；`driver/build-api-guard.ps1 -Configuration Release -RequireSign` 构建成功并通过 InfVerif/Inf2Cat、`dreamav.pfx` 签名验证，产物 `DreamAVApiGuard.sys` 41,416 字节、SHA-256 `9A74BE406E4FB0F4D4DFE19C2A6BB3F99493F9CB620141C85F411F3E6CBEEA3F`，`dreamavapiguard.cat` 2,946 字节；**未在本机安装加载**，需管理员权限重新安装驱动包后生效。
+
+### 20.2 新增高置信 block（+2 process_create）
+
+- `regsvr32.exe *\\*`：远程 UNC/WebDAV COM DLL 注册（`regsvr32 \\server\share\x.dll`）；普通本地路径仅单反斜杠不受影响，1.7.3 下 `//server/share/x.dll` 同样命中。
+- `rundll32.exe *\\*`：远程 UNC/WebDAV DLL 执行（`rundll32 \\server\share\x.dll,Entry`）。
+- **零槽位覆盖提升**：`regsvr32 /i:` 规则由 `*/i:*://*` 改为 `*?i:*://*`，同时覆盖 `/i:` 与 `-i:` 前缀；`certutil` URL cache 规则由 `*-urlcache*://*` 改为 `*urlcache*://*`，同时覆盖 `-urlcache` 与 `/urlcache`；`net*.exe` 停用 Defender 规则由 `*stop*windefend*` 改为 `*stop*w*defend*`，同时覆盖服务名与显示名（`net stop "Windows Defender Antivirus Service"`）；`HKLM\...\CurrentVersion\Winlogon` 注册表 monitor 增加尾部 `*`，从仅监控 Winlogon 键本身扩展为同时覆盖 `Notify` 等子键（原精确目标漏掉子键写入）。
+
+### 20.3 槽位回收：kernel_image 同路径类别融合（7 → 5，释放 2 槽）
+
+- `*\Users\Public\*` 原有 `kernel` 与 `user` 两条同目标规则，融合为 `value=""` 单条（空值匹配任意 image kind，覆盖 kernel+user），行为不减并释放 1 槽。
+- `*\Downloads\*` 同样将 `kernel`/`user` 成对规则融合为 `value=""` 单条，释放 1 槽。
+- `*\Temp\*`（kernel）、`*\AppData\*`（kernel）、`*\Windows\Temp\*`（user）保持原粒度，避免 AppData/Temp 用户态 DLL 加载带来无谓事件噪声。
+- 计数：`process_access` 54 block + 1 monitor（55）；`registry` 20 + 27（47）；`process_create` 90 + 17（107）；`kernel_image` 0 + 5（5）；`thread_create` 0 + 10（10）；合计 **164 block / 60 monitor = 224**。
+
+### 20.4 验证
+
+- 规则包计数校验：224 条，164 block / 60 monitor，类型分布与上表一致；`py_compile` 通过。
+- `tests/test_guard_kernel_api.py` 新增第十六轮正反断言（正斜杠路径单向匹配、规则 `/` 不匹配路径 `\`、UNC block、auditpol `/clear` 不误伤路径中的 `clear`、`-i:`/`/urlcache`/net 显示名、Winlogon 子键、kernel_image 融合计数 5），并将 `_wc` 测试代理改为与驱动一致的动态规划通配实现。
+- `tests/test_kernel_api_guard.py` 更新 1.7.3 版本断言并新增 `ApigCharEqual` 分隔符等价源码静态断言。
+- 8 文件相关回归：**148 passed**；本轮已重新构建并签名 1.7.3 驱动，但未在本机加载验证，未与第三方产品做实测对比；检出率与误报率改善来自规则与匹配缺陷修复，未做端到端样本量化。

@@ -1,6 +1,6 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.7.2,
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.7.3,
 multi-tenant). The driver uses documented Windows kernel callbacks only
 (ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx,
 PsSetLoadImageNotifyRoutine, PsSetCreateThreadNotifyRoutine); no SSDT or
@@ -40,8 +40,8 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010702
-DRIVER_VERSION_TEXT = "1.7.2"
+DRIVER_VERSION = 0x00010703
+DRIVER_VERSION_TEXT = "1.7.3"
 MAX_RULES = 256
 MAX_EVENTS = 128
 MAX_OWNERS = 2

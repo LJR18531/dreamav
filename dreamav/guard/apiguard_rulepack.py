@@ -7,11 +7,14 @@
 * ``block``：窄范围、高置信的单点行为，在 block 模式下由内核在 API 生效前拒绝；
 * ``monitor``：覆盖面更广的观测点，只记录事件并送入行为链，不阻断正常软件。
 
-规则顺序固定为 block 在前、monitor 在后。驱动 1.7.1 起在 process_access 匹配中
+rule 顺序固定为 block 在前、monitor 在后。驱动 1.7.1 起在 process_access 匹配中
 跳过与 DesiredAccess 无交集的规则并继续检查同租户后续规则；1.7.2 起
 process_create 按完整 UNICODE_STRING 长度匹配命令行，不再受 260 字符截断限制；
-保持窄 block 在宽 monitor 前仍能减少热路径扫描、并兼容旧版匹配语义。系统规则与
-共享 256 规则池的关系由 ``kernel_api_guard`` 与测试校验（系统占 224，合作租户保留 32 槽）。
+1.7.3 起通配匹配中规则的反斜杠 `\\` 同时匹配正斜杠 `/`（单向），防止
+`C:/Users/Public/...` 这类正斜杠写法绕过反斜杠路径规则，同时保持 `*/clear*` 等
+正斜杠开关模式不误匹配路径反斜杠；保持窄 block 在宽 monitor 前仍能减少热路径
+扫描、并兼容旧版匹配语义。系统规则与共享 256 规则池的关系由
+``kernel_api_guard`` 与测试校验（系统占 224，合作租户保留 32 槽）。
 """
 from __future__ import annotations
 
@@ -247,7 +250,9 @@ _REGISTRY_MONITOR: tuple[dict[str, Any], ...] = (
     # Session Manager subtree covers BootExecute, KnownDLLs, AppCertDlls,
     # PendingFileRenameOperations and Session Manager\Environment logon scripts.
     _reg("monitor", 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager*'),
-    _reg("monitor", 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'),
+    # Trailing * covers the Winlogon key itself (Shell/Userinit values) plus
+    # subkeys such as Notify; the previous exact target missed subkey writes.
+    _reg("monitor", 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon*'),
     _reg("monitor", 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Authentication\\Credential Providers*'),
     # Whole IFEO write monitor behind the narrower Debugger / SilentProcessExit
     # block rules; replaces two value-specific monitors.
@@ -320,15 +325,21 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "mshta.exe", r"*\\*"),
     _pc("block", "mshta.exe", "*script:*"),
     _pc("block", "regsvr32.exe", "*scrobj.dll*"),
-    # Any URL scheme after /i: (http/https/ftp); scrobj.dll/http combinations
-    # remain covered by the scrobj and /i: patterns.
-    _pc("block", "regsvr32.exe", "*/i:*://*"),
+    # Any URL scheme after /i: or -i: (http/https/ftp); the '?' matches the
+    # switch prefix so both regsvr32 /i:... and -i:... forms are covered while
+    # scrobj.dll stays covered by its own rule.
+    _pc("block", "regsvr32.exe", "*?i:*://*"),
+    # Remote UNC/WebDAV DLL registration (regsvr32 \\server\share\x.dll).
+    _pc("block", "regsvr32.exe", r"*\\*"),
     _pc("block", "regsvr32.exe", r"*\downloads\*"),
     # Public is a shared user-writable staging directory; registering a COM
     # DLL from there is a high-confidence persistence/execution pattern.
     _pc("block", "regsvr32.exe", r"*\users\public\*"),
     _pc("block", "rundll32.exe", "*javascript:*"),
-    _pc("block", "certutil.exe", "*-urlcache*://*"),
+    # Remote UNC/WebDAV DLL execution (rundll32 \\server\share\x.dll,Entry).
+    _pc("block", "rundll32.exe", r"*\\*"),
+    # certutil accepts both -urlcache and /urlcache; match either prefix.
+    _pc("block", "certutil.exe", "*urlcache*://*"),
     _pc("block", "schtasks.exe", r"*\users\public\*"),
     _pc("block", "schtasks.exe", r"*\downloads\*"),
     _pc("block", "schtasks.exe", r"*\windows\temp\*"),
@@ -345,7 +356,8 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "sc.exe", r"*binpath*\windows\temp\*"),
     _pc("block", "sc.exe", r"*binpath*\downloads\*"),
     _pc("block", "sc.exe", r"*binpath*\appdata\*"),
-    _pc("block", "net*.exe", "*stop*windefend*"),
+    # "w*defend*" also covers net stop "Windows Defender Antivirus Service".
+    _pc("block", "net*.exe", "*stop*w*defend*"),
     # MsMpEng / SecurityHealthService terminate is already blocked below at
     # process_access 0x7B (any caller); only Sense needs the taskkill rule,
     # because the Sense target-side mask intentionally excludes TERMINATE.
@@ -353,7 +365,8 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "reg.exe", r"*delete*microsoft\windows defender*"),
     # Audit-policy wipe is an anti-forensics step with no normal runtime use;
     # require the /clear switch so unrelated arguments containing "clear" do
-    # not match.
+    # not match.  Driver 1.7.3 separator matching is one-way: the '/' here
+    # only matches a real forward slash switch, never C:\clear-backup.csv.
     _pc("block", "auditpol.exe", "*/clear*"),
     # Only block explicit $true/$ True disables; -DisableX:$false (re-enabling)
     # must not be blocked.  The broad -disable form is monitor-only below.
@@ -485,14 +498,13 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
 # ---------------------------------------------------------------------------
 _KERNEL_IMAGE_MONITOR: tuple[dict[str, Any], ...] = (
     _ki("monitor", r"*\Temp\*", "kernel"),
-    _ki("monitor", r"*\Users\Public\*", "kernel"),
+    # Fused kind coverage (round 16): value "" matches both kernel drivers and
+    # user-mode DLLs, merging the former Public/Downloads kernel+user pairs so
+    # two slots are freed for regsvr32/rundll32 UNC blocks.  AppData stays
+    # kernel-only and Windows\Temp user-only to keep event volume low.
+    _ki("monitor", r"*\Users\Public\*", ""),
     _ki("monitor", r"*\AppData\*", "kernel"),
-    _ki("monitor", r"*\Downloads\*", "kernel"),
-    # User-mode DLL LoadLibrary injection from high-risk staging directories.
-    # Reflective/manual mapping does not raise an image-load callback; those
-    # are covered at the handle/thread hooks instead.
-    _ki("monitor", r"*\Users\Public\*", "user"),
-    _ki("monitor", r"*\Downloads\*", "user"),
+    _ki("monitor", r"*\Downloads\*", ""),
     _ki("monitor", r"*\Windows\Temp\*", "user"),
 )
 
