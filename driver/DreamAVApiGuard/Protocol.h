@@ -28,8 +28,8 @@
  *     另一租户规则；
  *   - 1.8.0 将共享规则池从 256 扩展到 512：单租户上限 480 条，至少为另一租户
  *     保留 32 条规则槽位（MAX_RULES - MAX_OWNER_RULES = 32）；DreamAV 系统
- *     租户当前内置 268 条，合作租户在系统规则常驻时仍可使用剩余槽位且最多
- *     480 条；驱动按租户/类型索引规则，避免逐条扫描无关规则；
+ *     租户当前内置 319 条（233 block / 86 monitor），合作租户在系统规则常驻时
+ *     仍可使用剩余槽位且最多 480 条；驱动按租户/类型索引规则，避免逐条扫描无关规则；
  *   - Flags 低 8 位 = OwnerId（0..MAX_OWNERS-1），高位必须为 0；
  *   - 规则 OwnerId 由驱动按输入 Flags 强制写入，调用方传入 0 或同租户值均可；
  *   - 事件 Flags 高 8 位（>>8）编码所属 OwnerId；
@@ -42,12 +42,14 @@
 #define DREAMAV_APIG_DEVICE_NAME L"\\Device\\DreamAVApiGuard"
 #define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
 #define DREAMAV_APIG_ABI_VERSION 1u
-/* 0x00MMmmpp：1.8.0（ABI 1；1.8.0 将规则池从 256 扩展到 512、单租户上限 480、
- * 每租户保留 32 槽；wire layout 中 SET_RULES/GET_RULES 随 MAX_RULES 扩大为
- * 675848 字节。1.7.2 起 process_create 规则按完整 CommandLine UNICODE_STRING
- * 长度匹配；1.7.3 起通配匹配中规则的反斜杠 '\' 同时匹配正斜杠 '/'，正斜杠
- * 开关/URL 模式保持只匹配 '/'；事件输出仍保持 260 字符有界字段） */
-#define DREAMAV_APIG_DRIVER_VERSION 0x00010800u
+/* 0x00MMmmpp：1.8.1（ABI 1；1.8.1 将租户规则压缩时的重叠拷贝改为
+ * RtlMoveMemory（kernel-safe overlap），wire layout 与 1.8.0 完全一致；
+ * 1.8.0 将规则池从 256 扩展到 512、单租户上限 480、每租户保留 32 槽，wire
+ * layout 中 SET_RULES/GET_RULES 随 MAX_RULES 扩大为 675848 字节。1.7.2 起
+ * process_create 规则按完整 CommandLine UNICODE_STRING 长度匹配；1.7.3 起
+ * 通配匹配中规则的反斜杠 '\' 同时匹配正斜杠 '/'，正斜杠开关/URL 模式保持
+ * 只匹配 '/'；事件输出仍保持 260 字符有界字段） */
+#define DREAMAV_APIG_DRIVER_VERSION 0x00010801u
 #define DREAMAV_APIG_MAX_RULES 512u
 #define DREAMAV_APIG_RESERVED_RULES 32u
 #define DREAMAV_APIG_MAX_OWNER_RULES (DREAMAV_APIG_MAX_RULES - DREAMAV_APIG_RESERVED_RULES)

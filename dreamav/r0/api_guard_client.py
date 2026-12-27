@@ -1,6 +1,6 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.8.0,
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.8.1,
 multi-tenant). The driver uses documented Windows kernel callbacks only
 (ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx,
 PsSetLoadImageNotifyRoutine, PsSetCreateThreadNotifyRoutine); no SSDT or
@@ -21,7 +21,9 @@ owns tenant 1 (partner). Rules, enforcement modes, anchors and event rings are
 isolated per tenant; clearing or polling one tenant never consumes or clears the
 other's state. 1.8.0 expands the shared rule pool to 512 entries (max 480
 rules per tenant, 32 slots reserved for the other owner) and indexes rules per
-tenant and type in the kernel for low-overhead matching.
+tenant and type in the kernel for low-overhead matching. 1.8.1 keeps the wire
+layout identical and makes tenant rule compaction use overlap-safe kernel
+copies.
 
 Paths in rules may use local DOS drive paths or native ``\\Device\\...`` paths;
 registry rules may use ``HKLM``/``HKCU``/``HKCR``/``HKU``/``HKCC`` aliases or
@@ -40,8 +42,8 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010800
-DRIVER_VERSION_TEXT = "1.8.0"
+DRIVER_VERSION = 0x00010801
+DRIVER_VERSION_TEXT = "1.8.1"
 MAX_RULES = 512
 RESERVED_RULES = 32
 MAX_OWNER_RULES = MAX_RULES - RESERVED_RULES

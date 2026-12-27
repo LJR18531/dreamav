@@ -1,21 +1,21 @@
-# DreamAVApiGuard 内核层系统规则包（271 条，2026-12-27 十七次优化）
+# DreamAVApiGuard 内核层系统规则包（319 条，2026-12-27 十八次优化）
 
-规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1）。**1.8.0 将共享规则池扩至 512 条**：单租户上限 480 条、至少为另一租户保留 32 槽；系统租户当前 271 条（**197 block / 74 monitor**），系统常驻时合作租户仍可使用最多 241 槽。驱动 1.8.0 保留 1.7.3 的单向路径分隔符匹配（规则 `\` 匹配文本 `/`，`/` 不匹配 `\`）、1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤。`SET_RULES`/`GET_RULES` wire 尺寸随 512 规则池扩为 675,848 字节，客户端上传按实际规则数发送前缀（`8 + N×1320`），未命中路径与规则索引热路径不变。
+规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1）。驱动 **1.8.1**（wire layout 与 1.8.0 完全一致，仅将租户规则压缩的重叠拷贝改为 overlap-safe 的 `RtlMoveMemory`；共享池仍为 **512** 条：单租户上限 480 条、至少为另一租户保留 32 槽）。系统租户当前 **319 条（233 block / 86 monitor）**，系统常驻时合作租户仍可使用最多 **193** 槽。驱动保留 1.7.3 的单向路径分隔符匹配（规则 `\` 匹配文本 `/`，`/` 不匹配 `\`）、1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤。`SET_RULES`/`GET_RULES` wire 尺寸 675,848 字节，客户端上传按实际规则数发送前缀（`8 + N×1320`），未命中路径与规则索引热路径不变。
 
-> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是更早的历史计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**197 block / 74 monitor**）为准，驱动版本与 1.8.0 变更见第 21 节。
+> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是更早的历史计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**233 block / 86 monitor**）为准，驱动版本与 1.8.1 变更见第 22 节。
 
 ## 1. 计数
 
-总计 **271** 条：**197 block + 74 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60；十七次扩容并增至 271 条：197/74）。
+总计 **319** 条：**233 block + 86 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60；十七次扩容并增至 271 条：197/74；十八次 319 条：233/86）。
 
 | 类型 | block | monitor | 小计 |
 | --- | ---: | ---: | ---: |
-| `process_access` | 55 | 1 | 56 |
-| `registry` | 26 | 27 | 53 |
-| `process_create` | 116 | 24 | 140 |
-| `kernel_image` | 0 | 6 | 6 |
-| `thread_create` | 0 | 16 | 16 |
-| **合计** | **197** | **74** | **271** |
+| `process_access` | 56 | 1 | 57 |
+| `registry` | 33 | 30 | 63 |
+| `process_create` | 144 | 26 | 170 |
+| `kernel_image` | 0 | 8 | 8 |
+| `thread_create` | 0 | 21 | 21 |
+| **合计** | **233** | **86** | **319** |
 
 ## 2. 关键修复
 
@@ -523,3 +523,31 @@
 - 测试：`tests/test_kernel_api_guard.py` 更新 1.8.0 版本/675,848 字节 ABI/512 容量与配额断言，并新增旧 256 槽驱动拒绝、`set_rules` 480 条上限正常化断言；`tests/test_guard_kernel_api.py` 新增 `test_service_rejects_old_256_slot_driver`、`test_round17_capacity_and_new_rules`（全部新增规则、显示名覆盖与容量计算）；`tests/test_kernel_api_guard_live.py` 容量场景改为 512 池/480 租户上限/32 保留（本轮未实机加载）。
 - 8 文件相关回归：**150 passed**。
 - 驱动签名构建：`driver/build-api-guard.ps1 -Configuration Release -RequireSign` 通过，InfVerif/Inf2Cat 无错误；`DreamAVApiGuard.sys` 41,416 字节、SHA-256 `576D3AFCF7AF709821AB7DD071A83445F6E3406E63E7BDEE8ED4FA5629F4B1E2`，`dreamavapiguard.cat` 2,946 字节；**未在本机安装加载**，需管理员用 1.8.0 包升级驱动后生效。未与第三方产品实测对比，未做端到端样本量化。
+
+## 22. 十八次优化：驱动 1.8.1 重叠拷贝修复 + 新增 48 条高置信规则（319 条：233 block / 86 monitor）
+
+### 22.1 驱动 1.8.1 修复
+
+- `ApigSetRules` / `ApigClearRules` 在按租户压缩规则表时，`writeIndex` 可能小于 `index`，源/目标区间重叠；原实现调用语义上要求非重叠的 `RtlCopyMemory`。1.8.1 改为显式声明重叠语义的 `RtlMoveMemory`（两处），避免依赖具体 memcpy 实现的前向拷贝行为。
+- `Protocol.h` 顶部注释修正：系统内置规则数 268 → 271 → 当前 319（仅注释）；`DREAMAV_APIG_DRIVER_VERSION=0x00010801u`（1.8.1），wire layout 与 1.8.0 完全一致，`MAX_RULES=512`/`MAX_OWNER_RULES=480`/`RESERVED_RULES=32` 与 675,848 字节 ABI 不变。INF `DriverVer=12/27/2026,1.8.1.0`、包标记 `DreamAVApiGuard-1.8.1`；客户端 `DRIVER_VERSION_TEXT="1.8.1"`；合作目录后端标签同步 1.8.1（最低兼容仍为满足 `max_owners>=2 && max_rules>=512` 的 1.8.0+）。
+
+### 22.2 新增规则（+36 block / +12 monitor，共 +48 条）
+
+- **process_access（+1 block，56 block / 1 monitor）**：新增 `Sense*.exe` 核心 `PROCESS_STRIP_MASK=0x7B` block（按 basename 匹配 `SenseIR/SenseCncProxy/SenseNdr/SenseSamples` 等助手进程；不匹配 `MsSense.exe`，后者已有独立规则）。
+- **registry（+7 block / +3 monitor，33 block / 30 monitor）**：
+  - block：`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` 值 `Shell` 写入（登录 Shell 劫持）；`HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest` 值 `UseLogonCredential` 写入（强制 LSASS 明文凭据）；5 个系统可执行文件类命令处理器劫持：`HKLM\SOFTWARE\Classes\{batfile,cmdfile,comfile,piffile,scrfile}\Shell\Open\command`。
+  - monitor：原生融合模式 `\Registry\*\*Software\Microsoft\Windows\CurrentVersion\Policies\Explorer`（一次覆盖机器与所有已加载用户 Hive 的组策略/恶意锁定键）；`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts*`（隐藏账户）；`HKLM\SYSTEM\CurrentControlSet\Control\Print\Environments*`（打印机驱动持久化）。
+- **process_create（+28 block / +2 monitor，144 block / 26 monitor）**：
+  - 服务篡改 block：`sc.exe` 将 `windefend/wscsvc/mpssvc/sense/securityhealthservice` 设为 `start= demand`（5 条）；`sc.exe *delete*wscsvc*`、`*delete*sense*`（2 条）；PowerShell `Set-Service ... -StartupType Manual` 覆盖 `w*defend*/mpssvc/firewall/wscsvc/sense` 两种参数顺序（10 条）。
+  - Defender 偏好 block：`Set-MpPreference -Disable... 1` 与 `-Disable... true`（2 条，均不匹配 `0/$false/False`）；`Add/Set-MpPreference ... Exclusion...` 指向 `Users\Public`、`Downloads`、`AppData`、`Temp` 的 4 条路径限定阻断（`Program Files` 等 IT 排除路径不匹配）。
+  - 计划任务篡改 block：`schtasks.exe` 对包含 `Windows Defender` 的任务执行 `/Change ... /Disable`、`/Disable`、`/Delete`（3 条）。
+  - 脚本加载 block：`rundll32.exe *vbscript:*`；`mshta.exe *\appdata\*`。
+  - monitor：`netsh.exe *advfirewall*reset*`、`netsh.exe *firewall*opmode*disable*`（补齐重置与旧语法关闭防火墙）。
+- **kernel_image（+2 monitor，0 block / 8 monitor）**：`*\Users\*` value `kernel`、`*\Recycle.Bin\*` value `kernel`，仅观测从任意用户配置目录或回收站加载的内核驱动，不匹配用户态 DLL。
+- **thread_create（+5 monitor，0 block / 21 monitor）**：新增 `*explorer.exe`、`*spoolsv.exe`、`*wmiprvse.exe`、`*SearchIndexer.exe`、`*SgrmBroker.exe` 跨进程远程线程观测。
+
+### 22.3 验证
+
+- 规则计数：319 条（233 block / 86 monitor），类型分布 57/63/170/8/21；规范化签名唯一，block 均在同类型 monitor 之前；系统常驻占 319 槽，合作租户剩余 193 槽（仍高于 32 槽硬保留与 480 单租户上限约束）。`py_compile` 通过。
+- 测试：`tests/test_guard_kernel_api.py` 新增 `test_round18_high_confidence_rules_and_false_positive_guards`，校验全部新增规则及 false-positive 守卫（`Set-MpPreference -Disable... $false/0/False`、`Set-Service ... Automatic`、`Program Files` 排除路径不命中）；更新精确计数与版本断言；`tests/test_kernel_api_guard.py` 检验 `DRIVER_VERSION=0x00010801` 与两处 `RtlMoveMemory` 压缩。8 文件相关回归 **151 passed**。
+- 驱动签名构建：`driver/build-api-guard.ps1 -Configuration Release -RequireSign` 通过，InfVerif/Inf2Cat 无错误；`DreamAVApiGuard.sys` 41,416 字节、SHA-256 `33E1A453ED8F135426D60728A5A01389BE43B11DBA7A9A3ECD103B22D9283FAD`，`dreamavapiguard.cat` 2,946 字节、SHA-256 `45570EEB5D5034F1A0776DFBA190D0DBCB3E26D425A13E8319170D28AD026436`；**未在本机安装加载**。实机加载需管理员 + testsigning 环境；本轮未与第三方产品实测对比，未做端到端样本量化。

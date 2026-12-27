@@ -4,7 +4,7 @@
 > 与旧文档冲突处（尤其是旧版 33 条 `builtin.*` 规则、`builtin_policy.json`、
 > `catalog_version=6`、五驱动列表）以本文档和 `drivers.catalog` 的实时返回为准。
 >
-> **2026-12-27 更新（DreamAVApiGuard 1.8.0，当前）**：共享规则池扩至 **512** 条、单租户上限 **480** 条并至少为另一租户保留 **32** 槽；DreamAV 主程序上传 **271 条**原创系统规则（197 block / 74 monitor，常驻时合作租户最多 241 槽），合作加载器固定 owner 1 且零内置规则。旧 256 槽驱动在合作网关返回 `ERR_CONFLICT(driver_version_conflict)`；`SET_RULES`/`GET_RULES` wire 尺寸 675,848 字节；详见 `docs/KERNEL_RULES_APIGUARD_224.md` 第 21 节。
+> **2026-12-27 更新（DreamAVApiGuard 1.8.1，当前）**：共享规则池 **512** 条、单租户上限 **480** 条并至少为另一租户保留 **32** 槽；DreamAV 主程序上传 **319 条**原创系统规则（233 block / 86 monitor，常驻时合作租户最多 193 槽），合作加载器固定 owner 1 且零内置规则。1.8.1 保持 wire layout 不变，租户规则压缩改为 overlap-safe `RtlMoveMemory`；旧 256 槽驱动在合作网关返回 `ERR_CONFLICT(driver_version_conflict)`；`SET_RULES`/`GET_RULES` wire 尺寸 675,848 字节；详见 `docs/KERNEL_RULES_APIGUARD_224.md` 第 22 节。
 >
 > **2026-12-26 更新**：`drivers.catalog` 已升级 `catalog_version=8`，
 > `driver_order=["kernel","filter","wfp","arp","guard","wesp","api_guard"]`；

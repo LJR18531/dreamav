@@ -654,7 +654,7 @@ DRIVER_CATALOG["api_guard"] = {
     "name": "DreamAVApiGuard",
     "kind": "kernel-api-interception",
     "device": r"\\.\DreamAVApiGuard",
-    "backend": "DreamAVApiGuard.sys 1.8.0（多租户隔离 + 512 规则池/单租户上限 480/保留 32 槽 + 租户类型索引；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
+    "backend": "DreamAVApiGuard.sys 1.8.1（多租户隔离 + 512 规则池/单租户上限 480/保留 32 槽 + 租户类型索引；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
     "driver_version_min": "1.8.0",
     "related_methods": ["drivers.invoke(driver=api_guard, ...)"],
     "actions": {

@@ -1081,7 +1081,9 @@ static NTSTATUS ApigSetRules(_In_ const DREAMAV_APIG_SET_RULES_INPUT *Input,
             continue;
         }
         if (writeIndex != index) {
-            RtlCopyMemory(&g_ApigRules[writeIndex], &g_ApigRules[index],
+            /* Overlapping compaction toward lower indices: RtlMoveMemory is
+             * explicitly overlap-safe (RtlCopyMemory assumes non-overlapping). */
+            RtlMoveMemory(&g_ApigRules[writeIndex], &g_ApigRules[index],
                           sizeof(DREAMAV_APIG_RULE));
         }
         writeIndex++;
@@ -1147,7 +1149,9 @@ static VOID ApigClearRules(_In_ ULONG Owner)
             continue;
         }
         if (writeIndex != index) {
-            RtlCopyMemory(&g_ApigRules[writeIndex], &g_ApigRules[index],
+            /* Overlapping compaction toward lower indices; use the documented
+             * overlap-safe kernel routine instead of RtlCopyMemory. */
+            RtlMoveMemory(&g_ApigRules[writeIndex], &g_ApigRules[index],
                           sizeof(DREAMAV_APIG_RULE));
         }
         writeIndex++;

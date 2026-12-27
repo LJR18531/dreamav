@@ -74,8 +74,8 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ag.OWNER_SYSTEM == 0 and ag.OWNER_PARTNER == 1
     assert ag.MAX_RULES == 512 and ag.RESERVED_RULES == 32
     assert ag.MAX_OWNER_RULES == 480 and ag.MAX_RULES - ag.MAX_OWNER_RULES == 32
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010800
-    assert ag.DRIVER_VERSION_TEXT == "1.8.0"
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010801
+    assert ag.DRIVER_VERSION_TEXT == "1.8.1"
     assert ag.REG_OP_ALL == 0x7FF
     assert ag.REG_OP_NAMES[ag.REG_OP_LOAD_KEY] == "load_key"
     assert ag.REG_OP_NAMES[ag.REG_OP_UNLOAD_KEY] == "unload_key"
@@ -801,8 +801,8 @@ def test_driver_sources_use_documented_callbacks_only():
         assert (root / name).is_file(), name
     source = (root / "Driver.c").read_text(encoding="utf-8") + "\n" + \
         (root / "Intercept.c").read_text(encoding="utf-8")
-    # 1.8.0: 512-entry shared rule pool, 480 per owner with 32 reserved slots.
-    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010800u" in (
+    # 1.8.1: shared 512-entry pool, 480 per owner with 32 reserved slots.
+    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010801u" in (
         root / "Protocol.h").read_text(encoding="utf-8")
     protocol_src = (root / "Protocol.h").read_text(encoding="utf-8")
     assert "#define DREAMAV_APIG_MAX_RULES 512u" in protocol_src
@@ -812,6 +812,9 @@ def test_driver_sources_use_documented_callbacks_only():
     assert "Input->Count > DREAMAV_APIG_MAX_OWNER_RULES" in driver_src
     assert "otherCount + Input->Count > DREAMAV_APIG_MAX_RULES" in driver_src
     assert "C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 675848)" in driver_src
+    # 1.8.1: tenant compaction copies overlapping ranges with RtlMoveMemory.
+    assert driver_src.count("RtlMoveMemory(&g_ApigRules[writeIndex]") == 2
+    assert "RtlCopyMemory(&g_ApigRules[writeIndex], &g_ApigRules[" not in driver_src
     # 1.7.3: one-way wildcard separator matching: a rule '\' also matches
     # text '/', while a rule '/' keeps matching only a real forward slash.
     assert "Left == L'\\\\' && Right == L'/'" in driver_src

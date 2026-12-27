@@ -30,7 +30,7 @@ class FakeApiGuardClient:
     def __init__(self, *, version=None, anchor_pid: int = 0,
                  fail_open: int | None = None, fail_set_rules: int | None = None):
         self.version_info = {
-            "abi_version": 1, "driver_version": "1.8.0", "max_rules": 512,
+            "abi_version": 1, "driver_version": "1.8.1", "max_rules": 512,
             "max_events": 128, "event_batch": 16, "callback_mask": 0x3F,
             "max_owners": 2, "events_per_owner": 64,
         }
@@ -184,17 +184,17 @@ def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     from collections import Counter
 
     rules = builtin_system_rules()
-    assert len(rules) == len(builtin_rule_summaries()) == 271
-    assert sum(1 for r in rules if r["action"] == "block") == 197
+    assert len(rules) == len(builtin_rule_summaries()) == 319
+    assert sum(1 for r in rules if r["action"] == "block") == 233
     counts = Counter((r["type"], r["action"]) for r in rules)
-    assert counts[("process_access", "block")] == 55
-    assert counts[("registry", "block")] == 26
-    assert counts[("process_create", "block")] == 116
+    assert counts[("process_access", "block")] == 56
+    assert counts[("registry", "block")] == 33
+    assert counts[("process_create", "block")] == 144
     assert counts[("process_access", "monitor")] == 1
-    assert counts[("registry", "monitor")] == 27
-    assert counts[("process_create", "monitor")] == 24
-    assert counts[("kernel_image", "monitor")] == 6
-    assert counts[("thread_create", "monitor")] == 16
+    assert counts[("registry", "monitor")] == 30
+    assert counts[("process_create", "monitor")] == 26
+    assert counts[("kernel_image", "monitor")] == 8
+    assert counts[("thread_create", "monitor")] == 21
     assert counts[("kernel_image", "block")] == 0
     assert counts[("thread_create", "block")] == 0
     # PROCESS_TERMINATE(0x1) must be in the rule strip mask; otherwise the
@@ -205,13 +205,13 @@ def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     assert rules[0]["access_mask"] & 0x1
     assert next(r for r in rules if r["target"] == "lsaiso.exe")["access_mask"] == rulepack.PROCESS_STRIP_MASK
     normalized = ag.normalize_rules(rules)
-    assert len(normalized) == 271
+    assert len(normalized) == 319
     signatures = {
         (r["type"], r["action"], r["caller"], r["target"], r["value"],
          r.get("operations"), r.get("access_mask"))
         for r in normalized
     }
-    assert len(signatures) == 271
+    assert len(signatures) == 319
     # block rules stay ahead of monitor rules within each type so narrow blocks
     # are never shadowed by broader monitor rules of the same type.
     for rule_type in ("process_access", "registry", "process_create"):
@@ -312,12 +312,12 @@ def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     assert any(t.endswith(r"\folder\shell\open\command") for t in blocked_targets)
     assert any("silentprocessexit" in t.lower() for t in blocked_targets)
     assert sum(1 for r in rules if r["action"] == "block"
-               and str(r["target"]).lower() == "schtasks.exe") == 3
+               and str(r["target"]).lower() == "schtasks.exe") == 6
     assert not any(r["type"] == "process_create" and r["action"] == "block"
                    and r["target"] == "schtasks.exe" and r["value"] == "* -enc*"
                    for r in rules)
     assert sum(1 for r in rules if r["action"] == "block"
-               and str(r["target"]).lower() == "sc.exe") == 17
+               and str(r["target"]).lower() == "sc.exe") == 24
     assert sum(1 for r in rules if r["action"] == "block"
                and str(r["target"]).lower() == "wbadmin.exe") == 2
     assert sum(1 for r in rules if r["action"] == "block"
@@ -842,7 +842,7 @@ def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     assert _wc(usf, r"\Registry\Machine\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
     assert _wc(usf, r"\Registry\User\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
     image_monitors = {(r["target"].lower(), r["value"]) for r in rules if r["type"] == "kernel_image"}
-    assert len(image_monitors) == 6
+    assert len(image_monitors) == 8
     # Round 16 fusion: "" matches both kernel and user image kinds.
     assert (r"*\users\public\*", "") in image_monitors
     assert (r"*\downloads\*", "") in image_monitors
@@ -897,7 +897,7 @@ def test_service_rejects_old_256_slot_driver():
     assert status["owned"] is False and status["compatible"] is False
     assert status["conflict"] == "driver_version_rule_capacity_too_small"
     assert "256 rule slots" in status["last_error"]
-    assert "512-slot driver 1.8.0+ required" in status["last_error"]
+    assert "512-slot driver 1.8.1+ required" in status["last_error"]
     assert "set_rules" not in fake.calls and fake.closed is True
 
 
@@ -905,9 +905,9 @@ def test_round17_capacity_and_new_rules():
     import fnmatch
 
     rules = builtin_system_rules()
-    assert len(rules) == 271 <= ag.MAX_OWNER_RULES == 480
+    assert len(rules) == 319 <= ag.MAX_OWNER_RULES == 480
     assert ag.MAX_RULES == 512 and ag.MAX_RULES - ag.MAX_OWNER_RULES == 32
-    assert ag.MAX_RULES - len(rules) == 241
+    assert ag.MAX_RULES - len(rules) == 193
 
     # Round 17: Defender for Endpoint sensor is a core full-mask block target.
     core = {r["target"].lower(): r for r in rules
@@ -1013,10 +1013,10 @@ def test_service_start_claims_system_tenant_and_uploads_builtin_rules():
     assert fake.open_fallback is False
     assert fake.anchor_pid == os.getpid()
     assert fake.mode == "monitor"
-    assert len(fake.rules) == 271
+    assert len(fake.rules) == 319
     assert fake.rules[0]["owner_id"] == ag.OWNER_SYSTEM
-    assert status["builtin_rule_count"] == 271
-    assert status["rule_count"] == 271
+    assert status["builtin_rule_count"] == 319
+    assert status["rule_count"] == 319
     assert status["max_rules"] == 512 and status["max_owner_rules"] == 480
     assert status["reserved_rules"] == 32
     assert status["events_per_owner"] == 64
@@ -1311,9 +1311,9 @@ def test_manager_auto_mode_tracks_guard_mode_and_ingests_kernel_events():
     assert len(fake.rules) == 1 and manager.status()["kernel_policy"]["builtin_rules"] is False
     manager.set_kernel_guard_mode("auto")
     assert fake.mode == "block" and len(fake.rules) == 1
-    # Explicit builtin toggle re-installs DreamAV's 271 built-in system rules.
+    # Explicit builtin toggle re-installs DreamAV's 319 built-in system rules.
     manager.configure({"kernel_guard_builtin_rules": True})
-    assert len(fake.rules) == 271 and manager.status()["kernel_policy"]["builtin_rules"] is True
+    assert len(fake.rules) == 319 and manager.status()["kernel_policy"]["builtin_rules"] is True
     with pytest.raises(ValueError):
         manager.configure({"kernel_guard_mode": "off"})
     with pytest.raises(ValueError):
@@ -1455,3 +1455,121 @@ def test_kernel_image_and_thread_create_hooks_map_and_close_behavior_chain():
     thread_result = manager.ingest_kernel_event(thread_event)
     assert thread_result["ok"] is True, thread_result
     assert thread_result["audit"]["event"] == "kernel_api_guard_event"
+
+def test_round18_high_confidence_rules_and_false_positive_guards():
+    import fnmatch
+
+    rules = builtin_system_rules()
+    assert len(rules) == 319
+    assert ag.MAX_RULES - len(rules) == 193
+
+    # process_access: Sense helper processes are full-mask block targets.
+    core = {(r["target"].lower(), r["access_mask"]) for r in rules
+            if r["type"] == "process_access" and r["action"] == "block"}
+    assert ("sense*.exe", rulepack.PROCESS_STRIP_MASK) in core
+    assert ("mssense.exe", rulepack.PROCESS_STRIP_MASK) in core
+
+    # registry blocks: logon shell hijack, WDigest cleartext credentials and
+    # executable file-class command handlers.
+    reg_blocks = {r["target"].lower() for r in rules
+                  if r["type"] == "registry" and r["action"] == "block"}
+    for target in (
+        r"hklm\software\microsoft\windows nt\currentversion\winlogon",
+        r"hklm\system\currentcontrolset\control\securityproviders\wdigest",
+        r"hklm\software\classes\batfile\shell\open\command",
+        r"hklm\software\classes\cmdfile\shell\open\command",
+        r"hklm\software\classes\comfile\shell\open\command",
+        r"hklm\software\classes\piffile\shell\open\command",
+        r"hklm\software\classes\scrfile\shell\open\command",
+    ):
+        assert target in reg_blocks, target
+    value_blocks = {(r["target"].lower(), r["value"].lower(), tuple(r["operations"]))
+                    for r in rules if r["type"] == "registry"
+                    and r["action"] == "block" and r["value"]}
+    assert (r"hklm\software\microsoft\windows nt\currentversion\winlogon",
+            "shell", ("set_value",)) in value_blocks
+    assert (r"hklm\system\currentcontrolset\control\securityproviders\wdigest",
+            "useLogonCredential".lower(), ("set_value",)) in value_blocks
+
+    # registry monitors: user+machine policy keys, hidden accounts, print drivers.
+    reg_monitors = {r["target"].lower() for r in rules
+                    if r["type"] == "registry" and r["action"] == "monitor"}
+    assert r"\registry\*\*software\microsoft\windows\currentversion\policies\explorer" in reg_monitors
+    assert r"hklm\software\microsoft\windows nt\currentversion\winlogon\specialaccounts*" in reg_monitors
+    assert r"hklm\system\currentcontrolset\control\print\environments*" in reg_monitors
+
+    pc_blocks = {(r["target"].lower(), r["value"].lower())
+                 for r in rules if r["type"] == "process_create"
+                 and r["action"] == "block"}
+    for target, value in (
+        ("sc.exe", "*config*windefend*start*=*demand*"),
+        ("sc.exe", "*config*wscsvc*start*=*demand*"),
+        ("sc.exe", "*config*mpssvc*start*=*demand*"),
+        ("sc.exe", "*config*sense*start*=*demand*"),
+        ("sc.exe", "*config*securityhealthservice*start*=*demand*"),
+        ("sc.exe", "*delete*wscsvc*"),
+        ("sc.exe", "*delete*sense*"),
+        ("p*w*sh*.exe", "*set-service*w*defend*manual*"),
+        ("p*w*sh*.exe", "*set-service*manual*w*defend*"),
+        ("p*w*sh*.exe", "*set-service*mpssvc*manual*"),
+        ("p*w*sh*.exe", "*set-service*manual*mpssvc*"),
+        ("p*w*sh*.exe", "*set-service*firewall*manual*"),
+        ("p*w*sh*.exe", "*set-service*manual*firewall*"),
+        ("p*w*sh*.exe", "*set-service*wscsvc*manual*"),
+        ("p*w*sh*.exe", "*set-service*manual*wscsvc*"),
+        ("p*w*sh*.exe", "*set-service*sense*manual*"),
+        ("p*w*sh*.exe", "*set-service*manual*sense*"),
+        ("p*w*sh*.exe", "*set-mppreference*-disable* 1*"),
+        ("p*w*sh*.exe", "*set-mppreference*-disable* true*"),
+        ("p*w*sh*.exe", r"*mppreference*exclusion*\users\public*"),
+        ("p*w*sh*.exe", r"*mppreference*exclusion*\downloads*"),
+        ("p*w*sh*.exe", r"*mppreference*exclusion*\appdata*"),
+        ("p*w*sh*.exe", r"*mppreference*exclusion*\temp*"),
+        ("schtasks.exe", "*change*windows defender*disable*"),
+        ("schtasks.exe", "*disable*windows defender*"),
+        ("schtasks.exe", "*delete*windows defender*"),
+        ("rundll32.exe", "*vbscript:*"),
+        ("mshta.exe", r"*\appdata\*"),
+    ):
+        assert (target, value) in pc_blocks, (target, value)
+
+    # False-positive guards: re-enabling Defender, automatic service repair and
+    # Program Files exclusions must not match the new block patterns.
+    for command in (
+        "powershell -Command Set-MpPreference -DisableRealtimeMonitoring $false",
+        "powershell -Command Set-MpPreference -DisableRealtimeMonitoring 0",
+        "powershell -Command Set-MpPreference -DisableRealtimeMonitoring False",
+    ):
+        assert not fnmatch.fnmatchcase(command.lower(), "*set-mppreference*-disable*$true*")
+        assert not fnmatch.fnmatchcase(command.lower(), "*set-mppreference*-disable* 1*")
+        assert not fnmatch.fnmatchcase(command.lower(), "*set-mppreference*-disable* true*")
+    assert not fnmatch.fnmatchcase(
+        "powershell -Command Set-Service -Name WinDefend -StartupType Automatic".lower(),
+        "*set-service*w*defend*manual*")
+    assert not fnmatch.fnmatchcase(
+        "powershell -Command Add-MpPreference -ExclusionPath 'C:\\Program Files\\Corp'".lower(),
+        r"*mppreference*exclusion*\users\public*")
+    assert not fnmatch.fnmatchcase(
+        "powershell -Command Add-MpPreference -ExclusionPath 'C:\\Program Files\\Corp'".lower(),
+        r"*mppreference*exclusion*\downloads*")
+    assert not fnmatch.fnmatchcase(
+        "powershell -Command Add-MpPreference -ExclusionPath 'C:\\Program Files\\Corp'".lower(),
+        r"*mppreference*exclusion*\appdata*")
+    assert not fnmatch.fnmatchcase(
+        "powershell -Command Add-MpPreference -ExclusionPath 'C:\\Program Files\\Corp'".lower(),
+        r"*mppreference*exclusion*\temp*")
+
+    pc_monitors = {(r["target"].lower(), r["value"].lower())
+                   for r in rules if r["type"] == "process_create"
+                   and r["action"] == "monitor"}
+    assert ("netsh.exe", "*advfirewall*reset*") in pc_monitors
+    assert ("netsh.exe", "*firewall*opmode*disable*") in pc_monitors
+    image_monitors = {(r["target"].lower(), r["value"]) for r in rules
+                      if r["type"] == "kernel_image"}
+    assert (r"*\users\*", "kernel") in image_monitors
+    assert (r"*\recycle.bin\*", "kernel") in image_monitors
+    thread_targets = {r["target"].lower() for r in rules
+                      if r["type"] == "thread_create"}
+    for target in ("*explorer.exe", "*spoolsv.exe", "*wmiprvse.exe",
+                   "*searchindexer.exe", "*sgrmbroker.exe"):
+        assert target in thread_targets, target

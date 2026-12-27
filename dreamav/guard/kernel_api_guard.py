@@ -27,9 +27,9 @@ KERNEL_GUARD_OWNER_ID = ag.OWNER_SYSTEM
 POLL_BATCH_ROUNDS = 4
 
 # DreamAV 主程序内置的内核 API 拦截规则（仅上传到系统租户 owner 0）。
-# 规则包位于 apiguard_rulepack.py：271 条原创规则（197 条高置信 block + 74 条
-# monitor），系统租户占用共享 512 规则池中的 271 槽；单租户上限 480 条并至少为
-# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 241 个槽位。
+# 规则包位于 apiguard_rulepack.py：319 条原创规则（233 条高置信 block + 86 条
+# monitor），系统租户占用共享 512 规则池中的 319 槽；单租户上限 480 条并至少为
+# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 193 个槽位。
 # 驱动本身不内置任何规则，由主程序启动时上传到 owner 0；set_rules 池满时
 # 驱动返回资源不足且不会驱逐对方规则。
 _BUILTIN_SYSTEM_RULES = _BUILTIN_SYSTEM_RULES_SOURCE
