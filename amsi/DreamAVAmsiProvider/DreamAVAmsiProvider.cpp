@@ -5,6 +5,14 @@
 // scan engine and policy. If the broker is unavailable, the provider returns
 // AMSI_RESULT_NOT_DETECTED; it never turns a transport failure into "clean".
 //
+// Performance/robustness notes:
+// - protocol v2 carries the host app name, AMSI session id and sampling flags;
+// - >8 MiB streams are sampled as head+tail instead of being silently skipped;
+// - a tiny process-local cache avoids repeated pipe round-trips for identical
+//   script blocks in hot PowerShell/WSH loops;
+// - every request is written in one buffer and I/O has a hard 2s deadline,
+//   aligned with the broker's 1.5s scan timeout (fail-open, never hang host).
+//
 // It is not a PPL/ELAM component. AMSI provider loading still follows Windows
 // Code Integrity policy; a test-signed DLL may be rejected in protected hosts.
 
@@ -17,6 +25,8 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <cstring>
+#include <utility>
 #include <algorithm>
 #include <new>
 
@@ -24,11 +34,21 @@ namespace {
 
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\DreamAVAMSI";
 constexpr size_t kMaxContent = 8u * 1024u * 1024u;
+constexpr size_t kSampleHead = kMaxContent / 2;
+constexpr size_t kSampleTail = kMaxContent - kSampleHead;
 constexpr wchar_t kProviderName[] = L"DreamAV AMSI Provider";
+constexpr uint32_t kFlagContentTruncated = 1u;
 // Script hosts synchronously wait on Scan/Notify; keep connect and pipe I/O
-// budgets strictly bounded so a dead broker cannot hang the host.
+// budgets strictly bounded so a dead broker cannot hang the host. Broker scan
+// timeout is 1.5s, so 2s I/O lets its explicit ERROR response arrive first.
 constexpr ULONGLONG kConnectBudgetMs = 250;
-constexpr ULONGLONG kIoBudgetMs = 1500;
+constexpr ULONGLONG kIoBudgetMs = 2000;
+constexpr size_t kMaxNameUtf8 = 1024;
+constexpr size_t kMaxAppUtf8 = 1024;
+constexpr size_t kMaxReasonBytes = 4096;
+constexpr size_t kCacheEntries = 128;
+constexpr ULONGLONG kCacheTtlMs = 120000;
+
 HMODULE g_module = nullptr;
 LONG g_objectCount = 0;
 
@@ -45,6 +65,9 @@ struct RequestHeader {
     uint32_t version;
     uint32_t contentLen;
     uint32_t nameLen;
+    uint32_t appLen;
+    uint32_t flags;
+    uint64_t session;
 };
 struct ResponseHeader {
     char magic[4];
@@ -55,8 +78,25 @@ struct ResponseHeader {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(RequestHeader) == 16, "request header ABI");
+static_assert(sizeof(RequestHeader) == 32, "request header ABI");
 static_assert(sizeof(ResponseHeader) == 20, "response header ABI");
+
+struct CacheKey {
+    uint64_t h1;
+    uint64_t h2;
+    uint32_t size;
+    uint32_t flags;
+};
+
+struct CacheEntry {
+    bool used;
+    CacheKey key;
+    BrokerVerdict verdict;
+    ULONGLONG expires;
+};
+
+SRWLOCK g_cacheLock = SRWLOCK_INIT;
+CacheEntry g_cache[kCacheEntries] = {};
 
 void AddObject() { InterlockedIncrement(&g_objectCount); }
 void ReleaseObject() { InterlockedDecrement(&g_objectCount); }
@@ -66,6 +106,90 @@ DWORD RemainingMs(ULONGLONG deadline) {
     if (now >= deadline) return 0;
     ULONGLONG remaining = deadline - now;
     return remaining > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<DWORD>(remaining);
+}
+
+uint64_t Mix64(uint64_t value) {
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    return value;
+}
+
+void HashUpdate(uint64_t* h1, uint64_t* h2, const void* data, size_t size) {
+    if (data == nullptr || size == 0) return;
+    const BYTE* bytes = static_cast<const BYTE*>(data);
+    uint64_t a = *h1;
+    uint64_t b = *h2;
+    for (size_t i = 0; i < size; ++i) {
+        uint64_t value = bytes[i];
+        a = (a ^ value) * 1099511628211ULL;
+        b ^= value + 0x9e3779b97f4a7c15ULL + (b << 6) + (b >> 2);
+    }
+    *h1 = a;
+    *h2 = b;
+}
+
+CacheKey MakeCacheKey(const std::vector<BYTE>& content, const std::string& name,
+                      const std::string& appName, uint32_t flags) {
+    uint64_t h1 = 1469598103934665603ULL;
+    uint64_t h2 = 0x243f6a8885a308d3ULL;
+    HashUpdate(&h1, &h2, content.data(), content.size());
+    HashUpdate(&h1, &h2, name.data(), name.size());
+    HashUpdate(&h1, &h2, appName.data(), appName.size());
+    uint64_t tail = (static_cast<uint64_t>(content.size()) << 32) ^ flags;
+    HashUpdate(&h1, &h2, &tail, sizeof(tail));
+    return CacheKey{Mix64(h1), Mix64(h2), static_cast<uint32_t>(content.size()), flags};
+}
+
+bool SameKey(const CacheKey& left, const CacheKey& right) {
+    return left.h1 == right.h1 && left.h2 == right.h2 &&
+           left.size == right.size && left.flags == right.flags;
+}
+
+bool CacheLookup(const CacheKey& key, BrokerVerdict* verdict) {
+    bool found = false;
+    AcquireSRWLockShared(&g_cacheLock);
+    ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < kCacheEntries; ++i) {
+        const CacheEntry& entry = g_cache[i];
+        if (entry.used && entry.expires > now && SameKey(entry.key, key)) {
+            *verdict = entry.verdict;
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_cacheLock);
+    return found;
+}
+
+void CacheStore(const CacheKey& key, BrokerVerdict verdict) {
+    if (verdict != BrokerVerdict::kClean && verdict != BrokerVerdict::kDetected) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_cacheLock);
+    ULONGLONG now = GetTickCount64();
+    size_t victim = 0;
+    ULONGLONG oldest = ~0ULL;
+    for (size_t i = 0; i < kCacheEntries; ++i) {
+        CacheEntry& entry = g_cache[i];
+        if (!entry.used || entry.expires <= now) {
+            victim = i;
+            oldest = 0;
+            break;
+        }
+        if (entry.expires < oldest) {
+            oldest = entry.expires;
+            victim = i;
+        }
+    }
+    CacheEntry& target = g_cache[victim];
+    target.used = true;
+    target.key = key;
+    target.verdict = verdict;
+    target.expires = now + kCacheTtlMs;
+    ReleaseSRWLockExclusive(&g_cacheLock);
 }
 
 // Overlapped I/O with a hard deadline so a stuck or rogue pipe server cannot
@@ -129,26 +253,56 @@ bool ReadAll(HANDLE handle, HANDLE eventHandle, void* data, size_t size,
     return true;
 }
 
-bool WideToUtf8(const std::wstring& text, std::string* out) {
-    if (text.empty()) {
-        out->clear();
-        return true;
-    }
-    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.c_str(),
+bool WideToUtf8(const std::wstring& text, size_t limit, std::string* out) {
+    out->clear();
+    if (text.empty()) return true;
+    int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
                                    static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     if (size <= 0) return false;
-    out->resize(static_cast<size_t>(size));
-    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.c_str(),
-                               static_cast<int>(text.size()), &(*out)[0], size,
-                               nullptr, nullptr) == size;
+    std::string full(static_cast<size_t>(size), '\0');
+    int written = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
+                                      static_cast<int>(text.size()), &full[0], size,
+                                      nullptr, nullptr);
+    if (written <= 0) return false;
+    full.resize(static_cast<size_t>(written));
+    if (full.size() > limit) full.resize(limit);
+    *out = std::move(full);
+    return true;
 }
 
 // Block only when the broker explicitly returns status=1; clean/error/unavailable
 // all fail open to NOT_DETECTED.
-BrokerVerdict QueryBroker(const std::vector<BYTE>& content, const std::wstring& name) {
-    std::string nameUtf8;
-    if (!WideToUtf8(name, &nameUtf8)) nameUtf8.clear();
-    if (nameUtf8.size() > 1024) nameUtf8.resize(1024);
+BrokerVerdict QueryBroker(const std::vector<BYTE>& content, const std::string& nameUtf8,
+                          const std::string& appUtf8, uint32_t flags, uint64_t session) {
+    std::vector<BYTE> request;
+    const size_t total = sizeof(RequestHeader) + content.size() + nameUtf8.size() +
+                         appUtf8.size();
+    try {
+        request.resize(total);
+    } catch (...) {
+        return BrokerVerdict::kUnavailable;
+    }
+    RequestHeader header{};
+    memcpy(header.magic, "DAM2", 4);
+    header.version = 2;
+    header.contentLen = static_cast<uint32_t>(content.size());
+    header.nameLen = static_cast<uint32_t>(nameUtf8.size());
+    header.appLen = static_cast<uint32_t>(appUtf8.size());
+    header.flags = flags;
+    header.session = session;
+    memcpy(request.data(), &header, sizeof(header));
+    size_t offset = sizeof(header);
+    if (!content.empty()) {
+        memcpy(request.data() + offset, content.data(), content.size());
+        offset += content.size();
+    }
+    if (!nameUtf8.empty()) {
+        memcpy(request.data() + offset, nameUtf8.data(), nameUtf8.size());
+        offset += nameUtf8.size();
+    }
+    if (!appUtf8.empty()) {
+        memcpy(request.data() + offset, appUtf8.data(), appUtf8.size());
+    }
 
     HANDLE pipe = INVALID_HANDLE_VALUE;
     ULONGLONG connectDeadline = GetTickCount64() + kConnectBudgetMs;
@@ -177,20 +331,21 @@ BrokerVerdict QueryBroker(const std::vector<BYTE>& content, const std::wstring& 
     }
     BrokerVerdict verdict = BrokerVerdict::kError;
     ULONGLONG ioDeadline = GetTickCount64() + kIoBudgetMs;
-    RequestHeader request{};
-    memcpy(request.magic, "DAM1", 4);
-    request.version = 1;
-    request.contentLen = static_cast<uint32_t>(content.size());
-    request.nameLen = static_cast<uint32_t>(nameUtf8.size());
-    bool ok = WriteAll(pipe, eventHandle, &request, sizeof(request), ioDeadline) &&
-              WriteAll(pipe, eventHandle, content.data(), content.size(), ioDeadline) &&
-              WriteAll(pipe, eventHandle, nameUtf8.data(), nameUtf8.size(), ioDeadline);
+    bool ok = WriteAll(pipe, eventHandle, request.data(), request.size(), ioDeadline);
     ResponseHeader response{};
     ok = ok && ReadAll(pipe, eventHandle, &response, sizeof(response), ioDeadline);
-    if (ok && memcmp(response.magic, "DAMR", 4) == 0 && response.version == 1) {
-        std::vector<char> reason(std::min<uint32_t>(response.reasonLen, 4096));
-        if (!reason.empty()) {
-            ok = ReadAll(pipe, eventHandle, reason.data(), reason.size(), ioDeadline);
+    if (ok && memcmp(response.magic, "DAMR", 4) == 0 && response.version == 2) {
+        size_t reasonLen = std::min<size_t>(response.reasonLen, kMaxReasonBytes);
+        if (reasonLen > 0) {
+            std::vector<char> reason;
+            try {
+                reason.resize(reasonLen);
+            } catch (...) {
+                reason.clear();
+            }
+            if (!reason.empty()) {
+                ok = ReadAll(pipe, eventHandle, reason.data(), reason.size(), ioDeadline);
+            }
         }
         if (ok) {
             if (response.status == 1) {
@@ -236,28 +391,106 @@ std::wstring GetStringAttribute(IAmsiStream* stream, AMSI_ATTRIBUTE attribute) {
     return std::wstring(buffer.data(), chars);
 }
 
-bool ReadContent(IAmsiStream* stream, std::vector<BYTE>* content) {
-    ULONGLONG size = GetFixedAttribute<ULONGLONG>(stream, AMSI_ATTRIBUTE_CONTENT_SIZE);
-    if (size == 0 || size > kMaxContent) return false;
-    PBYTE address = GetFixedAttribute<PBYTE>(stream, AMSI_ATTRIBUTE_CONTENT_ADDRESS);
+}  // namespace
+
+namespace {
+
+bool ReadRange(IAmsiStream* stream, ULONGLONG offset, size_t length, PBYTE address,
+               std::vector<BYTE>* out) {
+    if (length == 0) return true;
+    if (offset > 0xFFFFFFFFFFFFFFFFULL - static_cast<ULONGLONG>(length)) return false;
     if (address != nullptr) {
-        content->assign(address, address + static_cast<size_t>(size));
-        return true;
-    }
-    content->reserve(static_cast<size_t>(size));
-    BYTE chunk[8192];
-    ULONGLONG position = 0;
-    while (position < size && content->size() < kMaxContent) {
-        ULONG read = 0;
-        if (FAILED(stream->Read(position, sizeof(chunk), chunk, &read)) || read == 0) {
+        try {
+            out->insert(out->end(), address + static_cast<size_t>(offset),
+                        address + static_cast<size_t>(offset) + length);
+        } catch (...) {
             return false;
         }
-        size_t remaining = static_cast<size_t>(size - position);
-        size_t take = std::min<size_t>(read, remaining);
-        content->insert(content->end(), chunk, chunk + take);
-        position += take;
+        return true;
     }
-    return !content->empty();
+    BYTE chunk[16384];
+    ULONGLONG position = offset;
+    size_t remaining = length;
+    while (remaining > 0) {
+        ULONG want = static_cast<ULONG>(std::min<size_t>(remaining, sizeof(chunk)));
+        ULONG read = 0;
+        if (FAILED(stream->Read(position, want, chunk, &read)) || read == 0) {
+            return false;
+        }
+        size_t take = std::min<size_t>(read, remaining);
+        try {
+            out->insert(out->end(), chunk, chunk + take);
+        } catch (...) {
+            return false;
+        }
+        position += take;
+        remaining -= take;
+    }
+    return true;
+}
+
+bool ReadContent(IAmsiStream* stream, std::vector<BYTE>* content, uint32_t* flags) {
+    *flags = 0;
+    ULONGLONG size = GetFixedAttribute<ULONGLONG>(stream, AMSI_ATTRIBUTE_CONTENT_SIZE);
+    if (size == 0) return false;
+    PBYTE address = GetFixedAttribute<PBYTE>(stream, AMSI_ATTRIBUTE_CONTENT_ADDRESS);
+    try {
+        if (size <= kMaxContent) {
+            content->reserve(static_cast<size_t>(size));
+            if (!ReadRange(stream, 0, static_cast<size_t>(size), address, content)) {
+                return false;
+            }
+            return !content->empty();
+        }
+        // 超大脚本不再整段跳过（跳过等于放行）：取首尾各 4 MiB 拼接扫描，
+        // 既覆盖头部载荷也覆盖尾部追加的恶意逻辑，并受 8 MiB 上限约束。
+        *flags |= kFlagContentTruncated;
+        content->reserve(kMaxContent);
+        if (!ReadRange(stream, 0, kSampleHead, address, content)) return false;
+        if (!ReadRange(stream, size - kSampleTail, kSampleTail, address, content)) {
+            return false;
+        }
+        return content->size() == kMaxContent;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool SampleNotifyBuffer(const void* buffer, ULONG length, std::vector<BYTE>* content,
+                        uint32_t* flags) {
+    *flags = 0;
+    if (buffer == nullptr || length == 0) return false;
+    const BYTE* bytes = static_cast<const BYTE*>(buffer);
+    try {
+        if (length <= kMaxContent) {
+            content->assign(bytes, bytes + length);
+            return true;
+        }
+        *flags |= kFlagContentTruncated;
+        content->reserve(kMaxContent);
+        content->insert(content->end(), bytes, bytes + kSampleHead);
+        content->insert(content->end(), bytes + length - kSampleTail, bytes + length);
+        return content->size() == kMaxContent;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Convert metadata once, consult the process-local cache, then (on miss) query
+// the broker. Only definitive clean/detected verdicts are cached.
+BrokerVerdict ScanContent(const std::vector<BYTE>& content, const std::wstring& name,
+                          const std::wstring& appName, uint32_t flags, uint64_t session) {
+    if (content.empty()) return BrokerVerdict::kClean;
+    std::string nameUtf8;
+    std::string appUtf8;
+    if (!WideToUtf8(name, kMaxNameUtf8, &nameUtf8)) nameUtf8.clear();
+    if (!WideToUtf8(appName, kMaxAppUtf8, &appUtf8)) appUtf8.clear();
+    CacheKey key = MakeCacheKey(content, nameUtf8, appUtf8, flags);
+    BrokerVerdict cached = BrokerVerdict::kClean;
+    if (CacheLookup(key, &cached)) return cached;
+    BrokerVerdict verdict = QueryBroker(content, nameUtf8, appUtf8, flags, session);
+    CacheStore(key, verdict);
+    return verdict;
 }
 
 class __declspec(uuid("7d3e5c2a-9b4e-4a42-9c3d-6f1a2b8c4d51"))
@@ -287,15 +520,16 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Scan(IAmsiStream* stream, AMSI_RESULT* result) override {
         if (stream == nullptr || result == nullptr) return E_POINTER;
+        *result = AMSI_RESULT_NOT_DETECTED;
         std::vector<BYTE> content;
-        if (!ReadContent(stream, &content)) {
-            *result = AMSI_RESULT_NOT_DETECTED;
-            return S_OK;
-        }
+        uint32_t flags = 0;
+        if (!ReadContent(stream, &content, &flags)) return S_OK;
         std::wstring name = GetStringAttribute(stream, AMSI_ATTRIBUTE_CONTENT_NAME);
-        *result = QueryBroker(content, name) == BrokerVerdict::kDetected
-                      ? AMSI_RESULT_DETECTED
-                      : AMSI_RESULT_NOT_DETECTED;
+        std::wstring appName = GetStringAttribute(stream, AMSI_ATTRIBUTE_APP_NAME);
+        uint64_t session = GetFixedAttribute<ULONGLONG>(stream, AMSI_ATTRIBUTE_SESSION);
+        if (ScanContent(content, name, appName, flags, session) == BrokerVerdict::kDetected) {
+            *result = AMSI_RESULT_DETECTED;
+        }
         return S_OK;
     }
     void STDMETHODCALLTYPE CloseSession(ULONGLONG) override {}
@@ -307,17 +541,16 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Notify(PVOID buffer, ULONG length, LPCWSTR contentName,
                                      LPCWSTR appName, AMSI_RESULT* result) override {
-        UNREFERENCED_PARAMETER(appName);
         if (result == nullptr) return E_POINTER;
-        if (buffer == nullptr || length == 0 || length > kMaxContent) {
-            *result = AMSI_RESULT_NOT_DETECTED;
-            return S_OK;
+        *result = AMSI_RESULT_NOT_DETECTED;
+        std::vector<BYTE> content;
+        uint32_t flags = 0;
+        if (!SampleNotifyBuffer(buffer, length, &content, &flags)) return S_OK;
+        std::wstring name = contentName ? contentName : L"";
+        std::wstring app = appName ? appName : L"";
+        if (ScanContent(content, name, app, flags, 0) == BrokerVerdict::kDetected) {
+            *result = AMSI_RESULT_DETECTED;
         }
-        std::vector<BYTE> content(static_cast<BYTE*>(buffer),
-                                  static_cast<BYTE*>(buffer) + length);
-        *result = QueryBroker(content, contentName ? contentName : L"") ==
-                          BrokerVerdict::kDetected
-                      ? AMSI_RESULT_DETECTED : AMSI_RESULT_NOT_DETECTED;
         return S_OK;
     }
 private:
@@ -378,6 +611,17 @@ std::wstring ClsidString() {
     return text;
 }
 
+std::wstring ModulePath() {
+    if (g_module == nullptr) return std::wstring();
+    for (DWORD size = 260; size <= 32768; size *= 2) {
+        std::vector<wchar_t> buffer(static_cast<size_t>(size) + 1, L'\0');
+        DWORD length = GetModuleFileNameW(g_module, buffer.data(), size);
+        if (length == 0) return std::wstring();
+        if (length < size) return std::wstring(buffer.data(), length);
+    }
+    return std::wstring();
+}
+
 }  // namespace
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -404,12 +648,8 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
 }
 
 STDAPI DllRegisterServer() {
-    if (g_module == nullptr) return E_UNEXPECTED;
-    wchar_t modulePath[MAX_PATH] = {};
-    if (GetModuleFileNameW(g_module, modulePath, ARRAYSIZE(modulePath)) == 0 ||
-        wcslen(modulePath) >= ARRAYSIZE(modulePath) - 1) {
-        return E_UNEXPECTED;
-    }
+    std::wstring modulePath = ModulePath();
+    if (modulePath.empty()) return E_UNEXPECTED;
     std::wstring clsid = ClsidString();
     if (clsid.empty()) return E_UNEXPECTED;
     wchar_t keyPath[256] = {};
@@ -421,7 +661,7 @@ STDAPI DllRegisterServer() {
     hr = StringCchPrintfW(keyPath, ARRAYSIZE(keyPath),
                           L"Software\\Classes\\CLSID\\%s\\InProcServer32", clsid.c_str());
     if (FAILED(hr)) return hr;
-    hr = SetKeyString(HKEY_LOCAL_MACHINE, keyPath, nullptr, modulePath);
+    hr = SetKeyString(HKEY_LOCAL_MACHINE, keyPath, nullptr, modulePath.c_str());
     if (FAILED(hr)) return hr;
     hr = SetKeyString(HKEY_LOCAL_MACHINE, keyPath, L"ThreadingModel", L"Both");
     if (FAILED(hr)) return hr;

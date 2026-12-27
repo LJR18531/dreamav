@@ -31,23 +31,36 @@ from typing import Any, Callable
 log = logging.getLogger(__name__)
 
 DEFAULT_PIPE = r"\\.\pipe\DreamAVAMSI"
-MAGIC_REQUEST = b"DAM1"
+MAGIC_REQUEST_V1 = b"DAM1"
+MAGIC_REQUEST = b"DAM2"
 MAGIC_RESPONSE = b"DAMR"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+COMPAT_PROTOCOL_VERSIONS = (1, PROTOCOL_VERSION)
 MAX_CONTENT_BYTES = 8 * 1024 * 1024
 MAX_NAME_BYTES = 1024
-SCAN_TIMEOUT_S = 5.0
+MAX_APP_BYTES = 1024
+MAX_REASON_BYTES = 4096
+# 与原生 Provider 的 kIoBudgetMs=2000ms 对齐：broker 必须在宿主放弃等待前
+# 返回明确的 ERROR（fail-open），不能让宿主卡到 Provider 超时。
+SCAN_TIMEOUT_S = 1.5
 MAX_CLIENTS = 16
-CLIENT_READ_TIMEOUT_S = 8.0
-CACHE_MAX_ENTRIES = 512
+CLIENT_READ_TIMEOUT_S = 4.0
+CACHE_MAX_ENTRIES = 1024
 CACHE_TTL_S = 300.0
 SCAN_WORKERS = 8
+SCAN_QUEUE_FACTOR = 2
+PIPE_BUFFER_BYTES = 256 * 1024
+FLAG_CONTENT_TRUNCATED = 0x00000001
 
 STATUS_NOT_DETECTED = 0
 STATUS_DETECTED = 1
 STATUS_ERROR = 2
 
-REQUEST = struct.Struct("<4sIII")
+# 协议 v1：magic version contentLen nameLen（16 字节，兼容旧 Provider）
+REQUEST_V1 = struct.Struct("<4sIII")
+# 协议 v2：magic version contentLen nameLen appLen flags session（32 字节）
+REQUEST = struct.Struct("<4sIIIIIQ")
+REQUEST_V2_EXTRA = struct.Struct("<IIQ")
 RESPONSE = struct.Struct("<4sIIII")
 
 # 仅允许本机 SYSTEM/管理员完全控制，已认证本机用户读写；管道同时带
@@ -64,12 +77,33 @@ AMSI_CRITICAL_SIGNALS = frozenset({
     "destroy_boot_config",
     "destroy_system_folder",
     "email_worm_outlook",
+    # 结构化高置信信号：WMI 事件持久化、文件关联劫持、介质/IRC 蠕虫传播、
+    # Linux 远程下载管道执行/批量爆破、强混淆壳。正常业务脚本不会单独命中。
+    "persist_wmi_event",
+    "file_association_hijack",
+    "worm_autorun_inf",
+    "worm_mirc_spread",
+    "shell_remote_pipe",
+    "shell_masscan_bruteforce",
+    "obf_assignment_swarm",
+    "obf_noise_padding",
+    "js_obfuscator_io",
+    "vbs_obf_createobject",
 })
 # 高置信组合：下载并执行（隐藏窗口）是典型恶意下载器，不需要等综合分过 0.5。
 AMSI_SIGNAL_COMBOS = (
     frozenset({"ps_download", "ps_iex"}),
     frozenset({"ps_iex", "ps_encoded_command"}),
+    frozenset({"ps_frombase64", "ps_iex"}),
     frozenset({"ps_amsi_bypass", "ps_defender_exclusion"}),
+    frozenset({"ps_download", "ps_assembly_load"}),
+    frozenset({"obf_base64_script", "ps_iex"}),
+    frozenset({"vbs_shell_run", "http_object"}),
+    frozenset({"vbs_shell_run", "download_exec_temp"}),
+    frozenset({"schtasks_payload", "schtasks_system"}),
+    frozenset({"download_exec_temp", "persist_run_key"}),
+    frozenset({"persist_run_key_suspicious", "execute_user_temp"}),
+    frozenset({"defense_firewall_disable", "defense_av_disable"}),
     frozenset({"destroy_shadow_copies", "destroy_disk_format"}),
     frozenset({"defense_wevtutil_clear", "defense_av_disable"}),
 )
@@ -84,46 +118,54 @@ def _printable_ratio(text: str) -> float:
     return printable / len(sample)
 
 
+def _decode_utf16_text(raw: bytes, codec: str, label: str) -> tuple[bytes, str] | None:
+    """解码 UTF-16 文本；末尾截断的半个码元不会让整段脚本绕过检测。"""
+    if not raw:
+        return b"", label
+    try:
+        text = raw.decode(codec)
+    except UnicodeDecodeError:
+        text = raw.decode(codec, "replace")
+    if _printable_ratio(text) < 0.85:
+        return None
+    return text.encode("utf-8"), label
+
+
 def normalise_script_bytes(data: bytes) -> tuple[bytes, str]:
     """把 AMSI 脚本内容统一成 UTF-8，返回 ``(内容, 编码标签)``。
 
     PowerShell/WSH 通过 AMSI 送来的脚本经常是 UTF-16LE（无 BOM）；如果直接
     把原始字节交给 YARA，ASCII 字符串规则不会命中。这里只在文本特征足够强时
-    解码，PE/二进制内容保持原样，避免把二进制误当文本。
+    解码，PE/二进制内容保持原样，避免把二进制误当文本。对奇数长度/末尾损坏
+    的 UTF-16 做容错解码，防止攻击者用一个多余字节让整段脚本退回原样。
     """
     raw = bytes(data or b"")
     if not raw:
         return b"", "empty"
     if raw.startswith(b"\xff\xfe"):
-        try:
-            text = raw[2:].decode("utf-16-le")
-        except UnicodeDecodeError:
-            return raw, "binary"
-        return text.encode("utf-8"), "utf-16-le-bom"
+        decoded = _decode_utf16_text(raw[2:], "utf-16-le", "utf-16-le-bom")
+        return decoded if decoded is not None else (raw, "binary")
     if raw.startswith(b"\xfe\xff"):
-        try:
-            text = raw[2:].decode("utf-16-be")
-        except UnicodeDecodeError:
-            return raw, "binary"
-        return text.encode("utf-8"), "utf-16-be-bom"
-    if len(raw) >= 16 and len(raw) % 2 == 0:
-        sample = raw[:8192]
-        even = sample[0::2]
-        odd = sample[1::2]
-        even_zeros = sum(1 for value in even if value == 0) / len(even)
-        odd_zeros = sum(1 for value in odd if value == 0) / len(odd)
-        codec = ""
-        if odd_zeros - even_zeros >= 0.25:
-            codec = "utf-16-le"
-        elif even_zeros - odd_zeros >= 0.25:
-            codec = "utf-16-be"
-        if codec:
-            try:
-                text = raw.decode(codec)
-            except UnicodeDecodeError:
+        decoded = _decode_utf16_text(raw[2:], "utf-16-be", "utf-16-be-bom")
+        return decoded if decoded is not None else (raw, "binary")
+    if len(raw) >= 8:
+        even_len = len(raw) & ~1
+        sample = raw[:min(8192, even_len)]
+        if len(sample) >= 8:
+            even = sample[0::2]
+            odd = sample[1::2]
+            even_zeros = sum(1 for value in even if value == 0) / len(even)
+            odd_zeros = sum(1 for value in odd if value == 0) / len(odd)
+            codec = ""
+            if odd_zeros - even_zeros >= 0.25:
+                codec = "utf-16-le"
+            elif even_zeros - odd_zeros >= 0.25:
+                codec = "utf-16-be"
+            if codec:
+                decoded = _decode_utf16_text(raw[:even_len], codec, codec)
+                if decoded is not None:
+                    return decoded
                 return raw, "binary"
-            if _printable_ratio(text) >= 0.9:
-                return text.encode("utf-8"), codec
     return raw, "utf-8"
 
 
@@ -188,6 +230,8 @@ _kernel32.WaitNamedPipeW.argtypes = [win.LPCWSTR, win.DWORD]
 _kernel32.WaitNamedPipeW.restype = win.BOOL
 _kernel32.CancelIoEx.argtypes = [win.HANDLE, ctypes.c_void_p]
 _kernel32.CancelIoEx.restype = win.BOOL
+_kernel32.GetNamedPipeClientProcessId.argtypes = [win.HANDLE, ctypes.POINTER(win.ULONG)]
+_kernel32.GetNamedPipeClientProcessId.restype = win.BOOL
 _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
     win.LPCWSTR, win.DWORD, ctypes.POINTER(win.LPVOID), ctypes.POINTER(win.ULONG),
 ]
@@ -212,7 +256,7 @@ def _create_pipe_instance(pipe_name: str) -> tuple[int, int]:
             sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), sd, False)
             handle = _kernel32.CreateNamedPipeW(
                 pipe_name, open_mode, pipe_mode, PIPE_UNLIMITED_INSTANCES,
-                64 * 1024, 64 * 1024, 0, ctypes.byref(sa))
+                PIPE_BUFFER_BYTES, PIPE_BUFFER_BYTES, 0, ctypes.byref(sa))
             error = ctypes.get_last_error() if (
                 handle == INVALID_HANDLE_VALUE or not handle) else 0
             return handle, error
@@ -221,7 +265,7 @@ def _create_pipe_instance(pipe_name: str) -> tuple[int, int]:
                 _kernel32.LocalFree(sd)
     handle = _kernel32.CreateNamedPipeW(
         pipe_name, open_mode, pipe_mode, PIPE_UNLIMITED_INSTANCES,
-        64 * 1024, 64 * 1024, 0, None)
+        PIPE_BUFFER_BYTES, PIPE_BUFFER_BYTES, 0, None)
     error = ctypes.get_last_error() if (handle == INVALID_HANDLE_VALUE or not handle) else 0
     return handle, error
 
@@ -244,7 +288,9 @@ def _read_exact(handle: int, size: int, deadline: float | None = None) -> bytes:
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError("AMSI pipe read timeout")
-                time.sleep(0.005)
+                # 1ms 轮询：Provider 已把整个请求合并为一次写出，绝大多数情况下
+                # 数据已就绪；过长的 sleep 会给每次脚本扫描平白增加数毫秒。
+                time.sleep(0.001)
         chunk = ctypes.create_string_buffer(want)
         read = win.DWORD()
         if not _kernel32.ReadFile(handle, chunk, len(chunk), ctypes.byref(read), None):
@@ -268,30 +314,67 @@ def _write_exact(handle: int, data: bytes) -> None:
         offset += written.value
 
 
-def encode_request(content: bytes, name: str = "") -> bytes:
+def _pipe_client_pid(handle: int) -> int:
+    """读取已连接管道客户端的 PID（仅用于审计元数据，失败返回 0）。"""
+    pid = win.ULONG(0)
+    try:
+        if _kernel32.GetNamedPipeClientProcessId(handle, ctypes.byref(pid)):
+            return int(pid.value)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def _limited_utf8(text: object, limit: int) -> bytes:
+    return str(text or "").encode("utf-8", "replace")[:limit]
+
+
+def encode_request(content: bytes, name: str = "", *, app_name: str = "",
+                   flags: int = 0, session: int = 0) -> bytes:
+    """编码协议 v2 请求：内容、脚本名、宿主应用名、标志和 AMSI 会话号。"""
     content = bytes(content or b"")[:MAX_CONTENT_BYTES]
-    name_bytes = str(name or "").encode("utf-8", "replace")[:MAX_NAME_BYTES]
-    return REQUEST.pack(MAGIC_REQUEST, PROTOCOL_VERSION,
-                        len(content), len(name_bytes)) + content + name_bytes
+    name_bytes = _limited_utf8(name, MAX_NAME_BYTES)
+    app_bytes = _limited_utf8(app_name, MAX_APP_BYTES)
+    return REQUEST.pack(
+        MAGIC_REQUEST, PROTOCOL_VERSION, len(content), len(name_bytes),
+        len(app_bytes), int(flags) & 0xFFFFFFFF,
+        int(session) & 0xFFFFFFFFFFFFFFFF,
+    ) + content + name_bytes + app_bytes
 
 
-def decode_response(data: bytes) -> dict[str, Any]:
+def encode_request_v1(content: bytes, name: str = "") -> bytes:
+    """兼容旧 Provider 的协议 v1 请求（用于升级窗口与回归测试）。"""
+    content = bytes(content or b"")[:MAX_CONTENT_BYTES]
+    name_bytes = _limited_utf8(name, MAX_NAME_BYTES)
+    return REQUEST_V1.pack(MAGIC_REQUEST_V1, 1, len(content), len(name_bytes)) + content + name_bytes
+
+
+def decode_response(data: bytes, *, expected_version: int | None = None) -> dict[str, Any]:
     if len(data) < RESPONSE.size:
         raise ValueError("AMSI response too short")
     magic, version, status, score_milli, reason_len = RESPONSE.unpack_from(data)
-    if magic != MAGIC_RESPONSE or version != PROTOCOL_VERSION:
+    if magic != MAGIC_RESPONSE:
         raise ValueError("AMSI response protocol mismatch")
-    if reason_len > len(data) - RESPONSE.size:
+    if expected_version is not None:
+        if version != int(expected_version):
+            raise ValueError("AMSI response protocol mismatch")
+    elif version not in COMPAT_PROTOCOL_VERSIONS:
+        raise ValueError("AMSI response protocol mismatch")
+    if reason_len > MAX_REASON_BYTES or reason_len > len(data) - RESPONSE.size:
         raise ValueError("AMSI response reason length invalid")
     reason = data[RESPONSE.size: RESPONSE.size + reason_len].decode("utf-8", "replace")
     return {"status": int(status), "score": int(score_milli) / 1000.0,
-            "reason": reason, "detected": int(status) == STATUS_DETECTED}
+            "reason": reason, "detected": int(status) == STATUS_DETECTED,
+            "protocol_version": int(version)}
 
 
-def encode_response(status: int, score: float = 0.0, reason: str = "") -> bytes:
-    reason_bytes = str(reason or "").encode("utf-8", "replace")[:4096]
+def encode_response(status: int, score: float = 0.0, reason: str = "",
+                    *, version: int = PROTOCOL_VERSION) -> bytes:
+    reason_bytes = _limited_utf8(reason, MAX_REASON_BYTES)
     score_milli = max(0, min(1000, int(round(float(score or 0.0) * 1000))))
-    return RESPONSE.pack(MAGIC_RESPONSE, PROTOCOL_VERSION,
+    if int(version) not in COMPAT_PROTOCOL_VERSIONS:
+        version = PROTOCOL_VERSION
+    return RESPONSE.pack(MAGIC_RESPONSE, int(version),
                          int(status), score_milli, len(reason_bytes)) + reason_bytes
 
 
@@ -308,6 +391,7 @@ class AmsiBroker:
                  on_event: Callable[[dict[str, Any]], None] | None = None,
                  max_clients: int = MAX_CLIENTS,
                  scan_workers: int = SCAN_WORKERS,
+                 scan_queue_limit: int | None = None,
                  client_timeout_s: float = CLIENT_READ_TIMEOUT_S,
                  cache_size: int = CACHE_MAX_ENTRIES,
                  cache_ttl_s: float = CACHE_TTL_S) -> None:
@@ -317,6 +401,11 @@ class AmsiBroker:
         self._on_event = on_event
         self._max_clients = max(1, int(max_clients))
         self._scan_workers = max(1, int(scan_workers))
+        self._scan_queue_limit = max(
+            self._scan_workers,
+            int(scan_queue_limit) if scan_queue_limit is not None
+            else self._scan_workers * max(1, SCAN_QUEUE_FACTOR),
+        )
         self._client_timeout_s = max(0.1, float(client_timeout_s))
         self._cache_size = max(0, int(cache_size))
         self._cache_ttl_s = max(1.0, float(cache_ttl_s))
@@ -325,9 +414,12 @@ class AmsiBroker:
         self._server_handle: int | None = None
         self._lock = threading.RLock()
         self._executor: ThreadPoolExecutor | None = None
+        self._pending_scans = 0
+        self._scan_epoch = 0
         self._counts: dict[str, int] = {
             "connections": 0, "scans": 0, "detected": 0, "errors": 0,
             "cache_hits": 0, "cache_misses": 0, "rejected": 0,
+            "saturated": 0, "truncated": 0,
         }
         self._cache: OrderedDict[tuple[str, str], tuple[float, tuple[int, float, str]]] = OrderedDict()
         self._active_clients = 0
@@ -349,6 +441,8 @@ class AmsiBroker:
             self._last_error = ""
             self._started_at = time.time()
             self._cache.clear()
+            self._pending_scans = 0
+            self._scan_epoch += 1
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(
                     max_workers=self._scan_workers, thread_name_prefix="amsi-scan")
@@ -399,6 +493,8 @@ class AmsiBroker:
         with self._lock:
             executor, self._executor = self._executor, None
             self._cache.clear()
+            self._scan_epoch += 1
+            self._pending_scans = 0
         if executor is not None:
             try:
                 executor.shutdown(wait=False, cancel_futures=True)
@@ -476,8 +572,9 @@ class AmsiBroker:
             pass
 
     def _client_thread(self, handle: int) -> None:
+        client_pid = _pipe_client_pid(handle)
         try:
-            self._serve_client(handle)
+            self._serve_client(handle, client_pid)
         except TimeoutError as exc:
             self._last_error = str(exc)
             if not self._stop.is_set():
@@ -500,19 +597,35 @@ class AmsiBroker:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _serve_client(self, handle: int) -> None:
+    def _serve_client(self, handle: int, client_pid: int = 0) -> None:
         deadline = time.monotonic() + self._client_timeout_s
-        header = _read_exact(handle, REQUEST.size, deadline)
-        magic, version, content_len, name_len = REQUEST.unpack(header)
-        if magic != MAGIC_REQUEST or version != PROTOCOL_VERSION:
+        prefix = _read_exact(handle, REQUEST_V1.size, deadline)
+        magic, version, content_len, name_len = REQUEST_V1.unpack(prefix)
+        app_len = 0
+        flags = 0
+        session = 0
+        if magic == MAGIC_REQUEST_V1 and version == 1:
+            protocol_version = 1
+        elif magic == MAGIC_REQUEST and version == PROTOCOL_VERSION:
+            extra = _read_exact(handle, REQUEST.size - REQUEST_V1.size, deadline)
+            app_len, flags, session = REQUEST_V2_EXTRA.unpack(extra)
+            protocol_version = PROTOCOL_VERSION
+        else:
             raise ValueError("AMSI 请求协议不匹配")
-        if content_len > MAX_CONTENT_BYTES or name_len > MAX_NAME_BYTES:
+        if (content_len > MAX_CONTENT_BYTES or name_len > MAX_NAME_BYTES
+                or app_len > MAX_APP_BYTES):
             raise ValueError("AMSI 请求长度超过上限")
+        if flags & ~FLAG_CONTENT_TRUNCATED:
+            raise ValueError("AMSI 请求标志无效")
         content = _read_exact(handle, content_len, deadline) if content_len else b""
         name = (_read_exact(handle, name_len, deadline) if name_len else b"").decode(
             "utf-8", "replace")
-        status, score, reason = self._scan(content, name)
-        _write_exact(handle, encode_response(status, score, reason))
+        app_name = (_read_exact(handle, app_len, deadline) if app_len else b"").decode(
+            "utf-8", "replace")
+        status, score, reason = self._scan(
+            content, name, app_name=app_name, flags=flags,
+            session=session, client_pid=client_pid)
+        _write_exact(handle, encode_response(status, score, reason, version=protocol_version))
         try:
             _kernel32.FlushFileBuffers(handle)
         except Exception:  # noqa: BLE001
@@ -550,9 +663,25 @@ class AmsiBroker:
             while len(self._cache) > self._cache_size:
                 self._cache.popitem(last=False)
 
-    def _scan(self, content: bytes, name: str) -> tuple[int, float, str]:
+    def clear_cache(self) -> int:
+        """清空扫描结果缓存，返回清除的条目数（规则更新后可立即生效）。"""
+        with self._lock:
+            count = len(self._cache)
+            self._cache.clear()
+            return count
+
+    def _scan(self, content: bytes, name: str, *, app_name: str = "", flags: int = 0,
+              session: int = 0, client_pid: int = 0) -> tuple[int, float, str]:
         with self._lock:
             self._counts["scans"] += 1
+            if flags & FLAG_CONTENT_TRUNCATED:
+                self._counts["truncated"] += 1
+        meta = {
+            "app_name": str(app_name or "")[:200],
+            "session": int(session),
+            "client_pid": int(client_pid),
+            "flags": int(flags),
+        }
         key = self._cache_key(content, name)
         cached = self._cache_get(key)
         if cached is not None:
@@ -562,79 +691,135 @@ class AmsiBroker:
                 if status == STATUS_DETECTED:
                     self._counts["detected"] += 1
             if status == STATUS_DETECTED:
-                self._record_hit(name, score, reason, cached=True)
+                self._record_hit(name, score, reason, cached=True, **meta)
             self._emit("scan", name=name[:200], status=status,
                        score=round(float(score or 0.0), 4),
                        bytes=len(content), reason=str(reason or "")[:300],
-                       cached=True)
+                       cached=True, **meta)
             return status, float(score or 0.0), str(reason or "")
         with self._lock:
             self._counts["cache_misses"] += 1
-            executor = self._executor
+            if self._pending_scans >= self._scan_queue_limit:
+                self._counts["saturated"] += 1
+                saturated = True
+                executor = None
+            else:
+                saturated = False
+                self._pending_scans += 1
+                slot_epoch = self._scan_epoch
+                executor = self._executor
+        if saturated:
+            self._emit("busy", pending=self._pending_scans,
+                       limit=self._scan_queue_limit, **meta)
+            return STATUS_ERROR, 0.0, "AMSI 扫描队列繁忙，未阻断"
+        slot_done = False
+
+        def release_slot() -> None:
+            nonlocal slot_done
+            with self._lock:
+                if slot_done:
+                    return
+                slot_done = True
+                if self._scan_epoch == slot_epoch:
+                    self._pending_scans = max(0, self._pending_scans - 1)
+
         if executor is None:
+            release_slot()
             with self._lock:
                 self._counts["errors"] += 1
+                self._last_error = "AMSI broker 未启动"
             return STATUS_ERROR, 0.0, "AMSI broker 未启动"
+
+        def run_scan() -> tuple[int, float, str]:
+            try:
+                return self.scanner(content, name)
+            finally:
+                release_slot()
+
+        future = None
         try:
-            future = executor.submit(self.scanner, content, name)
+            future = executor.submit(run_scan)
             status, score, reason = future.result(timeout=self.timeout_s)
             status = int(status)
             if status not in (STATUS_NOT_DETECTED, STATUS_DETECTED, STATUS_ERROR):
                 raise ValueError("AMSI scanner 返回了未知状态")
-            result = (status, float(score or 0.0), str(reason or ""))
+            result = (status, float(score or 0.0), str(reason or "")[:MAX_REASON_BYTES])
             self._cache_put(key, result)
             if status == STATUS_DETECTED:
                 with self._lock:
                     self._counts["detected"] += 1
-                self._record_hit(name, result[1], result[2], cached=False)
+                self._record_hit(name, result[1], result[2], cached=False, **meta)
             self._emit("scan", name=name[:200], status=status,
                        score=round(float(result[1]), 4),
                        bytes=len(content), reason=str(result[2])[:300],
-                       cached=False)
+                       cached=False, **meta)
             return result
         except FutureTimeout:
-            try:
-                future.cancel()
-            except Exception:  # noqa: BLE001
-                pass
+            cancelled = False
+            if future is not None:
+                try:
+                    cancelled = bool(future.cancel())
+                except Exception:  # noqa: BLE001
+                    cancelled = False
+            if cancelled:
+                release_slot()
             with self._lock:
                 self._counts["errors"] += 1
                 self._last_error = "AMSI 扫描超时"
+            self._emit("timeout", timeout_s=self.timeout_s, **meta)
             return STATUS_ERROR, 0.0, "AMSI 扫描超时，未阻断"
         except Exception as exc:  # noqa: BLE001
+            release_slot()
             with self._lock:
                 self._counts["errors"] += 1
                 self._last_error = f"{type(exc).__name__}: {exc}"
             return STATUS_ERROR, 0.0, f"{type(exc).__name__}: {exc}"
 
-    def _record_hit(self, name: str, score: float, reason: str, *, cached: bool) -> None:
+    def _record_hit(self, name: str, score: float, reason: str, *, cached: bool,
+                    app_name: str = "", session: int = 0, client_pid: int = 0,
+                    flags: int = 0) -> None:
         # 只保留风险特征/元数据，不保存脚本正文。
-        self._last_hit = {
+        hit: dict[str, Any] = {
             "at": time.time(),
             "name": str(name or "")[:200],
             "score": round(float(score or 0.0), 4),
             "reason": str(reason or "")[:300],
             "cached": bool(cached),
+            "app_name": str(app_name or "")[:200],
+            "session": int(session),
+            "client_pid": int(client_pid),
+            "truncated": bool(int(flags) & FLAG_CONTENT_TRUNCATED),
         }
+        with self._lock:
+            self._last_hit = hit
 
-    def scan(self, content: bytes, name: str = "") -> tuple[int, float, str]:
+    def scan(self, content: bytes, name: str = "", *, app_name: str = "", flags: int = 0,
+             session: int = 0, client_pid: int = 0) -> tuple[int, float, str]:
         """直接调用扫描器（测试/诊断用，不经过管道）。"""
-        return self._scan(bytes(content or b""), str(name or ""))
+        return self._scan(bytes(content or b""), str(name or ""), app_name=app_name,
+                          flags=flags, session=session, client_pid=client_pid)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             counts = dict(self._counts)
             cache_entries = len(self._cache)
             active = self._active_clients
+            pending = self._pending_scans
             last_hit = dict(self._last_hit) if self._last_hit else None
         return {"running": self.running, "pipe": self.pipe_name,
                 "counts": counts, "last_error": self._last_error,
                 "started_at": self._started_at,
+                "protocol_version": PROTOCOL_VERSION,
+                "compat_protocol_versions": list(COMPAT_PROTOCOL_VERSIONS),
                 "timeout_s": self.timeout_s,
                 "max_content_bytes": MAX_CONTENT_BYTES,
+                "max_name_bytes": MAX_NAME_BYTES,
+                "max_app_bytes": MAX_APP_BYTES,
                 "max_clients": self._max_clients,
                 "active_clients": active,
                 "scan_workers": self._scan_workers,
+                "scan_queue_limit": self._scan_queue_limit,
+                "pending_scans": pending,
                 "cache_entries": cache_entries,
                 "cache_size": self._cache_size,
                 "cache_ttl_s": self._cache_ttl_s,
@@ -662,14 +847,24 @@ def engine_scanner(engine_factory: Callable[[], Any], *,
         info = getattr(result, "script", None)
         if not isinstance(info, dict):
             # 兼容引擎未返回 script 字段（如单测 FakeResult / 脚本图层关闭）。
+            # 先按原始名字（未知后缀走内容闸门）分析，无法适用时再按 .ps1 兜底，
+            # 避免把无扩展名的 VBS/JS 脚本强行当成 PowerShell。
             try:
                 from .scan.scripts import SCRIPT_EXTENSIONS, analyze as script_analyze
                 label = name or "amsi"
-                suffix = os.path.splitext(label)[1].lower()
-                if suffix not in SCRIPT_EXTENSIONS:
-                    label = f"{label}.ps1"
-                sres = script_analyze(payload, label)
-                if sres is not None and sres.applicable:
+                candidates = [label]
+                stem = os.path.splitext(label)[0]
+                if stem and stem != label:
+                    candidates.append(stem)
+                if os.path.splitext(label)[1].lower() not in SCRIPT_EXTENSIONS:
+                    candidates.append(f"{label}.ps1")
+                sres = None
+                for candidate in dict.fromkeys(candidates):
+                    candidate_result = script_analyze(payload, candidate)
+                    if candidate_result is not None and candidate_result.applicable:
+                        sres = candidate_result
+                        break
+                if sres is not None:
                     info = {"score": float(sres.score),
                             "signals": list(sres.signals[:8]),
                             "kind": sres.kind}
@@ -684,13 +879,19 @@ def engine_scanner(engine_factory: Callable[[], Any], *,
         return score, signals, str(info.get("kind") or "")
 
     def scan(data: bytes, name: str) -> tuple[int, float, str]:
-        engine = engine_factory()
+        try:
+            engine = engine_factory()
+        except Exception as exc:  # noqa: BLE001
+            return STATUS_ERROR, 0.0, f"扫描引擎初始化失败：{type(exc).__name__}: {exc}"
         if engine is None:
             return STATUS_ERROR, 0.0, "扫描引擎不可用"
         payload, encoding = normalise_script_bytes(data)
         suffix = f"（{encoding}→UTF-8）" if encoding.startswith("utf-16") else ""
-        result = engine.scan_bytes(
-            payload, label=f"amsi://{name or 'script'}", detached=True)
+        try:
+            result = engine.scan_bytes(
+                payload, label=f"amsi://{name or 'script'}", detached=True)
+        except Exception as exc:  # noqa: BLE001
+            return STATUS_ERROR, 0.0, f"扫描引擎异常：{type(exc).__name__}: {exc}"
         verdict = getattr(getattr(result, "verdict", None), "value", "error")
         score = float(getattr(result, "score", 0.0) or 0.0)
         reasons = list(getattr(result, "reasons", []) or [])
@@ -726,7 +927,8 @@ def engine_scanner(engine_factory: Callable[[], Any], *,
 
 # ---------------------------------------------------------------- client（测试/诊断）
 def scan_via_pipe(content: bytes, name: str = "", pipe_name: str = DEFAULT_PIPE,
-                  timeout_ms: int = 5000) -> dict[str, Any]:
+                  timeout_ms: int = 5000, *, app_name: str = "", flags: int = 0,
+                  session: int = 0) -> dict[str, Any]:
     """通过命名管道请求 broker；供测试和 CLI 诊断使用。"""
     deadline = time.monotonic() + max(0.1, int(timeout_ms) / 1000.0)
     handle = INVALID_HANDLE_VALUE
@@ -748,16 +950,18 @@ def scan_via_pipe(content: bytes, name: str = "", pipe_name: str = DEFAULT_PIPE,
     if handle == INVALID_HANDLE_VALUE or not handle:
         raise OSError(last_error or ctypes.get_last_error(), "AMSI broker 管道不可用")
     try:
-        _write_exact(handle, encode_request(content, name))
+        _write_exact(handle, encode_request(
+            content, name, app_name=app_name, flags=flags, session=session))
         header = _read_exact(handle, RESPONSE.size, deadline)
         magic, version, status, score_milli, reason_len = RESPONSE.unpack(header)
-        if magic != MAGIC_RESPONSE or version != PROTOCOL_VERSION:
+        if magic != MAGIC_RESPONSE or version not in COMPAT_PROTOCOL_VERSIONS:
             raise ValueError("AMSI broker 响应协议不匹配")
-        if reason_len > 4096:
+        if reason_len > MAX_REASON_BYTES:
             raise ValueError("AMSI broker 响应长度异常")
         body = _read_exact(handle, reason_len, deadline) if reason_len else b""
         return {"status": int(status), "score": score_milli / 1000.0,
                 "reason": body.decode("utf-8", "replace"),
-                "detected": int(status) == STATUS_DETECTED}
+                "detected": int(status) == STATUS_DETECTED,
+                "protocol_version": int(version)}
     finally:
         _kernel32.CloseHandle(handle)

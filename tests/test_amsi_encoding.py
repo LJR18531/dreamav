@@ -46,6 +46,26 @@ def test_empty_content() -> None:
     assert normalise_script_bytes(b"") == (b"", "empty")
 
 
+def test_utf16_odd_trailing_byte_does_not_bypass_normalisation() -> None:
+    text = "Write-Output 'x'\r\n# sekurlsa::logonpasswords mimikatz\r\n"
+    for prefix, codec, expected in (
+        (b"\xff\xfe", "utf-16-le", "utf-16-le-bom"),
+        (b"", "utf-16-le", "utf-16-le"),
+    ):
+        raw = prefix + text.encode(codec) + b"\x41"
+        payload, encoding = normalise_script_bytes(raw)
+        assert encoding == expected
+        assert b"sekurlsa::logonpasswords" in payload
+        assert b"mimikatz" in payload
+        assert b"\x00" not in payload
+
+
+def test_short_utf16_script_is_decoded() -> None:
+    payload, encoding = normalise_script_bytes("calc".encode("utf-16-le"))
+    assert payload == b"calc"
+    assert encoding == "utf-16-le"
+
+
 @pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
 def test_engine_scanner_uses_normalised_bytes(encoding: str) -> None:
     from dreamav.amsi import STATUS_NOT_DETECTED, engine_scanner

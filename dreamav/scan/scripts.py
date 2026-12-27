@@ -1121,7 +1121,7 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
     http_object = re.search(
         r"(?:msxml2?\.xmlhttp|microsoft\.xmlhttp|winhttp\.winhttprequest)", low
     )
-    if http_object and re.search(r"\.open\s*\(|\.send\s*\(", low):
+    if http_object and re.search(r"\.(?:open|send)\b\s*(?:\(|[\"'])", low):
         hits.append(_signal("http_object"))
 
     if "adodb.stream" in low and ("savetofile" in low or "write" in low):

@@ -1,0 +1,225 @@
+# DreamAV AMSI Provider
+
+DreamAV 的 AMSI 方案由 **原生成内 COM Provider DLL** 与 **用户态命名管道 broker** 组成：
+
+```text
+PowerShell / WSH / Office VBA
+        │  AMSI
+        ▼
+DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
+        │                                              │
+        └──── AMSI_RESULT_DETECTED ◄───────────────────┘  DreamAV 引擎 + 脚本检测链
+```
+
+- **Provider DLL**：`amsi/DreamAVAmsiProvider/DreamAVAmsiProvider.cpp`，x64，导出
+  `DllGetClassObject` / `DllCanUnloadNow` / `DllRegisterServer` / `DllUnregisterServer`，
+  实现 `IAntimalwareProvider` 与 `IAntimalwareProvider2`。
+- **Broker**：`dreamav/amsi.py`，默认命名管道 `\\.\pipe\DreamAVAMSI`，
+  `python -m dreamav amsi serve` 启动。
+- **仅高置信证据阻断**：引擎 verdict=`malicious`、high/critical YARA 证据，或脚本
+  检测链命中高置信单一信号/组合（如 AMSI 绕过、shellcode、破坏卷影、下载+执行链）。
+  普通 `suspicious`、引擎错误、超时、队列饱和都不阻断（fail-open），避免把启发式
+  误报或扫描故障变成脚本执行阻断。
+- **fail-open 语义**：broker 未启动、管道不可用或扫描超时时，Provider 返回
+  `AMSI_RESULT_NOT_DETECTED`，不伪造“干净”，也不让脚本宿主长时间卡死。
+
+## 管道协议（v2，兼容 v1）
+
+所有整数均为小端。
+
+### 请求
+
+v1（旧 Provider 仍在用，broker 兼容接收）：
+
+| 字段 | 大小 | 说明 |
+| --- | --- | --- |
+| magic | 4 | `DAM1` |
+| version | 4 | `1` |
+| contentLen | 4 | 脚本字节数，上限 8 MiB |
+| nameLen | 4 | 名称 UTF-8 字节数，上限 1024 |
+
+v2（当前 Provider）：
+
+| 字段 | 大小 | 说明 |
+| --- | --- | --- |
+| magic | 4 | `DAM2` |
+| version | 4 | `2` |
+| contentLen | 4 | 脚本字节数，上限 8 MiB |
+| nameLen | 4 | 内容名 UTF-8 字节数，上限 1024 |
+| appLen | 4 | 宿主应用名 UTF-8 字节数，上限 1024 |
+| flags | 4 | 见下表 |
+| session | 8 | AMSI session（`Notify` 路径为 0） |
+| 跟随段 | — | 一次性连续写入：`content` + `name` + `app`（name/app 为 UTF-8 字节） |
+
+v2 请求总长为 32 字节固定头 + `contentLen + nameLen + appLen` 字节。
+
+| 标志位 | 值 | 含义 |
+| --- | --- | --- |
+| `FLAG_CONTENT_TRUNCATED` | `0x1` | 超大脚本只发送了首尾采样，非完整内容 |
+
+v1 请求总长为 16 字节固定头 + `contentLen + nameLen` 字节；解析端按头部长度
+严格限界，name 截断至 1024 字节，兼容旧 Provider。
+
+### 响应（`DAMR`，20 字节）
+
+| 字段 | 大小 | 说明 |
+| --- | --- | --- |
+| magic | 4 | `DAMR` |
+| version | 4 | 随请求版本回应：v1 回 `1`，v2 回 `2` |
+| status | 4 | `0=NOT_DETECTED`，`1=DETECTED`，`2=ERROR` |
+| score | 4 | `score × 1000` 的整数（0–1000，对应 0.0–1.0） |
+| reasonLen | 4 | 后续 `reason` 的 UTF-8 字节数，上限 4096 |
+
+`reason` 为可选诊断文本（截断至 4096 字节）；v1/v2 响应布局相同。
+
+### Broker 并发、缓存与超时
+
+| 参数 | 值 | 说明 |
+| --- | --- | --- |
+| `SCAN_TIMEOUT_S` | 1.5 s | 单次引擎扫描超时，超时返回 `ERROR`（不阻断） |
+| `CLIENT_READ_TIMEOUT_S` | 4.0 s | 管道客户端读/发包超时 |
+| `MAX_CLIENTS` | 16 | 并发客户端上限 |
+| `SCAN_WORKERS` | 8 | 扫描线程池大小 |
+| `SCAN_QUEUE_FACTOR` | 2 | 等待队列上限 = `8 × 2 = 16` |
+| `CACHE_MAX_ENTRIES` | 1024 | 结果缓存条目上限 |
+| `CACHE_TTL_S` | 300 s | 缓存 TTL |
+| `PIPE_BUFFER_BYTES` | 256 KiB | 管道缓冲区 |
+
+- 扫描队列有界：饱和时立即回 `ERROR`（reason 提示“AMSI 扫描队列繁忙，未阻断”），
+  并计入 `counts.saturated`，不会无限堆线程或让宿主长时间等待。
+- 排队扫描超时被取消后会释放 pending 槽位；`epoch` 防止 broker 重启后旧任务误减计数。
+- 缓存键为 `(sha256(content), name.lower()[:260])`；相同内容+名称+非截断标记可命中
+  `cached:true`。截断内容仍会记录原始 `sha256` 与 `flags`。
+- 事件 `on_event` 与 `last_hit` 包含：`app_name`、`session`、`client_pid`（通过
+  `GetNamedPipeClientProcessId` 获取）、`flags`、`truncated`。
+- `status()` 字段包括：`protocol_version=2`、`compat_protocol_versions=[1,2]`、
+  `max_content_bytes`、`max_name_bytes`、`max_app_bytes`、`scan_timeout_s`、
+  `scan_queue_limit`、`pending_scans`、`counts`（含 `saturated`/`truncated`）等。
+- 提供 `clear_cache()` 供运行期主动清空结果缓存。
+
+### 脚本字节归一化
+
+`normalise_script_bytes` 会在送入 YARA/引擎前识别 UTF-16LE/BE（含 BOM 与无 BOM），
+转为 UTF-8；支持奇数长度与末尾半个码元容错，短至 8 字节的 UTF-16 无 BOM 脚本也会
+归一化，避免因编码绕过检测。可打印字符比例门槛为 0.85/0.9，非文本二进制不走该
+转换，避免破坏原始 PE 特征。
+
+## 原生 Provider 行为
+
+- 同时支持 `Scan(IAmsiStream*)` 与 `Notify(buffer, length, contentName, appName)`；
+  读取 `AMSI_ATTRIBUTE_CONTENT_SIZE`、`CONTENT_NAME`、`APP_NAME`、`SESSION`，
+  `Notify` 路径以 `session=0` 上报。
+- **大脚本不跳过**：内容超过 8 MiB 时，取头部 4 MiB + 尾部 4 MiB 拼接（共 8 MiB）
+  并置 `flags=FLAG_CONTENT_TRUNCATED`，既覆盖头部载荷也覆盖尾部追加逻辑。`Scan`
+  路径通过 `IAmsiStream::Read` 分块读取；`Notify` 路径直接从调用缓冲区采样。
+- **进程内缓存**：128 项、TTL 120 秒、`SRWLOCK` 保护；key 覆盖内容+名称+应用名+
+  flags+长度，只缓存 clean/detected 结果。同一进程重复执行同一脚本可绕过管道往返。
+- **时间预算**：连接预算 250 ms，整体 I/O 预算 2000 ms（broker 的 1.5 s 扫描超时
+  先于 Provider 预算返回明确 `ERROR`）。broker 不可用时约 250 ms fail-open。
+- **内存与安全性**：C++ 编译带 `/utf-8 /GS /guard:cf`，链接带
+  `/DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /guard:cf`；请求一次写入，缓冲区与长度
+  受上限约束，进程内异常/分配失败按 fail-open 处理。
+
+## 构建
+
+```powershell
+powershell -ExecutionPolicy Bypass -File amsi\build-amsi.ps1 -Configuration Release
+
+# 测试机可附加自签名测试证书（不是生产签名）
+powershell -ExecutionPolicy Bypass -File amsi\build-amsi.ps1 `
+  -Configuration Release -SignCertificateThumbprint <40位指纹>
+```
+
+产物：`bin\amsi\Release\DreamAVAmsiProvider.dll`。构建脚本自动探测最新 Windows SDK
+的 `um\x64\amsi.lib`（回退 `10.0.26100.0`），编译后通过 `dumpbin /exports` 校验
+四个必需导出；缺少任一导出则构建失败。
+
+## 安装（管理员）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File amsi\install-amsi.ps1 `
+  -DllPath (Resolve-Path bin\amsi\Release\DreamAVAmsiProvider.dll)
+
+# 启动 broker（保持运行；可在另一个提权窗口）
+.\.venv\Scripts\python.exe -m dreamav amsi serve
+
+# 卸载
+powershell -ExecutionPolicy Bypass -File amsi\install-amsi.ps1 -Unregister
+```
+
+`install-amsi.ps1` 会：
+
+1. 创建 `%ProgramData%\DreamAV\AMSI\`，用 `icacls` 设置严格 ACL（移除继承；
+   `SYSTEM`/`Administrators` 完全控制，`Users` 仅读取执行，使用 SID 避免本地化名称）；
+2. 以 staged copy + 原子移动方式复制 DLL 并校验 SHA-256；
+3. 调用 `regsvr32` 注册 COM CLSID / `InProcServer32`（`ThreadingModel=Both`）；
+4. 写入 `HKLM\SOFTWARE\Microsoft\AMSI\Providers\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}`，
+   并回读校验 Provider 键与 `InProcServer32` 默认值等于目标 DLL 路径；
+5. 卸载时反注册 COM、尽力删除 Provider 键、DLL 与空目录。
+
+这些键位于 HKLM，必须管理员权限。安装脚本不启动 broker、不修改 PowerShell 策略。
+当前实现中 `regsvr32` 需要能加载 DLL，若 DLL 正被宿主进程占用，卸载删除可能失败，
+脚本会明确报告而不是静默成功。
+
+## 验证
+
+```powershell
+# 诊断直连：不经过 Provider，直接让引擎扫描脚本内容
+.\.venv\Scripts\python.exe -m dreamav amsi scan C:\path\suspicious.ps1
+
+# 查看 Provider 注册（管理员）
+reg query "HKLM\SOFTWARE\Microsoft\AMSI\Providers" /s
+reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\InProcServer32"
+```
+
+自动化测试：
+
+- `tests/test_amsi_broker.py`：v2 元数据/事件/status、v1 兼容、队列饱和
+  fail-open、排队超时释放 pending、`clear_cache`、高置信信号/组合、无扩展名脚本
+  fallback 分析、引擎工厂异常返回 `ERROR`。
+- `tests/test_amsi_api.py`：API 启停与扫描。
+- `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
+- `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
+  VBS `http.Open "GET"` 无括号调用的识别）。
+
+本轮已执行：
+
+```text
+pytest -q tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py tests/test_scripts_nonpe_guard.py
+32 passed
+```
+
+原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +
+mock `IAmsiStream`，连接本地测试 broker，不写注册表）验证了：
+
+- `Scan` / `Notify` 的 clean 返回 `AMSI_RESULT_NOT_DETECTED=1`、恶意内容返回
+  `AMSI_RESULT_DETECTED=32768`；
+- v2 元数据（`app_name`、`session=0x123456789`、`client_pid`、`flags`）正确到达
+  broker；
+- 进程内缓存：同进程连续两次 `Notify` 第一次触发 broker 扫描、第二次 0 ms 且
+  broker 只收到一次事件；
+- 9 MiB 脚本首尾采样（`flags=1`、`bytes=8388608`）：尾部载荷检出耗时约 62 ms；
+- broker 未启动时 Provider 约 250 ms 返回 `NOT_DETECTED`（fail-open）。
+
+2026-12-12 管理员注册后做过早期版本真机宿主验证（测试后已卸载）：PowerShell 5.1
+实际加载旧版 Provider，恶意探针退出码 1 并报 `ScriptContainedMaliciousContent`，
+良性脚本退出码 0；并据此修复了 UTF-16LE 脚本归一化。该记录对应旧版 DLL，本轮
+未重新执行 HKLM 注册安装与 PowerShell 宿主实测。
+
+## 边界（重要）
+
+- **不是 PPL/ELAM**。AMSI Provider 是用户态 COM DLL；在受保护进程中加载仍受
+  Windows Code Integrity 的 antimalware signing level 约束，测试证书不授予
+  Microsoft 的 PPL/ELAM 签名。
+- **覆盖范围**：已验证 x64 Windows PowerShell 5.1 的进程内加载（早期版本）与
+  x64 mock `IAmsiStream` / `Notify` 路径（本轮）；不覆盖 WOW64/x86、WSH、Office
+  VBA，也不声称已在本轮做过整机注册验证。
+- **大脚本采样边界**：9 MiB 脚本若恶意载荷只位于中部（头 4 MiB 与尾 4 MiB 之外），
+  当前首尾采样不会看到它；这是 8 MiB 上限下“覆盖头尾、避免跳过等于放行”的已知
+  取舍。`large-mid` harness 已验证该边界返回 clean（`flags=1`）。
+- **进程内缓存粒度**：以内容+名称+应用名+flags+长度为 key，最多 128 项 / 120 秒；
+  同一进程内内容相同但名称不同会重新扫描，不会互相污染结果。
+- **部署状态**：broker 仍是 `amsi serve` 前台进程（GUI 也有启停入口），当前未
+  自动安装为 Windows 服务；Provider 未注册时不会生效，broker 未运行时 fail-open。
+- Provider 由脚本宿主加载，受宿主完整性/签名策略影响；如果宿主拒绝加载，需要在
+  Code Integrity/安全日志中查原因，不能靠修改注册表强行绕过。
