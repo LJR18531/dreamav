@@ -1,0 +1,433 @@
+# DreamAVApiGuard 内核层系统规则包（224 条，2026-12-27 十四次优化）
+
+规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1 / wire layout 均未变化）。合作租户仍保留 32 槽，规则总数仍为 224，不改变共享 256 槽布局。驱动随十次优化升至 **1.7.1**：`ApigFindProcessRule` 增加 `DesiredAccess` 参数，跳过与请求访问权限无交集的规则并继续检查同租户后续规则，消除窄规则遮蔽后续规则的隐患。
+
+> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是本次规则优化前的计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**160 block / 64 monitor**）为准，驱动版本与 1.7.1 修复见第 14 节。
+
+## 1. 计数
+
+总计 **224** 条：**160 block + 64 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64）。
+
+| 类型 | block | monitor | 小计 |
+| --- | ---: | ---: | ---: |
+| `process_access` | 54 | 1 | 55 |
+| `registry` | 20 | 28 | 48 |
+| `process_create` | 86 | 18 | 104 |
+| `kernel_image` | 0 | 7 | 7 |
+| `thread_create` | 0 | 10 | 10 |
+| **合计** | **160** | **64** | **224** |
+
+## 2. 关键修复
+
+- **`PROCESS_STRIP_MASK` 缺 `PROCESS_TERMINATE(0x1)`**：旧值 `0x7A` 注释声称包含 `TERMINATE`，实际 `0x2` 是 `PROCESS_CREATE_THREAD`。驱动 `ApigFindProcessRule` 先取规则掩码，再在 `ApigObjectPreOperation` 计算 `DesiredAccess & ruleMask`；仅申请终止权限（`0x1`）的句柄打开不会与旧掩码相交，导致 `lsass.exe`、`lsaiso.exe` 以及所有关键进程 monitor 规则对 terminate-only 打开完全静默（既不阻断也不产事件）。现改为 `0x7B`（TERMINATE|CREATE_THREAD|VM_OP|VM_READ|VM_WRITE|DUP_HANDLE），并同步 `lsaiso.exe` 使用完整 `PROCESS_STRIP_MASK`。
+- **HKCU 规则只覆盖上传进程 SID 的问题**：客户端 `registry_pattern_to_native` 把 `HKCU` 展开为上传进程 `current_user_sid()`；主程序以 SYSTEM 运行时映射到服务 SID，其他登录用户或 `.DEFAULT` 的 HKCU 写入全部漏检。内置规则全部改用 `HKU\*`（规范化为 `\Registry\User\*`），首轮后共 13 条（6 block + 7 monitor，均为已加载用户 Hive 通配），覆盖所有已加载用户 Hive，并与驱动大小写不敏感通配符匹配语义一致；`tests/test_guard_kernel_api.py` 增加跨 SID 匹配断言。经九次优化融合/调整后，当前字面 `HKU\*` 规则为 11 条（7 block + 4 monitor），另有一条原生模式 `\Registry\*\*Software\Microsoft\Command Processor` 同时覆盖 HKLM 与 HKU。
+
+## 3. 新增/升级为 block 的规则
+
+### 3.1 进程句柄访问（`process_access`，+3）
+
+- `MsMpEng.exe`、`MpDefenderCoreService.exe`、`SecurityHealthService.exe`：由 monitor 升级为 block，剥离 terminate / create_thread / VM_OP / VM_READ / VM_WRITE / dup_handle；正常调用方的 `PROCESS_QUERY_LIMITED_INFORMATION` 不在掩码内，不受影响。
+
+### 3.2 注册表（`registry`，+4）
+
+- `HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*\SilentProcessExit` 的 `MonitorProcess` 值写入（`set_value`）：高置信 IFEO 持久化；替换已移除的旧版非 IFEO `SilentProcessExit*` monitor。
+- 每用户协议/命令处理器 UAC 劫持：`HKU\*\Software\Classes\ms-msdt\Shell\Open\Command`、`search-ms\Shell\Open\Command`、`Folder\Shell\Open\Command` 由 monitor 升级为 block。
+- `ms-officecmd\Shell\Open\Command` 保留 monitor（商店版/按用户安装 Office 可能注册该协议，避免误阻断）。
+
+### 3.3 进程创建（`process_create`，+14）
+
+- `lsass.exe` 创建任意子进程（`caller=lsass.exe, target=*, value=*`）。
+- Office/浏览器启动编码 PowerShell：`winword.exe`、`excel.exe`、`outlook.exe`、`msedge.exe`、`chrome.exe` → `powershell.exe` 且命令行含 ` -enc`。
+- `winlogon.exe`、`spoolsv.exe` 启动 `mshta.exe` / `rundll32.exe`（原有 cmd / powershell / wscript 阻断基础上补齐）。
+- 用户可写目录脚本宿主：`mshta.exe` 执行 `*\users\public\*`、`*\windows\temp\*`；`cscript.exe` / `wscript.exe` 执行 `*\users\public\*`（`wscript.exe` 原 monitor 升级为 block）。
+
+### 3.4 注册表观测（`registry`，+1）
+
+- `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs*` monitor。
+
+## 4. 为保持 224 槽移除/合并的低价值 monitor
+
+- `process_access`（-2）：`audiodg.exe`、`fontdrvhost.exe`。
+- `registry`（净 -10）：升级为 block 的 `Folder` / `ms-msdt` / `search-ms`（-3）；移除旧非 IFEO `SilentProcessExit*`、`Policies\Explorer`（HKLM/HKCU 各一，其 `Explorer\Run*` 保留）、`Drivers32*`、`LogonUI`、`RDP-Tcp`、`Services\EventLog\*`、`Policies\...\EventLog\*`（-8）；新增 `KnownDLLs*`（+1）。
+- `process_create`（净 -6）：升级为 block 的 `wscript.exe *\users\public\*`（-1）；移除与 `*-w hidden*` 子集重复的 `powershell.exe *-nop*-w hidden*`、与 `mshta.exe *` 重复的 `mshta.exe *\users\public\*`、较宽泛/低价值的 `curl.exe *-o*http*`、`bitsadmin.exe *http*`、`certutil.exe *-decode*`（-5）。
+
+## 5. 验证
+
+- `tests/test_guard_kernel_api.py` 更新精确计数、掩码、全用户 Hive 归一化、新增 block 目标与签名唯一性断言。
+- 目标回归命令：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_guard_kernel_api.py tests\test_kernel_api_guard.py tests\test_partner_api_guard_150.py tests\test_partner_api_guard_160.py tests\test_partner_api_guard_170.py -q
+```
+
+## 6. 二次优化：block 78 → 93（仍为 224 条）
+
+### 6.1 进程句柄访问：核心系统进程 monitor 升级为 block（+5 block / -5 monitor，总数不变）
+
+`winlogon.exe`、`services.exe`、`wininit.exe`、`csrss.exe`、`smss.exe` 由 monitor 升级为 block，使用完整 `PROCESS_STRIP_MASK`（`0x7B`：TERMINATE | CREATE_THREAD | VM_OP | VM_READ | VM_WRITE | DUP_HANDLE）。`PROCESS_QUERY_LIMITED_INFORMATION` 等只读查询权限不在掩码内，正常调用不受影响；终止/注入/读内存/复制句柄等危险打开被内核直接拒绝。`process_access` 变为 **10 block / 14 monitor**。
+
+### 6.2 注册表：新增 per-user exefile Open 命令阻断（+1 block）
+
+- `HKU\*\Software\Classes\exefile\Shell\Open\command` block（此前仅有 `Shell\Runas\command` block）：封堵按用户篡改可执行文件打开命令的劫持链，覆盖全部已加载用户 Hive。
+
+### 6.3 进程创建：新增 9 条高置信 block
+
+- 服务持久化落地用户可写目录（3 条）：`sc.exe` 命令行包含 `binpath` 且路径位于 `\users\public\`、`\windows\temp\`、`\downloads\`。
+- 备份破坏（1 条）：`wbadmin.exe` 命令含 `delete` 与 `systemstatebackup`（与既有 `delete catalog` block 互补）。
+- 服务宿主启动脚本宿主/交互 shell（5 条）：`services.exe` 创建 `cmd.exe`、`powershell.exe`、`wscript.exe`、`mshta.exe`、`rundll32.exe` 任一子进程即阻断。
+- `process_create` 变为 **60 block / 33 monitor**（93 条）。
+
+### 6.4 为保持 224 槽移除的低价值 monitor（-10）
+
+- `process_create`（-4）：`wevtutil.exe *cl*`（保留 `*clear-log*`）、`regsvr32.exe */i:*`（精确 `/i:http(s)` block 保留）、`powershell.exe *downloadfile*`（保留 `downloadstring` / `invoke-webrequest`）、`bitsadmin.exe */transfer*`。
+- `registry`（-6）：`HKLM\...\Winlogon\SpecialAccounts*`、`HKLM\...\Authentication\Credential Provider Filters*`、`HKLM\...\Authentication\PLAP Providers*`、`HKLM\SOFTWARE\Policies\Microsoft\Windows\System`、`HKLM\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers`、`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Custom*`。
+
+### 6.5 二次优化后回归结果
+
+- 规则数 224（93 block / 131 monitor），无重复签名；block 均位于各类型 monitor 之前。
+- `test_guard_kernel_api.py` + 内核/合作租户 150/160/170 + 内核服务测试：**46 passed**。
+- 另加 `test_api_guard.py`、`test_partner_drivers.py`、`test_partner_active_defense.py`：**102 passed**；合计 **148 passed**。
+- 未修改驱动源码；本轮未重新构建/签名驱动，也未做真机加载复验。
+
+## 7. 三次优化：进程注入专项（block 93 → 116，仍为 224 条）
+
+### 7.1 新增掩码常量
+
+- `INJECTION_STRIP_MASK = 0x7A`：`CREATE_THREAD | VM_OPERATION | VM_READ(THREAD_SET_CONTEXT) | VM_WRITE | DUP_HANDLE`，**不含** `PROCESS_TERMINATE`，避免影响 PowerShell 正常 `Stop-Process` 等任务管理。
+- `INJECTION_TARGET_MASK = 0x6A`：`CREATE_THREAD | VM_OPERATION | VM_WRITE | DUP_HANDLE`，**不含** `PROCESS_VM_READ` 与 `PROCESS_TERMINATE`，保证 Defender / DreamAV 内存扫描与服务停止/重启不被误伤。
+
+### 7.2 高危调用方注入阻断（+12 条 `process_access` block）
+
+- 以下调用方以任意其他进程为目标申请注入权限时直接阻断（`0x7A`）：`powershell.exe`、`pwsh.exe`、`wscript.exe`、`cscript.exe`、`mshta.exe`、`rundll32.exe`、`regsvr32.exe`、`winword.exe`、`excel.exe`、`outlook.exe`。
+- 浏览器调用方使用较窄的 `0x6A`（不拦 VM_READ）：`msedge.exe`、`chrome.exe`。
+- 全部保留 `target=*`，覆盖任意目标进程（驱动自动跳过同进程目标）。
+
+### 7.3 关键目标注入专用阻断（11 条 monitor 升级为 block，使用 `0x6A`）
+
+`dwm.exe`、`SenseIR.exe`、`SenseCncProxy.exe`、`SgrmBroker.exe`、`sppsvc.exe`、`SppExtComObj.exe`、`taskhostw.exe`、`runtimebroker.exe`、`sihost.exe`、`SearchIndexer.exe`、`SearchProtocolHost.exe`。
+
+- 阻断对上述目标的远程线程创建、跨进程写内存、VM 操作和句柄复制；允许只读查询与内存扫描（`PROCESS_VM_READ` 不在掩码）以及正常终止。
+- 仍保留 3 条 `process_access` monitor：`spoolsv.exe`、`explorer.exe`、`svchost.exe`（避免误伤合法 UI 注入/服务调试场景，同时保留观测）。
+
+### 7.4 驱动首匹配语义下的规则顺序
+
+驱动 `ApigFindProcessRule` 返回首个“路径+操作”命中的规则，即使该规则掩码与 `DesiredAccess` 交集为 0 也不会继续查找下一条。因此 `process_access` block 顺序固定为：
+
+1. **核心目标全掩码 block（`0x7B`，含 TERMINATE）**：`lsass.exe`、`lsaiso.exe`、`winlogon.exe`、`services.exe`、`wininit.exe`、`csrss.exe`、`smss.exe`、`MsMpEng.exe`、`MpDefenderCoreService.exe`、`SecurityHealthService.exe`。
+2. **高危调用方注入 block（`0x7A` / `0x6A`）**：调用方规则不含 TERMINATE，不会遮蔽后续核心目标规则。
+3. **关键目标注入 block（`0x6A`）**：对非高危调用方兜底；其掩码是调用方 `0x7A` 的子集，无遮蔽损失。
+4. **monitor（`0x7B`）**。
+
+### 7.5 `thread_create` 远程线程观测扩展（+3 条 monitor，monitor-only）
+
+- 新增调用方位于下载目录的远程线程：`caller=*\Downloads\* → target=*`。
+- 新增核心目标远程线程观测：`*winlogon.exe`、`*services.exe`（与既有 `*lsass.exe` 一起覆盖登录/凭据/服务核心）。
+
+### 7.6 槽位平衡（移除 15 条低价值 monitor）
+
+- `process_create`（-4）：`powershell.exe *invoke-webrequest*`、`netsh.exe *firewall*opmode*disable*`（旧语法，保留 advfirewall 规则）、`vssadmin.exe *delete*`（已有高置信 block 覆盖删卷影）、`wbadmin.exe *delete*`（已有 catalog/systemstatebackup block）。
+- `registry`（-11）：`DOS Devices`、`Group Policy\Scripts\Startup*`、`HKU\*...\AppCompatFlags\Custom*`、`WMI\Autologger\*`、`NetworkProvider*`、`PowerShell\ScriptBlockLogging`、HKLM/HKU PowerShell `ExecutionPolicy`、HKU Chrome/Edge `ExtensionInstallForcelist*`、Firefox `Extensions` 策略。
+
+### 7.7 三次优化后验证
+
+- 规则数 224（116 block / 108 monitor），规范化签名 224 条唯一；block 全部位于各类型 monitor 之前。
+- 内核规则 + 内核/合作租户 150/160/170 + 内核服务测试：**46 passed**。
+- 另加 `test_api_guard.py`、`test_partner_drivers.py`、`test_partner_active_defense.py`：**102 passed**；合计 **148 passed**。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。
+
+## 8. 四次优化：DLL / 路径型注入与关键进程观测（block 116 → 120，仍为 224 条）
+
+### 8.1 用户可写目录启动的调用方注入阻断（+4 条 `process_access` block，`process_access` 变 37 block / 3 monitor）
+
+- `caller=*\Users\Public\* → target=*`（`0x7A`）
+- `caller=*\Downloads\* → target=*`（`0x7A`）
+- `caller=*\Windows\Temp\* → target=*`（`0x6A`）
+- `caller=*\AppData\Local\Temp\* → target=*`（`0x6A`）
+
+按调用方路径（而不是 exe 文件名）拦截从公共/下载/临时目录启动的任意载荷对其他进程执行远程线程创建、写内存、VM 操作、句柄复制（Public/Downloads 还包含 VM_READ/THREAD_SET_CONTEXT）；不拦终止权限。这类规则覆盖改名后的反射加载器、DLL 注入器、shellcode loader，不依赖其文件名。
+
+### 8.2 用户态 DLL 加载观测（+3 条 `kernel_image` monitor）
+
+- `*\Users\Public\* (kind=user)`：监控从公共目录 LoadLibrary 的 DLL。
+- `*\Downloads\* (kind=user)`：监控从下载目录加载的 DLL。
+- `*\Windows\Temp\* (kind=user)`：监控从 Windows 临时目录加载的 DLL。
+
+边界：`kernel_image` 只能看到通过 Windows 映像加载器（`LoadLibrary` / `NtMapViewOfSection`+loader）加载的模块；**反射加载/手动映射不会触发 LoadLibrary 映像回调**，因此反射 DLL 不靠 `kernel_image` 识别，而是靠其前置动作：`process_access` 阻断/审计（写内存、远程线程、句柄复制、SetContext）与 `thread_create` 远程线程观测；加载后的内存异常需要用户态 hook / 内存扫描 / AMSI / ETW 层补充。
+
+### 8.3 关键进程远程线程观测扩展（+3 条 `thread_create` monitor，变 10 条）
+
+- 新增目标：`*wininit.exe`、`*csrss.exe`、`*MsMpEng.exe`；与既有 `*lsass.exe`、`*winlogon.exe`、`*services.exe` 一起覆盖核心系统与 Defender 进程。
+- 仍为 monitor-only：`PsSetCreateThreadNotifyRoutine` 无法拒绝线程创建，拒绝发生在 OB 句柄回调（`process_access` block）。
+
+### 8.4 槽位平衡（移除 10 条低价值 monitor）
+
+- `registry`（-7）：`Winlogon\Notify*`（旧版）、`KnownDLLs*`、`HKU\*...\Credential Providers*`（保留 HKLM）、`Safeboot*`、`Services\WdNisSvc*`、`Services\WdNisDrv*`、`HKU Edge NativeMessagingHosts*`。
+- `process_create`（-3）：`powershell.exe *frombase64string*`（与编码命令规则重叠）、`wmic.exe *process*call*create*`、`reg.exe *winlogon*`（内核注册表回调已监控 Winlogon 键）。
+
+### 8.5 四次优化后验证
+
+- 规则数 224（120 block / 104 monitor），规范化签名 224 条唯一。
+- 内核规则 + 内核/合作租户 150/160/170 + 内核服务测试：**46 passed**。
+- 另加 `test_api_guard.py`、`test_partner_drivers.py`、`test_partner_active_defense.py`：**102 passed**；合计 **148 passed**。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。
+
+## 9. 五次优化：扩展脚本宿主/Office/开发工具调用方注入拦截（block 120 → 130，仍为 224 条）
+
+### 9.1 调用方注入阻断扩展（+9 条 `process_access` block，`process_access` 变 46 block / 3 monitor）
+
+- Office 组件（`0x7A`，不拦终止）：`powerpnt.exe`、`msaccess.exe`、`onenote.exe`、`mspub.exe`，与既有 `winword.exe`、`excel.exe`、`outlook.exe` 一致。
+- 开发/脚本/Web 宿主（`0x6A`，仅 CREATE_THREAD / VM_OPERATION / VM_WRITE / DUP_HANDLE，保留 VM_READ 与终止）：`python.exe`、`pythonw.exe`、`w3wp.exe`、`installutil.exe`、`msbuild.exe`。
+- 这些进程正常功能不需要对其他进程写内存/创建远程线程/复制句柄；按调用方映像名拦高危注入权限可覆盖恶意宏、Python 加载器、IIS WebShell、.NET LOLBins 反射加载/注入。选择 `0x6A` 而非 `0x7A` 是为了不影响普通调试器/性能分析器对目标进程的只读内存访问和正常终止操作。
+
+### 9.2 `process_create` 升级（+1 block / -1 monitor，总数不变）
+
+- `rundll32.exe` 执行 `*\users\public\*` 由 monitor 升级为 block；`rundll32.exe *\windows\temp\*` 仍为 monitor，避免部分安装器从临时目录加载 DLL 造成误报。
+
+### 9.3 槽位平衡（移除 9 条低价值 registry monitor）
+
+移除：`HKLM\...\Policies\Explorer\Run*`、`HKU\*\...\Windows`（旧版 AppInit，HKLM/WOW 版本保留）、`Services\*\Parameters` 整键（保留 `ServiceDll`/`DllName` 精确值监控）、`HKU\*\...\Policies\System`、`Policies\...\AppLocker`、`Windows Defender Security Center*`、`HKU\*...\CLSID\*\TreatAs`、`HKU\*...\Chrome\NativeMessagingHosts*`、`HKLM\...\Edge\NativeMessagingHosts*`。保留 `HKLM\...\Chrome\NativeMessagingHosts*` 及 HKLM Chrome/Edge 扩展策略监控。
+
+### 9.4 五次优化后验证
+
+- 规则数 224（130 block / 94 monitor），规范化签名 224 条唯一；`HKU\*` 实际 15 条（7 block / 8 monitor）。
+- 内核规则 + 内核/合作租户 150/160/170 + 内核服务测试：**46 passed**。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。
+
+## 10. 六次优化：规则融合 + 扩展（block 130 → 134，仍为 224 条）
+
+### 10.1 语义等价融合（共释放 17 槽）
+
+- **注册表 Hive 生命周期 + 元数据（-6 block）**：`HKLM\SAM*`、`HKLM\SECURITY*`、`HKLM\SYSTEM*` 各自把 `save_key`、`replace_key`、`set_information_key` 合并为 1 条多操作规则（驱动按位匹配 `Operations`，语义等价）；原 9 条（6 条 save/replace + 3 条 metadata）合并为 3 条，3 条 `\Registry\*` 的 `load_key` 保持独立。
+- **注册表 monitor 双版本/双子键融合（-6 monitor）**：
+  - `HKLM\SOFTWARE\*Microsoft\Windows\CurrentVersion\Run*` 合并 HKLM 与 WOW6432Node 两条；
+  - `HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Windows` 合并 HKLM 与 WOW6432Node 两条（AppInit）；
+  - `HKLM\SOFTWARE\Classes\*CLSID\*\*Server32` 合并普通与 WOW6432Node 两条（`*` 可匹配空串，驱动通配符支持）；
+  - `HKLM\SOFTWARE\*Microsoft\Windows Defender*` 合并普通与 Policies 两条；
+  - `HKLM\SOFTWARE\Policies\*\ExtensionInstallForcelist*` 合并 Chrome 与 Edge 两条；
+  - `HKU\*\Software\Classes\ms*\CurVer` 合并 `ms-settings` 与 `mscfile` 两条。
+- **进程句柄调用方临时路径（-1 block）**：`*\Windows\Temp\*` 与 `*\AppData\Local\Temp\*`（均 `0x6A`）融合为 `*\Temp\*`，同时覆盖任意 Temp 暂存目录；因掩码不含 VM_READ/TERMINATE，不扩大对正常只读调试与进程终止的影响。
+- **进程创建值模式融合（-3 block）**：`mshta.exe` 的 `http://`/`https://` 合并为 `*http*//*`，`javascript:`/`vbscript:` 合并为 `*script:*`；`regsvr32.exe` 的 `/i:http*`/`/i:https*` 合并为 `*/i:http*`。
+- **进程创建 monitor 融合（-1 monitor）**：`taskkill.exe` 的 `*senseir.exe*` 与 `*mssense.exe*` 合并为 `*sense*`。
+
+### 10.2 用释放槽位扩展 17 条高价值规则（+14 block / +3 monitor）
+
+- **`process_access` block（+8）**：
+  - 新增 3 个调用方（`0x6A`）：`regasm.exe`、`regsvcs.exe`、`msiexec.exe`；
+  - 新增 5 个关键目标（`0x6A`）：`LogonUI.exe`、`userinit.exe`、`Consent.exe`、`smartscreen.exe`、`LockApp.exe`。这些目标正常软件不需要远程写内存/创建线程/复制句柄；`0x6A` 保留终止与 VM_READ。
+- **`process_create` block（+6）**：
+  - `schtasks.exe` 命令行含 `*\downloads\*` 或 `*\windows\temp\*`（计划任务从用户下载/系统临时目录执行）；
+  - `wscript.exe`、`cscript.exe`、`mshta.exe`、`regsvr32.exe` 命令行含 `*\downloads\*`（下载目录脚本/HTA/COM DLL 执行）。
+- **`process_create` monitor（+3）**：
+  - `powershell.exe` 命令行含 `*\downloads\*`（补齐 Public / Windows Temp 脚本监控）；
+  - `fsutil.exe` 含 `*usn*deletejournal*`（删除 USN 日志，反取证）；
+  - `auditpol.exe` 含 `*clear*`（清空审计策略，防御规避）。
+
+### 10.3 六次优化后验证
+
+- 规则总数 224（**134 block / 90 monitor**），规范化签名 224 条唯一；`HKU\*` 实际 14 条（7 block / 7 monitor）。
+- 融合通配符已按驱动 `ApigWildcardMatch` 语义（大小写不敏感、`*` 匹配空串与跨 `\`）用测试断言覆盖：Run/Winlogon/WOW 两版本、CLSID 两版本、Defender 普通与 Policies、Chrome/Edge 扩展策略、per-user CurVer、`*\Temp\*` 两个目录。
+- 驱动 `ApigValidateRule` 允许 registry `Operations` 合并位（`REG_OP_VALID_MASK` 包含 `save_key|replace_key|set_information_key`），驱动无需改动。
+- 内核规则 + 内核/合作租户 150/160/170 + 内核服务测试：**46 passed**。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。
+
+## 11. 七次优化：基名通配符融合 + Office/服务持久化阻断（block 134 → 135，仍为 224 条）
+
+### 11.1 融合释放 6 槽（-5 block / -1 monitor）
+
+- **注入目标基名通配融合（-3 block）**：
+  - `SenseIR.exe` + `SenseCncProxy.exe` → `Sense*.exe`（覆盖全部 Sense 辅助进程，仍 `0x6A`）
+  - `sppsvc.exe` + `SppExtComObj.exe` → `Spp*.exe`（仍 `0x6A`）
+  - `SearchIndexer.exe` + `SearchProtocolHost.exe` → `Search*.exe`（同时覆盖 SearchFilterHost 等索引辅助进程，仍 `0x6A`）
+  - 基名模式无路径分隔符，驱动 `ApigMatchProcessPattern` 按映像基名大小写不敏感匹配；`0x6A` 不含 VM_READ / TERMINATE，不影响只读扫描与正常终止。
+- **注入调用方融合（-1 block）**：`python.exe` + `pythonw.exe` → `python*.exe`（同时覆盖版本化 `python3*.exe`，仍 `0x6A`）。
+- **exefile Shell 融合（-1 block）**：`HKU\*\Software\Classes\exefile\Shell\Open\command` 与 `Runas\command` 合并为 `HKU\*\Software\Classes\exefile\Shell\*\command`。
+- **Defender 服务键融合（-1 monitor）**：`Services\WdBoot*` 与 `Services\WdFilter*` 合并为 `Services\Wd*`（同时监测 WdNisSvc/WdiServiceHost 等 `Wd*` 服务键，仅 monitor）。
+
+### 11.2 新增 6 条高置信 block（+6 block）
+
+- **服务持久化**：`sc.exe` 的 `*binpath*\appdata\*`，阻断把服务二进制指向用户可写 AppData 目录。
+- **Office 子进程链**（5 条）：
+  - `winword.exe` → `mshta.exe`、`wscript.exe`
+  - `excel.exe` → `mshta.exe`、`wscript.exe`
+  - `outlook.exe` → `mshta.exe`
+  - Word/Excel/Outlook 正常功能不需要启动 HTML/WSH 宿主；覆盖利用文档、宏、RTF/邮件触发的 mshta/wscript 链，低误报。
+
+### 11.3 七次优化后验证
+
+- 规则总数 224（**135 block / 89 monitor**），规范化签名 224 条唯一；`HKU\*` 实际 13 条（6 block / 7 monitor）。
+- 测试新增基名通配符（`Sense*.exe` / `Spp*.exe` / `Search*.exe` / `python*.exe`）、`exefile\Shell\*\command`、`Services\Wd*` 匹配断言，以及 Office→mshta/wscript 和 `sc binpath appdata` 阻断断言。
+- 全部相关回归：**148 passed**；`py_compile`、`git diff --check` 通过。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。
+
+## 12. 八次优化：新增攻击面阻断 + monitor 升级为 block（block 135 → 141，仍为 224 条）
+
+### 12.1 新增/升级的主动防御能力
+
+- **Print Spooler 注入防护（monitor → block，0x6A）**：`spoolsv.exe` 由 `process_access` monitor 升级为注入专用 block；阻断远程线程、VM_OPERATION、VM_WRITE、句柄复制，保留 VM_READ/TERMINATE，覆盖 PrintNightmare 类打印后台注入链，不影响正常打印驱动加载。
+- **WMI Provider Host 注入阻断（+1 block，0x6A）**：新增目标 `wmiprvse.exe`；WMI 宿主正常不需要被外部进程写入内存或创建远程线程。
+- **AppCertDlls 注入持久化阻断（monitor → block）**：`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls` 由 monitor 升级为 block（write/lifecycle 掩码），阻断对 `CreateProcess` 子进程强制注入 DLL 的持久化点。
+- **Winlogon Userinit 登录劫持阻断（+1 block）**：`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` 的 `Userinit` 值 `set_value` 写入阻断；整键仍保留 monitor，读取/删除及其他值变更仍可观测。
+- **svchost 子进程链阻断（+2 block）**：`svchost.exe` 创建 `cmd.exe` / `powershell.exe` 直接 block；覆盖 WebShell、服务宿主逃逸和异常服务脚本链。
+
+### 12.2 槽位平衡（净 -6 monitor，全部转为/用于 block）
+
+- **合并**：`Services\WinDefend*` + `Services\Wd*` → `Services\W*d*`（覆盖 WinDefend、WdBoot、WdFilter 等服务键，仅 monitor）；
+- **合并**：`HKLM\SOFTWARE\Microsoft\WBEM\ESS\*` + `Wbem\CIMOM` → `HKLM\SOFTWARE\Microsoft\Wbem\*`（覆盖 WMI 持久化相关子键，仅 monitor）；
+- **移除低价值 monitor**：`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers*`（Shim 持久化观测）、`HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts*`（浏览器 Native Host 观测）；
+- `spoolsv.exe` 与 `AppCertDlls` 由 monitor 升级为 block（各 -1 monitor / +1 block）。
+
+### 12.3 八次优化后验证
+
+- 规则总数 224（**141 block / 83 monitor**），规范化签名 224 条唯一；`process_access` monitor 仅保留 `explorer.exe`、`svchost.exe`；`HKU\*` 仍为 13 条（6 block / 7 monitor）。
+- 测试新增 `spoolsv.exe` / `wmiprvse.exe` 注入 block、`AppCertDlls` block、Winlogon Userinit block、`svchost.exe → cmd/powershell` block、`Services\W*d*` 与 `HKLM\SOFTWARE\Microsoft\Wbem\*` 融合匹配断言。
+- 全部相关回归：**148 passed**；`py_compile`、`git diff --check` 通过。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。
+- 说明：以上为规则覆盖增强，尚未与第三方产品做实测对比，不能据规则数量宣称已超过某一商业产品。
+
+## 13. 九次优化：AppInit/COM 劫持/Explorer 注入/Defender 反篡改（block 141 → 147，仍为 224 条）
+
+### 13.1 新增 6 条高置信 block
+
+- **AppInit_DLLs 注入持久化阻断（+1 registry block）**：`HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Windows`（同时覆盖原生与 WOW6432Node）的值名通配 `*AppInit_DLLs*`，仅阻断 `set_value`，同时命中 `AppInit_DLLs` 与 `LoadAppInit_DLLs`；该键其他值变更仍由 monitor 观测。
+- **每用户 COM TreatAs 劫持阻断（+1 registry block）**：`HKU\*\Software\Classes\CLSID\*\TreatAs`，覆盖所有已加载用户 Hive；无需管理员权限的按用户 COM 重定向持久化被阻断。
+- **Explorer 外发注入阻断（+1 process_access block，0x6A）**：`explorer.exe` 作为调用方访问任意目标进程的 `INJECTION_TARGET_MASK`（CREATE_THREAD|VM_OPERATION|VM_WRITE|DUP_HANDLE，不含 VM_READ/TERMINATE）；与原有 `explorer.exe` 作为被注入目标的 monitor 互补，分别覆盖“Explorer 注入别人”和“别人注入 Explorer”。
+- **Defender 扫描/网络防护组件注入阻断（+2 process_access block，0x6A）**：目标 `MpCmdRun.exe`、`NisSrv.exe`；与核心全掩码 `MsMpEng.exe`、`MpDefenderCoreService.exe` 及 `SecurityHealthService.exe` 共同保护 Defender 全链路进程。
+- **Defender 注册表删除命令阻断（+1 process_create block）**：`reg.exe` 命令行同时包含 `delete` 与 `microsoft\windows defender` 即阻断，封堵通过 `reg delete` 破坏 Defender 配置键的脚本链。
+
+### 13.2 槽位平衡（-6 monitor）
+
+- **融合 HKU Run + Policies\Explorer\Run（-1 monitor）**：合并为 `HKU\*\Software\Microsoft\Windows\CurrentVersion\*Run*`，`*` 在驱动中可跨 `\`，同时覆盖 `CurrentVersion\Run*` 与 `Policies\Explorer\Run*`。
+- **融合 HKLM/HKU Command Processor AutoRun（-1 monitor）**：合并为原生模式 `\Registry\*\*Software\Microsoft\Command Processor`（值 `AutoRun`），`\Registry\*` 匹配 Machine/User，中间 `*` 在 HKU 下匹配 SID；客户端对以 `\Registry\` 开头的模式原样保留并交由驱动大小写不敏感通配符匹配。
+- **移除被覆盖的冗余 monitor（-1 monitor）**：`Services\*\Parameters` 的 `ServiceDll` 完全被既有 `Services\*` 的 `ServiceDll` 覆盖（`*` 可跨 `\`），删除冗余项；`DllName` 与 `FailureCommand` 保留。
+- **移除低价值 monitor（-3 monitor）**：`HKLM\SOFTWARE\Microsoft\Windows Security Health*`（Defender 服务键与进程保护已覆盖）、`HKU\*\Software\Classes\ms-officecmd\Shell\Open\Command`（保留 Office 商店版兼容）、`powershell.exe *downloadstring*`（`-enc`、`-w hidden`、`invoke-expression` 及 spoolsv 等调用链规则保留）。
+
+### 13.3 九次优化后验证
+
+- 规则总数 224（**147 block / 77 monitor**）：`process_access` 54/2（56）、`registry` 20/32（52）、`process_create` 73/26（99）、`kernel_image` 0/7、`thread_create` 0/10；规范化签名 224 条唯一。
+- `process_access` monitor 仍仅 `explorer.exe`、`svchost.exe`；字面 `HKU\*` 规则 11 条（7 block / 4 monitor），另有一条原生模式覆盖 HKLM/HKU Command Processor。
+- 测试新增/更新：AppInit_DLLs block、COM TreatAs block、Explorer 外发注入、MpCmdRun/NisSrv 注入目标、Defender `reg delete` block；HKU `*Run*`、原生 Command Processor AutoRun、`Services\*` ServiceDll 覆盖 `Parameters` 的 `fnmatch` 匹配断言；退役 monitor 缺失断言。
+- 全部相关回归：**148 passed**；`py_compile`、`git diff --check` 通过。
+- 未修改驱动源码，未重建/签名驱动，未做真机加载验证。以上仍为规则覆盖增强，未与第三方产品做实测对比，不宣称已超过商业产品。
+
+## 14. 十次优化：驱动零交集规则跳过 + svchost 注入/子进程阻断 + 通配融合与误报修正（149 block / 75 monitor，仍为 224 条）
+
+### 14.1 驱动 1.7.1 修复（`Protocol.h` / `Driver.h` / `Driver.c` / `Intercept.c`）
+
+- **规则遮蔽问题**：1.7.0 的 `ApigFindProcessRule` 返回第一个“路径+操作”命中的规则，即使其掩码与 `DesiredAccess` 交集为 0 也不继续找下一条；`ApigObjectPreOperation` 之后只会丢弃零交集匹配。对系统规则可用顺序规避，但合作租户自定义规则或任意后续规则仍可能被遮蔽。
+- **1.7.1 修复**：`ApigFindProcessRule` 新增 `ACCESS_MASK DesiredAccess` 入参，对每条命中路径/操作规则的 `effectiveMask`（`rule->AccessMask` 或默认掩码，再与线程/进程允许掩码相与）先检查 `effectiveMask == 0 || (effectiveMask & DesiredAccess) == 0`，零交集则 `continue` 检查同租户后续规则；`Intercept.c` 调用时传入 `*desiredAccess`。ABI 1、wire layout、6 类回调与 256 槽布局不变。
+- 版本与构建：`DREAMAV_APIG_DRIVER_VERSION=0x00010701`（1.7.1）；客户端 `api_guard_client.py` 同步 `DRIVER_VERSION=0x00010701` / `DRIVER_VERSION_TEXT="1.7.1"`；INF `DriverVer=12/26/2026,1.7.1.0`、包标记 `DreamAVApiGuard-1.7.1`；`build-api-guard.ps1` / `install-api-guard.ps1` 同步。Release 重新构建并签名通过（InfVerif/Inf2Cat 无错误，sys/cat 签名 Valid），产物 `bin\x64\Release\DreamAVApiGuardPackage\DreamAVApiGuard.sys`，SHA-256 `62F7C50CFBA7E81648B13284CBDECC541F22BE4B965F42D1A08A85715F05D79B`，大小 40,904 字节。**未在本机安装/加载 1.7.1 驱动**（当前机器仍为旧 1.7.0 服务时需管理员升级后才能真机验证新逻辑）。
+
+### 14.2 新增/升级的主动防御能力
+
+- **svchost 注入目标升级为 block（monitor → block，0x6A）**：`svchost.exe` 由 `process_access` monitor 升级为注入专用 block；`process_access` monitor 仅剩 `explorer.exe`。0x6A 不含 VM_READ/TERMINATE，不破坏内存扫描和正常终止。
+- **svchost 子进程链扩展（+4 block）**：`svchost.exe` 创建 `*script.exe`（覆盖 wscript/cscript）、`mshta.exe`、`regsvr32.exe`、`rundll32.exe` 直接阻断；连同既有 `cmd.exe` / `powershell.exe`，服务宿主不再被允许拉起交互 shell 或脚本/DLL 宿主。
+- **Node.js 注入调用方阻断（+1 process_access block，0x6A）**：`node.exe` 作为调用方访问其他进程的写内存/远程线程/句柄复制权限被阻断。
+- **WebView2 并入 Edge 调用方（通配融合）**：`msedge.exe` → `msedge*.exe`，同时覆盖 `msedge.exe` 与 `msedgewebview2.exe`，不新增槽位。
+- **rundll32 下载目录阻断（+1 process_create block）**：`rundll32.exe` 执行 `*\downloads\*` 路径被阻断；`*\windows\temp\*` 仍不阻断、不监控，避免安装器误报。
+- **注册表新增观测点（+3 monitor）**：`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache*`（计划任务注册表直接持久化）、`HKLM\SYSTEM\CurrentControlSet\Control\Print\Monitors*`（打印监视器 DLL 持久化）、`HKLM\SOFTWARE\*Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects*`（BHO 加载项，覆盖 WOW6432Node）。
+- **注册表 Run 键扩展**：`HKLM\SOFTWARE\*Microsoft\Windows\CurrentVersion\Run*` 扩为 `HKLM\SOFTWARE\*Microsoft\Windows\CurrentVersion\*Run*`，与 HKU 对齐，覆盖 HKLM `Explorer\Run`、`RunServices` 及 WOW6432Node 视图。
+
+### 14.3 误报修正
+
+- **Set-MpPreference 禁用命令只阻断显式 `$true`**：`powershell.exe` / `pwsh.exe` 的 block 由 `*set-mppreference*-disable*` 收紧为 `*set-mppreference*-disable*$true*`，不再误阻断 `-DisableRealtimeMonitoring:$false` 这类重新启用防护的合法命令；同时新增 `powershell.exe *set-mppreference*-disable*` monitor 观测所有禁用尝试（含 `$false` 与裸开关形式，不阻断）。
+
+### 14.4 槽位平衡（通配融合与退役 monitor）
+
+- **脚本宿主基名通配融合（-4 block）**：
+  - process_access 全掩码调用方 `wscript.exe` + `cscript.exe` → `*script.exe`（-1）
+  - process_create `powershell.exe * -enc*` 调用方 `wscript.exe` + `cscript.exe` → `*script.exe`（-1）
+  - `cscript.exe` + `wscript.exe` 的 `*\users\public\*` block → `*script.exe`（-1）
+  - `cscript.exe` + `wscript.exe` 的 `*\downloads\*` block → `*script.exe`（-1）
+  - 同时将 winlogon / spoolsv / services / mshta / winword / excel 的 `wscript.exe` 子进程 block 升级为 `*script.exe`，免费覆盖 cscript（不增槽）。
+- **移除无效/低价值规则（-1 block / -2 monitor）**：移除 `schtasks.exe * -enc*`（无实际语义的假阳性点）；移除 Windows 键整键 monitor（主要风险 `AppInit_DLLs` 写入已有 block）、`HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components*` monitor（日常安装器噪声）。
+- **合并（-3 monitor）**：`Session Manager` 扩为 `Session Manager*` 并移除单独的 `Environment\UserInitMprLogonScript`（仍覆盖 BootExecute/KnownDLLs/Environment）；IFEO `GlobalFlag` + `VerifierDlls` 两条值规则合并为整键 IFEO monitor（两个高置信 block 仍在其前）；`HKU\*\Environment` 单独保留。
+- **退役**：`rundll32.exe *\windows\temp\*` monitor 移除（Windows\Temp 安装器噪声）。
+
+### 14.5 常见进程创建阻断/观测最终形态
+
+- `svchost.exe` → `cmd.exe`、`powershell.exe`、`*script.exe`、`mshta.exe`、`regsvr32.exe`、`rundll32.exe` 全部 block。
+- `services.exe` / `winlogon.exe` / `spoolsv.exe` / `mshta.exe` → `*script.exe` block 覆盖 wscript 与 cscript。
+- `powershell.exe *set-mppreference*-disable*$true*` 为 block（`$false` 不阻断，仅 monitor 记录）。
+- 全部相关回归：**148 passed**（含新增驱动 1.7.1 匹配逻辑静态回归断言）；`py_compile`、`git diff --check` 通过。驱动 Release 构建/签名通过；未做 1.7.1 真机加载测试，未与第三方产品做实测对比。
+
+## 15. 十一次优化：PowerShell 7 全链路覆盖 + 恢复禁用补全 + Defender 防篡改升级（152 block / 72 monitor，仍为 224 条）
+
+### 15.1 新增 block
+
+- **bcdedit 删除恢复配置阻断（+2 process_create block）**：新增 `bcdedit.exe *deletevalue*recoveryenabled*` 与 `bcdedit.exe *deletevalue*bootstatuspolicy*`，与既有 `*recoveryenabled*no*`、`*bootstatuspolicy*ignoreallfailures*` 互补，封堵用 `/deletevalue` 绕过恢复禁用阻断的勒索软件链。
+- **Defender 防篡改升级（monitor → block，3 条）**：`sc.exe *stop*wscsvc*`（停止 Windows 安全中心服务）、`sc.exe *delete*securityhealthservice*`（删除安全健康服务）、`taskkill.exe` 终止 Defender 遥测进程（十二次已收紧为 `*mssense.exe*`）由 monitor 升级为 block。
+- **Startup 目录重定向监控（+1 registry monitor）**：原生模式 `\Registry\*\*Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders` 的值通配 `*Startup*`，一条规则同时覆盖 HKLM `Common Startup` 与 HKU `Startup` 的启动目录重定向持久化；替换已移除的 `certutil.exe *-decodehex*` 低价值 monitor。
+
+### 15.2 零槽位覆盖提升
+
+- **PowerShell Desktop + PowerShell 7 统一目标通配（融合释放 2 槽）**：
+  - 目标通配 `p*w*sh*.exe` 同时匹配 `powershell.exe`、`pwsh.exe`、`powershell_ise.exe`；`powershell.exe` 与 `pwsh.exe` 两份 `*win32_shadowcopy*delete*` block 合并为 1 条，两份 `*set-mppreference*-disable*$true*` block 合并为 1 条（各释放 1 槽，用于上述 bcdedit 新增）。十二次进一步收紧了该通配（此前为 `p*sh*.exe`，会匹配 `photoshop.exe`/`publish.exe`）。
+  - 所有既有目标为 `powershell.exe` 的 process_create block/monitor 规则（winlogon / spoolsv / services / svchost 子进程、脚本宿主/Office/浏览器启动 `-enc`、`w3wp` 子进程、PowerShell 观测点）统一改为收紧后的目标 `p*w*sh*.exe`，免费覆盖 `pwsh.exe` 与 ISE。
+- **Edge/WebView2 调用方扩展**：Office/浏览器 `p*w*sh*.exe * -enc*` block 的调用方 `msedge.exe` 扩为 `msedge*.exe`，覆盖 `msedgewebview2.exe`。
+- **线程创建观测目标通配（10 条不变）**：`*lsass.exe` → `*lsa*.exe`（覆盖 `lsaiso.exe`）；`*MsMpEng.exe` → `*Mp*.exe`（覆盖 `MsMpEng.exe`、`MpCmdRun.exe`、`MpDefenderCoreService.exe`）。仅作用于 `thread_create` monitor，用于行为链关联。
+- **Slot 汇总**：释放 2 槽（PowerShell 融合）+ 移除 1 槽（certutil decodehex monitor），新增 2 条 bcdedit block + 1 条 Startup 重定向 monitor，总槽位保持 224；3 条 monitor 升级为 block，最终 **152 block / 72 monitor**。
+- 全部相关回归：**148 passed**；`py_compile`、`git diff --check` 通过。本轮未修改驱动源码（仍为已构建签名的 1.7.1），未重新加载驱动，未与第三方产品做实测对比。
+
+## 16. 十二次优化：修复通配误伤与浏览器句柄复制误报 + 提升检出（153 block / 71 monitor，仍为 224 条）
+
+### 16.1 修复与误报治理
+
+- **PowerShell 目标通配误伤修复**：原 `p*sh*.exe` 会把 `photoshop.exe`、`publish.exe` 等进程名也视为 PowerShell；其中 winlogon / spoolsv / services / svchost 子进程 block 的 value 为 `*`，存在误拦风险。现统一收紧为 `p*w*sh*.exe`：仍匹配 `powershell.exe`、`pwsh.exe`、`powershell_ise.exe`，但不再匹配 `photoshop.exe`、`publish.exe`（名中不含 `w` 或在 `w` 后无 `sh`）。单测已加入正反匹配断言。
+- **Defender Sense 终止规则精确化**：`taskkill.exe *mssense.exe*` 只阻断终止 `MsSense.exe`，不再用宽泛的 `sense` 子串命中 `MySenseApp.exe`、`SenseHelper.exe` 等无关进程。
+- **修复 `MsSense.exe` 小写拼写陷阱**：规则匹配大小写不敏感，`MsSense.exe` 的小写形式是 `mssense.exe`（双 `s`），不能写成 `msense.exe`；已在规则与单测中固化。
+- **降低浏览器/运行时/Shell 句柄复制误报**：`msedge*.exe`、`chrome.exe`、`python*.exe`、`node.exe`、`w3wp.exe`、`installutil.exe`、`msbuild.exe`、`regasm.exe`、`regsvcs.exe`、`msiexec.exe`、`explorer.exe` 以及 `*\Temp\*` 路径调用方的“任意目标”规则改用新掩码 `INJECTION_WRITE_MASK = 0x2A`（CREATE_THREAD | VM_OPERATION | VM_WRITE），不再阻断 `DUP_HANDLE(0x40)`：浏览器沙箱 broker、Shell/运行时对自有子进程的句柄复制属于正常行为。18 个高价值目标的 `0x6A` 目标侧规则仍包含 `DUP_HANDLE`，高价值进程句柄复制仍被阻断。
+
+### 16.2 检出提升与槽位
+
+- **certutil 下载阻断补全**：`certutil.exe *-urlcache*-split*http*` 放宽为 `certutil.exe *-urlcache*http*`，覆盖不带 `-split` 或参数顺序不同的 `-urlcache` HTTP(S) 下载，同时不会命中 `certutil -hashfile` 等正常查询。
+- **regsvr32 引号 URL 绕过补全**：`*/i:http*` 放宽为 `*/i:*http*`，覆盖 `regsvr32 /i:"https://..." scrobj.dll` 的带引号写法。
+- **auditpol 清空审计策略升级为 block**：`auditpol.exe *clear*` 由 monitor 升级为 block；`/get`、`/set ... enable` 等正常管理命令不受影响。
+- **sc 停止安全健康服务升级为 block**：新增 `sc.exe *stop*securityhealthservice*`，与既有 `stop windefend`、`stop wscsvc`、`delete securityhealthservice` 形成完整防篡改闭环。
+- **PowerShell 跨进程注入调用方融合**：`process_access` 调用方 `powershell.exe` + `pwsh.exe` 两条 0x7A 规则融合为 `p*w*sh*.exe` 一条（同时覆盖 `powershell_ise.exe`），释放 1 槽用于上述 `sc stop securityhealthservice` block；槽位保持 224。
+- 计数：`process_access` 54 block + 1 monitor（55）；`registry` 20 + 32（52）；`process_create` 79 + 21（100）；`kernel_image` 0 + 7；`thread_create` 0 + 10；合计 **153 block / 71 monitor = 224**。
+- 全部相关回归：**148 passed**；本轮未修改驱动源码（仍为已构建签名的 1.7.1），未重新加载驱动，未与第三方产品做实测对比。
+
+## 17. 十三次优化：补齐 PowerShell/WMIC 防御绕过 + net1 别名覆盖 + 槽位重分配（154 block / 70 monitor，仍为 224 条）
+
+### 17.1 新增高置信 block（+3 process_create）
+
+- **PowerShell 直接停用 Defender 服务**：新增 `p*w*sh*.exe *stop-service*windefend*`，封堵绕过 sc.exe/net.exe 的 `Stop-Service WinDefend` / `pwsh -Command Stop-Service -Name WinDefend -Force`。
+- **PowerShell 修改 Defender 服务配置**：新增 `p*w*sh*.exe *set-service*windefend*`，覆盖 `Set-Service -Name WinDefend -StartupType Disabled` 等绕过；单测确认不会匹配 `Start-Service WinDefend`、`Get-Service WinDefend`。
+- **WMIC 启动编码 PowerShell**：新增 `wmic.exe *process*call*create*p*w*sh* -enc*`，覆盖 `wmic process call create "powershell -enc ..."`、带 `-NoProfile -EncodedCommand`、以及 `pwsh -enc`；不会匹配 `wmic process call create notepad.exe`。
+
+### 17.2 零槽位覆盖提升
+
+- **net1.exe 别名覆盖**：3 条 `net.exe` 规则（`*stop*windefend*` block、`*user* /add*` monitor、`*localgroup*administrators* /add*` monitor）统一改为目标 `net*.exe`，一条规则同时覆盖 `net.exe` 与 `net1.exe`，关闭用 `net1 stop WinDefend` 或 `net1 user ... /add` 绕过 `net.exe` 的路径。规则值均为高置信子串，不会因 `net*.exe` 同时匹配 `netsh.exe`/`netstat.exe` 等名称而误报。
+
+### 17.3 槽位回收（释放 3 槽，总槽位保持 224）
+
+- **退役 2 条冗余 taskkill block**：移除 `taskkill.exe *msmpeng.exe*` 与 `taskkill.exe *securityhealthservice.exe*`。这两条目标已由 `process_access` 核心 0x7B block（含 `PROCESS_TERMINATE`，任意调用方）在内核句柄打开阶段阻断，taskkill 无法成功终止；保留的 `taskkill.exe *mssense.exe*` 仍必要，因为 `Sense*.exe` 目标侧 `0x6A` 掩码刻意不含 `TERMINATE`。
+- **退役 certutil URL-cache monitor**：移除 `certutil.exe *-urlcache*` monitor；HTTP(S) `-urlcache` 下载已被 `certutil.exe *-urlcache*http*` block 覆盖，剩余非 HTTP 用法价值过低，不值一个槽。
+- 计数：`process_access` 54 block + 1 monitor（55）；`registry` 20 + 32（52）；`process_create` 80 + 20（100）；`kernel_image` 0 + 7；`thread_create` 0 + 10；合计 **154 block / 70 monitor = 224**。
+- 全部相关回归：**148 passed**；本轮未修改驱动源码（仍为已构建签名的 1.7.1），未重新加载驱动，未与第三方产品做实测对比。
+
+## 18. 十四次优化：修复规则匹配缺陷与误报 + 补全服务篡改链路（160 block / 64 monitor，仍为 224 条）
+
+### 18.1 修复的 bug 与误报（零槽位或替换）
+
+- **`Set-Service` 阻断误伤合法修复**：原 `p*w*sh*.exe *set-service*windefend*` 会阻断 `Set-Service -Name WinDefend -StartupType Automatic`（修复 Defender 启动类型）及 `-Status Running`。现拆分为 3 条精确 block：`*set-service*windefend*disabled*`、`*set-service*disabled*windefend*`（覆盖参数倒序）与 `*set-service*windefend*stop*`（覆盖 `-Status Stopped`），不再阻断 Automatic/Running。
+- **`vssadmin delete shadowstorage` 误报**：原 `*delete*shadows*` 会匹配 `vssadmin delete shadowstorage /for=C: /on=D:`（删除卷影存储关联，非删除卷影副本）。收紧为 `*delete*shadows *`（要求 `shadows` 后为空格），保留 `delete shadows /all|/for=...` 阻断。
+- **`auditpol` 匹配面过宽**：`*clear*` 收紧为 `*/clear*`，仅匹配 `/clear` 开关，避免 `/restore /file:...clear...` 等无关参数误报。
+- **`Set-NetFirewallProfile -Enabled False` 监控永远不命中**：旧模式 `*net.firewallprofile*...` 把 `.` 当作通配符，但驱动通配符仅支持 `*`/`?`，`.` 为字面字符，且真实 cmdlet 是连续的 `NetFirewallProfile`。修正为 `*netfirewallprofile*enabled*false*`，覆盖 Desktop PowerShell、pwsh 与 ISE（`p*w*sh*.exe`）。
+- **`wevtutil cl` 别名漏检**：`*clear-log*` 仅覆盖 `wevtutil clear-log`，攻击者常用缩写 `wevtutil cl Security`。改为 `* cl*`，同时匹配 `cl` 与 `clear-log`，不匹配 `wevtutil qe` 查询。
+
+### 18.2 新增高置信 block（+6 process_create）
+
+- `winlogon.exe` / `services.exe` → `regsvr32.exe`：登录进程与 SCM 正常不会拉起 COM 注册宿主；补齐此前仅覆盖 cmd/powershell/script/mshta/rundll32 的子进程链缺口（`svchost.exe → regsvr32.exe` 已有）。
+- `sc.exe *config*wscsvc*start*=*disabled*`、`sc.exe *config*securityhealthservice*start*=*disabled*`：封堵将安全中心/安全健康服务改为禁用的持久化防篡改路径（与既有 stop/delete block 互补）。
+- `p*w*sh*.exe *set-service*windefend*stop*` 与倒序 disabled 规则见 18.1（其中 disabled 主规则替换旧宽泛规则）。
+
+### 18.3 检出提升与槽位回收
+
+- **IEX 别名监控（+1 monitor）**：新增 `p*w*sh*.exe *iex*`，补齐 `Invoke-Expression` 的 `iex` 别名下载执行链；仅 monitor 不阻断。
+- **磁盘工具监控融合**：`diskshadow.exe *` 与 `diskpart.exe *clean*` 合并为 `disk*.exe *`（monitor），同时覆盖 `diskpart clean/create` 等更多磁盘操作，释放 1 槽。
+- **IIS 子进程监控融合**：`w3wp.exe` → `powershell.exe` 与 `cmd.exe` 两条合并为 `w3wp.exe → *.exe *`（monitor），覆盖 mshta/regsvr32/rundll32/脚本宿主等全部子进程，释放 1 槽。
+- **注册表路径融合（释放 2 槽）**：`HKU\*\Software\Classes\CLSID\*\*Server32` + `HKLM\SOFTWARE\Classes\*CLSID\*\*Server32` 合并为原生模式 `\Registry\*\*Classes\*CLSID\*\*Server32`（同时覆盖 HKLM/HKU/WOW6432Node）；两条防火墙注册表 monitor 合并为 `\Registry\Machine\*\*Firewall*`（同时覆盖 Policies\Microsoft\WindowsFirewall* 与 SharedAccess FirewallPolicy*）。
+- **退役低价值 monitor（释放 3 槽）**：移除 `HKU\*\Software\Classes\ms*\CurVer`（较窄 COM 劫持视图，Server32 写入仍监控）、`HKLM\SOFTWARE\Policies\*\ExtensionInstallForcelist*`（浏览器策略部署噪声）、`reg.exe *microsoft\windows defender*`（与内核注册表 `HKLM\SOFTWARE\*Microsoft\Windows Defender*` monitor 冗余）。
+- 计数：`process_access` 54 block + 1 monitor（55）；`registry` 20 + 28（48）；`process_create` 86 + 18（104）；`kernel_image` 0 + 7；`thread_create` 0 + 10；合计 **160 block / 64 monitor = 224**。
+- 全部相关回归：**148 passed**；本轮未修改驱动源码（仍为已构建签名的 1.7.1），未重新加载驱动，未与第三方产品做实测对比。
