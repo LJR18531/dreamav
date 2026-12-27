@@ -127,7 +127,7 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "schtasks_payload": _SignalDef(
         0.22, "scheduled_task", "primary",
-        "计划任务的动作指向脚本宿主/PowerShell/远程 URL 等非普通程序路径",
+        "计划任务动作含隐藏/编码/远程/用户可写目录等可疑执行特征",
     ),
     # ---- PowerShell ----
     "ps_encoded_command": _SignalDef(
@@ -156,7 +156,7 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "ps_amsi_bypass": _SignalDef(
         0.24, "powershell", "primary",
-        "出现 AMSI 绕过相关字符串（amsiInitFailed / AmsiUtils）",
+        "出现高置信 AMSI 绕过特征（amsiInitFailed/AmsiUtils，或篡改 AmsiContext/Session）",
     ),
     "ps_defender_exclusion": _SignalDef(
         0.24, "powershell", "primary",
@@ -168,7 +168,7 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "ps_marshal_shellcode": _SignalDef(
         0.36, "powershell", "primary",
-        "PowerShell 用 Marshal.PtrToStringBSTR/SecureStringToBSTR/VirtualAlloc 加载 shellcode",
+        "PowerShell 通过 Marshal 组合可执行内存分配、字节复制与线程/委托调用加载 shellcode",
     ),
     "ps_inline_csharp_download": _SignalDef(
         0.18, "powershell", "primary",
@@ -268,7 +268,7 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "destroy_boot_config": _SignalDef(
         0.30, "destructive", "primary",
-        "修改启动配置（bcdedit /set），常导致系统无法恢复",
+        "禁用系统恢复/忽略启动失败策略（bcdedit recoveryenabled no / bootstatuspolicy ignoreallfailures）",
     ),
     "destroy_disk_format": _SignalDef(
         0.28, "destructive", "primary",
@@ -276,11 +276,11 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "destroy_system_folder": _SignalDef(
         0.32, "destructive", "primary",
-        "递归删除系统目录（C:\\\\Windows、System32、drivers 等）",
+        "递归删除 Windows 根目录、System32/SysWOW64/drivers 或用户根目录",
     ),
     "destroy_mass_delete": _SignalDef(
         0.18, "destructive", "primary",
-        "递归强删系统/用户目录文件（del /f /s /q、rd /s /q）",
+        "递归强删系统盘根目录、用户目录根、Program Files/ProgramData 等关键位置",
     ),
     "account_add": _SignalDef(
         0.30, "account", "primary",
@@ -683,15 +683,48 @@ class _Ctx:
         return any(needle in self.low for needle in needles)
 
 
-def _normalize(low: str, kind: str) -> str:
-    """去掉 BAT 的 ^ 转义与 PowerShell 的反引号，便于跨转义匹配。"""
+_CONCAT_FRAG_RE = re.compile(
+    r"""(?:"([^"\r\n]{1,120})"|'([^'\r\n]{1,120})')"""
+    r"""[ \t]*(?:\+|&)[ \t]*"""
+    r"""(?:"([^"\r\n]{1,120})"|'([^'\r\n]{1,120})')"""
+)
+
+
+def _merge_concat_fragments(text: str) -> str:
+    """把 ``"Dow" + "nloadString"`` / ``'Amsi' & 'InitFailed'`` 合并成连续文本。
+
+    只合并同一行内由 ``+`` 或 ``&`` 连接的字符串字面量，最多 3 轮（覆盖多段
+    拆分）；不改变普通字符串，也不跨行，避免把无关文本拼在一起。关键字规则
+    在合并后的副本上匹配，原始文本仍保留给混淆统计/行级统计使用。
+    """
+    if len(text) < 8 or ("+" not in text and "&" not in text):
+        return text
+    if '"' not in text and "'" not in text:
+        return text
+    for _ in range(3):
+        merged, count = _CONCAT_FRAG_RE.subn(
+            lambda m: '"' + (m.group(1) or m.group(2) or "")
+            + (m.group(3) or m.group(4) or "") + '"',
+            text,
+        )
+        if not count:
+            break
+        text = merged
+    return text
+
+
+def _normalize(low: str, kind: str, *, merge_concat: bool = True) -> str:
+    """去掉 BAT 的 ^、PowerShell 反引号和零宽字符，并合并字符串拼接片段。
+
+    关键字规则使用合并后的 compact 副本，原始文本仍用于混淆/行级统计。
+    """
     out = low.replace("\u200b", "").replace("\ufeff", "").replace("\u00ad", "")
     if kind in ("bat",):
         out = out.replace("^", "")
     if kind in ("ps1",):
         out = out.replace("`", "")
-    # 常见混淆：把引号插进关键字中间（"Dow" + "nloadString"），
-    # 对关键字匹配使用去引号版本；正文仍用原文做行级统计。
+    if merge_concat:
+        out = _merge_concat_fragments(out)
     return out
 
 
@@ -765,6 +798,15 @@ def _has_script_payload_tokens(text: str) -> bool:
         "currentversion\\run", "schtasks", "certutil", "bitsadmin",
     )
     return any(token in low for token in tokens)
+
+
+def _queue_decoded_text(ctx: _Ctx, payload: str) -> None:
+    """把解码出的内嵌脚本加入待分析列表（最多 2 段、去重、忽略空串）。"""
+    if not payload or len(ctx.decoded_texts) >= 2:
+        return
+    if payload in ctx.decoded_texts:
+        return
+    ctx.decoded_texts.append(payload)
 
 
 def _count(pattern: re.Pattern[str], text: str) -> int:
@@ -856,7 +898,7 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
     if blobs:
         total = sum(len(blob) for blob in blobs)
         longest = max(len(blob) for blob in blobs)
-        if len(blobs) >= 2 and (total >= 2000 or longest >= 1500):
+        if longest >= 1500 or (len(blobs) >= 2 and total >= 2000):
             hits.append(_signal("obf_base64_long", f"{len(blobs)} 块 / 共 {total} 字符"))
         decoded_pe = False
         decoded_script = False
@@ -870,8 +912,7 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
             payload = _payload_text(blob)
             if payload and payload is not ctx.text and _has_script_payload_tokens(payload):
                 decoded_script = True
-                if len(ctx.decoded_texts) < 2:
-                    ctx.decoded_texts.append(payload)
+                _queue_decoded_text(ctx, payload)
         if decoded_pe:
             hits.append(_signal("obf_base64_pe", "解码后以 MZ 开头"))
         if decoded_script:
@@ -970,11 +1011,45 @@ def _collect_watchdog(ctx: _Ctx) -> list[dict[str, Any]]:
     if ("tasklist" in low and ("findstr" in low or "find " in low)
             and re.search(r"(?:pid\s+eq|errorlevel|/fi\s+)", low)):
         hits.append(_signal("watchdog_process_poll"))
-    if ("sc start" in low or "sc create" in low or "sc config" in low
-            or "sc.exe" in low or "net start" in low):
+    watchdog_context = any(
+        hit["id"] in ("watchdog_loop", "watchdog_process_poll") for hit in hits
+    )
+    if watchdog_context and ("sc start" in low or "sc create" in low or "sc config" in low
+                             or "sc.exe" in low or "net start" in low):
         if re.search(r"\bsc(?:\.exe)?\s+(?:start|create|config)\b", low) or re.search(r"\bnet\s+start\b", low):
             hits.append(_signal("watchdog_service_restart"))
     return hits
+
+
+def _scheduled_payload_suspicious(window: str) -> bool:
+    """计划任务动作窗口里是否具备可疑执行目标与隐藏/编码/落地/远程特征。"""
+    if re.search(
+        r"(?:%temp%|%tmp%|%appdata%|%localappdata%|users\\+public|\\+appdata\\+|/tmp/)"
+        r"[^\s\"']*\.(?:exe|dll|scr|ps1|vbs|js|hta|bat|cmd)\b",
+        window,
+    ):
+        return True
+    if re.search(r"\.hta\b", window):
+        return True
+    target = re.search(
+        r"\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|mshta(?:\.exe)?|wscript(?:\.exe)?|"
+        r"cscript(?:\.exe)?|certutil(?:\.exe)?|bitsadmin(?:\.exe)?|regsvr32(?:\.exe)?|"
+        r"rundll32(?:\.exe)?)\b",
+        window,
+    )
+    if not target:
+        return False
+    risk = re.search(
+        r"(?:^|\s)-e(?:nc(?:odedcommand)?)?\b|(?:^|\s)-w(?:indowstyle)?\s+hidden\b|"
+        r"-nop(?:rofile)?\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b|"
+        r"\biex\b|invoke-expression|downloadstring|downloadfile|frombase64",
+        window,
+    )
+    if risk:
+        return True
+    if re.search(r"\b(?:mshta|regsvr32|certutil|bitsadmin)\b", window) and "http" in window:
+        return True
+    return False
 
 
 def _collect_scheduled_tasks(ctx: _Ctx) -> list[dict[str, Any]]:
@@ -985,14 +1060,23 @@ def _collect_scheduled_tasks(ctx: _Ctx) -> list[dict[str, Any]]:
             hits.append(_signal("schtasks_create"))
         if re.search(r"/ru\s+[\"']?system\b|/rl\s+[\"']?highest\b|-user\s+[\"']?system\b|-runlevel\s+highest", low):
             hits.append(_signal("schtasks_system"))
-        if re.search(
-            r"/tr\s+[\"']?[^\n]{0,240}?(?:powershell|mshta|wscript|cscript|certutil|bitsadmin|regsvr32|rundll32|https?://|\.vbs\b|\.js\b|\.hta\b)",
-            low,
-        ):
-            hits.append(_signal("schtasks_payload"))
+        for match in re.finditer(r"/tr\s+", low):
+            tail = low[match.end(): match.end() + 360].split("\n", 1)[0]
+            tail = re.split(r"\s/(?:ru|rl|sc|mo|tn|tr|st|ri|du|z|f|it|ec)\b", tail, maxsplit=1)[0]
+            if _scheduled_payload_suspicious(tail):
+                hits.append(_signal("schtasks_payload"))
+                break
     if "register-scheduledtask" in low:
+        if re.search(r"register-scheduledtask\b", low):
+            hits.append(_signal("schtasks_create"))
         if re.search(r"-(?:user|runlevel)\s+[\"']?(?:system|highest)", low):
             hits.append(_signal("schtasks_system"))
+    if "new-scheduledtaskaction" in low or "register-scheduledtask" in low:
+        for match in re.finditer(r"(?:new-scheduledtaskaction|register-scheduledtask)\b", low):
+            tail = low[match.start(): match.start() + 400].split("\n", 1)[0]
+            if _scheduled_payload_suspicious(tail):
+                hits.append(_signal("schtasks_payload"))
+                break
     return hits
 
 
@@ -1018,26 +1102,51 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
     if "frombase64string" in low:
         hits.append(_signal("ps_frombase64"))
         decoded = _first_base64_argument(ctx, "frombase64string")
-        if decoded and len(ctx.decoded_texts) < 2 and decoded not in ctx.decoded_texts:
-            ctx.decoded_texts.append(decoded)
+        _queue_decoded_text(ctx, decoded)
     if "reflection.assembly" in low and re.search(r"\[reflection\.assembly\]::(?:load|loadfrom|loadwithpartialname)", low):
         hits.append(_signal("ps_assembly_load"))
-    if "amsi" in low and ("amsiinitfailed" in low or "amsiutils" in low or re.search(r"amsi(?:context|session)", low)):
-        hits.append(_signal("ps_amsi_bypass"))
-    if ("set-mppreference" in low or "add-mppreference" in low) and re.search(
-        r"disable|exclusion", low
-    ):
-        hits.append(_signal("ps_defender_exclusion"))
+    if "amsi" in low:
+        if "amsiinitfailed" in low or "amsiutils" in low:
+            hits.append(_signal("ps_amsi_bypass"))
+        elif re.search(r"amsi(?:context|session|scanbuffer|opensession)", low) and re.search(
+            r"\b(?:getfield|setvalue|bindingflags|nonpublic|virtualprotect|writeprocessmemory|"
+            r"getprocaddress|loadlibrary|dllimport|memorystream|reflection\.emit|marshal)\b",
+            low,
+        ):
+            hits.append(_signal("ps_amsi_bypass"))
+    if not any(hit["id"] == "ps_amsi_bypass" for hit in hits):
+        # 反射式 AMSI 绕过常故意不出现 "amsi" 字面量：用 [Ref].Assembly.GetTypes()
+        # + NonPublic/GetFields + Context/iUtils 组合识别。
+        if re.search(
+            r"\[\s*ref(?:lection\.assembly)?\s*\]\s*[\.:]{1,2}\s*(?:assembly\s*\.\s*)?gettypes\s*\(",
+            low,
+        ) and re.search(r"\bgetfields\b", low) and re.search(r"\bnonpublic\b|\bbindingflags\b", low) and re.search(
+            r"\bcontext\b|\biutils\b", low
+        ):
+            hits.append(_signal("ps_amsi_bypass"))
+    if "mppreference" in low:
+        for match in re.finditer(r"(?:set|add)-mppreference\b", low):
+            window = low[match.start(): match.start() + 400]
+            if re.search(
+                r"-exclusion(?:path|process|extension|ipaddress)?\b|"
+                r"-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning|blockatfirstseen)\b|"
+                r"-mapsreporting\s+disabled\b|-submitsamplesconsent\s+neversend\b",
+                window,
+            ):
+                hits.append(_signal("ps_defender_exclusion"))
+                break
     if "add-type" in low:
         hits.append(_signal("ps_add_type"))
         if url and any(token in low for token in download_primitives):
             hits.append(_signal("ps_inline_csharp_download", url.group(0)[:60]))
-    if "marshal" in low and re.search(
-        r"(?:ptrtostring(?:bstr|ansi|auto)?|securestringtobstr|virtualalloc|"
-        r"createthread|writeprocessmemory|getdelegateforfunctionpointer)",
-        low,
-    ):
-        hits.append(_signal("ps_marshal_shellcode"))
+    if "marshal" in low:
+        has_memory = re.search(r"virtualalloc|allochglobal|writeprocessmemory|ntallocatevirtualmemory", low)
+        has_copy = re.search(r"marshal[^\r\n]{0,24}\bcopy\b", low)
+        has_exec = re.search(r"createthread|createremotethread|getdelegateforfunctionpointer|callwindowproc|queueuserapc|ntcreatethread", low)
+        has_pointer = re.search(r"ptrtostring(?:bstr|ansi|auto)?|securestringtobstr", low)
+        # 必须存在线程/委托等执行原语，单纯的 Marshal 内存互操作与 SecureString 转换不判。
+        if has_exec and (has_memory or has_copy or has_pointer):
+            hits.append(_signal("ps_marshal_shellcode"))
     # -EncodedCommand：base64 长度至少 40，避免误伤普通参数。解码后的内容
     # 会进入第二层分析（恶意 PowerShell 常用 Base64 套娃）。Base64 大小写
     # 敏感，所以必须在保留大小写的原文上匹配；先用去 Base64 的命令文本
@@ -1051,9 +1160,7 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
             re.IGNORECASE,
         ):
             hits.append(_signal("ps_encoded_command", f"{len(match.group(1))} 字符"))
-            decoded = _payload_text(match.group(1))
-            if decoded and len(ctx.decoded_texts) < 2 and decoded not in ctx.decoded_texts:
-                ctx.decoded_texts.append(decoded)
+            _queue_decoded_text(ctx, _payload_text(match.group(1)))
             break
     return hits
 
@@ -1188,8 +1295,11 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     if "currentversion" in low:
         run_key = re.search(r"currentversion\\+(?:run|runonce)\b", low)
     writes_registry = bool(
-        re.search(r"\breg(?:\.exe)?\s+(?:add|delete)\b|regwrite|set-itemproperty", low)
-    ) if ("reg " in low or "regwrite" in low or "set-itemproperty" in low) else False
+        re.search(
+            r"\breg(?:\.exe)?\s+(?:add|delete)\b|regwrite|(?:set|new)-itemproperty",
+            low,
+        )
+    )
     if run_key and writes_registry:
         hits.append(_signal("persist_run_key"))
         tail = low[run_key.start(): run_key.start() + 320]
@@ -1216,7 +1326,9 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     startup = None
     if "startup" in low:
         startup = re.search(
-            r"start menu\\+programs\\+startup|shell:startup|specialfolders?\s*\(\s*[\"']startup", low
+            r"start menu\\+programs\\+startup|shell:startup|specialfolders?\s*\(\s*[\"']startup|"
+            r"getfolderpath\s*\(\s*[\"']startup",
+            low,
         )
     if startup and ("copy" in low or "xcopy" in low or "move" in low or ".lnk" in low):
         if re.search(r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk)\b", low):
@@ -1240,37 +1352,70 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     return hits
 
 
+_SYSTEM_DELETE_TARGET_RE = re.compile(
+    r"(?:"
+    r"[a-z]:\\+windows\\+(?:system32|syswow64|drivers)(?=[\\\s\"';&|),]|$)"
+    r"|(?:%systemroot%|%windir%|\$env:(?:systemroot|windir))\\+(?:system32|syswow64|drivers)(?=[\\\s\"';&|),]|$)"
+    r"|[a-z]:\\+(?:windows|users)(?:\\\*?)?(?=[\s\"';&|),]|$)"
+    r"|(?:%systemroot%|%windir%|\$env:(?:systemroot|windir))(?:\\\*?)?(?=[\s\"';&|),]|$)"
+    r")"
+)
+_WIPE_DELETE_TARGET_RE = re.compile(
+    r"(?:"
+    r"[a-z]:\\+(?:\*(?=[\s\"';&|),]|$)|(?=[\s\"';&|),]|$))"
+    r"|[a-z]:\\+(?:program files(?: \(x86\))?|programdata|users)(?:\\\*?)?(?=[\s\"';&|),]|$)"
+    r"|(?:%systemdrive%|\$env:systemdrive)(?:\\\*?)?(?=[\s\"';&|),]|$)"
+    r"|(?:%userprofile%|%programfiles%|%programdata%|\$env:(?:userprofile|programfiles|programdata)|%home%|\$home)(?:\\\*?)?(?=[\s\"';&|),]|$)"
+    r"|" + _SYSTEM_DELETE_TARGET_RE.pattern + r")"
+)
+
+
 def _collect_destructive(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
     if ("vssadmin" in low or "shadowcopy" in low) and "delete" in low:
         if re.search(r"vssadmin\s+delete\s+shadows|wmic\s+shadowcopy\s+delete|win32_shadowcopy", low):
             hits.append(_signal("destroy_shadow_copies"))
-    if "bcdedit" in low and ("/set" in low or "/delete" in low
-                             or "recoveryenabled" in low or "bootstatuspolicy" in low):
-        if re.search(r"\bbcdedit\b", low) and re.search(
-            r"/set|/delete|recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures", low
+    if "bcdedit" in low:
+        if re.search(
+            r"\bbcdedit(?:\.exe)?\b[^\n]{0,200}(?:recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures)\b",
+            low,
         ):
             hits.append(_signal("destroy_boot_config"))
     if ("format " in low or "diskpart" in low or "cipher /w" in low or "wbadmin" in low):
-        if re.search(
-            r"\bformat\s+[a-z]:|diskpart.*?\bclean\b|cipher\s+/w|wbadmin\s+delete\s+(?:catalog|series|systemstate)",
-            low, re.S,
+        diskpart_clean = bool(
+            "diskpart" in low and re.search(
+                r"\bselect\s+(?:disk|volume)\b[\s\S]{0,200}\bclean\b|"
+                r"\bclean\b[\s\S]{0,160}\bselect\s+(?:disk|volume)\b",
+                low,
+            )
+        )
+        if diskpart_clean or re.search(
+            r"\bformat\s+[a-z]:|cipher\s+/w|wbadmin\s+delete\s+(?:catalog|series|systemstate)",
+            low,
         ):
             hits.append(_signal("destroy_disk_format"))
-    if ("deletefolder" in low or "remove-item" in low or "rmdir" in low
-            or "rd /s" in low or "del /" in low):
-        if re.search(
-            r"(?:deletefolder|remove-item|rmdir|rd\s+/s|del\s+/[a-z]*s[a-z]*)\s+[\"']?[a-z]:\\+(?:windows|system32|syswow64|drivers|users)\b",
-            low,
-        ):
+    if any(tok in low for tok in ("deletefolder", "remove-item", "rmdir", "rd ", "rd/", "del ", "erase ")):
+        system_hit = False
+        mass_hit = False
+        for match in re.finditer(r"\b(?:deletefolder|remove-item|rmdir|rd|del|erase)\b", low):
+            cmd = match.group(0)
+            segment = low[match.start(): match.start() + 220]
+            segment = re.split(r"[;&|\r\n]", segment, maxsplit=1)[0]
+            if cmd in ("del", "erase", "rd", "rmdir"):
+                if not re.search(r"/[a-z]*s[a-z]*\b", segment):
+                    continue
+            elif cmd == "remove-item" and "-recurse" not in segment:
+                continue
+            if _SYSTEM_DELETE_TARGET_RE.search(segment):
+                system_hit = True
+            if _WIPE_DELETE_TARGET_RE.search(segment):
+                mass_hit = True
+            if system_hit and mass_hit:
+                break
+        if system_hit:
             hits.append(_signal("destroy_system_folder"))
-        if re.search(
-            r"\b(?:del|erase)\s+/[a-z]*[fs][a-z]*\s+[^\n]*(?:windows|system32|drivers|%systemdrive%|%windir%|/s\b)",
-            low,
-        ) or re.search(
-            r"\brd\s+/s\s+/q\b|\brmdir\s+/s\s+/q\b|remove-item\s+[^\n]*-recurse[^\n]*-force", low
-        ):
+        if mass_hit:
             hits.append(_signal("destroy_mass_delete"))
     if "net user" in low or "new-localuser" in low:
         if re.search(r"\bnet\s+user\s+[^\s\"']+\s+(?:[^\n]*\s)?/add\b|new-localuser\b", low):
@@ -1288,24 +1433,31 @@ def _collect_destructive(ctx: _Ctx) -> list[dict[str, Any]]:
 def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
-    av_services = (
-        "windefend", "sense", "securityhealthservice", "wdnissvc", "wuauserv",
-        "sharedaccess", "mpssvc", "mcafee", "avast", "avg",
-        "avp", "kaspersky", "eset", "nod32", "symantec", "trend micro", "panda",
-        "360", "qqpcmgr", "zhudongfangyu",
+    av_service_names = (
+        r"windefend|windows defender|sense|securityhealthservice|wdnissvc|wuauserv|sharedaccess|mpssvc|"
+        r"mcafee|mcshield|avast|avastsvc|avgsvc|avp|kaspersky|ekrn|eset|nod32|symantec|"
+        r"ccsvchst|avguard|360rp|360sd|360safe|360tray|zhudongfangyu|qqpcmgr"
     )
-    if ("net stop" in low or "sc stop" in low or "sc delete" in low) and any(name in low for name in av_services):
-        if re.search(r"\b(?:net|sc)\s+stop\b|\bsc\s+delete\b", low):
-            hits.append(_signal("defense_av_disable"))
+    if re.search(
+        rf"\b(?:net|sc(?:\.exe)?)\s+(?:stop|delete)\s+[\"']?(?:{av_service_names})\b|"
+        rf"\bsc(?:\.exe)?\s+config\s+[\"']?(?:{av_service_names})\b[^\n]{{0,80}}\bstart=\s*disabled\b|"
+        rf"\bstop-service\b[^\n]{{0,120}}\b(?:{av_service_names})\b|"
+        rf"\bset-service\b[^\n]{{0,120}}\b(?:{av_service_names})\b[^\n]{{0,120}}-startuptype\s+disabled\b|"
+        rf"\bstop-process\b[^\n]{{0,100}}\b(?:msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|"
+        rf"qqpcmgr|zhudongfangyu|avastsvc|avgsvc|mcshield)\b",
+        low,
+    ):
+        hits.append(_signal("defense_av_disable"))
     elif "taskkill" in low and re.search(
-        r"msmpeng|msascui|avp\.exe|ekrn|ccsvchst|avguard|360tray|qqpcmgr|zhudongfangyu",
+        r"\b(?:msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|qqpcmgr|zhudongfangyu|"
+        r"avastsvc|avgsvc|mcshield)\.exe\b",
         low,
     ):
         hits.append(_signal("defense_av_disable"))
 
     if ("reg delete" in low or "regdelete" in low) and "currentversion" in low:
         if re.search(r"reg(?:\.exe)?\s+delete\b|regdelete\b", low) and re.search(
-            r"currentversion\\+run\b", low
+            r"currentversion\\+run(?:once)?\b", low
         ) and re.search(
             r"avp|norton|navw|kaspersky|mcafee|panda|trend|nod32|eset|symantec|zonealarm|truevector|security",
             low,
@@ -1313,8 +1465,10 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
             hits.append(_signal("defense_av_registry_delete"))
 
     if "netsh" in low:
-        if re.search(r"netsh\s+(?:advfirewall\s+)?firewall\s+set\b|netsh\s+advfirewall\s+set\b", low) and re.search(
-            r"\boff\b|disable", low
+        if re.search(
+            r"\bnetsh\s+(?:advfirewall\s+set\s+[^\n]{0,80}\bstate\s+off\b|"
+            r"(?:advfirewall\s+)?firewall\s+set\s+[^\n]{0,120}\b(?:off|disable)\b)",
+            low,
         ):
             hits.append(_signal("defense_firewall_disable"))
     if "set-netfirewallprofile" in low and re.search(r"-enabled\s+[\"']?false", low):
@@ -1326,7 +1480,7 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         if re.search(
             r"disabletaskmgr|disableregistrytools|disablecmd|nofolderoptions|hidefileext|norun\b|nodriveautorun",
             low,
-        ) and re.search(r"reg(?:\.exe)?\s+add|regwrite|set-itemproperty", low):
+        ) and re.search(r"reg(?:\.exe)?\s+add|regwrite|(?:set|new)-itemproperty", low):
             hits.append(_signal("defense_policy_sabotage"))
 
     if ("wevtutil" in low or "clear-eventlog" in low) and re.search(
@@ -1403,7 +1557,7 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
         ) and (copy_self or re.search(r"copyfile|\.copy\s|write\b", low)):
             if re.search(r"&?\s*[\"']:\\+[\"']|driveletter|\.rootfolder", low):
                 hits.append(_signal("worm_drive_spread"))
-    if ("opentextfile" in low or "openfile" in low) and (self_ref or "opentextfile" in low):
+    if ("opentextfile" in low or "openfile" in low) and (self_ref or ext_filter):
         if re.search(
             r"open(?:text)?file[\s\S]{0,260}(?:,\s*2\b|forwriting)[\s\S]{0,260}(?:write|savetofile)",
             low,
@@ -1413,11 +1567,12 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("worm_mirc_spread"))
     if "autorun.inf" in low and re.search(r"\[autorun\]|shellexecute", low):
         hits.append(_signal("worm_autorun_inf"))
-    if "classes\\" in low or "shell\\open" in low:
+    if "classes\\" in low or "shell\\open" in low or "hkcr" in low:
         if re.search(
-            r"classes\\+(?:txtfile|hlpfile|regfile|chmfile|chm\.file|exefile|batfile|inifile)", low
+            r"(?:classes\\+|hkcr:(?:[\\/]+)?|hkcr\\+)(?:txtfile|hlpfile|regfile|chmfile|chm\.file|exefile|batfile|inifile)",
+            low,
         ) and re.search(r"shell\\+open\\+command", low) and re.search(
-            r"regwrite|reg(?:\.exe)?\s+add|set-itemproperty", low
+            r"regwrite|reg(?:\.exe)?\s+add|(?:set|new)-itemproperty", low
         ):
             hits.append(_signal("file_association_hijack"))
 
@@ -1506,11 +1661,15 @@ def _has_wsh_markers(low: str) -> bool:
 def _collect_misc(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
-    if "fodhelper" in low or "computerdefaults" in low or "sdclt" in low or "eventvwr" in low:
-        if re.search(r"fodhelper|computerdefaults|sdclt|eventvwr", low) and re.search(
-            r"hkc?u\\+software\\+classes|ms-settings", low
-        ):
-            hits.append(_signal("uac_bypass_fodhelper"))
+    if any(tok in low for tok in ("fodhelper", "computerdefaults", "sdclt", "eventvwr")):
+        for match in re.finditer(r"\b(?:fodhelper|computerdefaults|sdclt|eventvwr)(?:\.exe)?\b", low):
+            window = low[max(0, match.start() - 500): match.end() + 500]
+            if re.search(r"hkc?u\\+software\\+classes|hkcr:[\\/]", window) and re.search(
+                r"ms-settings|mscfile|\\+shell\\+open\\+command|delegateexecute",
+                window,
+            ):
+                hits.append(_signal("uac_bypass_fodhelper"))
+                break
     if ("vmware" in low or "virtualbox" in low or "qemu" in low
             or "hyper-v" in low or "vbox" in low):
         if re.search(r"win32_computersystem|manufacturer|model", low):
@@ -1528,10 +1687,10 @@ def _collect_misc(ctx: _Ctx) -> list[dict[str, Any]]:
 def _collect_vbs(ctx: _Ctx) -> list[dict[str, Any]]:
     """VBS/JS 宿主的执行链：WScript.Shell/GetObject + .Run/.Exec、IE 自动化。"""
     hits: list[dict[str, Any]] = []
-    low = ctx.rule
+    low = ctx.low
     shell = bool(re.search(
         r"(?:createobject|getobject)\s*\(\s*[\"']?(?:wscript\.shell|shell\.application)|"
-        r"wscript\.shell|shell\.application|getobject\s*\(",
+        r"\bwscript\.shell\b|\bshell\.application\b",
         low,
     ))
     run = bool(re.search(r"\.\s*(?:run|exec)\b", low))
@@ -1545,15 +1704,18 @@ def _collect_vbs(ctx: _Ctx) -> list[dict[str, Any]]:
 
 
 def _collect_shell(ctx: _Ctx) -> list[dict[str, Any]]:
-    """Linux shell dropper：wget/curl 下载后 chmod/管道执行。"""
+    """Linux shell dropper：wget/curl 下载后 chmod/管道/解释器执行。"""
     hits: list[dict[str, Any]] = []
-    low = ctx.rule
+    low = ctx.low
     if not (low.lstrip().startswith("#!") or "wget " in low or "curl " in low):
         return hits
     if re.search(r"\b(?:wget|curl)\b", low) and _URL_RE.search(low):
         if re.search(
-            r"chmod\s+[+0-7]*[xX]|chmod\s+777|\|\s*(?:ba)?sh\b|\./\w+|"
-            r"/tmp/|/var/tmp/|/dev/shm/",
+            r"chmod\s+[+0-7]*[xX]|chmod\s+777|\|\s*(?:ba|da|a)?sh\b|"
+            r"\b(?:sh|bash|dash|ash|python\d*|perl|ruby|node|php)\s+/(?:tmp|var/tmp|dev/shm)/\S+|"
+            r"(?:&&|;)\s*/(?:tmp|var/tmp|dev/shm)/\S+|"
+            r"(?:&&|;)\s*(?:ba|da|a)?sh\s+[^\s;&|]+|"
+            r"(?:&&|;)\s*\./\S+",
             low,
         ):
             hits.append(_signal("shell_remote_pipe"))
@@ -1577,29 +1739,32 @@ def _collect_signals(ctx: _Ctx) -> list[dict[str, Any]]:
     # pdf.js 等 8/700）。所以纯浏览器 JS 只跑浏览器恶作剧规则；真 WSH JS
     # （出现 WScript/ActiveXObject/CreateObject）仍走完整规则集。
     browser_only = ctx.kind == "js" and not _has_wsh_markers(ctx.low)
-    rule_ctx = replace(ctx, low=ctx.rule)
-    try:
-        if browser_only:
-            cols = [_collect_browser(rule_ctx)]
-        else:
-            cols = [
-                _collect_watchdog(rule_ctx),
-                _collect_scheduled_tasks(rule_ctx),
-                _collect_powershell(rule_ctx),
-                _collect_downloaders(rule_ctx),
-                _collect_persistence(rule_ctx),
-                _collect_destructive(rule_ctx),
-                _collect_defense_evasion(rule_ctx),
-                _collect_worm(rule_ctx),
-                _collect_vbs(rule_ctx),
-                _collect_shell(rule_ctx),
-                _collect_obfuscation(ctx),
-                _collect_misc(rule_ctx),
-                _collect_browser(rule_ctx),
-            ]
-    except Exception:
-        # 规则永远不能把扫描搞崩：异常时返回已经收集到的部分由上层合并。
-        cols = []
+    rule_ctx = replace(ctx, low=ctx.compact)
+    if browser_only:
+        dispatch: list[tuple[Any, _Ctx]] = [(_collect_browser, rule_ctx)]
+    else:
+        dispatch = [
+            (_collect_watchdog, rule_ctx),
+            (_collect_scheduled_tasks, rule_ctx),
+            (_collect_powershell, rule_ctx),
+            (_collect_downloaders, rule_ctx),
+            (_collect_persistence, rule_ctx),
+            (_collect_destructive, rule_ctx),
+            (_collect_defense_evasion, rule_ctx),
+            (_collect_worm, rule_ctx),
+            (_collect_vbs, rule_ctx),
+            (_collect_shell, rule_ctx),
+            (_collect_obfuscation, ctx),
+            (_collect_misc, rule_ctx),
+            (_collect_browser, rule_ctx),
+        ]
+    cols: list[list[dict[str, Any]]] = []
+    for collect, arg in dispatch:
+        try:
+            cols.append(collect(arg))
+        except Exception:
+            # 单条规则组异常不能连带丢弃其他组已命中的证据。
+            continue
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
     for group in cols:
@@ -1733,7 +1898,7 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
         b64_blobs = [] if browser_only else _find_base64_blobs(text)
         # 没有长 Base64 时不必再做一次全量替换（省下约 1~2ms/大文件）。
         rule = low if (browser_only or not b64_blobs) else _mask_long_base64(text).lower()
-        compact = _normalize(rule, kind)
+        compact = _normalize(rule, kind, merge_concat=not browser_only)
         ctx = _Ctx(
             text=text,
             low=low,
@@ -1752,7 +1917,9 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
         if ctx.decoded_texts:
             for payload in ctx.decoded_texts[:2]:
                 try:
-                    sub_kind = guess_kind(payload, ".ps1")
+                    sub_kind = guess_kind(payload, "")
+                    if sub_kind == "script":
+                        sub_kind = "ps1"
                     sub_low = payload.lower()
                     sub_rule = _mask_long_base64(payload).lower()
                     sub_ctx = _Ctx(

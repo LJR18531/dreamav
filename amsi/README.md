@@ -22,6 +22,20 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
   误报或扫描故障变成脚本执行阻断。
 - **fail-open 语义**：broker 未启动、管道不可用或扫描超时时，Provider 返回
   `AMSI_RESULT_NOT_DETECTED`，不伪造“干净”，也不让脚本宿主长时间卡死。
+- **脚本规则去混淆与收敛**（`dreamav/scan/scripts.py`）：
+  - 规则匹配前合并同一行内由 `+`/`&` 连接的字符串字面量（如
+    `"Dow" + "nloadString"`、`'Amsi' & 'InitFailed'`），并还原 BAT `^` 与
+    PowerShell 反引号；原始文本仍保留给混淆/行级统计。
+  - 收紧易误报规则：`ps_marshal_shellcode` 必须同时具备执行原语（线程/委托）
+    与内存/字节操作；`ps_amsi_bypass` 排除仅引用 AMSI API 的脚本；`bcdedit`
+    仅匹配 `recoveryenabled no` / `bootstatuspolicy ignoreallfailures`；
+    `destroy_system_folder` / `destroy_mass_delete` 区分系统/关键根目录与普通
+    `%TEMP%`、自身安装目录清理；`rd /s /q` 不再无条件命中。
+  - 补齐检出：反射式 AMSI 绕过（`[Ref].Assembly.GetTypes()` + `GetFields`
+    + `NonPublic` + `Context/iUtils`）、`Register-ScheduledTask` 隐藏编码载荷、
+    `Stop-Service/Set-Service/Stop-Process` 关闭安全服务、HKCR 文件关联劫持、
+    解码载荷按内容识别真实脚本类型（不再强制 `.ps1`）。
+  - 单个规则组异常不再丢弃其他规则组的命中证据。
 
 ## 管道协议（v2，兼容 v1）
 
@@ -181,12 +195,17 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 - `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
 - `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
   VBS `http.Open "GET"` 无括号调用的识别）。
+- `tests/test_script_rules_refinement.py`：本轮规则整理回归（40 项）：字符串
+  片段合并/BAT 转义还原、异常组隔离、各类误报收敛与检出补齐、AMSI 高置信
+  规则表一致性及其 `engine_scanner` 回退链。
 
 本轮已执行：
 
 ```text
-pytest -q tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py tests/test_scripts_nonpe_guard.py
-32 passed
+pytest -q tests/test_script_rules_refinement.py tests/test_scripts_nonpe_guard.py \
+  tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py \
+  tests/test_js_script_scan.py tests/test_installer_script_scan.py tests/test_nonpe_formats.py
+102 passed
 ```
 
 原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +
