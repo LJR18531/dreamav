@@ -1,21 +1,21 @@
-# DreamAVApiGuard 内核层系统规则包（224 条，2026-12-27 十四次优化）
+# DreamAVApiGuard 内核层系统规则包（224 条，2026-12-27 十五次优化）
 
-规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1 / wire layout 均未变化）。合作租户仍保留 32 槽，规则总数仍为 224，不改变共享 256 槽布局。驱动随十次优化升至 **1.7.1**：`ApigFindProcessRule` 增加 `DesiredAccess` 参数，跳过与请求访问权限无交集的规则并继续检查同租户后续规则，消除窄规则遮蔽后续规则的隐患。
+规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1 / wire layout 均未变化）。合作租户仍保留 32 槽，规则总数仍为 224，不改变共享 256 槽布局。驱动随十五次优化升至 **1.7.2**：`ApigFindProcessCreateRule` 改为接收 `PCUNICODE_STRING CommandLine`，按 `Buffer` 与 `Length / sizeof(WCHAR)` 对完整命令行做通配匹配，修复超过 260 字符时恶意参数被截断绕过的问题；事件输出仍只拷贝前 260 字符，且仅在命中规则后拷贝，未命中热路径不再做命令行拷贝。1.7.1 的 `ApigFindProcessRule` `DesiredAccess` 交集过滤保持不变。
 
-> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是本次规则优化前的计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**160 block / 64 monitor**）为准，驱动版本与 1.7.1 修复见第 14 节。
+> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是本次规则优化前的计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**162 block / 62 monitor**）为准，驱动版本与 1.7.2 修复见第 19 节。
 
 ## 1. 计数
 
-总计 **224** 条：**160 block + 64 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64）。
+总计 **224** 条：**162 block + 62 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62）。
 
 | 类型 | block | monitor | 小计 |
 | --- | ---: | ---: | ---: |
 | `process_access` | 54 | 1 | 55 |
-| `registry` | 20 | 28 | 48 |
-| `process_create` | 86 | 18 | 104 |
+| `registry` | 20 | 27 | 47 |
+| `process_create` | 88 | 17 | 105 |
 | `kernel_image` | 0 | 7 | 7 |
 | `thread_create` | 0 | 10 | 10 |
-| **合计** | **160** | **64** | **224** |
+| **合计** | **162** | **62** | **224** |
 
 ## 2. 关键修复
 
@@ -431,3 +431,35 @@
 - **退役低价值 monitor（释放 3 槽）**：移除 `HKU\*\Software\Classes\ms*\CurVer`（较窄 COM 劫持视图，Server32 写入仍监控）、`HKLM\SOFTWARE\Policies\*\ExtensionInstallForcelist*`（浏览器策略部署噪声）、`reg.exe *microsoft\windows defender*`（与内核注册表 `HKLM\SOFTWARE\*Microsoft\Windows Defender*` monitor 冗余）。
 - 计数：`process_access` 54 block + 1 monitor（55）；`registry` 20 + 28（48）；`process_create` 86 + 18（104）；`kernel_image` 0 + 7；`thread_create` 0 + 10；合计 **160 block / 64 monitor = 224**。
 - 全部相关回归：**148 passed**；本轮未修改驱动源码（仍为已构建签名的 1.7.1），未重新加载驱动，未与第三方产品做实测对比。
+
+## 19. 十五次优化：修复驱动命令行截断绕过 + 补全 URL/UNC 与脚本宿主规则（162 block / 62 monitor，仍为 224 条）
+
+### 19.1 驱动 1.7.2 修复：process_create 260 字符命令行截断绕过
+
+- **问题**：1.7.1 及更早的 `ApigProcessNotify` 先把 `CreateInfo->CommandLine` 拷贝进 `WCHAR commandLine[260]`，再由 `ApigFindProcessCreateRule` 用 `ApigMatchTextPattern` 做 `*`/`?` 通配匹配。`PsSetCreateProcessNotifyRoutineEx` 提供的命令行最长可达 32,767 字符；当攻击者在恶意参数前填充超过 259 字符的良性参数时，`-enc`、`--delete` 等位于截断点之后的关键字不会被看到，造成规则绕过。
+- **修复**：
+  - `Driver.h`：`ApigFindProcessCreateRule` 入参由 `PCWSTR CommandLine` 改为 `PCUNICODE_STRING CommandLine`。
+  - `Driver.c`：新增 `ApigMatchTextPatternLength(Pattern, Text, TextChars)`，使用长度定界的 `ApigWildcardMatch` 对完整 `CommandLine->Buffer`（`CommandLine->Length / sizeof(WCHAR)` 个字符）匹配，不依赖 NUL 终止，也不受 260 字符上限影响；空命令行/空 Buffer 按 0 字符处理，模式为空仍匹配任意。
+  - `Intercept.c`：`ApigProcessNotify` 直接把 `CreateInfo->CommandLine` 传入规则匹配；事件输出用的 260 字符 `commandLine` 缓冲区只在 `matchCount > 0` 后调用 `ApigCopyUnicode` 截断拷贝，未命中路径不再产生任何命令行拷贝；block/would-block 语义、事件字段与 ABI 不变。
+- **边界**：事件 payload 中 `command_line` 仍是 260 字符上界（wire layout 未变），完整命令行只用于内核匹配；`CommandLine->Length` 为奇数时按 `sizeof(WCHAR)` 向下取整，不会越界读。
+- **版本/签名**：`DREAMAV_APIG_DRIVER_VERSION=0x00010702`（1.7.2），客户端 `DRIVER_VERSION=0x00010702`，INF `DriverVer=12/27/2026,1.7.2.0` / `DreamAVPackageId=DreamAVApiGuard-1.7.2`；`driver/build-api-guard.ps1 -Configuration Release -RequireSign` 构建成功并通过 InfVerif/Inf2Cat、`dreamav.pfx` 签名验证，产物 `DreamAVApiGuard.sys` 41,416 字节、SHA-256 `B68C271F84EF805D94B9EB82EFC4FDCD98489692AB10F2AC0B021AFFEF41FA70`，`dreamavapiguard.cat` 2,946 字节；**未在本机安装加载**，需管理员权限重新安装驱动包后生效。
+
+### 19.2 规则检出提升与误报/绕过修复
+
+- **mshta URL 方案补全**：`mshta.exe *http*//*` 改为 `*://*`，覆盖 `https://`、`ftp://`、`file://` 等任意 scheme 的远程 HTA；不会匹配本地 `C:\...` 路径。新增 `mshta.exe *\\*` block，覆盖 `mshta \\server\share\evil.hta` 的 UNC 远程执行（普通本地路径仅单反斜杠，不会命中）。
+- **regsvr32 `/i:` URL 与公共目录**：`*/i:*http*` 改为 `*/i:*://*`，同时覆盖带引号的 `regsvr32 /i:"https://..." scrobj.dll` 与 ftp/file 等 scheme；新增 `regsvr32.exe *\users\public\*` block，阻断从全用户可写公共目录注册 COM DLL 的高置信持久化/执行。`scrobj.dll` 与 `*\downloads\*` block 保留。
+- **certutil URL cache**：`*-urlcache*http*` 改为 `*-urlcache*://*`，在保留 HTTP(S) 下载拦截的同时覆盖 ftp/file 等 scheme；`-hashfile` 等正常查询不匹配。
+- **PowerShell 停用 Defender 显示名绕过**：`*stop-service*windefend*` 放宽为 `*stop-service*w*defend*`，覆盖 `Stop-Service -Name WinDefend`、`-DisplayName 'Windows Defender Antivirus Service'` 与 `'Windows Defender Firewall'`；不匹配 `Get-Service`、`Start-Service` 或 `Stop-Service Spooler`。
+- **MpPreference 排除项家族**：`*add-mppreference*exclusion*` monitor 改为 `*mppreference*exclusion*`，统一覆盖 `Add-MpPreference`、`Set-MpPreference`、`Remove-MpPreference` 的 `-ExclusionPath/-ExclusionExtension/-ExclusionProcess` 等参数；仅 monitor，不阻断合法排除项管理。
+
+### 19.3 槽位回收与合并（保持 224）
+
+- **net 账户/管理员组添加监控融合**：`net*.exe *user* /add*` 与 `net*.exe *localgroup*administrators* /add*` 两条 monitor 合并为 `net*.exe * /add*`，同时覆盖 `net.exe` / `net1.exe` 的用户创建与本地管理员组添加，释放 1 槽；不会匹配 `netstat -ano` 等无 ` /add` 的命令。
+- **退役旧 UserInitMprLogonScript monitor**：移除 `HKU\*\Environment\UserInitMprLogonScript`（相较 Scripts/User Shell Folders/Run 等启动点价值较低），释放 1 槽，用于新增的 `regsvr32.exe *\users\public\*` block。
+- 计数：`process_access` 54 block + 1 monitor（55）；`registry` 20 + 27（47）；`process_create` 88 + 17（105）；`kernel_image` 0 + 7；`thread_create` 0 + 10；合计 **162 block / 62 monitor = 224**。
+
+### 19.4 验证
+
+- 规则包 `py_compile` 通过；`BUILTIN_SYSTEM_RULES` 计数断言 224（162 block / 62 monitor，类型分布与上表一致）。
+- `tests/test_guard_kernel_api.py` 新增 1.7.2 驱动源码静态断言（完整 `CommandLine->Length / sizeof(WCHAR)` 长度匹配、`ApigMatchTextPatternLength(rule->Value, commandLine`、调用点传 `CreateInfo->CommandLine`）与第十五轮正反通配断言（mshta scheme/UNC、regsvr32 scheme/Public、certutil scheme、Stop-Service 显示名、MpPreference 排除项家族、net `/add` 融合、UserInit 退役）。
+- 8 文件相关回归：**148 passed**；本轮已重新构建并签名 1.7.2 驱动，但未在本机加载验证，未与第三方产品做实测对比；检出率与误报率改善来自规则/匹配缺陷修复，未做端到端样本量化。

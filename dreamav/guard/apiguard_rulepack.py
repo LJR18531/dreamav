@@ -8,9 +8,10 @@
 * ``monitor``：覆盖面更广的观测点，只记录事件并送入行为链，不阻断正常软件。
 
 规则顺序固定为 block 在前、monitor 在后。驱动 1.7.1 起在 process_access 匹配中
-跳过与 DesiredAccess 无交集的规则并继续检查同租户后续规则；保持窄 block 在宽
-monitor 前仍能减少热路径扫描、并兼容 1.7.0 的旧匹配语义。系统规则与共享 256
-规则池的关系由 ``kernel_api_guard`` 与测试校验（系统占 224，合作租户保留 32 槽）。
+跳过与 DesiredAccess 无交集的规则并继续检查同租户后续规则；1.7.2 起
+process_create 按完整 UNICODE_STRING 长度匹配命令行，不再受 260 字符截断限制；
+保持窄 block 在宽 monitor 前仍能减少热路径扫描、并兼容旧版匹配语义。系统规则与
+共享 256 规则池的关系由 ``kernel_api_guard`` 与测试校验（系统占 224，合作租户保留 32 槽）。
 """
 from __future__ import annotations
 
@@ -276,7 +277,6 @@ _REGISTRY_MONITOR: tuple[dict[str, Any], ...] = (
     # Fused HKLM/HKU Command Processor AutoRun monitor via native pattern:
     # \Registry\* matches Machine and User; the middle * matches the SID for HKU.
     _reg("monitor", r'\Registry\*\*Software\Microsoft\Command Processor', 'AutoRun', operations="all"),
-    _reg("monitor", 'HKU\\*\\Environment', 'UserInitMprLogonScript', operations="all"),
     # Startup folder redirection persistence (HKLM Common Startup / HKU Startup):
     # native pattern covers Machine and User hives in one slot.
     _reg("monitor", r'\Registry\*\*Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
@@ -311,13 +311,24 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     # blocks match only destructive command lines, and the tighter wildcard
     # excludes unrelated names such as photoshop.exe / publish.exe.
     _pc("block", "p*w*sh*.exe", "*win32_shadowcopy*delete*"),
-    _pc("block", "mshta.exe", "*http*//*"),
+    # Any URL scheme (http/https/ftp/file) executed by mshta; the old
+    # "*http*//*" form missed non-HTTP schemes and protocol-relative forms.
+    _pc("block", "mshta.exe", "*://*"),
+    # Block UNC/network HTA execution (mshta \\server\share\evil.hta).
+    # A command line containing a double backslash is a UNC or \\?\ path;
+    # normal local mshta invocations use single backslashes.
+    _pc("block", "mshta.exe", r"*\\*"),
     _pc("block", "mshta.exe", "*script:*"),
     _pc("block", "regsvr32.exe", "*scrobj.dll*"),
-    _pc("block", "regsvr32.exe", "*/i:*http*"),
+    # Any URL scheme after /i: (http/https/ftp); scrobj.dll/http combinations
+    # remain covered by the scrobj and /i: patterns.
+    _pc("block", "regsvr32.exe", "*/i:*://*"),
     _pc("block", "regsvr32.exe", r"*\downloads\*"),
+    # Public is a shared user-writable staging directory; registering a COM
+    # DLL from there is a high-confidence persistence/execution pattern.
+    _pc("block", "regsvr32.exe", r"*\users\public\*"),
     _pc("block", "rundll32.exe", "*javascript:*"),
-    _pc("block", "certutil.exe", "*-urlcache*http*"),
+    _pc("block", "certutil.exe", "*-urlcache*://*"),
     _pc("block", "schtasks.exe", r"*\users\public\*"),
     _pc("block", "schtasks.exe", r"*\downloads\*"),
     _pc("block", "schtasks.exe", r"*\windows\temp\*"),
@@ -351,7 +362,9 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     # Set-Service is blocked only for disabling/stopping WinDefend (and for
     # both argument orders): a legitimate repair such as "Set-Service -Name
     # WinDefend -StartupType Automatic" must not be blocked.
-    _pc("block", "p*w*sh*.exe", "*stop-service*windefend*"),
+    # "w*defend*" covers both the service name WinDefend and the display name
+    # "Windows Defender ..." / Windows Defender Firewall when using -DisplayName.
+    _pc("block", "p*w*sh*.exe", "*stop-service*w*defend*"),
     _pc("block", "p*w*sh*.exe", "*set-service*windefend*disabled*"),
     _pc("block", "p*w*sh*.exe", "*set-service*disabled*windefend*"),
     _pc("block", "p*w*sh*.exe", "*set-service*windefend*stop*"),
@@ -439,7 +452,9 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     # PowerShell alias for Invoke-Expression; previously an IEX-based download
     # cradle evaded the invoke-expression monitor.  Monitor-only (no blocking).
     _pc("monitor", 'p*w*sh*.exe', '*iex*'),
-    _pc("monitor", 'p*w*sh*.exe', '*add-mppreference*exclusion*'),
+    # Covers Add/Set/Remove-MpPreference with any Exclusion* parameter; monitor
+    # only so legitimate exclusion management remains reviewable, not blocked.
+    _pc("monitor", 'p*w*sh*.exe', '*mppreference*exclusion*'),
     _pc("monitor", 'p*w*sh*.exe', '*set-mppreference*-disable*'),
     # Fixed: the old pattern contained a literal dot ("net.firewallprofile")
     # and could never match Set-NetFirewallProfile.  Use the contiguous cmdlet
@@ -457,8 +472,7 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     _pc("monitor", 'p*w*sh*.exe', '*\\users\\public\\*'),
     _pc("monitor", 'p*w*sh*.exe', '*\\windows\\temp\\*'),
     _pc("monitor", 'p*w*sh*.exe', '*\\downloads\\*'),
-    _pc("monitor", 'net*.exe', '*user* /add*'),
-    _pc("monitor", 'net*.exe', '*localgroup*administrators* /add*'),
+    _pc("monitor", 'net*.exe', '* /add*'),
     # Fusion: monitor every child process of IIS worker processes; covers
     # powershell, pwsh, cmd, mshta, regsvr32, rundll32 and script hosts with
     # one rule (replaces separate powershell/cmd monitors).

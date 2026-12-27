@@ -72,8 +72,95 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ag._Event.extra.offset == 1088
     assert ag.MAX_OWNERS == 2 and ag.EVENTS_PER_OWNER == 64
     assert ag.OWNER_SYSTEM == 0 and ag.OWNER_PARTNER == 1
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010300
-    assert ag.DRIVER_VERSION_TEXT == "1.3.0"
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010702
+    assert ag.DRIVER_VERSION_TEXT == "1.7.2"
+    assert ag.REG_OP_ALL == 0x7FF
+    assert ag.REG_OP_NAMES[ag.REG_OP_LOAD_KEY] == "load_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_UNLOAD_KEY] == "unload_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_REPLACE_KEY] == "replace_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_SAVE_KEY] == "save_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_QUERY_KEY] == "query_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_QUERY_VALUE] == "query_value"
+    assert ag.REG_OP_NAMES[ag.REG_OP_ENUMERATE_KEY] == "enumerate_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_ENUMERATE_VALUE] == "enumerate_value"
+    assert ag.REG_OP_NAMES[ag.REG_OP_OPEN_KEY] == "open_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_SET_INFORMATION_KEY] == "set_information_key"
+    assert ag.REG_OP_NAMES[ag.REG_OP_QUERY_SECURITY] == "query_security"
+    assert ag.REG_OP_QUERY_MASK == 0x7800
+    assert ag.REG_OP_OPEN_KEY == 0x8000
+    assert ag.REG_OP_SET_INFORMATION_KEY == 0x10000
+    assert ag.REG_OP_QUERY_SECURITY == 0x20000
+    assert ag.REG_OP_READ_AUDIT_MASK == 0x2F800
+    assert ag.REG_OP_VALID_MASK == 0x3FFFF
+    assert ag.REG_OP_VALUES["queries"] == ag.REG_OP_QUERY_MASK
+    assert ag.REG_OP_VALUES["query_all"] == ag.REG_OP_QUERY_MASK
+    assert ag.REG_OP_VALUES["read_all"] == ag.REG_OP_READ_AUDIT_MASK
+    assert ag.REG_OP_VALUES["all"] == ag.REG_OP_ALL
+
+
+def test_rule_normalization_registry_query_ops_are_opt_in():
+    normalized = ag.normalize_rules([
+        {"type": "registry", "action": "monitor", "target": r"HKLM\SECURITY\Policy\Secrets*",
+         "value": "*", "operations": ["query_value", "enumerate_value"]},
+        {"type": "registry", "action": "monitor", "target": r"HKLM\SAM*",
+         "operations": ["queries"]},
+        {"type": "registry", "action": "monitor", "target": r"HKLM\Software\Test"},
+        {"type": "registry", "action": "monitor", "target": r"HKLM\Software\Test2",
+         "operations": ["all"]},
+    ])
+    assert normalized[0]["operations"] == (
+        ag.REG_OP_QUERY_VALUE | ag.REG_OP_ENUMERATE_VALUE)
+    assert normalized[1]["operations"] == ag.REG_OP_QUERY_MASK
+    # 缺省/空/all 仍只表示写入与生命周期，读热路径不会被隐式打开。
+    assert normalized[2]["operations"] == ag.REG_OP_ALL
+    assert normalized[3]["operations"] == ag.REG_OP_ALL
+    assert not normalized[2]["operations"] & ag.REG_OP_QUERY_MASK
+    with pytest.raises(ValueError, match="unknown operation"):
+        ag.normalize_rule({"type": "registry", "target": r"HKLM\SAM",
+                           "operations": ["read_key"]})
+    with pytest.raises(ValueError, match="unknown bits"):
+        ag.normalize_rule({"type": "registry", "target": r"HKLM\SAM",
+                           "operations": 0x40000})
+
+
+def test_rule_normalization_registry_170_new_ops():
+    normalized = ag.normalize_rules([
+        {"type": "registry", "action": "block", "target": r"HKLM\SAM*",
+         "value": "*", "operations": ["set_information_key"]},
+        {"type": "registry", "action": "monitor", "target": r"HKLM\SAM*",
+         "value": "*", "operations": ["open_key", "query_security"]},
+        {"type": "registry", "action": "monitor", "target": r"HKLM\SAM*",
+         "value": "*", "operations": ["read_all"]},
+        {"type": "registry", "action": "monitor", "target": r"HKLM\SAM",
+         "value": "*", "operations": ["all"]},
+    ])
+    assert normalized[0]["operations"] == ag.REG_OP_SET_INFORMATION_KEY
+    assert normalized[1]["operations"] == (
+        ag.REG_OP_OPEN_KEY | ag.REG_OP_QUERY_SECURITY)
+    assert normalized[2]["operations"] == ag.REG_OP_READ_AUDIT_MASK
+    # "all" stays 0x7FF: neither new read-audit nor metadata-write bits.
+    assert normalized[3]["operations"] == ag.REG_OP_ALL
+    assert not normalized[3]["operations"] & ag.REG_OP_SET_INFORMATION_KEY
+    assert not normalized[3]["operations"] & ag.REG_OP_OPEN_KEY
+    assert not normalized[3]["operations"] & ag.REG_OP_QUERY_SECURITY
+
+
+def test_rule_normalization_registry_hive_lifecycle_ops():
+    normalized = ag.normalize_rules([
+        {"type": "registry", "action": "block", "target": r"HKLM\SAM*",
+         "value": "*", "operations": ["save_key", "replace_key"]},
+        {"type": "registry", "action": "block", "target": r"\Registry\*",
+         "value": r"*\Temp\*", "operations": ["load_key", "unload_key", "restore"]},
+    ])
+    assert normalized[0]["target"] == r"\Registry\Machine\SAM*"
+    assert normalized[0]["operations"] == ag.REG_OP_SAVE_KEY | ag.REG_OP_REPLACE_KEY
+    assert normalized[1]["target"] == r"\Registry\*"
+    assert normalized[1]["operations"] == (
+        ag.REG_OP_LOAD_KEY | ag.REG_OP_UNLOAD_KEY | ag.REG_OP_RESTORE)
+    with pytest.raises(ValueError, match="unknown operation"):
+        ag.normalize_rule({"type": "registry", "target": r"HKLM\SAM",
+                           "operations": ["export_key"]})
+    assert ag.CB_ALL == 0x3F
     assert ag.MAX_RULES == 256
     # CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x880+n, METHOD_BUFFERED=0, access)
     assert ag.IOCTL_GET_VERSION == 0x226200
@@ -230,7 +317,7 @@ def test_mock_gateway_catalog_actions_and_validation(tmp_path):
     assert status["drivers"]["api_guard"]["available"] is True
     assert status["drivers"]["api_guard"]["mock"] is True
     assert status["drivers"]["api_guard"]["mode"] == "monitor"
-    assert status["drivers"]["api_guard"]["callback_mask"] == 0xF
+    assert status["drivers"]["api_guard"]["callback_mask"] == 0x3F
     assert "api_guard" in status["available"]
 
     version = _invoke(service, peer, "api_guard", "version")
@@ -240,7 +327,8 @@ def test_mock_gateway_catalog_actions_and_validation(tmp_path):
     assert version["result"]["events_per_owner"] == 64
     assert version["result"]["tenant_ready"] is True
     assert version["result"]["callback_names"] == [
-        "process_handle", "thread_handle", "registry", "process_create"]
+        "process_handle", "thread_handle", "registry", "process_create",
+        "image_load", "thread_create"]
 
     blocked = _invoke(service, peer, "api_guard", "set_mode", {"mode": "block"})
     assert blocked["result"]["mode"] == "block"
@@ -350,7 +438,12 @@ def test_mock_gateway_rules_events_anchor_and_permissions(tmp_path):
     assert _invoke(readonly_service, readonly_peer, "api_guard", "status")["ok"] is True
 
 
-def test_real_gateway_reports_api_guard_unavailable_without_raising():
+def test_real_gateway_reports_api_guard_unavailable_without_raising(monkeypatch):
+    def _unavailable(*_args, **_kwargs):
+        raise ag.ApiGuardError("device unavailable", winerror=2)
+
+    monkeypatch.setattr(ag.ApiGuardClient, "open", _unavailable)
+    monkeypatch.setattr(ag, "probe", lambda *_args, **_kwargs: {"available": False})
     gateway = RealDriverGateway(MockBackend())
     status = gateway.status()
     assert "api_guard" in status["drivers"]
@@ -528,8 +621,64 @@ def test_normalize_api_guard_events_for_rule_engine():
     assert create["object"]["target_pid"] == 600
     assert create["object"]["command_line"] == r"powershell.exe -enc AAAA"
 
+    image = normalize_api_guard_event({
+        "unix_ms": 10, "type": "kernel_image", "type_code": ag.RULE_KERNEL_IMAGE,
+        "action": "monitor", "operation": ag.IMAGE_OP_LOAD, "rule_index": 4,
+        "caller_pid": 700, "target_pid": 0, "result_status": 0, "blocked": False,
+        "flags": 0, "flag_names": [], "caller": r"C:\Windows\System32\services.exe",
+        "target": r"\SystemRoot\Temp\evil.sys", "extra": "kernel",
+    })
+    assert image is not None
+    assert image["category"] == "driver" and image["action"] == "observed"
+    assert image["object"]["type"] == "kernel_image"
+    assert image["object"]["driver_path"] == r"\SystemRoot\Temp\evil.sys"
+    assert image["object"]["image_kind"] == "kernel"
+    assert image["object"]["operation_names"] == ["load"]
+
+    thread = normalize_api_guard_event({
+        "unix_ms": 11, "type": "thread_create", "type_code": ag.RULE_THREAD_CREATE,
+        "action": "monitor", "operation": ag.THREAD_OP_CREATE, "rule_index": 5,
+        "caller_pid": 800, "target_pid": 500, "result_status": 0, "blocked": False,
+        "flags": 0, "flag_names": [], "caller": r"C:\Users\Public\dropper.exe",
+        "target": r"C:\Windows\System32\lsass.exe", "extra": "7788",
+    })
+    assert thread is not None
+    assert thread["category"] == "process" and thread["action"] == "observed"
+    assert thread["object"]["type"] == "thread_create"
+    assert thread["object"]["thread_id"] == 7788
+    assert thread["object"]["target_image"].endswith("lsass.exe")
+    assert thread["object"]["operation_names"] == ["create"]
+
     assert normalize_api_guard_event({"event": "arp_guard_event"}) is None
     assert normalize_api_guard_event({"type": "unknown", "caller_pid": 1}) is None
+
+
+def test_mock_gateway_accepts_kernel_hook_rules_and_template_types(tmp_path):
+    service, peer = _make_service(tmp_path)
+    payload = {"rules": [
+        {"type": "kernel_image", "action": "monitor", "caller": "*",
+         "target": r"*\Temp\*", "value": "kernel", "operations": ["load"]},
+        {"type": "thread_create", "action": "monitor", "caller": r"*\Public\*",
+         "target": "*", "operations": ["create"]},
+    ]}
+    result = _invoke(service, peer, "api_guard", "set_rules", payload)
+    assert result["ok"] is True
+    views = _invoke(service, peer, "api_guard", "get_rules")["result"]["rules"]
+    assert [v["type"] for v in views] == ["kernel_image", "thread_create"]
+    assert views[0]["operation_names"] == ["load"]
+    assert views[1]["operation_names"] == ["create"]
+    with pytest.raises(p.ProtocolError):
+        _invoke(service, peer, "api_guard", "set_rules", {"rules": [
+            {"type": "thread_create", "action": "block", "target": "*"}]})
+
+    from dreamav.partner import templates
+    rule = templates.instantiate_template(
+        "kernel_api_guard", {"types": ["kernel_image", "thread_create"]})
+    text = repr(rule)
+    assert "kernel_image" in text and "thread_create" in text
+    template = templates.get_template("kernel_api_guard")
+    assert "kernel_image" in template["parameters"]["types"]["choices"]
+    assert "thread_create" in template["parameters"]["types"]["choices"]
 
 
 def test_api_guard_events_flow_into_partner_rules_and_background_poll(tmp_path):
@@ -617,6 +766,19 @@ def test_driver_sources_use_documented_callbacks_only():
         assert (root / name).is_file(), name
     source = (root / "Driver.c").read_text(encoding="utf-8") + "\n" + \
         (root / "Intercept.c").read_text(encoding="utf-8")
+    # 1.7.2: full-length command-line matching (no 260-char truncation bypass).
+    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010702u" in (
+        root / "Protocol.h").read_text(encoding="utf-8")
+    driver_src = (root / "Driver.c").read_text(encoding="utf-8")
+    assert "CommandLine->Length / sizeof(WCHAR)" in driver_src
+    assert "ApigMatchTextPatternLength(rule->Value, commandLine" in driver_src
+    assert "ApigFindProcessCreateRule(owner, callerPath, imagePath,\n" in source
+    assert "CreateInfo->CommandLine," in source
+    # 1.7.1: rule lookup skips rules whose access mask cannot intersect the
+    # requested access, so a non-matching narrow rule never shadows a later
+    # rule in the same tenant.
+    assert "effectiveMask == 0 || (effectiveMask & DesiredAccess) == 0" in driver_src
+    assert "*desiredAccess, &ruleIndex, &ruleAction, &ruleMask" in source
     for token in ("ObRegisterCallbacks", "CmRegisterCallbackEx",
                   "PsSetCreateProcessNotifyRoutineEx"):
         assert token in source

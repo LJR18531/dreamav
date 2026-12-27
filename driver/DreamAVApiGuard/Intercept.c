@@ -5,8 +5,11 @@
  *   - ObRegisterCallbacks: NtOpenProcess / NtOpenThread / duplicate-handle
  *     access stripping for process and thread objects;
  *   - CmRegisterCallbackEx: NtSetValueKey / NtDeleteValueKey / NtCreateKey /
- *     NtDeleteKey / NtRenameKey / NtSetKeySecurity / NtRestoreKey;
- *   - PsSetCreateProcessNotifyRoutineEx: CreateProcess / NtCreateUserProcess.
+ *     NtDeleteKey / NtRenameKey / NtSetKeySecurity / NtRestoreKey; 1.5.0 adds
+ *     NtLoadKey / NtUnLoadKey / NtReplaceKey / NtSaveKey hive lifecycle hooks;
+ *   - PsSetCreateProcessNotifyRoutineEx: CreateProcess / NtCreateUserProcess;
+ *   - 1.4.0 PsSetLoadImageNotifyRoutine: system-wide kernel/user image load hook;
+ *   - 1.4.0 PsSetCreateThreadNotifyRoutine: system-wide remote thread create hook.
  *
  * No SSDT, KiServiceTable, IDT or ntoskrnl code patching is performed.
  */
@@ -21,6 +24,8 @@ static PVOID g_ApigObHandle = NULL;
 static BOOLEAN g_ApigObRegistered = FALSE;
 static BOOLEAN g_ApigCmRegistered = FALSE;
 static BOOLEAN g_ApigProcessNotifyRegistered = FALSE;
+static BOOLEAN g_ApigImageNotifyRegistered = FALSE;
+static BOOLEAN g_ApigThreadNotifyRegistered = FALSE;
 
 static OB_PREOP_CALLBACK_STATUS ApigObjectPreOperation(
     _In_ PVOID RegistrationContext,
@@ -93,7 +98,7 @@ static OB_PREOP_CALLBACK_STATUS ApigObjectPreOperation(
         ULONG ruleMask = 0;
         ACCESS_MASK matched;
         if (!ApigFindProcessRule(owner, operationBit, callerPath, targetPath, threadTarget,
-                                 &ruleIndex, &ruleAction, &ruleMask)) {
+                                 *desiredAccess, &ruleIndex, &ruleAction, &ruleMask)) {
             continue;
         }
         matched = *desiredAccess & ruleMask;
@@ -143,15 +148,37 @@ static OB_PREOP_CALLBACK_STATUS ApigObjectPreOperation(
     return OB_PREOP_SUCCESS;
 }
 
+static BOOLEAN ApigRegistryObjectPath(_In_ PVOID KeyObject,
+                                      _Out_writes_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
+{
+    PCUNICODE_STRING keyName = NULL;
+    if (Buffer == NULL || Cch == 0) {
+        return FALSE;
+    }
+    Buffer[0] = L'\0';
+    if (KeyObject == NULL) {
+        return FALSE;
+    }
+    if (!NT_SUCCESS(CmCallbackGetKeyObjectIDEx(&g_ApigCmCookie, KeyObject, NULL,
+                                               &keyName, 0)) || keyName == NULL) {
+        return FALSE;
+    }
+    ApigCopyUnicode(Buffer, Cch, keyName);
+    CmCallbackReleaseKeyObjectIDEx(keyName);
+    return Buffer[0] != L'\0';
+}
+
 static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument1,
                                      _In_ PVOID Argument2)
 {
     REG_NOTIFY_CLASS notifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)Argument1;
-    PCUNICODE_STRING keyName = NULL;
     PCUNICODE_STRING rawKeyName = NULL;
     PCUNICODE_STRING rawValueName = NULL;
     PVOID keyObject = NULL;
+    HANDLE extraFileHandle = NULL;
     ULONG operationBit = 0;
+    ULONG originalAccess = 0;
+    ULONG appliedAccess = 0;
     BOOLEAN blockActive = FALSE;
     ULONG owner;
     ULONG matchCount = 0;
@@ -160,8 +187,11 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
     ULONG ruleActions[DREAMAV_APIG_MAX_OWNERS];
     NTSTATUS status = STATUS_SUCCESS;
     WCHAR keyBuffer[DREAMAV_APIG_MAX_PATTERN];
-    WCHAR valueBuffer[DREAMAV_APIG_MAX_VALUE];
+    WCHAR valueBuffer[DREAMAV_APIG_MAX_PATTERN];
     WCHAR callerPath[DREAMAV_APIG_MAX_PATTERN];
+    ULONG keyChars;
+    ULONG suffixChars;
+    ULONG copyChars;
 
     UNREFERENCED_PARAMETER(CallbackContext);
     if (ApigRead32(&g_ApigRegistryRuleCount) == 0) {
@@ -205,6 +235,7 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
             return STATUS_SUCCESS;
         }
         keyObject = info->Object;
+        rawValueName = info->NewName;
         operationBit = DREAMAV_APIG_REG_OP_RENAME_KEY;
         break;
     }
@@ -224,7 +255,132 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
             return STATUS_SUCCESS;
         }
         keyObject = info->Object;
+        extraFileHandle = info->FileHandle;
         operationBit = DREAMAV_APIG_REG_OP_RESTORE;
+        break;
+    }
+    case RegNtPreLoadKey: {
+        PREG_LOAD_KEY_INFORMATION info = (PREG_LOAD_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        rawKeyName = info->KeyName;
+        rawValueName = info->SourceFile;
+        operationBit = DREAMAV_APIG_REG_OP_LOAD_KEY;
+        break;
+    }
+    case RegNtPreUnLoadKey: {
+        PREG_UNLOAD_KEY_INFORMATION info = (PREG_UNLOAD_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        operationBit = DREAMAV_APIG_REG_OP_UNLOAD_KEY;
+        break;
+    }
+    case RegNtPreReplaceKey: {
+        PREG_REPLACE_KEY_INFORMATION info = (PREG_REPLACE_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        rawValueName = info->NewFileName != NULL ? info->NewFileName : info->OldFileName;
+        operationBit = DREAMAV_APIG_REG_OP_REPLACE_KEY;
+        break;
+    }
+    case RegNtPreSaveKey: {
+        PREG_SAVE_KEY_INFORMATION info = (PREG_SAVE_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        extraFileHandle = info->FileHandle;
+        operationBit = DREAMAV_APIG_REG_OP_SAVE_KEY;
+        break;
+    }
+    case RegNtPreQueryKey: {
+        PREG_QUERY_KEY_INFORMATION info = (PREG_QUERY_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        operationBit = DREAMAV_APIG_REG_OP_QUERY_KEY;
+        break;
+    }
+    case RegNtPreQueryValueKey: {
+        PREG_QUERY_VALUE_KEY_INFORMATION info =
+            (PREG_QUERY_VALUE_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        rawValueName = info->ValueName;
+        operationBit = DREAMAV_APIG_REG_OP_QUERY_VALUE;
+        break;
+    }
+    case RegNtPreEnumerateKey: {
+        PREG_ENUMERATE_KEY_INFORMATION info =
+            (PREG_ENUMERATE_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        operationBit = DREAMAV_APIG_REG_OP_ENUMERATE_KEY;
+        break;
+    }
+    case RegNtPreEnumerateValueKey: {
+        PREG_ENUMERATE_VALUE_KEY_INFORMATION info =
+            (PREG_ENUMERATE_VALUE_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        operationBit = DREAMAV_APIG_REG_OP_ENUMERATE_VALUE;
+        break;
+    }
+    case RegNtPreOpenKey: {
+        PREG_OPEN_KEY_INFORMATION info = (PREG_OPEN_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        rawKeyName = info->CompleteName;
+        originalAccess = (ULONG)info->DesiredAccess;
+        operationBit = DREAMAV_APIG_REG_OP_OPEN_KEY;
+        break;
+    }
+    case RegNtPreOpenKeyEx: {
+        PREG_OPEN_KEY_INFORMATION_V1 info =
+            (PREG_OPEN_KEY_INFORMATION_V1)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        /* 1.7.0: RegOpenKeyExW/winreg 以根键句柄 + 相对路径调用 NtOpenKey，
+         * CompleteName 可能是相对路径；用 RootObject 补全完整原生路径。 */
+        keyObject = info->RootObject;
+        rawKeyName = info->CompleteName;
+        originalAccess = (ULONG)info->DesiredAccess;
+        operationBit = DREAMAV_APIG_REG_OP_OPEN_KEY;
+        break;
+    }
+    case RegNtPreSetInformationKey: {
+        PREG_SET_INFORMATION_KEY_INFORMATION info =
+            (PREG_SET_INFORMATION_KEY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        operationBit = DREAMAV_APIG_REG_OP_SET_INFORMATION_KEY;
+        break;
+    }
+    case RegNtPreQueryKeySecurity: {
+        PREG_QUERY_KEY_SECURITY_INFORMATION info =
+            (PREG_QUERY_KEY_SECURITY_INFORMATION)Argument2;
+        if (info == NULL) {
+            return STATUS_SUCCESS;
+        }
+        keyObject = info->Object;
+        operationBit = DREAMAV_APIG_REG_OP_QUERY_SECURITY;
         break;
     }
     case RegNtPreCreateKeyEx: {
@@ -240,27 +396,46 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
     default:
         return STATUS_SUCCESS;
     }
+    /* 1.6.0/1.7.0: 无显式只读审计（查询/枚举/打开键/安全描述符查询）规则时跳过
+     * 路径解析与规则扫描，避免读热路径开销。 */
+    if ((operationBit & DREAMAV_APIG_REG_OP_READ_AUDIT_MASK) != 0 &&
+        ApigRead32(&g_ApigRegistryQueryRuleCount) == 0) {
+        return STATUS_SUCCESS;
+    }
 
     keyBuffer[0] = L'\0';
     valueBuffer[0] = L'\0';
     callerPath[0] = L'\0';
-    if (rawKeyName != NULL) {
-        ApigCopyUnicode(keyBuffer, DREAMAV_APIG_MAX_PATTERN, rawKeyName);
-    } else if (keyObject != NULL) {
-        if (!NT_SUCCESS(CmCallbackGetKeyObjectIDEx(&g_ApigCmCookie, keyObject, NULL,
-                                                   &keyName, 0)) || keyName == NULL) {
-            return STATUS_SUCCESS;
+    if (keyObject != NULL) {
+        (VOID)ApigRegistryObjectPath(keyObject, keyBuffer, DREAMAV_APIG_MAX_PATTERN);
+    }
+    if (rawKeyName != NULL && rawKeyName->Buffer != NULL && rawKeyName->Length > 0) {
+        if (keyBuffer[0] == L'\0' || rawKeyName->Buffer[0] == L'\\') {
+            ApigCopyUnicode(keyBuffer, DREAMAV_APIG_MAX_PATTERN, rawKeyName);
+        } else {
+            /* 1.5.0: RegLoadKey carries the root key object plus a relative
+             * KeyName; compose the full native key path for rule matching. */
+            keyChars = ApigWideLength(keyBuffer, DREAMAV_APIG_MAX_PATTERN);
+            suffixChars = rawKeyName->Length / sizeof(WCHAR);
+            if (keyChars + 1 < DREAMAV_APIG_MAX_PATTERN) {
+                keyBuffer[keyChars++] = L'\\';
+                copyChars = suffixChars;
+                if (keyChars + copyChars >= DREAMAV_APIG_MAX_PATTERN) {
+                    copyChars = DREAMAV_APIG_MAX_PATTERN - keyChars - 1;
+                }
+                RtlCopyMemory(keyBuffer + keyChars, rawKeyName->Buffer,
+                              copyChars * sizeof(WCHAR));
+                keyBuffer[keyChars + copyChars] = L'\0';
+            }
         }
-        ApigCopyUnicode(keyBuffer, DREAMAV_APIG_MAX_PATTERN, keyName);
-        CmCallbackReleaseKeyObjectIDEx(keyName);
-    } else {
-        return STATUS_SUCCESS;
     }
     if (keyBuffer[0] == L'\0') {
         return STATUS_SUCCESS;
     }
-    if (rawValueName != NULL) {
-        ApigCopyUnicode(valueBuffer, DREAMAV_APIG_MAX_VALUE, rawValueName);
+    if (rawValueName != NULL && rawValueName->Buffer != NULL) {
+        ApigCopyUnicode(valueBuffer, DREAMAV_APIG_MAX_PATTERN, rawValueName);
+    } else if (extraFileHandle != NULL) {
+        ApigGetFileHandlePath(extraFileHandle, valueBuffer, DREAMAV_APIG_MAX_PATTERN);
     }
     ApigGetProcessImagePath(PsGetCurrentProcess(), callerPath, DREAMAV_APIG_MAX_PATTERN);
     for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
@@ -286,6 +461,11 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
         status = STATUS_ACCESS_DENIED;
         InterlockedIncrement(&g_ApigRegistryBlocked);
     }
+    /* 1.7.0: open_key 事件用 OriginalAccess/AppliedAccess 记录期望与最终访问权限；
+     * 其他注册表操作保持 0，不改动既有事件语义。 */
+    if (operationBit == DREAMAV_APIG_REG_OP_OPEN_KEY) {
+        appliedAccess = blockActive ? 0 : originalAccess;
+    }
     for (owner = 0; owner < matchCount; owner++) {
         ULONG matchedOwner = matchOwners[owner];
         ULONG flags = 0;
@@ -296,7 +476,8 @@ static NTSTATUS ApigRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argu
         InterlockedIncrement(&g_ApigRegistryChecks);
         ApigPushEvent(matchedOwner, DREAMAV_APIG_RULE_REGISTRY, ruleActions[owner],
                       operationBit, ruleIndices[owner],
-                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0, 0, 0, status, flags,
+                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0, originalAccess,
+                      appliedAccess, status, flags,
                       callerPath, keyBuffer, valueBuffer);
     }
     return status;
@@ -343,13 +524,13 @@ static VOID ApigProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
         return;
     }
     ApigGetProcessImagePath(PsGetCurrentProcess(), callerPath, DREAMAV_APIG_MAX_PATTERN);
-    if (CreateInfo->CommandLine != NULL) {
-        ApigCopyUnicode(commandLine, DREAMAV_APIG_MAX_PATTERN, CreateInfo->CommandLine);
-    }
     for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
         ULONG ruleIndex = 0;
         ULONG ruleAction = 0;
-        if (!ApigFindProcessCreateRule(owner, callerPath, imagePath, commandLine,
+        /* 1.7.2: match against the full length-delimited command line; no
+         * 260-character pre-truncation bypass. */
+        if (!ApigFindProcessCreateRule(owner, callerPath, imagePath,
+                                       CreateInfo->CommandLine,
                                        &ruleIndex, &ruleAction)) {
             continue;
         }
@@ -364,6 +545,11 @@ static VOID ApigProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
     }
     if (matchCount == 0) {
         return;
+    }
+    /* Event payload is bounded to 260 chars; copy only when an event is
+     * actually emitted (keeps the no-match hot path copy-free). */
+    if (CreateInfo->CommandLine != NULL) {
+        ApigCopyUnicode(commandLine, DREAMAV_APIG_MAX_PATTERN, CreateInfo->CommandLine);
     }
     if (blockActive) {
         CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
@@ -383,6 +569,102 @@ static VOID ApigProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
                       (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId,
                       (ULONG)(ULONG_PTR)ProcessId, 0, 0, resultStatus, flags,
                       callerPath, imagePath, commandLine);
+    }
+}
+
+/* 1.4.0: system-wide image-load hook.  Runs at PASSIVE_LEVEL; path lookups are
+ * still IRQL-guarded because the notify contract is conservative.  Notify
+ * callbacks cannot veto a load, so only monitor rules are accepted for this
+ * type (validated in ApigValidateRule). */
+static VOID ApigImageNotify(_In_opt_ PUNICODE_STRING FullImageName,
+                            _In_ HANDLE ProcessId, _In_ PIMAGE_INFO ImageInfo)
+{
+    WCHAR imagePath[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR callerPath[DREAMAV_APIG_MAX_PATTERN];
+    PCWSTR kind;
+    BOOLEAN kernelImage;
+    ULONG owner;
+
+    if (ApigRead32(&g_ApigKernelImageRuleCount) == 0 ||
+        FullImageName == NULL || FullImageName->Buffer == NULL ||
+        FullImageName->Length == 0) {
+        return;
+    }
+    kernelImage = (ImageInfo != NULL && ImageInfo->SystemModeImage) ||
+                  ProcessId == NULL;
+    kind = kernelImage ? L"kernel" : L"user";
+    imagePath[0] = L'\0';
+    callerPath[0] = L'\0';
+    ApigCopyUnicode(imagePath, DREAMAV_APIG_MAX_PATTERN, FullImageName);
+    ApigNormalizeImagePath(imagePath, DREAMAV_APIG_MAX_PATTERN);
+    if (imagePath[0] == L'\0') {
+        return;
+    }
+    ApigGetProcessImagePath(PsGetCurrentProcess(), callerPath,
+                            DREAMAV_APIG_MAX_PATTERN);
+    for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
+        ULONG ruleIndex = 0;
+        ULONG ruleAction = 0;
+        if (!ApigFindKernelImageRule(owner, callerPath, imagePath, kind,
+                                     &ruleIndex, &ruleAction)) {
+            continue;
+        }
+        ApigPushEvent(owner, DREAMAV_APIG_RULE_KERNEL_IMAGE, ruleAction,
+                      DREAMAV_APIG_IMAGE_OP_LOAD, ruleIndex,
+                      (ULONG)(ULONG_PTR)PsGetCurrentProcessId(),
+                      (ULONG)(ULONG_PTR)ProcessId, 0, 0, STATUS_SUCCESS, 0,
+                      callerPath, imagePath, kind);
+    }
+}
+
+/* 1.4.0: system-wide thread-creation hook.  Only cross-process creations are
+ * recorded; same-process and system-idle threads return immediately.  The
+ * callback runs on every system/user thread, so keep the no-match path cheap
+ * and avoid lookups when the rule list is empty.  Cannot veto creation; handle
+ * open interception remains in ApigObjectPreOperation. */
+static VOID ApigThreadNotify(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId,
+                             _In_ BOOLEAN Create)
+{
+    WCHAR callerPath[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR targetPath[DREAMAV_APIG_MAX_PATTERN];
+    WCHAR extra[24];
+    PEPROCESS targetProcess = NULL;
+    ULONG callerPid;
+    ULONG owner;
+
+    if (!Create || ApigRead32(&g_ApigThreadCreateRuleCount) == 0) {
+        return;
+    }
+    callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    if (ProcessId == NULL || ProcessId == (HANDLE)(ULONG_PTR)callerPid ||
+        ProcessId == (HANDLE)(ULONG_PTR)4) {
+        return;
+    }
+    callerPath[0] = L'\0';
+    targetPath[0] = L'\0';
+    extra[0] = L'\0';
+    ApigGetProcessImagePath(PsGetCurrentProcess(), callerPath,
+                            DREAMAV_APIG_MAX_PATTERN);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &targetProcess)) &&
+        targetProcess != NULL) {
+        ApigGetProcessImagePath(targetProcess, targetPath,
+                                DREAMAV_APIG_MAX_PATTERN);
+        ObDereferenceObject(targetProcess);
+    }
+    (VOID)RtlStringCchPrintfW(extra, RTL_NUMBER_OF(extra), L"%lu",
+                              (ULONG)(ULONG_PTR)ThreadId);
+    for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
+        ULONG ruleIndex = 0;
+        ULONG ruleAction = 0;
+        if (!ApigFindThreadCreateRule(owner, callerPath, targetPath,
+                                      &ruleIndex, &ruleAction)) {
+            continue;
+        }
+        ApigPushEvent(owner, DREAMAV_APIG_RULE_THREAD_CREATE, ruleAction,
+                      DREAMAV_APIG_THREAD_OP_CREATE, ruleIndex,
+                      callerPid, (ULONG)(ULONG_PTR)ProcessId, 0, 0,
+                      STATUS_SUCCESS, 0, callerPath, targetPath, extra);
     }
 }
 
@@ -437,6 +719,22 @@ VOID ApigRegisterInterceptors(_In_ PDRIVER_OBJECT DriverObject)
         lastError = status;
     }
 
+    status = PsSetLoadImageNotifyRoutine(ApigImageNotify);
+    if (NT_SUCCESS(status)) {
+        g_ApigImageNotifyRegistered = TRUE;
+        mask |= DREAMAV_APIG_CB_IMAGE_LOAD;
+    } else {
+        lastError = status;
+    }
+
+    status = PsSetCreateThreadNotifyRoutine(ApigThreadNotify);
+    if (NT_SUCCESS(status)) {
+        g_ApigThreadNotifyRegistered = TRUE;
+        mask |= DREAMAV_APIG_CB_THREAD_CREATE;
+    } else {
+        lastError = status;
+    }
+
     InterlockedExchange(&g_ApigCallbackMask, mask);
     if (lastError != 0) {
         InterlockedExchange(&g_ApigLastError, lastError);
@@ -445,6 +743,14 @@ VOID ApigRegisterInterceptors(_In_ PDRIVER_OBJECT DriverObject)
 
 VOID ApigUnregisterInterceptors(VOID)
 {
+    if (g_ApigThreadNotifyRegistered) {
+        (VOID)PsRemoveCreateThreadNotifyRoutine(ApigThreadNotify);
+        g_ApigThreadNotifyRegistered = FALSE;
+    }
+    if (g_ApigImageNotifyRegistered) {
+        (VOID)PsRemoveLoadImageNotifyRoutine(ApigImageNotify);
+        g_ApigImageNotifyRegistered = FALSE;
+    }
     if (g_ApigProcessNotifyRegistered) {
         (VOID)PsSetCreateProcessNotifyRoutineEx(ApigProcessNotify, TRUE);
         g_ApigProcessNotifyRegistered = FALSE;

@@ -1,12 +1,21 @@
 /*
- * DreamAVApiGuard 内核态 API 拦截驱动 ABI（1.3.0，wire layout 随 MAX_RULES 扩展）。
+ * DreamAVApiGuard 内核态 API 拦截驱动 ABI（1.6.0，wire layout 与 1.5.0 相同）。
  *
- * 本驱动只使用微软公开支持的内核回调进行 API 级拦截：
+ * 本驱动只使用微软公开支持的内核回调进行 API 级拦截与内核 Hook：
  *   - ObRegisterCallbacks：进程/线程句柄创建与复制（NtOpenProcess / NtOpenThread
  *     等价路径，可在句柄返回给调用方前按规则剥离危险访问权限）；
- *   - CmRegisterCallbackEx：注册表写入/删除/创建/重命名/安全描述符/恢复（内核
- *     NtSetValueKey / NtDeleteValueKey / NtCreateKey 等路径）；
- *   - PsSetCreateProcessNotifyRoutineEx：进程创建（CreateProcess / NtCreateUserProcess）。
+ *   - CmRegisterCallbackEx：注册表写入/删除/创建/重命名/安全描述符/恢复、
+ *     装载/卸载/替换/保存（RegLoadKey / RegUnLoadKey / RegReplaceKey /
+ *     RegSaveKey）生命周期 Hook，以及 1.6.0 新增的只读查询/枚举 Hook
+ *     （RegQueryKey / RegQueryValueKey / RegEnumerateKey / RegEnumerateValueKey，
+ *     仅当规则显式包含 query_key/query_value/enumerate_key/enumerate_value 位时
+ *     才解析路径与匹配，缺少查询规则时回调立即返回避免读热路径开销）；
+ *   - PsSetCreateProcessNotifyRoutineEx：进程创建（CreateProcess / NtCreateUserProcess）；
+ *   - 1.4.0 PsSetLoadImageNotifyRoutine：系统级映像加载 Hook（内核驱动映像与
+ *     用户态模块加载，规则类型 kernel_image，仅记录不可拒绝）；
+ *   - 1.4.0 PsSetCreateThreadNotifyRoutine：系统级线程创建 Hook（识别跨进程
+ *     远程线程创建，规则类型 thread_create，仅记录不可拒绝；进程/线程句柄
+ *     打开路径仍由 ObRegisterCallbacks 在句柄返回前剥离/阻断）。
  *
  * 不修改 SSDT、KiServiceTable、ntoskrnl 代码或内核只读页，不绕过
  * PatchGuard/HVCI。
@@ -32,8 +41,10 @@
 #define DREAMAV_APIG_DEVICE_NAME L"\\Device\\DreamAVApiGuard"
 #define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
 #define DREAMAV_APIG_ABI_VERSION 1u
-/* 0x00MMmmpp：1.3.0 */
-#define DREAMAV_APIG_DRIVER_VERSION 0x00010300u
+/* 0x00MMmmpp：1.7.2（wire layout/ABI 与 1.7.0/1.7.1 完全一致；process_create
+ * 规则改用完整 CommandLine UNICODE_STRING 长度匹配，消除 260 字符截断绕过；
+ * 事件输出仍保持 260 字符有界字段） */
+#define DREAMAV_APIG_DRIVER_VERSION 0x00010702u
 #define DREAMAV_APIG_MAX_RULES 256u
 #define DREAMAV_APIG_MAX_EVENTS 128u
 #define DREAMAV_APIG_MAX_OWNERS 2u
@@ -51,6 +62,8 @@
 #define DREAMAV_APIG_RULE_PROCESS_ACCESS 1u
 #define DREAMAV_APIG_RULE_REGISTRY 2u
 #define DREAMAV_APIG_RULE_PROCESS_CREATE 3u
+#define DREAMAV_APIG_RULE_KERNEL_IMAGE 4u
+#define DREAMAV_APIG_RULE_THREAD_CREATE 5u
 
 /* 规则动作 */
 #define DREAMAV_APIG_ACTION_MONITOR 1u
@@ -73,11 +86,44 @@
 #define DREAMAV_APIG_REG_OP_RENAME_KEY 0x10u
 #define DREAMAV_APIG_REG_OP_SET_SECURITY 0x20u
 #define DREAMAV_APIG_REG_OP_RESTORE 0x40u
-#define DREAMAV_APIG_REG_OP_ALL 0x7Fu
+#define DREAMAV_APIG_REG_OP_LOAD_KEY 0x80u
+#define DREAMAV_APIG_REG_OP_UNLOAD_KEY 0x100u
+#define DREAMAV_APIG_REG_OP_REPLACE_KEY 0x200u
+#define DREAMAV_APIG_REG_OP_SAVE_KEY 0x400u
+/* "all" 保持 1.5/1.6 语义：仅覆盖写入/生命周期操作（0x7FF），不隐式包含只读
+ * 查询/打开/安全描述符查询，也不包含 1.7 新增的键元数据写入，避免已有宽规则
+ * 在注册表读热路径产生事件风暴；新操作必须显式声明。 */
+#define DREAMAV_APIG_REG_OP_ALL 0x7FFu
+/* 1.6.0：只读查询/枚举操作位 */
+#define DREAMAV_APIG_REG_OP_QUERY_KEY 0x800u
+#define DREAMAV_APIG_REG_OP_QUERY_VALUE 0x1000u
+#define DREAMAV_APIG_REG_OP_ENUMERATE_KEY 0x2000u
+#define DREAMAV_APIG_REG_OP_ENUMERATE_VALUE 0x4000u
+#define DREAMAV_APIG_REG_OP_QUERY_MASK 0x7800u
+/* 1.7.0：打开键（含期望访问权限）/ 键元数据写入 / 安全描述符查询 */
+#define DREAMAV_APIG_REG_OP_OPEN_KEY 0x8000u
+#define DREAMAV_APIG_REG_OP_SET_INFORMATION_KEY 0x10000u
+#define DREAMAV_APIG_REG_OP_QUERY_SECURITY 0x20000u
+/* 只读审计位集合：只要没有规则声明其中任意一位，驱动在读/打开/查询安全描述符
+ * 热路径上直接返回，不做路径解析与规则扫描。 */
+#define DREAMAV_APIG_REG_OP_READ_AUDIT_MASK \
+    (DREAMAV_APIG_REG_OP_QUERY_MASK | DREAMAV_APIG_REG_OP_OPEN_KEY | \
+     DREAMAV_APIG_REG_OP_QUERY_SECURITY)
+#define DREAMAV_APIG_REG_OP_VALID_MASK \
+    (DREAMAV_APIG_REG_OP_ALL | DREAMAV_APIG_REG_OP_SET_INFORMATION_KEY | \
+     DREAMAV_APIG_REG_OP_READ_AUDIT_MASK)
 
 /* process_access 默认剥离的访问位（与 DreamAVKernel 的 Ob 允许集合一致） */
 #define DREAMAV_APIG_PROC_STRIP_MASK 0x00001FFBu
 #define DREAMAV_APIG_THREAD_STRIP_MASK 0x000007B3u
+
+/* kernel_image operations */
+#define DREAMAV_APIG_IMAGE_OP_LOAD 0x1u
+#define DREAMAV_APIG_IMAGE_OP_ALL 0x1u
+
+/* thread_create operations */
+#define DREAMAV_APIG_THREAD_OP_CREATE 0x1u
+#define DREAMAV_APIG_THREAD_OP_ALL 0x1u
 
 /* 事件标志；高 8 位（Flags >> 8）为 OwnerId */
 #define DREAMAV_APIG_EVENT_FLAG_WOULD_BLOCK 0x1u
@@ -91,6 +137,8 @@
 #define DREAMAV_APIG_CB_THREAD_HANDLE 0x2u
 #define DREAMAV_APIG_CB_REGISTRY 0x4u
 #define DREAMAV_APIG_CB_PROCESS_CREATE 0x8u
+#define DREAMAV_APIG_CB_IMAGE_LOAD 0x10u
+#define DREAMAV_APIG_CB_THREAD_CREATE 0x20u
 
 #define DREAMAV_APIG_CTL_BASE 0x880u
 #define DREAMAV_APIG_IOCTL_GET_VERSION \

@@ -1,9 +1,21 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.3.0,
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.7.2,
 multi-tenant). The driver uses documented Windows kernel callbacks only
-(ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx);
-no SSDT or ntoskrnl patching is performed. The driver contains no built-in
+(ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx,
+PsSetLoadImageNotifyRoutine, PsSetCreateThreadNotifyRoutine); no SSDT or
+ntoskrnl patching is performed. 1.4.0 adds system-wide image-load and
+remote-thread-create monitor hook rule/event types (``kernel_image`` /
+``thread_create``); 1.5.0 keeps the wire layout and extends the registry hook
+with hive lifecycle operations (``load_key`` / ``unload_key`` / ``replace_key``
+/ ``save_key``); 1.6.0 keeps the wire layout and adds opt-in registry read
+query/enumerate operations (``query_key`` / ``query_value`` / ``enumerate_key``
+/ ``enumerate_value``); 1.7.0 keeps the wire layout and adds registry
+open-key access auditing (``open_key``), key metadata writes
+(``set_information_key``) and security-descriptor queries
+(``query_security``). ``operations="all"`` remains the write/lifecycle mask
+0x7FF; all read-audit and 1.7 metadata operations must be declared explicitly.
+The driver contains no built-in
 rules: DreamAV itself directly owns tenant 0 (system), while the partner loader
 owns tenant 1 (partner). Rules, enforcement modes, anchors and event rings are
 isolated per tenant; clearing or polling one tenant never consumes or clears the
@@ -28,8 +40,8 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010300
-DRIVER_VERSION_TEXT = "1.3.0"
+DRIVER_VERSION = 0x00010702
+DRIVER_VERSION_TEXT = "1.7.2"
 MAX_RULES = 256
 MAX_EVENTS = 128
 MAX_OWNERS = 2
@@ -60,15 +72,23 @@ TOKEN_QUERY = 0x0008
 RULE_PROCESS_ACCESS = 1
 RULE_REGISTRY = 2
 RULE_PROCESS_CREATE = 3
+RULE_KERNEL_IMAGE = 4
+RULE_THREAD_CREATE = 5
 RULE_TYPE_NAMES = {
     RULE_PROCESS_ACCESS: "process_access",
     RULE_REGISTRY: "registry",
     RULE_PROCESS_CREATE: "process_create",
+    RULE_KERNEL_IMAGE: "kernel_image",
+    RULE_THREAD_CREATE: "thread_create",
 }
 RULE_TYPE_VALUES = {name: value for value, name in RULE_TYPE_NAMES.items()}
 RULE_TYPE_VALUES.update({"process": RULE_PROCESS_ACCESS, "handle": RULE_PROCESS_ACCESS,
                          "process_handle": RULE_PROCESS_ACCESS,
-                         "reg": RULE_REGISTRY, "create_process": RULE_PROCESS_CREATE})
+                         "reg": RULE_REGISTRY, "create_process": RULE_PROCESS_CREATE,
+                         "image": RULE_KERNEL_IMAGE, "image_load": RULE_KERNEL_IMAGE,
+                         "kernel_image_load": RULE_KERNEL_IMAGE,
+                         "remote_thread": RULE_THREAD_CREATE,
+                         "thread": RULE_THREAD_CREATE})
 
 ACTION_MONITOR = 1
 ACTION_BLOCK = 2
@@ -96,7 +116,24 @@ REG_OP_DELETE_KEY = 0x8
 REG_OP_RENAME_KEY = 0x10
 REG_OP_SET_SECURITY = 0x20
 REG_OP_RESTORE = 0x40
-REG_OP_ALL = 0x7F
+REG_OP_LOAD_KEY = 0x80
+REG_OP_UNLOAD_KEY = 0x100
+REG_OP_REPLACE_KEY = 0x200
+REG_OP_SAVE_KEY = 0x400
+# "all" write/lifecycle mask (0x7FF); query/enumerate/open/query_security and
+# 1.7 set_information_key operations must be explicit.
+REG_OP_ALL = 0x7FF
+REG_OP_QUERY_KEY = 0x800
+REG_OP_QUERY_VALUE = 0x1000
+REG_OP_ENUMERATE_KEY = 0x2000
+REG_OP_ENUMERATE_VALUE = 0x4000
+REG_OP_QUERY_MASK = 0x7800
+REG_OP_OPEN_KEY = 0x8000
+REG_OP_SET_INFORMATION_KEY = 0x10000
+REG_OP_QUERY_SECURITY = 0x20000
+REG_OP_READ_AUDIT_MASK = REG_OP_QUERY_MASK | REG_OP_OPEN_KEY | REG_OP_QUERY_SECURITY
+REG_OP_VALID_MASK = (REG_OP_ALL | REG_OP_SET_INFORMATION_KEY
+                     | REG_OP_READ_AUDIT_MASK)
 REG_OP_NAMES = {
     REG_OP_SET_VALUE: "set_value",
     REG_OP_DELETE_VALUE: "delete_value",
@@ -105,9 +142,38 @@ REG_OP_NAMES = {
     REG_OP_RENAME_KEY: "rename_key",
     REG_OP_SET_SECURITY: "set_security",
     REG_OP_RESTORE: "restore",
+    REG_OP_LOAD_KEY: "load_key",
+    REG_OP_UNLOAD_KEY: "unload_key",
+    REG_OP_REPLACE_KEY: "replace_key",
+    REG_OP_SAVE_KEY: "save_key",
+    REG_OP_QUERY_KEY: "query_key",
+    REG_OP_QUERY_VALUE: "query_value",
+    REG_OP_ENUMERATE_KEY: "enumerate_key",
+    REG_OP_ENUMERATE_VALUE: "enumerate_value",
+    REG_OP_OPEN_KEY: "open_key",
+    REG_OP_SET_INFORMATION_KEY: "set_information_key",
+    REG_OP_QUERY_SECURITY: "query_security",
 }
 REG_OP_VALUES = {name: bit for bit, name in REG_OP_NAMES.items()}
-REG_OP_VALUES["all"] = REG_OP_ALL
+REG_OP_VALUES.update({
+    "all": REG_OP_ALL,
+    "write_all": REG_OP_ALL,
+    "queries": REG_OP_QUERY_MASK,
+    "query_all": REG_OP_QUERY_MASK,
+    "read_all": REG_OP_READ_AUDIT_MASK,
+})
+
+IMAGE_OP_LOAD = 0x1
+IMAGE_OP_ALL = 0x1
+IMAGE_OP_NAMES = {IMAGE_OP_LOAD: "load"}
+IMAGE_OP_VALUES = {name: bit for bit, name in IMAGE_OP_NAMES.items()}
+IMAGE_OP_VALUES["all"] = IMAGE_OP_ALL
+
+THREAD_OP_CREATE = 0x1
+THREAD_OP_ALL = 0x1
+THREAD_OP_NAMES = {THREAD_OP_CREATE: "create"}
+THREAD_OP_VALUES = {name: bit for bit, name in THREAD_OP_NAMES.items()}
+THREAD_OP_VALUES["all"] = THREAD_OP_ALL
 
 PROC_STRIP_MASK = 0x00001FFB
 THREAD_STRIP_MASK = 0x000007B3
@@ -126,12 +192,18 @@ CB_PROCESS_HANDLE = 0x1
 CB_THREAD_HANDLE = 0x2
 CB_REGISTRY = 0x4
 CB_PROCESS_CREATE = 0x8
+CB_IMAGE_LOAD = 0x10
+CB_THREAD_CREATE = 0x20
 CB_NAMES = {
     CB_PROCESS_HANDLE: "process_handle",
     CB_THREAD_HANDLE: "thread_handle",
     CB_REGISTRY: "registry",
     CB_PROCESS_CREATE: "process_create",
+    CB_IMAGE_LOAD: "image_load",
+    CB_THREAD_CREATE: "thread_create",
 }
+CB_ALL = (CB_PROCESS_HANDLE | CB_THREAD_HANDLE | CB_REGISTRY
+          | CB_PROCESS_CREATE | CB_IMAGE_LOAD | CB_THREAD_CREATE)
 STATUS_ACCESS_DENIED = 0xC0000022
 
 
@@ -436,13 +508,15 @@ def _registry_to_display(text: str) -> str:
 
 
 def _operation_mask(value: Any, *, name_map: dict[str, int], all_bits: int,
-                    field: str) -> int:
+                    field: str, valid_bits: int | None = None) -> int:
+    if valid_bits is None:
+        valid_bits = all_bits
     if value is None:
         return all_bits
     if isinstance(value, bool):
         raise ValueError(f"{field} must be a bitmask or operation-name list")
     if isinstance(value, int):
-        if value & ~all_bits:
+        if value & ~valid_bits:
             raise ValueError(f"{field} contains unknown bits: 0x{value:X}")
         return value or all_bits
     if isinstance(value, str):
@@ -462,13 +536,14 @@ def _operation_mask(value: Any, *, name_map: dict[str, int], all_bits: int,
 
 
 def _type_value(value: Any) -> int:
+    error = "rule type must be process_access, registry, process_create, kernel_image or thread_create"
     if isinstance(value, bool):
-        raise ValueError("rule type must be process_access, registry or process_create")
+        raise ValueError(error)
     if isinstance(value, int) and value in RULE_TYPE_NAMES:
         return value
     if isinstance(value, str) and value.strip().lower().replace("-", "_") in RULE_TYPE_VALUES:
         return RULE_TYPE_VALUES[value.strip().lower().replace("-", "_")]
-    raise ValueError("rule type must be process_access, registry or process_create")
+    raise ValueError(error)
 
 
 def _action_value(value: Any, *, allow_zero: bool = False) -> int:
@@ -533,9 +608,34 @@ def normalize_rule(rule: dict[str, Any], index: int = 0) -> dict[str, Any]:
         caller = dos_pattern_to_native(caller) if ("\\" in caller or ":" in caller or "/" in caller) else caller
         target = registry_pattern_to_native(target)
         operations = _operation_mask(rule.get("operations"), name_map=REG_OP_VALUES,
-                                     all_bits=REG_OP_ALL, field=f"rule[{index}].operations")
+                                     all_bits=REG_OP_ALL, valid_bits=REG_OP_VALID_MASK,
+                                     field=f"rule[{index}].operations")
         if rule.get("access_mask", 0) not in (0, None):
             raise ValueError(f"rule[{index}].access_mask must be 0 for registry rules")
+        access_mask = 0
+    elif rule_type == RULE_KERNEL_IMAGE:
+        if action != ACTION_MONITOR:
+            raise ValueError(f"rule[{index}].action must be monitor for kernel_image rules")
+        caller = dos_pattern_to_native(caller) if ("\\" in caller or ":" in caller or "/" in caller) else caller
+        target = dos_pattern_to_native(target)
+        operations = _operation_mask(rule.get("operations"), name_map=IMAGE_OP_VALUES,
+                                     all_bits=IMAGE_OP_ALL, field=f"rule[{index}].operations")
+        if rule.get("access_mask", 0) not in (0, None):
+            raise ValueError(f"rule[{index}].access_mask must be 0 for kernel_image rules")
+        if value not in ("", "kernel", "user"):
+            raise ValueError(f"rule[{index}].value must be '', 'kernel' or 'user' for kernel_image rules")
+        access_mask = 0
+    elif rule_type == RULE_THREAD_CREATE:
+        if action != ACTION_MONITOR:
+            raise ValueError(f"rule[{index}].action must be monitor for thread_create rules")
+        caller = dos_pattern_to_native(caller) if ("\\" in caller or ":" in caller or "/" in caller) else caller
+        target = dos_pattern_to_native(target)
+        operations = _operation_mask(rule.get("operations"), name_map=THREAD_OP_VALUES,
+                                     all_bits=THREAD_OP_ALL, field=f"rule[{index}].operations")
+        if rule.get("access_mask", 0) not in (0, None):
+            raise ValueError(f"rule[{index}].access_mask must be 0 for thread_create rules")
+        if value != "":
+            raise ValueError(f"rule[{index}].value must be empty for thread_create rules")
         access_mask = 0
     else:
         caller = dos_pattern_to_native(caller) if ("\\" in caller or ":" in caller or "/" in caller) else caller
@@ -637,6 +737,10 @@ def _rule_to_dict(rule: _Rule, index: int) -> dict[str, Any]:
         op_names = _flag_names(operations, PROC_OP_NAMES)
     elif type_code == RULE_REGISTRY:
         op_names = _flag_names(operations, REG_OP_NAMES)
+    elif type_code == RULE_KERNEL_IMAGE:
+        op_names = _flag_names(operations, IMAGE_OP_NAMES)
+    elif type_code == RULE_THREAD_CREATE:
+        op_names = _flag_names(operations, THREAD_OP_NAMES)
     else:
         op_names = []
     return {
@@ -679,6 +783,10 @@ def _operation_names(type_code: int, operation: int) -> list[str]:
         return _flag_names(operation, PROC_OP_NAMES)
     if type_code == RULE_REGISTRY:
         return _flag_names(operation, REG_OP_NAMES)
+    if type_code == RULE_KERNEL_IMAGE:
+        return _flag_names(operation, IMAGE_OP_NAMES)
+    if type_code == RULE_THREAD_CREATE:
+        return _flag_names(operation, THREAD_OP_NAMES)
     return []
 
 
