@@ -1,6 +1,6 @@
 """User-mode client for the DreamAVApiGuard kernel API interception driver.
 
-Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.7.3,
+Mirrors ``driver/DreamAVApiGuard/Protocol.h`` (ABI version 1, driver 1.8.0,
 multi-tenant). The driver uses documented Windows kernel callbacks only
 (ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx,
 PsSetLoadImageNotifyRoutine, PsSetCreateThreadNotifyRoutine); no SSDT or
@@ -19,9 +19,9 @@ The driver contains no built-in
 rules: DreamAV itself directly owns tenant 0 (system), while the partner loader
 owns tenant 1 (partner). Rules, enforcement modes, anchors and event rings are
 isolated per tenant; clearing or polling one tenant never consumes or clears the
-other's state. 1.3.0 expands the shared rule pool to 256 entries (system tenant
-uses 224, partner tenant keeps 32 reserved slots) and indexes rules per tenant
-and type in the kernel for low-overhead matching.
+other's state. 1.8.0 expands the shared rule pool to 512 entries (max 480
+rules per tenant, 32 slots reserved for the other owner) and indexes rules per
+tenant and type in the kernel for low-overhead matching.
 
 Paths in rules may use local DOS drive paths or native ``\\Device\\...`` paths;
 registry rules may use ``HKLM``/``HKCU``/``HKCR``/``HKU``/``HKCC`` aliases or
@@ -40,9 +40,11 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010703
-DRIVER_VERSION_TEXT = "1.7.3"
-MAX_RULES = 256
+DRIVER_VERSION = 0x00010800
+DRIVER_VERSION_TEXT = "1.8.0"
+MAX_RULES = 512
+RESERVED_RULES = 32
+MAX_OWNER_RULES = MAX_RULES - RESERVED_RULES
 MAX_EVENTS = 128
 MAX_OWNERS = 2
 EVENTS_PER_OWNER = 64
@@ -302,7 +304,7 @@ class _EventsOutput(ctypes.Structure):
 
 _STRUCT_SIZES = {
     "_Version": (_Version, 32), "_Status": (_Status, 88), "_Rule": (_Rule, 1320),
-    "_SetRulesInput": (_SetRulesInput, 337928), "_GetRulesOutput": (_GetRulesOutput, 337928),
+    "_SetRulesInput": (_SetRulesInput, 675848), "_GetRulesOutput": (_GetRulesOutput, 675848),
     "_ModeInput": (_ModeInput, 8), "_AnchorInput": (_AnchorInput, 8),
     "_OwnerInput": (_OwnerInput, 8),
     "_Event": (_Event, 1608), "_EventsInput": (_EventsInput, 8),
@@ -909,13 +911,20 @@ class ApiGuardClient:
             raise ApiGuardError(f"{action} 需要管理员写权限；当前句柄为只读")
 
     def _ioctl(self, code: int, input_obj: Any | None = None,
-               output_size: int = 0, *, writable: bool = False) -> bytes:
+               output_size: int = 0, *, writable: bool = False,
+               input_size: int | None = None) -> bytes:
         if self._handle is None:
             raise ApiGuardError("DreamAVApiGuard 控制设备未连接")
         if writable:
             self._require_writable(f"DeviceIoControl 0x{code:08X}")
         in_ptr = ctypes.byref(input_obj) if input_obj is not None else None
         in_size = ctypes.sizeof(input_obj) if input_obj is not None else 0
+        if input_size is not None:
+            if input_obj is None:
+                raise ValueError("input_size requires input_obj")
+            in_size = int(input_size)
+            if not 0 < in_size <= ctypes.sizeof(input_obj):
+                raise ValueError("input_size is outside the input structure")
         out_buffer = ctypes.create_string_buffer(max(1, output_size))
         returned = wintypes.DWORD(0)
         ok = _kernel32.DeviceIoControl(self._handle, code, in_ptr, in_size,
@@ -1011,7 +1020,13 @@ class ApiGuardClient:
             _write_wide_array(target, "caller", rule["caller"], MAX_PATTERN_CHARS)
             _write_wide_array(target, "target", rule["target"], MAX_PATTERN_CHARS)
             _write_wide_array(target, "value", rule["value"], MAX_VALUE_CHARS)
-        raw = self._ioctl(IOCTL_SET_RULES, data, ctypes.sizeof(_Status), writable=True)
+        # 1.8.0: send only the populated prefix (header + N rules) instead of
+        # the full 512-rule 675848-byte structure; the driver validates the
+        # same prefix length and ignores bytes beyond Input->Count.
+        header_size = ctypes.sizeof(_SetRulesInput) - ctypes.sizeof(_Rule) * MAX_RULES
+        in_size = header_size + len(normalized) * ctypes.sizeof(_Rule)
+        raw = self._ioctl(IOCTL_SET_RULES, data, ctypes.sizeof(_Status),
+                          writable=True, input_size=in_size)
         return self._status_from(raw, "set_rules", owner_id=self.owner_id)
 
     def get_rules(self) -> dict[str, Any]:

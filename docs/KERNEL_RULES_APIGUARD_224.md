@@ -1,21 +1,21 @@
-# DreamAVApiGuard 内核层系统规则包（224 条，2026-12-27 十六次优化）
+# DreamAVApiGuard 内核层系统规则包（271 条，2026-12-27 十七次优化）
 
-规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1 / wire layout 均未变化）。合作租户仍保留 32 槽，规则总数仍为 224，不改变共享 256 槽布局。驱动随十六次优化升至 **1.7.3**：`ApigCharEqual` 增加**单向**路径分隔符匹配——规则中的反斜杠 `\` 同时匹配文本中的正斜杠 `/`，修复 `C:/Users/Public/...`、`//server/share/...` 等正斜杠写法绕过反斜杠路径规则的问题；规则中的正斜杠 `/` 仍只匹配文本中的 `/`，因此 `*/clear*` 等开关规则不会误伤 `C:\clear-backup.csv`。1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤保持不变。
+规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1）。**1.8.0 将共享规则池扩至 512 条**：单租户上限 480 条、至少为另一租户保留 32 槽；系统租户当前 271 条（**197 block / 74 monitor**），系统常驻时合作租户仍可使用最多 241 槽。驱动 1.8.0 保留 1.7.3 的单向路径分隔符匹配（规则 `\` 匹配文本 `/`，`/` 不匹配 `\`）、1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤。`SET_RULES`/`GET_RULES` wire 尺寸随 512 规则池扩为 675,848 字节，客户端上传按实际规则数发送前缀（`8 + N×1320`），未命中路径与规则索引热路径不变。
 
-> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是本次规则优化前的计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**164 block / 60 monitor**）为准，驱动版本与 1.7.3 修复见第 20 节。
+> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是更早的历史计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**197 block / 74 monitor**）为准，驱动版本与 1.8.0 变更见第 21 节。
 
 ## 1. 计数
 
-总计 **224** 条：**164 block + 60 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60）。
+总计 **271** 条：**197 block + 74 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60；十七次扩容并增至 271 条：197/74）。
 
 | 类型 | block | monitor | 小计 |
 | --- | ---: | ---: | ---: |
-| `process_access` | 54 | 1 | 55 |
-| `registry` | 20 | 27 | 47 |
-| `process_create` | 90 | 17 | 107 |
-| `kernel_image` | 0 | 5 | 5 |
-| `thread_create` | 0 | 10 | 10 |
-| **合计** | **164** | **60** | **224** |
+| `process_access` | 55 | 1 | 56 |
+| `registry` | 26 | 27 | 53 |
+| `process_create` | 116 | 24 | 140 |
+| `kernel_image` | 0 | 6 | 6 |
+| `thread_create` | 0 | 16 | 16 |
+| **合计** | **197** | **74** | **271** |
 
 ## 2. 关键修复
 
@@ -492,3 +492,34 @@
 - `tests/test_guard_kernel_api.py` 新增第十六轮正反断言（正斜杠路径单向匹配、规则 `/` 不匹配路径 `\`、UNC block、auditpol `/clear` 不误伤路径中的 `clear`、`-i:`/`/urlcache`/net 显示名、Winlogon 子键、kernel_image 融合计数 5），并将 `_wc` 测试代理改为与驱动一致的动态规划通配实现。
 - `tests/test_kernel_api_guard.py` 更新 1.7.3 版本断言并新增 `ApigCharEqual` 分隔符等价源码静态断言。
 - 8 文件相关回归：**148 passed**；本轮已重新构建并签名 1.7.3 驱动，但未在本机加载验证，未与第三方产品做实测对比；检出率与误报率改善来自规则与匹配缺陷修复，未做端到端样本量化。
+## 21. 十七次优化：规则池扩容至 512 + 新增 47 条规则（271 条：197 block / 74 monitor）
+
+### 21.1 驱动 1.8.0 规则池扩容
+
+- `DREAMAV_APIG_MAX_RULES` 256 → **512**，`DREAMAV_APIG_RESERVED_RULES=32`，`DREAMAV_APIG_MAX_OWNER_RULES=480`；任一租户单次 `SET_RULES` 同时受“本租户 ≤ 480”与“两租户总数 ≤ 512”约束，任一租户先写满 480 条也至少为另一租户保留 32 槽，池满仍返回 `STATUS_INSUFFICIENT_RESOURCES` 且不驱逐对方规则。
+- `SET_RULES`/`GET_RULES` 结构随 512 行规则表扩为 **675,848 字节**（8 + 512×1320），驱动 `C_ASSERT` 与 Python `_STRUCT_SIZES` 同步；`DREAMAV_APIG_DRIVER_VERSION=0x00010800`（1.8.0），客户端 `DRIVER_VERSION_TEXT="1.8.0"`，`MAX_RULES=512`、`RESERVED_RULES=32`、`MAX_OWNER_RULES=480`。
+- 性能：`_ioctl` 新增可选 `input_size`，`set_rules` 按实际规则数仅发送 `8 + N×1320` 字节前缀（驱动前缀校验语义原已支持），不再每次上传完整 512 行结构；内核规则仍按 owner/type 索引匹配，热路径只扫描当前租户当前类型。
+- 兼容性守卫：主程序 `kernel_api_guard.start()` 与合作伙伴 `api_guard.status`/`tenant_check` 均校验 `max_owners>=2` 且 `max_rules>=512`；旧 1.7.x 256 槽驱动以 `driver_version_conflict` / `driver_version_rule_capacity_too_small` 拒绝，避免新旧 wire 尺寸错配。
+- 状态/目录：`version` 返回 `max_rules=512` 与 `max_owner_rules=480`/`reserved_rules=32`；主程序 `kernel_api_guard.status()` 同步暴露 `max_rules/max_owner_rules/reserved_rules`；合作伙伴目录后端升级为 1.8.0。
+
+### 21.2 新增规则（+33 block / +14 monitor）
+
+- **process_access（+1 block，55 block / 1 monitor）**：新增 `MsSense.exe` 核心全掩码 block（0x7B，任何调用方终止/注入/复制句柄/读内存均被剥离；正常查询权限不受影响）。
+- **registry（+6 block，26 block / 27 monitor）**：
+  - HKLM 机器级协议/文件处理器劫持阻断：`HKLM\SOFTWARE\Classes\exefile\Shell\*\command`、`ms-msdt\Shell\Open\Command`、`search-ms\Shell\Open\Command`、`Folder\Shell\Open\Command`。
+  - 安全基线降级阻断：`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` 的 `EnableLUA` 值写入（关闭 UAC）、`HKLM\SYSTEM\CurrentControlSet\Control\Lsa` 的 `RunAsPPL*` 值写入（关闭 LSA 保护）。
+- **process_create（+26 block / +7 monitor，116 block / 24 monitor）**：
+  - 服务篡改 block：防火墙 `mpssvc`（`sc stop/delete/config ... disabled`、`net stop mpssvc`、PowerShell `Stop-Service` 与两种参数顺序的 `Set-Service ... Disabled`、`Stop-Service/set-service ... firewall` 显示名）、Defender for Endpoint `Sense`（`sc stop/config ... disabled`、`net stop sense`、PowerShell stop/set-service）、安全中心 `wscsvc`（`net stop wscsvc`、PowerShell stop/set-service；已有 `sc` 规则不变）。
+  - 终止辅助安全进程 block：`taskkill.exe *senseir.exe*`、`taskkill.exe *nissrv.exe*`。
+  - WMIC 远程/无文件执行 block：`wmic process call create` 启动 `mshta`、`rundll32`、`regsvr32`、`*script.exe`（已有编码 PowerShell block 保留）。
+  - 零槽修复：3 条 PowerShell `Set-Service` Defender 规则由 `windefend` 放宽为 `w*defend*`，与 `Stop-Service` 注释一致地同时覆盖显示名 “Windows Defender / Windows Defender Firewall”。
+  - monitor 新增：`wmic.exe *process*call*create*`、`schtasks.exe * /create*`、`certutil.exe *://*`、`bitsadmin.exe *transfer*`、`p*w*sh*.exe *windowstyle hidden*` / `*downloadstring*` / `*downloadfile*`。
+- **kernel_image（+1 monitor，0 block / 6 monitor）**：新增 `*\ProgramData\*`、`value="kernel"`，仅监控从共享 ProgramData 目录加载的内核驱动（不监控用户 DLL，避免包管理器噪声）。
+- **thread_create（+6 monitor，0 block / 16 monitor）**：新增 `*Sense*.exe`、`*SecurityHealthService.exe`、`*smartscreen.exe`、`*LogonUI.exe`、`*Consent.exe`、`*dwm.exe` 远程线程创建观测。
+
+### 21.3 验证
+
+- 规则计数：271 条，197 block / 74 monitor，类型分布 56/53/140/6/16；规范化 271 条签名唯一，block 仍全部位于同类型 monitor 之前；`py_compile` 通过。
+- 测试：`tests/test_kernel_api_guard.py` 更新 1.8.0 版本/675,848 字节 ABI/512 容量与配额断言，并新增旧 256 槽驱动拒绝、`set_rules` 480 条上限正常化断言；`tests/test_guard_kernel_api.py` 新增 `test_service_rejects_old_256_slot_driver`、`test_round17_capacity_and_new_rules`（全部新增规则、显示名覆盖与容量计算）；`tests/test_kernel_api_guard_live.py` 容量场景改为 512 池/480 租户上限/32 保留（本轮未实机加载）。
+- 8 文件相关回归：**150 passed**。
+- 驱动签名构建：`driver/build-api-guard.ps1 -Configuration Release -RequireSign` 通过，InfVerif/Inf2Cat 无错误；`DreamAVApiGuard.sys` 41,416 字节、SHA-256 `576D3AFCF7AF709821AB7DD071A83445F6E3406E63E7BDEE8ED4FA5629F4B1E2`，`dreamavapiguard.cat` 2,946 字节；**未在本机安装加载**，需管理员用 1.8.0 包升级驱动后生效。未与第三方产品实测对比，未做端到端样本量化。

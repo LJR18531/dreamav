@@ -66,7 +66,7 @@ _BOOT_GUARD_MAX_ALLOW_PIDS = 8
 _KERNEL_MAX_BOOT_EVENTS = 128
 _ARP_MAX_BINDINGS = 16
 _ARP_MAX_EVENTS = 128
-_API_GUARD_MAX_RULES = 256
+_API_GUARD_MAX_RULES = 512
 _API_GUARD_MAX_EVENTS = 64
 _API_GUARD_EVENT_BATCH = 16
 _WFP_MAX_PARTNER_RULES = _WFP_PARTNER_ID_LIMIT - _WFP_PARTNER_ID_START
@@ -654,8 +654,8 @@ DRIVER_CATALOG["api_guard"] = {
     "name": "DreamAVApiGuard",
     "kind": "kernel-api-interception",
     "device": r"\\.\DreamAVApiGuard",
-    "backend": "DreamAVApiGuard.sys 1.3.0（多租户隔离 + 256 规则池/租户类型索引；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
-    "driver_version_min": "1.2.0",
+    "backend": "DreamAVApiGuard.sys 1.8.0（多租户隔离 + 512 规则池/单租户上限 480/保留 32 槽 + 租户类型索引；ObRegisterCallbacks + CmRegisterCallbackEx + PsSetCreateProcessNotifyRoutineEx）",
+    "driver_version_min": "1.8.0",
     "related_methods": ["drivers.invoke(driver=api_guard, ...)"],
     "actions": {
         "status": {
@@ -664,7 +664,7 @@ DRIVER_CATALOG["api_guard"] = {
         },
         "version": {
             "permission": "driver.read", "params": {},
-            "description": "ABI/驱动版本（1.2.0+ 多租户、1.3.0 起 256 规则池）、max_owners/events_per_owner、tenant_ready、规则与事件容量、已注册回调位图（GET_VERSION）",
+            "description": "ABI/驱动版本（1.2.0+ 多租户、1.3.0 起 256 规则池、1.4.0 增加映像加载/远程线程内核 Hook、1.5.0 增加注册表 Hive 装载/卸载/替换/保存内核 Hook、1.6.0 增加可选注册表查询/枚举只读 Hook、1.7.0 增加可选注册表打开/元数据写入/安全描述符查询 Hook、1.8.0 将共享规则池扩展至 512 条且单租户上限 480 条/为另一租户保留 32 槽）、max_rules/max_owner_rules/reserved_rules、max_owners/events_per_owner、tenant_ready、规则与事件容量、已注册回调位图（GET_VERSION）",
         },
         "set_mode": {
             "permission": "driver.write",
@@ -675,12 +675,12 @@ DRIVER_CATALOG["api_guard"] = {
             "permission": "driver.write",
             "params": {
                 "rules": "必填规则数组（共享 256 条总容量；DreamAV 主程序常驻 224 条内置规则时合作租户保留 32 槽；仅全量替换合作租户 owner=1 自己的规则）",
-                "rule.type": "process_access|registry|process_create",
-                "rule.action": "monitor|block（默认 block）",
+                "rule.type": "process_access|registry|process_create|kernel_image|thread_create",
+                "rule.action": "monitor|block（默认 block；kernel_image/thread_create 仅支持 monitor）",
                 "rule.caller": "可选调用方镜像通配符，默认 *（可写 DOS 路径/原生 NT 路径/文件名）",
                 "rule.target": "必填目标镜像通配符或注册表键通配符（HKLM/HKCU/... 自动转 native）",
-                "rule.value": "可选：registry 值名通配符（空=任意值）；process_create 命令行通配符（空=任意）",
-                "rule.operations": "可选：process_access=create|duplicate|all；registry=set_value|delete_value|create_key|delete_key|rename_key|set_security|restore|all",
+                "rule.value": "可选：registry 值名通配符；process_create 命令行通配符；kernel_image 为 kernel|user|空（镜像类别）",
+                "rule.operations": "可选：process_access=create|duplicate|all；registry=set_value|delete_value|create_key|delete_key|rename_key|set_security|restore|load_key|unload_key|replace_key|save_key|query_key|query_value|enumerate_key|enumerate_value|open_key|set_information_key|query_security|all|queries|read_all（all 仅写入/生命周期 0x7FF，读查询/打开/安全描述符查询与 1.7 元数据写入须显式声明）；kernel_image=load；thread_create=create",
                 "rule.access_mask": "可选：process_access 危险访问位掩码（0=默认集合，子集 0x1FFB）",
             },
             "description": "上传合作方规则快照（仅替换合作租户 owner=1 的规则子集，保留系统租户规则；池满返回冲突错误不驱逐）；路径在用户态归一化为 native NT 形式",
@@ -696,7 +696,7 @@ DRIVER_CATALOG["api_guard"] = {
         "events": {
             "permission": "events.read",
             "params": {"limit": f"可选 int 1..{_API_GUARD_MAX_EVENTS}，默认 {_API_GUARD_EVENT_BATCH}"},
-            "description": "读取并移除合作租户（owner=1）自身的 API 拦截事件（进程/线程句柄访问剥离、注册表写、进程创建；每批最多 16 条，自动分批至 64 条；事件带 owner_id=1 且不会读取系统租户事件）；事件同时经 normalize_api_guard_event 归一化为 api_guard_event 进入合作方规则与后台轮询",
+            "description": "读取并移除合作租户（owner=1）自身的 API 拦截事件（进程/线程句柄访问剥离、注册表写/删除/重命名/恢复/1.5.0 Hive 生命周期、1.6.0 可选只读查询/枚举、1.7.0 可选打开键/键元数据写入/安全描述符查询、进程创建、1.4.0 映像加载/远程线程创建；每批最多 16 条，自动分批至 64 条；事件带 owner_id=1 且不会读取系统租户事件）；事件同时经 normalize_api_guard_event 归一化为 api_guard_event 进入合作方规则与后台轮询",
         },
         "clear_events": {
             "permission": "driver.write", "params": {"confirm": "必填 true"},
@@ -1250,6 +1250,10 @@ def _api_guard_rule_view(rule: dict[str, Any], index: int) -> dict[str, Any]:
         op_names = ag._flag_names(operations, ag.PROC_OP_NAMES)
     elif type_code == ag.RULE_REGISTRY:
         op_names = ag._flag_names(operations, ag.REG_OP_NAMES)
+    elif type_code == ag.RULE_KERNEL_IMAGE:
+        op_names = ag._flag_names(operations, ag.IMAGE_OP_NAMES)
+    elif type_code == ag.RULE_THREAD_CREATE:
+        op_names = ag._flag_names(operations, ag.THREAD_OP_NAMES)
     else:
         op_names = []
     return {
@@ -1883,9 +1887,22 @@ class DriverGateway:
                          "reason": "driver_version_conflict",
                          "driver_version": version.get("driver_version", ""),
                          "required_version": ag.DRIVER_VERSION_TEXT})
+        if int(version.get("max_rules", 0) or 0) < ag.MAX_RULES:
+            raise p.ProtocolError(
+                p.ERR_CONFLICT,
+                "DreamAVApiGuard 1.8.0+ 512-rule capacity driver is required for the current "
+                "partner protocol (480 rules per tenant, 32 slots reserved)",
+                details={"driver": "api_guard", "action": "status",
+                         "reason": "driver_version_conflict",
+                         "driver_version": version.get("driver_version", ""),
+                         "max_rules": int(version.get("max_rules", 0) or 0),
+                         "required_version": ag.DRIVER_VERSION_TEXT,
+                         "required_max_rules": ag.MAX_RULES})
         return {"backend": "dreamav-api-guard", **status,
                 "tenant": "partner", "tenant_isolated": True,
-                "shared_rule_capacity": ag.MAX_RULES}
+                "shared_rule_capacity": ag.MAX_RULES,
+                "max_owner_rules": ag.MAX_OWNER_RULES,
+                "reserved_rules": ag.RESERVED_RULES}
 
     @staticmethod
     def _require_api_guard_tenant(ag: Any, client: Any) -> dict[str, Any]:
@@ -1899,6 +1916,17 @@ class DriverGateway:
                          "reason": "driver_version_conflict",
                          "driver_version": version.get("driver_version", ""),
                          "required_version": ag.DRIVER_VERSION_TEXT})
+        if int(version.get("max_rules", 0) or 0) < ag.MAX_RULES:
+            raise p.ProtocolError(
+                p.ERR_CONFLICT,
+                "DreamAVApiGuard 1.8.0+ 512-rule capacity driver is required for the current "
+                "partner protocol (480 rules per tenant, 32 slots reserved)",
+                details={"driver": "api_guard", "action": "tenant_check",
+                         "reason": "driver_version_conflict",
+                         "driver_version": version.get("driver_version", ""),
+                         "max_rules": int(version.get("max_rules", 0) or 0),
+                         "required_version": ag.DRIVER_VERSION_TEXT,
+                         "required_max_rules": ag.MAX_RULES})
         return version
 
     def _api_guard_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1914,7 +1942,9 @@ class DriverGateway:
                 version = client.version()
                 return {"backend": "dreamav-api-guard", **version,
                         "tenant": "partner",
-                        "tenant_ready": int(version.get("max_owners", 0) or 0) >= ag.MAX_OWNERS}
+                        "tenant_ready": (
+                    int(version.get("max_owners", 0) or 0) >= ag.MAX_OWNERS
+                    and int(version.get("max_rules", 0) or 0) >= ag.MAX_RULES)}
             self._require_api_guard_tenant(ag, client)
             if action == "set_mode":
                 mode = params.get("mode")
@@ -2105,7 +2135,7 @@ class MockDriverGateway(DriverGateway):
         process_count = sum(1 for row in rules if row["type"] == ag.RULE_PROCESS_ACCESS)
         registry_count = sum(1 for row in rules if row["type"] == ag.RULE_REGISTRY)
         create_count = sum(1 for row in rules if row["type"] == ag.RULE_PROCESS_CREATE)
-        callback_mask = 0xF
+        callback_mask = ag.CB_ALL
         return {
             "available": True, "backend": "dreamav-api-guard", "mock": True,
             "abi_version": ag.ABI_VERSION, "driver_version": ag.DRIVER_VERSION_TEXT,
@@ -2113,6 +2143,8 @@ class MockDriverGateway(DriverGateway):
             "mode": self.mock_api_guard_mode,
             "mode_code": ag.MODE_VALUES[self.mock_api_guard_mode],
             "rule_count": len(rules), "rule_generation": self.mock_api_guard_generation,
+            "max_rules": ag.MAX_RULES, "max_owner_rules": ag.MAX_OWNER_RULES,
+            "reserved_rules": ag.RESERVED_RULES,
             "process_rule_count": process_count, "registry_rule_count": registry_count,
             "process_create_rule_count": create_count,
             "event_count": len(self.mock_api_guard_events),
@@ -2158,10 +2190,11 @@ class MockDriverGateway(DriverGateway):
                 "abi_version": ag.ABI_VERSION,
                 "driver_version": ag.DRIVER_VERSION_TEXT,
                 "driver_version_code": ag.DRIVER_VERSION,
-                "max_rules": ag.MAX_RULES, "max_events": ag.MAX_EVENTS,
+                "max_rules": ag.MAX_RULES, "max_owner_rules": ag.MAX_OWNER_RULES,
+                "reserved_rules": ag.RESERVED_RULES, "max_events": ag.MAX_EVENTS,
                 "max_owners": ag.MAX_OWNERS, "events_per_owner": ag.EVENTS_PER_OWNER,
-                "event_batch": ag.EVENT_BATCH, "callback_mask": 0xF,
-                "callback_names": ag._flag_names(0xF, ag.CB_NAMES),
+                "event_batch": ag.EVENT_BATCH, "callback_mask": ag.CB_ALL,
+                "callback_names": ag._flag_names(ag.CB_ALL, ag.CB_NAMES),
                 "tenant": "partner", "tenant_ready": True,
             }
         if action == "set_mode":

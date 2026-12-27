@@ -12,9 +12,10 @@ rule 顺序固定为 block 在前、monitor 在后。驱动 1.7.1 起在 process
 process_create 按完整 UNICODE_STRING 长度匹配命令行，不再受 260 字符截断限制；
 1.7.3 起通配匹配中规则的反斜杠 `\\` 同时匹配正斜杠 `/`（单向），防止
 `C:/Users/Public/...` 这类正斜杠写法绕过反斜杠路径规则，同时保持 `*/clear*` 等
-正斜杠开关模式不误匹配路径反斜杠；保持窄 block 在宽 monitor 前仍能减少热路径
-扫描、并兼容旧版匹配语义。系统规则与共享 256 规则池的关系由
-``kernel_api_guard`` 与测试校验（系统占 224，合作租户保留 32 槽）。
+正斜杠开关模式不误匹配路径反斜杠；1.8.0 将驱动共享规则池扩展到 512 条（单租户
+上限 480，至少为另一租户保留 32 槽），系统内置规则增至 271 条（197 block /
+74 monitor），系统常驻时仍为合作租户留出 241 个可用槽位（且至少 32 槽有硬性
+保留）。系统规则与共享规则池的关系由 ``kernel_api_guard`` 与测试校验。
 """
 from __future__ import annotations
 
@@ -101,6 +102,9 @@ _PROCESS_CORE_BLOCK = (
     _pa("block", "MsMpEng.exe"),
     _pa("block", "MpDefenderCoreService.exe"),
     _pa("block", "SecurityHealthService.exe"),
+    # Defender for Endpoint sensor process: normal software never needs
+    # terminate/duplicate/read control over it.
+    _pa("block", "MsSense.exe"),
 )
 
 # Script hosts / Office never need cross-process VM_WRITE / remote-thread
@@ -190,6 +194,20 @@ _REGISTRY_BLOCK = (
          "MonitorProcess", ["set_value"]),
     _reg("block", r"HKLM\SOFTWARE\Classes\ms-settings\Shell\Open\command"),
     _reg("block", r"HKLM\SOFTWARE\Classes\mscfile\Shell\Open\command"),
+    # Machine-level counterparts of the per-user protocol/file handler blocks
+    # below: elevated malware disabling the UAC/file-class hijack surface rarely
+    # rewrites HKLM handlers; normal installers use their own ProgIDs.
+    _reg("block", r"HKLM\SOFTWARE\Classes\exefile\Shell\*\command"),
+    _reg("block", r"HKLM\SOFTWARE\Classes\ms-msdt\Shell\Open\Command"),
+    _reg("block", r"HKLM\SOFTWARE\Classes\search-ms\Shell\Open\Command"),
+    _reg("block", r"HKLM\SOFTWARE\Classes\Folder\Shell\Open\Command"),
+    # Security-baseline downgrades: UAC off (EnableLUA=0) and LSA protection
+    # off (RunAsPPL/RunAsPPLBoot); only set_value is blocked so reads/cleanup
+    # remain visible.  The whole Policies\System and Lsa subtrees stay monitored.
+    _reg("block", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+         "EnableLUA", ["set_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
+         "RunAsPPL*", ["set_value"]),
     _reg("block", r"HKU\*\Software\Classes\ms-settings\Shell\Open\command"),
     _reg("block", r"HKU\*\Software\Classes\mscfile\Shell\Open\command"),
     _reg("block", r"HKU\*\Software\Classes\exefile\Shell\*\command"),
@@ -348,6 +366,14 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "sc.exe", "*config*windefend*start*=*disabled*"),
     _pc("block", "sc.exe", "*stop*wscsvc*"),
     _pc("block", "sc.exe", "*config*wscsvc*start*=*disabled*"),
+    # Firewall service (mpssvc) and Defender for Endpoint sensor (Sense) tamper
+    # via SCM.  Normal service lifecycle (updates/troubleshooting automation)
+    # uses SCM APIs, not `sc.exe stop/config/delete` command lines.
+    _pc("block", "sc.exe", "*stop*mpssvc*"),
+    _pc("block", "sc.exe", "*delete*mpssvc*"),
+    _pc("block", "sc.exe", "*config*mpssvc*start*=*disabled*"),
+    _pc("block", "sc.exe", "*stop*sense*"),
+    _pc("block", "sc.exe", "*config*sense*start*=*disabled*"),
     _pc("block", "sc.exe", "*stop*securityhealthservice*"),
     _pc("block", "sc.exe", "*delete*securityhealthservice*"),
     _pc("block", "sc.exe", "*config*securityhealthservice*start*=*disabled*"),
@@ -358,10 +384,16 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "sc.exe", r"*binpath*\appdata\*"),
     # "w*defend*" also covers net stop "Windows Defender Antivirus Service".
     _pc("block", "net*.exe", "*stop*w*defend*"),
-    # MsMpEng / SecurityHealthService terminate is already blocked below at
-    # process_access 0x7B (any caller); only Sense needs the taskkill rule,
-    # because the Sense target-side mask intentionally excludes TERMINATE.
+    _pc("block", "net*.exe", "*stop*mpssvc*"),
+    _pc("block", "net*.exe", "*stop*wscsvc*"),
+    _pc("block", "net*.exe", "*stop*sense*"),
+    # MsMpEng / MsSense / SecurityHealthService terminate is already blocked
+    # below at process_access 0x7B (any caller); Sense helper processes and
+    # NisSrv keep their narrower access mask so command-line taskkill rules
+    # cover the remaining termination surface.
     _pc("block", "taskkill.exe", "*mssense.exe*"),
+    _pc("block", "taskkill.exe", "*senseir.exe*"),
+    _pc("block", "taskkill.exe", "*nissrv.exe*"),
     _pc("block", "reg.exe", r"*delete*microsoft\windows defender*"),
     # Audit-policy wipe is an anti-forensics step with no normal runtime use;
     # require the /clear switch so unrelated arguments containing "clear" do
@@ -378,11 +410,31 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     # "w*defend*" covers both the service name WinDefend and the display name
     # "Windows Defender ..." / Windows Defender Firewall when using -DisplayName.
     _pc("block", "p*w*sh*.exe", "*stop-service*w*defend*"),
-    _pc("block", "p*w*sh*.exe", "*set-service*windefend*disabled*"),
-    _pc("block", "p*w*sh*.exe", "*set-service*disabled*windefend*"),
-    _pc("block", "p*w*sh*.exe", "*set-service*windefend*stop*"),
-    # WMIC process creation launching an encoded PowerShell command.
+    # 1.8.0 fix: w*defend* also matches the display name "Windows Defender
+    # Firewall" (not only WinDefend), matching the comment above.
+    _pc("block", "p*w*sh*.exe", "*set-service*w*defend*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*w*defend*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*w*defend*stop*"),
+    # Firewall / Security Center / Sense tamper through PowerShell cmdlets.
+    _pc("block", "p*w*sh*.exe", "*stop-service*mpssvc*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*mpssvc*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*mpssvc*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*firewall*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*firewall*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*firewall*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*wscsvc*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*wscsvc*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*wscsvc*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*sense*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*sense*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*sense*"),
+    # WMIC process creation launching an encoded PowerShell command or a
+    # high-risk script/DLL host (WMIC is a common fileless execution trampoline).
     _pc("block", "wmic.exe", "*process*call*create*p*w*sh* -enc*"),
+    _pc("block", "wmic.exe", "*process*call*create*mshta*"),
+    _pc("block", "wmic.exe", "*process*call*create*rundll32*"),
+    _pc("block", "wmic.exe", "*process*call*create*regsvr32*"),
+    _pc("block", "wmic.exe", "*process*call*create*script.exe*"),
     _pc("block", "cmd.exe", "*", caller="winlogon.exe"),
     _pc("block", "p*w*sh*.exe", "*", caller="winlogon.exe"),
     _pc("block", "*script.exe", "*", caller="winlogon.exe"),
@@ -461,7 +513,10 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
 
     _pc("monitor", 'p*w*sh*.exe', '* -enc*'),
     _pc("monitor", 'p*w*sh*.exe', '*-w hidden*'),
+    _pc("monitor", 'p*w*sh*.exe', '*windowstyle hidden*'),
     _pc("monitor", 'p*w*sh*.exe', '*invoke-expression*'),
+    _pc("monitor", 'p*w*sh*.exe', '*downloadstring*'),
+    _pc("monitor", 'p*w*sh*.exe', '*downloadfile*'),
     # PowerShell alias for Invoke-Expression; previously an IEX-based download
     # cradle evaded the invoke-expression monitor.  Monitor-only (no blocking).
     _pc("monitor", 'p*w*sh*.exe', '*iex*'),
@@ -486,6 +541,13 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     _pc("monitor", 'p*w*sh*.exe', '*\\windows\\temp\\*'),
     _pc("monitor", 'p*w*sh*.exe', '*\\downloads\\*'),
     _pc("monitor", 'net*.exe', '* /add*'),
+    # WMIC process creation, scheduled-task creation and URL-capable download
+    # / cert utilities are high-value telemetry; narrow high-risk variants above
+    # stay blocked.
+    _pc("monitor", 'wmic.exe', '*process*call*create*'),
+    _pc("monitor", 'schtasks.exe', '* /create*'),
+    _pc("monitor", 'certutil.exe', '*://*'),
+    _pc("monitor", 'bitsadmin.exe', '*transfer*'),
     # Fusion: monitor every child process of IIS worker processes; covers
     # powershell, pwsh, cmd, mshta, regsvr32, rundll32 and script hosts with
     # one rule (replaces separate powershell/cmd monitors).
@@ -506,6 +568,9 @@ _KERNEL_IMAGE_MONITOR: tuple[dict[str, Any], ...] = (
     _ki("monitor", r"*\AppData\*", "kernel"),
     _ki("monitor", r"*\Downloads\*", ""),
     _ki("monitor", r"*\Windows\Temp\*", "user"),
+    # Kernel drivers loaded from shared ProgramData staging; user DLLs are left
+    # out to avoid noise from package managers.
+    _ki("monitor", r"*\ProgramData\*", "kernel"),
 )
 
 _THREAD_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
@@ -523,6 +588,12 @@ _THREAD_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     _tc("monitor", r"*csrss.exe", "*"),
     # Basename wildcard covers MsMpEng.exe, MpCmdRun.exe, MpDefenderCoreService.exe.
     _tc("monitor", r"*Mp*.exe", "*"),
+    _tc("monitor", r"*Sense*.exe", "*"),
+    _tc("monitor", r"*SecurityHealthService.exe", "*"),
+    _tc("monitor", r"*smartscreen.exe", "*"),
+    _tc("monitor", r"*LogonUI.exe", "*"),
+    _tc("monitor", r"*Consent.exe", "*"),
+    _tc("monitor", r"*dwm.exe", "*"),
 )
 
 

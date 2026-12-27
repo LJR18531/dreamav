@@ -52,8 +52,8 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ctypes.sizeof(ag._Version) == 32
     assert ctypes.sizeof(ag._Status) == 88
     assert ctypes.sizeof(ag._Rule) == 1320
-    assert ctypes.sizeof(ag._SetRulesInput) == 337928
-    assert ctypes.sizeof(ag._GetRulesOutput) == 337928
+    assert ctypes.sizeof(ag._SetRulesInput) == 675848
+    assert ctypes.sizeof(ag._GetRulesOutput) == 675848
     assert ctypes.sizeof(ag._ModeInput) == 8
     assert ctypes.sizeof(ag._AnchorInput) == 8
     assert ctypes.sizeof(ag._Event) == 1608
@@ -72,8 +72,10 @@ def test_abi_struct_sizes_offsets_and_ioctl_codes():
     assert ag._Event.extra.offset == 1088
     assert ag.MAX_OWNERS == 2 and ag.EVENTS_PER_OWNER == 64
     assert ag.OWNER_SYSTEM == 0 and ag.OWNER_PARTNER == 1
-    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010703
-    assert ag.DRIVER_VERSION_TEXT == "1.7.3"
+    assert ag.MAX_RULES == 512 and ag.RESERVED_RULES == 32
+    assert ag.MAX_OWNER_RULES == 480 and ag.MAX_RULES - ag.MAX_OWNER_RULES == 32
+    assert ag.ABI_VERSION == 1 and ag.DRIVER_VERSION == 0x00010800
+    assert ag.DRIVER_VERSION_TEXT == "1.8.0"
     assert ag.REG_OP_ALL == 0x7FF
     assert ag.REG_OP_NAMES[ag.REG_OP_LOAD_KEY] == "load_key"
     assert ag.REG_OP_NAMES[ag.REG_OP_UNLOAD_KEY] == "unload_key"
@@ -161,7 +163,7 @@ def test_rule_normalization_registry_hive_lifecycle_ops():
         ag.normalize_rule({"type": "registry", "target": r"HKLM\SAM",
                            "operations": ["export_key"]})
     assert ag.CB_ALL == 0x3F
-    assert ag.MAX_RULES == 256
+    assert ag.MAX_RULES == 512 and ag.MAX_OWNER_RULES == 480
     # CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x880+n, METHOD_BUFFERED=0, access)
     assert ag.IOCTL_GET_VERSION == 0x226200
     assert ag.IOCTL_GET_STATUS == 0x226204
@@ -224,8 +226,14 @@ def test_native_paths_are_preserved_and_value_limits_enforced():
     assert normalized["target"].endswith(r"\Windows\System32\*.exe")
     assert normalized["access_mask"] == 0x1FFB
 
-    with pytest.raises(ValueError, match="at most 256"):
-        ag.normalize_rules([{"type": "process_create", "target": "x.exe"}] * 257)
+    with pytest.raises(ValueError, match="at most 512"):
+        ag.normalize_rules([{"type": "process_create", "target": "x.exe"}]
+                           * (ag.MAX_RULES + 1))
+    # The wire structure allows 512 rows (shared pool), while the driver caps
+    # one tenant at 480; the client normalizer accepts the full wire capacity
+    # and capacity exhaustion is decided by the kernel's owner-reserved quota.
+    assert len(ag.normalize_rules([{"type": "process_create", "target": "x.exe"}]
+                                  * ag.MAX_OWNER_RULES)) == ag.MAX_OWNER_RULES
     with pytest.raises(ValueError, match="target is required"):
         ag.normalize_rule({"type": "process_create", "target": "  "})
     with pytest.raises(ValueError, match="unknown fields"):
@@ -322,7 +330,9 @@ def test_mock_gateway_catalog_actions_and_validation(tmp_path):
 
     version = _invoke(service, peer, "api_guard", "version")
     assert version["ok"] is True
-    assert version["result"]["max_rules"] == 256
+    assert version["result"]["max_rules"] == 512
+    assert version["result"]["max_owner_rules"] == 480
+    assert version["result"]["reserved_rules"] == 32
     assert version["result"]["max_owners"] == 2
     assert version["result"]["events_per_owner"] == 64
     assert version["result"]["tenant_ready"] is True
@@ -497,8 +507,8 @@ def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkey
 
     class FullPoolClient(LegacyClient):
         def version(self):
-            return {"driver_version": "1.3.0", "max_owners": 2,
-                    "events_per_owner": 64, "max_rules": 256}
+            return {"driver_version": "1.8.0", "max_owners": 2,
+                    "events_per_owner": 64, "max_rules": 512}
 
         def set_rules(self, rules):
             raise ag.ApiGuardError("insufficient resources", winerror=1450)
@@ -510,6 +520,31 @@ def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkey
     assert full_err.value.details["reason"] == "rule_capacity_exhausted"
     assert FullPoolClient.instances[-1].owner_id == ag.OWNER_PARTNER
     assert FullPoolClient.instances[-1].closed is True
+
+    # A multi-tenant 1.7.x driver with only a 256-slot pool is rejected before
+    # any state is touched, so the client cannot send a 512-slot structure to
+    # an incompatible driver.
+    class OldCapacityClient(LegacyClient):
+        def version(self):
+            return {"driver_version": "1.7.3", "max_owners": 2,
+                    "events_per_owner": 64, "max_rules": 256}
+
+    monkeypatch.setattr(ag, "ApiGuardClient", OldCapacityClient)
+    monkeypatch.setattr(ag, "probe", lambda owner_id=None: {
+        "available": True, "driver_version": "1.7.3", "abi_version": 1,
+        "version": {"driver_version": "1.7.3", "max_owners": 2,
+                    "events_per_owner": 64, "max_rules": 256},
+        "mode": "monitor", "rule_count": 0,
+    })
+    with pytest.raises(p.ProtocolError) as cap_err:
+        gateway.invoke("api_guard", "status", {})
+    assert cap_err.value.code == p.ERR_CONFLICT
+    assert cap_err.value.details["reason"] == "driver_version_conflict"
+    assert cap_err.value.details["required_max_rules"] == 512
+    with pytest.raises(p.ProtocolError) as cap_tenant_err:
+        gateway.invoke("api_guard", "set_mode", {"mode": "block"})
+    assert cap_tenant_err.value.code == p.ERR_CONFLICT
+    assert cap_tenant_err.value.details["max_rules"] == 256
 
 
 def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
@@ -766,11 +801,19 @@ def test_driver_sources_use_documented_callbacks_only():
         assert (root / name).is_file(), name
     source = (root / "Driver.c").read_text(encoding="utf-8") + "\n" + \
         (root / "Intercept.c").read_text(encoding="utf-8")
+    # 1.8.0: 512-entry shared rule pool, 480 per owner with 32 reserved slots.
+    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010800u" in (
+        root / "Protocol.h").read_text(encoding="utf-8")
+    protocol_src = (root / "Protocol.h").read_text(encoding="utf-8")
+    assert "#define DREAMAV_APIG_MAX_RULES 512u" in protocol_src
+    assert "#define DREAMAV_APIG_RESERVED_RULES 32u" in protocol_src
+    assert "DREAMAV_APIG_MAX_OWNER_RULES" in protocol_src
+    driver_src = (root / "Driver.c").read_text(encoding="utf-8")
+    assert "Input->Count > DREAMAV_APIG_MAX_OWNER_RULES" in driver_src
+    assert "otherCount + Input->Count > DREAMAV_APIG_MAX_RULES" in driver_src
+    assert "C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 675848)" in driver_src
     # 1.7.3: one-way wildcard separator matching: a rule '\' also matches
     # text '/', while a rule '/' keeps matching only a real forward slash.
-    assert "#define DREAMAV_APIG_DRIVER_VERSION 0x00010703u" in (
-        root / "Protocol.h").read_text(encoding="utf-8")
-    driver_src = (root / "Driver.c").read_text(encoding="utf-8")
     assert "Left == L'\\\\' && Right == L'/'" in driver_src
     assert "Left == L'/' && Right == L'\\\\'" not in driver_src
     # 1.7.2: full-length command-line matching (no 260-char truncation bypass).

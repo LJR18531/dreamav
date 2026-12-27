@@ -1,6 +1,6 @@
-# DreamAVApiGuard 多租户隔离、主程序直连与 1.3.0 规则池扩容
+# DreamAVApiGuard 多租户隔离、主程序直连与规则池扩容（1.8.0 当前）
 
-> 适用版本：`DreamAVApiGuard.sys` 1.3.0（ABI 1 兼容；1.2.0 引入多租户，1.3.0 将共享规则池由 32 扩至 256 并加入按租户/类型的内核规则索引），驱动闭源专有；主程序 `dreamav/guard/kernel_api_guard.py`、`dreamav/guard/api_defense.py`、`dreamav/guard/core.py` 直连系统租户（owner 0）；合作加载器与 `dreamav/partner/drivers.py` 只使用合作租户（owner 1）。
+> 适用版本：`DreamAVApiGuard.sys` **1.8.0**（ABI 1 兼容；1.2.0 引入多租户，1.3.0 将共享规则池扩至 256 并加入按租户/类型内核索引，**1.8.0 将共享规则池扩至 512：单租户上限 480 条、至少为另一租户保留 32 槽，系统内置规则 271 条**），驱动闭源专有；主程序 `dreamav/guard/kernel_api_guard.py`、`dreamav/guard/api_defense.py`、`dreamav/guard/core.py` 直连系统租户（owner 0）；合作加载器与 `dreamav/partner/drivers.py` 只使用合作租户（owner 1）。下文仅历史版本数字之处以本节 1.8.0 说明为准。
 
 ## 1. 为什么升级为多租户
 
@@ -13,22 +13,22 @@ DreamAV 主程序自己直接打开 `\\.\DreamAVApiGuard`，合作方则通过 D
 | system（系统租户） | `0` | DreamAV 主程序 | `KernelApiGuardService` 直接打开设备，上传主程序内置系统规则并使用独立模式/锚点/事件环 |
 | partner（合作租户） | `1` | DreamAV 合作加载器 | 加载器独占该租户；合作方经内部通信协议 `drivers.invoke(driver="api_guard", ...)` 间接调用，零内置规则 |
 
-驱动仍然**不内置任何规则**：主程序的 224 条原创系统规则由主程序在启动时上传到 owner 0；合作方规则由合作方通过加载器上传到 owner 1。共享池总容量 256 条，主程序常驻 224 条后，合作租户仍保留 32 槽；任一租户都不能驱逐或覆盖另一租户的规则。
+驱动仍然**不内置任何规则**：主程序的 271 条原创系统规则（197 block / 74 monitor）由主程序在启动时上传到 owner 0；合作方规则由合作方通过加载器上传到 owner 1。1.8.0 共享池总容量 **512** 条，单租户上限 **480**、至少为另一租户保留 **32** 槽；系统常驻 271 条后，合作租户仍可使用最多 241 槽（并始终保留 32 槽下限）。任一租户都不能驱逐或覆盖另一租户的规则。
 
 ## 2. ABI 与 wire layout（ABI 1 不变，1.3.0 随规则池扩大可变结构尺寸）
 
 设备：`\\.\DreamAVApiGuard`；IOCTL 编号与 1.1.0 相同（`FILE_DEVICE_UNKNOWN=0x22`，`0x880..0x888` 对应 `GET_VERSION/GET_STATUS/SET_MODE/SET_RULES/GET_RULES/CLEAR_RULES/GET_EVENTS/CLEAR_EVENTS/SET_ANCHOR`，即 `0x226200/0x226204/0x22E208/0x22E20C/0x22E210/0x22E214/0x22E218/0x22E21C/0x22E220`），全部 `METHOD_BUFFERED`。
 
-1.3.0 将规则池从 32 扩至 256，因此 `SET_RULES` 输入与 `GET_RULES` 输出从 42248 字节扩为 337928 字节（`8 + 256*1320`），其余结构尺寸不变（32/88/1320/8/8/1608/8/25736）；客户端 `dreamav/r0/api_guard_client.py` 导入时断言尺寸与偏移，1.2.0 客户端不能读取 1.3.0 的 `GET_RULES` 输出，需要同步升级客户端。字段语义如下：
+1.8.0 将规则池从 256 扩至 **512**，因此 `SET_RULES` 输入与 `GET_RULES` 输出从 337928 字节扩为 **675848 字节**（`8 + 512*1320`），其余结构尺寸不变（32/88/1320/8/8/1608/8/25736）；客户端 `dreamav/r0/api_guard_client.py` 导入时断言尺寸与偏移。1.8.0 客户端 `set_rules` 只发送实际前缀（`8 + N*1320`）；旧 256 槽驱动会在客户端/合作网关被版本冲突拒绝（`max_rules<512`）。字段语义如下：
 
-- `DREAMAV_APIG_VERSION`：`Reserved0 -> MaxOwners`（偏移 24），`Reserved1 -> EventsPerOwner`（偏移 28）。1.3.0 固定返回 `max_owners=2`、`events_per_owner=64`、`max_rules=256`、`driver_version=0x00010300`（`"1.3.0"`）。
+- `DREAMAV_APIG_VERSION`：`Reserved0 -> MaxOwners`（偏移 24），`Reserved1 -> EventsPerOwner`（偏移 28）。1.8.0 固定返回 `max_owners=2`、`events_per_owner=64`、`max_rules=512`、`driver_version=0x00010800`（`"1.8.0"`）；客户端额外暴露 `max_owner_rules=480`、`reserved_rules=32`。
 - `DREAMAV_APIG_STATUS`：`Reserved -> BlockOwnerMask`（偏移 84），bit0=系统租户处于 block，bit1=合作租户处于 block。
 - `DREAMAV_APIG_RULE`：`Reserved -> OwnerId`（偏移 20）。`SET_RULES` 输入时客户端可填 0 或本租户 ID，驱动强制写入当前操作租户；`GET_RULES` 输出为实际归属租户，`rule_index` 为该租户子集内的本地索引（0..N-1）。
 - 新增 `DREAMAV_APIG_OWNER_INPUT {UINT32 OwnerId; UINT32 Flags;}`（8 字节）。输入 `Flags` 低 8 位携带目标租户（0/1），高位必须为 0，否则 `STATUS_INVALID_PARAMETER`。
 - 事件 `Flags`：低 8 位保留原 flag（`would_block/thread_target/duplicate`），**高 8 位编码 owner**（`(flags & 0xFF00) >> 8`）。Python 解码输出 `owner_id`、`owner`。
 - `GET_STATUS`：无输入（或 `OwnerId=0xFFFFFFFF`）返回全局聚合视图（`BlockOwnerMask` 合并、`AnchorPid` 取系统租户锚点、`EventCapacity=128`、规则/事件计数为两租户之和）；带 owner 输入返回该租户视图（`EventCapacity=64`）。
 - `SET_MODE` / `SET_ANCHOR`：`Flags` 低 8 位=owner；只改变该租户的模式/锚点。
-- `SET_RULES`：只替换该租户的规则子集，保留另一租户规则并按相对顺序压缩；两租户共享 256 条总池，若 `otherCount + input.Count > 256` 返回 `STATUS_INSUFFICIENT_RESOURCES`，**不驱逐、不修改**对方租户，也不修改本租户原有快照。`SET_RULES` 仍只要求 `InputBufferLength` 覆盖到实际规则条数（前缀校验），1.2.0 客户端上传 ≤32 条规则仍可写入，但 1.3.0 驱动匹配与索引会按 256 上限工作。
+- `SET_RULES`：只替换该租户的规则子集，保留另一租户规则并按相对顺序压缩；1.8.0 两租户共享 **512** 条总池，且单租户 `Input->Count` 不得超过 `DREAMAV_APIG_MAX_OWNER_RULES`（**480**）；若 `Count > 480` 或 `otherCount + input.Count > 512` 返回 `STATUS_INSUFFICIENT_RESOURCES`，**不驱逐、不修改**对方租户，也不修改本租户原有快照，保证任一租户至少为另一租户保留 32 槽。`SET_RULES` 仍只要求 `InputBufferLength` 覆盖到实际规则条数（前缀校验），客户端据此只发送 `8 + N*1320` 字节。
 - `GET_RULES` / `CLEAR_RULES` / `CLEAR_EVENTS`：带 owner 输入时只作用于该租户；无输入时兼容旧客户端，默认 `owner=0`。
 - `GET_EVENTS`：必须携带输入（limit + owner flag），每次最多 16 条，只消费该租户的事件环。每租户独立 64 条非分页池事件环（总容量仍 128），满则各自 `EventDropped++`。
 - 锚点：两租户独立。`SET_ANCHOR` 非 0 后，`SET_MODE/SET_RULES/CLEAR_RULES/SET_ANCHOR/GET_EVENTS/CLEAR_EVENTS` 只允许该租户锚点 PID 调用；另一租户的锚点完全不受影响。`GET_STATUS`、`GET_VERSION`、`GET_RULES` 诊断仍可用。
@@ -51,33 +51,36 @@ DreamAV 主程序自己直接打开 `\\.\DreamAVApiGuard`，合作方则通过 D
   - `kernel_guard_enabled`（默认 `true`）
   - `kernel_guard_mode`（`auto|monitor|block`，默认 `auto`：行为链 `mode=protect` -> 驱动 `block`，`mode=monitor` -> 驱动 `monitor`）
   - `kernel_guard_anchor`（默认 `true`，锚定到主程序自身 PID）
-  - `kernel_guard_builtin_rules`（默认 `true`，上传 224 条原创内置系统规则）
+  - `kernel_guard_builtin_rules`（默认 `true`，上传 271 条原创内置系统规则）
   - `kernel_guard_poll_interval`（默认 `0.2` 秒，范围 0.05–5.0）
 - `dreamav/guard/core.py`：`Guard` 启动时调用 `_start_api_defense()`（位于 `_start_wfp_telemetry()` 之后），关闭时 `_shutdown()` 最先调用 `_stop_api_defense()`；`status()["api_defense"]` 暴露管理器状态（`guard`、`kernel_guard`、`kernel_policy`、`stats`）。`Guard` 不额外启动 `ThreatIntelWatcher`；ETW-TI 命中在 `_on_threat_intel` 中喂给同一个 `ApiDefenseManager` 行为链。
 - 主程序主动调用接口：`KernelApiGuardService` 支持 `start(mode, anchor, use_builtin_rules, rules, poll_interval, on_events, start_thread)`、`stop()`、`poll_once()`、`apply_mode()`、`refresh_rules(rules|use_builtin)`、`set_use_builtin()`、`status()`；`ApiDefenseManager` 支持 `start_kernel_guard()`、`stop_kernel_guard()`、`kernel_guard_status()`、`set_kernel_guard_mode()`、`refresh_kernel_rules(rules|use_builtin)`、`ingest_kernel_event()`。
 
-### 3.2 主程序内置系统规则（224 条：45 条 block + 179 条 monitor，仅 owner 0）
+### 3.2 主程序内置系统规则（271 条：197 条 block + 74 条 monitor，仅 owner 0）
 
-规则源单一真源为 `dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（`kernel_api_guard.py` 导入导出），全部原创；每条规则按同类型内 block 在前、monitor 在后排序，避免宽观测规则遮蔽窄阻断规则。分布：
+规则源单一真源为 `dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（`kernel_api_guard.py` 导入导出），全部原创；每条规则按同类型内 block 在前、monitor 在后排序，避免宽观测规则遮蔽窄阻断规则。当前分布（1.8.0）：
 
 | 类型 | block | monitor | 覆盖重点（摘要） |
 | --- | ---: | ---: | --- |
-| `process_access` | 2 | 24 | block：`lsass.exe`（0x7A 高危访问位剥离）、`lsaiso.exe`（0x50）；monitor：`winlogon/services/wininit/csrss/smss/spoolsv/explorer/dwm/svchost/MsMpEng/MpDefenderCoreService/SecurityHealthService/SenseIR/SenseCncProxy/SgrmBroker/sppsvc/taskhostw/runtimebroker/sihost/SearchIndexer/SearchProtocolHost/audiodg/fontdrvhost` 等高价值系统进程句柄观测 |
-| `registry` | 6 | 108 | block：IFEO `Debugger`（x64/WOW6432Node）、HKLM/HKCU 的 `ms-settings` 与 `mscfile` `Shell\Open\command`、HKCU `exefile\Shell\Runas\command`；monitor：Run/RunOnce/RunServices、Explorer Run、Winlogon/Winlogon Notify、LSA/SecurityProviders、Services（ImagePath/ServiceDll/FailureCommand/Parameters）、Defender/Wd*/SecurityHealth/防火墙/DeviceGuard/CI、IFEO GlobalFlag/VerifierDlls、SilentProcessExit、AppInit/AppCertDlls、Active Setup、Shell Folders、Credential Providers/Filters、Policies（System/Explorer/Attachments/CredUI/Safer/AppLocker）、WBEM/WMI、COM CLSID `*Server32`/TreatAs、Folder/UAC 键、Protocols Handler、App Paths、Drivers32、Safeboot、Chrome/Edge/Firefox 扩展与 NativeMessagingHosts、Office Security、EventLog/WINEVT、RDP-Tcp 等持久化/劫持面 |
-| `process_create` | 37 | 47 | block：卷影/备份/恢复破坏（`vssadmin/wbadmin/bcdedit/wmic/powershell/pwsh`）、`mshta` 远程/脚本 URL、`regsvr32` `scrobj.dll`/`/i:http(s)`、`rundll32 javascript:`、`certutil -urlcache*-split*http*`、`schtasks -enc`/公共目录、停删/禁用 Defender（`sc/net/taskkill/powershell Set-MpPreference`）、受保护进程派生异常子进程（`winlogon/spoolsv -> cmd/powershell/wscript`、`wscript/cscript/mshta -> powershell -enc`、`mshta -> cmd http/wscript`）；monitor：PowerShell/pwsh 编码/隐藏/下载/排除项/关闭防火墙、WMI `process call create`/命令行查询、`mshta/regsvr32/rundll32/msiexec/certutil/bitsadmin/curl/wget/netsh/wevtutil/sc/taskkill/reg` 等高信号行为、`vssadmin/wbadmin/diskshadow/diskpart` 破坏命令、公共/临时目录启动脚本宿主、`w3wp -> cmd/powershell` 等 |
+| `process_access` | 55 | 1 | block：核心安全/系统进程句柄保护，含 `lsass/lsaiso/winlogon/services/wininit/csrss/smss/spoolsv/explorer/dwm/svchost/MsMpEng/MpDefenderCoreService/SecurityHealthService/SenseIR/SenseCncProxy/SgrmBroker/sppsvc/taskhostw/runtimebroker/sihost/SearchIndexer/SearchProtocolHost/audiodg/fontdrvhost/MsSense` 等；monitor：`explorer.exe`（详见 `apiguard_rulepack.py`） |
+| `registry` | 26 | 27 | block：IFEO `Debugger`/`SilentProcessExit`、UAC/协议处理器劫持（`ms-settings/mscfile/ms-msdt/search-ms/Folder/exefile` 等）、安全基线 `EnableLUA`/`RunAsPPL*`、Hive 保存/替换等；monitor：Run/RunOnce/RunServices、Winlogon、LSA/SecurityProviders、Services、Defender/防火墙、IFEO、AppInit/AppCertDlls、Active Setup、Policies、WMI、COM、浏览器扩展、Office 安全等持久化/劫持面 |
+| `process_create` | 116 | 24 | block：卷影/备份/恢复破坏、LOLBin/脚本宿主远程执行、停删/禁用 Defender/防火墙/安全中心/`Sense` 服务、终止安全进程、受保护进程派生异常子进程、编码/隐藏 PowerShell 等；monitor：高信号 PowerShell/WMI/计划任务/证书工具/BITS 下载与公共/临时目录脚本宿主行为等 |
+| `kernel_image` | 0 | 6 | monitor：公共/临时/下载/ProgramData 等高关注目录的内核镜像加载，以及可疑镜像名 |
+| `thread_create` | 0 | 16 | monitor：跨进程线程创建观测（安全/系统/登录界面/Defender/`Sense` 等高价值目标） |
+| **合计** | **197** | **74** | **271 条**（规范化签名唯一，block 全部位于同类型 monitor 之前） |
 
-> 规则总量上限 256：主程序 224 条系统规则占 owner 0，合作租户 owner 1 可用剩余 32 槽；池满返回 `ERR_CONFLICT(rule_capacity_exhausted)`，任何一方都不会驱逐另一方规则。
+> 1.8.0 规则池上限 **512**：单租户上限 **480**、至少为另一租户保留 **32** 槽；主程序 271 条系统规则占 owner 0，系统常驻时合作租户 owner 1 最多可用 **241** 槽；池满返回 `ERR_CONFLICT(rule_capacity_exhausted)`，任何一方都不会驱逐另一方规则。`SET_RULES`/`GET_RULES` wire 尺寸 675848 字节（8+512×1320），客户端 `set_rules` 只发送实际前缀 `8+N×1320`。详细规则变更见 `docs/KERNEL_RULES_APIGUARD_224.md` 第 21 节。
 
-内置规则在 `monitor` 模式只产生 `would_block`/观测事件；主程序行为链切到 `protect` 且 `kernel_guard_mode=auto`（或显式 `block`）时，驱动规则级 `block` 才在 API 生效前真正拒绝。主程序调用 `refresh_kernel_rules(custom)` 时只替换 owner 0 规则并自动关闭 `builtin_rules` 标记；之后仅改变模式不会把自定义规则重置回内置规则，显式 `configure({"kernel_guard_builtin_rules": true})` 或 `refresh_kernel_rules(use_builtin=True)` 才会恢复 224 条内置规则。内核事件除写 `kernel_api_guard_event` 审计外，还会进入 API 行为链；内核注册表事件不携带 `value_data` 时，`uac_bypass`/`persistence_abuse`/`com_hijack` 均识别 `source="dreamav-api-guard-kernel"` 并给出高置信告警（Rust 与 Python 后端一致）。
+内置规则在 `monitor` 模式只产生 `would_block`/观测事件；主程序行为链切到 `protect` 且 `kernel_guard_mode=auto`（或显式 `block`）时，驱动规则级 `block` 才在 API 生效前真正拒绝。主程序调用 `refresh_kernel_rules(custom)` 时只替换 owner 0 规则并自动关闭 `builtin_rules` 标记；之后仅改变模式不会把自定义规则重置回内置规则，显式 `configure({"kernel_guard_builtin_rules": true})` 或 `refresh_kernel_rules(use_builtin=True)` 才会恢复 271 条内置规则。内核事件除写 `kernel_api_guard_event` 审计外，还会进入 API 行为链；内核注册表事件不携带 `value_data` 时，`uac_bypass`/`persistence_abuse`/`com_hijack` 均识别 `source="dreamav-api-guard-kernel"` 并给出高置信告警（Rust 与 Python 后端一致）。
 
 ### 3.3 启动、冲突检测与退出顺序
 
 1. 启动前 `stop()` 清理上一次本进程残留的 owner 0 会话。
 2. `client.open(fallback_read_only=False)` 以读写方式打开设备；非管理员或驱动未加载时记录 `conflict="driver_not_available_or_not_admin"`，不影响 Guard 其他防护。
-3. `version()` 检查 `max_owners>=2` 且 `events_per_owner>=64`；旧单租户驱动直接拒绝并标记 `conflict="driver_version_not_multi_tenant"`，不写任何规则/模式，避免污染全局单租户状态。
+3. `version()` 检查 `max_owners>=2`、`events_per_owner>=64` 且 **`max_rules>=512`**；旧单租户驱动标记 `conflict="driver_version_not_multi_tenant"`，旧 256 槽驱动标记 `conflict="driver_version_rule_capacity_too_small"`，均不写任何规则/模式，避免污染全局状态。
 4. `status()` 检查系统租户锚点：非 0 且不是当前 PID 时标记 `conflict="system_tenant_anchored_by_other_pid:<pid>"` 并关闭句柄，**不修改、不清空**其他进程的系统租户状态。
 5. 依次执行 `set_anchor(self_pid)`（可选）→ `set_rules(builtin or custom)` → `set_mode(effective_mode)` → `clear_events()`（只清自己租户陈旧事件）→ 启动后台轮询线程。
-6. 任何一步失败：best-effort 回滚**仅 owner 0**（`set_mode monitor`、`clear_rules`、`clear_events`、`set_anchor 0`）并关闭句柄。共享 256 规则池满（WinError 1450/8/14）标记 `conflict="shared_rule_capacity_exhausted"`，不驱逐合作租户规则。
+6. 任何一步失败：best-effort 回滚**仅 owner 0**（`set_mode monitor`、`clear_rules`、`clear_events`、`set_anchor 0`）并关闭句柄。共享 512 规则池满或单租户超过 480（WinError 1450/8/14）标记 `conflict="shared_rule_capacity_exhausted"`，不驱逐合作租户规则。
 7. 退出一律 `stop()`：停止轮询线程并等待结束 → `set_mode monitor` → `clear_rules` → `clear_events` → `set_anchor 0` → `close()`；只释放 owner 0，不触碰合作租户 owner 1 的规则/模式/锚点/事件。
 
 ### 3.4 内核事件进入行为链与审计日志
@@ -101,9 +104,9 @@ Guard 的 `_on_api_defense_event` 再把 `API_CALL_EVENT` 与内核审计事件�
 ## 4. 合作加载器（仅 owner 1）
 
 - `dreamav/partner/drivers.py` 中 `RealDriverGateway` 的所有 `api_guard` 动作固定使用 `ApiGuardClient(owner_id=OWNER_PARTNER=1)`；Mock 网关状态/规则/事件同样标记 `owner_id=1, owner="partner"`，用于离线测试隔离语义。
-- `api_guard.status` 先调用 `ag.probe(owner_id=1)`，若 `version.max_owners<2` 返回 `ERR_CONFLICT`（`details.reason="driver_version_conflict"`、`required_version="1.3.0"`）；`version` 返回 `tenant_ready` 字段。
+- `api_guard.status` 先调用 `ag.probe(owner_id=1)`，若 `version.max_owners<2` 或 `version.max_rules<512` 返回 `ERR_CONFLICT`（`details.reason="driver_version_conflict"`、`required_version="1.8.0"`）；`version` 返回 `tenant_ready` 字段（要求 `max_owners>=2` 且 `max_rules>=512`）。
 - 除 `version` 外所有动作先执行 `_require_api_guard_tenant` 校验多租户版本，避免旧全局驱动与主程序争抢状态。
-- `set_rules` 仅替换 owner 1 子集并保留 owner 0 规则；总池 256 条不足时驱动返回 `STATUS_INSUFFICIENT_RESOURCES`，网关映射为 `ERR_CONFLICT`（`details.reason="rule_capacity_exhausted"`、`winerror=1450`），不驱逐系统租户或已有规则。
+- `set_rules` 仅替换 owner 1 子集并保留 owner 0 规则；单租户上限 480 且总池 512 条不足时驱动返回 `STATUS_INSUFFICIENT_RESOURCES`，网关映射为 `ERR_CONFLICT`（`details.reason="rule_capacity_exhausted"`、`winerror=1450`），不驱逐系统租户或已有规则。
 - `events` 的 `limit` 上限为 `EVENTS_PER_OWNER=64`（每批 ≤16 自动循环），返回 `owner_id=1, owner="partner"`；`events.poll` 的加载器后台轮询同样把 `api_guard` 请求夹到 64，避免 1.2.0 驱动按 128 环参数返回 `INVALID_PARAMS` 导致 `guard_poll.api_guard.ok=false`；`clear_rules/clear_events` 仍需 `confirm=true`，且只清 owner 1。
 - 锚点语义保持：建议 `set_anchor(process_id="loader")` 把 owner 1 锚定到加载器 PID；退出前 `set_mode("monitor")` → `clear_rules(confirm=true)` → `clear_events(confirm=true)`（只影响合作租户），再关闭加载器。
 - 事件经 `normalize_api_guard_event` 归一化后进入合作方规则引擎（`event="api_guard_event"`、`source="dreamav-api-guard-kernel"`），并新增 `owner_id/owner` 上下文；合作方可用 `kernel_api_guard` 模板编写自己的规则。
@@ -117,9 +120,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\driver\build-api-guard.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\driver\install-api-guard.ps1 -Configuration Release -TrustTestCertificate -Start
 ```
 
-`install-api-guard.ps1` 的期望包标记为 `DreamAVApiGuard-1.3.0`，支持 DreamAV 管理的旧版 `DreamAVApiGuard-x.y.z` 服务原地升级（必须显式 `-Start`：停服 → 替换镜像 → 更新 `DreamAVPackageId` → 启动）；非 DreamAV 管理的同名服务拒绝覆盖。
+`install-api-guard.ps1` 的期望包标记为 `DreamAVApiGuard-1.8.0`，支持 DreamAV 管理的旧版 `DreamAVApiGuard-x.y.z` 服务原地升级（必须显式 `-Start`：停服 → 替换镜像 → 更新 `DreamAVPackageId` → 启动）；非 DreamAV 管理的同名服务拒绝覆盖。
 
-本轮（1.3.0）验证结果：
+当前（1.8.0）验证结果：
+
+- 驱动 Release 签名构建成功：包目录 `bin/x64/Release/DreamAVApiGuardPackage/`，`.sys` 与 `.cat` 签名 `Valid`，`.sys` 41,416 字节、SHA-256 `576D3AFCF7AF709821AB7DD071A83445F6E3406E63E7BDEE8ED4FA5629F4B1E2`，`.cat` 2,946 字节；`InfVerif`/`Inf2Cat` 无错误。
+- Python 端 `ag.normalize_rules(builtin_system_rules())` 271 条（197 block / 74 monitor）全部通过 480 单租户上限与 512 规则池客户端校验，规则签名唯一；8 文件回归 **150 passed**（`tests/test_guard_kernel_api.py tests/test_kernel_api_guard.py tests/test_partner_api_guard_150.py tests/test_partner_api_guard_160.py tests/test_partner_api_guard_170.py tests/test_api_guard.py tests/test_partner_drivers.py tests/test_partner_active_defense.py`）。
+- 本轮未以管理员权限在本机加载 1.8.0 驱动做实机 IOCTL 验证，`tests/test_kernel_api_guard_live.py` 容量场景已同步为 512/480/32 但未执行；实机加载需管理员 + testsigning 环境。
+
+1.3.0 历史验证结果（保留作参考）：
 
 - 驱动 Release 签名构建成功：包目录 `bin/x64/Release/DreamAVApiGuardPackage/`，`.sys` 与 `.cat` 签名 `Valid`，`.sys` SHA256 `3731586E11D7551EE0433365DAB18F18647A09A4558942DC42FBC20B57D5007D`；`InfVerif`/`Inf2Cat` 无错误无警告。
 - Python 端 `ag.normalize_rules(builtin_system_rules())` 224 条全部通过 256 槽客户端校验，规则签名唯一；`tests/test_api_guard.py tests/test_guard_kernel_api.py tests/test_kernel_api_guard.py tests/test_partner_active_defense.py tests/test_partner_drivers.py tests/test_partner_features.py tests/test_native_api_hook.py` 回归 **116 passed**。

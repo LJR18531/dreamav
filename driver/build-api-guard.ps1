@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   Build DreamAVApiGuard.sys (WDK 10.0.26100.0, x64 Native driver).
@@ -114,7 +114,7 @@ Write-Host '[5/5] 生成 build-info.json' -ForegroundColor Cyan
 $hash = (Get-FileHash -LiteralPath $sys -Algorithm SHA256).Hash
 $info = [ordered]@{
     driver = 'DreamAVApiGuard'
-    driver_version = '1.7.3'
+    driver_version = '1.8.0'
     abi = 1
     built_at = (Get-Date).ToString('o')
     configuration = $Configuration

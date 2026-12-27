@@ -27,11 +27,36 @@ KERNEL_GUARD_OWNER_ID = ag.OWNER_SYSTEM
 POLL_BATCH_ROUNDS = 4
 
 # DreamAV 主程序内置的内核 API 拦截规则（仅上传到系统租户 owner 0）。
-# 规则包位于 apiguard_rulepack.py：224 条原创规则（45 条高置信 block + 179 条
-# monitor），系统租户占用共享 256 规则池中的 224 槽，合作租户保留 32 槽。
+# 规则包位于 apiguard_rulepack.py：271 条原创规则（197 条高置信 block + 74 条
+# monitor），系统租户占用共享 512 规则池中的 271 槽；单租户上限 480 条并至少为
+# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 241 个槽位。
 # 驱动本身不内置任何规则，由主程序启动时上传到 owner 0；set_rules 池满时
 # 驱动返回资源不足且不会驱逐对方规则。
 _BUILTIN_SYSTEM_RULES = _BUILTIN_SYSTEM_RULES_SOURCE
+
+# 1.5.0–1.7.0 registry hook operations -> generic API guard API names.
+_REGISTRY_OP_API = {
+    "set_value": "NtSetValueKey",
+    "delete_value": "NtDeleteValueKey",
+    "create_key": "NtCreateKey",
+    "delete_key": "NtDeleteKey",
+    "rename_key": "NtRenameKey",
+    "set_security": "NtSetKeySecurity",
+    "restore": "NtRestoreKey",
+    "load_key": "NtLoadKey",
+    "unload_key": "NtUnloadKey",
+    "replace_key": "NtReplaceKey",
+    "save_key": "NtSaveKey",
+    "query_key": "NtQueryKey",
+    "query_value": "NtQueryValueKey",
+    "enumerate_key": "NtEnumerateKey",
+    "enumerate_value": "NtEnumerateValueKey",
+    "open_key": "NtOpenKey",
+    "set_information_key": "NtSetInformationKey",
+    "query_security": "NtQuerySecurityObject",
+}
+_REGISTRY_VALUE_OPS = frozenset({"set_value", "delete_value", "query_value"})
+_REGISTRY_HIVE_OPS = frozenset({"load_key", "replace_key", "save_key", "restore"})
 
 
 def builtin_system_rules() -> list[dict[str, Any]]:
@@ -103,21 +128,36 @@ def kernel_event_to_api_call(event: dict[str, Any]) -> dict[str, Any] | None:
             },
         }
     if etype == "registry":
+        op_names = list(event.get("operation_names") or [])
+        raw_op_name = op_names[0] if op_names else ""
+        op_name = raw_op_name if raw_op_name in _REGISTRY_OP_API else "set_value"
+        registry_target = str(event.get("target") or "")
+        value_name = extra if op_name in _REGISTRY_VALUE_OPS else ""
+        hive_file = extra if op_name in _REGISTRY_HIVE_OPS else ""
+        new_name = extra if op_name == "rename_key" else ""
+        object_info: dict[str, Any] = {
+            **common_object,
+            "registry_path": registry_target,
+            "value_name": value_name,
+            "operation_names": op_names,
+        }
+        if op_name == "open_key":
+            object_info["desired_access"] = int(event.get("original_access") or 0)
+            object_info["applied_access"] = int(event.get("applied_access") or 0)
+        if hive_file:
+            object_info["hive_file"] = hive_file
+        if new_name:
+            object_info["new_name"] = new_name
         return {
             "source": "dreamav-api-guard-kernel",
-            "api": "NtSetValueKey",
+            "api": _REGISTRY_OP_API.get(op_name, "NtSetValueKey"),
             "pid": caller_pid,
             "image": caller,
-            "registry_path": str(event.get("target") or ""),
-            "value_name": extra,
+            "registry_path": registry_target,
+            "value_name": value_name,
             "synchronous": False,
             "blocked": bool(event.get("blocked")),
-            "object": {
-                **common_object,
-                "registry_path": str(event.get("target") or ""),
-                "value_name": extra,
-                "operation_names": list(event.get("operation_names") or []),
-            },
+            "object": object_info,
         }
     if etype == "process_create":
         return {
@@ -133,6 +173,48 @@ def kernel_event_to_api_call(event: dict[str, Any]) -> dict[str, Any] | None:
             "synchronous": False,
             "blocked": bool(event.get("blocked")),
             "object": {**common_object, "command_line": extra},
+        }
+    if etype == "kernel_image":
+        target = str(event.get("target") or "")
+        return {
+            "source": "dreamav-api-guard-kernel",
+            "api": "NtLoadDriver" if extra == "kernel" else "LdrLoadDll",
+            "pid": caller_pid,
+            "image": caller,
+            "target_pid": target_pid,
+            "target_image": target,
+            "driver_path": target,
+            "driver_service": "",
+            "module": target,
+            "remote": False,
+            "synchronous": False,
+            "blocked": False,
+            "object": {
+                **common_object,
+                "driver_path": target,
+                "driver_service": "",
+                "module": target,
+                "image_kind": extra,
+            },
+        }
+    if etype == "thread_create":
+        try:
+            thread_id = int(extra) if extra.isdigit() else 0
+        except ValueError:
+            thread_id = 0
+        target = str(event.get("target") or "")
+        return {
+            "source": "dreamav-api-guard-kernel",
+            "api": "NtCreateThreadEx",
+            "pid": caller_pid,
+            "image": caller,
+            "target_pid": target_pid,
+            "target_image": target,
+            "thread_id": thread_id,
+            "remote": bool(caller_pid and target_pid and caller_pid != target_pid),
+            "synchronous": False,
+            "blocked": False,
+            "object": {**common_object, "thread_id": thread_id},
         }
     return None
 
@@ -153,7 +235,7 @@ def kernel_event_audit(event: dict[str, Any]) -> dict[str, Any]:
     else:
         action = "kernel_api_guard_observed"
         severity = "info"
-        verdict = "observed"
+        verdict = "info"
     ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     owner = str(event.get("owner") or "system")
     owner_id = int(event.get("owner_id") or 0)
@@ -164,8 +246,17 @@ def kernel_event_audit(event: dict[str, Any]) -> dict[str, Any]:
     target_pid = int(event.get("target_pid") or 0)
     caller_pid = int(event.get("caller_pid") or 0)
     target_text = target
+    op_names_for_text = list(event.get("operation_names") or [])
+    op_name_for_text = op_names_for_text[0] if op_names_for_text else ""
     if etype == "registry" and extra:
-        target_text = f"{target}\\{extra}"
+        if op_name_for_text in _REGISTRY_VALUE_OPS or not op_name_for_text:
+            target_text = f"{target}\\{extra}"
+        elif op_name_for_text in _REGISTRY_HIVE_OPS:
+            target_text = f"{target} ({extra})"
+        elif op_name_for_text == "rename_key":
+            target_text = f"{target} -> {extra}"
+        else:
+            target_text = f"{target}\\{extra}"
     labels = [
         "source:dreamav-api-guard-kernel",
         f"guard:kernel_api_guard:{owner}",
@@ -185,7 +276,10 @@ def kernel_event_audit(event: dict[str, Any]) -> dict[str, Any]:
         "unix_ms": int(event.get("unix_ms") or 0),
         "source": "dreamav-api-guard-kernel",
         "event": "kernel_api_guard_event",
-        "category": "process" if etype in ("process_access", "process_create") else "registry",
+        "category": (
+            "process" if etype in ("process_access", "process_create", "thread_create")
+            else "driver" if etype == "kernel_image" else "registry"
+        ),
         "action": action,
         "severity": severity,
         "verdict": verdict,
@@ -202,6 +296,10 @@ def kernel_event_audit(event: dict[str, Any]) -> dict[str, Any]:
             "target_display": target_text,
             "target_pid": target_pid,
             "extra": extra,
+            "hive_file": (extra if etype == "registry" and
+                          op_name_for_text in _REGISTRY_HIVE_OPS else ""),
+            "new_name": (extra if etype == "registry" and
+                         op_name_for_text == "rename_key" else ""),
             "original_access": int(event.get("original_access") or 0),
             "applied_access": int(event.get("applied_access") or 0),
             "result_status": int(event.get("result_status") or 0),
@@ -240,6 +338,7 @@ class KernelApiGuardService:
         self._conflict = ""
         self._last_error = ""
         self._driver_version = ""
+        self._max_rules = 0
         self._max_owners = 0
         self._events_per_owner = 0
         self._driver_status: dict[str, Any] = {}
@@ -356,6 +455,7 @@ class KernelApiGuardService:
             try:
                 version = client.version()
                 self._driver_version = str(version.get("driver_version") or "")
+                self._max_rules = int(version.get("max_rules") or 0)
                 self._max_owners = int(version.get("max_owners") or 0)
                 self._events_per_owner = int(version.get("events_per_owner") or 0)
                 if self._max_owners < ag.MAX_OWNERS or \
@@ -366,6 +466,16 @@ class KernelApiGuardService:
                     self._last_error = (
                         f"DreamAVApiGuard {self._driver_version or '?'} lacks multi-tenant "
                         f"isolation; {ag.DRIVER_VERSION_TEXT}+ required")
+                    client.close()
+                    return self.status()
+                if self._max_rules < ag.MAX_RULES:
+                    self._available = True
+                    self._compatible = False
+                    self._conflict = "driver_version_rule_capacity_too_small"
+                    self._last_error = (
+                        f"DreamAVApiGuard {self._driver_version or '?'} exposes only "
+                        f"{self._max_rules} rule slots; {ag.MAX_RULES}-slot driver "
+                        f"{ag.DRIVER_VERSION_TEXT}+ required")
                     client.close()
                     return self.status()
                 self._compatible = True
@@ -409,7 +519,7 @@ class KernelApiGuardService:
                     self._conflict = "shared_rule_capacity_exhausted"
                     self._available = True
                     self._record_error_locked(
-                        "DreamAVApiGuard shared 256-rule pool is full; system tenant rules "
+                        f"DreamAVApiGuard shared {ag.MAX_RULES}-rule pool is full; system tenant rules "
                         "were not installed (other tenant rules left untouched)", conflict="")
                 elif winerror == ag.ERROR_ACCESS_DENIED:
                     self._conflict = "anchor_or_access_denied"
@@ -589,6 +699,9 @@ class KernelApiGuardService:
                 "owned": bool(self._owned),
                 "running": running,
                 "driver_version": self._driver_version,
+                "max_rules": self._max_rules,
+                "max_owner_rules": ag.MAX_OWNER_RULES,
+                "reserved_rules": ag.RESERVED_RULES,
                 "max_owners": self._max_owners,
                 "events_per_owner": self._events_per_owner,
                 "conflict": self._conflict,

@@ -2,7 +2,8 @@
  * DreamAVApiGuard: kernel-mode API interception driver control plane.
  *
  * The driver exposes a small control device for the partner loader:
- *   - rule snapshot upload (max 256 rules in the shared pool, no built-ins);
+ *   - rule snapshot upload (max 512 rules in the shared pool, max 480 per
+ *     tenant with 32 slots reserved for the other owner, no built-ins);
  *   - monitor/block mode and anchor PID self-protection;
  *   - bounded event ring for matched API primitive interceptions.
  *
@@ -24,8 +25,8 @@ DECLARE_CONST_UNICODE_STRING(ApigDeviceSddl,
 C_ASSERT(sizeof(DREAMAV_APIG_VERSION) == 32);
 C_ASSERT(sizeof(DREAMAV_APIG_STATUS) == 88);
 C_ASSERT(sizeof(DREAMAV_APIG_RULE) == 1320);
-C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 337928);
-C_ASSERT(sizeof(DREAMAV_APIG_GET_RULES_OUTPUT) == 337928);
+C_ASSERT(sizeof(DREAMAV_APIG_SET_RULES_INPUT) == 675848);
+C_ASSERT(sizeof(DREAMAV_APIG_GET_RULES_OUTPUT) == 675848);
 C_ASSERT(sizeof(DREAMAV_APIG_MODE_INPUT) == 8);
 C_ASSERT(sizeof(DREAMAV_APIG_ANCHOR_INPUT) == 8);
 C_ASSERT(sizeof(DREAMAV_APIG_OWNER_INPUT) == 8);
@@ -1063,7 +1064,11 @@ static NTSTATUS ApigSetRules(_In_ const DREAMAV_APIG_SET_RULES_INPUT *Input,
             otherCount++;
         }
     }
-    if (otherCount + Input->Count > DREAMAV_APIG_MAX_RULES) {
+    /* 1.8.0: each tenant is capped at MAX_OWNER_RULES (480) so the other tenant
+     * always keeps at least 32 slots (512 - 480), while both still share the
+     * 512-entry total pool. */
+    if (Input->Count > DREAMAV_APIG_MAX_OWNER_RULES ||
+        otherCount + Input->Count > DREAMAV_APIG_MAX_RULES) {
         ExReleasePushLockExclusive(&g_ApigRuleLock);
         KeLeaveCriticalRegion();
         return STATUS_INSUFFICIENT_RESOURCES;

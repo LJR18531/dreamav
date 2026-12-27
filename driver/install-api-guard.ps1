@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   Install/load the DreamAVApiGuard kernel API interception driver (test-signed package).
@@ -43,7 +43,7 @@ foreach ($file in @($sys, $inf, $cat)) {
 }
 
 $service = 'DreamAVApiGuard'
-$expectedPackageId = 'DreamAVApiGuard-1.7.3'
+$expectedPackageId = 'DreamAVApiGuard-1.8.0'
 $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
 $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
 $targetSys = Join-Path $env:SystemRoot 'System32\drivers\DreamAVApiGuard.sys'
