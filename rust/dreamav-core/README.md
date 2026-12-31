@@ -36,12 +36,14 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   通过 `script.scan`（JSON 入参 `text`、`kind`，文本上限 8 MiB）或直通 C ABI
   `dreamav_script_scan(text_ptr, text_len, kind_ptr, kind_len)` 返回
   `{"signals":[{"id","detail?","decoded?"}]}`；权重、评分、理由元数据仍由 Python
-  `dreamav/scan/scripts.py` 的 `_SIGNALS` 统一维护，Rust 只产出已登记的信号 ID。
+  `dreamav/scan/scripts_signals.py` 的 `_SIGNALS` 统一维护（`scripts.py` 按需加载），Rust 只产出已登记的信号 ID。
   Python 侧优先调用直通 ABI（直接传 UTF-8 缓冲），省去多 MB 脚本的 JSON 编解码
   峰值内存与耗时；旧版共享库缺少该符号时退回通用 JSON 调用。
 - 低占用实现：根脚本文本以 `Cow::Borrowed` 零拷贝借用，无需 Base64 遮蔽时
   `low` 与 `rule` 共享同一份 `Arc<str>`，解码载荷直接 `drain` 取走不再 clone，
-  单次 4 MiB 脚本少分配约两份整段副本。
+  单次 4 MiB 脚本少分配约两份整段副本；`Ctx.kind` 借用 `&'a str` 而非持有
+  `String`，根脚本与解码载荷扫描都不再为类型标签分配堆内存。Python 侧信号目录
+  拆至按需加载的 `scripts_signals.py`，零命中 Rust 快路径不导入该元数据模块。
 - 字节级直通入口 `dreamav_script_analyze(data, len, suffix, suffix_len)`：二进制
   魔数识别、UTF-8/UTF-16（含 BOM 与无 BOM 探测）、4M 字符截断、无扩展名内容闸门、
   `.js` 标记拒识、类型推断与规则扫描全部在 Rust 内完成；普通 UTF-8/ASCII 直接
@@ -83,6 +85,10 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   `RunHTMLApplication`/`ShellExec_RunDLL` 等）；`persist_startup_copy` 补充
   `Set-Content`/`Out-File`/`Add-Content` 写入启动目录；动态执行识别
   `[ScriptBlock]::Create(`，`obf_eval_decode` 补充无 `new` 的 `Function(atob(...))`。
+  第十一轮新增 `ps_process_injection`（3 个及以上进程注入原语组合）、
+  `defense_lsa_ppl_disable`（写 `Control\Lsa` 将 RunAsPPL/RunAsPPLBoot 置 0）、
+  `defense_powershell_logging_disable`（关闭 PowerShell 日志策略并置 0），
+  均与 Python 回退实现同语义并覆盖阳性/阴性用例。
 - 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
   无正则回溯风险，所有模式在模块加载时编译。
 - Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，
@@ -112,7 +118,7 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 为 2,454,016 字节（较 `opt-level="s"` 的 2,702,336 字节减少 248,320 字节，约 9.2%）。
+当前 `dreamav_core.dll` 为 2,458,624 字节（较 `opt-level="s"` 的 2,702,336 字节减少 243,712 字节，约 9.0%）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI

@@ -1276,3 +1276,86 @@ def test_screensaver_rdp_and_wifi_rules_with_low_fp() -> None:
             rust_result = scripts.analyze(text.encode("utf-8"), name)
             assert signal not in rust_result.signals, (name, rust_result.signals)
             assert rust_result.signals == py_result.signals, name
+
+
+def test_injection_lsa_ppl_and_powershell_logging_rules_with_low_fp() -> None:
+    inject = (
+        'Add-Type @"\n'
+        '[DllImport("kernel32")] static extern IntPtr OpenProcess(int a, bool b, int c);\n'
+        '[DllImport("kernel32")] static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr p, uint s, uint t, uint pr);\n'
+        '[DllImport("kernel32")] static extern bool WriteProcessMemory(IntPtr h, IntPtr p, byte[] b, uint s, out IntPtr w);\n'
+        '"@\n'
+    )
+    two_primitives = (
+        'Add-Type @"\n'
+        '[DllImport("kernel32")] static extern IntPtr OpenProcess(int a, bool b, int c);\n'
+        '[DllImport("kernel32")] static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr p, uint s, uint t, uint pr);\n'
+        '"@\n'
+    )
+    positives = (
+        (inject, "inject.ps1", "ps_process_injection"),
+        (
+            'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa" '
+            "/v RunAsPPL /t REG_DWORD /d 0 /f\r\n",
+            "lsa.bat",
+            "defense_lsa_ppl_disable",
+        ),
+        (
+            "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' "
+            "-Name RunAsPPLBoot -Value 0\n",
+            "lsa.ps1",
+            "defense_lsa_ppl_disable",
+        ),
+        (
+            'reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging" '
+            "/v EnableScriptBlockLogging /t REG_DWORD /d 0 /f\r\n",
+            "pslog.bat",
+            "defense_powershell_logging_disable",
+        ),
+        (
+            "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ModuleLogging' "
+            "-Name EnableModuleLogging -Value 0\n",
+            "pslog.ps1",
+            "defense_powershell_logging_disable",
+        ),
+    )
+    negatives = (
+        (two_primitives, "two.ps1", "ps_process_injection"),
+        (
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa" /v RunAsPPL\r\n',
+            "lsa-query.bat",
+            "defense_lsa_ppl_disable",
+        ),
+        (
+            'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa" '
+            "/v RunAsPPL /t REG_DWORD /d 1 /f\r\n",
+            "lsa-on.bat",
+            "defense_lsa_ppl_disable",
+        ),
+        (
+            'reg query "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging" '
+            "/v EnableScriptBlockLogging\r\n",
+            "pslog-query.bat",
+            "defense_powershell_logging_disable",
+        ),
+        (
+            'reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging" '
+            "/v EnableScriptBlockLogging /t REG_DWORD /d 1 /f\r\n",
+            "pslog-on.bat",
+            "defense_powershell_logging_disable",
+        ),
+    )
+    for text, name, signal in positives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name
+    for text, name, signal in negatives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal not in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal not in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name

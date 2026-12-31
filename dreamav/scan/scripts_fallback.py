@@ -746,6 +746,8 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
         # 必须存在线程/委托等执行原语，单纯的 Marshal 内存互操作与 SecureString 转换不判。
         if has_exec and (has_memory or has_copy or has_pointer):
             hits.append(_signal("ps_marshal_shellcode"))
+    if _process_injection_code(low):
+        hits.append(_signal("ps_process_injection"))
     # -EncodedCommand：接受 PowerShell 实际支持的全部前缀简写（-e/-en/-ec/-enc/
     # -encoded...）；合并拼接片段后逐条解码（最多 4 条、排队 2 段），避免第一条
     # 是良性编码命令时漏掉后面的恶意命令。Base64 大小写敏感，必须在保留大小写
@@ -970,6 +972,30 @@ _UAC_VALUE_RE = re.compile(
     r"\b(?:enablelua|consentpromptbehavioradmin|promptonsecuredesktop)\b"
 )
 _UAC_PATH_RE = re.compile(r"policies[\\/]+system\b")
+_LSA_PPL_RE = re.compile(r"\brunasppl(?:boot)?\b")
+_LSA_PATH_RE = re.compile(r"control[\\/]+lsa\b")
+_PS_LOG_PATH_RE = re.compile(
+    r"powershell[\\/]+(?:scriptblocklogging|modulelogging|transcription)\b"
+)
+_PS_LOG_VALUE_RE = re.compile(
+    r"\benable(?:scriptblock(?:invocation)?logging|modulelogging|"
+    r"transcripting|transcription|logging)\b"
+)
+_INJECTION_PRIMITIVES = (
+    "openprocess",
+    "virtualallocex",
+    "writeprocessmemory",
+    "createremotethread",
+    "rtlcreateuserthread",
+    "ntcreatethread",
+    "queueuserapc",
+    "setthreadcontext",
+    "ntmapviewofsection",
+    "ntunmapviewofsection",
+    "ntallocatevirtualmemory",
+    "ntwritevirtualmemory",
+    "ntprotectvirtualmemory",
+)
 
 
 def _accessibility_backdoor(low: str) -> bool:
@@ -995,6 +1021,47 @@ def _uac_registry_disable(low: str) -> bool:
             and _VALUE_ZERO_RE.search(window)
         ):
             return True
+    return False
+
+
+def _lsa_ppl_disable(low: str) -> bool:
+    """写 LSA 注册表关闭 RunAsPPL/RunAsPPLBoot 保护。"""
+    if not _LSA_PPL_RE.search(low) or not _LSA_PATH_RE.search(low):
+        return False
+    for match in _LSA_PPL_RE.finditer(low):
+        window = low[max(0, match.start() - 240): match.end() + 240]
+        if (
+            _LSA_PATH_RE.search(window)
+            and (_POLICY_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window))
+            and _VALUE_ZERO_RE.search(window)
+        ):
+            return True
+    return False
+
+
+def _powershell_logging_disable(low: str) -> bool:
+    """写 PowerShell 日志策略注册表并把记录开关置零。"""
+    if not _PS_LOG_VALUE_RE.search(low) or not _PS_LOG_PATH_RE.search(low):
+        return False
+    for match in _PS_LOG_VALUE_RE.finditer(low):
+        window = low[max(0, match.start() - 220): match.end() + 220]
+        if (
+            _PS_LOG_PATH_RE.search(window)
+            and (_POLICY_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window))
+            and _VALUE_ZERO_RE.search(window)
+        ):
+            return True
+    return False
+
+
+def _process_injection_code(low: str) -> bool:
+    """脚本内联代码同时出现 3 个以上进程注入 Win32/NT 原语。"""
+    found = 0
+    for token in _INJECTION_PRIMITIVES:
+        if token in low:
+            found += 1
+            if found >= 3:
+                return True
     return False
 
 
@@ -1427,6 +1494,10 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("defense_defender_registry"))
     if _uac_registry_disable(low):
         hits.append(_signal("defense_uac_registry_disable"))
+    if _lsa_ppl_disable(low):
+        hits.append(_signal("defense_lsa_ppl_disable"))
+    if _powershell_logging_disable(low):
+        hits.append(_signal("defense_powershell_logging_disable"))
 
     if ("disabletaskmgr" in low or "disableregistrytools" in low or "disablecmd" in low
             or "nofolderoptions" in low or "hidefileext" in low or "norun" in low

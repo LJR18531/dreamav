@@ -82,8 +82,9 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     cp936/latin-1 等输入自动回退 Python 解码链，实测结果与原链路一致。
   - 单个规则组异常不再丢弃其他规则组的命中证据。
   - 第七轮 Python 侧减负：将 Python 规则实现、解码与 40+ 个正则拆到懒加载模块
-    `dreamav/scan/scripts_fallback.py`，`dreamav/scan/scripts.py` 默认只保留信号
-    元数据、评分与 Rust 直通封装；正常 Rust 路径不导入回退模块、不编译任何正则
+    `dreamav/scan/scripts_fallback.py`，`dreamav/scan/scripts.py` 默认只保留评分、
+    结果结构与 Rust 直通封装（第十一轮进一步将信号目录拆到按需加载的
+    `scripts_signals.py`）；正常 Rust 路径不导入回退模块、不编译任何正则
     （测试/工具访问 `_analyze_python_text`、`decode_script_bytes`、`guess_kind`
     等名字时通过模块 `__getattr__` 自动加载）。同时移除默认路径的 `dataclasses`
     与 `pathlib` 依赖（改用 `__slots__` 结果类和 `os.path`）。实测导入
@@ -129,6 +130,22 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     `netsh wlan show profile ... key=clear` 导出明文 Wi-Fi 密码，普通
     `netsh wlan show profile` 不误报）；Rust 与 Python 回退实现同步，定向
     测试 147 项通过。本轮 release DLL 2,454,016 字节。
+  - 第十一轮 Rust/Python 占用与规则优化：信号目录（`_SignalDef` 与全部
+    `_SIGNALS`）拆到按需加载的 `dreamav/scan/scripts_signals.py`，`scripts.py`
+    通过模块 `__getattr__` 保持兼容导入；干净脚本零命中的 Rust 快路径不再导入
+    `scripts_signals`（实测导入 `scripts` 后及干净扫描后 `scripts_signals` 与
+    `scripts_fallback` 均未加载，首次命中信号才按需加载），命中脚本与公开
+    `SIGNAL_WEIGHTS/FAMILIES/ROLES` 访问语义不变。Rust `Ctx.kind` 从 `String`
+    改为借用 `&'a str`，每次根脚本扫描与解码载荷扫描都省去一次类型标签堆分配。
+    新增三条规则：`ps_process_injection`（0.34，脚本内联代码同时出现 3 个及以上
+    进程注入原语：OpenProcess/VirtualAllocEx/WriteProcessMemory/CreateRemoteThread/
+    QueueUserAPC/SetThreadContext/Nt* 等，仅两个原语或普通 Add-Type 不命中）、
+    `defense_lsa_ppl_disable`（0.24，写 `Control\Lsa` 将 RunAsPPL/RunAsPPLBoot
+    置 0，要求路径+写入+零值近邻共存，查询或写回 1 不误报）、
+    `defense_powershell_logging_disable`（0.18，写 PowerShell
+    ScriptBlockLogging/ModuleLogging/Transcription 策略并将 Enable* 置 0，
+    查询或写回 1 不误报）；Rust 与 Python 回退实现同步，Rust 全量 66 项单测、
+    定向 pytest 148 项通过。本轮 release DLL 2,458,624 字节（较上轮 +4,608 字节）。
 
 ## 管道协议（v2，兼容 v1）
 

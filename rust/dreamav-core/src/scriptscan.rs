@@ -48,7 +48,8 @@ struct Ctx<'a> {
     /// 归一化文本无需改动时与 low/rule 共享同一份 Arc；仅发生 BAT/PowerShell 还原、
     /// 不可见字符清理或字符串拼接合并时才单独分配。
     compact: Arc<str>,
-    kind: String,
+    /// 借用调用方的脚本类型标签，避免每次扫描都为 kind 分配一个 String。
+    kind: &'a str,
     b64_blobs: Vec<String>,
     decoded_texts: Vec<String>,
 }
@@ -1088,6 +1089,16 @@ re_static!(
     r"\b(?:enablelua|consentpromptbehavioradmin|promptonsecuredesktop)\b"
 );
 re_static!(RE_UAC_PATH, r"policies[\\/]+system\b");
+re_static!(RE_LSA_PPL_VALUE, r"\brunasppl(?:boot)?\b");
+re_static!(RE_LSA_PATH, r"control[\\/]+lsa\b");
+re_static!(
+    RE_PS_LOG_PATH,
+    r"powershell[\\/]+(?:scriptblocklogging|modulelogging|transcription)\b"
+);
+re_static!(
+    RE_PS_LOG_VALUE,
+    r"\benable(?:scriptblock(?:invocation)?logging|modulelogging|transcripting|transcription|logging)\b"
+);
 
 const AV_SERVICES: &str = "windefend|windows defender|sense|securityhealthservice|wdnissvc|wuauserv|sharedaccess|mpssvc|mcafee|mcshield|avast|avastsvc|avgsvc|avp|kaspersky|ekrn|eset|nod32|symantec|ccsvchst|avguard|360rp|360sd|360safe|360tray|zhudongfangyu|qqpcmgr";
 const AV_PROCESSES: &str = "msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|qqpcmgr|zhudongfangyu|avastsvc|avgsvc|mcshield";
@@ -1401,6 +1412,9 @@ fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
             hits.push(hit("ps_marshal_shellcode"));
         }
     }
+    if process_injection_code(low) {
+        hits.push(hit("ps_process_injection"));
+    }
     // -EncodedCommand：接受 PowerShell 实际支持的全部前缀简写（-e/-en/-ec/-enc/
     // -encoded...）；合并拼接片段后逐条解码（最多 4 条、排队 2 段），避免第一条
     // 是良性编码命令时漏掉后面的恶意命令。
@@ -1626,6 +1640,67 @@ fn uac_registry_disable(low: &str) -> bool {
     false
 }
 
+fn lsa_ppl_disable(low: &str) -> bool {
+    if !RE_LSA_PPL_VALUE.is_match(low) || !RE_LSA_PATH.is_match(low) {
+        return false;
+    }
+    for m in RE_LSA_PPL_VALUE.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 240, 240);
+        if RE_LSA_PATH.is_match(window)
+            && (RE_POLICY_WRITE.is_match(window) || RE_REG_SETVALUE.is_match(window))
+            && RE_VALUE_ZERO.is_match(window)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn powershell_logging_disable(low: &str) -> bool {
+    if !RE_PS_LOG_VALUE.is_match(low) || !RE_PS_LOG_PATH.is_match(low) {
+        return false;
+    }
+    for m in RE_PS_LOG_VALUE.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 220, 220);
+        if RE_PS_LOG_PATH.is_match(window)
+            && (RE_POLICY_WRITE.is_match(window) || RE_REG_SETVALUE.is_match(window))
+            && RE_VALUE_ZERO.is_match(window)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+const INJECTION_PRIMITIVES: &[&str] = &[
+    "openprocess",
+    "virtualallocex",
+    "writeprocessmemory",
+    "createremotethread",
+    "rtlcreateuserthread",
+    "ntcreatethread",
+    "queueuserapc",
+    "setthreadcontext",
+    "ntmapviewofsection",
+    "ntunmapviewofsection",
+    "ntallocatevirtualmemory",
+    "ntwritevirtualmemory",
+    "ntprotectvirtualmemory",
+];
+
+fn process_injection_code(low: &str) -> bool {
+    let mut found = 0usize;
+    for token in INJECTION_PRIMITIVES {
+        if low.contains(token) {
+            found += 1;
+            if found >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn registry_hijack(low: &str) -> bool {
     if !RE_REG_WRITE.is_match(low) {
         return false;
@@ -1814,6 +1889,12 @@ fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
     }
     if uac_registry_disable(low) {
         hits.push(hit("defense_uac_registry_disable"));
+    }
+    if lsa_ppl_disable(low) {
+        hits.push(hit("defense_lsa_ppl_disable"));
+    }
+    if powershell_logging_disable(low) {
+        hits.push(hit("defense_powershell_logging_disable"));
     }
     if contains_any(
         low,
@@ -2293,7 +2374,7 @@ fn guess_kind_no_suffix(text: &str) -> &'static str {
 }
 
 /// 扫描已解码的脚本文本，返回 `signals: [{id, detail?, decoded?}]`。
-pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
+pub fn scan_text<'a>(text: &'a str, kind: &'a str) -> Result<Value, String> {
     if text.len() > 8 * 1024 * 1024 {
         return Err("脚本超过 8MB 文本上限".to_string());
     }
@@ -2316,7 +2397,7 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
         low,
         rule,
         compact,
-        kind: kind.to_string(),
+        kind,
         b64_blobs,
         decoded_texts: Vec::new(),
     };
@@ -2345,7 +2426,7 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
             low: sub_low,
             rule: sub_rule,
             compact: sub_compact,
-            kind: sub_kind.to_string(),
+            kind: sub_kind,
             b64_blobs: sub_blobs,
             decoded_texts: Vec::new(),
         };
@@ -2917,6 +2998,32 @@ mod tests {
         assert!(ids(wifi, "bat").contains(&"credential_wifi_dump".to_string()));
         let wifi_plain = "netsh wlan show profile name=Home\r\n";
         assert!(!ids(wifi_plain, "bat").contains(&"credential_wifi_dump".to_string()));
+    }
+
+    #[test]
+    fn injection_lsa_ppl_and_powershell_logging_rules_require_combined_evidence() {
+        let inject = "Add-Type @\"\n[DllImport(\"kernel32\")] static extern IntPtr OpenProcess(int a, bool b, int c);\n[DllImport(\"kernel32\")] static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr p, uint s, uint t, uint pr);\n[DllImport(\"kernel32\")] static extern bool WriteProcessMemory(IntPtr h, IntPtr p, byte[] b, uint s, out IntPtr w);\n\"@\n";
+        assert!(ids(inject, "ps1").contains(&"ps_process_injection".to_string()));
+        let two_primitives = "Add-Type @\"\n[DllImport(\"kernel32\")] static extern IntPtr OpenProcess(int a, bool b, int c);\n[DllImport(\"kernel32\")] static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr p, uint s, uint t, uint pr);\n\"@\n";
+        assert!(!ids(two_primitives, "ps1").contains(&"ps_process_injection".to_string()));
+
+        let lsa = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\" /v RunAsPPL /t REG_DWORD /d 0 /f\r\n";
+        assert!(ids(lsa, "bat").contains(&"defense_lsa_ppl_disable".to_string()));
+        let lsa_ps = "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' -Name RunAsPPLBoot -Value 0\n";
+        assert!(ids(lsa_ps, "ps1").contains(&"defense_lsa_ppl_disable".to_string()));
+        let lsa_query = "reg query \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\" /v RunAsPPL\r\n";
+        assert!(!ids(lsa_query, "bat").contains(&"defense_lsa_ppl_disable".to_string()));
+        let lsa_on = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\" /v RunAsPPL /t REG_DWORD /d 1 /f\r\n";
+        assert!(!ids(lsa_on, "bat").contains(&"defense_lsa_ppl_disable".to_string()));
+
+        let ps_log = "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging\" /v EnableScriptBlockLogging /t REG_DWORD /d 0 /f\r\n";
+        assert!(ids(ps_log, "bat").contains(&"defense_powershell_logging_disable".to_string()));
+        let ps_log_ps = "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ModuleLogging' -Name EnableModuleLogging -Value 0\n";
+        assert!(ids(ps_log_ps, "ps1").contains(&"defense_powershell_logging_disable".to_string()));
+        let ps_log_query = "reg query \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging\" /v EnableScriptBlockLogging\r\n";
+        assert!(!ids(ps_log_query, "bat").contains(&"defense_powershell_logging_disable".to_string()));
+        let ps_log_on = "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging\" /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f\r\n";
+        assert!(!ids(ps_log_on, "bat").contains(&"defense_powershell_logging_disable".to_string()));
     }
 
     #[test]
