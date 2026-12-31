@@ -100,6 +100,24 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     PromptOnSecureDesktop 置 0，要求写操作 + 路径 + 值名 + 零值近邻共存，
     查询和写回 1 不误报）；Rust 与 Python 回退实现同步并纳入一致性测试。
     本轮 release DLL 2,446,336 字节（较上轮 +2,560 字节）。
+  - 第九轮 Rust 内存/分配优化与规则补强：`normalize` 改为返回 `Cow`，仅在确有
+    不可见字符、BAT `^`、PowerShell 反引号或字符串拼接合并时才分配；
+    `Ctx.compact` 改为 `Arc<str>`，常规脚本与 `low`/`rule` 共享同一份文本，
+    不再额外复制整段（例如 4MB 脚本少一份约 4MB 的瞬时副本）；字符串拼接合并
+    改用 `Cow` 延迟分配；解码载荷无长 Base64 时复用 `low`；纯 ASCII 文本走
+    `to_ascii_lowercase` 快路径（非 ASCII 仍用 Unicode 小写，语义不变）。
+    Python 侧 `analyze` 仅在非脚本扩展名时导入 `formats`，正常脚本热路径不再
+    加载 `dreamav.scan.formats` 及其 zipfile/pathlib/dataclasses 依赖，并移除
+    `scripts.py` 对 `typing` 的顶层导入。
+  - 第九轮新增三条规则：`credential_browser_steal`（0.24，复制/压缩浏览器凭据
+    文件 `Login Data`/`Web Data`/`Cookies`/`logins.json`/`key4.db`，要求邻近
+    窗口同时出现复制/打包动作与临时目录/公共目录/压缩包/上传投递标记，普通
+    文档备份不误报）、`persist_explorer_run`（0.24，写
+    `Policies\Explorer\Run` / `Explorer\Run` 隐藏自启动项，要求路径 ±220 字符
+    内有注册表写入或 `.SetValue(`，只读查询不误报）、`defense_eventlog_disable`
+    （0.18，停止/禁用 `eventlog` 服务或 `wevtutil sl ... /e:false` 关闭事件
+    日志，`sc query` 与 `/e:true` 不误报）；Rust 与 Python 回退实现同步，
+    定向测试 146 项通过。本轮 release DLL 2,450,944 字节。
 
 ## 管道协议（v2，兼容 v1）
 

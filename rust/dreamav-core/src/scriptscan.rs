@@ -45,7 +45,9 @@ struct Ctx<'a> {
     /// 小写文本与被遮蔽后的规则文本在无需遮蔽时共享同一份 Arc，避免重复 4MB 副本。
     low: Arc<str>,
     rule: Arc<str>,
-    compact: String,
+    /// 归一化文本无需改动时与 low/rule 共享同一份 Arc；仅发生 BAT/PowerShell 还原、
+    /// 不可见字符清理或字符串拼接合并时才单独分配。
+    compact: Arc<str>,
     kind: String,
     b64_blobs: Vec<String>,
     decoded_texts: Vec<String>,
@@ -109,56 +111,79 @@ re_static!(RE_LONG_B64, r"[A-Za-z0-9+/]{400,}={0,2}");
 re_static!(RE_FIND_B64, r"[A-Za-z0-9+/]{160,}={0,2}");
 re_static!(RE_B64_ARG, r"[A-Za-z0-9+/]{40,}={0,2}");
 
-fn merge_concat_fragments(text: &str) -> String {
+fn merge_concat_fragments(text: &str) -> Option<String> {
     if text.len() < 8
         || (!text.contains('+') && !text.contains('&'))
         || (!text.contains('"') && !text.contains('\''))
     {
-        return text.to_string();
+        return None;
     }
-    let mut current = text.to_string();
+    let mut current: Cow<'_, str> = Cow::Borrowed(text);
+    let mut changed = false;
     for _ in 0..8 {
         let mut count = 0usize;
-        let merged = RE_CONCAT_FRAG
-            .replace_all(&current, |caps: &regex::Captures<'_>| {
-                count += 1;
-                let left = caps
-                    .get(1)
-                    .or_else(|| caps.get(2))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                let right = caps
-                    .get(3)
-                    .or_else(|| caps.get(4))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                format!("\"{left}{right}\"")
-            })
-            .into_owned();
+        let merged = RE_CONCAT_FRAG.replace_all(&current, |caps: &regex::Captures<'_>| {
+            count += 1;
+            let left = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            let right = caps
+                .get(3)
+                .or_else(|| caps.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            format!("\"{left}{right}\"")
+        });
         if count == 0 {
             break;
         }
-        current = merged;
+        current = Cow::Owned(merged.into_owned());
+        changed = true;
     }
-    current
+    if changed {
+        Some(current.into_owned())
+    } else {
+        None
+    }
 }
 
-fn normalize(low: &str, kind: &str, merge_concat: bool) -> String {
-    let mut out = low
-        .replace('\u{200b}', "")
-        .replace('\u{feff}', "")
-        .replace('\u{00ad}', "");
-    if kind == "bat" {
-        out = out.replace('^', "");
+fn normalize<'a>(low: &'a str, kind: &str, merge_concat: bool) -> Cow<'a, str> {
+    let mut out: Cow<'a, str> =
+        if low.contains('\u{200b}') || low.contains('\u{feff}') || low.contains('\u{00ad}') {
+            Cow::Owned(
+                low.chars()
+                    .filter(|ch| !matches!(ch, '\u{200b}' | '\u{feff}' | '\u{00ad}'))
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(low)
+        };
+    if kind == "bat" && out.contains('^') {
+        out = Cow::Owned(out.replace('^', ""));
     }
-    if kind == "ps1" {
-        out = out.replace("`\r\n", " ").replace("`\n", " ");
-        out = out.replace('`', "");
+    if kind == "ps1" && out.contains('`') {
+        let replaced = out
+            .replace("`\r\n", " ")
+            .replace("`\n", " ")
+            .replace('`', "");
+        out = Cow::Owned(replaced);
     }
     if merge_concat {
-        out = merge_concat_fragments(&out);
+        if let Some(merged) = merge_concat_fragments(&out) {
+            out = Cow::Owned(merged);
+        }
     }
     out
+}
+
+fn lowercase_arc(text: &str) -> Arc<str> {
+    if text.is_ascii() {
+        Arc::from(text.to_ascii_lowercase())
+    } else {
+        Arc::from(text.to_lowercase())
+    }
 }
 
 fn mask_long_base64(text: &str) -> String {
@@ -822,6 +847,10 @@ re_static!(
 );
 re_static!(RE_WEVTUTIL_CLEAR, r"wevtutil(?:\.exe)?\s+cl\b|clear-eventlog\b");
 re_static!(
+    RE_EVENTLOG_DISABLE,
+    r#"\b(?:net|sc(?:\.exe)?)\s+(?:stop|delete)\s+["']?eventlog\b|\bsc(?:\.exe)?\s+config\s+["']?eventlog\b[^\n]{0,80}\bstart=\s*disabled\b|\bstop-service\b[^\n]{0,120}\beventlog\b|\bset-service\b[^\n]{0,120}\beventlog\b[^\n]{0,120}-startuptype\s+disabled\b|\bset-service\b[^\n]{0,120}-startuptype\s+disabled\b[^\n]{0,120}\beventlog\b|\bwevtutil(?:\.exe)?\s+sl\b[^\n]{0,160}\b(?:eventlog|application|system|security|setup|forwardedevents)\b[^\n]{0,100}/(?:e|enabled):false\b"#
+);
+re_static!(
     RE_TASKKILL_CRITICAL,
     r#"taskkill[^\n]{0,80}/im\s+["']?(services|winlogon|svchost|csrss|lsass|smss|wininit)\.exe"#
 );
@@ -991,6 +1020,18 @@ re_static!(
     r"\besentutl(?:\.exe)?\b[^\n]{0,160}\bntds\.dit\b"
 );
 re_static!(
+    RE_CRED_BROWSER_FILE,
+    r"login data\b|web data\b|logins\.json\b|key4\.db\b|cookies\.sqlite\b|(?:google\\+chrome|microsoft\\+edge|bravesoftware|opera software|mozilla\\+firefox|user data|profiles)[^\n]{0,80}\bcookies\b"
+);
+re_static!(
+    RE_CRED_BROWSER_ACTION,
+    r"\b(?:copy|xcopy|copy-item|copyfile|compress-archive|makecab|7za?|rar)(?:\.exe)?\b|\.copy\b|file\s*\]?\s*::\s*copy\b"
+);
+re_static!(
+    RE_CRED_BROWSER_DEST,
+    r"%temp%|%tmp%|users[\\/]+public|programdata|/tmp/|[\\/]temp[\\/]|\$env:(?:temp|tmp|public|programdata)|uploadfile|-infile\b|invoke-webrequest|invoke-restmethod|webclient|https?://|\.zip\b|\.rar\b|\.7z\b"
+);
+re_static!(
     RE_STOP_CRITICAL,
     r#"\bstop-process\b[^\n]{0,100}(?:-name\s+)?["']?(winlogon|lsass|csrss|smss|wininit)\b"#
 );
@@ -1013,6 +1054,8 @@ re_static!(
     RE_IFEO_DEBUGGER,
     r#"/v\s+["']?debugger\b|-name\s+["']?debugger\b|["']debugger["']\s*[,=]|\bdebugger\s*="#
 );
+re_static!(RE_EXPLORER_RUN, r"(?:policies[\\/]+)?explorer[\\/]+run\b");
+re_static!(RE_REG_SETVALUE, r"\.setvalue\s*\(");
 re_static!(
     RE_LANGUAGE_MODE_FULL,
     r#"languagemode\s*=\s*["']?full(?:language)?\b|languagemode\s*\]?\s*::\s*full(?:language)?\b"#
@@ -1068,7 +1111,7 @@ fn scheduled_payload_suspicious(window: &str) -> bool {
 
 fn collect_watchdog(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if low.contains("goto") && low.contains(':') {
         let labels: Vec<&str> = RE_WATCHDOG_LABEL
             .captures_iter(low)
@@ -1108,7 +1151,7 @@ fn collect_watchdog(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_scheduled_tasks(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if low.contains("schtasks") {
         if RE_SCHTASKS_CREATE.is_match(low) {
             hits.push(hit("schtasks_create"));
@@ -1207,34 +1250,54 @@ fn firewall_registry_disable(low: &str) -> bool {
     false
 }
 
+fn browser_credential_steal(low: &str) -> bool {
+    if !RE_CRED_BROWSER_FILE.is_match(low) {
+        return false;
+    }
+    for m in RE_CRED_BROWSER_FILE.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 300, 300);
+        if RE_CRED_BROWSER_ACTION.is_match(window) && RE_CRED_BROWSER_DEST.is_match(window) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_credentials(ctx: &Ctx<'_>) -> Vec<Hit> {
-    let low = ctx.compact.as_str();
-    if !(low.contains("lsass")
+    let low: &str = ctx.compact.as_ref();
+    let has_cred_gate = low.contains("lsass")
         || low.contains("comsvcs")
         || low.contains("procdump")
         || low.contains("mimikatz")
         || low.contains("sekurlsa")
         || low.contains("ntdsutil")
         || low.contains("esentutl")
-        || (low.contains("reg") && low.contains("save")))
+        || (low.contains("reg") && low.contains("save"));
+    if !has_cred_gate && !low.contains("login data") && !low.contains("logins.json")
+        && !low.contains("key4.db") && !low.contains("cookies")
     {
         return Vec::new();
     }
-    if RE_CRED_COMSVCS.is_match(low)
-        || RE_CRED_PROCDUMP.is_match(low)
-        || RE_CRED_REG_SAVE.is_match(low)
-        || RE_CRED_NTDSUTIL.is_match(low)
-        || RE_CRED_MIMIKATZ.is_match(low)
-        || RE_CRED_ESENTUTL.is_match(low)
+    let mut hits = Vec::new();
+    if has_cred_gate
+        && (RE_CRED_COMSVCS.is_match(low)
+            || RE_CRED_PROCDUMP.is_match(low)
+            || RE_CRED_REG_SAVE.is_match(low)
+            || RE_CRED_NTDSUTIL.is_match(low)
+            || RE_CRED_MIMIKATZ.is_match(low)
+            || RE_CRED_ESENTUTL.is_match(low))
     {
-        return vec![hit("credential_dump")];
+        hits.push(hit("credential_dump"));
     }
-    Vec::new()
+    if browser_credential_steal(low) {
+        hits.push(hit("credential_browser_steal"));
+    }
+    hits
 }
 
 fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     let url = if low.contains("http") {
         RE_URL.find(low).map(|m| m.as_str().to_string())
     } else {
@@ -1263,10 +1326,12 @@ fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
         hits.push(hit("ps_hidden"));
     }
     let needs_merged = low.contains("frombase64string") || low.contains("-e");
-    let merged = if needs_merged {
+    let merged: Cow<'_, str> = if needs_merged {
         merge_concat_fragments(&ctx.text)
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(ctx.text.as_ref()))
     } else {
-        String::new()
+        Cow::Borrowed("")
     };
     if low.contains("frombase64string") {
         hits.push(hit("ps_frombase64"));
@@ -1372,7 +1437,7 @@ fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
 
 fn collect_downloaders(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     let url = if low.contains("http") {
         RE_URL.find(low).map(|m| m.as_str().to_string())
     } else {
@@ -1475,6 +1540,19 @@ fn wmi_event_persistence(low: &str) -> bool {
     has_class && RE_WMI_PERSIST_ACTION.is_match(low)
 }
 
+fn explorer_run_persistence(low: &str) -> bool {
+    if !RE_EXPLORER_RUN.is_match(low) {
+        return false;
+    }
+    for m in RE_EXPLORER_RUN.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 220, 220);
+        if RE_REG_WRITE.is_match(window) || RE_REG_SETVALUE.is_match(window) {
+            return true;
+        }
+    }
+    false
+}
+
 fn accessibility_backdoor(low: &str) -> bool {
     if !RE_ACCESSIBILITY_TARGET.is_match(low) {
         return false;
@@ -1531,7 +1609,7 @@ fn registry_hijack(low: &str) -> bool {
 
 fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     let writes_registry = RE_REG_WRITE.is_match(low);
     if low.contains("currentversion") && writes_registry {
         if let Some(run_key) = RE_RUN_KEY.find(low) {
@@ -1577,12 +1655,15 @@ fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
     if accessibility_backdoor(low) {
         hits.push(hit("persist_accessibility_backdoor"));
     }
+    if explorer_run_persistence(low) {
+        hits.push(hit("persist_explorer_run"));
+    }
     hits
 }
 
 fn collect_destructive(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if (low.contains("vssadmin") || low.contains("shadowcopy"))
         && low.contains("delete")
         && RE_SHADOW_DELETE.is_match(low)
@@ -1658,7 +1739,7 @@ fn collect_destructive(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if RE_AV_DISABLE.is_match(low) {
         hits.push(hit("defense_av_disable"));
     } else if low.contains("taskkill") && RE_AV_TASKKILL.is_match(low) {
@@ -1708,6 +1789,11 @@ fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
     {
         hits.push(hit("defense_wevtutil_clear"));
     }
+    if (low.contains("eventlog") || low.contains("wevtutil"))
+        && RE_EVENTLOG_DISABLE.is_match(low)
+    {
+        hits.push(hit("defense_eventlog_disable"));
+    }
     if low.contains("taskkill") {
         let mut critical: Vec<&str> = RE_TASKKILL_CRITICAL
             .captures_iter(low)
@@ -1752,7 +1838,7 @@ fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_worm(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if low.contains("outlook.application")
         && RE_OUTLOOK_RECIPIENTS.is_match(low)
         && RE_OUTLOOK_SEND.is_match(low)
@@ -1831,7 +1917,7 @@ fn collect_worm(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_browser(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if low.contains("window.open") || low.contains("openwindow") {
         let popups = low.matches("window.open").count()
             + RE_OPENWINDOW.find_iter(low).count();
@@ -1856,7 +1942,7 @@ fn collect_browser(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_misc(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if contains_any(low, &["fodhelper", "computerdefaults", "sdclt", "eventvwr"]) {
         for m in RE_FODHELPER.find_iter(low) {
             let window = window_around(low, m.start(), m.end(), 500, 500);
@@ -1887,7 +1973,7 @@ fn collect_misc(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_vbs(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     let shell = RE_VBS_SHELL.is_match(low);
     let run = RE_VBS_RUN.is_match(low);
     if shell && run {
@@ -1901,7 +1987,7 @@ fn collect_vbs(ctx: &Ctx<'_>) -> Vec<Hit> {
 
 fn collect_shell(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let low = ctx.compact.as_str();
+    let low: &str = ctx.compact.as_ref();
     if !(low.trim_start().starts_with("#!")
         || low.contains("wget ")
         || low.contains("curl "))
@@ -2161,16 +2247,20 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
     if text.len() > 8 * 1024 * 1024 {
         return Err("脚本超过 8MB 文本上限".to_string());
     }
-    let low: Arc<str> = Arc::from(text.to_lowercase());
+    let low: Arc<str> = lowercase_arc(text);
     let browser_only = kind == "js" && !has_wsh_markers(&low);
     let b64_blobs = if browser_only { Vec::new() } else { find_base64_blobs(text) };
     // 无需遮蔽 Base64 时复用 low 的 Arc，避免为大脚本再复制一份 4MB 小写文本。
     let rule: Arc<str> = if browser_only || b64_blobs.is_empty() {
         Arc::clone(&low)
     } else {
-        Arc::from(mask_long_base64(text).to_lowercase())
+        lowercase_arc(&mask_long_base64(text))
     };
-    let compact = normalize(&rule, kind, !browser_only);
+    // 归一化无改动时 compact 也复用 low/rule 的 Arc，省去整段文本副本。
+    let compact: Arc<str> = match normalize(&rule, kind, !browser_only) {
+        Cow::Borrowed(_) => Arc::clone(&rule),
+        Cow::Owned(text) => Arc::from(text),
+    };
     let mut ctx = Ctx {
         text: Cow::Borrowed(text),
         low,
@@ -2189,10 +2279,17 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
         if sub_kind == "script" {
             sub_kind = "ps1";
         }
-        let sub_low: Arc<str> = Arc::from(payload.to_lowercase());
-        let sub_rule: Arc<str> = Arc::from(mask_long_base64(&payload).to_lowercase());
-        let sub_compact = normalize(&sub_rule, sub_kind, true);
+        let sub_low: Arc<str> = lowercase_arc(&payload);
         let sub_blobs = find_base64_blobs(&payload);
+        let sub_rule: Arc<str> = if sub_blobs.is_empty() {
+            Arc::clone(&sub_low)
+        } else {
+            lowercase_arc(&mask_long_base64(&payload))
+        };
+        let sub_compact: Arc<str> = match normalize(&sub_rule, sub_kind, true) {
+            Cow::Borrowed(_) => Arc::clone(&sub_rule),
+            Cow::Owned(text) => Arc::from(text),
+        };
         let mut sub = Ctx {
             text: Cow::Owned(payload),
             low: sub_low,
@@ -2722,6 +2819,32 @@ mod tests {
         assert!(!ids(query, "bat").contains(&"defense_uac_registry_disable".to_string()));
         let enable = "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableLUA /t REG_DWORD /d 1 /f\r\n";
         assert!(!ids(enable, "bat").contains(&"defense_uac_registry_disable".to_string()));
+    }
+
+    #[test]
+    fn browser_credentials_explorer_run_and_eventlog_rules_require_context() {
+        let copy_cred = "copy \"%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data\" \"%TEMP%\\ld.dat\"\r\n";
+        assert!(ids(copy_cred, "bat").contains(&"credential_browser_steal".to_string()));
+        let zip_cred = "Compress-Archive -Path \"$env:APPDATA\\Mozilla\\Firefox\\Profiles\\x\\logins.json\" -DestinationPath \"$env:TEMP\\f.zip\"\n";
+        assert!(ids(zip_cred, "ps1").contains(&"credential_browser_steal".to_string()));
+        let benign_cred = "copy \"C:\\Users\\a\\Documents\\login data notes.txt\" \"D:\\backup\\\"\r\n";
+        assert!(!ids(benign_cred, "bat").contains(&"credential_browser_steal".to_string()));
+
+        let explorer_run = "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run\" /v Updater /t REG_SZ /d \"C:\\Users\\Public\\u.exe\" /f\r\n";
+        assert!(ids(explorer_run, "bat").contains(&"persist_explorer_run".to_string()));
+        let explorer_query = "reg query \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run\" /v Updater\r\n";
+        assert!(!ids(explorer_query, "bat").contains(&"persist_explorer_run".to_string()));
+        let explorer_net = "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(\"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run\"); $k.SetValue(\"Updater\", \"C:\\Temp\\u.exe\")\n";
+        assert!(ids(explorer_net, "ps1").contains(&"persist_explorer_run".to_string()));
+
+        let evt_sc = "sc config eventlog start= disabled\r\n";
+        assert!(ids(evt_sc, "bat").contains(&"defense_eventlog_disable".to_string()));
+        let evt_sl = "wevtutil sl Security /e:false\r\n";
+        assert!(ids(evt_sl, "bat").contains(&"defense_eventlog_disable".to_string()));
+        let evt_query = "sc query eventlog\r\n";
+        assert!(!ids(evt_query, "bat").contains(&"defense_eventlog_disable".to_string()));
+        let evt_enable = "wevtutil sl Application /e:true\r\n";
+        assert!(!ids(evt_enable, "bat").contains(&"defense_eventlog_disable".to_string()));
     }
 
     #[test]

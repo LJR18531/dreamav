@@ -949,6 +949,8 @@ _IFEO_DEBUGGER_RE = re.compile(
     r"[\"']debugger[\"']\s*[,=]|\bdebugger\s*="
 )
 _REG_WRITE_RE = re.compile(r"\breg(?:\.exe)?\s+(?:add|delete)\b|reg\.?write\b|(?:set|new)-itemproperty\b")
+_REG_SETVALUE_RE = re.compile(r"\.setvalue\s*\(")
+_EXPLORER_RUN_RE = re.compile(r"(?:policies[\\/]+)?explorer[\\/]+run\b")
 _ACCESSIBILITY_TARGET_RE = re.compile(
     r"\b(?:sethc|osk|utilman|magnify|narrator|displayswitch)\.exe\b"
 )
@@ -984,6 +986,16 @@ def _uac_registry_disable(low: str) -> bool:
             and _POLICY_WRITE_RE.search(window)
             and _VALUE_ZERO_RE.search(window)
         ):
+            return True
+    return False
+
+
+def _explorer_run_persistence(low: str) -> bool:
+    if not _EXPLORER_RUN_RE.search(low):
+        return False
+    for match in _EXPLORER_RUN_RE.finditer(low):
+        window = low[max(0, match.start() - 220): match.end() + 220]
+        if _REG_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window):
             return True
     return False
 
@@ -1097,6 +1109,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("persist_registry_hijack"))
     if _accessibility_backdoor(low):
         hits.append(_signal("persist_accessibility_backdoor"))
+    if _explorer_run_persistence(low):
+        hits.append(_signal("persist_explorer_run"))
     return hits
 
 
@@ -1261,6 +1275,20 @@ _CRED_NTDSUTIL_RE = re.compile(
 )
 _CRED_MIMIKATZ_RE = re.compile(r"\b(?:mimikatz|sekurlsa|invoke-mimikatz)\b")
 _CRED_ESENTUTL_RE = re.compile(r"\besentutl(?:\.exe)?\b[^\n]{0,160}\bntds\.dit\b")
+_CRED_BROWSER_FILE_RE = re.compile(
+    r"login data\b|web data\b|logins\.json\b|key4\.db\b|cookies\.sqlite\b|"
+    r"(?:google\\+chrome|microsoft\\+edge|bravesoftware|opera software|mozilla\\+firefox|"
+    r"user data|profiles)[^\n]{0,80}\bcookies\b"
+)
+_CRED_BROWSER_ACTION_RE = re.compile(
+    r"\b(?:copy|xcopy|copy-item|copyfile|compress-archive|makecab|7za?|rar)(?:\.exe)?\b|"
+    r"\.copy\b|file\s*\]?\s*::\s*copy\b"
+)
+_CRED_BROWSER_DEST_RE = re.compile(
+    r"%temp%|%tmp%|users[\\/]+public|programdata|/tmp/|[\\/]temp[\\/]|"
+    r"\$env:(?:temp|tmp|public|programdata)|uploadfile|-infile\b|"
+    r"invoke-webrequest|invoke-restmethod|webclient|https?://|\.zip\b|\.rar\b|\.7z\b"
+)
 _STOP_CRITICAL_RE = re.compile(
     r"\bstop-process\b[^\n]{0,100}(?:-name\s+)?[\"']?(winlogon|lsass|csrss|smss|wininit)\b"
 )
@@ -1271,17 +1299,32 @@ _WMI_PERSIST_ACTION_RE = re.compile(
 )
 
 
+def _browser_credential_steal(low: str) -> bool:
+    if not _CRED_BROWSER_FILE_RE.search(low):
+        return False
+    for match in _CRED_BROWSER_FILE_RE.finditer(low):
+        window = low[max(0, match.start() - 300): match.end() + 300]
+        if _CRED_BROWSER_ACTION_RE.search(window) and _CRED_BROWSER_DEST_RE.search(window):
+            return True
+    return False
+
+
 def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
     """LSASS 内存转储、注册表 hive 导出、NTDS 提取与 Mimikatz 关键字。"""
     low = ctx.low
-    if not (
+    has_cred_gate = (
         "lsass" in low or "comsvcs" in low or "procdump" in low
         or "mimikatz" in low or "sekurlsa" in low or "ntdsutil" in low
         or "esentutl" in low
         or ("reg" in low and "save" in low)
+    )
+    if not has_cred_gate and not (
+        "login data" in low or "logins.json" in low or "key4.db" in low
+        or "cookies" in low
     ):
         return []
-    if (
+    hits: list[dict[str, Any]] = []
+    if has_cred_gate and (
         _CRED_COMSVCS_RE.search(low)
         or _CRED_PROCDUMP_RE.search(low)
         or _CRED_REG_SAVE_RE.search(low)
@@ -1289,8 +1332,10 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
         or _CRED_MIMIKATZ_RE.search(low)
         or _CRED_ESENTUTL_RE.search(low)
     ):
-        return [_signal("credential_dump")]
-    return []
+        hits.append(_signal("credential_dump"))
+    if _browser_credential_steal(low):
+        hits.append(_signal("credential_browser_steal"))
+    return hits
 
 
 def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
@@ -1357,6 +1402,18 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         r"wevtutil(?:\.exe)?\s+cl\b|clear-eventlog\b", low
     ):
         hits.append(_signal("defense_wevtutil_clear"))
+    if ("eventlog" in low or "wevtutil" in low) and re.search(
+        r"""\b(?:net|sc(?:\.exe)?)\s+(?:stop|delete)\s+["']?eventlog\b|"""
+        r"""\bsc(?:\.exe)?\s+config\s+["']?eventlog\b[^\n]{0,80}\bstart=\s*disabled\b|"""
+        r"\bstop-service\b[^\n]{0,120}\beventlog\b|"
+        r"\bset-service\b[^\n]{0,120}\beventlog\b[^\n]{0,120}-startuptype\s+disabled\b|"
+        r"\bset-service\b[^\n]{0,120}-startuptype\s+disabled\b[^\n]{0,120}\beventlog\b|"
+        r"\bwevtutil(?:\.exe)?\s+sl\b[^\n]{0,160}\b"
+        r"(?:eventlog|application|system|security|setup|forwardedevents)\b"
+        r"[^\n]{0,100}/(?:e|enabled):false\b",
+        low,
+    ):
+        hits.append(_signal("defense_eventlog_disable"))
 
     if "taskkill" in low:
         critical = re.findall(

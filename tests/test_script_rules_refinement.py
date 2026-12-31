@@ -1157,3 +1157,63 @@ def test_language_mode_accessibility_and_uac_rules_with_low_fp() -> None:
             rust_result = scripts.analyze(text.encode("utf-8"), name)
             assert signal not in rust_result.signals, (name, rust_result.signals)
             assert rust_result.signals == py_result.signals, name
+
+
+def test_browser_credentials_explorer_run_and_eventlog_rules_with_low_fp() -> None:
+    positives = (
+        (
+            'copy "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Login Data" "%TEMP%\\ld.dat"\r\n',
+            "cred.bat",
+            "credential_browser_steal",
+        ),
+        (
+            'Compress-Archive -Path "$env:APPDATA\\Mozilla\\Firefox\\Profiles\\x\\logins.json" '
+            '-DestinationPath "$env:TEMP\\f.zip"\n',
+            "cred.ps1",
+            "credential_browser_steal",
+        ),
+        (
+            'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run" '
+            '/v Updater /t REG_SZ /d "C:\\Users\\Public\\u.exe" /f\r\n',
+            "explorer-run.bat",
+            "persist_explorer_run",
+        ),
+        (
+            '$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('
+            '"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"); '
+            '$k.SetValue("Updater", "C:\\Temp\\u.exe")\n',
+            "explorer-run.ps1",
+            "persist_explorer_run",
+        ),
+        ("sc config eventlog start= disabled\r\n", "evt.bat", "defense_eventlog_disable"),
+        ("wevtutil sl Security /e:false\r\n", "evt2.bat", "defense_eventlog_disable"),
+    )
+    negatives = (
+        (
+            'copy "C:\\Users\\a\\Documents\\login data notes.txt" "D:\\backup\\"\r\n',
+            "notes.bat",
+            "credential_browser_steal",
+        ),
+        (
+            'reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run" '
+            "/v Updater\r\n",
+            "query-explorer.bat",
+            "persist_explorer_run",
+        ),
+        ("sc query eventlog\r\n", "query-evt.bat", "defense_eventlog_disable"),
+        ("wevtutil sl Application /e:true\r\n", "enable-evt.bat", "defense_eventlog_disable"),
+    )
+    for text, name, signal in positives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name
+    for text, name, signal in negatives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal not in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal not in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name

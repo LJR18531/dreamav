@@ -34,7 +34,6 @@ Base64 的 374KB JS 也在几毫秒内（Base64 解码有数量/长度上限）�
 from __future__ import annotations
 
 import os
-from typing import Any, Sequence
 
 # 与 dreamav/config.py 的 verdict 阈值保持一致。脚本链只负责把 clean 抬到
 # suspicious，因此最终分数被硬性截断在恶意阈值之下（留 0.01 余量）。
@@ -274,6 +273,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.28, "persistence", "primary",
         "复制 cmd/powershell/explorer 覆盖辅助功能程序（sethc/osk/utilman 等），疑似粘滞键后门",
     ),
+    "persist_explorer_run": _SignalDef(
+        0.24, "persistence", "primary",
+        "写入 Policies\\Explorer\\Run 隐藏自启动项（普通 Run 键之外的用户级持久化位置）",
+    ),
     # ---- 破坏性操作 / 凭据 ----
     "destroy_shadow_copies": _SignalDef(
         0.30, "destructive", "primary",
@@ -298,6 +301,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "credential_dump": _SignalDef(
         0.36, "credential", "primary",
         "转储 LSASS 内存或导出 SAM/SYSTEM/SECURITY/NTDS 凭据（comsvcs MiniDump、procdump、reg save、ntdsutil、Mimikatz）",
+    ),
+    "credential_browser_steal": _SignalDef(
+        0.24, "credential", "primary",
+        "复制/打包浏览器凭据文件（Login Data/Cookies/logins.json/key4.db）到临时目录、公共目录或压缩包",
     ),
     "account_add": _SignalDef(
         0.30, "account", "primary",
@@ -339,6 +346,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "defense_wevtutil_clear": _SignalDef(
         0.22, "defense_evasion", "primary",
         "清除 Windows 事件日志（wevtutil cl / Clear-EventLog）",
+    ),
+    "defense_eventlog_disable": _SignalDef(
+        0.18, "defense_evasion", "primary",
+        "停止/禁用 Windows 事件日志服务或关闭日志记录（eventlog 服务、wevtutil sl /e:false）",
     ),
     "defense_process_kill_critical": _SignalDef(
         0.16, "defense_evasion", "primary",
@@ -755,15 +766,16 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
     返回：``ScriptResult``。``applicable=False`` 表示内容/扩展名不归脚本链处理。
     """
     try:
-        from .formats import KNOWN_NON_SCRIPT_SUFFIXES
-
         suffix = os.path.splitext(str(filename))[1].lower() if filename else ""
         if suffix == ".":
             suffix = ""
-        if suffix and suffix not in SCRIPT_EXTENSIONS and suffix in KNOWN_NON_SCRIPT_SUFFIXES:
-            return _not_applicable(
-                f"非脚本扩展名（{suffix}），脚本链不适用", suffix.lstrip(".") or "other"
-            )
+        if suffix and suffix not in SCRIPT_EXTENSIONS:
+            from .formats import KNOWN_NON_SCRIPT_SUFFIXES
+
+            if suffix in KNOWN_NON_SCRIPT_SUFFIXES:
+                return _not_applicable(
+                    f"非脚本扩展名（{suffix}），脚本链不适用", suffix.lstrip(".") or "other"
+                )
         if not data:
             return _not_applicable("空文件，脚本链不适用", "other")
         rust_result = _analyze_bytes_with_rust(data, suffix)
