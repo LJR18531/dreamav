@@ -158,6 +158,19 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     不再创建去重集合、排序与证据组合临时列表。Rust 与 Python 回退同步，Rust
     全量 67 项单测、定向 pytest 149 项通过。本轮 release DLL 2,462,208 字节
     （较上轮 +3,584 字节）。
+  - 第十三轮 Rust 零拷贝与规则优化：Rust 新增 `SharedStr<'a>`（借用/Arc 共享二态），
+    根脚本已是纯 ASCII 小写且无需 Base64 遮蔽、BAT/PowerShell 还原时，
+    `low`/`rule`/`compact` 三份视图全部直接借用原文，4MB 小写脚本不再产生整段
+    小写副本；需要遮蔽时 `lowercase_owned_arc` 直接在已分配 String 上原地转小写，
+    少一次完整副本与分配；`find_base64_blobs` 改用 `any` 提前短路，不再对整个
+    大脚本求最长行。新增三条规则：`credential_gpp_cpassword`（0.26，`cpassword`
+    与 SYSVOL/Groups.xml/Get-GPPPassword 近邻 600 字节内共存，普通文本中的
+    cpassword 不命中）、`defense_defender_definitions_remove`（0.22，MpCmdRun
+    同行 140 字节内出现 `-RemoveDefinitions`，`-SignatureUpdate` 不命中）、
+    `lolbin_wmic_xsl`（0.28，wmic 同行 220 字节内 `/format:` 指向 http(s) 或
+    `.xsl`，`/format:csv` 等常规格式不命中）；Rust 与 Python 回退同步，Rust
+    全量 69 项单测、定向 pytest 150 项通过。本轮 release DLL 2,464,768 字节
+    （较上轮 +2,560 字节）。
 
 ## 管道协议（v2，兼容 v1）
 

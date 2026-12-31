@@ -39,10 +39,12 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   `dreamav/scan/scripts_signals.py` 的 `_SIGNALS` 统一维护（`scripts.py` 按需加载），Rust 只产出已登记的信号 ID。
   Python 侧优先调用直通 ABI（直接传 UTF-8 缓冲），省去多 MB 脚本的 JSON 编解码
   峰值内存与耗时；旧版共享库缺少该符号时退回通用 JSON 调用。
-- 低占用实现：根脚本文本以 `Cow::Borrowed` 零拷贝借用，无需 Base64 遮蔽时
-  `low` 与 `rule` 共享同一份 `Arc<str>`，解码载荷直接 `drain` 取走不再 clone，
-  单次 4 MiB 脚本少分配约两份整段副本；`Ctx.kind` 借用 `&'a str` 而非持有
-  `String`，根脚本与解码载荷扫描都不再为类型标签分配堆内存。Python 侧信号目录
+- 低占用实现：根脚本文本以 `Cow::Borrowed` 零拷贝借用；`SharedStr<'a>` 在根脚本
+  已是纯 ASCII 小写且无需 Base64 遮蔽、BAT/PowerShell 还原时让 `low`/`rule`/`compact`
+  三份视图直接借用原文，4 MiB 小写脚本不再分配整段小写副本，需要改写时才分配并
+  按 Arc 共享；遮蔽文本的 `lowercase_owned_arc` 在已分配 String 上原地转小写，
+  解码载荷直接 `drain` 取走不再 clone；`Ctx.kind` 借用 `&'a str` 而非持有
+  `String`；`find_base64_blobs` 用 `any` 提前短路。Python 侧信号目录
   拆至按需加载的 `scripts_signals.py`，零命中 Rust 快路径不导入该元数据模块；
   `_script_result_from_evidence` 对零证据快路径直接返回空结果，跳过去重集合、
   排序与证据组合临时列表分配。
@@ -94,7 +96,10 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   识别 `MiniDumpWriteDump` + `lsass` 近邻，并新增 `credential_ssh_key_steal`
   （`.ssh` 私钥复制/打包到临时/公共/压缩/上传目标，排除 `.pub`）、
   `persist_com_hijack`（COM CLSID 服务键写入且目标可疑）与
-  `bitsadmin_notify_exec`（`/SetNotifyCmdLine`），均带低误报阴性用例。
+  `bitsadmin_notify_exec`（`/SetNotifyCmdLine`），均带低误报阴性用例。第十三轮
+  新增 `credential_gpp_cpassword`（cpassword 与 SYSVOL/Groups.xml/Get-GPPPassword
+  近邻）、`defense_defender_definitions_remove`（MpCmdRun `-RemoveDefinitions`）
+  与 `lolbin_wmic_xsl`（wmic `/format:` 指向 http(s) 或 `.xsl`）。
 - 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
   无正则回溯风险，所有模式在模块加载时编译。
 - Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，
@@ -124,7 +129,7 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 为 2,462,208 字节（较 `opt-level="s"` 的 2,702,336 字节减少 240,128 字节，约 8.9%）。
+当前 `dreamav_core.dll` 为 2,464,768 字节（较 `opt-level="s"` 的 2,702,336 字节减少 237,568 字节，约 8.8%）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI

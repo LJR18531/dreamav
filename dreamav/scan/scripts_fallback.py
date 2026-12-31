@@ -875,6 +875,8 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
         low,
     ):
         hits.append(_signal("rundll32_script_host"))
+    if _WMIC_XSL_RE.search(low):
+        hits.append(_signal("lolbin_wmic_xsl"))
 
     http_object = re.search(
         r"(?:msxml2?\.xmlhttp|microsoft\.xmlhttp|winhttp\.winhttprequest)", low
@@ -997,6 +999,17 @@ _PS_LOG_PATH_RE = re.compile(
 _PS_LOG_VALUE_RE = re.compile(
     r"\benable(?:scriptblock(?:invocation)?logging|modulelogging|"
     r"transcripting|transcription|logging)\b"
+)
+_MPCMD_DEF_REMOVE_RE = re.compile(
+    r"\bmpcmdrun(?:\.exe)?\b[^\n]{0,140}-removedefinitions\b"
+)
+_GPP_CPASSWORD_RE = re.compile(r"\bcpassword\b")
+_GPP_TARGET_RE = re.compile(
+    r"sysvol|groups\.xml|get-gpppassword|gpppassword|gpp\.py"
+)
+_WMIC_XSL_RE = re.compile(
+    r"""\bwmic(?:\.exe)?\b[^\n]{0,220}/format:(?:["']?https?://[^\n"']*|"""
+    r"""["'][^"\r\n]+\.xsl\b|[^\s"']+\.xsl\b)"""
 )
 _INJECTION_PRIMITIVES = (
     "openprocess",
@@ -1475,6 +1488,16 @@ def _ssh_private_key_steal(low: str) -> bool:
     return False
 
 
+def _gpp_cpassword_extract(low: str) -> bool:
+    if not _GPP_CPASSWORD_RE.search(low) or not _GPP_TARGET_RE.search(low):
+        return False
+    for match in _GPP_CPASSWORD_RE.finditer(low):
+        window = low[max(0, match.start() - 600): match.end() + 600]
+        if _GPP_TARGET_RE.search(window):
+            return True
+    return False
+
+
 def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
     """LSASS 内存转储、注册表 hive 导出、NTDS 提取与 Mimikatz 关键字。"""
     low = ctx.low
@@ -1487,7 +1510,7 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
     if not has_cred_gate and not (
         "login data" in low or "logins.json" in low or "key4.db" in low
         or "cookies" in low or "wlan" in low
-    ) and not _CRED_SSH_PATH_RE.search(low):
+    ) and not _CRED_SSH_PATH_RE.search(low) and not _GPP_CPASSWORD_RE.search(low):
         return []
     hits: list[dict[str, Any]] = []
     if has_cred_gate and (
@@ -1504,6 +1527,8 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("credential_browser_steal"))
     if _ssh_private_key_steal(low):
         hits.append(_signal("credential_ssh_key_steal"))
+    if _gpp_cpassword_extract(low):
+        hits.append(_signal("credential_gpp_cpassword"))
     if _CRED_WIFI_DUMP_RE.search(low):
         hits.append(_signal("credential_wifi_dump"))
     return hits
@@ -1563,6 +1588,8 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("defense_lsa_ppl_disable"))
     if _powershell_logging_disable(low):
         hits.append(_signal("defense_powershell_logging_disable"))
+    if _MPCMD_DEF_REMOVE_RE.search(low):
+        hits.append(_signal("defense_defender_definitions_remove"))
 
     if ("disabletaskmgr" in low or "disableregistrytools" in low or "disablecmd" in low
             or "nofolderoptions" in low or "hidefileext" in low or "norun" in low

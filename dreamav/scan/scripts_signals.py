@@ -146,6 +146,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.24, "execution", "primary",
         "rundll32 调用 javascript:/vbscript:/mshtml/ShellExec 等脚本宿主执行链",
     ),
+    "lolbin_wmic_xsl": _SignalDef(
+        0.28, "execution", "primary",
+        "wmic 使用 /format: 加载远程地址或 .xsl 文件（WMIC XSL 脚本执行绕过）",
+    ),
     "http_object": _SignalDef(
         0.14, "download", "primary",
         "脚本用 XMLHTTP/WinHttp.WinHttpRequest 主动发起 HTTP 请求",
@@ -244,6 +248,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.24, "credential", "primary",
         "复制/打包 .ssh 私钥（id_rsa/id_ed25519/id_ecdsa/id_dsa）到临时/公共目录或压缩包/上传目标",
     ),
+    "credential_gpp_cpassword": _SignalDef(
+        0.26, "credential", "primary",
+        "读取 SYSVOL/Groups.xml 中的 cpassword 或使用 Get-GPPPassword 提取组策略首选项密码",
+    ),
     "credential_wifi_dump": _SignalDef(
         0.22, "credential", "primary",
         "导出本机保存的 Wi-Fi 配置与明文密码（netsh wlan show profile ... key=clear）",
@@ -264,6 +272,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "defense_av_disable": _SignalDef(
         0.22, "defense_evasion", "primary",
         "停止/杀死安全软件服务或进程（net stop WinDefend、taskkill MSASCui 等）",
+    ),
+    "defense_defender_definitions_remove": _SignalDef(
+        0.22, "defense_evasion", "primary",
+        "调用 MpCmdRun -RemoveDefinitions 删除 Windows Defender 病毒库定义",
     ),
     "defense_av_registry_delete": _SignalDef(
         0.20, "defense_evasion", "primary",
