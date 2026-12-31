@@ -216,7 +216,13 @@ def status() -> dict[str, Any]:
         "pq": data.get("pq") or {}, "scan": data.get("scan") or {},
         "traffic": data.get("traffic") or {}, "oem": data.get("oem") or {},
         "logs": data.get("logs") or {}, "apiguard": data.get("apiguard") or {},
+        "script": data.get("script") or {},
     }
+
+
+def script_scan(text: str, kind: str = "script") -> dict[str, Any]:
+    """Rust 脚本规则引擎：在已解码文本上执行合并后的规则匹配。"""
+    return call("script.scan", text=text, kind=kind)
 
 
 def cli_path() -> Path | None:

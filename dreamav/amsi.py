@@ -94,6 +94,7 @@ AMSI_CRITICAL_SIGNALS = frozenset({
 AMSI_SIGNAL_COMBOS = (
     frozenset({"ps_download", "ps_iex"}),
     frozenset({"ps_iex", "ps_encoded_command"}),
+    frozenset({"ps_download", "ps_encoded_command"}),
     frozenset({"ps_frombase64", "ps_iex"}),
     frozenset({"ps_amsi_bypass", "ps_defender_exclusion"}),
     frozenset({"ps_download", "ps_assembly_load"}),
@@ -102,6 +103,7 @@ AMSI_SIGNAL_COMBOS = (
     frozenset({"vbs_shell_run", "download_exec_temp"}),
     frozenset({"schtasks_payload", "schtasks_system"}),
     frozenset({"download_exec_temp", "persist_run_key"}),
+    frozenset({"download_exec_temp", "persist_run_key_suspicious"}),
     frozenset({"persist_run_key_suspicious", "execute_user_temp"}),
     frozenset({"defense_firewall_disable", "defense_av_disable"}),
     frozenset({"destroy_shadow_copies", "destroy_disk_format"}),

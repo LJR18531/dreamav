@@ -29,6 +29,22 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 - C ABI：`dreamav_core_call_json`、`dreamav_core_free_string`、`dreamav_read_file_capped`、
   `dreamav_sha256_hex`、`dreamav_core_version`。
 
+### 脚本规则引擎（`scriptscan`）
+
+- `src/scriptscan.rs`：把 PowerShell / BAT / VBS / JS / shell 脚本规则收集器迁入 Rust，
+  通过 `script.scan`（JSON 入参 `text`、`kind`，文本上限 8 MiB）返回
+  `{"signals":[{"id","detail?","decoded?"}]}`；权重、评分、理由元数据仍由 Python
+  `dreamav/scan/scripts.py` 的 `_SIGNALS` 统一维护，Rust 只产出已登记的信号 ID。
+- 覆盖字符串拼接合并（同一行内 `+`/`&` 连接的字符串字面量，单段上限 1024 字符，最多
+  3 轮）、BAT `^` 与 PowerShell 反引号还原、长 Base64 遮蔽/提取/解码、UTF-16LE/BE
+  载荷识别、`-EncodedCommand` / `FromBase64String` 拼接参数解码、行统计/Chr 混淆/
+  WSH 标记，以及 PowerShell、下载器、持久化、计划任务、防御关闭、销毁/擦除、
+  横向移动、脚本投放、shell 管道等规则组匹配；解码后的内嵌载荷会进入第二层分析。
+- 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
+  无正则回溯风险，所有模式在模块加载时编译。
+- Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，
+  DLL 缺失/旧版本/异常时自动回退 `_analyze_python_text()`。
+
 ### API 级主动防御（`apiguard`）
 
 - `src/apiguard.rs`：把 ETW-TI / API 钩子事件归一化为 `dreamav.api_call.v1`，用有界状态机检测 10 类行为链：`remote_injection`、`thread_hijack`、`process_hollowing`、`credential_access`、`exec_memory`、`token_abuse`、`global_hook`、`shadow_copy_abuse`、`persistence_abuse`、`defense_tamper`。
@@ -78,6 +94,7 @@ dreamav-core-cli self-sign <subject> [days] [--no-mlkem]
 | `pq.mldsa_keygen` / `pq.mldsa_sign` / `pq.mldsa_verify` | ML-DSA-65 密钥、签名、验签 |
 | `pq.cert_issue` / `pq.cert_self_sign` / `pq.cert_parse` / `pq.cert_verify` | 后量子证书 |
 | `scan.features` / `scan.batch_features` / `scan.hash` | 文件特征 / 并行批处理 / 哈希 |
+| `script.scan` | 脚本/AMSI 规则扫描（Rust 规则引擎，返回信号 ID 列表） |
 | `log.query_jsonl` | 结构化 JSONL 日志查询（guard/scan/ops/network） |
 | `apiguard.*` | API 级主动防御：`info/normalize/create/configure/ingest/status/reset/destroy` |
 

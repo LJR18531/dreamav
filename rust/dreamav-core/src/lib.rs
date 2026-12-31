@@ -14,6 +14,7 @@ pub mod logs;
 pub mod oem;
 pub mod pq;
 pub mod scan;
+pub mod scriptscan;
 pub mod traffic;
 
 use std::ffi::CString;
@@ -92,6 +93,12 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             "scan": {
                 "ops": ["scan.features", "scan.batch_features", "scan.hash"],
                 "c_abi": ["dreamav_core_call_json", "dreamav_read_file_capped", "dreamav_sha256_hex", "dreamav_core_free_string"],
+            },
+            "script": {
+                "engine": "rust",
+                "ops": ["script.scan"],
+                "fallback": "python",
+                "max_text_bytes": 8 * 1024 * 1024,
             },
             "traffic": {
                 "ops": ["traffic.parse_client_hello", "traffic.extract_certificates", "traffic.parse_http"],
@@ -230,6 +237,16 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "缺少 path 字段".to_string())?;
             let result = scan::hash_file(path)?;
             Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
+        }
+
+        // ------------------------------------------------------------- script rule engine
+        "script.scan" => {
+            let text = req
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少 text 字段".to_string())?;
+            let kind = req.get("kind").and_then(Value::as_str).unwrap_or("script");
+            scriptscan::scan_text(text, kind)
         }
 
         // ------------------------------------------------------------- traffic parsing

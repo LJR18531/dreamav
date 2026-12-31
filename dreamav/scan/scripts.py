@@ -684,9 +684,9 @@ class _Ctx:
 
 
 _CONCAT_FRAG_RE = re.compile(
-    r"""(?:"([^"\r\n]{1,120})"|'([^'\r\n]{1,120})')"""
+    r"""(?:"([^"\r\n]{1,1024})"|'([^'\r\n]{1,1024})')"""
     r"""[ \t]*(?:\+|&)[ \t]*"""
-    r"""(?:"([^"\r\n]{1,120})"|'([^'\r\n]{1,120})')"""
+    r"""(?:"([^"\r\n]{1,1024})"|'([^'\r\n]{1,1024})')"""
 )
 
 
@@ -1040,7 +1040,7 @@ def _scheduled_payload_suspicious(window: str) -> bool:
     if not target:
         return False
     risk = re.search(
-        r"(?:^|\s)-e(?:nc(?:odedcommand)?)?\b|(?:^|\s)-w(?:indowstyle)?\s+hidden\b|"
+        r"(?:^|\s)-e(?:nc(?:odedcommand)?)?\b|(?:^|\s)-w(?:indowstyle)?\s+(?:hidden|h)\b|"
         r"-nop(?:rofile)?\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b|"
         r"\biex\b|invoke-expression|downloadstring|downloadfile|frombase64",
         window,
@@ -1080,6 +1080,26 @@ def _collect_scheduled_tasks(ctx: _Ctx) -> list[dict[str, Any]]:
     return hits
 
 
+def _mppreference_disables(window: str) -> bool:
+    """Set/Add-MpPreference 窗口是否真的关闭防护或添加排除项。
+
+    `-DisableRealtimeMonitoring $false` / `0` 是重新开启防护，旧实现只看参数名
+    会误报修复脚本；只有非 false/0 的 disable 参数才算关闭。
+    """
+    if re.search(r"-exclusion(?:path|process|extension|ipaddress)?\b", window):
+        return True
+    if re.search(r"-mapsreporting\s+disabled\b|-submitsamplesconsent\s+neversend\b", window):
+        return True
+    for match in re.finditer(
+        r"-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning|blockatfirstseen)\b",
+        window,
+    ):
+        tail = window[match.end():match.end() + 24]
+        if not re.match(r"[\s:=]*[\"']?\$?(?:false|0)\b", tail):
+            return True
+    return False
+
+
 def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
@@ -1096,7 +1116,7 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("ps_iex"))
     if ("-w" in low or "-nop" in low or "-ep" in low or "executionpolicy" in low
             or "-noninteractive" in low or "-noni" in low) and re.search(
-        r"(?:\s-w(?:indowstyle)?\s+hidden\b|-nop\b|-noprofile\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b|-noninteractive\b)", low
+        r"(?:\s-w(?:indowstyle)?\s+(?:hidden|h)\b|-nop\b|-noprofile\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b|-noninteractive\b)", low
     ):
         hits.append(_signal("ps_hidden"))
     if "frombase64string" in low:
@@ -1127,12 +1147,7 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
     if "mppreference" in low:
         for match in re.finditer(r"(?:set|add)-mppreference\b", low):
             window = low[match.start(): match.start() + 400]
-            if re.search(
-                r"-exclusion(?:path|process|extension|ipaddress)?\b|"
-                r"-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning|blockatfirstseen)\b|"
-                r"-mapsreporting\s+disabled\b|-submitsamplesconsent\s+neversend\b",
-                window,
-            ):
+            if _mppreference_disables(window):
                 hits.append(_signal("ps_defender_exclusion"))
                 break
     if "add-type" in low:
@@ -1151,12 +1166,11 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
     # 会进入第二层分析（恶意 PowerShell 常用 Base64 套娃）。Base64 大小写
     # 敏感，所以必须在保留大小写的原文上匹配；先用去 Base64 的命令文本
     # 做一次便宜的门控，避免长脚本每份都扫一遍原文。
-    if ("-e " in low or "-enc" in low or "-e/" in low) and re.search(
-        r"(?:^|\s)-e(?:nc(?:odedcommand)?)?\b", low
-    ):
+    if "-e" in low:
+        merged_text = _merge_concat_fragments(ctx.text)
         for match in re.finditer(
-            r"(?:^|\s)-e(?:nc(?:odedcommand)?)?\s+([A-Za-z0-9+/=]{40,})",
-            ctx.text,
+            r"(?:^|\s)-e(?:nc(?:odedcommand)?)?\s+[\"']?([A-Za-z0-9+/=]{40,})",
+            merged_text,
             re.IGNORECASE,
         ):
             hits.append(_signal("ps_encoded_command", f"{len(match.group(1))} 字符"))
@@ -1166,11 +1180,16 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
 
 
 def _first_base64_argument(ctx: _Ctx, anchor: str) -> str:
-    """在 anchor（如 frombase64string）之后找第一个长 Base64 串并解码成文本。"""
-    match = re.search(re.escape(anchor), ctx.text, re.IGNORECASE)
+    """在 anchor（如 frombase64string）之后找第一个长 Base64 串并解码成文本。
+
+    先合并同一行 ``"..." + "..."`` / ``'...' & '...'`` 字符串片段，避免把
+    Base64 参数拆成多段后绕过解码检测。
+    """
+    text = _merge_concat_fragments(ctx.text)
+    match = re.search(re.escape(anchor), text, re.IGNORECASE)
     if not match:
         return ""
-    window = ctx.text[match.end():match.end() + 4096]
+    window = text[match.end():match.end() + 4096]
     found = re.search(r"[A-Za-z0-9+/]{40,}={0,2}", window)
     if not found:
         return ""
@@ -1271,7 +1290,7 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
             if not re.search(user_writable_pattern, window):
                 continue
             targets = [
-                token for token in re.findall(r"[\w.\-]+\.(?:exe|vbs|js|bat|hta)\b", window)
+                token for token in re.findall(r"[\w.\-]+\.(?:exe|vbs|js|bat|hta|ps1|vbe|jse|wsf|cmd|scr)\b", window)
                 if token not in interpreter_names
             ]
             if targets:
@@ -1302,7 +1321,9 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     )
     if run_key and writes_registry:
         hits.append(_signal("persist_run_key"))
-        tail = low[run_key.start(): run_key.start() + 320]
+        # Run 键的值经常先赋给变量、再写注册表；同时看键前后 320 字符窗口，
+        # 不再只看键之后的片段而漏掉变量赋值在前的写法。
+        tail = low[max(0, run_key.start() - 320): run_key.end() + 320]
         tail_suspicious = re.search(
             r"%temp%|%tmp%|%appdata%|%localappdata%|users\\public|programdata|"
             r"https?://|wscript|cscript|mshta|powershell|\.vbs\b|\.js\b|\.hta\b|\.bat\b",
@@ -1443,6 +1464,7 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         rf"\bsc(?:\.exe)?\s+config\s+[\"']?(?:{av_service_names})\b[^\n]{{0,80}}\bstart=\s*disabled\b|"
         rf"\bstop-service\b[^\n]{{0,120}}\b(?:{av_service_names})\b|"
         rf"\bset-service\b[^\n]{{0,120}}\b(?:{av_service_names})\b[^\n]{{0,120}}-startuptype\s+disabled\b|"
+        rf"\bset-service\b[^\n]{{0,120}}-startuptype\s+disabled\b[^\n]{{0,120}}\b(?:{av_service_names})\b|"
         rf"\bstop-process\b[^\n]{{0,100}}\b(?:msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|"
         rf"qqpcmgr|zhudongfangyu|avastsvc|avgsvc|mcshield)\b",
         low,
@@ -1557,7 +1579,7 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
         ) and (copy_self or re.search(r"copyfile|\.copy\s|write\b", low)):
             if re.search(r"&?\s*[\"']:\\+[\"']|driveletter|\.rootfolder", low):
                 hits.append(_signal("worm_drive_spread"))
-    if ("opentextfile" in low or "openfile" in low) and (self_ref or ext_filter):
+    if ("opentextfile" in low or "openfile" in low) and (self_ref or copy_self_evidence):
         if re.search(
             r"open(?:text)?file[\s\S]{0,260}(?:,\s*2\b|forwriting)[\s\S]{0,260}(?:write|savetofile)",
             low,
@@ -1582,7 +1604,7 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
         # 会把它们全打成可疑。
         writes = 0
         for match in re.finditer(
-            r"\becho\b[^\r\n]{0,220}>>\s*[\"']?[^\s\"']+\.(?:bat|vbs|js|ps1|reg|hta)\b",
+            r"\becho\b[^\r\n]{0,220}>>?\s*[\"']?[^\s\"']+\.(?:bat|vbs|js|ps1|reg|hta)\b",
             low,
         ):
             line = match.group(0)
@@ -1711,10 +1733,10 @@ def _collect_shell(ctx: _Ctx) -> list[dict[str, Any]]:
         return hits
     if re.search(r"\b(?:wget|curl)\b", low) and _URL_RE.search(low):
         if re.search(
-            r"chmod\s+[+0-7]*[xX]|chmod\s+777|\|\s*(?:ba|da|a)?sh\b|"
-            r"\b(?:sh|bash|dash|ash|python\d*|perl|ruby|node|php)\s+/(?:tmp|var/tmp|dev/shm)/\S+|"
+            r"chmod\s+[+0-7]*[xX]|chmod\s+777|\|\s*(?:(?:ba|da|a|z)?sh|python\d*|perl|ruby|node|php)\b|"
+            r"\b(?:sh|bash|dash|ash|zsh|python\d*|perl|ruby|node|php)\s+/(?:tmp|var/tmp|dev/shm)/\S+|"
             r"(?:&&|;)\s*/(?:tmp|var/tmp|dev/shm)/\S+|"
-            r"(?:&&|;)\s*(?:ba|da|a)?sh\s+[^\s;&|]+|"
+            r"(?:&&|;)\s*(?:ba|da|a|z)?sh\s+[^\s;&|]+|"
             r"(?:&&|;)\s*\./\S+",
             low,
         ):
@@ -1848,6 +1870,117 @@ def _looks_like_script_text(text: str) -> bool:
     return any(marker in head for marker in markers)
 
 
+def _script_result_from_evidence(
+    evidence: Sequence[dict[str, Any]],
+    kind: str,
+    *,
+    truncated: bool = False,
+) -> ScriptResult:
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in evidence:
+        if item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        deduped.append(item)
+    deduped.sort(key=lambda item: (-item["weight"], item["id"]))
+    score = combine_evidence(deduped)
+    reasons = [item["reason"] for item in deduped]
+    if truncated:
+        reasons.append("脚本超过 4MB 文本上限，仅分析前 4MB")
+    return ScriptResult(
+        score=score,
+        signals=[item["id"] for item in deduped],
+        reasons=reasons,
+        kind=kind,
+        applicable=True,
+        evidence=deduped,
+    )
+
+
+def _analyze_with_rust(text: str, kind: str, *, truncated: bool = False) -> ScriptResult | None:
+    """调用 Rust 规则引擎；共享库不可用/版本过旧/返回异常时返回 None 回退。"""
+    try:
+        from .. import rust_core
+
+        if not rust_core.available():
+            return None
+        raw = rust_core.script_scan(text, kind)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("signals"), list):
+        return None
+    evidence: list[dict[str, Any]] = []
+    for item in raw["signals"]:
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("id")
+        if not isinstance(sid, str) or sid not in _SIGNALS:
+            continue
+        detail = str(item.get("detail") or "")
+        ev = _signal(sid, detail)
+        if item.get("decoded"):
+            ev["decoded"] = True
+            ev["reason"] += "（来自解码后的内嵌载荷）"
+        evidence.append(ev)
+    return _script_result_from_evidence(evidence, kind, truncated=truncated)
+
+
+def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> ScriptResult:
+    """Python 规则实现（Rust 核心不可用时自动回退）。"""
+    low = text.lower()
+    # 浏览器 JS 只跑浏览器恶作剧规则：不必扫描几 MB 的 bundle 找 Base64，
+    # 也不需要「去 Base64 的命令文本」。这同时把大 .js 的分析成本降下来。
+    browser_only = kind == "js" and not _has_wsh_markers(low)
+    b64_blobs = [] if browser_only else _find_base64_blobs(text)
+    # 没有长 Base64 时不必再做一次全量替换（省下约 1~2ms/大文件）。
+    rule = low if (browser_only or not b64_blobs) else _mask_long_base64(text).lower()
+    compact = _normalize(rule, kind, merge_concat=not browser_only)
+    ctx = _Ctx(
+        text=text,
+        low=low,
+        rule=rule,
+        compact=compact,
+        kind=kind,
+        line_count=text.count("\n") + 1,
+        b64_blobs=b64_blobs,
+        decoded_texts=[],
+    )
+    evidence = _collect_signals(ctx)
+
+    # 第一层载荷：-EncodedCommand / FromBase64String / 内嵌脚本解码后再跑一次
+    # （只做一层，且最多 2 段，防止解码炸弹/递归）。命中证据沿用原规则 ID，
+    # 理由里注明「来自解码载荷」。
+    if ctx.decoded_texts:
+        for payload in ctx.decoded_texts[:2]:
+            try:
+                sub_kind = guess_kind(payload, "")
+                if sub_kind == "script":
+                    sub_kind = "ps1"
+                sub_low = payload.lower()
+                sub_rule = _mask_long_base64(payload).lower()
+                sub_ctx = _Ctx(
+                    text=payload,
+                    low=sub_low,
+                    rule=sub_rule,
+                    compact=_normalize(sub_rule, sub_kind),
+                    kind=sub_kind,
+                    line_count=payload.count("\n") + 1,
+                    b64_blobs=_find_base64_blobs(payload),
+                    decoded_texts=[],
+                    depth=1,
+                )
+                for item in _collect_signals(sub_ctx):
+                    clone = dict(item)
+                    clone["decoded"] = True
+                    clone["reason"] = item["reason"] + "（来自解码后的内嵌载荷）"
+                    evidence.append(clone)
+            except Exception:
+                continue
+
+    return _script_result_from_evidence(evidence, kind, truncated=truncated)
+
+
 def analyze(data: bytes, filename: str = "") -> ScriptResult:
     """分析一个脚本文件的字节内容。
 
@@ -1891,78 +2024,10 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
             text = text[:_MAX_TEXT_CHARS]
             truncated = True
         kind = guess_kind(text, suffix)
-        low = text.lower()
-        # 浏览器 JS 只跑浏览器恶作剧规则：不必扫描几 MB 的 bundle 找 Base64，
-        # 也不需要「去 Base64 的命令文本」。这同时把大 .js 的分析成本降下来。
-        browser_only = kind == "js" and not _has_wsh_markers(low)
-        b64_blobs = [] if browser_only else _find_base64_blobs(text)
-        # 没有长 Base64 时不必再做一次全量替换（省下约 1~2ms/大文件）。
-        rule = low if (browser_only or not b64_blobs) else _mask_long_base64(text).lower()
-        compact = _normalize(rule, kind, merge_concat=not browser_only)
-        ctx = _Ctx(
-            text=text,
-            low=low,
-            rule=rule,
-            compact=compact,
-            kind=kind,
-            line_count=text.count("\n") + 1,
-            b64_blobs=b64_blobs,
-            decoded_texts=[],
-        )
-        evidence = _collect_signals(ctx)
-
-        # 第一层载荷：-EncodedCommand / FromBase64String / 内嵌脚本解码后再跑一次
-        # （只做一层，且最多 2 段，防止解码炸弹/递归）。命中证据沿用原规则 ID，
-        # 理由里注明「来自解码载荷」。
-        if ctx.decoded_texts:
-            for payload in ctx.decoded_texts[:2]:
-                try:
-                    sub_kind = guess_kind(payload, "")
-                    if sub_kind == "script":
-                        sub_kind = "ps1"
-                    sub_low = payload.lower()
-                    sub_rule = _mask_long_base64(payload).lower()
-                    sub_ctx = _Ctx(
-                        text=payload,
-                        low=sub_low,
-                        rule=sub_rule,
-                        compact=_normalize(sub_rule, sub_kind),
-                        kind=sub_kind,
-                        line_count=payload.count("\n") + 1,
-                        b64_blobs=_find_base64_blobs(payload),
-                        decoded_texts=[],
-                        depth=1,
-                    )
-                    for item in _collect_signals(sub_ctx):
-                        clone = dict(item)
-                        clone["decoded"] = True
-                        clone["reason"] = item["reason"] + "（来自解码后的内嵌载荷）"
-                        evidence.append(clone)
-                except Exception:
-                    continue
-
-        # 去重（同一规则可能被原脚本和解码载荷同时命中）
-        deduped: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for item in evidence:
-            if item["id"] in seen:
-                continue
-            seen.add(item["id"])
-            deduped.append(item)
-        deduped.sort(key=lambda item: (-item["weight"], item["id"]))
-
-        score = combine_evidence(deduped)
-        reasons = [item["reason"] for item in deduped]
-        if truncated:
-            reasons.append("脚本超过 4MB 文本上限，仅分析前 4MB")
-        return ScriptResult(
-            score=score,
-            signals=[item["id"] for item in deduped],
-            reasons=reasons,
-            kind=kind,
-            applicable=True,
-            evidence=deduped,
-        )
+        rust_result = _analyze_with_rust(text, kind, truncated=truncated)
+        if rust_result is not None:
+            return rust_result
+        return _analyze_python_text(text, kind, truncated=truncated)
     except Exception as exc:  # pragma: no cover - 防御性兜底
         return _not_applicable(
             f"脚本分析异常（{type(exc).__name__}: {exc}），交由其他分支处理", "error"

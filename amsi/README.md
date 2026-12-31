@@ -22,19 +22,30 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
   误报或扫描故障变成脚本执行阻断。
 - **fail-open 语义**：broker 未启动、管道不可用或扫描超时时，Provider 返回
   `AMSI_RESULT_NOT_DETECTED`，不伪造“干净”，也不让脚本宿主长时间卡死。
-- **脚本规则去混淆与收敛**（`dreamav/scan/scripts.py`）：
+- **脚本规则去混淆与收敛**（`dreamav/scan/scripts.py`，规则引擎已迁入 Rust
+  `rust/dreamav-core/src/scriptscan.rs`，Rust 不可用时自动回退同语义 Python 实现）：
   - 规则匹配前合并同一行内由 `+`/`&` 连接的字符串字面量（如
-    `"Dow" + "nloadString"`、`'Amsi' & 'InitFailed'`），并还原 BAT `^` 与
-    PowerShell 反引号；原始文本仍保留给混淆/行级统计。
+    `"Dow" + "nloadString"`、`'Amsi' & 'InitFailed'`，单段上限 1024 字符，
+    支持拆分后带引号的 `-EncodedCommand` 与 `FromBase64String` 参数），并还原
+    BAT `^` 与 PowerShell 反引号；原始文本仍保留给混淆/行级统计。
   - 收紧易误报规则：`ps_marshal_shellcode` 必须同时具备执行原语（线程/委托）
     与内存/字节操作；`ps_amsi_bypass` 排除仅引用 AMSI API 的脚本；`bcdedit`
     仅匹配 `recoveryenabled no` / `bootstatuspolicy ignoreallfailures`；
     `destroy_system_folder` / `destroy_mass_delete` 区分系统/关键根目录与普通
-    `%TEMP%`、自身安装目录清理；`rd /s /q` 不再无条件命中。
+    `%TEMP%`、自身安装目录清理；`rd /s /q` 不再无条件命中；
+    `Set-MpPreference -DisableRealtimeMonitoring $false/0/'$false'` 不再误报
+    （`$true`、排除项、关闭 MAPS/样本提交仍命中）；普通 VBS 日志/脚本生成器
+    不因扩展名被判蠕虫文件感染。
   - 补齐检出：反射式 AMSI 绕过（`[Ref].Assembly.GetTypes()` + `GetFields`
-    + `NonPublic` + `Context/iUtils`）、`Register-ScheduledTask` 隐藏编码载荷、
-    `Stop-Service/Set-Service/Stop-Process` 关闭安全服务、HKCR 文件关联劫持、
+    + `NonPublic` + `Context/iUtils`）、`Register-ScheduledTask` 隐藏编码载荷
+    （含 `-w hidden`/`-w h`/`-windowstyle h`）、`Stop-Service/Set-Service/Stop-Process`
+    关闭安全服务（含 `Set-Service -StartupType Disabled -Name ...` 参数逆序）、
+    HKCR 文件关联劫持、`Start-Process` 执行 `%TEMP%` 下 exe/vbs/js/bat/hta/ps1
+    等脚本载荷、Run 键写入前 320 字符内变量赋值、BAT 单 `>` 重定向写脚本、
+    shell 管道到 python3/perl/ruby/node/php/zsh；
     解码载荷按内容识别真实脚本类型（不再强制 `.ps1`）。
+  - AMSI 高置信组合新增 `ps_download + ps_encoded_command` 与
+    `download_exec_temp + persist_run_key_suspicious`。
   - 单个规则组异常不再丢弃其他规则组的命中证据。
 
 ## 管道协议（v2，兼容 v1）
