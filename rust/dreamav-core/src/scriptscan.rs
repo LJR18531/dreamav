@@ -686,6 +686,10 @@ re_static!(RE_HTA_OR_PROTO, r"\.hta\b|vbscript:|javascript:");
 re_static!(RE_REGSVR_REMOTE, r"/i:https?://");
 re_static!(RE_MSI_REMOTE, r#"/i\s+["']?https?://"#);
 re_static!(
+    RE_RUNDLL32_SCRIPT,
+    r"\brundll32(?:\.exe)?\b[^\n]{0,160}(?:javascript\s*:|vbscript\s*:|mshtml|runhtmlapplication|shellexec_rundll|shell32\.dll,\s*shellexec)"
+);
+re_static!(
     RE_HTTP_OBJECT,
     r"(?:msxml2?\.xmlhttp|microsoft\.xmlhttp|winhttp\.winhttprequest)"
 );
@@ -743,7 +747,7 @@ re_static!(
 );
 re_static!(
     RE_STARTUP_ACTION,
-    r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk)\b"
+    r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk|set-content|out-file|add-content)\b"
 );
 re_static!(RE_HIDDEN_ATTR, r"attrib\s+\+h\b|attributes\s*=.*\bor\s+2|\+h\b");
 re_static!(RE_SC_CREATE, r"\bsc(?:\.exe)?\s+create\b|new-service\b");
@@ -924,7 +928,7 @@ re_static!(RE_MASSCAN_PROTO, r"\b(?:ssh|22|banner|brute|found\.ssh)\b");
 re_static!(RE_CONCAT_QUOTE, r#"["'][^"'\n]{1,80}["']\s*(?:\+|&)\s*["']"#);
 re_static!(
     RE_DYNAMIC_EXEC,
-    r"\b(?:eval\s*\(|execute\s*\(|executeglobal\s*\(|\biex\b|invoke-expression)"
+    r"\b(?:eval\s*\(|execute\s*\(|executeglobal\s*\(|\biex\b|invoke-expression)|\[\s*scriptblock\s*\]\s*::\s*create\s*\("
 );
 re_static!(RE_JS_0X, r"_0x[0-9a-fA-F]{4,}");
 re_static!(RE_CREATEOBJECT_REPLACE, r"createobject\s*\(\s*replace\s*\(");
@@ -933,7 +937,7 @@ re_static!(RE_CARET_ESCAPE, r"\^[a-z]");
 re_static!(RE_HEX_ESCAPE, r"\\x[0-9a-f]{2}");
 re_static!(
     RE_EVAL_DECODE,
-    r"\b(?:eval|execute|executeglobal|settimeout|setinterval|new\s+function)\s*\(\s*(?:window\.)?(?:atob|unescape|decodeuricomponent)\s*\("
+    r"\b(?:eval|execute|executeglobal|settimeout|setinterval|(?:new\s+)?function)\s*\(\s*(?:window\.)?(?:atob|unescape|decodeuricomponent)\s*\("
 );
 re_static!(
     RE_DEFENDER_FEATURE,
@@ -994,6 +998,17 @@ re_static!(
 re_static!(
     RE_WMI_PERSIST_ACTION,
     r"\bspawninstance_?|\bput_|set-wmiinstance|set-ciminstance|new-ciminstance|register-cimindicationevent|invoke-cimmethod|\bmofcomp(?:\.exe)?\b|\bwmic(?:\.exe)?\b[^\n]{0,200}\bcreate\b"
+);
+re_static!(RE_WINLOGON_PATH, r"currentversion[\\/]+winlogon\b");
+re_static!(
+    RE_WINLOGON_VALUE,
+    r#"/v\s+["']?(?:shell|userinit|taskman|notify)\b|-name\s+["']?(?:shell|userinit|taskman|notify)\b|["'](?:shell|userinit|taskman|notify)["']\s*[,=]|\b(?:shell|userinit|taskman)\s*="#
+);
+re_static!(RE_APPINIT, r"\bappinit_dlls\b");
+re_static!(RE_IFEO_PATH, r"image file execution options\b");
+re_static!(
+    RE_IFEO_DEBUGGER,
+    r#"/v\s+["']?debugger\b|-name\s+["']?debugger\b|["']debugger["']\s*[,=]|\bdebugger\s*="#
 );
 
 const AV_SERVICES: &str = "windefend|windows defender|sense|securityhealthservice|wdnissvc|wuauserv|sharedaccess|mpssvc|mcafee|mcshield|avast|avastsvc|avgsvc|avp|kaspersky|ekrn|eset|nod32|symantec|ccsvchst|avguard|360rp|360sd|360safe|360tray|zhudongfangyu|qqpcmgr";
@@ -1356,6 +1371,9 @@ fn collect_downloaders(ctx: &Ctx) -> Vec<Hit> {
     if low.contains("msiexec") && !url_text.is_empty() && RE_MSI_REMOTE.is_match(low) {
         hits.push(hit_detail("msi_remote", take_chars(url_text, 60)));
     }
+    if low.contains("rundll32") && RE_RUNDLL32_SCRIPT.is_match(low) {
+        hits.push(hit("rundll32_script_host"));
+    }
     if RE_HTTP_OBJECT.is_match(low) && RE_HTTP_METHOD.is_match(low) {
         hits.push(hit("http_object"));
     }
@@ -1430,6 +1448,31 @@ fn wmi_event_persistence(low: &str) -> bool {
     has_class && RE_WMI_PERSIST_ACTION.is_match(low)
 }
 
+fn registry_hijack(low: &str) -> bool {
+    if !RE_REG_WRITE.is_match(low) {
+        return false;
+    }
+    for m in RE_WINLOGON_PATH.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 260, 260);
+        if RE_REG_WRITE.is_match(window) && RE_WINLOGON_VALUE.is_match(window) {
+            return true;
+        }
+    }
+    for m in RE_APPINIT.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 260, 260);
+        if RE_REG_WRITE.is_match(window) {
+            return true;
+        }
+    }
+    for m in RE_IFEO_PATH.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 300, 300);
+        if RE_REG_WRITE.is_match(window) && RE_IFEO_DEBUGGER.is_match(window) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_persistence(ctx: &Ctx) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
@@ -1448,8 +1491,12 @@ fn collect_persistence(ctx: &Ctx) -> Vec<Hit> {
     }
     if low.contains("startup") {
         if let Some(startup) = RE_STARTUP_PATH.find(low) {
-            if contains_any(low, &["copy", "xcopy", "move", ".lnk"])
-                && RE_STARTUP_ACTION.is_match(low)
+            if contains_any(
+                low,
+                &[
+                    "copy", "xcopy", "move", ".lnk", "set-content", "out-file", "add-content",
+                ],
+            ) && RE_STARTUP_ACTION.is_match(low)
             {
                 hits.push(hit("persist_startup_copy"));
                 if RE_HIDDEN_ATTR.is_match(low) {
@@ -1467,6 +1514,9 @@ fn collect_persistence(ctx: &Ctx) -> Vec<Hit> {
     }
     if wmi_event_persistence(low) {
         hits.push(hit("persist_wmi_event"));
+    }
+    if registry_hijack(low) {
+        hits.push(hit("persist_registry_hijack"));
     }
     hits
 }
@@ -1919,7 +1969,7 @@ fn collect_obfuscation(ctx: &mut Ctx) -> Vec<Hit> {
 
     let dynamic_exec = if contains_any(
         &ctx.rule,
-        &["eval", "execute", "executeglobal", "iex", "invoke-expression"],
+        &["eval", "execute", "executeglobal", "iex", "invoke-expression", "scriptblock"],
     ) {
         RE_DYNAMIC_EXEC.is_match(&ctx.rule)
     } else {
@@ -2268,5 +2318,40 @@ mod tests {
             .contains(&"defense_process_kill_critical".to_string()));
         assert!(ids("esentutl.exe /y C:\\Windows\\NTDS\\ntds.dit /d C:\\temp\\ntds.dit\n", "bat")
             .contains(&"credential_dump".to_string()));
+    }
+
+    #[test]
+    fn registry_hijack_rundll32_and_startup_set_content_are_detected() {
+        let winlogon = "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /t REG_SZ /d \"cmd.exe\" /f\r\n";
+        assert!(ids(winlogon, "bat").contains(&"persist_registry_hijack".to_string()));
+        let appinit = "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows\" /v AppInit_DLLs /t REG_SZ /d \"C:\\temp\\evil.dll\" /f\r\n";
+        assert!(ids(appinit, "bat").contains(&"persist_registry_hijack".to_string()));
+        let ifeo = "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe\" /v Debugger /t REG_SZ /d \"cmd.exe\" /f\r\n";
+        assert!(ids(ifeo, "bat").contains(&"persist_registry_hijack".to_string()));
+        let query = "reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell\r\n";
+        assert!(!ids(query, "bat").contains(&"persist_registry_hijack".to_string()));
+        assert!(ids("rundll32.exe javascript:\"\\..\\mshtml,RunHTMLApplication \";alert(1)\r\n", "bat")
+            .contains(&"rundll32_script_host".to_string()));
+        assert!(!ids("rundll32.exe user32.dll,LockWorkStation\r\n", "bat")
+            .contains(&"rundll32_script_host".to_string()));
+        let startup = "Set-Content -Path \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\upd.ps1\" -Value 'Write-Host x'\n";
+        assert!(ids(startup, "ps1").contains(&"persist_startup_copy".to_string()));
+    }
+
+    #[test]
+    fn function_decode_and_scriptblock_obfuscation_are_detected() {
+        assert!(ids("<html><script>Function(atob(\"YWxlcnQoMSk=\"))();</script></html>", "hta")
+            .contains(&"obf_eval_decode".to_string()));
+        assert!(!ids("<html><script>Function(\"return 1\")();</script></html>", "hta")
+            .contains(&"obf_eval_decode".to_string()));
+        let codes = [
+            73, 69, 88, 40, 78, 101, 119, 45, 79, 98, 106, 101, 99, 116, 41, 46, 68, 111, 119,
+            110, 108, 111, 97, 100,
+        ];
+        let expr: Vec<String> = codes.iter().map(|code| format!("[char]{code}")).collect();
+        let script = format!("[ScriptBlock]::Create({})\n", expr.join(" + "));
+        let found = ids(&script, "ps1");
+        assert!(found.contains(&"obf_chr_build".to_string()));
+        assert!(found.contains(&"obf_dynamic_exec".to_string()));
     }
 }

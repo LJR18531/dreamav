@@ -61,7 +61,14 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   `esentutl ... ntds.dit` 凭据导出、VBS `Shell.Application.ShellExecute`；
   收紧 `persist_wmi_event`：仅查询/列出 WMI 订阅类不再命中，必须出现
   `Register-WmiEvent` 或订阅类与创建动作（`SpawnInstance_`/`Put_`/`Set-WmiInstance`/
-  `New-CimInstance`/`wmic ... create`/`mofcomp` 等）组合。
+  `New-CimInstance`/`wmic ... create`/`mofcomp` 等）组合。第五轮新增
+  `persist_registry_hijack`（Winlogon `Shell`/`Userinit`/`Taskman`/`Notify`、
+  `AppInit_DLLs`、IFEO `Debugger` 写入劫持：要求写操作与注册表路径/值名在前后
+  260~300 字符窗口内同时出现，只读查询不命中）与 `rundll32_script_host`
+  （`rundll32` 后 160 字符内出现 `javascript:`/`vbscript:`/`mshtml`/
+  `RunHTMLApplication`/`ShellExec_RunDLL` 等）；`persist_startup_copy` 补充
+  `Set-Content`/`Out-File`/`Add-Content` 写入启动目录；动态执行识别
+  `[ScriptBlock]::Create(`，`obf_eval_decode` 补充无 `new` 的 `Function(atob(...))`。
 - 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
   无正则回溯风险，所有模式在模块加载时编译。
 - Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，

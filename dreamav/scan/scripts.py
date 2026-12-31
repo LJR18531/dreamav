@@ -216,6 +216,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.20, "download", "primary",
         "msiexec 从远程 URL 安装 MSI",
     ),
+    "rundll32_script_host": _SignalDef(
+        0.24, "execution", "primary",
+        "rundll32 调用 javascript:/vbscript:/mshtml/ShellExec 等脚本宿主执行链",
+    ),
     "http_object": _SignalDef(
         0.14, "download", "primary",
         "脚本用 XMLHTTP/WinHttp.WinHttpRequest 主动发起 HTTP 请求",
@@ -260,6 +264,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "persist_wmi_event": _SignalDef(
         0.30, "persistence", "primary",
         "WMI 事件订阅持久化（__EventFilter / CommandLineEventConsumer / ActiveScriptEventConsumer / __FilterToConsumerBinding）",
+    ),
+    "persist_registry_hijack": _SignalDef(
+        0.28, "persistence", "primary",
+        "注册表劫持持久化（Winlogon Shell/Userinit、AppInit_DLLs 或 IFEO Debugger 写入）",
     ),
     # ---- 破坏性操作 / 凭据 ----
     "destroy_shadow_copies": _SignalDef(
@@ -987,9 +995,12 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
 
     # ---- 动态执行 ----
     dynamic_exec = False
-    if any(token in ctx.rule for token in ("eval", "execute", "executeglobal", "iex", "invoke-expression")):
+    if any(token in ctx.rule for token in (
+        "eval", "execute", "executeglobal", "iex", "invoke-expression", "scriptblock",
+    )):
         dynamic_exec = re.search(
-            r"\b(?:eval\s*\(|execute\s*\(|executeglobal\s*\(|\biex\b|invoke-expression)",
+            r"\b(?:eval\s*\(|execute\s*\(|executeglobal\s*\(|\biex\b|invoke-expression)|"
+            r"\[\s*scriptblock\s*\]\s*::\s*create\s*\(",
             ctx.rule,
         ) is not None
     constructed = bool(blobs) or chr_count >= 8 or any(
@@ -1000,7 +1011,7 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
     if dynamic_exec and constructed:
         hits.append(_signal("obf_dynamic_exec"))
     if re.search(
-        r"\b(?:eval|execute|executeglobal|settimeout|setinterval|new\s+function)\s*\(\s*"
+        r"\b(?:eval|execute|executeglobal|settimeout|setinterval|(?:new\s+)?function)\s*\(\s*"
         r"(?:window\.)?(?:atob|unescape|decodeuricomponent)\s*\(",
         ctx.rule,
     ):
@@ -1378,6 +1389,11 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("regsvr32_remote"))
     if "msiexec" in low and url_text and re.search(r"/i\s+[\"']?https?://", low):
         hits.append(_signal("msi_remote", url_text[:60]))
+    if "rundll32" in low and re.search(
+        r"\brundll32(?:\.exe)?\b[^\n]{0,160}(?:javascript\s*:|vbscript\s*:|mshtml|runhtmlapplication|shellexec_rundll|shell32\.dll,\s*shellexec)",
+        low,
+    ):
+        hits.append(_signal("rundll32_script_host"))
 
     http_object = re.search(
         r"(?:msxml2?\.xmlhttp|microsoft\.xmlhttp|winhttp\.winhttprequest)", low
@@ -1442,6 +1458,45 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
     return hits
 
 
+_WINLOGON_PATH_RE = re.compile(r"currentversion[\\/]+winlogon\b")
+_WINLOGON_VALUE_RE = re.compile(
+    r"/v\s+[\"']?(?:shell|userinit|taskman|notify)\b|"
+    r"-name\s+[\"']?(?:shell|userinit|taskman|notify)\b|"
+    r"[\"'](?:shell|userinit|taskman|notify)[\"']\s*[,=]|"
+    r"\b(?:shell|userinit|taskman)\s*="
+)
+_APPINIT_RE = re.compile(r"\bappinit_dlls\b")
+_IFEO_PATH_RE = re.compile(r"image file execution options\b")
+_IFEO_DEBUGGER_RE = re.compile(
+    r"/v\s+[\"']?debugger\b|-name\s+[\"']?debugger\b|"
+    r"[\"']debugger[\"']\s*[,=]|\bdebugger\s*="
+)
+_REG_WRITE_RE = re.compile(r"\breg(?:\.exe)?\s+(?:add|delete)\b|reg\.?write\b|(?:set|new)-itemproperty\b")
+
+
+def _registry_hijack(low: str) -> bool:
+    """Winlogon Shell/Userinit、AppInit_DLLs、IFEO Debugger 写入劫持。
+
+    要求「完整注册表路径/值名 + 写操作」在邻近窗口内同时成立；只读查询或
+    仅提到 Winlogon/IFEO 不命中，避免巡检脚本误报。
+    """
+    if not _REG_WRITE_RE.search(low):
+        return False
+    for match in _WINLOGON_PATH_RE.finditer(low):
+        window = low[max(0, match.start() - 260): match.end() + 260]
+        if _REG_WRITE_RE.search(window) and _WINLOGON_VALUE_RE.search(window):
+            return True
+    for match in _APPINIT_RE.finditer(low):
+        window = low[max(0, match.start() - 260): match.end() + 260]
+        if _REG_WRITE_RE.search(window):
+            return True
+    for match in _IFEO_PATH_RE.finditer(low):
+        window = low[max(0, match.start() - 300): match.end() + 300]
+        if _REG_WRITE_RE.search(window) and _IFEO_DEBUGGER_RE.search(window):
+            return True
+    return False
+
+
 def _wmi_event_persistence(low: str) -> bool:
     if "register-wmievent" in low:
         return True
@@ -1499,8 +1554,14 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
             r"getfolderpath\s*\(\s*[\"']startup",
             low,
         )
-    if startup and ("copy" in low or "xcopy" in low or "move" in low or ".lnk" in low):
-        if re.search(r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk)\b", low):
+    if startup and any(tok in low for tok in (
+        "copy", "xcopy", "move", ".lnk", "set-content", "out-file", "add-content",
+    )):
+        if re.search(
+            r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk|"
+            r"set-content|out-file|add-content)\b",
+            low,
+        ):
             hits.append(_signal("persist_startup_copy"))
             if re.search(r"attrib\s+\+h\b|attributes\s*=.*\bor\s+2|\+h\b", low):
                 hits.append(_signal("persist_startup_hidden"))
@@ -1518,6 +1579,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
 
     if _wmi_event_persistence(low):
         hits.append(_signal("persist_wmi_event"))
+    if _registry_hijack(low):
+        hits.append(_signal("persist_registry_hijack"))
     return hits
 
 

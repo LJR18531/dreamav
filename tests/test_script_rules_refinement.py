@@ -803,6 +803,58 @@ def test_vbs_shell_application_shellexecute_is_flagged() -> None:
     assert "vbs_ie_auto" in _signals(content, "exec.vbs")
 
 
+def test_registry_hijack_persistence_winlogon_appinit_ifeo() -> None:
+    positives = (
+        '@echo off\r\nreg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon" '
+        '/v Shell /t REG_SZ /d "explorer.exe, cmd.exe" /f\r\n',
+        "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' "
+        "-Name Userinit -Value 'C:\\Windows\\system32\\userinit.exe,C:\\temp\\a.exe'\n",
+        '@echo off\r\nreg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows" '
+        '/v AppInit_DLLs /t REG_SZ /d "C:\\temp\\evil.dll" /f\r\n',
+        '@echo off\r\nreg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe" '
+        '/v Debugger /t REG_SZ /d "cmd.exe /c calc" /f\r\n',
+    )
+    for content in positives:
+        assert "persist_registry_hijack" in _signals(content, "hijack.ps1"), content
+    for content in (
+        '@echo off\r\nreg query "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon" /v Shell\r\n',
+        "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe' -Name Debugger\n",
+        '@echo off\r\nreg add "HKCU\\Software\\App\\Settings" /v SomeValue /d 1 /f\r\n',
+    ):
+        assert "persist_registry_hijack" not in _signals(content, "query.ps1"), content
+
+
+def test_rundll32_script_host_and_startup_set_content() -> None:
+    assert "rundll32_script_host" in _signals(
+        'rundll32.exe javascript:"\\..\\mshtml,RunHTMLApplication ";alert(1)\r\n', "run.bat"
+    )
+    assert "rundll32_script_host" in _signals(
+        "rundll32.exe shell32.dll,ShellExec_RunDLL cmd.exe /c calc\r\n", "run.bat"
+    )
+    assert "rundll32_script_host" not in _signals(
+        "rundll32.exe user32.dll,LockWorkStation\r\n", "lock.bat"
+    )
+    startup = (
+        'Set-Content -Path "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\upd.ps1" '
+        "-Value 'Write-Host x'\n"
+    )
+    assert "persist_startup_copy" in _signals(startup, "startup.ps1")
+
+
+def test_function_decode_and_scriptblock_obfuscation() -> None:
+    assert "obf_eval_decode" in _signals(
+        '<html><script>Function(atob("YWxlcnQoMSk="))();</script></html>', "f.hta"
+    )
+    assert "obf_eval_decode" not in _signals(
+        '<html><script>Function("return 1")();</script></html>', "ok.hta"
+    )
+    codes = [73, 69, 88, 40, 78, 101, 119, 45, 79, 98, 106, 101, 99, 116, 41, 46, 68, 111, 119, 110, 108, 111, 97, 100]
+    script = "[ScriptBlock]::Create(" + " + ".join(f"[char]{code}" for code in codes) + ")\n"
+    signals = _signals(script, "sb.ps1")
+    assert "obf_chr_build" in signals
+    assert "obf_dynamic_exec" in signals
+
+
 def test_credential_dump_patterns_and_benign_exclusions() -> None:
     positives = (
         "rundll32 comsvcs.dll, MiniDump 123 lsass.dmp full",
@@ -935,6 +987,28 @@ def test_round3_rules_rust_and_python_parity() -> None:
             'Set sh = CreateObject("Shell.Application")\r\nsh.ShellExecute "calc.exe", "", "", "open", 0\r\n',
             "exec.vbs",
         ),
+        (
+            '@echo off\r\nreg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon" '
+            '/v Shell /t REG_SZ /d "cmd.exe" /f\r\n',
+            "winlogon.bat",
+        ),
+        (
+            '@echo off\r\nreg query "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon" /v Shell\r\n',
+            "query.bat",
+        ),
+        (
+            '@echo off\r\nreg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\notepad.exe" '
+            '/v Debugger /t REG_SZ /d "cmd.exe /c calc" /f\r\n',
+            "ifeo.bat",
+        ),
+        ('rundll32.exe javascript:"\\..\\mshtml,RunHTMLApplication ";alert(1)\r\n', "rundll.bat"),
+        (
+            'Set-Content -Path "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\upd.ps1" '
+            "-Value 'Write-Host x'\n",
+            "startup.ps1",
+        ),
+        ('<html><script>Function(atob("YWxlcnQoMSk="))();</script></html>', "f.hta"),
+        ("[ScriptBlock]::Create(" + " + ".join(f"[char]{code}" for code in codes) + ")\n", "sb.ps1"),
     )
     for text, name in samples:
         rust_result = scripts.analyze(text.encode("utf-8"), name)
