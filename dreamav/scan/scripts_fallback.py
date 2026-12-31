@@ -712,6 +712,12 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
             low,
         ):
             hits.append(_signal("ps_amsi_bypass"))
+    if "languagemode" in low and re.search(
+        r"languagemode\s*=\s*[\"']?full(?:language)?\b|"
+        r"languagemode\s*\]?\s*::\s*full(?:language)?\b",
+        low,
+    ):
+        hits.append(_signal("ps_language_mode_bypass"))
     if not any(hit["id"] == "ps_amsi_bypass" for hit in hits):
         # 反射式 AMSI 绕过常故意不出现 "amsi" 字面量：用 [Ref].Assembly.GetTypes()
         # + NonPublic/GetFields + Context/iUtils 组合识别。
@@ -943,6 +949,43 @@ _IFEO_DEBUGGER_RE = re.compile(
     r"[\"']debugger[\"']\s*[,=]|\bdebugger\s*="
 )
 _REG_WRITE_RE = re.compile(r"\breg(?:\.exe)?\s+(?:add|delete)\b|reg\.?write\b|(?:set|new)-itemproperty\b")
+_ACCESSIBILITY_TARGET_RE = re.compile(
+    r"\b(?:sethc|osk|utilman|magnify|narrator|displayswitch)\.exe\b"
+)
+_ACCESSIBILITY_SOURCE_RE = re.compile(r"\b(?:cmd|powershell|pwsh|explorer)(?:\.exe)?\b")
+_ACCESSIBILITY_COPY_ACTION_RE = re.compile(
+    r"\b(?:copy|xcopy|copy-item|copyfile)\b|\.copy\b|file\s*\]?\s*::\s*copy\b"
+)
+_UAC_VALUE_RE = re.compile(
+    r"\b(?:enablelua|consentpromptbehavioradmin|promptonsecuredesktop)\b"
+)
+_UAC_PATH_RE = re.compile(r"policies[\\/]+system\b")
+
+
+def _accessibility_backdoor(low: str) -> bool:
+    """复制 cmd/powershell/explorer 覆盖辅助功能程序（粘滞键后门）。"""
+    if not _ACCESSIBILITY_TARGET_RE.search(low):
+        return False
+    for match in _ACCESSIBILITY_TARGET_RE.finditer(low):
+        window = low[max(0, match.start() - 260): match.end() + 260]
+        if _ACCESSIBILITY_COPY_ACTION_RE.search(window) and _ACCESSIBILITY_SOURCE_RE.search(window):
+            return True
+    return False
+
+
+def _uac_registry_disable(low: str) -> bool:
+    """写 UAC 策略注册表并置零（EnableLUA/ConsentPromptBehaviorAdmin 等）。"""
+    if not _POLICY_WRITE_RE.search(low):
+        return False
+    for match in _UAC_VALUE_RE.finditer(low):
+        window = low[max(0, match.start() - 240): match.end() + 240]
+        if (
+            _UAC_PATH_RE.search(window)
+            and _POLICY_WRITE_RE.search(window)
+            and _VALUE_ZERO_RE.search(window)
+        ):
+            return True
+    return False
 
 
 def _registry_hijack(low: str) -> bool:
@@ -1052,6 +1095,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("persist_wmi_event"))
     if _registry_hijack(low):
         hits.append(_signal("persist_registry_hijack"))
+    if _accessibility_backdoor(low):
+        hits.append(_signal("persist_accessibility_backdoor"))
     return hits
 
 
@@ -1296,6 +1341,8 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("defense_firewall_disable"))
     if _defender_registry_tamper(low):
         hits.append(_signal("defense_defender_registry"))
+    if _uac_registry_disable(low):
+        hits.append(_signal("defense_uac_registry_disable"))
 
     if ("disabletaskmgr" in low or "disableregistrytools" in low or "disablecmd" in low
             or "nofolderoptions" in low or "hidefileext" in low or "norun" in low

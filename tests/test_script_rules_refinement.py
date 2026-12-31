@@ -1094,9 +1094,66 @@ def test_round3_rules_rust_and_python_parity() -> None:
         ),
         ('<html><script>Function(atob("YWxlcnQoMSk="))();</script></html>', "f.hta"),
         ("[ScriptBlock]::Create(" + " + ".join(f"[char]{code}" for code in codes) + ")\n", "sb.ps1"),
+        ('$ExecutionContext.SessionState.LanguageMode = "FullLanguage"\n', "langmode.ps1"),
+        ("copy /y C:\\Windows\\System32\\cmd.exe C:\\Windows\\System32\\sethc.exe\r\n", "sethc.bat"),
+        (
+            'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" '
+            "/v EnableLUA /t REG_DWORD /d 0 /f\r\n",
+            "uac.bat",
+        ),
     )
     for text, name in samples:
         rust_result = scripts.analyze(text.encode("utf-8"), name)
         py_result = scripts._analyze_python_text(text, rust_result.kind)
         assert rust_result.signals == py_result.signals, (name, rust_result.signals, py_result.signals)
         assert rust_result.score == py_result.score, name
+
+
+def test_language_mode_accessibility_and_uac_rules_with_low_fp() -> None:
+    positives = (
+        ('$ExecutionContext.SessionState.LanguageMode = "FullLanguage"\n', "langmode.ps1", "ps_language_mode_bypass"),
+        ("[System.Management.Automation.LanguageMode]::FullLanguage\n", "langtype.ps1", "ps_language_mode_bypass"),
+        ("copy /y C:\\Windows\\System32\\cmd.exe C:\\Windows\\System32\\sethc.exe\r\n", "sethc.bat", "persist_accessibility_backdoor"),
+        ("Copy-Item $env:WINDIR\\System32\\cmd.exe $env:WINDIR\\System32\\utilman.exe -Force\n", "utilman.ps1", "persist_accessibility_backdoor"),
+        (
+            'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" '
+            "/v EnableLUA /t REG_DWORD /d 0 /f\r\n",
+            "uac.bat",
+            "defense_uac_registry_disable",
+        ),
+        (
+            "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' "
+            "-Name ConsentPromptBehaviorAdmin -Value 0\n",
+            "uac.ps1",
+            "defense_uac_registry_disable",
+        ),
+    )
+    negatives = (
+        ("Write-Host $ExecutionContext.SessionState.LanguageMode\n", "read-langmode.ps1", "ps_language_mode_bypass"),
+        ("copy C:\\Windows\\System32\\sethc.exe C:\\backup\\sethc.exe.bak\r\n", "backup.bat", "persist_accessibility_backdoor"),
+        (
+            "reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableLUA\r\n",
+            "query-uac.bat",
+            "defense_uac_registry_disable",
+        ),
+        (
+            'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" '
+            "/v EnableLUA /t REG_DWORD /d 1 /f\r\n",
+            "enable-uac.bat",
+            "defense_uac_registry_disable",
+        ),
+    )
+    for text, name, signal in positives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name
+    for text, name, signal in negatives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal not in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal not in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name

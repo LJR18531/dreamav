@@ -89,6 +89,17 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     与 `pathlib` 依赖（改用 `__slots__` 结果类和 `os.path`）。实测导入
     `dreamav.scan.scripts`：耗时约 132.4 ms → 36.5 ms，`tracemalloc` 峰值约
     3072 KiB → 1757 KiB，模块顶层正则对象 44 → 0。
+  - 第八轮规则补强：新增 `ps_language_mode_bypass`（0.24，PowerShell 强制
+    `SessionState.LanguageMode = "FullLanguage"` 或
+    `[System.Management.Automation.LanguageMode]::FullLanguage`，仅读取
+    LanguageMode 不误报）、`persist_accessibility_backdoor`（0.28，复制
+    cmd/powershell/pwsh/explorer 覆盖辅助功能程序 sethc/osk/utilman/magnify/
+    narrator/displayswitch.exe，覆盖 copy/xcopy/Copy-Item/FSO CopyFile/.NET
+    File::Copy，普通备份不误报）、`defense_uac_registry_disable`（0.20，写
+    UAC 策略注册表将 EnableLUA/ConsentPromptBehaviorAdmin/
+    PromptOnSecureDesktop 置 0，要求写操作 + 路径 + 值名 + 零值近邻共存，
+    查询和写回 1 不误报）；Rust 与 Python 回退实现同步并纳入一致性测试。
+    本轮 release DLL 2,446,336 字节（较上轮 +2,560 字节）。
 
 ## 管道协议（v2，兼容 v1）
 

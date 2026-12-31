@@ -155,6 +155,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.24, "powershell", "primary",
         "出现高置信 AMSI 绕过特征（amsiInitFailed/AmsiUtils，或篡改 AmsiContext/Session）",
     ),
+    "ps_language_mode_bypass": _SignalDef(
+        0.24, "powershell", "primary",
+        "PowerShell 强制将 LanguageMode 设为 FullLanguage（绕过受限语言模式）",
+    ),
     "ps_defender_exclusion": _SignalDef(
         0.24, "powershell", "primary",
         "修改 Defender 排除项或关闭实时防护（Set-MpPreference/Add-MpPreference）",
@@ -266,6 +270,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.28, "persistence", "primary",
         "注册表劫持持久化（Winlogon Shell/Userinit、AppInit_DLLs 或 IFEO Debugger 写入）",
     ),
+    "persist_accessibility_backdoor": _SignalDef(
+        0.28, "persistence", "primary",
+        "复制 cmd/powershell/explorer 覆盖辅助功能程序（sethc/osk/utilman 等），疑似粘滞键后门",
+    ),
     # ---- 破坏性操作 / 凭据 ----
     "destroy_shadow_copies": _SignalDef(
         0.30, "destructive", "primary",
@@ -323,6 +331,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "defense_policy_sabotage": _SignalDef(
         0.18, "defense_evasion", "primary",
         "修改系统策略禁用任务管理器/注册表工具/显示隐藏文件等",
+    ),
+    "defense_uac_registry_disable": _SignalDef(
+        0.20, "defense_evasion", "primary",
+        "修改 UAC 注册表策略为不提示（EnableLUA/ConsentPromptBehaviorAdmin/PromptOnSecureDesktop=0）",
     ),
     "defense_wevtutil_clear": _SignalDef(
         0.22, "defense_evasion", "primary",

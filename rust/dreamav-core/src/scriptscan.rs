@@ -1013,6 +1013,27 @@ re_static!(
     RE_IFEO_DEBUGGER,
     r#"/v\s+["']?debugger\b|-name\s+["']?debugger\b|["']debugger["']\s*[,=]|\bdebugger\s*="#
 );
+re_static!(
+    RE_LANGUAGE_MODE_FULL,
+    r#"languagemode\s*=\s*["']?full(?:language)?\b|languagemode\s*\]?\s*::\s*full(?:language)?\b"#
+);
+re_static!(
+    RE_ACCESSIBILITY_TARGET,
+    r"\b(?:sethc|osk|utilman|magnify|narrator|displayswitch)\.exe\b"
+);
+re_static!(
+    RE_ACCESSIBILITY_SOURCE,
+    r"\b(?:cmd|powershell|pwsh|explorer)(?:\.exe)?\b"
+);
+re_static!(
+    RE_ACCESSIBILITY_COPY_ACTION,
+    r#"(?:\b(?:copy|xcopy|copy-item|copyfile)\b|\.copy\b|file\s*\]?\s*::\s*copy\b)"#
+);
+re_static!(
+    RE_UAC_VALUE,
+    r"\b(?:enablelua|consentpromptbehavioradmin|promptonsecuredesktop)\b"
+);
+re_static!(RE_UAC_PATH, r"policies[\\/]+system\b");
 
 const AV_SERVICES: &str = "windefend|windows defender|sense|securityhealthservice|wdnissvc|wuauserv|sharedaccess|mpssvc|mcafee|mcshield|avast|avastsvc|avgsvc|avp|kaspersky|ekrn|eset|nod32|symantec|ccsvchst|avguard|360rp|360sd|360safe|360tray|zhudongfangyu|qqpcmgr";
 const AV_PROCESSES: &str = "msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|qqpcmgr|zhudongfangyu|avastsvc|avgsvc|mcshield";
@@ -1263,6 +1284,9 @@ fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
             hits.push(hit("ps_amsi_bypass"));
         }
     }
+    if low.contains("languagemode") && RE_LANGUAGE_MODE_FULL.is_match(low) {
+        hits.push(hit("ps_language_mode_bypass"));
+    }
     if !hits.iter().any(|item| item.id == "ps_amsi_bypass")
         && RE_AMSI_REFLECT_TYPES.is_match(low)
         && RE_WORD_GETFIELDS.is_match(low)
@@ -1451,6 +1475,35 @@ fn wmi_event_persistence(low: &str) -> bool {
     has_class && RE_WMI_PERSIST_ACTION.is_match(low)
 }
 
+fn accessibility_backdoor(low: &str) -> bool {
+    if !RE_ACCESSIBILITY_TARGET.is_match(low) {
+        return false;
+    }
+    for m in RE_ACCESSIBILITY_TARGET.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 260, 260);
+        if RE_ACCESSIBILITY_COPY_ACTION.is_match(window) && RE_ACCESSIBILITY_SOURCE.is_match(window) {
+            return true;
+        }
+    }
+    false
+}
+
+fn uac_registry_disable(low: &str) -> bool {
+    if !RE_POLICY_WRITE.is_match(low) {
+        return false;
+    }
+    for m in RE_UAC_VALUE.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 240, 240);
+        if RE_UAC_PATH.is_match(window)
+            && RE_POLICY_WRITE.is_match(window)
+            && RE_VALUE_ZERO.is_match(window)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn registry_hijack(low: &str) -> bool {
     if !RE_REG_WRITE.is_match(low) {
         return false;
@@ -1520,6 +1573,9 @@ fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
     }
     if registry_hijack(low) {
         hits.push(hit("persist_registry_hijack"));
+    }
+    if accessibility_backdoor(low) {
+        hits.push(hit("persist_accessibility_backdoor"));
     }
     hits
 }
@@ -1627,6 +1683,9 @@ fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
     }
     if defender_registry_tamper(low) {
         hits.push(hit("defense_defender_registry"));
+    }
+    if uac_registry_disable(low) {
+        hits.push(hit("defense_uac_registry_disable"));
     }
     if contains_any(
         low,
@@ -2637,6 +2696,32 @@ mod tests {
             .contains(&"rundll32_script_host".to_string()));
         let startup = "Set-Content -Path \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\upd.ps1\" -Value 'Write-Host x'\n";
         assert!(ids(startup, "ps1").contains(&"persist_startup_copy".to_string()));
+    }
+
+    #[test]
+    fn language_mode_accessibility_and_uac_rules_require_strong_evidence() {
+        let lm = "$ExecutionContext.SessionState.LanguageMode = \"FullLanguage\"\n";
+        assert!(ids(lm, "ps1").contains(&"ps_language_mode_bypass".to_string()));
+        let lm_type = "[System.Management.Automation.LanguageMode]::FullLanguage\n";
+        assert!(ids(lm_type, "ps1").contains(&"ps_language_mode_bypass".to_string()));
+        assert!(!ids("Write-Host $ExecutionContext.SessionState.LanguageMode\n", "ps1")
+            .contains(&"ps_language_mode_bypass".to_string()));
+
+        let acc = "copy /y C:\\Windows\\System32\\cmd.exe C:\\Windows\\System32\\sethc.exe\r\n";
+        assert!(ids(acc, "bat").contains(&"persist_accessibility_backdoor".to_string()));
+        let acc_ps = "Copy-Item $env:WINDIR\\System32\\cmd.exe $env:WINDIR\\System32\\utilman.exe -Force\n";
+        assert!(ids(acc_ps, "ps1").contains(&"persist_accessibility_backdoor".to_string()));
+        let backup = "copy C:\\Windows\\System32\\sethc.exe C:\\backup\\sethc.exe.bak\r\n";
+        assert!(!ids(backup, "bat").contains(&"persist_accessibility_backdoor".to_string()));
+
+        let uac = "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableLUA /t REG_DWORD /d 0 /f\r\n";
+        assert!(ids(uac, "bat").contains(&"defense_uac_registry_disable".to_string()));
+        let uac_ps = "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name ConsentPromptBehaviorAdmin -Value 0\n";
+        assert!(ids(uac_ps, "ps1").contains(&"defense_uac_registry_disable".to_string()));
+        let query = "reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableLUA\r\n";
+        assert!(!ids(query, "bat").contains(&"defense_uac_registry_disable".to_string()));
+        let enable = "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v EnableLUA /t REG_DWORD /d 1 /f\r\n";
+        assert!(!ids(enable, "bat").contains(&"defense_uac_registry_disable".to_string()));
     }
 
     #[test]
