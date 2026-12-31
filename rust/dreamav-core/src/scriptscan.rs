@@ -1032,6 +1032,10 @@ re_static!(
     r"%temp%|%tmp%|users[\\/]+public|programdata|/tmp/|[\\/]temp[\\/]|\$env:(?:temp|tmp|public|programdata)|uploadfile|-infile\b|invoke-webrequest|invoke-restmethod|webclient|https?://|\.zip\b|\.rar\b|\.7z\b"
 );
 re_static!(
+    RE_CRED_WIFI_DUMP,
+    r"\bnetsh(?:\.exe)?\s+wlan\s+show\s+profiles?\b[^\n]{0,200}\bkey\s*=\s*clear\b"
+);
+re_static!(
     RE_STOP_CRITICAL,
     r#"\bstop-process\b[^\n]{0,100}(?:-name\s+)?["']?(winlogon|lsass|csrss|smss|wininit)\b"#
 );
@@ -1055,7 +1059,14 @@ re_static!(
     r#"/v\s+["']?debugger\b|-name\s+["']?debugger\b|["']debugger["']\s*[,=]|\bdebugger\s*="#
 );
 re_static!(RE_EXPLORER_RUN, r"(?:policies[\\/]+)?explorer[\\/]+run\b");
+re_static!(RE_DESKTOP_PATH, r"control panel\\+desktop\b");
+re_static!(RE_SCRNSAVE, r"\bscrnsave\.exe\b");
 re_static!(RE_REG_SETVALUE, r"\.setvalue\s*\(");
+re_static!(RE_RDP_DENY, r"\bfdenytsconnections\b");
+re_static!(
+    RE_RDP_FIREWALL_OPEN,
+    r#"\bnetsh\b[^\n]{0,160}\b(?:advfirewall\s+firewall\s+)?(?:add|set)\s+rule\b[^\n]{0,220}(?:3389|remote desktop)|netsh\b[^\n]{0,180}\bfirewall\b[^\n]{0,120}\b(?:add|set)\b[^\n]{0,160}3389|(?:enable|new)-netfirewallrule\b[^\n]{0,180}(?:remote desktop|3389)"#
+);
 re_static!(
     RE_LANGUAGE_MODE_FULL,
     r#"languagemode\s*=\s*["']?full(?:language)?\b|languagemode\s*\]?\s*::\s*full(?:language)?\b"#
@@ -1274,7 +1285,7 @@ fn collect_credentials(ctx: &Ctx<'_>) -> Vec<Hit> {
         || low.contains("esentutl")
         || (low.contains("reg") && low.contains("save"));
     if !has_cred_gate && !low.contains("login data") && !low.contains("logins.json")
-        && !low.contains("key4.db") && !low.contains("cookies")
+        && !low.contains("key4.db") && !low.contains("cookies") && !low.contains("wlan")
     {
         return Vec::new();
     }
@@ -1291,6 +1302,9 @@ fn collect_credentials(ctx: &Ctx<'_>) -> Vec<Hit> {
     }
     if browser_credential_steal(low) {
         hits.push(hit("credential_browser_steal"));
+    }
+    if RE_CRED_WIFI_DUMP.is_match(low) {
+        hits.push(hit("credential_wifi_dump"));
     }
     hits
 }
@@ -1540,6 +1554,36 @@ fn wmi_event_persistence(low: &str) -> bool {
     has_class && RE_WMI_PERSIST_ACTION.is_match(low)
 }
 
+fn screensaver_persistence(low: &str) -> bool {
+    if !RE_SCRNSAVE.is_match(low) || !RE_DESKTOP_PATH.is_match(low) {
+        return false;
+    }
+    for m in RE_DESKTOP_PATH.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 260, 260);
+        if RE_SCRNSAVE.is_match(window)
+            && (RE_REG_WRITE.is_match(window) || RE_REG_SETVALUE.is_match(window))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn rdp_enable(low: &str) -> bool {
+    if !RE_RDP_DENY.is_match(low) || !RE_RDP_FIREWALL_OPEN.is_match(low) {
+        return false;
+    }
+    for m in RE_RDP_DENY.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 240, 240);
+        if RE_VALUE_ZERO.is_match(window)
+            && (RE_REG_WRITE.is_match(window) || RE_REG_SETVALUE.is_match(window))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn explorer_run_persistence(low: &str) -> bool {
     if !RE_EXPLORER_RUN.is_match(low) {
         return false;
@@ -1657,6 +1701,9 @@ fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
     }
     if explorer_run_persistence(low) {
         hits.push(hit("persist_explorer_run"));
+    }
+    if screensaver_persistence(low) {
+        hits.push(hit("persist_screensaver"));
     }
     hits
 }
@@ -1793,6 +1840,9 @@ fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
         && RE_EVENTLOG_DISABLE.is_match(low)
     {
         hits.push(hit("defense_eventlog_disable"));
+    }
+    if rdp_enable(low) {
+        hits.push(hit("defense_rdp_enable"));
     }
     if low.contains("taskkill") {
         let mut critical: Vec<&str> = RE_TASKKILL_CRITICAL
@@ -2845,6 +2895,28 @@ mod tests {
         assert!(!ids(evt_query, "bat").contains(&"defense_eventlog_disable".to_string()));
         let evt_enable = "wevtutil sl Application /e:true\r\n";
         assert!(!ids(evt_enable, "bat").contains(&"defense_eventlog_disable".to_string()));
+    }
+
+    #[test]
+    fn screensaver_rdp_and_wifi_rules_require_combined_evidence() {
+        let scr = "reg add \"HKCU\\Control Panel\\Desktop\" /v SCRNSAVE.EXE /t REG_SZ /d \"C:\\tmp\\x.scr\" /f\r\n";
+        assert!(ids(scr, "bat").contains(&"persist_screensaver".to_string()));
+        let scr_ps = "Set-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop' -Name 'SCRNSAVE.EXE' -Value 'C:\\tmp\\x.scr'\n";
+        assert!(ids(scr_ps, "ps1").contains(&"persist_screensaver".to_string()));
+        let scr_query = "reg query \"HKCU\\Control Panel\\Desktop\" /v SCRNSAVE.EXE\r\n";
+        assert!(!ids(scr_query, "bat").contains(&"persist_screensaver".to_string()));
+
+        let rdp = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 0 /f\r\nnetsh advfirewall firewall add rule name=\"RDP\" dir=in protocol=tcp localport=3389 action=allow\r\n";
+        assert!(ids(rdp, "bat").contains(&"defense_rdp_enable".to_string()));
+        let rdp_reg_only = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 0 /f\r\n";
+        assert!(!ids(rdp_reg_only, "bat").contains(&"defense_rdp_enable".to_string()));
+        let rdp_blocked = "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 1 /f\r\nnetsh advfirewall firewall add rule name=\"RDP\" dir=in protocol=tcp localport=3389 action=allow\r\n";
+        assert!(!ids(rdp_blocked, "bat").contains(&"defense_rdp_enable".to_string()));
+
+        let wifi = "netsh wlan show profile name=Home key=clear\r\n";
+        assert!(ids(wifi, "bat").contains(&"credential_wifi_dump".to_string()));
+        let wifi_plain = "netsh wlan show profile name=Home\r\n";
+        assert!(!ids(wifi_plain, "bat").contains(&"credential_wifi_dump".to_string()));
     }
 
     #[test]

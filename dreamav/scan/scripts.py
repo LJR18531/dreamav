@@ -277,6 +277,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.24, "persistence", "primary",
         "写入 Policies\\Explorer\\Run 隐藏自启动项（普通 Run 键之外的用户级持久化位置）",
     ),
+    "persist_screensaver": _SignalDef(
+        0.20, "persistence", "primary",
+        "修改 Control Panel\\Desktop 的 SCRNSAVE.EXE 屏保程序（注册表持久化）",
+    ),
     # ---- 破坏性操作 / 凭据 ----
     "destroy_shadow_copies": _SignalDef(
         0.30, "destructive", "primary",
@@ -305,6 +309,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "credential_browser_steal": _SignalDef(
         0.24, "credential", "primary",
         "复制/打包浏览器凭据文件（Login Data/Cookies/logins.json/key4.db）到临时目录、公共目录或压缩包",
+    ),
+    "credential_wifi_dump": _SignalDef(
+        0.22, "credential", "primary",
+        "导出本机保存的 Wi-Fi 配置与明文密码（netsh wlan show profile ... key=clear）",
     ),
     "account_add": _SignalDef(
         0.30, "account", "primary",
@@ -350,6 +358,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "defense_eventlog_disable": _SignalDef(
         0.18, "defense_evasion", "primary",
         "停止/禁用 Windows 事件日志服务或关闭日志记录（eventlog 服务、wevtutil sl /e:false）",
+    ),
+    "defense_rdp_enable": _SignalDef(
+        0.22, "defense_evasion", "primary",
+        "同时启用 RDP 注册表开关并放行远程桌面防火墙（3389/Remote Desktop）",
     ),
     "defense_process_kill_critical": _SignalDef(
         0.16, "defense_evasion", "primary",
@@ -492,10 +504,13 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
 }
 
-# 公开只读元数据，评估工具与文档直接使用，避免两处维护。
-SIGNAL_WEIGHTS: dict[str, float] = {sid: d.weight for sid, d in _SIGNALS.items()}
-SIGNAL_FAMILIES: dict[str, str] = {sid: d.family for sid, d in _SIGNALS.items()}
-SIGNAL_ROLES: dict[str, str] = {sid: d.role for sid, d in _SIGNALS.items()}
+# 公开只读元数据：高频路径无需这些派生映射，首次访问时再由模块
+# __getattr__ 生成并缓存，避免导入 scripts 时多分配三份字典。
+_SIGNAL_MAP_FIELDS = {
+    "SIGNAL_WEIGHTS": "weight",
+    "SIGNAL_FAMILIES": "family",
+    "SIGNAL_ROLES": "role",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +641,11 @@ def _load_fallback():
 
 def __getattr__(name: str):
     """按需加载回退模块里的解码/规则函数，正常 Rust 路径不编译其正则。"""
+    field = _SIGNAL_MAP_FIELDS.get(name)
+    if field is not None:
+        value = {sid: getattr(definition, field) for sid, definition in _SIGNALS.items()}
+        globals()[name] = value
+        return value
     if name in {
         "__all__", "__path__", "__spec__", "__loader__", "__package__",
         "__file__", "__cached__",

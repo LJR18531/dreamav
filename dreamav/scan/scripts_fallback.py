@@ -951,6 +951,14 @@ _IFEO_DEBUGGER_RE = re.compile(
 _REG_WRITE_RE = re.compile(r"\breg(?:\.exe)?\s+(?:add|delete)\b|reg\.?write\b|(?:set|new)-itemproperty\b")
 _REG_SETVALUE_RE = re.compile(r"\.setvalue\s*\(")
 _EXPLORER_RUN_RE = re.compile(r"(?:policies[\\/]+)?explorer[\\/]+run\b")
+_DESKTOP_PATH_RE = re.compile(r"control panel\\+desktop\b")
+_SCRNSAVE_RE = re.compile(r"\bscrnsave\.exe\b")
+_RDP_DENY_RE = re.compile(r"\bfdenytsconnections\b")
+_RDP_FIREWALL_OPEN_RE = re.compile(
+    r"""\bnetsh\b[^\n]{0,160}\b(?:advfirewall\s+firewall\s+)?(?:add|set)\s+rule\b[^\n]{0,220}(?:3389|remote desktop)|"""
+    r"""netsh\b[^\n]{0,180}\bfirewall\b[^\n]{0,120}\b(?:add|set)\b[^\n]{0,160}3389|"""
+    r"""(?:enable|new)-netfirewallrule\b[^\n]{0,180}(?:remote desktop|3389)"""
+)
 _ACCESSIBILITY_TARGET_RE = re.compile(
     r"\b(?:sethc|osk|utilman|magnify|narrator|displayswitch)\.exe\b"
 )
@@ -996,6 +1004,30 @@ def _explorer_run_persistence(low: str) -> bool:
     for match in _EXPLORER_RUN_RE.finditer(low):
         window = low[max(0, match.start() - 220): match.end() + 220]
         if _REG_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window):
+            return True
+    return False
+
+
+def _screensaver_persistence(low: str) -> bool:
+    if not _SCRNSAVE_RE.search(low) or not _DESKTOP_PATH_RE.search(low):
+        return False
+    for match in _DESKTOP_PATH_RE.finditer(low):
+        window = low[max(0, match.start() - 260): match.end() + 260]
+        if _SCRNSAVE_RE.search(window) and (
+            _REG_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window)
+        ):
+            return True
+    return False
+
+
+def _rdp_enable(low: str) -> bool:
+    if not _RDP_DENY_RE.search(low) or not _RDP_FIREWALL_OPEN_RE.search(low):
+        return False
+    for match in _RDP_DENY_RE.finditer(low):
+        window = low[max(0, match.start() - 240): match.end() + 240]
+        if _VALUE_ZERO_RE.search(window) and (
+            _REG_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window)
+        ):
             return True
     return False
 
@@ -1111,6 +1143,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("persist_accessibility_backdoor"))
     if _explorer_run_persistence(low):
         hits.append(_signal("persist_explorer_run"))
+    if _screensaver_persistence(low):
+        hits.append(_signal("persist_screensaver"))
     return hits
 
 
@@ -1289,6 +1323,9 @@ _CRED_BROWSER_DEST_RE = re.compile(
     r"\$env:(?:temp|tmp|public|programdata)|uploadfile|-infile\b|"
     r"invoke-webrequest|invoke-restmethod|webclient|https?://|\.zip\b|\.rar\b|\.7z\b"
 )
+_CRED_WIFI_DUMP_RE = re.compile(
+    r"\bnetsh(?:\.exe)?\s+wlan\s+show\s+profiles?\b[^\n]{0,200}\bkey\s*=\s*clear\b"
+)
 _STOP_CRITICAL_RE = re.compile(
     r"\bstop-process\b[^\n]{0,100}(?:-name\s+)?[\"']?(winlogon|lsass|csrss|smss|wininit)\b"
 )
@@ -1320,7 +1357,7 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
     )
     if not has_cred_gate and not (
         "login data" in low or "logins.json" in low or "key4.db" in low
-        or "cookies" in low
+        or "cookies" in low or "wlan" in low
     ):
         return []
     hits: list[dict[str, Any]] = []
@@ -1335,6 +1372,8 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("credential_dump"))
     if _browser_credential_steal(low):
         hits.append(_signal("credential_browser_steal"))
+    if _CRED_WIFI_DUMP_RE.search(low):
+        hits.append(_signal("credential_wifi_dump"))
     return hits
 
 
@@ -1414,6 +1453,8 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         low,
     ):
         hits.append(_signal("defense_eventlog_disable"))
+    if _rdp_enable(low):
+        hits.append(_signal("defense_rdp_enable"))
 
     if "taskkill" in low:
         critical = re.findall(

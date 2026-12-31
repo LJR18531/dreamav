@@ -118,6 +118,17 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     （0.18，停止/禁用 `eventlog` 服务或 `wevtutil sl ... /e:false` 关闭事件
     日志，`sc query` 与 `/e:true` 不误报）；Rust 与 Python 回退实现同步，
     定向测试 146 项通过。本轮 release DLL 2,450,944 字节。
+  - 第十轮规则与导入减负：`SIGNAL_WEIGHTS`/`SIGNAL_FAMILIES`/`SIGNAL_ROLES`
+    改为通过模块 `__getattr__` 首次访问时生成并缓存，正常导入 `scripts` 不再
+    预建三份派生字典，且访问这些元数据不会触发回退模块加载；新增
+    `persist_screensaver`（0.20，写 `Control Panel\Desktop` 的
+    `SCRNSAVE.EXE` 屏保注册表值，要求路径 ±260 字符内有写入动作，只读查询
+    不误报）、`defense_rdp_enable`（0.22，同时出现启用 RDP 的
+    `fDenyTSConnections=0` 注册表写入与放行远程桌面/3389 的防火墙规则，
+    单改注册表或写回 1 不误报）、`credential_wifi_dump`（0.22，
+    `netsh wlan show profile ... key=clear` 导出明文 Wi-Fi 密码，普通
+    `netsh wlan show profile` 不误报）；Rust 与 Python 回退实现同步，定向
+    测试 147 项通过。本轮 release DLL 2,454,016 字节。
 
 ## 管道协议（v2，兼容 v1）
 

@@ -1217,3 +1217,62 @@ def test_browser_credentials_explorer_run_and_eventlog_rules_with_low_fp() -> No
             rust_result = scripts.analyze(text.encode("utf-8"), name)
             assert signal not in rust_result.signals, (name, rust_result.signals)
             assert rust_result.signals == py_result.signals, name
+
+
+def test_screensaver_rdp_and_wifi_rules_with_low_fp() -> None:
+    positives = (
+        (
+            'reg add "HKCU\\Control Panel\\Desktop" /v SCRNSAVE.EXE /t REG_SZ /d "C:\\tmp\\x.scr" /f\r\n',
+            "scr.bat",
+            "persist_screensaver",
+        ),
+        (
+            "Set-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop' -Name 'SCRNSAVE.EXE' "
+            "-Value 'C:\\tmp\\x.scr'\n",
+            "scr.ps1",
+            "persist_screensaver",
+        ),
+        (
+            'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server" '
+            "/v fDenyTSConnections /t REG_DWORD /d 0 /f\r\n"
+            'netsh advfirewall firewall add rule name="RDP" dir=in protocol=tcp localport=3389 action=allow\r\n',
+            "rdp.bat",
+            "defense_rdp_enable",
+        ),
+        ("netsh wlan show profile name=Home key=clear\r\n", "wifi.bat", "credential_wifi_dump"),
+    )
+    negatives = (
+        (
+            'reg query "HKCU\\Control Panel\\Desktop" /v SCRNSAVE.EXE\r\n',
+            "query-scr.bat",
+            "persist_screensaver",
+        ),
+        (
+            'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server" '
+            "/v fDenyTSConnections /t REG_DWORD /d 0 /f\r\n",
+            "rdp-reg-only.bat",
+            "defense_rdp_enable",
+        ),
+        (
+            'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server" '
+            "/v fDenyTSConnections /t REG_DWORD /d 1 /f\r\n"
+            'netsh advfirewall firewall add rule name="RDP" dir=in protocol=tcp localport=3389 action=allow\r\n',
+            "rdp-blocked.bat",
+            "defense_rdp_enable",
+        ),
+        ("netsh wlan show profile name=Home\r\n", "wifi-plain.bat", "credential_wifi_dump"),
+    )
+    for text, name, signal in positives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name
+    for text, name, signal in negatives:
+        py_result = scripts._analyze_python_text(text, scripts.guess_kind(text, "." + name.rsplit(".", 1)[1]))
+        assert signal not in py_result.signals, (name, py_result.signals)
+        if _rust_script_ready():
+            rust_result = scripts.analyze(text.encode("utf-8"), name)
+            assert signal not in rust_result.signals, (name, rust_result.signals)
+            assert rust_result.signals == py_result.signals, name
