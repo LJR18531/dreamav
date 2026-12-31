@@ -65,6 +65,10 @@ if rules_dir.exists():
     peid = rules_dir / "peid"
     if peid.exists():
         datas.append((str(peid), "data/rules/peid"))
+    # 第三方开源 YARA 规则包（MIT，由 tools/sync_open_source_yara.py 同步到 data/rules/oss）
+    oss_rules = rules_dir / "oss"
+    if oss_rules.exists():
+        datas.append((str(oss_rules), "data/rules/oss"))
 
 external_rules = Path(r"E:\le\rules")
 if external_rules.exists():

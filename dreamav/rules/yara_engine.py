@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -43,6 +44,10 @@ except Exception as exc:  # pragma: no cover
     YARA_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 RULE_SUFFIXES = {".yar", ".yara"}
+# 第三方规则包元数据文件（放在规则包根目录）：只描述来源/许可证/缺省严重度，
+# 不修改第三方规则正文。YaraEngine 读取 default_severity 与 rule_severity 策略。
+PACK_MANIFEST_NAME = "dreamav_pack.json"
+
 
 # 规则文件允许的标签 -> 严重度。未知标签按 medium 处理。
 SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
@@ -51,7 +56,14 @@ SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 # 规则块起点：`rule NAME {` / `private rule NAME {` / `global rule NAME {`
 # 注意：YARA 允许把 `{` 写到下一行（本机规则库就是这样写的），所以用 \s*。
 _RULE_BLOCK_RE = re.compile(r"^[ \t]*(?:(?:private|global)[ \t]+)?rule[ \t]+([A-Za-z0-9_]+)\s*\{", re.MULTILINE)
-_RULE_KEYWORD_RE = re.compile(r"^[ \t]*(?:(?:private|global)[ \t]+)?rule[ \t]+[A-Za-z0-9_]+\s*\{", re.MULTILINE)
+# 计数用：允许 rule NAME : tag1 tag2 { ... }（第三方规则常见写法）。
+# _RULE_BLOCK_RE 仍保持严格格式，使带标签文件在 MZ 门控分型里 fail-open（不跳过）。
+_RULE_KEYWORD_RE = re.compile(
+    r"^[ \t]*(?:(?:private|global)[ \t]+)?rule[ \t]+[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:[ \t]*:[ \t]*[A-Za-z_][A-Za-z0-9_]*(?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)*)?"
+    r"[ \t\r\n]*\{",
+    re.MULTILINE,
+)
 # condition 的第一项必须恰好是「MZ 门」，且用 and 连接后续条件。
 # YARA 允许把条件换行写（本机规则库就是 `uint16(0) == 0x5A4D\n and (...)`），
 # 所以 and 前必须接受换行/缩进：旧正则只认 [ \t]+，导致 packed.yar 被判定为
@@ -137,6 +149,10 @@ class YaraEngine:
         self.rule_files: list[Path] = []
         self.load_errors: list[str] = []
         self._loaded = False
+        # 第三方规则包策略（dreamav_pack.json）：namespace=规则文件 stem。
+        self.namespace_severity: dict[str, str] = {}
+        self.namespace_rule_severity: dict[tuple[str, str], str] = {}
+        self.pack_policies: dict[str, dict[str, Any]] = {}
         # 运行期统计（只用于报告/基准，不影响判定）
         self.stats: dict[str, int] = {"scan_full": 0, "scan_non_mz": 0, "skipped_non_mz": 0}
 
@@ -168,6 +184,8 @@ class YaraEngine:
         if not files:
             self.load_errors.append("未找到任何 .yar/.yara 规则文件")
             return 0
+
+        self._refresh_pack_policies(files)
 
         sources: dict[str, str] = {}
         for path in files:
@@ -207,6 +225,118 @@ class YaraEngine:
                 self.rule_count = 0
                 self.rule_file_count = 0
         return self.rule_file_count
+
+    def _refresh_pack_policies(self, files: Sequence[Path]) -> None:
+        """读取规则包侧车 ``dreamav_pack.json``，不修改规则正文。
+
+        策略优先级：规则 meta.severity > 规则包 rule_severity 覆盖 > 既有标签映射
+        > 规则包 default_severity > medium。坏清单只记录加载错误并忽略该包策略，
+        不影响规则本身照常编译。
+        """
+        self.namespace_severity = {}
+        self.namespace_rule_severity = {}
+        self.pack_policies = {}
+        manifest_files: dict[Path, Path] = {}
+        for rule_dir in self.rule_dirs:
+            if rule_dir.is_dir():
+                try:
+                    for mf in rule_dir.rglob(PACK_MANIFEST_NAME):
+                        if mf.is_file():
+                            manifest_files[mf.parent] = mf
+                except OSError:
+                    pass
+                # 兼容规则目录本身位于某个规则包内部、清单在其上级的情况
+                for parent in rule_dir.parents:
+                    mf = parent / PACK_MANIFEST_NAME
+                    if mf.is_file():
+                        manifest_files.setdefault(parent, mf)
+                        break
+            elif rule_dir.is_file():
+                for parent in rule_dir.parents:
+                    mf = parent / PACK_MANIFEST_NAME
+                    if mf.is_file():
+                        manifest_files.setdefault(parent, mf)
+                        break
+        if not manifest_files:
+            return
+        parsed: dict[Path, dict[str, Any] | None] = {}
+        for manifest_dir, manifest_path in manifest_files.items():
+            try:
+                data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("清单根节点必须是对象")
+                parsed[manifest_dir] = data
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                self.load_errors.append(f"{manifest_path}: 规则包清单读取失败 {exc}")
+                parsed[manifest_dir] = None
+        for path in files:
+            manifest_dir: Path | None = None
+            for parent in path.parents:
+                if parent in parsed:
+                    manifest_dir = parent
+                    break
+            if manifest_dir is None:
+                continue
+            data = parsed[manifest_dir]
+            if not data:
+                continue
+            pack_name = str(data.get("name") or manifest_dir.name)
+            default_severity = str(data.get("default_severity") or "").strip().lower()
+            if default_severity not in SEVERITY_ORDER:
+                default_severity = ""
+            raw_overrides = data.get("rule_severity")
+            rule_overrides: dict[str, str] = {}
+            if isinstance(raw_overrides, dict):
+                for rule_name, severity in raw_overrides.items():
+                    sev = str(severity).strip().lower()
+                    if sev in SEVERITY_ORDER:
+                        rule_overrides[str(rule_name)] = sev
+            entry = self.pack_policies.setdefault(pack_name, {
+                "default_severity": default_severity or None,
+                "rule_severity": rule_overrides,
+                "files": 0,
+            })
+            entry["files"] += 1
+            namespace = path.stem
+            if default_severity:
+                self.namespace_severity[namespace] = default_severity
+            for rule_name, severity in rule_overrides.items():
+                self.namespace_rule_severity[(namespace, rule_name)] = severity
+
+    def _resolve_hit_severity(
+        self,
+        namespace: str,
+        rule_name: str,
+        meta: dict[str, Any],
+        tags: Iterable[str],
+    ) -> str:
+        explicit = str(meta.get("severity", "")).strip().lower()
+        if explicit in SEVERITY_ORDER:
+            return explicit
+        override = self.namespace_rule_severity.get((str(namespace), str(rule_name)))
+        if override in SEVERITY_ORDER:
+            return override
+        base = _hit_severity(meta, tags)
+        if base != "medium":
+            return base
+        default = self.namespace_severity.get(str(namespace))
+        if default in SEVERITY_ORDER:
+            return default
+        return base
+
+    def _hit_from_match(self, match: Any) -> YaraHit:
+        meta = dict(getattr(match, "meta", {}) or {})
+        tags = list(getattr(match, "tags", []) or [])
+        namespace = str(getattr(match, "namespace", "default"))
+        rule_name = str(getattr(match, "rule", "?"))
+        return YaraHit(
+            rule=rule_name,
+            namespace=namespace,
+            tags=tags,
+            meta=meta,
+            matched_strings=len(getattr(match, "strings", []) or []),
+            severity=self._resolve_hit_severity(namespace, rule_name, meta, tags),
+        )
 
     def _build_non_mz_ruleset(self, sources: dict[str, str]) -> None:
         """编译一份「去掉仅 PE 规则文件」的规则集，供非 MZ 输入使用。
@@ -260,22 +390,7 @@ class YaraEngine:
         except Exception as exc:
             self.load_errors.append(f"扫描异常: {exc}")
             return []
-        hits: list[YaraHit] = []
-        for m in matches:
-            meta = dict(getattr(m, "meta", {}) or {})
-            tags = list(getattr(m, "tags", []) or [])
-            severity = _hit_severity(meta, tags)
-            strings = getattr(m, "strings", []) or []
-            hits.append(
-                YaraHit(
-                    rule=str(getattr(m, "rule", "?")),
-                    namespace=str(getattr(m, "namespace", "default")),
-                    tags=tags,
-                    meta=meta,
-                    matched_strings=len(strings),
-                    severity=severity,
-                )
-            )
+        hits: list[YaraHit] = [self._hit_from_match(m) for m in matches]
         _ = started
         return hits
 
@@ -297,21 +412,7 @@ class YaraEngine:
         except Exception as exc:
             self.load_errors.append(f"扫描异常 {path}: {exc}")
             return []
-        hits: list[YaraHit] = []
-        for m in matches:
-            meta = dict(getattr(m, "meta", {}) or {})
-            tags = list(getattr(m, "tags", []) or [])
-            hits.append(
-                YaraHit(
-                    rule=str(getattr(m, "rule", "?")),
-                    namespace=str(getattr(m, "namespace", "default")),
-                    tags=tags,
-                    meta=meta,
-                    matched_strings=len(getattr(m, "strings", []) or []),
-                    severity=_hit_severity(meta, tags),
-                )
-            )
-        return hits
+        return [self._hit_from_match(m) for m in matches]
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -323,6 +424,7 @@ class YaraEngine:
             # 非 PE 输入时被跳过的规则文件（每条规则都以 uint16(0)==0x5A4D 为前提）
             "mz_gated_rule_files": list(self.mz_gated_files),
             "non_mz_ruleset": self.rules_non_mz is not None,
+            "pack_policies": self.pack_policies,
             "scan_stats": dict(self.stats),
             "errors": self.load_errors[:10],
         }

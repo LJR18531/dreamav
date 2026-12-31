@@ -28,6 +28,10 @@ foreach ($dir in @('_internal', 'webhost', 'browser-extension', 'tools')) {
 # data\models is part of the build; keep user rules and corpus data.
 $models = Join-Path $Target 'data\models'
 if (Test-Path $models) { Remove-Item -Recurse -Force $models }
+# data\rules\oss 是程序托管的开源规则包（非用户规则），整目录刷新避免旧规则残留；
+# 用户自定义规则仍在 data\rules_external，部署时保留。
+$ossRules = Join-Path $Target 'data\rules\oss'
+if (Test-Path -LiteralPath $ossRules) { Remove-Item -LiteralPath $ossRules -Recurse -Force }
 
 $excludeDirs = @('logs', 'reports', 'samples', 'incoming_samples', 'data\corpus', 'data\raw', 'data\rules_external')
 $excludeFiles = @('config.json')
