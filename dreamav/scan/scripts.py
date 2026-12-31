@@ -955,7 +955,7 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
 
     # ---- Chr() / fromCharCode ----
     chr_count = 0
-    if "chr" in ctx.rule:
+    if "chr" in ctx.rule or "char" in ctx.rule:
         chr_count = _nontrivial_chr_count(ctx.rule)
     if chr_count >= 20:
         hits.append(_signal("obf_chr_build", f"{chr_count} 次非常规字符码拼接"))
@@ -1132,10 +1132,31 @@ _PS_ENCODED_SWITCH = (
 )
 _PS_ENCODED_SWITCH_RE = re.compile(rf"(?:^|\s){_PS_ENCODED_SWITCH}\b", re.IGNORECASE)
 _PS_ENCODED_CMD_RE = re.compile(
-    rf"(?:^|\s){_PS_ENCODED_SWITCH}\b\s+[\"']?([A-Za-z0-9+/=]{{40,}})",
+    rf"(?:^|\s){_PS_ENCODED_SWITCH}\b[\s:]+[\"']?([A-Za-z0-9+/=]{{40,}})",
     re.IGNORECASE,
 )
-_PS_DOWNLOAD_ALIAS_RE = re.compile(r"(?:^|[\s;|&(])(?:iwr|irm)(?:[\s;|&)]|$)")
+_PS_ENCODED_VAR_RE = re.compile(
+    rf"(?:^|\s){_PS_ENCODED_SWITCH}\b[\s:]+[\"']?\$([A-Za-z_][A-Za-z0-9_]{{0,40}})",
+    re.IGNORECASE,
+)
+_PS_DOWNLOAD_ALIAS_RE = re.compile(r"(?:^|[\s;|&(])(?:iwr|irm)(?:[\s;|&)(]|$)")
+_PS_DOWNLOAD_SHELL_ALIAS_RE = re.compile(r"(?:^|[\s;|&(])(?:curl|wget)(?:[\s;|&)]|$)")
+_B64_VAR_REF_RE = re.compile(r"""^\s*\(?\s*["']?\$?([a-z_][a-z0-9_]{1,40})\b""", re.IGNORECASE)
+
+
+def _base64_variable_reference(window: str) -> str | None:
+    match = _B64_VAR_REF_RE.match(window)
+    return match.group(1) if match else None
+
+
+def _variable_base64_assignments(text: str, var_name: str) -> list[str]:
+    """查找 `$var = "..."` / `var = "..."` 的 Base64 字面量赋值（最多 2 处）。"""
+    pattern = re.compile(
+        rf"(?:^|[\s;])(?:set\s+|dim\s+)?\$?{re.escape(var_name)}\s*=\s*[\"']?"
+        rf"([A-Za-z0-9+/=]{{40,}})",
+        re.IGNORECASE,
+    )
+    return [match.group(1) for match in list(pattern.finditer(text))[:2]]
 
 
 def _mppreference_disables(window: str) -> bool:
@@ -1146,7 +1167,12 @@ def _mppreference_disables(window: str) -> bool:
     """
     if re.search(r"-exclusion(?:path|process|extension|ipaddress)?\b", window):
         return True
-    if re.search(r"-mapsreporting\s+disabled\b|-submitsamplesconsent\s+neversend\b", window):
+    if re.search(
+        r"-mapsreporting\s+[\"']?(?:disabled|0)\b|"
+        r"-submitsamplesconsent\s+[\"']?(?:neversend|2)\b|"
+        r"-puaprotection\s+[\"']?(?:disabled|0)\b",
+        window,
+    ):
         return True
     for match in re.finditer(
         r"-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning|"
@@ -1169,7 +1195,7 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
     url = _URL_RE.search(ctx.low) if "http" in ctx.low else None
     has_download = any(token in low for token in download_primitives) or bool(
         _PS_DOWNLOAD_ALIAS_RE.search(low)
-    )
+    ) or (ctx.kind == "ps1" and bool(_PS_DOWNLOAD_SHELL_ALIAS_RE.search(low)))
     if has_download and url:
         hits.append(_signal("ps_download", url.group(0)[:60]))
     if ("iex" in low or "invoke-expression" in low) and re.search(
@@ -1245,6 +1271,18 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
             seen += 1
             if seen >= 4:
                 break
+        if seen < 4:
+            for match in _PS_ENCODED_VAR_RE.finditer(merged_text):
+                var_name = match.group(1)
+                for blob in _variable_base64_assignments(merged_text, var_name):
+                    if seen == 0:
+                        hits.append(_signal("ps_encoded_command", f"变量 ${var_name}"))
+                    _queue_decoded_text(ctx, _payload_text(blob))
+                    seen += 1
+                    if seen >= 4:
+                        break
+                if seen >= 4:
+                    break
     return hits
 
 
@@ -1253,6 +1291,7 @@ def _base64_arguments(text: str, anchor: str) -> list[str]:
 
     先合并同一行 ``"..." + "..."`` / ``'...' & '...'`` 字符串片段，避免把
     Base64 参数拆成多段后绕过解码检测；最多检查 4 处 anchor、收集 2 段载荷。
+    实参是变量时还要回溯 `$var = "..."` 赋值，覆盖 `$b=...; FromBase64String($b)`。
     """
     payloads: list[str] = []
     for index, match in enumerate(re.finditer(re.escape(anchor), text, re.IGNORECASE)):
@@ -1260,24 +1299,45 @@ def _base64_arguments(text: str, anchor: str) -> list[str]:
             break
         window = text[match.end():match.end() + 4096]
         found = re.search(r"[A-Za-z0-9+/]{40,}={0,2}", window)
-        if not found:
-            continue
-        payload = _payload_text(found.group(0))
-        if payload and payload not in payloads:
-            payloads.append(payload)
+        blobs: list[str]
+        if found:
+            blobs = [found.group(0)]
+        else:
+            var_name = _base64_variable_reference(window)
+            if not var_name:
+                continue
+            blobs = _variable_base64_assignments(text, var_name)
+        for blob in blobs:
+            if len(payloads) >= 2:
+                break
+            payload = _payload_text(blob)
+            if payload and payload not in payloads:
+                payloads.append(payload)
     return payloads
 
 
 _CHR_CALL_RE = re.compile(r"\bchrw?\s*\(\s*([^)\r\n]{1,60})\)", re.IGNORECASE)
 _FROMCHAR_RE = re.compile(r"string\.fromcharcode\s*\(\s*([^)\r\n]{1,80})\)", re.IGNORECASE)
+_PS_CHAR_CAST_RE = re.compile(
+    r"\[\s*char\s*\]\s*(0x[0-9a-f]{1,4}|\d{1,5})\b", re.IGNORECASE
+)
 _TRIVIAL_CHR_ARGS = frozenset({"9", "10", "13", "32", "34", "39"})
+
+
+def _is_trivial_char_code(arg: str) -> bool:
+    try:
+        code = int(arg, 16) if arg.lower().startswith("0x") else int(arg, 10)
+    except ValueError:
+        return False
+    return code in (9, 10, 13, 32, 34, 39)
 
 
 def _nontrivial_chr_count(text: str) -> int:
     """统计"非常规字符码"：排除 Chr(10)/Chr(13)/Chr(34)/Chr(39) 这类引号/换行。
 
     合法脚本（如微软 ADPlus.vbs）大量用 Chr(34)/Chr(10) 拼日志；真正靠
-    Chr() 还原字符串的恶意脚本则遍布各种码点。仅统计非常规码，避免误报。
+    Chr()/ChrW()/[char] 还原字符串的恶意脚本则遍布各种码点。仅统计非常规码，
+    避免误报。
     """
     count = 0
     for match in _CHR_CALL_RE.finditer(text):
@@ -1294,6 +1354,9 @@ def _nontrivial_chr_count(text: str) -> int:
         if any(part.isdigit() and part in _TRIVIAL_CHR_ARGS for part in args) and len(args) <= 2:
             continue
         count += 1
+    for match in _PS_CHAR_CAST_RE.finditer(text):
+        if not _is_trivial_char_code(match.group(1)):
+            count += 1
     return count
 
 
@@ -1379,6 +1442,19 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
     return hits
 
 
+def _wmi_event_persistence(low: str) -> bool:
+    if "register-wmievent" in low:
+        return True
+    has_class = any(
+        token in low
+        for token in (
+            "__eventfilter", "commandlineeventconsumer",
+            "activescripteventconsumer", "__filtertoconsumerbinding",
+        )
+    )
+    return has_class and bool(_WMI_PERSIST_ACTION_RE.search(low))
+
+
 def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
@@ -1440,9 +1516,7 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
         ):
             hits.append(_signal("persist_service_create"))
 
-    if ("register-wmievent" in low or "__eventfilter" in low
-            or "commandlineeventconsumer" in low or "activescripteventconsumer" in low
-            or "__filtertoconsumerbinding" in low):
+    if _wmi_event_persistence(low):
         hits.append(_signal("persist_wmi_event"))
     return hits
 
@@ -1607,6 +1681,15 @@ _CRED_NTDSUTIL_RE = re.compile(
     r"\bntdsutil(?:\.exe)?\b[\s\S]{0,160}\b(?:ac\s+i\s+ntds|ifm)\b"
 )
 _CRED_MIMIKATZ_RE = re.compile(r"\b(?:mimikatz|sekurlsa|invoke-mimikatz)\b")
+_CRED_ESENTUTL_RE = re.compile(r"\besentutl(?:\.exe)?\b[^\n]{0,160}\bntds\.dit\b")
+_STOP_CRITICAL_RE = re.compile(
+    r"\bstop-process\b[^\n]{0,100}(?:-name\s+)?[\"']?(winlogon|lsass|csrss|smss|wininit)\b"
+)
+_WMI_PERSIST_ACTION_RE = re.compile(
+    r"\bspawninstance_?|\bput_|set-wmiinstance|set-ciminstance|new-ciminstance|"
+    r"register-cimindicationevent|invoke-cimmethod|\bmofcomp(?:\.exe)?\b|"
+    r"\bwmic(?:\.exe)?\b[^\n]{0,200}\bcreate\b"
+)
 
 
 def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
@@ -1615,6 +1698,7 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
     if not (
         "lsass" in low or "comsvcs" in low or "procdump" in low
         or "mimikatz" in low or "sekurlsa" in low or "ntdsutil" in low
+        or "esentutl" in low
         or ("reg" in low and "save" in low)
     ):
         return []
@@ -1624,6 +1708,7 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
         or _CRED_REG_SAVE_RE.search(low)
         or _CRED_NTDSUTIL_RE.search(low)
         or _CRED_MIMIKATZ_RE.search(low)
+        or _CRED_ESENTUTL_RE.search(low)
     ):
         return [_signal("credential_dump")]
     return []
@@ -1671,7 +1756,7 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
             low,
         ):
             hits.append(_signal("defense_firewall_disable"))
-    if "set-netfirewallprofile" in low and re.search(r"-enabled\s+[\"']?false", low):
+    if "set-netfirewallprofile" in low and re.search(r"-enabled[\s:]+[\"']?\$?false\b", low):
         hits.append(_signal("defense_firewall_disable"))
     if _firewall_registry_disable(low):
         hits.append(_signal("defense_firewall_disable"))
@@ -1705,6 +1790,11 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
             hits.append(_signal("defense_process_kill_critical", f"{len(set(core))} 个核心系统进程"))
         elif len(set(critical)) >= 2:
             hits.append(_signal("defense_process_kill_critical", f"{len(set(critical))} 个系统进程"))
+
+    if "stop-process" in low:
+        match = _STOP_CRITICAL_RE.search(low)
+        if match:
+            hits.append(_signal("defense_process_kill_critical", f"Stop-Process {match.group(1)}"))
 
     if ("attrib" in low or "setfileattr" in low) and re.search(
         r"attrib\s+\+h\b|attributes\s*=.*\bor\s+2\b|setfileattr", low
@@ -1909,7 +1999,8 @@ def _collect_vbs(ctx: _Ctx) -> list[dict[str, Any]]:
     if shell and run:
         hits.append(_signal("vbs_shell_run"))
     if re.search(r"internetexplorer\.application|shell\.application", low) and re.search(
-        r"\.navigate\s*\(|\.document\.(?:documentelement|body|write)|\.run\s*\(", low
+        r"\.navigate\s*\(|\.document\.(?:documentelement|body|write)|\.run\s*\(|\.shellexecute\b",
+        low,
     ):
         hits.append(_signal("vbs_ie_auto"))
     return hits

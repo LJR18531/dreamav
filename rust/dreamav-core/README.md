@@ -39,7 +39,9 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   8 轮）、BAT `^` 与 PowerShell 反引号还原（反引号续行先并入同一逻辑行，便于
   行级规则判断）、长 Base64 遮蔽/提取/解码、UTF-16LE/BE 载荷识别（按 ASCII
   可读字符数选择正确字节序）、`-EncodedCommand` 全前缀简写（`-ec`/`-en`/`-enc`/
-  `-encoded`/`-encodedcom` 等，最多解码 4 条命令）与 `FromBase64String` 多处参数解码、
+  `-encoded`/`-encodedcom` 等，含 `-EncodedCommand:<base64>` 冒号形式，最多解码 4 条命令）
+  与 `FromBase64String` 多处参数解码；实参为变量时回溯 `$var = "..."` 赋值
+  （同时覆盖 `powershell -enc $var`）、`[char]NN` 字符码拼接计入 `obf_chr_build`；
   行统计/Chr 混淆/WSH 标记，以及 PowerShell、下载器、持久化、计划任务、防御关闭、
   销毁/擦除、横向移动、脚本投放、shell 管道等规则组匹配；解码后的内嵌载荷会进入
   第二层分析。
@@ -52,7 +54,14 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   `EnableFirewall=0` 写入；并修复 `sc.exe`、`vssadmin.exe`、`wmic.exe`、
   `wevtutil.exe`、`net.exe`、`net1.exe`、`cipher.exe /w`、`wbadmin.exe` 等
   `.exe` 后缀绕过，补齐 `iwr`/`irm` 别名、单杀关键核心进程、`Add-LocalGroupMember`、
-  `NT AUTHORITY\SYSTEM`/`$env:TEMP` 计划任务等检出。
+  `NT AUTHORITY\SYSTEM`/`$env:TEMP` 计划任务等检出。进一步补充：`.ps1` 中
+  `curl`/`wget` 别名下载、`Set-MpPreference -MAPSReporting 0` /
+  `-SubmitSamplesConsent 2` / `-PUAProtection 0|Disabled`、
+  `Set-NetFirewallProfile -Enabled:$false`、`Stop-Process` 杀核心进程、
+  `esentutl ... ntds.dit` 凭据导出、VBS `Shell.Application.ShellExecute`；
+  收紧 `persist_wmi_event`：仅查询/列出 WMI 订阅类不再命中，必须出现
+  `Register-WmiEvent` 或订阅类与创建动作（`SpawnInstance_`/`Put_`/`Set-WmiInstance`/
+  `New-CimInstance`/`wmic ... create`/`mofcomp` 等）组合。
 - 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
   无正则回溯风险，所有模式在模块加载时编译。
 - Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，

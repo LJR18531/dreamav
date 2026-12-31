@@ -59,6 +59,16 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     `defense_firewall_disable` 扩展检测注册表 `EnableFirewall=0`。
   - AMSI 高置信组合新增 `ps_download + ps_encoded_command` 与
     `download_exec_temp + persist_run_key_suspicious`。
+  - 第四轮继续补齐与收敛：`FromBase64String($var)` 与 `-EncodedCommand $var`
+    会回溯变量赋值解码（含 `-EncodedCommand:<base64>` 冒号形式）；PowerShell
+    `[char]NN` 字符码拼接纳入 `obf_chr_build`（排除 9/10/13/32/34/39 常见码点）；
+    `Set-MpPreference` 补充 `-MAPSReporting 0` / `-SubmitSamplesConsent 2` /
+    `-PUAProtection 0|Disabled`；防火墙补充 `Set-NetFirewallProfile -Enabled:$false`；
+    `Stop-Process -Name lsass|winlogon|csrss|smss|wininit` 计入关键进程查杀；
+    `.ps1` 的 `curl`/`wget` 别名下载仅对 PowerShell 脚本计入 `ps_download`；
+    `esentutl ... ntds.dit` 计为 `credential_dump`；VBS
+    `Shell.Application.ShellExecute` 计为 `vbs_ie_auto`；`persist_wmi_event`
+    要求 `Register-WmiEvent` 或订阅类 + 创建动作，避免只读枚举 WMI 订阅误报。
   - 单个规则组异常不再丢弃其他规则组的命中证据。
 
 ## 管道协议（v2，兼容 v1）
@@ -219,18 +229,18 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 - `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
 - `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
   VBS `http.Open "GET"` 无括号调用的识别）。
-- `tests/test_script_rules_refinement.py`：规则整理与融合回归（71 项）：字符串
-  片段合并/转义还原、编码命令前缀简写与多载荷、UTF-16BE Base64、新三条信号
-  正反例、`.exe` 后缀绕过、AMSI 高置信规则表一致性、Rust/Python 一致性及
-  `engine_scanner` 回退链。
+- `tests/test_script_rules_refinement.py`：规则整理与融合回归（76 项）：字符串
+  片段合并/转义还原、编码命令前缀简写/冒号形式/变量回溯与多载荷、UTF-16BE
+  Base64、`[char]` 混淆、新三条信号正反例、`.exe` 后缀绕过、WMI 只读枚举不误报、
+  AMSI 高置信规则表一致性、Rust/Python 一致性及 `engine_scanner` 回退链。
 
-本轮已执行（Rust 单测 8 项通过；定向脚本/AMSI 测试集）：
+本轮已执行（Rust 单测 11 项通过；定向脚本/AMSI 测试集）：
 
 ```text
 pytest -q tests/test_script_rules_refinement.py tests/test_scripts_nonpe_guard.py \
   tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py \
   tests/test_js_script_scan.py tests/test_installer_script_scan.py tests/test_nonpe_formats.py
-133 passed
+138 passed
 ```
 
 原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +
