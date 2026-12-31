@@ -116,29 +116,34 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 
 ### HTTP 漏洞拦截盾（`exploit`）
 
-- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。表驱动 `const RULES: [RuleDef; 43]`
-  （43 个 CVE）复用 `PatternSpec` 条件匹配与 7 个自定义匹配器；对 URL 最多两级
+- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。表驱动 `const RULES: [RuleDef; 76]`
+  （76 个 CVE）复用 `PatternSpec` 条件匹配与 8 个自定义匹配器；对 URL 最多两级
   百分号解码，纯字节/ASCII 匹配，无正则回溯、无整段小写副本，只分配有界解码缓冲
   与命中向量。JSON 操作：`traffic.inspect_exploit`、`traffic.exploit_rules`。
-- 覆盖 43 个 CVE：除原有 `CVE-2026-142748`（NemesIIS）、`CVE-2026-105519`
+- 覆盖 76 个 CVE：除 `CVE-2026-142748`（NemesIIS）、`CVE-2026-105519`
   （IIS 路径等价）、Log4Shell、Spring4Shell、Shellshock、Struts2、ProxyLogon、
-  ProxyShell、Apache 41773、WebLogic 14882 外，新增 Apache 42013、Struts2 命名
-  空间、Spring Cloud Gateway/Function、Tomcat 部分 PUT/JSP PUT、WebLogic 14883/
-  2725、Confluence 26134/22527/26084、Citrix Bleed/19781、F5 5902/1388、Fortinet
-  40684/13379、PAN-OS 3400、MOVEit 34362、VMware Workspace ONE、Grafana 43798、
-  Ivanti 21887、ProxyNotShell、IIS HTTP.sys 1635、Pulse Secure 11510、PHP-CGI
-  4577、PHPUnit 9841、Laravel Ignition、ThinkPHP、Drupalgeddon2、Fastjson、
-  JBoss 12149、vCenter 21972。完整规则条件与证据见
+  ProxyShell、Apache 41773、WebLogic 14882、Apache 42013、Spring Cloud
+  Gateway/Function、Tomcat、Confluence、Citrix Bleed、F5、Fortinet、PAN-OS、
+  MOVEit、VMware、Grafana、Ivanti、ProxyNotShell、IIS HTTP.sys、Pulse Secure、
+  PHP-CGI、PHPUnit、Laravel、ThinkPHP、Drupalgeddon2、Fastjson、JBoss、vCenter
+  等 43 条基础规则外，新增 WebLogic 10271、Tomcat CGI 命令注入、Spring Data
+  Commons/REST、Spring Security OAuth、Spring Cloud Config、Text4Shell、
+  SnakeYAML、Solr Velocity/XMLParser XXE、Kibana Timelion、Jenkins checkScript、
+  OFBiz XML-RPC、Cisco ASA/IOS XE、Zyxel ZTP、WordPress File Manager、Joomla
+  UA/API、Rails Accept、EJS、Struts2 重定向上传/OGNL、PHP-CGI 查询注入、
+  Ivanti 46805、Apache mod_proxy SSRF、Exchange ViewState、JBoss
+  JMXInvokerServlet、Confluence 22515/22518、Jetty WEB-INF、GitLab 上传穿越、
+  Liferay JSONWS 等 33 条规则。完整规则条件与证据见
   `docs/WEB_EXPLOIT_SHIELD_20261231.md`。
 - `TrafficContentInspector.ingest` 在 HTTP 请求方向调用 Rust 快路径（缺失/异常时
-  自动回退 `dreamav/network/exploit_shield.py` 同语义 43 条实现），命中即打
+  自动回退 `dreamav/network/exploit_shield.py` 同语义 76 条实现），命中即打
   `web_exploit` 标记、`risk_score >= 92`、`recommended_action="block"`，并记录
   `exploit_findings`/`cves`/`exploit_action`；`exploit_block` 默认开启，
   `status()["exploit_shield"]` 可查看规则目录，`stats["exploit_blocked"]` 统计命中。
-  全部 43 条规则均由 46 个正例覆盖，并以 48 个良性反例约束误报（正常 Unicode
-  查询、普通管理接口与令牌、正常插件/区域设置/注册/JSON 请求等）；Rust/Python
-  在全部正反例上逐字段一致。Rust `exploit` 单测 5 项、全量单测 75 项通过；
-  `tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,499,584 字节。
+  全部 76 条规则均由 79 个正例覆盖，并以 81 个良性反例约束误报（正常 Unicode
+  查询、普通管理接口与令牌、正常插件/区域设置/注册/JSON/XML/文件上传等）；
+  Rust/Python 在全部正反例上逐字段一致。Rust `exploit` 单测 6 项、全量单测 76 项
+  通过；`tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,513,920 字节。
 
 ### 结构化日志
 
