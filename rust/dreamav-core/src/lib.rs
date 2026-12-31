@@ -10,6 +10,7 @@
 
 pub mod apiguard;
 pub mod cert;
+pub mod exploit;
 pub mod logs;
 pub mod oem;
 pub mod pq;
@@ -102,8 +103,10 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
                 "max_text_bytes": 8 * 1024 * 1024,
             },
             "traffic": {
-                "ops": ["traffic.parse_client_hello", "traffic.extract_certificates", "traffic.parse_http"],
+                "ops": ["traffic.parse_client_hello", "traffic.extract_certificates", "traffic.parse_http",
+                        "traffic.inspect_exploit", "traffic.exploit_rules"],
                 "tls_certificate_extraction": "plaintext_handshake_records_only",
+                "exploit_rules": exploit::rules().len(),
             },
             "oem": {
                 "engine": oem::OEM_ENGINE_NAME,
@@ -280,6 +283,37 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
                 .unwrap_or("outbound");
             let info = traffic::parse_http(&raw, direction)?;
             Ok(serde_json::to_value(info).map_err(|e| e.to_string())?)
+        }
+
+        "traffic.inspect_exploit" => {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("GET");
+            let url = req.get("url").and_then(Value::as_str).unwrap_or("");
+            let body = req.get("body").and_then(Value::as_str).unwrap_or("");
+            let mut pairs: Vec<(&str, &str)> = Vec::new();
+            if let Some(obj) = req.get("headers").and_then(Value::as_object) {
+                for (key, value) in obj.iter().take(64) {
+                    if let Some(text) = value.as_str() {
+                        pairs.push((key.as_str(), text));
+                    }
+                }
+            } else if let Some(list) = req.get("headers").and_then(Value::as_array) {
+                for item in list.iter().take(64) {
+                    if let Some(pair) = item.as_array() {
+                        if let (Some(key), Some(value)) = (
+                            pair.first().and_then(Value::as_str),
+                            pair.get(1).and_then(Value::as_str),
+                        ) {
+                            pairs.push((key, value));
+                        }
+                    }
+                }
+            }
+            let report = exploit::inspect_request(method, url, &pairs, body);
+            Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+        }
+        "traffic.exploit_rules" => {
+            let rules = exploit::rules();
+            Ok(json!({"count": rules.len(), "rules": rules}))
         }
 
         // ------------------------------------------------------------- structured logs

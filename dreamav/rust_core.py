@@ -457,6 +457,59 @@ def parse_http(raw: bytes | bytearray | str, direction: str = "outbound") -> dic
     return {"ok": False, "error": "Rust HTTP 解析返回无效结果"}
 
 
+def inspect_http_exploit(
+    method: str,
+    url: str,
+    headers: Any = None,
+    body: str = "",
+) -> dict[str, Any] | None:
+    """Run the Rust HTTP exploit-request shield; None when core/operation unavailable."""
+    if not _ensure_loaded():
+        return None
+    pairs: list[list[str]] = []
+    try:
+        if isinstance(headers, dict):
+            items = list(headers.items())
+        elif headers is not None and hasattr(headers, "items"):
+            items = list(headers.items())
+        elif isinstance(headers, (list, tuple)):
+            items = list(headers)
+        else:
+            items = []
+        for pair in items[:64]:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                key, value = pair
+                pairs.append([str(key)[:128], str(value)[:1024]])
+    except Exception:  # noqa: BLE001 - 异常输入统一按无头字段处理
+        pairs = []
+    try:
+        result = call(
+            "traffic.inspect_exploit",
+            method=str(method or "")[:16],
+            url=str(url or "")[:4096],
+            headers=pairs,
+            body=str(body or "")[:8192],
+        )
+    except RustCoreError:
+        return None
+    if isinstance(result, dict):
+        return {"ok": True, **result}
+    return None
+
+
+def exploit_rules() -> list[dict[str, Any]] | None:
+    """Return the Rust exploit-shield rule catalog; None when unavailable."""
+    if not _ensure_loaded():
+        return None
+    try:
+        result = call("traffic.exploit_rules")
+    except RustCoreError:
+        return None
+    if isinstance(result, dict) and isinstance(result.get("rules"), list):
+        return list(result["rules"])
+    return None
+
+
 def oem_scan(path: str | os.PathLike[str]) -> dict[str, Any] | None:
     """Run the Rust reference OEM engine protocol query; None if core unavailable."""
     if not _ensure_loaded():

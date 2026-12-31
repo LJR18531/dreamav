@@ -114,6 +114,27 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 - JSON 操作：`apiguard.info / normalize / create / configure / ingest / status / reset / destroy`；全局句柄上限 128、每引擎独立互斥锁。Python `ApiBehaviorGuard(backend="auto")` 默认使用该后端，缺失/异常时回退纯 Python；`DREAMAV_API_GUARD_BACKEND=python|rust` 可覆盖。
 - 严格保留 100ns FILETIME 精度（纯整数运算）；只读 `protect` 不触发 `remote_injection` 误报；数字地址归一化为 `0x...`。
 
+### HTTP 漏洞利用拦截（`exploit`）
+
+- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。解析方法/URL/请求头/有界请求体，
+  对 URL 最多两级百分号解码，纯字节/ASCII 匹配，无正则回溯、无整段小写副本，
+  只分配有界解码缓冲与命中向量。JSON 操作：`traffic.inspect_exploit`、
+  `traffic.exploit_rules`。
+- 覆盖 10 个漏洞：`CVE-2026-142748`（NemesIIS ASP.NET 路径注入，要求引号 +
+  换行分隔符 + VB 编译语法/穿越载体）、`CVE-2026-105519`（IIS 路径等价/查询
+  反同步，要求无 Cookie 会话令牌 + 反同步，或强反同步 + ASP.NET 处理器目标）、
+  `CVE-2021-44228` Log4Shell、`CVE-2022-22965` Spring4Shell、`CVE-2014-6271`
+  Shellshock、`CVE-2017-5638` Struts2 OGNL、`CVE-2021-26855` ProxyLogon、
+  `CVE-2021-34473` ProxyShell、`CVE-2021-41773` Apache 编码路径穿越、
+  `CVE-2020-14882` WebLogic 控制台双编码绕过。
+- `TrafficContentInspector.ingest` 在 HTTP 请求方向调用 Rust 快路径（缺失/异常时
+  自动回退 `dreamav/network/exploit_shield.py` 同语义实现），命中即打
+  `web_exploit` 标记、`risk_score >= 92`、`recommended_action="block"`，并记录
+  `exploit_findings`/`cves`/`exploit_action`；`exploit_block` 默认开启，
+  `status()["exploit_shield"]` 可查看规则目录，`stats["exploit_blocked"]` 统计命中。
+  所有规则均带低误报阴性用例（正常 Unicode 查询、普通 `.aspx` 路径、正常
+  `WebResource.axd` 请求、普通 JSON 请求体等）。
+
 ### 结构化日志
 
 - `src/logs.rs` 提供 `log.query_jsonl`：按 `guard/scan/ops/network` 格式读取 JSONL，支持文本、级别、类别与时间范围过滤，供主程序日志中心查询。
@@ -131,7 +152,7 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 为 2,465,792 字节（较 `opt-level="s"` 的 2,702,336 字节减少 236,544 字节，约 8.8%）。
+当前 `dreamav_core.dll` 为 2,482,176 字节（较 `opt-level="s"` 的 2,702,336 字节减少 220,160 字节，约 8.1%；新增 10 条 HTTP 漏洞规则与解析逻辑仅增加 16,384 字节）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI
