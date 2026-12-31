@@ -116,21 +116,30 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 
 ### HTTP 漏洞拦截盾（`exploit`）
 
-- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。表驱动 `static RULES: [RuleDef; 88]`
-  （88 个 CVE）复用 `PatternSpec` 条件匹配与 14 个自定义匹配器；对 URL 最多两级
+- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。表驱动 `static RULES: [RuleDef; 100]`
+  （100 个 CVE）复用 `PatternSpec` 条件匹配与 19 个自定义匹配器；对 URL 最多两级
   百分号解码与请求体一次解码视图，纯字节/ASCII 匹配，无正则回溯、无整段小写副本，
   只分配有界解码缓冲与命中向量。JSON 操作：`traffic.inspect_exploit`、
   `traffic.exploit_rules`。
-- 覆盖 88 个 CVE：最新 2026 规则含 `CVE-2026-142748`（NemesIIS）、
+- 覆盖 100 个 CVE：最新 2025–2026 规则含 `CVE-2026-142748`（NemesIIS）、
   `CVE-2026-105519`（IIS 路径等价）、`CVE-2026-145705`（IIS2Bleed 多段开放
-  Range 越界读与 `web~1.con` 8.3 短名）、`CVE-2026-109619`（PHP2Shell 会话上传
-  进度污染）、`CVE-2026-120705`（GeoServer WFS XML 注入与 XInclude）、
+  Range 越界读与 `web~1.con` 8.3 短名）、`CVE-2026-109618`（PHP2Shell multipart
+  文件名代码/序列化载荷）、`CVE-2026-109619`（PHP2Shell 会话上传进度污染）、
+  `CVE-2026-119347`（Next.js 图像优化器 SVG 绕过）、`CVE-2026-120705`（GeoServer
+  WFS XML 注入与 XInclude）、`CVE-2026-129242`（GeoServer JDBC 用户服务反序列化）、
   `CVE-2026-129243`（GeoServer 带前缀 service 绕过）、`CVE-2026-50522`
-  （SharePoint `/_trust` 反序列化）与 `CVE-2026-63520`（SharePoint BDC 不安全
-  类型实例化）；最早经典规则含 `CVE-2000-0884`（IIS 过长效 UTF-8 穿越 / Nimda）、
-  `CVE-2001-0500`（Code Red `.ida/.idq` 溢出）、`CVE-2003-0109`（IIS 5 WebDAV
-  SEARCH 超长路径溢出）、`CVE-2011-3192`（Apache Range DoS）、`CVE-2014-3704`
-  （Drupalgeddon SQL 注入）与 `CVE-2014-4210`（WebLogic UDDI Explorer SSRF）。
+  （SharePoint `/_trust` 反序列化）、`CVE-2026-63520`（SharePoint BDC 不安全类型
+  实例化）、`CVE-2025-53770`（SharePoint ToolPane ToolShell）、`CVE-2025-31324`
+  （SAP NetWeaver Visual Composer 未认证上传）与 `CVE-2025-29927`（Next.js
+  `x-middleware-subrequest` 中间件绕过）；最早经典规则含 `CVE-2000-0778`（IIS
+  `Translate: f` 源码泄露）、`CVE-2000-0884`（IIS 过长效 UTF-8 穿越 / Nimda）、
+  `CVE-2000-0886`（IIS 文件请求解析命令执行）、`CVE-2001-0500`（Code Red
+  `.ida/.idq` 溢出）、`CVE-2002-0061`（Apache Win32 `.bat` 管道注入）、
+  `CVE-2002-0079`（IIS ASP chunked 编码溢出）、`CVE-2002-0364`（IIS HTR chunked
+  溢出）、`CVE-2002-0392`（Apache chunked 编码超大块长度溢出）、`CVE-2003-0109`
+  （IIS 5 WebDAV SEARCH 超长路径溢出）、`CVE-2011-3192`（Apache Range DoS）、
+  `CVE-2014-3704`（Drupalgeddon SQL 注入）与 `CVE-2014-4210`（WebLogic UDDI
+  Explorer SSRF）。
   其余覆盖 Log4Shell、Spring4Shell、Shellshock、Struts2、ProxyLogon、ProxyShell、
   Apache 41773、WebLogic、Spring Cloud Gateway/Function、Tomcat、Confluence、
   Citrix Bleed、F5、Fortinet、PAN-OS、MOVEit、VMware、Grafana、Ivanti、
@@ -139,15 +148,15 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   Zyxel、WordPress、Joomla、Rails、EJS、Exchange、Jetty、GitLab、Liferay 等。
   完整规则条件与证据见 `docs/WEB_EXPLOIT_SHIELD_20261231.md`。
 - `TrafficContentInspector.ingest` 在 HTTP 请求方向调用 Rust 快路径（缺失/异常时
-  自动回退 `dreamav/network/exploit_shield.py` 同语义 88 条实现），命中即打
+  自动回退 `dreamav/network/exploit_shield.py` 同语义 100 条实现），命中即打
   `web_exploit` 标记、`risk_score >= 92`、`recommended_action="block"`，并记录
   `exploit_findings`/`cves`/`exploit_action`；`exploit_block` 默认开启，
   `status()["exploit_shield"]` 可查看规则目录，`stats["exploit_blocked"]` 统计命中。
-  全部 88 条规则均由 92 个正例覆盖，并以 94 个良性反例约束误报（正常 Unicode
+  全部 100 条规则均由 104 个正例覆盖，并以 108 个良性反例约束误报（正常 Unicode
   查询、普通管理接口与令牌、正常多段闭区间 Range、正常上传进度字段、正常插件/
   区域设置/注册/JSON/XML/文件上传等）；Rust/Python 在全部正反例上逐字段一致。
-  Rust `exploit` 单测 7 项、全量单测 77 项通过；
-  `tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,522,112 字节。
+  Rust `exploit` 单测 8 项、全量单测 78 项通过；
+  `tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,531,328 字节。
 
 ### 结构化日志
 
@@ -166,8 +175,8 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 为 2,522,112 字节（含 88 条 HTTP 漏洞规则与 14 个自定义匹配器，
-较早期 `opt-level="s"` 的 2,702,336 字节减少 180,224 字节，约 6.7%）。
+当前 `dreamav_core.dll` 为 2,531,328 字节（含 100 条 HTTP 漏洞规则与 19 个自定义匹配器，
+较上一轮 88 条规则版本 2,522,112 字节增加 9,216 字节，约 0.37%）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI
