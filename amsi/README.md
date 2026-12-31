@@ -26,8 +26,11 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
   `rust/dreamav-core/src/scriptscan.rs`，Rust 不可用时自动回退同语义 Python 实现）：
   - 规则匹配前合并同一行内由 `+`/`&` 连接的字符串字面量（如
     `"Dow" + "nloadString"`、`'Amsi' & 'InitFailed'`，单段上限 1024 字符，
-    支持拆分后带引号的 `-EncodedCommand` 与 `FromBase64String` 参数），并还原
-    BAT `^` 与 PowerShell 反引号；原始文本仍保留给混淆/行级统计。
+    最多 8 轮），同逻辑行内最多检查 4 处 `FromBase64String` / `-EncodedCommand`
+    参数并排队 2 段解码载荷；`-EncodedCommand` 覆盖 PowerShell 实际接受的
+    全部前缀简写（`-e`/`-en`/`-enc`/`-ec`/`-encoded`/`-encodedcom` 等）；UTF-16
+    载荷同时尝试 LE/BE 并按 ASCII 可读字符数选择正确解码；BAT `^` 与 PowerShell
+    反引号还原（反引号续行先合并为同一逻辑行）；原始文本仍保留给混淆/行级统计。
   - 收紧易误报规则：`ps_marshal_shellcode` 必须同时具备执行原语（线程/委托）
     与内存/字节操作；`ps_amsi_bypass` 排除仅引用 AMSI API 的脚本；`bcdedit`
     仅匹配 `recoveryenabled no` / `bootstatuspolicy ignoreallfailures`；
@@ -40,10 +43,20 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     + `NonPublic` + `Context/iUtils`）、`Register-ScheduledTask` 隐藏编码载荷
     （含 `-w hidden`/`-w h`/`-windowstyle h`）、`Stop-Service/Set-Service/Stop-Process`
     关闭安全服务（含 `Set-Service -StartupType Disabled -Name ...` 参数逆序）、
-    HKCR 文件关联劫持、`Start-Process` 执行 `%TEMP%` 下 exe/vbs/js/bat/hta/ps1
-    等脚本载荷、Run 键写入前 320 字符内变量赋值、BAT 单 `>` 重定向写脚本、
-    shell 管道到 python3/perl/ruby/node/php/zsh；
-    解码载荷按内容识别真实脚本类型（不再强制 `.ps1`）。
+    HKCR 文件关联劫持（含 `Registry::HKEY_CLASSES_ROOT` 与 `vbsfile/jsfile/...`）、
+    `Start-Process` 执行 `%TEMP%` 下 exe/vbs/js/bat/hta/ps1 等脚本载荷、Run 键
+    写入前 320 字符内变量赋值、BAT 单 `>` 重定向写脚本、shell 管道到
+    python3/perl/ruby/node/php/zsh；解码载荷按内容识别真实脚本类型（不再强制
+    `.ps1`）；修复 `sc.exe create`、`vssadmin.exe`/`wmic.exe`/`wbadmin.exe`/
+    `cipher.exe`/`wevtutil.exe`/`net.exe`/`net1.exe` 的 `.exe` 后缀绕过；
+    补齐 `iwr`/`irm` 别名、`Add-LocalGroupMember`、`NT AUTHORITY\SYSTEM`
+    计划任务、单杀核心系统进程与 WMI `ActiveScriptEventConsumer`/消费者绑定。
+  - 新增三条规则信号：`credential_dump`（0.36，凭据转储：comsvcs MiniDump、
+    procdump lsass、reg save SAM/SYSTEM/SECURITY、ntdsutil IFM、Mimikatz，
+    排除普通 procdump/reg save 非敏感 hive 查询）、`defense_defender_registry`
+    （0.24，Defender 注册表关闭/排除项写入，同一逻辑行判断且写回 0/`$false`
+    不误报）、`obf_eval_decode`（0.22，动态执行原语包裹 Base64/URI 解码）；
+    `defense_firewall_disable` 扩展检测注册表 `EnableFirewall=0`。
   - AMSI 高置信组合新增 `ps_download + ps_encoded_command` 与
     `download_exec_temp + persist_run_key_suspicious`。
   - 单个规则组异常不再丢弃其他规则组的命中证据。
@@ -206,17 +219,18 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 - `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
 - `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
   VBS `http.Open "GET"` 无括号调用的识别）。
-- `tests/test_script_rules_refinement.py`：本轮规则整理回归（40 项）：字符串
-  片段合并/BAT 转义还原、异常组隔离、各类误报收敛与检出补齐、AMSI 高置信
-  规则表一致性及其 `engine_scanner` 回退链。
+- `tests/test_script_rules_refinement.py`：规则整理与融合回归（71 项）：字符串
+  片段合并/转义还原、编码命令前缀简写与多载荷、UTF-16BE Base64、新三条信号
+  正反例、`.exe` 后缀绕过、AMSI 高置信规则表一致性、Rust/Python 一致性及
+  `engine_scanner` 回退链。
 
-本轮已执行：
+本轮已执行（Rust 单测 8 项通过；定向脚本/AMSI 测试集）：
 
 ```text
 pytest -q tests/test_script_rules_refinement.py tests/test_scripts_nonpe_guard.py \
   tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py \
   tests/test_js_script_scan.py tests/test_installer_script_scan.py tests/test_nonpe_formats.py
-102 passed
+133 passed
 ```
 
 原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +

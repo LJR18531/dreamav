@@ -36,10 +36,23 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   `{"signals":[{"id","detail?","decoded?"}]}`；权重、评分、理由元数据仍由 Python
   `dreamav/scan/scripts.py` 的 `_SIGNALS` 统一维护，Rust 只产出已登记的信号 ID。
 - 覆盖字符串拼接合并（同一行内 `+`/`&` 连接的字符串字面量，单段上限 1024 字符，最多
-  3 轮）、BAT `^` 与 PowerShell 反引号还原、长 Base64 遮蔽/提取/解码、UTF-16LE/BE
-  载荷识别、`-EncodedCommand` / `FromBase64String` 拼接参数解码、行统计/Chr 混淆/
-  WSH 标记，以及 PowerShell、下载器、持久化、计划任务、防御关闭、销毁/擦除、
-  横向移动、脚本投放、shell 管道等规则组匹配；解码后的内嵌载荷会进入第二层分析。
+  8 轮）、BAT `^` 与 PowerShell 反引号还原（反引号续行先并入同一逻辑行，便于
+  行级规则判断）、长 Base64 遮蔽/提取/解码、UTF-16LE/BE 载荷识别（按 ASCII
+  可读字符数选择正确字节序）、`-EncodedCommand` 全前缀简写（`-ec`/`-en`/`-enc`/
+  `-encoded`/`-encodedcom` 等，最多解码 4 条命令）与 `FromBase64String` 多处参数解码、
+  行统计/Chr 混淆/WSH 标记，以及 PowerShell、下载器、持久化、计划任务、防御关闭、
+  销毁/擦除、横向移动、脚本投放、shell 管道等规则组匹配；解码后的内嵌载荷会进入
+  第二层分析。
+- 新增/增强信号（与 Python 实现保持同语义）：`credential_dump`（`comsvcs.dll
+  MiniDump`、`procdump ... lsass`、`reg save HKLM\SAM|SYSTEM|SECURITY`、`ntdsutil`
+  IFM、Mimikatz）、`defense_defender_registry`（同一逻辑行内的注册表写操作 +
+  Defender 路径/参数 + 危险值/排除项；关闭值写回 0 或 `$false` 不误报）、
+  `obf_eval_decode`（`eval/execute/ExecuteGlobal/setTimeout/...` 包裹
+  `atob/unescape/decodeURIComponent`）、`defense_firewall_disable` 补充注册表
+  `EnableFirewall=0` 写入；并修复 `sc.exe`、`vssadmin.exe`、`wmic.exe`、
+  `wevtutil.exe`、`net.exe`、`net1.exe`、`cipher.exe /w`、`wbadmin.exe` 等
+  `.exe` 后缀绕过，补齐 `iwr`/`irm` 别名、单杀关键核心进程、`Add-LocalGroupMember`、
+  `NT AUTHORITY\SYSTEM`/`$env:TEMP` 计划任务等检出。
 - 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
   无正则回溯风险，所有模式在模块加载时编译。
 - Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，
