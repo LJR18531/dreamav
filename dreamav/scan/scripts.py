@@ -264,6 +264,10 @@ def _script_result_from_evidence(
     *,
     truncated: bool = False,
 ) -> ScriptResult:
+    if not evidence:
+        # 零命中热路径：跳过去重集合、排序与证据组合列表分配。
+        reasons = ["脚本超过 4MB 文本上限，仅分析前 4MB"] if truncated else []
+        return ScriptResult(0.0, [], reasons, kind, True)
     deduped: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in evidence:

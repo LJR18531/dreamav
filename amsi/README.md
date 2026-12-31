@@ -146,6 +146,18 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     ScriptBlockLogging/ModuleLogging/Transcription 策略并将 Enable* 置 0，
     查询或写回 1 不误报）；Rust 与 Python 回退实现同步，Rust 全量 66 项单测、
     定向 pytest 148 项通过。本轮 release DLL 2,458,624 字节（较上轮 +4,608 字节）。
+  - 第十二轮规则与热路径优化：`credential_dump` 扩展识别 `MiniDumpWriteDump` 与
+    `lsass` 近邻（C#/PowerShell P/Invoke 直接转储 LSASS，转储其他进程不命中）；
+    新增 `credential_ssh_key_steal`（0.24，复制/打包 `.ssh` 下
+    id_rsa/id_ed25519/id_ecdsa/id_dsa 私钥到临时/公共目录或压缩包/上传目标，
+    `.pub` 公钥与 ssh-keygen 生成不命中）、`persist_com_hijack`（0.24，写 COM
+    CLSID 的 InprocServer32/LocalServer32 且目标指向临时/公共目录或脚本宿主，
+    查询或指向 Program Files 的常规注册不命中）、`bitsadmin_notify_exec`
+    （0.26，bitsadmin `/SetNotifyCmdLine` 配置下载完成通知命令，普通
+    `/transfer` 不命中）。Python `_script_result_from_evidence` 增加零证据快路径，
+    不再创建去重集合、排序与证据组合临时列表。Rust 与 Python 回退同步，Rust
+    全量 67 项单测、定向 pytest 149 项通过。本轮 release DLL 2,462,208 字节
+    （较上轮 +3,584 字节）。
 
 ## 管道协议（v2，兼容 v1）
 

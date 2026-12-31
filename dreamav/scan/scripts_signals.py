@@ -126,6 +126,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.22, "download", "primary",
         "bitsadmin /transfer 从远程 URL 下载文件",
     ),
+    "bitsadmin_notify_exec": _SignalDef(
+        0.26, "download", "primary",
+        "bitsadmin 使用 /SetNotifyCmdLine 配置下载完成后自动执行的命令（BITS 通知命令执行/持久化）",
+    ),
     "mshta_remote": _SignalDef(
         0.22, "download", "primary",
         "mshta 执行远程/内嵌的 HTA、VBScript 或 JScript",
@@ -203,6 +207,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.20, "persistence", "primary",
         "修改 Control Panel\\Desktop 的 SCRNSAVE.EXE 屏保程序（注册表持久化）",
     ),
+    "persist_com_hijack": _SignalDef(
+        0.24, "persistence", "primary",
+        "写 COM CLSID 的 InprocServer32/LocalServer32 指向临时/公共目录或脚本宿主（COM 劫持持久化）",
+    ),
     # ---- 破坏性操作 / 凭据 ----
     "destroy_shadow_copies": _SignalDef(
         0.30, "destructive", "primary",
@@ -226,11 +234,15 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "credential_dump": _SignalDef(
         0.36, "credential", "primary",
-        "转储 LSASS 内存或导出 SAM/SYSTEM/SECURITY/NTDS 凭据（comsvcs MiniDump、procdump、reg save、ntdsutil、Mimikatz）",
+        "转储 LSASS 内存或导出 SAM/SYSTEM/SECURITY/NTDS 凭据（comsvcs MiniDump、MiniDumpWriteDump、procdump、reg save、ntdsutil、Mimikatz）",
     ),
     "credential_browser_steal": _SignalDef(
         0.24, "credential", "primary",
         "复制/打包浏览器凭据文件（Login Data/Cookies/logins.json/key4.db）到临时目录、公共目录或压缩包",
+    ),
+    "credential_ssh_key_steal": _SignalDef(
+        0.24, "credential", "primary",
+        "复制/打包 .ssh 私钥（id_rsa/id_ed25519/id_ecdsa/id_dsa）到临时/公共目录或压缩包/上传目标",
     ),
     "credential_wifi_dump": _SignalDef(
         0.22, "credential", "primary",

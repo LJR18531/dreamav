@@ -862,6 +862,8 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
             hits.append(_signal("lolbin_certutil_decode"))
     if "bitsadmin" in low and re.search(r"/transfer\b", low) and url_text:
         hits.append(_signal("bitsadmin_download", url_text[:60]))
+    if _BITS_NOTIFY_RE.search(low):
+        hits.append(_signal("bitsadmin_notify_exec"))
     if "mshta" in low and (url_text or re.search(r"\.hta\b|vbscript:|javascript:", low)):
         hits.append(_signal("mshta_remote"))
     if "regsvr32" in low and (re.search(r"/i:https?://", low) or "scrobj.dll" in low):
@@ -953,6 +955,21 @@ _IFEO_DEBUGGER_RE = re.compile(
 _REG_WRITE_RE = re.compile(r"\breg(?:\.exe)?\s+(?:add|delete)\b|reg\.?write\b|(?:set|new)-itemproperty\b")
 _REG_SETVALUE_RE = re.compile(r"\.setvalue\s*\(")
 _EXPLORER_RUN_RE = re.compile(r"(?:policies[\\/]+)?explorer[\\/]+run\b")
+_COM_CLSID_RE = re.compile(r"classes[\\/]+(?:wow6432node[\\/]+)?clsid[\\/]+")
+_COM_SERVER_KEY_RE = re.compile(r"(?:inprocserver32|localserver32)\b")
+_COM_WRITE_RE = re.compile(
+    r"\breg(?:\.exe)?\s+add\b|reg\.?write\b|(?:set|new)-itemproperty\b|"
+    r"\bset-item\b|\.setvalue\s*\("
+)
+_COM_SUSPICIOUS_TARGET_RE = re.compile(
+    r"%temp%|%tmp%|users[\\/]+public|/tmp/|[\\/]temp[\\/]|"
+    r"appdata[\\/]+local[\\/]+temp|downloads[\\/]+|scrobj\.dll|\.sct\b|"
+    r"jscript\.dll|vbscript\.dll|powershell(?:\.exe)?|wscript(?:\.exe)?|"
+    r"cscript(?:\.exe)?|mshta(?:\.exe)?|cmd(?:\.exe)?\b"
+)
+_BITS_NOTIFY_RE = re.compile(
+    r"\bbitsadmin(?:\.exe)?\b[^\n]{0,260}/setnotifycmdline\b"
+)
 _DESKTOP_PATH_RE = re.compile(r"control panel\\+desktop\b")
 _SCRNSAVE_RE = re.compile(r"\bscrnsave\.exe\b")
 _RDP_DENY_RE = re.compile(r"\bfdenytsconnections\b")
@@ -1071,6 +1088,20 @@ def _explorer_run_persistence(low: str) -> bool:
     for match in _EXPLORER_RUN_RE.finditer(low):
         window = low[max(0, match.start() - 220): match.end() + 220]
         if _REG_WRITE_RE.search(window) or _REG_SETVALUE_RE.search(window):
+            return True
+    return False
+
+
+def _com_hijack(low: str) -> bool:
+    if not _COM_CLSID_RE.search(low) or not _COM_SERVER_KEY_RE.search(low):
+        return False
+    for match in _COM_CLSID_RE.finditer(low):
+        window = low[max(0, match.start() - 300): match.end() + 420]
+        if (
+            _COM_SERVER_KEY_RE.search(window)
+            and _COM_WRITE_RE.search(window)
+            and _COM_SUSPICIOUS_TARGET_RE.search(window)
+        ):
             return True
     return False
 
@@ -1210,6 +1241,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("persist_accessibility_backdoor"))
     if _explorer_run_persistence(low):
         hits.append(_signal("persist_explorer_run"))
+    if _com_hijack(low):
+        hits.append(_signal("persist_com_hijack"))
     if _screensaver_persistence(low):
         hits.append(_signal("persist_screensaver"))
     return hits
@@ -1393,6 +1426,9 @@ _CRED_BROWSER_DEST_RE = re.compile(
 _CRED_WIFI_DUMP_RE = re.compile(
     r"\bnetsh(?:\.exe)?\s+wlan\s+show\s+profiles?\b[^\n]{0,200}\bkey\s*=\s*clear\b"
 )
+_CRED_MINIDUMP_WRITE_RE = re.compile(r"\bminidumpwritedump\b")
+_CRED_SSH_PATH_RE = re.compile(r"\.ssh\b")
+_CRED_SSH_KEY_RE = re.compile(r"id_(?:rsa|ed25519|ecdsa|dsa)\b")
 _STOP_CRITICAL_RE = re.compile(
     r"\bstop-process\b[^\n]{0,100}(?:-name\s+)?[\"']?(winlogon|lsass|csrss|smss|wininit)\b"
 )
@@ -1413,19 +1449,45 @@ def _browser_credential_steal(low: str) -> bool:
     return False
 
 
+def _lsass_minidump_api(low: str) -> bool:
+    if "lsass" not in low or not _CRED_MINIDUMP_WRITE_RE.search(low):
+        return False
+    for match in _CRED_MINIDUMP_WRITE_RE.finditer(low):
+        window = low[max(0, match.start() - 600): match.end() + 600]
+        if "lsass" in window:
+            return True
+    return False
+
+
+def _ssh_private_key_steal(low: str) -> bool:
+    if not _CRED_SSH_PATH_RE.search(low) or not _CRED_SSH_KEY_RE.search(low):
+        return False
+    for match in _CRED_SSH_KEY_RE.finditer(low):
+        if low[match.end():].startswith(".pub"):
+            continue
+        window = low[max(0, match.start() - 300): match.end() + 300]
+        if (
+            _CRED_SSH_PATH_RE.search(window)
+            and _CRED_BROWSER_ACTION_RE.search(window)
+            and _CRED_BROWSER_DEST_RE.search(window)
+        ):
+            return True
+    return False
+
+
 def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
     """LSASS 内存转储、注册表 hive 导出、NTDS 提取与 Mimikatz 关键字。"""
     low = ctx.low
     has_cred_gate = (
         "lsass" in low or "comsvcs" in low or "procdump" in low
         or "mimikatz" in low or "sekurlsa" in low or "ntdsutil" in low
-        or "esentutl" in low
+        or "esentutl" in low or "minidumpwritedump" in low
         or ("reg" in low and "save" in low)
     )
     if not has_cred_gate and not (
         "login data" in low or "logins.json" in low or "key4.db" in low
         or "cookies" in low or "wlan" in low
-    ):
+    ) and not _CRED_SSH_PATH_RE.search(low):
         return []
     hits: list[dict[str, Any]] = []
     if has_cred_gate and (
@@ -1435,10 +1497,13 @@ def _collect_credentials(ctx: _Ctx) -> list[dict[str, Any]]:
         or _CRED_NTDSUTIL_RE.search(low)
         or _CRED_MIMIKATZ_RE.search(low)
         or _CRED_ESENTUTL_RE.search(low)
+        or _lsass_minidump_api(low)
     ):
         hits.append(_signal("credential_dump"))
     if _browser_credential_steal(low):
         hits.append(_signal("credential_browser_steal"))
+    if _ssh_private_key_steal(low):
+        hits.append(_signal("credential_ssh_key_steal"))
     if _CRED_WIFI_DUMP_RE.search(low):
         hits.append(_signal("credential_wifi_dump"))
     return hits
