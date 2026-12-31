@@ -47,7 +47,10 @@ def test_single_collector_exception_keeps_other_evidence(monkeypatch: pytest.Mon
     def boom(_ctx):  # type: ignore[no-untyped-def]
         raise RuntimeError("simulated rule failure")
 
-    monkeypatch.setattr(scripts, "_collect_destructive", boom)
+    fb = scripts._load_fallback()
+    monkeypatch.setattr(fb, "_collect_destructive", boom)
+    monkeypatch.setattr(scripts, "_analyze_bytes_with_rust", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scripts, "_analyze_with_rust", lambda *args, **kwargs: None)
     result = scripts.analyze(b"IEX 'calc.exe'", "iex.ps1")
     assert result.applicable
     assert "ps_iex" in result.signals
@@ -491,6 +494,33 @@ def test_rust_byte_analyze_matches_legacy_across_encodings_and_gates(
         ) == (
             legacy.applicable, legacy.kind, legacy.signals, legacy.reasons, legacy.score
         ), (name, data[:32])
+
+
+def test_rust_script_fallback_is_lazy_loaded_only_when_needed() -> None:
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "import sys\n"
+        "import dreamav.scan.scripts as s\n"
+        "assert 'dreamav.scan.scripts_fallback' not in sys.modules\n"
+        "assert not any(hasattr(v, 'pattern') for v in vars(s).values())\n"
+        "r = s.analyze(b\"IEX 'calc.exe'\", 'x.ps1')\n"
+        "assert r.applicable and 'ps_iex' in r.signals\n"
+        "assert 'dreamav.scan.scripts_fallback' not in sys.modules\n"
+        "py = s._analyze_python_text(\"IEX 'calc.exe'\", 'ps1')\n"
+        "assert py.signals == r.signals\n"
+        "assert 'dreamav.scan.scripts_fallback' in sys.modules\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
 
 
 def test_analyze_prefers_rust_backend_when_available(monkeypatch: pytest.MonkeyPatch) -> None:

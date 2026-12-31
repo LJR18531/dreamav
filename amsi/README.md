@@ -81,6 +81,14 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     完成；UTF-8/ASCII 零拷贝借用输入缓冲，Python 侧不再构造解码后的脚本字符串。
     cp936/latin-1 等输入自动回退 Python 解码链，实测结果与原链路一致。
   - 单个规则组异常不再丢弃其他规则组的命中证据。
+  - 第七轮 Python 侧减负：将 Python 规则实现、解码与 40+ 个正则拆到懒加载模块
+    `dreamav/scan/scripts_fallback.py`，`dreamav/scan/scripts.py` 默认只保留信号
+    元数据、评分与 Rust 直通封装；正常 Rust 路径不导入回退模块、不编译任何正则
+    （测试/工具访问 `_analyze_python_text`、`decode_script_bytes`、`guess_kind`
+    等名字时通过模块 `__getattr__` 自动加载）。同时移除默认路径的 `dataclasses`
+    与 `pathlib` 依赖（改用 `__slots__` 结果类和 `os.path`）。实测导入
+    `dreamav.scan.scripts`：耗时约 132.4 ms → 36.5 ms，`tracemalloc` 峰值约
+    3072 KiB → 1757 KiB，模块顶层正则对象 44 → 0。
 
 ## 管道协议（v2，兼容 v1）
 
@@ -240,7 +248,7 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 - `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
 - `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
   VBS `http.Open "GET"` 无括号调用的识别）。
-- `tests/test_script_rules_refinement.py`：规则整理与融合回归（81 项）：字符串
+- `tests/test_script_rules_refinement.py`：规则整理与融合回归（82 项）：字符串
   片段合并/转义还原、编码命令前缀简写/冒号形式/变量回溯与多载荷、UTF-16BE
   Base64、`[char]` 混淆、注册表劫持/启动目录写入/rundll32 脚本宿主/ScriptBlock
   与裸 Function 解码、WMI 只读枚举不误报、AMSI 高置信规则表一致性、
@@ -253,7 +261,7 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 pytest -q tests/test_script_rules_refinement.py tests/test_scripts_nonpe_guard.py \
   tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py \
   tests/test_js_script_scan.py tests/test_installer_script_scan.py tests/test_nonpe_formats.py
-143 passed
+144 passed
 ```
 
 原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +
