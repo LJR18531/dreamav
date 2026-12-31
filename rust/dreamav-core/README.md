@@ -99,7 +99,9 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   `bitsadmin_notify_exec`（`/SetNotifyCmdLine`），均带低误报阴性用例。第十三轮
   新增 `credential_gpp_cpassword`（cpassword 与 SYSVOL/Groups.xml/Get-GPPPassword
   近邻）、`defense_defender_definitions_remove`（MpCmdRun `-RemoveDefinitions`）
-  与 `lolbin_wmic_xsl`（wmic `/format:` 指向 http(s) 或 `.xsl`）。
+  与 `lolbin_wmic_xsl`（wmic `/format:` 指向 http(s) 或 `.xsl`）。第十四轮新增
+  `uac_bypass_installutil`（InstallUtil `/LogToConsole=false` + `/U`）与
+  `persist_office_startup`（Office 启动目录/Outlook VBA 路径同行存在写入动作）。
 - 依赖 `regex = "1"`（Rust regex 不支持 lookahead，原本的前瞻边界改写为消费边界组）；
   无正则回溯风险，所有模式在模块加载时编译。
 - Python `dreamav/rust_core.py::script_scan()` 调用；`scripts.analyze()` 优先 Rust，
@@ -129,7 +131,7 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 为 2,464,768 字节（较 `opt-level="s"` 的 2,702,336 字节减少 237,568 字节，约 8.8%）。
+当前 `dreamav_core.dll` 为 2,465,792 字节（较 `opt-level="s"` 的 2,702,336 字节减少 236,544 字节，约 8.8%）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI

@@ -171,6 +171,13 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     `.xsl`，`/format:csv` 等常规格式不命中）；Rust 与 Python 回退同步，Rust
     全量 69 项单测、定向 pytest 150 项通过。本轮 release DLL 2,464,768 字节
     （较上轮 +2,560 字节）。
+  - 第十四轮新增两条规则：`uac_bypass_installutil`（0.20，InstallUtil 同一行内
+    关闭控制台日志 `/LogToConsole=false` 且带 `/U` 开关，普通卸载与无 `/U`
+    调用不命中）、`persist_office_startup`（0.22，Excel `XLSTART`、Word
+    `STARTUP` 或 Outlook `VbaProject.otm` 路径所在行同时有复制/写入/下载保存动作，
+    只读查询、删除或普通文档复制不命中）；Rust 与 Python 回退同步，Rust 全量
+    70 项单测、定向 pytest 151 项通过。本轮 release DLL 2,465,792 字节
+    （较上轮 +1,024 字节）。
 
 ## 管道协议（v2，兼容 v1）
 

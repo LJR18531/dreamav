@@ -215,6 +215,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.24, "persistence", "primary",
         "写 COM CLSID 的 InprocServer32/LocalServer32 指向临时/公共目录或脚本宿主（COM 劫持持久化）",
     ),
+    "persist_office_startup": _SignalDef(
+        0.22, "persistence", "primary",
+        "向 Office 启动目录（Excel XLSTART / Word STARTUP / Outlook VBA）写入或复制文件（Office 启动持久化）",
+    ),
     # ---- 破坏性操作 / 凭据 ----
     "destroy_shadow_copies": _SignalDef(
         0.30, "destructive", "primary",
@@ -443,6 +447,10 @@ _SIGNALS: dict[str, _SignalDef] = {
     "uac_bypass_fodhelper": _SignalDef(
         0.22, "defense_evasion", "primary",
         "使用 fodhelper/computerdefaults 等 UAC 绕过路径",
+    ),
+    "uac_bypass_installutil": _SignalDef(
+        0.20, "defense_evasion", "primary",
+        "InstallUtil 使用 /U 并关闭控制台日志（/LogToConsole=false）执行程序（UAC 绕过/无窗口执行）",
     ),
     "vm_detect": _SignalDef(
         0.10, "anti_analysis", "support",

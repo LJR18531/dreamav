@@ -1179,6 +1179,39 @@ def _wmi_event_persistence(low: str) -> bool:
     return has_class and bool(_WMI_PERSIST_ACTION_RE.search(low))
 
 
+_OFFICE_STARTUP_PATH_RE = re.compile(
+    r"\bxlstart\b|microsoft[\\/]+word[\\/]+startup\b|microsoft[\\/]+outlook[\\/]+vba"
+)
+_STARTUP_ACTION_RE = re.compile(
+    r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk|"
+    r"set-content|out-file|add-content)\b"
+)
+
+
+def _office_startup_persistence(low: str) -> bool:
+    for match in _OFFICE_STARTUP_PATH_RE.finditer(low):
+        line = _line_around(low, match.start(), match.end())
+        if _STARTUP_ACTION_RE.search(line) or any(
+            tok in line for tok in ("saveas", "outfile", "robocopy")
+        ):
+            return True
+    return False
+
+
+def _installutil_uac_bypass(low: str) -> bool:
+    if "installutil" not in low:
+        return False
+    for match in re.finditer(r"\binstallutil(?:\.exe)?\b", low):
+        line = _line_around(low, match.start(), match.end())
+        if (
+            re.search(r"[/-]logtoconsole=false\b", line)
+            and "logtoconsole=true" not in line
+            and re.search(r"(?:^|\s)[/-]u(?:\s|$)", line)
+        ):
+            return True
+    return False
+
+
 def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
@@ -1258,6 +1291,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
         hits.append(_signal("persist_com_hijack"))
     if _screensaver_persistence(low):
         hits.append(_signal("persist_screensaver"))
+    if _office_startup_persistence(low):
+        hits.append(_signal("persist_office_startup"))
     return hits
 
 
@@ -1814,6 +1849,8 @@ def _collect_misc(ctx: _Ctx) -> list[dict[str, Any]]:
             ):
                 hits.append(_signal("uac_bypass_fodhelper"))
                 break
+    if _installutil_uac_bypass(low):
+        hits.append(_signal("uac_bypass_installutil"))
     if ("vmware" in low or "virtualbox" in low or "qemu" in low
             or "hyper-v" in low or "vbox" in low):
         if re.search(r"win32_computersystem|manufacturer|model", low):
