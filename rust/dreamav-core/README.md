@@ -171,7 +171,7 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
   Langflow 代码校验、正常 Pan-OS/PaperCut/Cleo/Barracuda/Roundcube/Druid 请求等）；
   Rust/Python 在全部正反例上逐字段一致。
   Rust `exploit` 单测 10 项、全量单测 80 项通过（另有 3 个二进制单测通过）；
-  `tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,549,760 字节。
+  `tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,550,272 字节。
 
 ### 结构化日志
 
@@ -190,8 +190,8 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 为 2,549,760 字节（含 124 条 HTTP 漏洞规则与 37 个自定义匹配器，
-较上一轮 109 条规则版本 2,539,008 字节增加 10,752 字节，约 0.42%）。
+当前 `dreamav_core.dll` 为 2,550,272 字节（含 124 条 HTTP 漏洞规则与 37 个自定义匹配器，
+较上一轮 109 条规则版本 2,539,008 字节增加 11,264 字节，约 0.44%）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI
