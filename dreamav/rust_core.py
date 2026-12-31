@@ -105,12 +105,19 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
     sha256 = lib.dreamav_sha256_hex
     sha256.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
     sha256.restype = ctypes.c_int32
+    script_scan_direct = getattr(lib, "dreamav_script_scan", None)
+    if script_scan_direct is not None:
+        script_scan_direct.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        script_scan_direct.restype = ctypes.c_void_p
     return {
         "call": call,
         "free": free,
         "version": version,
         "read_capped": read_capped,
         "sha256": sha256,
+        "script_scan": script_scan_direct,
     }
 
 
@@ -220,10 +227,39 @@ def status() -> dict[str, Any]:
     }
 
 
-def script_scan(text: str, kind: str = "script") -> dict[str, Any]:
-    """Rust 脚本规则引擎：在已解码文本上执行合并后的规则匹配。"""
-    return call("script.scan", text=text, kind=kind)
+def _parse_response(text: str) -> Any:
+    try:
+        response = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RustCoreError(f"Rust 核心返回非 JSON：{exc}") from exc
+    if not isinstance(response, dict) or not response.get("ok"):
+        raise RustCoreError(str((response or {}).get("error") or "Rust 核心调用失败"))
+    return response.get("result")
 
+
+def script_scan(text: str, kind: str = "script") -> dict[str, Any]:
+    """Rust 脚本规则引擎：在已解码文本上执行合并后的规则匹配。
+
+    新版核心优先走 `dreamav_script_scan` 直通 C ABI：直接传 UTF-8 缓冲，
+    不再把整段脚本包成 JSON 往返，显著降低大脚本的峰值内存与耗时；
+    旧版核心缺少该符号时自动退回通用 JSON 调用。
+    """
+    if not _ensure_loaded():
+        raise RustCoreUnavailable(load_error())
+    funcs = _functions
+    direct = funcs.get("script_scan")
+    if direct is None:
+        return call("script.scan", text=text, kind=kind)
+    text_bytes = text.encode("utf-8")
+    kind_bytes = (kind or "script").encode("utf-8")
+    ptr = direct(text_bytes, len(text_bytes), kind_bytes, len(kind_bytes))
+    if not ptr:
+        raise RustCoreError("Rust 核心返回空指针")
+    try:
+        raw = ctypes.string_at(ptr).decode("utf-8", "replace")
+    finally:
+        funcs["free"](ptr)
+    return _parse_response(raw)
 
 def cli_path() -> Path | None:
     """Return the built `dreamav-core-cli` executable next to the shared library."""

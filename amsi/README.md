@@ -236,19 +236,19 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 - `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
 - `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
   VBS `http.Open "GET"` 无括号调用的识别）。
-- `tests/test_script_rules_refinement.py`：规则整理与融合回归（79 项）：字符串
+- `tests/test_script_rules_refinement.py`：规则整理与融合回归（80 项）：字符串
   片段合并/转义还原、编码命令前缀简写/冒号形式/变量回溯与多载荷、UTF-16BE
   Base64、`[char]` 混淆、注册表劫持/启动目录写入/rundll32 脚本宿主/ScriptBlock
   与裸 Function 解码、WMI 只读枚举不误报、AMSI 高置信规则表一致性、
-  Rust/Python 一致性及 `engine_scanner` 回退链。
+  Rust/Python 一致性、直通 C ABI 与 JSON 路径一致性及 `engine_scanner` 回退链。
 
-本轮已执行（Rust 单测 13 项通过；定向脚本/AMSI 测试集）：
+本轮已执行（Rust 单测 56 项通过；定向脚本/AMSI 测试集）：
 
 ```text
 pytest -q tests/test_script_rules_refinement.py tests/test_scripts_nonpe_guard.py \
   tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py \
   tests/test_js_script_scan.py tests/test_installer_script_scan.py tests/test_nonpe_formats.py
-141 passed
+142 passed
 ```
 
 原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +

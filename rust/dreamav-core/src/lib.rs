@@ -97,6 +97,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             "script": {
                 "engine": "rust",
                 "ops": ["script.scan"],
+                "c_abi": ["dreamav_script_scan"],
                 "fallback": "python",
                 "max_text_bytes": 8 * 1024 * 1024,
             },
@@ -376,6 +377,56 @@ pub unsafe extern "C" fn dreamav_core_free_string(ptr: *mut std::os::raw::c_char
     }
 }
 
+/// Direct script scan without JSON request wrapping: the caller passes the
+/// already-decoded UTF-8 script text and kind as raw buffers, avoiding the
+/// memory/CPU cost of serializing and parsing a multi-megabyte JSON string.
+/// Returns a JSON envelope identical to `dreamav_core_call_json` and the
+/// pointer must be released with `dreamav_core_free_string`.
+///
+/// # Safety
+/// `text_ptr` must be null when `text_len` is 0, otherwise point to
+/// `text_len` readable UTF-8 bytes. `kind_ptr` must be null when `kind_len`
+/// is 0, otherwise point to `kind_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dreamav_script_scan(
+    text_ptr: *const u8,
+    text_len: usize,
+    kind_ptr: *const u8,
+    kind_len: usize,
+) -> *mut std::os::raw::c_char {
+    let response = if text_ptr.is_null() && text_len > 0 {
+        err_json("脚本内容指针为空")
+    } else if kind_ptr.is_null() && kind_len > 0 {
+        err_json("脚本类型指针为空")
+    } else {
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let kind_bytes = if kind_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(kind_ptr, kind_len) }
+        };
+        match (std::str::from_utf8(text_bytes), std::str::from_utf8(kind_bytes)) {
+            (Ok(text), Ok(kind)) => {
+                let kind = if kind.is_empty() { "script" } else { kind };
+                match catch_unwind(AssertUnwindSafe(|| scriptscan::scan_text(text, kind))) {
+                    Ok(Ok(value)) => ok_json(value),
+                    Ok(Err(err)) => err_json(&err),
+                    Err(_) => err_json("Rust 核心内部错误（已捕获 panic，未崩溃）"),
+                }
+            }
+            (Err(_), _) => err_json("脚本内容不是有效的 UTF-8"),
+            (_, Err(_)) => err_json("脚本类型不是有效的 UTF-8"),
+        }
+    };
+    CString::new(response)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
 /// Stream-hash a whole file while copying up to `max_bytes` of its prefix into
 /// `out_ptr`. Returns bytes written (>= 0) or a negative error code:
 ///   -1 open failure, -2 read failure, -3 output buffer too small,
@@ -497,5 +548,30 @@ mod tests {
         assert_eq!(code, 0);
         let hex = std::str::from_utf8(&out).unwrap();
         assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        let script = b"powershell.exe -NoProfile -EncodedCommand SQBFAFgA";
+        let kind = b"ps1";
+        let ptr = unsafe {
+            dreamav_script_scan(script.as_ptr(), script.len(), kind.as_ptr(), kind.len())
+        };
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        unsafe { dreamav_core_free_string(ptr) };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["ok"], true);
+        let ids: Vec<&str> = value["result"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"ps_hidden"), "{ids:?}");
+
+        let bad = unsafe { dreamav_script_scan(ptr::null(), 5, ptr::null(), 0) };
+        assert!(!bad.is_null());
+        let text = unsafe { CStr::from_ptr(bad) }.to_str().unwrap().to_string();
+        unsafe { dreamav_core_free_string(bad) };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["ok"], false);
     }
 }

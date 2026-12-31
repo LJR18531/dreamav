@@ -26,15 +26,21 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 - 流式整文件 SHA-256 + 前缀读取（`read_file_capped_into`）。
 - 4 MiB 前缀 / 64 KiB 尾部 Shannon 熵、PE32/PE32+ 头/区段/overlay/overlay 熵解析。
 - ASCII 与 UTF-16LE 字符串提取及 URL / IP / 注册表计数；最多 4 线程并行批处理。
-- C ABI：`dreamav_core_call_json`、`dreamav_core_free_string`、`dreamav_read_file_capped`、
-  `dreamav_sha256_hex`、`dreamav_core_version`。
+- C ABI：`dreamav_core_call_json`、`dreamav_script_scan`、`dreamav_core_free_string`、
+  `dreamav_read_file_capped`、`dreamav_sha256_hex`、`dreamav_core_version`。
 
 ### 脚本规则引擎（`scriptscan`）
 
 - `src/scriptscan.rs`：把 PowerShell / BAT / VBS / JS / shell 脚本规则收集器迁入 Rust，
-  通过 `script.scan`（JSON 入参 `text`、`kind`，文本上限 8 MiB）返回
+  通过 `script.scan`（JSON 入参 `text`、`kind`，文本上限 8 MiB）或直通 C ABI
+  `dreamav_script_scan(text_ptr, text_len, kind_ptr, kind_len)` 返回
   `{"signals":[{"id","detail?","decoded?"}]}`；权重、评分、理由元数据仍由 Python
   `dreamav/scan/scripts.py` 的 `_SIGNALS` 统一维护，Rust 只产出已登记的信号 ID。
+  Python 侧优先调用直通 ABI（直接传 UTF-8 缓冲），省去多 MB 脚本的 JSON 编解码
+  峰值内存与耗时；旧版共享库缺少该符号时退回通用 JSON 调用。
+- 低占用实现：根脚本文本以 `Cow::Borrowed` 零拷贝借用，无需 Base64 遮蔽时
+  `low` 与 `rule` 共享同一份 `Arc<str>`，解码载荷直接 `drain` 取走不再 clone，
+  单次 4 MiB 脚本少分配约两份整段副本。
 - 覆盖字符串拼接合并（同一行内 `+`/`&` 连接的字符串字面量，单段上限 1024 字符，最多
   8 轮）、BAT `^` 与 PowerShell 反引号还原（反引号续行先并入同一逻辑行，便于
   行级规则判断）、长 Base64 遮蔽/提取/解码、UTF-16LE/BE 载荷识别（按 ASCII
@@ -97,7 +103,9 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 ```
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
-release 配置启用 `opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积。
+release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
+当前 `dreamav_core.dll` 约 2.41 MB（较 `opt-level="s"` 的约 2.70 MB 减少约 292 KB，约 10.8%）。
+直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI
 

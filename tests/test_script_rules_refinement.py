@@ -438,6 +438,20 @@ def test_rust_script_engine_is_active_and_matches_python_fallback() -> None:
         assert rust_result.score == py_result.score, name
 
 
+def test_rust_direct_script_scan_abi_matches_json_path() -> None:
+    from dreamav import rust_core
+
+    if not _rust_script_ready():
+        pytest.skip("Rust dreamav-core script.scan 尚未构建")
+    script_info = rust_core.info(refresh=True).get("script") or {}
+    assert "dreamav_script_scan" in (script_info.get("c_abi") or [])
+    sample = "Write-Host '中文'\x00\npowershell.exe -NoProfile -EncodedCommand SQBFAFgA\r\n"
+    direct = rust_core.script_scan(sample, "ps1")
+    wrapped = rust_core.call("script.scan", text=sample, kind="ps1")
+    assert direct == wrapped
+    assert "ps_hidden" in [item["id"] for item in direct["signals"]]
+
+
 def test_analyze_prefers_rust_backend_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
     if not _rust_script_ready():
         pytest.skip("Rust dreamav-core script.scan 尚未构建")

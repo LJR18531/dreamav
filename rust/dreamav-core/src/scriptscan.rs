@@ -9,7 +9,8 @@
 //! 一处，避免每个脚本重复编译正则。输出按首次命中顺序排列，去重后的权重
 //! 计算仍在 Python 侧完成，保证规则元数据只有一份来源。
 
-use std::sync::LazyLock;
+use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -38,10 +39,12 @@ fn hit_detail(id: &'static str, detail: impl Into<String>) -> Hit {
     Hit { id, detail: detail.into(), decoded: false }
 }
 
-struct Ctx {
-    text: String,
-    low: String,
-    rule: String,
+struct Ctx<'a> {
+    /// 根脚本零拷贝借用调用方文本；解码载荷才持有 String，省去一次整段拷贝。
+    text: Cow<'a, str>,
+    /// 小写文本与被遮蔽后的规则文本在无需遮蔽时共享同一份 Arc，避免重复 4MB 副本。
+    low: Arc<str>,
+    rule: Arc<str>,
     compact: String,
     kind: String,
     b64_blobs: Vec<String>,
@@ -1042,7 +1045,7 @@ fn scheduled_payload_suspicious(window: &str) -> bool {
     RE_SCHEDULED_REMOTE_TOOL.is_match(window) && window.contains("http")
 }
 
-fn collect_watchdog(ctx: &Ctx) -> Vec<Hit> {
+fn collect_watchdog(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if low.contains("goto") && low.contains(':') {
@@ -1082,7 +1085,7 @@ fn collect_watchdog(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_scheduled_tasks(ctx: &Ctx) -> Vec<Hit> {
+fn collect_scheduled_tasks(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if low.contains("schtasks") {
@@ -1183,7 +1186,7 @@ fn firewall_registry_disable(low: &str) -> bool {
     false
 }
 
-fn collect_credentials(ctx: &Ctx) -> Vec<Hit> {
+fn collect_credentials(ctx: &Ctx<'_>) -> Vec<Hit> {
     let low = ctx.compact.as_str();
     if !(low.contains("lsass")
         || low.contains("comsvcs")
@@ -1208,7 +1211,7 @@ fn collect_credentials(ctx: &Ctx) -> Vec<Hit> {
     Vec::new()
 }
 
-fn collect_powershell(ctx: &mut Ctx) -> Vec<Hit> {
+fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     let url = if low.contains("http") {
@@ -1343,7 +1346,7 @@ fn collect_powershell(ctx: &mut Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_downloaders(ctx: &Ctx) -> Vec<Hit> {
+fn collect_downloaders(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     let url = if low.contains("http") {
@@ -1473,7 +1476,7 @@ fn registry_hijack(low: &str) -> bool {
     false
 }
 
-fn collect_persistence(ctx: &Ctx) -> Vec<Hit> {
+fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     let writes_registry = RE_REG_WRITE.is_match(low);
@@ -1521,7 +1524,7 @@ fn collect_persistence(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_destructive(ctx: &Ctx) -> Vec<Hit> {
+fn collect_destructive(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if (low.contains("vssadmin") || low.contains("shadowcopy"))
@@ -1597,7 +1600,7 @@ fn collect_destructive(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_defense_evasion(ctx: &Ctx) -> Vec<Hit> {
+fn collect_defense_evasion(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if RE_AV_DISABLE.is_match(low) {
@@ -1688,7 +1691,7 @@ fn collect_defense_evasion(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_worm(ctx: &Ctx) -> Vec<Hit> {
+fn collect_worm(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if low.contains("outlook.application")
@@ -1767,7 +1770,7 @@ fn collect_worm(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_browser(ctx: &Ctx) -> Vec<Hit> {
+fn collect_browser(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if low.contains("window.open") || low.contains("openwindow") {
@@ -1792,7 +1795,7 @@ fn collect_browser(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_misc(ctx: &Ctx) -> Vec<Hit> {
+fn collect_misc(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if contains_any(low, &["fodhelper", "computerdefaults", "sdclt", "eventvwr"]) {
@@ -1823,7 +1826,7 @@ fn collect_misc(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_vbs(ctx: &Ctx) -> Vec<Hit> {
+fn collect_vbs(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     let shell = RE_VBS_SHELL.is_match(low);
@@ -1837,7 +1840,7 @@ fn collect_vbs(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_shell(ctx: &Ctx) -> Vec<Hit> {
+fn collect_shell(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low = ctx.compact.as_str();
     if !(low.trim_start().starts_with("#!")
@@ -1862,7 +1865,7 @@ fn collect_shell(ctx: &Ctx) -> Vec<Hit> {
     hits
 }
 
-fn collect_obfuscation(ctx: &mut Ctx) -> Vec<Hit> {
+fn collect_obfuscation(ctx: &mut Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let blobs = ctx.b64_blobs.clone();
     if !blobs.is_empty() {
@@ -1887,7 +1890,7 @@ fn collect_obfuscation(ctx: &mut Ctx) -> Vec<Hit> {
             }
             let payload = payload_text(blob);
             if !payload.is_empty()
-                && payload != ctx.text
+                && payload.as_str() != ctx.text.as_ref()
                 && has_script_payload_tokens(&payload)
             {
                 decoded_script = true;
@@ -2053,7 +2056,7 @@ fn merge_dedupe(cols: Vec<Vec<Hit>>) -> Vec<Hit> {
     merged
 }
 
-fn collect_signals(ctx: &mut Ctx) -> Vec<Hit> {
+fn collect_signals(ctx: &mut Ctx<'_>) -> Vec<Hit> {
     let browser_only = ctx.kind == "js" && !has_wsh_markers(&ctx.low);
     let mut cols: Vec<Vec<Hit>> = Vec::new();
     if browser_only {
@@ -2099,17 +2102,18 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
     if text.len() > 8 * 1024 * 1024 {
         return Err("脚本超过 8MB 文本上限".to_string());
     }
-    let low = text.to_lowercase();
+    let low: Arc<str> = Arc::from(text.to_lowercase());
     let browser_only = kind == "js" && !has_wsh_markers(&low);
     let b64_blobs = if browser_only { Vec::new() } else { find_base64_blobs(text) };
-    let rule = if browser_only || b64_blobs.is_empty() {
-        low.clone()
+    // 无需遮蔽 Base64 时复用 low 的 Arc，避免为大脚本再复制一份 4MB 小写文本。
+    let rule: Arc<str> = if browser_only || b64_blobs.is_empty() {
+        Arc::clone(&low)
     } else {
-        mask_long_base64(text).to_lowercase()
+        Arc::from(mask_long_base64(text).to_lowercase())
     };
     let compact = normalize(&rule, kind, !browser_only);
     let mut ctx = Ctx {
-        text: text.to_string(),
+        text: Cow::Borrowed(text),
         low,
         rule,
         compact,
@@ -2119,18 +2123,19 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
     };
     let mut evidence = collect_signals(&mut ctx);
 
-    let decoded: Vec<String> = ctx.decoded_texts.iter().take(2).cloned().collect();
+    // 直接取走已排队的解码载荷（最多 2 段），不再 clone 整段载荷文本。
+    let decoded: Vec<String> = ctx.decoded_texts.drain(..).take(2).collect();
     for payload in decoded {
         let mut sub_kind = guess_kind_no_suffix(&payload);
         if sub_kind == "script" {
             sub_kind = "ps1";
         }
-        let sub_low = payload.to_lowercase();
-        let sub_rule = mask_long_base64(&payload).to_lowercase();
+        let sub_low: Arc<str> = Arc::from(payload.to_lowercase());
+        let sub_rule: Arc<str> = Arc::from(mask_long_base64(&payload).to_lowercase());
         let sub_compact = normalize(&sub_rule, sub_kind, true);
         let sub_blobs = find_base64_blobs(&payload);
         let mut sub = Ctx {
-            text: payload,
+            text: Cow::Owned(payload),
             low: sub_low,
             rule: sub_rule,
             compact: sub_compact,
