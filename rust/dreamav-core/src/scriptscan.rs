@@ -2172,6 +2172,302 @@ pub fn scan_text(text: &str, kind: &str) -> Result<Value, String> {
     Ok(json!({"signals": signals}))
 }
 
+// ---------------------------------------------------------------------------
+// 字节入口：二进制/编码识别 + 截断 + 规则扫描（Rust 化 analyze 热路径）
+// ---------------------------------------------------------------------------
+
+const MAX_TEXT_CHARS: usize = 4 * 1024 * 1024;
+
+fn looks_like_pe(data: &[u8]) -> bool {
+    if data.len() < 0x40 || &data[..2] != b"MZ" {
+        return false;
+    }
+    let offset = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]) as usize;
+    offset > 0 && offset.saturating_add(4) <= data.len() && &data[offset..offset + 4] == b"PE\0\0"
+}
+
+fn binary_magic(data: &[u8]) -> &'static str {
+    let head = &data[..data.len().min(16)];
+    if looks_like_pe(data) {
+        "pe"
+    } else if head.starts_with(b"\x7fELF") {
+        "elf"
+    } else if head.starts_with(b"PK\x03\x04") {
+        "zip"
+    } else if head.starts_with(b"\x1f\x8b") {
+        "gzip"
+    } else if head.starts_with(b"Rar!") {
+        "rar"
+    } else if head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        "7z"
+    } else if head.starts_with(b"\xd0\xcf\x11\xe0") {
+        "ole"
+    } else {
+        ""
+    }
+}
+
+fn printable_ratio(text: &str) -> f64 {
+    let mut total = 0usize;
+    let mut bad = 0usize;
+    for c in text.chars().take(65536) {
+        total += 1;
+        if is_nonprintable_char(c) {
+            bad += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        1.0 - bad as f64 / total as f64
+    }
+}
+
+fn take_chars_bounded(text: &str) -> (Cow<'_, str>, bool) {
+    // 常见情况：UTF-8 字节数已不超过 4M，字符数必然也不超限，零拷贝借用。
+    if text.len() <= MAX_TEXT_CHARS {
+        return (Cow::Borrowed(text), false);
+    }
+    // 纯 ASCII 一字节一字符：直接按字节切片，避免 4M 次逐字符循环与整段复制。
+    if text.is_ascii() {
+        return (Cow::Borrowed(&text[..MAX_TEXT_CHARS]), true);
+    }
+    let mut out = String::with_capacity(text.len().min(MAX_TEXT_CHARS));
+    let mut count = 0usize;
+    for c in text.chars() {
+        if count >= MAX_TEXT_CHARS {
+            return (Cow::Owned(out), true);
+        }
+        out.push(c);
+        count += 1;
+    }
+    (Cow::Owned(out), false)
+}
+
+fn decode_utf16_prefix(data: &[u8], le: bool) -> (String, bool) {
+    let usable = data.len() & !1;
+    let units = data[..usable].chunks_exact(2).map(|pair| {
+        if le {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    let mut out = String::new();
+    let mut count = 0usize;
+    for decoded in char::decode_utf16(units) {
+        if count >= MAX_TEXT_CHARS {
+            return (out, true);
+        }
+        out.push(decoded.unwrap_or('\u{FFFD}'));
+        count += 1;
+    }
+    if data.len() % 2 == 1 {
+        if count >= MAX_TEXT_CHARS {
+            return (out, true);
+        }
+        out.push('\u{FFFD}');
+    }
+    (out, false)
+}
+
+fn decode_utf16_candidates(data: &[u8]) -> Option<(String, &'static str, bool)> {
+    let head = &data[..data.len().min(8192)];
+    let even_nul = head.iter().step_by(2).filter(|&&b| b == 0).count();
+    let odd_nul = head.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let pair = (head.len() / 2).max(1);
+    let ratio = |n: usize| n as f64 / pair as f64;
+    if ratio(odd_nul) >= 0.20 && odd_nul >= even_nul * 3 {
+        let (text, truncated) = decode_utf16_prefix(data, true);
+        return Some((text, "utf-16-le", truncated));
+    }
+    if ratio(even_nul) >= 0.20 && even_nul >= odd_nul * 3 {
+        let (text, truncated) = decode_utf16_prefix(data, false);
+        return Some((text, "utf-16-be", truncated));
+    }
+    let mut best: Option<(String, &'static str, bool, f64)> = None;
+    for (le, label) in [(true, "utf-16-le"), (false, "utf-16-be")] {
+        let (text, truncated) = decode_utf16_prefix(data, le);
+        if !text_likeness(&text) {
+            continue;
+        }
+        let score = printable_ratio(&text);
+        if best.as_ref().map(|item| score > item.3).unwrap_or(true) {
+            best = Some((text, label, truncated, score));
+        }
+    }
+    best.map(|(text, label, truncated, _)| (text, label, truncated))
+}
+
+enum DecodedScript<'a> {
+    Text(Cow<'a, str>, &'static str, bool),
+    NotText,
+    /// 非 UTF-8/UTF-16 编码（cp936/latin-1 等）交回 Python 回退路径，保持语义一致。
+    Fallback,
+}
+
+fn decode_script_bytes_prefix<'a>(data: &'a [u8]) -> DecodedScript<'a> {
+    if data.is_empty() {
+        return DecodedScript::NotText;
+    }
+    if data.starts_with(b"\xef\xbb\xbf") {
+        return match std::str::from_utf8(&data[3..]) {
+            Ok(text) if text_likeness(text) => {
+                let (text, truncated) = take_chars_bounded(text);
+                DecodedScript::Text(text, "utf-8-sig", truncated)
+            }
+            Ok(_) => DecodedScript::NotText,
+            Err(_) => DecodedScript::Fallback,
+        };
+    }
+    if data.starts_with(b"\xff\xfe") {
+        let (text, truncated) = decode_utf16_prefix(&data[2..], true);
+        return if text_likeness(&text) {
+            DecodedScript::Text(Cow::Owned(text), "utf-16-le", truncated)
+        } else {
+            DecodedScript::NotText
+        };
+    }
+    if data.starts_with(b"\xfe\xff") {
+        let (text, truncated) = decode_utf16_prefix(&data[2..], false);
+        return if text_likeness(&text) {
+            DecodedScript::Text(Cow::Owned(text), "utf-16-be", truncated)
+        } else {
+            DecodedScript::NotText
+        };
+    }
+    let sample = &data[..data.len().min(8192)];
+    let nul = sample.iter().filter(|&&b| b == 0).count();
+    if nul >= 4.max(sample.len() / 8) {
+        return match decode_utf16_candidates(data) {
+            Some((text, label, truncated)) if text_likeness(&text) => {
+                DecodedScript::Text(Cow::Owned(text), label, truncated)
+            }
+            _ => DecodedScript::NotText,
+        };
+    }
+    match std::str::from_utf8(data) {
+        Ok(text) if text_likeness(text) => {
+            let (text, truncated) = take_chars_bounded(text);
+            DecodedScript::Text(text, "utf-8", truncated)
+        }
+        _ => DecodedScript::Fallback,
+    }
+}
+
+fn looks_like_markup(text: &str) -> bool {
+    let head: String = text.chars().take(4096).collect::<String>().trim_start().to_lowercase();
+    if ["<!doctype", "<html", "<svg", "<?xml", "<style"]
+        .iter()
+        .any(|prefix| head.starts_with(prefix))
+    {
+        return true;
+    }
+    let sample: String = text.chars().take(200000).collect::<String>().to_lowercase();
+    let css = ["@media", "font-family:", "border-radius:", "background-color:"]
+        .iter()
+        .map(|item| sample.matches(item).count())
+        .sum::<usize>();
+    let js = ["function", "=>", "module.exports", "require(", "import ", "export "]
+        .iter()
+        .map(|item| sample.matches(item).count())
+        .sum::<usize>();
+    css >= 8 && css >= js * 2
+}
+
+fn looks_like_script_text(text: &str) -> bool {
+    let stripped = text.trim_start_matches(|c| matches!(c, '\u{feff}' | ' ' | '\t' | '\r' | '\n'));
+    let head: String = stripped.chars().take(4096).collect::<String>().to_lowercase();
+    if head.is_empty() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "#!", "@echo", "rem ", "setlocal", "goto ", "call ", ":loop",
+        "powershell", "pwsh", "cmd /", "cscript", "wscript", "mshta",
+        "createobject", "getobject", "activexobject", "shell.application",
+        "document.write", "unescape(", "<script", "on error resume next",
+        "add-type", "runtime.interopservices", "frombase64string", "downloadstring",
+        "eval(", "wget ", "curl ", "chmod ", "cd /tmp", "var ",
+        "!@@@@!", "____|$|____", "reg add", "reg delete",
+    ];
+    MARKERS.iter().any(|marker| head.contains(marker))
+}
+
+fn kind_for_suffix(suffix: &str) -> Option<&'static str> {
+    match suffix {
+        ".bat" | ".cmd" => Some("bat"),
+        ".ps1" => Some("ps1"),
+        ".vbs" | ".vbe" => Some("vbs"),
+        ".js" | ".jse" => Some("js"),
+        ".wsf" => Some("wsf"),
+        ".hta" => Some("hta"),
+        _ => None,
+    }
+}
+
+fn not_applicable_json(reason: impl Into<String>, kind: &str) -> Value {
+    json!({
+        "handled": true,
+        "applicable": false,
+        "kind": kind,
+        "reason": reason.into(),
+    })
+}
+
+/// 字节级脚本分析入口：二进制识别、编码探测、4M 字符截断、格式闸门、
+/// 类型推断和规则扫描都在 Rust 内完成；只有依赖 cp936/latin-1 解码的
+/// 极少数输入返回 `handled=false`，由 Python 回退链保持原语义。
+pub fn analyze_bytes(data: &[u8], suffix: &str) -> Result<Value, String> {
+    if data.is_empty() {
+        return Ok(not_applicable_json("空文件，脚本链不适用", "other"));
+    }
+    let magic = binary_magic(data);
+    if !magic.is_empty() {
+        return Ok(not_applicable_json(
+            format!("内容是 {} 二进制（不是脚本文本），脚本链不适用", magic.to_uppercase()),
+            magic,
+        ));
+    }
+    let (text, encoding, truncated) = match decode_script_bytes_prefix(data) {
+        DecodedScript::Text(text, encoding, truncated) => (text, encoding, truncated),
+        DecodedScript::NotText => {
+            return Ok(not_applicable_json(
+                "内容无法解码为文本（二进制/损坏），脚本链不适用",
+                "binary",
+            ));
+        }
+        DecodedScript::Fallback => return Ok(json!({"handled": false})),
+    };
+    if kind_for_suffix(suffix).is_none() && !looks_like_script_text(&text) {
+        return Ok(not_applicable_json(
+            "无脚本扩展名且内容不像脚本（无 shebang/BAT/WSH/HTML 标记），脚本链不适用",
+            "other",
+        ));
+    }
+    if suffix == ".js" && looks_like_markup(&text) {
+        return Ok(not_applicable_json(
+            "内容为 CSS/HTML/SVG 标记（扩展名是 .js），脚本链不适用",
+            "markup",
+        ));
+    }
+    let kind = kind_for_suffix(suffix).unwrap_or_else(|| guess_kind_no_suffix(&text));
+    if text.len() > 8 * 1024 * 1024 {
+        return Ok(json!({"handled": false}));
+    }
+    let scan = match scan_text(&text, kind) {
+        Ok(value) => value,
+        Err(_) => return Ok(json!({"handled": false})),
+    };
+    Ok(json!({
+        "handled": true,
+        "applicable": true,
+        "kind": kind,
+        "encoding": encoding,
+        "truncated": truncated,
+        "signals": scan.get("signals").cloned().unwrap_or_else(|| json!([])),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2341,6 +2637,59 @@ mod tests {
             .contains(&"rundll32_script_host".to_string()));
         let startup = "Set-Content -Path \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\upd.ps1\" -Value 'Write-Host x'\n";
         assert!(ids(startup, "ps1").contains(&"persist_startup_copy".to_string()));
+    }
+
+    #[test]
+    fn analyze_bytes_handles_encodings_gates_and_fallback() {
+        let ps = b"powershell.exe -NoProfile -EncodedCommand SQBFAFgA";
+        let out = analyze_bytes(ps, ".ps1").unwrap();
+        assert_eq!(out["handled"], true);
+        assert_eq!(out["applicable"], true);
+        assert_eq!(out["kind"], "ps1");
+        assert_eq!(out["encoding"], "utf-8");
+        assert_eq!(out["truncated"], false);
+        assert!(out["signals"].as_array().unwrap().iter().any(|s| s["id"] == "ps_hidden"));
+
+        let mut utf16le = b"\xff\xfe".to_vec();
+        utf16le.extend_from_slice(&"Write-Host ok\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+        let out = analyze_bytes(&utf16le, ".ps1").unwrap();
+        assert_eq!(out["applicable"], true);
+        assert_eq!(out["encoding"], "utf-16-le");
+
+        let mut utf16le_nobom = "powershell -enc SQBFAFgA\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        utf16le_nobom.truncate(utf16le_nobom.len()); // keep even length
+        let out = analyze_bytes(&utf16le_nobom, ".ps1").unwrap();
+        assert_eq!(out["applicable"], true);
+        assert_eq!(out["encoding"], "utf-16-le");
+
+        let pe = {
+            let mut buf = vec![0u8; 0x80];
+            buf[..2].copy_from_slice(b"MZ");
+            buf[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+            buf
+        };
+        let out = analyze_bytes(&pe, ".ps1").unwrap();
+        assert_eq!(out["handled"], true);
+        assert_eq!(out["applicable"], false);
+        assert_eq!(out["kind"], "pe");
+
+        let out = analyze_bytes(b"PK\x03\x04stub", ".ps1").unwrap();
+        assert_eq!(out["applicable"], false);
+        assert_eq!(out["kind"], "zip");
+
+        let out = analyze_bytes(b"print('hello')\n", ".py").unwrap();
+        assert_eq!(out["applicable"], false);
+        assert_eq!(out["kind"], "other");
+
+        let markup = b"@media x { font-family: a; border-radius: 1; background-color: b; }\n".repeat(4);
+        let out = analyze_bytes(&markup, ".js").unwrap();
+        assert_eq!(out["applicable"], false);
+        assert_eq!(out["kind"], "markup");
+
+        let gbk = b"\xb2\xe2\xca\xd4\xbd\xc5\xb1\xbe";
+        let out = analyze_bytes(gbk, ".bat").unwrap();
+        assert_eq!(out["handled"], false);
     }
 
     #[test]

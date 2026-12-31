@@ -452,6 +452,47 @@ def test_rust_direct_script_scan_abi_matches_json_path() -> None:
     assert "ps_hidden" in [item["id"] for item in direct["signals"]]
 
 
+def test_rust_byte_analyze_matches_legacy_across_encodings_and_gates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dreamav import rust_core
+
+    if not _rust_script_ready():
+        pytest.skip("Rust dreamav-core script.scan 尚未构建")
+    script_info = rust_core.info(refresh=True).get("script") or {}
+    assert "dreamav_script_analyze" in (script_info.get("c_abi") or [])
+
+    pe = b"MZ" + b"\x00" * 0x3A + (0x40).to_bytes(4, "little") + b"PE\x00\x00" + b"\x00" * 0x40
+    markup = (
+        b"@media x { font-family: a; border-radius: 1; background-color: b; }\n" * 4
+    )
+    samples = [
+        ("powershell.exe -NoProfile -EncodedCommand SQBFAFgA\r\n".encode("utf-8"), "a.ps1"),
+        ("Write-Host 'ok'\r\n".encode("utf-16-le"), "u16.ps1"),
+        (b"\xff\xfe" + "powershell.exe -NoProfile -EncodedCommand SQBFAFgA\r\n".encode("utf-16-le"), "bom16.ps1"),
+        (b"\xef\xbb\xbf" + "sc.exe create Ev binPath= \"C:\\temp\\ev.exe\"\r\n".encode("utf-8"), "bom8.bat"),
+        ("@echo off\r\nsc create Ev binPath= \"C:\\temp\\ev.exe\"\r\n".encode("utf-8"), "a.bat"),
+        (b"PK\x03\x04stub", "zip.ps1"),
+        (pe, "pe.bat"),
+        (b"print('hello')\n", "note.txt"),
+        (markup, "style.js"),
+        ("echo 测试\r\n".encode("cp936"), "cn.bat"),
+    ]
+    assert rust_core.script_analyze(samples[0][0], ".ps1")["handled"] is True
+    assert rust_core.script_analyze(samples[1][0], ".ps1")["encoding"] == "utf-16-le"
+    assert rust_core.script_analyze(samples[-1][0], ".bat")["handled"] is False
+
+    direct_results = [scripts.analyze(data, name) for data, name in samples]
+    monkeypatch.setattr(rust_core, "script_analyze", lambda *args, **kwargs: None)
+    legacy_results = [scripts.analyze(data, name) for data, name in samples]
+    for (data, name), direct, legacy in zip(samples, direct_results, legacy_results):
+        assert (
+            direct.applicable, direct.kind, direct.signals, direct.reasons, direct.score
+        ) == (
+            legacy.applicable, legacy.kind, legacy.signals, legacy.reasons, legacy.score
+        ), (name, data[:32])
+
+
 def test_analyze_prefers_rust_backend_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
     if not _rust_script_ready():
         pytest.skip("Rust dreamav-core script.scan 尚未构建")

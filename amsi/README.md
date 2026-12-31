@@ -76,6 +76,10 @@ DreamAVAmsiProvider.dll  ── named pipe (DAM2) ──►  DreamAV AMSI broker
     脚本宿主）；`persist_startup_copy` 补充 `Set-Content`/`Out-File`/
     `Add-Content` 写入启动目录；动态执行识别 `[ScriptBlock]::Create(`；
     `obf_eval_decode` 补充无 `new` 的 `Function(atob(...))`。
+  - 第六轮 Rust 化：新增字节级直通入口 `dreamav_script_analyze`，二进制魔数、
+    UTF-8/UTF-16 编码探测、4M 字符截断、格式闸门、类型推断与扫描均在 Rust 内
+    完成；UTF-8/ASCII 零拷贝借用输入缓冲，Python 侧不再构造解码后的脚本字符串。
+    cp936/latin-1 等输入自动回退 Python 解码链，实测结果与原链路一致。
   - 单个规则组异常不再丢弃其他规则组的命中证据。
 
 ## 管道协议（v2，兼容 v1）
@@ -236,19 +240,20 @@ reg query "HKLM\SOFTWARE\Classes\CLSID\{7D3E5C2A-9B4E-4A42-9C3D-6F1A2B8C4D51}\In
 - `tests/test_amsi_encoding.py`：UTF-16LE/BE、奇数尾字节、短 UTF-16 归一化。
 - `tests/test_scripts_nonpe_guard.py`：非 PE 脚本检测回归（含 `http_object` 对
   VBS `http.Open "GET"` 无括号调用的识别）。
-- `tests/test_script_rules_refinement.py`：规则整理与融合回归（80 项）：字符串
+- `tests/test_script_rules_refinement.py`：规则整理与融合回归（81 项）：字符串
   片段合并/转义还原、编码命令前缀简写/冒号形式/变量回溯与多载荷、UTF-16BE
   Base64、`[char]` 混淆、注册表劫持/启动目录写入/rundll32 脚本宿主/ScriptBlock
   与裸 Function 解码、WMI 只读枚举不误报、AMSI 高置信规则表一致性、
-  Rust/Python 一致性、直通 C ABI 与 JSON 路径一致性及 `engine_scanner` 回退链。
+  Rust/Python 一致性、直通脚本/字节级 C ABI 与旧链路一致性及 `engine_scanner`
+  回退链。
 
-本轮已执行（Rust 单测 56 项通过；定向脚本/AMSI 测试集）：
+本轮已执行（Rust 单测 58 项通过；定向脚本/AMSI 测试集）：
 
 ```text
 pytest -q tests/test_script_rules_refinement.py tests/test_scripts_nonpe_guard.py \
   tests/test_amsi_broker.py tests/test_amsi_api.py tests/test_amsi_encoding.py \
   tests/test_js_script_scan.py tests/test_installer_script_scan.py tests/test_nonpe_formats.py
-142 passed
+143 passed
 ```
 
 原生 Provider 本轮用临时 in-process harness（`LoadLibraryW` + `DllGetClassObject` +

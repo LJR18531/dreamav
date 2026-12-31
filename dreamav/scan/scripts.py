@@ -2243,16 +2243,7 @@ def _script_result_from_evidence(
     )
 
 
-def _analyze_with_rust(text: str, kind: str, *, truncated: bool = False) -> ScriptResult | None:
-    """调用 Rust 规则引擎；共享库不可用/版本过旧/返回异常时返回 None 回退。"""
-    try:
-        from .. import rust_core
-
-        if not rust_core.available():
-            return None
-        raw = rust_core.script_scan(text, kind)
-    except Exception:  # noqa: BLE001
-        return None
+def _rust_signal_evidence(raw: Any) -> list[dict[str, Any]] | None:
     if not isinstance(raw, dict) or not isinstance(raw.get("signals"), list):
         return None
     evidence: list[dict[str, Any]] = []
@@ -2268,7 +2259,55 @@ def _analyze_with_rust(text: str, kind: str, *, truncated: bool = False) -> Scri
             ev["decoded"] = True
             ev["reason"] += "（来自解码后的内嵌载荷）"
         evidence.append(ev)
+    return evidence
+
+
+def _analyze_with_rust(text: str, kind: str, *, truncated: bool = False) -> ScriptResult | None:
+    """调用 Rust 规则引擎；共享库不可用/版本过旧/返回异常时返回 None 回退。"""
+    try:
+        from .. import rust_core
+
+        if not rust_core.available():
+            return None
+        raw = rust_core.script_scan(text, kind)
+    except Exception:  # noqa: BLE001
+        return None
+    evidence = _rust_signal_evidence(raw)
+    if evidence is None:
+        return None
     return _script_result_from_evidence(evidence, kind, truncated=truncated)
+
+
+def _analyze_bytes_with_rust(data: bytes, suffix: str) -> ScriptResult | None:
+    """Rust 字节级直通分析：解码/闸门/截断/规则扫描都在核心内完成。
+
+    返回 None 表示符号不可用、异常、旧版核心或需要 cp936/latin-1 等
+    Python 专属解码的输入，由 ``analyze`` 走原有 Python 解码回退链。
+    """
+    try:
+        from .. import rust_core
+
+        if not rust_core.available():
+            return None
+        raw = rust_core.script_analyze(data, suffix)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, dict) or not raw.get("handled"):
+        return None
+    if not raw.get("applicable"):
+        return _not_applicable(
+            str(raw.get("reason") or "脚本链不适用"),
+            str(raw.get("kind") or "other"),
+        )
+    evidence = _rust_signal_evidence(raw)
+    if evidence is None:
+        return None
+    kind = raw.get("kind")
+    if not isinstance(kind, str) or not kind:
+        kind = "script"
+    return _script_result_from_evidence(
+        evidence, kind, truncated=bool(raw.get("truncated"))
+    )
 
 
 def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> ScriptResult:
@@ -2345,6 +2384,9 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
             )
         if not data:
             return _not_applicable("空文件，脚本链不适用", "other")
+        rust_result = _analyze_bytes_with_rust(data, suffix)
+        if rust_result is not None:
+            return rust_result
         magic = _looks_like_binary_magic(data)
         if magic:
             return _not_applicable(

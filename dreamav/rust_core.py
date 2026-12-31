@@ -111,6 +111,12 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
             ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
         ]
         script_scan_direct.restype = ctypes.c_void_p
+    script_analyze_direct = getattr(lib, "dreamav_script_analyze", None)
+    if script_analyze_direct is not None:
+        script_analyze_direct.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        script_analyze_direct.restype = ctypes.c_void_p
     return {
         "call": call,
         "free": free,
@@ -118,6 +124,7 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
         "read_capped": read_capped,
         "sha256": sha256,
         "script_scan": script_scan_direct,
+        "script_analyze": script_analyze_direct,
     }
 
 
@@ -260,6 +267,31 @@ def script_scan(text: str, kind: str = "script") -> dict[str, Any]:
     finally:
         funcs["free"](ptr)
     return _parse_response(raw)
+
+def script_analyze(data: bytes, suffix: str = "") -> dict[str, Any] | None:
+    """Rust 字节级脚本分析：识别编码、截断 4M 字符、格式闸门并直接扫描。
+
+    返回 ``None`` 表示旧版核心没有该直通 ABI，调用方需走原有 Python 解码链；
+    返回 ``{"handled": false}`` 表示 cp936/latin-1 等需要 Python 回退解码。
+    """
+    if not _ensure_loaded():
+        return None
+    funcs = _functions
+    direct = funcs.get("script_analyze")
+    if direct is None:
+        return None
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    suffix_bytes = (suffix or "").encode("utf-8")
+    ptr = direct(data, len(data), suffix_bytes, len(suffix_bytes))
+    if not ptr:
+        raise RustCoreError("Rust 核心返回空指针")
+    try:
+        raw = ctypes.string_at(ptr).decode("utf-8", "replace")
+    finally:
+        funcs["free"](ptr)
+    return _parse_response(raw)
+
 
 def cli_path() -> Path | None:
     """Return the built `dreamav-core-cli` executable next to the shared library."""

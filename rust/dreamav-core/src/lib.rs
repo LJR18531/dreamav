@@ -97,7 +97,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             "script": {
                 "engine": "rust",
                 "ops": ["script.scan"],
-                "c_abi": ["dreamav_script_scan"],
+                "c_abi": ["dreamav_script_scan", "dreamav_script_analyze"],
                 "fallback": "python",
                 "max_text_bytes": 8 * 1024 * 1024,
             },
@@ -427,6 +427,54 @@ pub unsafe extern "C" fn dreamav_script_scan(
         .unwrap_or(ptr::null_mut())
 }
 
+/// Direct byte-level script analysis: binary magic check, encoding probe,
+/// 4M-char truncation, format gates, kind inference and rule scanning all run
+/// in Rust without materializing the decoded script in Python. Returns the
+/// same JSON envelope as `dreamav_core_call_json`; `handled=false` asks the
+/// caller to use the legacy decode path (e.g. cp936/latin-1 inputs).
+///
+/// # Safety
+/// `data_ptr` must be null when `data_len` is 0, otherwise point to
+/// `data_len` readable bytes. `suffix_ptr` must be null when `suffix_len`
+/// is 0, otherwise point to `suffix_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dreamav_script_analyze(
+    data_ptr: *const u8,
+    data_len: usize,
+    suffix_ptr: *const u8,
+    suffix_len: usize,
+) -> *mut std::os::raw::c_char {
+    let response = if data_ptr.is_null() && data_len > 0 {
+        err_json("脚本内容指针为空")
+    } else if suffix_ptr.is_null() && suffix_len > 0 {
+        err_json("脚本后缀指针为空")
+    } else {
+        let data_bytes = if data_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
+        };
+        let suffix_bytes = if suffix_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(suffix_ptr, suffix_len) }
+        };
+        match std::str::from_utf8(suffix_bytes) {
+            Ok(suffix) => match catch_unwind(AssertUnwindSafe(|| {
+                scriptscan::analyze_bytes(data_bytes, suffix)
+            })) {
+                Ok(Ok(value)) => ok_json(value),
+                Ok(Err(err)) => err_json(&err),
+                Err(_) => err_json("Rust 核心内部错误（已捕获 panic，未崩溃）"),
+            },
+            Err(_) => err_json("脚本后缀不是有效的 UTF-8"),
+        }
+    };
+    CString::new(response)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
 /// Stream-hash a whole file while copying up to `max_bytes` of its prefix into
 /// `out_ptr`. Returns bytes written (>= 0) or a negative error code:
 ///   -1 open failure, -2 read failure, -3 output buffer too small,
@@ -573,5 +621,24 @@ mod tests {
         unsafe { dreamav_core_free_string(bad) };
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["ok"], false);
+
+        let raw_script = b"powershell.exe -NoProfile -EncodedCommand SQBFAFgA";
+        let raw_suffix = b".ps1";
+        let ptr = unsafe {
+            dreamav_script_analyze(
+                raw_script.as_ptr(),
+                raw_script.len(),
+                raw_suffix.as_ptr(),
+                raw_suffix.len(),
+            )
+        };
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        unsafe { dreamav_core_free_string(ptr) };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["result"]["handled"], true);
+        assert_eq!(value["result"]["kind"], "ps1");
+        assert_eq!(value["result"]["encoding"], "utf-8");
     }
 }
