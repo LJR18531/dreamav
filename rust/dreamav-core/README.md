@@ -114,26 +114,31 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 - JSON 操作：`apiguard.info / normalize / create / configure / ingest / status / reset / destroy`；全局句柄上限 128、每引擎独立互斥锁。Python `ApiBehaviorGuard(backend="auto")` 默认使用该后端，缺失/异常时回退纯 Python；`DREAMAV_API_GUARD_BACKEND=python|rust` 可覆盖。
 - 严格保留 100ns FILETIME 精度（纯整数运算）；只读 `protect` 不触发 `remote_injection` 误报；数字地址归一化为 `0x...`。
 
-### HTTP 漏洞利用拦截（`exploit`）
+### HTTP 漏洞拦截盾（`exploit`）
 
-- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。解析方法/URL/请求头/有界请求体，
-  对 URL 最多两级百分号解码，纯字节/ASCII 匹配，无正则回溯、无整段小写副本，
-  只分配有界解码缓冲与命中向量。JSON 操作：`traffic.inspect_exploit`、
-  `traffic.exploit_rules`。
-- 覆盖 10 个漏洞：`CVE-2026-142748`（NemesIIS ASP.NET 路径注入，要求引号 +
-  换行分隔符 + VB 编译语法/穿越载体）、`CVE-2026-105519`（IIS 路径等价/查询
-  反同步，要求无 Cookie 会话令牌 + 反同步，或强反同步 + ASP.NET 处理器目标）、
-  `CVE-2021-44228` Log4Shell、`CVE-2022-22965` Spring4Shell、`CVE-2014-6271`
-  Shellshock、`CVE-2017-5638` Struts2 OGNL、`CVE-2021-26855` ProxyLogon、
-  `CVE-2021-34473` ProxyShell、`CVE-2021-41773` Apache 编码路径穿越、
-  `CVE-2020-14882` WebLogic 控制台双编码绕过。
+- `src/exploit.rs`：Rust HTTP 漏洞利用请求盾。表驱动 `const RULES: [RuleDef; 43]`
+  （43 个 CVE）复用 `PatternSpec` 条件匹配与 7 个自定义匹配器；对 URL 最多两级
+  百分号解码，纯字节/ASCII 匹配，无正则回溯、无整段小写副本，只分配有界解码缓冲
+  与命中向量。JSON 操作：`traffic.inspect_exploit`、`traffic.exploit_rules`。
+- 覆盖 43 个 CVE：除原有 `CVE-2026-142748`（NemesIIS）、`CVE-2026-105519`
+  （IIS 路径等价）、Log4Shell、Spring4Shell、Shellshock、Struts2、ProxyLogon、
+  ProxyShell、Apache 41773、WebLogic 14882 外，新增 Apache 42013、Struts2 命名
+  空间、Spring Cloud Gateway/Function、Tomcat 部分 PUT/JSP PUT、WebLogic 14883/
+  2725、Confluence 26134/22527/26084、Citrix Bleed/19781、F5 5902/1388、Fortinet
+  40684/13379、PAN-OS 3400、MOVEit 34362、VMware Workspace ONE、Grafana 43798、
+  Ivanti 21887、ProxyNotShell、IIS HTTP.sys 1635、Pulse Secure 11510、PHP-CGI
+  4577、PHPUnit 9841、Laravel Ignition、ThinkPHP、Drupalgeddon2、Fastjson、
+  JBoss 12149、vCenter 21972。完整规则条件与证据见
+  `docs/WEB_EXPLOIT_SHIELD_20261231.md`。
 - `TrafficContentInspector.ingest` 在 HTTP 请求方向调用 Rust 快路径（缺失/异常时
-  自动回退 `dreamav/network/exploit_shield.py` 同语义实现），命中即打
+  自动回退 `dreamav/network/exploit_shield.py` 同语义 43 条实现），命中即打
   `web_exploit` 标记、`risk_score >= 92`、`recommended_action="block"`，并记录
   `exploit_findings`/`cves`/`exploit_action`；`exploit_block` 默认开启，
   `status()["exploit_shield"]` 可查看规则目录，`stats["exploit_blocked"]` 统计命中。
-  所有规则均带低误报阴性用例（正常 Unicode 查询、普通 `.aspx` 路径、正常
-  `WebResource.axd` 请求、普通 JSON 请求体等）。
+  全部 43 条规则均由 46 个正例覆盖，并以 48 个良性反例约束误报（正常 Unicode
+  查询、普通管理接口与令牌、正常插件/区域设置/注册/JSON 请求等）；Rust/Python
+  在全部正反例上逐字段一致。Rust `exploit` 单测 5 项、全量单测 75 项通过；
+  `tests/test_web_exploit_shield.py` 3 项通过；release DLL 2,499,584 字节。
 
 ### 结构化日志
 
