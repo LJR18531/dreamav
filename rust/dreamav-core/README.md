@@ -104,7 +104,7 @@ cargo build --release --offline --manifest-path rust\dreamav-core\Cargo.toml
 
 产物：`target/release/dreamav_core.dll`、`target/release/dreamav-core-cli.exe`。
 release 配置启用 `opt-level="z"`、`lto="thin"`、`codegen-units=1`、`strip="symbols"`，控制体积；
-当前 `dreamav_core.dll` 约 2.41 MB（较 `opt-level="s"` 的约 2.70 MB 减少约 292 KB，约 10.8%）。
+当前 `dreamav_core.dll` 为 2,413,568 字节（较 `opt-level="s"` 的 2,702,336 字节减少 288,768 字节，约 10.7%）。
 直通 ABI 与同源 release 的 JSON 路径在 4 MB 合成脚本上基准约 143 ms 对 163 ms（约 1.14x）。
 
 ## CLI
