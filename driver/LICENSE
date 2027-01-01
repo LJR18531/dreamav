@@ -16,5 +16,6 @@ included in any public or partner source release.
 
 The DreamAV Partner Loader (dreamav/partner/) is separate source-available
 software under its own MIT + NO CLAUDE License (MITNC-1.1, formally the
-MIT + No Capture License); that license is not an OSI open-source license
+MIT + No Claude License; only Anthropic Claude is excluded and other AI
+systems are permitted); that license is not an OSI open-source license
 and does not extend to this directory.

@@ -7,7 +7,7 @@ body:
       value: |
         感谢关注 DreamAV。请先阅读仓库根目录的 [LICENSE](https://github.com/LJR18531/dreamav/blob/main/LICENSE)。
 
-        **注意**：仅提交本 Issue、评论或自动回复不视为授权；以维护者的书面回复为准。未获书面许可前，请勿公开分发源码/二进制、发布修改版或进行商业使用。未经事先明确书面许可，禁止任何 AI/大语言模型系统（包括 Anthropic Claude、Claude Code、Claude 网页/API 及基于 Claude 的代理、插件或服务）读取、抓取、摄入、训练或复用本仓库内容；提交授权申请不代表许可方同意任何 AI/Claude 用途。
+        **注意**：仅提交本 Issue、评论或自动回复不视为授权；以维护者的书面回复为准。未获书面许可前，请勿公开分发源码/二进制、发布修改版或进行商业使用。未经事先明确书面许可，仅禁止 Anthropic Claude（Claude、Claude Code、Claude 网页/API/桌面端/Agent SDK 及基于或代理 Claude 的代理、插件或服务）读取、抓取、摄入、训练或复用本仓库内容；OpenAI、Gemini、DeepSeek、通义千问、豆包、Kimi、Grok、Llama、Mistral 等其他 AI 系统允许按 LICENSE 使用。提交授权申请不代表许可方同意任何 Claude 用途。
   - type: input
     id: applicant
     attributes:
@@ -73,5 +73,5 @@ body:
     attributes:
       label: 确认
       options:
-        - label: 我已完整阅读并同意 LICENSE，理解未获书面许可前不得公开分发、发布修改版或商业使用，且不得将本仓库内容提供给任何 AI/Claude 系统读取、抓取、训练或复用。
+        - label: 我已完整阅读并同意 LICENSE，理解未获书面许可前不得公开分发、发布修改版或商业使用，且不得将本仓库内容提供给 Anthropic Claude 系统读取、抓取、训练或复用（其他 AI 系统按 LICENSE 允许使用）。
           required: true

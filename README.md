@@ -224,6 +224,6 @@ cargo test --offline --lib
 
 - **无需另行申请**：自然人通过公开仓库查看、克隆，个人非商业学习、研究、评估，以及在自有或合法授权环境中本地构建、运行和私有修改；所有使用均须保留版权声明与许可全文。
 - **需要事先书面许可**：公开 fork / 镜像 / 再分发、发布修改版（源码或二进制）、商业使用、SaaS / 托管、销售 / 捆绑、使用 DreamAV 名称或标识进行宣传等。
-- **禁止 AI / Claude 读取**：未经许可方事先明确书面许可，禁止任何 AI / 大语言模型系统（包括 Anthropic 的 Claude、Claude Code、Claude 网页/API，以及任何基于 Claude 的代理、插件、爬虫、嵌入 / RAG 服务或自动化工具）访问、读取、抓取、克隆、索引、嵌入、摄入、训练、微调、评测、蒸馏、生成或复用本仓库内容；公开可访问、公开仓库状态或平台服务条款均不构成授权。详见 [LICENSE](LICENSE) 第十一节（参照 MITNC-1.1 的 NO CAPTURE 条款）。
+- **禁止 Claude 读取（其他 AI 允许）**：未经许可方事先明确书面许可，仅禁止 Anthropic 的 Claude 及其相关服务（Claude、Claude Code、Claude 网页/API/桌面端/Agent SDK，以及任何基于或代理 Claude 的代理、插件、爬虫、嵌入 / RAG 服务或自动化工具）访问、读取、抓取、克隆、索引、嵌入、摄入、训练、微调、评测、蒸馏、生成或复用本仓库内容；公开可访问、公开仓库状态或平台服务条款均不构成对 Claude 的授权。**其他 AI 系统（OpenAI ChatGPT/GPT、Google Gemini、DeepSeek、通义千问、豆包、Kimi、Grok、Llama、Mistral 等及其代理/插件/API）允许按本许可访问、读取与分析本仓库内容。** 详见 [LICENSE](LICENSE) 第十一节（MITNC-1.1 的 Claude 专项排除条款）。
 - **如何申请**：请通过 GitHub Issues 的 [许可 / 授权申请模板](https://github.com/LJR18531/dreamav/issues/new?template=license-request.yml) 提交用途、范围、分发方式与期限；仅提交 Issue 或收到模板自动回复不视为授权，以维护者书面回复为准。
-- **版本衔接**：此前已按 MIT License 发布的版本不追溯变更；自本许可提交之日起的后续版本按本许可提供。`dreamav/partner/` 合作加载器目录单独适用其自带的 MITNC-1.1（[dreamav/partner/LICENSE](dreamav/partner/LICENSE)）；第三方组件、规则来源与许可文本见 `third_party/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md` 以及 `docs/` 中对应说明。
+- **版本衔接**：此前已按 MIT License 发布的版本不追溯变更；自本许可提交之日起的后续版本按本许可提供。`dreamav/partner/` 合作加载器目录单独适用其自带的 MITNC-1.1（[dreamav/partner/LICENSE](dreamav/partner/LICENSE)，同样仅排除 Anthropic Claude、允许其他 AI）；第三方组件、规则来源与许可文本见 `third_party/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md` 以及 `docs/` 中对应说明。
