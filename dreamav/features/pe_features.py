@@ -778,7 +778,7 @@ def _import_summary_from_dict(raw_summary: Any) -> dict[str, Any] | None:
             and isinstance(import_names, list)):
         return None
     try:
-        return {
+        summary = {
             "lib_counts": lib_counts,
             "func_counts": func_counts,
             "dll_names": dll_names,
@@ -787,6 +787,11 @@ def _import_summary_from_dict(raw_summary: Any) -> dict[str, Any] | None:
             "ordinal_imports": int(raw_summary.get("ordinal_imports") or 0),
             "import_names": import_names,
         }
+        combos = raw_summary.get("combos")
+        if isinstance(combos, list):
+            summary["combos"] = combos
+            summary["combo_schema"] = int(raw_summary.get("combo_schema") or 0)
+        return summary
     except (TypeError, ValueError):
         return None
 
@@ -1548,6 +1553,7 @@ class PEFeatureExtractor:
     def _fill_imports(self, b: _Builder, pe: pefile.PE, factors: dict, data: bytes,
                       *, parsed: list[ImportInfo] | None = None,
                       summary: dict[str, Any] | None = None) -> None:
+        import_names: set[str] | None = None
         if summary is not None:
             lib_vec = np.array(summary["lib_counts"], dtype=np.float32)
             func_vec = np.array(summary["func_counts"], dtype=np.float32)
@@ -1555,11 +1561,10 @@ class PEFeatureExtractor:
             dll_names: list[str] = summary["dll_names"]
             total_funcs = int(summary["total_funcs"])
             ordinal_imports = int(summary["ordinal_imports"])
-            # static_intel 只需要小写函数名集合；suspicious 命中按集合去重即可
-            # （原实现逐条命中再 sorted(set(...))，最终位图/因子完全一致）。
-            import_names: set[str] = set(summary["import_names"])
+            # Rust 摘要已经去重；快路径直接遍历列表做 suspicious 位图，不再为
+            # 全部导入函数构建额外 Python set（旧 DLL 回退组合分析时才按需构建）。
             suspicious_hits: list[str] = []
-            for lower_name in import_names:
+            for lower_name in summary["import_names"]:
                 idx = _SUSPICIOUS_API_INDEX.get(lower_name)
                 if idx is not None:
                     suspicious_hits.append(SUSPICIOUS_APIS[idx])
@@ -1644,9 +1649,23 @@ class PEFeatureExtractor:
         # 下载器/勒索/反射加载）才允许参与升级判定，且由 heuristics 再要求
         # ≥2 个强组合 + 未签名 + 非系统目录。
         try:
-            from ..scan.static_intel import analyze_import_names
+            from ..scan.static_intel import (
+                IMPORT_COMBO_SCHEMA,
+                analyze_import_combo_matches,
+                analyze_import_names,
+            )
 
-            intel = analyze_import_names(import_names, dll_names)
+            intel = None
+            if (summary is not None
+                    and summary.get("combo_schema") == IMPORT_COMBO_SCHEMA
+                    and "combos" in summary):
+                intel = analyze_import_combo_matches(summary.get("combos"))
+            if intel is None:
+                # 旧 DLL / 摘要缺失 / 结构异常：保留 Python 同语义回退。
+                if import_names is None:
+                    import_names = (set(summary["import_names"])
+                                    if summary is not None else set())
+                intel = analyze_import_names(import_names, dll_names)
             factors["behavior_tags"] = intel["tags"]
             factors["behavior_tag_ids"] = intel["ids"]
             factors["behavior_strong_ids"] = intel["strong_ids"]

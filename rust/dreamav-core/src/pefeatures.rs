@@ -243,22 +243,27 @@ fn entropy(data: &[u8]) -> f64 {
     ent
 }
 
+#[inline]
 fn is_printable(byte: u8) -> bool {
     (0x20..=0x7e).contains(&byte)
 }
 
+#[inline]
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+#[inline]
 fn is_email_local(byte: u8) -> bool {
     is_word(byte) || matches!(byte, b'.' | b'+' | b'-')
 }
 
+#[inline]
 fn is_email_domain_head(byte: u8) -> bool {
     is_word(byte) || byte == b'-'
 }
 
+#[inline]
 fn is_email_domain_tail(byte: u8) -> bool {
     is_word(byte) || byte == b'.'
 }
@@ -333,6 +338,11 @@ fn has_ipv4(text: &[u8]) -> bool {
     false
 }
 
+#[inline]
+fn haszero_byte(word: u64) -> u64 {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -345,19 +355,28 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         return haystack.contains(&needle[0]);
     }
     let first = needle[0];
+    let first_word = u64::from_ne_bytes([first; 8]);
     let mut pos = 0usize;
     while pos + nlen <= haystack.len() {
-        let Some(found) = haystack[pos..haystack.len() - nlen + 1]
-            .iter()
-            .position(|&b| b == first)
-        else {
+        // Word-at-a-time first-byte filter; only byte equality matters, so
+        // haszero_byte is valid regardless of the byte's high bit.
+        let limit = haystack.len() - nlen + 1;
+        let mut at = pos;
+        while at + 8 <= limit {
+            let word = u64::from_le_bytes(haystack[at..at + 8].try_into().unwrap());
+            if haszero_byte(word ^ first_word) != 0 {
+                break;
+            }
+            at += 8;
+        }
+        let Some(found) = haystack[at..limit].iter().position(|&b| b == first) else {
             return false;
         };
-        let at = pos + found;
-        if &haystack[at..at + nlen] == needle {
+        let hit = at + found;
+        if &haystack[hit..hit + nlen] == needle {
             return true;
         }
-        pos = at + 1;
+        pos = hit + 1;
     }
     false
 }
@@ -448,11 +467,25 @@ fn analyze_strings(sample: &[u8]) -> StringStats {
     };
     let mut i = 0usize;
     while i < n {
+        // Fast-skip all-zero 8-byte blocks (PE padding/alignment is common).
+        while i + 8 <= n
+            && u64::from_le_bytes(sample[i..i + 8].try_into().unwrap()) == 0
+        {
+            i += 8;
+        }
+        if i >= n {
+            break;
+        }
         if !is_printable(sample[i]) {
             i += 1;
             continue;
         }
         let start = i;
+        while i + 8 <= n
+            && bytes_all_printable(u64::from_le_bytes(sample[i..i + 8].try_into().unwrap()))
+        {
+            i += 8;
+        }
         while i < n && is_printable(sample[i]) {
             i += 1;
         }
@@ -499,30 +532,34 @@ fn analyze_strings(sample: &[u8]) -> StringStats {
         }
     }
     // Wide strings: scan the two byte alignments independently.  A printable
-    // wide pair is `(0x20..=0x7e, 0x00)`.  On binary data most 8-byte chunks
-    // contain no zero byte in the high lane, so check four pairs at once with
-    // a SWAR zero-byte test and skip the chunk instead of two-by-two probing.
+    // wide pair is `(0x20..=0x7e, 0x00)`.  Classify four pairs per 8-byte word
+    // into a 4-bit mask; all-invalid chunks close the run immediately and
+    // all-valid chunks extend it by four without per-pair bookkeeping.
     for offset in 0..2usize {
         let mut p = offset;
         let mut run = 0u64;
         while p + 8 <= n {
             let word = u64::from_le_bytes(sample[p..p + 8].try_into().unwrap());
-            let h0 = ((word >> 8) & 0xFF) as u8;
-            let h1 = ((word >> 24) & 0xFF) as u8;
-            let h2 = ((word >> 40) & 0xFF) as u8;
-            let h3 = ((word >> 56) & 0xFF) as u8;
-            if h0 != 0 && h1 != 0 && h2 != 0 && h3 != 0 {
-                // None of the four high lanes is NUL -> no wide pair here.
+            // Four 16-bit lanes: valid iff lane in 0x20..=0x7E (high byte 0,
+            // low byte printable). Both range checks run SWAR-style with the
+            // top bit of each 16-bit lane as an independent guard bit.
+            let guarded = word | 0x8000_8000_8000_8000;
+            let ge20 = guarded.wrapping_sub(0x0020_0020_0020_0020);
+            let lt7f = !guarded.wrapping_sub(0x007F_007F_007F_007F);
+            // High-bit bytes belong to non-ASCII input and must never pass
+            // the printable test; `!word` clears those lanes explicitly.
+            let bits = ge20 & lt7f & !word & 0x8000_8000_8000_8000;
+            if bits == 0 {
                 record_wide_run(&mut stats, &mut run);
-                p += 8;
-                continue;
-            }
-            for step in [0usize, 2, 4, 6] {
-                let q = p + step;
-                if is_printable(sample[q]) && sample[q + 1] == 0 {
-                    run += 1;
-                } else {
-                    record_wide_run(&mut stats, &mut run);
+            } else if bits == 0x8000_8000_8000_8000 {
+                run += 4;
+            } else {
+                for lane in 0..4usize {
+                    if (bits >> (lane * 16 + 15)) & 1 != 0 {
+                        run += 1;
+                    } else {
+                        record_wide_run(&mut stats, &mut run);
+                    }
                 }
             }
             p += 8;
@@ -538,6 +575,22 @@ fn analyze_strings(sample: &[u8]) -> StringStats {
         record_wide_run(&mut stats, &mut run);
     }
     stats
+}
+
+/// True iff all eight bytes are printable ASCII (0x20..=0x7E).
+#[inline]
+fn bytes_all_printable(word: u64) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    if word & HIGH != 0 {
+        return false;
+    }
+    // Setting the guard bit before subtracting 0x20 keeps each byte lane
+    // independent; the high bit stays set iff the original byte >= 0x20.
+    if ((word | HIGH).wrapping_sub(0x2020_2020_2020_2020) & HIGH) != HIGH {
+        return false;
+    }
+    // Bytes are 0x20..=0x7F now; reject 0x7F so the range ends at 0x7E.
+    haszero_byte(word ^ 0x7F7F_7F7F_7F7F_7F7F) == 0
 }
 
 #[inline]
@@ -689,6 +742,53 @@ pub fn non_pe_extract(data: &[u8]) -> Option<NonPeFeatures> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_word_helper_and_wide_swar_cover_boundaries() {
+        for byte in 0..=255u8 {
+            let word = u64::from_le_bytes([byte; 8]);
+            assert_eq!(
+                bytes_all_printable(word),
+                (0x20..=0x7e).contains(&byte),
+                "byte {byte:#04x}"
+            );
+        }
+        // 0x7F must not be treated as printable; high bytes must not either.
+        assert!(bytes_all_printable(u64::from_le_bytes(*b" ~!@#$%^")));
+        assert!(!bytes_all_printable(u64::from_le_bytes(*b" ~!@#$%\x7f")));
+        assert!(!bytes_all_printable(u64::from_le_bytes(*b" ~!@#$%\x80")));
+        // Wide-pair SWAR: valid pairs at 16-bit boundaries plus invalid high/low.
+        let mut sample = Vec::new();
+        for pair in [0x0020u16, 0x007E, 0x001F, 0x007F, 0x0080, 0x2020, 0x4120, 0x0041] {
+            sample.extend_from_slice(&pair.to_le_bytes());
+        }
+        let got = analyze_strings(&sample);
+        let want = reference_string_stats(&sample);
+        assert_eq!(got.ascii_count, want.ascii_count);
+        assert_eq!(got.wide_count, want.wide_count);
+        assert_eq!(got.total_len, want.total_len);
+        assert_eq!(got.max_len, want.max_len);
+    }
+
+    #[test]
+    fn word_contains_subslice_matches_naive_windows() {
+        let haystacks: [&[u8]; 5] = [
+            b"",
+            b"short",
+            b"xxxxxxxxxxxxxxxxCxxxxxxxxxxxxxxxxCurrentVersion",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"CurrentVersionCurrentVersion",
+        ];
+        let needles: [&[u8]; 5] = [b"", b"C", b"CurrentVersion", b"absent", b"Version"];
+        for hay in haystacks {
+            for needle in needles {
+                let want = needle.is_empty()
+                    || (hay.len() >= needle.len()
+                        && hay.windows(needle.len()).any(|w| w == needle));
+                assert_eq!(contains_subslice(hay, needle), want);
+            }
+        }
+    }
 
     #[test]
     fn layout_and_offsets_match_python_feature_dim() {

@@ -19,7 +19,8 @@ import math
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from ..api_guard import (
@@ -288,6 +289,8 @@ class ApiDefenseManager:
         self._chain_last_alert: OrderedDict[tuple[int, int], float] = OrderedDict()
         self._last_clock = 0.0
         self._policy_cache: dict[str, Any] = {}
+        # 热路径只读视图：configure 时整体替换，摄入事件时无需持锁复制整份策略。
+        self._policy_view: Mapping[str, Any] = MappingProxyType({})
         self._rule_last_alert: OrderedDict[tuple[int, int, int, str], float] = OrderedDict()
         self._rule_counts: dict[str, int] = {}
         self._stats: dict[str, int] = {
@@ -407,6 +410,7 @@ class ApiDefenseManager:
             new_policy.get("allow_kernel_callers"))
         with self._lock:
             self._policy_cache = new_policy
+            self._policy_view = MappingProxyType(new_policy)
             if _ENABLED_KEY in patch:
                 self._enabled = bool(patch[_ENABLED_KEY])
             if "builtin_api_rules" in patch:
@@ -443,14 +447,13 @@ class ApiDefenseManager:
     def _effective_kernel_mode(self) -> str:
         mode = self._kernel_mode
         if mode == "auto":
-            with self._lock:
-                guard_mode = str(self._policy_cache.get("mode") or "monitor")
+            guard_mode = str(self._policy_view.get("mode") or "monitor")
             return "block" if guard_mode == "protect" else "monitor"
         return mode
 
-    def _policy_snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            return dict(self._policy_cache)
+    def _policy_snapshot(self) -> Mapping[str, Any]:
+        # 只读映射，调用方不得修改；configure 会原子替换整个对象。
+        return self._policy_view
 
     def _sync_kernel_runtime(self, *, should_run: bool) -> None:
         kernel_status = self._kernel.status()
@@ -721,7 +724,7 @@ class ApiDefenseManager:
 
     # ----------------------------------------------------------- ingestion
     @staticmethod
-    def _rule_in_scope(context: dict[str, Any], policy: dict[str, Any]) -> bool:
+    def _rule_in_scope(context: dict[str, Any], policy: Mapping[str, Any]) -> bool:
         api = context.get("api") if isinstance(context.get("api"), dict) else {}
         obj = context.get("object") if isinstance(context.get("object"), dict) else {}
         subject = context.get("subject") if isinstance(context.get("subject"), dict) else {}
@@ -764,8 +767,25 @@ class ApiDefenseManager:
                 return False
         return True
 
+    @staticmethod
+    def _prefer_stronger_decision(existing: Mapping[str, Any],
+                                 incoming: Mapping[str, Any]) -> dict[str, Any]:
+        """Keep a behavior-chain decision unless the rule decision is stronger.
+
+        Events such as remote write into lsass can match both a behavior
+        detector (e.g. ``credential_access``) and high-confidence API rules.
+        Merging must add rule findings without downgrading an existing
+        block/terminate decision back to alert.
+        """
+        rank = {"allow": 0, "alert": 1, "terminate": 2, "block": 3}
+        existing_action = str(existing.get("action") or "allow")
+        incoming_action = str(incoming.get("action") or "allow")
+        if rank.get(incoming_action, 0) > rank.get(existing_action, 0):
+            return dict(incoming)
+        return dict(existing) if existing else dict(incoming)
+
     def _collect_rule_findings(self, context: dict[str, Any], current: float,
-                               policy: dict[str, Any],
+                               policy: Mapping[str, Any],
                                *, matches: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         if matches is None:
             matches = api_rulepack.evaluate_builtin_api_rules(context)
@@ -817,7 +837,7 @@ class ApiDefenseManager:
 
     @staticmethod
     def _rule_decision(rule_findings: list[dict[str, Any]], context: dict[str, Any],
-                       policy: dict[str, Any]) -> dict[str, Any]:
+                       policy: Mapping[str, Any]) -> dict[str, Any]:
         top = rule_findings[0]
         acting = top
         mode = str(policy.get("mode") or "monitor")
@@ -856,6 +876,10 @@ class ApiDefenseManager:
             self._stats["events"] += 1
             enabled = self._enabled
             builtin_rules = bool(self._builtin_rules)
+            fuse_enabled = bool(self._auto_block_after_critical)
+            chain_threshold = int(self._kill_chain_threshold)
+            chain_window_s = float(self._kill_chain_window_s)
+            block_detectors = self._block_detectors
         if not enabled:
             with self._lock:
                 self._stats["ignored"] += 1
@@ -894,7 +918,10 @@ class ApiDefenseManager:
         # 每次事件只读取一次缓存策略；此前无规则命中时最多会重复 4 次调用
         # ApiBehaviorGuard.policy()（跨 ctypes/JSON 往返），是热路径 Python 开销之一。
         policy = self._policy_snapshot()
-        if (builtin_rules and not findings and not assessment.get("deduplicated")
+        # 行为链命中与内置规则同时评估：同一事件（如远程写 lsass）可能既触发
+        # credential_access 又命中高置信规则；不能因行为链已有 findings 就跳过
+        # 规则评估，否则规则 ID、规则统计与仅靠规则配置的阻断会丢失。
+        if (builtin_rules and not assessment.get("deduplicated")
                 and isinstance(context, dict)):
             if self._rule_in_scope(context, policy):
                 rule_matches: list[dict[str, Any]] | None = None
@@ -905,10 +932,10 @@ class ApiDefenseManager:
                     context, current, policy, matches=rule_matches)
                 if rule_findings:
                     findings = findings + rule_findings
-                    decision = self._rule_decision(rule_findings, context, policy)
+                    rule_decision = self._rule_decision(rule_findings, context, policy)
+                    decision = self._prefer_stronger_decision(
+                        assessment.get("decision") or {}, rule_decision)
                     assessment = {**assessment, "findings": findings, "decision": decision}
-        with self._lock:
-            fuse_enabled = bool(self._auto_block_after_critical)
         if fuse_enabled and isinstance(context, dict):
             mode = str(policy.get("mode") or "monitor")
             subject = context.get("subject") if isinstance(context.get("subject"), dict) else {}
@@ -955,9 +982,6 @@ class ApiDefenseManager:
                 assessment = {**assessment, "findings": findings, "decision": decision}
                 with self._lock:
                     self._stats["fuse_blocks"] += 1
-        with self._lock:
-            chain_threshold = int(self._kill_chain_threshold)
-            chain_window_s = float(self._kill_chain_window_s)
         if chain_threshold > 0 and isinstance(context, dict):
             labels = self._chain_labels(findings)
             if labels:
@@ -1050,15 +1074,14 @@ class ApiDefenseManager:
                     actor_pid, actor_create_time = 0, 0
                 with self._lock:
                     self._trip_fuse_locked(actor_pid, actor_create_time, current)
-        with self._lock:
-            block_detectors = set(self._block_detectors)
         if block_detectors and isinstance(context, dict) and findings:
+            block_detectors_set = set(block_detectors)
             obj = context.get("object") if isinstance(context.get("object"), dict) else {}
             if bool(obj.get("synchronous")):
                 current_decision = assessment.get("decision") or {}
                 if str(current_decision.get("action") or "") != "block":
                     matched = [row for row in findings
-                               if str(row.get("detector") or "") in block_detectors]
+                               if str(row.get("detector") or "") in block_detectors_set]
                     if matched:
                         severity_rank = {"info": 0, "low": 1, "medium": 2,
                                          "high": 3, "critical": 4}

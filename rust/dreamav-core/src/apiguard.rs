@@ -9417,11 +9417,6 @@ pub fn ingest_handle_rules_json(
         .get("ok")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let findings_empty = assessment
-        .get("findings")
-        .and_then(Value::as_array)
-        .map(|items| items.is_empty())
-        .unwrap_or(true);
     let deduplicated = assessment
         .get("deduplicated")
         .and_then(Value::as_bool)
@@ -9429,7 +9424,12 @@ pub fn ingest_handle_rules_json(
     let mut rules_ready = true;
     let mut rule_evaluated = false;
     let mut rule_matches: Vec<Value> = Vec::new();
-    if ok && findings_empty && !deduplicated {
+    // Rules are evaluated even when the guard already produced findings: an
+    // event such as NtWriteVirtualMemory(lsass) triggers both the behavior
+    // chain (credential_access) and high-confidence API rules. Skipping rule
+    // evaluation here used to hide rule IDs, rule-based block decisions and
+    // rule statistics for those events. Deduplicated duplicates still skip.
+    if ok && !deduplicated {
         if let Some(context) = assessment.get("event").filter(|value| value.is_object()) {
             match crate::apirules::evaluate_loaded(context, limit) {
                 Some(matches) => {

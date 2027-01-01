@@ -13,12 +13,177 @@ use sha2::{Digest, Sha256};
 
 pub const LIB_DIM: usize = 256;
 pub const FUNC_DIM: usize = 512;
+/// Must match `dreamav.scan.static_intel.IMPORT_COMBO_SCHEMA`; bump both
+/// whenever the import-combo definitions or evidence format change so an older
+/// DLL transparently falls back to Python combo evaluation.
+pub const IMPORT_COMBO_SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ImportInfo {
     pub dll: String,
     pub functions: Vec<String>,
     pub ordinals: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImportComboMatch {
+    pub id: String,
+    pub evidence: Vec<String>,
+}
+
+/// Mirrors `dreamav.scan.static_intel.IMPORT_COMBOS` in exact order and group
+/// layout. The Python implementation stays authoritative for fallback paths;
+/// tests assert the two produce identical tags/evidence.
+struct ImportComboDef {
+    id: &'static str,
+    groups: &'static [&'static [&'static str]],
+}
+
+const IMPORT_COMBOS: &[ImportComboDef] = &[
+    ImportComboDef {
+        id: "injection",
+        groups: &[
+            &["virtualallocex", "ntallocatevirtualmemory", "zwallocatevirtualmemory"],
+            &["writeprocessmemory", "ntwritevirtualmemory"],
+            &[
+                "createremotethread",
+                "ntcreatethreadex",
+                "queueuserapc",
+                "rtlcreateuserthread",
+                "setthreadcontext",
+            ],
+        ],
+    },
+    ImportComboDef {
+        id: "keylogger",
+        groups: &[
+            &["setwindowshookexa", "setwindowshookexw", "registerhotkey", "getasynckeystate"],
+            &["getmessagea", "getmessagew", "peekmessagea", "peekmessagew"],
+        ],
+    },
+    ImportComboDef {
+        id: "downloader",
+        groups: &[
+            &[
+                "urldownloadtofilea",
+                "urldownloadtofilew",
+                "internetopenurla",
+                "internetopenurlw",
+                "urlcacheentry",
+                "urltofile",
+                "winhttpopen",
+                "httpopenrequesta",
+                "httpopenrequestw",
+            ],
+            &[
+                "createprocessa",
+                "createprocessw",
+                "shellexecutea",
+                "shellexecutew",
+                "winexec",
+                "createprocessasuserw",
+                "createprocesswithlogonw",
+            ],
+        ],
+    },
+    ImportComboDef {
+        id: "ransomware",
+        groups: &[
+            &[
+                "cryptencrypt",
+                "bcryptencrypt",
+                "cryptgenkey",
+                "bcryptgeneratesymmetrickey",
+                "cryptacquirecontextw",
+                "cryptacquirecontexta",
+            ],
+            &[
+                "findfirstfilea",
+                "findfirstfilew",
+                "findnextfilea",
+                "findnextfilew",
+                "movefileexa",
+                "movefileexw",
+                "deletefilea",
+                "deletefilew",
+                "findfirstfileexw",
+            ],
+        ],
+    },
+    ImportComboDef {
+        id: "reflective_load",
+        groups: &[
+            &["ldrloaddll", "ldrgetprocedureaddress", "ntmapviewofsection"],
+            &["virtualalloc", "virtualprotect", "ntallocatevirtualmemory"],
+            &["getprocaddress", "loadlibrarya", "loadlibraryw"],
+        ],
+    },
+    ImportComboDef {
+        id: "anti_debug",
+        groups: &[
+            &["isdebuggerpresent", "checkremotedebuggerpresent"],
+            &["ntqueryinformationprocess", "ntsetinformationthread", "settoolhelpssnapshot"],
+        ],
+    },
+    ImportComboDef {
+        id: "priv_esc",
+        groups: &[
+            &["openprocesstoken", "duplicatetokenex", "duplicatetoken"],
+            &[
+                "adjusttokenprivileges",
+                "lookupprivilegevaluea",
+                "lookupprivilegevaluew",
+                "settokeninformation",
+            ],
+        ],
+    },
+    ImportComboDef {
+        id: "service_install",
+        groups: &[
+            &["createservicea", "createservicew", "openscmanagera", "openscmanagerw"],
+            &["regsetvalueexa", "regsetvalueexw", "regcreatekeyexa", "regcreatekeyexw"],
+        ],
+    },
+];
+
+#[inline]
+fn normalize_import_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    // Mirrors static_intel._normalize_name: only one leading stdcall underscore.
+    trimmed.strip_prefix('_').unwrap_or(trimmed)
+}
+
+fn summarize_import_combos(names: &[String]) -> Vec<ImportComboMatch> {
+    let normalized: HashSet<&str> = names
+        .iter()
+        .map(|name| normalize_import_name(name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for combo in IMPORT_COMBOS {
+        let mut evidence: Vec<String> = Vec::new();
+        let mut matched = true;
+        for group in combo.groups {
+            let mut hits: Vec<&str> = group
+                .iter()
+                .copied()
+                .filter(|api| normalized.contains(api))
+                .collect();
+            if hits.is_empty() {
+                matched = false;
+                break;
+            }
+            hits.sort_unstable();
+            evidence.extend(hits.into_iter().take(3).map(str::to_string));
+        }
+        if matched {
+            matches.push(ImportComboMatch { id: combo.id.to_string(), evidence });
+        }
+    }
+    matches
 }
 
 /// Pre-aggregated import features computed in Rust so the Python hot path only
@@ -34,6 +199,8 @@ pub struct ImportSummary {
     pub total_funcs: u64,
     pub ordinal_imports: u64,
     pub import_names: Vec<String>,
+    pub combos: Vec<ImportComboMatch>,
+    pub combo_schema: u32,
 }
 
 /// Mirrors `dreamav.features.utils.stable_hash`: SHA-256 over UTF-8 bytes,
@@ -79,6 +246,8 @@ fn summarize_imports(imports: &[ImportInfo]) -> ImportSummary {
         summary.total_funcs += entry.ordinals;
         summary.ordinal_imports += entry.ordinals;
     }
+    summary.combos = summarize_import_combos(&summary.import_names);
+    summary.combo_schema = IMPORT_COMBO_SCHEMA;
     summary
 }
 
@@ -608,6 +777,50 @@ mod tests {
         let tables = parse_tables(&tiny, &[(0, 0, 0, 0xFFFFFFFF)], 0, true);
         assert!(tables.imports.is_empty());
         assert_eq!(tables.export.dir_size, 0);
+    }
+
+    #[test]
+    fn import_combos_mirror_python_group_order_and_truncation() {
+        let names: Vec<String> = [
+            "_virtualallocex",
+            "ntallocatevirtualmemory",
+            "writeprocessmemory",
+            "ntwritevirtualmemory",
+            "createRemoteThread",
+            "ntcreatethreadex",
+            "queueuserapc",
+            "rtlcreateuserthread",
+            "setthreadcontext",
+            "isdebuggerpresent",
+            "ntqueryinformationprocess",
+        ]
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+        let combos = summarize_import_combos(&names);
+        assert_eq!(
+            combos.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["injection", "anti_debug"]
+        );
+        assert_eq!(
+            combos[0].evidence,
+            vec![
+                "ntallocatevirtualmemory",
+                "virtualallocex",
+                "ntwritevirtualmemory",
+                "writeprocessmemory",
+                "createremotethread",
+                "ntcreatethreadex",
+                "queueuserapc",
+            ]
+        );
+        assert_eq!(
+            combos[1].evidence,
+            vec!["isdebuggerpresent", "ntqueryinformationprocess"]
+        );
+        // A combo missing any capability group must not match.
+        assert!(summarize_import_combos(&["virtualallocex".to_string()]).is_empty());
+        assert!(summarize_import_combos(&[]).is_empty());
     }
 
     #[test]

@@ -6,7 +6,8 @@
 
 - [ADR_0001_RUST_HYBRID.md](ADR_0001_RUST_HYBRID.md)：Python + Rust 混合架构决策
 - [RUST_EVALUATION.md](RUST_EVALUATION.md)：Rust 化评估
-- [HOTPATH_RUST_102.md](HOTPATH_RUST_102.md)：PE 节区特征直通、紧凑导出摘要与 BITS 巡检（最新）
+- [HOTPATH_RUST_103.md](HOTPATH_RUST_103.md)：字符串/导入组合 Rust 化、主动防御规则合并修复与私有许可协议（最新）
+- [HOTPATH_RUST_102.md](HOTPATH_RUST_102.md)：PE 节区特征直通、紧凑导出摘要与 BITS 巡检
 - [HOTPATH_RUST_093.md](HOTPATH_RUST_093.md)：PE 元数据解析下沉 Rust
 - [REALTIME_RUST_085.md](REALTIME_RUST_085.md)：实时防护 Rust sidecar 与事件链路
 - [SCAN_STRATEGY.md](SCAN_STRATEGY.md)：扫描策略与引擎选择

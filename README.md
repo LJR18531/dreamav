@@ -1,6 +1,6 @@
 # DreamAV
 
-DreamAV 是一个面向 Windows 的本地优先终端安全与恶意软件检测系统（研究 / 工程原型），当前版本 **0.0.0.102**。
+DreamAV 是一个面向 Windows 的本地优先终端安全与恶意软件检测系统（研究 / 工程原型），当前版本 **0.0.0.103**。
 
 它将 **机器学习静态检测、多引擎扫描、Rust 原生加速、R0/R3 主动防御、网络与文件保护、只读安全巡检** 整合到一套可本地运行的引擎、命令行与 WebUI 中。检测在本机完成，样本、模型、规则库、运行数据与证书不进入仓库。
 
@@ -220,4 +220,9 @@ cargo test --offline --lib
 
 ## 许可
 
-本项目采用 [MIT License](LICENSE)。第三方组件、规则来源与许可文本见 `third_party/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md` 以及 `docs/` 中对应说明。
+本项目采用源码可见的私有许可协议 **DreamAV Source-Available Proprietary License 1.0**（[LICENSE](LICENSE)，SPDX：`LicenseRef-DreamAV-Proprietary-1.0`），不是开源许可证：
+
+- **无需另行申请**：通过公开仓库查看、克隆，个人非商业学习、研究、评估，以及在自有或合法授权环境中本地构建、运行和私有修改；所有使用均须保留版权声明与许可全文。
+- **需要事先书面许可**：公开 fork / 镜像 / 再分发、发布修改版（源码或二进制）、商业使用、SaaS / 托管、销售 / 捆绑、使用 DreamAV 名称或标识进行宣传等。
+- **如何申请**：请通过 GitHub Issues 的 [许可 / 授权申请模板](https://github.com/LJR18531/dreamav/issues/new?template=license-request.yml) 提交用途、范围、分发方式与期限；仅提交 Issue 或收到模板自动回复不视为授权，以维护者书面回复为准。
+- **版本衔接**：此前已按 MIT License 发布的版本不追溯变更；自本许可提交之日起的后续版本按本许可提供。第三方组件、规则来源与许可文本见 `third_party/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md` 以及 `docs/` 中对应说明。

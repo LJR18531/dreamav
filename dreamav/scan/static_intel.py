@@ -30,11 +30,17 @@ from typing import Any, Iterable
 __all__ = [
     "ImportCombo",
     "IMPORT_COMBOS",
+    "IMPORT_COMBO_SCHEMA",
     "analyze_imports_pairs",
     "analyze_import_names",
+    "analyze_import_combo_matches",
     "framework_fingerprint",
     "FRAMEWORK_LABELS",
 ]
+
+# 与 rust/dreamav-core/src/peimports.rs::IMPORT_COMBO_SCHEMA 保持一致；修改组合表
+# 或证据格式时必须同时递增，旧版 Rust DLL 的预计算会被安全回退到 Python 计算。
+IMPORT_COMBO_SCHEMA = 1
 
 
 @dataclass(frozen=True)
@@ -195,22 +201,7 @@ def analyze_import_names(
     return _analyze(funcs, dlls)
 
 
-def _analyze(funcs: frozenset[str], _dlls: frozenset[str]) -> dict[str, Any]:
-    tags: list[dict[str, Any]] = []
-    for combo in IMPORT_COMBOS:
-        if not funcs:
-            break
-        evidence = combo.match(funcs)
-        if not evidence:
-            continue
-        tags.append({
-            "id": combo.id,
-            "label": combo.label,
-            "weight": combo.weight,
-            "strong": combo.strong,
-            "evidence": evidence,
-            "note": f"{combo.label}（{', '.join(evidence[:6])}）",
-        })
+def _analysis_from_tags(tags: list[dict[str, Any]]) -> dict[str, Any]:
     score = min(0.6, round(sum(float(tag["weight"]) for tag in tags), 4))
     strong_ids = [tag["id"] for tag in tags if tag["strong"]]
     return {
@@ -221,6 +212,58 @@ def _analyze(funcs: frozenset[str], _dlls: frozenset[str]) -> dict[str, Any]:
         "strong_score": min(0.6, round(sum(
             float(tag["weight"]) for tag in tags if tag["strong"]), 4)),
     }
+
+
+def _tag_from_combo(combo: ImportCombo, evidence: list[str]) -> dict[str, Any]:
+    return {
+        "id": combo.id,
+        "label": combo.label,
+        "weight": combo.weight,
+        "strong": combo.strong,
+        "evidence": evidence,
+        "note": f"{combo.label}（{', '.join(evidence[:6])}）",
+    }
+
+
+def _analyze(funcs: frozenset[str], _dlls: frozenset[str]) -> dict[str, Any]:
+    tags: list[dict[str, Any]] = []
+    for combo in IMPORT_COMBOS:
+        if not funcs:
+            break
+        evidence = combo.match(funcs)
+        if not evidence:
+            continue
+        tags.append(_tag_from_combo(combo, evidence))
+    return _analysis_from_tags(tags)
+
+
+def analyze_import_combo_matches(matches: Any) -> dict[str, Any] | None:
+    """用 Rust 预计算的组合证据生成与 :func:`_analyze` 完全相同的结果。
+
+    仅接受 ``[{"id": "...", "evidence": ["api", ...]}]`` 结构；任何缺失、重复或
+    未知条目都返回 ``None``，由调用方回退到 Python 的 :func:`analyze_import_names`，
+    避免旧/新 DLL 与组合表版本不一致时静默漏报。
+    """
+    if not isinstance(matches, list):
+        return None
+    by_id: dict[str, list[str]] = {}
+    for row in matches:
+        if not isinstance(row, dict):
+            return None
+        combo_id = row.get("id")
+        evidence = row.get("evidence")
+        if not isinstance(combo_id, str) or combo_id not in _BY_ID or combo_id in by_id:
+            return None
+        if (not isinstance(evidence, list) or not evidence
+                or not all(isinstance(item, str) and item for item in evidence)):
+            return None
+        by_id[combo_id] = list(evidence)
+    tags: list[dict[str, Any]] = []
+    for combo in IMPORT_COMBOS:
+        evidence = by_id.get(combo.id)
+        if evidence is not None:
+            tags.append(_tag_from_combo(combo, evidence))
+    return _analysis_from_tags(tags)
 
 
 @dataclass(frozen=True)

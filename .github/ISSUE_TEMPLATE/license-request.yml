@@ -1,0 +1,77 @@
+name: 许可 / 授权申请
+description: 申请 DreamAV 源码可见私有许可协议下的使用、分发、修改版发布或商业授权
+title: "[授权申请] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢关注 DreamAV。请先阅读仓库根目录的 [LICENSE](https://github.com/LJR18531/dreamav/blob/main/LICENSE)。
+
+        **注意**：仅提交本 Issue、评论或自动回复不视为授权；以维护者的书面回复为准。未获书面许可前，请勿公开分发源码/二进制、发布修改版或进行商业使用。
+  - type: input
+    id: applicant
+    attributes:
+      label: 申请人 / 主体
+      description: GitHub 用户名、组织或公司名称
+      placeholder: 例如：@your-name / 某某团队
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 申请类型
+      options:
+        - 个人非商业学习和研究（确认边界）
+        - 公开发布未修改副本
+        - 公开发布修改版 / 衍生作品
+        - 商业使用 / 内部商业部署
+        - SaaS / 云托管 / 在线服务
+        - 产品捆绑 / 再分发 / 销售
+        - 其他（请在下方说明）
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 使用范围与修改内容
+      description: 涉及的组件、版本/提交、是否修改以及修改概要、使用场景
+      placeholder: 请尽量具体描述...
+    validations:
+      required: true
+  - type: input
+    id: channel
+    attributes:
+      label: 分发渠道与范围
+      description: 如公开发布请写明仓库/站点/软件包/应用商店等渠道；仅本地使用也请说明
+      placeholder: 例如：GitHub 公开仓库 / 企业内网 / 仅本地
+    validations:
+      required: true
+  - type: dropdown
+    id: commercial
+    attributes:
+      label: 是否涉及商业用途
+      options:
+        - "否，仅个人非商业用途"
+        - "是，商业或营利用途"
+        - "不确定，需要确认"
+    validations:
+      required: true
+  - type: input
+    id: term
+    attributes:
+      label: 预计期限
+      placeholder: 例如：长期 / 12 个月 / 单次项目
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他说明
+      description: 联系方式、预计分发规模、希望获得的授权条件等（可选）
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我已完整阅读并同意 LICENSE，理解未获书面许可前不得公开分发、发布修改版或商业使用。
+          required: true
