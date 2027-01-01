@@ -30,8 +30,11 @@ from __future__ import annotations
 import ntpath
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+from .. import rust_core as _rust_core
 
 __all__ = [
     "ENCODED_SWITCH_PATTERN",
@@ -39,6 +42,8 @@ __all__ = [
     "HIDDEN_POWERSHELL_PATTERN",
     "is_hidden_powershell",
     "judge_hidden_powershell",
+    "risk_factor_hits",
+    "smartguard_status",
 ]
 
 # PowerShell 参数允许无歧义前缀；实测 5.1 接受 -w/-wi/-win/-wind/-windo/-window/
@@ -112,123 +117,301 @@ _SAFE_READONLY_CMDLETS = frozenset({
 })
 
 # (id, pattern, weight, hard_alert, reason)
-_RISK_FACTORS: tuple[tuple[str, re.Pattern[str], int, bool, str], ...] = (
-    ("encoded", re.compile(
-        r"(?:^|[\s'\"])" + ENCODED_SWITCH_PATTERN + r"(?=[\s'\",:]|$)", re.I), 5, True,
-     "PowerShell 编码命令参数（-e/-enc/-EncodedCommand）"),
-    ("download", re.compile(
-        r"downloadstring(?:async)?|downloadfile(?:async)?|downloaddata(?:async)?|"
-        r"invoke-webrequest|\biwr\b|\birm\b|invoke-restmethod|net\.webclient|"
-        r"system\.net\.webclient|start-bitstransfer|httpclient|"
-        r"\bbitsadmin(?:\.exe)?\b|\bcertutil(?:\.exe)?\b[^\n]*-urlcache\b|"
-        r"\b(?:curl|wget)(?:\.exe)?\b[^\n]*(?:https?://|-uri\b)", re.I), 4, True,
-     "PowerShell 下载原语"),
-    ("iex", re.compile(
-        r"(?<![\w./\\-])iex\b(?![\w.-])|invoke-expression|\binvoke-command\b|"
-        r"\[(?:scriptblock|system\.management\.automation\.scriptblock)\]"
-        r"\s*::\s*create\b", re.I), 4, True,
-     "IEX/Invoke-Expression 等动态执行"),
-    ("frombase64", re.compile(
-        r"frombase64string|frombase64transform|"
-        r"getstring\s*\(\s*\[(?:system\.)?convert\]::frombase64", re.I), 4, True,
-     "Base64 解码后执行"),
-    ("obfuscated_escapes", re.compile(
-        r"(?:[a-z0-9_][`^]){2,}[a-z0-9_]", re.I), 4, True,
-     "命令关键字用大量反引号/^ 拆分混淆"),
-    ("string_obfuscation", re.compile(
-        r"(?:^|\s)-bxor\b|\[(?:system\.)?char\[\]\]|"
-        r"\[(?:system\.)?char\]\s*0x", re.I), 4, True,
-     "字符编码/异或构造字符串（常见免杀）"),
-    ("tamper_protection", re.compile(
-        r"set-mppreference\b[^\n]*(?:-disable|-exclusion)|"
-        r"(?:add|remove)-mppreference\b[^\n]*(?:exclusion|preference)|"
-        r"mpcmdrun(?:\.exe)?\b[^\n]*-removedefinitions\b|"
-        r"\b(?:sc|net)(?:\.exe)?\s+stop\s+windefend\b|"
-        r"stop-service\b[^\n]*windefend\b|"
-        r"netsh(?:\.exe)?\b[^\n]*advfirewall[^\n]*state\s+off\b|"
-        r"set-netfirewallprofile\b[^\n]*-enabled\s+(?:\$?false|0)\b|"
-        r"wevtutil(?:\.exe)?\b[^\n]*(?:\bcl\b|clear-log)|"
-        r"clear-eventlog\b|auditpol(?:\.exe)?\b[^\n]*\/clear\b|"
-        r"disableantispyware|disablerealtimemonitoring", re.I), 5, True,
-     "关闭/削弱 Defender、防火墙或清理安全日志"),
-    ("destructive_system", re.compile(
-        r"(?:^|[\s;&|])format(?:\.com)?\s+[a-z]:|"
-        r"\bvssadmin(?:\.exe)?\b[^\n]*delete\s+shadows\b|"
-        r"\bwbadmin(?:\.exe)?\b[^\n]*delete\b|"
-        r"\bbcdedit(?:\.exe)?\b[^\n]*(?:/set|/delete)\b|"
-        r"\bcipher(?:\.exe)?\b[^\n]*\s/w\b|"
-        r"\bfsutil(?:\.exe)?\b[^\n]*usn\b[^\n]*deletejournal\b|"
-        r"\bdiskpart(?:\.exe)?\b[^\n]*\bclean\b|"
-        r"\b(?:clear-disk|format-volume|remove-partition)\b", re.I), 5, True,
-     "格式化/擦除磁盘、删除卷影或破坏启动配置"),
-    ("destructive_recursive", re.compile(
-        r"\b(?:remove-item|ri|rm|rmdir|rd|del|erase)(?:\.exe)?\b"
-        r"(?=[^\n;|]*(?:-recurse\b|/s\b))"
-        r"(?=[^\n;|]*(?:[a-z]:\\?(?=[\"'\s]|$)|"
-        r"[a-z]:\\(?:windows|system32|program files|programdata|users)"
-        r"(?=\\|[\"'\s]|$)|"
-        r"\$env:(?:systemroot|windir|programfiles|programdata|userprofile)\b|"
-        r"hk(?:lm|cu|cr|u|cc):\\))[^\n;|]*", re.I), 4, True,
-     "递归删除盘符/系统/用户根目录等大范围路径"),
-    ("credential_access", re.compile(
-        r"\bmimikatz\b|sekurlsa::|procdump(?:\.exe)?\b[^\n]*lsass\b|"
-        r"comsvcs\.dll[^\n]*minidump|"
-        r"\breg(?:\.exe)?\s+save\b[^\n]*hklm\\(?:sam|system|security)\b|"
-        r"\bntdsutil\b", re.I), 5, True,
-     "凭据转储/注册表蜂巢导出"),
-    ("persist", re.compile(
-        r"schtasks(?:\.exe)?\b[^\n]*\/create\b|"
-        r"(?:register|new|set)-scheduledtask\b|"
-        r"\b(?:sc|register-service)(?:\.exe)?\b[^\n]*\bcreate\b|"
-        r"\bnew-service\b|"
-        r"(?:copy-item|move-item|set-content|out-file|new-item|add-content)\b[^\n]*"
-        r"(?:startup|start menu)[^\n]*[\\/][^\n]*\.(?:lnk|ps1|exe|bat|cmd|vbs|js|url)\b",
-        re.I),
+# 模式文本只保留一份定义：优先由 Rust smartguard 引擎编译并匹配；含前瞻/后顾
+# 等 Rust regex 不支持的少量规则按原顺序由 Python 补评（Rust 不可用时全量回退）。
+_RISK_FACTOR_SPECS: tuple[tuple[str, str, int, bool, str], ...] = (
+    ("encoded",
+     r"(?:^|[\s'\"])" + ENCODED_SWITCH_PATTERN + r"(?=[\s'\",:]|$)",
+     5, True, "PowerShell 编码命令参数（-e/-enc/-EncodedCommand）"),
+    ("download",
+     r"downloadstring(?:async)?|downloadfile(?:async)?|downloaddata(?:async)?|"
+     r"invoke-webrequest|\biwr\b|\birm\b|invoke-restmethod|net\.webclient|"
+     r"system\.net\.webclient|start-bitstransfer|httpclient|"
+     r"\bbitsadmin(?:\.exe)?\b|\bcertutil(?:\.exe)?\b[^\n]*-urlcache\b|"
+     r"\b(?:curl|wget)(?:\.exe)?\b[^\n]*(?:https?://|-uri\b)",
+     4, True, "PowerShell 下载原语"),
+    ("iex",
+     r"(?<![\w./\\-])iex\b(?![\w.-])|invoke-expression|\binvoke-command\b|"
+     r"\[(?:scriptblock|system\.management\.automation\.scriptblock)\]"
+     r"\s*::\s*create\b",
+     4, True, "IEX/Invoke-Expression 等动态执行"),
+    ("frombase64",
+     r"frombase64string|frombase64transform|"
+     r"getstring\s*\(\s*\[(?:system\.)?convert\]::frombase64",
+     4, True, "Base64 解码后执行"),
+    ("obfuscated_escapes",
+     r"(?:[a-z0-9_][`^]){2,}[a-z0-9_]",
+     4, True, "命令关键字用大量反引号/^ 拆分混淆"),
+    ("string_obfuscation",
+     r"(?:^|\s)-bxor\b|\[(?:system\.)?char\[\]\]|"
+     r"\[(?:system\.)?char\]\s*0x",
+     4, True, "字符编码/异或构造字符串（常见免杀）"),
+    ("tamper_protection",
+     r"set-mppreference\b[^\n]*(?:-disable|-exclusion)|"
+     r"(?:add|remove)-mppreference\b[^\n]*(?:exclusion|preference)|"
+     r"mpcmdrun(?:\.exe)?\b[^\n]*-removedefinitions\b|"
+     r"\b(?:sc|net)(?:\.exe)?\s+stop\s+windefend\b|"
+     r"stop-service\b[^\n]*windefend\b|"
+     r"netsh(?:\.exe)?\b[^\n]*advfirewall[^\n]*state\s+off\b|"
+     r"set-netfirewallprofile\b[^\n]*-enabled\s+(?:\$?false|0)\b|"
+     r"wevtutil(?:\.exe)?\b[^\n]*(?:\bcl\b|clear-log)|"
+     r"clear-eventlog\b|auditpol(?:\.exe)?\b[^\n]*\/clear\b|"
+     r"disableantispyware|disablerealtimemonitoring",
+     5, True, "关闭/削弱 Defender、防火墙或清理安全日志"),
+    ("destructive_system",
+     r"(?:^|[\s;&|])format(?:\.com)?\s+[a-z]:|"
+     r"\bvssadmin(?:\.exe)?\b[^\n]*delete\s+shadows\b|"
+     r"\bwbadmin(?:\.exe)?\b[^\n]*delete\b|"
+     r"\bbcdedit(?:\.exe)?\b[^\n]*(?:/set|/delete)\b|"
+     r"\bcipher(?:\.exe)?\b[^\n]*\s/w\b|"
+     r"\bfsutil(?:\.exe)?\b[^\n]*usn\b[^\n]*deletejournal\b|"
+     r"\bdiskpart(?:\.exe)?\b[^\n]*\bclean\b|"
+     r"\b(?:clear-disk|format-volume|remove-partition)\b",
+     5, True, "格式化/擦除磁盘、删除卷影或破坏启动配置"),
+    ("destructive_recursive",
+     r"\b(?:remove-item|ri|rm|rmdir|rd|del|erase)(?:\.exe)?\b"
+     r"(?=[^\n;|]*(?:-recurse\b|/s\b))"
+     r"(?=[^\n;|]*(?:[a-z]:\\?(?=[\"'\s]|$)|"
+     r"[a-z]:\\(?:windows|system32|program files|programdata|users)"
+     r"(?=\\|[\"'\s]|$)|"
+     r"\$env:(?:systemroot|windir|programfiles|programdata|userprofile)\b|"
+     r"hk(?:lm|cu|cr|u|cc):\\))[^\n;|]*",
+     4, True, "递归删除盘符/系统/用户根目录等大范围路径"),
+    ("credential_access",
+     r"\bmimikatz\b|sekurlsa::|procdump(?:\.exe)?\b[^\n]*lsass\b|"
+     r"comsvcs\.dll[^\n]*minidump|"
+     r"\breg(?:\.exe)?\s+save\b[^\n]*hklm\\(?:sam|system|security)\b|"
+     r"\bntdsutil\b",
+     5, True, "凭据转储/注册表蜂巢导出"),
+    ("persist",
+     r"schtasks(?:\.exe)?\b[^\n]*\/create\b|"
+     r"(?:register|new|set)-scheduledtask\b|"
+     r"\b(?:sc|register-service)(?:\.exe)?\b[^\n]*\bcreate\b|"
+     r"\bnew-service\b|"
+     r"(?:copy-item|move-item|set-content|out-file|new-item|add-content)\b[^\n]*"
+     r"(?:startup|start menu)[^\n]*[\\/][^\n]*\.(?:lnk|ps1|exe|bat|cmd|vbs|js|url)\b",
      4, True, "计划任务/服务/启动目录持久化"),
-    ("registry_import", re.compile(
-        r"\breg(?:\.exe)?\s+(?:import|restore|load|unload)\b|"
-        r"\bregedit(?:\.exe)?\b[^\n]*(?:\/s\b|-s\b)", re.I), 4, True,
-     "不透明/静默导入注册表文件"),
-    ("bypass", re.compile(
-        r"(?:^|\s)-(?:exec(?:utionpolicy)?|ep|execution)\s+bypass\b|"
-        r"(?:^|\s)-(?:nop|noprofile|noni|noninteractive)\b", re.I), 1, False,
-     "绕过执行策略/无配置文件参数"),
-    ("start_process_user_path", re.compile(
-        r"\bstart-process\b[^\n]*(?:\\appdata\\|\\temp\\|\\users\\public\\|"
-        r"\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\|"
-        r"\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b)"
-        r"[^\n]*\.(?:exe|scr|com|bat|cmd|ps1|vbs|js|hta)\b", re.I), 2, False,
-     "Start-Process 指向用户可写目录中的可执行文件/脚本"),
-    ("user_script", re.compile(
-        r"-(?:f|fi|fil|file)\s+[\"']?(?:[^\n]*(?:\\temp\\|\\appdata\\|\\users\\public\\|"
-        r"\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\)|"
-        r"\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b|"
-        r"\\\\[^\\\s]+\\)[^\n]*\.(?:ps1|bat|cmd|vbs|js|hta)\b", re.I), 3, True,
-     "执行用户可写目录/环境变量/UNC 路径里的脚本"),
-    ("stdin_command", re.compile(
-        r"(?:^|[\s'\"])-(?:c|co|com|comm|comma|comman|command)\s+[\"']?-(?=[\s'\"]|$)",
-        re.I), 4, True,
-     "-Command - 从标准输入读取并执行脚本"),
-    ("dynamic_invocation", re.compile(
-        r"(?:^|[\s;|'\"])&\s*(?:[\"']?\$|[\"']?\(|&|\{|\[)|"
-        r"\bstart-process\b[^\n]*\s\$[a-z_]\w*\b", re.I), 4, True,
-     "通过变量/表达式动态调用命令（call operator / 动态 Start-Process）"),
-    ("critical_process_termination", re.compile(
-        r"\b(?:stop-process|taskkill|kill|terminate|pskill)(?:\.exe)?\b[^\n]*"
-        r"(?:lsass|csrss|winlogon|services|smss|wininit|svchost|msmpeng|windefend)\b",
-        re.I), 4, True, "终止 LSASS/CSRSS/Winlogon/Defender 等关键进程"),
-    ("remote_script", re.compile(r"https?://|\\\\[a-z0-9_.-]+\\", re.I), 2, False,
-     "命令行包含远程 URL/UNC 路径"),
-    ("state_change", re.compile(
-        r"(?<![\w-])(?:set|new|remove|stop|restart|start|disable|enable|clear|"
-        r"rename|copy|move|install|uninstall|register|unregister)-"
-        r"(?:itemproperty|item|service|process|content|scheduledtask|"
-        r"mp\w+|netfirewallrule|localuser)\b|"
-        r"\bstart-process\b|\breg(?:\.exe)?\s+(?:add|delete)\b|"
-        r"\bschtasks(?:\.exe)?\b[^\n]*\/create\b|"
-        r"\bsc(?:\.exe)?\s+create\b|\bnet(?:\.exe)?\s+user\b", re.I), 2, False,
-     "对系统/进程/文件做写入或服务变更"),
+    ("registry_import",
+     r"\breg(?:\.exe)?\s+(?:import|restore|load|unload)\b|"
+     r"\bregedit(?:\.exe)?\b[^\n]*(?:\/s\b|-s\b)",
+     4, True, "不透明/静默导入注册表文件"),
+    ("bypass",
+     r"(?:^|\s)-(?:exec(?:utionpolicy)?|ep|execution)\s+bypass\b|"
+     r"(?:^|\s)-(?:nop|noprofile|noni|noninteractive)\b",
+     1, False, "绕过执行策略/无配置文件参数"),
+    ("start_process_user_path",
+     r"\bstart-process\b[^\n]*(?:\\appdata\\|\\temp\\|\\users\\public\\|"
+     r"\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\|"
+     r"\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b)"
+     r"[^\n]*\.(?:exe|scr|com|bat|cmd|ps1|vbs|js|hta)\b",
+     2, False, "Start-Process 指向用户可写目录中的可执行文件/脚本"),
+    ("user_script",
+     r"-(?:f|fi|fil|file)\s+[\"']?(?:[^\n]*(?:\\temp\\|\\appdata\\|\\users\\public\\|"
+     r"\\downloads\\|\\desktop\\|\\documents\\|\\programdata\\)|"
+     r"\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b|"
+     r"\\\\[^\\\s]+\\)[^\n]*\.(?:ps1|bat|cmd|vbs|js|hta)\b",
+     3, True, "执行用户可写目录/环境变量/UNC 路径里的脚本"),
+    ("stdin_command",
+     r"(?:^|[\s'\"])-(?:c|co|com|comm|comma|comman|command)\s+[\"']?-(?=[\s'\"]|$)",
+     4, True, "-Command - 从标准输入读取并执行脚本"),
+    ("dynamic_invocation",
+     r"(?:^|[\s;|'\"])&\s*(?:[\"']?\$|[\"']?\(|&|\{|\[)|"
+     r"\bstart-process\b[^\n]*\s\$[a-z_]\w*\b",
+     4, True, "通过变量/表达式动态调用命令（call operator / 动态 Start-Process）"),
+    ("critical_process_termination",
+     r"\b(?:stop-process|taskkill|kill|terminate|pskill)(?:\.exe)?\b[^\n]*"
+     r"(?:lsass|csrss|winlogon|services|smss|wininit|svchost|msmpeng|windefend)\b",
+     4, True, "终止 LSASS/CSRSS/Winlogon/Defender 等关键进程"),
+    ("remote_script",
+     r"https?://|\\\\[a-z0-9_.-]+\\",
+     2, False, "命令行包含远程 URL/UNC 路径"),
+    ("state_change",
+     r"(?<![\w-])(?:set|new|remove|stop|restart|start|disable|enable|clear|"
+     r"rename|copy|move|install|uninstall|register|unregister)-"
+     r"(?:itemproperty|item|service|process|content|scheduledtask|"
+     r"mp\w+|netfirewallrule|localuser)\b|"
+     r"\bstart-process\b|\breg(?:\.exe)?\s+(?:add|delete)\b|"
+     r"\bschtasks(?:\.exe)?\b[^\n]*\/create\b|"
+     r"\bsc(?:\.exe)?\s+create\b|\bnet(?:\.exe)?\s+user\b",
+     2, False, "对系统/进程/文件做写入或服务变更"),
 )
+
+_SAFE_ALLOWED_FACTORS = frozenset({"encoded", "bypass"})
+_RAW_TARGET_FACTORS = frozenset({"obfuscated_escapes"})
+
+_SMARTGUARD_LOCK = threading.RLock()
+_SMARTGUARD_STATE = "unloaded"  # unloaded | ready | disabled
+_SMARTGUARD_UNSUPPORTED: tuple[int, ...] = ()
+_SMARTGUARD_PY_RULES: tuple[tuple[int, re.Pattern[str]], ...] = ()
+_SMARTGUARD_INFO: dict[str, Any] = {}
+_PY_RISK_RE: tuple[re.Pattern[str], ...] | None = None
+
+
+def _smartguard_disable() -> None:
+    global _SMARTGUARD_STATE, _SMARTGUARD_UNSUPPORTED, _SMARTGUARD_PY_RULES
+    with _SMARTGUARD_LOCK:
+        _SMARTGUARD_STATE = "disabled"
+        _SMARTGUARD_UNSUPPORTED = ()
+        _SMARTGUARD_PY_RULES = ()
+
+
+def _smartguard_ensure() -> bool:
+    global _SMARTGUARD_STATE, _SMARTGUARD_UNSUPPORTED, _SMARTGUARD_PY_RULES
+    global _SMARTGUARD_INFO
+    state = _SMARTGUARD_STATE
+    if state == "ready":
+        return True
+    if state == "disabled":
+        return False
+    with _SMARTGUARD_LOCK:
+        if _SMARTGUARD_STATE == "ready":
+            return True
+        if _SMARTGUARD_STATE == "disabled":
+            return False
+        try:
+            if not _rust_core.available() or not _rust_core.smartguard_available():
+                _SMARTGUARD_STATE = "disabled"
+                return False
+            payload = [
+                {
+                    "index": index,
+                    "id": spec[0],
+                    "pattern": spec[1],
+                    "target": "raw" if spec[0] in _RAW_TARGET_FACTORS else "normalized",
+                    "skip_when_safe": spec[0] not in _SAFE_ALLOWED_FACTORS,
+                }
+                for index, spec in enumerate(_RISK_FACTOR_SPECS)
+            ]
+            result = _rust_core.call("smartguard.load", rules=payload)
+            if not isinstance(result, dict) or not result.get("engine"):
+                _SMARTGUARD_STATE = "disabled"
+                return False
+            py_rules: list[tuple[int, re.Pattern[str]]] = []
+            for item in result.get("unsupported") or []:
+                try:
+                    index = int(item.get("index"))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if (0 <= index < len(_RISK_FACTOR_SPECS)
+                        and item.get("id") == _RISK_FACTOR_SPECS[index][0]):
+                    spec = _RISK_FACTOR_SPECS[index]
+                    py_rules.append((index, re.compile(spec[1], re.IGNORECASE | re.DOTALL)))
+            py_rules.sort(key=lambda entry: entry[0])
+            _SMARTGUARD_UNSUPPORTED = tuple(index for index, _ in py_rules)
+            _SMARTGUARD_PY_RULES = tuple(py_rules)
+            _SMARTGUARD_INFO = dict(result)
+            _SMARTGUARD_STATE = "ready"
+            return True
+        except Exception:  # noqa: BLE001 - Rust 引擎不可用时静默回退 Python
+            _SMARTGUARD_STATE = "disabled"
+            _SMARTGUARD_UNSUPPORTED = ()
+            _SMARTGUARD_PY_RULES = ()
+            return False
+
+
+def smartguard_status() -> dict[str, Any]:
+    """隐藏 PowerShell 风险因子匹配引擎状态（rust/python 回退与闭源规则包计数）。"""
+    ready = _smartguard_ensure()
+    return {
+        "backend": "rust" if ready else "python",
+        "state": _SMARTGUARD_STATE,
+        "rule_count": len(_RISK_FACTOR_SPECS),
+        "supported": int(_SMARTGUARD_INFO.get("supported") or 0) if ready else 0,
+        "unsupported": ([_RISK_FACTOR_SPECS[index][0] for index in _SMARTGUARD_UNSUPPORTED]
+                        if ready else []),
+        "private_configured": bool(_SMARTGUARD_INFO.get("private_configured")) if ready else False,
+        "private_rules": int(_SMARTGUARD_INFO.get("private_rules") or 0) if ready else 0,
+    }
+
+
+def _python_risk_re() -> tuple[re.Pattern[str], ...]:
+    global _PY_RISK_RE
+    with _SMARTGUARD_LOCK:
+        if _PY_RISK_RE is None:
+            _PY_RISK_RE = tuple(
+                re.compile(spec[1], re.IGNORECASE | re.DOTALL)
+                for spec in _RISK_FACTOR_SPECS
+            )
+        return _PY_RISK_RE
+
+
+def _python_risk_hits(normalized: str, raw: str, kind: str) -> list[tuple[str, int, bool, str]]:
+    patterns = _python_risk_re()
+    hits: list[tuple[str, int, bool, str]] = []
+    for index, (factor_id, _pattern, weight, hard, reason) in enumerate(_RISK_FACTOR_SPECS):
+        if kind == "safe" and factor_id not in _SAFE_ALLOWED_FACTORS:
+            continue
+        target = raw if factor_id in _RAW_TARGET_FACTORS else normalized
+        if patterns[index].search(target):
+            hits.append((factor_id, weight, hard, reason))
+    return hits
+
+
+def _rust_risk_hits(
+    normalized: str, raw: str, kind: str
+) -> list[tuple[str, int, bool, str]] | None:
+    if not _smartguard_ensure():
+        return None
+    safe = kind == "safe"
+    try:
+        result = _rust_core.call("smartguard.scan", normalized=normalized, raw=raw, safe=safe)
+    except Exception:  # noqa: BLE001 - 运行期失败降级到 Python 全量匹配
+        _smartguard_disable()
+        return None
+    if not isinstance(result, dict):
+        _smartguard_disable()
+        return None
+    matched: set[int] = set()
+    for item in result.get("public_hits") or []:
+        try:
+            index = int(item.get("index"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if (0 <= index < len(_RISK_FACTOR_SPECS)
+                and item.get("id") == _RISK_FACTOR_SPECS[index][0]):
+            matched.add(index)
+    # 含前瞻/后顾等 Rust regex 不支持的少量规则由 Python 按原顺序补评。
+    for index, pattern in _SMARTGUARD_PY_RULES:
+        factor_id = _RISK_FACTOR_SPECS[index][0]
+        if safe and factor_id not in _SAFE_ALLOWED_FACTORS:
+            continue
+        target = raw if factor_id in _RAW_TARGET_FACTORS else normalized
+        if pattern.search(target):
+            matched.add(index)
+    hits: list[tuple[str, int, bool, str]] = []
+    for index in sorted(matched):
+        factor_id, _pattern, weight, hard, reason = _RISK_FACTOR_SPECS[index]
+        hits.append((factor_id, weight, hard, reason))
+    seen = {item[0] for item in hits}
+    for item in result.get("private_hits") or []:
+        if not isinstance(item, dict):
+            continue
+        factor_id = str(item.get("id") or "")
+        if not factor_id or factor_id in seen:
+            continue
+        try:
+            weight = int(item.get("weight"))
+        except (TypeError, ValueError):
+            continue
+        if weight <= 0:
+            continue
+        hard = bool(item.get("hard"))
+        reason = str(item.get("reason") or factor_id)
+        seen.add(factor_id)
+        hits.append((factor_id, weight, hard, reason))
+    return hits
+
+
+def risk_factor_hits(normalized: str, raw: str, kind: str) -> list[tuple[str, int, bool, str]]:
+    """返回命中的风险因子（公共基线 + 本地闭源规则包），保持告警顺序。
+
+    Rust 引擎不可用或运行期异常时回退到纯 Python 公共规则；本地闭源规则包
+    只在 Rust 原生引擎内存在并参与匹配。
+    """
+    hits = _rust_risk_hits(normalized, raw, kind)
+    if hits is None:
+        hits = _python_risk_hits(normalized, raw, kind)
+    return hits
 
 _SENSITIVE_REG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\\currentversion\\run(?:once|services)?(?:\\|$)", re.I),
@@ -765,15 +948,7 @@ def judge_hidden_powershell(
     kind = _body_kind(body)
     factors["command_body_kind"] = kind
     factors["safe_readonly_command"] = kind == "safe"
-    for factor_id, pattern, weight, hard, reason in _RISK_FACTORS:
-        # 整条 -Command 只由只读 cmdlet 组成时，参数里的文本（日志内容、搜索
-        # 关键字、文件名 iex.log / downloadstring.txt、Write-Output 字符串）
-        # 不会被当作执行证据；编码/执行策略等宿主参数仍在正文之外，照常检查。
-        if kind == "safe" and factor_id not in ("encoded", "bypass"):
-            continue
-        target_text = cmd if factor_id == "obfuscated_escapes" else normalized
-        if not pattern.search(target_text):
-            continue
+    for factor_id, weight, hard, reason in risk_factor_hits(normalized, cmd, kind):
         factors[factor_id] = True
         add(weight, f"{reason}（+{weight}）", factor_id, hard=hard)
     # 注册表写入通常位于 -Command 的脚本文本内；若对整条宿主命令行切分，

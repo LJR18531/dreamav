@@ -1355,6 +1355,16 @@ def correlator_available() -> bool:
     return isinstance(section, dict) and "correlator.create" in (section.get("ops") or [])
 
 
+def smartguard_available() -> bool:
+    """Whether the loaded Rust core advertises the smartguard rule engine."""
+    try:
+        data = info()
+    except Exception:  # noqa: BLE001
+        return False
+    section = data.get("smartguard") if isinstance(data, dict) else None
+    return isinstance(section, dict) and "smartguard.scan" in (section.get("ops") or [])
+
+
 def query_jsonl_log(
     path: str | os.PathLike[str],
     fmt: str,

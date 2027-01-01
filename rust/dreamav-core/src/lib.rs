@@ -28,7 +28,12 @@ pub mod realtime;
 pub mod realtime_watch;
 pub mod scan;
 pub mod scriptscan;
+pub mod smartguard;
 pub mod traffic;
+
+mod private_pack {
+    include!(concat!(env!("OUT_DIR"), "/private_pack.rs"));
+}
 
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -170,6 +175,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             "guardcmd": guardcmd::info_json(),
             "behaviorgraph": behaviorgraph::info_json(),
             "correlator": correlator::info_json(),
+            "smartguard": smartguard::info_json(),
         })),
 
         // ------------------------------------------------------------- PQ crypto
@@ -405,6 +411,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         other if other.starts_with("guardcmd.") => guardcmd::dispatch(other, req),
         other if other.starts_with("behaviorgraph.") => behaviorgraph::dispatch(other, req),
         other if other.starts_with("correlator.") => correlator::dispatch(other, req),
+        other if other.starts_with("smartguard.") => smartguard::dispatch(other, req),
 
         other => Err(format!("未知操作：{other}")),
     }

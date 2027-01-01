@@ -20,6 +20,10 @@
 /secrets/
 /credentials/
 
+# 本地闭源检测规则包：仅存本机并编译进 dreamav_core.dll，不随公开仓库分发
+/rust/dreamav-core/private/
+/private/
+
 # ---------- 运行时数据、样本、模型与证据 ----------
 /data/
 /artifacts/
