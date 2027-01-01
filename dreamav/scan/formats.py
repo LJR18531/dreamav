@@ -503,6 +503,11 @@ def _scan_ole_structure(data: bytes, label: str) -> FormatFinding | None:
         entries = list(ole.listdir())
         names = ["/".join(entry) for entry in entries]
         low_names = [name.lower() for name in names]
+        # 只有 Root Entry、没有任何流的空 CFB 是合法占位容器：Office/Delphi 等
+        # 程序会在 Temp 生成 1.5KB/16KB 的 ~DF*.TMP（仅 512B 头 + 空目录）。
+        # 这类文件没有任何可执行内容，不能因为“没有 SummaryInformation”报可疑。
+        if not entries:
+            return None
         # Windows Installer (MSI/MSP) 也是 CFB：`!_StringData`/`!_Tables` 等
         # 是安装数据库，里面出现 MZ 流是正常的嵌入载荷。不能按“漏洞文档”处理。
         msi_markers = {"_stringdata", "_tables", "_columns", "_stringpool", "_streams"}
