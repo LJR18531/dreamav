@@ -513,17 +513,17 @@ def _enumerate_uac_override_records() -> list[dict[str, Any]]:
     # HKLM ms-settings 协议命令：系统默认只有 DelegateExecute，默认命令应为空。
     present64, cmd64, del64 = _read_class_key(hklm, "ms-settings", r"shell\open\command", "64")
     present = present64
-    cmd, delegate, view = cmd64, del64, "64"
+    cmd, delegate = cmd64, del64
     if not present:
         present32, cmd32, del32 = _read_class_key(hklm, "ms-settings", r"shell\open\command", "32")
         if present32:
-            present, cmd, delegate, view = True, cmd32, del32, "32"
+            present, cmd, delegate = True, cmd32, del32
     records.append({
         "kind": "uac_class_override", "hive": "HKLM", "progid": "ms-settings",
         "subkey": r"shell\open\command", "present": present, "command": cmd,
         "delegate": delegate, "expected_command": "",
         "expected_delegate": MS_SETTINGS_GUID,
-        "location": f"HKLM\\Software\\Classes\\ms-settings\\shell\\open\\command",
+        "location": "HKLM\\Software\\Classes\\ms-settings\\shell\\open\\command",
         "name": "HKLM\\ms-settings\\shell\\open\\command",
     })
 

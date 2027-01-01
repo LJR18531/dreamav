@@ -96,7 +96,6 @@ def _init_worker(project_root: str, options: dict[str, Any]) -> None:
 
 def _scan_chunk(paths: Sequence[str]) -> list[Any]:
     """扫描一个块，返回 ScanResult 列表（dataclass 可直接跨进程 pickle）。"""
-    global _ENGINE
     out: list[Any] = []
     for path in paths:
         try:

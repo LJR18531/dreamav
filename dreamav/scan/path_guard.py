@@ -182,7 +182,6 @@ def analyze_path_entry(record: dict[str, Any]) -> dict[str, Any]:
                                              else "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\\Path"))
     row = _base_row("path_entry", "Path", location, scope)
     row["value"] = entry
-    candidates: list[str] = []
     if not entry or entry.strip() == "":
         row["issues"].append("empty_path_entry")
         if scope == "system":

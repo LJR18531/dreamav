@@ -343,7 +343,6 @@ def scan(*, deep: bool = False, max_processes: int = 0,
     if os.name != "nt":
         return {"ok": False, "error": "仅 Windows 支持内存注入检查",
                 "findings": [], "scanned_processes": 0}
-    system_root = os.environ.get("SystemRoot", r"C:\Windows").lower()
     if target_pids is not None:
         processes: Iterable[Any] = _target_processes(target_pids)
     else:

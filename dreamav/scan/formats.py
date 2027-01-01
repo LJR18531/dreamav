@@ -296,7 +296,6 @@ def looks_like_rtf(data: bytes) -> bool:
 
 def _rtf_embedded_pe(data: bytes) -> bool:
     """检查 RTF 的 \\objdata 十六进制块里是否藏着 PE。"""
-    low = data.lower()
     for match in _HEX_BLOB_RE.finditer(data):
         blob = match.group(1)
         if len(blob) > 4 * 1024 * 1024:

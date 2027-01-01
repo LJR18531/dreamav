@@ -23,7 +23,7 @@ import ctypes
 import os
 import threading
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 __all__ = [
     "available",

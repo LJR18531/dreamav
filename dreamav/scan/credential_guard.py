@@ -240,7 +240,6 @@ def analyze_unattend_file(record: dict[str, Any]) -> dict[str, Any]:
         return _finish(row)
     credential_fields: list[dict[str, Any]] = []
     cpassword_fields: list[str] = []
-    parent_map = {child: parent for parent in root.iter() for child in parent}
     for elem in root.iter():
         tag = _local_tag(elem.tag)
         for attr_name, attr_value in elem.attrib.items():

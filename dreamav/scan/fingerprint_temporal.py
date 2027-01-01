@@ -29,18 +29,15 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
-import math
 import time
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
 try:  # torch 只在训练/评估时需要
     import torch
     import torch.nn as nn
-    import torch.nn.functional as F
 except Exception as exc:  # pragma: no cover
     raise RuntimeError("时间对比学习需要 PyTorch（CPU 版即可）") from exc
 
@@ -662,8 +659,6 @@ def later_than_gallery_eval(
     gallery_all = np.concatenate([gallery_mal, gallery_ben])
     gallery_class = np.asarray(
         [c for c in mal_classes for _ in gallery_by_class[c]] + ["benign"] * len(gallery_ben))
-    gallery_is_mal = np.asarray(
-        [1] * len(gallery_mal) + [0] * len(gallery_ben), dtype=np.int8)
 
     # query：heldout 中晚于该类 gallery 最大时间的样本
     q_rows = [

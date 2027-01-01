@@ -234,7 +234,6 @@ def analyze_smb_share(record: dict[str, Any]) -> dict[str, Any]:
         raise TypeError("SMB 共享记录必须是字典")
     name = str(record.get("name") or "").strip()
     raw_path = str(record.get("path") or "").strip()
-    description = str(record.get("description") or "").strip()
     special_raw = record.get("special")
     special = _truthy(special_raw) if special_raw is not None else name.upper() in _ADMIN_SHARES or name.endswith("$")
     row = _base_row("smb_share", name or "(未知共享)", f"Get-SmbShare -Name {name}" if name else "Get-SmbShare")

@@ -987,7 +987,6 @@ def _chain_ok(path: str) -> bool:
         return False
     key = (os.path.normcase(os.path.abspath(path)), int(stat.st_size),
            int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))))
-    now = time.time()
     with _CHAIN_LOCK:
         cached = _CHAIN_CACHE.get(key)
         if cached is not None:
