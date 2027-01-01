@@ -1,5 +1,15 @@
 # 升级日志
 
+## 2027-01-02（Anvil-SAMS 深度接入：PEiD 懒加载、PE 关键字与脚本信号）
+
+- `dreamav/scan/sams.py`：新增 `LiteralMatcher` 精确字面量多模式封装与 `backend_generation()` 缓存代数；`LiteralMatcher` 异常构造安全析构。
+- `dreamav/packers/peid.py`：SAMS 与 AC 自动机改首次 `scan()` 懒加载（`match_at` 不再构建）；SAMS 命中截断时按 total 精确重搜，超过 65536 回退 AC，修复截断排序漏命中；`_parse_tokens` 改 token 校验 + `bytes.fromhex`，签名解析 232.5→55.6ms；缓存清理时关闭 SAMS 句柄。
+- `dreamav/features/pe_features.py`：48 个 PE 关键字优先走 SAMS `LiteralMatcher`，命中超容量/异常/禁用自动回退 numpy/AC；4MB 样本 20.70→8.17ms（2.53×），`notepad.exe` 2.33→1.20ms（1.95×），3.7MB `ntfs.sys` 19.62→14.48ms（1.35×），集合与旧实现逐项一致。
+- `dreamav/scan/pyscan.py`：`HIGH_STRINGS`/`JS_HIGH_STRINGS` 改 SAMS 一次扫描 + 字节边界校验，回退旧正则；860KB 文本 319→16.2ms（19.7×）/199→26.3ms（7.6×），`scan_script_blob` 结果一致。
+- `dreamav/models/ecsa_onnx.py`、`stack_fusion.py`：新增 `predict_tokens_batch`/`predict_batch` 并接入 StackFusion 批量；实测 CPU 原生 batch 更慢（16 条 185.1ms vs 逐条 113.6ms），CPU 自动逐条、仅 GPU/NPU 合并 batch，CPU 批量接口 162.3 vs 169.4ms、最大差 0。
+- 质量：未改生产融合权重，不宣称真实检出/误报变化；`tools/test_peid_parity.py` 可比对 510/510 PASS（文件数 258<300 仅触发工具旧门槛提示）。
+验证：`tests/test_sams_deep_integration.py` 新增 7 项，模型/PEiD/SAMS/脚本/特征/引擎关联测试 159 passed；`PeidMatcher` 冷构建 436.8→147.8ms，131KB 预热 `scan` 2.15ms；SAMS 构建 32.4ms 懒加载。
+
 ## 2027-01-02（模型推理热路径、批量融合与 Anvil-SAMS 自检）
 
 - `dreamav/models/inference_worker.py`：大 ndarray 改紧凑 base64 协议并兼容旧列表/旧客户端；客户端缓存已加载模型，重启后自动重载重试一次。

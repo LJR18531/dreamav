@@ -29,7 +29,9 @@ __all__ = [
     "available",
     "describe",
     "selftest",
+    "backend_generation",
     "MaskedMatcher",
+    "LiteralMatcher",
     "SAMS_DLL_ENV",
     "SAMS_DLL_NAME",
 ]
@@ -75,6 +77,7 @@ _variant = ""
 _cpu_avx2: bool | None = None
 _cpu_lock = threading.Lock()
 _selftest_cache: tuple[str, dict[str, Any]] | None = None
+_generation = 0
 _MAX_SAMS_PATTERNS = 100_000
 _MAX_SAMS_TOKENS = 8_000_000
 _MAX_SEARCH_CAPACITY = 1_000_000
@@ -111,7 +114,7 @@ def _candidates() -> list[tuple[Path, str]]:
 
 
 def _load() -> Any:
-    global _loaded, _load_error, _probed, _probed_env, _variant, _selftest_cache
+    global _loaded, _load_error, _probed, _probed_env, _variant, _selftest_cache, _generation
     env_key = os.environ.get(SAMS_DLL_ENV, "").strip()
     with _lock:
         if _probed and _probed_env == env_key:
@@ -119,6 +122,7 @@ def _load() -> Any:
         # 环境变量在进程运行期发生变化：重新探测，避免测试/诊断脚本切换后端失效。
         _probed = True
         _probed_env = env_key
+        _generation += 1
         _loaded = None
         _load_error = ""
         _variant = ""
@@ -173,6 +177,12 @@ def _load() -> Any:
 
 def available() -> bool:
     return _load() is not None
+
+
+def backend_generation() -> int:
+    """后端重新探测代数：环境变量切换后递增，供上层缓存失效使用。"""
+    _load()
+    return _generation
 
 
 def selftest() -> dict[str, Any]:
@@ -355,3 +365,49 @@ class MaskedMatcher:
 
     def __del__(self) -> None:  # pragma: no cover - 解释器退出时尽力释放
         self.close()
+
+
+class LiteralMatcher:
+    """精确字面量多模式匹配（无通配）：给关键字/字符串信号表复用的薄封装。
+
+    与 MaskedMatcher 共用同一个原生句柄和线程安全锁；同样不保证线程并行扫描，
+    但一次调用即可同时返回所有字面量在文本中的全部重叠命中位置。
+    """
+
+    def __init__(self, patterns: Sequence[tuple[int, bytes]]) -> None:
+        cleaned: list[tuple[int, bytes, bytes]] = []
+        for pattern_id, literal in patterns:
+            if not isinstance(literal, bytes) or not literal:
+                raise ValueError("LiteralMatcher 需要非空 bytes 字面量")
+            cleaned.append((pattern_id, literal, b"\xff" * len(literal)))
+        self._inner = MaskedMatcher(cleaned)
+        self._lengths = {pattern_id: len(literal) for pattern_id, literal, _ in cleaned}
+
+    @property
+    def pattern_count(self) -> int:
+        return self._inner.pattern_count
+
+    @property
+    def nodes(self) -> int:
+        return self._inner.nodes
+
+    @property
+    def memory_bytes(self) -> int:
+        return self._inner.memory_bytes
+
+    def length_of(self, pattern_id: int) -> int:
+        return self._lengths[pattern_id]
+
+    def search(self, data: bytes, capacity: int = 2048) -> tuple[list[tuple[int, int]], int]:
+        return self._inner.search(data, capacity=capacity)
+
+    def close(self) -> None:
+        inner = getattr(self, "_inner", None)
+        if inner is not None:
+            inner.close()
+
+    def __del__(self) -> None:  # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass

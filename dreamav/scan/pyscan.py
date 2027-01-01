@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import struct
+import threading
 import zlib
 from dataclasses import dataclass, field
 from typing import Any
@@ -167,8 +168,72 @@ def _finish(result: ScriptScanResult) -> ScriptScanResult:
     return result
 
 
+# 内层脚本/PYZ 模块可能成百上千：HIGH_STRINGS/JS_HIGH_STRINGS 的边界正则逐条
+# re.search 每次都会重复构造 pattern。Anvil-SAMS 字面量后端一次扫描拿到全部候选，
+# 再用两条字节边界判断复现 `(?<![a-z0-9])marker(?![a-z0-9])` 语义。
+_SAMS_MARKER_LOCK = threading.Lock()
+_SAMS_MARKER_CACHE: dict[tuple[int, tuple[bytes, ...]], Any] = {}
+_SAMS_MARKER_CAPACITY = 2048
+_SAMS_MARKER_RETRY_CAP = 65536
+
+
+def _sams_boundary_matches(markers: tuple[bytes, ...], text: bytes) -> list[str] | None:
+    """SAMS 一次匹配 + 边界校验；返回按 markers 原顺序排列的命中字符串。
+
+    返回 None 表示应回退旧正则循环（SAMS 不可用、异常、命中被容量截断）。
+    """
+    try:
+        from . import sams as sams_mod
+
+        if not sams_mod.available():
+            return None
+        generation = sams_mod.backend_generation()
+        key = (generation, markers)
+        matcher = _SAMS_MARKER_CACHE.get(key)
+        if matcher is None:
+            with _SAMS_MARKER_LOCK:
+                matcher = _SAMS_MARKER_CACHE.get(key)
+                if matcher is None:
+                    patterns = [(idx, marker) for idx, marker in enumerate(markers)]
+                    matcher = sams_mod.LiteralMatcher(patterns)
+                    _SAMS_MARKER_CACHE[key] = matcher
+        matches, total = matcher.search(text, capacity=_SAMS_MARKER_CAPACITY)
+        if total > len(matches):
+            if total > _SAMS_MARKER_RETRY_CAP:
+                return None
+            matches, total = matcher.search(text, capacity=total)
+            if total > len(matches):
+                return None
+        hit_ids: set[int] = set()
+        n = len(text)
+        count = len(markers)
+        for pid, start in matches:
+            if not 0 <= pid < count:
+                return None
+            end = start + len(markers[pid])
+            if start > 0:
+                before = text[start - 1]
+                if 48 <= before <= 57 or 97 <= before <= 122:
+                    continue
+            if end < n:
+                after = text[end]
+                if 48 <= after <= 57 or 97 <= after <= 122:
+                    continue
+            hit_ids.add(pid)
+        return [marker.decode("latin1", "replace") for idx, marker in enumerate(markers)
+                if idx in hit_ids]
+    except Exception:  # noqa: BLE001 - 原生后端失败不影响旧路径
+        return None
+
+
 def _apply_js(result: ScriptScanResult, text: bytes) -> None:
     """JS/HTA/WSF 专用组合信号：Windows 脚本宿主 + ActiveX + 下载/执行链。"""
+    matched = _sams_boundary_matches(JS_HIGH_STRINGS, text)
+    if matched is not None:
+        for shown in matched:
+            if shown not in result.js_strings:
+                result.js_strings.append(shown)
+        return
     for marker in JS_HIGH_STRINGS:
         pattern = (rb"(?<![a-z0-9])" + re.escape(marker) + rb"(?![a-z0-9])")
         if re.search(pattern, text):
@@ -198,13 +263,19 @@ def _finish_js(result: ScriptScanResult) -> ScriptScanResult:
 
 
 def _apply_strings(result: ScriptScanResult, text: bytes) -> None:
-    for marker in HIGH_STRINGS:
-        # 边界匹配：避免 "amsi" 命中 certifi 的 cacert.pem base64 里（实测误报）
-        pattern = (rb"(?<![a-z0-9])" + re.escape(marker) + rb"(?![a-z0-9])")
-        if re.search(pattern, text):
-            shown = marker.decode("latin1", "replace")
+    matched = _sams_boundary_matches(HIGH_STRINGS, text)
+    if matched is not None:
+        for shown in matched:
             if shown not in result.high_strings:
                 result.high_strings.append(shown)
+    else:
+        for marker in HIGH_STRINGS:
+            # 边界匹配：避免 "amsi" 命中 certifi 的 cacert.pem base64 里（实测误报）
+            pattern = (rb"(?<![a-z0-9])" + re.escape(marker) + rb"(?![a-z0-9])")
+            if re.search(pattern, text):
+                shown = marker.decode("latin1", "replace")
+                if shown not in result.high_strings:
+                    result.high_strings.append(shown)
     if not result.protected:
         result.protected = any(marker in text for marker in PROTECT_STRINGS)
 

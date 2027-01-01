@@ -208,9 +208,9 @@ class StackFusion:
         """Batch version of :meth:`predict`.
 
         LightGBM is called once per booster for the whole batch instead of once per
-        row, which removes most Python/C++ call overhead in offline scoring.  ECSA
-        still runs per file when raw bytes are supplied; results are identical to
-        looped :meth:`predict` calls.
+        row, which removes most Python/C++ call overhead in offline scoring.  When
+        raw bytes are supplied the ECSA ONNX models likewise run once for the whole
+        batch (dynamic batch axis); results are identical to looped :meth:`predict`.
         """
         X = np.asarray(feature_vecs, dtype=np.float32)
         if X.ndim == 1:
@@ -238,12 +238,27 @@ class StackFusion:
             base_matrix[:, pos[name]] = np.asarray(pred, dtype=np.float64).reshape(-1)
 
         if self.ecsa is not None and data_list is not None:
-            for i, data in enumerate(data_list):
-                if not data:
-                    continue
+            preds: list[dict[str, float] | None] | None = None
+            batch_fn = getattr(self.ecsa, "predict_batch", None)
+            if callable(batch_fn):
                 try:
-                    pred = self.ecsa.predict(data)
-                except Exception:
+                    preds = batch_fn(list(data_list))
+                    if preds is None or len(preds) != n:
+                        preds = None
+                except Exception:  # noqa: BLE001 - 批量路径失败回退逐条
+                    preds = None
+            if preds is None:
+                preds = []
+                for data in data_list:
+                    if not data:
+                        preds.append(None)
+                        continue
+                    try:
+                        preds.append(self.ecsa.predict(data))
+                    except Exception:
+                        preds.append(None)
+            for i, pred in enumerate(preds):
+                if not pred:
                     continue
                 for key, value in pred.items():
                     j = pos.get(str(key))

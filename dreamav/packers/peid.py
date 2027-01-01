@@ -67,6 +67,9 @@ _SCAN_HIT_LIMIT = 8
 MIN_SCAN_BYTES = 4096
 # 候选偏移超过该数量说明锚点区分度不够（异常样本/自定义签名），回退旧实现
 _SCAN_CANDIDATE_CAP = 100_000
+# SAMS 批量搜索首次容量；超出时按 total 重试，超过该上限则回退 AC 精确路径
+_SAMS_FIRST_CAPACITY = 256
+_SAMS_RETRY_CAP = 65_536
 # 进程内缓存条目上限（正常只有一个 db 文件 × 一个 name_filter）
 _INDEX_CACHE_MAX = 8
 
@@ -103,6 +106,79 @@ class _SigPlan:
     wilds: tuple[tuple[int, int, int], ...]       # (index, mask, pattern)
 
 
+class _PeidBackends:
+    """场景化懒加载后端：EP 匹配只查签名表，触发全文件 scan 时才建 SAMS/AC。
+
+    SAMS 与 AC 自动机构建都需要几十毫秒且常驻内存；生产上绝大多数 PE 只调用
+    ``match_at``（入口点），旧实现却在索引构建时把两者都建好。这里把构建推迟到
+    第一次 ``scan``，并用锁保证多线程只构建一次；SAMS 失败/截断时再懒建 AC
+    作为精确回退。
+    """
+
+    def __init__(self, signatures: tuple[PackerSignature, ...],
+                 anchors: dict[bytes, list[tuple[int, int, int, int]]],
+                 always_scan: tuple[int, ...]) -> None:
+        self.signatures = signatures
+        self.anchors = anchors
+        self.always_scan = frozenset(always_scan)
+        self._lock = threading.Lock()
+        self._sams_built = False
+        self._sams: object | None = None
+        self._sams_sigs: tuple[int, ...] = ()
+        self._automaton_built = False
+        self._automaton: object | None = None
+
+    def sams(self) -> object | None:
+        with self._lock:
+            if not self._sams_built:
+                self._sams_built = True
+                try:
+                    from ..scan import sams as sams_mod
+
+                    if sams_mod.available():
+                        patterns: list[tuple[int, bytes, bytes]] = []
+                        for sig_idx, sig in enumerate(self.signatures):
+                            if sig.ep_only or sig_idx in self.always_scan:
+                                continue
+                            patterns.append((sig_idx, sig.pattern, sig.mask))
+                        if patterns:
+                            self._sams = sams_mod.MaskedMatcher(patterns)
+                            self._sams_sigs = tuple(item[0] for item in patterns)
+                except Exception:  # noqa: BLE001 - 原生后端失败一律回退
+                    self._sams = None
+                    self._sams_sigs = ()
+            return self._sams
+
+    @property
+    def sams_sigs(self) -> tuple[int, ...]:
+        return self._sams_sigs
+
+    def automaton(self) -> object | None:
+        with self._lock:
+            if not self._automaton_built:
+                self._automaton_built = True
+                if self.anchors and ahocorasick is not None:
+                    try:
+                        automaton = ahocorasick.Automaton()
+                        # KEY_STRING 只接受 str：latin-1 解码是 1:1 字节映射，命中下标仍是字节偏移
+                        for anchor_bytes, payload in self.anchors.items():
+                            automaton.add_word(anchor_bytes.decode("latin-1"), tuple(payload))
+                        automaton.make_automaton()
+                        self._automaton = automaton
+                    except Exception:  # pragma: no cover - 自动机构建失败就回退
+                        self._automaton = None
+            return self._automaton
+
+    def close(self) -> None:
+        with self._lock:
+            if self._sams is not None:
+                try:
+                    self._sams.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._sams = None
+
+
 @dataclass(frozen=True)
 class _PeidIndex:
     """一个 (db, name_filter) 对应的不可变索引，可被多个实例/线程共享。"""
@@ -118,42 +194,63 @@ class _PeidIndex:
     ep_wildcard_first: tuple[tuple[PackerSignature, _SigPlan], ...]
     ep_by_first_byte: dict[int, tuple[tuple[PackerSignature, _SigPlan], ...]]
 
-    # scan：非入口点签名（ep_only=false）的 Aho-Corasick 锚点索引
-    automaton: object | None
+    # scan：非入口点签名的锚点索引与懒加载原生后端
     anchor_sigs: int               # 进入自动机的签名数（>0 且 automaton=None 说明依赖缺失）
     max_scan_sig_len: int
     # 低熵锚点（整段都是同一个字节，如 12 个 0x00）：这类锚点在零填充里会
     # 重叠命中成千上万次，进自动机会把候选表撑爆，改用正则一次 C 扫描定位。
     regex_anchors: tuple[tuple[int, int, re.Pattern[bytes]], ...]  # (sig_idx, bucket, pattern)
     always_scan: tuple[int, ...]   # 全是通配字节的签名：任何偏移都能匹配
-    # Anvil-SAMS 原生掩码后端（可选）：把「非入口点 + 非全通配」签名整体交给它，
-    # 命中即已验证（位图校验在 DLL 内完成），省掉 Python 候选偏移 + 逐条校验。
-    sams: object | None = None
-    sams_sigs: tuple[int, ...] = ()   # pattern_id -> 签名下标
+    backend: _PeidBackends
+
+    @property
+    def automaton(self) -> object | None:
+        return self.backend.automaton()
+
+    @property
+    def sams(self) -> object | None:
+        return self.backend.sams()
+
+    @property
+    def sams_sigs(self) -> tuple[int, ...]:
+        return self.backend.sams_sigs
+
+
+_SINGLE_HEX_TOKEN = re.compile(r"(?<!\S)([0-9A-Fa-f?])(?!\S)")
+_MASK_HEX_TRANS = str.maketrans({
+    **{ch: "F" for ch in "0123456789abcdefABCDEF"},
+    "?": "0",
+})
 
 
 def _parse_tokens(text: str) -> tuple[bytes, bytes] | None:
-    """把 "60 E8 ?? 00" 解析成 (字节, 掩码)。支持 `?` 半字节通配。"""
-    pattern = bytearray()
-    mask = bytearray()
-    for token in text.split():
-        token = token.strip()
-        if not token:
-            continue
-        if len(token) == 1:
-            token = token * 2
-        if len(token) != 2:
-            return None
-        hi, lo = token[0], token[1]
-        try:
-            value = (int(hi, 16) if hi != "?" else 0) << 4 | (int(lo, 16) if lo != "?" else 0)
-        except ValueError:
-            return None
-        pattern.append(value)
-        mask.append((0xF0 if hi != "?" else 0) | (0x0F if lo != "?" else 0))
+    """把 "60 E8 ?? 00" 解析成 (字节, 掩码)。支持 `?` 半字节通配。
+
+    旧实现逐 token 调 int(...,16)/append，PEiD 库 2905 条签名约 40 万 token，
+    冷启动要 ~230ms。这里先做 O(n) 的 token 长度校验，再交给 C 实现的
+    bytes.fromhex 解码字节与掩码（掩码高/低半字节分别映射成 F/0），实测约快 4×，
+    对合法/非法 token 的返回值与旧实现逐项一致。
+    """
+    parts = text.split()
+    if not parts or max(map(len, parts)) > 2:
+        return None
+    if min(map(len, parts)) == 1:
+        text = _SINGLE_HEX_TOKEN.sub(r"\1\1", text)
+        compact = "".join(text.split())
+    else:
+        compact = "".join(parts)
+    try:
+        if "?" in compact:
+            pattern = bytes.fromhex(compact.replace("?", "0"))
+            mask = bytes.fromhex(compact.translate(_MASK_HEX_TRANS))
+        else:
+            pattern = bytes.fromhex(compact)
+            mask = b"\xff" * len(pattern)
+    except ValueError:
+        return None
     if not pattern:
         return None
-    return bytes(pattern), bytes(mask)
+    return pattern, mask
 
 
 def load_signatures(db_path: Path | str = DEFAULT_DB) -> list[PackerSignature]:
@@ -315,36 +412,6 @@ def _build_index(signatures: tuple[PackerSignature, ...]) -> _PeidIndex:
         else:
             regex_anchors.append((idx, bucket, _compile_scan_regex(sig)))
 
-    automaton = None
-    if anchors and ahocorasick is not None:
-        try:
-            automaton = ahocorasick.Automaton()
-            # KEY_STRING 只接受 str：latin-1 解码是 1:1 字节映射，命中下标仍是字节偏移
-            for anchor_bytes, payload in anchors.items():
-                automaton.add_word(anchor_bytes.decode("latin-1"), tuple(payload))
-            automaton.make_automaton()
-        except Exception:  # pragma: no cover - 自动机构建失败就回退
-            automaton = None
-
-    # ---- Anvil-SAMS 原生掩码后端（可选；不可用就完全不影响旧路径）----
-    sams_matcher = None
-    sams_sigs: list[int] = []
-    try:
-        from ..scan import sams as sams_mod
-
-        if sams_mod.available():
-            patterns: list[tuple[int, bytes, bytes]] = []
-            for sig_idx, sig in enumerate(signatures):
-                if sig.ep_only or sig_idx in always_scan:
-                    continue
-                patterns.append((sig_idx, sig.pattern, sig.mask))
-            if patterns:
-                sams_matcher = sams_mod.MaskedMatcher(patterns)
-                sams_sigs = [item[0] for item in patterns]
-    except Exception:  # noqa: BLE001 - 原生后端失败一律回退
-        sams_matcher = None
-        sams_sigs = []
-
     return _PeidIndex(
         signatures=signatures,
         plans=plans,
@@ -352,13 +419,11 @@ def _build_index(signatures: tuple[PackerSignature, ...]) -> _PeidIndex:
         wildcard_first=tuple(wildcard_first),
         ep_wildcard_first=tuple(ep_wildcard_first),
         ep_by_first_byte={k: tuple(v) for k, v in ep_by_first_byte.items()},
-        automaton=automaton,
         anchor_sigs=sum(len(v) for v in anchors.values()),
         max_scan_sig_len=max_scan_len,
         regex_anchors=tuple(regex_anchors),
         always_scan=tuple(always_scan),
-        sams=sams_matcher,
-        sams_sigs=tuple(sams_sigs),
+        backend=_PeidBackends(signatures, anchors, tuple(always_scan)),
     )
 
 
@@ -405,8 +470,14 @@ def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _
 def clear_index_cache() -> None:
     """测试/热更新用：清空进程内签名索引缓存。"""
     with _CACHE_LOCK:
+        removed = list(_INDEX_CACHE.values())
         _INDEX_CACHE.clear()
         _SIG_CACHE.clear()
+    for index in removed:
+        try:
+            index.backend.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class PeidMatcher:
@@ -493,7 +564,8 @@ class PeidMatcher:
         index = self._index
         if index.max_scan_sig_len <= 0:
             return []
-        if index.sams is not None and index.sams_sigs:
+        sams = index.sams
+        if sams is not None and index.sams_sigs:
             try:
                 return self._scan_sams(data, limit, index)
             except Exception:  # noqa: BLE001 - 原生后端异常一律回退，不能影响扫描
@@ -515,12 +587,13 @@ class PeidMatcher:
         ranked: list[tuple[int, int, int]] = []  # (offset, bucket, sig_idx)
 
         # ---- A 类：区分度足够高的锚点，走 Aho-Corasick 一次扫出候选偏移 ----
-        if index.automaton is not None:
+        automaton = index.automaton
+        if automaton is not None:
             candidates: dict[int, dict[int, tuple[int, int]]] = {}
             try:
                 # KEY_STRING 自动机按 str 匹配；latin-1 是 1:1 字节映射，下标即字节偏移
                 window = data[:window_end].decode("latin-1")
-                for match_end, payload in index.automaton.iter(window):
+                for match_end, payload in automaton.iter(window):
                     for sig_idx, anchor_pos, anchor_len, bucket in payload:
                         # match_end 是锚点最后一个字节的下标，不是锚点起点
                         start = match_end - anchor_pos - anchor_len + 1
@@ -578,16 +651,31 @@ class PeidMatcher:
         ]
 
     def _scan_sams(self, data: bytes, limit: int, index: _PeidIndex) -> list[PackerHit]:
-        """Anvil-SAMS 掩码后端：命中即已验证，只需排序/截断到旧语义。"""
+        """Anvil-SAMS 掩码后端：命中即已验证，只需排序/截断到旧语义。
+
+        ``AnvilSamsSearch`` 在命中数超过 capacity 时只返回前 capacity 条并给出
+        total。若直接按截断结果排序，重复命中较多的加壳/对抗样本可能丢掉更早
+        偏移的命中，破坏与 AC 路径的逐项一致。这里先按 total 精确重搜一次，
+        total 过大则抛异常回退到 AC/锚点路径，绝不在截断结果上做判定。
+        """
         end = min(len(data), limit)
         if end <= 0:
             return []
         window_end = min(len(data), end + index.max_scan_sig_len - 1)
-        matches, _total = index.sams.search(
-            data[:window_end], capacity=max(64, _SCAN_HIT_LIMIT * 32)
-        )
+        window = data[:window_end]
+        capacity = max(128, _SCAN_HIT_LIMIT * 32, _SAMS_FIRST_CAPACITY)
+        matches, total = index.sams.search(window, capacity=capacity)
+        if total > len(matches):
+            if total > _SAMS_RETRY_CAP:
+                raise RuntimeError(f"SAMS 命中数 {total} 超过精确重搜上限")
+            matches, total = index.sams.search(window, capacity=total)
+            if total > len(matches):
+                raise RuntimeError(f"SAMS 重搜仍截断: total={total} got={len(matches)}")
         ranked: list[tuple[int, int, int]] = []
+        sig_count = len(index.signatures)
         for sig_idx, start in matches:
+            if not 0 <= sig_idx < sig_count:
+                raise RuntimeError(f"SAMS 返回非法 pattern_id {sig_idx}")
             if start < 0 or start >= end:
                 continue
             bucket = 0 if index.signatures[sig_idx].mask[0] == 0xFF else 1

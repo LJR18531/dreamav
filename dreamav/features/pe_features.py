@@ -33,6 +33,7 @@ byte_entropy      256   16×16 字节-熵二维直方图（加壳检测）
 from __future__ import annotations
 
 import math
+import threading
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -177,41 +178,41 @@ for _key in _KW_BY_FIRST2:
     _KW_FIRST2_LUT[_key] = True
 _KW_ALL_LEN2 = all(len(kb) >= 2 for _, kb in _KEYWORD_PAIRS)
 
-_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
-_EMAIL_LOCAL_CHAR_RE = re.compile(r"[\w.+-]")
-_EMAIL_DOMAIN_RE = re.compile(r"[\w-]+\.[\w.]+")
+# Anvil-SAMS 精确字面量后端（可选）：48 个关键字一次 C 扫完，比 numpy 前 2 字节
+# 预筛少分配 ~2×len(sample) 的过渡数组，4MB 样本约快 2.5×。命中数超过容量时
+# 回退旧的 numpy/AC 路径，绝不接受截断结果（关键字集合必须与旧实现逐位一致）。
+_KEYWORD_SAMS_LOCK = threading.Lock()
+_KEYWORD_SAMS_CACHE: tuple[int, Any] | None = None
+_KEYWORD_SAMS_THRESHOLD = 2048
+_KEYWORD_SAMS_CAPACITY = 4096
 
 
-def _has_email(s: str) -> bool:
-    r"""等价于 ``_EMAIL_RE.search(s) is not None``，但不会在超长字符串上退化。
+def _keyword_sams_matcher() -> Any:
+    """按后端代数懒建并缓存关键字字面量匹配器；不可用返回 None。"""
+    global _KEYWORD_SAMS_CACHE
+    try:
+        from ..scan import sams as sams_mod
 
-    ``[\w.+-]+@...`` 在超长串上会对每个起始位置重扫整段前缀（O(n²)）：
-    实测一个 1.3MB UPX 样本里有 819KB 的字符串，特征提取被卡住 >20 分钟。
-    '@' 不属于本地字符集 [\w.+-]，所以任何匹配的本地部分必然紧贴某个 '@' 的
-    前一个字符；这里只在 '@' 位置做锚定检查，线性扫描。
-    """
-    start = 0
-    while True:
-        p = s.find("@", start)
-        if p < 0:
-            return False
-        start = p + 1
-        if p == 0:
-            continue
-        if not _EMAIL_LOCAL_CHAR_RE.match(s, p - 1):
-            continue
-        if _EMAIL_DOMAIN_RE.match(s, p + 1):
-            return True
+        if not sams_mod.available():
+            return None
+        generation = sams_mod.backend_generation()
+        cached = _KEYWORD_SAMS_CACHE
+        if cached is not None and cached[0] == generation:
+            return cached[1]
+        with _KEYWORD_SAMS_LOCK:
+            cached = _KEYWORD_SAMS_CACHE
+            if cached is not None and cached[0] == generation:
+                return cached[1]
+            patterns = [(idx, kb) for idx, (_kw, kb) in enumerate(_KEYWORD_PAIRS)]
+            matcher = sams_mod.LiteralMatcher(patterns)
+            _KEYWORD_SAMS_CACHE = (generation, matcher)
+            return matcher
+    except Exception:  # noqa: BLE001 - 原生后端任何异常都走旧路径
+        return None
 
 
-def keyword_hits(sample: bytes) -> set[str]:
-    """返回样本里命中的关键字集合，语义与 `kb in sample.lower()` 完全一致。
-
-    V10：大样本走 numpy 前 2 字节预筛 + 候选逐字节校验（见 ``_KW_BY_FIRST2``），
-    不再把整段 lower 字节解码成 4MB 的 Python str 再跑 Aho-Corasick；
-    小样本保留 Aho-Corasick / 逐个 in 路径，避免 numpy 固定开销。
-    """
+def _keyword_hits_legacy(sample: bytes) -> set[str]:
+    """原始 numpy 前 2 字节预筛 + Aho-Corasick 路径（SAMS 不可用/截断时的回退）。"""
     if _KW_ALL_LEN2 and len(sample) >= 2048:
         low = sample.lower()
         arr = np.frombuffer(low, dtype=np.uint8)
@@ -247,6 +248,62 @@ def keyword_hits(sample: bytes) -> set[str]:
     if _KEYWORD_AUTOMATON is not None:
         return {kw for _, kw in _KEYWORD_AUTOMATON.iter(lowered.decode("latin-1"))}
     return {kw for kw, kb in _KEYWORD_PAIRS if kb in lowered}
+
+
+def keyword_hits(sample: bytes) -> set[str]:
+    """返回样本里命中的关键字集合，语义与 `kb in sample.lower()` 完全一致。
+
+    V10：大样本走 numpy 前 2 字节预筛 + 候选逐字节校验；
+    新增 SAMS 精确字面量多模式后端：一次扫描拿到全部重叠命中，4MB 样本比 numpy
+    预筛快约 2.5×。SAMS 不可用、异常或命中数超过容量（截断）时回退原路径，
+    返回值保持同一集合语义。
+    """
+    if len(sample) >= _KEYWORD_SAMS_THRESHOLD:
+        matcher = _keyword_sams_matcher()
+        if matcher is not None:
+            try:
+                low = sample.lower()
+                matches, total = matcher.search(low, capacity=_KEYWORD_SAMS_CAPACITY)
+                # 命中密集（如大段脚本反复出现 URL 关键字）时重搜/构造大结果表
+                # 不如 numpy 路径快；截断就直接回退，保证集合完整且不背额外开销。
+                if total <= len(matches):
+                    count = len(_KEYWORD_PAIRS)
+                    hits: set[str] = set()
+                    for pid, _pos in matches:
+                        if 0 <= pid < count:
+                            hits.add(_KEYWORD_PAIRS[pid][0])
+                    return hits
+            except Exception:  # noqa: BLE001 - 回退旧路径，保证语义不变
+                pass
+    return _keyword_hits_legacy(sample)
+
+
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+_EMAIL_LOCAL_CHAR_RE = re.compile(r"[\w.+-]")
+_EMAIL_DOMAIN_RE = re.compile(r"[\w-]+\.[\w.]+")
+
+
+def _has_email(s: str) -> bool:
+    r"""等价于 ``_EMAIL_RE.search(s) is not None``，但不会在超长字符串上退化。
+
+    ``[\w.+-]+@...`` 在超长串上会对每个起始位置重扫整段前缀（O(n²)）：
+    实测一个 1.3MB UPX 样本里有 819KB 的字符串，特征提取被卡住 >20 分钟。
+    '@' 不属于本地字符集 [\w.+-]，所以任何匹配的本地部分必然紧贴某个 '@' 的
+    前一个字符；这里只在 '@' 位置做锚定检查，线性扫描。
+    """
+    start = 0
+    while True:
+        p = s.find("@", start)
+        if p < 0:
+            return False
+        start = p + 1
+        if p == 0:
+            continue
+        if not _EMAIL_LOCAL_CHAR_RE.match(s, p - 1):
+            continue
+        if _EMAIL_DOMAIN_RE.match(s, p + 1):
+            return True
 
 
 # 常见加壳节区名特征
