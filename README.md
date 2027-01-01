@@ -19,7 +19,7 @@ DreamAV 是一个面向 Windows 的本地优先终端安全与恶意软件检测
    - Rust 核心库与 C ABI：`rust/dreamav-core/src/lib.rs`
    - 主动防御：`dreamav/guard/core.py`、`dreamav/api_guard.py`、`dreamav/guard/api_defense.py`
 3. **再看运行边界**：先读本页「安全边界」；驱动为测试签名版本，不建议在主力机加载。
-4. **文档按索引找**：[docs/README.md](docs/README.md) 已按主题精选入口，不需要按文件名逐个翻 300+ 份历史迭代记录；完整变更看 [CHANGELOG.md](CHANGELOG.md)。
+4. **文档按索引找**：[docs/README.md](docs/README.md) 已按主题精选入口；完整变更看 [CHANGELOG.md](CHANGELOG.md)。
 5. **研究与验证脚本**：[tools/README.md](tools/README.md) 按用途分类说明；`tests/` 下是对应的回归测试。
 
 > 这是一个仍在快速迭代的工程，欢迎先看架构与核心代码，再挑感兴趣的模块深入；有问题可以直接提 issue 或找仓库作者聊。
