@@ -77,10 +77,10 @@ NTSTATUS DreamAVHandleEventQueuePop(_Out_ PDREAMAV_HANDLE_EVENT Event)
 {
     KIRQL oldIrql;
 
+    RtlZeroMemory(Event, sizeof(*Event));
     if (!g_ObjectCallbacksRegistered) {
         return g_ObjectCallbackStatus;
     }
-    RtlZeroMemory(Event, sizeof(*Event));
     KeAcquireSpinLock(&g_HandleLock, &oldIrql);
     if (g_HandleCount == 0) {
         KeReleaseSpinLock(&g_HandleLock, oldIrql);

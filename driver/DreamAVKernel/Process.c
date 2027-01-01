@@ -231,6 +231,7 @@ static BOOLEAN DreamAVCopyCountedString(_Out_writes_(Cch) PWCHAR Destination, _I
                                         _In_ PCUNICODE_STRING Source, _Out_ PUNICODE_STRING Result)
 {
     ULONG chars;
+    RtlZeroMemory(Result, sizeof(*Result));
     if (Source == NULL || Source->Buffer == NULL || Cch == 0) {
         return FALSE;
     }
@@ -270,10 +271,10 @@ static BOOLEAN DreamAVGetDosImagePath(_In_ PPS_CREATE_NOTIFY_INFO CreateInfo,
 static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
                                  _In_opt_ PPS_CREATE_NOTIFY_INFO CreateInfo)
 {
-    WCHAR imageBuffer[DREAMAV_MAX_PROCESS_CHARS];
+    PWCHAR imageBuffer;
     UNICODE_STRING imagePath;
     ULONG action = DREAMAV_ACTION_OBSERVED;
-    BOOLEAN knownPath;
+    BOOLEAN knownPath = FALSE;
 
     if (CreateInfo == NULL) {
         DreamAVQueueEvent(DREAMAV_EVENT_PROCESS_EXIT, DREAMAV_ACTION_OBSERVED,
@@ -286,10 +287,16 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
         return;
     }
 
-    knownPath = DreamAVGetDosImagePath(CreateInfo, imageBuffer, RTL_NUMBER_OF(imageBuffer),
-                                       &imagePath);
+    RtlZeroMemory(&imagePath, sizeof(imagePath));
+    imageBuffer = (PWCHAR)ExAllocatePoolWithTag(
+        NonPagedPoolNx, DREAMAV_MAX_PROCESS_CHARS * sizeof(WCHAR), DREAMAV_TAG);
+    if (imageBuffer != NULL) {
+        knownPath = DreamAVGetDosImagePath(CreateInfo, imageBuffer,
+                                           DREAMAV_MAX_PROCESS_CHARS, &imagePath);
+    }
 
-    if (g_Mode == DREAMAV_MODE_BLOCK && knownPath && DreamAVIsProcessBlocked(&imagePath)) {
+    if ((ULONG)InterlockedCompareExchange((volatile LONG *)&g_Mode, 0, 0) ==
+            DREAMAV_MODE_BLOCK && knownPath && DreamAVIsProcessBlocked(&imagePath)) {
         CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
         action = DREAMAV_ACTION_BLOCKED;
         InterlockedIncrement(&g_ProcessBlocked);
@@ -305,6 +312,9 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
                             (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId,
                             knownPath ? &imagePath : CreateInfo->ImageFileName,
                             CreateInfo->CommandLine, 0);
+    if (imageBuffer != NULL) {
+        ExFreePoolWithTag(imageBuffer, DREAMAV_TAG);
+    }
 }
 
 NTSTATUS DreamAVProcessInitialize(VOID)

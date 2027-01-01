@@ -83,6 +83,7 @@ static NTSTATUS DreamAVPplWriteByte(_In_ PEPROCESS Process, _In_ ULONG Offset,
 static BOOLEAN DreamAVPplParseByteLoad(_In_reads_bytes_(8) const UCHAR *Code,
                                        _Out_ ULONG *Offset)
 {
+    *Offset = 0;
     if (Code[0] == 0x8Au && Code[1] == 0x41u) {
         *Offset = Code[2];
         return TRUE;

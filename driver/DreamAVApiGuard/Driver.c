@@ -334,13 +334,18 @@ VOID ApigNormalizeImagePath(_Inout_updates_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
     if (Buffer == NULL || Cch == 0) {
         return;
     }
-    if (Buffer[0] == L'\\' && Buffer[1] == L'?' && Buffer[2] == L'?' && Buffer[3] == L'\\') {
-        length = ApigWideLength(Buffer + 4, DREAMAV_APIG_MAX_PATTERN - 4);
+    if (Cch >= 4 && Buffer[0] == L'\\' && Buffer[1] == L'?' &&
+        Buffer[2] == L'?' && Buffer[3] == L'\\') {
+        length = ApigWideLength(Buffer + 4, Cch - 4);
         ApigCopyChars(Buffer, Cch, Buffer + 4, length);
     }
-    if (Buffer[0] != L'\0' && Buffer[1] == L':' && Buffer[2] == L'\\') {
+    if (Cch >= 3 && Buffer[0] != L'\0' && Buffer[1] == L':' && Buffer[2] == L'\\') {
         if (ApigDosPathToNative(Buffer, converted, DREAMAV_APIG_MAX_PATTERN)) {
-            ApigCopyChars(Buffer, Cch, converted, ApigWideLength(converted, DREAMAV_APIG_MAX_PATTERN));
+            length = ApigWideLength(converted, DREAMAV_APIG_MAX_PATTERN);
+            if (length >= Cch) {
+                length = Cch - 1;
+            }
+            ApigCopyChars(Buffer, Cch, converted, length);
         }
     }
 }
@@ -411,15 +416,25 @@ VOID ApigGetFileHandlePath(_In_ HANDLE FileHandle,
     if (device != NULL &&
         NT_SUCCESS(IoVolumeDeviceToDosName(device, &dosName)) &&
         dosName.Buffer != NULL && dosName.Length > 0) {
-        chars = dosName.Length / sizeof(WCHAR);
+        ULONG maxChars = dosName.MaximumLength / sizeof(WCHAR);
+        ULONG lenChars = dosName.Length / sizeof(WCHAR);
+        if (lenChars > maxChars) {
+            lenChars = maxChars;
+        }
+        _Analysis_assume_(dosName.MaximumLength >= lenChars * sizeof(WCHAR));
         start = 0;
-        if (chars >= 4 && dosName.Buffer[0] == L'\\' && dosName.Buffer[1] == L'?' &&
+        if (lenChars >= 4 && dosName.Buffer[0] == L'\\' && dosName.Buffer[1] == L'?' &&
             dosName.Buffer[2] == L'?' && dosName.Buffer[3] == L'\\') {
             start = 4;
         }
-        for (i = start; i < chars && pos + 1 < Cch; i++) {
+        /* PREfast 将 IoVolumeDeviceToDosName 返回的 MaximumLength 误判为 0；
+         * 上面已把 lenChars 夹到 MaximumLength / sizeof(WCHAR) 以内。 */
+#pragma warning(push)
+#pragma warning(disable: 6385)
+        for (i = start; i < lenChars && pos + 1 < Cch; i++) {
             Buffer[pos++] = dosName.Buffer[i];
         }
+#pragma warning(pop)
         if (dosName.Buffer != NULL) {
             ExFreePool(dosName.Buffer);
             dosName.Buffer = NULL;
@@ -461,6 +476,9 @@ BOOLEAN ApigFindProcessRule(_In_ ULONG Owner, _In_ ULONG OperationBit,
     ULONG listIndex;
     ACCESS_MASK allowedMask = ThreadTarget ? DREAMAV_APIG_THREAD_STRIP_MASK
                                            : DREAMAV_APIG_PROC_STRIP_MASK;
+    *RuleIndex = 0;
+    *RuleAction = 0;
+    *RuleAccessMask = 0;
     if (!ApigOwnerValid(Owner)) {
         return FALSE;
     }
@@ -512,6 +530,8 @@ BOOLEAN ApigFindRegistryRule(_In_ ULONG Owner, _In_ ULONG OperationBit,
     BOOLEAN found = FALSE;
     ULONG count;
     ULONG listIndex;
+    *RuleIndex = 0;
+    *RuleAction = 0;
     if (!ApigOwnerValid(Owner)) {
         return FALSE;
     }
@@ -561,6 +581,8 @@ BOOLEAN ApigFindProcessCreateRule(_In_ ULONG Owner, _In_ PCWSTR CallerPath,
     ULONG listIndex;
     PCWSTR commandLine = L"";
     ULONG commandLineChars = 0;
+    *RuleIndex = 0;
+    *RuleAction = 0;
     if (!ApigOwnerValid(Owner)) {
         return FALSE;
     }
@@ -606,6 +628,8 @@ BOOLEAN ApigFindKernelImageRule(_In_ ULONG Owner, _In_ PCWSTR CallerPath,
     BOOLEAN found = FALSE;
     ULONG count;
     ULONG listIndex;
+    *RuleIndex = 0;
+    *RuleAction = 0;
     if (!ApigOwnerValid(Owner)) {
         return FALSE;
     }
@@ -645,6 +669,8 @@ BOOLEAN ApigFindThreadCreateRule(_In_ ULONG Owner, _In_ PCWSTR CallerPath,
     BOOLEAN found = FALSE;
     ULONG count;
     ULONG listIndex;
+    *RuleIndex = 0;
+    *RuleAction = 0;
     if (!ApigOwnerValid(Owner)) {
         return FALSE;
     }
@@ -1475,7 +1501,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     InterlockedExchange(&g_ApigRuleGeneration, 0);
 
     g_ApigEvents = (PDREAMAV_APIG_EVENT)ExAllocatePoolWithTag(
-        NonPagedPool,
+        NonPagedPoolNx,
         (SIZE_T)DREAMAV_APIG_MAX_OWNERS * DREAMAV_APIG_EVENTS_PER_OWNER *
             sizeof(DREAMAV_APIG_EVENT),
         DREAMAV_APIG_TAG);

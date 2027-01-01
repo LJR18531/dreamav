@@ -121,6 +121,8 @@ static BOOLEAN DreamAVLooksLikePe(_In_reads_bytes_(Length) const UCHAR *Data,
     USHORT magic;
     ULONG sizeOfImage;
     ULONG numberOfRvaAndSizes;
+    UCHAR signature[4];
+    const UCHAR *pe;
 
     if (Data == NULL || Length < 0x40u) {
         return FALSE;
@@ -129,14 +131,16 @@ static BOOLEAN DreamAVLooksLikePe(_In_reads_bytes_(Length) const UCHAR *Data,
         return FALSE;
     }
     e_lfanew = DreamAVReadU32(Data + 0x3Cu);
-    if (e_lfanew < 0x40u || e_lfanew > Length - 4u) {
+    if (e_lfanew < 0x40u || e_lfanew > Length || (Length - e_lfanew) < 24u) {
         return FALSE;
     }
-    if (Length - e_lfanew < 4u + 20u) {
-        return FALSE;
-    }
-    if (Data[e_lfanew] != 'P' || Data[e_lfanew + 1] != 'E' ||
-        Data[e_lfanew + 2] != 0 || Data[e_lfanew + 3] != 0) {
+    pe = Data + e_lfanew;
+    signature[0] = pe[0];
+    signature[1] = pe[1];
+    signature[2] = pe[2];
+    signature[3] = pe[3];
+    if (signature[0] != 'P' || signature[1] != 'E' ||
+        signature[2] != 0 || signature[3] != 0) {
         return FALSE;
     }
     machine = DreamAVReadU16(Data + e_lfanew + 4u);

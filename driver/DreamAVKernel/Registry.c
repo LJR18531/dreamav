@@ -7,6 +7,9 @@
  * RegNtPreSetValueKey.
  */
 #include "Driver.h"
+/* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
+ * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
+#pragma warning(disable: 4996)
 
 static UNICODE_STRING g_Altitude;
 
@@ -25,13 +28,22 @@ static VOID DreamAVInitUnicodeFromBuffer(_Out_ PUNICODE_STRING Destination,
 static VOID DreamAVQueueRegistryEvent(_In_ ULONG Action, _In_opt_ PCUNICODE_STRING KeyPath,
                                       _In_opt_ PCUNICODE_STRING ValueName)
 {
-    WCHAR processBuffer[DREAMAV_MAX_PROCESS_CHARS];
+    PWCHAR processBuffer;
     UNICODE_STRING processPath;
-    DreamAVGetCurrentProcessPath(processBuffer, RTL_NUMBER_OF(processBuffer));
-    DreamAVInitUnicodeFromBuffer(&processPath, processBuffer, RTL_NUMBER_OF(processBuffer));
+    processBuffer = (PWCHAR)ExAllocatePoolWithTag(
+        NonPagedPoolNx, DREAMAV_MAX_PROCESS_CHARS * sizeof(WCHAR), DREAMAV_TAG);
+    if (processBuffer == NULL) {
+        DreamAVQueueEvent(DREAMAV_EVENT_REGISTRY, Action,
+                          (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0,
+                          NULL, KeyPath, ValueName);
+        return;
+    }
+    DreamAVGetCurrentProcessPath(processBuffer, DREAMAV_MAX_PROCESS_CHARS);
+    DreamAVInitUnicodeFromBuffer(&processPath, processBuffer, DREAMAV_MAX_PROCESS_CHARS);
     DreamAVQueueEvent(DREAMAV_EVENT_REGISTRY, Action,
                       (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0,
                       &processPath, KeyPath, ValueName);
+    ExFreePoolWithTag(processBuffer, DREAMAV_TAG);
 }
 
 static NTSTATUS DreamAVGetKeyObjectName(_In_ PVOID Object, _Out_ PCUNICODE_STRING *Name)
@@ -45,11 +57,49 @@ static NTSTATUS DreamAVGetKeyObjectName(_In_ PVOID Object, _Out_ PCUNICODE_STRIN
 
 static BOOLEAN DreamAVCurrentProcessAllowed(VOID)
 {
-    WCHAR buffer[DREAMAV_MAX_PROCESS_CHARS];
+    PWCHAR buffer;
     UNICODE_STRING path;
-    DreamAVGetCurrentProcessPath(buffer, RTL_NUMBER_OF(buffer));
-    DreamAVInitUnicodeFromBuffer(&path, buffer, RTL_NUMBER_OF(buffer));
-    return path.Length != 0 && DreamAVIsProcessAllowed(&path);
+    BOOLEAN allowed;
+    buffer = (PWCHAR)ExAllocatePoolWithTag(
+        NonPagedPoolNx, DREAMAV_MAX_PROCESS_CHARS * sizeof(WCHAR), DREAMAV_TAG);
+    if (buffer == NULL) {
+        return FALSE;
+    }
+    DreamAVGetCurrentProcessPath(buffer, DREAMAV_MAX_PROCESS_CHARS);
+    DreamAVInitUnicodeFromBuffer(&path, buffer, DREAMAV_MAX_PROCESS_CHARS);
+    allowed = path.Length != 0 && DreamAVIsProcessAllowed(&path);
+    ExFreePoolWithTag(buffer, DREAMAV_TAG);
+    return allowed;
+}
+
+static BOOLEAN DreamAVServiceImagePathBlocked(_In_ const VOID *ValueData, _In_ ULONG ValueDataSize)
+{
+    PWCHAR imageBuffer;
+    UNICODE_STRING image;
+    ULONG chars;
+    BOOLEAN blocked = FALSE;
+
+    imageBuffer = (PWCHAR)ExAllocatePoolWithTag(
+        NonPagedPoolNx, DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR), DREAMAV_TAG);
+    if (imageBuffer == NULL) {
+        return FALSE;
+    }
+    chars = ValueDataSize / sizeof(WCHAR);
+    if (chars > DREAMAV_MAX_PATH_CHARS) {
+        chars = DREAMAV_MAX_PATH_CHARS;
+    }
+    RtlCopyMemory(imageBuffer, ValueData, chars * sizeof(WCHAR));
+    while (chars > 0 && imageBuffer[chars - 1] == L'\0') {
+        chars--;
+    }
+    if (chars > 0) {
+        image.Buffer = imageBuffer;
+        image.Length = (USHORT)(chars * sizeof(WCHAR));
+        image.MaximumLength = image.Length;
+        blocked = DreamAVShouldBlockDriverImage(&image);
+    }
+    ExFreePoolWithTag(imageBuffer, DREAMAV_TAG);
+    return blocked;
 }
 
 static BOOLEAN DreamAVValueIsImagePath(_In_opt_ PCUNICODE_STRING ValueName)
@@ -188,33 +238,22 @@ NTSTATUS DreamAVRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument
      * enabled. This runs before the driver is loaded (NtLoadDriver reads
      * ImagePath), so the .sys never reaches PsSetLoadImageNotifyRoutine. */
     if (checkValue && valueData != NULL && valueDataSize > 0 &&
-        valueDataSize < DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR) &&
+        valueDataSize <= DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR) &&
         (valueType == REG_SZ || valueType == REG_EXPAND_SZ) &&
         DreamAVDriverPolicyActive() && DreamAVIsServiceKey(&keyNameStorage) &&
         DreamAVValueIsImagePath(valueName)) {
-        WCHAR imageBuffer[DREAMAV_MAX_PATH_CHARS];
-        UNICODE_STRING image;
-        ULONG chars = valueDataSize / sizeof(WCHAR);
-        RtlCopyMemory(imageBuffer, valueData, valueDataSize);
-        while (chars > 0 && imageBuffer[chars - 1] == L'\0') {
-            chars--;
-        }
-        if (chars > 0) {
-            image.Buffer = imageBuffer;
-            image.Length = (USHORT)(chars * sizeof(WCHAR));
-            image.MaximumLength = image.Length;
-            if (DreamAVShouldBlockDriverImage(&image)) {
-                InterlockedIncrement((volatile LONG *)&g_DriverBlockedLoads);
-                DreamAVQueueRegistryEvent(DREAMAV_ACTION_BLOCKED,
-                                          &keyNameStorage, valueName);
-                CmCallbackReleaseKeyObjectIDEx(keyName);
-                return STATUS_ACCESS_DENIED;
-            }
+        if (DreamAVServiceImagePathBlocked(valueData, valueDataSize)) {
+            InterlockedIncrement((volatile LONG *)&g_DriverBlockedLoads);
+            DreamAVQueueRegistryEvent(DREAMAV_ACTION_BLOCKED,
+                                      &keyNameStorage, valueName);
+            CmCallbackReleaseKeyObjectIDEx(keyName);
+            return STATUS_ACCESS_DENIED;
         }
     }
 
     if (DreamAVIsKeyProtected(&keyNameStorage, valueName, checkValue, &protectFlags)) {
-        if (g_Mode == DREAMAV_MODE_BLOCK) {
+        if ((ULONG)InterlockedCompareExchange((volatile LONG *)&g_Mode, 0, 0) ==
+            DREAMAV_MODE_BLOCK) {
             action = DREAMAV_ACTION_BLOCKED;
             status = STATUS_ACCESS_DENIED;
             InterlockedIncrement(&g_RegistryBlocked);

@@ -189,27 +189,34 @@ VOID DreamAVProcessQueuePush(_In_ ULONG Action, _In_ ULONG ProcessId,
 {
     KIRQL oldIrql;
     BOOLEAN truncated;
-    DREAMAV_PROCESS_EVENT event;
+    PDREAMAV_PROCESS_EVENT event;
     ULONG tail;
 
-    /* 进程回调运行在 PASSIVE_LEVEL；先在锁外完成可能访问分页内存的字符串
-     * 拷贝与时间查询，避免自旋锁抬高 IRQL 后读取可分页缓冲区导致蓝屏。 */
-    RtlZeroMemory(&event, sizeof(event));
-    event.Size = sizeof(event);
-    event.Action = Action;
-    event.ProcessId = ProcessId;
-    event.ParentProcessId = ParentProcessId;
-    event.Flags = ExtraFlags;
-    KeQuerySystemTimePrecise(&event.Time);
-    event.ImageChars = DreamAVCopyFixedUnicode(
-        event.ProcessPath, RTL_NUMBER_OF(event.ProcessPath), ProcessPath, &truncated);
-    if (truncated) {
-        event.Flags |= DREAMAV_PROCESS_FLAG_PATH_TRUNCATED;
+    event = (PDREAMAV_PROCESS_EVENT)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(DREAMAV_PROCESS_EVENT), DREAMAV_TAG);
+    if (event == NULL) {
+        InterlockedIncrement(&g_ProcessEventDropped);
+        return;
     }
-    event.CommandChars = DreamAVCopyFixedUnicode(
-        event.CommandLine, RTL_NUMBER_OF(event.CommandLine), CommandLine, &truncated);
+    /* 进程回调运行在 PASSIVE_LEVEL；先在锁外完成可能访问分页内存的字符串
+     * 拷贝与时间查询，避免自旋锁抬高 IRQL 后读取可分页缓冲区导致蓝屏。
+     * 大事件结构走池分配，避免在进程创建回调里占用约 4KB 内核栈。 */
+    RtlZeroMemory(event, sizeof(*event));
+    event->Size = sizeof(*event);
+    event->Action = Action;
+    event->ProcessId = ProcessId;
+    event->ParentProcessId = ParentProcessId;
+    event->Flags = ExtraFlags;
+    KeQuerySystemTimePrecise(&event->Time);
+    event->ImageChars = DreamAVCopyFixedUnicode(
+        event->ProcessPath, RTL_NUMBER_OF(event->ProcessPath), ProcessPath, &truncated);
     if (truncated) {
-        event.Flags |= DREAMAV_PROCESS_FLAG_COMMAND_TRUNCATED;
+        event->Flags |= DREAMAV_PROCESS_FLAG_PATH_TRUNCATED;
+    }
+    event->CommandChars = DreamAVCopyFixedUnicode(
+        event->CommandLine, RTL_NUMBER_OF(event->CommandLine), CommandLine, &truncated);
+    if (truncated) {
+        event->Flags |= DREAMAV_PROCESS_FLAG_COMMAND_TRUNCATED;
     }
 
     KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
@@ -218,12 +225,13 @@ VOID DreamAVProcessQueuePush(_In_ ULONG Action, _In_ ULONG ProcessId,
     if (g_ProcessEventCount >= DREAMAV_MAX_PROCESS_EVENTS) {
         g_ProcessEventHead = (g_ProcessEventHead + 1) % DREAMAV_MAX_PROCESS_EVENTS;
         g_ProcessEventCount--;
-        g_ProcessEventDropped++;
+        InterlockedIncrement((volatile LONG *)&g_ProcessEventDropped);
     }
     tail = (g_ProcessEventHead + g_ProcessEventCount) % DREAMAV_MAX_PROCESS_EVENTS;
-    RtlCopyMemory(&g_ProcessEvents[tail], &event, sizeof(event));
+    RtlCopyMemory(&g_ProcessEvents[tail], event, sizeof(*event));
     g_ProcessEventCount++;
     KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+    ExFreePoolWithTag(event, DREAMAV_TAG);
 
     if ((ExtraFlags & DREAMAV_PROCESS_FLAG_EXIT) == 0) {
         InterlockedIncrement(&g_ProcessAuditObserved);
@@ -280,31 +288,37 @@ VOID DreamAVProcessQueueClear(VOID)
 static VOID DreamAVImageNotify(_In_opt_ PUNICODE_STRING FullImageName,
                                _In_ HANDLE ProcessId, _In_ PIMAGE_INFO ImageInfo)
 {
-    DREAMAV_IMAGE_EVENT event;
+    PDREAMAV_IMAGE_EVENT event;
     KIRQL oldIrql;
     UNREFERENCED_PARAMETER(ProcessId);
     if (!ImageInfo->SystemModeImage) {
         return;
     }
 
-    RtlZeroMemory(&event, sizeof(event));
-    event.PathChars = DreamAVCopyUnicode(event.ImagePath, RTL_NUMBER_OF(event.ImagePath),
-                                         FullImageName);
-    if (FullImageName != NULL && FullImageName->Buffer != NULL &&
-        FullImageName->Length / sizeof(WCHAR) > event.PathChars) {
-        event.Flags = DREAMAV_IMAGE_PATH_TRUNCATED;
+    event = (PDREAMAV_IMAGE_EVENT)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(DREAMAV_IMAGE_EVENT), DREAMAV_TAG);
+    if (event == NULL) {
+        return;
     }
-    KeQuerySystemTimePrecise(&event.Time);
+    RtlZeroMemory(event, sizeof(*event));
+    event->PathChars = DreamAVCopyUnicode(event->ImagePath, RTL_NUMBER_OF(event->ImagePath),
+                                          FullImageName);
+    if (FullImageName != NULL && FullImageName->Buffer != NULL &&
+        FullImageName->Length / sizeof(WCHAR) > event->PathChars) {
+        event->Flags = DREAMAV_IMAGE_PATH_TRUNCATED;
+    }
+    KeQuerySystemTimePrecise(&event->Time);
 
     KeAcquireSpinLock(&g_ImageLock, &oldIrql);
     if (g_ImageCount == DREAMAV_MAX_IMAGE_EVENTS) {
         g_ImageDropped++;
     } else {
         ULONG tail = (g_ImageHead + g_ImageCount) % DREAMAV_MAX_IMAGE_EVENTS;
-        RtlCopyMemory(&g_ImageEvents[tail], &event, sizeof(event));
+        RtlCopyMemory(&g_ImageEvents[tail], event, sizeof(*event));
         g_ImageCount++;
     }
     KeReleaseSpinLock(&g_ImageLock, oldIrql);
+    ExFreePoolWithTag(event, DREAMAV_TAG);
 }
 
 VOID DreamAVImageAuditInitialize(VOID)
@@ -337,6 +351,7 @@ VOID DreamAVGetImageAuditStatus(_Out_ PDREAMAV_IMAGE_AUDIT_STATUS Status)
 NTSTATUS DreamAVImageQueuePop(_Out_ PDREAMAV_IMAGE_EVENT Event)
 {
     KIRQL oldIrql;
+    RtlZeroMemory(Event, sizeof(*Event));
     if (!g_ImageCallbackRegistered) {
         return g_ImageCallbackStatus;
     }
@@ -437,10 +452,10 @@ VOID DreamAVGetThreadAuditStatus(_Out_ PDREAMAV_THREAD_AUDIT_STATUS Status)
 NTSTATUS DreamAVThreadQueuePopV2(_Out_ PDREAMAV_THREAD_EVENT_V2 Event)
 {
     KIRQL oldIrql;
+    RtlZeroMemory(Event, sizeof(*Event));
     if (!g_ThreadCallbackRegistered) {
         return g_ThreadCallbackStatus;
     }
-    RtlZeroMemory(Event, sizeof(*Event));
     KeAcquireSpinLock(&g_ThreadLock, &oldIrql);
     if (g_ThreadCount == 0) {
         KeReleaseSpinLock(&g_ThreadLock, oldIrql);

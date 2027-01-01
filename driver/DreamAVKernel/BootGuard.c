@@ -59,7 +59,7 @@ static BOOLEAN g_BootInitialized;
 static VOID DreamAVBootSnapshotPolicy(_Out_ PULONG Mode,
                                       _Out_ PULONG ProtectedBytes,
                                       _Out_ PULONG AllowCount,
-                                      _Out_ PULONG AllowPids,
+                                      _Out_writes_(DREAMAV_BOOT_MAX_ALLOW_PIDS) PULONG AllowPids,
                                       _Out_ PULONG EnablePid)
 {
     KIRQL oldIrql;

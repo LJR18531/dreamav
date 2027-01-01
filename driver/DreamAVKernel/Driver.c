@@ -771,6 +771,7 @@ static BOOLEAN DreamAVBuildDriverNtPath(_In_reads_(Chars) PCWSTR Text, _In_ ULON
                                         _Out_ PUNICODE_STRING Path)
 {
     BOOLEAN ok;
+    RtlZeroMemory(Path, sizeof(*Path));
     if (Text == NULL || Chars == 0 || Chars >= Cch) {
         return FALSE;
     }
@@ -831,11 +832,17 @@ static BOOLEAN DreamAVHashFile(_In_ PCUNICODE_STRING Path, _Out_writes_(32) UCHA
     LARGE_INTEGER offset;
     NTSTATUS status;
     ULONG bytesRead;
+    UCHAR localDigest[32];
     BOOLEAN ok = FALSE;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Path == NULL || Digest == NULL) {
+    if (Digest == NULL) {
         return FALSE;
     }
+    RtlZeroMemory(Digest, 32);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Path == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(localDigest, sizeof(localDigest));
     buffer = ExAllocatePoolWithTag(PagedPool, 65536, DREAMAV_TAG);
     if (buffer == NULL) {
         return FALSE;
@@ -876,9 +883,10 @@ static BOOLEAN DreamAVHashFile(_In_ PCUNICODE_STRING Path, _Out_writes_(32) UCHA
         }
         offset.QuadPart += bytesRead;
     }
-    if (!NT_SUCCESS(BCryptFinishHash(hash, Digest, 32, 0))) {
+    if (!NT_SUCCESS(BCryptFinishHash(hash, localDigest, sizeof(localDigest), 0))) {
         goto done;
     }
+    RtlCopyMemory(Digest, localDigest, sizeof(localDigest));
     ok = TRUE;
 
 done:
@@ -899,7 +907,7 @@ done:
 
 static BOOLEAN DreamAVHashBlockedImage(_In_reads_(Chars) PCWSTR Text, _In_ ULONG Chars)
 {
-    WCHAR ntBuffer[DREAMAV_MAX_PATH_CHARS];
+    PWCHAR ntBuffer;
     UNICODE_STRING ntPath;
     UCHAR digest[32];
     BOOLEAN found;
@@ -907,12 +915,20 @@ static BOOLEAN DreamAVHashBlockedImage(_In_reads_(Chars) PCWSTR Text, _In_ ULONG
     if (InterlockedCompareExchange((volatile LONG *)&g_DriverHashCount, 0, 0) == 0) {
         return FALSE;
     }
-    if (!DreamAVBuildDriverNtPath(Text, Chars, ntBuffer, RTL_NUMBER_OF(ntBuffer), &ntPath)) {
+    ntBuffer = (PWCHAR)ExAllocatePoolWithTag(
+        NonPagedPoolNx, DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR), DREAMAV_TAG);
+    if (ntBuffer == NULL) {
+        return FALSE;
+    }
+    if (!DreamAVBuildDriverNtPath(Text, Chars, ntBuffer, DREAMAV_MAX_PATH_CHARS, &ntPath)) {
+        ExFreePoolWithTag(ntBuffer, DREAMAV_TAG);
         return FALSE;
     }
     if (!DreamAVHashFile(&ntPath, digest)) {
+        ExFreePoolWithTag(ntBuffer, DREAMAV_TAG);
         return FALSE;
     }
+    ExFreePoolWithTag(ntBuffer, DREAMAV_TAG);
     DreamAVAcquireSharedLock(&g_DriverPolicyLock);
     found = DreamAVHashInTable(digest);
     DreamAVReleaseSharedLock(&g_DriverPolicyLock);
@@ -1153,6 +1169,7 @@ NTSTATUS DreamAVSetDriverHashes(_In_ const DREAMAV_DRIVER_HASH_INPUT *Input,
     LIST_ENTRY fresh;
     ULONG remaining;
     ULONG copied = 0;
+    const UCHAR *cursor;
     PLIST_ENTRY oldActiveFirst;
     PLIST_ENTRY oldActiveStop;
     PLIST_ENTRY oldStagingFirst;
@@ -1166,16 +1183,22 @@ NTSTATUS DreamAVSetDriverHashes(_In_ const DREAMAV_DRIVER_HASH_INPUT *Input,
     }
     InitializeListHead(&fresh);
     remaining = Input->Count;
+    cursor = &Input->Hashes[0][0];
     while (remaining > 0) {
         ULONG chunk = remaining > DREAMAV_DRIVER_HASH_BATCH
                           ? DREAMAV_DRIVER_HASH_BATCH : remaining;
-        PDREAMAV_DRIVER_HASH_BLOCK block =
-            DreamAVAllocateHashBlock(chunk, &Input->Hashes[copied][0]);
+        PDREAMAV_DRIVER_HASH_BLOCK block;
+        if (copied > Input->Count || chunk > Input->Count - copied) {
+            DreamAVFreeHashChain(fresh.Flink, &fresh);
+            return STATUS_INVALID_PARAMETER;
+        }
+        block = DreamAVAllocateHashBlock(chunk, cursor);
         if (block == NULL) {
             DreamAVFreeHashChain(fresh.Flink, &fresh);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         InsertTailList(&fresh, &block->List);
+        cursor += (SIZE_T)chunk * 32u;
         copied += chunk;
         remaining -= chunk;
     }
@@ -1482,7 +1505,8 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
             RtlZeroMemory(result, sizeof(*result));
             result->ProtocolVersion = DREAMAV_PROTOCOL_VERSION;
             result->DriverVersion = DREAMAV_DRIVER_VERSION;
-            result->Mode = g_Mode;
+            result->Mode = (ULONG)InterlockedCompareExchange(
+                (volatile LONG *)&g_Mode, 0, 0);
             DreamAVAcquireSharedLock(&g_KeyLock);
             result->ProtectedKeys = g_KeyCount;
             DreamAVReleaseSharedLock(&g_KeyLock);
@@ -1897,16 +1921,23 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
         break;
 
     case DREAMAV_IOCTL_GET_EVENT: {
-        DREAMAV_EVENT event;
+        PDREAMAV_EVENT event;
         if (output == NULL || outputLength < sizeof(DREAMAV_EVENT)) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        status = DreamAVQueuePop(&event);
-        if (NT_SUCCESS(status)) {
-            RtlCopyMemory(output, &event, sizeof(event));
-            information = sizeof(event);
+        event = (PDREAMAV_EVENT)ExAllocatePoolWithTag(
+            NonPagedPoolNx, sizeof(DREAMAV_EVENT), DREAMAV_TAG);
+        if (event == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
         }
+        status = DreamAVQueuePop(event);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(output, event, sizeof(DREAMAV_EVENT));
+            information = sizeof(DREAMAV_EVENT);
+        }
+        ExFreePoolWithTag(event, DREAMAV_TAG);
         break;
     }
 
