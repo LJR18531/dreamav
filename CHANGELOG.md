@@ -1,5 +1,12 @@
 # 升级日志
 
+## 2027-01-02（脚本意图引擎重度混淆还原与 HTML 内联脚本扩面）
+
+- `dreamav/scan/script_intent.py`：新增 VBScript/JScript 整数表达式求值（`&H`/`0x`、算术与位运算）、JS 模板字面量、`[...s]`/`Array.from(s)` 字符数组、`.map(c => String.fromCharCode(c.charCodeAt(0)^k))` 字符变换、`Buffer.from(...,'base64').toString()`、`new Function(...)`、`setTimeout/setInterval` 字符串载荷与 Node.js `child_process` 执行还原；动态求值 `CreateObject/ActiveXObject` 的 ProgID 拼接（`"WScript"+".Shell"` 等），补 VBS `Execute(...)` 括号形式与 `Chr(算术)`；PowerShell 新增 `.ToCharArray() | ForEach-Object/% { [char]($_ -bxor k) }`、`.ForEach({...})` 字符流 XOR 还原、`MemoryStream/GZipStream/DeflateStream/StreamReader` 别名链与 `.ReadToEnd()` 静态跟踪，并修复 `[ScriptBlock]::Create` 外层括号/命名空间前缀与括号内管道的语句误拆。
+- `dreamav/scan/formats.py`：HTML/HTA 内嵌脚本提取新增 `on*` 事件属性（含 HTML 实体解码）和 `javascript:`/`vbscript:` 链接，交脚本意图引擎判定；普通表单事件、`javascript:void(0)` 等良性页面保持不报。
+- `tests/test_script_intent.py`：新增模板/spread/map/Buffer/Function/settimeout/动态 ProgID/Node、PS XOR 字符流与 gzip 压缩流、HTML 事件属性与脚本链接等回归及良性对照。
+验证：`pytest tests/test_script_intent.py -q` 181 passed；脚本/格式/分类 11 个测试文件 350 passed、2 skipped；`compileall -q dreamav\scan` 通过；`D:\CMD.bat.infected` 保持 malicious 0.8245；系统 PowerShell 目录 79 个脚本 0 非 clean。
+
 ## 2027-01-02（烛龙 DNA 家族库 第 22 轮）
 
 - `tools/import_online_yara_dna.py`：评估近期许可兼容的 YARA 仓库，新增 DetectionLab（MIT，mustafaemre-re/detection-lab）、Raimurokko（CC0-1.0 检测规则，raimurokko/macos-threat-tracking）、PackClient（MIT，ivanimmanuel-dev/PackClient）、AndroidYara（DRL 1.1，tajapps/android-yara-rules）四个来源映射；DetectionLab 按 `yara/` 单文件家族聚合（BLOATDROP、FAKEHELLO、SALAT、VSSGIT、XORTOR、POLYDROP，短字面量规则由门槛过滤）；Raimurokko 只取 2026-08 Cloudflare ClickFix 活动规则并跳过 yarahub 副本；PackClient 将 Core 与 Launcher 标记聚合为 ModularRAT；AndroidYara 仅取 `rules/` 下具名 Android 家族目录、跳过 `packs/` 合并包与未映射目录；Foundry KeyDis 因背景过滤后仅 3 片段未入库，Webspec 通用 JS/DOM API 规则、EarthLamia 通用 .NET 类名字符串、Pushpendra 的 Malpedia 快照及无明确许可仓库不纳入。

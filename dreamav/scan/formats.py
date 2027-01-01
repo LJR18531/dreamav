@@ -391,6 +391,82 @@ def _decode_html_obfuscation(text: str, depth: int = 0) -> str:
 
 
 _HTML_SCRIPT_BLOCK_RE = re.compile(r"<script([^>]*)>(.*?)</script>", re.I | re.S)
+_HTML_EVENT_ATTR_RE = re.compile(
+    r"""(?is)\bon[a-z]{3,20}\s*=\s*(?:"([^"]{12,})"|'([^']{12,})'|([^\s>]{15,}))"""
+)
+_HTML_URL_SCHEME_RE = re.compile(
+    r"""(?is)\b(?:href|src|action|formaction|xlink:href)\s*=\s*"""
+    r"""(?:"\s*(javascript|vbscript):([^"]+)"|'\s*(javascript|vbscript):([^']+)'|"""
+    r"""(javascript|vbscript):([^\s>]+))"""
+)
+
+
+def _html_embedded_script_candidates(text: str) -> list[tuple[str, str, str]]:
+    """提取 HTML/HTA 中的可执行脚本片段（script 块、事件属性、javascript:/vbscript: 链接）。"""
+    import html as _html_lib
+
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for match in list(_HTML_SCRIPT_BLOCK_RE.finditer(text))[:8]:
+        attrs = (match.group(1) or "").lower()
+        body = match.group(2) or ""
+        if len(body.strip()) < 20:
+            continue
+        if re.search(r"\bsrc\s*=", attrs):
+            continue
+        if re.search(
+            r"type\s*=\s*[\"']?(?:application/(?:ld\+)?json|text/template|text/x-template)",
+            attrs,
+        ):
+            continue
+        is_vbs = "vbscript" in attrs or (
+            "language=\"vbs" in attrs or "language='vbs" in attrs
+        )
+        key = body.strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(("vbs" if is_vbs else "js", body, "script"))
+    event_count = 0
+    for match in _HTML_EVENT_ATTR_RE.finditer(text):
+        raw = next((g for g in match.groups() if g), "")
+        code = _html_lib.unescape(raw or "").strip()
+        if len(code) < 12 or code in seen:
+            continue
+        if re.match(r"(?i)^(?:return\s+(?:false|true)|void\s*\(?\s*0\s*\)?)\s*;?$", code):
+            continue
+        seen.add(code)
+        candidates.append(("js", code, "event"))
+        event_count += 1
+        if event_count >= 8:
+            break
+    url_count = 0
+    for match in _HTML_URL_SCHEME_RE.finditer(text):
+        if match.group(1):
+            scheme, raw = match.group(1), match.group(2)
+        elif match.group(3):
+            scheme, raw = match.group(3), match.group(4)
+        else:
+            scheme, raw = match.group(5), match.group(6)
+        code = _html_lib.unescape(raw or "").strip()
+        if scheme.lower() == "javascript":
+            try:
+                from urllib.parse import unquote
+
+                if re.search(r"(?i)%[0-9a-f]{2}", code):
+                    code = unquote(code)
+            except Exception:
+                pass
+        if len(code) < 8 or code in seen:
+            continue
+        seen.add(code)
+        candidates.append(
+            ("vbs" if scheme.lower() == "vbscript" else "js", code, "url")
+        )
+        url_count += 1
+        if url_count >= 4:
+            break
+    return candidates
 
 
 def _scan_html_embedded_script(text: str) -> FormatFinding | None:
@@ -400,23 +476,10 @@ def _scan_html_embedded_script(text: str) -> FormatFinding | None:
     except Exception:
         return None
     try:
-        blocks = list(_HTML_SCRIPT_BLOCK_RE.finditer(text))
+        candidates = _html_embedded_script_candidates(text)
     except Exception:
         return None
-    for match in blocks[:8]:
-        attrs = (match.group(1) or "").lower()
-        body = match.group(2) or ""
-        if len(body.strip()) < 20:
-            continue
-        # 跳过外链脚本与 JSON/模板数据块，只分析可执行内联脚本
-        if re.search(r"\bsrc\s*=", attrs):
-            continue
-        if re.search(r"type\s*=\s*[\"']?(?:application/(?:ld\+)?json|text/template|text/x-template)", attrs):
-            continue
-        is_vbs = "vbscript" in attrs or (
-            "language=\"vbs" in attrs or "language='vbs" in attrs
-        )
-        kind = "vbs" if is_vbs else "js"
+    for kind, body, origin in candidates:
         try:
             result = _script_intent_analyze(
                 body, filename=f"embedded.{kind}", kind=kind
@@ -433,13 +496,22 @@ def _scan_html_embedded_script(text: str) -> FormatFinding | None:
         reasons = list(getattr(result, "reasons", []) or [])
         detail = reasons[0] if reasons else "内嵌脚本行为链可疑"
         signals = ["html_embedded_script_intent"]
+        if origin == "event":
+            signals.append("html_inline_event_intent")
+        elif origin == "url":
+            signals.append("html_inline_url_intent")
         signals.extend(
             s for s in list(getattr(result, "signals", []) or [])[:4]
             if s not in signals
         )
+        prefix = (
+            "HTML/HTA 事件属性/脚本链接"
+            if origin in ("event", "url")
+            else "HTML/HTA 内嵌脚本"
+        )
         return FormatFinding(
             "html", verdict, round(mapped, 4),
-            [f"HTML/HTA 内嵌脚本命中脚本意图检测：{detail}"],
+            [f"{prefix}命中脚本意图检测：{detail}"],
             signals,
         )
     return None

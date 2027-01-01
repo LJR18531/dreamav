@@ -962,3 +962,209 @@ def test_js_packer_mshta_inline_vbs_colon_and_delayed_expansion() -> None:
         filename="benign.bat",
     )
     assert benign_batch.verdict == "clean", benign_batch.to_dict()
+
+
+def test_heavy_obfuscation_js_template_spread_map_buffer_function_progid() -> None:
+    import base64
+
+    cmd = "vssadmin delete shadows /all /quiet"
+    b64 = base64.b64encode(cmd.encode()).decode()
+    xored = base64.b64encode(bytes(ord(c) ^ 3 for c in cmd)).decode()
+    cases = {
+        "js_template_literal": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            f"var s=`{cmd}`; var t=`${{s}}`; sh.Run(t);"
+        ),
+        "js_spread_reverse": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            f"var s='{cmd[::-1]}'; var t=[...s].reverse().join(''); sh.Run(t);"
+        ),
+        "js_array_from_reverse": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            f"var s='{cmd[::-1]}'; var t=Array.from(s).reverse().join(''); sh.Run(t);"
+        ),
+        "js_fromcharcode_arith": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            "var s=String.fromCharCode(118+0,115,115,97,100,109,105,110,32,"
+            "100,101,108,101,116,101,32,115,104,97,100,111,119,115,32,47,"
+            "97,108,108,32,47,113,117,105,101,116); sh.Run(s);"
+        ),
+        "js_xor_map": (
+            "var sh=new ActiveXObject('WScript.Shell'); var k=3; "
+            f"var s=atob('{xored}'); "
+            "var t=s.split('').map(function(c){return String.fromCharCode("
+            "c.charCodeAt(0)^k)}).join(''); sh.Run(t);"
+        ),
+        "js_new_function": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            f"var f=new Function('sh.Run(\"{cmd}\")'); f();"
+        ),
+        "js_buffer_base64": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            f"var s=Buffer.from('{b64}','base64').toString(); sh.Run(s);"
+        ),
+        "js_dynamic_progid": (
+            "var o=new ActiveXObject('WScript'+'.Shell'); "
+            f"var s='{cmd}'; o.Run(s);"
+        ),
+        "js_settimeout_eval": (
+            "var sh=new ActiveXObject('WScript.Shell'); "
+            f"setTimeout(\"sh.Run('{cmd}')\", 0);"
+        ),
+    }
+    for name, script in cases.items():
+        res = analyze_text(script, filename=f"{name}.js")
+        assert res.verdict in ("suspicious", "malicious"), (name, res.to_dict())
+        assert "intent_shadow_wipe" in res.signals, (name, res.signals)
+
+    benign = {
+        "benign_template": "var s=`hello world`; var t=[...s].reverse().join(''); console.log(t);",
+        "benign_progid_concat": (
+            "var fso=new ActiveXObject('Scripting'+'.FileSystemObject'); "
+            "var f=fso.GetFolder('C:\\\\Temp');"
+        ),
+        "benign_node": "require('child_process').execSync('git status');",
+    }
+    for name, script in benign.items():
+        res = analyze_text(script, filename=f"{name}.js")
+        assert res.verdict == "clean", (name, res.to_dict())
+
+
+def test_heavy_obfuscation_vbs_dynamic_progid_chr_arithmetic_and_node() -> None:
+    cmd = "vssadmin delete shadows /all /quiet"
+    vbs_dynamic = (
+        'Set o = CreateObject("WScript" & ".Shell")\n'
+        f'o.Run "{cmd}"\n'
+    )
+    res = analyze_text(vbs_dynamic, filename="dyn.vbs")
+    assert res.verdict in ("suspicious", "malicious"), res.to_dict()
+    assert "intent_shadow_wipe" in res.signals
+
+    chr_cmd = " & ".join(f"Chr({ord(c)}+0)" for c in cmd)
+    vbs_chr = (
+        'Set o = CreateObject("WScript.Shell")\n'
+        f"o.Run {chr_cmd}\n"
+    )
+    res = analyze_text(vbs_chr, filename="chr.vbs")
+    assert res.verdict in ("suspicious", "malicious"), res.to_dict()
+    assert "intent_shadow_wipe" in res.signals
+
+    res = analyze_text(
+        f"Execute(\"{cmd}\")\n", filename="exec_paren.vbs"
+    )
+    assert res.verdict in ("suspicious", "malicious"), res.to_dict()
+    assert "intent_shadow_wipe" in res.signals
+
+    node = analyze_text(
+        f"require('child_process').execSync('{cmd}');", filename="node.js"
+    )
+    assert node.verdict in ("suspicious", "malicious"), node.to_dict()
+    assert "intent_shadow_wipe" in node.signals
+    assert "intent_node_exec" in node.signals
+
+
+def test_heavy_obfuscation_powershell_xor_char_stream_and_compressed_stream() -> None:
+    import base64
+    import gzip
+
+    cmd = "vssadmin delete shadows /all /quiet"
+    key = 3
+    encoded = "".join(chr(ord(c) ^ key) for c in cmd)
+    cases = {
+        "ps_char_xor_inline": (
+            f"$s='{encoded}'; & ([scriptblock]::Create(-join "
+            f"($s.ToCharArray() | ForEach-Object {{ [char]($_ -bxor {key}) }})))"
+        ),
+        "ps_char_xor_percent": (
+            f"$s='{encoded}'; $k={key}; "
+            "$p = $s.ToCharArray() | % { [char]($_ -bxor $k) }; "
+            "& ([scriptblock]::Create(-join $p))"
+        ),
+        "ps_char_xor_method_foreach": (
+            f"$s='{encoded}'; "
+            "$p=$s.ToCharArray().ForEach({ [char]($_) -bxor "
+            f"{key} }}); & ([scriptblock]::Create(-join $p))"
+        ),
+        "ps_char_xor_int_cast": (
+            f"$s='{encoded}'; & ([scriptblock]::Create(-join "
+            f"($s.ToCharArray() | ForEach-Object {{ [char]([int]$_ -bxor {key}) }})))"
+        ),
+    }
+    for name, script in cases.items():
+        res = analyze_text(script, filename=f"{name}.ps1")
+        assert res.verdict in ("suspicious", "malicious"), (name, res.to_dict())
+        assert "intent_shadow_wipe" in res.signals, (name, res.signals)
+
+    gz_b64 = base64.b64encode(gzip.compress(cmd.encode())).decode()
+    compressed = (
+        f"$b=[Convert]::FromBase64String('{gz_b64}'); "
+        "$ms=New-Object IO.MemoryStream(,$b); "
+        "$gz=New-Object IO.Compression.GZipStream($ms,[IO.Compression.CompressionMode]::Decompress); "
+        "$sr=New-Object IO.StreamReader($gz); iex $sr.ReadToEnd()"
+    )
+    res = analyze_text(compressed, filename="gzip.ps1")
+    assert res.verdict in ("suspicious", "malicious"), res.to_dict()
+    assert "intent_shadow_wipe" in res.signals
+
+    benign = {
+        "benign_char_pipeline": (
+            "$s='hello world'; $p = $s.ToCharArray() | ForEach-Object "
+            "{ [char]($_ -bxor 7) }; Write-Output $p"
+        ),
+        "benign_gzip": (
+            "$b=[Convert]::FromBase64String('"
+            + base64.b64encode(gzip.compress(b"hello log line")).decode()
+            + "'); $ms=New-Object IO.MemoryStream(,$b); "
+            "$gz=New-Object IO.Compression.GZipStream($ms,"
+            "[IO.Compression.CompressionMode]::Decompress); "
+            "$sr=New-Object IO.StreamReader($gz); Write-Output $sr.ReadToEnd()"
+        ),
+    }
+    for name, script in benign.items():
+        res = analyze_text(script, filename=f"{name}.ps1")
+        assert res.verdict == "clean", (name, res.to_dict())
+
+
+def test_html_inline_event_and_javascript_url_scripts() -> None:
+    from dreamav.scan import formats
+
+    cmd = "vssadmin delete shadows /all /quiet"
+    cases = {
+        "event_handler": (
+            '<html><body><img src=x onerror="var sh=new ActiveXObject('
+            "'WScript.Shell'); sh.Run('"
+            + cmd
+            + "')\"></body></html>"
+        ),
+        "event_entity": (
+            '<html><body><img src=x onerror="var sh=new ActiveXObject('
+            '&quot;WScript.Shell&quot;); sh.Run(&quot;'
+            + cmd
+            + '&quot;)"></body></html>'
+        ),
+        "javascript_url": (
+            '<html><body><a href="javascript:var sh=new ActiveXObject('
+            "'WScript.Shell');sh.Run('"
+            + cmd
+            + "')\">x</a></body></html>"
+        ),
+        "vbscript_url": (
+            '<html><body><a href="vbscript:Set o=CreateObject(\'WScript.Shell\'):'
+            f"o.Run '{cmd}'\">x</a></body></html>"
+        ),
+    }
+    for name, html in cases.items():
+        finding = formats.analyze(html.encode("utf-8"), label=f"{name}.html")
+        assert finding is not None, name
+        assert finding.verdict in ("suspicious", "malicious"), (name, finding)
+        assert "html_embedded_script_intent" in finding.signals, (name, finding.signals)
+        assert "intent_shadow_wipe" in finding.signals, (name, finding.signals)
+
+    benign = (
+        b'<html><body><form onsubmit="return validateForm(this)">'
+        b'<button onclick="return false">x</button>'
+        b'<a href="javascript:void(0)">menu</a>'
+        b'<a href="https://example.com">link</a></form></body></html>'
+    )
+    assert formats.analyze(benign, label="benign.html") is None
+

@@ -2588,8 +2588,52 @@ def _strip_ps_comment(line: str) -> str:
 
 
 def _split_ps_statements(line: str) -> list[tuple[str, str]]:
-    # 分号、管道符分隔语句；引号内不拆
-    return _split_outside_quotes(line, ";|")
+    """按顶层分号/管道符拆分 PowerShell 语句；括号/花括号内（如字符流管道）不拆。"""
+    out: list[tuple[str, str]] = []
+    buf: list[str] = []
+    quote = ""
+    depth = 0
+    sep = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                if i + 1 < len(line) and line[i + 1] == quote:
+                    buf.append(line[i + 1])
+                    i += 2
+                    continue
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch in ";|":
+            if buf:
+                out.append(("".join(buf).strip(), sep))
+                buf = []
+            sep = ch
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf or not out:
+        out.append(("".join(buf).strip(), sep))
+    return out
 
 
 def _has_download_indicator(text: str) -> bool:
@@ -3228,6 +3272,124 @@ def _eval_ps_indices(
     return out
 
 
+def _eval_ps_stream_source(expr: str, state: _State) -> str | None:
+    """识别 IO.MemoryStream/GZipStream/StreamReader 构造，返回其源变量内容。"""
+    if not re.search(
+        r"(?i)\b(?:memorystream|gzipstream|deflatestream|bufferedstream|"
+        r"streamreader|binaryreader)\b",
+        expr,
+    ):
+        return None
+    for m in re.finditer(r"\$([A-Za-z_]\w*)", expr):
+        name = m.group(1).lower()
+        if name in state.ps_vars:
+            val = state.ps_vars[name]
+            if val:
+                return val
+        if name in getattr(state, "ps_stream_vars", {}):
+            val = state.ps_stream_vars[name]
+            if val:
+                return val
+    return None
+
+
+def _eval_ps_char_stream(s: str, state: _State, depth: int) -> str | None:
+    """还原 `$s.ToCharArray() | ForEach-Object { [char]($_ -bxor k) }` 字符流变换。"""
+    if depth > 8:
+        return None
+    m_pipe = re.search(
+        r"(?is)\$([A-Za-z_]\w*)\s*\.\s*tochararray\s*\(\s*\)\s*"
+        r"(?:\|\s*(?:foreach-object|%)\s*\{([^{}]*)\}"
+        r"|\.\s*foreach\s*\(\s*\{([^{}]*)\}\s*\))",
+        s,
+    )
+    if not m_pipe:
+        return None
+    base_val = state.ps_vars.get(m_pipe.group(1).lower())
+    if base_val is None or not base_val:
+        return None
+    body = m_pipe.group(2) if m_pipe.group(2) is not None else m_pipe.group(3)
+    m_cast = re.search(r"(?is)\[(?:system\.)?char\]", body)
+    if not m_cast:
+        return None
+    transform = body[m_cast.start():].strip()
+    for _ in range(4):
+        stripped_t = _strip_outer_parens(transform).strip()
+        if stripped_t == transform:
+            break
+        transform = stripped_t
+    transform = re.sub(
+        r"(?is)^\[(?:system\.)?char\]\s*", "", transform
+    ).strip()
+    for _ in range(4):
+        stripped_t = _strip_outer_parens(transform).strip()
+        if stripped_t == transform:
+            break
+        transform = stripped_t
+    m_op = re.match(
+        r"(?is)^\(?\s*(?:\[(?:system\.)?(?:int|byte|long|char)\]\s*)?"
+        r"\(?\s*\$_?\s*\)?\s*"
+        r"(-(?:bxor|band|bor|shl|shr)|[+\-*])\s*(.+?)\s*\)*$",
+        transform,
+    )
+    if not m_op:
+        return None
+    op = m_op.group(1).lower()
+    key_expr = m_op.group(2).strip().strip("()")
+    key_val: int | None = None
+    key_lit = _eval_ps_expr(key_expr, state, depth + 1)
+    if key_lit is not None:
+        key_val = _eval_ps_int_expr(key_lit)
+    if key_val is None:
+        key_val = _eval_ps_int_expr(key_expr)
+    if key_val is None:
+        return None
+    if base_val.startswith(_B64_DECODED_MARK):
+        base_val = base_val[len(_B64_DECODED_MARK):]
+    if base_val.startswith(_PS_ARRAY_MARK):
+        payload = base_val[len(_PS_ARRAY_MARK):]
+        chars = payload.split(_PS_ARRAY_SEP) if payload else []
+    else:
+        chars = list(base_val)
+    out: list[str] = []
+    for ch in chars:
+        if len(ch) != 1:
+            return None
+        code = ord(ch)
+        if op == "-bxor" or op == "^":
+            code ^= key_val
+        elif op == "-band" or op == "&":
+            code &= key_val
+        elif op == "-bor" or op == "|":
+            code |= key_val
+        elif op == "-shl" or op == "<<":
+            code <<= key_val
+        elif op == "-shr" or op == ">>":
+            code >>= key_val
+        elif op == "+":
+            code += key_val
+        elif op == "-":
+            code -= key_val
+        elif op == "*":
+            code *= key_val
+        else:
+            return None
+        if not 0 <= code <= 0x10FFFF:
+            return None
+        out.append(chr(code))
+    decoded = "".join(out)
+    state.obfuscated = True
+    state.obfuscation_tactics.add("ps_xor_stream")
+    patched = (
+        s[:m_pipe.start()]
+        + "'" + decoded.replace("'", "''") + "'"
+        + s[m_pipe.end():]
+    )
+    if patched != s:
+        return _eval_ps_expr(patched, state, depth + 1)
+    return decoded
+
+
 def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
     """静态求值简单的 PowerShell 字符串表达式（不做任意代码执行）。"""
     if depth > 8:
@@ -3260,6 +3422,19 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
         ival = _eval_ps_int_expr(s)
         if ival is not None:
             return str(ival)
+    # 字符流 XOR/算术变换：$s.ToCharArray() | ForEach-Object { [char]($_ -bxor k) }
+    char_stream_val = _eval_ps_char_stream(s, state, depth)
+    if char_stream_val is not None:
+        return char_stream_val
+    # 压缩流/读取器构造：New-Object IO.MemoryStream(,$b) / IO.GZipStream($ms,..) / StreamReader($gz)
+    if "$" in s and re.search(
+        r"(?i)\b(?:memorystream|gzipstream|deflatestream|bufferedstream|"
+        r"streamreader|binaryreader)\b",
+        s,
+    ):
+        stream_val = _eval_ps_stream_source(s, state)
+        if stream_val is not None:
+            return stream_val
     # 一元 -join 必须在索引后缀之前处理：-join $a[($a.Length-1)..0]
     # 否则会被误当作「先 -join $a 再索引」，结果仍是数组而非拼接后的字符串
     m_ujoin = re.match(r"(?is)^-join\s+(.+)$", s)
@@ -3422,6 +3597,8 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
                 return base
             if base.startswith((_PS_ARRAY_MARK, _PS_SCRIPTBLOCK_MARK, _PS_BYTES_MARK)):
                 base = None
+            elif name in ("readtoend", "readalltext"):
+                return base
             elif name == "replace":
                 parts = _split_top_level(margs, ",")
                 if len(parts) == 2:
@@ -4100,6 +4277,13 @@ def _scan_powershell(
             if ":" not in name:
                 val = _eval_ps_expr(rhs, state)
                 if val is not None:
+                    if re.search(
+                        r"(?i)\b(?:memorystream|gzipstream|deflatestream|"
+                        r"bufferedstream|streamreader|binaryreader)\b",
+                        rhs,
+                    ):
+                        state.obfuscated = True
+                        state.obfuscation_tactics.add("ps_compressed_payload")
                     if op == "+=":
                         old_val = state.ps_vars.get(name, "")
                         if old_val.startswith(_PS_ARRAY_MARK) or val.startswith(_PS_ARRAY_MARK):
@@ -4354,15 +4538,25 @@ def _scan_powershell(
             # 动态脚本块 / 变量命令：& $cmd、& ([ScriptBlock]::Create($x))
             low_w = orig_work.lower()
             if low_w.startswith("$") or "[scriptblock]::create" in low_w:
-                expr = orig_work
-                m_sc = re.match(r"(?is)^\[scriptblock\]::create\s*\((.*)\)$", orig_work)
-                if m_sc:
-                    expr = m_sc.group(1)
-                else:
-                    m_sc = re.search(r"(?is)\[scriptblock\]::create\s*\((.*)\)", orig_work)
+                cand = orig_work
+                for _ in range(4):
+                    stripped_cand = _strip_outer_parens(cand).strip()
+                    if stripped_cand == cand:
+                        break
+                    cand = stripped_cand
+                expr = cand
+                payload = _eval_ps_expr(cand, state)
+                if payload is None:
+                    m_sc = re.search(
+                        r"(?is)\[(?:system\.management\.automation\.)?scriptblock\]::create\s*\(",
+                        cand,
+                    )
                     if m_sc:
-                        expr = m_sc.group(1)
-                payload = _eval_ps_expr(expr, state)
+                        open_sc = m_sc.end() - 1
+                        close_sc = _find_matching_paren(cand, open_sc)
+                        if close_sc >= 0:
+                            expr = cand[open_sc + 1:close_sc]
+                            payload = _eval_ps_expr(expr, state)
                 if payload:
                     tactic = (
                         "ps_scriptblock"
@@ -5036,6 +5230,32 @@ def _host_array_items(value: str) -> list[str] | None:
     return payload.split(_PS_ARRAY_SEP) if payload else []
 
 
+def _eval_host_int_expr(expr: str) -> int | None:
+    """求值 VBScript/JScript 常见整数常量表达式（&H/0x 与 C 风格位运算）。
+
+    复用 PowerShell 整数解析器前先把 C 风格运算符转换为对应字面运算符，
+    这样 Chr(65+1)、String.fromCharCode(0x76^0x01) 等混淆都能静态还原。
+    """
+    s = expr.strip()
+    if not s or len(s) > 160:
+        return None
+    s = re.sub(
+        r"(?i)&h([0-9a-f]+)",
+        lambda m: str(int(m.group(1), 16)),
+        s,
+    )
+    if not re.fullmatch(r"[0-9a-fA-FxX\s()+\-*/%^|&~<>]+", s):
+        return None
+    s = s.replace("<<", " -shl ").replace(">>", " -shr ")
+    s = (
+        s.replace("^", " -bxor ")
+        .replace("|", " -bor ")
+        .replace("&", " -band ")
+        .replace("~", " -bnot ")
+    )
+    return _eval_ps_int_expr(s)
+
+
 def _eval_host_expr(
     expr: str,
     variables: dict[str, str],
@@ -5051,14 +5271,23 @@ def _eval_host_expr(
     if not s or len(s) > _MAX_PS_VAR_CHARS:
         return None
 
+    # JS 模板字面量：`cmd` / `head${var}tail`（静态可解析部分直接拼接）
+    if is_js and len(s) >= 2 and s[0] == "`" and s[-1] == "`":
+        body = s[1:-1]
+
+        def _tpl_repl(m: re.Match[str]) -> str:
+            ev = _eval_host_expr(m.group(1), variables, is_js=True, depth=depth + 1)
+            return ev if ev is not None else m.group(0)
+
+        body = re.sub(r"\$\{([^{}]+)\}", _tpl_repl, body)
+        if "${" in body:
+            return None
+        return _unescape_host_js(body)
+
     def _chr_repl(m: re.Match[str]) -> str:
-        token = m.group(1)
-        try:
-            code = int(token, 0) if not token.lower().startswith("&h") else int(token[2:], 16)
-            if 0 <= code <= 0x10FFFF:
-                return '"' + chr(code).replace('"', '""') + '"'
-        except (ValueError, OverflowError):
-            pass
+        code = _eval_host_int_expr(m.group(1))
+        if code is not None and 0 <= code <= 0x10FFFF:
+            return '"' + chr(code).replace('"', '""') + '"'
         return m.group(0)
 
     def _fcc_repl(m: re.Match[str]) -> str:
@@ -5067,11 +5296,8 @@ def _eval_host_expr(
             part = part.strip()
             if not part:
                 continue
-            try:
-                code = int(part, 0)
-            except ValueError:
-                return m.group(0)
-            if not 0 <= code <= 0x10FFFF:
+            code = _eval_host_int_expr(part)
+            if code is None or not 0 <= code <= 0x10FFFF:
                 return m.group(0)
             chars.append(chr(code))
         return '"' + "".join(chars).replace('"', '\\"') + '"'
@@ -5084,7 +5310,7 @@ def _eval_host_expr(
             s,
         )
     if not is_js:
-        s = re.sub(r"(?i)\bchr[w$]?\s*\(\s*(&h[0-9a-f]+|\d+)\s*\)", _chr_repl, s)
+        s = re.sub(r"(?i)\bchr[w$]?\s*\(\s*([^()]+?)\s*\)", _chr_repl, s)
     else:
         s = re.sub(r"(?i)string\.fromcharcode\s*\(([^)]*)\)", _fcc_repl, s)
 
@@ -5163,6 +5389,72 @@ def _eval_host_expr(
         return str(int(s[2:], 16))
     if is_js and s.lower() in ("true", "false"):
         return s.lower()
+
+    # 整数常量表达式（VBS &H41+1 / JS 0x76^0x12 等字符算术混淆）
+    if re.search(r"[+\-*/%^|&~<>]", s) and re.fullmatch(
+        r"[0-9a-fA-FxX&Hh\s()+\-*/%^|&~<>]+", s
+    ):
+        iv = _eval_host_int_expr(s)
+        if iv is not None:
+            return str(iv)
+
+    # Node.js Buffer.from('base64...', 'base64').toString() 解码层
+    if is_js:
+        m_buf = re.match(r"(?is)^buffer\.from\s*\((.*)\)$", s)
+        if m_buf:
+            close_buf = _find_matching_paren(s, s.find("("))
+            if close_buf == len(s) - 1:
+                buf_args = _split_host_args(m_buf.group(1))
+                if buf_args:
+                    data_val = _eval_host_expr(
+                        buf_args[0], variables, is_js=True, depth=depth + 1
+                    )
+                    enc_val = ""
+                    if len(buf_args) > 1:
+                        enc_raw = _eval_host_expr(
+                            buf_args[1], variables, is_js=True, depth=depth + 1
+                        )
+                        enc_val = (enc_raw or "").strip().lower()
+                    if data_val is not None:
+                        try:
+                            if enc_val in ("base64", "base64url"):
+                                blob = data_val.replace("-", "+").replace("_", "/")
+                                raw = base64.b64decode(
+                                    blob + "=" * (-len(blob) % 4)
+                                )
+                                return raw.decode("utf-8", errors="replace")
+                            if enc_val == "hex":
+                                return bytes.fromhex(data_val).decode(
+                                    "utf-8", errors="replace"
+                                )
+                            if enc_val == "latin1" or not enc_val:
+                                return data_val
+                        except Exception:
+                            pass
+
+    # JS 展开/Array.from：[...s] / Array.from(s) 产生字符数组
+    if is_js:
+        m_spread = re.match(r"(?is)^\[\s*\.\.\.(.+)\]$", s)
+        if m_spread:
+            inner_val = _eval_host_expr(
+                m_spread.group(1), variables, is_js=True, depth=depth + 1
+            )
+            if inner_val is not None and _host_array_items(inner_val) is None:
+                return _HOST_ARRAY_MARK + _PS_ARRAY_SEP.join(list(inner_val))
+        m_arrfrom = re.match(r"(?is)^array\.from\s*\((.*)\)$", s)
+        if m_arrfrom:
+            close_af = _find_matching_paren(s, len("array.from"))
+            if close_af == len(s) - 1:
+                af_args = _split_host_args(m_arrfrom.group(1))
+                if af_args:
+                    av = _eval_host_expr(
+                        af_args[0], variables, is_js=True, depth=depth + 1
+                    )
+                    if av is not None:
+                        items = _host_array_items(av)
+                        if items is not None:
+                            return _HOST_ARRAY_MARK + _PS_ARRAY_SEP.join(items)
+                        return _HOST_ARRAY_MARK + _PS_ARRAY_SEP.join(list(av))
 
     # 数组字面量：JS [a,b] / VBS Array(a,b)
     if is_js and s.startswith("[") and s.endswith("]"):
@@ -5286,7 +5578,23 @@ def _eval_host_expr(
         receiver, name, margs = method
         base = _eval_host_expr(receiver, variables, is_js=is_js, depth=depth + 1)
         if base is not None:
-            if name == "join":
+            if name == "tostring":
+                if _host_array_items(base) is not None:
+                    return ",".join(_host_array_items(base) or [])
+                return base
+            if name == "map" and is_js:
+                items = _host_array_items(base)
+                if items is not None and items:
+                    mapped: list[str] = []
+                    for ch in items:
+                        mv = _js_map_char_transform(ch, margs, variables, depth + 1)
+                        if mv is None:
+                            mapped = []
+                            break
+                        mapped.append(mv)
+                    if mapped:
+                        return _HOST_ARRAY_MARK + _PS_ARRAY_SEP.join(mapped)
+            elif name == "join":
                 sep_val = _eval_host_expr(margs, variables, is_js=is_js, depth=depth + 1) if margs.strip() else ","
                 sep = sep_val if sep_val is not None else ","
                 items = _host_array_items(base)
@@ -5380,6 +5688,55 @@ def _eval_host_expr(
                     return None
                 return "".join(v for v in vals if v is not None)
     return None
+
+
+def _js_map_char_transform(
+    ch: str,
+    fn_expr: str,
+    variables: dict[str, str],
+    depth: int,
+) -> str | None:
+    """静态求值 `.map(c => String.fromCharCode(c.charCodeAt(0) ^ k))` 字符变换。"""
+    if depth > 10 or len(ch) != 1 or len(fn_expr) > 600:
+        return None
+    low = fn_expr.lower()
+    if "charcodeat" not in low or "fromcharcode" not in low:
+        return None
+    m = re.search(
+        r"(?is)charcodeat\s*\(\s*0\s*\)\s*([\^+\-*])\s*"
+        r"([A-Za-z_$][\w$]*|0[xX][0-9a-fA-F]+|\d+)",
+        fn_expr,
+    )
+    if not m:
+        return None
+    op, key_expr = m.group(1), m.group(2)
+    key_val: int | None = None
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", key_expr):
+        try:
+            key_val = int(key_expr, 0)
+        except ValueError:
+            key_val = None
+    else:
+        stored = variables.get(key_expr.lower())
+        if stored is not None and re.fullmatch(r"-?\d+", stored.strip()):
+            key_val = int(stored.strip(), 10)
+    if key_val is None:
+        return None
+    code = ord(ch)
+    try:
+        if op == "^":
+            code ^= key_val
+        elif op == "+":
+            code += key_val
+        elif op == "-":
+            code -= key_val
+        elif op == "*":
+            code *= key_val
+    except Exception:
+        return None
+    if not 0 <= code <= 0x10FFFF:
+        return None
+    return chr(code)
 
 
 def _first_call_arg(text: str) -> str:
@@ -5626,6 +5983,54 @@ def _unpack_js_packers(text: str) -> list[str]:
     return results
 
 
+def _normalize_js_code(
+    text: str, shell_vars: set[str], shellapp_vars: set[str]
+) -> str:
+    """把内嵌 JS 代码中的已知 shell 对象变量还原成显式 CreateObject 调用。"""
+    out = text
+    for vname in sorted(shell_vars):
+        out = re.sub(
+            r"(?i)(?<![\w$.])" + re.escape(vname) + r"\s*\.",
+            'CreateObject("WScript.Shell").',
+            out,
+        )
+    for vname in sorted(shellapp_vars):
+        out = re.sub(
+            r"(?i)(?<![\w$.])" + re.escape(vname) + r"\s*\.",
+            'CreateObject("Shell.Application").',
+            out,
+        )
+    return out
+
+
+def _iter_host_progids(
+    line: str, host_vars: dict[str, str], is_js: bool
+) -> list[str]:
+    """提取 CreateObject/ActiveXObject 的 ProgID（支持字符串拼接与变量表达式）。"""
+    progids: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"(?i)\b(?:createobject|activexobject)\s*\(", line):
+        open_idx = m.end() - 1
+        close_idx = _find_matching_paren(line, open_idx)
+        if close_idx < 0:
+            continue
+        arg_expr = line[open_idx + 1:close_idx].strip()
+        if len(arg_expr) > 400 or not arg_expr:
+            continue
+        val = _eval_host_expr(arg_expr, host_vars, is_js=is_js)
+        if val is None:
+            m_lit = re.match(r"""(?s)^["'](.+?)["']""", arg_expr)
+            if m_lit and ("&" not in arg_expr and "+" not in arg_expr):
+                val = m_lit.group(1)
+        if not val:
+            continue
+        pid = val.strip().strip("\"'").lower()
+        if pid and pid not in seen:
+            seen.add(pid)
+            progids.append(pid)
+    return progids
+
+
 def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> None:
     if depth > _MAX_DEPTH:
         return
@@ -5713,58 +6118,66 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
     shellapp_vars: set[str] = set()
     wmi_proc_vars: set[str] = set()
     fso_vars: set[str] = set()
+    node_exec_vars: set[str] = set()
+    js_mode = bool(
+        re.search(
+            r"(?i)activexobject|\bvar\s+|\blet\s+|\bconst\s+|=>|`|"
+            r"array\.from|buffer\.from|charcodeat|fromcharcode|"
+            r"child_process|settimeout|setinterval|new\s+function",
+            text,
+        )
+    )
 
     for line_no, line in lines:
         stripped = line.lstrip()
         low = stripped.lower()
         if not stripped or low.startswith("rem ") or low.startswith("'") or low.startswith("//"):
             continue
-        is_js = bool(
+        line_js = bool(
             re.search(
-                r"(?i)\b(?:function|var\s+|let\s+|const\s+|new\s+activexobject|eval\s*\()",
+                r"(?i)activexobject|\bvar\s+|\blet\s+|\bconst\s+|=>|`|"
+                r"array\.from|buffer\.from|charcodeat|fromcharcode|"
+                r"child_process|settimeout|setinterval|new\s+function",
                 line,
             )
-            or "fromcharcode" in low
         )
+        if line_js:
+            js_mode = True
+        is_js = js_mode or line_js
 
-        # 对象变量追踪：避免普通 JS 的 foo.run() 被误判，同时不漏掉 WScript.Shell.Run
-        if re.search(
-            r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']wscript\.shell[\"']",
+        # 对象变量追踪：先求值 ProgID（支持 "WScript" & ".Shell" 等动态拼接）
+        progids = _iter_host_progids(line, host_vars, is_js)
+        m_obj = re.match(
+            r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
             line,
-        ):
-            m_obj = re.match(
-                r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
+        )
+        obj_var = m_obj.group(1).lower() if m_obj else ""
+        has_wscript_shell = any("wscript.shell" in p for p in progids)
+        has_shell_app = any("shell.application" in p for p in progids)
+        has_fso = any("scripting.filesystemobject" in p for p in progids)
+        has_wmi = any(("winmgmts" in p or "win32_process" in p) for p in progids)
+        if obj_var and has_wscript_shell:
+            shell_vars.add(obj_var)
+        if obj_var and has_fso:
+            fso_vars.add(obj_var)
+        if obj_var and has_shell_app:
+            shellapp_vars.add(obj_var)
+        if re.search(r"(?i)win32_process", line) and obj_var:
+            wmi_proc_vars.add(obj_var)
+        if has_wmi and obj_var and "win32_process" not in low and "get(" not in low:
+            wmi_proc_vars.add(obj_var)
+
+        # Node.js 解构 require('child_process') 后的 exec/execSync 变量
+        if is_js:
+            m_cp = re.search(
+                r"""(?is)\{([^}]*)\}\s*=\s*require\s*\(\s*["']child_process["']\s*\)""",
                 line,
             )
-            if m_obj:
-                shell_vars.add(m_obj.group(1).lower())
-        if re.search(
-            r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']scripting\.filesystemobject[\"']",
-            line,
-        ):
-            m_obj = re.match(
-                r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
-                line,
-            )
-            if m_obj:
-                fso_vars.add(m_obj.group(1).lower())
-        if re.search(
-            r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']shell\.application[\"']",
-            line,
-        ):
-            m_obj = re.match(
-                r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
-                line,
-            )
-            if m_obj:
-                shellapp_vars.add(m_obj.group(1).lower())
-        if re.search(r"(?i)win32_process", line):
-            m_obj = re.match(
-                r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
-                line,
-            )
-            if m_obj:
-                wmi_proc_vars.add(m_obj.group(1).lower())
+            if m_cp:
+                for part in m_cp.group(1).split(","):
+                    name_part = part.strip().split(":", 1)[-1].strip().lower()
+                    if re.fullmatch(r"[a-z_$][\w$]*", name_part):
+                        node_exec_vars.add(name_part)
 
         # JS 多变量声明：var a='v', b='s', c=String.fromCharCode(...);
         if is_js:
@@ -5793,10 +6206,9 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
 
         # 只有 shell 对象变量或内联 WScript.Shell/Shell.Application 的 .Run/.Exec 才视为命令执行
         inline_shell = bool(
-            re.search(
-                r"(?i)wscript\.shell|shell\.application",
-                line,
-            )
+            has_wscript_shell
+            or has_shell_app
+            or re.search(r"(?i)wscript\.shell|shell\.application", line)
         )
         for m in re.finditer(r"(?is)([A-Za-z_$][\w$]*)?\s*\.\s*(Run|Exec)\b", line):
             receiver = (m.group(1) or "").lower()
@@ -5822,10 +6234,13 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
             _dispatch_host_command(inner.strip(), state, line_no, line, depth)
 
         # Shell.Application.ShellExecute file, args, ...（VBS/JS 常见启动方式）
-        inline_shellapp = bool(re.search(
-            r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']shell\.application[\"']",
-            line,
-        ))
+        inline_shellapp = bool(
+            has_shell_app
+            or re.search(
+                r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']shell\.application[\"']",
+                line,
+            )
+        )
         for m in re.finditer(r"(?is)([A-Za-z_$][\w$]*)?\s*\.\s*ShellExecute\b", line):
             receiver = (m.group(1) or "").lower()
             if receiver:
@@ -5853,7 +6268,7 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
             _dispatch_host_command(inner, state, line_no, line, depth)
 
         # WMI Win32_Process.Create 启动进程（VBS 木马常用）
-        wmi_inline = "win32_process" in low
+        wmi_inline = "win32_process" in low or has_wmi
         for m in re.finditer(r"(?is)([A-Za-z_$][\w$]*)?\s*\.\s*Create\b", line):
             receiver = (m.group(1) or "").lower()
             if receiver:
@@ -5886,13 +6301,17 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
         m_exec = re.match(
             r"(?is)^\s*(?:Call\s+)?(?:Execute|ExecuteGlobal)\s+(.+)$", stripped
         ) or re.match(r"(?is)^\s*(?:eval|window\.eval)\s*\((.*)\)\s*;?\s*$", stripped)
+        if not m_exec and not is_js:
+            m_exec = re.match(
+                r"(?is)^\s*(?:Execute|ExecuteGlobal)\s*\((.*)\)\s*$", stripped
+            )
         if m_exec and depth < _MAX_DEPTH:
             exec_expr = m_exec.group(1)
             payload = _eval_host_expr(exec_expr, host_vars, is_js=is_js)
             if payload and len(payload) >= 4:
                 tactic = "js_string_decode" if is_js else "vbs_chr_decode"
                 expr_low = exec_expr.lower()
-                if "atob(" in expr_low:
+                if "atob(" in expr_low or "buffer.from" in expr_low:
                     tactic = "js_atob"
                 elif "unescape(" in expr_low or "decodeuricomponent" in expr_low:
                     tactic = "js_unescape"
@@ -5900,11 +6319,128 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
                     tactic = "host_array_join"
                 elif not is_js and "replace(" in expr_low:
                     tactic = "vbs_replace"
+                before_eval = set(state.findings)
                 if _dispatch_reconstructed_payload(
                     payload, state, line_no, depth, decoded=False
                 ):
                     state.deobfuscated = True
                     state.obfuscation_tactics.add(tactic)
+                if is_js and depth + 1 <= _MAX_DEPTH:
+                    normalized = _normalize_js_code(
+                        payload, shell_vars, shellapp_vars
+                    )
+                    before_js = set(state.findings)
+                    if normalized != payload:
+                        _scan_vbs(normalized, state, line_no, depth + 1)
+                    _scan_vbs(payload, state, line_no, depth + 1)
+                    new_js = set(state.findings) - before_js
+                    if any(state.findings[n].role == "primary" for n in new_js):
+                        state.deobfuscated = True
+                        state.obfuscation_tactics.add(tactic)
+
+        # JS new Function("...")：函数构造器字符串载荷
+        if is_js and depth < _MAX_DEPTH:
+            for m_fn in re.finditer(r"(?<![.\w$])Function\s*\(", line):
+                open_idx = m_fn.end() - 1
+                close_idx = _find_matching_paren(line, open_idx)
+                if close_idx < 0:
+                    continue
+                fn_args = _split_host_args(line[open_idx + 1:close_idx])
+                if not fn_args:
+                    continue
+                fn_payload = _eval_host_expr(fn_args[-1], host_vars, is_js=True)
+                if not fn_payload or len(fn_payload) < 4:
+                    continue
+                normalized = _normalize_js_code(
+                    fn_payload, shell_vars, shellapp_vars
+                )
+                before_fn = set(state.findings)
+                _scan_vbs(normalized, state, line_no, depth + 1)
+                if normalized != fn_payload:
+                    _dispatch_reconstructed_payload(
+                        fn_payload, state, line_no, depth, decoded=False
+                    )
+                new_fn = set(state.findings) - before_fn
+                if any(state.findings[n].role == "primary" for n in new_fn):
+                    state.deobfuscated = True
+                    state.obfuscation_tactics.add("js_function")
+
+            # setTimeout/setInterval("代码字符串", delay) 定时器载荷
+            for m_timer in re.finditer(
+                r"(?i)\b(?:settimeout|setinterval)\s*\(", line
+            ):
+                open_idx = m_timer.end() - 1
+                close_idx = _find_matching_paren(line, open_idx)
+                if close_idx < 0:
+                    continue
+                timer_args = _split_host_args(line[open_idx + 1:close_idx])
+                if not timer_args:
+                    continue
+                timer_payload = _eval_host_expr(timer_args[0], host_vars, is_js=True)
+                if not timer_payload or len(timer_payload) < 4:
+                    continue
+                normalized_timer = _normalize_js_code(
+                    timer_payload, shell_vars, shellapp_vars
+                )
+                before_t = set(state.findings)
+                _scan_vbs(normalized_timer, state, line_no, depth + 1)
+                new_t = set(state.findings) - before_t
+                if any(state.findings[n].role == "primary" for n in new_t):
+                    state.deobfuscated = True
+                    state.obfuscation_tactics.add("js_timer_string")
+
+            # Node.js child_process.exec/execSync/execFile 载荷
+            node_patterns: list[tuple[str, int]] = []
+            for m_np in re.finditer(
+                r"""(?is)(?:require\s*\(\s*["']child_process["']\s*\)|child_process)\s*\.\s*(execSync|execFileSync|execFile|exec|spawnSync|spawn)\b""",
+                line,
+            ):
+                node_patterns.append((m_np.group(1).lower(), m_np.end()))
+            for nname in node_exec_vars:
+                for m_nv in re.finditer(
+                    r"(?i)(?<![\w$.])" + re.escape(nname) + r"\s*\(", line
+                ):
+                    node_patterns.append((nname, m_nv.end() - 1))
+            for nname, next_pos in node_patterns:
+                call_args = _host_call_arguments(line[next_pos:])
+                if not call_args:
+                    continue
+                cmd_expr = call_args[0]
+                if nname in ("spawn", "spawnsync", "execfile", "execfilesync"):
+                    cmd_val = _eval_host_expr(cmd_expr, host_vars, is_js=True)
+                    if cmd_val is None:
+                        m_lit = re.match(r"""(?s)^["'](.*?)["']""", cmd_expr)
+                        cmd_val = m_lit.group(1) if m_lit else None
+                    if cmd_val and len(call_args) > 1:
+                        extra_expr = call_args[1].strip()
+                        m_arr = re.match(r"^\[(.*)\]$", extra_expr, re.S)
+                        if m_arr:
+                            extra_vals: list[str] = []
+                            for part in _split_host_args(m_arr.group(1)):
+                                ev = _eval_host_expr(part, host_vars, is_js=True)
+                                if ev is not None:
+                                    extra_vals.append(ev)
+                            if extra_vals:
+                                cmd_val = cmd_val + " " + " ".join(extra_vals)
+                    cmd = cmd_val
+                else:
+                    cmd = _eval_host_expr(cmd_expr, host_vars, is_js=True)
+                    if cmd is None:
+                        m_lit = re.match(r"""(?s)^["'](.*?)["']""", cmd_expr)
+                        cmd = m_lit.group(1) if m_lit else None
+                if not cmd:
+                    continue
+                before_node = set(state.findings)
+                if _dispatch_host_command(cmd.strip(), state, line_no, line, depth):
+                    if any(
+                        state.findings[n].role == "primary"
+                        for n in (set(state.findings) - before_node)
+                    ):
+                        state.add(
+                            "intent_node_exec", "wrapper_exec", 0.08,
+                            "通过 Node.js child_process 执行命令行载荷",
+                            role="support", command=line, line=line_no,
+                        )
 
         # FSO 删除关键目录/文件（DeleteFolder/DeleteFile/GetFolder(...).Delete True）
         fso_context = any(v in low for v in fso_vars) or "scripting.filesystemobject" in low
@@ -5986,7 +6522,8 @@ def _finalize(state: _State, kind: str) -> IntentResult:
         "ps_array_join", "ps_scriptblock", "host_array_join",
         "js_atob", "js_unescape", "vbs_replace", "pipe_to_shell",
         "batch_for_literal", "multi_layer_decode", "js_packer",
-        "mshta_inline",
+        "mshta_inline", "js_function", "js_timer_string",
+        "ps_xor_stream", "ps_compressed_payload",
     }
     if has_primary and (state.obfuscated or state.obfuscation_tactics & obf_tactics):
         state.add(
@@ -6085,7 +6622,8 @@ class ScriptIntentScanner:
             if not has_packer and not any(m in head_low for m in (
                 "wscript", "activexobject", "shell.application", "cmd.exe",
                 "cmd /c", "powershell", "createobject", "rundll32", "regsvr32",
-                "mshta", "wscript.shell",
+                "mshta", "wscript.shell", "child_process", "buffer.from(",
+                "new function(", "new function (",
             )):
                 return IntentResult(kind="js")
         # 已知脚本类型且体量可控时总是做语义解析，避免变量拼接/纯 diskpart 片段被预筛漏掉
