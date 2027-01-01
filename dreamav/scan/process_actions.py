@@ -38,8 +38,25 @@ def _audit(payload: dict[str, Any]) -> None:
         pass
 
 
+def _forensics_summary(forensics: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(forensics, dict):
+        return None
+    manifest = forensics.get("manifest") if isinstance(forensics.get("manifest"), dict) else {}
+    return {
+        "ok": bool(forensics.get("ok")),
+        "directory": forensics.get("directory"),
+        "regions": int(forensics.get("regions") or len(manifest.get("regions") or [])),
+        "total_bytes": int(forensics.get("total_bytes") or manifest.get("total_bytes") or 0),
+        "peb_findings": len(forensics.get("peb_findings") or manifest.get("peb_findings") or []),
+        "error": forensics.get("error") or (manifest.get("errors") or [None])[0],
+    }
+
+
 def terminate(pid: int, *, expected_name: str = "",
-              expected_exe: str = "") -> dict[str, Any]:
+              expected_exe: str = "",
+              capture_forensics: bool = True,
+              forensics_dir: str | None = None,
+              max_forensics_bytes: int = 16 * 1024 * 1024) -> dict[str, Any]:
     if psutil is None:
         return {"ok": False, "error": "psutil 不可用"}
     try:
@@ -64,6 +81,15 @@ def terminate(pid: int, *, expected_name: str = "",
             return {"ok": False, "error": "PID 已被复用，进程名不匹配，已取消"}
         if expected_exe and exe and os.path.normcase(exe) != os.path.normcase(expected_exe):
             return {"ok": False, "error": "PID 已被复用，可执行路径不匹配，已取消"}
+        forensics: dict[str, Any] | None = None
+        if capture_forensics:
+            try:
+                from ..forensics import pre_termination_capture
+                forensics = pre_termination_capture(
+                    pid, out_dir=forensics_dir, reason="pre_terminate",
+                    max_total_bytes=max(0, int(max_forensics_bytes)))
+            except Exception as exc:  # noqa: BLE001
+                forensics = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         proc.terminate()
         try:
             proc.wait(timeout=3)
@@ -79,16 +105,19 @@ def terminate(pid: int, *, expected_name: str = "",
                 "ts": round(time.time(), 3), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "action": "terminate", "pid": pid, "name": name, "exe": exe, "ok": False,
                 "error": "terminate requested but process still running",
+                "forensics": _forensics_summary(forensics),
             }
             _audit(payload)
             return {"ok": False, "pid": pid, "name": name,
-                    "error": "已请求终止，但进程仍在运行"}
+                    "error": "已请求终止，但进程仍在运行", "forensics": forensics}
         payload = {
             "ts": round(time.time(), 3), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
             "action": "terminate", "pid": pid, "name": name, "exe": exe, "ok": True,
+            "forensics": _forensics_summary(forensics),
         }
         _audit(payload)
-        return {"ok": True, "pid": pid, "name": name, "exe": exe}
+        return {"ok": True, "pid": pid, "name": name, "exe": exe,
+                "forensics": forensics}
     except psutil.NoSuchProcess:
         return {"ok": False, "error": "进程已退出"}
     except psutil.AccessDenied:
