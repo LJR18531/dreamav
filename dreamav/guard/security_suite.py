@@ -13,7 +13,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from ..scan import system_repair, uninstall_leftover, windows_update
+from ..scan import (
+    crash_doctor,
+    junk_cleaner,
+    port_exposure,
+    system_repair,
+    uninstall_leftover,
+    windows_update,
+)
 from .experience import ExperienceCenter
 from .popup_guard import PopupGuard
 from .shredder import FileShredder
@@ -89,6 +96,9 @@ class SecuritySuite:
                  "rules": self.popup_guard.status()["enabled_rule_count"]},
                 {"id": "system_repair", "label": "系统修复与补丁巡检", "ready": True},
                 {"id": "uninstall_leftover", "label": "软件卸载残留清理", "ready": True},
+                {"id": "port_exposure", "label": "本机监听端口与暴露面体检", "ready": os.name == "nt"},
+                {"id": "crash_doctor", "label": "蓝屏与崩溃诊断", "ready": os.name == "nt"},
+                {"id": "junk_cleaner", "label": "垃圾与临时文件清理", "ready": True},
             ],
         }
 
@@ -258,6 +268,22 @@ class SecuritySuite:
     def uninstall_leftover_clean(self, keys: Any = None, *, confirm: bool = False) -> dict[str, Any]:
         return uninstall_leftover.clean_uninstall_leftovers(
             keys, confirm=confirm is True, backup_dir=self.root / "uninstall_leftover")
+
+    # ------------------------------------------------------------ 监听端口暴露面体检
+    def port_exposure_scan(self) -> dict[str, Any]:
+        return port_exposure.scan_port_exposure()
+
+    # ------------------------------------------------------------ 蓝屏与崩溃诊断
+    def crash_doctor_scan(self, *, days: int = 30, limit: int = 200) -> dict[str, Any]:
+        return crash_doctor.scan_crash_diagnostics(days=days, limit=limit)
+
+    # ------------------------------------------------------------ 垃圾与临时文件清理
+    def junk_cleaner_scan(self) -> dict[str, Any]:
+        return junk_cleaner.scan_junk()
+
+    def junk_cleaner_clean(self, paths: Any = None, *, confirm: bool = False) -> dict[str, Any]:
+        return junk_cleaner.clean_junk(
+            paths, confirm=confirm is True, backup_dir=self.root / "junk_cleaner")
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -178,6 +178,8 @@ def _hide_window(hwnd: Any) -> bool:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.IsWindow.argtypes = [wintypes.HWND]
         user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
         user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
         user32.ShowWindow.restype = wintypes.BOOL
         value = int(hwnd, 16) if isinstance(hwnd, str) else int(hwnd)
@@ -185,7 +187,8 @@ def _hide_window(hwnd: Any) -> bool:
         if not user32.IsWindow(handle):
             return False
         user32.ShowWindow(handle, _SW_HIDE)
-        return True
+        # ShowWindow 返回值表示窗口之前是否可见而不是成功与否，按实际可见状态复核。
+        return not bool(user32.IsWindowVisible(handle))
     except Exception:  # noqa: BLE001
         return False
 
@@ -279,6 +282,15 @@ class PopupGuard:
             "note": "默认无规则；仅隐藏匹配窗口，不结束进程；隐藏事件可进入通知中心并遵循其静音/免打扰策略。",
         }
 
+    def _save_locked(self, previous: list[dict[str, Any]]) -> tuple[bool, str]:
+        """Persist current rules atomically; roll back memory state on storage failure."""
+        try:
+            self._save()
+            return True, ""
+        except OSError as exc:
+            self._rules = previous
+            return False, f"保存弹窗规则失败：{type(exc).__name__}: {exc}"
+
     def add_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
         try:
             clean = self._normalize_rule(rule)
@@ -287,18 +299,24 @@ class PopupGuard:
         with self._lock:
             if len(self._rules) >= _MAX_RULES:
                 return {"ok": False, "error": f"弹窗规则最多 {_MAX_RULES} 条，请先删除旧规则"}
+            previous = [dict(r) for r in self._rules]
             self._rules.append(clean)
-            self._save()
+            saved, error = self._save_locked(previous)
+            if not saved:
+                return {"ok": False, "error": error, "status": self.status()}
         return {"ok": True, "rule": dict(clean), "status": self.status()}
 
     def remove_rule(self, rule_id: str) -> dict[str, Any]:
         rid = str(rule_id or "").strip()
         with self._lock:
             before = len(self._rules)
+            previous = [dict(r) for r in self._rules]
             self._rules = [r for r in self._rules if r["id"] != rid]
             if len(self._rules) == before:
                 return {"ok": False, "error": "规则不存在", "status": self.status()}
-            self._save()
+            saved, error = self._save_locked(previous)
+            if not saved:
+                return {"ok": False, "error": error, "status": self.status()}
         return {"ok": True, "status": self.status()}
 
     def toggle_rule(self, rule_id: str, enabled: bool) -> dict[str, Any]:
@@ -306,15 +324,21 @@ class PopupGuard:
         with self._lock:
             for r in self._rules:
                 if r["id"] == rid:
+                    previous = [dict(x) for x in self._rules]
                     r["enabled"] = bool(enabled)
-                    self._save()
+                    saved, error = self._save_locked(previous)
+                    if not saved:
+                        return {"ok": False, "error": error, "status": self.status()}
                     return {"ok": True, "rule": dict(r), "status": self.status()}
         return {"ok": False, "error": "规则不存在", "status": self.status()}
 
     def clear_rules(self) -> dict[str, Any]:
         with self._lock:
+            previous = [dict(r) for r in self._rules]
             self._rules = []
-            self._save()
+            saved, error = self._save_locked(previous)
+            if not saved:
+                return {"ok": False, "error": error, "status": self.status()}
         return {"ok": True, "status": self.status()}
 
     # ------------------------------------------------------------- matching
@@ -451,6 +475,8 @@ class PopupGuard:
                 "hidden": ok,
             })
         notifications = self._emit_notifications(hits, results)
+        delivered = sum(1 for n in notifications
+                        if isinstance(n, dict) and n.get("ok") is not False)
         return {
             "ok": failed == 0,
             "executed": True,
@@ -459,7 +485,8 @@ class PopupGuard:
             "failed_count": failed,
             "results": results,
             "notifications": notifications,
-            "notification_count": len(notifications),
+            "notification_count": delivered,
+            "notification_attempts": len(notifications),
             "message": f"已隐藏 {hidden} 个匹配窗口（未结束任何进程）" + (f"，{failed} 个失败" if failed else ""),
             "note": "仅调用 ShowWindow(SW_HIDE)；目标程序可能自行重新显示窗口，本工具不自动循环拦截。隐藏事件会进入通知中心并遵循其静音/免打扰策略。",
         }

@@ -4330,6 +4330,37 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    # ---- 本机监听端口与暴露面体检（只读）
+    def port_exposure_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().port_exposure_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "listeners": [], "findings": [], "listener_count": 0}
+
+    # ---- 蓝屏与崩溃诊断（只读）
+    def crash_doctor_scan(self, days: Any = 30, limit: Any = 200) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().crash_doctor_scan(days=days, limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "dumps": [], "events": [], "bugcheck_codes": []}
+
+    # ---- 垃圾与临时文件清理（只删除白名单临时目录文件，先写清单备份，confirm 必须严格为 true）
+    def junk_cleaner_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().junk_cleaner_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "items": [], "total_count": 0}
+
+    def junk_cleaner_clean(self, paths: Any = None, confirm: bool = False) -> dict[str, Any]:
+        try:
+            selected = paths if isinstance(paths, (list, tuple)) else []
+            return self._enh_security_suite().junk_cleaner_clean(
+                list(selected), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:

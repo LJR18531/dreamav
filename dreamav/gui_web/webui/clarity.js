@@ -121,7 +121,7 @@
     const view = $('.panel-view[data-view="suite"]');
     if (!view) return;
     const groups = {
-      efficiency: ['suite-scenario-card', 'suite-unlocker-card', 'suite-netdoctor-card', 'suite-sysrepair-card', 'suite-popup-card', 'suite-leftover-card', 'suite-notification-card', 'suite-rightclick-card'],
+      efficiency: ['suite-scenario-card', 'suite-unlocker-card', 'suite-netdoctor-card', 'suite-sysrepair-card', 'suite-popup-card', 'suite-leftover-card', 'suite-ports-card', 'suite-crash-card', 'suite-junk-card', 'suite-notification-card', 'suite-rightclick-card'],
       privacy: ['suite-vault-card', 'suite-mail-card', 'suite-url-card', 'suite-privacy-card', 'suite-shred-card'],
     };
     Object.entries(groups).forEach(([group, ids]) => {

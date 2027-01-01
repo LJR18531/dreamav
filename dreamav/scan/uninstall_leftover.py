@@ -78,12 +78,16 @@ def _expand(path: str) -> str:
         return text
 
 
+def _is_msi_command(text: str) -> bool:
+    low = _text(text, 600).casefold()
+    return "msiexec" in low or ".msi" in low
+
+
 def _extract_uninstall_exe(uninstall_string: str) -> str:
     raw = _expand(uninstall_string)
     if not raw:
         return ""
-    low = raw.casefold()
-    if "msiexec" in low or low.endswith(".msi"):
+    if _is_msi_command(raw):
         return ""
     exe = ""
     if raw.startswith('"'):
@@ -146,30 +150,62 @@ def analyze_entry(raw: dict[str, Any], *, path_exists: Callable[[str], bool] | N
 
     reasons: list[str] = []
     install_location = result["install_location"]
+    install_missing = False
     if install_location:
         try:
             exists_loc = bool(exists(install_location))
         except OSError:
             exists_loc = False
         if not exists_loc:
+            install_missing = True
             reasons.append("InstallLocation 指向的目录不存在")
     exe = _extract_uninstall_exe(result["uninstall_string"])
+    exe_missing = False
+    exe_exists = False
     if exe:
         try:
-            exists_exe = bool(exists(exe))
+            exe_exists = bool(exists(exe))
         except OSError:
-            exists_exe = False
-        if not exists_exe:
+            exe_exists = False
+        if not exe_exists:
+            exe_missing = True
             reasons.append("卸载程序文件不存在")
+    quiet = _text(values.get("QuietUninstallString"), 600)
+    cmd_present = bool(result["uninstall_string"] or quiet)
 
-    if reasons:
+    # 宁可漏报也不误删：只有已安装痕迹确实不存在时才标为可清理残留。
+    if exe_missing and install_location and not install_missing:
+        # 安装目录仍在，仅卸载程序登记路径失效：程序文件尚未清理，不应当作残留删除登记
+        result["incomplete"] = True
+        result["reasons"] = ["卸载程序文件不存在，但安装目录仍存在，暂不判定为可清理残留"]
+    elif exe_missing and (not install_location or install_missing):
         result["stale"] = True
         result["removable"] = bool(result["key_id"])
         result["reasons"] = reasons
-    elif not install_location and not result["uninstall_string"] and not _text(values.get("QuietUninstallString")):
-        # 无路径可验证：宁可漏报残留，也不要误删正常卸载登记
-        result["incomplete"] = True
-        result["reasons"] = ["未登记安装目录与卸载命令，无法判定是否残留"]
+    elif install_missing or not install_location:
+        if not cmd_present:
+            if install_missing:
+                result["stale"] = True
+                result["removable"] = bool(result["key_id"])
+                result["reasons"] = reasons
+            else:
+                # 无路径可验证：宁可漏报残留，也不要误删正常卸载登记
+                result["incomplete"] = True
+                result["reasons"] = ["未登记安装目录与卸载命令，无法判定是否残留"]
+        elif exe_exists:
+            # 安装目录不在，但卸载程序可用：用户可通过系统卸载/修复，不提供清理
+            result["incomplete"] = True
+            result["reasons"] = ["安装目录不存在，但卸载程序文件仍存在，可使用系统卸载功能"]
+        elif _is_msi_command(result["uninstall_string"]) or _is_msi_command(quiet):
+            # Windows Installer 管理的登记不能仅凭 InstallLocation 缺失判为残留
+            result["incomplete"] = True
+            result["reasons"] = ["卸载命令由 Windows Installer（msiexec）管理，暂不判定为残留"]
+        elif install_missing:
+            result["incomplete"] = True
+            result["reasons"] = ["安装目录不存在，但存在无法校验的卸载命令，暂不判定为残留"]
+        else:
+            result["incomplete"] = True
+            result["reasons"] = ["未登记安装目录，卸载命令无法校验，无法判定是否残留"]
     return result
 
 

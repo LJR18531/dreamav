@@ -1477,10 +1477,12 @@
       const summary = $('#suite-leftover-summary');
       if (pill) pill.textContent = '清理中…';
       const res = await api('uninstall_leftover_clean', keys, true);
-      const backupPath = res && res.executed && res.backup_path ? res.backup_path : '';
+      let resultNote = '';
       if (res && res.executed) {
         if (pill) pill.textContent = res.ok ? `已清理 ${res.removed_count || 0} 条` : `清理 ${res.removed_count || 0} 条，失败 ${res.failed_count || 0} 条`;
-        if (summary) summary.textContent = (res.message || '') + (backupPath ? ` 备份：${backupPath}` : '') + (res.rejected && res.rejected.length ? `；${res.rejected.length} 项被拒绝：${res.rejected.map((r) => r.error).join('；')}` : '');
+        resultNote = (res.message || '') + (res.backup_path ? ` 备份：${res.backup_path}` : '') +
+          (res.rejected && res.rejected.length ? `；${res.rejected.length} 项被拒绝：${res.rejected.map((r) => r.error).join('；')}` : '');
+        if (summary) summary.textContent = resultNote;
         toast(res.message || '残留清理完成', res.ok ? 'success' : 'error');
       } else if (res && res.confirmation_required) {
         if (summary) summary.textContent = res.message || '需要二次确认';
@@ -1488,8 +1490,212 @@
         if (summary) summary.textContent = (res && (res.error || res.message)) || '残留清理未执行';
         toast((res && (res.error || res.message)) || '残留清理未执行', 'error');
       }
-      await scanLeftover();
-      if (backupPath && summary) summary.textContent += ` 上次清理备份：${backupPath}`;
+      if (res && res.executed) {
+        await scanLeftover();
+        if (resultNote && summary) summary.textContent += ` 上次清理：${resultNote}`;
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------ 监听端口与暴露面体检 */
+  function renderPortExposure(res) {
+    const pill = $('#suite-ports-pill');
+    const summary = $('#suite-ports-summary');
+    const list = $('#suite-ports-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描监听端口失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描监听端口失败')}</div>`;
+      return;
+    }
+    const listeners = res.listeners || [];
+    const findings = res.findings || [];
+    const needCount = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = needCount ? `${needCount} 项需关注` : (findings.length ? '仅提示项' : `${res.exposed_count || 0} 个对外监听`);
+    if (summary) {
+      summary.textContent = `只读扫描 ${res.listener_count || 0} 个监听端点：对外 ${res.exposed_count || 0} 个、仅回环 ${res.loopback_count || 0} 个；高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。不探测端口、不修改防火墙、不结束进程。`;
+    }
+    const rows = [];
+    findings.slice(0, 60).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')} · PID ${esc(f.pid || 0)}${f.process_name ? ' · ' + esc(f.process_name) : ''}</div></div></div>`);
+    });
+    listeners.slice(0, 80).forEach((l) => {
+      const scope = l.address_scope === 'all' ? '所有地址' : l.address_scope === 'loopback' ? '仅回环' : '指定地址';
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(String(l.proto || '').toUpperCase())} ${esc(l.local_address || '')}:${esc(l.local_port || 0)} <span class="enh-chip">${esc(scope)}</span>${l.exposed ? ' <span class="enh-chip">对外监听</span>' : ''}${l.user_writable ? ' <span class="enh-chip">用户可写路径</span>' : ''}</div>` +
+        `<div class="enh-row-sub">${esc(l.process_name || '未知进程')}（PID ${esc(l.pid || 0)}）${l.executable_path ? ' · ' + esc(l.executable_path) : ' · 进程路径不可读（可能需管理员权限）'}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">当前没有监听端点</div>';
+  }
+
+  async function scanPortExposure() {
+    const pill = $('#suite-ports-pill');
+    const scanBtn = $('#suite-ports-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderPortExposure(await api('port_exposure_scan'));
+    } catch (error) {
+      renderPortExposure({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindPortExposure() {
+    $('#suite-ports-scan')?.addEventListener('click', scanPortExposure);
+  }
+
+  /* ------------------------------------------------------------ 蓝屏与崩溃诊断 */
+  function renderCrashDoctor(res) {
+    const pill = $('#suite-crash-pill');
+    const summary = $('#suite-crash-summary');
+    const list = $('#suite-crash-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描崩溃记录失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描崩溃记录失败')}</div>`;
+      return;
+    }
+    const dumps = res.dumps || [];
+    const events = res.events || [];
+    const codes = res.bugcheck_codes || [];
+    if (pill) pill.textContent = events.length || dumps.length ? `${events.length} 事件 · ${res.dump_count || 0} 转储` : '未见崩溃记录';
+    if (summary) {
+      summary.textContent = `只读检查最近 ${res.days || 30} 天：转储文件 ${res.dump_count || 0} 个、相关事件 ${events.length} 条${codes.length ? '；停止代码 ' + codes.map((c) => c.code).join('、') : ''}。不读取转储内容、不加载调试器。`;
+    }
+    const rows = [];
+    (res.warnings || []).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">诊断提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    codes.forEach((c) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(c.code || '')} ${esc(c.name || '')} <span class="enh-chip">出现 ${esc(c.occurrences || 0)} 次</span></div>` +
+        `<div class="enh-row-sub">${esc(c.meaning || '')}${c.advice ? ' 建议：' + esc(c.advice) : ''}</div></div></div>`);
+    });
+    events.slice(0, 20).forEach((e) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(e.title || '系统事件')} <span class="enh-chip">事件 ${esc(e.id || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(e.time || '时间未知')}${e.provider ? ' · ' + esc(e.provider) : ''}${e.meaning ? ' · ' + esc(e.meaning) : ''}</div>` +
+        `${e.message ? `<div class="enh-row-sub">${esc(String(e.message).slice(0, 320))}</div>` : ''}</div></div>`);
+    });
+    dumps.slice(0, 30).forEach((d) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">转储文件：${esc(d.name || '')} <span class="enh-chip">${esc(d.size_text || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(d.directory_label || '转储目录')} · ${esc(d.modified_at || '')} · ${esc(d.directory || '')}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现最近 30 天内的系统蓝屏/崩溃事件或转储文件</div>';
+  }
+
+  async function scanCrashDoctor() {
+    const pill = $('#suite-crash-pill');
+    const scanBtn = $('#suite-crash-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderCrashDoctor(await api('crash_doctor_scan'));
+    } catch (error) {
+      renderCrashDoctor({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindCrashDoctor() {
+    $('#suite-crash-scan')?.addEventListener('click', scanCrashDoctor);
+  }
+
+  /* ------------------------------------------------------------ 垃圾与临时文件清理 */
+  let junkItems = [];
+
+  function selectedJunkPaths() {
+    return $$('#suite-junk-list input[data-junk-path]')
+      .filter((cb) => cb.checked).map((cb) => cb.getAttribute('data-junk-path') || '').filter(Boolean);
+  }
+
+  function syncJunkButton() {
+    const btn = $('#suite-junk-clean');
+    if (btn) btn.disabled = selectedJunkPaths().length === 0;
+  }
+
+  function renderJunk(res) {
+    const pill = $('#suite-junk-pill');
+    const summary = $('#suite-junk-summary');
+    const list = $('#suite-junk-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      junkItems = [];
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描临时文件失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描临时文件失败')}</div>`;
+      syncJunkButton();
+      return;
+    }
+    junkItems = res.items || [];
+    if (pill) pill.textContent = `${res.total_count || 0} 项 · ${res.total_size_text || '0 B'}`;
+    if (summary) {
+      summary.textContent = `只读扫描白名单临时/缓存目录：共 ${res.total_count || 0} 个超过保留时长的普通文件，合计 ${res.total_size_text || '0 B'}${res.truncated ? '（列入项较多，仅展示前 200 项）' : ''}。清理只删除所选文件并先写清单备份，不进回收站、不删除目录。`;
+    }
+    if (!junkItems.length) {
+      list.innerHTML = '<div class="enh-empty">未发现超过保留时长的可清理临时文件</div>';
+      syncJunkButton();
+      return;
+    }
+    list.innerHTML = junkItems.map((e) => {
+      const p = esc(e.path || '');
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title"><label class="enh-check"><input type="checkbox" class="suite-junk-check" data-junk-path="${p}" /><span>${esc(e.name || '')}</span></label> <span class="enh-chip">${esc(e.size_text || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(e.root_label || '临时目录')} · 修改于 ${esc(e.modified_at || '')} · ${p}</div></div></div>`;
+    }).join('');
+    syncJunkButton();
+  }
+
+  async function scanJunk() {
+    const pill = $('#suite-junk-pill');
+    const scanBtn = $('#suite-junk-scan');
+    const cleanBtn = $('#suite-junk-clean');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    if (cleanBtn) cleanBtn.disabled = true;
+    try {
+      renderJunk(await api('junk_cleaner_scan'));
+    } catch (error) {
+      renderJunk({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindJunk() {
+    $('#suite-junk-scan')?.addEventListener('click', scanJunk);
+    $('#suite-junk-list')?.addEventListener('change', (event) => {
+      if (event.target && event.target.classList && event.target.classList.contains('suite-junk-check')) syncJunkButton();
+    });
+    $('#suite-junk-clean')?.addEventListener('click', async () => {
+      const paths = selectedJunkPaths();
+      if (!paths.length) { toast('请先勾选要清理的临时文件', 'error'); return; }
+      const chosen = junkItems.filter((e) => paths.includes(e.path));
+      const total = chosen.reduce((sum, e) => sum + (Number(e.size) || 0), 0);
+      const names = chosen.slice(0, 8).map((e) => `· ${e.size_text || ''} ${e.path}`).join('\n');
+      const ok = await secureConfirm('清理所选临时文件',
+        `将永久删除下列 ${paths.length} 个临时/缓存文件，合计约 ${fmtSize(total)}（不进入回收站，不删除目录）：\n${names}${paths.length > 8 ? `\n…其余 ${paths.length - 8} 个` : ''}\n\n删除前会先写入 JSON 清理清单（只记录路径/大小/修改时间，不保留文件内容）；仅删除仍在白名单目录内且大小、修改时间未变化的普通文件。是否继续？`,
+        '确认清理', true);
+      if (!ok) return;
+      const pill = $('#suite-junk-pill');
+      const summary = $('#suite-junk-summary');
+      if (pill) pill.textContent = '清理中…';
+      const res = await api('junk_cleaner_clean', paths, true);
+      let resultNote = '';
+      if (res && res.executed) {
+        if (pill) pill.textContent = res.ok ? `已清理 ${res.removed_count || 0} 项` : `清理 ${res.removed_count || 0} 项，失败 ${res.failed_count || 0} 项`;
+        resultNote = (res.message || '') + (res.backup_path ? ` 清理清单：${res.backup_path}` : '');
+        if (summary) summary.textContent = resultNote;
+        toast(res.message || '临时文件清理完成', res.ok ? 'success' : 'error');
+      } else if (res && res.confirmation_required) {
+        if (summary) summary.textContent = res.message || '需要二次确认';
+      } else {
+        if (summary) summary.textContent = (res && (res.error || res.message)) || '清理未执行';
+        toast((res && (res.error || res.message)) || '清理未执行', 'error');
+      }
+      if (res && res.executed) {
+        await scanJunk();
+        if (resultNote && summary) summary.textContent += ` 上次清理：${resultNote}`;
+      }
     });
   }
 
@@ -1525,6 +1731,9 @@
     bindSystemRepair();
     bindPopup();
     bindLeftover();
+    bindPortExposure();
+    bindCrashDoctor();
+    bindJunk();
   }
 
   window.DreamAVSecuritySuite = {

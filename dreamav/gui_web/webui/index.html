@@ -1022,7 +1022,7 @@
 
         <!-- 安全体验中心 -->
         <section class="panel-view" data-view="suite" data-active-tab="efficiency" hidden>
-          <p class="panel-desc">防勒索保险库、文件解除占用、安全文件粉碎、网络体检与 DHCP 检测、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理。所有能力均为 DreamAV 原创实现。</p>
+          <p class="panel-desc">防勒索保险库、文件解除占用、安全文件粉碎、网络体检与 DHCP 检测、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理、弹窗管控、系统修复与官方更新、卸载残留清理、监听端口暴露面体检、蓝屏与崩溃诊断、临时文件清理。所有能力均为 DreamAV 原创实现。</p>
           <div class="clarity-tabs" id="suite-tabs" role="tablist" aria-label="安全体验中心分类">
             <button class="clarity-tab is-active" type="button" role="tab" aria-selected="true" data-suite-tab="efficiency">场景与效率</button>
             <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-suite-tab="privacy">数据与隐私</button>
@@ -1264,6 +1264,34 @@
             </div>
             <div class="enh-muted" id="suite-leftover-summary">只读扫描；清理只删除残留的卸载登记项并先备份，不会删除文件或文件夹。</div>
             <div class="enh-list enh-compact" id="suite-leftover-list"><div class="enh-empty">点击「扫描卸载残留」查找失效的卸载登记项</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-ports-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">监听端口与暴露面体检</div><div class="enh-card-sub">只读解析本机 TCP 监听与 UDP 端点，区分仅回环与对外监听，并标记常见远程管理/共享/数据库/缓存端口及用户可写目录进程；只给出配置建议，不探测端口、不修改防火墙、不结束进程。</div></div><span class="enh-pill" id="suite-ports-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-ports-scan">扫描监听端口</button>
+            </div>
+            <div class="enh-muted" id="suite-ports-summary">只读体检；系统服务对外监听不一定代表漏洞，请结合网络环境人工判断。</div>
+            <div class="enh-list enh-compact" id="suite-ports-list"><div class="enh-empty">点击「扫描监听端口」查看当前对外监听与关注项</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-crash-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">蓝屏与崩溃诊断</div><div class="enh-card-sub">只读查看系统 Minidump 与应用 CrashDumps 转储文件元数据，以及 System 事件日志中最近 30 天的 BugCheck（1001）/意外重启（41）事件和常见停止代码含义；不读取转储内容、不加载调试器。</div></div><span class="enh-pill" id="suite-crash-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-crash-scan">扫描崩溃记录</button>
+            </div>
+            <div class="enh-muted" id="suite-crash-summary">只读诊断；停止代码含义仅作排查线索，具体致因需结合转储分析。</div>
+            <div class="enh-list enh-compact" id="suite-crash-list"><div class="enh-empty">点击「扫描崩溃记录」查看最近蓝屏/崩溃事件与转储文件</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-junk-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">垃圾与临时文件清理</div><div class="enh-card-sub">只列出白名单临时/缓存目录（用户临时目录、Windows 临时目录、崩溃转储、系统 Minidump、IE/INetCache）中超过保留时长的普通文件（临时目录默认 7 天、崩溃转储 1 天）；清理前先写清单备份，确认后只删除所选文件（不进入回收站），绝不删除目录或符号链接。</div></div><span class="enh-pill" id="suite-junk-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-junk-scan">扫描可清理文件</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-junk-clean" disabled>清理所选文件</button>
+            </div>
+            <div class="enh-muted" id="suite-junk-summary">只读扫描；清理仅删除所选普通文件并写清单（不保留文件内容），请确认不再需要这些临时文件。</div>
+            <div class="enh-list enh-compact" id="suite-junk-list"><div class="enh-empty">点击「扫描可清理文件」查看白名单目录中的旧临时文件</div></div>
           </div>
         </section>
 

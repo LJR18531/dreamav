@@ -22,7 +22,6 @@ import json
 import os
 import platform
 import re
-import subprocess
 import time
 from typing import Any, Callable
 

@@ -117,3 +117,52 @@
 
 - 新增 `tests/test_suite_tools_097.py`（11 项）：弹窗规则 notify 字段与持久化、sink 事件字段/关闭记录/异常隔离、SecuritySuite 与通知中心融合（默认可见 → 静音应用 `muted_app` 抑制 → 静默分类 `suppressed_category` 抑制）、官方更新版本匹配、扫描脚本固定参数与 JSON 规范化/容错、安装 GUID 校验与确认门控/固定脚本/成功/部分成功/失败/超时/非法输出、卸载残留分析（引号/空格路径、msiexec、无信息、系统组件、非法键）、扫描/清理门控/备份/拒绝/删除失败/reader 注入。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_r0_client.py`，最终结果 **93 passed in 11.73s**（2027-01-01，含 UTF-8 输出/唯一备份文件名/版本架构显示与 WebUI 交互修正后的复跑）；`node --check security_suite.js clarity.js` 通过。未在本机真实执行 Windows Update 下载/安装或真实注册表删除（均通过注入 runner/deleter 单测），未加载任何驱动。
+
+## 8. 继续新增原创小工具与既有工具健壮性审计（2027-01-01）
+
+### 8.1 监听端口与暴露面体检（`dreamav/scan/port_exposure.py`）
+
+- **只读采集**：执行系统固定路径 `System32\netstat.exe -ano`（不经 shell、无用户参数、15 秒超时），仅解析 TCP 监听与 UDP 端点；不探测端口、不发起连接、不修改防火墙、不结束进程。`listeners` / `collector` / `path_resolver` 均可注入用于离线测试。
+- **地址与进程归类**：区分仅回环（`127.0.0.0/8`、`::1`、`localhost`）、所有地址（`0.0.0.0`、`::`、`*`）、指定地址；使用 `QueryFullProcessImageNameW` 解析进程路径（无权限时如实标记路径不可读，不猜测）。去重 `(协议, 地址, 端口, PID)`，监听端点上限 400、关注项上限 300。
+- **低噪声提示规则**：
+  - 常见远程管理/共享/数据库/缓存端口对外监听给出配置建议：Telnet 23、Docker 2375、Memcached 11211 为高关注；FTP/TFTP/RPC/NetBIOS/SMB/SQL Server/MySQL/PostgreSQL/Redis/MongoDB/Elasticsearch/RDP/VNC/WinRM 为中关注；
+  - Windows 默认系统进程（`System` / `svchost.exe`）的 135/139/445 自动降级为「提示」，不把默认系统服务当作告警；
+  - 对外监听进程位于用户临时目录、Windows 临时目录、下载目录、公共目录等用户可写位置时标「高关注」，仅回环监听不触发；
+  - 仅展示事实与建议，不判定漏洞或恶意；无高/中关注项时状态为 `ok`。
+- API `port_exposure_scan`（只读）；WebUI 新增「监听端口与暴露面体检」卡片（扫描按钮、摘要计数、关注项与监听端点列表）。
+
+### 8.2 蓝屏与崩溃诊断（`dreamav/scan/crash_doctor.py`）
+
+- **只读转储元数据**：枚举系统 `%SystemRoot%\Minidump` 与应用 `%LOCALAPPDATA%\CrashDumps` 顶层 `.dmp` 文件（跳过符号链接/重解析点/子目录），仅记录名称、大小、修改时间并倒序展示；不读取或上传转储内容。
+- **系统事件日志摘要**：固定 PowerShell `Get-WinEvent` 只读查询 `System` 日志最近 30 天（参数 1–365 天）事件 ID 41（意外重启）与 1001 中带 BugCheck/错误检查/停止代码的记录，最多 50 条；单条消息截断 1200 字；支持 `event_runner` 注入离线测试。
+- **停止代码识别**：从消息提取并规范化 `0xXXXXXXXX`，内置 11 个常见停止代码的中文名称/含义/排查建议（0xA/0x1E/0x3B/0x50/0x7E/0xD1/0xEF/0xF4/0x9F/0x133/0x139），未收录代码如实标注「未收录的停止代码」；事件日志或部分转储目录失败时保留其余结果并返回 `warnings`，不把致因说死。
+- API `crash_doctor_scan`（只读）；WebUI 新增「蓝屏与崩溃诊断」卡片（事件/停止代码/转储列表、警告与只读说明）。
+
+### 8.3 垃圾与临时文件清理（`dreamav/scan/junk_cleaner.py`）
+
+- **白名单目录**：用户临时目录（`%TEMP%`/`%LOCALAPPDATA%\Temp`）、Windows 临时目录、应用崩溃转储（仅 `.dmp`）、系统 Minidump（仅 `.dmp`）、IE/INetCache；普通临时目录与系统 Minidump 保留 7 天，应用崩溃转储默认保留 1 天；不触碰文档、系统、程序目录与回收站。
+- **只读扫描** `scan_junk`：仅遍历白名单根目录，遇符号链接/重解析点直接跳过不跟随；只收集普通文件；单次扫描条目上限 20000、候选 5000、总量 2 GiB，展示前 200 项（按大小降序）并标注 `truncated`；不修改任何文件。
+- **确认清理** `clean_junk(paths, confirm)`：
+  - `paths` 必须为绝对路径列表、最多 200 项；`confirm` 必须严格布尔 `True`（字符串/数字拒绝），未确认只返回 `confirmation_required` 且不做任何文件操作；
+  - 逐项复核：位于白名单根内（`commonpath` 包含检查）、路径祖先与根目录均非符号链接/重解析点、文件本身非重解析点且为普通文件、扩展名符合该根限制、超过保留时长、总大小不超过 2 GiB；
+  - 先原子写入唯一命名 JSON 清理清单（`junk_backup_YYYYmmdd_HHMMSS_<uuid8>.json`，仅记录路径/大小/修改时间，不保留内容），写入失败即中止不删文件；缺少备份目录直接中止；
+  - 删除前再次 `lstat` 复核类型、大小、修改时间未变化；变化/消失进 `skipped`，删除失败进 `failed` 不中断其他项；只 `unlink` 普通文件，绝不删除目录。
+- API `junk_cleaner_scan`（只读）、`junk_cleaner_clean(paths, confirm)`（写，本地会话保护）；WebUI 新增「垃圾与临时文件清理」卡片（扫描、逐项勾选、二次确认清理、清理清单与结果展示）。
+
+### 8.4 既有小工具审计与修复
+
+- **弹窗窗口管控 `PopupGuard`**：
+  - 规则新增/删除/启停/清空改为先保存再提交，磁盘写入失败时回滚内存规则并返回「保存弹窗规则失败」，避免内存状态与磁盘不一致；
+  - `_hide_window` 在 `ShowWindow(SW_HIDE)` 后复核 `IsWindowVisible`，不再仅凭 `ShowWindow` 返回值误报隐藏成功；
+  - `apply_once` 的 `notification_count` 改为实际成功送入通知 sink 的条数（失败/异常不计入，另给 `notification_attempts`），避免通知中心写入失败时虚报已记录。
+- **软件卸载残留清理 `uninstall_leftover`**：收紧残留判定减少误报——
+  - 安装目录缺失但卸载程序仍存在、安装目录仍在但卸载程序登记路径失效、或卸载命令由 Windows Installer（`msiexec`/`.msi`）管理时，不再标为 `stale/removable`，改列 `incomplete` 不提供清理；
+  - 仅在卸载程序文件确实缺失且安装目录也不存在、或安装目录缺失且完全没有卸载命令、或卸载程序缺失且未登记安装目录时判为可清理残留；原有已缺失目录+卸载程序用例保持检出。
+- **蓝屏与崩溃诊断**：兼容 PowerShell 单条事件被序列化为对象而非数组的情况，统一归一为事件列表。
+- **WebUI 行为**：卸载残留与临时文件清理完成后重新扫描时保留「上次清理」结果（备份清单/拒绝/失败摘要），清理未执行时不再被重扫覆盖错误提示；此前轮次已修复的弹窗规则数量徽标不更新、巡检失败锁死 SFC/DISM 按钮、备份路径被重扫覆盖等问题保持修复。
+
+### 8.5 验证（2027-01-01）
+
+- 新增 `tests/test_suite_tools_098.py`（11 项）：netstat 解析与 IPv4/IPv6/UDP 过滤、监听归类/去重/端口建议/用户可写目录告警/系统默认端口降级、采集失败与注入；BugCheck 代码提取与中文说明、转储元数据排序/过滤/上限、事件日志过滤与失败降级、单对象兼容；临时文件白名单/保留时长/扩展名/根去重/展示截断、确认门控/路径校验/备份失败中止/清理成功与清单校验/删除失败不中断/扩展名二次拒绝、卸载残留误报防护、弹窗规则保存失败回滚与通知失败不计送达、静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_r0_client.py`，结果 **104 passed in 14.35s**；`node --check security_suite.js clarity.js` 通过。
+- 边界：清理单测仅删除 pytest 临时目录中的测试文件；未对真实系统临时目录执行清理、未真实隐藏窗口、未加载任何驱动；仅在本机真实只读执行过一次 `netstat` 端口扫描验证采集与解析。
