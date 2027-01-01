@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（Anvil-SAMS 完整 ABI 接入：精确引擎、热行与诊断）
+
+- `dreamav/scan/sams.py`：完整绑定上游 v0.1 全部 8 个 C 导出（Create/CreateEx/CreateMasked/Destroy/Search/NodeCount/HotRows/MemoryBytes），新增原生精确 AC `ExactMatcher`（支持 `merge_outputs`、`sample`/`hot_rows` 与二进制字面量），`LiteralMatcher` 改为继承精确引擎并移除全 `0xFF` 掩码模拟；`MaskedMatcher` 透传 `sample`/`hot_rows`，统一句柄生命周期、结果校验、异常安全销毁与 `nodes`/`hot_rows`/`memory_bytes`/`pattern_count`/`closed` 指标；按上游源码对齐线程模型（精确引擎 const 并发搜索、掩码引擎实例锁串行），补 `python -m dreamav.scan.sams` JSON 诊断入口与扩展自检（掩码通配、精确重叠/后缀输出、CreateEx 路径）。
+- `dreamav/features/pe_features.py`：48 个 PE 关键字统一复用 `sams.cached_literal_matcher()` 共享精确 AC 缓存，删除本地重复懒加载锁与缓存。
+- `dreamav/packers/peid.py`：索引缓存 key 纳入 SAMS 后端代数，运行期切换 `DREAMAV_SAMS_DLL` 自动重建；懒加载后端发现代数变化时关闭旧句柄并重建/回退 AC；`close()` 标记关闭并清空句柄，保证幂等。
+- `third_party/anvil-sams/README.md`：更新可复现构建脚本（portable + AVX2 两版）与全部 8 个导出/精确·掩码匹配器/诊断方式说明。
+验证：SAMS 与模型定向测试 52 passed；SAMS/脚本/格式/下载器/PE 特征/引擎/模型关联回归 432 passed；`python -m dreamav.scan.sams` 自检 ok、退出码 0（8 导出完整、`variant=avx2`）；精确 AC 对比全 `0xFF` 掩码（48 个 PE 关键字、约 700KB 密集样本）搜索 2.16ms vs 3.20ms（约 1.48×）、内存 447,936 vs 464,320 字节；2600 条随机模式使用 `CreateEx` sample 实测触发热点行（`hot_rows` 20/192）。
+
 ## 2027-01-02（Anvil-SAMS 第三轮：脚本预筛、ELF/下载器信号与 PEiD 快解析）
 
 - `dreamav/scan/sams.py`：新增 `cached_literal_matcher()` 共享按后端代数/字面量表缓存的 `LiteralMatcher`，统一各扫描入口的懒加载与线程安全；非法输入/后端不可用返回 `None`。

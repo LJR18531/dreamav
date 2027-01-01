@@ -133,6 +133,45 @@ def test_peid_lazy_backends_and_truncation_fallback(monkeypatch) -> None:
     assert [(h.name, h.offset) for h in fallback] == [(h.name, h.offset) for h in indexed]
 
 
+def test_peid_backend_rebuilds_on_sams_env_change(monkeypatch) -> None:
+    _require_sams()
+    sigs = [
+        peid.PackerSignature("C", b"\x50\x51\x52\x53", b"\xff\xff\xff\xff", False, 4),
+        peid.PackerSignature("W", b"\x55\x8b\xec\x00", b"\xff\xff\xff\x00", False, 4),
+    ]
+    matcher = peid.PeidMatcher(signatures=sigs)
+    backend = matcher._index.backend
+    first = backend.sams()
+    assert first is not None and not first.closed
+    monkeypatch.setenv("DREAMAV_SAMS_DLL", "0")
+    assert backend.sams() is None
+    assert first.closed
+    monkeypatch.delenv("DREAMAV_SAMS_DLL", raising=False)
+    second = backend.sams()
+    assert second is not None and second is not first and not second.closed
+    backend.close()
+    assert second.closed
+    assert backend.sams() is None
+
+
+def test_peid_index_cache_tracks_sams_generation(tmp_path, monkeypatch) -> None:
+    _require_sams()
+    db = tmp_path / "userdb.txt"
+    db.write_text("[TEST]\nsignature = 50 51 52 53\nep_only = false\n", encoding="utf-8")
+    try:
+        monkeypatch.delenv("DREAMAV_SAMS_DLL", raising=False)
+        gen1 = peid._sams_backend_generation()
+        idx1 = peid._cached_index(db, None)
+        monkeypatch.setenv("DREAMAV_SAMS_DLL", "0")
+        gen2 = peid._sams_backend_generation()
+        assert gen2 != gen1
+        idx2 = peid._cached_index(db, None)
+        assert idx2 is not idx1
+        assert idx2.sams is None
+    finally:
+        peid.clear_index_cache()
+
+
 # ------------------------------------------------------------ ECSA 批量
 class _BatchSession:
     def __init__(self, scale: float) -> None:

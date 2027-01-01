@@ -33,7 +33,6 @@ byte_entropy      256   16×16 字节-熵二维直方图（加壳检测）
 from __future__ import annotations
 
 import math
-import threading
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -181,32 +180,17 @@ _KW_ALL_LEN2 = all(len(kb) >= 2 for _, kb in _KEYWORD_PAIRS)
 # Anvil-SAMS 精确字面量后端（可选）：48 个关键字一次 C 扫完，比 numpy 前 2 字节
 # 预筛少分配 ~2×len(sample) 的过渡数组，4MB 样本约快 2.5×。命中数超过容量时
 # 回退旧的 numpy/AC 路径，绝不接受截断结果（关键字集合必须与旧实现逐位一致）。
-_KEYWORD_SAMS_LOCK = threading.Lock()
-_KEYWORD_SAMS_CACHE: tuple[int, Any] | None = None
 _KEYWORD_SAMS_THRESHOLD = 2048
 _KEYWORD_SAMS_CAPACITY = 4096
+_KEYWORD_LITERALS = tuple(kb for _kw, kb in _KEYWORD_PAIRS)
 
 
 def _keyword_sams_matcher() -> Any:
-    """按后端代数懒建并缓存关键字字面量匹配器；不可用返回 None。"""
-    global _KEYWORD_SAMS_CACHE
+    """复用 scan.sams 的共享字面量缓存（精确 AC 引擎）；不可用返回 None。"""
     try:
         from ..scan import sams as sams_mod
 
-        if not sams_mod.available():
-            return None
-        generation = sams_mod.backend_generation()
-        cached = _KEYWORD_SAMS_CACHE
-        if cached is not None and cached[0] == generation:
-            return cached[1]
-        with _KEYWORD_SAMS_LOCK:
-            cached = _KEYWORD_SAMS_CACHE
-            if cached is not None and cached[0] == generation:
-                return cached[1]
-            patterns = [(idx, kb) for idx, (_kw, kb) in enumerate(_KEYWORD_PAIRS)]
-            matcher = sams_mod.LiteralMatcher(patterns)
-            _KEYWORD_SAMS_CACHE = (generation, matcher)
-            return matcher
+        return sams_mod.cached_literal_matcher(_KEYWORD_LITERALS)
     except Exception:  # noqa: BLE001 - 原生后端任何异常都走旧路径
         return None
 

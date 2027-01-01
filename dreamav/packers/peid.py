@@ -123,6 +123,8 @@ class _PeidBackends:
         self.always_scan = frozenset(always_scan)
         self._lock = threading.Lock()
         self._sams_built = False
+        self._sams_closed = False
+        self._sams_generation = -1
         self._sams: object | None = None
         self._sams_sigs: tuple[int, ...] = ()
         self._automaton_built = False
@@ -130,23 +132,43 @@ class _PeidBackends:
 
     def sams(self) -> object | None:
         with self._lock:
-            if not self._sams_built:
-                self._sams_built = True
-                try:
-                    from ..scan import sams as sams_mod
+            if self._sams_closed:
+                return None
+            sams_mod = None
+            generation = -1
+            available = False
+            try:
+                from ..scan import sams as sams_mod
 
-                    if sams_mod.available():
-                        patterns: list[tuple[int, bytes, bytes]] = []
-                        for sig_idx, sig in enumerate(self.signatures):
-                            if sig.ep_only or sig_idx in self.always_scan:
-                                continue
-                            patterns.append((sig_idx, sig.pattern, sig.mask))
-                        if patterns:
-                            self._sams = sams_mod.MaskedMatcher(patterns)
-                            self._sams_sigs = tuple(item[0] for item in patterns)
-                except Exception:  # noqa: BLE001 - 原生后端失败一律回退
-                    self._sams = None
-                    self._sams_sigs = ()
+                generation = sams_mod.backend_generation()
+                available = sams_mod.available()
+            except Exception:  # noqa: BLE001 - 原生后端不可用
+                pass
+            if self._sams_built and self._sams_generation == generation:
+                return self._sams
+            if self._sams is not None:
+                try:
+                    self._sams.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._sams = None
+                self._sams_sigs = ()
+            self._sams_built = True
+            self._sams_generation = generation
+            if not available or sams_mod is None:
+                return None
+            try:
+                patterns: list[tuple[int, bytes, bytes]] = []
+                for sig_idx, sig in enumerate(self.signatures):
+                    if sig.ep_only or sig_idx in self.always_scan:
+                        continue
+                    patterns.append((sig_idx, sig.pattern, sig.mask))
+                if patterns:
+                    self._sams = sams_mod.MaskedMatcher(patterns)
+                    self._sams_sigs = tuple(item[0] for item in patterns)
+            except Exception:  # noqa: BLE001 - 原生后端失败一律回退
+                self._sams = None
+                self._sams_sigs = ()
             return self._sams
 
     @property
@@ -171,12 +193,14 @@ class _PeidBackends:
 
     def close(self) -> None:
         with self._lock:
+            self._sams_closed = True
             if self._sams is not None:
                 try:
                     self._sams.close()
                 except Exception:  # noqa: BLE001
                     pass
                 self._sams = None
+                self._sams_sigs = ()
 
 
 @dataclass(frozen=True)
@@ -447,11 +471,24 @@ def _db_identity(path: Path) -> tuple[str, int, int]:
         return (str(path), 0, -1)
 
 
+def _sams_backend_generation() -> int:
+    try:
+        from ..scan import sams as sams_mod
+
+        return int(sams_mod.backend_generation())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _PeidIndex:
-    """db 文件 (mtime, size) 维度的进程内缓存：worker 启动不再重解析 5591 条签名。"""
+    """db 文件 (mtime, size) + SAMS 后端代数的进程内缓存：切换 DLL 后缓存失效。"""
     path = Path(db_path)
     identity = _db_identity(path)
-    key = (identity, name_filter.pattern if name_filter is not None else None)
+    key = (
+        identity,
+        name_filter.pattern if name_filter is not None else None,
+        _sams_backend_generation(),
+    )
     with _CACHE_LOCK:
         cached = _INDEX_CACHE.get(key)
     if cached is not None:
