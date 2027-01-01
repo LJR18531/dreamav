@@ -7,10 +7,16 @@ R0 驱动完成，R3 只负责调度、展示和用户询问。驱动不可用�
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+
+try:
+    import psutil  # type: ignore[import-untyped]
+except Exception:  # pragma: no cover
+    psutil = None  # type: ignore[assignment]
 
 SENSITIVITIES = ("low", "medium", "high")
 ACTIONS = ("record", "prompt", "auto")
@@ -48,6 +54,24 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on", "enabled")
 
 
+def _pid_snapshot() -> set[int]:
+    """Cheap PID snapshot used by the event-driven new-process fast lane."""
+    if psutil is None:
+        return set()
+    try:
+        result: set[int] = set()
+        for process in psutil.process_iter(["pid"]):
+            try:
+                pid = int(process.info.get("pid") or 0)
+            except Exception:  # noqa: BLE001
+                continue
+            if pid > 0:
+                result.add(pid)
+        return result
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 @dataclass(frozen=True)
 class MemoryPolicy:
     enabled: bool = False
@@ -55,6 +79,7 @@ class MemoryPolicy:
     action: str = "record"
     quarantine_backup: bool = True
     guard_mode: str = "disabled"
+    event_driven: bool = True
 
     @classmethod
     def from_settings(cls, settings: dict[str, Any] | None) -> "MemoryPolicy":
@@ -77,6 +102,7 @@ class MemoryPolicy:
             action=action,
             quarantine_backup=_as_bool(cfg.get("memory_quarantine"), True),
             guard_mode=guard_mode,
+            event_driven=_as_bool(cfg.get("memory_event_driven"), True),
         )
 
     @property
@@ -114,6 +140,7 @@ class MemoryPolicy:
             "guard_mode": self.guard_mode,
             "interval_s": self.interval,
             "deep": self.deep,
+            "event_driven": self.event_driven,
         }
 
 
@@ -134,6 +161,8 @@ class MemoryProtectionMonitor:
         scan_fn: Callable[..., dict[str, Any]] | None = None,
         on_error: Callable[[str], None] | None = None,
         max_seen: int = 2000,
+        event_interval: float = 0.5,
+        event_max_pids: int = 4,
     ) -> None:
         self.policy = policy
         self._on_finding = on_finding
@@ -142,6 +171,10 @@ class MemoryProtectionMonitor:
         self._on_error = on_error
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._event_thread: threading.Thread | None = None
+        self._event_interval = max(0.05, float(event_interval))
+        self._event_max_pids = max(1, int(event_max_pids))
+        self._fast_scans = 0
         self._lock = threading.Lock()
         self._seen: dict[tuple[int, int, str, int], float] = {}
         self._max_seen = max(64, int(max_seen))
@@ -159,6 +192,12 @@ class MemoryProtectionMonitor:
         if not self.policy.enabled or self._thread is not None:
             return self
         self._wake.clear()
+        # Start the event fast lane before the periodic thread: the initial
+        # full scan can take seconds, and new processes must not wait behind it.
+        if self.policy.event_driven and self._event_thread is None:
+            self._event_thread = threading.Thread(
+                target=self._event_run, name="guard-memory-events", daemon=True)
+            self._event_thread.start()
         self._thread = threading.Thread(
             target=self._run, name="guard-memory-protect", daemon=True)
         self._thread.start()
@@ -170,14 +209,54 @@ class MemoryProtectionMonitor:
             if self._wake.wait(self.policy.interval):
                 break
 
+    def _event_run(self) -> None:
+        """Fast lane: immediately deep-scan processes that appear after start.
+
+        The baseline snapshot is taken at thread start, then polled at a short
+        interval.  New PIDs are scanned in small batches through the same
+        scan_fn with ``target_pids`` (deep mode), catching PE headers before a
+        loader's delayed header-wipe timer fires.
+        """
+        known = _pid_snapshot()
+        own_pid = os.getpid()
+        while not self._stop.is_set() and not self._wake.is_set():
+            if self._wake.wait(self._event_interval):
+                break
+            current = _pid_snapshot()
+            new_pids = sorted(pid for pid in current - known
+                              if pid > 4 and pid != own_pid)
+            known = current
+            if not new_pids:
+                continue
+            for offset in range(0, len(new_pids), self._event_max_pids):
+                if self._stop.is_set() or self._wake.is_set():
+                    break
+                batch = new_pids[offset:offset + self._event_max_pids]
+                kwargs = dict(self.policy.scan_kwargs())
+                kwargs.update({
+                    "deep": True,
+                    "max_processes": len(batch),
+                    "target_pids": batch,
+                })
+                # Deliberately do not wait for the periodic full scan: the
+                # fast lane must finish before a loader's delayed header-wipe
+                # timer fires.  scan_fn implementations keep their own IOCTL
+                # handles/state thread-safe; dedupe is protected by _lock.
+                self._run_scan(kwargs, event=True)
+
     def scan_once(self) -> dict[str, Any]:
+        return self._run_scan(self.policy.scan_kwargs(), event=False)
+
+    def _run_scan(self, kwargs: dict[str, Any], *, event: bool) -> dict[str, Any]:
         started = time.perf_counter()
         self._scans += 1
+        if event:
+            self._fast_scans += 1
         fn = self._scan_fn
         if fn is None:
             from ..scan.memory import scan as fn
         try:
-            result = fn(**self.policy.scan_kwargs())
+            result = fn(**kwargs)
         except Exception as exc:  # noqa: BLE001 - 周期扫描失败不能让 Guard 线程崩
             self._error = f"{type(exc).__name__}: {exc}"
             if self._on_error is not None:
@@ -260,19 +339,24 @@ class MemoryProtectionMonitor:
 
     def stop(self, timeout: float = 3.0) -> None:
         self._wake.set()
-        thread = self._thread
-        if thread is not None and thread.ident is not None:
-            thread.join(timeout=max(0.1, float(timeout)))
-            if not thread.is_alive():
-                self._thread = None
+        for attr in ("_thread", "_event_thread"):
+            thread = getattr(self, attr)
+            if thread is not None and thread.ident is not None:
+                thread.join(timeout=max(0.1, float(timeout)))
+                if not thread.is_alive():
+                    setattr(self, attr, None)
 
     def join(self, timeout: float = 3.0) -> None:
-        thread = self._thread
-        if thread is not None and thread.ident is not None:
-            thread.join(timeout=max(0.1, float(timeout)))
+        for attr in ("_thread", "_event_thread"):
+            thread = getattr(self, attr)
+            if thread is not None and thread.ident is not None:
+                thread.join(timeout=max(0.1, float(timeout)))
 
     def alive(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
+        return bool(
+            (self._thread and self._thread.is_alive())
+            or (self._event_thread and self._event_thread.is_alive())
+        )
 
     def status(self) -> dict[str, Any]:
         return {
@@ -284,6 +368,9 @@ class MemoryProtectionMonitor:
             "last_scan_at": self._last_scan_at,
             "last_elapsed_ms": self._last_elapsed_ms,
             "error": self._error,
+            "fast_scans": self._fast_scans,
+            "event_interval_s": self._event_interval,
+            "event_thread": bool(self._event_thread and self._event_thread.is_alive()),
             "backend": self.backend,
             "kernel": dict(self._kernel_info),
             "fallback_reason": self._fallback_reason,

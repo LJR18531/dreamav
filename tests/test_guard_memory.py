@@ -256,6 +256,46 @@ def test_memory_monitor_dedupe_includes_create_time() -> None:
     assert len(findings) == 2
 
 
+def test_memory_monitor_event_fast_lane_targets_new_process(
+        monkeypatch: Any) -> None:
+    snapshots = [{100}, {100}, {100, 4321}]
+    called = threading.Event()
+    calls: list[dict[str, Any]] = []
+
+    def snapshot() -> set[int]:
+        if len(snapshots) > 1:
+            return snapshots.pop(0)
+        return set(snapshots[0])
+
+    def scan_fn(**kwargs: Any) -> dict[str, Any]:
+        calls.append(dict(kwargs))
+        if kwargs.get("target_pids"):
+            called.set()
+        return {"ok": True, "findings": [], "scanned_processes": 1}
+
+    monkeypatch.setattr(memory_protect, "_pid_snapshot", snapshot)
+    monitor = memory_protect.MemoryProtectionMonitor(
+        memory_protect.MemoryPolicy(
+            enabled=True, sensitivity="medium", action="record",
+            event_driven=True),
+        lambda _item, _result: None,
+        threading.Event(),
+        scan_fn=scan_fn,
+        event_interval=0.05,
+    )
+    monitor.start()
+    try:
+        assert called.wait(2.0), calls
+        targeted = [call for call in calls if call.get("target_pids")]
+        assert targeted, calls
+        assert targeted[0]["target_pids"] == [4321]
+        assert targeted[0]["deep"] is True
+        assert targeted[0]["max_processes"] == 1
+        assert monitor.status()["fast_scans"] >= 1
+    finally:
+        monitor.stop(2.0)
+
+
 def test_guard_configure_memory_applies_kernel_memory_guard(tmp_path: Path, monkeypatch: Any) -> None:
     from dreamav.guard import core
 

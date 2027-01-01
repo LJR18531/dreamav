@@ -297,8 +297,43 @@ def _processes(max_processes: int) -> Iterable[Any]:
         return []
 
 
+def _target_processes(target_pids: Iterable[int]) -> list[Any]:
+    """Build scan rows for explicit PIDs (used by event-driven fast scans)."""
+    if psutil is None:
+        return []
+    try:
+        wanted = list(target_pids)
+    except TypeError:
+        wanted = [target_pids]
+    rows: list[Any] = []
+    seen: set[int] = set()
+    for raw in wanted:
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0 or pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            process = psutil.Process(pid)
+            name = str(process.name() or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if not name:
+            continue
+
+        class _Row:
+            def __init__(self, row_pid: int, row_name: str) -> None:
+                self.info = {"pid": row_pid, "name": row_name}
+
+        rows.append(_Row(pid, name))
+    return rows
+
+
 def scan(*, deep: bool = False, max_processes: int = 0,
-         include_system: bool = False, model: bool = True) -> dict[str, Any]:
+         include_system: bool = False, model: bool = True,
+         target_pids: Iterable[int] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     findings: list[MemoryFinding] = []
     scanned = 0
@@ -309,7 +344,11 @@ def scan(*, deep: bool = False, max_processes: int = 0,
         return {"ok": False, "error": "仅 Windows 支持内存注入检查",
                 "findings": [], "scanned_processes": 0}
     system_root = os.environ.get("SystemRoot", r"C:\Windows").lower()
-    for process in _processes(max_processes):
+    if target_pids is not None:
+        processes: Iterable[Any] = _target_processes(target_pids)
+    else:
+        processes = _processes(max_processes)
+    for process in processes:
         try:
             pid = int(process.info.get("pid") or 0)
             name = str(process.info.get("name") or "")

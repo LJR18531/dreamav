@@ -1,9 +1,11 @@
 """Kernel-backed memory protection backend.
 
 The DreamAVKernel driver performs process memory enumeration and reads with
-kernel handles, so this module never calls OpenProcess/ReadProcessMemory for
-the scan. User mode only schedules the scan, enriches findings with image/name
-metadata and applies the configured record/prompt/terminate policy.
+kernel handles, so this module never calls ReadProcessMemory for the scan. User
+mode schedules the scan, correlates thread start addresses with memory-region
+metadata (OpenThread/NtQueryInformationThread + OpenProcess/VirtualQueryEx,
+without reading target memory), enriches findings and applies the configured
+record/prompt/terminate policy.
 
 If the driver is absent, old, or opened read-only, callers can fall back to the
 existing R3 scanner explicitly. That fallback is reported in every result so
@@ -24,6 +26,7 @@ except Exception:  # pragma: no cover
 
 from ..r0.client import R0Client, R0Error, probe as r0_probe
 from ..scan.memory import SKIP_DYNAMIC_PROCESSES
+from .unbacked_threads import collect_unbacked_thread_findings, filter_candidate_rows
 
 _CACHE_SECONDS = 3.0
 _status_lock = threading.Lock()
@@ -150,6 +153,73 @@ def _process_rows(include_system: bool, max_processes: int
     return result, skipped
 
 
+class _TargetRow:
+    """psutil-like row for targeted scans without process_iter overhead."""
+
+    def __init__(self, pid: int, name: str, path: str) -> None:
+        self.info = {"pid": int(pid), "name": str(name)}
+        self._path = str(path)
+
+    def exe(self) -> str:
+        return self._path
+
+
+def _target_rows(target_pids: Any, include_system: bool,
+                 max_processes: int) -> tuple[list[Any], int]:
+    if target_pids is None:
+        return [], 0
+    try:
+        raw_targets = list(target_pids)
+    except TypeError:
+        raw_targets = [target_pids]
+    result: list[Any] = []
+    skipped = 0
+    limit = int(max_processes or 0)
+    own_pid = os.getpid()
+    seen: set[int] = set()
+    for raw in raw_targets:
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0 or pid == own_pid or pid == 4 or pid in seen:
+            continue
+        seen.add(pid)
+        name, path = _process_meta(pid)
+        if not name and psutil is not None:
+            try:
+                name = str(psutil.Process(pid).name() or "")
+            except Exception:  # noqa: BLE001
+                name = ""
+        if not name:
+            skipped += 1
+            continue
+        name_l = name.lower()
+        if not include_system and (
+                name_l in _SKIP_KERNEL_PSEUDO_PROCESSES or name_l in SKIP_DYNAMIC_PROCESSES):
+            skipped += 1
+            continue
+        result.append(_TargetRow(pid, name, path))
+        if limit > 0 and len(result) >= limit:
+            break
+    return result, skipped
+
+
+def _unbacked_finding_extras(pid: int, row_map: dict[int, Any]) -> tuple[str, str, int]:
+    row = row_map.get(pid)
+    if row is not None:
+        try:
+            info = row.info
+            name = str(info.get("name") or "")
+            path = str(row.exe() or "")
+            if name:
+                _, _, created = _meta_fallback(pid)
+                return name, path, created
+        except Exception:  # noqa: BLE001
+            pass
+    return _meta_fallback(pid)
+
+
 def _process_meta(pid: int) -> tuple[str, str]:
     if psutil is None:
         return "", ""
@@ -188,7 +258,8 @@ def _meta_fallback(pid: int) -> tuple[str, str, int]:
 
 def kernel_scan(*, deep: bool = False, max_processes: int = 0,
                 include_system: bool = False, include_mapped: bool = False,
-                model: bool = True, **_unused: Any) -> dict[str, Any]:
+                model: bool = True, target_pids: Any = None,
+                **_unused: Any) -> dict[str, Any]:
     """Scan processes through the kernel driver. Never raises for one target."""
     started = time.perf_counter()
     status = kernel_status()
@@ -212,8 +283,15 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
     denied = 0
     partial = 0
     skipped = 0
-    rows, skipped = _process_rows(bool(include_system), int(max_processes))
+    if target_pids is not None:
+        rows, skipped = _target_rows(
+            target_pids, bool(include_system), int(max_processes))
+    else:
+        rows, skipped = _process_rows(bool(include_system), int(max_processes))
     if not rows:
+        note = ("没有需要扫描的目标进程（关键系统进程/JIT 宿主已跳过）。"
+                if target_pids is None else
+                "目标进程不存在、已退出或属于跳过类别。")
         return {
             "ok": True,
             "available": True,
@@ -227,10 +305,12 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
             "skipped_reserved": skipped,
             "deep": bool(deep),
             "model": False,
+            "unbacked_threads": 0,
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-            "note": "没有需要扫描的目标进程（关键系统进程/JIT 宿主已跳过）。",
+            "note": note,
         }
     try:
+        correlation_rows: list[Any] = []
         with R0Client() as client:
             for process in rows:
                 try:
@@ -257,6 +337,13 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
                 scanned += 1
                 if result.get("partial"):
                     partial += 1
+                # Only processes with private executable pages (or an existing
+                # driver finding) can produce thread-start correlations.  This
+                # avoids thousands of OpenThread/NtQuery calls on normal apps.
+                private_exec = result.get("private_executable_regions")
+                if (result.get("findings") or private_exec is None
+                        or int(private_exec or 0) > 0):
+                    correlation_rows.append(process)
                 path = ""
                 if result.get("findings"):
                     try:
@@ -307,6 +394,40 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
 
     findings.sort(key=lambda item: (item.get("confidence") != "high",
                                     -int(item.get("size") or 0)))
+
+    # Keep the kernel's memory scan untouched, then add R3 metadata-only
+    # correlation: a live thread that starts inside a private/mapped executable
+    # region is still observable after a loader has wiped the PE header.
+    try:
+        row_map: dict[int, Any] = {}
+        for row in correlation_rows:
+            try:
+                row_map[int(row.info.get("pid") or 0)] = row
+            except Exception:  # noqa: BLE001
+                continue
+        correlated = collect_unbacked_thread_findings(
+            correlation_rows, include_system=bool(include_system),
+            max_processes=int(max_processes), max_findings=64,
+        )
+        for raw_item in correlated.get("findings") or []:
+            item = dict(raw_item)
+            try:
+                pid = int(item.get("pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            name, path, created = _unbacked_finding_extras(pid, row_map)
+            item["name"] = name
+            item["path"] = path
+            item["backend"] = "kernel"
+            item["create_time"] = created
+            findings.append(item)
+    except Exception:  # noqa: BLE001 - correlation failure must not break kernel scan
+        correlated = {"supported": False, "findings": [],
+                      "checked_processes": 0, "checked_threads": 0,
+                      "unqueried_threads": 0}
+    findings.sort(key=lambda item: (item.get("confidence") != "high",
+                                    -int(item.get("size") or 0)))
+    unbacked_count = len(correlated.get("findings") or [])
     kst = kernel_status()
     return {
         "ok": True,
@@ -321,15 +442,25 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
         "skipped_reserved": skipped,
         "deep": bool(deep),
         "model": False,
+        "unbacked_threads": unbacked_count,
+        "thread_probe": {
+            "supported": bool(correlated.get("supported")),
+            "checked_processes": int(correlated.get("checked_processes") or 0),
+            "checked_threads": int(correlated.get("checked_threads") or 0),
+            "unqueried_threads": int(correlated.get("unqueried_threads") or 0),
+        },
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
         "note": "内核驱动扫描（扫描器 v3）：枚举私有可执行内存区，普通模式读取区首部 64KiB，"
                 "深度模式对大区域最多按 4×64KiB 分散采样（首段、两段等距中段与末段）；"
                 "严格校验 PE 头结构，检测起始 MZ/有效 PE、非起始偏移嵌入 PE（中等置信、"
                 "不自动结束）、整块 shellcode/注入 API 标记串、PEB/FS/GS 遍历指令、"
                 "NOP/INT3 sled 与高多样性 RWX；仅 MZ 无有效 PE 时为中等置信，不会触发"
-                "自动结束。内存读取和进程结束由 DreamAVKernel 执行，不是 R3 "
-                "ReadProcessMemory。无 PE 头的加密载荷仍可能漏报，PPL/受保护进程会被拒绝；"
-                "内核扫描不运行 CNN。",
+                "自动结束。另在 R3 以只读元数据关联线程起始地址与内存区：线程起始于无映像"
+                "背书的私有可执行区（≥64KiB 为高置信）或映射 RWX 区（中等置信）时告警，"
+                "可识别 PE 头已被清零的反射加载/手工映射载荷。内存读取由 DreamAVKernel "
+                "执行，不是 R3 ReadProcessMemory；线程关联只查询线程起始地址与 VirtualQueryEx "
+                "区域属性，不读取目标内存。无 PE 头且没有存活线程落在该区域的加密载荷仍可能"
+                "漏报，PPL/受保护进程会被拒绝；内核扫描不运行 CNN。",
     }
 
 
@@ -463,6 +594,75 @@ def set_memory_guard(mode: str = "monitor") -> dict[str, Any]:
     return result
 
 
+def _merge_unbacked_threads_into_user_result(
+        result: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Merge R3 thread/region correlation into a fallback user-mode scan."""
+    if not isinstance(result, dict) or not result.get("ok", False):
+        return result
+    include_system = bool(kwargs.get("include_system", False))
+    max_processes = int(kwargs.get("max_processes", 0) or 0)
+    target_pids = kwargs.get("target_pids")
+    try:
+        if target_pids is not None:
+            rows, _ = _target_rows(target_pids, include_system, max_processes)
+        else:
+            rows, _ = _process_rows(include_system, max_processes)
+        rows = filter_candidate_rows(
+            rows, include_system=include_system, max_processes=max_processes)
+        correlated = collect_unbacked_thread_findings(
+            rows, include_system=include_system,
+            max_processes=max_processes, max_findings=64,
+        )
+    except Exception:  # noqa: BLE001 - correlation is additive, never fatal
+        return result
+    findings = [dict(item) for item in (result.get("findings") or [])
+                if isinstance(item, dict)]
+    existing_keys = {
+        (int(item.get("pid") or 0), int(item.get("address") or 0), str(item.get("signature") or ""))
+        for item in findings
+    }
+    row_map: dict[int, Any] = {}
+    for row in rows:
+        try:
+            row_map[int(row.info.get("pid") or 0)] = row
+        except Exception:  # noqa: BLE001
+            continue
+    added = 0
+    for raw_item in correlated.get("findings") or []:
+        item = dict(raw_item)
+        try:
+            pid = int(item.get("pid") or 0)
+            address = int(item.get("address") or 0)
+        except (TypeError, ValueError):
+            continue
+        key = (pid, address, str(item.get("signature") or ""))
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        name, path, created = _unbacked_finding_extras(pid, row_map)
+        item["name"] = name
+        item["path"] = path
+        item["backend"] = "user"
+        item["create_time"] = created
+        findings.append(item)
+        added += 1
+    findings.sort(key=lambda item: (item.get("confidence") != "high",
+                                    -int(item.get("size") or 0)))
+    result["findings"] = findings[:200]
+    result["finding_count"] = len(findings)
+    result["unbacked_threads"] = added
+    result["thread_probe"] = {
+        "supported": bool(correlated.get("supported")),
+        "checked_processes": int(correlated.get("checked_processes") or 0),
+        "checked_threads": int(correlated.get("checked_threads") or 0),
+        "unqueried_threads": int(correlated.get("unqueried_threads") or 0),
+    }
+    note = str(result.get("note") or "").strip()
+    extra = ("R3 线程起始地址关联已合并：检测无映像背书的私有可执行/映射 RWX 内存。")
+    result["note"] = f"{note} {extra}".strip() if note else extra
+    return result
+
+
 def scan_with_fallback(**kwargs: Any) -> dict[str, Any]:
     """Kernel scan first; explicit R3 fallback only when the driver is unusable."""
     status = kernel_status()
@@ -490,4 +690,5 @@ def scan_with_fallback(**kwargs: Any) -> dict[str, Any]:
     result["backend"] = "user"
     result["kernel"] = status
     result["fallback_reason"] = fallback_reason
+    _merge_unbacked_threads_into_user_result(result, dict(kwargs))
     return result
