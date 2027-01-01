@@ -1,5 +1,12 @@
 # 升级日志
 
+## 2027-01-01（烛龙 DNA 家族库 第 19 轮）
+
+- 烛龙 DNA 库新增 deadbits/yara-rules、tjnel/yara_repo、w33ts/yara-rules、pxlsecurity/threat-intelligence、cristianzsh/malware-research、ArtfulDodger10/lumma-stealer-campaign、BlueTeamCoolTeam/detections 七个许可兼容来源（Unlicense / MIT / BSD-2-Clause / CC BY 4.0 / MIT / MIT / MIT），新增 28 个种子家族、205 个片段。
+- 导入器新增上述 7 个来源适配与 `--merge-seeds` 增量合并开关，可在只下载新来源规则时保留既有种子家族、本地家族并替换当前来源旧种子。
+- DNA 库达到 58 个许可来源、787 个家族 / 159,731 个片段（711 个种子家族 / 8,325 个种子片段）；运行时含 EICAR 共 788 个家族 / 159,737 个片段，同步更新第三方声明与 55 份许可文本。
+验证：50,000 条白样本 DNA 扫描 0 命中（165.81s，6 进程）；导入器回归 4 passed；DNA/Cobra 回归 36 passed, 1 skipped。
+
 ## 2027-01-01（许可 1.1 与仓库设置）
 
 - 根 `LICENSE` 升级为 DreamAV Source-Available Proprietary License 1.1：参照 MITNC-1.1 的 NO CAPTURE 条款新增第十一节，明确禁止任何 AI / Claude 系统未经书面许可读取、抓取、克隆、索引、摄入、训练、评测、蒸馏或复用仓库内容；同步 README、许可申请模板与 SECURITY 私密漏洞报告文案。

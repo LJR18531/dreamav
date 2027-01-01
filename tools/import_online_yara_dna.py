@@ -349,6 +349,48 @@ SOURCE_META = {
         "license_url": "https://creativecommons.org/licenses/by/4.0/",
         "author": "dubfib",
     },
+    "Deadbits": {
+        "url": "https://github.com/deadbits/yara-rules",
+        "license": "Unlicense",
+        "license_url": "https://unlicense.org/",
+        "author": "deadbits",
+    },
+    "Tjnel": {
+        "url": "https://github.com/tjnel/yara_repo",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "TJ (tjnel); LICENSE copyright (c) 2017 TJ",
+    },
+    "w33ts": {
+        "url": "https://github.com/w33ts/yara-rules",
+        "license": "BSD-2-Clause",
+        "license_url": "https://opensource.org/licenses/bsd-license.php",
+        "author": "w33t",
+    },
+    "PxlSecurity": {
+        "url": "https://github.com/pxlsecurity/threat-intelligence",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "author": "PXLSec",
+    },
+    "Cristianzsh": {
+        "url": "https://github.com/cristianzsh/malware-research",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Cristian Souza (cristianzsh); rule metadata authors include Kaspersky GERT",
+    },
+    "Artful": {
+        "url": "https://github.com/ArtfulDodger10/lumma-stealer-campaign",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Nader Ayman (ArtfulDodger10)",
+    },
+    "BlueTeamCool": {
+        "url": "https://github.com/BlueTeamCoolTeam/detections",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Luke Wilkinson (blueteam.cool)",
+    },
 }
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
@@ -444,6 +486,61 @@ DUBFIB_FAMILY_NAMES = {
     "win.redline_stealer": "RedLine",
     "win.stealc": "StealC",
     "win.vidar": "Vidar",
+}
+
+# Deadbits/yara-rules（Unlicense）：按文件映射到具名 APT/恶意家族，合并同家族多组件规则。
+DEADBITS_FAMILIES = {
+    "acbackdoor_linux.yara": "ACBackdoor",
+    "apt32_kerrdown.yara": "APT32",
+    "apt32_ratsnif.yara": "APT32",
+    "apt34_longwatch.yara": "APT34",
+    "apt34_pickpocket.yara": "APT34",
+    "apt34_valuevault.yara": "APT34",
+    "dnspionage.yara": "DNSpionage",
+    "dacls_linux.yara": "Dacls",
+    "dacls_windows.yara": "Dacls",
+    "evilgnome_linux.yara": "EvilGnome",
+    "glupteba.yara": "Glupteba",
+    "jsworm.yara": "JSWorm",
+    "kpot_v2.yara": "KPOTv2",
+    "remcos_rat_2019.yara": "REMCOS",
+    "redghost_linux.yara": "RedGhost",
+    "silenttrinity_delivery.yara": "SilentTrinity",
+    "silenttrinity_payload.yara": "SilentTrinity",
+    "ta505_flowerpippi.yara": "TA505FlowerPippi",
+    "watchbog_linux.yara": "WatchBog",
+    "avemaria_warzone.yara": "AveMariaWarzone",
+    "crescentcore_dmg.yara": "CrescentCore",
+    "godlua_linux.yara": "GodLua",
+    "winnti_linux.yara": "Winnti",
+}
+
+# Tjnel/yara_repo（MIT）：每个规则文件对应一个具名家族。
+TJNEL_FAMILIES = {
+    "crime_win_ransom_anubi": "Anubi",
+    "arkei_stealer": "ArkeiStealer",
+    "darksky_http": "DarkSkyHTTP",
+    "diamond_fox": "DiamondFox",
+    "flusihoc": "Flusihoc",
+    "kardon_loader": "KardonLoader",
+    "konni": "Konni",
+    "merocota": "Merocota",
+    "ovidiy": "Ovidiy",
+}
+
+# BlueTeamCoolTeam/detections（MIT）：按 campaigns/<dir> 聚合；
+# 仅选取独立成家且非通用管理工具/模板的具名家族与攻击活动规则。
+BLUETEAMCOOL_FAMILIES = {
+    "agta-strikes-again": "AgtaStrikesAgain",
+    "clickfix-captcha-code-lol": "ClickFixCaptchaCode",
+    "clickfix-elevation-map-credential-stealer": "ClickFixElevationMap",
+    "clickfix-finger-lolbin-campaign": "ClickFixFingerLOLBin",
+    "fake-webex-multi-rmm": "FakeWebexMultiRMM",
+    "prism-vertex-clickfix": "PrismVertex",
+    "quantai-fake-youtube-netsupport-rat": "QuantAIFakeYouTubeNetSupport",
+    "star-rmm-turf-war": "StarRMMTurfWar",
+    "superlork-ton-rat": "SuperlorkTonRAT",
+    "wmail-service-stego-beacon": "WMailServiceStegoBeacon",
 }
 
 # JPCERT/CC jpcert-yara（BSD-3-Clause）：APT 目录按组织聚合；other/ 只取
@@ -1558,6 +1655,93 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
             if not fam_name:
                 continue
             _add_rule(groups, f"Dubfib.{fam_name}", "Dubfib", p, rel.as_posix())
+    # Deadbits/yara-rules（Unlicense）：只取 rules/ 下具名 APT/恶意家族规则；
+    # 未具名 Go 勒索规则与其他通用规则不在映射表中，直接跳过。
+    db_parent = rules_root / "deadbits_rules"
+    db_base = _repo_base(db_parent)
+    if db_base is not None:
+        d = db_base / "rules"
+        if d.is_dir():
+            for p in sorted(d.glob("*.yara")):
+                fam_name = DEADBITS_FAMILIES.get(p.name.lower())
+                if not fam_name:
+                    continue
+                _add_rule(groups, f"Deadbits.{fam_name}", "Deadbits", p,
+                          f"rules/{p.name}")
+    # Tjnel/yara_repo（MIT）：ransomware/ 与 trojans/ 下具名规则逐文件映射。
+    tj_parent = rules_root / "tjnel_repo"
+    tj_base = _repo_base(tj_parent)
+    if tj_base is not None:
+        for p in _rule_files(tj_base):
+            fam_name = TJNEL_FAMILIES.get(p.stem.lower())
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Tjnel.{fam_name}", "Tjnel", p,
+                      p.relative_to(tj_base).as_posix())
+    # w33ts/yara-rules（BSD-2-Clause）：仅取 Kworkerd Linux 僵尸网络规则；
+    # goxlr.yar 含大量通用 Electron/Java/脚本运行时字符串且依赖 hash 条件，不纳入；
+    # tests/fixtures 为测试夹具，跳过。
+    w3_parent = rules_root / "w33ts_rules"
+    w3_base = _repo_base(w3_parent)
+    if w3_base is not None:
+        kw = w3_base / "rules" / "kworkerd.yar"
+        if kw.is_file():
+            _add_rule(groups, "w33ts.Kworkerd", "w33ts", kw, "rules/kworkerd.yar")
+    # PxlSecurity/threat-intelligence（CC BY 4.0）：Kylin 钓鱼套件规则族；
+    # 目标是保存的网页/JS 内容而非 PE，字面量高度专有。
+    px_parent = rules_root / "pxlsecurity_ti"
+    px_base = _repo_base(px_parent)
+    if px_base is not None:
+        kp = px_base / "kylin-phishing-kit" / "rules" / "kylin_phishing_kit.yar"
+        if kp.is_file():
+            _add_rule(groups, "PxlSecurity.KylinPhishingKit", "PxlSecurity", kp,
+                      "kylin-phishing-kit/rules/kylin_phishing_kit.yar")
+    # Cristianzsh/malware-research（MIT）：仅 work/ 下具名家族规则；
+    # 跳过 academic/ 研究脚本与样本派生工具。
+    cr_parent = rules_root / "cristianzsh_research"
+    cr_base = _repo_base(cr_parent)
+    if cr_base is not None:
+        work = cr_base / "work"
+        if work.is_dir():
+            for p in sorted(work.rglob("*.yar")):
+                low = p.name.lower()
+                if low.startswith("elpaco"):
+                    fam_name = "Elpaco"
+                elif "rekoobe" in low:
+                    fam_name = "Rekoobe"
+                elif low.startswith("ymir"):
+                    fam_name = "Ymir"
+                elif "avkiller" in low:
+                    fam_name = "AVKiller"
+                else:
+                    continue
+                _add_rule(groups, f"Cristianzsh.{fam_name}", "Cristianzsh", p,
+                          p.relative_to(cr_base).as_posix())
+    # ArtfulDodger10/lumma-stealer-campaign（MIT）：两条 Lumma 投递链的规则
+    # 统一归入 LummaStealer 家族。
+    ad_parent = rules_root / "artful_lumma"
+    ad_base = _repo_base(ad_parent)
+    if ad_base is not None:
+        ydir = ad_base / "detections" / "yara"
+        if ydir.is_dir():
+            for p in sorted(ydir.glob("*.yar")):
+                _add_rule(groups, "Artful.LummaStealer", "Artful", p,
+                          f"detections/yara/{p.name}")
+    # BlueTeamCoolTeam/detections（MIT）：仅取映射表中的具名活动/家族目录。
+    bt_parent = rules_root / "blueteamcool_detections"
+    bt_base = _repo_base(bt_parent)
+    if bt_base is not None:
+        cdir = bt_base / "campaigns"
+        if cdir.is_dir():
+            for p in _rule_files(cdir):
+                rel = p.relative_to(cdir)
+                if len(rel.parts) < 2:
+                    continue
+                fam_name = BLUETEAMCOOL_FAMILIES.get(rel.parts[0].lower())
+                if not fam_name:
+                    continue
+                _add_rule(groups, f"BlueTeamCool.{fam_name}", "BlueTeamCool", p,
+                          f"campaigns/{rel.as_posix()}")
     return groups
 
 
@@ -1589,6 +1773,11 @@ def main() -> int:
     ap.add_argument("--min-fragments", type=int, default=4)
     ap.add_argument("--cap", type=int, default=2048)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--merge-seeds",
+        action="store_true",
+        help="增量合并：保留 rules_root 中未出现来源的旧种子家族（只下载新增来源时使用）",
+    )
     args = ap.parse_args()
 
     started = time.perf_counter()
@@ -1647,17 +1836,39 @@ def main() -> int:
         if not isinstance(raw, dict):
             raw = {}
     fams = raw.get("families") if isinstance(raw.get("families"), dict) else {}
-    old_seed = [name for name, meta in fams.items() if isinstance(meta, dict) and meta.get("kind") == "seed"]
-    kept_fams = {name: meta for name, meta in fams.items()
-                 if isinstance(meta, dict) and meta.get("kind") != "seed"}
+    present_origins = {g["origin"] for g in groups.values()}
+    if args.merge_seeds:
+        kept_fams = {
+            name: meta for name, meta in fams.items()
+            if isinstance(meta, dict)
+            and (meta.get("kind") != "seed" or meta.get("origin") not in present_origins)
+        }
+    else:
+        kept_fams = {
+            name: meta for name, meta in fams.items()
+            if isinstance(meta, dict) and meta.get("kind") != "seed"
+        }
+    old_seed_replaced = [
+        name for name, meta in fams.items()
+        if isinstance(meta, dict) and meta.get("kind") == "seed" and name not in kept_fams
+    ]
+    old_seed_kept = [
+        name for name, meta in fams.items()
+        if isinstance(meta, dict) and meta.get("kind") == "seed" and name in kept_fams
+    ]
     skipped_collision = 0
     for fam, meta in seed_families.items():
         if fam in kept_fams:
             skipped_collision += 1
             continue
         kept_fams[fam] = meta
-    if old_seed:
-        print(f"  替换旧在线种子家族 {len(old_seed)} 个；与本地家族重名跳过 {skipped_collision} 个")
+    if args.merge_seeds:
+        print(
+            f"  合并模式：保留其他来源旧种子家族 {len(old_seed_kept)} 个；"
+            f"替换当前来源旧种子 {len(old_seed_replaced)} 个；与既有家族重名跳过 {skipped_collision} 个"
+        )
+    elif old_seed_replaced:
+        print(f"  替换旧在线种子家族 {len(old_seed_replaced)} 个；与本地家族重名跳过 {skipped_collision} 个")
     if args.dry_run:
         print("dry-run：未写入", dna_path)
         return 0
