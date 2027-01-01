@@ -451,6 +451,72 @@ SOURCE_META = {
         "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
         "author": "RustyNoob-619",
     },
+    "DrainerKits": {
+        "url": "https://github.com/prettydeath/drainer-kit-signatures",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "drainer-kit-signatures contributors",
+    },
+    "BunRunner": {
+        "url": "https://github.com/1904caolam-tech/runner-bun-stealer-case-study",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Nguyen Cao Lam (1904caolam-tech)",
+    },
+    "CrispWorkerRig": {
+        "url": "https://github.com/rwillmann/crisp-worker-rig-investigation",
+        "license": "CC-BY-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "author": "Romain Willmann (Willmann Technologies)",
+    },
+    "ClickFixWP": {
+        "url": "https://github.com/MCarraroDev/clickfix-etherhiding",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Marco Carraro (MCarraroDev)",
+    },
+    "SilentNet": {
+        "url": "https://github.com/SZBM6666/silentnet-analysis",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "SZBM (SZBM6666)",
+    },
+    "FACFatura": {
+        "url": "https://github.com/isaacmaia26/fac-fatura-screenconnect",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Isaac Maia",
+    },
+    "IT5101": {
+        "url": "https://github.com/knd8128/it5101-tvbox-malware",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Abraham Rubio (knd8128)",
+    },
+    "PuttyPatrol": {
+        "url": "https://github.com/Stefan-Krijt/Putty_Patrol",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Eszter Iszlai & Stefan Krijt",
+    },
+    "ThreatFlux": {
+        "url": "https://github.com/ThreatFlux/ThreatFlux",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "ThreatFlux",
+    },
+    "BitAutopsy": {
+        "url": "https://github.com/vldslvpanteleev2003/yara-rules",
+        "license": "CC0-1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "author": "BitAutopsy (vldslvpanteleev2003)",
+    },
+    "C3rb": {
+        "url": "https://github.com/c3rb3ru5d3d53c/signatures",
+        "license": "Unlicense",
+        "license_url": "https://unlicense.org/",
+        "author": "c3rb3ru5d3d53c",
+    },
 }
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
@@ -685,6 +751,37 @@ RUSTYNOOB_FAMILIES = {
     "mal_win_exe_ransomware_ymir_strings_feb25.yara": "Ymir",
     "mal_win_exe_stealer_rustystealer_feb24.yara": "RustyStealer",
     "mal_win_pe_ransomware_slug_ransomwarenotestrings_jan24.yara": "Slug",
+}
+
+# prettydeath/drainer-kit-signatures（MIT）：按规则名前缀把同一钱包窃取套件的多条规则
+# 聚合为一个家族；通用行为规则、狩猎规则、未归属集群与关联诈骗套件不纳入。
+DRAINERKITS_RULE_PREFIXES = {
+    "DRAINER_AngelDrainer_": "AngelDrainer",
+    "DRAINER_InfernoReloaded_": "InfernoReloaded",
+    "DRAINER_MSDrainer_": "MSDrainer",
+    "DRAINER_Eleven_": "ElevenDrainer",
+    "DRAINER_TronAmlCheck_": "TronAmlCheck",
+}
+
+# MCarraroDev/clickfix-etherhiding（MIT）：WordPress 恶意插件与二阶段 WMIscpu 投递链分家族；
+# clickfix_etherhiding_loader 仅含正则与 base64 修饰串，不产生可用的固定字面量片段。
+CLICKFIXWP_RULE_FAMILIES = {
+    "clickfix_wp_clicksync_plugin": "ClickSync",
+    "clickfix_stage2_dropper": "WMIscpu",
+    "clickfix_stage2_wmiscpu": "WMIscpu",
+}
+
+# knd8128/it5101-tvbox-malware（MIT）：Android TV 盒子预装恶意组件与原生守护/远控组件分家族；
+# 仅取具名 DEX/原生字符串规则，跳过纯类型闸门、UPX 通用指纹与开源 su 规则。
+IT5101_RULE_FAMILIES = {
+    "nebulasdk_akrdinfo_family": "NebulaSDK",
+    "netservice_dex": "NetService",
+    "netservice_apk_container": "NetService",
+    "domain_backup_updater_dex": "DomainBackup",
+    "wsydev_go_unpacked_family": "WsyDev",
+    "wsydev_devbox_unpacked": "WsyDev",
+    "wsydev_devos_unpacked": "WsyDev",
+    "wsydev_devdata_unpacked": "WsyDev",
 }
 
 # JPCERT/CC jpcert-yara（BSD-3-Clause）：APT 目录按组织聚合；other/ 只取
@@ -2005,6 +2102,182 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
                     continue
                 _add_rule(groups, f"RustyNoob.{fam_name}", "RustyNoob", p,
                           p.relative_to(rn_base).as_posix())
+    # prettydeath/drainer-kit-signatures（MIT）：按规则名前缀聚合钱包窃取套件家族，
+    # 跳过通用行为规则、狩猎规则、未归属集群与关联诈骗套件。
+    dk_parent = rules_root / "drainer_kits"
+    dk_base = _repo_base(dk_parent)
+    if dk_base is not None:
+        dk_dir = dk_base / "yara"
+        if dk_dir.is_dir():
+            for p in _rule_files(dk_dir):
+                try:
+                    text = p.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                rel = p.relative_to(dk_base).as_posix()
+                for rule_name, block in _iter_rule_blocks(text):
+                    fam_name = next(
+                        (name for prefix, name in DRAINERKITS_RULE_PREFIXES.items()
+                         if rule_name.startswith(prefix)),
+                        None,
+                    )
+                    if not fam_name:
+                        continue
+                    _add_rule_text(groups, f"DrainerKits.{fam_name}", "DrainerKits", block, rel)
+    # 1904caolam-tech/runner-bun-stealer-case-study（MIT）：Bun 独立编译 JS 窃密器/加载器
+    # 的三条规则围绕同一 2026-12 Runner 活动，聚合为一个家族。
+    br_parent = rules_root / "bunrunner_yara"
+    br_base = _repo_base(br_parent)
+    if br_base is not None:
+        p = br_base / "yara" / "bun_runner_stealer.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name in (
+                    "Bun_Standalone_JS_Stealer_Runner",
+                    "Bun_Stealer_Telegram_DeadDrop",
+                    "Runner_Stealer_C2_2026_12",
+                ):
+                    _add_rule_text(groups, "BunRunner.RunnerStealer", "BunRunner", block,
+                                   "yara/bun_runner_stealer.yar")
+    # rwillmann/crisp-worker-rig-investigation（CC BY 4.0）：WordPress 后门 toolkit
+    # 的标记与解码器规则聚合为同一家族。
+    cw_parent = rules_root / "crispworker_yara"
+    cw_base = _repo_base(cw_parent)
+    if cw_base is not None:
+        p = cw_base / "detection" / "yara" / "crisp_worker_rig.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name.startswith("MAL_WP_Backdoor_CrispWorkerRig_"):
+                    _add_rule_text(groups, "CrispWorkerRig.WPBackdoor", "CrispWorkerRig", block,
+                                   "detection/yara/crisp_worker_rig.yar")
+    # MCarraroDev/clickfix-etherhiding（MIT）：WordPress 隐藏插件与 WMIscpu 二阶段分家族；
+    # clickfix_etherhiding_loader 仅含正则/base64 修饰串，不纳入。
+    cfw_parent = rules_root / "clickfixwp_yara"
+    cfw_base = _repo_base(cfw_parent)
+    if cfw_base is not None:
+        p = cfw_base / "regole.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                fam_name = CLICKFIXWP_RULE_FAMILIES.get(rule_name)
+                if not fam_name:
+                    continue
+                _add_rule_text(groups, f"ClickFixWP.{fam_name}", "ClickFixWP", block, "regole.yar")
+    # SZBM6666/silentnet-analysis（MIT）：仅取 SilentNet Zig 加载器与二阶段明文字符串规则；
+    # 纯哈希、通用 XOR 狩猎与通用 EtherHiding 解析规则不纳入。
+    sn_parent = rules_root / "silentnet_yara"
+    sn_base = _repo_base(sn_parent)
+    if sn_base is not None:
+        p = sn_base / "yara" / "silentnet.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name in ("SilentNet_Zig_Loader", "SilentNet_Stage2_Plain_Strings"):
+                    _add_rule_text(groups, "SilentNet.Trojan", "SilentNet", block, "yara/silentnet.yar")
+    # isaacmaia26/fac-fatura-screenconnect（MIT）：仅取 FAC-FATURA 活动专用实例规则；
+    # 通用 ScreenConnect 客户端/云中继配置规则会误伤合法远程支持软件，不纳入。
+    ff_parent = rules_root / "facfatura_yara"
+    ff_base = _repo_base(ff_parent)
+    if ff_base is not None:
+        p = ff_base / "yara" / "screenconnect_n3c7sj.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name == "MAL_ScreenConnect_FAC_FATURA_Instance_Dec26":
+                    _add_rule_text(groups, "FACFatura.ScreenConnect", "FACFatura", block,
+                                   "yara/screenconnect_n3c7sj.yar")
+    # knd8128/it5101-tvbox-malware（MIT）：Android TV 盒子预装恶意组件按规则名分家族；
+    # UPX 通用指纹、纯 ELF/DEX 类型闸门与开源 su 规则跳过。
+    it_parent = rules_root / "it5101_yara"
+    it_base = _repo_base(it_parent)
+    if it_base is not None:
+        for rel in ("yara/android_apks.yar", "yara/wsydev_native.yar"):
+            p = it_base / rel
+            if not p.is_file():
+                continue
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            for rule_name, block in _iter_rule_blocks(text):
+                fam_name = IT5101_RULE_FAMILIES.get(rule_name)
+                if not fam_name:
+                    continue
+                _add_rule_text(groups, f"IT5101.{fam_name}", "IT5101", block, rel)
+    # Stefan-Krijt/Putty_Patrol（MIT）：PuTTY 投递器内嵌 PowerFun 反向 Shell 规则。
+    pp_parent = rules_root / "puttypatrol_yara"
+    pp_base = _repo_base(pp_parent)
+    if pp_base is not None:
+        p = pp_base / "IOCs" / "detect_malware.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name == "Malware_PuTTY_Dropper_PowerFun":
+                    _add_rule_text(groups, "PuttyPatrol.PowerFun", "PuttyPatrol", block,
+                                   "IOCs/detect_malware.yar")
+    # ThreatFlux/ThreatFlux（MIT）：仅取 DDE Token Stealer 高专有度规则；
+    # InnoSetup 伪装规则依赖标准 Inno Setup 安装器字符串，易误报合法安装包，不纳入。
+    tf_parent = rules_root / "threatflux_yara"
+    tf_base = _repo_base(tf_parent)
+    if tf_base is not None:
+        p = tf_base / "src" / "malware" / "executables" / "dde_token_stealer.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name == "DDE_Token_Stealer":
+                    _add_rule_text(groups, "ThreatFlux.DDE", "ThreatFlux", block,
+                                   "src/malware/executables/dde_token_stealer.yar")
+    # vldslvpanteleev2003/yara-rules（CC0-1.0）：Python/.NET 多阶段 RAT；
+    # $generic_* 是 Win32/AMSI/脚本宿主通用 API 与注册表键，导入前剔除，仅保留家族专有字面量。
+    ba_parent = rules_root / "bitautopsy_yara"
+    ba_base = _repo_base(ba_parent)
+    if ba_base is not None:
+        p = ba_base / "Python_NET_RAT_Multistage_Artifacts" / "Python_NET_RAT_Multistage_Artifacts.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            clean = "\n".join(
+                line for line in text.splitlines()
+                if not re.match(r"^\s*\$generic_\d+\s*=", line)
+            )
+            for rule_name, block in _iter_rule_blocks(clean):
+                if rule_name == "Python_NET_RAT_Multistage_Artifacts":
+                    _add_rule_text(groups, "BitAutopsy.PythonNetRAT", "BitAutopsy", block,
+                                   p.relative_to(ba_base).as_posix())
+    # c3rb3ru5d3d53c/signatures（Unlicense）：仅取 malware/ 下经背景过滤后仍达片段门槛的
+    # RisePro 窃密家族；其他家族规则多为短通用指令/仅哈希条件，不纳入。
+    c3_parent = rules_root / "c3rb_signatures"
+    c3_base = _repo_base(c3_parent)
+    if c3_base is not None:
+        p = c3_base / "signatures" / "malware" / "risepro" / "risepro.yara-4.0.2.yara"
+        if p.is_file():
+            _add_rule(groups, "C3rb.RisePro", "C3rb", p,
+                      "signatures/malware/risepro/risepro.yara-4.0.2.yara")
     return groups
 
 

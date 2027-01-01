@@ -319,6 +319,191 @@ def test_collect_round20_yara_sources_maps_families(tmp_path: Path) -> None:
         assert meta["license"] and meta["author"]
 
 
+def test_collect_round21_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def write_rules(rel_path: str, rules: list[tuple[str, str]]) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(_make_rule(tool, name, prefix) for name, prefix in rules),
+            encoding="utf-8",
+        )
+
+    write_rules(
+        "drainer_kits/repo/yara/angel_drainer.yar",
+        [("DRAINER_AngelDrainer_Client_Config", "drainer_angel"), ("DRAINER_Generic_Skip", "drainer_skip")],
+    )
+    write_rules(
+        "drainer_kits/repo/yara/ms_drainer.yar",
+        [("DRAINER_MSDrainer_Server_Source", "drainer_ms_a"), ("DRAINER_MSDrainer_Client_ModalLoader", "drainer_ms_b")],
+    )
+    write_rules(
+        "bunrunner_yara/repo/yara/bun_runner_stealer.yar",
+        [
+            ("Bun_Standalone_JS_Stealer_Runner", "bun_a"),
+            ("Bun_Stealer_Telegram_DeadDrop", "bun_b"),
+            ("Runner_Stealer_C2_2026_12", "bun_c"),
+        ],
+    )
+    write_rules(
+        "crispworker_yara/repo/detection/yara/crisp_worker_rig.yar",
+        [
+            ("MAL_WP_Backdoor_CrispWorkerRig_Markers_Sep26", "crisp_a"),
+            ("MAL_WP_Backdoor_CrispWorkerRig_Decoder_Sep26", "crisp_b"),
+            ("Unrelated_Rule", "crisp_skip"),
+        ],
+    )
+    write_rules(
+        "clickfixwp_yara/repo/regole.yar",
+        [
+            ("clickfix_wp_clicksync_plugin", "cfwp_a"),
+            ("clickfix_stage2_dropper", "cfwp_b"),
+            ("clickfix_stage2_wmiscpu", "cfwp_c"),
+            ("clickfix_etherhiding_loader", "cfwp_skip"),
+        ],
+    )
+    write_rules(
+        "silentnet_yara/repo/yara/silentnet.yar",
+        [
+            ("SilentNet_Zig_Loader", "sn_a"),
+            ("SilentNet_Stage2_Plain_Strings", "sn_b"),
+            ("SilentNet_Known_Hashes", "sn_skip1"),
+            ("EtherHiding_Plain_C2_Resolver", "sn_skip2"),
+        ],
+    )
+    write_rules(
+        "facfatura_yara/repo/yara/screenconnect_n3c7sj.yar",
+        [
+            ("MAL_ScreenConnect_FAC_FATURA_Instance_Dec26", "fac_mal"),
+            ("SUSP_ScreenConnect_Client_Dec26", "fac_skip1"),
+            ("SUSP_ScreenConnect_Cloud_Relay_Config_Dec26", "fac_skip2"),
+        ],
+    )
+    write_rules(
+        "it5101_yara/repo/yara/android_apks.yar",
+        [
+            ("nebulasdk_akrdinfo_family", "it_nebula"),
+            ("netservice_dex", "it_net_a"),
+            ("netservice_apk_container", "it_net_b"),
+            ("domain_backup_updater_dex", "it_domain"),
+            ("is_dex", "it_skip1"),
+        ],
+    )
+    write_rules(
+        "it5101_yara/repo/yara/wsydev_native.yar",
+        [
+            ("wsydev_go_unpacked_family", "it_wsy_a"),
+            ("wsydev_devdata_unpacked", "it_wsy_b"),
+            ("wsydev_native_upx_packed_samples", "it_skip2"),
+            ("qw_superuser_su_daemon", "it_skip3"),
+        ],
+    )
+    write_rules(
+        "puttypatrol_yara/repo/IOCs/detect_malware.yar",
+        [("Malware_PuTTY_Dropper_PowerFun", "putty")],
+    )
+    write_rules(
+        "threatflux_yara/repo/src/malware/executables/dde_token_stealer.yar",
+        [("DDE_Token_Stealer", "tf_dde"), ("Other_Rule", "tf_skip")],
+    )
+    write_rules(
+        "threatflux_yara/repo/src/malware/executables/inno_setup_impersonator.yar",
+        [("MAL_InnoSetup_Impersonator_Family", "tf_inno_skip")],
+    )
+    bit = tmp_path / "bitautopsy_yara/repo/Python_NET_RAT_Multistage_Artifacts/Python_NET_RAT_Multistage_Artifacts.yar"
+    bit.parent.mkdir(parents=True, exist_ok=True)
+    def make_literals(prefix: str) -> list[str]:
+        out: list[str] = []
+        seen_tokens: set[str] = set()
+        i = 0
+        base = 0 if prefix.startswith("BitAutoSpecific") else 500000
+        while len(out) < 5:
+            cand = f"{prefix}{base + i:06d}Q{i * 7919:06d}"
+            hs = tool._hash_windows(cand.encode("ascii"))
+            if hs and min(hs) not in seen_tokens:
+                seen_tokens.add(min(hs))
+                out.append(cand)
+            i += 1
+        return out
+
+    spec = make_literals("BitAutoSpecificLiteral")
+    generic = make_literals("BitAutoGenericSkipLiteral")
+    body = "\n".join(
+        [f'    $sfx_{i} = "{lit}"' for i, lit in enumerate(spec)]
+        + [f'    $generic_{i} = "{lit}"' for i, lit in enumerate(generic)]
+    )
+    bit.write_text(
+        f"rule Python_NET_RAT_Multistage_Artifacts {{\n  strings:\n{body}\n  condition:\n    any of them\n}}\n",
+        encoding="utf-8",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "c3rb_signatures/repo/signatures/malware/risepro/risepro.yara-4.0.2.yara",
+        "c3rb_risepro",
+    )
+    for repo in (
+        "drainer_kits/repo",
+        "bunrunner_yara/repo",
+        "crispworker_yara/repo",
+        "clickfixwp_yara/repo",
+        "silentnet_yara/repo",
+        "facfatura_yara/repo",
+        "it5101_yara/repo",
+        "puttypatrol_yara/repo",
+        "threatflux_yara/repo",
+        "bitautopsy_yara/repo",
+        "c3rb_signatures/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+
+    assert groups["DrainerKits.AngelDrainer"]["origin"] == "DrainerKits"
+    assert "DRAINER_Generic_Skip" not in groups
+    assert len(groups["DrainerKits.MSDrainer"]["tokens"]) >= 5
+    assert groups["BunRunner.RunnerStealer"]["files"] == {"yara/bun_runner_stealer.yar"}
+    assert len(groups["BunRunner.RunnerStealer"]["tokens"]) >= 5
+    assert len(groups["CrispWorkerRig.WPBackdoor"]["tokens"]) >= 5
+    assert "Unrelated_Rule" not in groups
+    assert len(groups["ClickFixWP.ClickSync"]["tokens"]) >= 4
+    assert len(groups["ClickFixWP.WMIscpu"]["tokens"]) >= 5
+    assert "ClickFixWP.ClickFixEtherHiding" not in groups
+    assert len(groups["SilentNet.Trojan"]["tokens"]) >= 5
+    assert len(groups["FACFatura.ScreenConnect"]["tokens"]) >= 4
+    for name in ("IT5101.NebulaSDK", "IT5101.NetService", "IT5101.DomainBackup", "IT5101.WsyDev"):
+        assert name in groups, name
+    assert "IT5101.WsyDev" in groups and len(groups["IT5101.NetService"]["tokens"]) >= 5
+    assert len(groups["PuttyPatrol.PowerFun"]["tokens"]) >= 1
+    assert groups["ThreatFlux.DDE"]["origin"] == "ThreatFlux"
+    assert "ThreatFlux.InnoSetup" not in groups
+    ba = groups["BitAutopsy.PythonNetRAT"]
+    spec_tokens = {min(tool._hash_windows(lit.encode("ascii"))) for lit in spec}
+    generic_tokens = {min(tool._hash_windows(lit.encode("ascii"))) for lit in generic}
+    assert len(spec_tokens) == 5
+    assert len(generic_tokens) == 5
+    assert set(ba["tokens"]) == spec_tokens
+    assert not (set(ba["tokens"]) & generic_tokens)
+    assert "C3rb.RisePro" in groups and groups["C3rb.RisePro"]["origin"] == "C3rb"
+
+    for origin in (
+        "DrainerKits",
+        "BunRunner",
+        "CrispWorkerRig",
+        "ClickFixWP",
+        "SilentNet",
+        "FACFatura",
+        "IT5101",
+        "PuttyPatrol",
+        "ThreatFlux",
+        "BitAutopsy",
+        "C3rb",
+    ):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
 def test_merge_seeds_preserves_other_origins(tmp_path: Path) -> None:
     tool = _load_tool()
     _write_unique_rule(tool, tmp_path / "rules/deadbits_rules/repo/rules/APT32_KerrDown.yara", "merge_deadbits")
