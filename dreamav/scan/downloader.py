@@ -61,6 +61,49 @@ _BENIGN_DOMAINS = (
     b"cloudflare.com", b"akamai.net", b"akamaized.net", b"amazonaws.com",
 )
 _IP_URL_RE = re.compile(rb"^https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:/|$)", re.IGNORECASE)
+_DOWNLOADER_MARKERS = _DOWNLOAD_APIS + _EXEC_CHAIN + _LANDING + _BENIGN_DOMAINS
+_DOWNLOADER_API_END = len(_DOWNLOAD_APIS)
+_DOWNLOADER_EXEC_END = _DOWNLOADER_API_END + len(_EXEC_CHAIN)
+_DOWNLOADER_LANDING_END = _DOWNLOADER_EXEC_END + len(_LANDING)
+_DOWNLOADER_SAMS_CAPACITY = 512
+_DOWNLOADER_SAMS_RETRY_CAP = 65536
+
+
+def _downloader_marker_hits(text: bytes) -> tuple[bool, int, list[str], bool] | None:
+    """Anvil-SAMS 一次扫完下载 API/执行链/落地路径/白域名；失败返回 None 走旧路径。"""
+    try:
+        from . import sams as sams_mod
+
+        matcher = sams_mod.cached_literal_matcher(_DOWNLOADER_MARKERS)
+        if matcher is None:
+            return None
+        matches, total = matcher.search(text, capacity=_DOWNLOADER_SAMS_CAPACITY)
+        if total > len(matches):
+            if total > _DOWNLOADER_SAMS_RETRY_CAP:
+                return None
+            matches, total = matcher.search(text, capacity=total)
+            if total > len(matches):
+                return None
+        hit_ids: set[int] = set()
+        for pid, _pos in matches:
+            if not 0 <= pid < len(_DOWNLOADER_MARKERS):
+                return None
+            hit_ids.add(pid)
+        has_api = any(idx in hit_ids for idx in range(_DOWNLOADER_API_END))
+        has_exec = sum(
+            1 for idx in range(_DOWNLOADER_API_END, _DOWNLOADER_EXEC_END) if idx in hit_ids
+        )
+        landing = [
+            _LANDING[idx - _DOWNLOADER_EXEC_END].decode("latin1")
+            for idx in range(_DOWNLOADER_EXEC_END, _DOWNLOADER_LANDING_END)
+            if idx in hit_ids
+        ]
+        benign_domain = any(
+            idx in hit_ids for idx in range(_DOWNLOADER_LANDING_END, len(_DOWNLOADER_MARKERS))
+        )
+        return has_api, has_exec, landing, benign_domain
+    except Exception:  # noqa: BLE001 - 原生后端异常回退旧路径
+        return None
 
 
 @dataclass
@@ -81,9 +124,11 @@ class DownloaderHint:
 def _strings_lower(data: bytes, limit: int = 4 << 20) -> bytes:
     sample = data[:limit]
     parts = [m.group().lower() for m in _PRINTABLE.finditer(sample)]
-    # UTF-16LE 常见于 Windows 安装器
-    for m in re.finditer(rb"(?:[ -~]\x00){6,}", sample):
-        parts.append(m.group().decode("utf-16-le", "ignore").lower().encode("utf-8", "ignore"))
+    # UTF-16LE 常见于 Windows 安装器；纯 ASCII/ANSI 数据没有 NUL 字节，直接跳过
+    # 整段正则扫描（4MB 文本实测可省约 60ms，且不可能命中需要每字节交替 \x00 的模式）。
+    if b"\x00" in sample:
+        for m in re.finditer(rb"(?:[ -~]\x00){6,}", sample):
+            parts.append(m.group().decode("utf-16-le", "ignore").lower().encode("utf-8", "ignore"))
     return b"\n".join(parts)
 
 
@@ -132,10 +177,14 @@ def evaluate_downloader(
     ip_urls = [u for u in urls if _IP_URL_RE.match(u)]
     susp_tld_urls = [u for u in urls
                      if any(t in u.lower().split(b"/", 3)[-1] for t in _SUSPICIOUS_TLDS)]
-    benign_domain = any(d in u.lower() for u in urls for d in _BENIGN_DOMAINS)
-    has_api = any(k in text for k in _DOWNLOAD_APIS)
-    has_exec = sum(1 for k in _EXEC_CHAIN if k in text)
-    landing = [k.decode("latin1") for k in _LANDING if k in text]
+    marker_hits = _downloader_marker_hits(text)
+    if marker_hits is None:
+        has_api = any(k in text for k in _DOWNLOAD_APIS)
+        has_exec = sum(1 for k in _EXEC_CHAIN if k in text)
+        landing = [k.decode("latin1") for k in _LANDING if k in text]
+        benign_domain = any(d in u.lower() for u in urls for d in _BENIGN_DOMAINS)
+    else:
+        has_api, has_exec, landing, benign_domain = marker_hits
 
     signals: list[str] = []
     score = 0

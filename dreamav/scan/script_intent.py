@@ -6500,8 +6500,43 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
 # 最终判定
 # ---------------------------------------------------------------------------
 
+_PREFILTER_SAMS_MIN_CHARS = 32 * 1024
+_PREFILTER_TOKENS_B = tuple(tok.encode("utf-8") for tok in _PREFILTER_TOKENS)
+_PREFILTER_EXTRA_TOKENS = ("shadows", "delete ", "select disk", "select volume")
+
+
+def _prefilter_sams_hit(low: str) -> bool | None:
+    """Anvil-SAMS 一次扫描预筛词表；不可用/异常返回 None 回退旧循环。"""
+    try:
+        from . import sams as sams_mod
+
+        matcher = sams_mod.cached_literal_matcher(_PREFILTER_TOKENS_B)
+        if matcher is None:
+            return None
+        matches, total = matcher.search(low.encode("utf-8", "surrogatepass"), capacity=1)
+        return bool(matches) or total > 0
+    except Exception:  # noqa: BLE001 - 原生后端失败不影响旧路径
+        return None
+
+
 def _prefilter_hit(text: str) -> bool:
     low = text.lower()
+    # 大脚本上逐 token 的 Python `in` 会重复扫描 100+ 次文本（512KB 实测约 25ms）；
+    # 超过阈值时交给 SAMS 一次多模式扫描，结果与原 any(tok in low) 严格等价。
+    if len(low) >= _PREFILTER_SAMS_MIN_CHARS:
+        hit = _prefilter_sams_hit(low)
+        if hit is not None:
+            if hit:
+                return True
+            if "^" in low:
+                plain = low.replace("^", "")
+                plain_hit = _prefilter_sams_hit(plain)
+                if plain_hit is None:
+                    if any(tok in plain for tok in _PREFILTER_TOKENS):
+                        return True
+                elif plain_hit:
+                    return True
+            return any(tok in low for tok in _PREFILTER_EXTRA_TOKENS)
     if any(tok in low for tok in _PREFILTER_TOKENS):
         return True
     # 批处理 ^ 转义写的命令在移除 ^ 后应能参与预筛；变量拼接脚本保留关键字（shadows/delete）
@@ -6509,7 +6544,7 @@ def _prefilter_hit(text: str) -> bool:
         plain = low.replace("^", "")
         if any(tok in plain for tok in _PREFILTER_TOKENS):
             return True
-    return any(tok in low for tok in ("shadows", "delete ", "select disk", "select volume"))
+    return any(tok in low for tok in _PREFILTER_EXTRA_TOKENS)
 
 
 def _finalize(state: _State, kind: str) -> IntentResult:

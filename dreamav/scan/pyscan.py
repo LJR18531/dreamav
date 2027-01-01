@@ -140,7 +140,7 @@ def _strings(blob: bytes, limit: int = MAX_TEXT_CHARS) -> bytes:
         size += len(match.group())
         if size >= limit:
             break
-    if size < limit:
+    if size < limit and b"\x00" in blob:
         for match in re.finditer(rb"(?:[ -~]\x00){6,}", blob):
             parts.append(match.group().decode("utf-16-le", "ignore").lower().encode("utf-8", "ignore"))
             size += len(match.group())

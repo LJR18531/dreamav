@@ -30,6 +30,7 @@ __all__ = [
     "describe",
     "selftest",
     "backend_generation",
+    "cached_literal_matcher",
     "MaskedMatcher",
     "LiteralMatcher",
     "SAMS_DLL_ENV",
@@ -411,3 +412,33 @@ class LiteralMatcher:
             self.close()
         except Exception:
             pass
+
+
+_CACHED_LITERAL_LOCK = threading.Lock()
+_CACHED_LITERAL_MAX = 64
+_CACHED_LITERAL_MATCHERS: dict[tuple[int, tuple[bytes, ...]], LiteralMatcher] = {}
+
+
+def cached_literal_matcher(literals: Sequence[bytes]) -> LiteralMatcher | None:
+    """按固定字面量表缓存 ``LiteralMatcher``；不可用/非法输入返回 ``None``。
+
+    上层（脚本预筛、ELF 特征、下载器线索、PE 关键字等）共享同一张小缓存表，
+    避免每个扫描入口各写一份懒加载/线程安全逻辑。缓存 key 包含后端代数，
+    运行期切换 ``DREAMAV_SAMS_DLL`` 后不会复用旧句柄。
+    """
+    try:
+        items = tuple(literals)
+        if not items or any(not isinstance(item, bytes) or not item for item in items):
+            return None
+        if _load() is None:
+            return None
+        key = (_generation, items)
+        with _CACHED_LITERAL_LOCK:
+            matcher = _CACHED_LITERAL_MATCHERS.get(key)
+            if matcher is None:
+                matcher = LiteralMatcher([(idx, literal) for idx, literal in enumerate(items)])
+                if len(_CACHED_LITERAL_MATCHERS) < _CACHED_LITERAL_MAX:
+                    _CACHED_LITERAL_MATCHERS[key] = matcher
+            return matcher
+    except Exception:  # noqa: BLE001 - 原生后端异常一律由调用方走旧路径
+        return None

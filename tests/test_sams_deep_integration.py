@@ -245,3 +245,194 @@ def test_stack_fusion_batch_matches_predict_with_ecsa() -> None:
     for a, b in zip(batch, singles):
         assert a.stack == pytest.approx(b.stack, abs=1e-12)
         assert a.blended == pytest.approx(b.blended, abs=1e-12)
+
+
+# ------------------------------------------------------------ 通用字面量缓存与第三轮接入
+def test_cached_literal_matcher_reuses_and_respects_env(monkeypatch) -> None:
+    _require_sams()
+    literals = (b"alpha", b"beta")
+    first = sams.cached_literal_matcher(literals)
+    second = sams.cached_literal_matcher(literals)
+    assert first is not None and first is second
+    matches, total = first.search(b"xxalpha beta alpha", capacity=16)
+    assert total == 3 and sorted(matches) == [(0, 2), (0, 13), (1, 8)]
+
+    assert sams.cached_literal_matcher([]) is None
+    assert sams.cached_literal_matcher([b""]) is None
+    assert sams.cached_literal_matcher(["not-bytes"]) is None  # type: ignore[list-item]
+
+    monkeypatch.setenv(sams.SAMS_DLL_ENV, "0")
+    assert sams.cached_literal_matcher(literals) is None
+
+
+def test_script_intent_prefilter_sams_matches_legacy_and_fallback(monkeypatch) -> None:
+    _require_sams()
+    from dreamav.scan import script_intent
+
+    padding = "Get-ChildItem C:\\Windows | Where-Object { $_.Name -ne 'x' }\n" * 700
+    assert len(padding) >= script_intent._PREFILTER_SAMS_MIN_CHARS
+
+    def legacy(text: str) -> bool:
+        low = text.lower()
+        if any(tok in low for tok in script_intent._PREFILTER_TOKENS):
+            return True
+        if "^" in low:
+            plain = low.replace("^", "")
+            if any(tok in plain for tok in script_intent._PREFILTER_TOKENS):
+                return True
+        return any(tok in low for tok in script_intent._PREFILTER_EXTRA_TOKENS)
+
+    texts = [
+        padding,
+        padding + "bcdedit /set x",
+        padding + "select disk 0",
+        padding + "bcd^edit /set x",
+        padding + "s^h^a^d^o^w^s",
+        padding + "bc\ud800dedit",  # 不能因为编码丢弃代理项而拼出 bcdedit
+    ]
+    for text in texts:
+        assert script_intent._prefilter_hit(text) == legacy(text)
+
+    monkeypatch.setattr(script_intent, "_prefilter_sams_hit", lambda low: None)
+    for text in texts:
+        assert script_intent._prefilter_hit(text) == legacy(text)
+
+
+def test_elf_marker_hits_sams_matches_legacy_and_falls_back() -> None:
+    _require_sams()
+    from dreamav.scan import formats as fmt
+
+    markers = tuple(fmt._ELF_MARKERS)
+    for idx in range(len(markers)):
+        low = (
+            b"noise "
+            + markers[idx]
+            + b" middle "
+            + markers[(idx * 7 + 3) % len(markers)]
+            + b" tail"
+        ).lower()
+        got = fmt._elf_marker_hits(low)
+        assert got is not None
+        expected_markers = [m.decode() for m in fmt._ELF_STRONG if m in low]
+        expected_loader = sum(1 for m in fmt._ELF_LOADER if m in low)
+        assert [m.decode() for m in got[0]] == expected_markers
+        assert got[1] == expected_loader
+
+
+def test_elf_scan_sams_and_legacy_agree(monkeypatch) -> None:
+    _require_sams()
+    from dreamav.scan import formats as fmt
+
+    data = b"\x7fELF" + bytes([1, 1, 0, 0]) + b"\x00" * 8 + bytes([2, 0, 3, 0]) + b"\x00" * 28
+    data += b"\x00" * (64 - len(data)) + b" hello mirai bot"
+    on = fmt._scan_elf(data, "x")
+    assert on is not None and on.to_dict()["verdict"] == "malicious"
+    monkeypatch.setattr(fmt, "_elf_marker_hits", lambda low: None)
+    off = fmt._scan_elf(data, "x")
+    assert on.to_dict() == off.to_dict()
+
+
+def test_downloader_sams_and_legacy_agree(monkeypatch) -> None:
+    _require_sams()
+    from dreamav.scan import downloader
+
+    samples = [
+        b"",
+        b"http://evil.top/a.exe urldownloadtofile powershell cmd.exe /c rundll32 %appdata%",
+        b"http://ok.example.com/a.exe urldownloadtofile powershell cmd.exe /c %temp%",
+        b"A\x00B\x00C\x00D\x00E\x00F\x00 http://evil.xyz/a.exe powershell cmd.exe /c %temp%",
+    ]
+    for data in samples:
+        on = downloader.evaluate_downloader(data)
+        with monkeypatch.context() as patch:
+            patch.setattr(sams, "cached_literal_matcher", lambda *_: None)
+            off = downloader.evaluate_downloader(data)
+        assert on == off
+
+
+def test_pyscan_strings_utf16_skip_does_not_change_output() -> None:
+    from dreamav.scan import pyscan
+
+    def legacy(blob: bytes, limit: int = pyscan.MAX_TEXT_CHARS) -> bytes:
+        parts: list[bytes] = []
+        size = 0
+        for match in pyscan.PRINTABLE.finditer(blob):
+            parts.append(match.group().lower())
+            size += len(match.group())
+            if size >= limit:
+                break
+        if size < limit:
+            for match in re.finditer(rb"(?:[ -~]\x00){6,}", blob):
+                parts.append(match.group().decode("utf-16-le", "ignore").lower().encode("utf-8", "ignore"))
+                size += len(match.group())
+                if size >= limit:
+                    break
+        return b"\n".join(parts)
+
+    for blob in (b"hello world", b"A\x00B\x00C\x00D\x00E\x00F\x00ok", b"abc\x00def ghi", b""):
+        assert pyscan._strings(blob) == legacy(blob)
+        assert pyscan._strings(blob, 12) == legacy(blob, 12)
+
+
+def test_peid_load_signatures_fast_parser_matches_reference(tmp_path: Path) -> None:
+    text = "\n".join(
+        [
+            "[Edge]",
+            "signature = 60 E8 ?? 00",
+            "ep_only = true",
+            "[]",
+            "[]",
+            "[Next]",
+            "signature = 50 51 52 53",
+            "ep_only = false",
+            "ep_only = true extra",
+            "ep_only = TRUE",
+            "[Bad]",
+            "signature = 6? ?0",
+            "ep_only = 1",
+            "ep_only=not-valid",
+            "EP_ONLY=yes",
+        ]
+    )
+    db = tmp_path / "userdb.txt"
+    db.write_text(text, encoding="utf-8")
+    got = peid.load_signatures(db)
+
+    def reference(path: Path) -> list[peid.PackerSignature]:
+        out: list[peid.PackerSignature] = []
+        name = sig = None
+        ep_only = True
+
+        def flush() -> None:
+            nonlocal name, sig, ep_only
+            if name and sig:
+                parsed = peid._parse_tokens(sig)
+                if parsed:
+                    pattern, mask = parsed
+                    out.append(peid.PackerSignature(name, pattern, mask, ep_only, len(pattern)))
+            name = sig = None
+            ep_only = True
+
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(";"):
+                continue
+            section = peid._SECTION_RE.match(line)
+            if section:
+                flush()
+                name = section.group(1).strip()
+                continue
+            m = peid._SIG_RE.match(line)
+            if m:
+                sig = m.group(1)
+                continue
+            m = peid._EP_RE.match(line)
+            if m:
+                ep_only = m.group(1).lower() in ("true", "1", "yes")
+                continue
+        flush()
+        return out
+
+    assert got == reference(db)
+    if peid.DEFAULT_DB.exists():
+        assert peid.load_signatures() == reference(peid.DEFAULT_DB)

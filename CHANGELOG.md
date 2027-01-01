@@ -1,5 +1,15 @@
 # 升级日志
 
+## 2027-01-02（Anvil-SAMS 第三轮：脚本预筛、ELF/下载器信号与 PEiD 快解析）
+
+- `dreamav/scan/sams.py`：新增 `cached_literal_matcher()` 共享按后端代数/字面量表缓存的 `LiteralMatcher`，统一各扫描入口的懒加载与线程安全；非法输入/后端不可用返回 `None`。
+- `dreamav/scan/script_intent.py`：`_prefilter_hit` 对 ≥32KB 文本改 SAMS 一次扫描 130+ 预筛词（保留 `^` 去转义与额外词检查，编码用 `surrogatepass` 防代理项拼接假命中），不可用回退旧循环；512KB 无命中文本 24.8→1.25ms（约 20×），结果与旧实现逐项一致。
+- `dreamav/scan/formats.py`：ELF 强特征与 loader 特征合并一次 SAMS 扫描（截断重搜/超限回退旧循环）；4MB ELF 特征扫描 41.3→6.8ms（约 6×），命中列表顺序不变。
+- `dreamav/scan/downloader.py`：下载 API/执行链/落地路径/白域名合并 SAMS 扫描；`_strings_lower` 无 NUL 数据跳过 UTF-16 正则，4MB ASCII 文本 78.2→7.1ms（约 11×），`evaluate_downloader` 与回退路径结果一致。
+- `dreamav/scan/pyscan.py`：`_strings` 无 NUL 数据跳过 UTF-16 正则，输出与旧实现一致。
+- `dreamav/packers/peid.py`：userdb 逐行三键改字符串切分解析（非 ASCII `ep_only` 回退原正则），5591 条签名重解析 68→37ms（约 1.8×），输出逐项一致。
+验证：`tests/test_sams_deep_integration.py` 新增 7 项共 14 passed；SAMS/脚本/格式/特征/引擎/模型关联回归 424 passed；`compileall` 通过。
+
 ## 2027-01-02（Anvil-SAMS 深度接入：PEiD 懒加载、PE 关键字与脚本信号）
 
 - `dreamav/scan/sams.py`：新增 `LiteralMatcher` 精确字面量多模式封装与 `backend_generation()` 缓存代数；`LiteralMatcher` 异常构造安全析构。

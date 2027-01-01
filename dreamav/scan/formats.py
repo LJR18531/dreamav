@@ -1044,6 +1044,41 @@ _ELF_STRONG = (
     b"wanpppconnection", b"snquery: 127.0.0.1:aaaaaa:xsvr",
 )
 _ELF_LOADER = (b"/bin/busybox", b"busybox", b"watchdog", b"wget ", b"chmod ", b"telnet")
+_ELF_MARKERS = _ELF_STRONG + _ELF_LOADER
+_ELF_SAMS_CAPACITY = 512
+_ELF_SAMS_RETRY_CAP = 65536
+
+
+def _elf_marker_hits(low: bytes) -> tuple[list[bytes], int] | None:
+    """Anvil-SAMS 一次扫完强特征与 loader 特征；返回 (strong_hits, loader_count)。
+
+    None 表示后端不可用/被容量截断，调用方回退旧的逐条 ``in``。与旧实现相比
+    只改变匹配方式，命中列表顺序仍按 ``_ELF_STRONG`` 原顺序。
+    """
+    try:
+        from . import sams as sams_mod
+
+        matcher = sams_mod.cached_literal_matcher(_ELF_MARKERS)
+        if matcher is None:
+            return None
+        matches, total = matcher.search(low, capacity=_ELF_SAMS_CAPACITY)
+        if total > len(matches):
+            if total > _ELF_SAMS_RETRY_CAP:
+                return None
+            matches, total = matcher.search(low, capacity=total)
+            if total > len(matches):
+                return None
+        hit_ids: set[int] = set()
+        for pid, _pos in matches:
+            if not 0 <= pid < len(_ELF_MARKERS):
+                return None
+            hit_ids.add(pid)
+        strong = [marker for idx, marker in enumerate(_ELF_STRONG) if idx in hit_ids]
+        offset = len(_ELF_STRONG)
+        loader = sum(1 for idx in range(len(_ELF_LOADER)) if offset + idx in hit_ids)
+        return strong, loader
+    except Exception:  # noqa: BLE001 - 原生后端异常回退旧路径
+        return None
 
 
 def _elf_header(data: bytes) -> tuple[int, int, int, int, int] | None:
@@ -1157,9 +1192,14 @@ def _scan_elf(data: bytes, label: str) -> FormatFinding | None:
         return None
     arch = _ELF_MACHINES.get(machine, f"machine-{machine}")
     low = data[: 4 * 1024 * 1024].lower()
-    markers = [m.decode() for m in _ELF_STRONG if m in low]
+    marker_hits = _elf_marker_hits(low)
+    if marker_hits is None:
+        markers = [m.decode() for m in _ELF_STRONG if m in low]
+        loader = sum(1 for m in _ELF_LOADER if m in low)
+    else:
+        raw_markers, loader = marker_hits
+        markers = [m.decode() for m in raw_markers]
     stripped = int(e_shoff) == 0 or int(e_shnum) == 0
-    loader = sum(1 for m in _ELF_LOADER if m in low)
     combo_markers: list[str] = []
     if b"/tmp/encoder" in low and b"/proc/%d/exe" in low and b"/proc/%d/stat" in low:
         combo_markers.append("mirai_proc_encoder")
