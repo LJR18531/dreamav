@@ -88,6 +88,7 @@ def _collect_registry() -> dict[str, Any]:
     warnings: list[str] = []
     devices: list[dict[str, Any]] = []
     truncated = False
+    device_limit_reached = False
 
     usbstor_subkey = r"SYSTEM\CurrentControlSet\Enum\USBSTOR"
     usbstor_present = False
@@ -113,6 +114,7 @@ def _collect_registry() -> dict[str, Any]:
                             inst_index += 1
                             if len(devices) >= _MAX_DEVICES:
                                 truncated = True
+                                device_limit_reached = True
                                 break
                             row = dict(parsed)
                             row.update({
@@ -138,14 +140,24 @@ def _collect_registry() -> dict[str, Any]:
                             row["label"] = (row["friendly_name"] or row["product"]
                                             or row["device_desc"] or row["class_key"])
                             devices.append(row)
-                        if len(devices) >= _MAX_DEVICES:
-                            truncated = True
-                    if truncated:
-                        break
+                        if device_limit_reached:
+                            break
+                        if inst_index >= _MAX_INSTANCES_PER_CLASS:
+                            # 已枚举到单类上限：确认是否还存在下一条实例，避免虚报截断。
+                            try:
+                                winreg.EnumKey(class_handle, inst_index)
+                                truncated = True
+                            except OSError:
+                                pass
                 except OSError:
                     continue
             if class_index >= _MAX_CLASSES:
-                truncated = True
+                # 已枚举到设备类上限：确认是否还存在下一个设备类。
+                try:
+                    winreg.EnumKey(root, class_index)
+                    truncated = True
+                except OSError:
+                    pass
     except FileNotFoundError:
         usbstor_present = False
     except OSError as exc:

@@ -1383,6 +1383,33 @@
             <div class="enh-muted" id="suite-eventlog-summary">只读体检；管理员维护也可能清空日志，清空记录仅作需结合变更记录核实的线索。</div>
             <div class="enh-list enh-compact" id="suite-eventlog-list"><div class="enh-empty">点击「扫描事件日志配置」检查日志服务与关键日志状态</div></div>
           </div>
+
+          <div class="panel-card" id="suite-tls-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">TLS 与 .NET 强加密配置体检</div><div class="enh-card-sub" title="只读检查 Schannel 协议（SSL 2.0/3.0、PCT 1.0、TLS 1.0/1.1/1.2/1.3）在客户端/服务端的 Enabled 与 DisabledByDefault 配置，以及 64 位/WOW64 下 .NET Framework 各运行时的 SchUseStrongCrypto 与 SystemDefaultTlsVersions；未配置视为系统默认不告警，仅对显式启用旧协议、显式禁用现代协议或显式关闭强加密给出提示；不修改注册表或加密策略、不发起网络请求。">只读检查旧版 TLS 协议是否被显式启用及 .NET 强加密配置。</div></div><span class="enh-pill" id="suite-tls-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-tls-scan">扫描 TLS 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-tls-summary">只读体检；未配置协议项表示使用 Windows 默认，不当作风险。</div>
+            <div class="enh-list enh-compact" id="suite-tls-list"><div class="enh-empty">点击「扫描 TLS 配置」检查 Schannel 协议与 .NET 强加密设置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-print-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">打印服务与 Point-and-Print 策略体检</div><div class="enh-card-sub" title="只读检查 Spooler 服务启动类型、HKLM\SYSTEM\CurrentControlSet\Control\Print 的 RpcAuthnLevelPrivacyEnabled，以及 Point-and-Print 驱动安装/更新策略（RestrictDriverInstallationToAdministrators、NoWarningNoElevationOnInstall、UpdatePromptSettings、DisableWebPnPDownload）；Spooler 自动/手动/禁用仅作事实展示，策略未配置不当作风险；不打印测试页、不安装或修改驱动、不修改注册表或服务。">只读核对打印后台处理程序与打印驱动安装/更新策略。</div></div><span class="enh-pill" id="suite-print-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-print-scan">扫描打印安全配置</button>
+            </div>
+            <div class="enh-muted" id="suite-print-summary">只读体检；仅对显式弱化打印驱动安装/更新提示或 RPC 隐私的策略给出关注提示。</div>
+            <div class="enh-list enh-compact" id="suite-print-list"><div class="enh-empty">点击「扫描打印安全配置」查看 Spooler 与 Point-and-Print 策略</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-recovery-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">系统还原与卷影副本恢复能力体检</div><div class="enh-card-sub" title="只读检查卷影复制服务（VSS）、卷影复制提供程序服务（swprv）的存在与启动类型，系统还原 DisableSR/DisableConfig 策略，以及 %SystemRoot%\System32\Recovery 下 ReAgent.xml/Winre.wim 是否可检测到；服务手动/自动与未配置禁用均属正常不告警；不调用 vssadmin/rstrui/reagentc，不创建或删除还原点，不修改服务、注册表或卷。">只读检查系统还原、卷影副本服务与 Windows 恢复环境就绪度。</div></div><span class="enh-pill" id="suite-recovery-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-recovery-scan">扫描恢复能力</button>
+            </div>
+            <div class="enh-muted" id="suite-recovery-summary">只读体检；发现项属于勒索事件后的恢复能力加固建议，不直接代表系统被入侵。</div>
+            <div class="enh-list enh-compact" id="suite-recovery-list"><div class="enh-empty">点击「扫描恢复能力」检查 VSS/系统还原与恢复环境状态</div></div>
+          </div>
         </section>
 
         <!-- 高级防护中心 -->

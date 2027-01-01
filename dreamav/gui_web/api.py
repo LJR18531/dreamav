@@ -4441,6 +4441,30 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "findings": [], "logs": [], "cleared_events": []}
 
+    # ---- TLS 与 .NET 强加密配置体检（只读）
+    def tls_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().tls_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "protocols": [], "dotnet": []}
+
+    # ---- 打印服务与 Point-and-Print 策略体检（只读）
+    def print_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().print_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "policies": {}}
+
+    # ---- 系统还原与卷影副本恢复能力体检（只读）
+    def recovery_readiness_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().recovery_readiness_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": []}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:

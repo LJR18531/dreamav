@@ -302,3 +302,44 @@
 - 新增 `tests/test_suite_tools_101.py`（10 项）：本地账户正常/风险组合（内置管理员、Guest、普通账户未要求密码、系统账户跳过、禁用账户跳过）、去重/205 用户计数/错误与警告合并；活动连接 `netstat` 解析（含中文状态、IPv6、去重）、暂存目录判定与低噪声（普通 AppData/边界目录/路径未知不误报）、120 条连接截断与错误注入；事件日志正常/服务禁用/手动/缺失/读取失败不误报、日志禁用与小容量、清空事件按日志聚合与重复日志去重、错误与警告保留；USB 205 条设备截断修复；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **157 passed in 14.32s**；`node --check dreamav\gui_web\webui\security_suite.js clarity.js app.js` 通过；`compileall` 通过。
 - 真实只读冒烟（2027-01-01，本机，经 `WebApi`）：本地账户 `warn`（2 需关注）；活动连接 `ok`（89 条非回环外联/19 进程/0 发现）；事件日志 `ok`（0 发现，Security 权限读取提示 1 条）。均为只读查询，未修改账户/注册表/服务/日志/网络，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。
+
+## 12. 新增只读体检小工具（TLS 强加密/打印策略/恢复能力）与既有缺陷修复（2027-01-01）
+
+### 12.1 TLS 与 .NET 强加密配置体检（`dreamav/scan/tls_security_audit.py`）
+
+- **只读来源**：`winreg` 只读枚举 `HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols` 下各协议子键的 Client/Server 侧 `Enabled`、`DisabledByDefault`；枚举 64 位与 `WOW6432Node` 32 位视图中 `SOFTWARE\Microsoft\.NETFramework` 各 `v*` 运行时的 `SchUseStrongCrypto`、`SystemDefaultTlsVersions`。不修改注册表或加密策略、不重启服务、不发起 TLS 连接或网络请求；`snapshot` 与 `collector` 可注入。
+- **判定规则（低误报）**：
+  - 协议未配置或仅 `DisabledByDefault=1`：视为系统默认/默认禁用，不告警；`Enabled=1, DisabledByDefault=1` 视为“仅按需启用”，不当作风险；
+  - 仅当 SSL 2.0/3.0、PCT 1.0 被显式默认启用（`Enabled=1, DisabledByDefault=0`）：需关注；TLS 1.0/1.1 被显式默认启用：提示；
+  - 现代 TLS 1.2 被显式 `Enabled=0` 禁用：需关注；TLS 1.3 被显式禁用：提示；配置值不是 0/1：提示；
+  - .NET `SchUseStrongCrypto=0` 或 `SystemDefaultTlsVersions=0`：聚合为一条提示；值异常：聚合提示；未配置视为使用系统默认不告警；同名协议按协议+侧别去重并排序。
+- API `tls_security_scan`（只读）；WebUI 新增「TLS 与 .NET 强加密配置体检」卡片（`suite-tls-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：Schannel 协议配置 1 项（TLS 1.2 客户端显式启用）、旧协议显式默认启用 0 项、.NET 运行时 8 个均未配置（使用系统默认），0 发现、无读取提示。
+
+### 12.2 打印服务与 Point-and-Print 策略体检（`dreamav/scan/print_security_audit.py`）
+
+- **只读来源**：`winreg` 只读读取 `HKLM\SYSTEM\CurrentControlSet\Services\Spooler` 的 `Start` 与存在性；`HKLM\SYSTEM\CurrentControlSet\Control\Print` 的 `RpcAuthnLevelPrivacyEnabled`；`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint` 的 `RestrictDriverInstallationToAdministrators`、`NoWarningNoElevationOnInstall`、`UpdatePromptSettings`；`...\Printers` 的 `DisableWebPnPDownload`。不打印测试页、不读取打印队列内容、不安装/修改驱动、不修改注册表或服务；`snapshot` 与 `collector` 可注入。
+- **判定规则（低误报）**：
+  - Spooler 自动/手动/禁用/缺失仅作为事实展示（禁用表示打印攻击面关闭），不单独告警；启动类型值异常提示；
+  - 策略未配置视为系统默认不告警；
+  - `NoWarningNoElevationOnInstall=1`：高关注；`UpdatePromptSettings=1`、`RestrictDriverInstallationToAdministrators=0`、`RpcAuthnLevelPrivacyEnabled=0`：需关注；`DisableWebPnPDownload=0`：提示；策略值不是 0/1：提示。
+- API `print_security_scan`（只读）；WebUI 新增「打印服务与 Point-and-Print 策略体检」卡片（`suite-print-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：Spooler 存在且自动启动，五项打印策略均未配置（使用系统默认），0 发现、无读取提示。
+
+### 12.3 系统还原与卷影副本恢复能力体检（`dreamav/scan/recovery_readiness_audit.py`）
+
+- **只读来源**：`winreg` 只读读取 `HKLM\SYSTEM\CurrentControlSet\Services\VSS` 与 `swprv` 的存在性及 `Start`；`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore` 与 `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore` 的 `DisableSR`/`DisableConfig`；只读检查 `%SystemRoot%\System32\Recovery\ReAgent.xml` 与 `Winre.wim` 文件是否存在。不调用 `vssadmin`/`rstrui`/`reagentc`，不创建/删除还原点，不修改服务、注册表或卷；`snapshot` 与 `collector` 可注入。
+- **判定规则（低误报）**：
+  - VSS/swprv 手动或自动启动为正常不告警；服务缺失、已禁用或启动类型异常：提示；
+  - 未配置 `DisableSR` 为正常；当前版本或策略显式 `DisableSR=1`：合并为一条提示（恢复能力加固建议）；`DisableConfig=1`：提示；配置值不是 0/1：提示；
+  - 默认路径下 ReAgent.xml 或 Winre.wim 任一存在即视为检测到恢复环境文件；两者均未检测到：提示并注明可能迁移到独立恢复分区，避免误报；所有发现均为低关注加固提示，不直接判定被入侵。
+- API `recovery_readiness_scan`（只读）；WebUI 新增「系统还原与卷影副本恢复能力体检」卡片（`suite-recovery-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：VSS 与 swprv 均为手动启动，系统还原未配置禁用，检测到 ReAgent.xml（Winre.wim 不在默认路径但恢复环境文件已检测到），0 发现、无读取提示。
+
+### 12.4 既有缺陷修复
+
+- **本地账户体检超过 200 个账户时漏检**：`local_account_audit` 原先只对保留的前 200 个展示用户做规则分析，第 200 个之后的启用账户/未要求密码风险会被漏掉；现全量规范化去重后分析（上限 5000 条），展示仍截断为前 200 个，并新增 `truncated` 标记与前端提示；保留 `user_count/enabled_count` 全量计数。
+- **USB 枚举截断标记边界修复**：`usb_storage_audit._collect_registry` 原先单个设备类达到 50 条实例上限时静默停止且不标记 `truncated`，同时设备类达到 200 个上限时即使恰好没有更多类也会虚报截断；现单类达到 50 条时探测是否还有下一条实例再决定是否标记，且不中断后续设备类枚举；设备类达到 200 时同样探测是否还有下一个类。新增伪 `winreg` 离线测试验证 50 条恰好不截断、51 条标记截断并保留前 50 条。
+
+### 12.5 验证（2027-01-01）
+
+- 新增 `tests/test_suite_tools_102.py`（11 项）：TLS 正常/按需启用/未配置、旧 SSL 与旧 TLS 显式启用、TLS 1.2/1.3 禁用、配置值异常、.NET 强加密关闭与异常值、协议/运行时去重与排序、采集异常与 JSON 注入；打印策略正常与 Spooler 禁用/缺失/手动、全套弱化策略（1 高 + 3 需关注 + 1 提示）、异常值/启动类型、字符串 0/1 与采集异常；恢复能力正常、服务禁用/缺失、系统还原多来源禁用合并、配置禁用、恢复环境未检测到、异常值与采集异常；本地账户第 205 个风险用户仍检出且 `truncated=True`；伪 `winreg` 验证 USB 单类 50/51 条截断边界；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_suite_tools_102.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **168 passed in 22.93s**；`node --check dreamav\gui_web\webui\security_suite.js clarity.js app.js` 通过；`compileall` 通过。
+- 真实只读冒烟（2027-01-01，本机，经 `WebApi`）：TLS `ok`（1 项协议配置/8 个 .NET 运行时/0 发现）；打印 `ok`（Spooler 自动/策略未配置/0 发现）；恢复能力 `ok`（VSS 与 swprv 手动/系统还原未配置禁用/检测到 ReAgent.xml/0 发现）。均为只读查询，未修改注册表/服务/策略/协议或还原配置，未发起网络请求、未安装或修改打印驱动，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。

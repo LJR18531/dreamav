@@ -2090,7 +2090,7 @@
     if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现需关注项');
     const adminNames = admins.map((a) => a.name || a.sid || '').filter(Boolean);
     if (summary) {
-      summary.textContent = `只读检查：本地账户 ${res.user_count || 0} 个（启用 ${res.enabled_count || 0} 个）· 管理员组 ${res.admin_count || 0} 人${adminNames.length ? '（' + adminNames.join('、') + '）' : ''}；需关注 ${res.medium_count || 0} 项。`;
+      summary.textContent = `只读检查：本地账户 ${res.user_count || 0} 个（启用 ${res.enabled_count || 0} 个${res.truncated ? '，仅展示前 200 个' : ''}）· 管理员组 ${res.admin_count || 0} 人${adminNames.length ? '（' + adminNames.join('、') + '）' : ''}；需关注 ${res.medium_count || 0} 项。`;
     }
     const adminKeys = new Set();
     admins.forEach((a) => { if (a.sid) adminKeys.add(String(a.sid).toLowerCase()); if (a.name) adminKeys.add('n:' + String(a.name).toLowerCase()); });
@@ -2249,6 +2249,169 @@
     $('#suite-eventlog-scan')?.addEventListener('click', scanEventLog);
   }
 
+  /* ------------------------------------------------------------ TLS 与 .NET 强加密配置体检 */
+  function renderTlsSecurity(res) {
+    const pill = $('#suite-tls-pill');
+    const summary = $('#suite-tls-summary');
+    const list = $('#suite-tls-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 TLS 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 TLS 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const protocols = res.protocols || [];
+    const dotnet = res.dotnet || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : 'TLS 配置正常');
+    if (summary) {
+      summary.textContent = `只读检查：Schannel 协议配置 ${res.protocol_count || 0} 项（旧协议显式默认启用 ${res.legacy_enabled_count || 0} 项）· .NET 运行时 ${res.dotnet_count || 0} 个；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    protocols.slice(0, 20).forEach((p) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(p.protocol || '协议')} · ${esc(p.side_label || p.side || '')} <span class="enh-chip">${esc(p.state_label || p.state || '')}</span></div>` +
+        `<div class="enh-row-sub">Enabled=${esc(p.enabled === null || p.enabled === undefined ? '未配置' : p.enabled)} · DisabledByDefault=${esc(p.disabled_by_default === null || p.disabled_by_default === undefined ? '未配置' : p.disabled_by_default)}</div></div></div>`);
+    });
+    dotnet.slice(0, 12).forEach((d) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">.NET ${esc(d.view_label || '')} ${esc(d.runtime || '')} <span class="enh-chip">${esc(d.state_label || d.state || '')}</span></div>` +
+        `<div class="enh-row-sub">SchUseStrongCrypto=${esc(d.sch_use_strong_crypto === null || d.sch_use_strong_crypto === undefined ? '未配置' : d.sch_use_strong_crypto)} · SystemDefaultTlsVersions=${esc(d.system_default_tls_versions === null || d.system_default_tls_versions === undefined ? '未配置' : d.system_default_tls_versions)}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未检测到显式覆盖的 TLS/Schannel 或 .NET 强加密配置（使用系统默认）</div>';
+  }
+
+  async function scanTlsSecurity() {
+    const pill = $('#suite-tls-pill');
+    const scanBtn = $('#suite-tls-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderTlsSecurity(await api('tls_security_scan'));
+    } catch (error) {
+      renderTlsSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindTlsSecurity() {
+    $('#suite-tls-scan')?.addEventListener('click', scanTlsSecurity);
+  }
+
+  /* ------------------------------------------------------------ 打印服务与 Point-and-Print 策略体检 */
+  function renderPrintSecurity(res) {
+    const pill = $('#suite-print-pill');
+    const summary = $('#suite-print-summary');
+    const list = $('#suite-print-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描打印安全配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描打印安全配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现弱化策略');
+    if (summary) {
+      const state = res.spooler_present === false ? '未检测到' : `${res.spooler_start_label || '未知'}（${res.spooler_state_label || '状态未知'}）`;
+      summary.textContent = `只读检查：Spooler ${state} · RPC 认证隐私 ${res.rpc_privacy_label || '未配置'} · 驱动安装限制 ${res.restrict_driver_installation_label || '未配置'}；需关注 ${res.medium_count || 0} 项、高关注 ${res.high_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    const policies = res.policies || {};
+    const policyLabels = [
+      ['restrict_driver_installation_to_admins', '打印驱动安装限制'],
+      ['no_warning_no_elevation_on_install', '驱动安装警告与提权'],
+      ['update_prompt_settings', '驱动更新警告与提权'],
+      ['rpc_privacy_enabled', '打印 RPC 认证隐私'],
+      ['disable_web_pnp_download', 'Web PnP 驱动下载'],
+    ];
+    policyLabels.forEach(([key, title]) => {
+      const p = policies[key] || {};
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(title)} <span class="enh-chip">${esc(p.label || '未配置')}</span></div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">打印服务与 Point-and-Print 策略未发现需关注项</div>';
+  }
+
+  async function scanPrintSecurity() {
+    const pill = $('#suite-print-pill');
+    const scanBtn = $('#suite-print-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderPrintSecurity(await api('print_security_scan'));
+    } catch (error) {
+      renderPrintSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindPrintSecurity() {
+    $('#suite-print-scan')?.addEventListener('click', scanPrintSecurity);
+  }
+
+  /* ------------------------------------------------------------ 系统还原与卷影副本恢复能力体检 */
+  function renderRecoveryReadiness(res) {
+    const pill = $('#suite-recovery-pill');
+    const summary = $('#suite-recovery-summary');
+    const list = $('#suite-recovery-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描恢复能力失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描恢复能力失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '恢复能力正常');
+    if (summary) {
+      const vss = res.vss_present === false ? '未检测到' : `${res.vss_start_label || '未知'}`;
+      const swprv = res.swprv_present === false ? '未检测到' : `${res.swprv_start_label || '未知'}`;
+      summary.textContent = `只读检查：VSS ${vss} · swprv ${swprv} · 系统还原 ${res.system_restore_label || '未知'} · Windows 恢复环境 ${res.winre_present ? '已检测到' : '未检测到'}；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">系统还原、卷影副本与恢复环境未发现需关注项</div>';
+  }
+
+  async function scanRecoveryReadiness() {
+    const pill = $('#suite-recovery-pill');
+    const scanBtn = $('#suite-recovery-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderRecoveryReadiness(await api('recovery_readiness_scan'));
+    } catch (error) {
+      renderRecoveryReadiness({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindRecoveryReadiness() {
+    $('#suite-recovery-scan')?.addEventListener('click', scanRecoveryReadiness);
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -2294,6 +2457,9 @@
     bindLocalAccounts();
     bindConnections();
     bindEventLog();
+    bindTlsSecurity();
+    bindPrintSecurity();
+    bindRecoveryReadiness();
   }
 
   window.DreamAVSecuritySuite = {

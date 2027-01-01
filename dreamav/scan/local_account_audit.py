@@ -20,6 +20,7 @@ import subprocess
 from typing import Any, Callable
 
 _MAX_USERS = 200
+_MAX_ANALYZE_USERS = 5000
 _MAX_ADMINS = 100
 _MAX_TEXT = 240
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}
@@ -184,6 +185,7 @@ def _base_result() -> dict[str, Any]:
         "status": "ok",
         "users": [],
         "user_count": 0,
+        "truncated": False,
         "enabled_count": 0,
         "admin_members": [],
         "admin_count": 0,
@@ -268,7 +270,7 @@ def analyze_local_accounts(snapshot: dict[str, Any]) -> dict[str, Any]:
     raw_users = snapshot.get("users")
     if isinstance(raw_users, dict):
         raw_users = [raw_users]
-    users: list[dict[str, Any]] = []
+    normalized_users: list[dict[str, Any]] = []
     seen: set[str] = set()
     total_enabled = 0
     for raw in raw_users if isinstance(raw_users, list) else []:
@@ -281,8 +283,9 @@ def analyze_local_accounts(snapshot: dict[str, Any]) -> dict[str, Any]:
         seen.add(key)
         if row["enabled"] is True:
             total_enabled += 1
-        if len(users) < _MAX_USERS:
-            users.append(row)
+        if len(normalized_users) < _MAX_ANALYZE_USERS:
+            normalized_users.append(row)
+    users = normalized_users[:_MAX_USERS]
     raw_admins = snapshot.get("admin_members")
     if isinstance(raw_admins, dict):
         raw_admins = [raw_admins]
@@ -300,7 +303,7 @@ def analyze_local_accounts(snapshot: dict[str, Any]) -> dict[str, Any]:
             admins.append(row)
 
     findings: list[dict[str, Any]] = []
-    for user in users:
+    for user in normalized_users:
         if user["enabled"] is not True:
             continue
         name = user["name"]
@@ -344,6 +347,7 @@ def analyze_local_accounts(snapshot: dict[str, Any]) -> dict[str, Any]:
         "status": "warn" if counts["medium"] or counts["high"] else "ok",
         "users": users,
         "user_count": len(seen),
+        "truncated": len(seen) > len(users),
         "enabled_count": enabled_count,
         "admin_members": admins,
         "admin_count": len(admins),

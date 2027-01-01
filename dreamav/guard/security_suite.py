@@ -26,7 +26,10 @@ from ..scan import (
     path_env_audit,
     platform_security_audit,
     port_exposure,
+    print_security_audit,
+    recovery_readiness_audit,
     system_repair,
+    tls_security_audit,
     uninstall_leftover,
     usb_storage_audit,
     windows_update,
@@ -119,6 +122,9 @@ class SecuritySuite:
                 {"id": "local_account", "label": "本地账户与管理员组体检", "ready": os.name == "nt"},
                 {"id": "connection_audit", "label": "活动网络连接与进程外联体检", "ready": os.name == "nt"},
                 {"id": "eventlog_audit", "label": "系统日志服务与审计可见性体检", "ready": os.name == "nt"},
+                {"id": "tls_security", "label": "TLS 与 .NET 强加密配置体检", "ready": os.name == "nt"},
+                {"id": "print_security", "label": "打印服务与 Point-and-Print 策略体检", "ready": os.name == "nt"},
+                {"id": "recovery_readiness", "label": "系统还原与卷影副本恢复能力体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -344,6 +350,18 @@ class SecuritySuite:
     # ------------------------------------------------------------ 系统日志服务与审计可见性体检
     def eventlog_scan(self) -> dict[str, Any]:
         return eventlog_audit.scan_eventlog_audit()
+
+    # ------------------------------------------------------------ TLS 与 .NET 强加密配置体检
+    def tls_security_scan(self) -> dict[str, Any]:
+        return tls_security_audit.scan_tls_security()
+
+    # ------------------------------------------------------------ 打印服务与 Point-and-Print 策略体检
+    def print_security_scan(self) -> dict[str, Any]:
+        return print_security_audit.scan_print_security()
+
+    # ------------------------------------------------------------ 系统还原与卷影副本恢复能力体检
+    def recovery_readiness_scan(self) -> dict[str, Any]:
+        return recovery_readiness_audit.scan_recovery_readiness()
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
