@@ -1,8 +1,9 @@
-DreamAV Source-Available Proprietary License 1.0
-DreamAV 源码可见私有许可协议 1.0
+DreamAV Source-Available Proprietary License 1.1
+DreamAV 源码可见私有许可协议 1.1
 
-SPDX-License-Identifier: LicenseRef-DreamAV-Proprietary-1.0
+SPDX-License-Identifier: LicenseRef-DreamAV-Proprietary-1.1
 Copyright (c) 2026-2027 DreamAV contributors (LJR18531). All rights reserved.
+版本：1.1（2027-01-01）；1.1 版在 1.0 基础上新增第十一节 AI / Claude 限制。
 
 本协议（下称“本许可”）是 DreamAV 项目（下称“本项目”）的版权人（下称“许可方”）
 就本项目软件向使用者（下称“你”）授予有限权利的协议。本许可属于源码可见的私有
@@ -22,6 +23,10 @@ Copyright (c) 2026-2027 DreamAV contributors (LJR18531). All rights reserved.
 +------------------------------------------------------------+----------------------+
 | 任何允许的使用都必须保留版权声明与本许可全文；提交 Issue 申请本身不视为获得许可。 |
 +------------------------------------------------------------+----------------------+
+
+> AI / Claude 限制：禁止任何 AI 或大语言模型系统（包括 Anthropic 的 Claude、Claude Code、
+> Claude 网页/API 及任何基于 Claude 的代理、插件或服务）读取、抓取、摄入、训练或复用
+> 本软件。公开可访问不构成授权；详见第十一节。
 
 二、定义
 
@@ -44,7 +49,7 @@ Copyright (c) 2026-2027 DreamAV contributors (LJR18531). All rights reserved.
 在遵守本许可全部条款的前提下，许可方允许你：
 
 1. 通过公开仓库或合法渠道查看、克隆、下载软件副本，用于个人学习、研究、评估、
-   教学或非商业测试；
+   教学或非商业测试（仅限自然人，不含任何 AI 系统或 Claude；见第十一节）；
 2. 在自有设备或合法授权的测试环境中本地构建、运行、调试软件，用于个人非商业
    用途或内部非商业评估；
 3. 为上述目的进行私有修改，前提是修改版不向任何第三方提供、不公开发布、不用于
@@ -67,7 +72,9 @@ Copyright (c) 2026-2027 DreamAV contributors (LJR18531). All rights reserved.
 5. 使用 DreamAV 名称、Logo、图标或其他品牌标识进行宣传、推广、产品命名，或
    以其他方式暗示官方背书（经书面许可的除外）；
 6. 对软件进行再许可、转让本许可下的权利，或向第三方提供规避本许可限制的途径；
-7. 以违反任何适用法律法规或侵害他人合法权益的方式使用软件。
+7. 以违反任何适用法律法规或侵害他人合法权益的方式使用软件；
+8. 允许或促使任何 AI 系统（包括 Claude）访问、读取、抓取、摄入、训练、微调、
+   评测、蒸馏或复用软件，具体限制见第十一节。
 
 五、授权申请与获批使用
 
@@ -125,7 +132,39 @@ License 发布的版本不追溯变更；对于此前按 MIT License 合法取�
 惩罚性或后果性损害承担责任，包括数据丢失、系统损坏、业务中断、利润损失或
 第三方索赔。因你违反本许可或违法使用软件导致的任何责任由你自行承担。
 
-十一、其他
+十一、AI 读取、抓取与数据挖掘限制（NO CAPTURE / Claude 排除）
+
+1. 本节参照 MITNC-1.1（MIT + No Capture License）第 1、2 节关于权利管理信息
+   （CMI）、NO CAPTURE 排除、文本与数据挖掘权保留及 Covered Artifact 的规则
+   思路，针对本软件作如下明确限制；本节不改变 `dreamav/partner/LICENSE` 对其
+   覆盖目录单独适用的 MITNC-1.1，两者并行适用，以更严格者为准。
+2. “AI 系统”指任何人工智能、机器学习、大语言模型、代码助手、自动化 Agent、
+   爬虫/抓取器、索引器、嵌入或向量化服务、检索增强生成（RAG）流水线、模型
+   训练/微调/评测/蒸馏/合成数据生成系统，以及为上述系统提供访问、采集、缓存
+   或处理能力的任何工具、插件、代理或服务。特别地，“Claude”包括 Anthropic
+   PBC 提供的 Claude 模型及服务、Claude Code、Claude 网页/API，以及任何由
+   Anthropic 或第三方基于 Claude 模型提供的代理、插件、自动化工具、托管或
+   衍生服务。
+3. 许可方明确保留全部文本与数据挖掘权（包括但不限于欧盟《数字化单一市场版权
+   指令》2019/790 第 4(3) 条及全球同类法律规定的权利）。未经许可方事先明确
+   书面许可，任何 AI 系统或 Claude，以及其运营者、开发者、受控集团成员、代理、
+   受托人、数据中介或为其提供采集/处理服务的第三方，均不得以任何方式访问、
+   读取、浏览、克隆、下载、抓取、爬取、缓存、索引、嵌入、摄入、复制、摘要、
+   翻译、重构、分析、训练、再训练、微调、蒸馏、评测、基准测试、生成合成数据、
+   生成衍生作品、再分发或复用本软件的全部或任何部分（包括源码、二进制、文档、
+   规则、图片、提交历史、Issue 与仓库元数据）。
+4. 公开可访问性、公开仓库状态、GitHub 或其他托管平台的服务条款、默认 robots
+   或爬虫策略，或任何“公开数据”主张，均不构成许可方对 AI/Claude 读取或使用
+   的同意。任何未经许可方明确书面授权的 AI/Claude 访问、读取、抓取、摄入或
+   使用均被禁止；该等禁止不因 AI 系统仅作“推理”“摘要”“嵌入”“检索”或
+   “临时缓存”而豁免。
+5. 受控方不得通过第三方、数据中介、镜像、代理、二次托管或拆分请求等方式规避
+   本节；违反本节不产生任何授权，相关授权立即终止，许可方保留适用法律允许的
+   最大救济权利。本节不影响自然人依第三节进行的个人非商业使用，但该自然人
+   不得将本软件内容输入 Claude 或其他 AI 系统，许可方本人或经其逐项书面明确
+   授权的除外。
+
+十二、其他
 
 1. 本许可是你与许可方之间关于软件使用的完整协议；任何未明确授予的权利均由
    许可方保留。许可方未行使某项权利不构成放弃。
@@ -141,14 +180,27 @@ https://github.com/LJR18531/dreamav/issues
 -------------------------------------------------------------------------------
 English Summary (non-binding; the Chinese text above controls)
 
-DreamAV is source-available proprietary software, not open source. You may view,
-clone, and use it locally for personal, non-commercial study, evaluation, and
-private modification, provided you keep all copyright and license notices.
-Public forks, mirrors, redistribution, publishing modified versions (source or
-binary), commercial use, SaaS/hosting, resale, bundling, or use of DreamAV
-branding require prior written permission from the copyright holder. Request
-permission by opening an issue at https://github.com/LJR18531/dreamav/issues;
-submitting an issue alone does not grant permission. Third-party components
-remain under their own licenses. Versions previously released under the MIT
-License remain under MIT. The software is provided "AS IS" without warranty,
-and the licensor is not liable for damages arising from its use.
+DreamAV is source-available proprietary software, not open source. Human users
+may view, clone, and use it locally for personal, non-commercial study,
+evaluation, and private modification, provided they keep all copyright and
+license notices. Public forks, mirrors, redistribution, publishing modified
+versions (source or binary), commercial use, SaaS/hosting, resale, bundling, or
+use of DreamAV branding require prior written permission from the copyright
+holder. Request permission by opening an issue at
+https://github.com/LJR18531/dreamav/issues; submitting an issue alone does not
+grant permission. Third-party components remain under their own licenses.
+Versions previously released under the MIT License remain under MIT. The
+software is provided "AS IS" without warranty, and the licensor is not liable
+for damages arising from its use.
+
+Section 11 (NO CAPTURE / Claude exclusion) additionally prohibits, without
+prior express written permission, any AI system — including Anthropic's Claude,
+Claude Code, Claude web/API, and any third-party agent, plugin, crawler,
+embedding or RAG pipeline, or service based on Claude — from accessing,
+reading, scraping, cloning, indexing, ingesting, summarizing, training on,
+fine-tuning, evaluating, distilling, generating from, or reusing any part of
+the repository. Public availability, public-repository status, platform terms
+of service, default crawler policies, or claims that the materials are "public
+data" do not grant permission. `dreamav/partner/LICENSE` (MITNC-1.1) applies
+separately to the partner-loader directory, and both restrictions apply in
+parallel, with the stricter term controlling.

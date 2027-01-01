@@ -1,5 +1,11 @@
 # 升级日志
 
+## 2027-01-01（许可 1.1 与仓库设置）
+
+- 根 `LICENSE` 升级为 DreamAV Source-Available Proprietary License 1.1：参照 MITNC-1.1 的 NO CAPTURE 条款新增第十一节，明确禁止任何 AI / Claude 系统未经书面许可读取、抓取、克隆、索引、摄入、训练、评测、蒸馏或复用仓库内容；同步 README、许可申请模板与 SECURITY 私密漏洞报告文案。
+- GitHub 公开仓库启用 secret scanning 与 push protection、Dependabot alerts 与自动安全修复、私密漏洞报告；为 `main` 启用禁止强推/删除保护（允许直接推送，管理员同样受约束）；启用自动合并、合并后删除分支、分支自动更新，并补充 12 个 topics。
+验证：许可证/模板文本检查通过；GitHub API 回读设置与 `main` 保护分支 200。
+
 ## 2027-01-01（烛龙 DNA 家族库 第 18 轮）
 
 - 烛龙 DNA 库新增 Taogoldi/YARA、Aradbase-yara、medTrigui/yara-rules、dubfib/yara 四个许可兼容来源（MIT / MIT / MIT / CC BY 4.0），新增 29 个种子家族、243 个片段。

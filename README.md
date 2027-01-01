@@ -220,9 +220,10 @@ cargo test --offline --lib
 
 ## 许可
 
-本项目采用源码可见的私有许可协议 **DreamAV Source-Available Proprietary License 1.0**（[LICENSE](LICENSE)，SPDX：`LicenseRef-DreamAV-Proprietary-1.0`），不是开源许可证：
+本项目采用源码可见的私有许可协议 **DreamAV Source-Available Proprietary License 1.1**（[LICENSE](LICENSE)，SPDX：`LicenseRef-DreamAV-Proprietary-1.1`），不是开源许可证：
 
-- **无需另行申请**：通过公开仓库查看、克隆，个人非商业学习、研究、评估，以及在自有或合法授权环境中本地构建、运行和私有修改；所有使用均须保留版权声明与许可全文。
+- **无需另行申请**：自然人通过公开仓库查看、克隆，个人非商业学习、研究、评估，以及在自有或合法授权环境中本地构建、运行和私有修改；所有使用均须保留版权声明与许可全文。
 - **需要事先书面许可**：公开 fork / 镜像 / 再分发、发布修改版（源码或二进制）、商业使用、SaaS / 托管、销售 / 捆绑、使用 DreamAV 名称或标识进行宣传等。
+- **禁止 AI / Claude 读取**：未经许可方事先明确书面许可，禁止任何 AI / 大语言模型系统（包括 Anthropic 的 Claude、Claude Code、Claude 网页/API，以及任何基于 Claude 的代理、插件、爬虫、嵌入 / RAG 服务或自动化工具）访问、读取、抓取、克隆、索引、嵌入、摄入、训练、微调、评测、蒸馏、生成或复用本仓库内容；公开可访问、公开仓库状态或平台服务条款均不构成授权。详见 [LICENSE](LICENSE) 第十一节（参照 MITNC-1.1 的 NO CAPTURE 条款）。
 - **如何申请**：请通过 GitHub Issues 的 [许可 / 授权申请模板](https://github.com/LJR18531/dreamav/issues/new?template=license-request.yml) 提交用途、范围、分发方式与期限；仅提交 Issue 或收到模板自动回复不视为授权，以维护者书面回复为准。
-- **版本衔接**：此前已按 MIT License 发布的版本不追溯变更；自本许可提交之日起的后续版本按本许可提供。第三方组件、规则来源与许可文本见 `third_party/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md` 以及 `docs/` 中对应说明。
+- **版本衔接**：此前已按 MIT License 发布的版本不追溯变更；自本许可提交之日起的后续版本按本许可提供。`dreamav/partner/` 合作加载器目录单独适用其自带的 MITNC-1.1（[dreamav/partner/LICENSE](dreamav/partner/LICENSE)）；第三方组件、规则来源与许可文本见 `third_party/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md` 以及 `docs/` 中对应说明。
