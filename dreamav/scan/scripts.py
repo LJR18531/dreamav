@@ -100,7 +100,7 @@ class ScriptResult:
                  报告使用；与 signals 一一对应。
     """
 
-    __slots__ = ("score", "signals", "reasons", "kind", "applicable", "evidence")
+    __slots__ = ("score", "signals", "reasons", "kind", "applicable", "evidence", "intent")
 
     def __init__(
         self,
@@ -110,6 +110,7 @@ class ScriptResult:
         kind: str,
         applicable: bool,
         evidence: list[dict[str, Any]] | None = None,
+        intent: dict[str, Any] | None = None,
     ) -> None:
         self.score = score
         self.signals = signals
@@ -117,12 +118,14 @@ class ScriptResult:
         self.kind = kind
         self.applicable = applicable
         self.evidence = [] if evidence is None else evidence
+        self.intent = intent
 
     def __repr__(self) -> str:
         return (
             f"ScriptResult(score={self.score!r}, signals={self.signals!r}, "
             f"reasons={self.reasons!r}, kind={self.kind!r}, "
-            f"applicable={self.applicable!r}, evidence={self.evidence!r})"
+            f"applicable={self.applicable!r}, evidence={self.evidence!r}, "
+            f"intent={self.intent!r})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -130,10 +133,10 @@ class ScriptResult:
             return NotImplemented
         return (
             self.score, self.signals, self.reasons,
-            self.kind, self.applicable, self.evidence,
+            self.kind, self.applicable, self.evidence, self.intent,
         ) == (
             other.score, other.signals, other.reasons,
-            other.kind, other.applicable, other.evidence,
+            other.kind, other.applicable, other.evidence, other.intent,
         )
 
 
@@ -330,6 +333,74 @@ def _analyze_with_rust(text: str, kind: str, *, truncated: bool = False) -> Scri
     return _script_result_from_evidence(evidence, kind, truncated=truncated)
 
 
+# ---------------------------------------------------------------------------
+# 自研脚本意图图谱叠加层（与 Rust/Python 基础规则对称，保持双后端同分）
+# ---------------------------------------------------------------------------
+
+def _intent_summary(intent: Any) -> dict[str, Any]:
+    return {
+        "verdict": str(getattr(intent, "verdict", "clean") or "clean"),
+        "score": round(float(getattr(intent, "score", 0.0) or 0.0), 4),
+        "families": list(getattr(intent, "families", []) or []),
+        "findings": [
+            f.to_dict() if hasattr(f, "to_dict") else dict(f)
+            for f in list(getattr(intent, "findings", []) or [])[:12]
+        ],
+        "commands_analyzed": int(getattr(intent, "commands_analyzed", 0) or 0),
+    }
+
+
+def _merge_script_intent(result: ScriptResult, intent: Any) -> ScriptResult:
+    """把破坏行为意图引擎的证据并入 ScriptResult（分数仍封顶 0.74）。"""
+    try:
+        verdict = str(getattr(intent, "verdict", "clean") or "clean")
+        findings = list(getattr(intent, "findings", []) or [])
+        if verdict == "clean" or not findings:
+            return result
+        evidence = list(result.evidence)
+        seen = {str(item.get("id")) for item in evidence}
+        for f in findings:
+            fid = str(getattr(f, "id", "") or "")
+            if not fid or fid in seen:
+                continue
+            seen.add(fid)
+            reason = str(getattr(f, "reason", "") or "")
+            if bool(getattr(f, "decoded", False)) and "解码" not in reason:
+                reason += "（来自解码后的内嵌载荷）"
+            evidence.append({
+                "id": fid,
+                "weight": float(getattr(f, "weight", 0.0) or 0.0),
+                "family": str(getattr(f, "family", "Trojan") or "Trojan"),
+                "role": str(getattr(f, "role", "primary") or "primary"),
+                "reason": reason,
+                "decoded": bool(getattr(f, "decoded", False)),
+            })
+        merged = _script_result_from_evidence(evidence, result.kind)
+        for reason in result.reasons:
+            if "4MB" in reason and reason not in merged.reasons:
+                merged.reasons.append(reason)
+        merged.intent = _intent_summary(intent)
+        return merged
+    except Exception:  # 意图层异常不能破坏既有脚本链结论
+        return result
+
+
+def _intent_for_bytes(data: bytes, filename: str) -> Any | None:
+    try:
+        from .script_intent import analyze_bytes as _intent_analyze_bytes
+        return _intent_analyze_bytes(data, filename=filename)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _intent_for_text(text: str, kind: str) -> Any | None:
+    try:
+        from .script_intent import analyze_text as _intent_analyze_text
+        return _intent_analyze_text(text, filename="", kind=kind)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _analyze_bytes_with_rust(data: bytes, suffix: str) -> ScriptResult | None:
     """Rust 字节级直通分析：解码/闸门/截断/规则扫描都在核心内完成。
 
@@ -386,6 +457,10 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
             return _not_applicable("空文件，脚本链不适用", "other")
         rust_result = _analyze_bytes_with_rust(data, suffix)
         if rust_result is not None:
+            if rust_result.applicable:
+                intent = _intent_for_bytes(data, str(filename))
+                if intent is not None:
+                    rust_result = _merge_script_intent(rust_result, intent)
             return rust_result
         fb = _load_fallback()
         magic = _looks_like_binary_magic(data)
@@ -414,6 +489,9 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
         kind = fb.guess_kind(text, suffix)
         rust_result = _analyze_with_rust(text, kind, truncated=truncated)
         if rust_result is not None:
+            intent = _intent_for_text(text, kind)
+            if intent is not None:
+                rust_result = _merge_script_intent(rust_result, intent)
             return rust_result
         return fb._analyze_python_text(text, kind, truncated=truncated)
     except Exception as exc:  # pragma: no cover - 防御性兜底

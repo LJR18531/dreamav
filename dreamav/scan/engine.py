@@ -3109,7 +3109,38 @@ class ScanEngine:
                         "signals": list(sres.signals[:8]),
                         "kind": sres.kind,
                     }
-                    if float(sres.score) >= float(_SCRIPT_SUSPICIOUS):
+                    _intent_info = getattr(sres, "intent", None)
+                    if isinstance(_intent_info, dict) and _intent_info:
+                        script_info["intent"] = {
+                            "verdict": str(_intent_info.get("verdict") or "clean"),
+                            "score": round(float(_intent_info.get("score") or 0.0), 4),
+                            "families": list(_intent_info.get("families") or []),
+                            "findings": list(_intent_info.get("findings") or [])[:8],
+                        }
+                    _intent_malicious = (
+                        isinstance(_intent_info, dict)
+                        and str(_intent_info.get("verdict") or "") == "malicious"
+                    )
+                    if _intent_malicious:
+                        _intent_score = float(_intent_info.get("score") or 0.0)
+                        if verdict is not Verdict.MALICIOUS:
+                            verdict = Verdict.MALICIOUS
+                            score = max(score, min(0.95, max(_intent_score, 0.9)))
+                        _intent_reasons = [
+                            str(item.get("reason") or "")
+                            for item in (_intent_info.get("findings") or [])
+                            if isinstance(item, dict)
+                            and str(item.get("role") or "") == "primary"
+                            and item.get("reason")
+                        ]
+                        _intent_detail = "；".join(_intent_reasons[:2]) or "脚本破坏行为组合"
+                        reasons.append(
+                            f"脚本破坏行为分析: {_intent_detail}"
+                            f"（意图分 {_intent_score:.2f}）→ 判定恶意"
+                        )
+                        for extra in _intent_reasons[:4]:
+                            reasons.append(f"脚本意图: {extra}")
+                    elif float(sres.score) >= float(_SCRIPT_SUSPICIOUS):
                         detail = "、".join(sres.signals[:4]) or "证据组合"
                         if verdict is Verdict.CLEAN:
                             score = max(score, min(float(sres.score), 0.74))
@@ -3121,6 +3152,9 @@ class ScanEngine:
                             reasons.append(f"脚本检测链补充证据: {detail}（评分 {sres.score:.2f}）")
                         for extra in sres.reasons[:2]:
                             reasons.append(f"脚本证据: {extra}")
+                    elif float(sres.score) >= 0.0 and sres.signals:
+                        # 有低权重线索但未达阈值：保持 clean，不输出误导性升级理由
+                        pass
             except Exception as exc:
                 reasons.append(f"脚本检测链失败（已跳过）: {exc}")
 
@@ -3659,6 +3693,9 @@ class ScanEngine:
                     texts += [str(x) for x in (format_info.get("reasons") or [])[:2]]
                 if isinstance(script_info, dict):
                     texts += [str(x) for x in (script_info.get("signals") or [])[:3]]
+                    _si_intent = script_info.get("intent")
+                    if isinstance(_si_intent, dict):
+                        texts += [str(x) for x in (_si_intent.get("families") or [])[:3]]
                 if isinstance(cobra_info, dict) and primary == "cobra":
                     texts += [str(r) for r in (cobra_info.get("reasons") or [])[:4]]
                 detection = build_detection_name(

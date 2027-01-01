@@ -21,6 +21,7 @@ from .scripts import (
     _SIGNALS,
     _looks_like_binary_magic,
     _looks_like_pe,
+    _merge_script_intent,
     _script_result_from_evidence,
     _signal,
 )
@@ -2049,4 +2050,13 @@ def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> Sc
             except Exception:
                 continue
 
-    return _script_result_from_evidence(evidence, kind, truncated=truncated)
+    result = _script_result_from_evidence(evidence, kind, truncated=truncated)
+    try:
+        from . import script_intent as _script_intent
+
+        intent = _script_intent.analyze_text(text, filename="", kind=kind)
+        if intent is not None:
+            result = _merge_script_intent(result, intent)
+    except Exception:
+        pass
+    return result
