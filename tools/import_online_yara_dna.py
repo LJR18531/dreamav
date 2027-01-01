@@ -259,6 +259,96 @@ SOURCE_META = {
         "license_url": "https://opensource.org/licenses/MIT",
         "author": "Nightmare-Eclipse / technoherder",
     },
+    "HyperHives": {
+        "url": "https://github.com/Darksp33d/hyperhives-macos-infostealer-analysis",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Darksp33d (HyperHives macOS infostealer analysis)",
+    },
+    "JPCERT": {
+        "url": "https://github.com/JPCERTCC/jpcert-yara",
+        "license": "BSD-3-Clause",
+        "license_url": "https://opensource.org/licenses/BSD-3-Clause",
+        "author": "JPCERT/CC Incident Response Group",
+    },
+    "ShaiHulud": {
+        "url": "https://github.com/Karib0u/shai-hulud-2026-detection-engineering",
+        "license": "Apache-2.0",
+        "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "author": "Karib0u (Shai-Hulud 2026 detection engineering)",
+    },
+    "Gemesa": {
+        "url": "https://github.com/gemesa/threat-detection-rules",
+        "license": "Apache-2.0",
+        "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "author": "Andras Gemes (gemesa)",
+    },
+    "ItsMalware": {
+        "url": "https://github.com/ItsMalware/rules",
+        "license": "Apache-2.0",
+        "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "author": "ItsMalware",
+    },
+    "Synacktiv": {
+        "url": "https://github.com/synacktiv/synacktiv-rules",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/synacktiv/synacktiv-rules/blob/main/LICENSE.md",
+        "author": "Synacktiv",
+    },
+    "Threatray": {
+        "url": "https://github.com/threatray/threat-research",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/threatray/threat-research/blob/main/LICENSE.md",
+        "author": "Threatray",
+    },
+    "100DaysYARA2026": {
+        "url": "https://github.com/100DaysofYARA/2026",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "100DaysofYARA contributors",
+    },
+    "InfoSecTR": {
+        "url": "https://github.com/GithubInfosec/latest-yara-rules",
+        "license": "BSD-2-Clause",
+        "license_url": "https://opensource.org/licenses/bsd-license.php",
+        "author": "InfoSecTR (GithubInfosec)",
+    },
+    "Maracuya": {
+        "url": "https://github.com/Maracuya4263/malware-memory-forensics",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Miguel Ángel Rodríguez Bohórquez (Maracuya)",
+    },
+    "Pushpendra": {
+        "url": "https://github.com/Pushpendra7055/Yara_Repo",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Pushpendra Bharala",
+    },
+    "Taogoldi": {
+        "url": "https://github.com/taogoldi/YARA",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Tao Goldi (Binatomy yara-forge); LICENSE copyright (c) 2022 Jacob Goldberg",
+    },
+    "Aradbase": {
+        "url": "https://github.com/bay-ar4fah/Aradbase-yara",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Bayu S. Arafah",
+    },
+    "MedTrigui": {
+        "url": "https://github.com/medTrigui/yara-rules",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "medTrigui",
+    },
+    "Dubfib": {
+        "url": "https://github.com/dubfib/yara",
+        "license": "CC BY 4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "author": "dubfib",
+    },
 }
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
@@ -298,6 +388,157 @@ HONEYPOTFIND_FAMILIES = {
     "Hiroshima_Mirai_Unpacked": "HiroshimaMirai",
     "Hiroshima_UPX_Packed_ARM": "HiroshimaMirai",
     "Mirai_ARM7_Unstripped_StdHex_MixAmp": "HiroshimaMirai",
+}
+
+# Taogoldi/YARA（MIT）：按家族目录聚合；chain_c2 按文件名拆分独立家族；
+# ransomware 根目录文件按家族前缀合并 packed/unpacked 变体；packers/ 通用壳规则不纳入。
+TAOGOLDI_CHAIN_C2 = {
+    "boatnet": "Boatnet",
+    "earnify": "Earnify",
+    "gbcbot": "GBCBot",
+    "iem_bot": "IEMBot",
+    "kimwolf": "KimWolf",
+    "mirai_akuma": "MiraiAkuma",
+    "mirai_ens": "MiraiENS",
+    "mirai_unis": "MiraiUnis",
+}
+TAOGOLDI_RANSOM_FAMILIES = {
+    "bisamware": "Bisamware",
+    "crytox": "Crytox",
+    "dagon_locker": "DagonLocker",
+}
+TAOGOLDI_FAMILY_NAMES = {
+    "asyncrat": "AsyncRAT", "avemariarat": "AvemariaRAT", "dcrat": "DCRat",
+    "nanocore": "NanoCore", "njrat": "NjRAT", "pulsar": "PulsarRAT",
+    "quasarrat": "QuasarRAT", "valleyrat": "ValleyRAT", "violetrat": "VioletRAT",
+    "xworm": "XWorm", "remcos": "Remcos", "agenttesla": "AgentTesla",
+    "amadey": "Amadey", "cloudsyncd": "CloudSyncD", "darkcloud": "DarkCloud",
+    "formbook": "Formbook", "iroveroll": "Iroveroll", "loki": "Loki",
+    "masslogger": "MassLogger", "pony": "Pony", "raccoon": "Raccoon",
+    "redlinestealer": "RedLine", "remusstealer": "RemusStealer",
+    "rhadamanthys": "Rhadamanthys", "riseprostealer": "RisePro",
+    "snakekeylogger": "SnakeKeylogger", "vidar": "Vidar",
+    "adwareneoreklami": "AdwareNeoreklami", "destover": "Destover",
+    "gsb": "GSB", "chaos": "Chaos", "diicot": "Diicot", "kaiji": "Kaiji",
+    "mirai": "Mirai", "mozi": "Mozi", "inc": "INC",
+    "studiosecghost": "StudioSecGhost", "poolparty": "PoolParty",
+    "funstealer": "FunStealer", "animateclipper": "AnimateClipper",
+    "guloader": "GuLoader",
+}
+
+# Aradbase-YARA（MIT）：按顶层家族目录聚合；Rootkit/RAT/SheetRAT 归为 SheetRAT。
+ARADBASE_FAMILY_NAMES = {
+    "agent tesla": "AgentTesla",
+    "asyncrat": "AsyncRAT",
+    "emotet": "Emotet",
+    "mirai": "Mirai",
+    "wannacry": "WannaCry",
+    "xwormrat": "XWorm",
+    "sheetrat": "SheetRAT",
+}
+
+# Dubfib/yara（CC BY 4.0）：仅收录具名 infostealer 家族；certificate/ 通用证书规则不纳入。
+DUBFIB_FAMILY_NAMES = {
+    "win.dexter": "Dexter",
+    "win.lumma": "Lumma",
+    "win.redline_stealer": "RedLine",
+    "win.stealc": "StealC",
+    "win.vidar": "Vidar",
+}
+
+# JPCERT/CC jpcert-yara（BSD-3-Clause）：APT 目录按组织聚合；other/ 只取
+# 明确具名恶意软件/Webshell 家族，跳过通用工具（3proxy/phpfilemanager 等）、
+# 漏洞利用（cve202120837）与混合检测器（phpmal/tool/webview2loader）。
+JPCERT_APT_DIRS = {
+    "apt10": "APT10",
+    "apt29": "APT29",
+    "blacktech": "BlackTech",
+    "darkhotel": "Darkhotel",
+    "kimsuky": "Kimsuky",
+    "lazarus": "Lazarus",
+    "tick": "Tick",
+}
+JPCERT_FAMILIES = {
+    "b374k": "b374k",
+    "fortinet": "fortinet",
+    "gobrat": "gobrat",
+    "lodeinfo": "lodeinfo",
+    "pulsesecure": "pulsesecure",
+    "pskiller_sys": "pskiller_sys",
+    "restylink": "RestyLink",
+    "seaspy": "seaspy",
+    "sqroot": "sqroot",
+    "steelclover": "steelclover",
+    "sysrvbot": "sysrvbot",
+    "voldemort": "Voldemort",
+    "waterpamola": "waterpamola",
+    "webrcs": "webrcs",
+}
+
+# Shai-Hulud 2026（Apache-2.0）：仅收录两条围绕高特异性 Bun/JS 样本字面量的规则，
+# 合并为同家族；其余 CI/Actions 字段规则存在良性 workflow 误报风险，不纳入。
+SHAIHULUD_RULES = {
+    "MAL_ShaiHulud_MathInit_Aug26_RID0001",
+    "MAL_ShaiHulud_Deobfuscated_Aug26_RID0002",
+}
+
+# gemesa threat-detection-rules（Apache-2.0）：按家族目录聚合，仅取背景过滤后
+# 足够独立成家的 Hancitor / Qilin / XLoader；mirai-sora-arm 依赖 UPX 通用指纹，
+# fake-chrome-updater 片段不足 4，均不纳入。
+GEMESA_FAMILIES = {
+    "hancitor": "Hancitor",
+    "qilin": "Qilin",
+    "xloader": "XLoader",
+}
+
+# ItsMalware rules（Apache-2.0）：仅取经片段门槛评估后独立成家的三个具名家族。
+ITSMALWARE_FAMILIES = {
+    "iceid.yara": "IcedID",
+    "ursnif.yara": "Ursnif",
+    "xagentosx.yara": "XAgentOSX",
+}
+
+# Synacktiv rules（DRL 1.1）：仅收录具名恶意软件/Webshell（LinkPro、Suo5）；
+# 跳过双用途隧道工具 Iox 与片段不足 4 的 Vget。
+SYNACKTIV_FAMILIES = {
+    "2025/linkpro/mal_linkpro_elf.yar": "LinkPro",
+    "2025/offensive_tools/webshell_aspx_suo5.yar": "Suo5",
+}
+
+# Threatray threat-research（DRL 1.1）：按报告聚合高特异性规则；
+# VeilStealer 与 NemesIIS 仅取核心代码/释放器规则，跳过依赖通用系统信息、
+# Go 构建标记、UAC CLSID 或字面量不足 4 的规则。
+THREATRAY_FAMILIES = {
+    "2026-07-16-VeilStealer/rule.yar": ("VeilStealer", None),
+    "2026-12-11-NemesIIS/rules.yar": (
+        "NemesIIS",
+        {"DSHBackdoor", "RustAVKillerCore", "TDGateWindows"},
+    ),
+}
+
+# 100DaysofYARA 2026（MIT）：只选取具名恶意家族/APT 且字面量足够特异的规则；
+# 跳过通用工具/双用途软件（RDP Wrapper、cloudflared、Chisel、Ligolo、Glider）、
+# 通用编译器/库/系统信息串与依赖合法 API/OAuth 字面量的规则；同家族多条规则合并。
+DAYS2026_FAMILIES = {
+    "joshuapenny/day8_crazyhunters_ransomware.yara": "CrazyHuntersRansomware",
+    "m4nbat/day11_raas_note_crypto24.yara": "Crypto24Ransomware",
+    "m4nbat/day4_mal_ferociouskitten_d723b7_strings_hifi.yara": "FerociousKitten",
+    "m4nbat/day7_mal_raas_note_punisher.yara": "PunisherRansomware",
+    "rustynoob619/day19.yara": "VoidLink",
+    "rustynoob619/day35.yara": "APT35Artifacts",
+    "rustynoob619/day36.yara": "Tollbooth",
+    "rustynoob619/day47.yara": "AmaranthDragon",
+    "rustynoob619/day54.yara": "DPRKUnknown",
+    "squiblydoo/day1.yara": "TrashAgent",
+    "squiblydoo/day10.yara": "HavocDecoyLoader",
+    "squiblydoo/day14.yara": "VoidLink",
+    "t3ft3lb/day_43.yara": "DiaoyuLoader",
+    "t3ft3lb/day_45.yara": "SilentRift",
+    "t3ft3lb/day_51.yara": "ZipWhisper",
+    "t3ft3lb/day_64.yara": "Serpent",
+    "t3ft3lb/day_67.yara": "DeskRAT",
+    "t3ft3lb/day_92.yara": "CrystalXRAT",
+    "t3ft3lb/day_96.yara": "CMoonRAT",
 }
 
 SIGNATUREBASE_PREFIXES = {"apt", "crime", "mal", "spy", "seaspy", "cn"}
@@ -1054,8 +1295,8 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
                 continue
             for rule_name, block in _iter_rule_blocks(text):
                 _add_rule_text(groups, f"ThreatLabz.{fam_name}", "ThreatLabz", block, rel)
-    # HoneypotFind（MIT）：仅按规则名白名单聚合 3 个具名 Linux/IoT 家族；
-    # 其余 34 条泛化脚本/探测规则与片段不足 4 的家族跳过。
+    # HoneypotFind（MIT）：仅按规则名白名单聚合具名 Linux/IoT 家族；
+    # 其余泛化脚本/探测规则与片段不足 4 的家族（如 HiroshimaMirai）跳过。
     hp_parent = rules_root / "honeypotfind"
     hp_base = _repo_base(hp_parent)
     if hp_base is not None:
@@ -1087,6 +1328,236 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
             for rule_name, block in _iter_rule_blocks(text):
                 if rule_name == "BlueHammer_Exact":
                     _add_rule_text(groups, "BlueHammer.DefenderLPE", "BlueHammer", block, rel)
+    # HyperHives macOS Rust 窃密木马分析仓库（MIT）：仅收录明确标识 HyperHives 的
+    # C2 与投递协议规则；纯哈希与通用 Cargo 构建路径弱规则跳过。
+    hh_parent = rules_root / "hyperhives"
+    hh_base = _repo_base(hh_parent)
+    if hh_base is not None:
+        hh_yara = hh_base / "yara_rules.yar"
+        if hh_yara.is_file():
+            try:
+                text = hh_yara.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name not in (
+                    "HyperHives_Config_C2_And_Sentry_Strings",
+                    "HyperHives_Delivery_And_Protocol_Strings",
+                ):
+                    continue
+                _add_rule_text(groups, "HyperHives.macOS", "HyperHives", block, "yara_rules.yar")
+    # JPCERT/CC jpcert-yara（BSD-3-Clause）：APT 目录按组织聚合；other/ 只取
+    # 明确具名恶意软件/Webshell 家族，跳过通用工具、漏洞利用与混合检测器。
+    jc_parent = rules_root / "jpcert_yara"
+    jc_base = _repo_base(jc_parent)
+    if jc_base is not None:
+        for p in _rule_files(jc_base):
+            rel = p.relative_to(jc_base).as_posix()
+            parts = rel.split("/")
+            if len(parts) >= 2 and parts[0].lower() in JPCERT_APT_DIRS:
+                fam_name = JPCERT_APT_DIRS[parts[0].lower()]
+            elif len(parts) == 2 and parts[0].lower() == "other" and p.stem.lower() in JPCERT_FAMILIES:
+                fam_name = JPCERT_FAMILIES[p.stem.lower()]
+            else:
+                continue
+            _add_rule(groups, f"JPCERT.{fam_name}", "JPCERT", p, rel)
+    # Shai-Hulud 2026 detection engineering（Apache-2.0）：仅两条高特异性样本规则聚合。
+    sh_parent = rules_root / "shai_hulud"
+    sh_base = _repo_base(sh_parent)
+    if sh_base is not None:
+        sh_yara = sh_base / "rules" / "yara" / "shai_hulud.yar"
+        if sh_yara.is_file():
+            try:
+                text = sh_yara.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name in SHAIHULUD_RULES:
+                    _add_rule_text(groups, "ShaiHulud.2026", "ShaiHulud", block, "rules/yara/shai_hulud.yar")
+    # gemesa threat-detection-rules（Apache-2.0）：按家族目录聚合 Hancitor / Qilin / XLoader。
+    gm_parent = rules_root / "gemesa_rules"
+    gm_base = _repo_base(gm_parent)
+    if gm_base is not None:
+        for sub, fam_name in GEMESA_FAMILIES.items():
+            d = gm_base / sub
+            if not d.is_dir():
+                continue
+            for p in _rule_files(d):
+                _add_rule(groups, f"Gemesa.{fam_name}", "Gemesa", p, p.relative_to(gm_base).as_posix())
+    # ItsMalware rules（Apache-2.0）：仅收录 IcedID / Ursnif / XAgentOSX 三个具名家族文件。
+    im_parent = rules_root / "itsmalware_rules"
+    im_base = _repo_base(im_parent)
+    if im_base is not None:
+        for p in _rule_files(im_base):
+            fam_name = ITSMALWARE_FAMILIES.get(p.name.lower())
+            if not fam_name:
+                continue
+            _add_rule(groups, f"ItsMalware.{fam_name}", "ItsMalware", p, p.relative_to(im_base).as_posix())
+    # Synacktiv rules（DRL 1.1）：仅收录 LinkPro 与 Suo5；跳过双用途隧道工具与弱规则。
+    sy_parent = rules_root / "synacktiv_rules"
+    sy_base = _repo_base(sy_parent)
+    if sy_base is not None:
+        for p in _rule_files(sy_base):
+            rel = p.relative_to(sy_base).as_posix()
+            fam_name = SYNACKTIV_FAMILIES.get(rel.lower())
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Synacktiv.{fam_name}", "Synacktiv", p, rel)
+    # Threatray threat-research（DRL 1.1）：按报告聚合 VeilStealer 与 NemesIIS 核心规则。
+    tr2_parent = rules_root / "threatray_rules"
+    tr2_base = _repo_base(tr2_parent)
+    if tr2_base is not None:
+        tr2_map = {k.lower(): v for k, v in THREATRAY_FAMILIES.items()}
+        for p in _rule_files(tr2_base):
+            rel = p.relative_to(tr2_base).as_posix()
+            spec = tr2_map.get(rel.lower())
+            if not spec:
+                continue
+            fam_name, only_rules = spec
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if only_rules is None:
+                _add_rule_text(groups, f"Threatray.{fam_name}", "Threatray", text, rel)
+                continue
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name in only_rules:
+                    _add_rule_text(groups, f"Threatray.{fam_name}", "Threatray", block, rel)
+    # 100DaysofYARA 2026（MIT）：仅收录具名恶意家族/APT 的白名单规则文件，同家族合并。
+    dy26_parent = rules_root / "daysof2026"
+    dy26_base = _repo_base(dy26_parent)
+    if dy26_base is not None:
+        for p in _rule_files(dy26_base):
+            rel = p.relative_to(dy26_base).as_posix()
+            fam_name = DAYS2026_FAMILIES.get(rel.lower())
+            if not fam_name:
+                continue
+            _add_rule(groups, f"100DaysYARA2026.{fam_name}", "100DaysYARA2026", p, rel)
+    # InfoSecTR latest-yara-rules（BSD-2-Clause）：按 yar_* 目录聚合具名 APT/恶意家族规则。
+    inf_parent = rules_root / "infosectr_latest"
+    inf_base = _repo_base(inf_parent)
+    if inf_base is not None:
+        for p in _rule_files(inf_base):
+            rel = p.relative_to(inf_base)
+            if len(rel.parts) < 2 or not rel.parts[0].startswith("yar_"):
+                continue
+            fam_name = re.sub(r"[-_]+", ".", p.stem)
+            _add_rule(groups, f"InfoSecTR.{fam_name}", "InfoSecTR", p, rel.as_posix())
+    # Maracuya malware-memory-forensics（MIT）：仅收录 PipeMagic 与 RedLine 两个具名家族规则文件。
+    mc_parent = rules_root / "maracuya_rules"
+    mc_base = _repo_base(mc_parent)
+    if mc_base is not None:
+        for p in _rule_files(mc_base):
+            fam_name = {"pipemagic": "PipeMagic", "redline_stealer": "RedLine"}.get(p.stem.lower())
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Maracuya.{fam_name}", "Maracuya", p, p.relative_to(mc_base).as_posix())
+    # Pushpendra7055 Yara_Repo（MIT）：仅逐条收录 user_rules.yar 的具名 MAL_/Backdoor_/Bot_ 规则；
+    # 跳过 HackTool/PUA/HKTL 双用途规则与 malpedia_win.yar 聚合快照（各规则上游许可不一）。
+    pp_parent = rules_root / "pushpendra_yara"
+    if pp_parent.is_dir():
+        pp_yara = pp_parent / "user_rules.yar"
+        if pp_yara.is_file():
+            try:
+                text = pp_yara.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            # 50k 白样本实测：该规则（上游自标 Draft）的 4 个通用 API 哈希/C 运行库
+            # 字节片段命中 2 个良性 DLL，排除以免污染种子库。
+            _pp_skip = {"MAL_Win32_Worm_RemovableDriveLauncher_0C3CB782"}
+            for rule_name, block in _iter_rule_blocks(text):
+                if not rule_name.upper().startswith(("MAL_", "BACKDOOR_", "BOT_")):
+                    continue
+                if rule_name in _pp_skip:
+                    continue
+                _add_rule_text(groups, f"Pushpendra.{rule_name}", "Pushpendra", block, "user_rules.yar")
+    # Taogoldi/YARA（MIT）：按家族目录聚合；通用 packers/ 与未具名 chain C2 跳过。
+    tg_parent = rules_root / "taogoldi_yara"
+    tg_base = tg_parent if tg_parent.is_dir() else None
+    if tg_base is not None:
+        for p in _rule_files(tg_base):
+            rel = p.relative_to(tg_base)
+            parts = rel.parts
+            if not parts:
+                continue
+            cat = parts[0].lower()
+            if cat in ("assets", "packers"):
+                continue
+            stem = p.stem.lower()
+            if len(parts) == 2:
+                if cat == "ransomware":
+                    fam_name = next(
+                        (v for k, v in TAOGOLDI_RANSOM_FAMILIES.items() if stem.startswith(k)),
+                        None,
+                    )
+                elif cat == "loaders":
+                    if "fudcrypt" in stem:
+                        fam_name = "FUDCrypt"
+                    elif "vershadow" in stem:
+                        fam_name = "Vershadow"
+                    else:
+                        fam_name = None
+                else:
+                    fam_name = None
+                if not fam_name:
+                    continue
+            else:
+                sub = parts[1].lower()
+                if cat == "botnets" and sub == "chain_c2":
+                    fam_name = next(
+                        (v for k, v in TAOGOLDI_CHAIN_C2.items() if k in stem),
+                        None,
+                    )
+                    if not fam_name:
+                        continue
+                elif sub == "fudcrypt":
+                    fam_name = "FUDCrypt" if "fudcrypt" in stem else "Vershadow"
+                else:
+                    fam_name = TAOGOLDI_FAMILY_NAMES.get(
+                        sub, sub.replace("_", " ").title().replace(" ", "")
+                    )
+            _add_rule(groups, f"Taogoldi.{fam_name}", "Taogoldi", p, rel.as_posix())
+    # Aradbase-YARA（MIT）：按顶层家族目录聚合，Rootkit/RAT/SheetRAT 归为 SheetRAT。
+    ar_parent = rules_root / "aradbase_yara"
+    ar_base = ar_parent if ar_parent.is_dir() else None
+    if ar_base is not None:
+        for p in _rule_files(ar_base):
+            rel = p.relative_to(ar_base)
+            if not rel.parts:
+                continue
+            top = rel.parts[0].lower()
+            low = rel.as_posix().lower()
+            if "sheetrat" in low:
+                fam_name = "SheetRAT"
+            else:
+                fam_name = ARADBASE_FAMILY_NAMES.get(top)
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Aradbase.{fam_name}", "Aradbase", p, rel.as_posix())
+    # medTrigui/yara-rules（MIT）：Waveshaper V2 跨平台活动规则聚合为同一家族。
+    mt_parent = rules_root / "medtrigui_rules"
+    mt_base = mt_parent if mt_parent.is_dir() else None
+    if mt_base is not None:
+        for p in _rule_files(mt_base):
+            rel = p.relative_to(mt_base)
+            if "waveshaper" not in rel.as_posix().lower():
+                continue
+            _add_rule(groups, "MedTrigui.WaveshaperV2", "MedTrigui", p, rel.as_posix())
+    # Dubfib/yara（CC BY 4.0）：仅具名 infostealer 家族目录。
+    db_parent = rules_root / "dubfib_yara"
+    db_base = db_parent if db_parent.is_dir() else None
+    if db_base is not None:
+        for p in _rule_files(db_base):
+            rel = p.relative_to(db_base)
+            low = rel.as_posix().lower()
+            fam_name = next(
+                (v for k, v in DUBFIB_FAMILY_NAMES.items() if f"/{k}/" in f"/{low}"),
+                None,
+            )
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Dubfib.{fam_name}", "Dubfib", p, rel.as_posix())
     return groups
 
 
