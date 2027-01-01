@@ -904,6 +904,159 @@ def test_collect_round24_yara_sources_maps_families(tmp_path: Path) -> None:
         assert meta["license"] and meta["author"]
 
 
+def test_collect_round25_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def unique_literals(prefix: str, count: int = 5) -> list[str]:
+        out: list[str] = []
+        i = 0
+        while len(out) < count:
+            cand = (
+                hashlib.sha256(f"{prefix}:{i}:a".encode("ascii")).hexdigest()
+                + hashlib.sha256(f"{prefix}:{i}:b".encode("ascii")).hexdigest()
+            )
+            if tool._hash_windows(cand.encode("ascii")):
+                out.append(cand)
+            i += 1
+        return out
+
+    def make_rule(
+        name: str, prefix: str, extra: list[str] | None = None, count: int = 5,
+    ) -> str:
+        literals = unique_literals(prefix, count)
+        lines = [f'    $s{idx} = "{lit}"' for idx, lit in enumerate(literals)]
+        lines += [f'    $x{idx} = "{lit}"' for idx, lit in enumerate(extra or [])]
+        return (
+            f"rule {name} {{\n  strings:\n" + "\n".join(lines) +
+            "\n  condition:\n    any of them\n}\n"
+        )
+
+    def write_rule(rel_path: str, rule_text: str) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rule_text, encoding="utf-8")
+
+    # ThreatDefence：允许的框架聚合、通用 prompt 片段剔除、被排除框架不纳入。
+    write_rule(
+        "threatdefence_frameworks/repo/frameworks/artex/yara/artex.yar",
+        make_rule(
+            "artex", "td_artex",
+            ["Reproduction Steps:", "<title>Cyber</title>", "--dangerously-skip-permissions"],
+        ),
+    )
+    write_rule(
+        "threatdefence_frameworks/repo/frameworks/h-pentest/yara/h-pentest.yar",
+        make_rule("hp", "td_hp", count=4),
+    )
+    write_rule(
+        "threatdefence_frameworks/repo/frameworks/shannon/yara/shannon.yar",
+        make_rule("shannon", "td_skip_shannon"),
+    )
+    # Cyberpascal：同家族多目录聚合，仅取 MAL_ 规则，跳过 PUA 规则。
+    write_rule(
+        "cyberpascal_rules/repo/clang-musl-ddos-bot-arm7/a.yar",
+        make_rule("MAL_Arm7", "cp_arm7", count=4)
+        + make_rule("PUA_Skip", "cp_skip_pua"),
+    )
+    write_rule(
+        "cyberpascal_rules/repo/clang-musl-ddos-bot-x86/b.yar",
+        make_rule("MAL_X86", "cp_x86", count=3),
+    )
+    # Katyusha / SilverFox：聚合 + 通用字符串剔除。
+    write_rule(
+        "katyusha_writeup/repo/detection/katyusha_v32.yar",
+        make_rule(
+            "Katyusha", "kat",
+            ["Sandboxie_SingleInstanceMutex_Control", "<Interval>PT10M</Interval>"],
+        ),
+    )
+    write_rule(
+        "lingxueji_silverfox/repo/rules/yara/silverfox_chain.yar",
+        make_rule(
+            "SilverFox", "sf",
+            ["http://%s/%d.dll", "InetCpl.cpl,ClearMyTracksByProcess 255"],
+        ),
+    )
+    # Malgamy：仅纳入 Nokoyawa，其他文件不纳入。
+    write_rule(
+        "malgamy_rules/repo/Nokoyawa.yara",
+        make_rule("Nokoyawa_ransomware", "mal_noko", count=4),
+    )
+    write_rule(
+        "malgamy_rules/repo/catB.yara",
+        make_rule("detect_catB", "mal_skip_catb"),
+    )
+
+    for repo in (
+        "threatdefence_frameworks/repo",
+        "cyberpascal_rules/repo",
+        "katyusha_writeup/repo",
+        "lingxueji_silverfox/repo",
+        "malgamy_rules/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+
+    def tokens_of(texts: list[str]) -> set[str]:
+        out: set[str] = set()
+        for text in texts:
+            hs = tool._hash_windows(text.encode("ascii"))
+            if hs:
+                out.add(min(hs))
+        return out
+
+    assert tool._threatdefence_family_name("agentic-bug-hunter") == (
+        "ThreatDefence.AgenticBugHunter"
+    )
+    artex = groups["ThreatDefence.Artex"]
+    assert artex["origin"] == "ThreatDefence"
+    assert artex["files"] == {"frameworks/artex/yara/artex.yar"}
+    assert len(artex["tokens"]) == 5
+    assert not (artex["tokens"] & tokens_of([
+        "Reproduction Steps:",
+        "<title>Cyber</title>",
+        "--dangerously-skip-permissions",
+    ]))
+    assert len(groups["ThreatDefence.HPentest"]["tokens"]) == 4
+    assert not any("Shannon" in name for name in groups)
+
+    cp = groups["Cyberpascal.ClangMuslDDoSBot"]
+    assert cp["origin"] == "Cyberpascal1101"
+    assert cp["files"] == {
+        "clang-musl-ddos-bot-arm7/a.yar",
+        "clang-musl-ddos-bot-x86/b.yar",
+    }
+    assert len(cp["tokens"]) == 7
+    assert not any("Skip" in name for name in groups)
+
+    kat = groups["GitBilelx.KatyushaV32"]
+    assert kat["origin"] == "GitBilelx"
+    assert len(kat["tokens"]) == 5
+    assert not (kat["tokens"] & tokens_of([
+        "Sandboxie_SingleInstanceMutex_Control",
+        "<Interval>PT10M</Interval>",
+    ]))
+
+    sf = groups["Lingxueji.SilverFox"]
+    assert sf["origin"] == "Lingxueji"
+    assert len(sf["tokens"]) == 5
+    assert not (sf["tokens"] & tokens_of([
+        "http://%s/%d.dll",
+        "InetCpl.cpl,ClearMyTracksByProcess 255",
+    ]))
+
+    noko = groups["Malgamy.Nokoyawa"]
+    assert noko["origin"] == "Malgamy"
+    assert len(noko["tokens"]) == 4
+    assert not any("catB" in name for name in groups)
+
+    for origin in ("ThreatDefence", "Cyberpascal1101", "GitBilelx", "Lingxueji", "Malgamy"):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
 def test_merge_seeds_preserves_other_origins(tmp_path: Path) -> None:
     tool = _load_tool()
     _write_unique_rule(tool, tmp_path / "rules/deadbits_rules/repo/rules/APT32_KerrDown.yara", "merge_deadbits")
