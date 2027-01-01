@@ -1022,7 +1022,7 @@
 
         <!-- 安全体验中心 -->
         <section class="panel-view" data-view="suite" data-active-tab="efficiency" hidden>
-          <p class="panel-desc">防勒索保险库、文件解除占用、安全文件粉碎、网络体检与 DHCP 检测、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理、弹窗管控、系统修复与官方更新、卸载残留清理、监听端口暴露面体检、蓝屏与崩溃诊断、临时文件清理。所有能力均为 DreamAV 原创实现。</p>
+          <p class="panel-desc">防勒索保险库、文件解除占用、安全文件粉碎、网络体检与 DHCP 检测、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理、弹窗管控、系统修复与官方更新、卸载残留清理、监听端口暴露面体检、蓝屏与崩溃诊断、临时文件清理、PATH 环境变量体检、证书信任库体检、磁盘健康与空间体检、防火墙规则与端口转发体检。所有能力均为 DreamAV 原创实现。</p>
           <div class="clarity-tabs" id="suite-tabs" role="tablist" aria-label="安全体验中心分类">
             <button class="clarity-tab is-active" type="button" role="tab" aria-selected="true" data-suite-tab="efficiency">场景与效率</button>
             <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-suite-tab="privacy">数据与隐私</button>
@@ -1292,6 +1292,42 @@
             </div>
             <div class="enh-muted" id="suite-junk-summary">只读扫描；清理仅删除所选普通文件并写清单（不保留文件内容），请确认不再需要这些临时文件。</div>
             <div class="enh-list enh-compact" id="suite-junk-list"><div class="enh-empty">点击「扫描可清理文件」查看白名单目录中的旧临时文件</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-pathenv-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">PATH 环境变量安全体检</div><div class="enh-card-sub">只读检查系统与当前用户 PATH：空路径项、相对路径、带引号/空白、重复项、无法展开的变量、不存在的目录，以及系统 PATH 中的用户可写目录；不修改环境变量或注册表，不执行 PATH 中的程序。</div></div><span class="enh-pill" id="suite-pathenv-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-pathenv-scan">扫描 PATH 环境变量</button>
+            </div>
+            <div class="enh-muted" id="suite-pathenv-summary">只读体检；发现项仅代表搜索路径配置风险线索，请结合软件安装情况人工判断。</div>
+            <div class="enh-list enh-compact" id="suite-pathenv-list"><div class="enh-empty">点击「扫描 PATH 环境变量」检查搜索路径风险</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-cert-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">系统证书信任库体检</div><div class="enh-card-sub">只读检查本地计算机与当前用户的 Root/CA 证书元数据：30 天内到期、已过期、MD5 类弱签名、信任库中意外包含私钥；SHA1 仅聚合提示不逐条告警；不导入/导出/删除/修改证书，不联网校验吊销状态。</div></div><span class="enh-pill" id="suite-cert-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-cert-scan">扫描证书信任库</button>
+            </div>
+            <div class="enh-muted" id="suite-cert-summary">只读体检；内置旧根证书自然过期通常只影响旧站点兼容性，不直接等于系统被入侵。</div>
+            <div class="enh-list enh-compact" id="suite-cert-list"><div class="enh-empty">点击「扫描证书信任库」查看需要关注的证书</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-disk-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">磁盘健康与空间体检</div><div class="enh-card-sub">只读查询物理磁盘健康/运行状态与本地固定卷剩余空间；剩余空间低于 15%/10%/5% 分别提示/需关注/高关注；不运行 chkdsk/format/clean，不初始化磁盘，不修改分区或卷。</div></div><span class="enh-pill" id="suite-disk-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-disk-scan">扫描磁盘健康与空间</button>
+            </div>
+            <div class="enh-muted" id="suite-disk-summary">只读体检；磁盘健康状态来自系统存储接口，异常时请先备份数据并联系硬件厂商诊断。</div>
+            <div class="enh-list enh-compact" id="suite-disk-list"><div class="enh-empty">点击「扫描磁盘健康与空间」查看物理磁盘与卷状态</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-firewall-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">防火墙入站规则与端口转发体检</div><div class="enh-card-sub">只读检查 Windows 防火墙已启用的入站允许规则（脚本宿主/临时目录/任意程序开放高危端口、无限制入站等）与 netsh portproxy 端口转发；不调用 netsh、不修改或删除任何规则、不探测端口。</div></div><span class="enh-pill" id="suite-firewall-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-firewall-scan">扫描防火墙规则</button>
+            </div>
+            <div class="enh-muted" id="suite-firewall-summary">只读巡检；普通应用入站规则与仅本地子网共享不误报，请结合使用场景判断。</div>
+            <div class="enh-list enh-compact" id="suite-firewall-list"><div class="enh-empty">点击「扫描防火墙规则」查看入站暴露与端口转发风险线索</div></div>
           </div>
         </section>
 

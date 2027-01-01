@@ -166,3 +166,56 @@
 - 新增 `tests/test_suite_tools_098.py`（11 项）：netstat 解析与 IPv4/IPv6/UDP 过滤、监听归类/去重/端口建议/用户可写目录告警/系统默认端口降级、采集失败与注入；BugCheck 代码提取与中文说明、转储元数据排序/过滤/上限、事件日志过滤与失败降级、单对象兼容；临时文件白名单/保留时长/扩展名/根去重/展示截断、确认门控/路径校验/备份失败中止/清理成功与清单校验/删除失败不中断/扩展名二次拒绝、卸载残留误报防护、弹窗规则保存失败回滚与通知失败不计送达、静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_r0_client.py`，结果 **104 passed in 14.35s**；`node --check security_suite.js clarity.js` 通过。
 - 边界：清理单测仅删除 pytest 临时目录中的测试文件；未对真实系统临时目录执行清理、未真实隐藏窗口、未加载任何驱动；仅在本机真实只读执行过一次 `netstat` 端口扫描验证采集与解析。
+
+## 9. 新增只读体检小工具与既有工具缺陷修复（2027-01-01）
+
+### 9.1 PATH 环境变量安全体检（`dreamav/scan/path_env_audit.py`）
+
+- **只读来源**：Windows 下以 `winreg` 只读读取 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path` 与 `HKCU\Environment\Path`（64 位视图），也支持 `machine_path` / `user_path` / `env` / `path_exists` 注入；不修改环境变量或注册表，不执行 PATH 中的任何程序。
+- **检查项**：
+  - 空路径项（连续分号、开头或结尾分号，可能被解释为当前目录）为需关注；
+  - 相对路径项（`.`、`bin`、缺少盘符/非绝对路径）为需关注；
+  - 带引号、首尾空白、无法展开的环境变量、无效路径项、重复项、目录不存在为提示；
+  - **系统 PATH** 指向临时目录、下载目录、公共目录或用户 AppData 等用户可写位置为需关注；**用户 PATH** 指向临时/下载/公共目录为提示；`%LOCALAPPDATA%\Programs` 在用户 PATH 中不误报；
+  - PATH 中未发现 `System32` 仅作提示；控制字符会被清理并写入 `errors/warnings`；所有发现只描述配置线索，不直接判定恶意。
+- 上限：展示 400 条目、200 发现项；`status=warn` 仅当存在需关注/高关注项。
+- API `path_env_scan`（只读）；WebUI 新增「PATH 环境变量安全体检」卡片（扫描、摘要、发现项与 PATH 条目概览）。
+
+### 9.2 系统证书信任库体检（`dreamav/scan/cert_health.py`）
+
+- **只读查询**：通过固定 PowerShell 命令直接使用 .NET `X509Store` 以 `ReadOnly | OpenExistingOnly` 打开 `LocalMachine\Root`、`LocalMachine\CA`、`CurrentUser\Root`、`CurrentUser\CA`，读取主题、指纹、有效期、签名算法与 `HasPrivateKey`；不依赖 `Cert:` PSDrive，不打开个人证书存储 `My`，不导入/导出/删除/修改证书，不联网校验吊销状态。
+- **低噪声判定**：
+  - 已过期证书与无法解析有效期的证书：**按存储聚合**为一条低关注提示（含数量与最多 3 个主题样例），不逐条刷屏；已过期证书的 MD5 弱签名不再按生效风险告警；
+  - 尚未生效证书：低关注；
+  - 状态有效且 30 天内到期：需关注；
+  - 状态有效且签名算法含 MD5/MD2/MD4：高关注；
+  - 状态有效且在信任库中包含私钥：需关注（提示确认是否为有意部署的内部根/测试证书）；
+  - SHA1 签名证书按存储聚合计数并给出一条低关注提示；
+  - 同一指纹证书同时存在于 LocalMachine 与 CurrentUser 存储时，发现项与展示项按指纹去重，避免重复告警；单次最多读取 2500 张，展示 200 项。
+- API `cert_health_scan`（只读）；WebUI 新增「系统证书信任库体检」卡片（扫描、存储摘要、发现项）。本机真实只读扫描（2027-01-01）读取 308 张证书/4 个存储，得到 5 个关注项（2 高、3 需关注）与 8 条聚合提示，均不修改系统证书。
+
+### 9.3 磁盘健康与空间体检（`dreamav/scan/disk_health.py`）
+
+- **只读查询**：固定 PowerShell 命令调用 `Get-PhysicalDisk` 与 `Get-Volume`；`Get-Volume` 不可用或无结果时降级只读 `Win32_LogicalDisk`（仅本地固定磁盘）；不运行 `chkdsk`/`format`/`clean`，不初始化磁盘，不修改分区或卷，查询脚本不接收用户输入。
+- **物理磁盘**：健康状态含 unhealthy/failed/critical/error/bad 判高关注，warning/degraded 判需关注；运行状态包含 PredictiveFailure、LostCommunication、Offline、Failed、Error 判高关注，Degraded、Stressed 判需关注；Unknown 不猜测。同型号同容量多块磁盘按实际条目全部保留（不按名称/容量误去重）。
+- **卷容量**：对带盘符的本地固定卷且容量不小于 256 MiB 的卷计算剩余比例：低于 5% 高关注、低于 10% 需关注、低于 15% 提示，其余正常；光驱、可移动盘、网络盘、无盘符卷与过小卷跳过容量判断；剩余空间大于总容量时钳制为总容量。卷/物理磁盘健康或运行状态异常按实际状态报告，失败时保留部分结果与 `warnings`。
+- API `disk_health_scan`（只读）；WebUI 新增「磁盘健康与空间体检」卡片（扫描、物理磁盘与卷列表、发现项与建议）。本机真实只读扫描（2027-01-01）读取 2 块物理磁盘、5 个卷，发现 1 项磁盘剩余空间高关注。
+
+### 9.4 Windows 防火墙入站规则与端口转发体检
+
+- 复用既有原创只读模块 `dreamav/scan/firewall_guard.py` 的 `audit_firewall_settings`，新增 SecuritySuite 方法 `firewall_audit(include_clean=False)`、只读 API `firewall_audit` 与 WebUI「防火墙入站规则与端口转发体检」卡片；只读注册表防火墙规则与 `portproxy` 转发配置，不调用 `netsh`、不修改/删除规则、不探测端口。
+- 卡片展示规则/端口转发/已启用入站允许数量，以及严重/高关注/需关注/提示/失效损坏统计与风险原因。本机真实只读巡检（2027-01-01）共 1167 条规则、0 条端口转发、17 条发现（4 需关注、13 提示）。
+
+### 9.5 既有小工具缺陷修复
+
+- **端口暴露面体检 `port_exposure`**：修复用户可写目录判定中 `%USERPROFILE%\..\Public` 未规范化导致公共目录 `C:\Users\Public` 漏判的问题；所有根目录统一 `normpath+abspath+normcase`，公共目录路径可被正确识别为用户可写路径。
+- **临时文件清理 `junk_cleaner`**：删除前新增白名单归属与祖先目录重解析点二次复核，防止校验通过后父目录被替换成 junction/符号链接导致越界删除；单测验证二次复核发现异常时不调用 `unlink` 并计入 `skipped`。
+- **Windows 官方更新安装 `windows_update`**：安装脚本比较 WUA UpdateID 时统一去掉可选花括号并转小写，修复 WUA 返回带花括号 GUID 与传入的无花括号 ID 不匹配、导致已确认更新未被选中的问题。
+- **卸载残留清理 `uninstall_leftover`**：选中 key 去重与按 key 查找改为大小写不敏感（Windows 注册表键名大小写不敏感），避免同一键的不同大小写写法重复删除或读取不到条目。
+- **证书体检实测问题修正**：真实只读扫描发现目标环境 Windows PowerShell 无 `Cert:` 提供程序（报「名为 Cert 的驱动器不存在」），已改用 .NET `X509Store` 只读 API 并复测通过；同时将过期/未知有效期/SHA1 改为按存储聚合、跨存储同指纹去重、已过期 MD5 不再报高关注，避免对默认 Windows 信任库产生数十条噪声。
+
+### 9.6 验证（2027-01-01）
+
+- 新增 `tests/test_suite_tools_099.py`（11 项）：PATH 发现项/去重/可写目录/空路径/控制字符；证书高/中/低判定、过期聚合、SHA1 聚合、跨存储去重、采集异常与部分错误；磁盘阈值、同型号双盘保留、跳过光驱/可移动盘/过小卷、采集降级与容量钳制；端口公共目录修复、清理 ancestor 二次复核、Windows Update GUID 归一化、卸载残留大小写去重；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_r0_client.py`，结果 **115 passed in 18.98s**；`node --check security_suite.js clarity.js` 通过；`compileall` 通过。
+- 真实只读冒烟（2027-01-01，本机）：PATH 39 条目（4 提示）、证书 308 张/4 存储（5 关注项 + 8 聚合提示）、磁盘 2 块/5 卷（1 高关注剩余空间）、防火墙 1167 条规则（17 条发现）。均为只读查询，未修改环境变量/注册表/证书/磁盘/防火墙，未加载任何内核驱动；新卡片未在浏览器中实际点击验证，写入/删除类工具未在真实系统执行清理。

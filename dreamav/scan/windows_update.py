@@ -118,10 +118,14 @@ try {
   $searcher.ServerSelection = 2
   $searcher.Online = $true
   $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+  # 统一去掉可选花括号并转小写，避免 WUA 返回带花括号 GUID 与前端传入格式不一致导致匹配失败。
+  $want = @()
+  foreach ($id in $ids) { $want += (([string]$id) -replace '^\{|\}$', '').ToLowerInvariant() }
   $downloadColl = New-Object -ComObject Microsoft.Update.UpdateColl
   $selected = @()
   foreach ($u in $result.Updates) {
-    if ($ids -contains ([string]$u.Identity.UpdateID)) {
+    $uidNorm = (([string]$u.Identity.UpdateID) -replace '^\{|\}$', '').ToLowerInvariant()
+    if ($want -contains $uidNorm) {
       if (-not $u.EulaAccepted) { $u.AcceptEula() }
       $downloadColl.Add($u) | Out-Null
       $selected += $u

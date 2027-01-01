@@ -134,6 +134,7 @@ _SECURITY_READS = {
     "popup_guard_status", "popup_guard_scan", "system_repair_report",
     "system_update_scan", "uninstall_leftover_scan",
     "port_exposure_scan", "crash_doctor_scan", "junk_cleaner_scan",
+    "path_env_scan", "cert_health_scan", "disk_health_scan", "firewall_audit",
 }
 # 高级防护中心：advanced_action 为写入口，advanced_query/status/i18n_bundle 只读
 _ADVANCED_WRITES = {"advanced_action"}

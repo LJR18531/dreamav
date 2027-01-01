@@ -1699,6 +1699,222 @@
     });
   }
 
+  /* ------------------------------------------------------------ PATH 环境变量安全体检 */
+  function renderPathEnv(res) {
+    const pill = $('#suite-pathenv-pill');
+    const summary = $('#suite-pathenv-summary');
+    const list = $('#suite-pathenv-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 PATH 环境变量失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 PATH 环境变量失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const entries = res.entries || [];
+    const counts = res.layer_counts || {};
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现风险项');
+    if (summary) {
+      summary.textContent = `只读检查 PATH 共 ${res.total_entries != null ? res.total_entries : entries.length} 个条目（系统 ${counts.machine || 0}、用户 ${counts.user || 0}）：高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。不修改环境变量或注册表，不执行 PATH 中的程序。`;
+    }
+    const rows = [];
+    (res.errors || res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 80).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span> <span class="enh-chip">${esc(f.layer === 'machine' ? '系统 PATH' : '用户 PATH')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    entries.slice(0, 20).forEach((e) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(e.expanded || e.raw || '')} <span class="enh-chip">${esc(e.layer === 'machine' ? '系统 PATH' : '用户 PATH')}</span>${e.is_absolute === false ? ' <span class="enh-chip">相对路径</span>' : (e.exists === false ? ' <span class="enh-chip">目录不存在</span>' : '')}${e.duplicate ? ' <span class="enh-chip">重复</span>' : ''}${e.quoted ? ' <span class="enh-chip">带引号</span>' : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 PATH 配置风险线索</div>';
+  }
+
+  async function scanPathEnv() {
+    const pill = $('#suite-pathenv-pill');
+    const scanBtn = $('#suite-pathenv-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderPathEnv(await api('path_env_scan'));
+    } catch (error) {
+      renderPathEnv({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindPathEnv() {
+    $('#suite-pathenv-scan')?.addEventListener('click', scanPathEnv);
+  }
+
+  /* ------------------------------------------------------------ 系统证书信任库体检 */
+  function renderCertHealth(res) {
+    const pill = $('#suite-cert-pill');
+    const summary = $('#suite-cert-summary');
+    const list = $('#suite-cert-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描证书信任库失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描证书信任库失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const stores = res.store_summary || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现需关注证书');
+    if (summary) {
+      summary.textContent = `只读检查 ${res.certificate_count || 0} 张证书（${res.store_count || 0} 个 Root/CA 存储）：高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项${res.truncated ? '（证书数量较多，已截断展示）' : ''}。不导入/导出/删除/修改证书，不联网校验吊销状态。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    stores.slice(0, 4).forEach((s) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(s.store_label || s.store || '')} <span class="enh-chip">${esc(s.certificate_count || 0)} 张</span></div>` +
+        `<div class="enh-row-sub">已过期 ${esc(s.expired_count || 0)} · 30 天内到期 ${esc(s.expiring_count || 0)} · MD5 弱签名 ${esc(s.md5_count || 0)} · SHA1 ${esc(s.sha1_count || 0)} · 含私钥 ${esc(s.private_key_count || 0)}</div></div></div>`);
+    });
+    findings.slice(0, 80).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现需关注的证书</div>';
+  }
+
+  async function scanCertHealth() {
+    const pill = $('#suite-cert-pill');
+    const scanBtn = $('#suite-cert-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderCertHealth(await api('cert_health_scan'));
+    } catch (error) {
+      renderCertHealth({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindCertHealth() {
+    $('#suite-cert-scan')?.addEventListener('click', scanCertHealth);
+  }
+
+  /* ------------------------------------------------------------ 磁盘健康与空间体检 */
+  function renderDiskHealth(res) {
+    const pill = $('#suite-disk-pill');
+    const summary = $('#suite-disk-summary');
+    const list = $('#suite-disk-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描磁盘健康失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描磁盘健康失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const disks = res.disks || [];
+    const volumes = res.volumes || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : `${res.volume_count || 0} 个卷 · ${res.disk_count || 0} 块磁盘`);
+    if (summary) {
+      summary.textContent = `只读检查 ${res.disk_count || 0} 块物理磁盘、${res.volume_count || 0} 个卷：高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。不运行 chkdsk/format/clean，不修改分区或卷。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">查询提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 60).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    disks.slice(0, 20).forEach((d) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">物理磁盘：${esc(d.name || '')} <span class="enh-chip">${esc(d.media_type || '介质未知')}</span> <span class="enh-chip">健康 ${esc(d.health_status || '')}</span> <span class="enh-chip">${esc(d.size_text || '')}</span></div>` +
+        `<div class="enh-row-sub">运行状态：${esc(d.operational_status || '')}${d.bus_type ? ' · 总线：' + esc(d.bus_type) : ''}</div></div></div>`);
+    });
+    volumes.slice(0, 20).forEach((v) => {
+      const free = v.free_percent != null ? `${v.free_percent}%` : '未知';
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">卷：${esc(v.label || '')} <span class="enh-chip">${esc(v.file_system || '未知文件系统')}</span> <span class="enh-chip">${esc(v.drive_type || '')}</span> <span class="enh-chip">剩余 ${esc(free)}</span></div>` +
+        `<div class="enh-row-sub">剩余 ${esc(v.free_text || '未知')} / 总容量 ${esc(v.size_text || '未知')} · 健康：${esc(v.health_status || '')} · 运行：${esc(v.operational_status || '')}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未读取到物理磁盘或卷信息</div>';
+  }
+
+  async function scanDiskHealth() {
+    const pill = $('#suite-disk-pill');
+    const scanBtn = $('#suite-disk-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderDiskHealth(await api('disk_health_scan'));
+    } catch (error) {
+      renderDiskHealth({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindDiskHealth() {
+    $('#suite-disk-scan')?.addEventListener('click', scanDiskHealth);
+  }
+
+  /* ------------------------------------------------------------ 防火墙入站规则与端口转发体检 */
+  const FIREWALL_SEV_LABELS = {
+    critical: '严重', high: '高关注', medium: '需关注', low: '提示',
+    invalid: '失效/损坏', none: '正常',
+  };
+
+  function renderFirewallAudit(res) {
+    const pill = $('#suite-firewall-pill');
+    const summary = $('#suite-firewall-summary');
+    const list = $('#suite-firewall-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描防火墙规则失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描防火墙规则失败')}</div>`;
+      return;
+    }
+    const items = res.items || [];
+    const by = res.by_severity || {};
+    const need = (by.critical || 0) + (by.high || 0) + (by.medium || 0);
+    if (pill) {
+      if (need) pill.textContent = `${need} 项需关注`;
+      else if (by.low) pill.textContent = '仅提示项';
+      else if (res.invalid_count) pill.textContent = '含失效/损坏规则';
+      else pill.textContent = '未发现风险规则';
+    }
+    if (summary) {
+      summary.textContent = `只读检查 ${res.rule_count || 0} 条防火墙规则与 ${res.portproxy_count || 0} 条端口转发（共 ${res.total || 0} 条记录）：严重 ${by.critical || 0}、高关注 ${by.high || 0}、需关注 ${by.medium || 0}、提示 ${by.low || 0}、失效/损坏 ${res.invalid_count || 0}；已启用入站允许规则 ${res.active_inbound_allow_count || 0} 条。不修改或删除任何规则。`;
+    }
+    const rows = [];
+    items.slice(0, 80).forEach((row) => {
+      const sev = row.severity || 'none';
+      const reasons = row.risk_reason || (row.reasons || []).join('；');
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(row.name || '未命名规则')} <span class="enh-chip">${esc(FIREWALL_SEV_LABELS[sev] || sev)}</span> <span class="enh-chip">${esc(row.kind_label || row.kind || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(reasons)}${row.advice ? ' 建议：' + esc(row.advice) : ''}</div>` +
+        `${row.location ? `<div class="enh-row-sub">位置：${esc(row.location)}</div>` : ''}</div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现需要关注的防火墙入站规则或端口转发配置</div>';
+  }
+
+  async function scanFirewallAudit() {
+    const pill = $('#suite-firewall-pill');
+    const scanBtn = $('#suite-firewall-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderFirewallAudit(await api('firewall_audit'));
+    } catch (error) {
+      renderFirewallAudit({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindFirewallAudit() {
+    $('#suite-firewall-scan')?.addEventListener('click', scanFirewallAudit);
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -1734,6 +1950,10 @@
     bindPortExposure();
     bindCrashDoctor();
     bindJunk();
+    bindPathEnv();
+    bindCertHealth();
+    bindDiskHealth();
+    bindFirewallAudit();
   }
 
   window.DreamAVSecuritySuite = {

@@ -346,9 +346,11 @@ def clean_uninstall_leftovers(keys: Any, *, confirm: bool = False,
         pair = _parse_key_id(key)
         if pair is None:
             return {"ok": False, "executed": False, "error": f"无效的卸载项标识：{str(key)[:120]}"}
-        if key in seen:
+        # Windows 注册表键名大小写不敏感：同一键的不同大小写写法只处理一次。
+        seen_key = _key_id(pair[0], pair[1]).casefold()
+        if seen_key in seen:
             continue
-        seen.add(key)
+        seen.add(seen_key)
         parsed.append((key, pair[0], pair[1]))
     if confirm is not True:
         return {
@@ -370,13 +372,13 @@ def clean_uninstall_leftovers(keys: Any, *, confirm: bool = False,
         hive = _text(item.get("hive"), 16)
         subkey = _text(item.get("subkey"), 255)
         if hive in _PARENT_PATHS and subkey:
-            entry_by_key[_key_id(hive, subkey)] = item
+            entry_by_key[_key_id(hive, subkey).casefold()] = item
 
     verified: list[tuple[str, str, str, dict[str, Any], dict[str, Any]]] = []
     rejected: list[dict[str, str]] = []
     getter = reader or _read_single_entry
     for key, hive, subkey in parsed:
-        raw = entry_by_key.get(key)
+        raw = entry_by_key.get(_key_id(hive, subkey).casefold())
         if raw is None:
             raw = getter(hive, subkey) if entries is None else None
         if not isinstance(raw, dict):

@@ -381,6 +381,11 @@ def clean_junk(paths: Any, *, confirm: bool = False,
     freed = 0
     for item in verified:
         path = item["path"]
+        # 删除前再次复核白名单归属与祖先目录：防止校验后父目录被替换为 junction/符号链接。
+        root = _root_for(path, root_specs)
+        if root is None or _has_reparse_ancestor(path, root["path"]):
+            skipped.append({"path": path, "reason": "路径白名单或祖先目录已变化，拒绝删除"})
+            continue
         try:
             st = os.lstat(path)
         except FileNotFoundError:

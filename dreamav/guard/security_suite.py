@@ -14,8 +14,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..scan import (
+    cert_health,
     crash_doctor,
+    disk_health,
+    firewall_guard,
     junk_cleaner,
+    path_env_audit,
     port_exposure,
     system_repair,
     uninstall_leftover,
@@ -99,6 +103,10 @@ class SecuritySuite:
                 {"id": "port_exposure", "label": "本机监听端口与暴露面体检", "ready": os.name == "nt"},
                 {"id": "crash_doctor", "label": "蓝屏与崩溃诊断", "ready": os.name == "nt"},
                 {"id": "junk_cleaner", "label": "垃圾与临时文件清理", "ready": True},
+                {"id": "path_env", "label": "PATH 环境变量安全体检", "ready": os.name == "nt"},
+                {"id": "cert_health", "label": "系统证书信任库体检", "ready": os.name == "nt"},
+                {"id": "disk_health", "label": "磁盘健康与空间体检", "ready": os.name == "nt"},
+                {"id": "firewall_audit", "label": "防火墙入站规则与端口转发体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -284,6 +292,22 @@ class SecuritySuite:
     def junk_cleaner_clean(self, paths: Any = None, *, confirm: bool = False) -> dict[str, Any]:
         return junk_cleaner.clean_junk(
             paths, confirm=confirm is True, backup_dir=self.root / "junk_cleaner")
+
+    # ------------------------------------------------------------ PATH 环境变量安全体检
+    def path_env_scan(self) -> dict[str, Any]:
+        return path_env_audit.audit_path_environment()
+
+    # ------------------------------------------------------------ 系统证书信任库体检
+    def cert_health_scan(self) -> dict[str, Any]:
+        return cert_health.scan_cert_health()
+
+    # ------------------------------------------------------------ 磁盘健康与空间体检
+    def disk_health_scan(self) -> dict[str, Any]:
+        return disk_health.scan_disk_health()
+
+    # ------------------------------------------------------------ 防火墙入站规则与端口转发体检
+    def firewall_audit(self, *, include_clean: bool = False) -> dict[str, Any]:
+        return firewall_guard.audit_firewall_settings(include_clean=include_clean is True)
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

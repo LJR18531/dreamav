@@ -202,15 +202,21 @@ def _is_user_writable_path(path: str) -> bool:
     local = os.path.normcase(os.path.abspath(os.environ.get("LOCALAPPDATA")
                                              or os.path.join(os.path.expanduser("~"), "AppData", "Local")))
     system_root = os.path.normcase(os.path.abspath(os.environ.get("SystemRoot") or r"C:\Windows"))
-    user_profile = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
-    roots = [
-        os.path.normcase(os.path.abspath(os.environ.get("TEMP") or os.path.join(local, "Temp"))),
-        os.path.normcase(os.path.abspath(os.environ.get("TMP") or os.path.join(local, "Temp"))),
+    user_profile = os.path.abspath(os.path.expanduser("~"))
+    roots_raw = [
+        os.environ.get("TEMP") or os.path.join(local, "Temp"),
+        os.environ.get("TMP") or os.path.join(local, "Temp"),
         os.path.join(local, "Temp"),
         os.path.join(system_root, "Temp"),
         os.path.join(user_profile, "Downloads"),
-        os.path.normcase(os.path.abspath(os.path.join(user_profile, "..", "Public"))),
+        os.environ.get("PUBLIC") or os.path.join(os.path.dirname(user_profile), "Public"),
     ]
+    roots = []
+    for raw in roots_raw:
+        try:
+            roots.append(os.path.normcase(os.path.abspath(os.path.normpath(str(raw)))))
+        except (OSError, ValueError):
+            continue
     for root in roots:
         try:
             if low == root or low.startswith(root + os.sep):

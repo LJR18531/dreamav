@@ -4361,6 +4361,38 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    # ---- PATH 环境变量安全体检（只读）
+    def path_env_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().path_env_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "entries": [], "entry_count": 0}
+
+    # ---- 系统证书信任库体检（只读）
+    def cert_health_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().cert_health_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "findings": [], "store_summary": []}
+
+    # ---- 磁盘健康与空间体检（只读）
+    def disk_health_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().disk_health_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "disks": [], "volumes": [], "findings": []}
+
+    # ---- Windows 防火墙入站规则与端口转发只读巡检
+    def firewall_audit(self, include_clean: bool = False) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().firewall_audit(include_clean=include_clean is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "total": 0, "risky_count": 0}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:
