@@ -116,11 +116,15 @@ _PREFILTER_TOKENS = (
     "iwr ", "irm ", "curl ", "wget ", "for /f", "debugger", "winlogon",
     "appinit_dlls", "userinit", "exclusions", "disableantispyware",
     "recoveryenabled", "ignoreallfailures", "remove-partition",
+    "io.directory", "io.file", "directoryinfo", "fileinfo", "set-itemproperty",
+    "new-itemproperty", "shellexecute", "win32_process", "getfolder(",
+    "diskshadow", "delete shadows", "start-transcript", "forfiles",
 )
 
 _SECURITY_PROCESS_MARKERS = (
-    "msmpeng", "mpdefendercoreservice", "mssense", "sense", "securityhealth",
-    "windefend", "avp", "kavfs", "avguard", "avgnt", "avcenter", "bdagent",
+    "msmpeng", "mpdefendercoreservice", "mssense", "senseir",
+    "sensecncproxy", "senseservice", "sensesampleuploader", "securityhealth",
+    "windefend", "avpui", "kavfs", "avguard", "avgnt", "avcenter", "bdagent",
     "vsserv", "mbam", "mcshield", "mcafee", "norton", "nortonsecurity",
     "360tray", "360safe", "360sd", "360rp", "zhudongfangyu", "qihoo",
     "qqpctray", "qqpcmgr", "qqpcrtp", "qqpcthelper", "huorong", "hipsmain",
@@ -129,22 +133,31 @@ _SECURITY_PROCESS_MARKERS = (
     "hwsecservice", "sentinelagent", "csfalconservice", "csagent", "cylancesvc",
     "eset", "ekrn", "egui", "sophos", "savservice", "bitdefender",
     "secompservice", "drweb", "tmbmsrv", "pccntmon", "nod32", "xagt", "mfemms",
-    "avant", "gdata", "f-secure", "fsdev", "k7", "trendmicro", "tmccsf",
-    "ntrtscan", "zhudongfangyu", "hwsensor", "hwwatchdog", "defender",
+    "avant", "gdata", "f-secure", "fsdev", "trendmicro", "tmccsf",
+    "ntrtscan", "hwsensor", "hwwatchdog", "defender",
     "antimalware", "windowssecurity", "securityhealthagent",
     "microsoftsecurity", "sgrmbroker",
 )
 
+# 很短的厂商缩写只做精确名称匹配，避免把 avplayer.exe、sensor.exe 等普通进程当杀软。
+_SECURITY_PROCESS_EXACT = frozenset({
+    "avp", "k7", "sense", "senseir", "sensecncproxy", "senseservice",
+})
+
 _SECURITY_SERVICE_MARKERS = (
-    "windefend", "securityhealthservice", "sense", "wdnissvc", "wscsvc",
-    "mpssvc", "securityhealth", "sysdiag", "huorong", "hips", "360",
-    "qqpc", "avp", "avguard", "avgnt", "bdagent", "vsserv", "mbam",
+    "windefend", "securityhealthservice", "wdnissvc", "wscsvc",
+    "mpssvc", "securityhealth", "sysdiag", "huorong", "qqpc",
+    "avguard", "avgnt", "bdagent", "vsserv", "mbam",
     "mcshield", "mcafee", "norton", "sentinel", "csfalcon", "cylance",
     "ekrn", "savservice", "tmbmsrv", "tmccsf", "ntrtscan", "kavfs",
-    "rising", "rsmgr", "kingsoft", "kav", "avast", "avg", "drweb",
+    "rising", "rsmgr", "kingsoft", "avast", "drweb",
     "defender", "antimalware", "windowssecurity", "microsoftsecurity",
-    "sgrmbroker", "wscsvc",
+    "sgrmbroker", "360rp", "360sd", "360safe", "360tray", "360service",
 )
+
+_SECURITY_SERVICE_EXACT = frozenset({
+    "sense", "avp", "avg", "kav", "hips", "360",
+})
 
 _CRITICAL_PROCESS_MARKERS = (
     "lsass", "csrss", "winlogon", "wininit", "smss", "services",
@@ -175,10 +188,34 @@ _CRITICAL_SYSTEM_SUBDIRS = (
 )
 
 _SECURITY_DIRECTORY_TOKENS = (
-    "\\windows defender", "\\microsoft\\windows defender", "\\microsoft\\security",
+    "\\windows defender", "\\microsoft\\security", "\\microsoft\\windows defender",
     "\\360", "\\huorong", "\\kingsoft", "\\avast", "\\avg", "\\kaspersky",
     "\\mcafee", "\\norton", "\\bitdefender", "\\drweb", "\\eset", "\\sophos",
 )
+
+_SECURITY_VENDOR_NAMES = (
+    "360", "huorong", "kingsoft", "avast", "avg", "kaspersky", "mcafee",
+    "norton", "bitdefender", "drweb", "eset", "sophos",
+)
+
+# 单个关键文件被删除也足以破坏系统/凭据存储；普通 System32 文件不在列。
+_CRITICAL_SYSTEM_FILES = frozenset({
+    r"c:\windows\system32\config\sam",
+    r"c:\windows\system32\config\system",
+    r"c:\windows\system32\config\security",
+    r"c:\windows\system32\config\default",
+    r"c:\windows\system32\config\bcd",
+    r"c:\windows\system32\ntoskrnl.exe",
+    r"c:\windows\system32\hal.dll",
+    r"c:\windows\system32\ci.dll",
+    r"c:\windows\system32\bootvid.dll",
+    r"c:\windows\system32\lsass.exe",
+    r"c:\windows\system32\csrss.exe",
+    r"c:\windows\system32\winlogon.exe",
+    r"c:\windows\system32\wininit.exe",
+    r"c:\windows\system32\smss.exe",
+    r"c:\windows\system32\services.exe",
+})
 
 _BOOT_TARGET_FRAGMENTS = (
     "\\boot\\bcd", "\\boot\\bootsect", "bootmgr", "bootnxt", "\\efi\\",
@@ -188,7 +225,7 @@ _BOOT_TARGET_FRAGMENTS = (
 _PATH_TOKEN_RE = re.compile(r"""(?:"([^"]+)"|'([^']+)'|([^\s"']+))""")
 _BASE64_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 _ENCODED_PS_RE = re.compile(
-    r"(?i)(?:-\s*(?:e|ec|enc|encodedcommand|encoded|en)\b)\s+[\"']?([A-Za-z0-9+/=\s]{16,})"
+    r"(?i)(?:-\s*(?:e|ec|enc|encodedcommand|encoded|en)\b)\s*[:\s]\s*[\"']?([A-Za-z0-9+/=\s]{16,})"
 )
 _FROMB64_RE = re.compile(
     r"(?i)frombase64string\s*\(\s*[\"']([A-Za-z0-9+/=]{16,})[\"']"
@@ -567,9 +604,11 @@ def _normalize_target(path: str) -> str:
     raw = path.strip().strip("\"'").strip().lower().replace("/", "\\")
     if not raw:
         return ""
-    # \\?\\C:\\Windows、\\\\.\\C:\\Windows 这类设备/长路径前缀
-    if raw.startswith(("\\\\?\\", "\\\\.\\")):
-        raw = raw[4:]
+    # \\?\C:\Windows、\\.\C:\Windows、\??\C:\Windows 这类设备/长路径前缀
+    for prefix in ("\\\\?\\", "\\\\.\\", "\\??\\"):
+        if raw.startswith(prefix):
+            raw = raw[4:]
+            break
     p = _ENV_PATH_RE.sub(
         lambda m: _ENV_PATH_MAP.get(
             (m.group(1) or m.group(2) or m.group(3) or "").lower(),
@@ -577,11 +616,38 @@ def _normalize_target(path: str) -> str:
         ),
         raw,
     )
-    # 末尾通配符组件（\\*、\\*.*、\\*.dll、\\*）不改变父目录的危险级别
-    for _ in range(2):
-        p = re.sub(r"\\[^\\]*\*[^\\]*$", "", p)
-    p = re.sub(r"\\(?:\.|\*\.\*|\*)$", "", p)
+    # 合并重复分隔符，保留 UNC 前缀；再折叠 . / .. 路径段，避免绕过关键目录判断
+    unc = p.startswith("\\\\")
+    body = p[2:] if unc else p
+    body = re.sub(r"\\+", r"\\", body)
+    drive = ""
+    m_drive = re.match(r"^([a-z]:)(?:\\|$)(.*)$", body)
+    if m_drive and not unc:
+        drive = m_drive.group(1)
+        body = m_drive.group(2)
+    segments: list[str] = []
+    for part in body.split("\\"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(part)
+    # 末尾通配符组件（\*、\*.*、\*.dll）不改变父目录的危险级别
+    while segments and any(ch in segments[-1] for ch in "*?"):
+        segments.pop()
+    if unc:
+        p = "\\\\" + "\\".join(segments)
+    elif drive:
+        p = drive + ("\\" + "\\".join(segments) if segments else "")
+    else:
+        p = "\\".join(segments)
     return p.rstrip("\\")
+
+
+def _is_critical_system_file(path: str) -> bool:
+    return _normalize_target(path) in _CRITICAL_SYSTEM_FILES
 
 
 def _delete_target_kind(path: str) -> str | None:
@@ -613,6 +679,18 @@ def _is_security_directory(path: str) -> bool:
     p = _normalize_target(path)
     if not p:
         return False
+    trusted_root = bool(re.match(
+        r"^(?:[a-z]:\\(?:programdata|program files(?: \(x86\))?|windows|"
+        r"users\\[^\\]+\\appdata(?:\\local|\\roaming)?)(?:\\|$))",
+        p,
+    ))
+    vendor_root = bool(re.match(
+        r"^[a-z]:\\(?:" + "|".join(_SECURITY_VENDOR_NAMES) + r")(?:\\|$)",
+        p,
+    ))
+    if not (trusted_root or vendor_root):
+        # 普通用户/开发目录（例如 C:\Users\avg\project 或 D:\dev\eset\src）不按安全软件目录处理
+        return False
     if "\\windows defender" in p or "\\microsoft\\security" in p:
         return True
     return any(tok in p for tok in _SECURITY_DIRECTORY_TOKENS)
@@ -641,14 +719,19 @@ def _is_security_process(name: str) -> bool:
     if not low:
         return False
     # 去掉星号通配再按子串判断，例如 *MsMpEng* / 360tray.exe
-    plain = low.replace("*", "")
+    plain = low.replace("*", "").replace("?", "")
+    if plain in _SECURITY_PROCESS_EXACT:
+        return True
     return any(marker in plain for marker in _SECURITY_PROCESS_MARKERS)
 
 
 def _is_security_service(name: str) -> bool:
     low = name.strip().strip("\"'").lower().rsplit("\\", 1)[-1]
+    low = re.sub(r"\.exe$", "", low)
     if not low:
         return False
+    if low in _SECURITY_SERVICE_EXACT:
+        return True
     return any(marker in low for marker in _SECURITY_SERVICE_MARKERS)
 
 
@@ -796,11 +879,9 @@ def _add_system_delete_finding(
     recursive: bool,
     decoded: bool,
 ) -> bool:
-    if not recursive:
-        # 单文件删除语义：system32 下单个驱动文件可能仍危险，但先要求递归/通配
-        if not any(ch in target for ch in "*?"):
-            return False
     kind = _delete_target_kind(target)
+    critical_file = _is_critical_system_file(target)
+    has_wildcard = any(ch in target for ch in "*?")
     if kind == "boot_sabotage":
         state.add(
             "intent_boot_file_delete", "boot_sabotage", 0.44,
@@ -808,7 +889,17 @@ def _add_system_delete_finding(
             command=raw, line=line, decoded=decoded,
         )
         return True
+    if critical_file and not recursive and not has_wildcard:
+        state.add(
+            "intent_system_file_delete", "system_wipe", 0.44,
+            f"删除关键系统/凭据蜂群文件：{_sanitize_excerpt(target, 60)}",
+            command=raw, line=line, decoded=decoded,
+        )
+        return True
     if kind == "system_wipe":
+        if not recursive and not has_wildcard:
+            # 单文件删除语义只对清单内的关键文件生效，避免把卸载脚本删除普通文件误报
+            return False
         state.add(
             "intent_system_wipe", "system_wipe", 0.46,
             f"递归删除 Windows/用户/系统盘关键目录：{_sanitize_excerpt(target, 60)}",
@@ -875,7 +966,7 @@ def _match_batch_command(
             if inner and state.depth < _MAX_DEPTH:
                 state.depth += 1
                 try:
-                    _scan_batch_line(inner, state, line, 0)
+                    _scan_batch_line(inner, state, line, 0, decoded=decoded)
                 finally:
                     state.depth -= 1
         return
@@ -966,7 +1057,7 @@ def _match_batch_command(
                         if re.match(r"(?is)^(?:@)?(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b", inner):
                             _scan_powershell(inner, state, line, 1, decoded=decoded)
                         else:
-                            _scan_batch_line(inner, state, line, 1)
+                            _scan_batch_line(inner, state, line, 1, decoded=decoded)
                     finally:
                         state.depth -= 1
                     new_ids = set(state.findings) - before
@@ -1183,6 +1274,32 @@ def _match_batch_command(
                 role="support", command=raw, line=line, decoded=decoded,
             )
         return
+    if cmd == "forfiles":
+        if re.search(r"(?i)\b(?:del|erase|rd|rmdir)\b", body):
+            m_p = re.search(r"""(?i)/p\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))""", body)
+            target = next((g for g in (m_p.groups() if m_p else ()) if g), "")
+            if target:
+                tkind = _delete_target_kind(target)
+                if tkind:
+                    state.add(
+                        "intent_boot_file_delete" if tkind == "boot_sabotage" else "intent_system_wipe",
+                        tkind, 0.46,
+                        f"forfiles 遍历删除关键目录：{_sanitize_excerpt(target, 60)}",
+                        command=raw, line=line, decoded=decoded,
+                    )
+                else:
+                    _add_deletion_finding(
+                        state, target, raw, line, recursive=True, decoded=decoded,
+                    )
+        return
+    if cmd == "delete" and args and args[0].lower() == "shadows":
+        # diskshadow 脚本语法：delete shadows all / delete shadows oldest
+        state.add(
+            "intent_shadow_wipe", "shadow_wipe", 0.42,
+            "通过 diskshadow 脚本删除卷影副本（delete shadows）",
+            command=raw, line=line, decoded=decoded,
+        )
+        return
     if cmd == "delete" and args and args[0].lower() in ("partition", "volume"):
         if state.disk_selected and state.disk_selected_number in (0, None):
             state.add(
@@ -1227,12 +1344,28 @@ def _match_batch_command(
             if is_ps:
                 if low in ("-path", "-literalpath"):
                     if i + 1 < len(args):
-                        targets.append(args[i + 1])
+                        arg_val = args[i + 1].strip()
+                        if arg_val.startswith("@(") and arg_val.endswith(")"):
+                            arg_val = arg_val[2:-1]
+                        elif arg_val.startswith("(") and arg_val.endswith(")"):
+                            arg_val = arg_val[1:-1]
+                        targets.extend(
+                            p.strip().strip("\"'")
+                            for p in arg_val.split(",") if p.strip()
+                        )
                         skip_next = True
                     continue
                 if low.startswith("-"):
                     continue
-                targets.append(a)
+                arg_val = a.strip()
+                if arg_val.startswith("@(") and arg_val.endswith(")"):
+                    arg_val = arg_val[2:-1]
+                elif arg_val.startswith("(") and arg_val.endswith(")"):
+                    arg_val = arg_val[1:-1]
+                targets.extend(
+                    p.strip().strip("\"'")
+                    for p in arg_val.split(",") if p.strip()
+                )
             else:
                 if low.startswith("/"):
                     # /q /f /s /a 等开关不是目标
@@ -1247,6 +1380,35 @@ def _match_batch_command(
             # 跳过明显不是路径的解析产物/重定向片段
             if not target or target in ("nul", "con", "prn"):
                 continue
+            if is_ps:
+                reg_key = re.sub(
+                    r"(?i)^(?:microsoft\.powershell\.core\\)?(?:registry::)?",
+                    "",
+                    target.strip().strip("\"'").lower().replace("/", "\\"),
+                )
+                m_reg_drive = re.match(
+                    r"^(hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|hkey_current_user|"
+                    r"hkey_classes_root|hkey_users|hkey_current_config):\\?(.*)$",
+                    reg_key,
+                )
+                if m_reg_drive:
+                    reg_key = m_reg_drive.group(1) + "\\" + m_reg_drive.group(2)
+                    reg_key = reg_key.rstrip("\\")
+                    if _registry_key_is_critical(reg_key):
+                        state.add(
+                            "intent_registry_hive_delete", "registry_wipe", 0.45,
+                            f"PowerShell 删除注册表关键蜂群/根键：{_sanitize_excerpt(reg_key, 60)}",
+                            command=raw, line=line, decoded=decoded,
+                        )
+                        matched_any = True
+                    elif (recursive or "*" in reg_key) and _registry_key_is_sensitive_persistence(reg_key):
+                        state.add(
+                            "intent_registry_policy_wipe", "registry_wipe", 0.36,
+                            f"PowerShell 删除安全策略/启动项注册表键：{_sanitize_excerpt(reg_key, 60)}",
+                            command=raw, line=line, decoded=decoded,
+                        )
+                        matched_any = True
+                    continue
             if _add_deletion_finding(
                 state, target, raw, line, recursive=recursive, decoded=decoded,
             ):
@@ -1394,6 +1556,15 @@ def _match_batch_command(
             )
             if _URL_RE.search(body):
                 state.has_download = True
+        elif cmd == "mshta":
+            targets_hta = [a for a in args if not a.startswith("/") and _path_looks_executable(a)]
+            if targets_hta and _is_user_writable_path(targets_hta[0]):
+                state.has_exec_user_path = True
+                state.add(
+                    "intent_exec_user_path", "exec_user_path", 0.20,
+                    f"mshta 执行用户可写目录中的 HTA/脚本：{_sanitize_excerpt(targets_hta[0], 60)}",
+                    command=raw, line=line, decoded=decoded,
+                )
         if cmd == "rundll32" and "comsvcs.dll" in joined and "minidump" in joined:
             state.add(
                 "intent_credential_lsass_dump", "credential_dump", 0.42,
@@ -1540,7 +1711,7 @@ def _match_batch_command(
                     if re.search(r"(?i)\b(?:powershell|pwsh)\b", tr_value):
                         _handle_powershell_invocation(tr_value, state, line, raw, decoded)
                     else:
-                        _scan_batch_line(tr_value, state, line, 1)
+                        _scan_batch_line(tr_value, state, line, 1, decoded=decoded)
                 finally:
                     state.depth -= 1
                 new_ids = set(state.findings) - before
@@ -1665,6 +1836,8 @@ def _handle_echo_segment(
     state: _State,
     line: int,
     depth: int,
+    *,
+    decoded: bool = False,
 ) -> bool:
     """处理 echo：只分析重定向到脚本文件或管道给 cmd 的情况，普通回显返回 True 跳过。"""
     m = re.match(r"(?is)^@?echo(?:\s+|\.|:)?(.*)$", body)
@@ -1694,9 +1867,9 @@ def _handle_echo_segment(
             if inner:
                 if depth < _MAX_DEPTH:
                     if _guess_kind(inner) in ("ps1", "hta"):
-                        _scan_powershell(inner, state, line, depth + 1, decoded=False)
+                        _scan_powershell(inner, state, line, depth + 1, decoded=decoded)
                     else:
-                        _scan_batch_line(inner, state, line, depth + 1)
+                        _scan_batch_line(inner, state, line, depth + 1, decoded=decoded)
             new_ids = set(state.findings) - before
             if any(state.findings[n].role == "primary" for n in new_ids):
                 state.add(
@@ -1793,6 +1966,8 @@ def _scan_for_command_substitutions(
     state: _State,
     line: int,
     depth: int,
+    *,
+    decoded: bool = False,
 ) -> None:
     """for /f 的 in ('cmd') / in (`cmd`) 会执行命令；递归分析内嵌命令。"""
     if depth >= _MAX_DEPTH:
@@ -1803,11 +1978,11 @@ def _scan_for_command_substitutions(
             continue
         low_inner = inner.lower()
         if re.match(r"^(?:@)?(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b", low_inner):
-            _handle_powershell_invocation(inner, state, line, inner, False)
+            _handle_powershell_invocation(inner, state, line, inner, decoded)
         elif re.match(r"^(?:@)?(?:cmd(?:\.exe)?)\s+/[ck]\b", low_inner):
-            _scan_batch_line(inner, state, line, depth + 1)
+            _scan_batch_line(inner, state, line, depth + 1, decoded=decoded)
         else:
-            _scan_batch_line(inner, state, line, depth + 1)
+            _scan_batch_line(inner, state, line, depth + 1, decoded=decoded)
 
 
 def _process_batch_segment(
@@ -1815,6 +1990,8 @@ def _process_batch_segment(
     state: _State,
     line: int,
     depth: int,
+    *,
+    decoded: bool = False,
 ) -> None:
     body = body.strip()
     if not body:
@@ -1829,7 +2006,7 @@ def _process_batch_segment(
         return
     # echo 必须在变量展开前判断（未定义变量会被 echo 原样输出）
     if re.match(r"(?is)^@?echo(?:\s|\.|:|$)", body):
-        _handle_echo_segment(body, state, line, depth)
+        _handle_echo_segment(body, state, line, depth, decoded=decoded)
         return
     if re.match(r"(?is)^@?setlocal\b", body):
         if "enabledelayedexpansion" in low:
@@ -1866,7 +2043,7 @@ def _process_batch_segment(
             state.obfuscation_tactics.add("variable_built_command")
         # 变量值中若展开出 & / |，继续按批处理命令拆分（深度受限）
         if _has_unquoted_separator(body) and depth < _MAX_DEPTH:
-            _scan_batch_line(body, state, line, depth + 1)
+            _scan_batch_line(body, state, line, depth + 1, decoded=decoded)
             return
     body = body.lstrip("@").strip()
     if not body:
@@ -1880,7 +2057,7 @@ def _process_batch_segment(
             loop_expr = m_for.group(1)
             loop_targets = _split_args(loop_expr)
             inner_cmd = m_for.group(2).strip()
-            _scan_for_command_substitutions(loop_expr, state, line, depth)
+            _scan_for_command_substitutions(loop_expr, state, line, depth, decoded=decoded)
             if re.search(r"(?i)\b(?:rd|rmdir|del|erase|remove-item|format|diskpart)\b", inner_cmd):
                 for target in loop_targets:
                     tkind = _delete_target_kind(target)
@@ -1889,7 +2066,7 @@ def _process_batch_segment(
                             "intent_boot_file_delete" if tkind == "boot_sabotage" else "intent_system_wipe",
                             tkind, 0.46,
                             f"通过 for 循环递归删除关键目录：{_sanitize_excerpt(target, 60)}",
-                            command=body, line=line,
+                            command=body, line=line, decoded=decoded,
                         )
             if inner_cmd:
                 body = inner_cmd.lstrip("@")
@@ -1940,7 +2117,7 @@ def _process_batch_segment(
             return
         if re.match(r"(?is)^(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)\b", rest):
             if depth < _MAX_DEPTH:
-                _process_batch_segment(rest, state, line, depth + 1)
+                _process_batch_segment(rest, state, line, depth + 1, decoded=decoded)
             return
         # start 直接启动可执行文件：跟踪用户可写路径
         first = _split_args(rest)[0] if rest else ""
@@ -1966,17 +2143,19 @@ def _process_batch_segment(
             inner = m_c.group(1).strip()
             if len(inner) >= 2 and inner[0] == inner[-1] == '"':
                 inner = inner[1:-1]
-            _scan_batch_line(inner, state, line, depth + 1)
+            _scan_batch_line(inner, state, line, depth + 1, decoded=decoded)
         return
     # powershell 调用（含 full path）
     if cmd in ("powershell", "pwsh"):
-        _handle_powershell_invocation(body, state, line, body, False)
+        _handle_powershell_invocation(body, state, line, body, decoded, depth=depth)
         return
     args = _split_args(rest)
-    _match_batch_command(cmd, body, args, body, state, line, syntax="bat")
+    _match_batch_command(cmd, body, args, body, state, line, syntax="bat", decoded=decoded)
 
 
-def _scan_batch_line(line: str, state: _State, line_no: int, depth: int) -> None:
+def _scan_batch_line(
+    line: str, state: _State, line_no: int, depth: int, *, decoded: bool = False
+) -> None:
     if not line.strip():
         return
     if "^" in line:
@@ -1992,7 +2171,7 @@ def _scan_batch_line(line: str, state: _State, line_no: int, depth: int) -> None
         loop_expr = m_for.group(1)
         loop_targets = _split_args(loop_expr)
         inner_cmd = m_for.group(2).strip()
-        _scan_for_command_substitutions(loop_expr, state, line_no, depth)
+        _scan_for_command_substitutions(loop_expr, state, line_no, depth, decoded=decoded)
         if re.search(r"(?i)\b(?:rd|rmdir|del|erase|remove-item|format|diskpart)\b", inner_cmd):
             for target in loop_targets:
                 tkind = _delete_target_kind(target)
@@ -2001,10 +2180,10 @@ def _scan_batch_line(line: str, state: _State, line_no: int, depth: int) -> None
                         "intent_boot_file_delete" if tkind == "boot_sabotage" else "intent_system_wipe",
                         tkind, 0.46,
                         f"通过 for 循环递归删除关键目录：{_sanitize_excerpt(target, 60)}",
-                        command=line, line=line_no,
+                        command=line, line=line_no, decoded=decoded,
                     )
         if inner_cmd:
-            _scan_batch_line(inner_cmd, state, line_no, depth + 1)
+            _scan_batch_line(inner_cmd, state, line_no, depth + 1, decoded=decoded)
         return
     # 拆分 & && || | ( )，记录前导分隔符
     segments = _split_outside_quotes(line, "&|()")
@@ -2020,11 +2199,11 @@ def _scan_batch_line(line: str, state: _State, line_no: int, depth: int) -> None
             if first_cmd in ("cmd", "powershell", "pwsh"):
                 if depth < _MAX_DEPTH:
                     if first_cmd == "cmd":
-                        _scan_batch_line(pending_echo, state, line_no, depth + 1)
+                        _scan_batch_line(pending_echo, state, line_no, depth + 1, decoded=decoded)
                     else:
-                        _scan_powershell(pending_echo, state, line_no, depth + 1)
+                        _scan_powershell(pending_echo, state, line_no, depth + 1, decoded=decoded)
         pending_echo = None
-        _process_batch_segment(seg, state, line_no, depth)
+        _process_batch_segment(seg, state, line_no, depth, decoded=decoded)
         # 记录 echo 文本用于管道给 cmd 的情况
         m = re.match(r"(?is)^@?echo(?:\s+|\.)?(.*)$", seg)
         if m:
@@ -2032,7 +2211,9 @@ def _scan_batch_line(line: str, state: _State, line_no: int, depth: int) -> None
     # 管道给 cmd 时右段已在上面处理；普通管道忽略
 
 
-def _scan_batch(text: str, state: _State, base_line: int = 0, depth: int = 0) -> None:
+def _scan_batch(
+    text: str, state: _State, base_line: int = 0, depth: int = 0, *, decoded: bool = False
+) -> None:
     if depth > _MAX_DEPTH:
         return
     # 续行符 ^ + 换行合并
@@ -2048,7 +2229,7 @@ def _scan_batch(text: str, state: _State, base_line: int = 0, depth: int = 0) ->
     for idx, line in enumerate(text.splitlines()):
         if not line.strip():
             continue
-        _scan_batch_line(line, state, base_line + idx + 1, depth)
+        _scan_batch_line(line, state, base_line + idx + 1, depth, decoded=decoded)
 
 
 # ---------------------------------------------------------------------------
@@ -2078,6 +2259,9 @@ _PS_ALIASES = {
     "set-mppreference": "set-mppreference",
     "start-bitstransfer": "start-bitstransfer",
     "add-mppreference": "add-mppreference",
+    "kill": "stop-process",
+    "set-itemproperty": "set-itemproperty",
+    "new-itemproperty": "new-itemproperty",
 }
 
 
@@ -2109,7 +2293,7 @@ def _has_download_indicator(text: str) -> bool:
     return bool(_DOWNLOAD_ALIAS_RE.search(text))
 
 
-_PS_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][\w:]*)\}|\$([A-Za-z_][\w]*)")
+_PS_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][\w:]*)\}|\$([A-Za-z_][\w:]*)")
 _PS_CHAR_RE = re.compile(r"(?i)\[(?:system\.)?char\]\s*\(?\s*(0x[0-9a-f]+|\d+)\s*\)?")
 _PS_CHAR_ARRAY_RE = re.compile(
     r"(?i)\[(?:system\.)?char\[\]\]\s*(?:@\s*)?\(\s*([0-9xXa-fA-F,\s]+)\s*\)"
@@ -2240,6 +2424,84 @@ def _decode_base64_text(blob: str, *, max_out: int = 128 * 1024) -> str:
     return ""
 
 
+_B64_DECODED_MARK = "\x1ePSB64TEXT\x1f"
+
+
+def _find_top_level_token(text: str, token: str) -> int:
+    """返回顶层（引号/括号外）token 的起始位置，找不到返回 -1。"""
+    quote = ""
+    depth = 0
+    i = 0
+    low = text.lower()
+    needle = token.lower()
+    while i <= len(text) - len(token):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and low.startswith(needle, i):
+            return i
+        i += 1
+    return -1
+
+
+def _split_ps_method_call(expr: str) -> tuple[str, str, str] | None:
+    """拆分顶层尾部的 .Method(args) 调用，返回 (receiver, method, args)。"""
+    s = expr.strip().rstrip(";").strip()
+    if not s.endswith(")"):
+        return None
+    quote = ""
+    depth = 0
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "." and depth == 0:
+            m_meth = re.match(r"\.\s*([A-Za-z_][\w]*)\s*\(", s[i:])
+            if m_meth:
+                open_idx = i + m_meth.end() - 1
+                # 找到该调用的配对右括号，必须正好是表达式结尾
+                local_depth = 0
+                q2 = ""
+                j = open_idx
+                while j < len(s):
+                    c2 = s[j]
+                    if q2:
+                        if c2 == q2:
+                            q2 = ""
+                    elif c2 in "\"'":
+                        q2 = c2
+                    elif c2 == "(":
+                        local_depth += 1
+                    elif c2 == ")":
+                        local_depth -= 1
+                        if local_depth == 0:
+                            break
+                    j += 1
+                if j == len(s) - 1:
+                    return s[:i].strip(), m_meth.group(1).lower(), s[open_idx + 1:-1]
+        i += 1
+    return None
+
+
 def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
     """静态求值简单的 PowerShell 字符串表达式（不做任意代码执行）。"""
     if depth > 6:
@@ -2253,26 +2515,101 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
     lit = _ps_string_literal(s, state)
     if lit is not None:
         return lit
-    m_var = re.fullmatch(r"\$\{([A-Za-z_][\w:]*)\}|\$([A-Za-z_][\w]*)", s)
+    if re.fullmatch(r"-?\d+", s):
+        return s
+    m_var = re.fullmatch(r"\$\{([A-Za-z_][\w:]*)\}|\$([A-Za-z_][\w:]*)", s)
     if m_var:
         name = (m_var.group(1) or m_var.group(2) or "").lower()
-        if ":" not in name:
-            return state.ps_vars.get(name)
+        if name in ("true", "false"):
+            return name
+        if name in ("null", "none"):
+            return ""
+        if name.startswith("env:"):
+            return _ENV_PATH_MAP.get(name[4:])
+        return state.ps_vars.get(name)
+    # 字符串格式化：'{0}{1}' -f 'vss','admin'
+    idx_f = _find_top_level_token(s, " -f ")
+    if idx_f >= 0:
+        fmt_text = _eval_ps_expr(s[:idx_f], state, depth + 1)
+        right = s[idx_f + 4:].strip()
+        if fmt_text is not None and right:
+            if right.startswith("@(") and right.endswith(")"):
+                right = right[2:-1]
+            elif right.startswith("(") and right.endswith(")"):
+                right = right[1:-1]
+            vals = [_eval_ps_expr(p, state, depth + 1) for p in _split_top_level(right, ",")]
+            if vals and all(v is not None for v in vals):
+                def _fmt_repl(m: re.Match[str]) -> str:
+                    idx = int(m.group(1))
+                    return vals[idx] if 0 <= idx < len(vals) else m.group(0)
+                if re.search(r"\{(\d+)\}", fmt_text):
+                    return re.sub(r"\{(\d+)\}", _fmt_repl, fmt_text)
+    # 正则替换运算符：'vssxadmin ...' -replace 'x',''
+    for op_txt, re_flags in ((" -replace ", re.I), (" -creplace ", 0)):
+        idx_r = _find_top_level_token(s, op_txt)
+        if idx_r < 0:
+            continue
+        base_text = _eval_ps_expr(s[:idx_r], state, depth + 1)
+        rparts = _split_top_level(s[idx_r + len(op_txt):], ",")
+        if base_text is not None and len(rparts) >= 2:
+            pat = _eval_ps_expr(rparts[0], state, depth + 1)
+            rep = _eval_ps_expr(",".join(rparts[1:]), state, depth + 1)
+            if pat is not None and rep is not None:
+                try:
+                    return re.sub(pat, rep, base_text, flags=re_flags)
+                except re.error:
+                    pass
+        break
+    # 方法链：.Replace() / .Trim() / .ToLower() / .ToUpper()
+    method = _split_ps_method_call(s)
+    if method:
+        receiver, name, margs = method
+        base = _eval_ps_expr(receiver, state, depth + 1)
+        if base is not None:
+            if name == "replace":
+                parts = _split_top_level(margs, ",")
+                if len(parts) == 2:
+                    old = _eval_ps_expr(parts[0], state, depth + 1)
+                    new = _eval_ps_expr(parts[1], state, depth + 1)
+                    if old is not None and new is not None:
+                        return base.replace(old, new)
+            elif name in ("tolower", "tolowerinvariant"):
+                return base.lower()
+            elif name in ("toupper", "toupperinvariant"):
+                return base.upper()
+            elif name == "trim":
+                return base.strip()
+            elif name == "trimstart":
+                return base.lstrip()
+            elif name == "trimend":
+                return base.rstrip()
+    # [Convert]::FromBase64String(...) 返回带标记的解码文本，供 GetString($bytes) 继续消费
+    m_fb = re.match(r"(?is)^\[(?:system\.)?convert\]::frombase64string\((.*)\)$", s)
+    if m_fb:
+        arg = _eval_ps_expr(m_fb.group(1), state, depth + 1)
+        if arg is None:
+            arg = _ps_string_literal(m_fb.group(1), state)
+        if arg:
+            if arg.startswith(_B64_DECODED_MARK):
+                return arg
+            decoded = _decode_base64_text(re.sub(r"\s+", "", arg))
+            if decoded:
+                return _B64_DECODED_MARK + decoded
         return None
-    # [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(...))
-    m_b64 = re.match(
+    # [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(...)) / GetString($bytes)
+    m_get = re.match(
         r"(?is)^\[(?:system\.)?text\.encoding\]::"
-        r"(?:utf-?8|unicode|ascii|default|bigendianunicode)\.getstring"
-        r"\(\s*\[(?:system\.)?convert\]::frombase64string\((.*)\)\s*\)$",
+        r"(?:utf-?8|unicode|ascii|default|bigendianunicode)\.getstring\((.*)\)$",
         s,
     )
-    if m_b64:
-        arg = m_b64.group(1).strip()
-        b64 = _ps_string_literal(arg, state)
-        if b64 is None:
-            b64 = _eval_ps_expr(arg, state, depth + 1)
-        if b64:
-            return _decode_base64_text(re.sub(r"\s+", "", b64))
+    if m_get:
+        arg_val = _eval_ps_expr(m_get.group(1), state, depth + 1)
+        if arg_val is None:
+            arg_val = _ps_string_literal(m_get.group(1), state)
+        if arg_val is not None:
+            if arg_val.startswith(_B64_DECODED_MARK):
+                return arg_val[len(_B64_DECODED_MARK):]
+            return arg_val
         return None
     # [char[]](118,115,...) / [char]118 + [char]115 / [Convert]::ToChar(118)
     if re.search(r"(?i)\[(?:system\.)?char", s):
@@ -2320,6 +2657,20 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
             vals = [_eval_ps_expr(p, state, depth + 1) for p in parts]
             if all(v is not None for v in vals):
                 return "".join(v for v in vals if v is not None)
+    # [IO.DirectoryInfo]::new('path') / [IO.DirectoryInfo]'path' -> 取出路径文本
+    m_io_new = re.match(
+        r"(?is)^\[(?:system\.)?io\.(?:directoryinfo|fileinfo|directory|file)\]"
+        r"(?:::\s*new)?\s*\((.*)\)$",
+        s,
+    )
+    if m_io_new:
+        return _eval_ps_expr(m_io_new.group(1), state, depth + 1)
+    m_io_cast = re.match(
+        r"(?is)^\[(?:system\.)?io\.(?:directoryinfo|fileinfo|directory|file)\]\s*(.+)$",
+        s,
+    )
+    if m_io_cast:
+        return _eval_ps_expr(m_io_cast.group(1), state, depth + 1)
     return None
 
 
@@ -2356,6 +2707,8 @@ def _dispatch_reconstructed_payload(
 ) -> bool:
     """分析静态还原出的 PowerShell/批处理载荷；返回是否产生新的主证据。"""
     text = str(payload or "").strip()
+    if text.startswith(_B64_DECODED_MARK):
+        text = text[len(_B64_DECODED_MARK):].strip()
     if not text or depth >= _MAX_DEPTH or len(text) > MAX_TEXT_CHARS:
         return False
     before = set(state.findings)
@@ -2372,7 +2725,7 @@ def _dispatch_reconstructed_payload(
     ):
         _scan_powershell(text, state, line_no, depth + 1, decoded=decoded)
     else:
-        _scan_batch(text, state, line_no, depth + 1)
+        _scan_batch(text, state, line_no, depth + 1, decoded=decoded)
     new_ids = set(state.findings) - before
     return any(state.findings[n].role == "primary" for n in new_ids)
 
@@ -2519,10 +2872,16 @@ def _scan_powershell(
             else:
                 state.pending_shadow = True
 
-        # Get-ChildItem <关键目录> -Recurse | Remove-Item 一类管道删除
-        if re.search(r"(?i)\b(?:get-childitem|gci|dir|ls)\b", expanded_line) and re.search(
-            r"(?i)\b(?:remove-item|\bri\b|\brm\b|\bdel\b)\b", expanded_line
-        ):
+        # Get-ChildItem / Get-Item <关键目录> | Remove-Item / .Delete() 一类管道删除
+        pipeline_delete = (
+            re.search(r"(?i)\b(?:get-childitem|gci|get-item|gi|dir|ls)\b", expanded_line)
+            and re.search(
+                r"(?i)(?:\b(?:remove-item|\bri\b|\brm\b|\bdel\b|\berase\b|\brd\b|\brmdir\b)\b|"
+                r"::delete\s*\(|\.delete\s*\()",
+                expanded_line,
+            )
+        )
+        if pipeline_delete:
             for pm in re.finditer(
                 r"""(?i)(?:"([a-z]:\\[^"]+)"|'([a-z]:\\[^']+)'|([a-z]:\\[^\s|;"']+)|\$env:\w+\\[^\s|;"']*)""",
                 expanded_line,
@@ -2532,7 +2891,9 @@ def _scan_powershell(
                     _add_deletion_finding(
                         state, path, line, line_no, recursive=True, decoded=decoded,
                     )
-            m_gci = re.search(r"(?i)\b(?:get-childitem|gci)\b(.*?)(?:\||$)", expanded_line)
+            m_gci = re.search(
+                r"(?i)\b(?:get-childitem|gci|get-item|gi)\b(.*?)(?:\||$)", expanded_line
+            )
             if m_gci:
                 for gidx, garg in enumerate(_split_args(m_gci.group(1))):
                     if garg.startswith("-"):
@@ -2541,6 +2902,47 @@ def _scan_powershell(
                         _add_deletion_finding(
                             state, garg, line, line_no, recursive=True, decoded=decoded,
                         )
+
+        # Get-Process MsMpEng | Stop-Process（含别名 gps / spps / kill）管道终止
+        if re.search(r"(?i)\b(?:get-process|gps)\b", expanded_line) and re.search(
+            r"(?i)\b(?:stop-process|spps|kill)\b", expanded_line
+        ):
+            m_gp = re.search(r"(?i)\b(?:get-process|gps)\b(.*?)(?:\||$)", expanded_line)
+            gp_names: list[str] = []
+            if m_gp:
+                skip_gp = False
+                for garg in _split_args(m_gp.group(1)):
+                    if skip_gp:
+                        skip_gp = False
+                        continue
+                    gl = garg.lower()
+                    if gl in ("-name", "-processname"):
+                        continue
+                    if gl.startswith("-"):
+                        if gl in ("-id", "-computername", "-module", "-fileversioninfo", "-includeusername"):
+                            skip_gp = True
+                        continue
+                    gp_names.extend(p.strip() for p in garg.split(",") if p.strip())
+            for pname in gp_names:
+                if _is_security_process(pname):
+                    state.add(
+                        "intent_av_process_kill", "av_disarm", 0.40,
+                        f"通过 PowerShell 管道结束安全软件进程：{_sanitize_excerpt(pname, 50)}",
+                        command=line, line=line_no, decoded=decoded,
+                    )
+                elif _is_critical_process(pname):
+                    state.add(
+                        "intent_critical_process_kill", "critical_process_kill", 0.44,
+                        f"通过 PowerShell 管道结束关键系统进程：{_sanitize_excerpt(pname, 50)}",
+                        command=line, line=line_no, decoded=decoded,
+                    )
+                elif "*" in pname or "?" in pname:
+                    state.add(
+                        "intent_mass_process_kill", "defense_disrupt", 0.38,
+                        "通过 PowerShell 管道通配符批量结束进程（可能波及安全软件）："
+                        + _sanitize_excerpt(pname, 40),
+                        command=line, line=line_no, decoded=decoded,
+                    )
 
         for stmt, sep in _split_ps_statements(line):
             stmt = stmt.strip()
@@ -2554,11 +2956,47 @@ def _scan_powershell(
                 continue
             if stmt.startswith(("'", '"')):
                 continue
-            # 裸变量表达式（如 $note）只是输出数据，不是命令执行；只有 & $var / . $var 才是调用
+            # [System.IO.Directory]::Delete(path, recurse) / [System.IO.File]::Delete(path)
+            m_io_del = re.match(
+                r"(?is)^\[(?:system\.)?io\.(directory|file)\]::delete\s*\((.*)\)\s*$",
+                stmt,
+            )
+            if m_io_del:
+                io_kind = m_io_del.group(1).lower()
+                io_args = _split_top_level(m_io_del.group(2), ",")
+                io_path = _eval_ps_expr(io_args[0], state) if io_args else None
+                io_recursive = False
+                if io_kind == "directory" and len(io_args) > 1:
+                    bval = _eval_ps_expr(io_args[1], state)
+                    io_recursive = bool(bval and bval.lower() in ("true", "1"))
+                if io_path:
+                    _add_deletion_finding(
+                        state, io_path, line, line_no,
+                        recursive=io_recursive, decoded=decoded,
+                    )
+                continue
+            # 动态对象方法删除：$d.Delete($true)（$d 来自 [IO.DirectoryInfo] 静态路径）
+            if stmt.startswith("$"):
+                m_obj_del = re.match(
+                    r"(?is)^\$([A-Za-z_]\w*)\s*\.\s*delete\s*\((.*)\)\s*$", stmt
+                )
+                if m_obj_del:
+                    obj_path = state.ps_vars.get(m_obj_del.group(1).lower(), "")
+                    if obj_path:
+                        barg = _eval_ps_expr(m_obj_del.group(2), state)
+                        brec = bool(barg and barg.lower() in ("true", "1"))
+                        _add_deletion_finding(
+                            state, obj_path, line, line_no,
+                            recursive=brec, decoded=decoded,
+                        )
+                    continue
+            # 裸变量表达式（如 $note）只是输出数据，不是命令执行；只有 & $var / . $var /
+            # 对象方法调用（$wc.DownloadString(...)）才继续分析
             if (
                 stmt.startswith("$")
                 and not re.match(r"(?i)^\$env:comspec\b", stmt)
                 and not re.match(r"^[&.]\s+", stmt)
+                and not re.match(r"^\$[\w:]+\s*\.", stmt)
             ):
                 continue
 
@@ -2664,7 +3102,7 @@ def _scan_powershell(
                     inner = m_c.group(1).strip()
                     if len(inner) >= 2 and inner[0] == inner[-1] == '"':
                         inner = inner[1:-1]
-                    _scan_batch_line(inner, state, line_no, depth + 1)
+                    _scan_batch_line(inner, state, line_no, depth + 1, decoded=decoded)
                 continue
             if cmd in ("powershell", "pwsh"):
                 _handle_powershell_invocation(
@@ -2707,7 +3145,7 @@ def _scan_powershell(
                         depth=depth,
                     )
                 elif target_base == "cmd" and arg_value and depth < _MAX_DEPTH:
-                    _scan_batch_line(arg_value, state, line_no, depth + 1)
+                    _scan_batch_line(arg_value, state, line_no, depth + 1, decoded=decoded)
                 continue
             if cmd == "clear-disk":
                 state.add(
@@ -2863,6 +3301,62 @@ def _scan_powershell(
                         command=work, line=line_no, decoded=decoded,
                     )
                 continue
+            if cmd in ("set-itemproperty", "new-itemproperty"):
+                reg_path = ""
+                reg_name = ""
+                reg_value_raw = ""
+                ri = 0
+                while ri < len(args):
+                    al = args[ri].lower()
+                    if al in ("-path", "-literalpath") and ri + 1 < len(args):
+                        reg_path = args[ri + 1]
+                        ri += 2
+                        continue
+                    if al in ("-name",) and ri + 1 < len(args):
+                        reg_name = args[ri + 1]
+                        ri += 2
+                        continue
+                    if al in ("-value",) and ri + 1 < len(args):
+                        reg_value_raw = args[ri + 1]
+                        ri += 2
+                        continue
+                    ri += 1
+                if reg_path and re.match(
+                    r"(?i)^(?:microsoft\.powershell\.core\\)?(?:registry::)?"
+                    r"(?:hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|hkey_current_user|"
+                    r"hkey_classes_root|hkey_users|hkey_current_config)[:\\]",
+                    reg_path,
+                ):
+                    norm_key = reg_path.strip().replace("/", "\\")
+                    norm_key = re.sub(
+                        r"(?i)^(?:microsoft\.powershell\.core\\)?registry::", "", norm_key
+                    )
+                    norm_key = re.sub(
+                        r"(?i)^(hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|hkey_current_user|"
+                        r"hkey_classes_root|hkey_users|hkey_current_config):\\?",
+                        r"\1\\", norm_key,
+                    ).rstrip("\\")
+                    val_eval = _eval_ps_expr(reg_value_raw, state) if reg_value_raw else ""
+                    if val_eval is None:
+                        val_eval = reg_value_raw
+                    reg_data = str(val_eval).strip().strip("\"'")
+                    if reg_data.lower() == "true":
+                        reg_data = "1"
+                    elif reg_data.lower() == "false":
+                        reg_data = "0"
+                    synth_body = (
+                        f'reg add "{norm_key}" /v "{reg_name}" /t REG_DWORD '
+                        f'/d "{reg_data}" /f'
+                    )
+                    synth_args = [
+                        "add", norm_key, "/v", reg_name, "/t", "REG_DWORD",
+                        "/d", reg_data, "/f",
+                    ]
+                    _match_batch_command(
+                        "reg", synth_body, synth_args, line_raw, state, line_no,
+                        syntax="ps", decoded=decoded,
+                    )
+                continue
             if cmd == "set-netfirewallprofile":
                 if re.search(r"-enabled\s+(?:\$?false|0)\b", low):
                     state.add(
@@ -2994,14 +3488,49 @@ def _handle_powershell_invocation(
         rest,
     ):
         state.hidden_invocation = True
-    # 内层 -Command / -c 文本
-    m_cmd = re.search(r"(?i)(?:^|\s)-(?:c|command)\s+(.*)$", rest)
+    # 内层 -Command / -c 文本（也支持 PowerShell 的 -Command: 参数写法）
+    m_cmd = re.search(r"(?i)(?:^|\s)-(?:c|command)(?:\s+|:)\s*(.*)$", rest)
     if m_cmd and depth < _MAX_DEPTH:
         inner = m_cmd.group(1).strip()
         if len(inner) >= 2 and inner[0] == inner[-1] == '"':
             inner = inner[1:-1]
         if inner and not re.search(r"(?i)-(?:e|ec|enc|encodedcommand)\b", inner):
             _scan_powershell(inner, state, line, depth + 1, decoded=decoded)
+    # 兼容省略 -Command 的位置参数写法：
+    # powershell -NoP -W Hidden "vssadmin delete shadows /all /quiet"
+    if not m_cmd and depth < _MAX_DEPTH and not re.search(
+        r"(?i)(?:^|\s)-(?:e|ec|enc|en|encodedcommand|f|file)\b", rest
+    ):
+        cli_tokens = _split_args(rest)
+        value_flags = {
+            "-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat",
+            "-outputformat", "-configurationname", "-workingdirectory",
+            "-version", "-v", "-psconsolefile", "-settingsfile", "-custompipename",
+        }
+        bool_flags = {
+            "-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nologo",
+            "-noexit", "-noe", "-sta", "-mta", "-login", "-l", "-noloadprofile",
+        }
+        positional: list[str] = []
+        ci = 0
+        while ci < len(cli_tokens):
+            tok = cli_tokens[ci]
+            tl = tok.lower()
+            if tl in value_flags:
+                ci += 2
+                continue
+            if tl in bool_flags or (tl.startswith("-") and ":" in tl):
+                ci += 1
+                continue
+            if tl.startswith("-"):
+                ci += 1
+                continue
+            # 第一个位置参数就是内层命令，之后原样保留（含 -Recurse/-Force 等命令参数）
+            positional = cli_tokens[ci:]
+            break
+        inner_pos = " ".join(positional).strip()
+        if inner_pos:
+            _scan_powershell(inner_pos, state, line, depth + 1, decoded=decoded)
     # powershell 脚本块内直接写下载/执行原语
     if _has_download_indicator(rest) and _URL_RE.search(rest):
         state.add(
@@ -3196,6 +3725,112 @@ def _first_call_arg(text: str) -> str:
     return "".join(buf).strip()
 
 
+def _split_host_args(inner: str) -> list[str]:
+    """按顶层逗号拆分宿主脚本调用参数（保留引号与括号内内容）。"""
+    out: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    depth = 0
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                if quote == '"' and i + 1 < len(inner) and inner[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            out.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail or out:
+        out.append(tail)
+    return out
+
+
+def _host_call_arguments(after: str) -> list[str]:
+    """提取 .Run(...) / .DeleteFolder a, b 之类调用的参数列表。"""
+    s = after.lstrip()
+    if s.startswith("("):
+        depth = 0
+        quote = ""
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if quote:
+                if ch == quote:
+                    if quote == '"' and i + 1 < len(s) and s[i + 1] == '"':
+                        i += 2
+                        continue
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        inner = s[1:i] if depth == 0 else s[1:]
+        return _split_host_args(inner)
+    return _split_host_args(s)
+
+
+def _host_bool(arg: str, variables: dict[str, str], *, is_js: bool = False) -> bool:
+    val = _eval_host_expr(arg, variables, is_js=is_js)
+    text = (val if val is not None else arg).strip().lower()
+    return text in ("true", "1")
+
+
+def _dispatch_host_command(
+    inner: str,
+    state: _State,
+    line_no: int,
+    line: str,
+    depth: int,
+) -> bool:
+    """把宿主脚本 Run/ShellExecute/WMI 还原出的命令行送入对应解析器。"""
+    inner = (inner or "").strip()
+    if not inner or depth >= _MAX_DEPTH:
+        return False
+    before = set(state.findings)
+    inner_low = inner.lower()
+    inner_kind = _guess_kind(inner)
+    if inner_kind in ("ps1", "hta") or "powershell" in inner_low or "pwsh" in inner_low:
+        _scan_powershell(inner, state, line_no, depth + 1, decoded=False)
+    elif inner_kind == "vbs" or inner_low.startswith(("wscript.", "createobject(")):
+        _scan_vbs(inner, state, line_no, depth + 1)
+    else:
+        _scan_batch_line(inner, state, line_no, depth + 1)
+    primary_new = any(
+        state.findings[n].role == "primary"
+        for n in (set(state.findings) - before)
+    )
+    if primary_new and ("cmd" in inner_low or "powershell" in inner_low or "pwsh" in inner_low):
+        state.add(
+            "intent_wrapper_exec", "wrapper_exec", 0.10,
+            f"通过宿主脚本 Run/Exec/ShellExecute 启动命令行：{_sanitize_excerpt(inner, 70)}",
+            role="support", command=line, line=line_no,
+        )
+    return primary_new
+
+
 def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> None:
     if depth > _MAX_DEPTH:
         return
@@ -3220,6 +3855,8 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
 
     host_vars: dict[str, str] = {}
     shell_vars: set[str] = set()
+    shellapp_vars: set[str] = set()
+    wmi_proc_vars: set[str] = set()
     fso_vars: set[str] = set()
 
     for line_no, line in lines:
@@ -3256,6 +3893,23 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
             )
             if m_obj:
                 fso_vars.add(m_obj.group(1).lower())
+        if re.search(
+            r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']shell\.application[\"']",
+            line,
+        ):
+            m_obj = re.match(
+                r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
+                line,
+            )
+            if m_obj:
+                shellapp_vars.add(m_obj.group(1).lower())
+        if re.search(r"(?i)win32_process", line):
+            m_obj = re.match(
+                r"(?i)\s*(?:set\s+|var\s+|let\s+|const\s+)?([A-Za-z_$][\w$]*)\s*=",
+                line,
+            )
+            if m_obj:
+                wmi_proc_vars.add(m_obj.group(1).lower())
 
         # 字符串变量跟踪（供 Run/Execute/Delete 参数静态还原）
         m_assign = re.match(
@@ -3270,14 +3924,14 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
         # 只有 shell 对象变量或内联 WScript.Shell/Shell.Application 的 .Run/.Exec 才视为命令执行
         inline_shell = bool(
             re.search(
-                r"(?i)wscript\.shell|shell\.application|createobject\s*\(|activexobject\s*\(",
+                r"(?i)wscript\.shell|shell\.application",
                 line,
             )
         )
         for m in re.finditer(r"(?is)([A-Za-z_$][\w$]*)?\s*\.\s*(Run|Exec)\b", line):
             receiver = (m.group(1) or "").lower()
             if receiver and receiver not in shell_vars:
-                # foo.Run(...) 普通对象方法：若同一行没有内联 shell 构造则跳过
+                # foo.Run(...) 普通对象方法：若同一行没有内联 WScript.Shell 构造则跳过
                 if not inline_shell:
                     continue
             elif not receiver and not inline_shell:
@@ -3295,26 +3949,66 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
                     inner = m_str.group(1).replace('""', '"')
             if not inner:
                 continue
-            inner = inner.strip()
-            if not inner or depth >= _MAX_DEPTH:
+            _dispatch_host_command(inner.strip(), state, line_no, line, depth)
+
+        # Shell.Application.ShellExecute file, args, ...（VBS/JS 常见启动方式）
+        inline_shellapp = bool(re.search(
+            r"(?i)(?:createobject|new\s+activexobject)\s*\(\s*[\"']shell\.application[\"']",
+            line,
+        ))
+        for m in re.finditer(r"(?is)([A-Za-z_$][\w$]*)?\s*\.\s*ShellExecute\b", line):
+            receiver = (m.group(1) or "").lower()
+            if receiver:
+                if receiver not in shellapp_vars and not inline_shellapp:
+                    continue
+            elif not inline_shellapp:
+                continue
+            call_args = _host_call_arguments(line[m.end():])
+            if not call_args:
+                continue
+            file_val = _eval_host_expr(call_args[0], host_vars, is_js=is_js)
+            if file_val is None:
+                m_str = re.match(r"""(?s)^["'](.*?)["']""", call_args[0])
+                file_val = m_str.group(1).replace('""', '"') if m_str else None
+            if not file_val:
+                continue
+            inner = file_val.strip()
+            if len(call_args) > 1 and call_args[1].strip():
+                params_val = _eval_host_expr(call_args[1], host_vars, is_js=is_js)
+                if params_val is None:
+                    m_str = re.match(r"""(?s)^["'](.*?)["']""", call_args[1])
+                    params_val = m_str.group(1).replace('""', '"') if m_str else ""
+                if params_val:
+                    inner = inner + " " + params_val.strip()
+            _dispatch_host_command(inner, state, line_no, line, depth)
+
+        # WMI Win32_Process.Create 启动进程（VBS 木马常用）
+        wmi_inline = "win32_process" in low
+        for m in re.finditer(r"(?is)([A-Za-z_$][\w$]*)?\s*\.\s*Create\b", line):
+            receiver = (m.group(1) or "").lower()
+            if receiver:
+                if receiver not in wmi_proc_vars and not wmi_inline:
+                    continue
+            elif not wmi_inline:
+                continue
+            call_args = _host_call_arguments(line[m.end():])
+            if not call_args:
+                continue
+            cmd_val = _eval_host_expr(call_args[0], host_vars, is_js=is_js)
+            if cmd_val is None:
+                m_str = re.match(r"""(?s)^["'](.*?)["']""", call_args[0])
+                cmd_val = m_str.group(1).replace('""', '"') if m_str else None
+            if not cmd_val:
                 continue
             before = set(state.findings)
-            inner_low = inner.lower()
-            inner_kind = _guess_kind(inner)
-            if inner_kind in ("ps1", "hta") or "powershell" in inner_low or "pwsh" in inner_low:
-                _scan_powershell(inner, state, line_no, depth + 1, decoded=False)
-            elif inner_kind == "vbs" or inner_low.startswith(("wscript.", "createobject(")):
-                _scan_vbs(inner, state, line_no, depth + 1)
-            else:
-                _scan_batch_line(inner, state, line_no, depth + 1)
-            if "cmd" in inner_low or "powershell" in inner_low or "pwsh" in inner_low:
+            if _dispatch_host_command(cmd_val.strip(), state, line_no, line, depth):
                 if any(
                     state.findings[n].role == "primary"
                     for n in (set(state.findings) - before)
                 ):
                     state.add(
-                        "intent_wrapper_exec", "wrapper_exec", 0.10,
-                        f"通过宿主脚本 Run/Exec 启动命令行：{_sanitize_excerpt(inner, 70)}",
+                        "intent_wmi_exec", "wrapper_exec", 0.10,
+                        "通过 WMI Win32_Process.Create 启动命令行载荷",
                         role="support", command=line, line=line_no,
                     )
 
@@ -3332,21 +4026,41 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
                     state.deobfuscated = True
                     state.obfuscation_tactics.add(tactic)
 
-        # FSO 删除关键目录/文件（DeleteFolder/DeleteFile/GetFolder(...).Delete）
+        # FSO 删除关键目录/文件（DeleteFolder/DeleteFile/GetFolder(...).Delete True）
         fso_context = any(v in low for v in fso_vars) or "scripting.filesystemobject" in low
         m_del = re.search(r"(?i)\.\s*(DeleteFolder|DeleteFile|Delete)\b", line)
         if m_del and (
             m_del.group(1).lower() in ("deletefolder", "deletefile") or fso_context
         ):
-            after = line[m_del.end():].lstrip()
-            if after.startswith("("):
-                after = after[1:].lstrip()
-            arg_expr = _first_call_arg(after)
-            candidate = _eval_host_expr(arg_expr, host_vars, is_js=is_js)
+            method = m_del.group(1).lower()
+            call_args = _host_call_arguments(line[m_del.end():])
             paths: list[str] = []
-            if candidate:
-                paths.append(candidate)
+            recursive = method == "deletefolder"
+            target_expr = call_args[0] if call_args else ""
+            if method == "delete":
+                first_val = _eval_host_expr(target_expr, host_vars, is_js=is_js) if target_expr else None
+                first_text = (first_val if first_val is not None else target_expr).strip().lower()
+                if first_text in ("true", "false", "1", "0"):
+                    recursive = first_text in ("true", "1")
+                    m_selfolder = re.search(
+                        r"(?is)\bGet(?:Folder|File)\s*\(([^)]*)\)", line[:m_del.start()]
+                    )
+                    if m_selfolder:
+                        path_val = _eval_host_expr(
+                            m_selfolder.group(1), host_vars, is_js=is_js
+                        )
+                        if path_val:
+                            paths.append(path_val)
+                else:
+                    if first_val:
+                        paths.append(first_val)
+                    if len(call_args) > 1 and call_args[1].strip():
+                        recursive = _host_bool(call_args[1], host_vars, is_js=is_js)
             else:
+                target_val = _eval_host_expr(target_expr, host_vars, is_js=is_js) if target_expr else None
+                if target_val:
+                    paths.append(target_val)
+            if not paths:
                 for pm in _PATH_TOKEN_RE.finditer(line):
                     tok = pm.group(1) or pm.group(2) or pm.group(3) or ""
                     tok = tok.strip("\"'")
@@ -3361,9 +4075,6 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
                         tok = evaluated
                     if _delete_target_kind(tok) or re.search(r"[A-Za-z]:\\|\\\\", tok):
                         paths.append(tok)
-            recursive = m_del.group(1).lower() == "deletefolder" or bool(
-                re.search(r"(?i)\.delete\w*\b[^,\n]*,\s*true", line)
-            )
             for path in paths:
                 _add_deletion_finding(
                     state, path, line, line_no, recursive=recursive, decoded=False,
