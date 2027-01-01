@@ -232,3 +232,4 @@ def test_kernel_scan_passes_include_mapped_to_driver(monkeypatch: Any) -> None:
     assert result["ok"] is True
     assert fake.calls and fake.calls[0][0] == 600
     assert fake.calls[0][1] is True and fake.calls[0][2] is True
+    assert "扫描器 v3" in result["note"] and "嵌入 PE" in result["note"]

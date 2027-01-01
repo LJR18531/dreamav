@@ -4,7 +4,10 @@
  * This file deliberately keeps the risky operations in the driver:
  *   - open the target process with kernel handles;
  *   - enumerate committed private executable regions with ZwQueryVirtualMemory;
- *   - attach to the target address space and read the first 64 KiB of a region;
+ *   - attach once per region and read the first 64 KiB, or up to four
+ *     distributed 64 KiB chunks for large regions in deep mode (scanner v3);
+ *   - validate PE headers at the region/chunk start and at embedded offsets,
+ *     and scan full chunks for low-confidence injection clues;
  *   - terminate a process only through an explicit IOCTL.
  *
  * It is not an anti-malware PPL component and cannot open PPL/protected
@@ -23,9 +26,10 @@
  * undocumented MmCopyVirtualMemory export and lets SEH handle a racing unmap.
  */
 
-#define DREAMAV_MEMORY_SCANNER_VERSION 2u
+#define DREAMAV_MEMORY_SCANNER_VERSION 3u
 #define DREAMAV_MEMORY_DEEP_CHUNKS 4u
 #define DREAMAV_MEMORY_PEB_PATTERN_BYTES 8192u
+#define DREAMAV_MEMORY_EMBEDDED_PE_CANDIDATES 256u
 #define DREAMAV_PROCESS_TERMINATE 0x0001u
 #define DREAMAV_PROCESS_VM_READ 0x0010u
 #define DREAMAV_PROCESS_QUERY_INFORMATION 0x0400u
@@ -34,7 +38,6 @@
 #define DREAMAV_MEMORY_SLED_MIN 512u
 #define DREAMAV_MEMORY_DIVERSITY_MIN 240u
 #define DREAMAV_MEMORY_DIVERSITY_BYTES 16384u
-#define DREAMAV_MEMORY_MARKER_BYTES 8192u
 
 typedef struct _DREAMAV_ASCII_MARKER {
     const char *Text;
@@ -59,9 +62,15 @@ static const DREAMAV_ASCII_MARKER g_MemoryMarkers[] = {
     DREAMAV_MARKER("setthreadcontext"),
     DREAMAV_MARKER("resumethread"),
     DREAMAV_MARKER("rtlcreateuserthread"),
-    DREAMAV_MARKER("unmapviewofsection"),
+    DREAMAV_MARKER("mapviewofsection"),
     DREAMAV_MARKER("ntwritevirtualmemory"),
     DREAMAV_MARKER("ntprotectvirtualmemory"),
+    DREAMAV_MARKER("allocatevirtualmemory"),
+    DREAMAV_MARKER("queueapcthread"),
+    DREAMAV_MARKER("ldrloaddll"),
+    DREAMAV_MARKER("ldrgetprocedureaddress"),
+    DREAMAV_MARKER("setwindowshookex"),
+    DREAMAV_MARKER("createsection"),
 };
 /* Note: virtualalloc/virtualprotect/createthread are intentionally listed only
  * once each because they already match their Ex/Nt variants as substrings.
@@ -186,6 +195,41 @@ static BOOLEAN DreamAVLooksLikePe(_In_reads_bytes_(Length) const UCHAR *Data,
     return TRUE;
 }
 
+/* Look for a structurally valid PE image embedded inside a scanned chunk
+ * rather than at the chunk start. Manual mappings and loaders often place the
+ * image at a page/offset inside a larger allocation. Only 256 "MZ" candidates
+ * per 64 KiB chunk are validated so crafted marker floods stay bounded. */
+static BOOLEAN DreamAVFindEmbeddedPe(_In_reads_bytes_(Length) const UCHAR *Data,
+                                     _In_ ULONG Length,
+                                     _Out_ ULONG *Offset)
+{
+    ULONG index;
+    ULONG candidates = 0;
+
+    if (Offset != NULL) {
+        *Offset = 0;
+    }
+    if (Data == NULL || Length < 0x40u + 1u) {
+        return FALSE;
+    }
+    for (index = 1; index + 0x40u <= Length; index++) {
+        if (Data[index] != 'M' || Data[index + 1] != 'Z') {
+            continue;
+        }
+        candidates++;
+        if (candidates > DREAMAV_MEMORY_EMBEDDED_PE_CANDIDATES) {
+            return FALSE;
+        }
+        if (DreamAVLooksLikePe(Data + index, Length - index)) {
+            if (Offset != NULL) {
+                *Offset = index;
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOLEAN DreamAVAsciiEqualsIgnoreCase(_In_ UCHAR Left, _In_ UCHAR Right)
 {
     if (Left >= 'A' && Left <= 'Z') {
@@ -197,51 +241,78 @@ static BOOLEAN DreamAVAsciiEqualsIgnoreCase(_In_ UCHAR Left, _In_ UCHAR Right)
     return Left == Right;
 }
 
-static BOOLEAN DreamAVContainsMarker(_In_reads_bytes_(Length) const UCHAR *Data,
-                                     _In_ ULONG Length,
-                                     _In_ const DREAMAV_ASCII_MARKER *Marker)
+static BOOLEAN DreamAVMarkerAt(_In_reads_bytes_(Length) const UCHAR *Data,
+                               _In_ ULONG Length,
+                               _In_ const DREAMAV_ASCII_MARKER *Marker)
 {
-    ULONG offset;
-    UCHAR first;
+    ULONG index;
 
     if (Data == NULL || Marker == NULL || Length < Marker->Length ||
         Marker->Length == 0) {
         return FALSE;
     }
-    first = (UCHAR)Marker->Text[0];
-    if (first >= 'A' && first <= 'Z') {
-        first = (UCHAR)(first + ('a' - 'A'));
-    }
-    for (offset = 0; offset + Marker->Length <= Length; offset++) {
-        ULONG index;
-        if (!DreamAVAsciiEqualsIgnoreCase(Data[offset], first)) {
-            continue;
-        }
-        for (index = 1; index < Marker->Length; index++) {
-            if (!DreamAVAsciiEqualsIgnoreCase(Data[offset + index],
-                                              (UCHAR)Marker->Text[index])) {
-                break;
-            }
-        }
-        if (index == Marker->Length) {
-            return TRUE;
+    for (index = 0; index < Marker->Length; index++) {
+        if (!DreamAVAsciiEqualsIgnoreCase(Data[index],
+                                          (UCHAR)Marker->Text[index])) {
+            return FALSE;
         }
     }
-    return FALSE;
+    return TRUE;
 }
 
 static ULONG DreamAVCountMarkers(_In_reads_bytes_(Length) const UCHAR *Data,
                                  _In_ ULONG Length)
 {
+    UCHAR head[256];
+    UCHAR next[RTL_NUMBER_OF(g_MemoryMarkers)];
+    UCHAR matched[RTL_NUMBER_OF(g_MemoryMarkers)];
     ULONG count = 0;
     ULONG index;
+    ULONG markerIndex;
 
-    for (index = 0; index < RTL_NUMBER_OF(g_MemoryMarkers); index++) {
-        if (DreamAVContainsMarker(Data, Length, &g_MemoryMarkers[index])) {
-            count++;
-            if (count >= 2u) {
-                return count;
+    if (Data == NULL || Length == 0) {
+        return 0;
+    }
+    /* Single-pass, first-byte-indexed scan of the whole chunk. Only markers
+     * sharing the current first character are compared, so scanning 64 KiB
+     * stays cheap while finding strings deeper than the old 8 KiB window.
+     * Each marker family is counted at most once even if the string repeats. */
+    RtlFillMemory(head, sizeof(head), 0xFFu);
+    RtlZeroMemory(matched, sizeof(matched));
+    for (markerIndex = 0; markerIndex < RTL_NUMBER_OF(g_MemoryMarkers);
+         markerIndex++) {
+        UCHAR first = (UCHAR)g_MemoryMarkers[markerIndex].Text[0];
+        if (first >= 'A' && first <= 'Z') {
+            first = (UCHAR)(first + ('a' - 'A'));
+        }
+        next[markerIndex] = head[first];
+        head[first] = (UCHAR)markerIndex;
+    }
+    for (index = 0; index < Length; index++) {
+        UCHAR current = Data[index];
+        UCHAR candidate;
+        if (current >= 'A' && current <= 'Z') {
+            current = (UCHAR)(current + ('a' - 'A'));
+        }
+        candidate = head[current];
+        if (candidate == 0xFFu) {
+            continue;
+        }
+        while (candidate != 0xFFu) {
+            const DREAMAV_ASCII_MARKER *marker =
+                &g_MemoryMarkers[candidate];
+            if (Length - index >= marker->Length &&
+                DreamAVMarkerAt(Data + index, Length - index, marker)) {
+                if (matched[candidate] == 0) {
+                    matched[candidate] = 1;
+                    count++;
+                    if (count >= 2u) {
+                        return count;
+                    }
+                }
+                break; /* one marker per start offset avoids prefix double-count */
             }
+            candidate = next[candidate];
         }
     }
     return count;
@@ -285,24 +356,20 @@ static ULONG DreamAVDistinctBytes(_In_reads_bytes_(Length) const UCHAR *Data,
     return count;
 }
 
-static NTSTATUS DreamAVReadProcessMemory(_In_ PEPROCESS Process,
-                                         _In_ PVOID Address,
-                                         _Out_writes_bytes_(Size) PVOID Buffer,
-                                         _In_ SIZE_T Size,
-                                         _Out_ PSIZE_T Read)
+/* Caller must already be attached to the target address space at
+ * PASSIVE_LEVEL. Keeping the attach around the whole region (up to four
+ * chunks) avoids repeated KeStackAttachProcess teardown on deep scans. */
+static NTSTATUS DreamAVReadProcessMemoryAttached(_In_ PVOID Address,
+                                                 _Out_writes_bytes_(Size) PVOID Buffer,
+                                                 _In_ SIZE_T Size,
+                                                 _Out_ PSIZE_T Read)
 {
     NTSTATUS status = STATUS_SUCCESS;
-    KAPC_STATE apcState;
 
     *Read = 0;
-    if (Process == NULL || Address == NULL || Buffer == NULL || Size == 0) {
+    if (Address == NULL || Buffer == NULL || Size == 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (PsGetProcessExitStatus(Process) != STATUS_PENDING) {
-        return STATUS_PROCESS_IS_TERMINATING;
-    }
-
-    KeStackAttachProcess(Process, &apcState);
     __try {
         ProbeForRead(Address, Size, 1);
         RtlCopyMemory(Buffer, Address, Size);
@@ -311,7 +378,6 @@ static NTSTATUS DreamAVReadProcessMemory(_In_ PEPROCESS Process,
         status = GetExceptionCode();
         *Read = 0;
     }
-    KeUnstackDetachProcess(&apcState);
     return status;
 }
 
@@ -363,7 +429,16 @@ static ULONG DreamAVComputeConfidence(_In_ ULONG Signature, _In_ BOOLEAN HasPe)
         /* MZ without a structurally valid PE header is only a medium-confidence
          * clue so random executable data or truncated headers never trigger
          * automatic process termination. */
-        return HasPe ? 95u : 60u;
+        if (!HasPe) {
+            return 60u;
+        }
+        /* Embedded PE (not at the chunk start) is reported at medium confidence
+         * to keep legitimate unpackers/JIT/self-loader edge cases from being
+         * auto-terminated; it still surfaces in the monitor/record path. */
+        if ((Signature & DREAMAV_MEMORY_SIG_EMBEDDED_PE) != 0) {
+            return 85u;
+        }
+        return 95u;
     }
     if ((Signature & DREAMAV_MEMORY_SIG_SHELLCODE) != 0) {
         return 40u;
@@ -384,12 +459,16 @@ static ULONG DreamAVClassifyRegion(_In_reads_bytes_(Length) const UCHAR *Data,
                                    _In_ ULONG Length,
                                    _In_ ULONG Protect,
                                    _In_ ULONG Flags,
-                                   _Out_ BOOLEAN *HasPe)
+                                   _Out_ BOOLEAN *HasPe,
+                                   _Out_ ULONG *EmbeddedOffset)
 {
     ULONG signature = 0;
     BOOLEAN hasPe = FALSE;
 
     *HasPe = FALSE;
+    if (EmbeddedOffset != NULL) {
+        *EmbeddedOffset = 0;
+    }
     if (Data == NULL || Length < 2) {
         return 0;
     }
@@ -399,20 +478,45 @@ static ULONG DreamAVClassifyRegion(_In_reads_bytes_(Length) const UCHAR *Data,
         hasPe = DreamAVLooksLikePe(Data, Length);
         if (hasPe) {
             signature |= DREAMAV_MEMORY_SIG_PE;
+            *HasPe = TRUE;
+            return signature;
         }
-        *HasPe = hasPe;
+        *HasPe = FALSE;
+        if ((Flags & DREAMAV_MEMORY_SCAN_DEEP) != 0) {
+            ULONG offset = 0;
+            if (DreamAVFindEmbeddedPe(Data, Length, &offset)) {
+                signature |= DREAMAV_MEMORY_SIG_PE |
+                             DREAMAV_MEMORY_SIG_EMBEDDED_PE;
+                *HasPe = TRUE;
+                if (EmbeddedOffset != NULL) {
+                    *EmbeddedOffset = offset;
+                }
+            }
+        }
         return signature;
     }
 
-    /* Deep mode adds low-confidence clues. They are never auto-terminated by
-     * the Guard policy because only MZ/PE is treated as high confidence. */
+    /* Deep mode adds embedded-PE and low-confidence clues. Low-confidence
+     * clues are never auto-terminated because only (non-embedded) MZ/PE is
+     * treated as high confidence. */
     if ((Flags & DREAMAV_MEMORY_SCAN_DEEP) == 0) {
         return 0;
     }
 
     {
-        ULONG markerBytes = min(Length, DREAMAV_MEMORY_MARKER_BYTES);
-        ULONG markerHits = DreamAVCountMarkers(Data, markerBytes);
+        ULONG embeddedOffset = 0;
+        if (DreamAVFindEmbeddedPe(Data, Length, &embeddedOffset)) {
+            *HasPe = TRUE;
+            if (EmbeddedOffset != NULL) {
+                *EmbeddedOffset = embeddedOffset;
+            }
+            return DREAMAV_MEMORY_SIG_MZ | DREAMAV_MEMORY_SIG_PE |
+                   DREAMAV_MEMORY_SIG_EMBEDDED_PE;
+        }
+    }
+
+    {
+        ULONG markerHits = DreamAVCountMarkers(Data, Length);
         BOOLEAN stagerPrefix = Length >= 2 &&
             Data[0] == DREAMAV_MEMORY_SHELLCODE_PREFIX_0 &&
             Data[1] == DREAMAV_MEMORY_SHELLCODE_PREFIX_1;
@@ -624,24 +728,60 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
                 (info.Protect & PAGE_GUARD) == 0) {
                 ULONG chunkCount = 1;
                 ULONG chunkIndex;
+                ULONG64 totalChunks = 1;
+                BOOLEAN scatterChunks = FALSE;
+                BOOLEAN attached = FALSE;
+                KAPC_STATE apcState;
 
                 Output->PrivateExecutableRegions++;
+                totalChunks =
+                    ((ULONG64)regionSize + DREAMAV_MEMORY_MAX_READ - 1u) /
+                    DREAMAV_MEMORY_MAX_READ;
+                if (totalChunks == 0) {
+                    totalChunks = 1;
+                }
                 if ((Input->Flags & DREAMAV_MEMORY_SCAN_DEEP) != 0 &&
                     regionSize > DREAMAV_MEMORY_MAX_READ) {
-                    ULONG64 totalChunks =
-                        ((ULONG64)regionSize + DREAMAV_MEMORY_MAX_READ - 1u) /
-                        DREAMAV_MEMORY_MAX_READ;
-                    if (totalChunks > DREAMAV_MEMORY_DEEP_CHUNKS) {
-                        totalChunks = DREAMAV_MEMORY_DEEP_CHUNKS;
+                    if (totalChunks <= DREAMAV_MEMORY_DEEP_CHUNKS) {
+                        chunkCount = (ULONG)totalChunks;
+                    } else {
+                        /* Large region: sample the first and last 64 KiB plus two
+                         * evenly spaced interior blocks instead of only the first
+                         * 256 KiB. Payloads appended at the tail are now covered. */
+                        chunkCount = DREAMAV_MEMORY_DEEP_CHUNKS;
+                        scatterChunks = TRUE;
                     }
-                    chunkCount = (ULONG)totalChunks;
                 }
-                for (chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
-                    ULONG64 chunkOffset =
-                        (ULONG64)chunkIndex * DREAMAV_MEMORY_MAX_READ;
+                if (PsGetProcessExitStatus(process) != STATUS_PENDING) {
+                    Output->Flags |= DREAMAV_MEMORY_FLAG_PARTIAL;
+                    Output->NtStatus = (ULONG)STATUS_PROCESS_IS_TERMINATING;
+                    scanStatus = STATUS_PROCESS_IS_TERMINATING;
+                    stopScan = TRUE;
+                } else {
+                    KeStackAttachProcess(process, &apcState);
+                    attached = TRUE;
+                }
+                for (chunkIndex = 0;
+                     attached && chunkIndex < chunkCount && !stopScan;
+                     chunkIndex++) {
+                    ULONG64 logicalChunk = chunkIndex;
+                    ULONG64 chunkOffset;
                     ULONG64 chunkAddress;
                     SIZE_T chunkSize;
+                    ULONG embeddedOffset = 0;
 
+                    if (scatterChunks) {
+                        if (chunkIndex == 0) {
+                            logicalChunk = 0;
+                        } else if (chunkIndex + 1u >= chunkCount) {
+                            logicalChunk = totalChunks - 1u;
+                        } else {
+                            logicalChunk = ((totalChunks - 1u) *
+                                            (ULONG64)chunkIndex) /
+                                           (ULONG64)(chunkCount - 1u);
+                        }
+                    }
+                    chunkOffset = logicalChunk * DREAMAV_MEMORY_MAX_READ;
                     if (chunkOffset >= (ULONG64)regionSize) {
                         break;
                     }
@@ -658,20 +798,30 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
                     }
                     chunkAddress = (ULONG64)baseAddress + chunkOffset;
                     read = 0;
-                    status = DreamAVReadProcessMemory(
-                        process, (PVOID)(ULONG_PTR)chunkAddress,
+                    status = DreamAVReadProcessMemoryAttached(
+                        (PVOID)(ULONG_PTR)chunkAddress,
                         buffer, chunkSize, &read);
                     if (NT_SUCCESS(status) && read >= 2) {
                         signature = DreamAVClassifyRegion(
                             buffer, (ULONG)read, info.Protect,
-                            Input->Flags, &hasPe);
+                            Input->Flags, &hasPe, &embeddedOffset);
                         if (signature != 0) {
+                            ULONG findingFlags = chunkIndex == 0 ? 0u :
+                                DREAMAV_MEMORY_FINDING_FLAG_DEEP_CHUNK;
+                            ULONG64 findingAddress = chunkAddress;
+                            SIZE_T findingSize = chunkSize;
+                            if ((signature & DREAMAV_MEMORY_SIG_EMBEDDED_PE) != 0) {
+                                findingFlags |=
+                                    DREAMAV_MEMORY_FINDING_FLAG_EMBEDDED_PE;
+                                findingAddress += (ULONG64)embeddedOffset;
+                                if (embeddedOffset < chunkSize) {
+                                    findingSize = chunkSize - embeddedOffset;
+                                }
+                            }
                             DreamAVRecordFinding(
-                                Output, maxFindings, chunkAddress,
-                                (ULONG64)chunkSize, info.Protect, info.Type,
-                                signature, hasPe,
-                                chunkIndex == 0 ? 0u :
-                                    DREAMAV_MEMORY_FINDING_FLAG_DEEP_CHUNK);
+                                Output, maxFindings, findingAddress,
+                                (ULONG64)findingSize, info.Protect, info.Type,
+                                signature, hasPe, findingFlags);
                         }
                         totalRead += read;
                     } else {
@@ -682,6 +832,9 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
                         }
                         break;
                     }
+                }
+                if (attached) {
+                    KeUnstackDetachProcess(&apcState);
                 }
                 if (stopScan) {
                     break;

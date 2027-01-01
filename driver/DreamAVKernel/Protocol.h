@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00001200u /* 0.18.0: memory write guard + memory scanner v2 */
+#define DREAMAV_DRIVER_VERSION 0x00001300u /* 0.19.0: memory scanner v3 embedded PE + scattered deep sampling */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -173,7 +173,8 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x832, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 /* 0.18.0: kernel memory write guard (cross-process VM_OPERATION/VM_WRITE
- * handle stripping) and scanner v2 status/control. 0x833 set, 0x834 get. */
+ * handle stripping) and scanner v2 status/control. 0.19.0 keeps the same ABI
+ * and adds scanner v3 clue bits/flags. 0x833 set, 0x834 get. */
 #define DREAMAV_IOCTL_SET_MEMORY_GUARD \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x833, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_GET_MEMORY_GUARD \
@@ -240,7 +241,9 @@
 #define DREAMAV_MEMORY_SIG_SLED 0x00000008u
 #define DREAMAV_MEMORY_SIG_HIGH_DIVERSITY 0x00000010u
 #define DREAMAV_MEMORY_SIG_PEB_WALK 0x00000020u
+#define DREAMAV_MEMORY_SIG_EMBEDDED_PE 0x00000040u
 #define DREAMAV_MEMORY_FINDING_FLAG_DEEP_CHUNK 0x00000001u
+#define DREAMAV_MEMORY_FINDING_FLAG_EMBEDDED_PE 0x00000002u
 
 /* Custom process exit code used when the kernel scanner terminates a process.
  * Kept outside the public STATUS_* range; it is evidence of our own action. */

@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00001200  # 0.18.0
+DRIVER_VERSION = 0x00001300  # 0.19.0
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -68,7 +68,9 @@ MEMORY_SIG_SHELLCODE = 0x00000004
 MEMORY_SIG_SLED = 0x00000008
 MEMORY_SIG_HIGH_DIVERSITY = 0x00000010
 MEMORY_SIG_PEB_WALK = 0x00000020
+MEMORY_SIG_EMBEDDED_PE = 0x00000040
 MEMORY_FINDING_FLAG_DEEP_CHUNK = 0x00000001
+MEMORY_FINDING_FLAG_EMBEDDED_PE = 0x00000002
 MEMORY_GUARD_DISABLED = 0
 MEMORY_GUARD_MONITOR = 1
 MEMORY_GUARD_BLOCK = 2
@@ -901,8 +903,11 @@ def memory_protection_label(protect: int) -> str:
 def memory_signature_text(signature: int) -> str:
     bits = int(signature)
     if bits & MEMORY_SIG_MZ:
-        return ("MZ/PE in private executable memory" if bits & MEMORY_SIG_PE
-                else "MZ in private executable memory")
+        if bits & MEMORY_SIG_PE:
+            if bits & MEMORY_SIG_EMBEDDED_PE:
+                return "embedded MZ/PE in private executable memory"
+            return "MZ/PE in private executable memory"
+        return "MZ in private executable memory"
     if bits & MEMORY_SIG_SHELLCODE:
         return "shellcode marker strings"
     if bits & MEMORY_SIG_PEB_WALK:
@@ -927,11 +932,15 @@ def memory_signature_note(signature: int) -> str:
     bits = int(signature)
     if bits & MEMORY_SIG_MZ:
         if bits & MEMORY_SIG_PE:
+            if bits & MEMORY_SIG_EMBEDDED_PE:
+                return ("内核扫描：私有可执行内存块非起始偏移发现结构有效的嵌入 MZ/PE 头；"
+                        "可能是打包解包产物、反射加载或载荷内嵌 DLL，标记为中等置信，"
+                        "记录告警但不自动结束进程")
             return ("内核扫描：私有可执行内存区起始为 MZ 且含 PE 头；"
                     "可能是反射式 DLL/手工映射 PE，需人工复核")
         return "内核扫描：私有可执行内存区起始为 MZ；缺少完整有效的 PE 头，仅中等置信线索"
     if bits & MEMORY_SIG_SHELLCODE:
-        return ("内核扫描：私有可执行区含多个 shellcode/注入 API 标记串；"
+        return ("内核扫描：私有可执行区含多个 shellcode/注入 API 标记串（整块扫描）；"
                 "只作低置信线索，需结合行为取证")
     if bits & MEMORY_SIG_PEB_WALK:
         return ("内核扫描：私有可执行区含 PEB/FS/GS 遍历指令特征；"
@@ -1051,6 +1060,7 @@ class R0Client:
             "boot_guard": bool(value.driver_version >= 0x00001000),
             "process_command_line": bool(value.driver_version >= 0x00001100),
             "memory_guard": bool(value.driver_version >= 0x00001200),
+            "memory_scanner_v3": bool(value.driver_version >= 0x00001300),
         }
 
     def status(self) -> dict[str, Any]:
@@ -1461,7 +1471,10 @@ class R0Client:
 
         The driver enumerates private executable regions and copies the first
         64 KiB; in deep mode large regions are sampled in up to four 64 KiB
-        chunks (256 KiB total per region, bounded by the global read budget).
+        chunks spread across the region (first, two interior blocks, last),
+        bounded by the global read budget. Scanner v3 also detects a
+        structurally valid PE header embedded at a non-zero offset (reported
+        as medium confidence) and scans the full chunk for shellcode markers.
         It returns findings, counters and a denial status instead of raising
         for a single inaccessible process. The handle must have write access
         because ``DREAMAV_IOCTL_SCAN_MEMORY`` is read/write.
@@ -1503,6 +1516,7 @@ class R0Client:
                 "create_time": int(value.create_time),
                 "flags": int(finding.flags),
                 "deep_chunk": bool(int(finding.flags) & MEMORY_FINDING_FLAG_DEEP_CHUNK),
+                "embedded_pe": bool(int(finding.flags) & MEMORY_FINDING_FLAG_EMBEDDED_PE),
             })
         ntstatus = int(value.ntstatus)
         denied = bool(value.flags & MEMORY_FLAG_DENIED)

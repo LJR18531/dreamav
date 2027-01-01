@@ -948,7 +948,7 @@ def test_process_event_empty_queue_is_no_more_items_not_error(monkeypatch) -> No
 def test_memory_guard_protocol_and_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     import dreamav.r0.client as client_mod
 
-    assert client_mod.DRIVER_VERSION == 0x00001200
+    assert client_mod.DRIVER_VERSION == 0x00001300
     assert ctypes.sizeof(client_mod._MemoryGuardInput) == 8
     assert ctypes.sizeof(client_mod._MemoryGuardStatus) == 32
     assert client_mod.IOCTL_SET_MEMORY_GUARD == client_mod._ctl_code(0x833, 2)
@@ -967,10 +967,17 @@ def test_memory_guard_protocol_and_version_gate(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version_bytes(0x00001100))
     old = client.version()
     assert old["memory_guard"] is False
+    assert old["memory_scanner_v3"] is False
     monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version_bytes(0x00001200))
     new = client.version()
     assert new["driver_version_text"] == "0.18.0"
     assert new["memory_guard"] is True
+    assert new["memory_scanner_v3"] is False
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version_bytes(0x00001300))
+    latest = client.version()
+    assert latest["driver_version_text"] == "0.19.0"
+    assert latest["memory_guard"] is True
+    assert latest["memory_scanner_v3"] is True
 
 
 def test_memory_guard_client_decode_set_and_readonly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1019,10 +1026,17 @@ def test_memory_finding_decode_and_guard_handle_flags(monkeypatch: pytest.Monkey
     import dreamav.r0.client as client_mod
 
     assert client_mod.MEMORY_SIG_PEB_WALK == 0x20
+    assert client_mod.MEMORY_SIG_EMBEDDED_PE == 0x40
     assert client_mod.MEMORY_FINDING_FLAG_DEEP_CHUNK == 1
+    assert client_mod.MEMORY_FINDING_FLAG_EMBEDDED_PE == 2
     assert client_mod.MEMORY_GUARD_MODES["block"] == client_mod.MEMORY_GUARD_BLOCK
     assert "PEB" in client_mod.memory_signature_text(client_mod.MEMORY_SIG_PEB_WALK)
     assert "低置信" in client_mod.memory_signature_note(client_mod.MEMORY_SIG_PEB_WALK)
+    embedded_bits = (client_mod.MEMORY_SIG_MZ | client_mod.MEMORY_SIG_PE |
+                     client_mod.MEMORY_SIG_EMBEDDED_PE)
+    assert "embedded MZ/PE" in client_mod.memory_signature_text(embedded_bits)
+    embedded_note = client_mod.memory_signature_note(embedded_bits)
+    assert "中等置信" in embedded_note and "不自动结束" in embedded_note
 
     client = R0Client()
     client._handle = 123
@@ -1039,7 +1053,25 @@ def test_memory_finding_decode_and_guard_handle_flags(monkeypatch: pytest.Monkey
     scan = client.scan_process_memory(4321, deep=True)
     assert scan["ok"] is True
     assert scan["findings"][0]["deep_chunk"] is True
+    assert scan["findings"][0]["embedded_pe"] is False
     assert scan["findings"][0]["flags"] == 1
+
+    embedded = client_mod._MemoryFinding()
+    embedded.base_address = 0x3000
+    embedded.region_size = 0x2000
+    embedded.signature = embedded_bits
+    embedded.confidence = 85
+    embedded.flags = (client_mod.MEMORY_FINDING_FLAG_DEEP_CHUNK |
+                      client_mod.MEMORY_FINDING_FLAG_EMBEDDED_PE)
+    output = client_mod._MemoryScanOutput()
+    output.count = 1
+    output.findings[0] = embedded
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: bytes(output))
+    scan = client.scan_process_memory(4321, deep=True)
+    item = scan["findings"][0]
+    assert item["embedded_pe"] is True and item["deep_chunk"] is True
+    assert item["confidence"] == "medium" and item["confidence_score"] == 85
+    assert "embedded MZ/PE" in item["signature"]
 
     event = client_mod._HandleEvent()
     event.flags = (client_mod.HANDLE_FLAG_MEMORY_GUARD |

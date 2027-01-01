@@ -1,8 +1,8 @@
-# 内核内存保护（DreamAVKernel 0.18.0）
+# 内核内存保护（DreamAVKernel 0.19.0）
 
-版本：DreamAVKernel 0.18.0（2027-01-01），Scanner ABI 2，控制码 `0x813`–`0x818`、
+版本：DreamAVKernel 0.19.0（2027-01-01），Scanner ABI 3，控制码 `0x813`–`0x818`、
 `0x833`/`0x834`。第 4 节保留 0.13.8（Scanner ABI 1）的历史加载验证记录。
-0.18.0 的改动已完成 Release 构建与 R3 单元测试，但本轮尚未在管理员会话中
+0.19.0 的改动已完成 Release 构建与 R3 单元测试，但本轮尚未在管理员会话中
 加载新驱动做实机验证；加载前请按第 5 节在隔离测试机执行。
 
 状态：驱动默认只读扫描，内核内存写入守卫为显式选择加入（默认关闭）。
@@ -15,16 +15,23 @@
 - 驱动用内核句柄打开目标进程，`ZwQueryVirtualMemory` 枚举虚拟内存区；
 - 只检查 `MEM_COMMIT` + `MEM_PRIVATE` + 可执行保护（可选 RWX mapped）的区域；
 - 通过 `KeStackAttachProcess` 在目标地址空间读取，SEH 处理取消映射竞态；
-- 普通模式读取区首部最多 64 KiB；Scanner ABI 2 的 deep 模式对大区域按
-  64 KiB 分块读取最多 4 块（单区 256 KiB，仍受单进程总读取 16 MiB 限制），
-  非 deep 模式保持只读区首部；
+- 普通模式读取区首部最多 64 KiB；Scanner ABI 3 的 deep 模式对大区域按
+  64 KiB 分块分散读取最多 4 块（首段、两段等距中段与末段，单区仍为
+  4×64 KiB，受单进程总读取 16 MiB 限制），因此不再只覆盖区首部 256 KiB，
+  追加在区域尾部的载荷也能被采样到；非 deep 模式保持只读区首部；
+- 每处理一个区域只执行一次 `KeStackAttachProcess` / `KeUnstackDetachProcess`，
+  同一区域多个 64 KiB 分块在已附加的地址空间内读取，减少重复附加/卸载开销；
 - 严格校验 PE 头结构（MZ/e_lfanew/PE 签名、machine、节数量、可选头大小与
   magic、SizeOfImage、NumberOfRvaAndSizes、节表 RVAs）。只有结构有效的
   MZ/PE 为高置信（95），仅 MZ 无有效 PE 头降为中等置信（60），不会触发自动结束；
-- deep 模式检测 shellcode 标记串（扩展至注入 API，且把 Ex/Nt 变体视为同一族
-  避免一个字符串重复计数）、x64/x86 PEB 遍历指令特征（低置信 35）、
-  NOP/INT3 sled（25）与高字节多样性 RWX（20）；命中结果带 `deep_chunk` 标志
-  说明来自后续分块；
+- deep 模式扫描整块 64 KiB（不再只扫首部 8 KiB）的 shellcode/注入 API 标记串，
+  使用首字节索引单遍过滤控制开销；把 Ex/Nt/Zw 变体视为同一族避免一个字符串
+  重复计数。此外在非起始偏移查找结构有效的嵌入 MZ/PE（每块最多验证 256 个
+  `MZ` 候选，严格 PE 校验以防误报），命中给出中等置信（85）与
+  `embedded_pe` / `DREAMAV_MEMORY_FINDING_FLAG_EMBEDDED_PE` 标志，
+  不触发自动结束，只进入记录/告警路径；
+- deep 模式还检测 x64/x86 PEB 遍历指令特征（低置信 35）、NOP/INT3 sled（25）
+  与高字节多样性 RWX（20）；命中结果带 `deep_chunk` 标志说明来自后续分块；
 - 自动处置由驱动 `ZwTerminateProcess` 结束进程，结束码
   `0xE0000D01`（`DREAMAV_EXIT_MEMORY_BLOCKED`）；
 - 结束前按创建时间（FILETIME）校验 PID，拒绝 PID 复用；
@@ -35,7 +42,7 @@ R3 只做周期调度、策略、弹窗、隔离备份和事件展示，**不调
 OpenProcess/ReadProcessMemory 读取目标内存**；内存枚举、读取和结束进程都在 R0。
 R3 调度的周期性意味着它仍不是「第一次执行前拦截」，命中后处置存在检测窗口。
 
-### 内核内存写入守卫（0.18.0，默认关闭）
+### 内核内存写入守卫（0.18.0 引入，0.19.0 沿用，默认关闭）
 
 - 复用既有进程/线程 `ObRegisterCallbacks`，不修改 SSDT，不挂接系统服务表；
 - 模式：`disabled`（默认）/ `monitor` / `block`；
@@ -69,8 +76,8 @@ R3 侧 `dreamav/guard/kernel_memory.py` 默认不再跳过 `lsass.exe`/`winlogon
 | `0x817/0x818` `GET/SET_SELF_PROTECTION` | 0.13.10 新增；仅调用方进程的实验性 PPL 近似自保护 | 读 / 写 |
 
 | `0x828/0x829` | `SET/GET_THREAD_GUARD` | 0.15.0 新增；跨进程远程线程与线程句柄防护 | 写 / 读 |
-| `0x833` | `SET_MEMORY_GUARD` | 0.18.0 新增；设置内核内存写入守卫模式（disabled/monitor/block） | 写 |
-| `0x834` | `GET_MEMORY_GUARD` | 0.18.0 新增；读取守卫生效模式、Observed/Reduced 计数和启用 PID | 读 |
+| `0x833` | `SET_MEMORY_GUARD` | 设置内核内存写入守卫模式（disabled/monitor/block） | 写 |
+| `0x834` | `GET_MEMORY_GUARD` | 读取守卫生效模式、Observed/Reduced 计数和启用 PID | 读 |
 
 结构体：`DREAMAV_MEMORY_STATUS`（48 B）、`DREAMAV_MEMORY_SCAN_INPUT`（16 B）、
 `DREAMAV_MEMORY_FINDING`（40 B）、`DREAMAV_MEMORY_SCAN_OUTPUT`（712 B）、
@@ -132,7 +139,10 @@ GUI 只有在管理员身份且服务已加载时才使用内核后端；否则�
 - 不是 PPL/ELAM：不能打开 PPL/受保护进程，测试签名不会授予该权限；
 - 不是 ETW-TI/WHQL；
 - 不拦截第一次执行，也不是内核常驻周期扫描线程；周期由 R3 调度；
-- 无法还原加密载荷、无 PE 头的纯 shellcode 仍可能漏报；
+- 无法还原加密载荷、无 PE 头的纯 shellcode 仍可能漏报（deep 模式仅做整块标记串、
+  PEB 遍历、sled 与高多样性线索，且这些低置信线索不自动结束）；
+- 嵌入 PE 为非起始偏移命中，可能来自合法打包器/解包器或自加载运行时，固定为
+  中等置信、只记录告警不自动结束；如业务环境确认误报可按进程/路径排除；
 - JIT/浏览器/CLR 的私有可执行内存可能产生低置信噪声，自动处置只对高置信 MZ/PE；
 - 隔离区只备份进程映像，不删除原件；
 - 驱动是测试签名开发包，正式分发前必须走 Microsoft 签名/兼容性验证；

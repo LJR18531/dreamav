@@ -10,7 +10,11 @@
 > **2027-01-01（0.18.0）补充**：DreamAVKernel 升级到 0.18.0，新增内核内存写入守卫
 > （`0x833`/`0x834`，默认关闭）与扫描器 ABI 2（严格 PE 校验、deep 4×64 KiB 分块、
 > 注入 API/PEB 遍历特征）。0.18.0 已完成 Release 构建与 R3 单元测试，尚未做实机加载验证；
-> 详见 [`KERNEL_MEMORY_PROTECTION.md`](KERNEL_MEMORY_PROTECTION.md)。下文 0.13.x 版本号为历史记录。
+> **2027-01-01（0.19.0）补充**：扫描器升级到 ABI 3：deep 采样改为覆盖首段/中段/末段的
+> 4×64 KiB 分散分块，整块 64 KiB 扫描注入标记串，并识别非起始偏移的结构有效嵌入 PE
+> （中等置信 85、不自动结束）；每区域仅附加目标地址空间一次。0.19.0 仅完成 Release 构建与
+> R3 单测，尚未实机加载验证。详见 [`KERNEL_MEMORY_PROTECTION.md`](KERNEL_MEMORY_PROTECTION.md)。
+> 下文 0.13.x–0.18.x 版本号为历史记录。
 
 版本：DreamAV 0.37.1；R0 控制驱动协议版本 1、二进制版本 0.13.15（2026-12-18）
 状态：R0 控制驱动、文件微过滤器、broker、WebView2 运行区、内核内存扫描器、内核线程终止、
@@ -167,11 +171,13 @@ R0 文件门控只覆盖过滤器识别的执行打开请求，不等于覆盖�
 | `0x833` | 设置内核内存写入守卫模式（0.18.0：disabled/monitor/block） | `FILE_WRITE_DATA` |
 | `0x834` | 读取内核内存写入守卫状态与 Observed/Reduced 计数（0.18.0） | `FILE_READ_DATA` |
 
-0.18.0 扫描器 ABI 2：普通模式读取区首部最多 64 KiB，deep 模式对大区域最多
-分块读取 4×64 KiB；严格校验 PE 头，仅 MZ 无有效 PE 头降为中等置信；deep 模式
-增加注入 API 标记、PEB 遍历指令特征与分块命中标志。内存写入守卫复用对象回调，
-在句柄创建/复制前对跨进程 `PROCESS_VM_OPERATION|PROCESS_VM_WRITE` 监控或剥离，
-默认关闭；不修改 SSDT，不覆盖已打开句柄、内核写内存与 `NtMapViewOfSection`。
+0.19.0 扫描器 ABI 3：普通模式读取区首部最多 64 KiB，deep 模式对大区域最多
+分块读取 4×64 KiB 并分散覆盖首段、两段等距中段与末段；整块 64 KiB 扫描注入
+标记串，严格 PE 校验同时识别非起始偏移的嵌入 PE（中等置信 85、带
+`embedded_pe` 标志、不自动结束）；每区域仅 `KeStackAttachProcess` 一次。
+0.18.0 引入的内存写入守卫沿用：复用对象回调，在句柄创建/复制前对跨进程
+`PROCESS_VM_OPERATION|PROCESS_VM_WRITE` 监控或剥离，默认关闭；不修改 SSDT，
+不覆盖已打开句柄、内核写内存与 `NtMapViewOfSection`。
 详见 [`KERNEL_MEMORY_PROTECTION.md`](KERNEL_MEMORY_PROTECTION.md)。
 
 扫描只覆盖 `MEM_COMMIT` + `MEM_PRIVATE` + 可执行保护的区域（可选 RWX mapped），

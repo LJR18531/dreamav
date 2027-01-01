@@ -322,13 +322,14 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
         "deep": bool(deep),
         "model": False,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        "note": "内核驱动扫描（扫描器 v2）：枚举私有可执行内存区，读取首部 64KiB，"
-                "深度模式对大区域最多按 4×64KiB 分块采样；严格校验 PE 头结构，"
-                "检测 MZ/有效 PE、shellcode/注入 API 标记串、PEB/FS/GS 遍历指令、"
-                "NOP/INT3 sled 与高多样性 RWX；仅 MZ 无有效 PE 时降为中等置信，"
-                "不会触发自动结束。内存读取和进程结束由 DreamAVKernel 执行，"
-                "不是 R3 ReadProcessMemory。无 PE 头的加密载荷仍可能漏报，"
-                "PPL/受保护进程会被拒绝；内核扫描不运行 CNN。",
+        "note": "内核驱动扫描（扫描器 v3）：枚举私有可执行内存区，普通模式读取区首部 64KiB，"
+                "深度模式对大区域最多按 4×64KiB 分散采样（首段、两段等距中段与末段）；"
+                "严格校验 PE 头结构，检测起始 MZ/有效 PE、非起始偏移嵌入 PE（中等置信、"
+                "不自动结束）、整块 shellcode/注入 API 标记串、PEB/FS/GS 遍历指令、"
+                "NOP/INT3 sled 与高多样性 RWX；仅 MZ 无有效 PE 时为中等置信，不会触发"
+                "自动结束。内存读取和进程结束由 DreamAVKernel 执行，不是 R3 "
+                "ReadProcessMemory。无 PE 头的加密载荷仍可能漏报，PPL/受保护进程会被拒绝；"
+                "内核扫描不运行 CNN。",
     }
 
 
