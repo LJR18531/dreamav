@@ -1,10 +1,11 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [string]$OutputRoot = '',
     [string]$TestCertificateThumbprint = '',
-    [ValidateSet('DreamAVWfp', 'DreamAVGuard')][string]$Driver = 'DreamAVWfp'
+    [ValidateSet('DreamAVWfp', 'DreamAVGuard')][string]$Driver = 'DreamAVWfp',
+    [string]$LinkToolPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,10 +53,13 @@ if ($TestCertificateThumbprint) {
 
 New-Item -ItemType Directory -Path $obj -Force | Out-Null
 $analysis = Join-Path $obj 'msbuild-analysis.log'
-Invoke-Checked $msbuild @((Join-Path $source "$Driver.vcxproj"), '/t:Rebuild', '/p:Platform=x64',
+$toolsetArgs = @()
+if ($LinkToolPath) { $toolsetArgs = @("/p:LinkToolPath=$LinkToolPath") }
+$buildArgs = @((Join-Path $source "$Driver.vcxproj"), '/t:Rebuild', '/p:Platform=x64',
     "/p:Configuration=$Configuration", "/p:VisualStudioVersion=$wdkTaskVersion", "/p:OutDir=$out/",
-    "/p:IntDir=$obj/", '/p:RunCodeAnalysis=true', '/nologo', '/v:minimal',
+    "/p:IntDir=$obj/", '/p:RunCodeAnalysis=true') + $toolsetArgs + @('/nologo', '/v:minimal',
     "/flp:logfile=$analysis;verbosity=diagnostic")
+Invoke-Checked $msbuild $buildArgs
 $reports = @(Get-ChildItem -LiteralPath $obj -Filter '*.nativecodeanalysis.xml' -File -Recurse)
 $expectedReports = @(Get-ChildItem -LiteralPath $source -Filter '*.c' -File |
     ForEach-Object { "$($_.BaseName).nativecodeanalysis.xml" })
@@ -113,8 +117,9 @@ $evidence = Join-Path $root "evidence\$Configuration\$Driver"
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 foreach ($report in $reports) { Copy-Item -LiteralPath $report.FullName -Destination $evidence -Force }
 $limits = if ($Driver -eq 'DreamAVWfp') {
-    @('Panel default deny and CIDR at four IPv4/IPv6 ALE authorization layers, not packet inspection',
-      'Existing flows are not forcibly reauthorized',
+    @('Panel rules without AppId/PID selectors (address, protocol, port, explicit BLOCK and app-free default deny) are enforced per packet at IPv4/IPv6 transport layers for every IP protocol',
+      'Program-scoped PERMIT/default-deny remains ALE authorization; packet layers have no process context',
+      'Existing tracked TCP flows are re-evaluated and aborted when the rule table changes; UDP/ICMP have no flow context and are enforced per packet by packet-layer rules',
       'Block-event ring is a bounded in-memory snapshot (256 entries), not persistent logging',
       'Volatile table; no boot-time enforcement and filters are not restored after BFE restart')
 } else {

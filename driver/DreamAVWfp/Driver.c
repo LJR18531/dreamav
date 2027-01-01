@@ -12,7 +12,8 @@
 #define WFP_TAG 'pfWD'
 #define TABLE_BYTES(Count, Type) (sizeof(DREAMAV_WFP_TABLE_HEADER) + (Count) * sizeof(Type))
 #define RULE_FLAGS (DREAMAV_WFP_ENABLED | DREAMAV_WFP_LOCAL_ADDRESS | DREAMAV_WFP_REMOTE_ADDRESS | \
-                    DREAMAV_WFP_MATCH_ALL | DREAMAV_WFP_PREFIXED | DREAMAV_WFP_NETWORK_POLICY)
+                    DREAMAV_WFP_MATCH_ALL | DREAMAV_WFP_PREFIXED | DREAMAV_WFP_NETWORK_POLICY | \
+                    DREAMAV_WFP_PACKET_DEFAULT)
 
 C_ASSERT(sizeof(DREAMAV_WFP_RULE) == 1240);
 C_ASSERT(FIELD_OFFSET(DREAMAV_WFP_RULE, AppId) == 72);
@@ -92,6 +93,18 @@ typedef struct _FLOW_LAYER {
     UINT8 Family;
     UINT16 Protocol, LocalAddress, RemoteAddress, LocalPort, RemotePort, AppId, Direction, Flags;
 } FLOW_LAYER;
+
+/* 1.9.0 every-packet transport-layer callouts. They expose protocol, address
+ * and port per packet but no AppId/PID, so only panel rules without AppId/PID
+ * selectors are eligible here (ALE keeps the app-aware decision). */
+typedef struct _PACKET_LAYER {
+    const GUID *Key;
+    GUID CalloutKey;
+    UINT16 Id;
+    UINT8 Family;
+    UINT8 Direction;
+    UINT16 Protocol, LocalAddress, RemoteAddress, LocalPort, RemotePort, Flags;
+} PACKET_LAYER;
 
 typedef struct _FLOW_CONTEXT {
     LIST_ENTRY List;
@@ -265,6 +278,21 @@ static const FLOW_LAYER g_FlowLayers[] = {
     FLOW_LAYER_DEF(ALE_FLOW_ESTABLISHED_V4, 7, 4),
     FLOW_LAYER_DEF(ALE_FLOW_ESTABLISHED_V6, 8, 6)
 };
+
+#define PACKET_LAYER_DEF(Name, GuidByte, Family, Direction) { \
+    &FWPM_LAYER_##Name, \
+    {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,GuidByte}}, \
+    FWPS_LAYER_##Name, Family, Direction, FWPS_FIELD_##Name##_IP_PROTOCOL, \
+    FWPS_FIELD_##Name##_IP_LOCAL_ADDRESS, FWPS_FIELD_##Name##_IP_REMOTE_ADDRESS, \
+    FWPS_FIELD_##Name##_IP_LOCAL_PORT, FWPS_FIELD_##Name##_IP_REMOTE_PORT, \
+    FWPS_FIELD_##Name##_FLAGS }
+
+static const PACKET_LAYER g_PacketLayers[] = {
+    PACKET_LAYER_DEF(OUTBOUND_TRANSPORT_V4, 9, 4, DREAMAV_WFP_OUTBOUND),
+    PACKET_LAYER_DEF(OUTBOUND_TRANSPORT_V6, 10, 6, DREAMAV_WFP_OUTBOUND),
+    PACKET_LAYER_DEF(INBOUND_TRANSPORT_V4, 11, 4, DREAMAV_WFP_INBOUND),
+    PACKET_LAYER_DEF(INBOUND_TRANSPORT_V6, 12, 6, DREAMAV_WFP_INBOUND)
+};
 static GUID g_Provider = {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,5}};
 static GUID g_Sublayer = {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,6}};
 static GUID g_DeviceClass = {0xa9b46976, 0xa4a0, 0x4d28, {0x98,0xfa,0xb2,0x69,0x45,0x3d,0x26,0x8a}};
@@ -276,6 +304,8 @@ static UINT32 g_CalloutIds[RTL_NUMBER_OF(g_Layers)];
 static UINT64 g_FilterIds[RTL_NUMBER_OF(g_Layers)];
 static UINT32 g_FlowCalloutIds[RTL_NUMBER_OF(g_FlowLayers)];
 static UINT64 g_FlowFilterIds[RTL_NUMBER_OF(g_FlowLayers)];
+static UINT32 g_PacketCalloutIds[RTL_NUMBER_OF(g_PacketLayers)];
+static UINT64 g_PacketFilterIds[RTL_NUMBER_OF(g_PacketLayers)];
 static BOOLEAN g_LinkCreated;
 static KSPIN_LOCK g_TableLock;
 static KMUTEX g_UpdateLock;
@@ -426,10 +456,15 @@ static BOOLEAN ValidRule(_In_ const DREAMAV_WFP_RULE *rule)
         (rule->Action != DREAMAV_WFP_PERMIT && rule->Action != DREAMAV_WFP_BLOCK) ||
         (rule->Family != 0 && rule->Family != 4 && rule->Family != 6) ||
         (rule->Family == 0 && addresses != 0) ||
-        (rule->Protocol != 0 && rule->Protocol != 6 && rule->Protocol != 17) ||
+        (panel ? FALSE : (rule->Protocol != 0 && rule->Protocol != 6 && rule->Protocol != 17)) ||
+        (ports && rule->Protocol != 6 && rule->Protocol != 17) ||
         rule->AppIdBytes > sizeof(rule->AppId) ||
         (panel && (rule->RuleId < DREAMAV_WFP_NETWORK_ID_START ||
-                   rule->RuleId >= DREAMAV_WFP_NETWORK_ID_LIMIT || (ports && !rule->Protocol)))) {
+                   rule->RuleId >= DREAMAV_WFP_NETWORK_ID_LIMIT ||
+                   ((rule->Flags & DREAMAV_WFP_PACKET_DEFAULT) &&
+                    (rule->Flags & DREAMAV_WFP_MATCH_ALL) == 0))) ||
+        ((rule->Flags & DREAMAV_WFP_PACKET_DEFAULT) &&
+         (!panel || rule->Action != DREAMAV_WFP_BLOCK || !(rule->Flags & DREAMAV_WFP_MATCH_ALL)))) {
         return FALSE;
     }
     if (!AllZero(rule->LocalAddress + addressBytes, sizeof(rule->LocalAddress) - addressBytes) ||
@@ -477,6 +512,8 @@ static BOOLEAN Precedes(_In_ const RULE_TABLE *table, UINT32 i, UINT32 j)
     if (a->Priority != b->Priority) return a->Priority > b->Priority;
     return i < j;
 }
+
+static VOID EvictFlowsForTable(_In_ const RULE_TABLE *table);
 
 static NTSTATUS ReplaceRules(_In_ const DREAMAV_WFP_TABLE_HEADER *header,
                              _In_reads_(header->Count) const DREAMAV_WFP_RULE *rules)
@@ -527,6 +564,9 @@ static NTSTATUS ReplaceRules(_In_ const DREAMAV_WFP_TABLE_HEADER *header,
         g_Table = table;
         KeReleaseSpinLock(&g_TableLock, irql);
         FreeTable(old);
+        /* New policy is live; abort every established tracked flow that the
+         * new ordered rule table now classifies as BLOCK. */
+        EvictFlowsForTable(table);
     } else {
         ExFreePoolWithTag(table, WFP_TAG);
     }
@@ -593,7 +633,11 @@ static BOOLEAN MatchesRule(const DREAMAV_WFP_RULE *rule, const ALE_LAYER *layer,
     const UINT8 localPrefix = prefixed ? (UINT8)(rule->Reserved & 0xffu) : 0;
     const UINT8 remotePrefix = prefixed ? (UINT8)((rule->Reserved >> 8) & 0xffu) : 0;
     if (!(rule->Flags & DREAMAV_WFP_ENABLED) || rule->Direction != layer->Direction ||
-        (panel && loopback) || (!panel && protocol != 6 && protocol != 17) ||
+        /* Default deny keeps loopback for Windows local IPC (RPC/LSP), but
+         * explicit panel BLOCK/MATCH_ALL-less policies now apply to loopback
+         * too so a blocked program cannot relay through a local proxy. */
+        (panel && loopback && (rule->Flags & DREAMAV_WFP_MATCH_ALL)) ||
+        (!panel && protocol != 6 && protocol != 17) ||
         (rule->Family != 0 && rule->Family != layer->Family && !useMapped) ||
         (rule->Protocol && rule->Protocol != protocol) ||
         (rule->ProcessId && (!(meta->currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID) ||
@@ -916,6 +960,132 @@ static VOID EvictFlowsForLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request, UIN
                 InterlockedIncrement64(&g_FlowsEvicted);
                 RecordFlowTupleEvent(leaseId,
                                      DREAMAV_WFP_ENABLED | DREAMAV_WFP_RULE_FLAG_LEASE,
+                                     flow->ProcessId, flow->Direction,
+                                     flow->Family, flow->Protocol,
+                                     flow->LocalAddress, flow->RemoteAddress,
+                                     flow->LocalPort, flow->RemotePort,
+                                     flow->AppId, flow->AppIdBytes,
+                                     flow->Loopback != 0, flow->Mapped != 0,
+                                     DREAMAV_WFP_EVENT_FLAG_FLOW_EVICTED,
+                                     (UINT64)now.QuadPart);
+            } else {
+                InterlockedIncrement64(&g_FlowsFailed);
+            }
+        }
+        ReleaseFlow(flow);
+    }
+    ExFreePoolWithTag(batch, WFP_TAG);
+}
+
+static BOOLEAN FlowAddressMatches(const DREAMAV_WFP_RULE *rule,
+                                  _In_reads_(16) const UINT8 *wanted,
+                                  UINT8 prefix, BOOLEAN prefixed,
+                                  const FLOW_CONTEXT *flow,
+                                  _In_reads_(16) const UINT8 *actual)
+{
+    if (rule->Family == 4) {
+        const UINT8 *bytes;
+        UINT32 a, b;
+        if (flow->Family == 4) {
+            bytes = actual;
+        } else if (flow->Family == 6 && flow->Mapped) {
+            bytes = actual + 12;
+        } else {
+            return FALSE;
+        }
+        a = V4HostOrder(wanted);
+        b = V4HostOrder(bytes);
+        if (!prefixed) return a == b;
+        return prefix == 0 || ((a ^ b) & (0xffffffffu << (32 - prefix))) == 0;
+    }
+    if (rule->Family == 6 && flow->Family == 6) {
+        if (!prefixed) return RtlCompareMemory(wanted, actual, 16) == 16;
+        if (prefix != 0) {
+            const UINT8 fullBytes = (UINT8)(prefix / 8);
+            const UINT8 remainingBits = (UINT8)(prefix % 8);
+            if (fullBytes && RtlCompareMemory(wanted, actual, fullBytes) != fullBytes) return FALSE;
+            if (remainingBits) {
+                const UCHAR mask = (UCHAR)(0xffu << (8 - remainingBits));
+                if ((wanted[fullBytes] & mask) != (actual[fullBytes] & mask)) return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Evaluate an already-established tracked flow against the live ordered table.
+ * This mirrors MatchesRule using the tuple/PID/AppId captured at flow setup. */
+static BOOLEAN FlowMatchesRule(const DREAMAV_WFP_RULE *rule, const FLOW_CONTEXT *flow)
+{
+    const BOOLEAN panel = (rule->Flags & DREAMAV_WFP_NETWORK_POLICY) != 0;
+    const BOOLEAN prefixed = (rule->Flags & DREAMAV_WFP_PREFIXED) != 0;
+    const UINT8 localPrefix = prefixed ? (UINT8)(rule->Reserved & 0xffu) : 0;
+    const UINT8 remotePrefix = prefixed ? (UINT8)((rule->Reserved >> 8) & 0xffu) : 0;
+    const BOOLEAN useMapped = panel && rule->Family == 4 && flow->Family == 6 && flow->Mapped;
+    if (!(rule->Flags & DREAMAV_WFP_ENABLED) || rule->Direction != flow->Direction ||
+        (panel && flow->Loopback && (rule->Flags & DREAMAV_WFP_MATCH_ALL)) ||
+        (!panel && flow->Protocol != 6 && flow->Protocol != 17) ||
+        (rule->Family != 0 && rule->Family != flow->Family && !useMapped) ||
+        (rule->Protocol && rule->Protocol != flow->Protocol) ||
+        (rule->ProcessId && rule->ProcessId != flow->ProcessId) ||
+        (rule->LocalPort && rule->LocalPort != flow->LocalPort) ||
+        (rule->RemotePort && rule->RemotePort != flow->RemotePort) ||
+        (rule->AppIdBytes && (flow->AppIdBytes != rule->AppIdBytes ||
+            RtlCompareMemory(flow->AppId, rule->AppId, rule->AppIdBytes) != rule->AppIdBytes))) {
+        return FALSE;
+    }
+    if ((rule->Flags & DREAMAV_WFP_LOCAL_ADDRESS) &&
+        !FlowAddressMatches(rule, rule->LocalAddress, localPrefix, prefixed, flow,
+                            flow->LocalAddress)) return FALSE;
+    if ((rule->Flags & DREAMAV_WFP_REMOTE_ADDRESS) &&
+        !FlowAddressMatches(rule, rule->RemoteAddress, remotePrefix, prefixed, flow,
+                            flow->RemoteAddress)) return FALSE;
+    return TRUE;
+}
+
+/* 1.9.0: called after ReplaceRules swapped in a new table. Every established
+ * tracked TCP flow is re-classified by first-match order; BLOCK verdicts are
+ * aborted immediately so changing the policy also cuts live connections. */
+static VOID EvictFlowsForTable(_In_ const RULE_TABLE *table)
+{
+    FLOW_CONTEXT **batch;
+    UINT32 count = 0, i, j;
+    LARGE_INTEGER now;
+    KIRQL irql;
+    LIST_ENTRY *cursor;
+
+    if (table == NULL || InterlockedCompareExchange(&g_FlowCount, 0, 0) == 0) return;
+    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
+                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
+    if (batch == NULL) return;
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
+        FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
+        if (flow->Deleted) continue;
+        if (count >= DREAMAV_WFP_MAX_TRACKED_FLOWS) break;
+        InterlockedIncrement(&flow->Refs);
+        batch[count++] = flow;
+    }
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    KeQuerySystemTime(&now);
+
+    for (i = 0; i < count; ++i) {
+        FLOW_CONTEXT *flow = batch[i];
+        const DREAMAV_WFP_RULE *blockedRule = NULL;
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+            for (j = 0; j < table->Count; ++j) {
+                const DREAMAV_WFP_RULE *rule = &table->Entries[table->Order[j]].Rule;
+                if (!FlowMatchesRule(rule, flow)) continue;
+                if (rule->Action == DREAMAV_WFP_BLOCK) blockedRule = rule;
+                break;
+            }
+        }
+        if (blockedRule != NULL) {
+            NTSTATUS status = FwpsFlowAbort0(flow->FlowId);
+            if (NT_SUCCESS(status)) {
+                InterlockedIncrement64(&g_FlowsEvicted);
+                RecordFlowTupleEvent(blockedRule->RuleId, blockedRule->Flags,
                                      flow->ProcessId, flow->Direction,
                                      flow->Family, flow->Protocol,
                                      flow->LocalAddress, flow->RemoteAddress,
@@ -3011,12 +3181,180 @@ static VOID NTAPI FlowClassify(const FWPS_INCOMING_VALUES0 *fixed,
     ExReleaseRundownProtection(&g_ClassifyRundown);
 }
 
+static VOID RecordPacketBlockEvent(const DREAMAV_WFP_RULE *rule, const PACKET_LAYER *layer,
+                                   const FWPS_INCOMING_VALUES0 *fixed, UINT8 protocol,
+                                   BOOLEAN loopback, BOOLEAN mapped, UINT64 now)
+{
+    DREAMAV_WFP_EVENT event;
+    const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.RuleId = rule->RuleId;
+    event.RuleFlags = rule->Flags;
+    event.Flags = (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+    event.Direction = layer->Direction;
+    event.Action = DREAMAV_WFP_BLOCK;
+    event.Family = layer->Family;
+    event.Protocol = protocol;
+    event.Time = now;
+    event.ProcessId = 0; /* transport layers carry no process identity */
+    CaptureAddress(layer->Family, mapped, &values[layer->LocalAddress].value, event.LocalAddress);
+    CaptureAddress(layer->Family, mapped, &values[layer->RemoteAddress].value, event.RemoteAddress);
+    if (values[layer->LocalPort].value.type == FWP_UINT16) {
+        event.LocalPort = values[layer->LocalPort].value.uint16;
+    }
+    if (values[layer->RemotePort].value.type == FWP_UINT16) {
+        event.RemotePort = values[layer->RemotePort].value.uint16;
+    }
+    PushEvent(&event);
+}
+
+/* Packet-layer eligibility: panel rule without AppId/PID selectors. ALE owns
+ * the app-aware decision, so such rules are skipped here. Default-deny is
+ * enforced per packet only when the user-mode planner marked it safe
+ * (DREAMAV_WFP_PACKET_DEFAULT: no program-scoped PERMIT in that direction). */
+static BOOLEAN PacketMatchesRule(const DREAMAV_WFP_RULE *rule, const PACKET_LAYER *layer,
+                                 const FWPS_INCOMING_VALUES0 *fixed, UINT8 protocol,
+                                 BOOLEAN loopback, BOOLEAN mapped)
+{
+    const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+    const BOOLEAN prefixed = (rule->Flags & DREAMAV_WFP_PREFIXED) != 0;
+    const UINT8 localPrefix = prefixed ? (UINT8)(rule->Reserved & 0xffu) : 0;
+    const UINT8 remotePrefix = prefixed ? (UINT8)((rule->Reserved >> 8) & 0xffu) : 0;
+    const BOOLEAN useMapped = rule->Family == 4 && mapped;
+    if (!(rule->Flags & DREAMAV_WFP_NETWORK_POLICY) ||
+        !(rule->Flags & DREAMAV_WFP_ENABLED) || rule->Direction != layer->Direction) {
+        return FALSE;
+    }
+    if (rule->Flags & DREAMAV_WFP_MATCH_ALL) {
+        return (rule->Flags & DREAMAV_WFP_PACKET_DEFAULT) != 0 && !loopback;
+    }
+    if (rule->ProcessId != 0 || rule->AppIdBytes != 0) return FALSE;
+    if (rule->Family != 0 && rule->Family != layer->Family && !useMapped) return FALSE;
+    if (rule->Protocol != 0 && rule->Protocol != protocol) return FALSE;
+    if (rule->LocalPort != 0 || rule->RemotePort != 0) {
+        if (protocol != 6 && protocol != 17) return FALSE;
+        if (rule->LocalPort != 0 &&
+            (values[layer->LocalPort].value.type != FWP_UINT16 ||
+             values[layer->LocalPort].value.uint16 != rule->LocalPort)) return FALSE;
+        if (rule->RemotePort != 0 &&
+            (values[layer->RemotePort].value.type != FWP_UINT16 ||
+             values[layer->RemotePort].value.uint16 != rule->RemotePort)) return FALSE;
+    }
+    if ((rule->Flags & DREAMAV_WFP_LOCAL_ADDRESS) &&
+        !AddressMatches(rule->Family, rule->LocalAddress, localPrefix, prefixed, useMapped,
+                        &values[layer->LocalAddress].value)) return FALSE;
+    if ((rule->Flags & DREAMAV_WFP_REMOTE_ADDRESS) &&
+        !AddressMatches(rule->Family, rule->RemoteAddress, remotePrefix, prefixed, useMapped,
+                        &values[layer->RemoteAddress].value)) return FALSE;
+    return TRUE;
+}
+
+static VOID NTAPI PacketClassify(const FWPS_INCOMING_VALUES0 *fixed,
+                                 const FWPS_INCOMING_METADATA_VALUES0 *meta, VOID *layerData,
+                                 const FWPS_FILTER0 *filter, UINT64 flowContext,
+                                 FWPS_CLASSIFY_OUT0 *out)
+{
+    const PACKET_LAYER *layer = NULL;
+    RULE_TABLE *table;
+    UINT32 i;
+    UNREFERENCED_PARAMETER(meta);
+    UNREFERENCED_PARAMETER(layerData);
+    UNREFERENCED_PARAMETER(filter);
+    UNREFERENCED_PARAMETER(flowContext);
+    if (!ExAcquireRundownProtection(&g_ClassifyRundown)) {
+        if (out->rights & FWPS_RIGHT_ACTION_WRITE) out->actionType = FWP_ACTION_CONTINUE;
+        return;
+    }
+    InterlockedIncrement64(&g_Classified);
+    if (!(out->rights & FWPS_RIGHT_ACTION_WRITE)) {
+        InterlockedIncrement64(&g_NoActionRight);
+        goto done;
+    }
+    out->actionType = FWP_ACTION_CONTINUE;
+    for (i = 0; i < RTL_NUMBER_OF(g_PacketLayers); ++i) {
+        if (g_PacketLayers[i].Id == fixed->layerId) {
+            layer = &g_PacketLayers[i];
+            break;
+        }
+    }
+    if (layer != NULL && fixed->valueCount > layer->Flags) {
+        const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+        const FWP_VALUE0 *protocolValue = &values[layer->Protocol].value;
+        if (protocolValue->type == FWP_UINT8) {
+            const UINT8 protocol = protocolValue->uint8;
+            const FWP_VALUE0 *flags = &values[layer->Flags].value;
+            const BOOLEAN loopback = flags->type == FWP_UINT32 &&
+                                     (flags->uint32 & FWP_CONDITION_FLAG_IS_LOOPBACK) != 0;
+            const BOOLEAN mapped = layer->Family == 6 &&
+                                   IsV4Mapped(&values[layer->RemoteAddress].value);
+            LARGE_INTEGER now;
+            table = ReferenceTable();
+            if (table != NULL) {
+                KeQuerySystemTime(&now);
+                for (i = 0; i < table->Count; ++i) {
+                    const DREAMAV_WFP_RULE *rule = &table->Entries[table->Order[i]].Rule;
+                    if (!PacketMatchesRule(rule, layer, fixed, protocol, loopback, mapped)) continue;
+                    InterlockedIncrement64(&g_Matched);
+                    InterlockedIncrement64(&table->Entries[table->Order[i]].Matches);
+                    if (rule->Action == DREAMAV_WFP_BLOCK) {
+                        out->actionType = FWP_ACTION_BLOCK;
+                        out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                        RecordPacketBlockEvent(rule, layer, fixed, protocol, loopback, mapped,
+                                               (UINT64)now.QuadPart);
+                    }
+                    break;
+                }
+                ExReleaseRundownProtection(&table->References);
+            }
+        }
+    }
+    if (out->actionType == FWP_ACTION_BLOCK) InterlockedIncrement64(&g_Blocked);
+    else InterlockedIncrement64(&g_Continued);
+done:
+    ExReleaseRundownProtection(&g_ClassifyRundown);
+}
+
 static NTSTATUS NTAPI Notify(FWPS_CALLOUT_NOTIFY_TYPE type, const GUID *key, FWPS_FILTER0 *filter)
 {
     UNREFERENCED_PARAMETER(type);
     UNREFERENCED_PARAMETER(key);
     UNREFERENCED_PARAMETER(filter);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS RegisterLayerCallout(_In_ const GUID *layerKey, _In_ const GUID *calloutKey,
+                                     _In_ FWPS_CALLOUT_CLASSIFY_FN0 classifyFn,
+                                     _In_opt_ FWPS_CALLOUT_FLOW_DELETE_NOTIFY_FN0 flowDeleteFn,
+                                     _In_ PCWSTR calloutName, _In_ PCWSTR filterName,
+                                     _Out_ UINT32 *calloutId, _Out_ UINT64 *filterId)
+{
+    FWPS_CALLOUT0 runtime = {0};
+    FWPM_CALLOUT0 callout = {0};
+    FWPM_FILTER0 filter = {0};
+    NTSTATUS status;
+    runtime.calloutKey = *calloutKey;
+    runtime.classifyFn = classifyFn;
+    runtime.notifyFn = Notify;
+    runtime.flowDeleteFn = flowDeleteFn;
+    status = FwpsCalloutRegister0(g_Device, &runtime, calloutId);
+    if (!NT_SUCCESS(status)) return status;
+    callout.calloutKey = runtime.calloutKey;
+    callout.applicableLayer = *layerKey;
+    callout.providerKey = &g_Provider;
+    callout.displayData.name = (PWSTR)calloutName;
+    status = FwpmCalloutAdd0(g_Engine, &callout, NULL, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    filter.providerKey = &g_Provider;
+    filter.layerKey = callout.applicableLayer;
+    filter.subLayerKey = g_Sublayer;
+    filter.displayData.name = (PWSTR)filterName;
+    filter.action.type = FWP_ACTION_CALLOUT_UNKNOWN;
+    filter.action.calloutKey = runtime.calloutKey;
+    filter.flags = FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED;
+    filter.weight.type = FWP_EMPTY;
+    return FwpmFilterAdd0(g_Engine, &filter, NULL, filterId);
 }
 
 static NTSTATUS StartEngine(VOID)
@@ -3045,56 +3383,25 @@ static NTSTATUS StartEngine(VOID)
     status = FwpmSubLayerAdd0(g_Engine, &sublayer, NULL);
     if (!NT_SUCCESS(status)) goto abort;
     for (i = 0; i < RTL_NUMBER_OF(g_Layers); ++i) {
-        FWPS_CALLOUT0 runtime = {0};
-        FWPM_CALLOUT0 callout = {0};
-        FWPM_FILTER0 filter = {0};
-        runtime.calloutKey = g_Layers[i].CalloutKey;
-        runtime.classifyFn = Classify;
-        runtime.notifyFn = Notify;
-        status = FwpsCalloutRegister0(g_Device, &runtime, &g_CalloutIds[i]);
-        if (!NT_SUCCESS(status)) goto abort;
-        callout.calloutKey = runtime.calloutKey;
-        callout.applicableLayer = *g_Layers[i].Key;
-        callout.providerKey = &g_Provider;
-        callout.displayData.name = L"DreamAV ALE callout";
-        status = FwpmCalloutAdd0(g_Engine, &callout, NULL, NULL);
-        if (!NT_SUCCESS(status)) goto abort;
-        filter.providerKey = &g_Provider;
-        filter.layerKey = callout.applicableLayer;
-        filter.subLayerKey = g_Sublayer;
-        filter.displayData.name = L"DreamAV ALE authorization";
-        filter.action.type = FWP_ACTION_CALLOUT_UNKNOWN;
-        filter.action.calloutKey = runtime.calloutKey;
-        filter.flags = FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED;
-        filter.weight.type = FWP_EMPTY;
-        status = FwpmFilterAdd0(g_Engine, &filter, NULL, &g_FilterIds[i]);
+        status = RegisterLayerCallout(g_Layers[i].Key, &g_Layers[i].CalloutKey, Classify, NULL,
+                                      L"DreamAV ALE callout", L"DreamAV ALE authorization",
+                                      &g_CalloutIds[i], &g_FilterIds[i]);
         if (!NT_SUCCESS(status)) goto abort;
     }
     for (i = 0; i < RTL_NUMBER_OF(g_FlowLayers); ++i) {
-        FWPS_CALLOUT0 runtime = {0};
-        FWPM_CALLOUT0 callout = {0};
-        FWPM_FILTER0 filter = {0};
-        runtime.calloutKey = g_FlowLayers[i].CalloutKey;
-        runtime.classifyFn = FlowClassify;
-        runtime.notifyFn = Notify;
-        runtime.flowDeleteFn = FlowDelete;
-        status = FwpsCalloutRegister0(g_Device, &runtime, &g_FlowCalloutIds[i]);
+        status = RegisterLayerCallout(g_FlowLayers[i].Key, &g_FlowLayers[i].CalloutKey,
+                                      FlowClassify, FlowDelete,
+                                      L"DreamAV flow containment callout",
+                                      L"DreamAV flow-established tracker",
+                                      &g_FlowCalloutIds[i], &g_FlowFilterIds[i]);
         if (!NT_SUCCESS(status)) goto abort;
-        callout.calloutKey = runtime.calloutKey;
-        callout.applicableLayer = *g_FlowLayers[i].Key;
-        callout.providerKey = &g_Provider;
-        callout.displayData.name = L"DreamAV flow containment callout";
-        status = FwpmCalloutAdd0(g_Engine, &callout, NULL, NULL);
-        if (!NT_SUCCESS(status)) goto abort;
-        filter.providerKey = &g_Provider;
-        filter.layerKey = callout.applicableLayer;
-        filter.subLayerKey = g_Sublayer;
-        filter.displayData.name = L"DreamAV flow-established tracker";
-        filter.action.type = FWP_ACTION_CALLOUT_UNKNOWN;
-        filter.action.calloutKey = runtime.calloutKey;
-        filter.flags = FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED;
-        filter.weight.type = FWP_EMPTY;
-        status = FwpmFilterAdd0(g_Engine, &filter, NULL, &g_FlowFilterIds[i]);
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_PacketLayers); ++i) {
+        status = RegisterLayerCallout(g_PacketLayers[i].Key, &g_PacketLayers[i].CalloutKey,
+                                      PacketClassify, NULL,
+                                      L"DreamAV per-packet filter callout",
+                                      L"DreamAV per-packet policy",
+                                      &g_PacketCalloutIds[i], &g_PacketFilterIds[i]);
         if (!NT_SUCCESS(status)) goto abort;
     }
     status = FwpmTransactionCommit0(g_Engine);
@@ -3118,6 +3425,14 @@ static NTSTATUS EngineStatus(VOID)
     for (i = 0; i < RTL_NUMBER_OF(g_FlowLayers); ++i) {
         FWPM_FILTER0 *filter = NULL;
         NTSTATUS status = FwpmFilterGetById0(g_Engine, g_FlowFilterIds[i], &filter);
+        if (!NT_SUCCESS(status)) return status;
+        status = (filter->flags & FWPM_FILTER_FLAG_DISABLED) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+        FwpmFreeMemory0((VOID **)&filter);
+        if (!NT_SUCCESS(status)) return status;
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_PacketLayers); ++i) {
+        FWPM_FILTER0 *filter = NULL;
+        NTSTATUS status = FwpmFilterGetById0(g_Engine, g_PacketFilterIds[i], &filter);
         if (!NT_SUCCESS(status)) return status;
         status = (filter->flags & FWPM_FILTER_FLAG_DISABLED) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
         FwpmFreeMemory0((VOID **)&filter);
@@ -3469,6 +3784,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
                          DREAMAV_WFP_CAP_FLOW_EVICT | DREAMAV_WFP_CAP_LOCKDOWN |
                          DREAMAV_WFP_CAP_EGRESS_GUARD | DREAMAV_WFP_CAP_SWEEP_GUARD |
                          DREAMAV_WFP_CAP_PORT_SCAN_GUARD |
+                         DREAMAV_WFP_CAP_PACKET_FILTER | DREAMAV_WFP_CAP_POLICY_EVICT |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -3574,6 +3890,18 @@ static VOID Unload(PDRIVER_OBJECT driver)
             do {
                 LARGE_INTEGER retry;
                 status = FwpsCalloutUnregisterById0(g_FlowCalloutIds[i]);
+                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
+                retry.QuadPart = -1000000;
+                KeDelayExecutionThread(KernelMode, FALSE, &retry);
+            } while (TRUE);
+        }
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_PacketCalloutIds); ++i) {
+        if (g_PacketCalloutIds[i] != 0) {
+            NTSTATUS status;
+            do {
+                LARGE_INTEGER retry;
+                status = FwpsCalloutUnregisterById0(g_PacketCalloutIds[i]);
                 if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
                 retry.QuadPart = -1000000;
                 KeDelayExecutionThread(KernelMode, FALSE, &retry);

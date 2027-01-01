@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010800u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00010900u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -24,6 +24,13 @@
 #define DREAMAV_WFP_CAP_EGRESS_GUARD 64u
 #define DREAMAV_WFP_CAP_SWEEP_GUARD 128u
 #define DREAMAV_WFP_CAP_PORT_SCAN_GUARD 256u
+/* 1.9.0: every-packet transport-layer enforcement for panel rules that have no
+ * app/PID selector, including all-IP-protocol default deny when no program
+ * allow rule exists in that direction. */
+#define DREAMAV_WFP_CAP_PACKET_FILTER 512u
+/* 1.9.0: replacing the rule table re-evaluates already-established tracked TCP
+ * flows and aborts every flow whose first matching rule is BLOCK. */
+#define DREAMAV_WFP_CAP_POLICY_EVICT 1024u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 /* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
@@ -57,6 +64,12 @@
 #define DREAMAV_WFP_MATCH_ALL 0x08u
 #define DREAMAV_WFP_PREFIXED 0x10u
 #define DREAMAV_WFP_NETWORK_POLICY 0x20u
+/* 1.9.0: rule bit on a network-policy MATCH_ALL BLOCK rule that may also be
+ * enforced per packet at the transport layers. It is only set by user mode
+ * when the direction has no program-scoped PERMIT rule (packet layers have no
+ * AppId/PID context). Explicit panel BLOCK rules with address/protocol/port
+ * selectors are enforced per packet regardless of this bit. */
+#define DREAMAV_WFP_PACKET_DEFAULT 0x800u
 #define DREAMAV_WFP_NETWORK_ID_START 0x4e430000u
 #define DREAMAV_WFP_NETWORK_ID_LIMIT 0x4e431000u
 /* Kernel-managed ephemeral containment leases. Lease IDs live in a dedicated

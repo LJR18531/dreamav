@@ -387,7 +387,10 @@ def test_driver_source_wires_port_scan_guard_hot_path() -> None:
     root = Path(__file__).resolve().parents[1] / "driver" / "DreamAVWfp"
     header = (root / "dreamav_wfp_abi.h").read_text(encoding="utf-8")
     source = (root / "Driver.c").read_text(encoding="utf-8")
-    assert "DREAMAV_WFP_DRIVER_VERSION 0x00010800u" in header
+    version_line = next(line for line in header.splitlines()
+                        if line.startswith("#define DREAMAV_WFP_DRIVER_VERSION "))
+    version = int(version_line.split()[-1].rstrip("uU"), 16)
+    assert version >= 0x00010800
     assert "DREAMAV_WFP_CAP_PORT_SCAN_GUARD 256u" in header
     assert "DREAMAV_WFP_SET_PORT_SCAN_GUARD" in header
     assert "DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG" in header

@@ -3,12 +3,16 @@
 新策略只使用 DreamAVWfp 的 IPv4/IPv6 ALE 授权规则，不修改系统防火墙配置。
 旧版 Windows 防火墙策略必须先恢复，再应用新策略。
 支持的模式：
-- normal：不限制；仅给 block_programs 添加阻止规则（可按程序禁止联网）。
-- outbound_only：只允许出站，阻止入站（新增入站 Block-All 规则）。
-- inbound_only：只允许入站，默认阻止出站（可单独放行程序/地址/端口）。
-- lan_only：入站和出站默认阻止，允许已连接接口网段及可选的 DHCP 客户端流量。
+- normal：不限制；只为 block_programs / block_addresses / block_ports 添加阻止规则
+  （可按程序禁止联网，也可设置 IP、域名、端口黑名单）。
+- 所有模式下 block_programs / block_addresses / block_ports 都会生成显式 Block 规则，
+  优先级高于允许规则；显式 Block 对回环同样生效，避免被阻断的程序借本机代理绕过。
+- outbound_only：出站不限制，阻止入站新连接（全部 IP 协议逐包覆盖）。
+- inbound_only：默认阻止出站新连接（可单独放行程序/地址/端口）。
+- lan_only：入站和出站默认阻止，允许当前已连接接口网段及可选的 DHCP 客户端流量；
+  后台动态跟随接口/网段变化自动重算并下发。
 - whitelist：出站默认阻止，只放行配置的程序、地址/域名、端口及 DNS/DHCP。
-- blocked：在 ALE 授权层拒绝非回环的入站、出站连接。
+- blocked：拒绝非回环的入站、出站新连接与逐包流量；切换策略时会追断触犯规则的既有 TCP 连接。
 
 边界与安全：
 - 策略保存在 ``data/security/network_policy.json``，退出应用不会移除驱动中的规则。
@@ -51,11 +55,11 @@ WFP_BACKEND = "dreamav-wfp-callout"
 MODES = ("normal", "outbound_only", "inbound_only", "lan_only", "whitelist", "blocked")
 MODE_LABELS = {
     "normal": "正常上网",
-    "outbound_only": "只允许出站",
-    "inbound_only": "只允许入站",
-    "lan_only": "仅局域网",
-    "whitelist": "仅白名单",
-    "blocked": "拒绝外部连接",
+    "outbound_only": "阻止入站 TCP/UDP 新连接",
+    "inbound_only": "阻止出站 TCP/UDP 新连接",
+    "lan_only": "TCP/UDP 局域网限制",
+    "whitelist": "TCP/UDP 白名单",
+    "blocked": "阻止 TCP/UDP 新连接",
 }
 _MAX_ADDRESSES = 128
 _DOMAIN_RE = re.compile(
@@ -78,6 +82,8 @@ def default_policy() -> dict[str, Any]:
         "name": "默认策略",
         "allow_programs": [],
         "block_programs": [],
+        "block_addresses": [],
+        "block_ports": [],
         "allow_addresses": [],
         "allow_ports": [],
         "allow_dns": True,
@@ -164,14 +170,20 @@ def validate_policy(payload: dict[str, Any] | None) -> dict[str, Any]:
     name = str(raw.get("name") or "默认策略").strip()[:80] or "默认策略"
     allow_programs = [_normalize_program(item) for item in _clean_list(raw.get("allow_programs"))]
     block_programs = [_normalize_program(item) for item in _clean_list(raw.get("block_programs"))]
+    block_addresses = [_normalize_address(item) for item in _clean_list(raw.get("block_addresses"))]
+    block_ports = [_normalize_port(item) for item in _clean_list(raw.get("block_ports"))]
     allow_addresses = [_normalize_address(item) for item in _clean_list(raw.get("allow_addresses"))]
     allow_ports = [_normalize_port(item) for item in _clean_list(raw.get("allow_ports"))]
     if len(allow_programs) > 128 or len(block_programs) > 128:
         raise NetworkControlError("程序列表最多各 128 项")
     if len(allow_addresses) > 128:
         raise NetworkControlError("地址/域名列表最多 128 项")
+    if len(block_addresses) > 128:
+        raise NetworkControlError("黑名单地址/域名最多 128 项")
     if len(allow_ports) > 128:
         raise NetworkControlError("端口列表最多 128 项")
+    if len(block_ports) > 128:
+        raise NetworkControlError("黑名单端口最多 128 项")
     if mode == "whitelist" and not (allow_programs or allow_addresses or allow_ports):
         raise NetworkControlError("仅白名单模式至少要允许一个程序、地址或端口")
     return {
@@ -179,6 +191,8 @@ def validate_policy(payload: dict[str, Any] | None) -> dict[str, Any]:
         "name": name,
         "allow_programs": allow_programs,
         "block_programs": block_programs,
+        "block_addresses": block_addresses,
+        "block_ports": block_ports,
         "allow_addresses": allow_addresses,
         "allow_ports": allow_ports,
         "allow_dns": bool(raw.get("allow_dns", True)),
@@ -251,8 +265,13 @@ def build_plan(policy: dict[str, Any], *, resolver: Callable[..., Any] | None = 
         raise NetworkControlError("白名单没有可用的地址、程序或端口：" + "；".join(warnings))
     if uses_allowlist and any(address in ("0.0.0.0/0", "::/0") for address in resolved):
         warnings.append("/0 会允许对应地址族的全部远端地址")
+    # 黑名单地址 / 域名在所有模式下都生效，与白名单一样在应用时解析域名。
+    resolved_block, block_warnings = _resolve_addresses(checked["block_addresses"], resolver)
+    warnings.extend(block_warnings)
+    if any(address in ("0.0.0.0/0", "::/0") for address in resolved_block):
+        warnings.append("黑名单包含 /0，会阻止对应地址族的全部远端地址")
     if mode == "lan_only":
-        warnings.append("仅局域网按应用时的已连接接口网段计算（含虚拟接口）；切换网络后请重新应用")
+        warnings.append("仅局域网按当前已连接接口网段动态维护（含虚拟接口）；切换网络后自动重算并下发")
     rules: list[dict[str, Any]] = []
     counter = 0
 
@@ -266,6 +285,17 @@ def build_plan(policy: dict[str, Any], *, resolver: Callable[..., Any] | None = 
         add(f"BlockProgram{index:02d}-Out", "Outbound", "Block", program=program)
         add(f"BlockProgram{index:02d}-In", "Inbound", "Block", program=program)
 
+    # 黑名单 IP / 域名：出站访问与来自该地址的入站连接都显式阻止，所有模式生效。
+    for index, address in enumerate(resolved_block, 1):
+        add(f"BlockAddress{index:03d}-Out", "Outbound", "Block", remote_address=address)
+        add(f"BlockAddress{index:03d}-In", "Inbound", "Block", remote_address=address)
+
+    # 黑名单端口：阻止出站访问远端该端口，同时阻止入站访问本机该端口。
+    for index, port_spec in enumerate(checked["block_ports"], 1):
+        protocol, port = port_spec.split(":", 1)
+        add(f"BlockPort{index:02d}-Out", "Outbound", "Block", protocol=protocol, remote_port=port)
+        add(f"BlockPort{index:02d}-In", "Inbound", "Block", protocol=protocol, local_port=port)
+
     default_deny: list[str] = []
 
     def add_dhcp(*, inbound: bool = False) -> None:
@@ -274,6 +304,8 @@ def build_plan(policy: dict[str, Any], *, resolver: Callable[..., Any] | None = 
                 add(f"Allow-DHCPv{family}-Out", "Outbound", "Allow", protocol="UDP",
                     family=family, local_port=client_port, remote_port=server_port)
                 if inbound:
+                    # The inbound response still has local client port 68/546
+                    # and remote server port 67/547.
                     add(f"Allow-DHCPv{family}-In", "Inbound", "Allow", protocol="UDP",
                         family=family, local_port=client_port, remote_port=server_port)
 
@@ -322,6 +354,7 @@ def build_plan(policy: dict[str, Any], *, resolver: Callable[..., Any] | None = 
         "rules": rules,
         "default_deny": default_deny,
         "resolved_addresses": resolved,
+        "resolved_block_addresses": resolved_block,
         "warnings": warnings,
         "policy": checked,
     }
@@ -505,12 +538,23 @@ class NetworkControl:
         backend: WindowsFirewallBackend | Any | None = None,
         wfp_backend: Any | None = None,
         resolver: Callable[..., Any] | None = None,
+        monitor_interval: float = 2.0,
+        dns_refresh_seconds: float = 20.0,
     ) -> None:
         self.state_path = Path(state_path) if state_path else _default_state_path()
         self.backend = backend or WindowsFirewallBackend()
         self.wfp = wfp_backend or WfpPolicyBackend()
         self.resolver = resolver
+        self.monitor_interval = max(0.05, float(monitor_interval))
+        self.dns_refresh_seconds = max(0.05, float(dns_refresh_seconds))
         self._lock = threading.RLock()
+        self._monitor_stop = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+        self._dns_cache: dict[str, tuple[float, list[Any]]] = {}
+        self._monitor_meta: dict[str, Any] = {
+            "ticks": 0, "applies": 0, "last_checked": 0.0, "last_applied": 0.0,
+            "last_error": "", "last_reason": "", "last_dns_refresh": 0.0,
+        }
 
     @contextmanager
     def _write_lock(self):
@@ -539,11 +583,6 @@ class NetworkControl:
                           ("disabled_allow_rules", list), ("wfp", dict)):
             if key in value and not isinstance(value[key], kind):
                 raise NetworkControlError(f"网络策略状态字段 {key} 格式无效")
-        allowed = {"version", "active", "policy", "backend", "wfp", "rules", "applied_at",
-                   "updated_at", "warnings", "original_profiles", "disabled_allow_rules"}
-        unknown = set(value) - allowed
-        if unknown:
-            raise NetworkControlError("网络策略状态文件包含未知字段，拒绝自动修改")
         return {
             "active": bool(value.get("active")),
             "policy": value.get("policy") if isinstance(value.get("policy"), dict) else default_policy(),
@@ -638,10 +677,27 @@ class NetworkControl:
                 "degraded": bool(legacy or orphans or (active and not enforced)),
                 "orphaned_wfp_rules": orphans,
                 "warnings": list(dict.fromkeys(str(item) for item in warnings)),
+                "dynamic": self._dynamic_status(),
                 "applied_at": state.get("applied_at"),
                 "updated_at": state.get("updated_at"),
                 "paths": {"state": str(self.state_path)},
             }
+
+    def _dynamic_status(self) -> dict[str, Any]:
+        thread = self._monitor_thread
+        with self._lock:
+            meta = dict(self._monitor_meta)
+        return {
+            "running": bool(thread is not None and thread.is_alive()),
+            "interval_seconds": self.monitor_interval,
+            "dns_refresh_seconds": self.dns_refresh_seconds,
+            "lan_subnet_follow": True,
+            "domain_refresh": True,
+            "loopback_explicit_block": True,
+            "packet_filter_all_protocols": True,
+            "existing_flow_eviction": True,
+            **meta,
+        }
 
     def preview(self, policy: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
@@ -666,6 +722,9 @@ class NetworkControl:
             plan = build_plan(policy, resolver=self.resolver)
         except NetworkControlError as exc:
             return {"ok": False, "error": str(exc), "warnings": []}
+        return self._apply_plan(plan, previous)
+
+    def _apply_plan(self, plan: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
         checked = plan["policy"]
         warnings = list(plan["warnings"])
         wfp_result = self.wfp.apply(plan)
@@ -675,7 +734,8 @@ class NetworkControl:
         state = {"version": 2, "active": True, "policy": checked, "backend": WFP_BACKEND,
                  "wfp": {"fingerprint": wfp_result["fingerprint"], "rule_count": wfp_result["rule_count"]},
                  "rules": [rule["name"] for rule in wfp_result["rules"]],
-                 "applied_at": now, "updated_at": now, "warnings": warnings}
+                 "applied_at": (previous or {}).get("applied_at") or now, "updated_at": now,
+                 "warnings": warnings}
         try:
             self._save(state)
         except OSError as exc:
@@ -721,9 +781,9 @@ class NetworkControl:
                 except OSError as exc:
                     errors.append(f"无法保存关闭状态：{exc}；下次启动前请重试恢复")
 
-            removed = {"ok": True, "removed": 0}
-            if state is None or state["active"] or state.get("wfp") or force:
-                removed = self.wfp.restore()
+            # restore() is ownership-scoped, so calling it is also safe for an
+            # inactive policy and gives the UI a way to clear orphaned panel rows.
+            removed = self.wfp.restore()
             if not removed.get("ok"):
                 errors.append(str(removed.get("error") or "移除面板 WFP 规则失败"))
             self._audit("disable", {"reason": reason, "ok": not errors,
@@ -758,3 +818,111 @@ class NetworkControl:
                         "error": "驱动内的面板规则与保存记录不一致，请手动重新应用或恢复网络"}
             result = self._apply(state["policy"], state)
             return {**result, "reconciled": result["ok"]}
+
+    def _monitor_resolver(self, force_dns: bool) -> Callable[..., Any]:
+        actual = self.resolver or socket.getaddrinfo
+
+        def resolve(host: str, *args: Any, **kwargs: Any) -> list[Any]:
+            now = time.monotonic()
+            cached = self._dns_cache.get(host)
+            if cached and not force_dns and now < cached[0]:
+                return list(cached[1])
+            infos = list(actual(host, *args, **kwargs))
+            # Keep the last known-good answer until the next DNS refresh; a
+            # transient NXDOMAIN must not silently drop previously blocked IPs.
+            self._dns_cache[host] = (now + self.dns_refresh_seconds, infos)
+            return infos
+
+        return resolve
+
+    def _monitor_tick(self, *, force_dns: bool = False) -> dict[str, Any]:
+        """Recompute dynamic subnets/domains once and re-apply only on change."""
+        with self._write_lock():
+            self._monitor_meta["ticks"] += 1
+            now = time.time()
+            self._monitor_meta["last_checked"] = now
+            if force_dns:
+                self._monitor_meta["last_dns_refresh"] = now
+            try:
+                state = self._state()
+            except NetworkControlError as exc:
+                self._monitor_meta["last_error"] = str(exc)
+                return {"ok": False, "changed": False, "error": str(exc)}
+            if not state.get("active") or self._legacy(state):
+                self._monitor_meta["last_reason"] = "inactive"
+                self._monitor_meta["last_error"] = ""
+                return {"ok": True, "changed": False, "reason": "inactive"}
+            saved = state.get("wfp") or {}
+            expected = str(saved.get("fingerprint") or "")
+            try:
+                plan = build_plan(state["policy"], resolver=self._monitor_resolver(force_dns))
+            except NetworkControlError as exc:
+                self._monitor_meta["last_error"] = str(exc)
+                return {"ok": False, "changed": False, "error": str(exc)}
+            # Do not revoke a previously enforced policy just because a DNS
+            # answer temporarily failed; keep the last known-good driver rows.
+            dns_warnings = [w for w in plan["warnings"]
+                            if "域名解析" in w or "域名未解析" in w]
+            if dns_warnings:
+                message = "；".join(dns_warnings)
+                self._monitor_meta["last_error"] = message
+                return {"ok": False, "changed": False, "error": message}
+            try:
+                fingerprint = self.wfp.plan_fingerprint(plan)
+            except Exception as exc:  # noqa: BLE001
+                message = f"重算 WFP 规则失败：{exc}"
+                self._monitor_meta["last_error"] = message
+                return {"ok": False, "changed": False, "error": message}
+            if fingerprint == expected:
+                self._monitor_meta["last_error"] = ""
+                self._monitor_meta["last_reason"] = "unchanged"
+                return {"ok": True, "changed": False, "reason": "unchanged"}
+            result = self._apply_plan(plan, state)
+            if result.get("ok"):
+                self._monitor_meta["applies"] += 1
+                self._monitor_meta["last_applied"] = time.time()
+                self._monitor_meta["last_error"] = ""
+                self._monitor_meta["last_reason"] = "network_or_dns_changed"
+                return {"ok": True, "changed": True, "fingerprint": fingerprint}
+            message = str(result.get("error") or "动态重算后重新下发失败")
+            self._monitor_meta["last_error"] = message
+            return {"ok": False, "changed": False, "error": message}
+
+    def _monitor_loop(self) -> None:
+        next_dns = 0.0
+        while not self._monitor_stop.is_set():
+            force_dns = time.monotonic() >= next_dns
+            try:
+                self._monitor_tick(force_dns=force_dns)
+            except Exception as exc:  # noqa: BLE001 - monitor must survive
+                with self._lock:
+                    self._monitor_meta["last_error"] = f"{type(exc).__name__}: {exc}"
+            if force_dns:
+                next_dns = time.monotonic() + self.dns_refresh_seconds
+            self._monitor_stop.wait(self.monitor_interval)
+
+    def start_monitor(self) -> dict[str, Any]:
+        """Start the background LAN-subnet / DNS follower for the active policy."""
+        with self._lock:
+            thread = self._monitor_thread
+            if thread is not None and thread.is_alive():
+                return {"ok": True, "running": True, "already_running": True}
+            self._monitor_stop.clear()
+            thread = threading.Thread(target=self._monitor_loop, name="dreamav-network-policy-monitor",
+                                      daemon=True)
+            self._monitor_thread = thread
+            thread.start()
+            return {"ok": True, "running": True, "already_running": False}
+
+    def stop_monitor(self) -> dict[str, Any]:
+        """Stop the dynamic network-policy follower (does not remove rules)."""
+        with self._lock:
+            thread = self._monitor_thread
+            self._monitor_stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(1.0, self.monitor_interval + 1.0))
+        with self._lock:
+            alive = bool(thread is not None and thread.is_alive())
+            if not alive:
+                self._monitor_thread = None
+            return {"ok": not alive, "running": alive}

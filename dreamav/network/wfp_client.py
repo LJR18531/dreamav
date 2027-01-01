@@ -64,16 +64,27 @@ LEASE_OUTBOUND, LEASE_INBOUND, LEASE_BOTH = 1, 2, 3
 MAX_TRACKED_FLOWS = 256
 READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN, CAP_EGRESS_GUARD, CAP_SWEEP_GUARD = 1, 2, 4, 8, 16, 32, 64, 128
 CAP_PORT_SCAN_GUARD = 256
+CAP_PACKET_FILTER = 512
+CAP_POLICY_EVICT = 1024
 EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN, EVENT_FLAG_VELOCITY, EVENT_FLAG_SWEEP = 1, 2, 4, 8, 16, 32
 EVENT_FLAG_PORT_SCAN = 64
-POLICY_DRIVER_VERSION = "1.2.0"
+# Driver-owned rule bit: default-deny rule that is safe to enforce per packet at
+# the transport layers without app/PID context (only emitted when no panel
+# permit rule depends on a program selector).
+PACKET_DEFAULT = 0x800
+POLICY_DRIVER_VERSION = "1.9.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
 PROTOCOLS = {"ANY": 0, "TCP": 6, "UDP": 17}
+_PROTOCOL_EXTRA = {
+    "ICMP": 1, "IGMP": 2, "IPIP": 4, "GRE": 47, "ESP": 50, "AH": 51,
+    "ICMPV6": 58, "EIGRP": 88, "L2TP": 115, "SCTP": 132, "UDPLITE": 136,
+}
 ACTIONS = {"PERMIT": 1, "BLOCK": 2}
 _DIRECTION_NAMES = {value: key for key, value in DIRECTIONS.items()}
 _ACTION_NAMES = {value: key for key, value in ACTIONS.items()}
-_PROTOCOL_NAMES = {value: key for key, value in PROTOCOLS.items()}
+_PROTOCOL_NAMES = {**{value: key for key, value in PROTOCOLS.items()},
+                   **{value: key for key, value in _PROTOCOL_EXTRA.items()}}
 REQUEST = struct.Struct("<II")
 TABLE = struct.Struct("<IIIIQ")
 RULE = struct.Struct("<IIIIQ16s16sHHBBBBII1040s128s")
@@ -179,11 +190,35 @@ def _address(text: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address |
     return ipaddress.ip_address(text), None
 
 
-def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str = "ANY",
+def protocol_number(value: object, *, allow_any: bool = True) -> int:
+    """Resolve a protocol name or decimal number (0..255) to its IP protocol value."""
+    if isinstance(value, bool):
+        raise ValueError("协议编号无效")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip().upper()
+        if text in PROTOCOLS:
+            number = PROTOCOLS[text]
+        elif text in _PROTOCOL_EXTRA:
+            number = _PROTOCOL_EXTRA[text]
+        elif text.isascii() and text.isdecimal():
+            number = int(text)
+        else:
+            raise ValueError(f"不支持的 IP 协议：{value}")
+    else:
+        raise ValueError("协议必须是名称或数字")
+    if not 0 <= number <= 255 or (number == 0 and not allow_any):
+        raise ValueError("协议编号超出范围")
+    return number
+
+
+def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str | int = "ANY",
               local_address: str = "", remote_address: str = "", local_port: int = 0,
               remote_port: int = 0, process_id: int = 0, program: str = "", priority: int = 0,
               action: str = "BLOCK", enabled: bool = True, family: int = 0, name: str = "",
-              match_all: bool = False, network_policy: bool = False) -> bytes:
+              match_all: bool = False, network_policy: bool = False,
+              packet_default: bool = False) -> bytes:
     if not isinstance(name, str) or any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise ValueError("规则名不能包含控制字符")
     label = name.encode("utf-16-le")
@@ -194,27 +229,37 @@ def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str = "ANY
     pid = _uint(process_id, 64, "PID")
     lp = _uint(local_port, 16, "本地端口")
     rp = _uint(remote_port, 16, "远端端口")
-    if (not rid or type(enabled) is not bool or type(match_all) is not bool or type(network_policy) is not bool or
+    if (not rid or type(enabled) is not bool or type(match_all) is not bool or
+            type(network_policy) is not bool or type(packet_default) is not bool or
             type(family) is not int or family not in (0, 4, 6) or
-            not all(isinstance(field, str) for field in (direction, protocol, action, program,
+            not all(isinstance(field, str) for field in (direction, action, program,
                                                          local_address, remote_address)) or
-            direction.lower() not in DIRECTIONS or protocol.upper() not in PROTOCOLS or
-            action.upper() not in ACTIONS):
+            direction.lower() not in DIRECTIONS or action.upper() not in ACTIONS):
         raise ValueError("规则编号、动作、方向、协议、启用状态或地址族无效")
+    try:
+        protocol_code = protocol_number(protocol)
+    except ValueError as exc:
+        raise ValueError(f"不支持的 IP 协议：{protocol}") from exc
+    if not network_policy and protocol_code not in (0, 6, 17):
+        raise ValueError("非网络控制规则仅支持 TCP/UDP 或任意协议")
     flags = ENABLED if enabled else 0
     if network_policy:
         if not NETWORK_ID_START <= rid < NETWORK_ID_LIMIT:
             raise ValueError("网络控制规则编号不在保留段")
         flags |= NETWORK_POLICY
     action = action.upper()
-    protocol = protocol.upper()
-    if network_policy and (lp or rp) and protocol == "ANY":
+    protocol = str(protocol).strip().upper()
+    if network_policy and (lp or rp) and protocol_code not in (6, 17):
         raise ValueError("网络控制的端口规则须指定 TCP 或 UDP")
+    if packet_default:
+        if not match_all or not network_policy or action != "BLOCK":
+            raise ValueError("逐包默认阻止只能用于无条件的网络控制默认阻止规则")
+        flags |= PACKET_DEFAULT
     if match_all:
         if not network_policy or action != "BLOCK" or any((local_address, remote_address, lp, rp, pid, program)):
             raise ValueError("默认阻止只适用于没有地址、端口、PID 或程序条件的网络控制规则")
         return RULE.pack(RULE.size, rid, priority, flags | MATCH_ALL, 0, b"", b"", 0, 0,
-                         family, PROTOCOLS[protocol], DIRECTIONS[direction.lower()],
+                         family, protocol_code, DIRECTIONS[direction.lower()],
                          ACTIONS["BLOCK"], 0, 0, b"", label)
 
     local_ip, local_bits = _address(local_address)
@@ -239,7 +284,7 @@ def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str = "ANY
     if (action == "BLOCK" or network_policy) and not (flags & (LOCAL_ADDRESS | REMOTE_ADDRESS) or lp or rp or pid or app):
         raise ValueError("特定规则必须指定至少一个地址、端口、PID 或程序")
     return RULE.pack(RULE.size, rid, priority, flags, pid, *addresses, lp, rp, family,
-                     PROTOCOLS[protocol], DIRECTIONS[direction.lower()], ACTIONS[action],
+                     protocol_code, DIRECTIONS[direction.lower()], ACTIONS[action],
                      len(app), reserved, app, label)
 
 
@@ -373,6 +418,7 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "rule_sweep": bool(rule_flags & RULE_FLAG_SWEEP),
         "rule_port_scan": bool(rule_flags & RULE_FLAG_PORT_SCAN),
         "rule_match_all": bool(rule_flags & MATCH_ALL),
+        "rule_packet_default": bool(rule_flags & PACKET_DEFAULT),
         "rule_prefixed": bool(rule_flags & PREFIXED),
         "rule_enabled": bool(rule_flags & ENABLED),
         "time_filetime": time_filetime, "time_unix": seconds, "time": time_iso,
@@ -686,7 +732,7 @@ class WfpClient:
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
                 flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT |
                           CAP_LOCKDOWN | CAP_EGRESS_GUARD | CAP_SWEEP_GUARD |
-                          CAP_PORT_SCAN_GUARD):
+                          CAP_PORT_SCAN_GUARD | CAP_PACKET_FILTER | CAP_POLICY_EVICT):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
@@ -696,10 +742,15 @@ class WfpClient:
         egress_guard = bool(flags & CAP_EGRESS_GUARD)
         sweep_guard = bool(flags & CAP_SWEEP_GUARD)
         port_scan_guard = bool(flags & CAP_PORT_SCAN_GUARD)
+        packet_filter = bool(flags & CAP_PACKET_FILTER)
+        policy_evict = bool(flags & CAP_POLICY_EVICT)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
                 "capabilities": {"default_deny": capability, "cidr": capability,
+                                 "packet_filter": packet_filter,
+                                 "policy_eviction": policy_evict,
+                                 "loopback_policy": policy_evict,
                                  "events": events,
                                  "event_capacity": MAX_EVENTS if events else 0,
                                  "leases": leases,

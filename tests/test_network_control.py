@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from dreamav import network_control
 from dreamav.network import wfp_backend, wfp_cli, wfp_client as abi
-from dreamav.network.wfp_policy import WfpPolicyBackend, build_netctl_rows, split_owned
+from dreamav.network.wfp_policy import WfpPolicyBackend, build_netctl_rows
 from dreamav.network_control import NetworkControl, NetworkControlError, build_plan, build_restore_script
 
 APP = r"C:\Program Files\Example\client.exe"
@@ -37,12 +36,16 @@ class FakeDevice:
         pass
 
     def version(self):
+        capabilities = {"default_deny": self.capable,
+                        "packet_filter": self.capable,
+                        "policy_eviction": self.capable,
+                        "loopback_policy": self.capable}
         return {"loaded": True, "ready": self.ready, "abi": 2,
-                "version": "1.2.0" if self.capable else "1.1.0",
-                "capabilities": {"default_deny": self.capable}}
+                "version": "1.9.0" if self.capable else "1.1.0",
+                "capabilities": capabilities}
 
     def driver_status(self):
-        return {**self.version(), "capabilities": {"default_deny": self.capable}}
+        return self.version()
 
     def rules(self):
         return self.generation, list(self.rows)
@@ -79,6 +82,11 @@ class FakeFirewall:
 @pytest.fixture
 def device():
     return FakeDevice()
+
+
+@pytest.fixture(autouse=True)
+def isolated_audit_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(network_control, "DATA_DIR", tmp_path)
 
 
 def make_wfp(device, **kwargs):
@@ -121,9 +129,22 @@ def test_wfp_translation_covers_cidrs_match_all_dns_dhcp_and_v6(monkeypatch):
     assert any(r[9] == 4 and r[14] & 0xff00 == 16 << 8 for r in unpacked)
     assert any(r[9] == 6 and r[14] & 0xff00 == 64 << 8 for r in unpacked)
     assert any(r[3] & abi.MATCH_ALL and r[12] == abi.ACTIONS["BLOCK"] for r in unpacked)
+    assert {(r[11], r[10]) for r in unpacked if r[3] & abi.MATCH_ALL} == {
+        (abi.DIRECTIONS["outbound"], abi.PROTOCOLS["ANY"]),
+    }
+    # allow_programs makes default-deny app-aware: it must not be enforced by
+    # the packet layer where no PID/AppId context exists.
+    assert all(not (r[3] & abi.PACKET_DEFAULT) for r in unpacked if r[3] & abi.MATCH_ALL)
     assert any(r[11] == abi.DIRECTIONS["outbound"] and r[8] == 53 for r in unpacked)
     assert any(r[9] == 4 and r[8] == 67 and r[7] == 68 for r in unpacked)
     assert any(r[9] == 6 and r[8] == 547 and r[7] == 546 for r in unpacked)
+    lan_plan = build_plan({"mode": "lan_only", "allow_dhcp": True})
+    lan_rows, _ = build_netctl_rows(lan_plan, local_subnets=["192.168.1.0/24"])
+    lan_unpacked = [abi.RULE.unpack(row) for row in lan_rows]
+    assert any(r[11] == abi.DIRECTIONS["inbound"] and r[9] == 4 and r[7] == 68 and r[8] == 67
+               for r in lan_unpacked)
+    assert any(r[11] == abi.DIRECTIONS["inbound"] and r[9] == 6 and r[7] == 546 and r[8] == 547
+               for r in lan_unpacked)
     assert all(r[3] & abi.NETWORK_POLICY for r in unpacked)
     assert len(entries) == len(rows)
 
@@ -132,7 +153,7 @@ def test_rule_abi_validates_prefix_zero_matchall_and_network_ownership():
     zero = abi.pack_rule(abi.NETWORK_ID_START, remote_address="0.0.0.0/0",
                          action="PERMIT", network_policy=True)
     assert abi.RULE.unpack(zero)[3] & abi.PREFIXED
-    assert abi.RULE.unpack(zero)[14] >> 8 == 0
+    assert abi.RULE.unpack(zero)[14] & 0xff00 == 0
     with pytest.raises(ValueError, match="端口规则"):
         abi.pack_rule(abi.NETWORK_ID_START, remote_port=53, action="PERMIT", network_policy=True)
     with pytest.raises(ValueError, match="编号"):
@@ -141,11 +162,11 @@ def test_rule_abi_validates_prefix_zero_matchall_and_network_ownership():
         abi.pack_rule(abi.NETWORK_ID_START, action="PERMIT", match_all=True, network_policy=True)
 
 
-def test_wfp_apply_preserves_guard_and_status_verifies_fingerprint(device, monkeypatch):
+def test_wfp_apply_preserves_guard_and_status_verifies_fingerprint(device, monkeypatch, tmp_path):
     monkeypatch.setattr(abi, "application_id", lambda path: b"appid")
     firewall = FakeFirewall()
     backend = make_wfp(device)
-    control = NetworkControl("state.json", backend=firewall, wfp_backend=backend,
+    control = NetworkControl(tmp_path / "state.json", backend=firewall, wfp_backend=backend,
                              resolver=lambda *args: [])
     result = control.apply({"mode": "outbound_only"})
     assert result["ok"] and result["wfp_enforced"]
@@ -215,6 +236,16 @@ def test_unrelated_generation_cas_conflict_is_reported_without_overwrite(device)
     device.rows = [GUARD]
     device.generation += 1
     assert backend.rollback({"fingerprint": fingerprint, "_previous_owned": []})["ok"]
+    assert device.rows == [GUARD]
+
+
+def test_disable_cleans_orphan_panel_rows_when_state_is_inactive(device, tmp_path):
+    backend = make_wfp(device)
+    rows, _ = build_netctl_rows(build_plan({"mode": "blocked"}))
+    device.rows.extend(rows)
+    control = NetworkControl(tmp_path / "state.json", backend=FakeFirewall(), wfp_backend=backend)
+    result = control.disable()
+    assert result["ok"] and result["wfp_removed"] == len(rows)
     assert device.rows == [GUARD]
 
 
@@ -291,3 +322,86 @@ def test_corrupt_state_is_not_treated_as_a_fresh_install(tmp_path):
     control = NetworkControl(path, backend=FakeFirewall(), wfp_backend=make_wfp(FakeDevice()))
     with pytest.raises(NetworkControlError):
         control.status()
+
+
+def test_default_policy_includes_blocklists():
+    from dreamav.network_control import default_policy
+
+    policy = default_policy()
+    assert policy["block_addresses"] == []
+    assert policy["block_ports"] == []
+
+
+def test_blocklists_validate_normalize_and_reject_bad_values():
+    from dreamav.network_control import validate_policy
+
+    checked = validate_policy({
+        "mode": "normal",
+        "block_addresses": "203.0.113.10, 198.51.100.0/24\nMalware.Example.COM",
+        "block_ports": "TCP:445; udp:1900",
+    })
+    assert checked["block_addresses"] == ["203.0.113.10", "198.51.100.0/24", "malware.example.com"]
+    assert checked["block_ports"] == ["TCP:445", "UDP:1900"]
+    with pytest.raises(NetworkControlError):
+        validate_policy({"mode": "normal", "block_addresses": ["not a host!"]})
+    with pytest.raises(NetworkControlError):
+        validate_policy({"mode": "normal", "block_ports": ["445"]})
+
+
+def test_block_addresses_resolve_domains_and_compile_to_wfp_block_rules(monkeypatch):
+    monkeypatch.setattr(abi, "application_id", lambda path: b"appid")
+
+    def resolver(host, *_):
+        assert host == "malware.example.com"
+        return [(2, 1, 6, "", ("203.0.113.77", 0))]
+
+    plan = build_plan({
+        "mode": "normal",
+        "block_addresses": ["203.0.113.10", "198.51.100.0/24", "malware.example.com"],
+        "block_ports": ["TCP:445", "UDP:1900"],
+    }, resolver=resolver)
+    assert plan["resolved_block_addresses"] == ["203.0.113.10/32", "198.51.100.0/24", "203.0.113.77"]
+    rules = plan["rules"]
+    out_addresses = [r for r in rules if "BlockAddress" in r["name"] and r["direction"] == "Outbound"]
+    in_addresses = [r for r in rules if "BlockAddress" in r["name"] and r["direction"] == "Inbound"]
+    assert [r["remote_address"] for r in out_addresses] == ["203.0.113.10/32", "198.51.100.0/24", "203.0.113.77"]
+    assert [r["remote_address"] for r in in_addresses] == ["203.0.113.10/32", "198.51.100.0/24", "203.0.113.77"]
+    assert all(r["action"] == "Block" for r in out_addresses + in_addresses)
+    port_out = {r["protocol"]: r for r in rules if "BlockPort" in r["name"] and r["direction"] == "Outbound"}
+    port_in = {r["protocol"]: r for r in rules if "BlockPort" in r["name"] and r["direction"] == "Inbound"}
+    assert port_out["TCP"]["remote_port"] == "445" and "local_port" not in port_out["TCP"]
+    assert port_in["TCP"]["local_port"] == "445" and "remote_port" not in port_in["TCP"]
+    assert port_out["UDP"]["remote_port"] == "1900" and port_in["UDP"]["local_port"] == "1900"
+    rows, entries = build_netctl_rows(plan)
+    # Address-only rules stay protocol ANY (one rule, all IP protocols); they
+    # are no longer expanded into TCP + UDP pairs.
+    assert len(rows) == len(rules)
+    unpacked = [abi.RULE.unpack(row) for row in rows]
+    assert any(r[12] == abi.ACTIONS["BLOCK"] and r[3] & abi.REMOTE_ADDRESS and
+               r[10] == abi.PROTOCOLS["ANY"] for r in unpacked)
+    assert any(r[12] == abi.ACTIONS["BLOCK"] and r[3] & abi.REMOTE_ADDRESS for r in unpacked)
+    assert any(r[12] == abi.ACTIONS["BLOCK"] and r[11] == abi.DIRECTIONS["outbound"] and r[8] == 445
+               for r in unpacked)
+    assert any(r[12] == abi.ACTIONS["BLOCK"] and r[11] == abi.DIRECTIONS["inbound"] and r[7] == 445
+               for r in unpacked)
+
+
+@pytest.mark.parametrize("mode", ["normal", "outbound_only", "inbound_only", "lan_only", "blocked", "whitelist"])
+def test_blocklists_apply_in_every_mode(mode):
+    policy = {"mode": mode, "block_addresses": ["203.0.113.10"], "block_ports": ["TCP:445"]}
+    if mode == "whitelist":
+        policy["allow_programs"] = [APP]
+    plan = build_plan(policy, resolver=lambda *args: [])
+    out = [r for r in plan["rules"] if r["action"] == "Block" and r["direction"] == "Outbound"]
+    inbound = [r for r in plan["rules"] if r["action"] == "Block" and r["direction"] == "Inbound"]
+    assert any(r.get("remote_address") == "203.0.113.10/32" for r in out)
+    assert any(r.get("protocol") == "TCP" and r.get("remote_port") == "445" for r in out)
+    assert any(r.get("remote_address") == "203.0.113.10/32" for r in inbound)
+    assert any(r.get("protocol") == "TCP" and r.get("local_port") == "445" for r in inbound)
+
+
+def test_blocklist_warnings_cover_unresolved_domains_and_slash_zero():
+    plan = build_plan({"mode": "normal", "block_addresses": ["0.0.0.0/0", "missing.invalid"]},
+                      resolver=lambda *args: [])
+    assert any("黑名单包含 /0" in warning for warning in plan["warnings"])
+    assert any("missing.invalid" in warning for warning in plan["warnings"])

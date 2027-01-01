@@ -7,11 +7,19 @@
   或其他 WFP 提供程序的阻止决定；
 - ``MATCH_ALL BLOCK`` 实现面板默认拒绝，只能被面板的 PERMIT 跳过。
   规则由独立的 WFP callout 执行，不随 Windows 防火墙配置文件关闭而删除；
-- IP/CIDR 通过 ``PREFIXED`` 前缀匹配；域名仍只解析应用时的地址；
+- IP/CIDR 通过 ``PREFIXED`` 前缀匹配；域名由后台周期重解析，``LocalSubnet``
+  由后台在网络切换后重算并只在规则指纹变化时重下发；
+- 无程序/端口限制的规则保留 ``ANY`` 协议（不再拆成 TCP+UDP）：ALE 授权层覆盖
+  所有协议的新建流，通道层逐包 callout 执行显式地址/协议/端口 BLOCK，并在该
+  方向没有程序级 PERMIT 时逐包执行默认拒绝（含 ICMP/GRE 等非 TCP/UDP 协议）；
+- 显式面板 BLOCK 对回环同样生效，阻止被阻断的程序经本机代理转发；无选择条件的
+  默认拒绝仍保留回环以维持 Windows 本地 IPC（RPC/LSP）；
+- 替换规则表后驱动重新评估已跟踪的 TCP 流，首条命中 BLOCK 的流立即追断；
 - 规则带独立标志和固定编号段，和 Guard 的临时 IP 封禁共存。
 
-驱动 1.2.0（ABI 2，能力位 ``DREAMAV_WFP_CAP_POLICY``）支持上述语义。旧驱动
-或未加载驱动时，apply 返回失败，不会静默退化成仅 Windows 防火墙。
+驱动 1.9.0（ABI 2，能力位 ``DREAMAV_WFP_CAP_POLICY`` +
+``DREAMAV_WFP_CAP_PACKET_FILTER`` + ``DREAMAV_WFP_CAP_POLICY_EVICT``）支持上述
+语义。旧驱动或未加载驱动时，apply 返回失败，不会静默退化成仅 Windows 防火墙。
 """
 from __future__ import annotations
 
@@ -20,6 +28,7 @@ import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 from typing import Any, Callable, Iterable
 
@@ -27,6 +36,7 @@ from . import wfp_client as abi
 
 NETCTL_RULE_PREFIX = "DreamAV-NetCtl-"
 REQUIRED_DRIVER = abi.POLICY_DRIVER_VERSION
+_POLICY_CAPABILITIES = ("default_deny", "packet_filter", "policy_eviction")
 
 
 class WfpPolicyError(RuntimeError):
@@ -72,7 +82,16 @@ def _describe(entry: dict[str, Any]) -> dict[str, Any]:
             result[key] = value
     if entry.get("match_all"):
         result["match_all"] = True
+    if entry.get("packet_default"):
+        result["packet_default"] = True
     return result
+
+
+def _missing_policy_capabilities(version: dict[str, Any]) -> list[str]:
+    capabilities = version.get("capabilities")
+    if not isinstance(capabilities, dict):
+        capabilities = {}
+    return [name for name in _POLICY_CAPABILITIES if not capabilities.get(name)]
 
 
 def _subnet_list(values: Iterable[str] | None) -> list[str]:
@@ -102,6 +121,15 @@ def build_netctl_rows(
     next_id = abi.NETWORK_ID_START
     broad_blocks = set()
 
+    # Packet-layer enforcement cannot distinguish a program-scoped PERMIT.
+    # Only mark default-deny for per-packet evaluation when that direction has
+    # no program-based allow rule; ALE still enforces the app-aware default.
+    program_permits: set[str] = set()
+    for fire_rule in plan.get("rules") or []:
+        if (isinstance(fire_rule, dict) and str(fire_rule.get("action") or "") == "Allow"
+                and str(fire_rule.get("program") or "")):
+            program_permits.add(str(fire_rule.get("direction") or "").lower())
+
     def add(fields: dict[str, Any], entry: dict[str, Any]) -> None:
         nonlocal next_id
         if next_id >= abi.NETWORK_ID_LIMIT:
@@ -113,8 +141,8 @@ def build_netctl_rows(
         rows.append(row)
         entries.append(_describe(entry))
         next_id += 1
-        if fields.get("match_all") and not fields.get("family") and fields.get("protocol", "ANY") == "ANY":
-            broad_blocks.add(fields["direction"])
+        if fields.get("match_all") and not fields.get("family"):
+            broad_blocks.add((fields["direction"], fields.get("protocol", "ANY")))
 
     for fire_rule in plan.get("rules") or []:
         if not isinstance(fire_rule, dict):
@@ -131,20 +159,28 @@ def build_netctl_rows(
             raise WfpPolicyError(f"规则动作无效：{name}")
         program = str(fire_rule.get("program") or "")
         remote_address = str(fire_rule.get("remote_address") or "")
-        protocol = str(fire_rule.get("protocol") or "ANY").upper()
+        protocol = str(fire_rule.get("protocol") or "ANY").strip().upper()
         local_port = fire_rule.get("local_port") or 0
         remote_port = fire_rule.get("remote_port") or 0
-        if protocol not in abi.PROTOCOLS:
-            raise WfpPolicyError(f"WFP 规则不支持协议 {protocol}：{name}")
+        try:
+            protocol_code = abi.protocol_number(protocol)
+        except ValueError as exc:
+            raise WfpPolicyError(f"WFP 规则不支持协议 {protocol}：{name}") from exc
         try:
             local_port = int(local_port) if local_port else 0
             remote_port = int(remote_port) if remote_port else 0
         except (TypeError, ValueError) as exc:
             raise WfpPolicyError(f"规则端口无效：{name}") from exc
+        if (local_port or remote_port) and protocol_code not in (6, 17):
+            raise WfpPolicyError(f"端口规则必须指定 TCP 或 UDP：{name}")
+        # An unconstrained protocol selector is emitted as one ANY rule and is
+        # enforced for every IP protocol (ALE for new flows, transport packet
+        # layers for every packet where no app/PID selector is involved).
+        protocols = (protocol,)
         base_entry: dict[str, Any] = {
             "name": name, "direction": direction, "action": firewall_action,
             "program": program, "remote_address": remote_address,
-            "protocol": protocol if protocol != "ANY" else "",
+            "protocol": protocol if protocol_code != 0 else "",
             "local_port": local_port, "remote_port": remote_port,
         }
         common: dict[str, Any] = {"direction": direction, "action": action, "name": name,
@@ -154,36 +190,88 @@ def build_netctl_rows(
                 raise WfpPolicyError("仅局域网模式需要本机局域网网段，但没有枚举到可用网段")
             for subnet in subnets:
                 fields = {**common, "remote_address": subnet,
-                          "protocol": protocol, "local_port": local_port, "remote_port": remote_port}
+                          "protocol": protocol, "local_port": local_port,
+                          "remote_port": remote_port}
                 if program:
                     fields["program"] = program
                 add(fields, {**base_entry, "remote_address": subnet})
             continue
         has_selector = bool(program or remote_address or local_port or remote_port)
         if action == "BLOCK" and not has_selector:
-            # 无选择条件的阻断在驱动中属于默认拒绝组。
-            add({**common, "match_all": True, "protocol": protocol},
-                {**base_entry, "match_all": True})
+            # 无选择条件的阻断在驱动中属于默认拒绝组；无程序级放行时同样
+            # 下发逐包默认拒绝标记，避免显式 Block All 绕过传输层逐包过滤。
+            packet_default = direction not in program_permits
+            add({**common, "match_all": True, "protocol": "ANY",
+                 "packet_default": packet_default},
+                {**base_entry, "match_all": True, "packet_default": packet_default})
             continue
-        fields = {**common, "remote_address": remote_address, "protocol": protocol,
-                  "local_port": local_port, "remote_port": remote_port}
-        if program:
-            fields["program"] = program
-        add(fields, base_entry)
+        for selected_protocol in protocols:
+            fields = {**common, "remote_address": remote_address, "protocol": selected_protocol,
+                      "local_port": local_port, "remote_port": remote_port}
+            if program:
+                fields["program"] = program
+            add(fields, {**base_entry})
 
     defaults = set(plan.get("default_deny") or ())
     for direction, suffix in (("outbound", "Out"), ("inbound", "In")):
-        if direction in defaults and direction not in broad_blocks:
-            name = NETCTL_RULE_PREFIX + "Default-Deny-" + suffix
-            add({"direction": direction, "action": "BLOCK", "match_all": True, "name": name},
-                {"name": name, "direction": direction, "action": "Block", "match_all": True})
+        if direction in defaults:
+            if (direction, "ANY") in broad_blocks:
+                continue
+            packet_default = direction not in program_permits
+            name = NETCTL_RULE_PREFIX + f"Default-Deny-{suffix}-ALL"
+            add({"direction": direction, "action": "BLOCK", "match_all": True,
+                 "protocol": "ANY", "packet_default": packet_default, "name": name},
+                {"name": name, "direction": direction, "action": "Block",
+                 "match_all": True, "packet_default": packet_default})
     return rows, entries
 
 
+def _subnets_from_interfaces(interfaces: Iterable[tuple[str, Iterable[tuple[int, str, str]]]]) -> list[str]:
+    networks: list[str] = []
+    for _name, addresses in interfaces:
+        for family, address, netmask in addresses:
+            if family != socket.AF_INET or not netmask:
+                continue
+            text = str(address).split("%", 1)[0]
+            try:
+                interface = ipaddress.ip_interface(f"{text}/{netmask}")
+            except ValueError:
+                continue
+            network = interface.network
+            if network.prefixlen in (0, network.max_prefixlen) or (
+                    interface.ip.is_loopback or interface.ip.is_unspecified or
+                    interface.ip.is_multicast):
+                continue
+            value = str(network)
+            if value not in networks:
+                networks.append(value)
+    return sorted(networks)
+
+
 def system_local_subnets() -> list[str]:
-    """只读采样从已连接接口的首选地址推导的网段（含虚拟接口）。"""
+    """只读采样从已连接接口推导的网段（含虚拟接口）。
+
+    优先使用 psutil 的本地接口快照，便于后台动态跟随网络切换而无进程开销；
+    不可用时回退到 PowerShell 枚举。
+    """
     if os.name != "nt":
         raise WfpPolicyError("只能从 Windows 网络接口枚举局域网网段")
+    try:
+        import psutil
+
+        stats = psutil.net_if_stats()
+        rows: list[tuple[str, list[tuple[int, str, str]]]] = []
+        for name, addresses in psutil.net_if_addrs().items():
+            status = stats.get(name)
+            if status is None or not status.isup:
+                continue
+            rows.append((name, [(int(item.family), str(item.address), str(item.netmask or ""))
+                                for item in addresses]))
+        return _subnets_from_interfaces(rows)
+    except ImportError:
+        pass
+    except Exception:
+        pass
     script = r"""
 $ErrorActionPreference='Stop'
 $connected=@(Get-NetIPInterface | Where-Object ConnectionState -eq Connected |
@@ -247,7 +335,7 @@ class WfpPolicyBackend:
         self._status_func = status_func or abi.driver_status
         self._subnet_provider = subnet_provider or system_local_subnets
 
-    def _rows(self, plan: dict[str, Any]) -> tuple[list[bytes], list[dict[str, Any]]]:
+    def _rows(self, plan: dict[str, Any]) -> tuple[list[bytes], list[dict[str, Any]], list[str]]:
         needs_subnets = any(
             isinstance(rule, dict) and rule.get("remote_address") == "LocalSubnet"
             for rule in (plan.get("rules") or [])
@@ -261,19 +349,23 @@ class WfpPolicyBackend:
             except Exception as exc:  # noqa: BLE001
                 raise WfpPolicyError(f"无法枚举本机局域网网段：{exc}") from exc
             subnets = _subnet_list(reported)
-        return build_netctl_rows(plan, local_subnets=subnets)
+        rows, entries = build_netctl_rows(plan, local_subnets=subnets)
+        return rows, entries, subnets
+
+    def plan_fingerprint(self, plan: dict[str, Any]) -> str:
+        """Return the driver-row fingerprint for a plan without writing rules."""
+        rows, _entries, _subnets = self._rows(plan)
+        return fingerprint_rows(rows)
 
     def preview(self, plan: dict[str, Any]) -> dict[str, Any]:
         try:
-            rows, entries = self._rows(plan)
+            rows, entries, subnets = self._rows(plan)
         except WfpPolicyError as exc:
             return {"ok": False, "error": str(exc), "rules": [], "rule_count": 0,
                     "required_driver": REQUIRED_DRIVER, "required_abi": abi.ABI}
         return {"ok": True, "rules": entries, "rule_count": len(rows),
                 "required_driver": REQUIRED_DRIVER, "required_abi": abi.ABI,
-                "selected_networks": self._subnet_provider() if any(
-                    isinstance(rule, dict) and rule.get("remote_address") == "LocalSubnet"
-                    for rule in plan.get("rules") or []) else []}
+                "selected_networks": subnets}
 
     def inspect(self) -> dict[str, Any]:
         try:
@@ -284,11 +376,13 @@ class WfpPolicyBackend:
         if not isinstance(capabilities, dict):
             capabilities = {}
         ready = bool(info.get("ready"))
-        capable = bool(capabilities.get("default_deny"))
+        missing = _missing_policy_capabilities(info)
+        capable = not missing
         result: dict[str, Any] = {
             "loaded": info.get("loaded"),
             "ready": ready,
             "capable": capable,
+            "missing_capabilities": missing,
             "version": info.get("version"),
             "abi": info.get("abi"),
             "engine_status": info.get("engine_status"),
@@ -313,8 +407,8 @@ class WfpPolicyBackend:
                 result["error"] = f"WFP 规则读取失败：{exc}"
         if ready and not capable:
             result["error"] = (
-                f"DreamAVWfp {info.get('version') or '旧版本'} 不支持默认拒绝策略，"
-                f"需要 {REQUIRED_DRIVER} 或更高版本"
+                f"DreamAVWfp {info.get('version') or '旧版本'} 缺少网络控制能力"
+                f"（{', '.join(missing)}），需要 {REQUIRED_DRIVER} 或更高版本"
             )
         elif not ready and not result["error"]:
             result["error"] = "DreamAVWfp 驱动未就绪"
@@ -323,16 +417,18 @@ class WfpPolicyBackend:
 
     def apply(self, plan: dict[str, Any]) -> dict[str, Any]:
         try:
-            rows, entries = self._rows(plan)
+            rows, entries, _subnets = self._rows(plan)
             with self._client_factory(write=True) as client:
                 version = client.version()
                 if not version.get("ready"):
                     return {"ok": False, "error": "DreamAVWfp 未就绪："
                             + str(version.get("engine_status") or "未知状态")}
-                if not (version.get("capabilities") or {}).get("default_deny"):
+                missing = _missing_policy_capabilities(version)
+                if missing:
                     return {"ok": False, "error":
-                            f"DreamAVWfp {version.get('version') or '旧版本'} 不支持网络控制所需的默认拒绝能力，"
-                            f"请安装 {REQUIRED_DRIVER} 或更高版本"}
+                            f"DreamAVWfp {version.get('version') or '旧版本'} 缺少网络控制能力"
+                            f"（{', '.join(missing)}），需要 {REQUIRED_DRIVER} 或更高版本，"
+                            "才能逐包覆盖全部协议、追断既有连接并阻止回环绕过"}
                 previous = self._replace_owned(client, rows)
                 return {
                     "ok": True,

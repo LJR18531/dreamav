@@ -415,6 +415,10 @@ class ApiServer:
                 if isinstance(restored, dict) and not restored.get("ok", True):
                     log.warning("网络控制 WFP 规则启动恢复未完成: %s",
                                 restored.get("error") or restored.get("warnings"))
+            # 后台跟随接口网段与 DNS/CDN 变化，只在下发结果变化时重新写入驱动。
+            start_monitor = getattr(getattr(self.api, "_network_control", None), "start_monitor", None)
+            if callable(start_monitor):
+                start_monitor()
         except Exception as exc:  # noqa: BLE001 - 恢复失败不影响界面启动，状态面板会显示降级
             log.warning("网络控制 WFP 规则启动恢复异常: %s", exc)
         try:
@@ -430,6 +434,12 @@ class ApiServer:
         return self.url
 
     def stop(self) -> None:
+        try:
+            stop_monitor = getattr(getattr(self.api, "_network_control", None), "stop_monitor", None)
+            if callable(stop_monitor):
+                stop_monitor()
+        except Exception as exc:
+            log.warning("网络控制动态监测停止失败: %s", exc)
         try:
             self.api.shutdown_r0_file()
         except Exception as exc:

@@ -318,3 +318,13 @@ python -m dreamav.network.wfp_cli flow-stats
 - 去重主机与去重端口采用双阈值 OR：单目标多端口（如横向 SMB/RDP 探测）由 `PortThreshold` 命中，同端口多主机（如子网 445 扫荡）由 `HostThreshold` 命中；单连接高频到同一 `host:port` 仍由 1.6.0 出口速度守卫覆盖，两者互补。
 - 刹车是减损控制：只阻断新 ALE 出站连接与可选追断已跟踪的出站 TCP 流，不改写静态规则、不解析应用层负载、不覆盖应急锁定/隔离租约的更高优先级；无法追断 UDP/ICMP 已有会话（与 1.4.0 流追踪边界一致）。
 - 真实内核加载后的窗口计时、刹车到期、64 桶淘汰、`FwpsFlowAbort0` 追断与卸载无 BSOD 仍需在隔离 VM 使用测试签名包实测；本机 Release 构建通过 MSVC `/analyze` 与 InfVerif/Inf2Cat（INF `DriverVer=12/19/2026,1.8.0.0`），构建产物不入库。
+
+## 10. 1.9.0 网络控制边界扩展（逐包过滤 / 追断既有流 / 动态网段与域名，2027-01-01）
+
+1. **全协议与逐包过滤**：网络面板无端口限制的规则不再拆成 TCP+UDP，而是单条 `ANY`（IP 协议号 0）规则：ALE 授权层覆盖所有协议的新建连接；驱动在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6`、`FWPM_LAYER_INBOUND_TRANSPORT_V4/V6` 新增传输层 callout（`PacketClassify`），对全部 IP 协议逐包判定显式地址/协议/端口 BLOCK 与面板 PERMIT。
+2. **逐包默认拒绝**：新增规则位 `DREAMAV_WFP_PACKET_DEFAULT (0x800)`，仅当某方向没有程序级 PERMIT 时，用户态规划器才给该方向的 `MATCH_ALL` 默认拒绝规则打此标记；驱动在包层对其非回环包阻断（含 ICMP/GRE/ESP 等非 TCP/UDP 协议）。有程序白名单的方向仍由 ALE 按进程执行，传输层没有 PID/AppID 上下文，不能误拦被放行的程序。
+3. **策略替换即追断既有 TCP 流**：`ReplaceRules` 换表后调用 `EvictFlowsForTable`，按新表确定性顺序重新评估全部已跟踪 TCP 流，首条命中 BLOCK 即 `FwpsFlowAbort0` 追断并记录 `EVENT_FLAG_FLOW_EVICTED`。`FlowMatchesRule` 覆盖 PID/AppID、端口、IPv4/IPv6 前缀、IPv4-mapped IPv6、方向与回环语义。
+4. **回环策略修复**：原 `(panel && loopback)` 无条件跳过改为仅 `MATCH_ALL` 默认拒绝保留回环（Windows 本地 RPC/LSP 等本地 IPC 需要）；显式面板 BLOCK（block_programs/block_addresses/block_ports）现在对回环同样生效，防止被阻断程序经本机代理/IPC 转发。
+5. **动态跟随网络与 DNS**：`NetworkControl` 新增后台 monitor（默认 2 秒检查接口网段，20 秒强制重解析域名）；用 `plan_fingerprint(plan)` 与已保存指纹比较，只在网段/解析结果实际变化时重新下发，无变化不写驱动。`LocalSubnet` 不再一次性计算；DNS 解析失败或暂时无地址时保留最后一次成功的规则，不因 NXDOMAIN 删除旧封禁 IP。`status()["dynamic"]` 可观察运行状态，GUI 服务启动/停止自动接线。
+6. **ABI 与能力校验**：驱动版本 `0x00010900`（1.9.0），新增 `CAP_PACKET_FILTER (512)`、`CAP_POLICY_EVICT (1024)`；Python `POLICY_DRIVER_VERSION="1.9.0"`，`WfpPolicyBackend.apply` 强校验 `default_deny/packet_filter/policy_eviction`，旧驱动明确报缺失能力，不静默降级、不写规则。
+7. **测试与边界**：`tests/test_network_wfp_boundary.py` 覆盖 ANY/逐包默认位、旧驱动能力拒绝、网段切换重下发、无变化不写驱动、域名重解析且失败保留 last-known-good、monitor 启停与无回环网段；与 WFP/network 现有回归合计通过。真实内核加载后的逐包阻断、既有 TCP 流追断与卸载无 BSOD 仍需隔离 VM 测试签名包实测；本机构建产物未签名、不随仓库提交。程序级 BLOCK 对既有 UDP/ICMP 流没有 flow context 可追断；有程序级 PERMIT 的方向，既有 UDP/ICMP 会话不由传输层逐包默认拒绝覆盖。
