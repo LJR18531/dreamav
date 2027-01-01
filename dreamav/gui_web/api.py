@@ -4201,6 +4201,100 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "rules": []}
 
+    # ---- 文件粉碎（需显式确认，默认只返回计划）
+    def file_shred_plan(self, path: str = "", recursive: bool = False,
+                        passes: Any = 3) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().file_shred_plan(
+                str(path or ""), recursive=bool(recursive), passes=passes)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def file_shred_execute(self, path: str = "", confirm: bool = False,
+                           recursive: bool = False, passes: Any = 3) -> dict[str, Any]:
+        try:
+            # 破坏性操作只接受 JSON 布尔 true，避免 "false" 字符串被 bool() 误判为真
+            confirmed = confirm is True
+            return self._enh_security_suite().file_shred_execute(
+                str(path or ""), confirm=confirmed, recursive=bool(recursive), passes=passes)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def file_shred_history(self, limit: Any = 50) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().file_shred_history(limit)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "items": []}
+
+    # ---- 网络体检（断网修复）与 DHCP 检测
+    def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
+        try:
+            from ..scan import network_doctor
+
+            return network_doctor.diagnose_network(limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "checks": [], "actions": []}
+
+    def network_doctor_repair(self, action: str = "", confirm: bool = False,
+                              adapter: str = "") -> dict[str, Any]:
+        try:
+            from ..scan import network_doctor
+
+            backup_dir = self._enh_security_suite().root / "network_doctor"
+            return network_doctor.repair_network(
+                str(action or ""), confirm=confirm is True, adapter=str(adapter or ""),
+                backup_dir=backup_dir)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def dhcp_guard_audit(self, active: bool = False, timeout: Any = 3.0) -> dict[str, Any]:
+        try:
+            from ..scan import dhcp_guard
+
+            path = self._enh_security_suite().root / "dhcp_guard" / "trusted_servers.json"
+            baseline = dhcp_guard.load_trusted_servers(path)
+            try:
+                timeout_f = max(0.5, min(10.0, float(timeout)))
+            except (TypeError, ValueError):
+                timeout_f = 3.0
+            return dhcp_guard.audit_dhcp(
+                active=active is True, timeout=timeout_f, baseline=baseline)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "items": [], "servers": []}
+
+    def dhcp_guard_trust(self, servers: Any = "", clear: bool = False) -> dict[str, Any]:
+        try:
+            from ..scan import dhcp_guard
+
+            path = self._enh_security_suite().root / "dhcp_guard" / "trusted_servers.json"
+            if clear is True:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    return {"ok": False, "error": f"清除 DHCP 信任基线失败：{type(exc).__name__}: {exc}"}
+                return {"ok": True, "servers": [], "cleared": True, "path": str(path)}
+            if isinstance(servers, str):
+                items = [x.strip() for x in servers.replace(";", ",").split(",") if x.strip()]
+            elif isinstance(servers, (list, tuple)):
+                items = [str(x).strip() for x in servers if str(x).strip()]
+            else:
+                return {"ok": False, "error": "servers 必须是 IP 列表或逗号分隔字符串"}
+            if not items:
+                return {"ok": False, "error": "至少提供一个 DHCP 服务器 IPv4 地址"}
+            valid_new = dhcp_guard.normalize_trusted_servers(items)
+            if len(valid_new) != len({str(x).strip() for x in items}):
+                bad = [str(x) for x in items
+                       if not dhcp_guard._normalize_ipv4(x) or dhcp_guard._is_bad_server(dhcp_guard._normalize_ipv4(x))]
+                return {"ok": False, "error": f"包含无效或不可作为服务器的地址：{', '.join(bad) or '格式错误'}"}
+            existing = dhcp_guard.load_trusted_servers(path)
+            merged = existing + [x for x in valid_new if x not in existing]
+            res = dhcp_guard.save_trusted_servers(path, merged)
+            if res.get("ok"):
+                res["added"] = [x for x in valid_new if x not in existing]
+            return res
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     # ---- 场景识别与免打扰
     def scenario_status(self) -> dict[str, Any]:
         try:

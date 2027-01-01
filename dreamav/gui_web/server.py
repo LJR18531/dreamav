@@ -104,6 +104,9 @@ _SECURITY_WRITES = {
     "ransom_vault_configure", "ransom_vault_backup_now", "ransom_vault_change_password",
     "ransom_vault_mount", "ransom_vault_unmount",
     "file_unlock_terminate",
+    "file_shred_execute",
+    "network_doctor_repair",
+    "dhcp_guard_trust",
     "scenario_detect", "scenario_configure",
     "notification_center_push", "notification_center_dismiss",
     "notification_center_clear", "notification_center_configure",
@@ -117,6 +120,8 @@ _SECURITY_WRITES = {
 _SECURITY_READS = {
     "security_center_status", "ransom_vault_status",
     "file_unlock_scan", "file_unlock_unresponsive", "file_unlock_temp_rules",
+    "file_shred_plan", "file_shred_history",
+    "network_doctor_report", "dhcp_guard_audit",
     "scenario_status", "notification_center_status",
     "url_guard_classify", "url_guard_events",
     "privacy_guard_status", "privacy_guard_check",

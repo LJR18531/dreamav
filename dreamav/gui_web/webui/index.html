@@ -1022,7 +1022,7 @@
 
         <!-- 安全体验中心 -->
         <section class="panel-view" data-view="suite" data-active-tab="efficiency" hidden>
-          <p class="panel-desc">防勒索保险库、文件解除占用、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理。所有能力均为 DreamAV 原创实现。</p>
+          <p class="panel-desc">防勒索保险库、文件解除占用、安全文件粉碎、网络体检与 DHCP 检测、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理。所有能力均为 DreamAV 原创实现。</p>
           <div class="clarity-tabs" id="suite-tabs" role="tablist" aria-label="安全体验中心分类">
             <button class="clarity-tab is-active" type="button" role="tab" aria-selected="true" data-suite-tab="efficiency">场景与效率</button>
             <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-suite-tab="privacy">数据与隐私</button>
@@ -1099,6 +1099,23 @@
             </div>
             <div class="enh-list enh-compact" id="suite-unlocker-list"><div class="enh-empty">尚未扫描</div></div>
             <div class="enh-muted" id="suite-unlocker-temp">临时执行控制规则：无</div>
+          </div>
+
+          <div class="panel-card" id="suite-netdoctor-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">网络体检与 DHCP 检测</div><div class="enh-card-sub">只读检查 IP、默认网关、DHCP 租约、DNS、代理/PAC、Winsock LSP/NSP、hosts 与网络服务启动类型；主动 DHCP 探测只发送 DISCOVER，不领取租约。</div></div><span class="enh-pill" id="suite-netdoctor-pill">未体检</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-netdoctor-run">开始体检</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-netdoctor-dhcp">检测 DHCP 租约</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-netdoctor-probe">主动探测 DHCP 服务器</button>
+            </div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-netdoctor-adapter" placeholder="适配器名称（可选，如 WLAN；留空为全部）" style="max-width:250px" />
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-netdoctor-flush">刷新 DNS 缓存</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-netdoctor-renew">重新获取 DHCP</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-netdoctor-reset-proxy">关闭当前用户代理</button>
+            </div>
+            <div class="enh-muted" id="suite-netdoctor-summary">体检只读；修复动作会先请求确认，且不会自动重置 Winsock 或重启网卡。</div>
+            <div class="enh-list enh-compact" id="suite-netdoctor-list"><div class="enh-empty">点击「开始体检」查看网络状态与安全线索</div></div>
           </div>
 
           <div class="panel-card" id="suite-notification-card">
@@ -1179,6 +1196,23 @@
               <button class="btn btn-sm btn-secondary" type="button" id="suite-rightclick-scan">扫描右键菜单</button>
             </div>
             <div class="enh-list enh-compact" id="suite-rightclick-list"><div class="enh-empty">点击扫描查看已注册的右键扩展</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-shred-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">安全文件粉碎</div><div class="enh-card-sub">先生成计划并二次确认，再以多遍随机覆写、截断、随机改名后删除；拒绝系统目录、符号链接与关键系统文件，不结束占用进程；SSD/快照介质无法保证物理彻底擦除。</div></div><span class="enh-pill" id="suite-shred-pill">就绪</span></div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-shred-path" placeholder="输入要粉碎的文件或目录绝对路径" />
+              <input class="enh-input" id="suite-shred-passes" type="number" min="1" max="7" value="3" title="覆写遍数 1-7" style="max-width:96px" />
+              <label class="enh-check"><input type="checkbox" id="suite-shred-recursive" /><span>递归粉碎目录</span></label>
+            </div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-shred-plan">生成粉碎计划</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-shred-exec" disabled>确认并执行粉碎</button>
+            </div>
+            <div class="enh-muted" id="suite-shred-plan-info">尚未生成粉碎计划；不会自动粉碎任何文件。</div>
+            <div class="enh-list enh-compact" id="suite-shred-plan-list"><div class="enh-empty">输入路径后生成计划，确认文件清单后再执行</div></div>
+            <div class="enh-muted" id="suite-shred-history-info">粉碎历史：读取中…</div>
+            <div class="enh-list enh-compact" id="suite-shred-history"><div class="enh-empty">暂无粉碎记录</div></div>
           </div>
         </section>
 

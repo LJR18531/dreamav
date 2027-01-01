@@ -808,6 +808,244 @@
     });
   }
 
+  /* ------------------------------------------------------------ 网络体检与 DHCP 检测 */
+  function renderNetworkDoctor(data) {
+    const list = $('#suite-netdoctor-list');
+    const pill = $('#suite-netdoctor-pill');
+    const summary = $('#suite-netdoctor-summary');
+    if (!list) return;
+    if (!data || data.ok === false) {
+      if (pill) pill.textContent = '体检失败';
+      if (summary) summary.textContent = (data && data.error) || '网络体检失败';
+      list.innerHTML = `<div class="enh-empty">${esc((data && data.error) || '网络体检失败')}</div>`;
+      return;
+    }
+    if (pill) pill.textContent = data.status_label || '已完成';
+    if (summary) {
+      summary.textContent = `${data.generated_at_text || ''} · 异常 ${data.errors || 0} 项 · 需关注 ${data.warnings || 0} 项 · 安全线索 ${data.security_findings_count || 0} 条。体检本身只读；修复按钮会再次确认。`;
+    }
+    const rows = (data.checks || []).map((c) => {
+      const advice = c.advice ? `<div class="enh-row-sub">建议：${esc(c.advice)}</div>` : '';
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(c.title || c.id || '')} <span class="enh-chip">${esc(c.status_label || c.status || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(c.detail || '')}</div>${advice}</div></div>`;
+    });
+    const findings = (data.security_findings || []).slice(0, 8).map((f) => {
+      const label = { critical: '严重', high: '高危', medium: '中危', low: '低危' }[f.severity] || f.severity || '';
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">安全线索 · ${esc(f.kind_label || f.kind || '')} <span class="enh-chip">${esc(label)}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.name || '')}：${esc(f.reason || '')}</div></div></div>`;
+    });
+    list.innerHTML = (rows.concat(findings).join('')) || '<div class="enh-empty">未发现需要列出的检查项</div>';
+  }
+
+  function renderDhcpAudit(data) {
+    const list = $('#suite-netdoctor-list');
+    const pill = $('#suite-netdoctor-pill');
+    const summary = $('#suite-netdoctor-summary');
+    if (!list) return;
+    if (!data || data.ok === false) {
+      if (pill) pill.textContent = 'DHCP 检测失败';
+      if (summary) summary.textContent = (data && data.error) || 'DHCP 检测失败';
+      list.innerHTML = `<div class="enh-empty">${esc((data && data.error) || 'DHCP 检测失败')}</div>`;
+      return;
+    }
+    const items = data.items || [];
+    if (pill) pill.textContent = items.length ? `DHCP 发现 ${items.length} 项` : 'DHCP 正常';
+    const bits = [`接口 ${data.interfaces_count || 0} 个（启用 DHCP ${data.dhcp_enabled_count || 0} 个）`];
+    if ((data.servers || []).length) bits.push(`服务器：${data.servers.join(', ')}`);
+    if (data.probe_sent) bits.push('已发送 DHCPDISCOVER 主动探测（未领取租约）');
+    if (data.probe_error) bits.push(`主动探测失败：${data.probe_error}`);
+    if (summary) summary.textContent = bits.join(' · ');
+    if (!items.length) {
+      const extra = data.probe_sent ? '' : '；可点击「主动探测 DHCP 服务器」发现局域网内应答服务器';
+      list.innerHTML = `<div class="enh-empty">未发现 DHCP 租约或应答异常${esc(extra)}</div>`;
+      return;
+    }
+    list.innerHTML = items.map((row) => {
+      const label = { critical: '严重', high: '高危', medium: '中危', low: '低危' }[row.severity] || row.severity || '';
+      const reason = row.risk_reason || (row.reasons || []).join('；') || row.value || '';
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(row.kind_label || row.kind || 'DHCP')} · ${esc(row.name || '')} <span class="enh-chip">${esc(label)}</span></div>` +
+        `<div class="enh-row-sub">${esc(reason)}</div></div></div>`;
+    }).join('');
+  }
+
+  async function runNetworkDoctor() {
+    const pill = $('#suite-netdoctor-pill');
+    if (pill) pill.textContent = '体检中…';
+    const data = await api('network_doctor_report', 20);
+    renderNetworkDoctor(data);
+  }
+
+  async function runDhcpAudit(active) {
+    const pill = $('#suite-netdoctor-pill');
+    if (pill) pill.textContent = active ? '正在发送 DHCPDISCOVER…' : '检测中…';
+    const data = await api('dhcp_guard_audit', Boolean(active), 3.0);
+    renderDhcpAudit(data);
+  }
+
+  function bindNetworkDoctor() {
+    $('#suite-netdoctor-run')?.addEventListener('click', runNetworkDoctor);
+    $('#suite-netdoctor-dhcp')?.addEventListener('click', () => runDhcpAudit(false));
+    $('#suite-netdoctor-probe')?.addEventListener('click', () => runDhcpAudit(true));
+    $('#suite-netdoctor-flush')?.addEventListener('click', async () => {
+      const ok = await secureConfirm('刷新 DNS 缓存', '将执行固定命令 ipconfig /flushdns 清除本机 DNS 解析缓存；不会修改任何持久配置。', '确认刷新', false);
+      if (!ok) return;
+      const res = await api('network_doctor_repair', 'flush_dns', true, '');
+      if (res && res.ok) { toast(res.note || 'DNS 缓存已刷新'); return; }
+      toast(`刷新失败：${(res && res.error) || '未知错误'}`, 'error');
+    });
+    $('#suite-netdoctor-renew')?.addEventListener('click', async () => {
+      const adapter = String($('#suite-netdoctor-adapter')?.value || '').trim();
+      const target = adapter ? `适配器「${adapter}」` : '全部适配器';
+      const ok = await secureConfirm('重新获取 DHCP 租约', `将执行 ipconfig /renew ${adapter ? `"${adapter}"` : ''}（${target}），网络会短暂刷新，可能影响正在进行的下载或远程连接。不会更改静态配置。`, '确认续租', true);
+      if (!ok) return;
+      const res = await api('network_doctor_repair', 'renew_dhcp', true, adapter);
+      if (res && res.ok) { toast(res.note || 'DHCP 租约已刷新'); return; }
+      toast(`重新获取 DHCP 失败：${(res && res.error) || '未知错误'}`, 'error');
+    });
+    $('#suite-netdoctor-reset-proxy')?.addEventListener('click', async () => {
+      const ok = await secureConfirm('关闭当前用户代理并清除 PAC', '将先把当前用户代理/PAC 设置备份到 JSON 文件，再关闭当前用户代理并清除 ProxyServer/AutoConfigURL；不会改动机器级 WinHTTP 代理。若你正在使用企业代理/VPN，请先确认。', '确认修改', true);
+      if (!ok) return;
+      const res = await api('network_doctor_repair', 'reset_proxy', true, '');
+      if (res && res.ok) {
+        toast(`已关闭当前用户代理${res.backup_path ? '，备份：' + res.backup_path : ''}`);
+      } else {
+        toast(`重置代理失败：${(res && res.error) || '未知错误'}`, 'error');
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------ 文件粉碎 */
+  let shredPlan = null;
+
+  function setShredExecEnabled(enabled) {
+    const btn = $('#suite-shred-exec');
+    if (btn) btn.disabled = !enabled;
+  }
+
+  function clearShredPlan(message) {
+    shredPlan = null;
+    setShredExecEnabled(false);
+    const info = $('#suite-shred-plan-info');
+    if (info) info.textContent = message || '尚未生成粉碎计划；不会自动粉碎任何文件。';
+    const list = $('#suite-shred-plan-list');
+    if (list) list.innerHTML = '<div class="enh-empty">输入路径后生成计划，确认文件清单后再执行</div>';
+    const pill = $('#suite-shred-pill');
+    if (pill) pill.textContent = '就绪';
+  }
+
+  function renderShredPlan(plan) {
+    const list = $('#suite-shred-plan-list');
+    const info = $('#suite-shred-plan-info');
+    const pill = $('#suite-shred-pill');
+    if (!list) return;
+    if (!plan || plan.ok === false) {
+      setShredExecEnabled(false);
+      if (pill) pill.textContent = plan && plan.blocked ? '已阻止' : '无法粉碎';
+      if (info) info.textContent = ((plan && plan.reasons) || [(plan && plan.error) || '生成计划失败']).join('；');
+      list.innerHTML = `<div class="enh-empty">${esc(((plan && (plan.error || (plan.reasons || []).join('；'))) || '生成计划失败'))}</div>`;
+      return;
+    }
+    const kindLabel = plan.kind === 'directory' ? '目录' : '文件';
+    if (pill) pill.textContent = plan.kind === 'directory' ? `${plan.file_count || 0} 文件 / ${plan.dir_count || 0} 目录` : `文件 ${plan.total_size_text || ''}`;
+    if (info) {
+      info.textContent = `计划：${kindLabel} · ${plan.file_count || 0} 个文件 · ${plan.total_size_text || '0 B'} · ${plan.passes || 3} 遍随机覆写` +
+        (plan.recursive ? ' · 递归目录' : '') + (plan.warnings && plan.warnings.length ? ` · 注意：${plan.warnings.join('；')}` : '');
+    }
+    const entries = plan.entries || [];
+    const rows = entries.slice(0, 30).map((e) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${e.kind === 'dir' ? '目录' : '文件'} · ${esc(e.path || '')}</div>` +
+      `<div class="enh-row-sub">${e.kind === 'dir' ? '粉碎完成后删除（仅空目录）' : esc(fmtSize(e.size || 0))}</div></div></div>`);
+    if (plan.entries_truncated || entries.length > 30) {
+      rows.push(`<div class="enh-empty">仅预览前 30 项，共 ${plan.entries_total || 0} 项</div>`);
+    }
+    if (!rows.length) rows.push('<div class="enh-empty">空目录：执行后将删除该空目录</div>');
+    list.innerHTML = rows.join('');
+    setShredExecEnabled(true);
+  }
+
+  async function loadShredHistory() {
+    const list = $('#suite-shred-history');
+    const info = $('#suite-shred-history-info');
+    if (!list) return;
+    const res = await api('file_shred_history', 5);
+    if (!res || res.ok === false) {
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '读取粉碎历史失败')}</div>`;
+      return;
+    }
+    const items = res.items || [];
+    if (info) info.textContent = `粉碎历史：最近 ${items.length} 条`;
+    if (!items.length) {
+      list.innerHTML = '<div class="enh-empty">暂无粉碎记录</div>';
+      return;
+    }
+    list.innerHTML = items.map((row) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(row.path || '')} <span class="enh-chip">${esc(row.status === 'shredded' ? '已完成' : row.status === 'partial' ? '部分完成' : '失败')}</span></div>` +
+      `<div class="enh-row-sub">${esc(row.time || '')} · ${row.files || 0} 文件 · ${esc(fmtSize(row.bytes || 0))} · ${row.passes || 0} 遍${row.failed_count ? ` · 失败 ${row.failed_count}` : ''}</div></div></div>`).join('');
+  }
+
+  function readShredForm() {
+    const path = String($('#suite-shred-path')?.value || '').trim();
+    const passes = Math.max(1, Math.min(7, Number($('#suite-shred-passes')?.value || 3) || 3));
+    const recursive = Boolean($('#suite-shred-recursive')?.checked);
+    return { path, passes, recursive };
+  }
+
+  function bindShred() {
+    const invalidate = () => clearShredPlan();
+    $('#suite-shred-path')?.addEventListener('input', invalidate);
+    $('#suite-shred-passes')?.addEventListener('input', invalidate);
+    $('#suite-shred-recursive')?.addEventListener('change', invalidate);
+    $('#suite-shred-plan')?.addEventListener('click', async () => {
+      const form = readShredForm();
+      if (!form.path) { toast('请输入要粉碎的文件或目录绝对路径', 'error'); return; }
+      const pill = $('#suite-shred-pill');
+      if (pill) pill.textContent = '生成计划中…';
+      const plan = await api('file_shred_plan', form.path, form.recursive, form.passes);
+      if (plan && plan.ok) {
+        shredPlan = { path: plan.path, recursive: form.recursive, passes: form.passes, plan };
+      } else {
+        shredPlan = null;
+      }
+      renderShredPlan(plan);
+    });
+    $('#suite-shred-exec')?.addEventListener('click', async () => {
+      if (!shredPlan || !shredPlan.plan) return;
+      const form = readShredForm();
+      if (form.path !== shredPlan.path || form.recursive !== shredPlan.recursive || form.passes !== shredPlan.passes) {
+        clearShredPlan('输入已变化，请重新生成粉碎计划');
+        toast('输入已变化，请重新生成粉碎计划', 'error');
+        return;
+      }
+      const plan = shredPlan.plan;
+      const detail = `即将不可恢复地粉碎：${plan.path}\n` +
+        `类型：${plan.kind === 'directory' ? '目录（递归）' : '文件'}；文件数：${plan.file_count || 0}；大小：${plan.total_size_text || '0 B'}；覆写遍数：${plan.passes || 3}。\n` +
+        '执行后将无法恢复。请再次确认这是你要永久删除的内容。';
+      const ok = await secureConfirm('确认永久粉碎', detail, '确认粉碎', true);
+      if (!ok) return;
+      const res = await api('file_shred_execute', plan.path, true, form.recursive, form.passes);
+      shredPlan = null;
+      setShredExecEnabled(false);
+      const pill = $('#suite-shred-pill');
+      const info = $('#suite-shred-plan-info');
+      const list = $('#suite-shred-plan-list');
+      if (res && res.ok) {
+        if (pill) pill.textContent = `已粉碎 ${res.files_shredded || 0} 个文件`;
+        if (info) info.textContent = res.message || '文件粉碎已完成。';
+        if (list) list.innerHTML = '<div class="enh-empty">已执行粉碎；请刷新历史查看记录</div>';
+        toast(`已粉碎 ${res.files_shredded || 0} 个文件`);
+      } else {
+        if (pill) pill.textContent = res && res.executed ? '部分完成/失败' : '未执行';
+        if (info) info.textContent = (res && (res.message || res.error)) || '粉碎失败';
+        if (list) {
+          const errors = (res && (res.failed || [])) || [];
+          list.innerHTML = errors.length
+            ? errors.slice(0, 10).map((e) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(e.path || '')}</div><div class="enh-row-sub">${esc(e.error || '')}</div></div></div>`).join('')
+            : `<div class="enh-empty">${esc((res && (res.error || res.message)) || '粉碎失败')}</div>`;
+        }
+        toast(`粉碎失败：${(res && (res.error || res.message)) || '未知错误'}`, 'error');
+      }
+      void loadShredHistory();
+    });
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -821,7 +1059,7 @@
       const mc = $('#suite-mail-clients');
       if (mc) mc.textContent = '支持的邮件客户端：' + (mailClients.map((c) => `${c.name}${c.detected ? '（已检测到）' : ''}`).join('、') || '—');
     }
-    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine()]);
+    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine(), loadShredHistory()]);
   }
 
   function bindOnce() {
@@ -835,6 +1073,8 @@
     bindPrivacy();
     bindMail();
     bindRightclick();
+    bindNetworkDoctor();
+    bindShred();
   }
 
   window.DreamAVSecuritySuite = {

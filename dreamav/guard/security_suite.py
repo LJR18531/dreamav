@@ -1,4 +1,4 @@
-"""DreamAV 安全中心聚合入口：保险库、文件解除占用、场景免打扰、通知、
+"""DreamAV 安全中心聚合入口：保险库、文件解除占用、文件粉碎、场景免打扰、通知、
 网址分类、隐私权限、邮件附件防护与右键菜单。
 
 每个子模块均可独立使用；本层只做懒加载聚合与统一的 status，方便 Web API 与
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .experience import ExperienceCenter
+from .shredder import FileShredder
 from .unlocker import FileUnlockService
 from .vault import RansomVault, VaultError
 
@@ -27,6 +28,7 @@ class SecuritySuite:
         self.root.mkdir(parents=True, exist_ok=True)
         self.vault = RansomVault(self.root / "ransom_vault", clock=clock)
         self.unlocker = FileUnlockService(clock=clock, state_path=unlocker_state_path)
+        self.shredder = FileShredder(self.root / "file_shred", clock=clock)
         self.experience = ExperienceCenter(self.root / "experience.json", clock=clock)
         self._scanner = scanner
         self._tick_lock = threading.Lock()
@@ -75,6 +77,7 @@ class SecuritySuite:
                 {"id": "mail", "label": "邮件附件防护", "ready": True},
                 {"id": "rightclick", "label": "右键菜单管理", "ready": os.name == "nt"},
                 {"id": "unlocker", "label": "文件解除占用", "ready": os.name == "nt"},
+                {"id": "file_shred", "label": "安全文件粉碎", "ready": True},
             ],
         }
 
@@ -160,6 +163,24 @@ class SecuritySuite:
 
     def unlocker_temp_rules(self) -> list[dict[str, Any]]:
         return self.unlocker.temp_rules()
+
+    # ------------------------------------------------------------ 文件粉碎
+    def file_shred_plan(self, path: str, *, recursive: bool = False,
+                        passes: Any = 3) -> dict[str, Any]:
+        return self.shredder.plan(str(path or ""), recursive=bool(recursive), passes=passes)
+
+    def file_shred_execute(self, path: str, *, confirm: bool = False,
+                           recursive: bool = False, passes: Any = 3) -> dict[str, Any]:
+        return self.shredder.shred(str(path or ""), confirm=confirm is True,
+                                   recursive=bool(recursive), passes=passes)
+
+    def file_shred_history(self, limit: int = 50) -> dict[str, Any]:
+        try:
+            limit_n = max(1, min(500, int(limit)))
+        except (TypeError, ValueError):
+            limit_n = 50
+        rows = self.shredder.history(limit=limit_n)
+        return {"ok": True, "items": rows, "total": len(rows)}
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
