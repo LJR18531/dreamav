@@ -5,6 +5,7 @@
 #include <initguid.h>
 #include <fwpmk.h>
 #include "dreamav_wfp_abi.h"
+#include "http_exploit_rules.h"
 /* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
  * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
 #pragma warning(disable: 4996)
@@ -12,6 +13,8 @@
 
 #define WFP_TAG 'pfWD'
 #define URL_INSPECT_BYTES 2048u
+#define HTTP_EXPLOIT_INSPECT_BYTES 8192u
+#define HTTP_EXPLOIT_URL_BYTES 4096u
 #define URL_HOST_BYTES (DREAMAV_WFP_URL_MAX_LENGTH + 1u)
 #define TABLE_BYTES(Count, Type) (sizeof(DREAMAV_WFP_TABLE_HEADER) + (Count) * sizeof(Type))
 #define RULE_FLAGS (DREAMAV_WFP_ENABLED | DREAMAV_WFP_LOCAL_ADDRESS | DREAMAV_WFP_REMOTE_ADDRESS | \
@@ -88,6 +91,27 @@ typedef struct _URL_PACKET_BUFFER {
     UINT8 Payload[URL_INSPECT_BYTES];
     UINT8 Host[URL_HOST_BYTES];
 } URL_PACKET_BUFFER;
+
+typedef struct _HTTP_STREAM_BUFFER {
+    char Data[HTTP_EXPLOIT_INSPECT_BYTES + 1];
+    char Url1[HTTP_EXPLOIT_URL_BYTES];
+    char Url2[HTTP_EXPLOIT_URL_BYTES];
+} HTTP_STREAM_BUFFER;
+
+typedef struct _STREAM_LAYER {
+    const GUID *Key;
+    GUID CalloutKey;
+    UINT16 Id;
+    UINT8 Family;
+    UINT16 LocalAddress, RemoteAddress, LocalPort, RemotePort;
+} STREAM_LAYER;
+
+#define STREAM_LAYER_DEF(Name, GuidByte, Family) { \
+    &FWPM_LAYER_##Name, \
+    {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,GuidByte}}, \
+    FWPS_LAYER_##Name, Family, \
+    FWPS_FIELD_##Name##_IP_LOCAL_ADDRESS, FWPS_FIELD_##Name##_IP_REMOTE_ADDRESS, \
+    FWPS_FIELD_##Name##_IP_LOCAL_PORT, FWPS_FIELD_##Name##_IP_REMOTE_PORT }
 
 typedef struct _ALE_LAYER {
     const GUID *Key;
@@ -312,6 +336,10 @@ static const PACKET_LAYER g_PacketLayers[] = {
     PACKET_LAYER_DEF(INBOUND_TRANSPORT_V4, 11, 4, DREAMAV_WFP_INBOUND),
     PACKET_LAYER_DEF(INBOUND_TRANSPORT_V6, 12, 6, DREAMAV_WFP_INBOUND)
 };
+static const STREAM_LAYER g_StreamLayers[] = {
+    STREAM_LAYER_DEF(STREAM_V4, 13, 4),
+    STREAM_LAYER_DEF(STREAM_V6, 14, 6)
+};
 static GUID g_Provider = {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,5}};
 static GUID g_Sublayer = {0x4957d2d1, 0x78e2, 0x4ee6, {0xb6,0xb5,0xc8,0x53,0x1e,0x11,0xb3,6}};
 static GUID g_DeviceClass = {0xa9b46976, 0xa4a0, 0x4d28, {0x98,0xfa,0xb2,0x69,0x45,0x3d,0x26,0x8a}};
@@ -325,6 +353,8 @@ static UINT32 g_FlowCalloutIds[RTL_NUMBER_OF(g_FlowLayers)];
 static UINT64 g_FlowFilterIds[RTL_NUMBER_OF(g_FlowLayers)];
 static UINT32 g_PacketCalloutIds[RTL_NUMBER_OF(g_PacketLayers)];
 static UINT64 g_PacketFilterIds[RTL_NUMBER_OF(g_PacketLayers)];
+static UINT32 g_StreamCalloutIds[RTL_NUMBER_OF(g_StreamLayers)];
+static UINT64 g_StreamFilterIds[RTL_NUMBER_OF(g_StreamLayers)];
 static BOOLEAN g_LinkCreated;
 static KSPIN_LOCK g_TableLock;
 static KMUTEX g_UpdateLock;
@@ -337,6 +367,9 @@ static volatile LONG64 g_UrlInspected, g_UrlDnsBlocked, g_UrlTlsBlocked, g_UrlHt
 static volatile LONG g_UrlLastSetStatus;
 static NPAGED_LOOKASIDE_LIST g_UrlLookaside;
 static BOOLEAN g_UrlLookasideReady;
+static NPAGED_LOOKASIDE_LIST g_StreamLookaside;
+static BOOLEAN g_StreamLookasideReady;
+static volatile LONG64 g_HttpStreamInspected, g_HttpStreamBlocked;
 static volatile LONG64 g_Classified, g_Continued, g_Blocked, g_NoActionRight, g_Matched;
 static volatile LONG g_LastSetStatus;
 static KSPIN_LOCK g_EventLock;
@@ -3753,6 +3786,374 @@ static BOOLEAN UrlInspectPacket(const URL_TABLE *table, const PACKET_LAYER *laye
     return blocked;
 }
 
+typedef struct _HTTP_REQUEST_VIEW {
+    const char *Method;
+    UINT32 MethodLength;
+    const char *RawUrl;
+    UINT32 RawUrlLength;
+    const char *Headers;
+    UINT32 HeadersLength;
+    const char *Body;
+    UINT32 BodyLength;
+    const char *Url1;
+    UINT32 Url1Length;
+    const char *Url2;
+    UINT32 Url2Length;
+} HTTP_REQUEST_VIEW;
+
+static char HttpExploitLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static BOOLEAN HttpExploitEqualsCI(const char *text, UINT32 textLength, const char *token)
+{
+    UINT32 i, tokenLength = 0;
+    if (text == NULL || token == NULL) return FALSE;
+    while (token[tokenLength] != 0) ++tokenLength;
+    if (textLength != tokenLength) return FALSE;
+    for (i = 0; i < textLength; ++i) {
+        if (HttpExploitLower(text[i]) != HttpExploitLower(token[i])) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN HttpExploitContainsCI(const char *text, UINT32 textLength, const char *token)
+{
+    UINT32 i, j, tokenLength = 0;
+    if (text == NULL || token == NULL) return FALSE;
+    while (token[tokenLength] != 0) ++tokenLength;
+    if (tokenLength == 0) return TRUE;
+    if (textLength < tokenLength) return FALSE;
+    for (i = 0; i + tokenLength <= textLength; ++i) {
+        for (j = 0; j < tokenLength; ++j) {
+            if (HttpExploitLower(text[i + j]) != HttpExploitLower(token[j])) break;
+        }
+        if (j == tokenLength) return TRUE;
+    }
+    return FALSE;
+}
+
+static int HttpExploitHex(char c)
+{
+    c = HttpExploitLower(c);
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static UINT32 HttpExploitPercentDecode(const char *input, UINT32 inputLength,
+                                       char *output, UINT32 outputCapacity)
+{
+    UINT32 i = 0, out = 0;
+    if (output == NULL || outputCapacity == 0) return 0;
+    while (i < inputLength && out + 1 < outputCapacity) {
+        if (input[i] == '%' && i + 2 < inputLength) {
+            const int hi = HttpExploitHex(input[i + 1]);
+            const int lo = HttpExploitHex(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                output[out++] = (char)((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        output[out++] = input[i++];
+    }
+    output[out] = 0;
+    return out;
+}
+
+static BOOLEAN HttpExploitFindHeaderEnd(const char *data, UINT32 start, UINT32 length,
+                                        UINT32 *headerEnd, UINT32 *bodyStart)
+{
+    UINT32 i;
+    for (i = start; i < length; ++i) {
+        if (data[i] != '\n') continue;
+        if (i + 1 < length && data[i + 1] == '\n') {
+            *headerEnd = i;
+            *bodyStart = i + 2;
+            return TRUE;
+        }
+        if (i + 2 < length && data[i + 1] == '\r' && data[i + 2] == '\n') {
+            *headerEnd = i;
+            *bodyStart = i + 3;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN HttpExploitParse(const char *data, UINT32 length, HTTP_STREAM_BUFFER *buf,
+                                HTTP_REQUEST_VIEW *view)
+{
+    UINT32 i = 0, start, headerEnd = 0, bodyStart = 0;
+    RtlZeroMemory(view, sizeof(*view));
+    if (length < 8 || !HttpPrefix((const UINT8 *)data, length)) return FALSE;
+    while (i < length && data[i] != ' ' && data[i] != '\t' &&
+           data[i] != '\r' && data[i] != '\n') ++i;
+    if (i == 0 || i >= length) return FALSE;
+    view->Method = data;
+    view->MethodLength = i;
+    while (i < length && (data[i] == ' ' || data[i] == '\t')) ++i;
+    start = i;
+    while (i < length && data[i] != ' ' && data[i] != '\t' &&
+           data[i] != '\r' && data[i] != '\n') ++i;
+    if (i == start) return FALSE;
+    view->RawUrl = data + start;
+    view->RawUrlLength = i - start;
+    if (view->RawUrlLength > HTTP_EXPLOIT_URL_BYTES - 1) {
+        view->RawUrlLength = HTTP_EXPLOIT_URL_BYTES - 1;
+    }
+    view->Url1Length = HttpExploitPercentDecode(view->RawUrl, view->RawUrlLength,
+                                                 buf->Url1, HTTP_EXPLOIT_URL_BYTES);
+    view->Url1 = buf->Url1;
+    view->Url2Length = HttpExploitPercentDecode(buf->Url1, view->Url1Length,
+                                                 buf->Url2, HTTP_EXPLOIT_URL_BYTES);
+    view->Url2 = buf->Url2;
+    while (i < length && data[i] != '\n') ++i;
+    if (i < length) ++i;
+    start = i;
+    if (HttpExploitFindHeaderEnd(data, start, length, &headerEnd, &bodyStart)) {
+        view->Headers = data + start;
+        view->HeadersLength = headerEnd >= start ? headerEnd - start : 0;
+        view->Body = data + bodyStart;
+        view->BodyLength = length > bodyStart ? length - bodyStart : 0;
+    } else {
+        view->Headers = data + start;
+        view->HeadersLength = length > start ? length - start : 0;
+        view->Body = data + length;
+        view->BodyLength = 0;
+    }
+    return TRUE;
+}
+
+static BOOLEAN HttpExploitUrlHas(const HTTP_REQUEST_VIEW *view, const char *token)
+{
+    return HttpExploitContainsCI(view->RawUrl, view->RawUrlLength, token) ||
+           HttpExploitContainsCI(view->Url1, view->Url1Length, token) ||
+           HttpExploitContainsCI(view->Url2, view->Url2Length, token);
+}
+
+static BOOLEAN HttpExploitAllHas(const HTTP_REQUEST_VIEW *view, const char *token)
+{
+    return HttpExploitUrlHas(view, token) ||
+           HttpExploitContainsCI(view->Headers, view->HeadersLength, token) ||
+           HttpExploitContainsCI(view->Body, view->BodyLength, token);
+}
+
+static BOOLEAN HttpExploitHeaderNamePresent(const HTTP_REQUEST_VIEW *view, const char *token)
+{
+    UINT32 i = 0;
+    while (i < view->HeadersLength) {
+        UINT32 lineStart = i, lineEnd, colon;
+        while (i < view->HeadersLength && view->Headers[i] != '\n') ++i;
+        lineEnd = i;
+        if (lineEnd > lineStart && view->Headers[lineEnd - 1] == '\r') --lineEnd;
+        for (colon = lineStart; colon < lineEnd && view->Headers[colon] != ':'; ++colon) {}
+        if (colon < lineEnd) {
+            UINT32 nameStart = lineStart;
+            while (nameStart < colon && (view->Headers[nameStart] == ' ' ||
+                                         view->Headers[nameStart] == '\t')) ++nameStart;
+            if (HttpExploitEqualsCI(view->Headers + nameStart, colon - nameStart, token)) {
+                return TRUE;
+            }
+        }
+        if (i < view->HeadersLength) ++i;
+    }
+    return FALSE;
+}
+
+static BOOLEAN HttpExploitRuleMatches(const HTTP_REQUEST_VIEW *view,
+                                      const HTTP_EXPLOIT_RULE *rule)
+{
+    UINT16 i;
+    if (rule->Method != NULL && rule->Method[0] != 0 &&
+        !HttpExploitEqualsCI(view->Method, view->MethodLength, rule->Method)) {
+        return FALSE;
+    }
+    if (rule->RawUrlAnyCount != 0) {
+        BOOLEAN hit = FALSE;
+        for (i = 0; i < rule->RawUrlAnyCount; ++i) {
+            if (HttpExploitContainsCI(view->RawUrl, view->RawUrlLength,
+                                      rule->RawUrlAny[i])) {
+                hit = TRUE;
+                break;
+            }
+        }
+        if (!hit) return FALSE;
+    }
+    for (i = 0; i < rule->UrlAllCount; ++i) {
+        if (!HttpExploitUrlHas(view, rule->UrlAll[i])) return FALSE;
+    }
+    if (rule->UrlAnyCount != 0) {
+        BOOLEAN hit = FALSE;
+        for (i = 0; i < rule->UrlAnyCount; ++i) {
+            if (HttpExploitUrlHas(view, rule->UrlAny[i])) {
+                hit = TRUE;
+                break;
+            }
+        }
+        if (!hit) return FALSE;
+    }
+    for (i = 0; i < rule->AllAnyCount; ++i) {
+        if (!HttpExploitAllHas(view, rule->AllAny[i])) return FALSE;
+    }
+    if (rule->AnyOfCount != 0) {
+        BOOLEAN hit = FALSE;
+        for (i = 0; i < rule->AnyOfCount; ++i) {
+            if (HttpExploitAllHas(view, rule->AnyOf[i])) {
+                hit = TRUE;
+                break;
+            }
+        }
+        if (!hit) return FALSE;
+    }
+    if (rule->HeaderAnyCount != 0) {
+        BOOLEAN hit = FALSE;
+        for (i = 0; i < rule->HeaderAnyCount; ++i) {
+            if (HttpExploitHeaderNamePresent(view, rule->HeaderAny[i])) {
+                hit = TRUE;
+                break;
+            }
+        }
+        if (!hit) return FALSE;
+    }
+    if (rule->HeaderValueAnyCount != 0) {
+        BOOLEAN hit = FALSE;
+        for (i = 0; i < rule->HeaderValueAnyCount; ++i) {
+            if (HttpExploitContainsCI(view->Headers, view->HeadersLength,
+                                      rule->HeaderValueAny[i])) {
+                hit = TRUE;
+                break;
+            }
+        }
+        if (!hit) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN HttpExploitFindRule(const HTTP_STREAM_BUFFER *buf,
+                                   const HTTP_REQUEST_VIEW *view,
+                                   UINT32 *ruleIndex,
+                                   const HTTP_EXPLOIT_RULE **matchedRule)
+{
+    UINT32 i;
+    UNREFERENCED_PARAMETER(buf);
+    for (i = 0; i < HTTP_EXPLOIT_RULE_COUNT; ++i) {
+        if (HttpExploitRuleMatches(view, &g_HttpExploitRules[i])) {
+            *ruleIndex = i + 1;
+            *matchedRule = &g_HttpExploitRules[i];
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static VOID RecordStreamExploitEvent(const STREAM_LAYER *layer,
+                                     const FWPS_INCOMING_VALUES0 *fixed,
+                                     UINT32 ruleIndex,
+                                     const HTTP_EXPLOIT_RULE *rule)
+{
+    DREAMAV_WFP_EVENT event;
+    const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+    LARGE_INTEGER now;
+    UINT32 idLength = 0, appBytes;
+    while (rule->Id[idLength] != 0) ++idLength;
+    appBytes = idLength > DREAMAV_WFP_EVENT_APP_ID_BYTES ?
+               DREAMAV_WFP_EVENT_APP_ID_BYTES : idLength;
+    KeQuerySystemTime(&now);
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.RuleId = ruleIndex;
+    event.Flags = DREAMAV_WFP_EVENT_FLAG_URL_FILTER | DREAMAV_WFP_EVENT_FLAG_URL_HTTP |
+                  DREAMAV_WFP_EVENT_FLAG_HTTP_EXPLOIT;
+    event.Direction = DREAMAV_WFP_OUTBOUND;
+    event.Action = DREAMAV_WFP_BLOCK;
+    event.Family = layer->Family;
+    event.Protocol = 6;
+    event.Time = (UINT64)now.QuadPart;
+    event.ProcessId = 0;
+    CaptureAddress(layer->Family, FALSE, &values[layer->LocalAddress].value,
+                   event.LocalAddress);
+    CaptureAddress(layer->Family, FALSE, &values[layer->RemoteAddress].value,
+                   event.RemoteAddress);
+    if (values[layer->LocalPort].value.type == FWP_UINT16) {
+        event.LocalPort = values[layer->LocalPort].value.uint16;
+    }
+    if (values[layer->RemotePort].value.type == FWP_UINT16) {
+        event.RemotePort = values[layer->RemotePort].value.uint16;
+    }
+    event.AppIdBytes = appBytes;
+    event.AppIdTotal = idLength;
+    RtlCopyMemory(event.AppId, rule->Id, appBytes);
+    PushEvent(&event);
+}
+
+static VOID NTAPI StreamClassify(const FWPS_INCOMING_VALUES0 *fixed,
+                                 const FWPS_INCOMING_METADATA_VALUES0 *meta, VOID *layerData,
+                                 const FWPS_FILTER0 *filter, UINT64 flowContext,
+                                 FWPS_CLASSIFY_OUT0 *out)
+{
+    FWPS_STREAM_CALLOUT_IO_PACKET0 *ioPacket = (FWPS_STREAM_CALLOUT_IO_PACKET0 *)layerData;
+    FWPS_STREAM_DATA0 *stream;
+    const STREAM_LAYER *layer = NULL;
+    HTTP_STREAM_BUFFER *buffer;
+    HTTP_REQUEST_VIEW view;
+    SIZE_T copied = 0, toCopy;
+    UINT32 i, ruleIndex = 0;
+    const HTTP_EXPLOIT_RULE *rule = NULL;
+    UNREFERENCED_PARAMETER(meta);
+    UNREFERENCED_PARAMETER(filter);
+    UNREFERENCED_PARAMETER(flowContext);
+    if (out == NULL) return;
+    out->actionType = FWP_ACTION_PERMIT;
+    if (ioPacket == NULL || ioPacket->streamData == NULL) return;
+    ioPacket->streamAction = FWPS_STREAM_ACTION_NONE;
+    ioPacket->countBytesRequired = 0;
+    ioPacket->countBytesEnforced = 0;
+    stream = ioPacket->streamData;
+    if ((stream->flags & FWPS_STREAM_FLAG_SEND) == 0 ||
+        (stream->flags & (FWPS_STREAM_FLAG_SEND_ABORT |
+                          FWPS_STREAM_FLAG_SEND_DISCONNECT)) != 0 ||
+        stream->dataLength == 0) {
+        return;
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_StreamLayers); ++i) {
+        if (g_StreamLayers[i].Id == fixed->layerId) {
+            layer = &g_StreamLayers[i];
+            break;
+        }
+    }
+    if (layer == NULL || fixed->valueCount <= layer->RemotePort ||
+        !g_StreamLookasideReady) {
+        return;
+    }
+    if (!ExAcquireRundownProtection(&g_ClassifyRundown)) return;
+    buffer = ExAllocateFromNPagedLookasideList(&g_StreamLookaside);
+    if (buffer != NULL) {
+        toCopy = stream->dataLength > HTTP_EXPLOIT_INSPECT_BYTES ?
+                 HTTP_EXPLOIT_INSPECT_BYTES : stream->dataLength;
+        FwpsCopyStreamDataToBuffer0(stream, buffer->Data, toCopy, &copied);
+        if (copied != 0) {
+            if (copied > HTTP_EXPLOIT_INSPECT_BYTES) copied = HTTP_EXPLOIT_INSPECT_BYTES;
+            buffer->Data[copied] = 0;
+            if (HttpExploitParse(buffer->Data, (UINT32)copied, buffer, &view)) {
+                InterlockedIncrement64(&g_HttpStreamInspected);
+                if (HttpExploitFindRule(buffer, &view, &ruleIndex, &rule)) {
+                    InterlockedIncrement64(&g_HttpStreamBlocked);
+                    InterlockedIncrement64(&g_UrlHttpBlocked);
+                    RecordStreamExploitEvent(layer, fixed, ruleIndex, rule);
+                    out->actionType = FWP_ACTION_BLOCK;
+                    ioPacket->streamAction = FWPS_STREAM_ACTION_DROP_CONNECTION;
+                    ioPacket->countBytesEnforced = stream->dataLength;
+                }
+            }
+        }
+        ExFreeToNPagedLookasideList(&g_StreamLookaside, buffer);
+    }
+    ExReleaseRundownProtection(&g_ClassifyRundown);
+}
+
 static VOID NTAPI PacketClassify(const FWPS_INCOMING_VALUES0 *fixed,
                                  const FWPS_INCOMING_METADATA_VALUES0 *meta, VOID *layerData,
                                  const FWPS_FILTER0 *filter, UINT64 flowContext,
@@ -3922,6 +4323,18 @@ static NTSTATUS StartEngine(VOID)
                                       L"DreamAV per-packet policy",
                                       &g_PacketCalloutIds[i], &g_PacketFilterIds[i]);
         if (!NT_SUCCESS(status)) goto abort;
+    }
+    /* STREAM 层用于 HTTP 请求载荷级漏洞盾；失败不阻断基础驱动加载，卸载时仍清理已注册 callout。 */
+    for (i = 0; i < RTL_NUMBER_OF(g_StreamLayers); ++i) {
+        status = RegisterLayerCallout(g_StreamLayers[i].Key, &g_StreamLayers[i].CalloutKey,
+                                      StreamClassify, NULL,
+                                      L"DreamAV HTTP exploit stream callout",
+                                      L"DreamAV HTTP exploit stream shield",
+                                      &g_StreamCalloutIds[i], &g_StreamFilterIds[i]);
+        if (!NT_SUCCESS(status)) {
+            status = STATUS_SUCCESS;
+            break;
+        }
     }
     status = FwpmTransactionCommit0(g_Engine);
     if (NT_SUCCESS(status)) return status;
@@ -4426,6 +4839,10 @@ static VOID Unload(PDRIVER_OBJECT driver)
         ExDeleteNPagedLookasideList(&g_UrlLookaside);
         g_UrlLookasideReady = FALSE;
     }
+    if (g_StreamLookasideReady) {
+        ExDeleteNPagedLookasideList(&g_StreamLookaside);
+        g_StreamLookasideReady = FALSE;
+    }
     RemoveAllFlowContexts();
     /* FlowDelete callbacks take g_FlowRundown; drain them (later callbacks
      * fail the acquisition and leave cleanup to FlushRemainingFlows). */
@@ -4462,6 +4879,18 @@ static VOID Unload(PDRIVER_OBJECT driver)
             do {
                 LARGE_INTEGER retry;
                 status = FwpsCalloutUnregisterById0(g_PacketCalloutIds[i]);
+                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
+                retry.QuadPart = -1000000;
+                KeDelayExecutionThread(KernelMode, FALSE, &retry);
+            } while (TRUE);
+        }
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_StreamCalloutIds); ++i) {
+        if (g_StreamCalloutIds[i] != 0) {
+            NTSTATUS status;
+            do {
+                LARGE_INTEGER retry;
+                status = FwpsCalloutUnregisterById0(g_StreamCalloutIds[i]);
                 if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
                 retry.QuadPart = -1000000;
                 KeDelayExecutionThread(KernelMode, FALSE, &retry);
@@ -4542,6 +4971,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     ExInitializeNPagedLookasideList(&g_UrlLookaside, NULL, NULL, POOL_NX_ALLOCATION,
                                     sizeof(URL_PACKET_BUFFER), WFP_TAG, 16);
     g_UrlLookasideReady = TRUE;
+    ExInitializeNPagedLookasideList(&g_StreamLookaside, NULL, NULL, POOL_NX_ALLOCATION,
+                                    sizeof(HTTP_STREAM_BUFFER), WFP_TAG, 8);
+    g_StreamLookasideReady = TRUE;
     driver->MajorFunction[IRP_MJ_CREATE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLEANUP] = Dispatch;

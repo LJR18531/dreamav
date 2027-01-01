@@ -1,4 +1,4 @@
-"""用户态文件过滤器客户端，与 DreamAVFilter 的协议版本 3 同步。"""
+"""用户态文件过滤器客户端，与 DreamAVFilter 的协议版本 10 同步。"""
 from __future__ import annotations
 
 import ctypes
@@ -17,11 +17,15 @@ from .client import (
 
 FILTER_PORT = r"\DreamAVFilterPort"
 STATUS_PORT = r"\DreamAVFilterStatusPort"
-PROTOCOL_VERSION = 9
+PROTECT_PORT = r"\DreamAVFilterProtectPort"
+BACKUP_PORT = r"\DreamAVFilterBackupPort"
+PROTOCOL_VERSION = 11
 OP_OPEN = 1
 OP_CLOSE = 2
+OP_WRITE = 3
 MESSAGE_EVENT = 1
 MESSAGE_SCAN_REQUEST = 2
+MESSAGE_BACKUP_REQUEST = 3
 DECISION_ALLOW = 0
 DECISION_BLOCK = 1
 DECISION_ERROR = 2
@@ -29,6 +33,21 @@ CONTROL_SET_POLICY = 1
 CONTROL_GET_STATUS = 2
 CONTROL_SET_PROTECTED_ROOT = 3
 CONTROL_RESET_POLICY = 4
+CONTROL_ACCESS_BEGIN = 5
+CONTROL_ACCESS_ADD_RULE = 6
+CONTROL_ACCESS_ADD_PROCESS = 7
+CONTROL_ACCESS_COMMIT = 8
+CONTROL_ACCESS_STATUS = 9
+CONTROL_ACCESS_CLEAR = 10
+ACCESS_RULE_PATH_CHARS = 400
+ACCESS_PROC_PATH_CHARS = 300
+ACCESS_FLAG_DIRECTORY = 1
+ACCESS_PERM_READ = 1
+ACCESS_PERM_WRITE = 2
+ACCESS_PERM_DELETE = 4
+ACCESS_PERM_RENAME = 8
+ACCESS_PERM_ALL = ACCESS_PERM_READ | ACCESS_PERM_WRITE | ACCESS_PERM_DELETE | ACCESS_PERM_RENAME
+ACCESS_STATUS_SIZE = 80
 DEFAULT_GATE_TIMEOUT_MS = 5000
 MIN_GATE_TIMEOUT_MS = 250
 MAX_GATE_TIMEOUT_MS = 10000
@@ -203,7 +222,25 @@ class _FilterStatus(ctypes.Structure):
     ]
 
 
-if ctypes.sizeof(_Control) != CONTROL_SIZE or ctypes.sizeof(_FilterStatus) != FILTER_STATUS_SIZE:
+class _AccessStatus(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.ULONG), ("version", wintypes.ULONG),
+        ("controller_connected", wintypes.ULONG),
+        ("controller_pid", wintypes.ULONG),
+        ("enabled", wintypes.ULONG), ("generation", wintypes.ULONG),
+        ("rule_count", wintypes.ULONG), ("process_count", wintypes.ULONG),
+        ("blocked_open", wintypes.ULONG), ("blocked_read", wintypes.ULONG),
+        ("blocked_write", wintypes.ULONG), ("blocked_set_info", wintypes.ULONG),
+        ("blocked_query", wintypes.ULONG), ("blocked_directory", wintypes.ULONG),
+        ("allowed_open", wintypes.ULONG), ("allowed_read", wintypes.ULONG),
+        ("allowed_write", wintypes.ULONG), ("name_errors", wintypes.ULONG),
+        ("process_path_errors", wintypes.ULONG), ("reserved", ctypes.c_long),
+    ]
+
+
+if (ctypes.sizeof(_Control) != CONTROL_SIZE or
+        ctypes.sizeof(_FilterStatus) != FILTER_STATUS_SIZE or
+        ctypes.sizeof(_AccessStatus) != ACCESS_STATUS_SIZE):
     raise RuntimeError("过滤器协议结构布局与内核头文件不匹配")
 
 
@@ -315,10 +352,14 @@ def _message_dict(raw: _FileMessage) -> dict[str, Any]:
         path = ""
         path_error = str(exc)
     return {
-        "message_type": "scan" if raw.message_type == MESSAGE_SCAN_REQUEST else "event",
+        "message_type": ("scan" if raw.message_type == MESSAGE_SCAN_REQUEST
+                         else ("backup" if raw.message_type == MESSAGE_BACKUP_REQUEST
+                               else "event")),
         "request_id": int(raw.request_id),
         "operation": ("scan" if raw.message_type == MESSAGE_SCAN_REQUEST
-                      else ("open" if raw.operation == OP_OPEN else "close")),
+                      else ("write" if raw.message_type == MESSAGE_BACKUP_REQUEST or
+                            raw.operation == OP_WRITE
+                            else ("open" if raw.operation == OP_OPEN else "close"))),
         "process_id": int(raw.process_id),
         "desired_access": int(raw.desired_access),
         "create_options": int(raw.create_options),
@@ -531,6 +572,58 @@ class FilterClient:
         with _open_protected_directory(path) as native_path:
             self._send_control(self._control(CONTROL_SET_PROTECTED_ROOT, native_path),
                                enables_policy=True)
+
+    # ---------------------------------------------- 高级文件保护（Protect 端口）
+    def access_begin(self) -> None:
+        self._send_control(self._control(CONTROL_ACCESS_BEGIN))
+
+    def access_add_rule(self, native_path: str, *, directory: bool) -> None:
+        if not native_path or len(native_path) > ACCESS_RULE_PATH_CHARS:
+            raise ValueError(f"受保护路径长度必须为 1-{ACCESS_RULE_PATH_CHARS} 个字符")
+        control = self._control(CONTROL_ACCESS_ADD_RULE, native_path)
+        control.gate_enabled = ACCESS_FLAG_DIRECTORY if directory else 0
+        self._send_control(control)
+
+    def access_add_process(self, rule_index: int, native_process: str, *,
+                           permissions: int) -> None:
+        if int(rule_index) < 0 or int(rule_index) > 0xFFFFFFFF:
+            raise ValueError("规则序号超出范围")
+        if not native_process or len(native_process) > ACCESS_PROC_PATH_CHARS:
+            raise ValueError(f"程序路径长度必须为 1-{ACCESS_PROC_PATH_CHARS} 个字符")
+        mask = int(permissions)
+        if mask == 0 or (mask & ~ACCESS_PERM_ALL) != 0:
+            raise ValueError("授权权限位无效（支持读取/修改/删除/重命名任意组合）")
+        control = self._control(CONTROL_ACCESS_ADD_PROCESS, native_process)
+        control.gate_enabled = int(rule_index)
+        control.fail_closed = mask
+        self._send_control(control)
+
+    def access_commit(self) -> None:
+        self._send_control(self._control(CONTROL_ACCESS_COMMIT))
+
+    def access_clear(self) -> None:
+        self._send_control(self._control(CONTROL_ACCESS_CLEAR))
+
+    def access_status(self) -> dict[str, Any]:
+        control = self._control(CONTROL_ACCESS_STATUS)
+        result = _AccessStatus()
+        returned = wintypes.DWORD(0)
+        with self._handle_lock:
+            if self._handle is None or self._closing.is_set():
+                raise FilterError("DreamAVFilter 保护端口未连接")
+            hr = _fltlib.FilterSendMessage(
+                self._handle, ctypes.byref(control), ctypes.sizeof(control),
+                ctypes.byref(result), ctypes.sizeof(result), ctypes.byref(returned),
+            )
+        if hr < 0:
+            raise FilterError(f"读取高级文件保护状态失败: {_hresult(hr)}", hr)
+        if returned.value != ctypes.sizeof(result) or result.size != ctypes.sizeof(result) \
+                or result.version != PROTOCOL_VERSION:
+            raise FilterError("高级文件保护状态消息布局不匹配")
+        data: dict[str, Any] = {}
+        for name, *_ in result._fields_:
+            data[name] = int(getattr(result, name))
+        return data
 
     def reset_policy(self) -> None:
         self._send_control(self._control(CONTROL_RESET_POLICY))

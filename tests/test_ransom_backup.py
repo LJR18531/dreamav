@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import json
+
+from dreamav.guard import ransom_backup as rb
+from dreamav.r0 import filter_client as fc
+
+
+def _event(path: str, **extra):
+    event = {
+        "message_type": "backup", "operation": "write", "request_id": 7,
+        "process_id": 1234, "path": path, "path_error": "",
+    }
+    event.update(extra)
+    return event
+
+
+def test_protocol_constants_expose_backup_port():
+    assert fc.BACKUP_PORT == r"\DreamAVFilterBackupPort"
+    assert fc.MESSAGE_BACKUP_REQUEST == 3
+    assert fc.OP_WRITE == 3
+
+
+def test_backup_original_before_write_and_reply_allow(tmp_path):
+    source = tmp_path / "document.txt"
+    source.write_text("original content", encoding="utf-8")
+    broker = rb.PreWriteBackupBroker(tmp_path / "backup")
+
+    class Client:
+        def __init__(self):
+            self.replies = []
+        def reply_scan(self, message_id, request_id, decision):
+            self.replies.append((message_id, request_id, decision))
+
+    client = Client()
+    decision = broker.process_message(42, _event(str(source)), client)
+    assert decision == fc.DECISION_ALLOW
+    assert client.replies == [(42, 7, fc.DECISION_ALLOW)]
+    backups = [p for p in (tmp_path / "backup").iterdir() if p.suffix == ".bak"]
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b"original content"
+    lines = (tmp_path / "backup" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["path"] == str(source)
+    assert record["size"] == len("original content")
+    assert len(record["sha256"]) == 64
+
+    # A second write in the dedupe window must keep the first original version.
+    source.write_text("encrypted by simulation", encoding="utf-8")
+    decision2 = broker.process_message(43, _event(str(source)), client)
+    assert decision2 == fc.DECISION_ALLOW
+    assert broker.stats["deduped"] == 1
+    assert backups[0].read_text(encoding="utf-8") == "original content"
+
+
+def test_backup_skips_missing_empty_oversized_and_backup_dir(tmp_path):
+    backup_dir = tmp_path / "backup"
+    broker = rb.PreWriteBackupBroker(backup_dir, max_file_bytes=8)
+    empty = tmp_path / "empty.txt"
+    empty.write_bytes(b"")
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * 64)
+    missing = tmp_path / "missing.txt"
+    for path in (str(empty), str(big), str(missing), str(backup_dir / "x.bak")):
+        assert broker.handle_message(_event(path)) == fc.DECISION_ALLOW
+    assert broker.stats["skipped"] >= 4
+    assert broker.stats["backed_up"] == 0
+    assert not list(backup_dir.glob("*.bak"))
+
+
+def test_backup_block_on_failure_when_configured(tmp_path, monkeypatch):
+    source = tmp_path / "important.docx"
+    source.write_bytes(b"secret")
+    broker = rb.PreWriteBackupBroker(tmp_path / "backup", block_on_failure=True)
+
+    def fail_copy(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rb.shutil, "copyfile", fail_copy)
+    assert broker.handle_message(_event(str(source))) == fc.DECISION_BLOCK
+    assert broker.stats["failed"] == 1 and broker.stats["blocked"] == 1
+
+
+def test_backup_fail_open_by_default(tmp_path, monkeypatch):
+    source = tmp_path / "important.docx"
+    source.write_bytes(b"secret")
+    broker = rb.PreWriteBackupBroker(tmp_path / "backup")
+
+    monkeypatch.setattr(rb.shutil, "copyfile",
+                        lambda src, dst: (_ for _ in ()).throw(OSError("disk full")))
+    assert broker.handle_message(_event(str(source))) == fc.DECISION_ALLOW
+    assert broker.stats["failed"] == 1 and broker.stats["blocked"] == 0
+
+
+def test_backup_ignores_non_backup_messages(tmp_path):
+    broker = rb.PreWriteBackupBroker(tmp_path / "backup")
+    assert broker.handle_message({"message_type": "scan", "operation": "scan"}) == fc.DECISION_ALLOW
+    assert broker.handle_message({"message_type": "event", "operation": "open"}) == fc.DECISION_ALLOW
+    assert broker.stats["skipped"] == 2
+
+
+def test_run_forever_consumes_messages_and_stops(tmp_path):
+    source = tmp_path / "note.txt"
+    source.write_text("hello", encoding="utf-8")
+    broker = rb.PreWriteBackupBroker(tmp_path / "backup")
+
+    class StopAfterReply:
+        def __init__(self):
+            self.replies = []
+        def read_message(self, timeout=0.5):
+            if not self.replies:
+                return 1, _event(str(source))
+            raise rb.FilterError("driver disconnected")
+        def reply_scan(self, message_id, request_id, decision):
+            self.replies.append((message_id, request_id, decision))
+
+    client = StopAfterReply()
+    processed = broker.run_forever(client, stop_event=None, poll_timeout=0.05)
+    assert processed == 1
+    assert client.replies == [(1, 7, fc.DECISION_ALLOW)]
+    assert broker.stats["backed_up"] == 1
+
+
+def test_start_backup_broker_client_factory_failure_is_contained(tmp_path):
+    def factory():
+        raise RuntimeError("driver not loaded")
+    broker, thread = rb.start_backup_broker(tmp_path / "backup", client_factory=factory)
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert broker.stats["received"] == 0

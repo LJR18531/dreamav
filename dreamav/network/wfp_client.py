@@ -75,6 +75,8 @@ EVENT_FLAG_URL_FILTER = 128
 EVENT_FLAG_URL_DNS = 256
 EVENT_FLAG_URL_TLS = 512
 EVENT_FLAG_URL_HTTP = 1024
+# WFP STREAM 层 HTTP 漏洞盾命中事件；AppId 字段承载规则 ID。
+EVENT_FLAG_HTTP_EXPLOIT = 2048
 # Driver-owned rule bit: default-deny rule that is safe to enforce per packet at
 # the transport layers without app/PID context (only emitted when no panel
 # permit rule depends on a program selector).
@@ -454,8 +456,10 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
     seconds, time_iso = _filetime_to_iso(time_filetime)
     app_bytes = app_raw[:app_id_bytes]
     url_filter = bool(flags & EVENT_FLAG_URL_FILTER)
+    http_exploit = bool(flags & EVENT_FLAG_HTTP_EXPLOIT)
     if url_filter:
-        url_kind = ("dns" if flags & EVENT_FLAG_URL_DNS else
+        url_kind = ("http_exploit" if http_exploit else
+                    "dns" if flags & EVENT_FLAG_URL_DNS else
                     "tls" if flags & EVENT_FLAG_URL_TLS else
                     "http" if flags & EVENT_FLAG_URL_HTTP else "")
         url_domain = app_bytes.decode("ascii", errors="replace").rstrip("\x00")
@@ -474,6 +478,8 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "sweep": bool(flags & EVENT_FLAG_SWEEP),
         "port_scan": bool(flags & EVENT_FLAG_PORT_SCAN),
         "url_filter": url_filter, "url_kind": url_kind, "url_domain": url_domain,
+        "http_exploit": http_exploit,
+        "http_exploit_rule": url_domain if http_exploit else "",
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
