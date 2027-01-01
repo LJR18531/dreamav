@@ -460,6 +460,29 @@ static BOOLEAN DreamAVAccessRuleMatchesPath(_In_ const DREAMAV_ACCESS_RULE *Rule
     return Name->Buffer[rootChars] == L':';
 }
 
+/* 写前备份只覆盖“高级文件保护”中明确受保护的路径，避免对全盘所有写入/删除
+ * 做跨内核-用户态请求和复制。必须在 PASSIVE_LEVEL 调用。 */
+static BOOLEAN DreamAVBackupPathIsProtected(_In_ PCUNICODE_STRING Name)
+{
+    ULONG index;
+    BOOLEAN matched = FALSE;
+    if (Name == NULL || Name->Length == 0 ||
+        ReadULongAcquire(&g_AccessEnabled) == 0) {
+        return FALSE;
+    }
+    DreamAVLock();
+    if (ReadULongAcquire(&g_AccessEnabled) != 0) {
+        for (index = 0; index < g_AccessActive.Count; ++index) {
+            if (DreamAVAccessRuleMatchesPath(g_AccessActive.Rules[index], Name)) {
+                matched = TRUE;
+                break;
+            }
+        }
+    }
+    DreamAVUnlock();
+    return matched;
+}
+
 static BOOLEAN DreamAVAccessRuleAtOrBelow(_In_ const DREAMAV_ACCESS_RULE *Rule,
                                           _In_ PCUNICODE_STRING Name)
 {
@@ -1006,7 +1029,8 @@ static PDREAMAV_CONNECTION DreamAVReferenceBackup(VOID)
 
 /* 写前同步询问用户态勒索备份 broker；仅当 broker 明确返回 BLOCK 才阻断写入，
  * 超时/端口断开/非法响应一律快速放行，避免驱动拖死系统 I/O。
- * 除普通写入外，重命名/删除/截断等破坏性元数据操作也在落地前请求备份原文件。 */
+ * 仅对高级文件保护规则覆盖的受保护路径发起请求；未配置受保护路径时不产生
+ * 任何备份 I/O。普通删除/重命名是否复制由用户态 broker 的显式策略决定。 */
 static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
                                         _In_ PCFLT_RELATED_OBJECTS FltObjects,
                                         _In_ ULONG Operation)
@@ -1014,6 +1038,7 @@ static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
     PDREAMAV_CONNECTION connection;
     PDREAMAV_FILE_MESSAGE request;
     DREAMAV_SCAN_REPLY reply;
+    UNICODE_STRING pathName;
     LARGE_INTEGER timeout;
     ULONG replyLength = sizeof(reply);
     ULONG requestId;
@@ -1021,10 +1046,12 @@ static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
     BOOLEAN block = FALSE;
     UNREFERENCED_PARAMETER(FltObjects);
     if (FLT_IS_FASTIO_OPERATION(Data) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        Data->RequestorMode != UserMode) {
+        Data->RequestorMode != UserMode ||
+        ReadULongAcquire(&g_AccessEnabled) == 0) {
         return FALSE;
     }
     if (Operation == DREAMAV_FILE_OP_WRITE &&
+        Data->Iopb->MajorFunction == IRP_MJ_WRITE &&
         Data->Iopb->Parameters.Write.Length == 0) {
         return FALSE;
     }
@@ -1034,7 +1061,11 @@ static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
     request = DreamAVBuildMessage(Data, DREAMAV_MESSAGE_BACKUP_REQUEST,
                                   Operation, requestId, &status);
     if (request != NULL) {
-        if (!DreamAVBackupThrottled(request->Path, request->PathChars)) {
+        pathName.Buffer = request->Path;
+        pathName.Length = (USHORT)(request->PathChars * sizeof(WCHAR));
+        pathName.MaximumLength = pathName.Length;
+        if (DreamAVBackupPathIsProtected(&pathName) &&
+            !DreamAVBackupThrottled(request->Path, request->PathChars)) {
             RtlZeroMemory(&reply, sizeof(reply));
             KeQuerySystemTime(&timeout);
             timeout.QuadPart += (LONGLONG)DREAMAV_BACKUP_TIMEOUT_MS * 10000;
@@ -1426,6 +1457,15 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreCreate(
     if (((options >> 24) != FILE_OPEN || deleteOnClose || FlagOn(access, mutationAccess)) &&
         DreamAVCaptureProtection(Data, FltObjects, &generation) &&
         DreamAVBlockProtectedMutation(Data, FltObjects, generation, deleteOnClose, NULL)) {
+        return FLT_PREOP_COMPLETE;
+    }
+    /* 以 FILE_SUPERSEDE/OVERWRITE/OVERWRITE_IF 打开会先截断原文件，必须在这里
+     * 先备份；否则等到 IRP_MJ_WRITE 时原内容已经丢失。 */
+    if (((options >> 24) == FILE_SUPERSEDE || (options >> 24) == FILE_OVERWRITE ||
+         (options >> 24) == FILE_OVERWRITE_IF) &&
+        DreamAVSendBackupRequest(Data, FltObjects, DREAMAV_FILE_OP_WRITE)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
         return FLT_PREOP_COMPLETE;
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Data->RequestorMode != UserMode ||

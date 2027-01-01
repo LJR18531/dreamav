@@ -141,6 +141,14 @@ def main(argv: list[str] | None = None) -> int:
                                help="备份失败时阻断写入（默认 fail-open 放行）")
     backup_broker.add_argument("--max-file-mb", type=int, default=16,
                                help="单文件备份上限（MiB，默认 16）")
+    backup_broker.add_argument("--max-total-mb", type=int, default=512,
+                               help="备份目录总空间上限（MiB，默认 512；超限自动清理最旧备份）")
+    backup_broker.add_argument("--retention-days", type=float, default=7.0,
+                               help="备份保留天数（默认 7 天，过期自动清理）")
+    backup_broker.add_argument("--backup-deletes", action="store_true",
+                               help="也为删除操作备份原文件（默认不备份，避免普通删除占用空间）")
+    backup_broker.add_argument("--backup-renames", action="store_true",
+                               help="也为重命名操作备份原文件（默认不备份）")
     sub.add_parser("trust-list", help="列出信任库 SHA256")
     trust_add = sub.add_parser("trust-add", help="加入信任库（SHA256）")
     trust_add.add_argument("hashes", nargs="+")
@@ -315,7 +323,12 @@ def main(argv: list[str] | None = None) -> int:
                 "DreamAV", "RansomBackups")
             broker = PreWriteBackupBroker(
                 backup_dir, block_on_failure=bool(args.block_on_failure),
-                max_file_bytes=max(1, int(args.max_file_mb)) * 1024 * 1024)
+                max_file_bytes=max(1, int(args.max_file_mb)) * 1024 * 1024,
+                max_total_bytes=max(1, int(args.max_total_mb)) * 1024 * 1024,
+                retention_seconds=max(0.0, float(args.retention_days)) * 86400.0,
+                backup_operations=(frozenset({"write", "truncate"}) |
+                                   ({"delete"} if args.backup_deletes else set()) |
+                                   ({"rename"} if args.backup_renames else set())))
             stop = threading.Event()
             if args.duration and args.duration > 0:
                 timer = threading.Timer(args.duration, stop.set)
@@ -325,7 +338,10 @@ def main(argv: list[str] | None = None) -> int:
                 with FilterClient(BACKUP_PORT) as client:
                     _print({"ok": True, "port": BACKUP_PORT,
                             "backup_dir": str(broker.backup_dir),
-                            "block_on_failure": bool(args.block_on_failure)})
+                            "block_on_failure": bool(args.block_on_failure),
+                            "backup_operations": sorted(broker.backup_operations),
+                            "max_total_bytes": broker.max_total_bytes,
+                            "retention_seconds": broker.retention_seconds})
                     try:
                         broker.run_forever(client, stop_event=stop, poll_timeout=0.5)
                     except KeyboardInterrupt:
