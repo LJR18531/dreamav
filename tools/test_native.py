@@ -12,8 +12,8 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 
-DLL = Path(r"E:\le\0Safe\my2dream\csharp\dist\native\dreamav.dll")
-ROOT = r"E:\le\0Safe\my2dream"
+ROOT = Path(__file__).resolve().parent.parent
+DLL = ROOT / "csharp/dist/native/dreamav.dll"
 
 STATUS = {0: "OK", 10: "CLEAN", 11: "SUSPICIOUS", 12: "MALICIOUS", 13: "ERROR",
           1: "NOT_INITIALIZED", 2: "BAD_ARGUMENT", 3: "INTERNAL_ERROR"}
@@ -35,7 +35,7 @@ def main() -> int:
     # ---- 初始化 ----
     lib.dreamav_init.restype = ctypes.c_int
     lib.dreamav_init.argtypes = [ctypes.c_char_p]
-    rc = lib.dreamav_init(ROOT.encode("utf-8"))
+    rc = lib.dreamav_init(str(ROOT).encode("utf-8"))
     print(f"[初始化] rc={rc} ({STATUS.get(rc, '?')})")
     if rc != 0:
         return 1
@@ -46,7 +46,7 @@ def main() -> int:
 
     targets = [
         r"C:\Windows\System32\notepad.exe",
-        r"E:\le\0Safe\my2dream\data\cache\_probe_mal",
+        str(ROOT / "data/cache/_probe_mal"),
     ]
     for target in targets:
         if not Path(target).exists():

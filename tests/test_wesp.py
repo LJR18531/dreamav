@@ -153,8 +153,8 @@ def test_wesp_backend_below_windows_11(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_wesp_file_registry_noise_filters() -> None:
     from dreamav.wesp.worker import _interesting_file, _interesting_registry
 
-    assert _interesting_file(r"C:\Users\Lenovo\AppData\Local\Temp\drop.ps1") is True
-    assert _interesting_file(r"E:\le\0Safe\my2dream\.venv\Scripts\python.exe") is False
+    assert _interesting_file(r"C:\Users\Demo\AppData\Local\Temp\drop.ps1") is True
+    assert _interesting_file(r"C:\Project\.venv\Scripts\python.exe") is False
     assert _interesting_file(r"C:\Program Files\Tencent\Weixin\wx.dll") is False
     assert _interesting_registry(
         r"HKU\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Run") is True

@@ -11,7 +11,7 @@
  *            -(1000 + n)  缓冲区不足，n 为所需字节数（含结尾 NUL）
  *
  * 典型用法：
- *   dreamav_init("E:\\le\\0Safe\\my2dream");
+ *   dreamav_init("C:\\DreamAV");
  *   char buf[8192];
  *   int rc = dreamav_scan("C:\\sample.exe", buf, sizeof(buf));
  *   if (rc == -(1000 + 12345)) { ...按需扩容... }

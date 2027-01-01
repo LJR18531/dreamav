@@ -2,7 +2,7 @@
 REM DreamAV 目录实时监控（零改动接入 SandboxCatch）
 REM 用法: dreamav_watch.cmd <要监控的目录> [jsonl输出路径]
 setlocal
-set "DA_ROOT=E:\le\0Safe\my2dream"
+for %%I in ("%~dp0..\..") do set "DA_ROOT=%%~fI"
 set "PY=%DA_ROOT%\.venv\Scripts\python.exe"
 if not exist "%PY%" (
   echo python venv not found: %PY% 1>&2

@@ -8,6 +8,24 @@ DreamAV 是一个面向 Windows 的本地优先终端安全与恶意软件检测
 
 ---
 
+## 给第一次来看的朋友
+
+仓库代码量较大（主工程 + Rust 核心 + 驱动 + C# 运行时 + 300+ 份迭代记录），第一次看建议按这个顺序：
+
+1. **先看它是什么**：本页「功能概览」和「架构」两张图，了解扫描引擎、主动防御、Rust 核心与 WebUI 的分层。
+2. **按核心路径读代码**：
+   - 扫描编排与判定：`dreamav/scan/engine.py`
+   - PE 静态特征（1653 维）：`dreamav/features/pe_features.py`
+   - Rust 核心库与 C ABI：`rust/dreamav-core/src/lib.rs`
+   - 主动防御：`dreamav/guard/core.py`、`dreamav/api_guard.py`、`dreamav/guard/api_defense.py`
+3. **再看运行边界**：先读本页「安全边界」；驱动为测试签名版本，不建议在主力机加载。
+4. **文档按索引找**：[docs/README.md](docs/README.md) 已按主题精选入口，不需要按文件名逐个翻 300+ 份历史迭代记录；完整变更看 [CHANGELOG.md](CHANGELOG.md)。
+5. **研究与验证脚本**：[tools/README.md](tools/README.md) 按用途分类说明；`tests/` 下是对应的回归测试。
+
+> 这是一个仍在快速迭代的工程，欢迎先看架构与核心代码，再挑感兴趣的模块深入；有问题可以直接提 issue 或找仓库作者聊。
+
+---
+
 ## 功能概览
 
 - **多引擎扫描**：PE 静态特征（1653 维）+ LightGBM 树模型 + 字节级 MalConv 变体 CNN + YARA + 哈希黑白名单；支持 `scan`、`deep`、`watch`、隔离与 HTML/JSON 报告。
@@ -70,7 +88,7 @@ DreamAV 是一个面向 Windows 的本地优先终端安全与恶意软件检测
 | `amsi/` | AMSI Provider 原生实现与安装脚本 |
 | `packaging/` | 打包配置、PyInstaller hook 与精简发布脚本 |
 | `integrations/` | SandboxCatch 等外部系统接入说明与协议 schema |
-| `tools/` | 研究、评测、UI 巡检、规则导入与数据构建脚本（按需使用） |
+| `tools/` | 研究、评测、UI 巡检、规则导入与数据构建脚本（分类说明见 [tools/README.md](tools/README.md)） |
 | `tests/` | 单元测试、回归测试、真机只读验证与性能回归用例 |
 | `docs/` | 设计文档、每轮迭代记录、验证报告；入口见 [docs/README.md](docs/README.md) |
 | `third_party/` | 第三方组件许可与说明 |
@@ -181,6 +199,7 @@ cargo test --offline --lib
 - **只读优先**：巡检类 `*-audit` 命令只采集不修改系统；会自动终止进程、阻断网络或写内核策略的能力默认关闭或要求显式开启。
 - **恶意样本**：分析流程只读处理样本，不执行恶意文件；恶意样本及其解压明文不进入仓库。
 - **凭据与隐私**：本地配置文件、API token、证书私钥、运行日志与截图中的本机路径均不应提交到 Git；本仓库 `.gitignore` 已默认忽略这些内容。
+- **漏洞反馈**：请不要在公开 issue 中粘贴可利用细节、真实恶意样本或本机密钥；报告方式见 [SECURITY.md](SECURITY.md)。
 
 ---
 

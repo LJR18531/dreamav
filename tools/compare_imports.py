@@ -10,11 +10,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 import pefile
 
-TOOL = Path(r"E:\le\0Safe\my2dream\csharp\src\DreamAV.FeatureExtractor\bin\Debug\net11.0\dreamav-features.exe")
+TOOL = ROOT / "csharp/src/DreamAV.FeatureExtractor/bin/Debug/net11.0/dreamav-features.exe"
 
 
 def python_imports(path: Path) -> dict[str, list[str]]:

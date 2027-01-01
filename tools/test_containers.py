@@ -20,11 +20,12 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, OSError):
         pass
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from dreamav.packers.enzyme import find_embedded_containers
 
-WORK = Path(r"E:\le\0Safe\my2dream\data\cache\_container_test")
+WORK = ROOT / "data/cache/_container_test"
 PAYLOAD = b"MZ" + b"\x90" * 999 + b"PAYLOAD_MARKER"
 
 

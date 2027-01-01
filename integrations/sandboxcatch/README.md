@@ -30,14 +30,12 @@ DreamAV 只调用沙箱的 MCP 工具，不保存第二份 AI API key。测试�
 
 ## 方式 A：目录监控（零改动，已实测）
 
-## 方式 A：目录监控（零改动，已实测）
-
 SandboxCatch 动态运行样本后会把样本/释放文件落到工作目录。DreamAV 监听该目录，
 文件一出现就扫描，结果以 JSON Lines 流式输出。
 
 ```bat
 :: 在 SandboxCatch 运行样本之前启动，另开一个窗口
-E:\le\0Safe\my2dream\integrations\sandboxcatch\dreamav_watch.cmd "D:\sandbox_work\artifacts"
+<repo-root>\integrations\sandboxcatch\dreamav_watch.cmd "D:\sandbox_work\artifacts"
 ```
 
 - 每个文件一行 JSON（字段见 `av_verdict_schema.json`）
@@ -47,7 +45,7 @@ E:\le\0Safe\my2dream\integrations\sandboxcatch\dreamav_watch.cmd "D:\sandbox_wor
 **验证过的命令**（本机实测）：
 
 ```bat
-E:\le\0Safe\my2dream\.venv\Scripts\python.exe -m dreamav watch "D:\some\dir" --jsonl out.jsonl --scan-existing
+.\.venv\Scripts\python.exe -m dreamav watch "D:\some\dir" --jsonl out.jsonl --scan-existing
 ```
 
 ---

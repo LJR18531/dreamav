@@ -5,8 +5,8 @@
     <Description>Native 层：把 Export 的静态函数用 [UnmanagedCallersOnly] 导出为 Cdecl，编译为原生 DLL。
 
       编译前置条件：需要 MSVC 工具链（cl.exe/link.exe），因为 NativeAOT 要生成
-      原生链接产物。本机 VS 2026 位于 D:\\Program Files\\Visual Stadio，
-      构建脚本 build-native.ps1 会先调用 vcvarsall.bat 再 publish。
+      原生链接产物。构建脚本 build-native.ps1 会自动定位 Visual Studio（也可通过
+      环境变量 DREAMAV_VS_ROOT 指定），先调用 vcvarsall.bat 再 publish。
     </Description>
 
     <!-- 关键：这是唯一需要 NativeAOT 的项目 -->

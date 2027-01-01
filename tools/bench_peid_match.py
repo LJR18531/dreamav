@@ -34,12 +34,12 @@
     .venv\\Scripts\\python.exe tools\\bench_peid_match.py --drivers-count 50 --no-repo
     .venv\\Scripts\\python.exe tools\\bench_peid_match.py --no-sams-dll --quick
 
-DLL 可选。本机复现编译（VS 2026 自带 MSVC；CMakeLists 里的 clang 参数不适用）：
+DLL 可选。本机复现编译（Visual Studio 自带 MSVC；CMakeLists 里的 clang 参数不适用）：
 
-    cmd /c "call \"D:\\Program Files\\Visual Stadio\\VC\\Auxiliary\\Build\\vcvars64.bat\" && ^
+    call "%DREAMAV_VS_ROOT%\VC\Auxiliary\Build\vcvars64.bat" && ^
         cl /nologo /LD /MT /O2 /std:c++20 /EHsc /DSAMS_EXPORTS /arch:AVX2 ^
         /I artifacts\\anvil\\include /Fo:artifacts\\anvil\\build\\ ^
-        /Fe:artifacts\\anvil\\build\\anvil-sams.dll artifacts\\anvil\\src_sams.cpp"
+        /Fe:artifacts\\anvil\\build\\anvil-sams.dll artifacts\\anvil\\src_sams.cpp
 
 注意 ``/arch:AVX2`` 生成的 DLL 需要 AVX2 CPU；它只用于评估，不随产品分发。
 """

@@ -150,11 +150,11 @@ def test_fake_rar_and_iso_fail_honestly(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(
-    not Path(r"C:\Users\Lenovo\AppData\Local\Programs\baidu-translate-client\resources\app.asar").exists(),
+    not Path(r"C:\Users\Demo\AppData\Local\Programs\baidu-translate-client\resources\app.asar").exists(),
     reason="本机没有真实 Electron asar 样本",
 )
 def test_real_electron_asar() -> None:
-    path = Path(r"C:\Users\Lenovo\AppData\Local\Programs\baidu-translate-client\resources\app.asar")
+    path = Path(r"C:\Users\Demo\AppData\Local\Programs\baidu-translate-client\resources\app.asar")
     blob = path.read_bytes()[: 8 * 1024 * 1024]
     entries = extract_asar(blob, max_entries=8)
     assert entries, "真实 asar 应该能拆出条目"

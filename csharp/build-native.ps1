@@ -11,7 +11,31 @@
 
 $ErrorActionPreference = 'Stop'
 
-$vsRoot = 'D:\Program Files\Visual Stadio'
+$vsRoot = $env:DREAMAV_VS_ROOT
+if (-not $vsRoot) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $vswhere) {
+        $vsRoot = (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+    }
+}
+if (-not $vsRoot) {
+    $candidates = @(
+        'C:\Program Files\Microsoft Visual Studio\2022\Community',
+        'C:\Program Files\Microsoft Visual Studio\2022\Professional',
+        'C:\Program Files\Microsoft Visual Studio\2022\Enterprise',
+        'C:\Program Files\Microsoft Visual Studio\2026\Community',
+        'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools'
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path (Join-Path $candidate 'VC\Auxiliary\Build\vcvarsall.bat')) {
+            $vsRoot = $candidate
+            break
+        }
+    }
+}
+if (-not $vsRoot) {
+    Write-Error "Visual Studio not found; set DREAMAV_VS_ROOT to the Visual Studio installation directory."
+}
 $vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvarsall.bat'
 if (-not (Test-Path $vcvars)) {
     Write-Error "vcvarsall.bat not found: $vcvars"

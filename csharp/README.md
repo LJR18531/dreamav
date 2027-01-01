@@ -2,9 +2,9 @@
 
 > 厂商：**DreamAV** · 核心架构：**LJR&YJH Center**
 
-按你给的架构（Charwolf / FeatureExtractor / LogSystem / OverThink / Updater /
+按分层架构实现的 .NET 解决方案（Charwolf / FeatureExtractor / LogSystem / OverThink / Updater /
 LJR&YJH Center(Core·Engine·Feature·Inference·Interface·Native) / Export /
-Inference Service / Online Service）复刻的 .NET 解决方案，**去掉了 Cloud**。
+Inference Service / Online Service），**不包含 Cloud**。
 
 Python 侧继续负责训练（它是 ML 的唯一真相源），C# 侧负责运行时、引擎与原生导出。
 
@@ -36,8 +36,8 @@ Python 侧继续负责训练（它是 ML 的唯一真相源），C# 侧负责运
 ## 2. 构建
 
 ```powershell
-# 托管部分（14 个项目）
-cd E:\le\0Safe\my2dream\csharp
+# 在仓库根目录执行
+cd csharp
 dotnet build DreamAV.slnx -c Debug
 
 # 原生库（需要 MSVC；脚本会自动调用 vcvarsall.bat）
@@ -45,9 +45,10 @@ powershell -ExecutionPolicy Bypass -File .\build-native.ps1
 # 产物：csharp\dist\native\dreamav.dll（约 2.9 MB）
 ```
 
-> ⚠️ `PublishAot` 必须有 `cl.exe`/`link.exe`。本机 VS 2026 装在
-> `D:\Program Files\Visual Stadio`（自定义路径），所以脚本里写死该路径；
-> 换机器时改 `build-native.ps1` 顶部的 `$vsRoot`。
+> ⚠️ `PublishAot` 必须有 `cl.exe`/`link.exe`。`build-native.ps1` 会优先读取环境变量
+> `DREAMAV_VS_ROOT`，其次用 `vswhere.exe` 自动定位 Visual Studio；找不到时请把
+> `DREAMAV_VS_ROOT` 设为 Visual Studio 安装根目录（例如
+> `C:\Program Files\Microsoft Visual Studio\2022\Community`）后再运行。
 
 ---
 

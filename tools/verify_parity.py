@@ -16,14 +16,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 import numpy as np
 
 from dreamav.features.pe_features import FEATURE_DIM, PEFeatureExtractor, feature_names
 
-CS_TOOL = Path(r"E:\le\0Safe\my2dream\csharp\src\DreamAV.FeatureExtractor\bin\Debug\net11.0\dreamav-features.exe")
-CACHE = Path(r"E:\le\0Safe\my2dream\data\cache")
+CS_TOOL = ROOT / "csharp/src/DreamAV.FeatureExtractor/bin/Debug/net11.0/dreamav-features.exe"
+CACHE = ROOT / "data/cache"
 
 
 def pick_files(limit: int) -> list[Path]:
@@ -45,7 +46,7 @@ def pick_files(limit: int) -> list[Path]:
     add(Path(r"C:\Windows\SysWOW64"), "*.dll", 5)
 
     # 恶意样本：从 zip 里解到内存再落临时文件（仅用于比对，比对后立刻删除）
-    malware_zip = Path(r"E:\le\0Safe\my2dream\data\raw\malware\dataset4.zip")
+    malware_zip = ROOT / "data/raw/malware/dataset4.zip"
     extracted: list[Path] = []
     if malware_zip.exists():
         import zipfile

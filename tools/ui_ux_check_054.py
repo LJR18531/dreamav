@@ -130,7 +130,7 @@ def main() -> int:
         "ok": True,
         "items": [{
             "sha256": quarantine_sha,
-            "original_path": r"C:\Users\Lenovo\Downloads\copy-probe.exe",
+            "original_path": r"C:\Users\Demo\Downloads\copy-probe.exe",
             "verdict": "malicious", "verdict_label": "恶意",
             "quarantined_at": "2026-12-27 01:00:00", "size": 123456,
             "age_days": 0, "expired": False, "auto_eligible": False,
@@ -153,7 +153,7 @@ def main() -> int:
             "protocol": "TCP", "status": "ESTABLISHED",
             "risk_level": "high", "risk_score": 68, "risk_label": "高危",
             "risk_tags": ["非常用端口", "用户可写目录"],
-            "exe": r"C:\Users\Lenovo\Downloads\copy-probe.exe",
+            "exe": r"C:\Users\Demo\Downloads\copy-probe.exe",
             "publisher": "Probe Publisher", "signature_status": "unsigned",
             "loopback": False, "private_remote": False, "user_writable": True,
             "blocked": False,
@@ -752,7 +752,7 @@ def main() -> int:
               and "远端：203.0.113.10:443" in copied_conn
               and "协议：TCP" in copied_conn
               and "风险：高危（68/100）" in copied_conn
-              and r"C:\Users\Lenovo\Downloads\copy-probe.exe" in copied_conn
+              and r"C:\Users\Demo\Downloads\copy-probe.exe" in copied_conn
               and "发布者：Probe Publisher" in copied_conn
               and "发布者：Probe Publisher" in copied_conn
               and any("已复制连接详情" in t for t in (n_copy.get("toasts") or []))

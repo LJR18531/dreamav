@@ -33,7 +33,7 @@ def _fake_guard(*, rules=(), decoys_enabled=False):
     rules_obj = SimpleNamespace(path=None, snapshot=snapshot)
     fake = SimpleNamespace(
         vault=vault, decoys=decoys, decoys_enabled=decoys_enabled, rules=rules_obj,
-        watch_autostart=False, data_dir=Path(r"E:\le\0Safe\my2dream\data"),
+        watch_autostart=False, data_dir=Path(__file__).resolve().parent.parent / "data",
         ransomware_burst=False, ransomware_window=1.0, ransomware_threshold=20,
         ransomware_cooldown=60.0, file_debounce=0.2, file_stable_age=0.2,
         max_file_bytes=64 * 1024 * 1024, _RANSOM_EXT=Guard._RANSOM_EXT,

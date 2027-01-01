@@ -141,9 +141,9 @@ def test_trusted_location_empty_and_unknown_kind() -> None:
 
 
 # ---------------------------------------------------------------- 加载项
-def test_com_addin_user_writable_autoload_is_high() -> None:
+def test_com_addin_user_writable_autoload_is_high(iso_env) -> None:
     row = office_guard.analyze_office_addin(_addin(
-        dll_path=r"C:\Users\Lenovo\AppData\Roaming\Vendor\addin.dll"))
+        dll_path=str(iso_env["appdata"] / "Roaming" / "Vendor" / "addin.dll")))
     assert row["severity"] == "high"
     assert "office_addin_user_writable" in row["issues"]
 
@@ -155,7 +155,7 @@ def test_com_addin_program_files_autoload_is_clean() -> None:
 
 def test_com_addin_not_autoload_is_clean() -> None:
     row = office_guard.analyze_office_addin(_addin(load_behavior=2,
-                                                   dll_path=r"C:\Users\Lenovo\AppData\Vendor\addin.dll"))
+                                                   dll_path=r"C:\Users\Demo\AppData\Vendor\addin.dll"))
     assert row["severity"] == "none"
 
 

@@ -14,12 +14,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from dreamav.config import load_config
 from dreamav.models.tree import TreeModel
 
-CS_CLI = Path(r"E:\le\0Safe\my2dream\csharp\src\DreamAV.Cli\bin\Debug\net11.0\dreamav.exe")
+CS_CLI = ROOT / "csharp/src/DreamAV.Cli/bin/Debug/net11.0/dreamav.exe"
 
 
 def pick_files(limit: int) -> list[Path]:
@@ -30,7 +31,7 @@ def pick_files(limit: int) -> list[Path]:
         if items:
             step = max(1, len(items) // take)
             files.extend(items[::step][:take])
-    probe = Path(r"E:\le\0Safe\my2dream\data\cache\_probe_mal")
+    probe = ROOT / "data/cache/_probe_mal"
     if probe.exists():
         files.append(probe)
     return files[:limit]

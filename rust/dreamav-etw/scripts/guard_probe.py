@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(r"E:\le\0Safe\my2dream")
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from dreamav.guard.watchers import ProcessWatcher  # noqa: E402

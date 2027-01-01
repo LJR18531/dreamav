@@ -1,10 +1,14 @@
 param(
     [int]$DurationSeconds = 1800,
     [int]$SampleSeconds = 30,
-    [string]$OutDir = 'E:\le\0Safe\my2dream\evidence\etw_soak',
-    [string]$Exe = 'E:\le\0Safe\my2dream\rust\dreamav-etw\target\release\dreamav-etw.exe',
+    [string]$OutDir = '',
+    [string]$Exe = '',
     [string]$SessionName = 'DreamAV-ETW-SOAK'
 )
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+if (-not $OutDir) { $OutDir = Join-Path $RepoRoot 'evidence\etw_soak' }
+if (-not $Exe) { $Exe = Join-Path $RepoRoot 'rust\dreamav-etw\target\release\dreamav-etw.exe' }
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0

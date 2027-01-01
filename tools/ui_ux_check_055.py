@@ -60,7 +60,7 @@ DOWNLOAD_STUB_JS = (
 
 
 def _event(event_id: str, ts: int, *, kind: str, severity: str, marked: bool = False, mark_note: str = "",
-           process: str = "probe.exe", pid: int = 4321, path: str = r"C:\Users\Lenovo\Downloads\probe.exe",
+           process: str = "probe.exe", pid: int = 4321, path: str = r"C:\Users\Demo\Downloads\probe.exe",
            rule_id: str = "rule_probe", detail: str = "详情", command: str = "",
            ancestry: list | None = None) -> dict:
     return {
@@ -120,11 +120,11 @@ def main() -> int:
         "events": [
             _event("evt-1", 1798304400, kind="process", severity="high", marked=True,
                    mark_note="落地后立即外联 203.0.113.10",
-                   process="dropper.exe", pid=4321, path=r"C:\Users\Lenovo\Downloads\dropper.exe",
+                   process="dropper.exe", pid=4321, path=r"C:\Users\Demo\Downloads\dropper.exe",
                    rule_id="proc_net_001", detail="创建子进程 powershell.exe -enc",
                    command="powershell.exe -NoP -enc SQBFAFgA",
                    ancestry=[
-                       {"name": "dropper.exe", "path": r"C:\Users\Lenovo\Downloads\dropper.exe"},
+                       {"name": "dropper.exe", "path": r"C:\Users\Demo\Downloads\dropper.exe"},
                        {"name": "explorer.exe", "path": r"C:\Windows\explorer.exe"},
                    ]),
             _event("evt-2", 1798304300, kind="file", severity="info",
@@ -325,9 +325,9 @@ def main() -> int:
         # ============================================================ 2. 扫描结果：复制摘要
         page.js(CLIPBOARD_STUB_JS)
         threats = [
-            {"path": r"C:\Users\Lenovo\Downloads\dropper.exe", "verdict": "malicious", "score": 0.97,
+            {"path": r"C:\Users\Demo\Downloads\dropper.exe", "verdict": "malicious", "score": 0.97,
              "detection": "Trojan/Win32.Probe"},
-            {"path": r"C:\Users\Lenovo\Downloads\stage2.exe", "verdict": "malicious", "score": 0.91,
+            {"path": r"C:\Users\Demo\Downloads\stage2.exe", "verdict": "malicious", "score": 0.91,
              "detection": "Backdoor/Win32.Probe"},
         ]
         for i in range(21):

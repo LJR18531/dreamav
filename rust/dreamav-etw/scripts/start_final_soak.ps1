@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$root = 'E:\le\0Safe\my2dream'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $oldPid = 153136
 $log = Join-Path $root 'evidence\etw_soak\final_launch.txt'
 function Write-Log([string]$Text) {

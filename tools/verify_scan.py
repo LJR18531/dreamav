@@ -10,13 +10,14 @@ import sys
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from dreamav.config import load_config
 from dreamav.scan.engine import ScanEngine
 from dreamav.scan.verdict import Verdict
 
-MAL_DIR = Path(r"E:\le\0Safe\my2dream\data\raw\malware")
+MAL_DIR = ROOT / "data/raw/malware"
 
 
 def main() -> int:
