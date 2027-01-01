@@ -1,6 +1,6 @@
 """评估 DreamAV V6 神经指纹：零样本检索 / 开放集 / 5-way 5-shot / 容量曲线 + PCA-kNN 基线。
 
-与 ``tools/train_fingerprint.py`` 使用**同一个** ``build_family_split``：测试家族
+与指纹训练流程使用**同一个** ``build_family_split``：测试家族
 （67 个、159 条恶意）在整个训练/选型过程中完全没有出现。本脚本只做评估，不选模型；
 最终配置由训练脚本在选型家族（dataset9 / Tab）上的 selection_score 决定（预注册规则
 见 docs/V6_FINGERPRINT.md）。
@@ -539,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{final_latency['retrieve5_ms_median']:.3f} ms = "
               f"{final_latency['embed_plus_retrieve_ms_median']:.3f} ms/样本（单线程）")
     else:
-        print(f"[warn] {fp_path} 不存在，跳过最终模型评估（先跑 tools/train_fingerprint.py）")
+        print(f"[warn] {fp_path} 不存在，跳过最终模型评估（请先运行指纹训练流程生成模型）")
 
     print("\n=== PCA-kNN 基线（同一切分/同一 query/episode） ===")
     for d in sorted(pca_metrics):

@@ -9,7 +9,7 @@
 设计
 ----
 - 只扫 ``label == 1`` 的恶意样本；PEiD 只用**入口点**签名（与
-  ``tools/probe_packers.py`` 同口径，慢的无非是全文件扫描）。
+  ``dreamav.packers.peid`` 入口点签名同口径，慢的无非是全文件扫描）。
 - 结果缓存到 ``data/reports/_packer_index.json``：``{sha256: [壳名, ...]}``。
   sha 是全 64 位（probe log 里只有 12 位前缀，没法直接定位样本）。
 - 取字节一律走 ``dreamav.data.corpus.read_sample``：zip 内条目
