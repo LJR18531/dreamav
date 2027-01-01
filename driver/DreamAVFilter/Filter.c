@@ -63,7 +63,7 @@ static PDREAMAV_CONNECTION g_BackupClient;
 static KSPIN_LOCK g_BackupLock;
 static LARGE_INTEGER g_BackupLastTime;
 static ULONG g_BackupLastChars;
-static WCHAR g_BackupLastPath[DREAMAV_MAX_FILE_CHARS];
+static UINT64 g_BackupLastHash;
 static EX_PUSH_LOCK g_StateLock;
 static BOOLEAN g_Unloading;
 static volatile LONG g_RequestId;
@@ -135,6 +135,7 @@ static BOOLEAN DreamAVCaptureProtection(
     _Out_ PULONG Generation)
 {
     BOOLEAN active;
+    *Generation = 0;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Data->RequestorMode != UserMode ||
         FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO) ||
         !ReadULongAcquire(&g_Status.ProtectedRootEnabled)) {
@@ -275,6 +276,10 @@ static NTSTATUS DreamAVAccessSetReserveLocked(_Inout_ PDREAMAV_ACCESS_SET Set, _
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     if (Set->Rules != NULL) {
+        if (Set->Count > newCapacity) {
+            ExFreePoolWithTag(newRules, DREAMAV_FILTER_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
         if (Set->Count != 0) {
             RtlCopyMemory(newRules, Set->Rules, (SIZE_T)Set->Count * sizeof(*newRules));
         }
@@ -310,6 +315,10 @@ static NTSTATUS DreamAVAccessRuleReserveProcessesLocked(_Inout_ PDREAMAV_ACCESS_
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     if (Rule->Processes != NULL) {
+        if (Rule->ProcessCount > newCapacity) {
+            ExFreePoolWithTag(newProcesses, DREAMAV_FILTER_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
         if (Rule->ProcessCount != 0) {
             RtlCopyMemory(newProcesses, Rule->Processes,
                           (SIZE_T)Rule->ProcessCount * sizeof(*newProcesses));
@@ -420,8 +429,15 @@ static BOOLEAN DreamAVAccessRuleMatchesPath(_In_ const DREAMAV_ACCESS_RULE *Rule
 {
     UNICODE_STRING prefix;
     UNICODE_STRING root;
-    USHORT rootChars = Rule->PathChars;
+    USHORT rootChars;
 
+    if (Rule == NULL || Name == NULL || Name->Length == 0) {
+        return FALSE;
+    }
+    rootChars = Rule->PathChars;
+    if (rootChars == 0 || rootChars > DREAMAV_ACCESS_RULE_PATH_CHARS) {
+        return FALSE;
+    }
     if (Name->Length < (ULONG)rootChars * sizeof(WCHAR)) {
         return FALSE;
     }
@@ -451,7 +467,8 @@ static BOOLEAN DreamAVAccessRuleAtOrBelow(_In_ const DREAMAV_ACCESS_RULE *Rule,
     UNICODE_STRING root;
     USHORT nameChars;
 
-    if (Name->Length == 0) {
+    if (Rule == NULL || Name == NULL || Name->Length == 0 ||
+        Rule->PathChars == 0 || Rule->PathChars > DREAMAV_ACCESS_RULE_PATH_CHARS) {
         return FALSE;
     }
     nameChars = (USHORT)(Name->Length / sizeof(WCHAR));
@@ -473,7 +490,16 @@ static BOOLEAN DreamAVAccessRuleAtOrBelow(_In_ const DREAMAV_ACCESS_RULE *Rule,
     if (Rule->PathChars == nameChars) {
         return TRUE;
     }
-    return Rule->Path[nameChars] == L'\\';
+    if (Rule->PathChars <= nameChars || nameChars >= DREAMAV_ACCESS_RULE_PATH_CHARS) {
+        return FALSE;
+    }
+    {
+        ULONG index = (ULONG)nameChars;
+        if (index >= RTL_NUMBER_OF(Rule->Path)) {
+            return FALSE;
+        }
+        return Rule->Path[index] == L'\\';
+    }
 }
 
 static BOOLEAN DreamAVImageEqualsPath(_In_opt_ PCUNICODE_STRING Image, _In_reads_(Chars) PCWSTR Path,
@@ -493,11 +519,14 @@ static BOOLEAN DreamAVProcessAuthorizedLocked(_In_ const DREAMAV_ACCESS_RULE *Ru
                                               _In_opt_ PCUNICODE_STRING Image, _In_ ULONG Need)
 {
     USHORT index;
-    if (Image == NULL) {
+    if (Rule == NULL || Image == NULL || Rule->Processes == NULL) {
         return FALSE;
     }
     for (index = 0; index < Rule->ProcessCount; ++index) {
         const DREAMAV_ACCESS_PROCESS *process = &Rule->Processes[index];
+        if (process->PathChars > DREAMAV_ACCESS_PROC_PATH_CHARS) {
+            continue;
+        }
         if ((Need == 0 || (process->Permissions & Need) == Need) &&
             DreamAVImageEqualsPath(Image, process->Path, process->PathChars)) {
             return TRUE;
@@ -563,7 +592,7 @@ static BOOLEAN DreamAVAccessCheckInfo(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         return TRUE;
     }
     DreamAVLock();
-    if (g_AccessEnabled == 0 || g_AccessActive.Count == 0 ||
+    if (ReadULongAcquire(&g_AccessEnabled) == 0 || g_AccessActive.Count == 0 ||
         DreamAVAccessIsControllerLocked(Requestor)) {
         DreamAVUnlock();
         return TRUE;
@@ -576,7 +605,7 @@ static BOOLEAN DreamAVAccessCheckInfo(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         DREAMAV_ACCESS_INC(ProcessPathErrors);
     }
     DreamAVLock();
-    if (g_AccessEnabled != 0 && g_AccessActive.Count != 0 &&
+    if (ReadULongAcquire(&g_AccessEnabled) != 0 && g_AccessActive.Count != 0 &&
         !DreamAVAccessIsControllerLocked(Requestor)) {
         allowed = DreamAVAccessCheckNameLocked(FltObjects->Instance, &Info->Name, image, Need,
                                                AffectDescendants, MatchedIndexPlusOne);
@@ -605,6 +634,7 @@ static BOOLEAN DreamAVAccessNameIsProtectedDirectoryRootLocked(_In_ PFLT_INSTANC
         UNICODE_STRING root;
         if (rule == NULL || rule->Instance != Instance ||
             (rule->Flags & DREAMAV_ACCESS_FLAG_DIRECTORY) == 0 ||
+            rule->PathChars == 0 || rule->PathChars > DREAMAV_ACCESS_RULE_PATH_CHARS ||
             rule->PathChars != nameChars) {
             continue;
         }
@@ -703,7 +733,7 @@ static BOOLEAN DreamAVAccessBlockCreate(_Inout_ PFLT_CALLBACK_DATA Data,
     if (!relaxDirectoryAddBits && (access & fullAccess) == 0 &&
         (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0) {
         DreamAVLock();
-        if (g_AccessEnabled != 0 && g_AccessActive.Count != 0 &&
+        if (ReadULongAcquire(&g_AccessEnabled) != 0 && g_AccessActive.Count != 0 &&
             DreamAVAccessNameIsProtectedDirectoryRootLocked(FltObjects->Instance, &info->Name)) {
             relaxDirectoryAddBits = TRUE;
         }
@@ -751,7 +781,7 @@ static BOOLEAN DreamAVAccessBlockWrite(_Inout_ PFLT_CALLBACK_DATA Data,
         return FALSE;
     }
     DreamAVLock();
-    bypass = g_AccessEnabled == 0 || g_AccessActive.Count == 0 ||
+    bypass = ReadULongAcquire(&g_AccessEnabled) == 0 || g_AccessActive.Count == 0 ||
         DreamAVAccessIsControllerLocked(requestor);
     DreamAVUnlock();
     if (bypass) {
@@ -776,7 +806,8 @@ static BOOLEAN DreamAVAccessBlockWrite(_Inout_ PFLT_CALLBACK_DATA Data,
                 DREAMAV_ACCESS_INC(ProcessPathErrors);
             }
             DreamAVLock();
-            if (g_AccessEnabled != 0 && ReadULongAcquire(&g_AccessGeneration) == generation &&
+            if (ReadULongAcquire(&g_AccessEnabled) != 0 &&
+                ReadULongAcquire(&g_AccessGeneration) == generation &&
                 index < g_AccessActive.Count && g_AccessActive.Rules[index] != NULL) {
                 allowed = DreamAVProcessAuthorizedLocked(g_AccessActive.Rules[index], img, need);
                 ruleChecked = TRUE;
@@ -814,7 +845,7 @@ static BOOLEAN DreamAVAccessBlockWrite(_Inout_ PFLT_CALLBACK_DATA Data,
         DREAMAV_ACCESS_INC(ProcessPathErrors);
     }
     DreamAVLock();
-    if (g_AccessEnabled != 0 && g_AccessActive.Count != 0 &&
+    if (ReadULongAcquire(&g_AccessEnabled) != 0 && g_AccessActive.Count != 0 &&
         !DreamAVAccessIsControllerLocked(requestor)) {
         allowed = DreamAVAccessCheckNameLocked(FltObjects->Instance, &info->Name, image, need,
                                                FALSE, &matched);
@@ -827,7 +858,7 @@ static BOOLEAN DreamAVAccessBlockWrite(_Inout_ PFLT_CALLBACK_DATA Data,
     }
     FltReleaseFileNameInformation(info);
 
-    if (canCache && g_AccessEnabled != 0) {
+    if (canCache && ReadULongAcquire(&g_AccessEnabled) != 0) {
         PFLT_CONTEXT newContext = NULL;
         if (NT_SUCCESS(FltAllocateContext(g_Filter, FLT_STREAMHANDLE_CONTEXT,
                                           sizeof(DREAMAV_HANDLE_CONTEXT),
@@ -879,7 +910,7 @@ static BOOLEAN DreamAVAccessBlockSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
         return FALSE;
     }
     DreamAVLock();
-    bypass = g_AccessEnabled == 0 || g_AccessActive.Count == 0 ||
+    bypass = ReadULongAcquire(&g_AccessEnabled) == 0 || g_AccessActive.Count == 0 ||
         DreamAVAccessIsControllerLocked(requestor);
     DreamAVUnlock();
     if (bypass) {
@@ -923,28 +954,35 @@ static BOOLEAN DreamAVAccessBlockSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
     return TRUE;
 }
 
+static UINT64 DreamAVHashBackupPath(_In_reads_(chars) const WCHAR *path, ULONG chars)
+{
+    UINT64 hash = 0xCBF29CE484222325ULL;
+    ULONG i;
+    for (i = 0; i < chars; ++i) {
+        hash ^= (UINT64)(UINT16)path[i];
+        hash *= 0x100000001B3ULL;
+    }
+    return hash;
+}
+
 static BOOLEAN DreamAVBackupThrottled(_In_reads_(chars) const WCHAR *path, ULONG chars)
 {
     KIRQL oldIrql;
     LARGE_INTEGER now;
+    UINT64 hash;
+    LONGLONG delta;
     BOOLEAN throttled = FALSE;
-    ULONG i;
     if (path == NULL || chars == 0 || chars > DREAMAV_MAX_FILE_CHARS) return FALSE;
+    hash = DreamAVHashBackupPath(path, chars);
     KeQuerySystemTime(&now);
     KeAcquireSpinLock(&g_BackupLock, &oldIrql);
+    delta = now.QuadPart - g_BackupLastTime.QuadPart;
     if (g_BackupLastTime.QuadPart != 0 && g_BackupLastChars == chars &&
-        now.QuadPart - g_BackupLastTime.QuadPart < 20000000LL) { /* 2 seconds */
-        BOOLEAN same = TRUE;
-        for (i = 0; i < chars; ++i) {
-            if (g_BackupLastPath[i] != path[i]) {
-                same = FALSE;
-                break;
-            }
-        }
-        throttled = same;
+        g_BackupLastHash == hash && delta >= 0 && delta < 20000000LL) { /* 2 seconds */
+        throttled = TRUE;
     }
     if (!throttled) {
-        for (i = 0; i < chars; ++i) g_BackupLastPath[i] = path[i];
+        g_BackupLastHash = hash;
         g_BackupLastChars = chars;
         g_BackupLastTime = now;
     }
@@ -982,7 +1020,7 @@ static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
     NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN block = FALSE;
     UNREFERENCED_PARAMETER(FltObjects);
-    if (FLT_IS_FASTIO_OPERATION(Data) || KeGetCurrentIrql() > APC_LEVEL ||
+    if (FLT_IS_FASTIO_OPERATION(Data) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         Data->RequestorMode != UserMode) {
         return FALSE;
     }
@@ -1141,10 +1179,10 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreSetInformation(
 }
 
 static PDREAMAV_CONNECTION DreamAVReferenceBroker(
-    _In_ PFLT_CALLBACK_DATA Data, _In_ BOOLEAN ForGate, _Out_ PDREAMAV_FILTER_STATUS Snapshot,
-    _Out_writes_(DREAMAV_MAX_FILE_CHARS) PWCHAR TestPath)
+    _In_ PFLT_CALLBACK_DATA Data, _In_ BOOLEAN ForGate, _Out_ PDREAMAV_FILTER_STATUS Snapshot)
 {
     PDREAMAV_CONNECTION connection = NULL;
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
     DreamAVLock();
     if (g_Broker != NULL && !g_Unloading &&
         (!ForGate || g_Status.GateEnabled != 0) &&
@@ -1153,9 +1191,6 @@ static PDREAMAV_CONNECTION DreamAVReferenceBroker(
         ExAcquireRundownProtection(&g_Broker->Rundown)) {
         connection = g_Broker;
         *Snapshot = g_Status;
-        if (ForGate && g_Status.TestMode != 0) {
-            RtlCopyMemory(TestPath, g_TestPath, sizeof(g_TestPath));
-        }
     }
     DreamAVUnlock();
     return connection;
@@ -1268,11 +1303,11 @@ cleanup:
 static VOID DreamAVSendFileEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ ULONG Operation)
 {
     DREAMAV_FILTER_STATUS snapshot;
-    WCHAR ignoredTestPath[DREAMAV_MAX_FILE_CHARS];
     PDREAMAV_CONNECTION connection;
-    PDREAMAV_FILE_MESSAGE message;
+    PDREAMAV_FILE_MESSAGE message = NULL;
+    BOOLEAN built = FALSE;
     LARGE_INTEGER timeout;
-    NTSTATUS status;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
 
     /* -20 ms: relative wait; without it a client that is momentarily scanning
      * makes every event fail with STATUS_TIMEOUT. */
@@ -1284,7 +1319,7 @@ static VOID DreamAVSendFileEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ ULONG Operat
         ++g_Status.EventCallsClose;
     }
     DreamAVUnlock();
-    if (KeGetCurrentIrql() > APC_LEVEL) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         if (Operation == DREAMAV_FILE_OP_OPEN) {
             DreamAVLock();
             ++g_Status.OpenSkippedIrql;
@@ -1299,7 +1334,7 @@ static VOID DreamAVSendFileEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ ULONG Operat
         DreamAVUnlock();
         return;
     }
-    connection = DreamAVReferenceBroker(Data, FALSE, &snapshot, ignoredTestPath);
+    connection = DreamAVReferenceBroker(Data, FALSE, &snapshot);
     if (connection == NULL) {
         if (Operation == DREAMAV_FILE_OP_OPEN) {
             DreamAVLock();
@@ -1314,29 +1349,31 @@ static VOID DreamAVSendFileEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ ULONG Operat
         return;
     }
     message = DreamAVBuildMessage(Data, DREAMAV_MESSAGE_EVENT, Operation, 0, &status);
+    built = message != NULL;
     if (message != NULL) {
         status = FltSendMessage(g_Filter, &connection->Port, message, sizeof(*message),
                                 NULL, NULL, &timeout);
         ExFreePoolWithTag(message, DREAMAV_FILTER_TAG);
+        message = NULL;
     }
     if (status != STATUS_SUCCESS) {
         DreamAVLock();
         ++g_Status.DroppedEvents;
-        if (message != NULL) {
+        if (built) {
             ++g_Status.EventSendErrors;
         } else {
             ++g_Status.EventBuildErrors;
         }
         g_Status.LastEventStatus = status;
         if (Operation == DREAMAV_FILE_OP_OPEN) {
-            if (message != NULL) {
+            if (built) {
                 ++g_Status.OpenSendErrors;
             } else {
                 ++g_Status.OpenBuildErrors;
             }
             g_Status.LastOpenStatus = status;
         } else {
-            if (message != NULL) {
+            if (built) {
                 ++g_Status.CloseSendErrors;
             } else {
                 ++g_Status.CloseBuildErrors;
@@ -1344,7 +1381,7 @@ static VOID DreamAVSendFileEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ ULONG Operat
             g_Status.LastCloseStatus = status;
         }
         DreamAVUnlock();
-    } else if (message != NULL) {
+    } else if (built) {
         DreamAVLock();
         if (Operation == DREAMAV_FILE_OP_OPEN) {
             ++g_Status.OpenSent;
@@ -1361,7 +1398,6 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreCreate(
     _Outptr_result_maybenull_ PVOID *CompletionContext)
 {
     DREAMAV_FILTER_STATUS snapshot;
-    WCHAR testPath[DREAMAV_MAX_FILE_CHARS] = { 0 };
     UNICODE_STRING testName;
     PFLT_FILE_NAME_INFORMATION info;
     PDREAMAV_CONNECTION connection;
@@ -1392,17 +1428,18 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreCreate(
         DreamAVBlockProtectedMutation(Data, FltObjects, generation, deleteOnClose, NULL)) {
         return FLT_PREOP_COMPLETE;
     }
-    if (KeGetCurrentIrql() > APC_LEVEL || Data->RequestorMode != UserMode ||
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Data->RequestorMode != UserMode ||
         (options >> 24) != FILE_OPEN || (options & FILE_DIRECTORY_FILE) != 0 ||
         (access & FILE_EXECUTE) == 0) {
         return FLT_PREOP_SUCCESS_WITH_CALLBACK;
     }
-    connection = DreamAVReferenceBroker(Data, TRUE, &snapshot, testPath);
+    connection = DreamAVReferenceBroker(Data, TRUE, &snapshot);
     if (connection == NULL) {
         return FLT_PREOP_SUCCESS_WITH_CALLBACK;
     }
 
     if (snapshot.TestMode != 0) {
+        BOOLEAN pathMatches;
         status = FltGetFileNameInformation(Data,
             FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &info);
         if (!NT_SUCCESS(status)) {
@@ -1413,13 +1450,21 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreCreate(
             DreamAVUnlock();
             return FLT_PREOP_SUCCESS_WITH_CALLBACK;
         }
-        RtlInitUnicodeString(&testName, testPath);
-        if (!RtlEqualUnicodeString(&info->Name, &testName, TRUE)) {
+        DreamAVLock();
+        if (g_Status.TestMode == 0 || g_Status.Generation != snapshot.Generation) {
+            DreamAVUnlock();
             FltReleaseFileNameInformation(info);
             ExReleaseRundownProtection(&connection->Rundown);
             return FLT_PREOP_SUCCESS_WITH_CALLBACK;
         }
+        RtlInitUnicodeString(&testName, g_TestPath);
+        pathMatches = RtlEqualUnicodeString(&info->Name, &testName, TRUE);
+        DreamAVUnlock();
         FltReleaseFileNameInformation(info);
+        if (!pathMatches) {
+            ExReleaseRundownProtection(&connection->Rundown);
+            return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+        }
     }
 
     requestId = (ULONG)InterlockedIncrement(&g_RequestId);
@@ -2012,7 +2057,7 @@ static NTSTATUS DreamAVAccessGetStatus(_In_ PDREAMAV_CONNECTION Connection,
     snapshot.Version = DREAMAV_FILTER_PROTOCOL_VERSION;
     snapshot.ControllerConnected = g_ProtectClient != NULL ? 1 : 0;
     snapshot.ControllerPid = g_ProtectClient != NULL ? g_ProtectClient->ProcessId : 0;
-    snapshot.Enabled = g_AccessEnabled != 0 ? 1 : 0;
+    snapshot.Enabled = ReadULongAcquire(&g_AccessEnabled) != 0 ? 1 : 0;
     snapshot.Generation = g_AccessGeneration;
     snapshot.RuleCount = g_AccessActive.Count;
     for (index = 0; index < g_AccessActive.Count; ++index) {
@@ -2031,34 +2076,17 @@ static NTSTATUS DreamAVAccessGetStatus(_In_ PDREAMAV_CONNECTION Connection,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS FLTAPI DreamAVMessage(
-    _In_opt_ PVOID PortCookie, _In_reads_bytes_opt_(InputBufferLength) PVOID InputBuffer,
-    _In_ ULONG InputBufferLength, _Out_writes_bytes_to_opt_(OutputBufferLength, *ReturnOutputBufferLength) PVOID OutputBuffer,
+static NTSTATUS DreamAVDispatchControl(
+    _In_ PDREAMAV_CONNECTION connection, _In_ const DREAMAV_CONTROL *control,
+    _Out_writes_bytes_to_opt_(OutputBufferLength, *ReturnOutputBufferLength) PVOID OutputBuffer,
     _In_ ULONG OutputBufferLength, _Out_ PULONG ReturnOutputBufferLength)
 {
-    PDREAMAV_CONNECTION connection = PortCookie;
-    DREAMAV_CONTROL control;
     DREAMAV_FILTER_STATUS snapshot;
     ULONG index;
     NTSTATUS status = STATUS_SUCCESS;
 
     *ReturnOutputBufferLength = 0;
-    if (connection != NULL && connection->BackupOnly) {
-        return STATUS_INVALID_DEVICE_REQUEST;
-    }
-    if (connection == NULL || InputBuffer == NULL || InputBufferLength != sizeof(control)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // Filter Manager 探测用户地址，但没有复制缓冲区，也不保证对齐。
-    __try {
-        RtlCopyMemory(&control, InputBuffer, sizeof(control));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return GetExceptionCode();
-    }
-    if (control.Size != sizeof(control) || control.Version != DREAMAV_FILTER_PROTOCOL_VERSION) {
-        return STATUS_REVISION_MISMATCH;
-    }
-    if (control.Command == DREAMAV_CONTROL_GET_STATUS) {
+    if (control->Command == DREAMAV_CONTROL_GET_STATUS) {
         if (OutputBuffer == NULL || OutputBufferLength < sizeof(snapshot)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
@@ -2073,29 +2101,29 @@ static NTSTATUS FLTAPI DreamAVMessage(
         *ReturnOutputBufferLength = sizeof(snapshot);
         return STATUS_SUCCESS;
     }
-    if (control.PathChars >= DREAMAV_MAX_FILE_CHARS || control.Path[control.PathChars] != L'\0') {
+    if (control->PathChars >= DREAMAV_MAX_FILE_CHARS || control->Path[control->PathChars] != L'\0') {
         return STATUS_INVALID_PARAMETER;
     }
-    for (index = 0; index < control.PathChars; ++index) {
-        if (control.Path[index] == L'\0') {
+    for (index = 0; index < control->PathChars; ++index) {
+        if (control->Path[index] == L'\0') {
             return STATUS_INVALID_PARAMETER;
         }
     }
-    switch (control.Command) {
+    switch (control->Command) {
     case DREAMAV_CONTROL_SET_PROTECTED_ROOT:
         if (connection->ProtectOnly) {
             return STATUS_ACCESS_DENIED;
         }
-        if (control.GateEnabled || control.FailClosed || control.TestMode || control.TimeoutMs) {
+        if (control->GateEnabled || control->FailClosed || control->TestMode || control->TimeoutMs) {
             return STATUS_INVALID_PARAMETER;
         }
-        return DreamAVSetProtectedRoot(connection, &control);
+        return DreamAVSetProtectedRoot(connection, control);
     case DREAMAV_CONTROL_RESET_POLICY:
         if (connection->ProtectOnly) {
             return STATUS_ACCESS_DENIED;
         }
-        if (control.PathChars || control.GateEnabled || control.FailClosed ||
-            control.TestMode || control.TimeoutMs) {
+        if (control->PathChars || control->GateEnabled || control->FailClosed ||
+            control->TestMode || control->TimeoutMs) {
             return STATUS_INVALID_PARAMETER;
         }
         DreamAVLock();
@@ -2110,22 +2138,22 @@ static NTSTATUS FLTAPI DreamAVMessage(
         if (connection->ProtectOnly) {
             return STATUS_ACCESS_DENIED;
         }
-        if (control.GateEnabled > 1 || control.FailClosed > control.GateEnabled ||
-            control.TestMode > control.GateEnabled ||
-            (connection->StatusOnly && control.GateEnabled != 0) ||
-            (control.TestMode != 0 && (control.FailClosed != 0 || control.PathChars == 0)) ||
-            (control.TestMode == 0 && control.PathChars != 0) ||
-            control.TimeoutMs < DREAMAV_GATE_TIMEOUT_MIN_MS ||
-            control.TimeoutMs > DREAMAV_GATE_TIMEOUT_MAX_MS) {
+        if (control->GateEnabled > 1 || control->FailClosed > control->GateEnabled ||
+            control->TestMode > control->GateEnabled ||
+            (connection->StatusOnly && control->GateEnabled != 0) ||
+            (control->TestMode != 0 && (control->FailClosed != 0 || control->PathChars == 0)) ||
+            (control->TestMode == 0 && control->PathChars != 0) ||
+            control->TimeoutMs < DREAMAV_GATE_TIMEOUT_MIN_MS ||
+            control->TimeoutMs > DREAMAV_GATE_TIMEOUT_MAX_MS) {
             return STATUS_INVALID_PARAMETER;
         }
         DreamAVLock();
         if (DreamAVOwnsBroker(connection)) {
-            g_Status.GateEnabled = control.GateEnabled;
-            g_Status.FailClosed = control.FailClosed;
-            g_Status.TestMode = control.TestMode;
-            g_Status.TimeoutMs = control.TimeoutMs;
-            RtlCopyMemory(g_TestPath, control.Path, (control.PathChars + 1) * sizeof(WCHAR));
+            g_Status.GateEnabled = control->GateEnabled;
+            g_Status.FailClosed = control->FailClosed;
+            g_Status.TestMode = control->TestMode;
+            g_Status.TimeoutMs = control->TimeoutMs;
+            RtlCopyMemory(g_TestPath, control->Path, (control->PathChars + 1) * sizeof(WCHAR));
             ++g_Status.Generation;
         } else {
             status = STATUS_ACCESS_DENIED;
@@ -2133,21 +2161,59 @@ static NTSTATUS FLTAPI DreamAVMessage(
         DreamAVUnlock();
         return status;
     case DREAMAV_CONTROL_ACCESS_BEGIN:
-        return DreamAVAccessBegin(connection, &control);
+        return DreamAVAccessBegin(connection, control);
     case DREAMAV_CONTROL_ACCESS_ADD_RULE:
-        return DreamAVAccessAddRule(connection, &control);
+        return DreamAVAccessAddRule(connection, control);
     case DREAMAV_CONTROL_ACCESS_ADD_PROCESS:
-        return DreamAVAccessAddProcess(connection, &control);
+        return DreamAVAccessAddProcess(connection, control);
     case DREAMAV_CONTROL_ACCESS_COMMIT:
-        return DreamAVAccessCommit(connection, &control);
+        return DreamAVAccessCommit(connection, control);
     case DREAMAV_CONTROL_ACCESS_STATUS:
         return DreamAVAccessGetStatus(connection, OutputBuffer, OutputBufferLength,
                                       ReturnOutputBufferLength);
     case DREAMAV_CONTROL_ACCESS_CLEAR:
-        return DreamAVAccessClear(connection, &control);
+        return DreamAVAccessClear(connection, control);
     default:
         return STATUS_INVALID_PARAMETER;
     }
+}
+
+static NTSTATUS FLTAPI DreamAVMessage(
+    _In_opt_ PVOID PortCookie, _In_reads_bytes_opt_(InputBufferLength) PVOID InputBuffer,
+    _In_ ULONG InputBufferLength, _Out_writes_bytes_to_opt_(OutputBufferLength, *ReturnOutputBufferLength) PVOID OutputBuffer,
+    _In_ ULONG OutputBufferLength, _Out_ PULONG ReturnOutputBufferLength)
+{
+    PDREAMAV_CONNECTION connection = PortCookie;
+    PDREAMAV_CONTROL control = NULL;
+    NTSTATUS status;
+
+    *ReturnOutputBufferLength = 0;
+    if (connection != NULL && connection->BackupOnly) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    if (connection == NULL || InputBuffer == NULL || InputBufferLength != sizeof(*control)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    control = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*control), DREAMAV_FILTER_TAG);
+    if (control == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // Filter Manager 探测用户地址，但没有复制缓冲区，也不保证对齐。
+    __try {
+        RtlCopyMemory(control, InputBuffer, sizeof(*control));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+        ExFreePoolWithTag(control, DREAMAV_FILTER_TAG);
+        return status;
+    }
+    if (control->Size != sizeof(*control) || control->Version != DREAMAV_FILTER_PROTOCOL_VERSION) {
+        ExFreePoolWithTag(control, DREAMAV_FILTER_TAG);
+        return STATUS_REVISION_MISMATCH;
+    }
+    status = DreamAVDispatchControl(connection, control, OutputBuffer, OutputBufferLength,
+                                    ReturnOutputBufferLength);
+    ExFreePoolWithTag(control, DREAMAV_FILTER_TAG);
+    return status;
 }
 
 static NTSTATUS FLTAPI DreamAVFilterUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
@@ -2231,6 +2297,7 @@ static NTSTATUS DreamAVCreatePort(_In_ PCWSTR Name, _Out_ PFLT_PORT *Port,
                                       MaxConnections);
 }
 
+DRIVER_INITIALIZE DriverEntry;
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;

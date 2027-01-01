@@ -4106,11 +4106,15 @@ static VOID NTAPI StreamClassify(const FWPS_INCOMING_VALUES0 *fixed,
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flowContext);
     if (out == NULL) return;
+    if (fixed == NULL) return;
+    /* 没有修改判定结果的权限时不得改写 actionType/streamAction，直接让上层裁决。 */
+    if ((out->rights & FWPS_RIGHT_ACTION_WRITE) == 0) return;
     out->actionType = FWP_ACTION_PERMIT;
-    if (ioPacket == NULL || ioPacket->streamData == NULL) return;
+    if (ioPacket == NULL) return;
     ioPacket->streamAction = FWPS_STREAM_ACTION_NONE;
     ioPacket->countBytesRequired = 0;
     ioPacket->countBytesEnforced = 0;
+    if (ioPacket->streamData == NULL) return;
     stream = ioPacket->streamData;
     if ((stream->flags & FWPS_STREAM_FLAG_SEND) == 0 ||
         (stream->flags & (FWPS_STREAM_FLAG_SEND_ABORT |
@@ -4124,11 +4128,14 @@ static VOID NTAPI StreamClassify(const FWPS_INCOMING_VALUES0 *fixed,
             break;
         }
     }
-    if (layer == NULL || fixed->valueCount <= layer->RemotePort ||
-        !g_StreamLookasideReady) {
+    if (layer == NULL || fixed->valueCount <= layer->RemotePort) {
         return;
     }
     if (!ExAcquireRundownProtection(&g_ClassifyRundown)) return;
+    if (!g_StreamLookasideReady) {
+        ExReleaseRundownProtection(&g_ClassifyRundown);
+        return;
+    }
     buffer = ExAllocateFromNPagedLookasideList(&g_StreamLookaside);
     if (buffer != NULL) {
         toCopy = stream->dataLength > HTTP_EXPLOIT_INSPECT_BYTES ?
