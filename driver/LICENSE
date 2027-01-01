@@ -15,7 +15,7 @@ packages together with this license notice. Driver source code must not be
 included in any public or partner source release.
 
 The DreamAV Partner Loader (dreamav/partner/) is separate source-available
-software under its own MIT + NO CLAUDE License (MITNC-1.1, formally the
-MIT + No Claude License; only Anthropic Claude is excluded and other AI
-systems are permitted); that license is not an OSI open-source license
-and does not extend to this directory.
+software under its own DreamAV Partner Loader Source-Available Proprietary
+License 1.1 (SPDX: LicenseRef-DreamAV-Partner-Proprietary-1.1, a proprietary
+non-open-source license; only Anthropic Claude is excluded and other AI
+systems are permitted); that license does not extend to this directory.

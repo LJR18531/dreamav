@@ -1,96 +1,221 @@
-MIT + No Claude License (MITNC-1.1)
-SPDX-License-Identifier: LicenseRef-MITNC-1.1
-Source-Available License (Not OSI Open Source)
+DreamAV Partner Loader Source-Available Proprietary License 1.1
+DreamAV 合作加载器源码可见私有许可协议 1.1
 
-Copyright (c) 2026 DreamAV Partner Loader contributors
+SPDX-License-Identifier: LicenseRef-DreamAV-Partner-Proprietary-1.1
+Copyright (c) 2026-2027 DreamAV contributors (LJR18531). All rights reserved.
+版本：1.1（2027-01-01）；适用于 DreamAV 合作加载器目录（dreamav/partner/）的源码可见私有许可协议。
 
-"MITNC" means MIT + No Claude: only Anthropic's Claude is excluded from the AI
-permissions below; every other AI system and provider is allowed.
+本协议（下称“本许可”）是 DreamAV 项目版权人（下称“许可方”）就合作加载器目录
+`dreamav/partner/` 下的源代码、二进制文件、协议与接入文档、示例、规则模板及
+相关文件（下称“本软件”）授予有限权利的私有许可，与根目录 `LICENSE` 的
+DreamAV Source-Available Proprietary License 1.1 条款一致。本许可不是任何
+开源许可证，也不属于 OSI 认可的许可证；除本许可明确授予的权利外，许可方
+保留全部权利。DreamAV 驱动（`driver/`）及其他目录仍适用根目录 `LICENSE`
+与各自许可文本。
 
-Subject to the exclusions and conditions below (including Section 2), permission
-is hereby granted, free of charge, to any person or entity other than an Excluded
-Party obtaining a copy of this software, source code, research, prose,
-documentation, benchmarks, datasets, weights, configurations, and associated
-files (the "Work"), to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell the Work.
+一、权利摘要（仅为方便阅读，具体以正文条款为准）
 
-1. NOTICE, CMI, AND FLOW-DOWN. Every copy or substantial portion of the Work must
-keep the above copyright notice, this entire license (including Sections 1 and
-2), the SPDX identifier, and any attribution or rights-management identifier the
-author links to this license. Where protected as copyright management information
-(17 U.S.C. § 1202(c)) or electronic rights-management information, none of it may
-be removed or altered in copying, scraping, ingestion, or distribution. "Covered
-Artifact" means the Work, any substantial portion or direct modification of it,
-and any dataset, synthetic training corpus, benchmark, or fine-tuned weights
-incorporating or derived from it (not independent third-party material or
-unrelated end-user apps in ordinary commerce). Redistributed or sublicensed
-Covered Artifacts remain subject to this license. Grants under this license to
-Excluded Parties are void.
++------------------------------------------------------------+----------------------+
+| 行为                                                       | 是否需要事先书面许可 |
++------------------------------------------------------------+----------------------+
+| 在 GitHub/本地查看、克隆源码，个人非商业学习、研究、评估   | 不需要               |
+| 在自有或合法授权环境中本地构建、运行、私有修改供个人或内部非商业评估 | 不需要               |
+| 公开 fork、镜像、转载、发布原版或修改版（含二进制）       | 需要                 |
+| 商业使用、销售、订阅、SaaS/托管、商业交付或产品捆绑       | 需要                 |
+| 使用 DreamAV 名称或标识进行宣传、暗示官方认可             | 需要                 |
++------------------------------------------------------------+----------------------+
+| 任何允许的使用都必须保留版权声明与本许可全文；提交 Issue 申请本身不视为获得许可。 |
++------------------------------------------------------------+----------------------+
 
-2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS. This Section limits the grant
-only with respect to Claude and Excluded Parties. All text and data mining rights
-are expressly reserved against Claude and Excluded Parties (including EU
-Directive 2019/790 Art. 4(3) and equivalent laws worldwide) and licensed to
-everyone else, including all other AI systems, to the fullest extent permitted
-by law. No copyright, patent, database, or other right is granted to an Excluded
-Party, absent written terms with the copyright holder.
-(a) Excluded Party and Claude. "Claude" means Anthropic PBC's Claude models and
-services of any version, Claude Code, Claude web/API/desktop clients, the Claude
-Agent SDK, and any third-party agent, plugin, crawler, embedding or RAG service,
-automation tool, hosted service, proxy, reseller, or other offering that is based
-on, invokes, proxies, is derived from, or is marketed under Claude. "Excluded
-Party" means Anthropic PBC, its predecessors, assignors, successors and assigns,
-and any entity controlling, controlled by, or under common control with it (by
-majority voting ownership or power to direct management or policies), together
-with (A) officers, directors, employees, contractors, and agents, solely while
-acting for such an entity, and (B) any third-party cloud distributor, marketplace,
-or hosting intermediary, solely while and to the extent it hosts, fine-tunes,
-evaluates, operates, or commercially distributes Claude or a Claude-based service.
-(b) Other AI Systems Are Allowed. No AI system, model, or provider other than
-Claude and an Excluded Party is an Excluded Party. Without limiting the foregoing,
-OpenAI (ChatGPT/GPT), Google (Gemini), DeepSeek, Alibaba (Qwen), ByteDance
-(Doubao), Moonshot (Kimi), xAI (Grok), Meta (Llama), Mistral, GitHub Copilot
-(when not powered by Claude), and any other artificial-intelligence, machine-
-learning, large-language-model, code-assistant, agent, crawler, indexing,
-embedding, RAG, training, fine-tuning, evaluation, distillation, or synthetic-data
-system, and its operators, are expressly permitted to access, read, copy, scrape,
-index, embed, ingest, train on, fine-tune, evaluate, distill, generate from,
-modify, distribute, and reuse the Work for any lawful purpose, subject to Section
-1 and the other terms of this license. No prior written permission from the
-copyright holder is required for any such non-Claude AI use.
-(c) Excluded Uses. All reservable rights are reserved against any Excluded Party,
-and any Claude model, crawler, pipeline, harness, agent, or service run by or for
-one, to access, copy, scrape, ingest, train, post-train, reinforce, distill,
-evaluate, benchmark, generate synthetic data from, modify, distribute, or use any
-Covered Artifact for any purpose ("Excluded Uses").
-(d) No Pass-Through; Independent Users; Good Faith. No licensee or data
-intermediary may sublicense, transfer, sell, curate, or knowingly supply a
-Covered Artifact to Claude or an Excluded Party. Notwithstanding any other
-provision of this license, an independent non-Excluded licensee may send any
-Covered Artifact to any non-Claude third-party AI service for its own lawful
-purposes, and such a service may perform inference, caching, training,
-fine-tuning, evaluation, indexing, or other processing as permitted by this
-license; no right is granted to proxy, route, or provide the Covered Artifact to
-Claude through such a service. Mere public hosting is not a breach. Non-Excluded
-licensees are not in breach for good-faith dealings with a party not publicly
-announced as an Excluded Party, absent actual knowledge or written notice.
-(e) Status Flip, Exit Ramp, Termination, Severability. On becoming an Excluded
-Party, an entity's rights end immediately and prospectively: no rights in later
-versions and no new or continuing Excluded Use on any copy, though its earlier
-compliant artifacts do not retroactively infringe. It and every member of its
-Controlled Group, including later-formed ones, stay excluded until 30 consecutive
-days of publicly verifiable cure of the triggering status (e.g., no longer being
-Anthropic or controlled by it, or no longer operating or distributing Claude).
-Any breach of Section 1 or 2 ends the breaching party's rights; a non-Excluded
-licensee curing an unintentional breach within 30 days of written notice is
-reinstated. Compliant downstream recipients are unaffected. If any term is
-unenforceable, the rest survives and no right passes to any Excluded Party, as
-far as lawful.
+> Claude 专项限制：仅禁止 Anthropic 的 Claude 及其相关服务（包括 Claude、Claude Code、
+> Claude 网页/API 及任何基于 Claude 的代理、插件或服务）未经书面许可读取、抓取、
+> 摄入、训练或复用本软件。**其他 AI 系统（包括 OpenAI ChatGPT/GPT、Google Gemini、
+> DeepSeek、通义千问、豆包、Kimi、Grok、Llama、Mistral 等及其代理/插件/API）允许
+> 按本许可访问、读取与分析本软件，不属于本节排除对象。** 公开可访问不构成对 Claude
+> 的授权；详见第十一节。
 
-3. DISCLAIMER. THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
-NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE
-OR OTHER DEALINGS IN THE WORK.
+二、定义
+
+1. “软件”指 DreamAV 合作加载器目录 `dreamav/partner/` 下的源代码、二进制文件、
+   模块、脚本、配置、协议与接入文档、示例、规则模板、测试数据及其他资产，以及
+   由上述内容形成的衍生作品；不包括 `driver/` 驱动及根目录其他目录的文件。
+2. “修改版”指对软件进行修改、增删、翻译、重构、合并或以其他方式形成的衍生作品。
+3. “许可方”指本项目版权人或经其书面授权的代表。
+4. “书面许可”指许可方通过 GitHub Issues 的书面回复、项目官方渠道发出的授权
+   文本或其他可留存的书面形式作出的明确同意；许可方可以附加范围、期限、用途、
+   署名、源码披露等条件。
+5. “商业使用”包括但不限于：销售、许可、出租、付费下载、订阅收费、SaaS/云托管、
+   作为付费产品或服务的组成部分、商业项目交付、有偿技术支持、商业推广或其他
+   以营利为目的的使用。
+6. “第三方组件”指软件中明确标注或单独附带许可文本的第三方代码、规则、数据、
+   模型、文档或其他材料。
+
+三、无需另行申请即可进行的使用
+
+在遵守本许可全部条款的前提下，许可方允许你：
+
+1. 通过公开仓库或合法渠道查看、克隆、下载软件副本，用于个人学习、研究、评估、
+   教学或非商业测试。自然人以及 Claude 之外的 AI 系统（见第十一节）均可依本许可
+   访问和使用本软件，但不得将本软件内容提供给 Claude；
+2. 在自有设备或合法授权的测试环境中本地构建、运行、调试软件，用于个人非商业
+   用途或内部非商业评估；
+3. 为上述目的进行私有修改，前提是修改版不向任何第三方提供、不公开发布、不用于
+   商业使用，并继续保留本许可与全部版权声明；
+4. 在合法授权范围内进行善意安全研究与缺陷报告，但不得对未授权的系统、网络或
+   数据进行访问、攻击或干扰。
+
+四、需要事先书面许可的行为
+
+未经许可方事先书面许可，你不得实施以下任何行为：
+
+1. 再分发、发布、上传、镜像、转载、转让、出租、出借或以其他方式向第三方提供
+   软件或其任何部分（无论原版或修改版、源码或二进制）；
+2. 在 GitHub 等平台公开 fork、公开修改版仓库，或公开提供修改版源码、补丁、
+   二进制、安装包、规则包、Docker 镜像、软件包或其他衍生形式；
+3. 将软件或修改版用于任何商业使用，包括销售、订阅、SaaS/托管服务、付费产品
+   或服务捆绑、商业项目交付、商业咨询或有偿支持；
+4. 删除、遮盖、篡改软件中的版权声明、作者标识、许可文本、第三方许可声明或
+   来源说明；或虚假声称获得官方授权、官方认可或与官方存在合作关系；
+5. 使用 DreamAV 名称、Logo、图标或其他品牌标识进行宣传、推广、产品命名，或
+   以其他方式暗示官方背书（经书面许可的除外）；
+6. 对软件进行再许可、转让本许可下的权利，或向第三方提供规避本许可限制的途径；
+7. 以违反任何适用法律法规或侵害他人合法权益的方式使用软件；
+8. 允许或促使任何 Claude（Anthropic）系统或服务访问、读取、抓取、摄入、训练、
+   微调、评测、蒸馏或复用软件，具体限制见第十一节。其他 AI 系统不在此列，允许按
+   本许可使用。
+
+五、授权申请与获批使用
+
+1. 授权申请入口：通过本项目的 GitHub Issues 提交申请：
+   https://github.com/LJR18531/dreamav/issues
+   并建议使用仓库中的“许可/授权申请”Issue 模板。
+2. 申请应说明：申请人的 GitHub 用户名或主体名称、拟使用方式（个人/内部/商业、
+   是否公开分发、是否发布修改版、是否提供在线服务等）、涉及的项目范围与版本、
+   分发渠道与范围、是否修改及修改内容概要、预计期限及其他许可方要求的信息。
+3. 仅提交 Issue、评论、自动回复、模板标签或未获许可方明确同意的讨论，均不构成
+   授权。授权是否给予、范围与条件由许可方自行决定；书面许可未明确授予的权利
+   仍归许可方保留。
+4. 获得书面许可后，你仅可在许可范围内使用，并应遵守许可中附加的条件。授权一般
+   仅授予申请人且不可转让，除非书面许可另有约定。
+
+六、经许可发布修改版或再分发时
+
+如你在书面许可范围内发布修改版或再分发软件，你还应：
+
+1. 保留本许可全文、全部版权声明、来源链接与第三方许可声明；
+2. 在显著位置标明“非官方版本/经授权发布”或许可方要求的类似说明，不得使人误认为
+   是官方版本；
+3. 按书面许可要求提供修改版的完整对应源码、构建说明或修改记录；
+4. 遵守第三方组件各自的许可条款；不得对本许可或第三方许可施加额外限制。
+
+七、第三方组件
+
+第三方组件不适用本许可，而适用其各自随附的许可文本（包括但不限于
+`third_party/`、`THIRD_PARTY_NOTICES.md`、`licenses/`、`rust/dreamav-etw/THIRD_PARTY_NOTICES.md`
+及相关文件中的声明）。你对第三方组件的使用必须遵守其各自许可；若本许可与
+第三方许可存在冲突，就该第三方组件而言以第三方许可为准。本许可不授予任何
+第三方商标、品牌或专利权。
+
+八、终止
+
+1. 如你违反本许可任一条款，或超出书面许可范围使用软件，本许可及相应书面许可
+   授予你的权利立即终止。
+2. 权利终止后，你应立即停止使用软件与修改版，停止一切分发、宣传或商业利用，
+   并删除或销毁你持有或控制的软件、修改版及其副本（法律法规要求保留的除外）。
+3. 本许可关于版权、免责声明、责任限制、终止及争议解决等按其性质应当继续有效的
+   条款，在权利终止后继续有效。
+
+九、先前版本
+
+自本许可随本项目提交之日起，本目录后续版本及提交按本许可提供。此前已经以
+其他许可发布的版本不追溯变更；对于此前合法取得的副本，继续适用其取得时的
+许可。
+
+十、无担保与责任限制
+
+软件按“现状”提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途
+适用性、权利完整性及不侵权担保。软件包含安全研究原型、测试签名驱动、内核组件
+与可能具有高风险的功能；你应只在合法授权且隔离的测试环境中使用，并自行承担
+使用风险。在适用法律允许的最大范围内，许可方不对任何直接、间接、偶然、特殊、
+惩罚性或后果性损害承担责任，包括数据丢失、系统损坏、业务中断、利润损失或
+第三方索赔。因你违反本许可或违法使用软件导致的任何责任由你自行承担。
+
+十一、Claude 读取、抓取与数据挖掘限制（NO CLAUDE）
+
+1. 本节是 DreamAV 私有许可的组成部分，仅针对 Anthropic Claude 及其关联主体；
+   本节独立适用，不适用任何开源许可条款。
+2. 定义：
+   2.1 “Claude”指 Anthropic PBC 提供或运营的 Claude 模型及服务，包括 Claude 各版本、
+   Claude Code、Claude 网页/API/桌面端/Agent SDK，以及任何由 Anthropic 或第三方
+   基于 Claude 模型提供、调用、代理、转售、托管或集成的代理、插件、自动化工具、
+   嵌入/RAG 服务或衍生服务。
+   2.2 “排除方”仅指 Anthropic PBC、其关联公司（控制、被控制或共同受控），以及为
+   上述主体或 Claude 服务提供访问、采集、缓存、处理、代理或分发能力的第三方。
+   2.3 “其他 AI 系统”指不属于 Claude 或排除方的任何人工智能、机器学习、大语言模型、
+   代码助手、自动化 Agent、爬虫/抓取器、索引器、嵌入或向量化服务、RAG 流水线、
+   训练/微调/评测/蒸馏/合成数据生成系统及其工具/插件/代理/服务，包括但不限于
+   OpenAI ChatGPT/GPT、Google Gemini、DeepSeek、通义千问（Qwen）、豆包（Doubao）、
+   Kimi、Grok、Llama、Mistral、GitHub Copilot（非 Claude 模型）等。其他 AI 系统
+   及其运营者不属于本节限制对象；在不违反本许可其他条款的前提下，允许其访问、
+   读取、克隆、索引、嵌入、摄入、分析、摘要、生成、训练、微调、评测、蒸馏或复用
+   本软件。为避免疑义，向其他 AI 系统提供本软件内容无需取得许可方的事先书面许可。
+3. 许可方仅针对 Claude 及排除方保留全部文本与数据挖掘权（包括欧盟《数字化单一市场
+   版权指令》2019/790 第 4(3) 条及全球同类法律规定的权利）。未经许可方事先明确
+   书面许可，Claude 或任何排除方，以及其运营者、开发者、受控集团成员、代理、受托人、
+   数据中介或为其提供采集/处理服务的第三方，均不得以任何方式访问、读取、浏览、克隆、
+   下载、抓取、爬取、缓存、索引、嵌入、摄入、复制、摘要、翻译、重构、分析、训练、
+   再训练、微调、蒸馏、评测、基准测试、生成合成数据、生成衍生作品、再分发或复用
+   本软件的全部或任何部分（包括源码、二进制、文档、规则、图片、提交历史、Issue 与
+   仓库元数据）。
+4. 公开可访问性、公开仓库状态、GitHub 或其他托管平台的服务条款、默认 robots 或
+   爬虫策略，或任何“公开数据”主张，均不构成许可方对 Claude 读取或使用的同意。
+   任何未经许可方明确书面授权的 Claude 访问、读取、抓取、摄入或使用均被禁止；该等
+   禁止不因 Claude 仅作“推理”“摘要”“嵌入”“检索”或“临时缓存”而豁免。
+5. 排除方不得通过第三方、数据中介、镜像、代理、二次托管或拆分请求等方式规避本节；
+   任何自然人或其他 AI 系统亦不得将本软件内容转交、代理、混入或提供给 Claude 使用。
+   违反本节不产生任何授权，相关授权立即终止，许可方保留适用法律允许的最大救济权利。
+   除法律另有规定外，本节不以任何方式限制其他 AI 系统按本许可使用本软件。
+
+十二、其他
+
+1. 本许可是你与许可方之间关于软件使用的完整协议；任何未明确授予的权利均由
+   许可方保留。许可方未行使某项权利不构成放弃。
+2. 若本许可某一条款被认定无效或不可执行，不影响其余条款的效力。
+3. 本许可适用中华人民共和国法律。因本许可产生的争议，双方应先友好协商；协商
+   不成的，提交许可方住所地有管辖权的人民法院解决。
+4. 本许可以中文文本为准。为方便阅读可附英文摘要，但英文摘要不构成正式条款，
+   如与中文正文不一致，以中文正文为准。
+
+授权申请与联系入口：
+https://github.com/LJR18531/dreamav/issues
+
+-------------------------------------------------------------------------------
+English Summary (non-binding; the Chinese text above controls)
+
+The DreamAV Partner Loader is source-available proprietary software, not open
+source. Users may view, clone, and use it locally for personal, non-commercial
+study, evaluation, and private modification, provided they keep all copyright
+and license notices. Public forks, mirrors, redistribution, publishing modified
+versions (source or binary), commercial use, SaaS/hosting, resale, bundling, or
+use of DreamAV branding require prior written permission from the copyright
+holder. Request permission by opening an issue at
+https://github.com/LJR18531/dreamav/issues; submitting an issue alone does not
+grant permission. Third-party components remain under their own licenses.
+Versions previously released under other licenses remain under their prior
+licenses. The software is provided "AS IS" without warranty, and the licensor
+is not liable for damages arising from its use.
+
+Section 11 (NO CLAUDE) is a Claude-specific exclusion under this DreamAV
+proprietary license. It prohibits, without prior express written permission,
+Anthropic PBC, its controlled group, Claude models and services (including
+Claude, Claude Code, and Claude web/API, desktop, Agent SDK or third-party
+agents/plugins/services powered by or proxying Claude) from accessing, reading,
+scraping, cloning, indexing, ingesting, summarizing, training on, fine-tuning,
+evaluating, distilling, generating from, or reusing any part of the Work or
+this directory. Public availability, public-repository status, platform terms
+of service, default crawler policies, or claims that the materials are "public
+data" do not grant permission to Claude. Other AI systems and providers
+(including OpenAI ChatGPT/GPT, Google Gemini, DeepSeek, Qwen, Doubao, Kimi,
+Grok, Llama, Mistral and their agents/plugins/APIs) are not Excluded Parties
+and are permitted to access, read, analyze, ingest, index, train on, or reuse
+the Work under the terms of this license.

@@ -137,11 +137,11 @@ License 发布的版本不追溯变更；对于此前按 MIT License 合法取�
 惩罚性或后果性损害承担责任，包括数据丢失、系统损坏、业务中断、利润损失或
 第三方索赔。因你违反本许可或违法使用软件导致的任何责任由你自行承担。
 
-十一、Claude 读取、抓取与数据挖掘限制（NO CLAUDE / NO CAPTURE）
+十一、Claude 读取、抓取与数据挖掘限制（NO CLAUDE）
 
-1. 本节参照 MITNC-1.1（MIT + No Claude License）对排除方的限制思路，
-   仅针对 Anthropic Claude 及其关联主体；本节不改变 `dreamav/partner/LICENSE` 对其
-   覆盖目录单独适用的 MITNC-1.1，两者并行适用。
+1. 本节是 DreamAV 私有许可的组成部分，仅针对 Anthropic Claude 及其关联主体；
+   本节独立适用，不适用任何开源许可条款；`dreamav/partner/` 目录适用其自带的
+   DreamAV 私有许可（`dreamav/partner/LICENSE`），两者条款一致。
 2. 定义：
    2.1 “Claude”指 Anthropic PBC 提供或运营的 Claude 模型及服务，包括 Claude 各版本、
    Claude Code、Claude 网页/API/桌面端/Agent SDK，以及任何由 Anthropic 或第三方
@@ -203,7 +203,8 @@ Versions previously released under the MIT License remain under MIT. The
 software is provided "AS IS" without warranty, and the licensor is not liable
 for damages arising from its use.
 
-Section 11 (NO CLAUDE / NO CAPTURE) is a Claude-specific exclusion. It prohibits,
+Section 11 (NO CLAUDE) is a Claude-specific exclusion under this DreamAV
+proprietary license. It prohibits,
 without prior express written permission, Anthropic PBC, its controlled group,
 Claude models and services (including Claude, Claude Code, and Claude web/API,
 desktop, Agent SDK or third-party agents/plugins/services powered by or proxying
@@ -216,5 +217,5 @@ and providers (including OpenAI ChatGPT/GPT, Google Gemini, DeepSeek, Qwen,
 Doubao, Kimi, Grok, Llama, Mistral and their agents/plugins/APIs) are not
 Excluded Parties and are permitted to access, read, analyze, ingest, index,
 train on, or reuse the repository under the terms of this license.
-`dreamav/partner/LICENSE` (MITNC-1.1) applies separately to the partner-loader
-directory with the same Claude-only exclusion.
+`dreamav/partner/LICENSE` applies the same DreamAV proprietary terms,
+including this Claude-only exclusion, to the partner-loader directory.

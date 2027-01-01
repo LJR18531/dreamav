@@ -1,8 +1,14 @@
 # 升级日志
 
+## 2027-01-01（许可协议修正：统一 DreamAV 私有许可）
+
+- 按“全仓统一 DreamAV 私有协议、不使用外部宽松许可”的要求修正：`dreamav/partner/LICENSE` 移除宽松开源式授权，重写为独立的 **DreamAV Partner Loader Source-Available Proprietary License 1.1**（SPDX `LicenseRef-DreamAV-Partner-Proprietary-1.1`），与根许可统一为源码可见私有协议；公开分发、发布修改版、商业使用、SaaS/托管、销售、捆绑须事先取得书面许可；仅排除 Anthropic Claude，其他 AI 系统仍明确允许。
+- 根 `LICENSE` 第十一节改为独立 DreamAV 私有许可条款并移除外部许可引用；`rust/dreamav-core/Cargo.toml` 与 `rust/dreamav-etw/Cargo.toml` 的 crate 许可元数据改为 `LicenseRef-DreamAV-Proprietary-1.1` 并设置 `publish = false`；同步更新 `README.md`、`dreamav/partner/README.md`、`driver/LICENSE`、`packaging/partner_loader.spec`、`docs/LICENSE_BOUNDARY.md`、`docs/DREAMAV_PARTNER_LOADER.md` 与 `docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`。
+验证：许可文本断言、Cargo 元数据解析、Issue 模板 YAML 解析、全仓库残留旧许可文案检查通过。
+
 ## 2027-01-01（许可口径澄清：仅排除 Claude，其他 AI 允许）
 
-- 按“只有 Claude 不可以，其余 AI 允许”修正根 `LICENSE` 与合作加载器 `dreamav/partner/LICENSE`（MITNC-1.1）：排除对象收窄为 Anthropic PBC、其关联主体及基于/代理 Claude 的服务与中介；OpenAI ChatGPT/GPT、Google Gemini、DeepSeek、通义千问、豆包、Kimi、Grok、Llama、Mistral 等其他 AI 系统明确允许访问、读取、分析、摄入、训练或复用，无需事先书面许可。
+- 按“只有 Claude 不可以，其余 AI 允许”修正根 `LICENSE` 与合作加载器 `dreamav/partner/LICENSE`：排除对象收窄为 Anthropic PBC、其关联主体及基于/代理 Claude 的服务与中介；OpenAI ChatGPT/GPT、Google Gemini、DeepSeek、通义千问、豆包、Kimi、Grok、Llama、Mistral 等其他 AI 系统明确允许访问、读取、分析、摄入、训练或复用，无需事先书面许可。
 - 同步更新 `README.md`、`docs/LICENSE_BOUNDARY.md`、`dreamav/partner/README.md`、`docs/DREAMAV_PARTNER_LOADER.md`、`docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`、`.github/ISSUE_TEMPLATE/license-request.yml`、`driver/LICENSE` 与 `packaging/partner_loader.spec` 中的许可表述。
 验证：许可证关键条款与全仓库残留旧文案检索通过。
 
@@ -15,7 +21,7 @@
 
 ## 2027-01-01（许可 1.1 与仓库设置）
 
-- 根 `LICENSE` 升级为 DreamAV Source-Available Proprietary License 1.1：参照 MITNC-1.1 新增第十一节，明确仅禁止 Anthropic Claude 系统未经书面许可读取、抓取、克隆、索引、摄入、训练、评测、蒸馏或复用仓库内容，其他 AI 系统允许；同步 README、许可申请模板、合作加载器许可与文档。后续按“只有 Claude 不可以、其余 AI 允许”进一步收紧定义（详见下方许可修订条目）。
+- 根 `LICENSE` 升级为 DreamAV Source-Available Proprietary License 1.1：新增第十一节，明确仅禁止 Anthropic Claude 系统未经书面许可读取、抓取、克隆、索引、摄入、训练、评测、蒸馏或复用仓库内容，其他 AI 系统允许；同步 README、许可申请模板、合作加载器许可与文档。后续按“只有 Claude 不可以、其余 AI 允许”进一步收紧定义（详见下方许可修订条目）。
 - GitHub 公开仓库启用 secret scanning 与 push protection、Dependabot alerts 与自动安全修复、私密漏洞报告；为 `main` 启用禁止强推/删除保护（允许直接推送，管理员同样受约束）；启用自动合并、合并后删除分支、分支自动更新，并补充 12 个 topics。
 验证：许可证/模板文本检查通过；GitHub API 回读设置与 `main` 保护分支 200。
 
