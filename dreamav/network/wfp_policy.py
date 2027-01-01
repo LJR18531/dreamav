@@ -30,6 +30,7 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 from typing import Any, Callable, Iterable
 
 from . import wfp_client as abi
@@ -228,19 +229,35 @@ def build_netctl_rows(
 
 def _subnets_from_interfaces(interfaces: Iterable[tuple[str, Iterable[tuple[int, str, str]]]]) -> list[str]:
     networks: list[str] = []
+    af_inet = int(socket.AF_INET)
+    af_inet6 = int(socket.AF_INET6)
     for _name, addresses in interfaces:
         for family, address, netmask in addresses:
-            if family != socket.AF_INET or not netmask:
-                continue
-            text = str(address).split("%", 1)[0]
             try:
-                interface = ipaddress.ip_interface(f"{text}/{netmask}")
+                family_num = int(family)
+            except (TypeError, ValueError):
+                continue
+            if family_num not in (af_inet, af_inet6):
+                continue
+            text = str(address or "").split("%", 1)[0].strip()
+            mask = str(netmask or "").strip()
+            if not text or not mask:
+                continue
+            if mask.isdigit():
+                mask = str(int(mask))
+            try:
+                interface = ipaddress.ip_interface(f"{text}/{mask}")
             except ValueError:
+                continue
+            ip = interface.ip
+            if (family_num == af_inet and ip.version != 4) or (
+                    family_num == af_inet6 and ip.version != 6):
                 continue
             network = interface.network
             if network.prefixlen in (0, network.max_prefixlen) or (
-                    interface.ip.is_loopback or interface.ip.is_unspecified or
-                    interface.ip.is_multicast):
+                    ip.is_loopback or ip.is_unspecified or ip.is_multicast):
+                continue
+            if ip.version == 6 and getattr(ip, "ipv4_mapped", None) is not None:
                 continue
             value = str(network)
             if value not in networks:
@@ -248,31 +265,9 @@ def _subnets_from_interfaces(interfaces: Iterable[tuple[str, Iterable[tuple[int,
     return sorted(networks)
 
 
-def system_local_subnets() -> list[str]:
-    """只读采样从已连接接口推导的网段（含虚拟接口）。
-
-    优先使用 psutil 的本地接口快照，便于后台动态跟随网络切换而无进程开销；
-    不可用时回退到 PowerShell 枚举。
-    """
-    if os.name != "nt":
-        raise WfpPolicyError("只能从 Windows 网络接口枚举局域网网段")
-    try:
-        import psutil
-
-        stats = psutil.net_if_stats()
-        rows: list[tuple[str, list[tuple[int, str, str]]]] = []
-        for name, addresses in psutil.net_if_addrs().items():
-            status = stats.get(name)
-            if status is None or not status.isup:
-                continue
-            rows.append((name, [(int(item.family), str(item.address), str(item.netmask or ""))
-                                for item in addresses]))
-        return _subnets_from_interfaces(rows)
-    except ImportError:
-        pass
-    except Exception:
-        pass
-    script = r"""
+_IPV6_PREFIX_CACHE: dict[tuple[str, ...], list[str]] = {}
+_IPV6_PREFIX_LOCK = threading.Lock()
+_NETIP_SCRIPT = r"""
 $ErrorActionPreference='Stop'
 $connected=@(Get-NetIPInterface | Where-Object ConnectionState -eq Connected |
     ForEach-Object { "$($_.InterfaceIndex)/$($_.AddressFamily)" })
@@ -281,10 +276,16 @@ $rows=@(Get-NetIPAddress -AddressFamily IPv4,IPv6 | Where-Object {
 } | Select-Object IPAddress,PrefixLength)
 @{rows=$rows} | ConvertTo-Json -Compress -Depth 4
 """
+
+
+def _enumerate_windows_netip() -> list[tuple[str, int]]:
+    """Read connected interface IPv4/IPv6 addresses with their prefix lengths."""
+    if os.name != "nt":
+        raise WfpPolicyError("只能从 Windows 网络接口枚举局域网网段")
     executable = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     try:
         proc = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+            [executable, "-NoProfile", "-NonInteractive", "-Command", _NETIP_SCRIPT],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -301,24 +302,95 @@ $rows=@(Get-NetIPAddress -AddressFamily IPv4,IPv6 | Where-Object {
         items = [items]
     if not isinstance(items, list):
         items = []
-    networks: list[str] = []
+    rows: list[tuple[str, int]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        address = str(item.get("IPAddress") or "").split("%", 1)[0]
+        address = str(item.get("IPAddress") or "").split("%", 1)[0].strip()
         try:
             prefix = int(item.get("PrefixLength"))
-            interface = ipaddress.ip_interface(f"{address}/{prefix}")
         except (TypeError, ValueError):
             continue
-        network = interface.network
-        if network.prefixlen in (0, network.max_prefixlen) or (
-                interface.ip.is_loopback or interface.ip.is_unspecified or interface.ip.is_multicast):
+        if not address or not 0 <= prefix <= 128:
             continue
-        text = str(network)
-        if text not in networks:
-            networks.append(text)
-    return sorted(networks)
+        rows.append((address, prefix))
+    return rows
+
+
+def _ipv6_subnets_for(addresses: Iterable[str]) -> list[str]:
+    """Resolve IPv6 on-link prefixes; psutil on Windows returns IPv6 netmask=None."""
+    key = tuple(sorted({str(item).split("%", 1)[0] for item in addresses if item}))
+    if not key:
+        return []
+    with _IPV6_PREFIX_LOCK:
+        cached = _IPV6_PREFIX_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
+    try:
+        rows = _enumerate_windows_netip()
+    except WfpPolicyError:
+        return []
+    interfaces: list[tuple[str, list[tuple[int, str, str]]]] = [
+        ("ps", [(int(socket.AF_INET6), addr, str(prefix))])
+        for addr, prefix in rows if ":" in addr
+    ]
+    found = _subnets_from_interfaces(interfaces)
+    with _IPV6_PREFIX_LOCK:
+        if len(_IPV6_PREFIX_CACHE) >= 32:
+            _IPV6_PREFIX_CACHE.clear()
+        _IPV6_PREFIX_CACHE[key] = list(found)
+    return found
+
+
+def system_local_subnets() -> list[str]:
+    """只读采样从已连接接口推导的网段（含虚拟接口与 IPv6 局域网）。"""
+    if os.name != "nt":
+        raise WfpPolicyError("只能从 Windows 网络接口枚举局域网网段")
+    try:
+        import psutil
+
+        stats = psutil.net_if_stats()
+        rows: list[tuple[str, list[tuple[int, str, str]]]] = []
+        missing_ipv6: set[str] = set()
+        for name, addresses in psutil.net_if_addrs().items():
+            status = stats.get(name)
+            if status is None or not status.isup:
+                continue
+            entries: list[tuple[int, str, str]] = []
+            for item in addresses:
+                family = int(item.family)
+                if family not in (int(socket.AF_INET), int(socket.AF_INET6)):
+                    continue
+                address = str(item.address or "")
+                netmask = str(item.netmask or "")
+                entries.append((family, address, netmask))
+                if family == int(socket.AF_INET6) and not netmask:
+                    bare = address.split("%", 1)[0].strip()
+                    try:
+                        ip = ipaddress.ip_address(bare)
+                    except ValueError:
+                        continue
+                    if not (ip.is_loopback or ip.is_unspecified or ip.is_multicast or
+                            getattr(ip, "ipv4_mapped", None) is not None):
+                        missing_ipv6.add(bare)
+            rows.append((name, entries))
+        result = _subnets_from_interfaces(rows)
+        if missing_ipv6:
+            for network in _ipv6_subnets_for(missing_ipv6):
+                if network not in result:
+                    result.append(network)
+            result.sort()
+        return result
+    except ImportError:
+        pass
+    except Exception:
+        pass
+    parsed = _enumerate_windows_netip()
+    fallback_rows: list[tuple[str, list[tuple[int, str, str]]]] = []
+    for address, prefix in parsed:
+        family = int(socket.AF_INET6) if ":" in address else int(socket.AF_INET)
+        fallback_rows.append(("ps", [(family, address, str(prefix))]))
+    return _subnets_from_interfaces(fallback_rows)
 
 
 class WfpPolicyBackend:

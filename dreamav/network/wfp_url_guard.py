@@ -83,6 +83,10 @@ class UrlDriverGuard:
         self._sync_lock = threading.Lock()
         self._last_stamp: tuple[Any, ...] | None = None
         self._last_synced_count = -1
+        # 区分最近一次下发的是完整网址库还是调用方临时指定的域名列表；
+        # 临时列表不能复用完整网址库的“库未变化”快速返回，否则会误以为
+        # 驱动里仍是完整库而停止同步。
+        self._last_sync_was_library = False
         self._state: dict[str, Any] = {
             "running": False, "synced": False, "enforcement": False,
             "count": 0, "library_count": 0, "truncated": 0,
@@ -119,19 +123,24 @@ class UrlDriverGuard:
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
         with self._state_lock:
-            self._thread = None
+            if thread is None or not thread.is_alive():
+                self._thread = None
 
     def notify(self) -> None:
         self._wake.set()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            # 先清除唤醒标记再同步：同步期间到达的 notify() 会让下面的
+            # wait() 立即返回并触发下一轮，不会被 wait 后的 clear() 吞掉。
+            self._wake.clear()
             try:
                 self.sync_once()
             except Exception as exc:  # noqa: BLE001 - 后台同步不能让服务退出
                 self._update(last_error=f"{type(exc).__name__}: {exc}")
+            if self._stop.is_set():
+                break
             self._wake.wait(self._interval)
-            self._wake.clear()
 
     def sync_once(self, *, domains: Iterable[str] | None = None, force: bool = False,
                   client_factory: Any = None) -> dict[str, Any]:
@@ -153,7 +162,8 @@ class UrlDriverGuard:
                     if domains is None:
                         stamp = _library_stamp()
                         with self._state_lock:
-                            same = (not force and stamp == self._last_stamp and
+                            same = (not force and self._last_sync_was_library and
+                                    stamp == self._last_stamp and
                                     driver_state["count"] == self._last_synced_count)
                         if same:
                             return self._update(
@@ -195,6 +205,10 @@ class UrlDriverGuard:
                     with self._state_lock:
                         if domains is None:
                             self._last_stamp = stamp
+                            self._last_sync_was_library = True
+                        else:
+                            self._last_stamp = None
+                            self._last_sync_was_library = False
                         self._last_synced_count = final["count"]
                         self._state.update({
                             "available": True, "synced": True,

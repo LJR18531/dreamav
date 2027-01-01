@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat as stat_module
 import tempfile
 import threading
 import time
@@ -46,6 +47,23 @@ def sha256_file(path: str | Path, chunk: int = 1024 * 1024) -> str:
                 break
             digest.update(block)
     return digest.hexdigest()
+
+
+def _path_key(path: str | Path) -> str:
+    """Normalize a path for the path index; reject NUL/overlong values."""
+    raw = str(path or "")
+    if not raw or "\x00" in raw or len(raw) > 32767:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(raw))
+    except (OSError, ValueError):
+        return ""
+
+
+def _clean_meta(value: Any, default: str, limit: int) -> str:
+    text = str(value if value is not None else default)
+    text = text.replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
+    return text[:limit] or default
 
 
 @dataclass
@@ -83,7 +101,9 @@ class TrustStore:
         self._load()
         # First run: bring in the legacy engine whitelist so adding one new hash
         # cannot overwrite existing locally trusted hashes with a one-line file.
-        if not self.entries and self.legacy_path.exists():
+        # 若 trust.json 已损坏（load_error 非空），不要自动导入旧名单并在后续
+        # 写入时覆盖原文件，保留现场供用户/工具恢复。
+        if not self.entries and not self.load_error and self.legacy_path.exists():
             self.import_legacy()
 
     # ------------------------------------------------------------ persistence
@@ -95,27 +115,40 @@ class TrustStore:
         except (OSError, json.JSONDecodeError) as exc:
             self.load_error = f"{type(exc).__name__}: {exc}"
             return
-        for raw in data.get("entries", []) if isinstance(data, dict) else []:
+        if not isinstance(data, dict):
+            self.load_error = "信任库 JSON 顶层不是对象"
+            return
+        raw_entries = data.get("entries", [])
+        if not isinstance(raw_entries, list):
+            self.load_error = "信任库 entries 字段不是数组"
+            return
+        for raw in raw_entries:
             if not isinstance(raw, dict):
                 continue
             digest = _normalize(str(raw.get("sha256") or ""))
             if len(digest) != 64:
                 continue
+            stamp = _clean_meta(raw.get("note"), "", 512)
+            source = _clean_meta(raw.get("source"), "user", 32)
+            raw_path = str(raw.get("path") or "")
+            if raw_path and not _path_key(raw_path):
+                continue
             try:
                 entry = TrustEntry(
                     sha256=digest,
-                    path=str(raw.get("path") or ""),
-                    size=int(raw.get("size") or 0),
-                    source=str(raw.get("source") or "user"),
-                    note=str(raw.get("note") or ""),
+                    path=raw_path,
+                    size=max(0, int(raw.get("size") or 0)),
+                    source=source,
+                    note=stamp,
                     created=float(raw.get("created") or time.time()),
                     last_seen=float(raw.get("last_seen") or time.time()),
                 )
             except (TypeError, ValueError):
                 continue
             self.entries[digest] = entry
-            if entry.path:
-                self._path_index[os.path.normcase(os.path.abspath(entry.path))] = digest
+            key = _path_key(entry.path)
+            if key:
+                self._path_index[key] = digest
 
     def _save(self) -> tuple[bool, str]:
         payload = {
@@ -134,6 +167,7 @@ class TrustStore:
                 os.fsync(handle.fileno())
             os.replace(tmp_name, self.path)
             tmp_name = ""
+            self.load_error = ""
             return True, ""
         except OSError as exc:
             return False, f"{type(exc).__name__}: {exc}"
@@ -191,7 +225,9 @@ class TrustStore:
 
     def is_trusted_path(self, path: str | Path, current_sha256: str | None = None) -> bool:
         """Exact path trust, bound to the stored content hash when present."""
-        target = os.path.normcase(os.path.abspath(str(path)))
+        target = _path_key(path)
+        if not target:
+            return False
         with self._lock:
             digest = self._path_index.get(target)
             if digest is None:
@@ -209,26 +245,38 @@ class TrustStore:
         digest = _normalize(digest)
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             return None, "SHA256 格式不正确"
+        raw_path = str(path or "")
+        path_key = _path_key(raw_path) if raw_path else ""
+        if raw_path and not path_key:
+            return None, "信任路径格式不正确"
+        source = _clean_meta(source, "user", 32)
+        note = _clean_meta(note, "", 512)
         with self._lock:
             if len(self.entries) >= self.MAX_ENTRIES and digest not in self.entries:
                 return None, "信任库条目已达上限"
             snapshot = self._snapshot()
             old = self.entries.get(digest)
             if old is not None and old.path:
-                old_key = os.path.normcase(os.path.abspath(old.path))
-                if self._path_index.get(old_key) == digest:
+                old_key = _path_key(old.path)
+                if old_key and self._path_index.get(old_key) == digest:
                     self._path_index.pop(old_key, None)
+            try:
+                entry_size = max(0, int(size or (old.size if old else 0)))
+            except (TypeError, ValueError):
+                return None, "文件大小格式不正确"
             entry = TrustEntry(
-                sha256=digest, path=str(path or (old.path if old else "")),
-                size=int(size or (old.size if old else 0)),
-                source=str(source or (old.source if old else "user")),
-                note=str(note or (old.note if old else "")),
+                sha256=digest, path=raw_path or (old.path if old else ""),
+                size=entry_size,
+                source=source,
+                note=note or (old.note if old else ""),
                 created=old.created if old else time.time(),
                 last_seen=time.time(),
             )
             self.entries[digest] = entry
             if entry.path:
-                self._path_index[os.path.normcase(os.path.abspath(entry.path))] = digest
+                key = _path_key(entry.path)
+                if key:
+                    self._path_index[key] = digest
             ok, error = self._persist(snapshot)
             if not ok:
                 return None, error
@@ -237,14 +285,20 @@ class TrustStore:
     def add_file(self, path: str | Path, source: str = "user",
                  note: str = "") -> tuple[TrustEntry | None, str]:
         target = os.path.abspath(str(path))
-        if not os.path.isfile(target):
-            return None, "文件不存在"
-        try:
-            digest = sha256_file(target)
-            size = os.path.getsize(target)
-        except OSError as exc:
-            return None, f"{type(exc).__name__}: {exc}"
-        return self.add_hash(digest, target, size, source=source, note=note)
+        # Hash + stat 两次比对，避免文件在计算哈希过程中被替换却把旧摘要绑定到新路径。
+        for _attempt in range(2):
+            try:
+                before = os.stat(target)
+                if not stat_module.S_ISREG(before.st_mode):
+                    return None, "文件不存在"
+                digest = sha256_file(target)
+                after = os.stat(target)
+            except OSError as exc:
+                return None, f"{type(exc).__name__}: {exc}"
+            if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                return self.add_hash(digest, target, int(after.st_size),
+                                     source=source, note=note)
+        return None, "文件在计算哈希期间发生变化，请重试"
 
     def remove_hash(self, digest: str) -> tuple[bool, str]:
         digest = _normalize(digest)
@@ -254,8 +308,8 @@ class TrustStore:
             snapshot = self._snapshot()
             entry = self.entries[digest]
             if entry.path:
-                key = os.path.normcase(os.path.abspath(entry.path))
-                if self._path_index.get(key) == digest:
+                key = _path_key(entry.path)
+                if key and self._path_index.get(key) == digest:
                     self._path_index.pop(key, None)
             del self.entries[digest]
             ok, error = self._persist(snapshot)
@@ -280,8 +334,8 @@ class TrustStore:
                     missing.append(digest)
                     continue
                 if entry.path:
-                    key = os.path.normcase(os.path.abspath(entry.path))
-                    if self._path_index.get(key) == digest:
+                    key = _path_key(entry.path)
+                    if key and self._path_index.get(key) == digest:
                         self._path_index.pop(key, None)
                 del self.entries[digest]
                 removed += 1
