@@ -16,8 +16,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (($IncludeDrivers -or $IncludeValidationDrivers) -and (-not $OutputRoot -or -not $DriverOutputRoot)) {
-    throw 'Including driver packages requires both -OutputRoot and -DriverOutputRoot.'
+if ($IncludeValidationDrivers -and (-not $OutputRoot -or -not $DriverOutputRoot)) {
+    throw 'Including validation driver packages requires both -OutputRoot and -DriverOutputRoot.'
+}
+if ($IncludeDrivers -and $OutputRoot -and -not $DriverOutputRoot) {
+    throw 'Including driver packages in an isolated -OutputRoot requires -DriverOutputRoot.'
 }
 if ($IncludeValidationDrivers -and ($IncludeDrivers -or $DeployDir)) {
     throw 'Validation driver builds must be packaged separately and cannot be deployed.'
@@ -91,8 +94,12 @@ if (Test-Path $driverLicense) {
     Copy-Item $driverLicense (Join-Path $app 'DRIVER-LICENSE.txt') -Force
 }
 if ($IncludeDrivers) {
-    if (-not $DriverOutputRoot) { throw '-IncludeDrivers 需要指定 -DriverOutputRoot。' }
-    $driverOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputRoot)
+    # 未指定 -OutputRoot 时使用标准发布布局：驱动产物默认取仓库根 bin\x64\Release。
+    $driverOutput = if ($DriverOutputRoot) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputRoot)
+    } else {
+        $root
+    }
     $driverRelease = Join-Path $driverOutput 'bin\x64\Release'
     $kernelDriver = Join-Path $driverRelease 'DreamAVKernel.sys'
     $kernelPackage = Join-Path $driverRelease 'DreamAVKernelPackage'
@@ -122,6 +129,19 @@ if ($IncludeDrivers) {
     Copy-Item $filterPackage $filterPayload -Recurse -Force
     Copy-Item $wfpPackage (Join-Path $driverPayload 'DreamAVWfpPackage') -Recurse -Force
     Copy-Item (Join-Path $driverRelease 'filter-build-info.json') $driverPayload -Force
+    # 冻结版「安装并加载驱动」会调用 应用目录\driver\install-*.ps1（脚本以父目录为根，
+    # 在 bin\x64\Release 下查找驱动包）。只复制安装/卸载脚本，不携带任何驱动源码。
+    $driverScripts = @(
+        'install-test.ps1', 'install-wfp.ps1', 'install-filter-test.ps1',
+        'filter-package.ps1', 'install-arp.ps1', 'install-api-guard.ps1', 'uninstall.ps1'
+    )
+    $driverScriptDst = Join-Path $app 'driver'
+    New-Item -ItemType Directory -Path $driverScriptDst -Force | Out-Null
+    foreach ($name in $driverScripts) {
+        $srcScript = Join-Path $root "driver\$name"
+        if (-not (Test-Path -LiteralPath $srcScript -PathType Leaf)) { throw "缺少驱动安装脚本：$srcScript" }
+        Copy-Item -LiteralPath $srcScript -Destination (Join-Path $driverScriptDst $name) -Force
+    }
     if ($ArpDriverOutputRoot) {
         $arpPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArpDriverOutputRoot)
     } else {
@@ -207,6 +227,13 @@ if (Test-Path (Join-Path $hostSrc 'DreamAV.WebHost.exe')) {
     if (Test-Path $rt) { Copy-Item $rt (Join-Path $hostDst 'runtimes') -Recurse }
 } else {
     Write-Host "      跳过桌面宿主（没装 dotnet SDK）：界面会用默认浏览器打开" -ForegroundColor Yellow
+}
+
+$slim = Join-Path $root 'packaging\slim_release.py'
+if (Test-Path -LiteralPath $slim) {
+    Write-Host '      执行发布包瘦身（清理无用依赖、压缩网址库、优化情报库）' -ForegroundColor Cyan
+    & $python $slim $app
+    if ($LASTEXITCODE -ne 0) { throw "发布包瘦身失败（退出码 $LASTEXITCODE）" }
 }
 
 $size = (Get-ChildItem -Recurse $app -File | Measure-Object Length -Sum)

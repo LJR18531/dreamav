@@ -98,9 +98,8 @@ internal static class AuxWindowHost
             }
             catch (Exception ex)
             {
-                MessageBox.Show(form, $"窗口初始化失败：{ex.Message}", "DreamAV",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
                 form.Close();
+                SecurePrompt.Message($"窗口初始化失败：{ex.Message}", "DreamAV", warning: true);
             }
         };
         form.Show();

@@ -6,7 +6,9 @@
 | 天眼 | 静态机器学习引擎 | LightGBM 树模型 + 字节 CNN（`models/`） |
 | 禹启 | 静态语义启发模型 | YARA 规则 + 结构启发式（`rules/`、`scan/heuristics.py`） |
 | 盘古 | 静态仿真拆解引擎 | 壳识别 + 容器解析 + UPX 去壳 + 嵌套 PE（`packers/`） |
-| 云镜 | 动态行为防护引擎 | **未实现**：需要驱动级 Hook 或沙箱（SandboxCatch 那边有） |
+| 烛鉴 | 哈希与指纹扫描引擎 | DreamAV 自有格式：SHA-256 黑白名单 + Fingerprint Pack v1（h1/h2 流指纹）+ 情报库（`rules/hashes.py`、`intel/`） |
+| 云镜 | 动态行为防护引擎 | unicorn+capstone 纯指令级行为模拟（不真执行；所有判定来自模拟期行为） |
+| 烛龙 | 反病毒综合引擎 | 对象类型识别 + 核心调度 + HVM 虚拟脱壳 + 自适应 DNA + 宏/感染型清除（内部 key/模块名兼容 `cobra`） |
 | 天宫 | 云鉴定引擎 | **按需求不接入云端** |
 
 内部 key（genome/neuron/motif/enzyme/receptor/zerosta）与检测名格式
@@ -42,16 +44,24 @@ class EngineInfo:
         }
 
 
-ENGINE_ORDER = ("genome", "neuron", "motif", "enzyme", "receptor", "zerosta")
+ENGINE_ORDER = ("hashes", "genome", "neuron", "motif", "enzyme", "receptor", "cobra", "zerosta")
 
 DEFAULT_ENGINES: dict[str, EngineInfo] = {
+    "hashes": EngineInfo(
+        "hashes", "烛鉴", "哈希与指纹扫描引擎",
+        note="DreamAV 自有格式：SHA-256 黑白名单 + Fingerprint Pack v1（h1/h2 流指纹）+ 本地情报库",
+    ),
     "genome": EngineInfo("genome", "deepsea", "静态特征模型", note="1653 维 PE 特征"),
     "neuron": EngineInfo("neuron", "天眼", "静态机器学习引擎", note="LightGBM 树模型 + 字节 CNN"),
     "motif": EngineInfo("motif", "禹启", "静态语义启发模型", note="YARA 规则 + 结构启发式"),
     "enzyme": EngineInfo("enzyme", "盘古", "静态仿真拆解引擎", note="壳识别 / 容器解析 / 去壳"),
     "receptor": EngineInfo(
-        "receptor", "云镜", "动态行为防护引擎", status="unavailable",
-        note="需要驱动级 Hook 或沙箱采集，本引擎未实现",
+        "receptor", "云镜", "动态行为防护引擎",
+        note="纯指令级行为模拟（unicorn，样本指令在模拟 CPU 上执行，不真执行；判定只来自模拟期行为）",
+    ),
+    "cobra": EngineInfo(
+        "cobra", "烛龙", "反病毒综合引擎",
+        note="对象类型识别 + 核心调度 + HVM 虚拟脱壳 + 自适应病毒 DNA + 宏/感染型清除副本",
     ),
     "zerosta": EngineInfo(
         "zerosta", "天宫", "云鉴定引擎", status="disabled",
@@ -101,15 +111,17 @@ class EngineRegistry:
 # ---------------------------------------------------------------- 可开关引擎
 # 用户可见的「引擎开关」清单：CLI --engines、config engines.enabled、GUI 复选框共用。
 # key 与 ScanEngine 的 enabled_engines 一一对应；default 为未显式选择时的默认值。
+# 2026-12-19 生产默认：tree + 证据层 + 烛鉴哈希/指纹扫描（hashes 默认启用）；CNN 移出默认，
+# vision/sandbox 保持关闭，烛龙（内部 key: cobra）按用户要求保持关闭（可手动勾选）。
 AVAILABLE_ENGINES: tuple[dict[str, Any], ...] = (
     {"key": "tree", "display": "天眼 树模型", "default": True,
      "note": "LightGBM 1653 维 PE 特征，单文件 1-2ms"},
-    {"key": "cnn", "display": "天眼 字节 CNN", "default": True,
+    {"key": "cnn", "display": "天眼 字节 CNN", "default": False,
      "note": "MalConv ONNX；树模型高度确信安全时自动跳过"},
     {"key": "yara", "display": "禹启 YARA 规则", "default": True,
      "note": "规则命中可独立抬分（有模型冲突降级）"},
-    {"key": "hashes", "display": "哈希黑白名单", "default": True,
-     "note": "本地黑/白名单，最快路径"},
+    {"key": "hashes", "display": "烛鉴 哈希/指纹扫描", "default": True,
+     "note": "DreamAV 自有格式哈希与流指纹引擎：SHA-256 黑白名单 + Fingerprint Pack v1 + 情报库（默认启用，最快路径）"},
     {"key": "packers", "display": "PEiD 壳识别", "default": True,
      "note": "壳签名/壳家族报告；Enzyme 提示依赖它"},
     {"key": "enzyme", "display": "盘古 拆包/去壳", "default": True,
@@ -126,6 +138,8 @@ AVAILABLE_ENGINES: tuple[dict[str, Any], ...] = (
      "note": "证据型降级（安装器/卸载器/驱动联装/签名失效）"},
     {"key": "receptor", "display": "云镜 行为模拟", "default": True,
      "note": "unicorn 指令级 API 序列模拟，不真执行"},
+    {"key": "cobra", "display": "烛龙反病毒引擎", "default": False,
+     "note": "烛龙：对象类型识别 + 核心调度 + HVM 虚拟脱壳 + 自适应 DNA + 宏/感染型清除（暂不默认启用，内部 key 兼容 cobra）"},
     {"key": "vision", "display": "Bitremal 视觉分支", "default": False,
      "note": "多模态视觉模型，慢；融合权重 0 时默认不加载"},
     {"key": "sandbox", "display": "沙箱动态分析", "default": False,
@@ -137,8 +151,14 @@ ENGINE_ALIASES: dict[str, tuple[str, ...]] = {
     "neuron": ("tree", "cnn"),
     "rules": ("yara",),
     "heuristics": ("yara", "modern"),
+    "hash": ("hashes",),
+    "zhujian": ("hashes",),
+    "烛鉴": ("hashes",),
     "unpack": ("enzyme", "packers"),
     "behavior": ("receptor",),
+    # 对外品牌更名「烛龙」；中文名与拼音作为别名，内部 key 仍为 cobra
+    "zhulong": ("cobra",),
+    "烛龙": ("cobra",),
     "all": tuple(e["key"] for e in AVAILABLE_ENGINES),
 }
 
@@ -227,21 +247,24 @@ def classify_threat(texts: list[str]) -> str:
     return _GENERIC_CLASS
 
 
+_DETECTION_ENGINE_NAMES = {"cobra": "Zhulong"}
+
+
 def build_detection_name(
     primary: str,
     via: str | None = None,
     packer: str | None = None,
     threat_class: str | None = None,
 ) -> str:
-    """拼出 ``Neuron!Enzyme@UPX:Trojan.Generic`` 这类检测名。
+    """拼出 ``Neuron!Enzyme@UPX:Trojan.Generic`` / ``Zhulong:Trojan.Generic`` 这类检测名。
 
-    primary: neuron / motif / enzyme / genome（谁做出的最终判定）
+    primary: neuron / motif / enzyme / genome / cobra（烛龙，检测名品牌 token 为 Zhulong）
     via: 途经引擎（只有「去壳后才检出」时才写 enzyme）
     packer: 归一化后的壳家族名
     """
-    name = primary.capitalize()
+    name = _DETECTION_ENGINE_NAMES.get(primary, primary.capitalize())
     if via:
-        name += "!" + via.capitalize()
+        name += "!" + _DETECTION_ENGINE_NAMES.get(via, via.capitalize())
     if packer:
         name += "@" + packer
     name += ":" + (threat_class or _GENERIC_CLASS)

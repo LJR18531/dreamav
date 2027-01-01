@@ -541,10 +541,18 @@ def run_worker(path: str, options: dict[str, Any], conn: Any) -> None:
             pass
 
 
+def _warm_worker_modules() -> None:
+    """预热拆解子进程：提前导入 Enzyme/VM/安装包识别会用到的重模块。"""
+    from .enzyme import EnzymeEngine  # noqa: F401
+    from .installer import detect_installer  # noqa: F401
+    from .vmunpack import vm_unpack_detailed  # noqa: F401
+
+
 def run_worker_loop(conn: Any) -> None:
     """常驻 worker：同一进程连续处理多个文件，省去每次 spawn/import 成本。
 
     协议：父进程发 ``{"path": ..., "options": {...}}``，子进程回一个 payload；
+    发 ``{"warmup": True}`` 时仅完成模块预热并回 ``{"ready": True}``；
     收到 ``None`` 或管道断开时退出。单个样本崩溃会作为 error payload 返回，
     只有原生崩溃才会结束本进程（父进程会重启）。
     """
@@ -558,6 +566,12 @@ def run_worker_loop(conn: Any) -> None:
         if request is None:
             break
         try:
+            if isinstance(request, dict) and request.get("warmup"):
+                import os
+
+                _warm_worker_modules()
+                conn.send({"ready": True, "pid": os.getpid()})
+                continue
             path = str(request.get("path") or "")
             options = dict(request.get("options") or {})
             payload = _execute_path(path, options)

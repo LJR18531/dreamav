@@ -1,0 +1,850 @@
+/* DreamAV · 安全体验中心前端（防勒索保险库 / 文件解除占用 / 场景免打扰 /
+ * 通知中心 / 恶意网址分类与白名单 / 隐私权限 / 邮件附件 / 右键菜单管理）
+ * 只调用本地 API，无外部依赖。
+ */
+(() => {
+  'use strict';
+
+  const Bridge = window.DreamAVBridge;
+  if (!Bridge) {
+    console.error('[DreamAV] DreamAVBridge 未就绪，安全体验中心未加载');
+    return;
+  }
+  const { callApi, toast, secureConfirm } = Bridge;
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const esc = (value) => String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const fmtSize = (bytes) => {
+    let n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let i = -1;
+    do { n /= 1024; i += 1; } while (n >= 1024 && i < units.length - 1);
+    return `${n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2)} ${units[i]}`;
+  };
+  const fmtTime = (value) => {
+    const ts = Number(value);
+    if (!Number.isFinite(ts) || ts <= 0) return '—';
+    return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
+  };
+  const splitList = (value) => String(value || '').split(/[;\n]+/).map((x) => x.trim()).filter(Boolean);
+  const splitCsv = (value) => String(value || '').split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+  const api = async (name, ...args) => {
+    try {
+      return await callApi(name, ...args);
+    } catch (error) {
+      return { ok: false, error: (error && error.message) || String(error) };
+    }
+  };
+  let bound = false;
+  let currentSuite = null;
+  let vaultUnlocked = false;
+
+  /* ------------------------------------------------------------ 场景 */
+  function renderScenario(sc) {
+    if (!sc || sc.ok === false) return;
+    const pill = $('#suite-scenario-pill');
+    if (pill) pill.textContent = `${sc.label || sc.scenario || '日常模式'}${sc.dnd ? ' · 免打扰' : (sc.soft_dnd ? ' · 轻免打扰' : '')}`;
+    const enabled = $('#suite-scenario-enabled');
+    if (enabled) enabled.checked = sc.detection_enabled !== false;
+    const auto = $('#suite-scenario-auto');
+    if (auto) auto.checked = sc.auto_dnd_enabled !== undefined ? Boolean(sc.auto_dnd_enabled) : sc.auto_dnd !== false;
+    const manual = $('#suite-scenario-manual');
+    if (manual) manual.textContent = `手动免打扰：${sc.manual_dnd ? '开' : '关'}`;
+    const fillList = (selector, list) => {
+      const input = $(selector);
+      if (input && document.activeElement !== input) input.value = (list || []).join(', ');
+    };
+    fillList('#suite-game-apps', sc.configured_game_apps);
+    fillList('#suite-office-apps', sc.configured_office_apps);
+    fillList('#suite-meeting-apps', sc.configured_meeting_apps);
+    const polls = $('#suite-scenario-polls');
+    if (polls && document.activeElement !== polls) polls.value = String(sc.confirm_polls || 2);
+    const muted = Array.isArray(sc.muted_scenarios) ? sc.muted_scenarios : ['game', 'meeting'];
+    [['#suite-mute-game', 'game'], ['#suite-mute-office', 'office'], ['#suite-mute-meeting', 'meeting']].forEach(([selector, key]) => {
+      const box = $(selector);
+      if (box) box.checked = muted.includes(key);
+    });
+    const live = $('#suite-scenario-live');
+    if (live) {
+      const bits = [];
+      const fg = sc.foreground ? `${sc.foreground}${sc.foreground_title ? `「${String(sc.foreground_title).slice(0, 80)}」` : ''}` : '—';
+      bits.push(`前台窗口：${fg}`);
+      if (sc.pending && sc.pending.scenario) bits.push(`待确认：${sc.pending.scenario}（${sc.pending.count || 0}/${sc.confirm_polls || 2} 次轮询）`);
+      if (sc.last_checked_at) bits.push(`最近检查：${fmtTime(sc.last_checked_at)}`);
+      live.textContent = bits.join(' · ');
+    }
+    const ev = $('#suite-scenario-evidence');
+    if (ev) {
+      const parts = [];
+      if (sc.foreground) parts.push(`前台：${sc.foreground}`);
+      if (sc.foreground_title) parts.push(`窗口标题：${String(sc.foreground_title).slice(0, 60)}`);
+      if (sc.evidence && sc.evidence.length) parts.push(sc.evidence.join('；'));
+      parts.push(`抑制级别：${(sc.suppress_severities || []).join(' / ') || '无'}（严重事件始终显示）`);
+      ev.textContent = parts.join(' · ');
+    }
+    const sub = $('#suite-scenario-sub');
+    if (sub) sub.textContent = '多信号（进程、全屏、窗口标题、会议/启动器上下文）识别，连续轮询确认后才切换；只调整通知展示，不关闭任何实时防护、主动防御或拦截能力。';
+  }
+
+  function bindScenario() {
+    $('#suite-scenario-detect')?.addEventListener('click', async () => {
+      const res = await api('scenario_detect');
+      if (res && res.ok) { renderScenario(res); toast(`场景：${res.label || res.scenario}`); }
+      else toast(`识别失败：${(res && res.error) || '未知错误'}`);
+    });
+    $('#suite-scenario-manual')?.addEventListener('click', async () => {
+      const cur = currentSuite && currentSuite.scenario ? Boolean(currentSuite.scenario.manual_dnd) : false;
+      const res = await api('scenario_configure', { manual_dnd: !cur });
+      if (res && res.ok) renderScenario(res);
+      else toast(`设置失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-scenario-save')?.addEventListener('click', async () => {
+      const muted = [];
+      if ($('#suite-mute-game')?.checked) muted.push('game');
+      if ($('#suite-mute-office')?.checked) muted.push('office');
+      if ($('#suite-mute-meeting')?.checked) muted.push('meeting');
+      const polls = Number($('#suite-scenario-polls')?.value || 2);
+      const res = await api('scenario_configure', {
+        scenario_detection_enabled: Boolean($('#suite-scenario-enabled')?.checked),
+        auto_dnd: Boolean($('#suite-scenario-auto')?.checked),
+        custom_game_apps: splitCsv($('#suite-game-apps')?.value),
+        custom_office_apps: splitCsv($('#suite-office-apps')?.value),
+        custom_meeting_apps: splitCsv($('#suite-meeting-apps')?.value),
+        muted_scenarios: muted,
+        scenario_confirm_polls: Number.isFinite(polls) ? Math.max(1, Math.min(10, Math.round(polls))) : 2,
+      });
+      if (res && res.ok) { renderScenario(res); toast('场景设置已保存'); }
+      else toast(`保存失败：${(res && res.error) || ''}`);
+    });
+  }
+
+  /* ------------------------------------------------------------ 保险库 */
+  function renderVault(st) {
+    if (!st || st.ok === false) {
+      toast(`保险库状态读取失败：${(st && st.error) || ''}`);
+      return;
+    }
+    vaultUnlocked = !st.locked && Boolean(st.initialized);
+    const pill = $('#suite-vault-pill');
+    if (pill) pill.textContent = !st.initialized ? '未初始化' : (st.locked ? '已锁定' : '已解锁');
+    const initRow = $('#suite-vault-init-row');
+    const lockRow = $('#suite-vault-lock-row');
+    const body = $('#suite-vault-body');
+    if (initRow) initRow.hidden = Boolean(st.initialized);
+    if (lockRow) lockRow.hidden = !st.initialized;
+    if (body) body.hidden = !vaultUnlocked;
+    const meta = $('#suite-vault-meta');
+    if (meta) meta.textContent = st.initialized
+      ? `容量 ${st.used_mb} / ${st.quota_mb} MB · ${st.entries_count || 0} 项${vaultUnlocked ? ` · ${st.unlock_remaining_s || 0}s 后自动回锁` : ' · 需要密码解锁'}${st.mount && st.mount.mounted ? ` · 已挂载 ${st.mount.drive}:` : ''}`
+      : '尚未创建保险库';
+    if (!vaultUnlocked) return;
+    const mount = st.mount || {};
+    const mountInfo = $('#suite-vault-mount-info');
+    if (mountInfo) {
+      if (mount.mounted) {
+        mountInfo.textContent = `已挂载只读虚拟盘 ${mount.drive}: · ${mount.entries || 0} 个文件 · 盘内修改/删除不会写回保险库${mount.stale ? ' · 库内容已变化，卸载后重新挂载可刷新' : ''}`;
+      } else {
+        mountInfo.textContent = mount.supported === false ? '当前系统不支持虚拟盘挂载（需要 Windows subst）' : '只读快照挂载：未挂载';
+      }
+    }
+    const mountBtn = $('#suite-vault-mount');
+    if (mountBtn) mountBtn.hidden = Boolean(mount.mounted);
+    const unmountBtn = $('#suite-vault-unmount');
+    if (unmountBtn) unmountBtn.hidden = !mount.mounted;
+    const usage = $('#suite-vault-usage');
+    if (usage) usage.textContent = `${st.used_mb} / ${st.quota_mb} MB`;
+    const cfg = st.config || {};
+    const bp = $('#suite-vault-backup-paths');
+    if (bp && document.activeElement !== bp) bp.value = (cfg.backup_paths || []).join('; ');
+    const interval = $('#suite-vault-interval');
+    if (interval && document.activeElement !== interval) interval.value = cfg.interval_hours || 24;
+    const auto = $('#suite-vault-auto');
+    if (auto) auto.checked = Boolean(cfg.auto_backup_enabled);
+    const list = $('#suite-vault-list');
+    if (!list) return;
+    const entries = st.entries || [];
+    if (!entries.length) {
+      list.innerHTML = '<div class="enh-empty">保险库为空，添加重要文档或照片开始保护</div>';
+      return;
+    }
+    list.innerHTML = entries.map((entry) => {
+      const name = esc(entry.name || 'unnamed');
+      const tags = (entry.tags || []).map((t) => `<span class="enh-chip">${esc(t)}</span>`).join(' ');
+      return `<div class="enh-row" data-entry="${esc(entry.id)}">` +
+        `<div class="enh-row-main"><div class="enh-row-title">${name} <span class="enh-chip">${esc(entry.source || 'manual')}</span> ${tags}</div>` +
+        `<div class="enh-row-sub">${fmtSize(entry.size)} · ${fmtTime(entry.added_at)} · 来源：${esc(entry.source_path || '—')}</div></div>` +
+        `<div class="enh-row-actions"><button class="btn btn-sm btn-secondary" type="button" data-vault-extract="${esc(entry.id)}" data-name="${name}">恢复</button>` +
+        `<button class="btn btn-sm btn-ghost" type="button" data-vault-delete="${esc(entry.id)}">删除</button></div></div>`;
+    }).join('');
+  }
+
+  async function refreshVault() {
+    renderVault(await api('ransom_vault_status'));
+  }
+
+  function bindVault() {
+    $('#suite-vault-init')?.addEventListener('click', async () => {
+      const password = String($('#suite-vault-init-password')?.value || '');
+      const quota = Number($('#suite-vault-init-quota')?.value || 512);
+      if (password.length < 4) { toast('保险库密码至少 4 位'); return; }
+      const ok = await secureConfirm('创建防勒索保险库',
+        `将创建独立加密容器，容量上限 ${quota} MB。请牢记密码：忘记密码将无法恢复库内文件。`, '创建', false);
+      if (!ok) return;
+      const res = await api('ransom_vault_initialize', password, quota);
+      if (res && res.ok) {
+        $('#suite-vault-init-password').value = '';
+        renderVault(res);
+        toast('保险库已创建并解锁');
+      } else toast(`创建失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-vault-unlock')?.addEventListener('click', async () => {
+      const password = String($('#suite-vault-password')?.value || '');
+      const res = await api('ransom_vault_unlock', password);
+      if (res && res.ok) {
+        $('#suite-vault-password').value = '';
+        renderVault(res);
+        toast('保险库已解锁');
+      } else toast(`解锁失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-vault-lock')?.addEventListener('click', async () => {
+      const res = await api('ransom_vault_lock');
+      renderVault(res);
+      toast('保险库已锁定，虚拟盘已自动卸载');
+    });
+    $('#suite-vault-mount')?.addEventListener('click', async () => {
+      const res = await api('ransom_vault_mount');
+      if (res && res.ok) {
+        renderVault(res);
+        const mount = res.mount || {};
+        toast(mount.mounted ? `已挂载到只读虚拟盘 ${mount.drive}:` : '挂载完成');
+      } else toast(`挂载失败：${(res && res.error) || '未知错误'}`, 'error');
+    });
+    $('#suite-vault-unmount')?.addEventListener('click', async () => {
+      const res = await api('ransom_vault_unmount');
+      if (res && res.ok) {
+        renderVault(res);
+        toast('虚拟盘已卸载并清理明文快照');
+      } else toast(`卸载失败：${(res && res.error) || '未知错误'}`, 'error');
+    });
+    $('#suite-vault-add')?.addEventListener('click', async () => {
+      const paths = splitList($('#suite-vault-add-paths')?.value);
+      if (!paths.length) { toast('请输入要入库的文件或文件夹路径'); return; }
+      const res = await api('ransom_vault_add', paths, false, ['manual']);
+      if (res && res.ok) {
+        toast(`已加密入库 ${(res.added || []).length} 个文件${(res.skipped || []).length ? `，跳过 ${res.skipped.length} 个` : ''}`);
+        $('#suite-vault-add-paths').value = '';
+        await refreshVault();
+      } else toast(`入库失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-vault-backup-now')?.addEventListener('click', async () => {
+      const res = await api('ransom_vault_backup_now');
+      if (res && res.ok) {
+        toast(res.message || `备份完成：新增 ${(res.added || []).length} 个文件`);
+        await refreshVault();
+      } else toast(`备份失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-vault-save-config')?.addEventListener('click', async () => {
+      const patch = {
+        backup_paths: splitList($('#suite-vault-backup-paths')?.value),
+        interval_hours: Number($('#suite-vault-interval')?.value || 24),
+        auto_backup_enabled: Boolean($('#suite-vault-auto')?.checked),
+      };
+      const quota = Number($('#suite-vault-init-quota')?.value || 0);
+      if (quota > 0) patch.quota_mb = quota;
+      const res = await api('ransom_vault_configure', patch);
+      if (res && res.ok) { renderVault(res); toast('保险库配置已保存'); }
+      else toast(`保存失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-vault-list')?.addEventListener('click', async (event) => {
+      const extractBtn = event.target.closest('[data-vault-extract]');
+      const deleteBtn = event.target.closest('[data-vault-delete]');
+      if (extractBtn) {
+        const dest = String($('#suite-vault-dest')?.value || '').trim();
+        if (!dest) { toast('请先填写恢复目标文件夹'); return; }
+        const res = await api('ransom_vault_extract', extractBtn.dataset.vaultExtract, dest, false);
+        if (res && res.ok) toast(`已恢复到 ${res.path}`);
+        else toast(`恢复失败：${(res && res.error) || ''}`);
+      } else if (deleteBtn) {
+        const ok = await secureConfirm('删除保险库条目', '删除后密文将从保险库容器移除，无法恢复。确认删除？', '删除', true);
+        if (!ok) return;
+        const res = await api('ransom_vault_delete', deleteBtn.dataset.vaultDelete);
+        if (res && res.ok) { toast('已删除'); await refreshVault(); }
+        else toast(`删除失败：${(res && res.error) || ''}`);
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------ 文件解除占用 */
+  function renderUnlockerProcesses(data) {
+    const list = $('#suite-unlocker-list');
+    if (!list) return;
+    const procs = (data && data.processes) || [];
+    if (!procs.length) {
+      list.innerHTML = `<div class="enh-empty">${data && data.locked === false ? '该文件当前未被占用' : '未发现进程'}</div>`;
+      return;
+    }
+    list.innerHTML = procs.map((proc) => {
+      const pid = esc(proc.pid);
+      const canKill = Boolean(data && data.path && proc.pid);
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(proc.name || proc.title || `PID ${pid}`)} <span class="enh-chip">PID ${pid}</span></div>` +
+        `<div class="enh-row-sub mono">${esc(proc.path || '')}${proc.title ? ` · ${esc(proc.title)}` : ''}</div></div>` +
+        `<div class="enh-row-actions">${canKill ? `<button class="btn btn-sm btn-danger" type="button" data-kill-pid="${pid}" data-kill-path="${esc(data.path)}">结束进程</button>` : ''}</div></div>`;
+    }).join('');
+  }
+
+  async function refreshUnlockerTemp() {
+    const res = await api('file_unlock_temp_rules');
+    const box = $('#suite-unlocker-temp');
+    if (!box) return;
+    const rules = (res && res.rules) || [];
+    box.textContent = rules.length
+      ? `临时执行控制规则（${rules.length}）：` + rules.map((r) => `${r.process_name || r.process_path} 剩余 ${r.remaining_s}s`).join('；')
+      : '临时执行控制规则：无';
+  }
+
+  function bindUnlocker() {
+    $('#suite-unlocker-scan')?.addEventListener('click', async () => {
+      const path = String($('#suite-unlocker-path')?.value || '').trim();
+      if (!path) { toast('请输入文件路径'); return; }
+      const res = await api('file_unlock_scan', path);
+      if (res && res.ok) {
+        renderUnlockerProcesses(res);
+        $('#suite-unlocker-pill').textContent = res.locked ? `占用中（${(res.processes || []).length} 个进程）` : '未被占用';
+      } else {
+        $('#suite-unlocker-list').innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描失败')}</div>`;
+      }
+    });
+    $('#suite-unlocker-hung')?.addEventListener('click', async () => {
+      const res = await api('file_unlock_unresponsive');
+      if (res && res.ok) {
+        renderUnlockerProcesses({ processes: res.processes || [], path: '' });
+        $('#suite-unlocker-pill').textContent = `无响应进程 ${res.count || 0} 个`;
+      } else toast(`扫描失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-unlocker-list')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-kill-pid]');
+      if (!btn) return;
+      const pid = Number(btn.dataset.killPid);
+      const path = btn.dataset.killPath || '';
+      const ok = await secureConfirm('结束占用进程',
+        `将结束 PID ${pid}（占用 ${path}）。解除占用后 30 秒内 DreamAV 会对该程序施加临时程序执行控制，防止服务竞态拉起。确认继续？`, '结束进程', true);
+      if (!ok) return;
+      const res = await api('file_unlock_terminate', path, pid);
+      if (res && res.ok) {
+        toast(`已结束进程 ${pid}，已登记 30 秒临时执行控制规则`);
+        await refreshUnlockerTemp();
+        const scan = await api('file_unlock_scan', path);
+        if (scan && scan.ok) renderUnlockerProcesses(scan);
+      } else toast(`结束进程失败：${(res && res.error) || ''}`);
+    });
+  }
+
+  /* ------------------------------------------------------------ 通知 */
+  function renderNotifications(data) {
+    const list = $('#suite-notification-list');
+    const pill = $('#suite-notification-pill');
+    if (!data || data.ok === false) return;
+    const cfg = data.config || null;
+    if (cfg) {
+      const desktop = $('#suite-notification-desktop');
+      const criticalOnly = $('#suite-notification-critical-only');
+      const muted = $('#suite-notification-muted');
+      const cats = $('#suite-notification-categories');
+      if (desktop && document.activeElement !== desktop) desktop.checked = cfg.desktop_notifications !== false;
+      if (criticalOnly && document.activeElement !== criticalOnly) criticalOnly.checked = Boolean(cfg.desktop_critical_only);
+      if (muted && document.activeElement !== muted) muted.value = (cfg.muted_apps || []).join(', ');
+      if (cats && document.activeElement !== cats) cats.value = (cfg.suppressed_categories || []).join(', ');
+    }
+    if (pill) pill.textContent = `${data.visible || 0} 条可见${data.suppressed ? ` · ${data.suppressed} 条静默` : ''}`;
+    if (!list) return;
+    const items = data.items || [];
+    if (!items.length) {
+      list.innerHTML = '<div class="enh-empty">暂无通知</div>';
+      return;
+    }
+    list.innerHTML = items.map((item) => {
+      const sev = esc(item.severity || 'info');
+      const suppressed = item.suppressed ? '<span class="enh-chip">静默记录</span>' : '';
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(item.title || '')} <span class="enh-chip">${sev}</span> ${suppressed}${Number(item.count) > 1 ? `<span class="enh-chip">×${Number(item.count)}</span>` : ''}</div>` +
+        `<div class="enh-row-sub">${esc(item.body || '')} · ${esc(item.app || '')} · ${fmtTime(item.last_ts || item.ts)}</div></div>` +
+        `<div class="enh-row-actions"><button class="btn btn-sm btn-ghost" type="button" data-notify-dismiss="${esc(item.id)}">忽略</button></div></div>`;
+    }).join('');
+  }
+
+  async function refreshNotifications() {
+    const data = await api('notification_center_status', 30, true);
+    renderNotifications(data);
+    return data;
+  }
+
+  function bindNotifications() {
+    $('#suite-notification-save')?.addEventListener('click', async () => {
+      const res = await api('notification_center_configure', {
+        muted_apps: splitCsv($('#suite-notification-muted')?.value),
+        suppressed_categories: splitCsv($('#suite-notification-categories')?.value),
+        desktop_notifications: Boolean($('#suite-notification-desktop')?.checked),
+        desktop_critical_only: Boolean($('#suite-notification-critical-only')?.checked),
+      });
+      if (res && res.ok) { renderNotifications(res); toast('通知设置已保存'); }
+      else toast(`保存失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-notification-clear')?.addEventListener('click', async () => {
+      const res = await api('notification_center_clear');
+      if (res && res.ok) { await refreshNotifications(); toast('通知已清空'); }
+    });
+    $('#suite-notification-list')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-notify-dismiss]');
+      if (!btn) return;
+      await api('notification_center_dismiss', btn.dataset.notifyDismiss);
+      await refreshNotifications();
+    });
+  }
+
+  /* ------------------------------------------------------------ 网址 */
+  function renderUrlWhitelist(list) {
+    const box = $('#suite-url-whitelist');
+    if (!box) return;
+    const rules = list || [];
+    if (!rules.length) {
+      box.innerHTML = '<div class="enh-empty">暂无白规则</div>';
+      return;
+    }
+    box.innerHTML = rules.map((rule) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title mono">${esc(rule)}</div></div>` +
+      `<div class="enh-row-actions"><button class="btn btn-sm btn-ghost" type="button" data-url-whitelist-remove="${esc(rule)}">移除</button></div></div>`).join('');
+  }
+
+  function renderUrlResult(res) {
+    const box = $('#suite-url-result');
+    if (!box) return;
+    if (!res || res.ok === false) { box.textContent = `失败：${(res && res.error) || '未知错误'}`; return; }
+    const lines = [
+      `分类：${res.category_label || res.category || '—'}（${res.category || '—'}），风险分 ${res.risk_score ?? 0}，${res.malicious ? '判定恶意' : (res.whitelisted ? '白名单放行' : '未判定恶意')}。`,
+      res.reasons && res.reasons.length ? `依据：${res.reasons.join('；')}` : '',
+      res.action ? `处置动作：${res.action}${res.presentation ? `（展示方式：${res.presentation}）` : ''}${res.message ? ` · ${res.message}` : ''}` : '',
+    ].filter(Boolean);
+    box.textContent = lines.join(' ');
+  }
+
+  function bindUrl() {
+    $('#suite-url-classify')?.addEventListener('click', async () => {
+      const url = String($('#suite-url-input')?.value || '').trim();
+      if (!url) { toast('请输入网址'); return; }
+      const res = await api('url_guard_classify', url);
+      renderUrlResult(res);
+    });
+    $('#suite-url-handle')?.addEventListener('click', async () => {
+      const url = String($('#suite-url-input')?.value || '').trim();
+      if (!url) { toast('请输入网址'); return; }
+      const res = await api('url_guard_handle', url, String($('#suite-url-process')?.value || '').trim());
+      renderUrlResult(res);
+      if (res && res.ok && res.malicious) await refreshNotifications();
+    });
+    $('#suite-url-whitelist-btn')?.addEventListener('click', async () => {
+      const rule = String($('#suite-url-whitelist-add')?.value || '').trim();
+      if (!rule) { toast('请输入白名单规则'); return; }
+      const res = await api('url_guard_whitelist_add', rule);
+      if (res && res.ok) {
+        renderUrlWhitelist(res.whitelist || []);
+        $('#suite-url-whitelist-add').value = '';
+        toast('白规则已添加');
+      } else toast(`添加失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-url-whitelist')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-url-whitelist-remove]');
+      if (!btn) return;
+      const res = await api('url_guard_whitelist_remove', btn.dataset.urlWhitelistRemove);
+      if (res && res.ok) renderUrlWhitelist(res.whitelist || []);
+      else toast(`移除失败：${(res && res.error) || ''}`);
+    });
+  }
+
+  /* ------------------------------------------------------------ 隐私权限 */
+  function renderPrivacy(data) {
+    if (!data || data.ok === false) return;
+    const list = $('#suite-privacy-list');
+    const pill = $('#suite-privacy-pill');
+    const rules = data.rules || [];
+    if (pill) pill.textContent = `${rules.length} 条规则`;
+    const labels = {};
+    (data.devices || []).forEach((d) => { labels[d.id] = d.label; });
+    const actions = {};
+    (data.actions || []).forEach((a) => { actions[a.id] = a.label; });
+    if (!list) return;
+    if (!rules.length) {
+      list.innerHTML = '<div class="enh-empty">暂无隐私规则（默认策略：未签名程序访问高敏感权限时询问）</div>';
+      return;
+    }
+    list.innerHTML = rules.map((rule) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(labels[rule.device] || rule.device)} · ${esc(actions[rule.action] || rule.action)}</div>` +
+      `<div class="enh-row-sub">程序：${esc(rule.process || '*')}${rule.note ? ` · ${esc(rule.note)}` : ''}</div></div>` +
+      `<div class="enh-row-actions"><button class="btn btn-sm btn-ghost" type="button" data-privacy-remove="${esc(rule.id || '')}">删除</button></div></div>`).join('');
+  }
+
+  async function refreshPrivacy() {
+    const data = await api('privacy_guard_status');
+    renderPrivacy(data);
+    return data;
+  }
+
+  function bindPrivacy() {
+    $('#suite-privacy-add')?.addEventListener('click', async () => {
+      const device = $('#suite-privacy-device')?.value || 'camera';
+      const process = String($('#suite-privacy-process')?.value || '*').trim() || '*';
+      const action = $('#suite-privacy-action')?.value || 'ask';
+      const res = await api('privacy_guard_set_rule', device, process, action, '');
+      if (res && res.ok) { await refreshPrivacy(); toast('隐私规则已保存'); }
+      else toast(`保存失败：${(res && res.error) || ''}`);
+    });
+    $('#suite-privacy-list')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-privacy-remove]');
+      if (!btn) return;
+      const res = await api('privacy_guard_remove_rule', btn.dataset.privacyRemove, '', '');
+      if (res && res.ok) await refreshPrivacy();
+    });
+  }
+
+  /* ------------------------------------------------------------ 邮件 */
+  function parseMailWatchDirs() {
+    return String($('#suite-mail-watch-dirs')?.value || '')
+      .split(/[;\n；]+/).map((item) => item.trim()).filter(Boolean);
+  }
+
+  let mailWatchRunning = false;
+
+  function renderMailWatch(st) {
+    const info = $('#suite-mail-watch-info');
+    if (!info) return;
+    if (!st || st.ok === false) {
+      info.textContent = `邮件实时监听：读取失败${st && st.error ? `（${st.error}）` : ''}`;
+      return;
+    }
+    mailWatchRunning = Boolean(st.running);
+    const dirs = Array.isArray(st.dirs) ? st.dirs : [];
+    const bits = [st.running ? '运行中' : (st.enabled ? '已开启但未运行' : '未开启')];
+    bits.push(dirs.length ? `监控 ${dirs.length} 个目录：${dirs.join('；')}` : '未使用目录监控');
+    bits.push(`每 ${st.interval_s || 5} 秒轮询 .eml/.msg`);
+    if (st.scanned) bits.push(`累计扫描 ${st.scanned} 封`);
+    if (st.seen_files) bits.push(`基线 ${st.seen_files} 个邮件文件`);
+    if (st.last_error) bits.push(`错误：${st.last_error}`);
+    info.textContent = `邮件实时监听：${bits.join(' · ')}`;
+    const ol = st.outlook_live || {};
+    const olBox = $('#suite-mail-outlook-live');
+    if (olBox) olBox.checked = Boolean(st.outlook_live_enabled);
+    const olInfo = $('#suite-mail-outlook-info');
+    if (olInfo) {
+      let txt;
+      if (st.outlook_live_enabled) {
+        if (ol.running) txt = `运行中 · 已接收 ${ol.received || 0} 封 · 扫描附件 ${ol.scanned_attachments || 0} 个`;
+        else if (ol.available === false) txt = `不可用：${ol.reason || '未检测到桌面版 Outlook'}`;
+        else txt = `已启用但未运行${ol.last_error ? `（${ol.last_error}）` : ''}`;
+      } else {
+        txt = ol.available ? '未启用（检测到 Outlook COM）' : `未启用 · ${ol.reason || '未检测到桌面版 Outlook'}`;
+      }
+      olInfo.textContent = `Outlook 实时事件：${txt}`;
+    }
+    const toggle = $('#suite-mail-watch-toggle');
+    if (toggle) toggle.textContent = st.running ? '停止实时监听' : '开启实时监听';
+    const interval = $('#suite-mail-watch-interval');
+    if (interval && document.activeElement !== interval) interval.value = String(st.interval_s || 5);
+    const dirsInput = $('#suite-mail-watch-dirs');
+    if (dirsInput && document.activeElement !== dirsInput && !dirsInput.value.trim()
+        && Array.isArray(st.configured_dirs) && st.configured_dirs.length) {
+      dirsInput.value = st.configured_dirs.join('; ');
+    }
+  }
+
+  async function refreshMailWatch() {
+    try {
+      renderMailWatch(await api('mail_guard_watch_status'));
+    } catch (error) {
+      renderMailWatch({ ok: false, error: errorText(error) });
+    }
+  }
+
+  function renderMailWatchResults(res) {
+    const box = $('#suite-mail-result');
+    if (!box) return;
+    const results = Array.isArray(res.results) ? res.results : [];
+    if (!results.length) {
+      box.innerHTML = `<div class="enh-empty">${esc(res.hint || '监控目录中没有新增或变化的 .eml/.msg 文件')}</div>`;
+      return;
+    }
+    const rows = results.slice(0, 20).map((r) => {
+      if (!r.ok) {
+        return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(r.path || '邮件文件')} <span class="enh-chip is-warn">解析失败</span></div><div class="enh-row-sub">${esc(r.error || '无法解析')}</div></div></div>`;
+      }
+      const tone = r.verdict === 'malicious' ? 'is-danger' : (r.verdict === 'suspicious' ? 'is-warn' : 'is-ok');
+      const fmt = String(r.format || '').toUpperCase();
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(r.subject || '（无主题）')} <span class="enh-chip ${tone}">${esc(r.verdict || 'clean')}</span>${fmt ? ` <span class="enh-chip">${esc(fmt)}</span>` : ''}</div>` +
+        `<div class="enh-row-sub">发件人：${esc(r.from || '—')} · 附件 ${r.attachment_count || 0} 个 · 恶意 ${r.malicious_count || 0} · 可疑 ${r.suspicious_count || 0} · 已隔离 ${r.quarantined_count || 0} · 钓鱼链接 ${r.phishing_link_count || 0}</div>` +
+        `<div class="enh-row-sub mono">${esc(r.path || '')}</div></div></div>`;
+    });
+    if (res.remaining) rows.push(`<div class="enh-empty">还有 ${res.remaining} 封待扫描，请再次点击「立即扫描监控目录」继续。</div>`);
+    box.innerHTML = rows.join('');
+  }
+
+  let mailQuarantine = null;
+
+  function renderMailQuarantine(st) {
+    const info = $('#suite-mail-quarantine-info');
+    const box = $('#suite-mail-quarantine-list');
+    const toggle = $('#suite-mail-quarantine-enabled');
+    mailQuarantine = st || null;
+    if (!st || st.ok === false) {
+      if (info) info.textContent = `邮件附件隔离区：读取失败${st && st.error ? `（${st.error}）` : ''}`;
+      return;
+    }
+    if (toggle) toggle.checked = st.enabled !== false;
+    if (info) {
+      const usedMb = (Number(st.total_bytes || 0) / (1024 * 1024)).toFixed(2);
+      const limitMb = Math.round(Number(st.max_total_bytes || 0) / (1024 * 1024));
+      info.textContent = `邮件附件隔离区：自动隔离${st.enabled !== false ? '已开启' : '已关闭'} · 已隔离 ${st.count || 0} 个 · ${usedMb} / ${limitMb} MB`;
+    }
+    if (!box) return;
+    const entries = Array.isArray(st.entries) ? st.entries : [];
+    if (!entries.length) {
+      box.innerHTML = '<div class="enh-empty">暂无已隔离的邮件附件</div>';
+      return;
+    }
+    box.innerHTML = entries.slice(0, 50).map((item) => {
+      const tone = item.verdict === 'malicious' ? 'is-danger' : 'is-warn';
+      const enc = String(item.encryption || '');
+      const encLabel = enc.includes('xor') ? '混淆存储' : '后量子加密';
+      const encTone = enc.includes('xor') ? 'is-warn' : 'is-ok';
+      const refs = Number(item.ref_count || 1) > 1 ? ` · 重复出现 ×${Number(item.ref_count)}` : '';
+      const ctx = [item.subject ? `主题：${item.subject}` : '', item.from_addr ? `发件人：${item.from_addr}` : '',
+        item.source_path ? `来源邮件：${item.source_path}` : ''].filter(Boolean).join(' · ');
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(item.name || 'attachment.bin')} ` +
+        `<span class="enh-chip ${tone}">${esc(item.verdict || 'suspicious')}</span> <span class="enh-chip ${encTone}">${encLabel}</span></div>` +
+        `<div class="enh-row-sub">${fmtSize(item.size || 0)} · 风险 ${esc(item.risk_score ?? 0)} · ${esc((item.reasons || []).join('；'))}${esc(refs)}</div>` +
+        `<div class="enh-row-sub">${esc(ctx)} · ${esc(item.quarantined_at || '')}</div></div>` +
+        `<div class="enh-row-actions"><button class="btn btn-sm btn-secondary" type="button" data-mail-q-restore="${esc(item.id || '')}" data-mail-q-name="${esc(item.name || '')}">恢复副本</button>` +
+        `<button class="btn btn-sm btn-ghost" type="button" data-mail-q-delete="${esc(item.id || '')}" data-mail-q-name="${esc(item.name || '')}">删除</button></div></div>`;
+    }).join('');
+  }
+
+  async function refreshMailQuarantine() {
+    try {
+      renderMailQuarantine(await api('mail_guard_quarantine_status'));
+    } catch (error) {
+      renderMailQuarantine({ ok: false, error: errorText(error) });
+    }
+  }
+
+  function bindMail() {
+    $('#suite-mail-scan')?.addEventListener('click', async () => {
+      const path = String($('#suite-mail-path')?.value || '').trim();
+      if (!path) { toast('请输入 .eml 或 .msg 邮件文件路径'); return; }
+      const res = await api('mail_guard_scan', path);
+      const box = $('#suite-mail-result');
+      if (!box) return;
+      if (!res || res.ok === false) {
+        box.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描失败')}</div>`;
+        return;
+      }
+      $('#suite-mail-pill').textContent = res.verdict === 'malicious' ? '发现恶意附件' : (res.verdict === 'suspicious' ? '发现可疑内容' : '未发现威胁');
+      const rows = [];
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">主题：${esc(res.subject || '（无主题）')} <span class="enh-chip">${esc(String(res.format || 'eml').toUpperCase())}</span></div><div class="enh-row-sub">发件人：${esc(res.from || '—')} · 附件 ${res.attachment_count || 0} 个 · 已隔离 ${res.quarantined_count || 0} 个 · 钓鱼链接 ${res.phishing_link_count || 0} 个</div></div></div>`);
+      (res.attachments || []).forEach((att) => {
+        const qbit = att.quarantined ? ' · <b>已隔离</b>' : (att.quarantine_error ? ` · 隔离失败：${esc(att.quarantine_error)}` : '');
+        const nested = (att.nested_findings || []).length
+          ? `<div class="enh-row-sub mono">内嵌发现：${esc((att.nested_findings || []).slice(0, 5).map((f) => `${f.path}（${f.verdict}）`).join('；'))}</div>` : '';
+        rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(att.name)} <span class="enh-chip">${esc(att.verdict)}</span>${att.quarantined ? ' <span class="enh-chip is-ok">已隔离</span>' : ''}</div>` +
+          `<div class="enh-row-sub">${fmtSize(att.size)} · 风险 ${att.risk_score} · ${esc((att.reasons || []).join('；'))}${qbit}</div>${nested}</div></div>`);
+      });
+      (res.phishing_links || []).forEach((link) => {
+        rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">钓鱼链接 <span class="enh-chip">${esc(link.category_label || link.category)}</span></div><div class="enh-row-sub mono">${esc(link.url)}</div></div></div>`);
+      });
+      box.innerHTML = rows.join('');
+      void refreshMailQuarantine();
+    });
+
+    $('#suite-mail-quarantine-enabled')?.addEventListener('change', async (event) => {
+      const wanted = Boolean(event.target.checked);
+      const res = await api('mail_guard_quarantine_configure', { enabled: wanted });
+      if (res && res.ok) {
+        renderMailQuarantine(res);
+        toast(wanted ? '已开启邮件附件自动隔离' : '已关闭邮件附件自动隔离');
+      } else {
+        event.target.checked = !wanted;
+        toast(`保存自动隔离设置失败：${(res && res.error) || '未知错误'}`, 'error');
+        void refreshMailQuarantine();
+      }
+    });
+
+    $('#suite-mail-quarantine-clear')?.addEventListener('click', async () => {
+      const count = Number((mailQuarantine && mailQuarantine.count) || 0);
+      if (!count) { toast('邮件附件隔离区已为空'); return; }
+      const ok = await secureConfirm('清空邮件附件隔离区',
+        `将永久删除 ${count} 个已隔离的邮件附件副本，无法恢复。原邮件不会被修改。确认清空？`, '清空', true);
+      if (!ok) return;
+      const res = await api('mail_guard_quarantine_clear');
+      if (res && res.ok) {
+        await refreshMailQuarantine();
+        toast(`已清空邮件附件隔离区（释放 ${res.removed || 0} 条）`);
+      } else toast(`清空失败：${(res && res.error) || ''}`, 'error');
+    });
+
+    $('#suite-mail-quarantine-list')?.addEventListener('click', async (event) => {
+      const restoreBtn = event.target.closest('[data-mail-q-restore]');
+      const deleteBtn = event.target.closest('[data-mail-q-delete]');
+      if (restoreBtn) {
+        const dest = String($('#suite-mail-quarantine-dest')?.value || '').trim();
+        if (!dest) { toast('请先填写恢复目标文件夹'); return; }
+        const ok = await secureConfirm('恢复隔离附件副本',
+          `将「${restoreBtn.dataset.mailQName || '附件'}」解密恢复到 ${dest}。恢复的文件可能具有风险，请勿直接打开；原邮件与隔离区条目保持不变。`, '恢复', true);
+        if (!ok) return;
+        const res = await api('mail_guard_quarantine_restore', restoreBtn.dataset.mailQRestore, dest);
+        if (res && res.ok) toast(`已恢复到 ${res.path}`);
+        else toast(`恢复失败：${(res && res.error) || ''}`, 'error');
+      } else if (deleteBtn) {
+        const ok = await secureConfirm('删除邮件隔离条目',
+          `将永久删除「${deleteBtn.dataset.mailQName || '附件'}」的隔离副本，无法恢复。确认删除？`, '删除', true);
+        if (!ok) return;
+        const res = await api('mail_guard_quarantine_delete', deleteBtn.dataset.mailQDelete);
+        if (res && res.ok) { await refreshMailQuarantine(); toast('已删除隔离条目'); }
+        else toast(`删除失败：${(res && res.error) || ''}`, 'error');
+      }
+    });
+
+    $('#suite-mail-watch-toggle')?.addEventListener('click', async () => {
+      const running = mailWatchRunning;
+      const interval = Number($('#suite-mail-watch-interval')?.value || 5);
+      const payload = running ? { enabled: false } : {
+        enabled: true,
+        interval: Number.isFinite(interval) ? Math.max(1, Math.min(300, interval)) : 5,
+        dirs: parseMailWatchDirs(),
+        outlook_live: Boolean($('#suite-mail-outlook-live')?.checked),
+      };
+      const res = await api('mail_guard_watch_configure', payload);
+      if (res && res.ok) {
+        renderMailWatch(res);
+        toast(res.running ? '已开启邮件实时监听' : '已停止邮件实时监听');
+      } else {
+        toast(`邮件监听设置失败：${(res && res.error) || '未知错误'}`, 'error');
+        void refreshMailWatch();
+      }
+    });
+
+    $('#suite-mail-outlook-live')?.addEventListener('change', async (event) => {
+      if (!mailWatchRunning) return;
+      const interval = Number($('#suite-mail-watch-interval')?.value || 5);
+      const res = await api('mail_guard_watch_configure', {
+        enabled: true,
+        interval: Number.isFinite(interval) ? Math.max(1, Math.min(300, interval)) : 5,
+        dirs: parseMailWatchDirs(),
+        outlook_live: Boolean(event.target.checked),
+      });
+      if (res && res.ok) {
+        renderMailWatch(res);
+        toast(event.target.checked ? '已启用 Outlook 新邮件实时事件监听' : '已关闭 Outlook 实时事件监听');
+      } else {
+        toast(`Outlook 实时监听设置失败：${(res && res.error) || '未知错误'}`, 'error');
+        void refreshMailWatch();
+      }
+    });
+
+    $('#suite-mail-watch-scan')?.addEventListener('click', async () => {
+      const res = await api('mail_guard_watch_scan', false);
+      if (!res || res.ok === false) {
+        toast(`扫描失败：${(res && res.error) || '未知错误'}`, 'error');
+        return;
+      }
+      renderMailWatchResults(res);
+      if (res.scanned) {
+        const bad = (res.results || []).filter((r) => r.ok && (r.verdict === 'malicious' || r.verdict === 'suspicious')).length;
+        if (bad) $('#suite-mail-pill').textContent = `发现 ${bad} 封可疑/恶意邮件`;
+        toast(`已扫描 ${res.scanned} 封邮件${bad ? `，其中 ${bad} 封可疑或恶意` : ''}${res.remaining ? `，剩余 ${res.remaining} 封待继续` : ''}`);
+      } else {
+        toast(res.hint || '监控目录中没有新增或变化的 .eml/.msg 文件');
+      }
+      void refreshMailWatch();
+      void refreshMailQuarantine();
+    });
+
+    void refreshMailWatch();
+    void refreshMailQuarantine();
+  }
+
+  /* ------------------------------------------------------------ 右键菜单 */
+  function renderRightclick(data) {
+    const list = $('#suite-rightclick-list');
+    const pill = $('#suite-rightclick-pill');
+    if (!list) return;
+    if (!data || data.ok === false) {
+      list.innerHTML = `<div class="enh-empty">${esc((data && data.error) || '扫描失败')}</div>`;
+      return;
+    }
+    if (pill) pill.textContent = `${data.total || 0} 项 · 已停用 ${data.disabled || 0}`;
+    const items = data.items || [];
+    if (!items.length) {
+      list.innerHTML = '<div class="enh-empty">未发现已注册的右键扩展</div>';
+      return;
+    }
+    list.innerHTML = items.map((item) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(item.name || item.handler || '')} ${item.disabled ? '<span class="enh-chip">已停用</span>' : ''}</div>` +
+      `<div class="enh-row-sub mono">${esc(item.location || '')} · ${esc(item.clsid || '')} · ${esc(item.scope || '')}</div></div>` +
+      `<div class="enh-row-actions"><button class="btn btn-sm btn-${item.disabled ? 'secondary' : 'ghost'}" type="button" data-rightclick-toggle="${esc(item.clsid || '')}" data-rightclick-disabled="${item.disabled ? '1' : '0'}" data-rightclick-name="${esc(item.name || '')}">${item.disabled ? '恢复显示' : '停用'}</button></div></div>`).join('');
+  }
+
+  async function refreshRightclick() {
+    renderRightclick(await api('rightclick_scan'));
+  }
+
+  function bindRightclick() {
+    $('#suite-rightclick-scan')?.addEventListener('click', refreshRightclick);
+    $('#suite-rightclick-list')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-rightclick-toggle]');
+      if (!btn) return;
+      const wasDisabled = btn.dataset.rightclickDisabled === '1';
+      const ok = await secureConfirm(wasDisabled ? '恢复右键菜单项' : '停用右键菜单项',
+        `${wasDisabled ? '恢复' : '停用'}「${btn.dataset.rightclickName || btn.dataset.rightclickToggle}」？该操作只修改当前用户级 Shell Extensions\\Blocked，可随时恢复。`,
+        wasDisabled ? '恢复' : '停用', !wasDisabled);
+      if (!ok) return;
+      const res = await api('rightclick_toggle', btn.dataset.rightclickToggle, !wasDisabled, btn.dataset.rightclickName || '');
+      if (res && res.ok) { toast(res.message || '已更新'); await refreshRightclick(); }
+      else toast(`操作失败：${(res && res.error) || ''}`);
+    });
+  }
+
+  /* ------------------------------------------------------------ 总刷新/入口 */
+  async function refreshAll() {
+    const status = await api('security_center_status', true);
+    if (status && status.ok) {
+      currentSuite = status;
+      renderScenario(status.scenario || {});
+      renderNotifications(status.notifications ? await refreshNotifications() : null);
+      renderPrivacy(status.privacy || {});
+      renderUrlWhitelist(status.url_guard_whitelist || []);
+      const mailClients = (status.mail && status.mail.clients) || [];
+      const mc = $('#suite-mail-clients');
+      if (mc) mc.textContent = '支持的邮件客户端：' + (mailClients.map((c) => `${c.name}${c.detected ? '（已检测到）' : ''}`).join('、') || '—');
+    }
+    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine()]);
+  }
+
+  function bindOnce() {
+    if (bound) return;
+    bound = true;
+    bindScenario();
+    bindVault();
+    bindUnlocker();
+    bindNotifications();
+    bindUrl();
+    bindPrivacy();
+    bindMail();
+    bindRightclick();
+  }
+
+  window.DreamAVSecuritySuite = {
+    async open() {
+      bindOnce();
+      await refreshAll();
+    },
+    refresh: refreshAll,
+  };
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindOnce);
+  else bindOnce();
+})();

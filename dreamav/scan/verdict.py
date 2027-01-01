@@ -68,6 +68,8 @@ class ScanResult:
     script: dict[str, Any] | None = None
     # 沙箱动态分析（外部服务，可选）：status/score/behaviors/dropped_files/...
     sandbox: dict[str, Any] | None = None
+    # 烛龙引擎（内部 key 兼容 cobra）：对象类型识别 / 核心调度 / HVM / DNA / 清除副本建议
+    cobra: dict[str, Any] | None = None
     error: str | None = None
     elapsed_ms: float = 0.0
     cached: bool = False
@@ -76,6 +78,8 @@ class ScanResult:
     truncated: bool = False
     # 实际送进分析的字节数（未截断时等于 size）
     analyzed_bytes: int = 0
+    # 降级/封顶反证审计：记录每条「本可判恶意但被压低」的规则与依据
+    counter_evidence: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,9 +104,11 @@ class ScanResult:
             "openset": self.openset,
             "script": self.script,
             "sandbox": self.sandbox,
+            "cobra": self.cobra,
             "error": self.error,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "cached": self.cached,
+            "counter_evidence": self.counter_evidence,
         }
 
     def brief(self) -> str:

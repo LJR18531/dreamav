@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Iterable
@@ -40,7 +42,20 @@ def save_hashes(path: Path | str, hashes: Iterable[str]) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     uniq = sorted({_normalize(h) for h in hashes if h and len(h.strip()) == 64})
     header = f"# DreamAV hash list\n# updated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n# count: {len(uniq)}\n"
-    p.write_text(header + "\n".join(uniq) + ("\n" if uniq else ""), encoding="utf-8")
+    payload = header + "\n".join(uniq) + ("\n" if uniq else "")
+    fd, tmp_name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, p)
+    finally:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
     return p
 
 

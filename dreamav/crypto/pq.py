@@ -5,6 +5,10 @@
 - 规则/清单签名：ML-DSA-65（FIPS 204）签名，公钥可分发，私钥用 DPAPI 保护。
 - 私钥落盘前用 DPAPI（当前 Windows 用户上下文）包裹；复制到其他账户/机器
   无法直接解封。DPAPI 不可用时上层必须明确降级或失败，不静默存明文私钥。
+- 默认使用 Rust 核心（``rust/dreamav-core``，FIPS 203/204 实现）执行所有
+  后量子原语，信封/密钥字节格式与 Python 后端完全互通；Rust 库不可用时
+  自动回退 Python ``cryptography``，也可用 ``DREAMAV_PQ_BACKEND=python|rust``
+  或函数参数强制选择。
 """
 
 from __future__ import annotations
@@ -23,8 +27,11 @@ from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from .. import rust_core
+
 HYBRID_SCHEME = "x25519+mlkem768/hkdf-sha256/aes-256-gcm"
 MLDSA_SCHEME = "ml-dsa-65"
+_PQ_BACKEND_ENV = "DREAMAV_PQ_BACKEND"
 _DPAPI_ENTROPY = b"DreamAV-PQ-Vault-v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
@@ -46,6 +53,45 @@ def b64d(value: str) -> bytes:
         return base64.b64decode(str(value), validate=True)
     except Exception as exc:
         raise PQCryptoError("base64 数据无效") from exc
+
+
+# --------------------------------------------------------------------- backend
+def resolve_backend(backend: str | None = None) -> str:
+    """Resolve ``auto`` / ``rust`` / ``python`` to a concrete PQ backend."""
+    raw = str(backend if backend is not None else os.environ.get(_PQ_BACKEND_ENV, "auto") or "auto")
+    mode = raw.strip().lower()
+    if mode in ("python", "py", "fallback"):
+        return "python"
+    if mode in ("rust", "rs", "core"):
+        if not rust_core.available():
+            raise PQUnavailable(f"Rust 后量子后端不可用：{rust_core.load_error()}")
+        return "rust"
+    if mode in ("auto", "default", ""):
+        return "rust" if rust_core.available() else "python"
+    raise PQCryptoError(f"未知后量子后端：{raw}（可选 auto/rust/python）")
+
+
+def pq_backend(backend: str | None = None) -> str:
+    return resolve_backend(backend)
+
+
+def pq_status() -> dict[str, Any]:
+    """Report the active PQ backend without creating keys or touching DPAPI."""
+    preferred = str(os.environ.get(_PQ_BACKEND_ENV, "auto") or "auto").strip().lower()
+    rust = rust_core.status()
+    try:
+        active = resolve_backend()
+    except PQCryptoError:
+        active = "unavailable"
+    return {
+        "preferred": preferred,
+        "active": active,
+        "rust_available": bool(rust.get("available")),
+        "rust": rust,
+        "hybrid_scheme": HYBRID_SCHEME,
+        "mldsa_scheme": MLDSA_SCHEME,
+        "dpapi_available": dpapi_available(),
+    }
 
 
 # --------------------------------------------------------------------- DPAPI
@@ -96,7 +142,19 @@ def _dpapi(data: bytes, *, protect: bool) -> bytes:
 
 
 # --------------------------------------------------------------------- hybrid KEM
-def generate_hybrid_keypair() -> dict[str, bytes]:
+def generate_hybrid_keypair(*, backend: str | None = None) -> dict[str, bytes]:
+    mode = resolve_backend(backend)
+    if mode == "rust":
+        try:
+            material = rust_core.call("pq.keygen")
+            return {
+                "x25519_private": b64d(str(material["x25519_private"])),
+                "x25519_public": b64d(str(material["x25519_public"])),
+                "mlkem_private": b64d(str(material["mlkem_private"])),
+                "mlkem_public": b64d(str(material["mlkem_public"])),
+            }
+        except rust_core.RustCoreError as exc:
+            raise PQCryptoError(f"Rust 生成混合密钥失败：{exc}") from exc
     x_private = x25519.X25519PrivateKey.generate()
     ml_private = mlkem.MLKEM768PrivateKey.generate()
     return {
@@ -113,9 +171,24 @@ def _derive_key(shared_x: bytes, shared_ml: bytes, salt: bytes) -> bytes:
 
 
 def seal_hybrid(data: bytes, *, x25519_public: bytes, mlkem_public: bytes,
-                aad: bytes = b"") -> dict[str, str]:
+                aad: bytes = b"", backend: str | None = None) -> dict[str, str]:
     if not data:
         raise PQCryptoError("不能封装空数据")
+    mode = resolve_backend(backend)
+    if mode == "rust":
+        try:
+            result = rust_core.call(
+                "pq.hybrid_seal",
+                data=b64e(bytes(data)),
+                x25519_public=b64e(bytes(x25519_public)),
+                mlkem_public=b64e(bytes(mlkem_public)),
+                aad=b64e(bytes(aad)),
+            )
+            return {key: str(result[key]) for key in (
+                "scheme", "x25519_ephemeral_public", "mlkem_ciphertext",
+                "salt", "nonce", "ciphertext")}
+        except rust_core.RustCoreError as exc:
+            raise PQCryptoError(str(exc)) from exc
     ephemeral = x25519.X25519PrivateKey.generate()
     peer_x = x25519.X25519PublicKey.from_public_bytes(x25519_public)
     shared_x = ephemeral.exchange(peer_x)
@@ -136,7 +209,21 @@ def seal_hybrid(data: bytes, *, x25519_public: bytes, mlkem_public: bytes,
 
 
 def open_hybrid(envelope: dict[str, Any], *, x25519_private: bytes,
-                mlkem_private: bytes, aad: bytes = b"") -> bytes:
+                mlkem_private: bytes, aad: bytes = b"",
+                backend: str | None = None) -> bytes:
+    mode = resolve_backend(backend)
+    if mode == "rust":
+        try:
+            result = rust_core.call(
+                "pq.hybrid_open",
+                envelope=dict(envelope),
+                x25519_private=b64e(bytes(x25519_private)),
+                mlkem_private=b64e(bytes(mlkem_private)),
+                aad=b64e(bytes(aad)),
+            )
+            return b64d(str(result["data"]))
+        except rust_core.RustCoreError as exc:
+            raise PQCryptoError(str(exc)) from exc
     if envelope.get("scheme") != HYBRID_SCHEME:
         raise PQCryptoError(f"不支持的混合 KEM 方案：{envelope.get('scheme')}")
     try:
@@ -157,13 +244,31 @@ def open_hybrid(envelope: dict[str, Any], *, x25519_private: bytes,
 
 
 # --------------------------------------------------------------------- ML-DSA
-def mldsa_keypair() -> dict[str, bytes]:
+def mldsa_keypair(*, backend: str | None = None) -> dict[str, bytes]:
+    mode = resolve_backend(backend)
+    if mode == "rust":
+        try:
+            result = rust_core.call("pq.mldsa_keygen")
+            return {"private": b64d(str(result["private"])),
+                    "public": b64d(str(result["public"]))}
+        except rust_core.RustCoreError as exc:
+            raise PQCryptoError(f"Rust 生成 ML-DSA 密钥失败：{exc}") from exc
     private = mldsa.MLDSA65PrivateKey.generate()
     return {"private": private.private_bytes_raw(),
             "public": private.public_key().public_bytes_raw()}
 
 
-def mldsa_sign(message: bytes, private_raw: bytes) -> bytes:
+def mldsa_sign(message: bytes, private_raw: bytes, *,
+               backend: str | None = None) -> bytes:
+    mode = resolve_backend(backend)
+    if mode == "rust":
+        try:
+            result = rust_core.call(
+                "pq.mldsa_sign", message=b64e(bytes(message)),
+                private=b64e(bytes(private_raw)))
+            return b64d(str(result["signature"]))
+        except rust_core.RustCoreError as exc:
+            raise PQCryptoError(f"ML-DSA 私钥无效：{exc}") from exc
     try:
         key = mldsa.MLDSA65PrivateKey.from_seed_bytes(private_raw)
     except Exception as exc:
@@ -171,7 +276,20 @@ def mldsa_sign(message: bytes, private_raw: bytes) -> bytes:
     return key.sign(message)
 
 
-def mldsa_verify(message: bytes, signature: bytes, public_raw: bytes) -> bool:
+def mldsa_verify(message: bytes, signature: bytes, public_raw: bytes, *,
+                 backend: str | None = None) -> bool:
+    try:
+        mode = resolve_backend(backend)
+    except PQCryptoError:
+        return False
+    if mode == "rust":
+        try:
+            result = rust_core.call(
+                "pq.mldsa_verify", message=b64e(bytes(message)),
+                signature=b64e(bytes(signature)), public=b64e(bytes(public_raw)))
+            return bool(result.get("valid"))
+        except Exception:  # noqa: BLE001 - 校验类接口按契约返回 False
+            return False
     try:
         key = mldsa.MLDSA65PublicKey.from_public_bytes(public_raw)
         key.verify(signature, message)

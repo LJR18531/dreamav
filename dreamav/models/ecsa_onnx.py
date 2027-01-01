@@ -33,6 +33,7 @@ class ECSAOnnx:
         self._tp: Any = None
         self._tp_lock = threading.Lock()
         self._tok_lock = threading.Lock()
+        self.providers: list[str] = ["CPUExecutionProvider"]
 
     @classmethod
     def load(cls, models_dir: Path, mapping: dict[str, str]) -> "ECSAOnnx":
@@ -42,6 +43,7 @@ class ECSAOnnx:
             raise ValueError("ecsa_models 为空")
         sessions: dict[str, Any] = {}
         models: dict[str, str] = {}
+        used_providers: list[str] = []
         for feature, rel in mapping.items():
             path = models_dir / str(rel)
             if not path.is_file():
@@ -58,11 +60,16 @@ class ECSAOnnx:
             # 实测开启自旋时 tokenizer 38ms，关闭后 2-5ms。
             so.add_session_config_entry("session.intra_op.allow_spinning", "0")
             so.add_session_config_entry("session.inter_op.allow_spinning", "0")
-            sessions[feature] = ort.InferenceSession(
-                str(path), sess_options=so, providers=["CPUExecutionProvider"]
-            )
+            from .acceleration import create_session
+
+            sessions[feature], _providers = create_session(ort, str(path), so)
             models[feature] = str(rel)
-        return cls(sessions, models, models_dir)
+            if _providers and not used_providers:
+                used_providers = list(_providers)
+        obj = cls(sessions, models, models_dir)
+        if used_providers:
+            obj.providers = used_providers
+        return obj
 
     # ------------------------------------------------------------------ tokens
     def _tokenize(self, data: bytes) -> np.ndarray:
@@ -93,4 +100,5 @@ class ECSAOnnx:
     def describe(self) -> dict[str, Any]:
         return {"models": dict(self.models),
                 "sessions": len(self.sessions),
-                "provider": "onnxruntime-cpu"}
+                "provider": "onnxruntime",
+                "providers": list(self.providers)}

@@ -116,6 +116,21 @@ def _decorate(item: dict[str, Any], now: datetime | None = None) -> dict[str, An
     out["enabled"] = bool(out.get("enabled", True))
     out["weekdays"] = _normalize_weekdays(out.get("weekdays"))
     out["weekday_labels"] = [_WEEKDAY_LABELS[day] for day in out["weekdays"]]
+    # 绑定了扫描方案的计划：动态读取方案最新名称并标出方案是否已删除。
+    plan_id = str(out.get("plan_id") or "").strip()
+    out["plan_id"] = plan_id
+    out["plan_name"] = str(out.get("plan_name") or "")
+    out["plan_missing"] = False
+    if plan_id:
+        try:
+            from . import plans as scan_plans
+            plan = scan_plans.get(plan_id)
+        except Exception:  # noqa: BLE001 - 方案文件不可读时按缺失处理
+            plan = None
+        if plan is not None:
+            out["plan_name"] = str(plan.get("name") or out["plan_name"])
+        else:
+            out["plan_missing"] = True
     next_run = compute_next(out, now)
     out["next_run"] = _iso(next_run)
     out["next_run_ts"] = next_run.timestamp() if next_run else 0.0
@@ -138,16 +153,30 @@ def add(payload: dict[str, Any], file_path: Path | str | None = None) -> dict[st
     if kind not in ("daily", "weekly"):
         raise ValueError("只支持每日或每周")
     hour, minute = _parse_time(str(payload.get("time") or "09:00"))
-    mode = str(payload.get("mode") or "quick").strip().lower()
-    if mode not in ("quick", "full", "custom"):
-        raise ValueError("扫描模式只支持 quick / full / custom")
+    plan_id = str(payload.get("plan_id") or "").strip()
+    plan_name = ""
     targets: list[str] = []
-    for raw in payload.get("targets") or []:
-        text = str(raw or "").strip()
-        if text and text not in targets:
-            targets.append(text[:500])
-    if mode == "custom" and not targets:
-        raise ValueError("自定义计划至少需要一个扫描路径")
+    if plan_id:
+        from . import plans as scan_plans
+
+        plan = scan_plans.get(plan_id)
+        if plan is None:
+            raise ValueError("扫描方案不存在（可能已被删除）")
+        plan_name = str(plan.get("name") or "")
+        mode = str(plan.get("mode") or "quick").strip().lower()
+        if mode not in ("quick", "full", "custom"):
+            raise ValueError("扫描方案的模式无效")
+        # 绑定方案时目标/引擎/深度由方案决定，不在计划里另存一份以免漂移。
+    else:
+        mode = str(payload.get("mode") or "quick").strip().lower()
+        if mode not in ("quick", "full", "custom"):
+            raise ValueError("扫描模式只支持 quick / full / custom")
+        for raw in payload.get("targets") or []:
+            text = str(raw or "").strip()
+            if text and text not in targets:
+                targets.append(text[:500])
+        if mode == "custom" and not targets:
+            raise ValueError("自定义计划至少需要一个扫描路径")
     weekdays = _normalize_weekdays(payload.get("weekdays"))
     item = {
         "id": uuid.uuid4().hex[:10],
@@ -157,6 +186,8 @@ def add(payload: dict[str, Any], file_path: Path | str | None = None) -> dict[st
         "weekdays": weekdays,
         "mode": mode,
         "targets": targets,
+        "plan_id": plan_id,
+        "plan_name": plan_name,
         "enabled": True,
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "last_run": "",

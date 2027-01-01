@@ -1,0 +1,76 @@
+{
+  "rust_loaded": true,
+  "rust_direct_abi": true,
+  "rust_info_c_abi": [
+    "dreamav_realtime_scan_path",
+    "dreamav_realtime_scan_handle"
+  ],
+  "big_file_bytes": 17825792,
+  "small_file_bytes": 1048576,
+  "broker_start": {
+    "ok": true,
+    "error": null
+  },
+  "big_open": {
+    "returncode": 0,
+    "stdout": "{\"times_ms\": [42.644, 1.917, 1.748], \"errors\": []}",
+    "stderr": "",
+    "child_json": {
+      "times_ms": [
+        42.644,
+        1.917,
+        1.748
+      ],
+      "errors": []
+    }
+  },
+  "small_open": {
+    "returncode": 0,
+    "stdout": "{\"times_ms\": [17.014, 2.008, 2.485], \"errors\": []}",
+    "stderr": "",
+    "child_json": {
+      "times_ms": [
+        17.014,
+        2.008,
+        2.485
+      ],
+      "errors": []
+    }
+  },
+  "status_before_stop": {
+    "connected": true,
+    "gate_requested": true,
+    "counts": {
+      "events": 301,
+      "scanned": 244,
+      "skipped": 1065,
+      "trusted": 0,
+      "malicious": 0,
+      "suspicious": 0,
+      "blocked": 0,
+      "allowed": 93,
+      "errors": 0,
+      "cache_hits": 50,
+      "cache_misses": 37,
+      "queue_dropped": 0,
+      "rust_fast_scans": 4,
+      "rust_fast_clean": 4,
+      "rust_fast_malicious": 0,
+      "rust_deep_scans": 0,
+      "rust_fast_errors": 0
+    },
+    "last_error": "",
+    "recent_event_count": 50,
+    "recent_rust_fast": []
+  },
+  "broker_stop": {
+    "ok": true,
+    "error": null,
+    "warning": ""
+  },
+  "engine_calls": [
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\dreamav_gate065_dsbow645\\gate_small_1mb.exe",
+    "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\dreamav_gate065_dsbow645\\gate_small_1mb.exe"
+  ],
+  "cleanup": true
+}

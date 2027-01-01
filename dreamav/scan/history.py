@@ -75,6 +75,21 @@ def clear(file_path: Path | str | None = None) -> int:
     return len(items)
 
 
+def remove(entry_id: str, file_path: Path | str | None = None) -> bool:
+    """按 id 移除单条扫描历史；不存在的 id 返回 False 且不改写文件。"""
+    wanted = str(entry_id or "").strip()
+    if not wanted:
+        return False
+    path = _path(file_path)
+    with _LOCK:
+        items = _read_raw(path)
+        kept = [item for item in items if str(item.get("id") or "") != wanted]
+        if len(kept) == len(items):
+            return False
+        _write(path, kept)
+        return True
+
+
 def summary(items: Iterable[dict[str, Any]]) -> dict[str, Any]:
     rows = list(items)
     scanned = sum(int((row.get("stats") or {}).get("scanned") or 0) for row in rows)

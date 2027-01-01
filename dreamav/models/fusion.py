@@ -52,6 +52,8 @@ def fuse(
     vision_weight: float = 0.0,
     escalation_min_tree: float = 0.3,
     disagreement_lift: bool = True,
+    tree_protect_threshold: float = 0.0,
+    tree_protect_margin: float = 0.0,
 ) -> FusionOutcome:
     """融合各引擎的 0-1 分数，返回最终分数与说明。
 
@@ -124,6 +126,26 @@ def fuse(
             note = (
                 f"引擎分歧 {disagreement:.2f}（tree={scores.get('tree')}, cnn={scores.get('cnn')}），"
                 f"较高分 {top:.2f} 未达 0.90，按加权处理"
+            )
+
+    # 高树分保护（P0）：树模型高置信（≥ tree_protect_threshold）时，CNN 不得把分数
+    # 拉低（final = max(final, tree - margin)）。全量 leakfree test 实测：固定
+    # 0.8×tree + 0.2×cnn 会把「树高 CNN 低」的恶意高分尾部压扁，TPR@FPR0.1% 从
+    # 单树 95.41% 掉到 90.70%（纯融合口径 94.67% → 47.60%）；树高置信时只信树，
+    # 中间区间才用 CNN 补充证据。
+    tree_value_for_protect = scores.get("tree")
+    if (
+        tree_value_for_protect is not None
+        and float(tree_protect_threshold) > 0.0
+        and tree_value_for_protect >= float(tree_protect_threshold)
+    ):
+        protected = max(final, tree_value_for_protect - max(0.0, float(tree_protect_margin)))
+        if protected > final + 1e-12:
+            final = protected
+            note = (
+                (note + "；" if note else "")
+                + f"树模型高置信（{tree_value_for_protect:.3f} ≥ {float(tree_protect_threshold):.2f}），"
+                f"高树分保护：CNN 不拉低（{final:.3f}）"
             )
 
     return FusionOutcome(float(min(max(final, 0.0), 1.0)), weights, disagreement=disagreement, note=note)

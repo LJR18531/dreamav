@@ -28,7 +28,7 @@ from typing import Any
 
 from .. import __version__
 from ..config import PROJECT_ROOT, load_config
-from ..scan.engine import ScanEngine
+from ..scan.engine import ScanCancelled, ScanEngine
 from ..scan.verdict import ScanResult, Verdict
 
 READY_MESSAGE = "Engine initialized and ready."
@@ -37,18 +37,71 @@ DEFAULT_TIMEOUT_MS = 30_000
 DEFAULT_MAX_FILE_MB = 500
 DEFAULT_ARCHIVE_DEPTH = 3
 # 平台模式默认「极深」：所有文件都按最大拆解深度、全本地引擎扫描。
-# 不用云镜/沙箱，不做任何外发；平台请求里的低档位参数不能把它降级。
+# 平台版只保留本地扫描能力：不带 Receptor（云镜行为模拟）、不带 CloudMirror（云镜 Pro）
+# 与外部 sandbox 外发；其余本地引擎（含烛鉴 hashes、烛龙 cobra、视觉 vision）全部启用。
 DEEP_MAX_FILE_MB = 512
 DEEP_ARCHIVE_DEPTH = 4
 DEEP_ENGINES = (
     "tree", "cnn", "yara", "hashes", "packers", "enzyme",
-    "knn", "openset", "modern", "scripts", "fpguard", "receptor", "vision",
+    "knn", "openset", "modern", "scripts", "fpguard", "cobra", "vision",
 )
-MAX_ENTRIES = 256
+# 单个压缩包最多扫描的成员数；超过时不再静默跳过，而是在响应 message 里写明
+# 达到上限（并且 _read_zip 会优先扫描可执行/脚本/嵌套压缩包成员）。
+MAX_ENTRIES = 1024
+# 返回给平台的 details 条数上限；注意达到上限后只停止追加 details，
+# 绝不能停止扫描剩余成员（旧实现直接 return 会导致后面的恶意文件完全不被扫描）。
 MAX_DETAILS = 64
 
 _RANK = {"Malware": 3, "Suspicious": 2, "Undetected": 1, "Benign": 0}
 _ARCHIVE_SUFFIXES = {".zip", ".7z"}
+# 压缩包内优先扫描的成员后缀（在 MAX_ENTRIES 上限下尽量避免被普通文件垫满）。
+_PRIORITY_SUFFIXES = {
+    ".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".cpl", ".ocx", ".drv",
+    ".msi", ".msp", ".msu", ".cab", ".pyd", ".xll", ".xlam", ".bin", ".dat",
+    ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".hta", ".lnk", ".url", ".reg", ".inf", ".chm",
+    ".jar", ".py", ".pl", ".sh", ".iso", ".vhd", ".vhdx",
+}
+# 已知容器（docx/msix/jar 等）内部需要补扫的可执行成员后缀；
+# 否则 MSIX 里塞一个 payload.exe 会因只扫脚本成员而漏判（同一 ZIP 改 .zip 后缀却能检出）。
+_CONTAINER_EXEC_SUFFIXES = {
+    ".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".cpl", ".ocx", ".drv",
+    ".msi", ".msp", ".msu", ".cab", ".pyd", ".xll", ".xlam",
+}
+
+
+class _ScanCancelled(BaseException):
+    """内部软超时后用于让扫描线程在下一个检查点尽快退出，释放 _scan_lock。
+
+    与引擎的 ScanCancelled 一样继承 BaseException，避免被各阶段宽泛的
+    ``except Exception`` 降级分支误吞后继续长时间扫描。
+    """
+
+
+def _check_cancel(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise _ScanCancelled
+
+
+def _name_suffix(name: str) -> str:
+    """取文件名后缀；先去掉 Windows 会忽略的尾部空格/点，避免 ``payload.exe `` 绕过。"""
+    base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].rstrip(" .")
+    return Path(base).suffix.lower()
+
+
+def _store_detail_capped(details: list[dict[str, Any]], item: dict[str, Any]) -> None:
+    """追加 details，但不超过 MAX_DETAILS；满额时用更高等级的新条目替换最低等级条目，
+    防止前面的低等级诱饵把后面的 Malware 挤出 details。"""
+    if len(details) < MAX_DETAILS:
+        details.append(item)
+        return
+    rank = _RANK.get(item.get("verdict", "Undetected"), 1)
+    worst_idx = min(
+        range(len(details)),
+        key=lambda i: _RANK.get(details[i].get("verdict", "Undetected"), 1),
+    )
+    if rank > _RANK.get(details[worst_idx].get("verdict", "Undetected"), 1):
+        details[worst_idx] = item
 # 这些后缀本身是 ZIP 容器，但语义上是“文档/安装包”，必须整体交给
 # 宏/格式/安装包链，不能按普通压缩包拆成 XML/资源文件。
 _KNOWN_CONTAINER_SUFFIXES = {
@@ -112,8 +165,9 @@ class _ProtocolIO:
     """把真 stdout 留给协议，fd 1/2 重定向到日志文件。"""
 
     def __init__(self, log_path: Path) -> None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log = log_path.open("a", encoding="utf-8", buffering=1)
+        # 日志文件打不开（只读安装目录 / 路径被占用 / 权限不足）不能带崩启动：
+        # 依次退到系统临时目录、os.devnull，保证协议通道仍可用且 stderr 依然静默。
+        self.log = self._open_log(log_path)
         try:
             sys.stdout.flush()
             sys.stderr.flush()
@@ -121,15 +175,35 @@ class _ProtocolIO:
             pass
         try:
             self._out_fd = os.dup(1)
-            os.dup2(self.log.fileno(), 1)
-            os.dup2(self.log.fileno(), 2)
-        except OSError:
-            # 极端环境（无 fd 表）退化：直接复用 sys.stdout，至少保证协议可用
+            if self.log is not None:
+                os.dup2(self.log.fileno(), 1)
+                os.dup2(self.log.fileno(), 2)
+        except Exception:  # noqa: BLE001
+            # 极端环境（无 fd 表 / 日志不可用）退化：直接复用 sys.stdout，至少保证协议可用
             self._out_fd = -1
         if self._out_fd >= 0:
             self.writer = os.fdopen(self._out_fd, "w", encoding="utf-8", newline="\n", buffering=1)
         else:
             self.writer = sys.stdout
+
+    @staticmethod
+    def _open_log(log_path: Path):
+        candidates = [Path(log_path)]
+        try:
+            import tempfile
+            candidates.append(Path(tempfile.gettempdir()) / "dreamav-brewtotal-engine.log")
+        except Exception:  # noqa: BLE001
+            pass
+        for candidate in candidates:
+            try:
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                return candidate.open("a", encoding="utf-8", buffering=1)
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            return open(os.devnull, "a", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            return None
 
     def send(self, payload: dict[str, Any]) -> None:
         # ensure_ascii=True：纯 ASCII 帧，平台无论用什么编码读都不会破坏 JSON；
@@ -140,8 +214,9 @@ class _ProtocolIO:
 
     def note(self, message: str) -> None:
         try:
-            self.log.write(f"{_utc_now()} {message}\n")
-            self.log.flush()
+            if self.log is not None:
+                self.log.write(f"{_utc_now()} {message}\n")
+                self.log.flush()
         except Exception:  # noqa: BLE001
             pass
 
@@ -159,9 +234,9 @@ class BrewTotalEngine:
         self.log_path = Path(log_path) if log_path else root / "data" / "logs" / "brewtotal-engine.log"
         self.io = stdio or _ProtocolIO(self.log_path)
         self.config_path = config_path
-        self.deep = bool(deep)
+        # BrewTotal 版永远使用极深最强扫描档：不接受 deep=False（保留参数只为兼容旧调用）。
+        self.deep = True
         self.engine: ScanEngine | None = None
-        self.engine_basic: ScanEngine | None = None
         self._scan_lock = threading.Lock()
         self._started = time.time()
 
@@ -171,7 +246,8 @@ class BrewTotalEngine:
 
         平台下发的 scan_options 仍用于任务超时和安全预算，但
         ``max_archive_depth`` / ``max_file_size_mb`` / ``enable_heuristics``
-        不能再把档位降下来；所有文件都走全本地引擎。
+        不能再把档位降下来：**enable_heuristics=false 也照样走极深最强引擎
+        （含树 / CNN / 视觉），不存在“基础/规则档”**；所有文件都走全本地引擎。
         """
         config.set("engines.enabled", list(DEEP_ENGINES))
         config.set("scan.use_index", False)
@@ -180,42 +256,163 @@ class BrewTotalEngine:
         config.set("scan.timeout_seconds", 300.0)
         config.set("scan.debug_log", False)
         config.set("cache.enabled", False)
+        # 扫描期提取出来的东西（拆包/模拟/安装器临时文件）统一放安装目录下的
+        # data/tmp，不放 %TEMP% 等外部位置（会被平台拦截）；这不是扫描缓存。
+        config.set("scan.temp_dir", str(Path(PROJECT_ROOT) / "data" / "tmp"))
         config.set("unpack.enabled", True)
         config.set("unpack.max_depth", DEEP_ARCHIVE_DEPTH)
+        # BrewTotal 打包版（PyInstaller 冻结进程）里 unicorn VM 内存脱壳会在
+        # 原生 Emulator.run() 崩溃，隔离 worker 退回一次性 spawn 每次白耗 1.5~2s；
+        # 且该层对普通 PE/误报壳（如 PluginManager 被 PEiD 标成 Armadillo）本来
+        # 就解不出候选。BrewTotal 只保留静态/UPX/安装包/通用壳拆解。
+        config.set("unpack.vm_enabled", False)
         config.set("vision.enabled", True)
         config.set("fusion.vision_weight", 0.25)
+        # 树模型高度确信安全（≤0.005）的 PE：视觉融合最高也只能到 ~0.24，
+        # 不影响 0.35 可疑阈值；跳过视觉省 ~100ms/文件，签名有效时也跳过无效拆解。
+        config.set("fusion.vision_skip_below_tree", 0.005)
+        config.set("unpack.skip_signed_clean_below", 0.005)
+        # BrewTotal 不依赖 torch：只要包内 ONNX 资产存在就强制走 ONNX 分支，
+        # 即使调用方传的是根目录默认配置（malconv.pt / bitremal.pt）也能正常加载。
+        models_dir = Path(PROJECT_ROOT) / "data" / "models"
+        if (models_dir / "malconv.onnx").is_file():
+            config.set("models.cnn", "malconv.onnx")
+        if (models_dir / "vision" / "bitremal.onnx").is_file():
+            config.set("vision.model", "vision/bitremal.onnx")
+            config.set("vision.meta", "vision/bitremal.meta.json")
+        # 生产默认已是候选 A 单树（无旧 stack_v2 / tree_aux / ECSA 叠层）。
+        # 旧版 config.json 若仍指向旧树与 5 树 + 3 ECSA ONNX 的二级融合，
+        # 每个 PE 会多花约 2~4 秒；只要新树资产存在就强制切到候选 A。
+        if (models_dir / "leakfree_v1_tree.txt").is_file():
+            config.set("models.tree", "leakfree_v1_tree.txt")
+            config.set("models.tree_meta", "leakfree_v1_tree.meta.json")
+            config.set("models.tree_aux", "")
+            config.set("models.tree_aux_meta", "")
+            config.set("models.tree_aux_weight", 0.0)
+            config.set("stack.enabled", False)
         config.set("url_feeds.auto_update", False)
+        # 云镜（Receptor）、云镜 Pro（CloudMirror / VM 沙箱）与外部 sandbox 一律关闭。
         config.set("sandbox.enabled", False)
         config.set("cloudmirror.enabled", False)
         config.set("cloudmirror.auto_submit", False)
+        config.set("receptor.enabled", False)
+        # 烛龙（内部 key: cobra）本次随全本地引擎一起启用：对象识别 / HVM / DNA / 感染修复。
+        config.set("cobra.enabled", True)
+
+    def _warm_unpack_worker(self) -> None:
+        """预热 Enzyme/VM 常驻拆解 worker，避免首个壳样本吃满启动延迟。
+
+        同步完成：若异步预热在平台发 EXIT 时仍在 spawn，子进程可能继承
+        stdout 管道导致宿主等不到 EOF。预热失败不阻塞启动，后续按需启动。
+        """
+        engine = self.engine
+        if engine is None:
+            return
+        try:
+            if not bool(engine.config.get("unpack.warm_worker", True)):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        started = time.perf_counter()
+        try:
+            from ..packers.emu_pool import get_warm_worker
+
+            ok = get_warm_worker().warm(timeout=10.0)
+            self.io.note(
+                f"[unpack] warm_worker prewarm={'ok' if ok else 'failed'} "
+                f"elapsed={time.perf_counter() - started:.2f}s"
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.io.note(f"[unpack] warm_worker prewarm error: {type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _required_engine_problems(engine: Any) -> list[str]:
+        """核对极深档要求的所有本地引擎是否真的接入并加载成功。
+
+        任何一项缺失都不能假装 ready：BrewTotal 返回 ERR_INITIALIZATION 比
+        「平台以为 13 个引擎都在跑，实际少了烛龙/烛鉴/视觉」更安全。
+        测试里的轻量 Fake 引擎没有 enabled_engines，直接跳过。
+        """
+        actual = getattr(engine, "enabled_engines", None)
+        if actual is None:
+            return []
+        problems: list[str] = []
+        expected = set(DEEP_ENGINES)
+        selected = set(actual)
+        missing = sorted(expected - selected)
+        extra = sorted(selected - expected)
+        if missing:
+            problems.append("未生效引擎: " + ", ".join(missing))
+        if extra:
+            problems.append("意外启用引擎: " + ", ".join(extra))
+
+        def check(name: str, ok: bool) -> None:
+            if not ok:
+                problems.append(f"{name} 未就绪")
+
+        check("tree", getattr(engine, "tree", None) is not None)
+        check("cnn", bool(getattr(engine, "_cnn_wanted", False)
+                          and getattr(engine, "_cnn_present", False)))
+        yara = getattr(engine, "yara", None)
+        check("yara", bool(yara is not None and getattr(yara, "available", False)))
+        check("hashes", getattr(engine, "hashes", None) is not None)
+        # 烛鉴的本地情报库（DreamAV 自有 SQLite）必须随包可用，缺失即初始化失败。
+        check("intel", getattr(engine, "intel", None) is not None
+              and bool(getattr(engine.intel, "available", lambda: False)()))
+        peid = getattr(engine, "peid", None)
+        check("packers", bool(peid is not None and int(getattr(peid, "count", 0) or 0) > 0))
+        check("enzyme", getattr(engine, "enzyme", None) is not None)
+        check("knn", getattr(engine, "knn", None) is not None)
+        check("openset", getattr(engine, "openset", None) is not None)
+        check("cobra", getattr(engine, "cobra", None) is not None)
+        check("vision", bool(getattr(engine, "_vision_wanted", False)
+                             and getattr(engine, "vision", None) is not None))
+        return problems
 
     # ------------------------------------------------------------------ 启动
     def initialize(self) -> bool:
         try:
             config = load_config(self.config_path)
-            if self.deep:
-                self._apply_deep_config(config)
+            # 无条件套极深档：无论构造参数 deep 是什么、平台下发什么选项，
+            # BrewTotal 都只用最深最强的全本地扫描配置。
+            self._apply_deep_config(config)
+            # BrewTotal 平台版不用任何扫描缓存：内存结果缓存 / verdict 磁盘缓存由
+            # cache.enabled=false 关掉；签名校验磁盘缓存（data/cache/signature_cache.json）
+            # 用进程级开关关掉 —— BrewTotal 进程只跑本引擎，不影响别的进程/引擎。
+            config.set("cache.enabled", False)
+            # 扫描期提取物一律放安装目录下 data/tmp（不放 %TEMP%）。
+            config.set("scan.temp_dir", str(Path(PROJECT_ROOT) / "data" / "tmp"))
+            from ..scan.trusted_signers import set_disk_cache_enabled
+
+            set_disk_cache_enabled(False)
             self.engine = ScanEngine(config)
-            if self.deep and self.engine.enzyme is not None:
+            if self.engine.enzyme is not None:
                 self.engine.enzyme.max_depth = DEEP_ARCHIVE_DEPTH
+            # 视觉分支在 ready 之前同步预热（ONNX 实测 ~0.2s）：全本地引擎档必须
+            # 在握手时 13 个引擎都真实就绪，不能等首个 PE 请求才发现模型加载失败。
+            try:
+                self.engine.warm_vision()
+            except Exception as exc:  # noqa: BLE001 - 记录后交给下方统一校验
+                self.io.note(f"[vision] warm failed: {type(exc).__name__}: {exc}")
             for note in getattr(self.engine, "load_notes", []) or []:
                 self.io.note(f"[engine] {note}")
+            problems = self._required_engine_problems(self.engine)
+            registry = getattr(getattr(self.engine, "engines_registry", None), "to_list", None)
+            reg_text = " ".join(
+                f"{item.get('key')}:{item.get('status')}"
+                for item in (registry() if callable(registry) else [])
+            )
+            if problems:
+                raise RuntimeError("引擎接入校验失败: " + "; ".join(problems))
+            self._warm_unpack_worker()
             self.io.note(
                 f"[ready] {len(getattr(self.engine, 'load_notes', []) or [])} notes, "
                 f"init={time.time() - self._started:.2f}s, version={__version__}, "
-                f"deep={self.deep}, cloudmirror=off"
+                f"deep={self.deep}, cloudmirror=off, receptor=off, "
+                f"engines={','.join(sorted(getattr(self.engine, 'enabled_engines', []) or []))}, "
+                f"registry=[{reg_text}]"
             )
             self.io.send({"engine_status": {"code": "SUCCESS", "message": READY_MESSAGE}})
-            # ready 已发出，视觉分支在后台初始化；首个 PE 请求若先到会等这把锁，
-            # 但不会再让平台把「启动慢」算进首个扫描任务。
-            try:
-                threading.Thread(
-                    target=self.engine.warm_vision,
-                    name="dreamav-vision-warm",
-                    daemon=True,
-                ).start()
-            except Exception:  # noqa: BLE001 - 预热线程起不来只影响首扫延迟
-                pass
             return True
         except Exception as exc:  # noqa: BLE001 - 初始化失败也必须给平台一个 JSON 帧
             self.io.note(f"[init-failed] {type(exc).__name__}: {exc}")
@@ -229,13 +426,6 @@ class BrewTotalEngine:
             except Exception:  # noqa: BLE001
                 pass
             return False
-
-    def _basic_engine(self) -> ScanEngine:
-        """enable_heuristics=false 时用的规则/哈希档（不加载 ML 树与 CNN）。"""
-        if self.engine_basic is None:
-            config = load_config(self.config_path)
-            self.engine_basic = ScanEngine(config, use_tree=False, use_cnn=False)
-        return self.engine_basic
 
     # ------------------------------------------------------------------ 主循环
     def serve(self) -> int:
@@ -330,12 +520,25 @@ class BrewTotalEngine:
 
         try:
             result = self._run_with_timeout(
-                lambda: self._scan_path(path, file_name, client_sha, max_bytes, max(0, depth), heuristics),
+                lambda cancel: self._scan_path(
+                    path, file_name, client_sha, max_bytes, max(0, depth), heuristics,
+                    cancel=cancel,
+                ),
                 timeout_s,
             )
         except TimeoutError:
+            self.io.note(
+                f"[timeout] task={task_id} after {timeout_ms} ms; "
+                "cancellation requested, waiting worker will exit at next checkpoint"
+            )
             self.io.send(self._error_payload(task_id, file_path, file_name, "ERR_TIMEOUT",
                                              f"Engine internal timeout after {timeout_ms} ms."))
+            return
+        except OSError as exc:
+            # 权限不足 / 文件被独占锁定 / 读取中消失：规范要求归为 ERR_FILE_ACCESS。
+            self.io.note(f"[file-access] task={task_id} {type(exc).__name__}: {exc}")
+            self.io.send(self._error_payload(task_id, file_path, file_name, "ERR_FILE_ACCESS",
+                                             f"File access failed: {type(exc).__name__}: {exc}"))
             return
         except Exception as exc:  # noqa: BLE001 - 任何异常都转成 JSON 错误，不崩
             self.io.note(f"[error] task={task_id} {type(exc).__name__}: {exc}")
@@ -375,14 +578,19 @@ class BrewTotalEngine:
         *,
         deep: bool,
     ) -> tuple[int, int, int, bool]:
-        """平台下发值优先；deep 只做绝对上限，不把平台的小预算抬大。"""
+        """平台下发值优先；deep 只做绝对上限，不把平台的小预算抬大。
+
+        ``enable_heuristics`` 恒为 True：BrewTotal 不管平台下发什么都不降档，
+        永远使用最深最强的扫描引擎（含树 / CNN / 视觉）。
+        """
         timeout_ms = int(_safe_float(task_info.get("timeout_ms"), DEFAULT_TIMEOUT_MS)
                          or DEFAULT_TIMEOUT_MS)
         max_mb = int(_safe_float(options.get("max_file_size_mb"), DEFAULT_MAX_FILE_MB)
                      or DEFAULT_MAX_FILE_MB)
         depth = int(_safe_float(options.get("max_archive_depth"), DEFAULT_ARCHIVE_DEPTH)
                     or DEFAULT_ARCHIVE_DEPTH)
-        heuristics = bool(options.get("enable_heuristics", True))
+        # 故意忽略平台下发的 enable_heuristics=false：不存在降级的基础/规则档。
+        heuristics = True
         if deep:
             max_mb = min(max_mb, DEEP_MAX_FILE_MB)
             depth = min(depth, DEEP_ARCHIVE_DEPTH)
@@ -398,11 +606,16 @@ class BrewTotalEngine:
 
     def _run_with_timeout(self, fn, timeout_s: float):
         box: dict[str, Any] = {}
+        cancel = threading.Event()
 
         def target() -> None:
             with self._scan_lock:
+                if cancel.is_set():
+                    return
                 try:
-                    box["result"] = fn()
+                    box["result"] = fn(cancel)
+                except _ScanCancelled:
+                    return
                 except Exception as exc:  # noqa: BLE001
                     box["error"] = exc
 
@@ -410,10 +623,41 @@ class BrewTotalEngine:
         worker.start()
         worker.join(timeout_s)
         if worker.is_alive():
+            # 软超时：通知扫描线程在下一个检查点退出，避免它长期占着 _scan_lock
+            # 让后续请求全部被拖到超时（线程内正在跑的单文件 engine 调用无法强杀）。
+            cancel.set()
             raise TimeoutError
         if "error" in box:
             raise box["error"]
         return box.get("result")
+
+    def _maybe_promote_double_extension(
+        self, result: dict[str, Any], label: str,
+    ) -> dict[str, Any]:
+        """顶层文件双扩展名（发票.pdf.exe）与包内口径一致，至少标 Suspicious。"""
+        if result.get("kind") != "file":
+            return result
+        res = result.get("result")
+        if not isinstance(res, ScanResult) or res.verdict in (
+            Verdict.MALICIOUS, Verdict.SUSPICIOUS,
+        ):
+            return result
+        if not self._double_extension(label):
+            return result
+        threat = "HEUR:Trojan.Dropper.DoubleExtension"
+        return {
+            "result": None,
+            "details": [{
+                "file_path": label,
+                "threat_name": threat,
+                "verdict": "Suspicious",
+            }],
+            "archive_errors": list(result.get("archive_errors") or []),
+            "kind": "archive",
+            "top_rank": _RANK["Suspicious"],
+            "top_threat": threat,
+            "limit_notes": list(result.get("limit_notes") or []),
+        }
 
     # ------------------------------------------------------------------ 扫描
     def _scan_path(
@@ -424,60 +668,67 @@ class BrewTotalEngine:
         max_bytes: int,
         depth: int,
         heuristics: bool,
+        *,
+        cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
+        _check_cancel(cancel)
         size = path.stat().st_size
         suffix = path.suffix.lower()
         label = str(file_name or path.name)
-        real_sha = self._sha256_stream(path)
-        data = self._read_capped(path, max_bytes)
+        data, real_sha = self._read_capped_with_sha256(path, max_bytes, cancel=cancel)
+        archive_kind = self._archive_kind(data)
 
-        if suffix in _ARCHIVE_SUFFIXES:
-            result = self._scan_archive(data, label, max_bytes, depth, heuristics)
-        elif suffix in _KNOWN_CONTAINER_SUFFIXES:
-            # OOXML/JAR/APK/MSIX 等：整体交给宏/格式链，不按普通 ZIP 拆；
-            # 但容器里若带 .ps1/.vbs/.lnk 等脚本成员，仍要单独扫描。
+        if suffix in _ARCHIVE_SUFFIXES and archive_kind is not None:
+            result = self._scan_archive(
+                data, label, max_bytes, depth, heuristics, cancel=cancel,
+            )
+        elif suffix in _ARCHIVE_SUFFIXES:
+            # 后缀是压缩包但魔数不是：可能是 PE/文档改名（malware.exe -> sample.zip）
+            # 或前置自解压体；必须按普通文件扫描，不能直接当解包失败。
             result = self._scan_blob(
                 data, label, size_hint=size, sha=real_sha, heuristics=heuristics,
+                cancel=cancel,
             )
-            if data.startswith(_ZIP_MAGIC):
-                supplement = self._scan_zip_script_members(
-                    data, label, max_bytes, heuristics,
+        elif suffix in _KNOWN_CONTAINER_SUFFIXES:
+            if archive_kind in ("7z", "gzip", "rar"):
+                # 已知容器后缀但内容其实是 7z/gzip/RAR（改后缀绕过）：
+                # 不能只当 blob 扫，按真实魔数走压缩包拆解。
+                result = self._scan_archive(
+                    data, label, max_bytes, depth, heuristics, cancel=cancel,
                 )
-                if supplement:
-                    result = {
-                        "result": None, "details": supplement, "archive_errors": [],
-                        "kind": "archive",
-                    }
-        elif self._content_is_archive(data):
+            else:
+                # OOXML/JAR/APK/MSIX 等：整体交给宏/格式链，不按普通 ZIP 拆；
+                # 但容器里若带 .ps1/.vbs/.lnk/.exe/.dll 等成员，仍要单独扫描。
+                result = self._scan_blob(
+                    data, label, size_hint=size, sha=real_sha, heuristics=heuristics,
+                    cancel=cancel,
+                )
+                if archive_kind == "zip":
+                    supplement = self._scan_zip_script_members(
+                        data, label, max_bytes, heuristics, cancel=cancel,
+                    )
+                    result = self._merge_container_supplement(result, supplement, label)
+        elif archive_kind is not None and self._content_is_archive(data):
             # 内容嗅探：Brew 的冷门样本常带 .gen-<hash> 等伪造后缀，
             # 只按扩展名会漏掉整个压缩包（实测 16 个 ZIP/2 个 7z 全部漏检）。
-            result = self._scan_archive(data, label, max_bytes, depth, heuristics)
+            result = self._scan_archive(
+                data, label, max_bytes, depth, heuristics, cancel=cancel,
+            )
         else:
             result = self._scan_blob(
                 data, label, size_hint=size, sha=real_sha, heuristics=heuristics,
+                cancel=cancel,
             )
-            # 内容嗅探为 MSIX/PSF 的扩展名缺失样本：整体宏/格式链之外，仍单独
-            # 扫描包内脚本成员（与 _KNOWN_CONTAINER_SUFFIXES 分支保持一致）。
-            if data.startswith(_ZIP_MAGIC):
-                try:
-                    import zipfile
-                    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                        is_msix = any(
-                            name.replace("\\", "/").lower() == "appxmanifest.xml"
-                            for name in zf.namelist()[:64]
-                        )
-                except Exception:
-                    is_msix = False
-                if is_msix:
-                    supplement = self._scan_zip_script_members(
-                        data, label, max_bytes, heuristics,
-                    )
-                    if supplement:
-                        result = {
-                            "result": None, "details": supplement,
-                            "archive_errors": [], "kind": "archive",
-                        }
+            # 内容嗅探为 MSIX/PSF/OOXML/JAR 等文档型 ZIP（扩展名缺失或伪造）：
+            # 整体宏/格式链之外，仍单独扫描包内脚本成员。
+            if archive_kind == "zip" and not self._content_is_archive(data):
+                supplement = self._scan_zip_script_members(
+                    data, label, max_bytes, heuristics, cancel=cancel,
+                )
+                result = self._merge_container_supplement(result, supplement, label)
+        result = self._maybe_promote_double_extension(result, label)
+        _check_cancel(cancel)
         result["elapsed_ms"] = (time.perf_counter() - started) * 1000.0
         result["file_size"] = size
         result["sha256_calculated"] = real_sha
@@ -486,17 +737,59 @@ class BrewTotalEngine:
         return result
 
     @staticmethod
-    def _read_capped(path: Path, max_bytes: int) -> bytes:
+    def _read_capped_with_sha256(
+        path: Path,
+        max_bytes: int,
+        *,
+        cancel: threading.Event | None = None,
+    ) -> tuple[bytes, str]:
+        """一次顺序读取同时拿到分析用前缀与整文件真实 SHA-256。
+
+        旧实现先流式哈希一遍、再读一遍文件；大文件白白多一次磁盘读。
+        这里只在内存保留 ``max_bytes`` 前缀，超过上限的部分仍继续流式哈希，
+        保持 ``sha256_calculated`` 永远是整文件摘要的契约。
+        """
+        import hashlib
+
+        hasher = hashlib.sha256()
+        parts: list[bytes] = []
+        keep = max(0, int(max_bytes))
+        remaining = keep
         with path.open("rb") as fh:
-            return fh.read(max_bytes)
+            while True:
+                _check_cancel(cancel)
+                chunk = fh.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                if remaining > 0:
+                    take = chunk if len(chunk) <= remaining else chunk[:remaining]
+                    parts.append(take)
+                    remaining -= len(take)
+        return b"".join(parts), hasher.hexdigest()
 
     @staticmethod
-    def _sha256_stream(path: Path) -> str:
+    def _read_capped(path: Path, max_bytes: int, *, cancel: threading.Event | None = None) -> bytes:
+        parts: list[bytes] = []
+        remaining = max(0, int(max_bytes))
+        with path.open("rb") as fh:
+            while remaining > 0:
+                _check_cancel(cancel)
+                chunk = fh.read(min(4 * 1024 * 1024, remaining))
+                if not chunk:
+                    break
+                parts.append(chunk)
+                remaining -= len(chunk)
+        return b"".join(parts)
+
+    @staticmethod
+    def _sha256_stream(path: Path, *, cancel: threading.Event | None = None) -> str:
         import hashlib
 
         h = hashlib.sha256()
         with path.open("rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                _check_cancel(cancel)
                 h.update(chunk)
         return h.hexdigest()
 
@@ -508,18 +801,29 @@ class BrewTotalEngine:
         size_hint: int | None = None,
         sha: str | None = None,
         heuristics: bool = True,
+        cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
-        engine = self.engine if heuristics else self._basic_engine()
+        # heuristics 参数保留只为兼容调用签名：BrewTotal 永远走极深最强 engine
+        # （树 + CNN + 视觉 + 全部规则引擎），enable_heuristics=false 也不降档。
+        del heuristics
+        _check_cancel(cancel)
+        engine = self.engine
         if engine is None:
             raise RuntimeError("engine not initialized")
         truncated = bool(size_hint is not None and int(size_hint) > len(data))
-        result: ScanResult = engine.scan_bytes(
-            data,
-            label=label,
-            size_hint=size_hint,
-            sha256=sha,
-            truncated=truncated,
-        )
+        cancel_check = (lambda: cancel.is_set()) if cancel is not None else None
+        try:
+            result: ScanResult = engine.scan_bytes(
+                data,
+                label=label,
+                size_hint=size_hint,
+                sha256=sha,
+                truncated=truncated,
+                cancel_check=cancel_check,
+            )
+        except ScanCancelled:
+            raise _ScanCancelled
+        _check_cancel(cancel)
         return {"result": result, "details": [], "archive_errors": [], "kind": "file"}
 
     # ---- 压缩包 -------------------------------------------------------
@@ -530,47 +834,166 @@ class BrewTotalEngine:
 
     def _scan_zip_script_members(
         self, data: bytes, label: str, max_bytes: int, heuristics: bool,
-    ) -> list[dict[str, Any]]:
-        """只抽取 ZIP 容器里的脚本/快捷方式成员扫描（用于 MSIX/OOXML 等）。"""
+        *, cancel: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """扫描 ZIP 容器里的脚本/快捷方式/可执行成员（用于 MSIX/OOXML 等）。
+
+        返回 ``{"details", "top_rank", "top_threat", "limited"}``：达到 details
+        上限后仍继续扫描，保证后面的恶意成员能抬高 top_rank，不会被 64 条截断掩盖。
+        """
         import zipfile
 
         out: list[dict[str, Any]] = []
+        top_rank = -1
+        top_threat: str | None = None
+        limited = False
+        size_limited = False
+        scanned = 0
+        cap = min(int(max_bytes), _ENTRY_SCAN_CAP)
+
+        def record(item: dict[str, Any]) -> None:
+            nonlocal top_rank, top_threat
+            rank = _RANK.get(item.get("verdict", "Undetected"), 1)
+            threat = item.get("threat_name")
+            if rank > top_rank:
+                top_rank = rank
+                top_threat = str(threat) if threat else top_threat
+            elif rank == top_rank and not top_threat and threat:
+                top_threat = str(threat)
+            _store_detail_capped(out, item)
+
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                for info in zf.infolist():
-                    if info.is_dir() or len(out) >= MAX_DETAILS:
+                try:
+                    infos = sorted(zf.infolist(), key=self._zip_member_priority)
+                except Exception:  # noqa: BLE001
+                    infos = zf.infolist()
+                for info in infos:
+                    _check_cancel(cancel)
+                    if info.is_dir():
                         continue
                     name = info.filename.replace("\\", "/")
-                    suffix = Path(name).suffix.lower()
-                    if suffix not in self._SCRIPT_MEMBER_SUFFIXES:
-                        if not self._double_extension(name):
-                            continue
-                    if int(info.file_size or 0) > min(int(max_bytes), _ENTRY_SCAN_CAP):
+                    suffix = _name_suffix(name)
+                    if (
+                        suffix not in self._SCRIPT_MEMBER_SUFFIXES
+                        and suffix not in _CONTAINER_EXEC_SUFFIXES
+                        and not self._double_extension(name)
+                    ):
                         continue
+                    if scanned >= MAX_ENTRIES:
+                        limited = True
+                        break
+                    scanned += 1
+                    full_size = int(info.file_size or 0)
+                    limit = cap if full_size > cap else None
+                    if limit is not None:
+                        size_limited = True
                     try:
                         with zf.open(info) as fh:
-                            raw = fh.read(min(int(max_bytes), _ENTRY_SCAN_CAP))
-                    except Exception:
+                            raw = fh.read(limit) if limit is not None else fh.read()
+                    except Exception:  # noqa: BLE001
                         continue
+                    _check_cancel(cancel)
                     inner = f"{label}/{name}"
-                    sub = self._scan_blob(raw, inner, size_hint=int(info.file_size or 0),
-                                          heuristics=heuristics)
+                    sub = self._scan_blob(
+                        raw, inner, size_hint=full_size or len(raw),
+                        heuristics=heuristics, cancel=cancel,
+                    )
+                    _check_cancel(cancel)
                     res: ScanResult = sub["result"]
                     if res.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
-                        out.append({
+                        record({
                             "file_path": inner,
                             "threat_name": self._threat_name(res, inner),
                             "verdict": self._verdict_of(res),
                         })
                     elif self._double_extension(name):
-                        out.append({
+                        record({
                             "file_path": inner,
                             "threat_name": "HEUR:Trojan.Dropper.DoubleExtension",
                             "verdict": "Suspicious",
                         })
-        except Exception:
-            return out
-        return out
+        except _ScanCancelled:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        return {"details": out, "top_rank": top_rank, "top_threat": top_threat,
+                "limited": limited, "size_limited": size_limited}
+
+    def _merge_container_supplement(
+        self, blob_result: dict[str, Any], supplement: dict[str, Any], label: str,
+    ) -> dict[str, Any]:
+        """把脚本成员检出合并进容器整体的 blob 扫描结果（不能直接替换，否则
+        blob 扫描已判 Malware 的结论可能被仅 Suspicious 的脚本成员覆盖降级）。"""
+        supp_details = supplement.get("details") or []
+        if (
+            not supp_details
+            and int(supplement.get("top_rank", -1)) < 0
+            and not supplement.get("limited")
+            and not supplement.get("size_limited")
+        ):
+            return blob_result
+
+        details: list[dict[str, Any]] = []
+        top_rank = -1
+        top_threat: str | None = None
+
+        res: ScanResult | None = blob_result.get("result")
+        if res is not None and res.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+            verdict_text = self._verdict_of(res)
+            threat = self._threat_name(res, label)
+            details.append({
+                "file_path": label,
+                "threat_name": threat,
+                "verdict": verdict_text,
+            })
+            top_rank = _RANK.get(verdict_text, 1)
+            top_threat = threat
+
+        for item in supp_details:
+            rank = _RANK.get(item.get("verdict", "Undetected"), 1)
+            if rank > top_rank:
+                top_rank = rank
+                top_threat = str(item.get("threat_name") or "") or top_threat
+            elif rank == top_rank and not top_threat and item.get("threat_name"):
+                top_threat = str(item["threat_name"])
+            _store_detail_capped(details, item)
+
+        supp_rank = int(supplement.get("top_rank", -1))
+        supp_threat = supplement.get("top_threat")
+        if supp_rank > top_rank:
+            top_rank = supp_rank
+            top_threat = str(supp_threat) if supp_threat else top_threat
+        elif supp_rank == top_rank and not top_threat and supp_threat:
+            top_threat = str(supp_threat)
+
+        limit_notes = []
+        if supplement.get("limited"):
+            limit_notes.append("container member entry cap reached")
+        if supplement.get("size_limited"):
+            limit_notes.append("container member size cap reached; scanned by truncated prefix")
+        return {
+            "result": None,
+            "details": details,
+            "archive_errors": list(blob_result.get("archive_errors") or []),
+            "kind": "archive",
+            "top_rank": top_rank,
+            "top_threat": top_threat,
+            "limit_notes": limit_notes,
+        }
+
+    @staticmethod
+    def _archive_kind(data: bytes) -> str | None:
+        """按文件头魔数判断压缩包类型；扩展名不可信（PE 改名 .zip 很常见）。"""
+        if data[:2] == b"PK":
+            return "zip"
+        if data[:6] == _SEVENZ_MAGIC:
+            return "7z"
+        if data[:2] == b"\x1f\x8b":
+            return "gzip"
+        if data[:4] == b"Rar!":
+            return "rar"
+        return None
 
     @staticmethod
     def _content_is_archive(data: bytes) -> bool:
@@ -604,11 +1027,21 @@ class BrewTotalEngine:
 
     @staticmethod
     def _double_extension(name: str) -> bool:
-        low = str(name).replace("\\", "/").rsplit("/", 1)[-1].lower()
+        low = (
+            str(name)
+            .replace("\\", "/")
+            .rsplit("/", 1)[-1]
+            .lower()
+            .rstrip(" .")
+        )
+        # 去掉文件名尾部的空格/点（Windows 打开文件时会自动忽略，不能用来绕过）。
         return bool(
             re.search(
-                r"\.(?:pdf|docx?|xlsx?|pptx?|rtf|txt|jpe?g|png|gif|zip|rar|7z|iso|mp[34]|avi)"
-                r"\.(?:exe|scr|com|pif|bat|cmd|js|jse|vbs|vbe|wsf|hta|lnk|ps1|msi)$",
+                r"\.(?:pdf|docm?|docx?|dotx?|dotm|xlsm?|xlsx?|xltx?|xltm|pptm?|pptx?|"
+                r"potx?|potm|rtf|txt|csv|html?|xml|eml|msg|one|pub|jpe?g|png|gif|bmp|"
+                r"svg|webp|zip|rar|7z|iso|mp[34]|avi|mkv)"
+                r"\.(?:exe|scr|com|pif|bat|cmd|js|jse|vbs|vbe|wsf|wsh|hta|lnk|ps1|msi|"
+                r"xll|xlam)$",
                 low,
             )
         )
@@ -620,68 +1053,269 @@ class BrewTotalEngine:
         max_bytes: int,
         depth: int,
         heuristics: bool,
+        *,
+        cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
-        state: dict[str, Any] = {"details": [], "errors": [], "scanned": 0, "total": 0}
+        state: dict[str, Any] = {
+            "details": [], "errors": [], "scanned": 0, "total": 0,
+            "top_rank": -1, "top_threat": None, "limit_notes": [],
+        }
+
+        def note_limit(note: str) -> None:
+            if note not in state["limit_notes"]:
+                state["limit_notes"].append(note)
+
+        def record(item: dict[str, Any]) -> None:
+            rank = _RANK.get(item.get("verdict", "Undetected"), 1)
+            threat = item.get("threat_name")
+            if rank > state["top_rank"]:
+                state["top_rank"] = rank
+                state["top_threat"] = str(threat) if threat else state["top_threat"]
+            elif rank == state["top_rank"] and not state["top_threat"] and threat:
+                state["top_threat"] = str(threat)
+            # 只限制返回 details 的条数，不停止扫描后续成员；满额时高等级条目会替换低等级条目。
+            _store_detail_capped(state["details"], item)
+
+        def merge_top(rank: int, threat: str | None) -> None:
+            if rank > state["top_rank"]:
+                state["top_rank"] = rank
+                state["top_threat"] = str(threat) if threat else state["top_threat"]
+            elif rank == state["top_rank"] and not state["top_threat"] and threat:
+                state["top_threat"] = str(threat)
 
         def handle(name: str, blob: bytes, size_hint: int | None = None) -> None:
-            if state["scanned"] >= MAX_ENTRIES or state["total"] >= max_bytes * 8:
+            _check_cancel(cancel)
+            if state["scanned"] >= MAX_ENTRIES:
+                note_limit(
+                    f"archive entry cap reached ({MAX_ENTRIES}); remaining entries not scanned"
+                )
+                return
+            if state["total"] >= max_bytes * 8:
+                note_limit("archive total decompressed size cap reached")
                 return
             state["scanned"] += 1
             state["total"] += len(blob)
+            if size_hint and int(size_hint) > len(blob):
+                note_limit("archive member size cap reached; scanned by truncated prefix")
             inner_label = f"{label}/{name}"
-            suffix = Path(name).suffix.lower()
-            member_is_archive = suffix in _ARCHIVE_SUFFIXES or (
-                suffix not in _KNOWN_CONTAINER_SUFFIXES and self._content_is_archive(blob)
+            suffix = _name_suffix(name)
+            kind = self._archive_kind(blob)
+
+            # 先按魔数判断嵌套压缩包（后缀不可信）；已知容器后缀只有真实 ZIP
+            # 才算文档容器，若魔数是 7z/gzip/RAR（改后缀绕过）仍按压缩包递归拆。
+            is_nested_archive = (
+                kind is not None
+                and (suffix not in _KNOWN_CONTAINER_SUFFIXES or kind != "zip")
             )
-            if member_is_archive and depth > 0 and suffix not in _KNOWN_CONTAINER_SUFFIXES:
-                sub = self._scan_archive(blob, inner_label, max_bytes, depth - 1, heuristics)
-                state["details"].extend(sub.get("details") or [])
-                state["errors"].extend(sub.get("archive_errors") or [])
-                return
-            if len(state["details"]) >= MAX_DETAILS:
-                return
+            if is_nested_archive:
+                if depth > 0:
+                    sub = self._scan_archive(
+                        blob, inner_label, max_bytes, depth - 1, heuristics, cancel=cancel,
+                    )
+                    for item in sub.get("details") or []:
+                        record(item)
+                    state["errors"].extend(sub.get("archive_errors") or [])
+                    merge_top(int(sub.get("top_rank", -1)), sub.get("top_threat"))
+                    for msg in sub.get("limit_notes") or []:
+                        note_limit(str(msg))
+                    return
+                note_limit(
+                    f"max archive depth reached; nested archive scanned as file: {name}"
+                )
+
             sub = self._scan_blob(
-                blob, inner_label, size_hint=size_hint or len(blob), heuristics=heuristics,
+                blob, inner_label, size_hint=size_hint or len(blob),
+                heuristics=heuristics, cancel=cancel,
             )
+            _check_cancel(cancel)
             res: ScanResult = sub["result"]
             if res.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
-                state["details"].append({
+                record({
                     "file_path": inner_label,
                     "threat_name": self._threat_name(res, inner_label),
                     "verdict": self._verdict_of(res),
                 })
             elif self._double_extension(name):
                 # 双扩展名（发票.pdf.exe / ORDER.pdf.vbs）本身就是强投递信号。
-                state["details"].append({
+                record({
                     "file_path": inner_label,
                     "threat_name": "HEUR:Trojan.Dropper.DoubleExtension",
                     "verdict": "Suspicious",
                 })
 
+            # 压缩包内的 OOXML/MSIX/JAR 等已知容器：与顶层一致，补扫脚本/双扩展名成员。
+            if suffix in _KNOWN_CONTAINER_SUFFIXES and kind == "zip":
+                supplement = self._scan_zip_script_members(
+                    blob, inner_label, max_bytes, heuristics, cancel=cancel,
+                )
+                for item in supplement.get("details") or []:
+                    record(item)
+                merge_top(int(supplement.get("top_rank", -1)), supplement.get("top_threat"))
+                if supplement.get("limited"):
+                    note_limit(f"container member entry cap reached in {name}")
+                if supplement.get("size_limited"):
+                    note_limit(
+                        f"container member size cap reached in {name}; scanned by truncated prefix"
+                    )
+
+        kind = self._archive_kind(data)
         suffix = Path(label).suffix.lower()
-        if suffix == ".zip" or data[:2] == b"PK":
-            self._read_zip(data, handle, state["errors"], max_bytes)
-        elif suffix == ".7z" or data[:6] == b"7z\xbc\xaf\x27\x1c":
-            self._read_7z(data, handle, state["errors"], max_bytes)
-        elif data[:2] == b"\x1f\x8b":
-            self._read_gzip(data, handle, state["errors"], max_bytes)
-        elif data[:4] == b"Rar!":
-            self._read_rar(data, handle, state["errors"], max_bytes)
+        if kind == "zip" or (kind is None and suffix == ".zip"):
+            self._read_zip(data, handle, state["errors"], max_bytes, cancel=cancel)
+        elif kind == "7z" or (kind is None and suffix == ".7z"):
+            self._read_7z(data, handle, state["errors"], max_bytes, cancel=cancel)
+        elif kind == "gzip":
+            self._read_gzip(
+                data, handle, state["errors"], max_bytes,
+                name_hint=self._gunzip_name(label), cancel=cancel,
+            )
+        elif kind == "rar":
+            self._read_rar(data, handle, state["errors"], max_bytes, cancel=cancel)
         else:
             # 不认识的容器：按普通字节扫描，不报错（平台可选地看 Undetected）
-            base = self._scan_blob(data, label, size_hint=len(data), heuristics=heuristics)
+            base = self._scan_blob(
+                data, label, size_hint=len(data), heuristics=heuristics, cancel=cancel,
+            )
             base["kind"] = "file"
             return base
 
-        return {"result": None, "details": state["details"], "archive_errors": state["errors"],
-                "kind": "archive"}
+        # 解包出错（损坏/截断/加密）且还没有任何可疑结论时，回退扫描原始字节：
+        # 损坏 ZIP 里残留的未压缩 PE 不能因为 central directory 缺失而直接丢弃。
+        # 解压大小超限/工具缺失不是损坏，跳过回退避免对炸弹包做整包大扫描。
+        fallback_errors = [
+            str(e) for e in state["errors"]
+            if "too large" not in str(e) and "unavailable" not in str(e)
+        ]
+        if fallback_errors and state["top_rank"] < _RANK["Suspicious"]:
+            _check_cancel(cancel)
+            try:
+                fallback = self._scan_blob(
+                    data, label, size_hint=len(data), heuristics=heuristics, cancel=cancel,
+                )
+            except _ScanCancelled:
+                raise
+            except Exception:  # noqa: BLE001 - 兜底扫描失败仍按原解包错误返回
+                fallback = None
+            if fallback is not None:
+                res = fallback.get("result")
+                if isinstance(res, ScanResult) and res.verdict in (
+                    Verdict.MALICIOUS, Verdict.SUSPICIOUS,
+                ):
+                    record({
+                        "file_path": label,
+                        "threat_name": self._threat_name(res, label),
+                        "verdict": self._verdict_of(res),
+                    })
+            if state["top_rank"] < _RANK["Suspicious"]:
+                # 容器魔数会让引擎跳过内嵌 PE 定位；单独再找一次合法 PE 头。
+                try:
+                    from ..scan.formats import find_embedded_pe
 
-    def _read_zip(self, data: bytes, handle, errors: list[str], max_entry_bytes: int) -> None:
+                    offset = find_embedded_pe(data)
+                except Exception:  # noqa: BLE001
+                    offset = None
+                if offset:
+                    _check_cancel(cancel)
+                    try:
+                        embedded = self._scan_blob(
+                            data[int(offset):], f"{label}!embedded",
+                            size_hint=max(0, len(data) - int(offset)),
+                            heuristics=heuristics, cancel=cancel,
+                        )
+                    except _ScanCancelled:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        embedded = None
+                    if embedded is not None:
+                        res = embedded.get("result")
+                        if isinstance(res, ScanResult) and res.verdict in (
+                            Verdict.MALICIOUS, Verdict.SUSPICIOUS,
+                        ):
+                            path_label = f"{label}!embedded"
+                            record({
+                                "file_path": path_label,
+                                "threat_name": self._threat_name(res, path_label),
+                                "verdict": self._verdict_of(res),
+                            })
+
+        return {
+            "result": None,
+            "details": state["details"],
+            "archive_errors": state["errors"],
+            "kind": "archive",
+            "top_rank": state["top_rank"],
+            "top_threat": state["top_threat"],
+            "limit_notes": state["limit_notes"],
+        }
+
+    @staticmethod
+    def _gunzip_name(label: str) -> str:
+        base = Path(str(label)).name or "gunzip.bin"
+        low = base.lower()
+        if low.endswith(".tgz") and len(base) > 4:
+            return base[:-4] + ".tar"
+        if low.endswith(".gz") and len(base) > 3:
+            stripped = base[:-3]
+            if Path(stripped).suffix:
+                return stripped
+        if Path(base).suffix.lower() not in ("", ".gz"):
+            return base
+        return "gunzip.bin"
+
+    def _member_priority_name(self, name: str) -> tuple[int, str]:
+        normalized = str(name or "").replace("\\", "/")
+        low = normalized.rsplit("/", 1)[-1].lower().rstrip(" .")
+        suffix = Path(low).suffix
+        if self._double_extension(normalized):
+            return (0, low)
+        if suffix in _PRIORITY_SUFFIXES or suffix in self._SCRIPT_MEMBER_SUFFIXES:
+            return (0, low)
+        if suffix in _ARCHIVE_SUFFIXES or suffix in _KNOWN_CONTAINER_SUFFIXES:
+            return (1, low)
+        if suffix == "":
+            return (2, low)
+        return (3, low)
+
+    def _zip_member_priority(self, info) -> tuple[int, str]:
+        return self._member_priority_name(str(info.filename or ""))
+
+    def _read_zip(
+        self, data: bytes, handle, errors: list[str], max_entry_bytes: int,
+        *, cancel: threading.Event | None = None,
+    ) -> None:
         import zipfile
 
+        zf = None
         try:
             zf = zipfile.ZipFile(io.BytesIO(data))
         except zipfile.BadZipFile:
+            zf = None
+
+        if zf is not None:
+            try:
+                infos = zf.infolist()
+                needs_aes = any(
+                    not info.is_dir() and int(getattr(info, "compress_type", 0) or 0) == 99
+                    for info in infos
+                )
+            except Exception:  # noqa: BLE001
+                needs_aes = False
+            if needs_aes:
+                # stdlib zipfile 能打开 AES 包的中央目录，但 zf.open() 会抛
+                # NotImplementedError；必须在读取成员前切到 pyzipper。
+                try:
+                    zf.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    import pyzipper
+
+                    zf = pyzipper.AESZipFile(io.BytesIO(data))
+                    zf.setpassword(b"infected")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"zip open failed: {type(exc).__name__}")
+                    return
+        else:
             try:
                 import pyzipper
 
@@ -690,8 +1324,14 @@ class BrewTotalEngine:
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"zip open failed: {type(exc).__name__}")
                 return
+
         try:
-            for info in zf.infolist():
+            try:
+                infos = sorted(zf.infolist(), key=self._zip_member_priority)
+            except Exception:  # noqa: BLE001
+                infos = zf.infolist()
+            for info in infos:
+                _check_cancel(cancel)
                 if info.is_dir():
                     continue
                 name = info.filename.replace("\\", "/")
@@ -714,47 +1354,205 @@ class BrewTotalEngine:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _read_gzip(self, data: bytes, handle, errors: list[str], max_entry_bytes: int) -> None:
-        import gzip
+    def _read_gzip(
+        self, data: bytes, handle, errors: list[str], max_entry_bytes: int,
+        *, name_hint: str = "gunzip.bin",
+        cancel: threading.Event | None = None,
+    ) -> None:
+        import zlib
 
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(data)) as fh:
-                raw = fh.read(min(int(max_entry_bytes), _ENTRY_SCAN_CAP))
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"gzip decompress failed: {type(exc).__name__}")
+        _check_cancel(cancel)
+        cap = min(int(max_entry_bytes), _ENTRY_SCAN_CAP)
+        parts: list[bytes] = []
+        total = 0
+        decompress_error: Exception | None = None
+        remaining = bytes(data)
+        while remaining and total <= cap:
+            _check_cancel(cancel)
+            # 直接流式 zlib 解压：既能在超限时只保留前缀，也能在截断/尾部损坏
+            # （EOFError / zlib.error）时保留已经解出的部分字节继续扫描。
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            pos = 0
+            member_done = False
+            try:
+                while pos < len(remaining) and total <= cap:
+                    _check_cancel(cancel)
+                    end = min(pos + 256 * 1024, len(remaining))
+                    piece = remaining[pos:end]
+                    pos = end
+                    out = decomp.decompress(piece, cap + 1 - total)
+                    if out:
+                        parts.append(out)
+                        total += len(out)
+                    while decomp.unconsumed_tail and total <= cap:
+                        _check_cancel(cancel)
+                        out = decomp.decompress(
+                            decomp.unconsumed_tail, cap + 1 - total,
+                        )
+                        if not out:
+                            break
+                        parts.append(out)
+                        total += len(out)
+                    if total > cap:
+                        break
+                    if decomp.eof:
+                        member_done = True
+                        break
+                if total <= cap:
+                    out = decomp.flush()
+                    if out:
+                        parts.append(out)
+                        total += len(out)
+            except zlib.error as exc:
+                decompress_error = exc
+                break
+            if total > cap:
+                break
+            if not member_done or not decomp.eof:
+                decompress_error = EOFError("truncated gzip stream")
+                break
+            # 串联 gzip 成员：unused_data + 尚未喂入的字节作为下一成员输入。
+            remaining = (decomp.unused_data or b"") + remaining[pos:]
+            if not remaining:
+                break
+            if not remaining.startswith(b"\x1f\x8b"):
+                if remaining.strip(b"\x00"):
+                    decompress_error = zlib.error("trailing data after gzip stream")
+                break
+        _check_cancel(cancel)
+        raw = b"".join(parts)
+        if decompress_error is not None:
+            errors.append(f"gzip decompress failed: {type(decompress_error).__name__}")
+        if not raw:
             return
-        if raw:
-            handle("gunzip.bin", raw, len(raw))
+        truncated = total > cap
+        if truncated:
+            raw = raw[:cap]
+        size_hint = len(raw)
+        if truncated or decompress_error is not None:
+            isize = int.from_bytes(data[-4:], "little") if len(data) >= 4 else 0
+            # gzip 尾部 ISIZE 是原大小 mod 2^32；取不小于已读长度的值，确保
+            # _scan_blob 能算出 truncated=True（触发引擎截断降级）。
+            size_hint = max(len(raw) + 1, isize if isize > len(raw) else 0)
+        handle(name_hint, raw, size_hint)
 
-    def _read_rar(self, data: bytes, handle, errors: list[str], max_entry_bytes: int) -> None:
+    def _temp_root(self) -> Path:
+        """扫描期临时工作目录：安装目录下 data/tmp（不放系统临时目录，避免被拦截）。"""
+        root = Path(PROJECT_ROOT) / "data" / "tmp"
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return root
+
+    @staticmethod
+    def _run_process(
+        args: list[str],
+        timeout: float,
+        *,
+        cancel: threading.Event | None = None,
+        **kwargs,
+    ):
+        """运行外部解包工具；带 cancel 时轮询可在软超时后立即结束子进程。"""
+        import subprocess
+
+        if cancel is None:
+            return subprocess.run(args, timeout=timeout, **kwargs)
+        _check_cancel(cancel)
+        proc = subprocess.Popen(args, **kwargs)
+        try:
+            deadline = time.monotonic() + max(0.1, float(timeout))
+            while True:
+                _check_cancel(cancel)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=2)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise subprocess.TimeoutExpired(args, timeout)
+                try:
+                    out, err = proc.communicate(timeout=min(0.2, remaining))
+                    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    def _read_rar(
+        self, data: bytes, handle, errors: list[str], max_entry_bytes: int,
+        *, cancel: threading.Event | None = None,
+    ) -> None:
         """RAR 用发布包自带的 7z.exe 释放到临时目录（不依赖系统 unrar）。"""
         import subprocess
         import tempfile
 
+        _check_cancel(cancel)
         seven = PROJECT_ROOT / "tools" / "unpack_tools" / "7z" / "7z.exe"
         if not seven.exists():
             errors.append("rar: 7z.exe unavailable")
             return
         try:
-            with tempfile.TemporaryDirectory(prefix="dreamav-rar-") as tmp:
+            with tempfile.TemporaryDirectory(
+                prefix="dreamav-rar-", dir=str(self._temp_root())
+            ) as tmp:
                 root = Path(tmp)
                 archive = root / "in.rar"
                 archive.write_bytes(data)
+                env = {**os.environ, "TEMP": str(root), "TMP": str(root)}
+                # 先列目录累加原始大小，防止 RAR 炸弹在 7z x 阶段把磁盘写满。
+                try:
+                    listed = self._run_process(
+                        [str(seven), "l", "-slt", "-pinfected", str(archive)],
+                        30, cancel=cancel,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, encoding="utf-8", errors="replace",
+                        env=env, stdin=subprocess.DEVNULL,
+                    )
+                    if listed.returncode in (0, 1):
+                        total = 0
+                        for line in listed.stdout.splitlines():
+                            m = re.match(r"^Size = (\d+)\s*$", line)
+                            if m:
+                                total += int(m.group(1))
+                        if total > max_entry_bytes * 8:
+                            errors.append(f"rar too large ({total} bytes)")
+                            return
+                except _ScanCancelled:
+                    raise
+                except Exception:  # noqa: BLE001 - 列目录失败时仍继续按原逻辑解压
+                    pass
+                _check_cancel(cancel)
                 outdir = root / "out"
                 outdir.mkdir()
-                proc = subprocess.run(
-                    [str(seven), "x", "-y", f"-o{outdir}", str(archive)],
+                proc = self._run_process(
+                    [str(seven), "x", "-y", "-pinfected", f"-o{outdir}", str(archive)],
+                    60, cancel=cancel,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=60,
+                    env=env,
                 )
                 if proc.returncode not in (0, 1):
                     errors.append(f"rar: 7z exit {proc.returncode}")
                     return
+                # 与 ZIP 一致按优先级（可执行/脚本/嵌套包优先）扫描，避免普通
+                # 文件占满 MAX_ENTRIES 上限后漏掉后面的恶意成员。
+                candidates: list[tuple[str, Path]] = []
                 for candidate in outdir.rglob("*"):
-                    if not candidate.is_file():
-                        continue
-                    name = str(candidate.relative_to(outdir)).replace("\\", "/")
+                    if candidate.is_file():
+                        name = str(candidate.relative_to(outdir)).replace("\\", "/")
+                        candidates.append((name, candidate))
+                candidates.sort(key=lambda item: self._member_priority_name(item[0]))
+                for name, candidate in candidates:
+                    _check_cancel(cancel)
                     size = candidate.stat().st_size
                     try:
                         with candidate.open("rb") as fh:
@@ -763,10 +1561,15 @@ class BrewTotalEngine:
                         errors.append(f"{name}: {type(exc).__name__}")
                         continue
                     handle(name, raw, size or len(raw))
+        except _ScanCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             errors.append(f"rar extract failed: {type(exc).__name__}")
 
-    def _read_7z(self, data: bytes, handle, errors: list[str], max_entry_bytes: int) -> None:
+    def _read_7z(
+        self, data: bytes, handle, errors: list[str], max_entry_bytes: int,
+        *, cancel: threading.Event | None = None,
+    ) -> None:
         try:
             import py7zr
         except Exception as exc:  # noqa: BLE001
@@ -774,9 +1577,13 @@ class BrewTotalEngine:
             return
         import tempfile
 
+        _check_cancel(cancel)
         try:
-            with py7zr.SevenZipFile(io.BytesIO(data), mode="r") as zf:
+            with py7zr.SevenZipFile(io.BytesIO(data), mode="r", password="infected") as zf:
                 names = [str(n).replace("\\", "/") for n in zf.getnames()]
+                # 与 ZIP 一致按优先级扫描；否则 1024 个普通文件垫满上限后
+                # 排在后面的恶意可执行成员会被 MAX_ENTRIES 截断漏掉。
+                scan_names = sorted(names, key=self._member_priority_name)
                 total = 0
                 for name in names:
                     try:
@@ -788,17 +1595,22 @@ class BrewTotalEngine:
                     errors.append(f"7z too large ({total} bytes)")
                     return
                 # py7zr 1.1 移除了 read()/readall()，只能先释放到临时目录。
-                with tempfile.TemporaryDirectory(prefix="dreamav-7z-") as tmp:
+                with tempfile.TemporaryDirectory(
+                    prefix="dreamav-7z-", dir=str(self._temp_root())
+                ) as tmp:
+                    _check_cancel(cancel)
                     zf.extractall(path=tmp)
+                    _check_cancel(cancel)
                     root = Path(tmp).resolve()
-                    for name in names:
+                    cap = min(int(max_entry_bytes), _ENTRY_SCAN_CAP)
+                    for name in scan_names:
+                        _check_cancel(cancel)
                         candidate = (root / name).resolve()
                         if root not in candidate.parents and candidate != root:
                             continue
                         if not candidate.is_file():
                             continue
                         size = candidate.stat().st_size
-                        cap = min(int(max_entry_bytes), _ENTRY_SCAN_CAP)
                         try:
                             with candidate.open("rb") as fh:
                                 raw = fh.read(cap)
@@ -806,6 +1618,8 @@ class BrewTotalEngine:
                             errors.append(f"{name}: {type(exc).__name__}")
                             continue
                         handle(name, raw, size or len(raw))
+        except _ScanCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             errors.append(f"7z open failed: {type(exc).__name__}")
 
@@ -834,25 +1648,38 @@ class BrewTotalEngine:
         if kind == "archive":
             details = result.get("details") or []
             errors = result.get("archive_errors") or []
-            verdict_rank = -1
-            for item in details:
-                verdict_rank = max(verdict_rank, _RANK.get(item.get("verdict", "Undetected"), 1))
+            limit_notes = [str(n) for n in (result.get("limit_notes") or []) if n]
+            verdict_rank = int(result.get("top_rank", -1))
+            if verdict_rank < 0:
+                verdict_rank = -1
+                for item in details:
+                    verdict_rank = max(verdict_rank, _RANK.get(item.get("verdict", "Undetected"), 1))
             top_verdict = {3: "Malware", 2: "Suspicious", 1: "Undetected", 0: "Benign"}.get(verdict_rank, "Undetected")
+            threat_name = (
+                str(result.get("top_threat"))
+                if result.get("top_threat")
+                else self._archive_threat_name(details, top_verdict)
+            )
             if errors and top_verdict in ("Malware", "Suspicious"):
                 status_code, message = "ERR_PARTIAL", "Archive partially scanned; threat found."
             elif errors:
                 status_code = "ERR_EXTRACTION"
                 message = f"Archive extraction failed: {errors[0]}"
+                if limit_notes:
+                    message += " " + "; ".join(limit_notes)
                 return self._error_payload(task_id, file_path, file_name, status_code, message), status_code, message
             elif sub_code:
                 message += " sha256 mismatch between request and local file."
+            if limit_notes:
+                message += " " + "; ".join(limit_notes) + "."
             scan_result = {
                 "verdict": top_verdict,
                 # 规范要求 Float 0.0–100.0；Benign 视为确认安全，Undetected 不给置信度。
                 "confidence": self._archive_confidence(top_verdict),
-                "threat_name": self._archive_threat_name(details, top_verdict),
+                "threat_name": threat_name,
                 "threat_category": _category_for(
-                    " ".join(str(d.get("threat_name") or "") for d in details), top_verdict),
+                    f"{threat_name or ''} " + " ".join(str(d.get("threat_name") or "") for d in details),
+                    top_verdict),
                 "matched_rules": [],
                 "details": details[:MAX_DETAILS],
             }
@@ -939,6 +1766,10 @@ class BrewTotalEngine:
 
     @staticmethod
     def _archive_threat_name(details: list[dict[str, Any]], verdict: str) -> str | None:
+        # 优先取与顶层 verdict 同级的成员名，避免 Malware 配 Suspicious 成员的名称。
+        for item in details:
+            if item.get("verdict") == verdict and item.get("threat_name"):
+                return str(item["threat_name"])
         for item in details:
             if item.get("threat_name"):
                 return str(item["threat_name"])
@@ -986,8 +1817,23 @@ def run_server(
     log_path: str | Path | None = None,
     deep: bool = True,
 ) -> int:
-    server = BrewTotalEngine(config_path=config_path, log_path=log_path, deep=deep)
-    server.io.note(f"[boot] pid={os.getpid()} argv={' '.join(sys.argv[1:])} deep={deep}")
+    del deep  # BrewTotal 永远极深最强档：忽略 deep=False（保留参数只为兼容旧调用）
+    try:
+        server = BrewTotalEngine(config_path=config_path, log_path=log_path, deep=True)
+    except Exception as exc:  # noqa: BLE001 - 构造期失败也要保证 stdout 有且仅有一帧 JSON、stderr 静默
+        try:
+            frame = {
+                "engine_status": {
+                    "code": "ERR_INITIALIZATION",
+                    "message": f"Engine initialization failed: {type(exc).__name__}: {exc}",
+                }
+            }
+            sys.stdout.write(json.dumps(frame, ensure_ascii=True, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+    server.io.note(f"[boot] pid={os.getpid()} argv={' '.join(sys.argv[1:])} deep=True")
     if not server.initialize():
         return 1
     try:
@@ -1014,9 +1860,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default=None, help="配置文件路径（默认 exe 旁 config.json）")
     parser.add_argument("--log-file", default=None, help="内部日志路径（默认 data/logs/brewtotal-engine.log）")
     parser.add_argument("--no-deep", action="store_true",
-                        help="兼容旧行为，恢复平台下发档位（默认强制极深、全本地引擎）")
+                        help="已废弃（保留仅为兼容）：BrewTotal 始终使用极深最强扫描档")
     args = parser.parse_args(argv)
-    return run_server(config_path=args.config, log_path=args.log_file, deep=not args.no_deep)
+    # 不管命令行传什么，BrewTotal 永远极深最强档（deep=True）。
+    return run_server(config_path=args.config, log_path=args.log_file, deep=True)
 
 
 if __name__ == "__main__":  # pragma: no cover

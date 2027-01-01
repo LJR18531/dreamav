@@ -55,6 +55,38 @@ def test_import_export_and_clear(tmp_path: Path, monkeypatch) -> None:
     assert url_library.status()["count"] == 0
 
 
+def test_gzip_payload_fallback_and_no_duplicate_index(tmp_path: Path, monkeypatch) -> None:
+    import gzip
+    import os
+    import sqlite3
+
+    monkeypatch.setattr(url_library, "URL_LIBRARY_FILE", tmp_path / "url_blacklist.json")
+    url_library.import_text("gz.example-bad.com\n", source="发布包")
+    db = url_library._db_path()
+    con = sqlite3.connect(db)
+    try:
+        indexes = {row[0] for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+    finally:
+        con.close()
+    assert "idx_domains_domain" not in indexes
+    assert url_library.lookup("gz.example-bad.com")["sources"] == ["发布包"]
+
+    plain = url_library.URL_LIBRARY_FILE
+    gz_path = url_library._gzip_path()
+    st = plain.stat()
+    with plain.open("rb") as src, gzip.open(gz_path, "wb", compresslevel=9) as dst:
+        dst.write(src.read())
+    os.utime(gz_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    plain.unlink()
+    assert not plain.exists()
+    assert url_library.load()["domains"] == ["gz.example-bad.com"]
+    assert url_library.export_text().strip() == "gz.example-bad.com"
+    assert url_library.status()["count"] == 1
+    db.unlink()
+    assert url_library.lookup("gz.example-bad.com")["domain"] == "gz.example-bad.com"
+
+
 def test_huorong_status_is_read_only_shape() -> None:
     status = url_library.huorong_status()
     assert "installed" in status and "databases" in status

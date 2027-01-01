@@ -52,10 +52,11 @@ API_OPERATIONS = (
     "set_context", "open_process", "suspend", "resume", "unmap", "hook",
     "dump", "token", "call", "local", "token_use", "process_create",
     "section", "registry_set", "service", "pipe_open", "pipe_create",
-    "process_terminate", "registry_delete", "driver_load",
-    "file_delete", "file_move", "device_open", "device_control",
+    "process_terminate", "registry_delete", "registry_query", "driver_load",
+    "file_delete", "file_move", "file_write", "device_open", "device_control",
     "network_download", "network_connect", "module_load", "defense_evasion",
-    "driver_unload", "dpapi_decrypt",
+    "driver_unload", "dpapi_decrypt", "lsa_query",
+    "credential_query", "debug_attach", "clipboard_read",
 )
 DETECTORS = (
     "remote_injection",
@@ -80,13 +81,55 @@ DETECTORS = (
     "dll_side_load_abuse",
     "evasion_abuse",
     "network_download_abuse",
+    "lateral_execution_abuse",
+    "process_masquerade_abuse",
+    "registry_secret_abuse",
+    "mass_file_abuse",
+    "browser_secret_abuse",
+    "account_manipulation_abuse",
+    "firewall_tamper_abuse",
+    "office_spawn_abuse",
+    "wmi_abuse",
+    "browser_policy_abuse",
+    "network_config_abuse",
+    "lsa_query_abuse",
+    "log_tamper_abuse",
+    "amsi_evasion_abuse",
+    "credential_store_abuse",
+    "debug_attach_abuse",
+    "file_assoc_hijack_abuse",
+    "office_macro_abuse",
+    "lolbin_command_abuse",
+    "root_cert_install_abuse",
+    "shell_folder_abuse",
+    "native_messaging_abuse",
+    "print_provider_abuse",
+    "lsa_package_abuse",
+    "office_addin_abuse",
+    "winlogon_extension_abuse",
+    "credential_dump_command_abuse",
+    "security_service_command_abuse",
+    "remote_access_enable_abuse",
+    "browser_data_theft_abuse",
+    "webserver_shell_spawn_abuse",
+    "installer_lolbin_abuse",
+    "netsh_helper_abuse",
+    "safeboot_tamper_abuse",
+    "wdigest_credential_abuse",
+    "security_restriction_abuse",
+    "appcert_dll_abuse",
+    "shell_extension_abuse",
+    "ime_hijack_abuse",
+    "wsh_policy_abuse",
+    "startup_folder_abuse",
+    "clipboard_access_abuse",
 )
 # 一个 API 可按事件显式选择多种操作族（例如 CreateFile 的管道/原始磁盘）。
 _MULTI_OPERATION_APIS: dict[str, frozenset[str]] = {
-    "CreateFileA": frozenset({"pipe_open", "device_open"}),
-    "CreateFileW": frozenset({"pipe_open", "device_open"}),
-    "NtCreateFile": frozenset({"pipe_open", "device_open"}),
-    "NtOpenFile": frozenset({"pipe_open", "device_open"}),
+    "CreateFileA": frozenset({"pipe_open", "device_open", "file_write"}),
+    "CreateFileW": frozenset({"pipe_open", "device_open", "file_write"}),
+    "NtCreateFile": frozenset({"pipe_open", "device_open", "file_write"}),
+    "NtOpenFile": frozenset({"pipe_open", "device_open", "file_write"}),
     "SetFileInformationByHandle": frozenset({"file_delete", "file_move"}),
     "NtSetInformationFile": frozenset({"file_delete", "file_move"}),
 }
@@ -193,6 +236,282 @@ _DESTRUCTIVE_DISK_IOCTLS = frozenset({
 _SECURITY_DRIVER_SERVICES = frozenset({
     "wdnissvc", "wdfilter", "wdnisdrv", "mpsdrv", "mssecflt", "wdf01000",
     "tcpip", "ndis", "afd", "netio", "wfplwfs", "fileinfo", "fltmgr",
+})
+# 0.77.0 API 行为链扩展用的常量集合。
+_SYSTEM_PROCESS_BASENAMES = frozenset({
+    "lsass.exe", "winlogon.exe", "services.exe", "wininit.exe", "csrss.exe",
+    "smss.exe", "svchost.exe", "explorer.exe", "taskhostw.exe", "spoolsv.exe",
+    "dwm.exe", "sihost.exe", "fontdrvhost.exe", "logonui.exe", "userinit.exe",
+    "conhost.exe", "runtimebroker.exe", "lsm.exe",
+})
+_DEFAULT_BROWSER_TARGETS = (
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "vivaldi.exe", "chromium.exe", "iexplore.exe",
+)
+_MASS_FILE_DEFAULT_THRESHOLD = 10
+_MASS_FILE_MIN_THRESHOLD = 3
+_MASS_FILE_MAX_THRESHOLD = 64
+_SECRET_REGISTRY_PREFIXES = (
+    "hklm\\sam\\sam",
+    "hklm\\security\\policy\\secrets",
+    "hklm\\security\\cache",
+    "hklm\\system\\currentcontrolset\\control\\lsa\\secrets",
+    "hklm\\system\\currentcontrolset\\control\\lsa\\dpapi",
+)
+_REGISTRY_ROOT_ALIASES = (
+    ("\\registry\\machine\\", "hklm\\"),
+    ("\\registry\\user\\", "hku\\"),
+    ("hkey_local_machine\\", "hklm\\"),
+    ("hkey_users\\", "hku\\"),
+    ("hkey_current_user\\", "hku\\"),
+)
+_LATERAL_TOOL_MARKERS = (
+    "psexec", "wmiexec", "smbexec", "atexec", "dcomexec", "crackmapexec",
+    "evil-winrm",
+)
+_LATERAL_PS_MARKERS = ("invoke-command", "enter-pssession", "new-pssession")
+_LATERAL_COPY_TOOLS = frozenset({
+    "copy", "copy.exe", "xcopy", "xcopy.exe", "robocopy", "robocopy.exe",
+})
+_ACCOUNT_SHELL_TOOLS = frozenset({"net", "net.exe", "net1", "net1.exe"})
+_PS_FIREWALL_DISABLE_RE = re.compile(
+    r"set-netfirewallprofile\b[^\r\n]*-enabled\s*:?\s*(?:\$?false|0)(?![0-9a-z_])")
+# 0.78.0 API 行为链扩展用的常量集合。
+_DOCUMENT_HOST_BASENAMES = frozenset({
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe",
+    "msaccess.exe", "mspub.exe", "visio.exe", "wps.exe", "et.exe", "wpp.exe",
+    "wpspdf.exe", "acrord32.exe", "acrobat.exe", "foxitreader.exe",
+    "foxitpdfreader.exe", "sumatrapdf.exe", "thunderbird.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "vivaldi.exe", "iexplore.exe",
+})
+_SPAWN_SHELL_BASENAMES = frozenset({
+    "powershell.exe", "pwsh.exe", "cmd.exe", "cmd", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+    "installutil.exe", "regasm.exe", "regsvcs.exe", "msiexec.exe", "wmic.exe",
+    "schtasks.exe", "bash.exe", "wsl.exe", "forfiles.exe", "pcalua.exe",
+    "msbuild.exe", "curl.exe", "expand.exe", "extrac32.exe",
+})
+_BROWSER_POLICY_ROOTS = (
+    "\\policies\\google\\chrome",
+    "\\policies\\microsoft\\edge",
+    "\\policies\\chromium",
+    "\\policies\\brave",
+)
+_BROWSER_POLICY_VALUES = frozenset({
+    "extensioninstallforcelist", "extensioninstallsources",
+    "homepagelocation", "restoreonstartup", "restoreonstartupurls",
+    "newtabpagelocation", "defaultsearchprovidersearchurl",
+    "defaultsearchproviderurl", "defaultsearchproviderenabled",
+    "proxyserver", "proxymode", "proxypacurl", "proxybypasslist",
+    "dnsoverhttpsmode", "dnsoverhttpstemplates", "safebrowsingenabled",
+})
+_OFFICIAL_EXTENSION_HOSTS = (
+    "clients2.google.com", "chrome.google.com",
+    "edge.microsoft.com", "microsoftedge.microsoft.com",
+)
+_NETWORK_PS_DNS_CMDLETS = (
+    "set-dnsclientserveraddress", "add-dnsclientserveraddress",
+    "set-dnsclientglobalsetting", "add-dnsclientnrptrule",
+    "set-dnsclientnrptrule",
+)
+_NETWORK_HOSTS_MARKERS = (
+    "echo", "add-content", "set-content", "out-file", "copy", "move",
+    "remove-item", "del ", "icacls", "takeown", "attrib",
+)
+# 0.82.0 API 行为链扩展用的常量集合。
+_FILE_ASSOC_SENSITIVE_EXTENSIONS = frozenset({
+    "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "hta",
+    "wsf", "wsh", "msi", "msp", "lnk", "reg", "scr", "pif", "cpl",
+    "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "rtf",
+    "jpg", "jpeg", "png", "zip",
+})
+_FILE_ASSOC_PROGIDS = frozenset({
+    "exefile", "comfile", "batfile", "cmdfile", "regfile", "txtfile",
+    "inifile", "lnkfile", "scrfile", "piffile", "msiefile", "docfile",
+})
+_FILE_ASSOC_COMMAND_MARKERS = (
+    "http://", "https://", "powershell", "pwsh", "mshta", "wscript",
+    "cscript", "cmd.exe /c", "cmd.exe /k", "rundll32", "regsvr32",
+    "-enc", "-encodedcommand", "frombase64string", "downloadstring",
+    "javascript:", "vbscript:",
+)
+_OFFICE_TRUSTED_LOCATION_MARKERS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\programdata\\",
+    "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
+)
+_LOLBIN_DOWNLOAD_BASENAMES = frozenset({
+    "certutil", "certutil.exe", "bitsadmin", "bitsadmin.exe",
+    "mshta", "mshta.exe", "regsvr32", "regsvr32.exe",
+    "rundll32", "rundll32.exe",
+})
+_LOLBIN_CRITICAL_MARKERS = (
+    " -enc", "-encodedcommand", "frombase64string", "downloadstring",
+    "invoke-expression", "iex(", "iex ", "-w hidden", "-windowstyle hidden",
+    "javascript:", "vbscript:", "scrobj.dll",
+)
+# 0.83.0 API 行为链扩展用的常量集合（严格限定可疑路径，降低误报）。
+_SHELL_FOLDER_EXPECTED_SUFFIX = {
+    "startup": "\\start menu\\programs\\startup",
+    "common startup": "\\start menu\\programs\\startup",
+    "desktop": "\\desktop",
+    "common desktop": "\\desktop",
+    "personal": "\\documents",
+    "appdata": "\\appdata\\roaming",
+    "local appdata": "\\appdata\\local",
+    "programs": "\\start menu\\programs",
+    "common programs": "\\start menu\\programs",
+    "recent": "\\recent",
+}
+_NATIVE_MESSAGING_SUSPICIOUS_MARKERS = (
+    "\\temp\\", "\\windows\\temp\\", "\\users\\public\\", "\\downloads\\",
+    "\\$recycle.bin\\", "\\recycler\\",
+)
+_NATIVE_MESSAGING_BAD_SUFFIXES = (
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".lnk",
+)
+_LSA_PACKAGE_VALUES = frozenset({
+    "security packages", "authentication packages", "notification packages",
+})
+_LSA_PACKAGE_SUSPICIOUS_MARKERS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\programdata\\",
+    "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
+)
+_OFFICE_ADDIN_MANIFEST_VALUES = frozenset({"manifest", "manifestpath"})
+_OFFICE_ADDIN_SUSPICIOUS_MARKERS = (
+    "\\temp\\", "\\windows\\temp\\", "\\users\\public\\", "\\downloads\\",
+    "\\$recycle.bin\\", "\\recycler\\",
+)
+_OFFICE_ADDIN_BAD_SUFFIXES = (
+    ".exe", ".dll", ".ps1", ".vbs", ".js", ".hta", ".bat", ".cmd",
+)
+_PRINT_PROVIDER_PATH_PARTS = (
+    "\\monitors\\", "\\providers\\", "\\print processors\\",
+)
+# 0.88.0 API 行为链扩展：命令行凭据窃取、安全服务停用、远程访问开放、浏览器数据导出、
+# 服务端进程派生脚本宿主与安装器 LOLBin。
+_SECURITY_GUARD_SERVICES = frozenset({
+    "windefend", "wscsvc", "securityhealthservice", "sense", "wdnissvc",
+    "wdfilter", "wdnisdrv", "msmpeng", "mssense", "mpssvc", "mpsdrv",
+    "sharedaccess", "bfe", "eventlog", "sysmon", "sysmon64", "mssecflt",
+})
+_SECURITY_CORE_SERVICES = frozenset({
+    "windefend", "wscsvc", "securityhealthservice", "sense", "wdnissvc",
+    "wdfilter", "wdnisdrv", "msmpeng", "mssense", "mpssvc", "mpsdrv",
+    "sharedaccess", "bfe", "mssecflt",
+})
+_SECURITY_EXTRA_SERVICES = frozenset({"sharedaccess", "bfe", "eventlog", "sysmon", "sysmon64"})
+_SECURITY_GUARD_PROCESSES = (
+    "msmpeng.exe", "securityhealthservice.exe", "senseir.exe", "mpcmdrun.exe",
+    "sysmon.exe", "sysmon64.exe",
+)
+_CREDENTIAL_DUMP_TOOL_BASENAMES = frozenset({
+    "mimikatz", "mimikatz.exe", "mimikatz_trunk", "lazagne", "lazagne.exe",
+    "secretsdump", "secretsdump.py", "pwdump", "pwdump.py", "pwdump7.exe",
+    "pwdump8.exe", "gsecdump.exe", "fgdump.exe", "wce.exe", "pypykatz",
+    "nanodump.exe", "sharpdump.exe", "safetykatz.exe", "rubeus.exe",
+    "dumpert.exe", "creddump7",
+})
+_DUMP_OUTPUT_PATH_PARTS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\users\\public\\",
+    "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
+)
+_BROWSER_DATA_FILE_MARKERS = (
+    "\\login data", "\\login data for account", "\\cookies", "\\web data",
+    "\\local state", "\\logins.json", "\\key4.db", "\\key3.db", "\\cookies.sqlite",
+)
+_BROWSER_PROFILE_MARKERS = (
+    "\\user data\\", "\\google\\chrome\\", "\\microsoft\\edge\\",
+    "\\mozilla\\firefox\\profiles", "\\bravesoftware\\", "\\operagx stable\\",
+    "\\yandexbrowser\\",
+)
+# 浏览器数据源本身位于 AppData，判定导出目的地异常时排除 AppData，只保留临时/公共/下载/回收站/UNC/URL。
+_BROWSER_THEFT_DEST_PARTS = (
+    "\\temp\\", "\\windows\\temp\\", "\\users\\public\\", "\\downloads\\",
+    "\\$recycle.bin\\", "\\recycler\\",
+)
+_COPY_OR_ARCHIVE_BASENAMES = frozenset({
+    "copy", "copy.exe", "xcopy", "xcopy.exe", "robocopy", "robocopy.exe",
+    "copy-item", "compress-archive", "tar", "tar.exe", "rar", "rar.exe",
+    "7z", "7z.exe", "7za", "7za.exe", "winrar.exe",
+})
+_ARCHIVE_TOOL_MARKERS = (
+    "compress-archive", "7z", "winrar", " rar ", "\\rar.exe", "tar -",
+)
+_WEB_SERVER_BASENAMES = frozenset({
+    "w3wp.exe", "httpd.exe", "apache.exe", "nginx.exe", "php-cgi.exe",
+    "tomcat.exe", "tomcat6.exe", "tomcat7.exe", "tomcat8.exe", "tomcat9.exe",
+    "tomcat10.exe", "prunsrv.exe",
+})
+_DATABASE_SERVER_BASENAMES = frozenset({
+    "sqlservr.exe", "mysqld.exe", "mariadbd.exe", "oracle.exe", "postgres.exe",
+})
+_SHELL_CHILD_BASENAMES = frozenset({
+    "cmd.exe", "cmd", "powershell.exe", "powershell", "pwsh.exe", "pwsh",
+    "wscript.exe", "wscript", "cscript.exe", "cscript", "mshta.exe", "mshta",
+    "certutil.exe", "certutil", "bitsadmin.exe", "bitsadmin", "bash.exe", "bash",
+    "wsl.exe", "wsl",
+})
+_INSTALLER_TEMP_PARTS = (
+    "\\temp\\", "\\windows\\temp\\", "\\appdata\\", "\\users\\public\\",
+    "\\$recycle.bin\\", "\\recycler\\",
+)
+# 0.89.0 API 行为链扩展：Netsh 助手 DLL 持久化、安全模式配置篡改、WDigest 明文凭据缓存、
+# 安全工具限制策略与 AppCertDlls 注入点（均限定具体注册表键/命令组合并放行正常系统写入）。
+_NETSH_HELPER_KEY_SUFFIXES = (
+    "\\software\\microsoft\\netsh",
+    "\\software\\wow6432node\\microsoft\\netsh",
+)
+_SAFEBOOT_KEY_SUFFIX = "\\control\\safeboot"
+_SAFEBOOT_CRITICAL_VALUES = frozenset({"alternateshell", "optionvalue", "usealternateshell"})
+_WDIGEST_KEY_SUFFIX = "\\control\\securityproviders\\wdigest"
+_SECURITY_RESTRICTION_VALUES = frozenset({
+    "disabletaskmgr", "disableregistrytools", "preventaccesstoregistryeditingtools",
+    "disablecmd", "norun", "nofolderoptions", "noviewondrive", "nodrives",
+    "nocontrolpanel", "disablemsi",
+})
+_SECURITY_RESTRICTION_PATH_MARKERS = (
+    "\\policies\\system",
+    "\\policies\\explorer",
+    "\\policies\\microsoft\\windows\\system",
+    "\\policies\\microsoft\\windows\\explorer",
+)
+_GP_TRUSTED_WRITERS = frozenset({
+    "svchost.exe", "gpscript.exe", "services.exe", "gpupdate.exe",
+})
+_APPCERT_DLLS_SUFFIX = "\\control\\session manager\\appcertdlls"
+# 0.90.0 API 行为链扩展：Shell 扩展/BHO 注册劫持、输入法模块劫持、WSH 策略禁用、
+# 启动目录/计划任务目录文件写入与可疑进程剪贴板读取。
+_SHELL_HOOK_REGISTRY_SUFFIXES = (
+    "\\explorer\\shellexecutehooks",
+    "\\explorer\\shellserviceobjectdelayload",
+)
+_SHELL_EXTENSION_MARKERS = (
+    "\\explorer\\shelliconoverlayidentifiers",
+    "\\explorer\\browser helper objects",
+)
+_SHELL_EXTENSION_EXEC_SUFFIXES = (
+    ".dll", ".exe", ".ocx", ".cpl", ".msi", ".scr", ".ps1", ".vbs", ".js",
+    ".cmd", ".bat", ".hta",
+)
+_IME_KEYBOARD_LAYOUTS_MARKER = "\\control\\keyboard layouts\\"
+_IME_MODULE_VALUES = frozenset({"ime file", "layout file"})
+_IME_MODULE_SUFFIXES = (".dll", ".ime", ".exe", ".ocx", ".sys")
+_WSH_SETTINGS_SUFFIX = "\\windows script host\\settings"
+_STARTUP_DIR_MARKERS = (
+    "\\start menu\\programs\\startup\\",
+    "\\start menu\\programs\\startup",
+)
+_TASKS_DIR_MARKERS = (
+    "\\windows\\system32\\tasks\\",
+    "\\windows\\syswow64\\tasks\\",
+)
+_STARTUP_DANGEROUS_SUFFIXES = (
+    ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1",
+    ".hta", ".exe", ".scr", ".com", ".pif", ".msi", ".dll", ".reg", ".url",
+)
+_TASK_SERVICE_WRITERS = frozenset({
+    "svchost.exe", "taskhostw.exe", "taskeng.exe", "services.exe",
 })
 _UAC_COMMAND_SUFFIXES = (
     "\\ms-settings\\shell\\open\\command",
@@ -351,6 +670,7 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "openscmanagerw": ("OpenSCManagerW", "service", "service"),
     "createfilea": ("CreateFileA", "pipe_open", "pipe"),
     "createfilew": ("CreateFileW", "pipe_open", "pipe"),
+    "getclipboarddata": ("GetClipboardData", "clipboard_read", "other"),
     "ntcreatefile": ("NtCreateFile", "pipe_open", "pipe"),
     "ntopenfile": ("NtOpenFile", "pipe_open", "pipe"),
     "zwopenfile": ("NtOpenFile", "pipe_open", "pipe"),
@@ -369,6 +689,55 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "zwrenamekey": ("NtRenameKey", "registry_set", "registry"),
     "ntrestorekey": ("NtRestoreKey", "registry_set", "registry"),
     "zwrestorekey": ("NtRestoreKey", "registry_set", "registry"),
+    "ntloadkey": ("NtLoadKey", "registry_set", "registry"),
+    "zwloadkey": ("NtLoadKey", "registry_set", "registry"),
+    "ntunloadkey": ("NtUnloadKey", "registry_delete", "registry"),
+    "zwunloadkey": ("NtUnloadKey", "registry_delete", "registry"),
+    "ntreplacekey": ("NtReplaceKey", "registry_set", "registry"),
+    "zwreplacekey": ("NtReplaceKey", "registry_set", "registry"),
+    "ntsavekey": ("NtSaveKey", "registry_set", "registry"),
+    "zwsavekey": ("NtSaveKey", "registry_set", "registry"),
+    "regloadkeya": ("NtLoadKey", "registry_set", "registry"),
+    "regloadkeyw": ("NtLoadKey", "registry_set", "registry"),
+    "regunloadkeya": ("NtUnloadKey", "registry_delete", "registry"),
+    "regunloadkeyw": ("NtUnloadKey", "registry_delete", "registry"),
+    "regreplacekeya": ("NtReplaceKey", "registry_set", "registry"),
+    "regreplacekeyw": ("NtReplaceKey", "registry_set", "registry"),
+    "regsavekeya": ("NtSaveKey", "registry_set", "registry"),
+    "regsavekeyw": ("NtSaveKey", "registry_set", "registry"),
+    "ntsetkeysecurity": ("NtSetKeySecurity", "registry_set", "registry"),
+    "zwnsetkeysecurity": ("NtSetKeySecurity", "registry_set", "registry"),
+    "ntquerykey": ("NtQueryKey", "registry_query", "registry"),
+    "zwquerykey": ("NtQueryKey", "registry_query", "registry"),
+    "ntopenkey": ("NtOpenKey", "registry_query", "registry"),
+    "zwopenkey": ("NtOpenKey", "registry_query", "registry"),
+    "ntopenkeyex": ("NtOpenKeyEx", "registry_query", "registry"),
+    "zwopenkeyex": ("NtOpenKeyEx", "registry_query", "registry"),
+    "ntquerysecurityobject": ("NtQuerySecurityObject", "registry_query", "registry"),
+    "zwquerysecurityobject": ("NtQuerySecurityObject", "registry_query", "registry"),
+    "reggetkeysecurity": ("RegGetKeySecurity", "registry_query", "registry"),
+    "regopenkeya": ("RegOpenKeyA", "registry_query", "registry"),
+    "regopenkeyw": ("RegOpenKeyW", "registry_query", "registry"),
+    "regopenkeyexa": ("RegOpenKeyExA", "registry_query", "registry"),
+    "regopenkeyexw": ("RegOpenKeyExW", "registry_query", "registry"),
+    "ntsetinformationkey": ("NtSetInformationKey", "registry_set", "registry"),
+    "zwsetinformationkey": ("NtSetInformationKey", "registry_set", "registry"),
+    "ntqueryvaluekey": ("NtQueryValueKey", "registry_query", "registry"),
+    "zwqueryvaluekey": ("NtQueryValueKey", "registry_query", "registry"),
+    "ntenumeratekey": ("NtEnumerateKey", "registry_query", "registry"),
+    "zwenumeratekey": ("NtEnumerateKey", "registry_query", "registry"),
+    "ntenumeratevaluekey": ("NtEnumerateValueKey", "registry_query", "registry"),
+    "zwenumeratevaluekey": ("NtEnumerateValueKey", "registry_query", "registry"),
+    "regqueryvaluea": ("RegQueryValueA", "registry_query", "registry"),
+    "regqueryvaluew": ("RegQueryValueW", "registry_query", "registry"),
+    "regqueryvalueexa": ("RegQueryValueExA", "registry_query", "registry"),
+    "regqueryvalueexw": ("RegQueryValueExW", "registry_query", "registry"),
+    "regenumkeyexa": ("RegEnumKeyExA", "registry_query", "registry"),
+    "regenumkeyexw": ("RegEnumKeyExW", "registry_query", "registry"),
+    "regenumvaluea": ("RegEnumValueA", "registry_query", "registry"),
+    "regenumvaluew": ("RegEnumValueW", "registry_query", "registry"),
+    "regqueryinfokeya": ("RegQueryInfoKeyA", "registry_query", "registry"),
+    "regqueryinfokeyw": ("RegQueryInfoKeyW", "registry_query", "registry"),
     "openservicea": ("OpenServiceA", "service", "service"),
     "openservicew": ("OpenServiceW", "service", "service"),
     "closeservicehandle": ("CloseServiceHandle", "service", "service"),
@@ -399,6 +768,24 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "zwnsetinformationthread": ("NtSetInformationThread", "defense_evasion", "other"),
     "ntsetinformationprocess": ("NtSetInformationProcess", "defense_evasion", "other"),
     "zwnsetinformationprocess": ("NtSetInformationProcess", "defense_evasion", "other"),
+    "lsaenumeratelogonsessions": ("LsaEnumerateLogonSessions", "lsa_query", "credential"),
+    "lsagetlogonsessiondata": ("LsaGetLogonSessionData", "lsa_query", "credential"),
+    "lsacallauthenticationpackage": ("LsaCallAuthenticationPackage", "lsa_query", "credential"),
+    "lsaenumerateaccountswithuserright": (
+        "LsaEnumerateAccountsWithUserRight", "lsa_query", "credential"),
+    "lsaqueryinformationpolicy": ("LsaQueryInformationPolicy", "lsa_query", "credential"),
+    "lsaenumerateaccountrights": ("LsaEnumerateAccountRights", "lsa_query", "credential"),
+    "credreadw": ("CredReadW", "credential_query", "credential"),
+    "credreada": ("CredReadA", "credential_query", "credential"),
+    "credenumeratew": ("CredEnumerateW", "credential_query", "credential"),
+    "credenumeratea": ("CredEnumerateA", "credential_query", "credential"),
+    "credwritew": ("CredWriteW", "credential_query", "credential"),
+    "credwritea": ("CredWriteA", "credential_query", "credential"),
+    "creddeletew": ("CredDeleteW", "credential_query", "credential"),
+    "creddeletea": ("CredDeleteA", "credential_query", "credential"),
+    "debugactiveprocess": ("DebugActiveProcess", "debug_attach", "process"),
+    "ntdebugactiveprocess": ("NtDebugActiveProcess", "debug_attach", "process"),
+    "zwdebugactiveprocess": ("NtDebugActiveProcess", "debug_attach", "process"),
 }
 
 API_ALIASES: dict[str, tuple[str, str, str]] = _API_TABLE
@@ -1297,6 +1684,1539 @@ def _network_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | No
     return None
 
 
+def _command_tokens(command_line: Any) -> list[str]:
+    text = str(command_line or "").lower()
+    return [token.strip("\"'") for token in text.split() if token.strip("\"'")]
+
+
+def _token_basename(token: str) -> str:
+    return token.rsplit("\\", 1)[-1]
+
+
+def _command_executable(command_line: Any) -> str:
+    text = str(command_line or "").strip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        token = text[1:end] if end != -1 else text[1:]
+    else:
+        token = text.split(None, 1)[0]
+    return token.strip().replace("/", "\\")
+
+
+def _is_lateral_command(command_line: Any) -> bool:
+    text = str(command_line or "").strip().lower()
+    if not text:
+        return False
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    if any(marker in token for token in tokens for marker in _LATERAL_TOOL_MARKERS):
+        return True
+    if ("wmic" in basenames or "wmic.exe" in basenames) \
+            and any(token.startswith("/node:") for token in tokens):
+        return True
+    if "winrs" in text and any(token.startswith("-r:") or token == "-r" for token in tokens):
+        return True
+    if ("schtasks" in basenames or "schtasks.exe" in basenames) and "/s" in token_set:
+        return True
+    if ("sc" in basenames or "sc.exe" in basenames) \
+            and any(token.startswith("\\\\") for token in tokens) \
+            and bool(token_set & {"create", "start", "config", "stop", "delete"}):
+        return True
+    if any(marker in text for marker in _LATERAL_PS_MARKERS):
+        return True
+    if ("admin$" in text or "ipc$" in text) \
+            and any(_token_basename(token) in _LATERAL_COPY_TOOLS for token in tokens):
+        return True
+    return False
+
+
+def _lateral_command_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    if not _is_lateral_command(command_line):
+        return None
+    text = command_line.lower()
+    critical = any(marker in text for marker in _TASK_SUSPICIOUS_PATH_PARTS) \
+        or any(marker in text for marker in _TASK_ENCODED_MARKERS) \
+        or ("\\\\" in text and ("admin$" in text or "ipc$" in text))
+    severity = "critical" if critical else "high"
+    return (severity, "横向移动远程执行命令",
+            f"主体通过进程创建 API 执行疑似横向移动的远程执行命令：{command_line}")
+
+
+def _in_system_process_dir(path: str) -> bool:
+    normalized = _normalize_path_text(path)
+    if "\\" not in normalized:
+        return False
+    directory = normalized.rsplit("\\", 1)[0]
+    return _strip_drive_prefix(directory) in ("\\windows\\system32", "\\windows\\syswow64")
+
+
+def _process_masquerade_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    exe = _command_executable(command_line)
+    if not exe:
+        return None
+    basename = exe.rsplit("\\", 1)[-1].lower()
+    if basename not in _SYSTEM_PROCESS_BASENAMES:
+        return None
+    if _in_system_process_dir(exe):
+        return None
+    normalized_exe = _normalize_path_text(exe)
+    if "\\" not in normalized_exe:
+        return ("high", "系统进程名伪装",
+                f"进程创建命令行仅以裸文件名 {basename} 启动系统进程，"
+                "未给出 Windows 系统目录完整路径，疑似系统进程名伪装。")
+    severity = "critical" if _is_suspicious_caller_path(normalized_exe) else "high"
+    return (severity, "系统进程名伪装",
+            f"进程创建命令行以系统进程名 {basename} 启动，但可执行路径 {exe} "
+            "不在 Windows 系统目录，疑似系统进程名伪装。")
+
+
+def _normalize_registry_root(path: Any) -> str:
+    text = str(path or "").strip().replace("/", "\\").lower()
+    for prefix, repl in _REGISTRY_ROOT_ALIASES:
+        if text.startswith(prefix):
+            return repl + text[len(prefix):]
+    return text
+
+
+def _is_secret_registry_path(path: Any) -> bool:
+    normalized = _normalize_registry_root(path).rstrip("\\")
+    if not normalized:
+        return False
+    for prefix in _SECRET_REGISTRY_PREFIXES:
+        if normalized == prefix or normalized.startswith(prefix + "\\"):
+            return True
+    return False
+
+
+def _registry_secret_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "registry_query":
+        return None
+    path = context["object"].get("registry_path")
+    if not _is_secret_registry_path(path):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    value_name = str(context["object"].get("value_name") or "").strip()
+    target = str(path or "")
+    if value_name:
+        target = f"{target}\\{value_name}"
+    return (severity, "敏感凭据注册表查询/枚举",
+            f"主体 {caller or '(未知映像)'} 通过 {context['api']['name']} "
+            f"读取/枚举敏感凭据注册表 {target}，可能尝试获取 SAM/SECURITY/LSA 机密。")
+
+
+def _browser_secret_finding(context: dict[str, Any],
+                            browser_targets: tuple[str, ...]) -> tuple[str, str, str] | None:
+    target_image = str(context["object"].get("target_image") or "").replace("/", "\\")
+    basename = target_image.rsplit("\\", 1)[-1].lower()
+    if not basename or not _pattern_matches(basename, browser_targets):
+        return None
+    operation = str(context["api"]["operation"] or "")
+    desired_access = int(context["object"].get("desired_access") or 0)
+    hit = operation in ("read", "write", "dump", "token") or (
+        operation == "open_process" and bool(desired_access & CREDENTIAL_ACCESS_MASK))
+    if not hit:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if caller and _is_windows_owned_path(caller):
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    return (severity, "浏览器进程凭据/内存访问",
+            f"主体 {caller or '(未知映像)'} 通过 {context['api']['name']} "
+            f"访问浏览器进程 {basename} 的内存/令牌/转储，疑似窃取浏览器凭据或会话数据。")
+
+
+def _account_command_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    if not command_line.strip():
+        return None
+    text = " " + " ".join(command_line.lower().split()) + " "
+    tokens = _command_tokens(command_line)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    net_shell = bool(basenames & _ACCOUNT_SHELL_TOOLS)
+    matched = False
+    critical = False
+    if net_shell and "localgroup" in token_set and "/add" in token_set \
+            and "administrators" in token_set:
+        matched = True
+        critical = True
+    if net_shell and "user" in token_set and "/add" in token_set:
+        matched = True
+    if net_shell and "user" in token_set \
+            and any(token == "/active:yes" for token in tokens):
+        matched = True
+        critical = True
+    if "new-localuser" in text:
+        matched = True
+    if "add-localgroupmember" in text and "administrators" in text:
+        matched = True
+        critical = True
+    if not matched:
+        return None
+    severity = "critical" if critical else "high"
+    return (severity, "账户创建/提权命令",
+            f"主体通过进程创建 API 执行账户操纵命令：{command_line}")
+
+
+def _firewall_disable_command(command_line: str) -> bool:
+    text = " ".join(str(command_line or "").lower().split())
+    if not text:
+        return False
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    if "netsh" in text:
+        if "advfirewall" in token_set and "state" in token_set and "off" in token_set:
+            return True
+        if "firewall" in token_set and "opmode" in token_set \
+                and ("disable" in token_set or "mode=disable" in token_set):
+            return True
+    return bool(_PS_FIREWALL_DISABLE_RE.search(text))
+
+
+def _firewall_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    if not _firewall_disable_command(command_line):
+        return None
+    return ("critical", "防火墙配置关闭/禁用",
+            f"主体通过进程创建 API 执行关闭/禁用系统防火墙的命令：{command_line}")
+
+
+def _office_spawn_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    caller_base = caller.rsplit("\\", 1)[-1] if caller else ""
+    if not caller_base or caller_base not in _DOCUMENT_HOST_BASENAMES:
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    if not command_line.strip():
+        return None
+    exe = _command_executable(command_line).lower()
+    exe_base = exe.rsplit("\\", 1)[-1] if exe else ""
+    tokens = _command_tokens(command_line)
+    basenames = {_token_basename(token) for token in tokens}
+    if exe_base not in _SPAWN_SHELL_BASENAMES and not (basenames & _SPAWN_SHELL_BASENAMES):
+        return None
+    lower = command_line.lower()
+    critical = any(marker in lower for marker in _TASK_ENCODED_MARKERS) \
+        or any(part in lower for part in _TASK_SUSPICIOUS_PATH_PARTS)
+    severity = "critical" if critical else "high"
+    return (severity, "文档/浏览器衍生脚本宿主执行",
+            f"文档/浏览器类进程 {caller_base} 通过进程创建 API 启动脚本宿主或系统工具子进程："
+            f"{command_line}")
+
+
+def _is_wmi_abuse_command(command_line: Any) -> bool:
+    text = " ".join(str(command_line or "").lower().split())
+    if not text:
+        return False
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    if (basenames & {"wmic", "wmic.exe"}) \
+            and {"process", "call", "create"} <= token_set \
+            and not any(token.startswith("/node:") for token in tokens):
+        return True
+    if ("invoke-cimmethod" in text or "invoke-wmimethod" in text) \
+            and "win32_process" in text and "create" in text:
+        return True
+    if "register-cimindicationevent" in text or "register-wmievent" in text:
+        return True
+    return False
+
+
+def _wmi_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    if not _is_wmi_abuse_command(command_line):
+        return None
+    lower = command_line.lower()
+    critical = any(marker in lower for marker in _TASK_ENCODED_MARKERS) \
+        or any(part in lower for part in _TASK_SUSPICIOUS_PATH_PARTS) \
+        or _is_suspicious_caller_path(_normalize_path_text(context["subject"].get("image")))
+    severity = "critical" if critical else "high"
+    return (severity, "WMI 进程创建/事件订阅滥用",
+            f"主体通过进程创建 API 执行 WMI 本地进程创建或事件订阅命令：{command_line}")
+
+
+def _browser_policy_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path:
+        return None
+    root_rest: str | None = None
+    for root in _BROWSER_POLICY_ROOTS:
+        index = path.find(root)
+        if index == -1:
+            continue
+        after = path[index + len(root):]
+        if after and not after.startswith("\\"):
+            continue
+        root_rest = after.lstrip("\\")
+        break
+    if root_rest is None:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value in ("", "(default)"):
+        value = ""
+    policy_name = ""
+    for segment in (root_rest.split("\\") if root_rest else []):
+        if segment in _BROWSER_POLICY_VALUES:
+            policy_name = segment
+            break
+    if not policy_name and value in _BROWSER_POLICY_VALUES:
+        policy_name = value
+    if not policy_name:
+        return None
+    data = str(obj.get("value_data") or "").strip()
+    lower_data = data.lower()
+    caller = _normalize_path_text(context["subject"].get("image"))
+    remote = "http://" in lower_data or "https://" in lower_data
+    official = any(host in lower_data for host in _OFFICIAL_EXTENSION_HOSTS)
+    local_only = "127.0.0.1" in lower_data or "localhost" in lower_data
+    critical = _is_suspicious_caller_path(caller) \
+        or (remote and not official and not local_only)
+    severity = "critical" if critical else "high"
+    target = str(obj.get("registry_path") or "")
+    if value:
+        target = f"{target}\\{value}"
+    return (severity, "浏览器策略/扩展强制配置篡改",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 写入浏览器策略 "
+            f"{target}={data or '(空)'}，疑似劫持浏览器扩展、主页、代理或安全 DNS 配置。")
+
+
+def _network_config_command(command_line: Any) -> bool:
+    text = " ".join(str(command_line or "").lower().split())
+    if not text:
+        return False
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    has_netsh = bool(basenames & {"netsh", "netsh.exe"})
+    if has_netsh:
+        if ("dns" in token_set or "dnsservers" in token_set) \
+                and bool(token_set & {"set", "add"}):
+            return True
+        if "winhttp" in token_set and "proxy" in token_set and "set" in token_set:
+            return True
+        if "portproxy" in token_set and bool(token_set & {"add", "set"}):
+            return True
+    if any(marker in text for marker in _NETWORK_PS_DNS_CMDLETS):
+        return True
+    if "\\drivers\\etc\\hosts" in text \
+            and any(marker in text for marker in _NETWORK_HOSTS_MARKERS):
+        return True
+    has_reg = bool(basenames & {"reg", "reg.exe"})
+    if (has_netsh or has_reg) and "add" in token_set:
+        if "internet settings" in text and any(
+                value in text for value in ("proxyserver", "proxyenable", "autoconfigurl")):
+            return True
+        if "\\tcpip\\parameters" in text and "nameserver" in text:
+            return True
+    return False
+
+
+def _network_config_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if operation == "process_create":
+        command_line = str(obj.get("command_line") or "")
+        if not _network_config_command(command_line):
+            return None
+        lower = command_line.lower()
+        critical = any(marker in lower for marker in _TASK_ENCODED_MARKERS) \
+            or any(part in lower for part in _TASK_SUSPICIOUS_PATH_PARTS) \
+            or _is_suspicious_caller_path(caller)
+        severity = "critical" if critical else "high"
+        return (severity, "DNS/代理/主机解析配置篡改",
+                f"主体通过进程创建 API 修改 DNS/代理/portproxy/hosts 网络解析配置："
+                f"{command_line}")
+    if operation != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    data = str(obj.get("value_data") or "").strip()
+    matched = False
+    if "\\internet settings" in path \
+            and value in ("proxyserver", "proxyenable", "autoconfigurl", "proxyoverride"):
+        matched = True
+    if "\\tcpip\\parameters" in path and value in ("nameserver", "dnsservers"):
+        matched = True
+    if not matched:
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    target = str(obj.get("registry_path") or "")
+    if value:
+        target = f"{target}\\{value}"
+    return (severity, "DNS/代理/主机解析配置篡改",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 写入网络解析/代理配置 "
+            f"{target}={data or '(空)'}，可能劫持系统 DNS 或代理流量。")
+
+
+def _lsa_query_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    if str(api.get("operation") or "") != "lsa_query":
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if caller and _is_windows_owned_path(caller):
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    return (severity, "LSA 会话/认证信息枚举访问",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 枚举 LSA 登录会话/认证包/"
+            "账户权限信息，可能用于凭据收集或横向移动准备。")
+
+
+def _log_tamper_command(command_line: Any) -> tuple[bool, bool]:
+    text = " ".join(str(command_line or "").lower().split())
+    if not text:
+        return (False, False)
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    if (basenames & {"wevtutil", "wevtutil.exe"}) \
+            and ("cl" in token_set or "clear-log" in token_set):
+        return (True, False)
+    if "clear-eventlog" in text or "remove-eventlog" in text:
+        return (True, False)
+    if "auditpol" in text:
+        if "/clear" in text or " clear" in text:
+            return (True, True)
+        if "/set" in text and (
+                "/success:disable" in text or "/failure:disable" in text
+                or "disable" in text):
+            return (True, True)
+    return (False, False)
+
+
+def _log_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    hit, audit = _log_tamper_command(command_line)
+    if not hit:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    critical = audit or _is_suspicious_caller_path(caller)
+    severity = "critical" if critical else "high"
+    return (severity, "事件日志/审计策略被清除或禁用",
+            f"主体通过进程创建 API 清除事件日志或禁用审计策略：{command_line}")
+
+
+def _amsi_evasion_command(command_line: Any) -> tuple[bool, bool]:
+    """识别高置信 AMSI/ETW 绕过命令行，返回 (命中, 是否强特征)。"""
+    text = " ".join(str(command_line or "").lower().split())
+    if not text:
+        return (False, False)
+    if "amsiinitfailed" in text:
+        return (True, True)
+    if "amsiutils" in text and any(
+            token in text for token in ("getfield", "getfields", "setvalue", "nonpublic", "assembly")):
+        return (True, True)
+    if "amsiscanbuffer" in text and any(
+            token in text for token in ("virtualprotect", "writeprocessmemory",
+                                        "memcpy", "patch", "0x", "address")):
+        return (True, True)
+    if "amsi.dll" in text and any(
+            token in text for token in ("virtualprotect", "writeprocessmemory", "unhook", "patch")):
+        return (True, True)
+    etw_bypass = False
+    etw_name = "complus_etwenabled"
+    etw_index = text.find(etw_name)
+    if etw_index >= 0:
+        tail = text[etw_index + len(etw_name):etw_index + len(etw_name) + 24]
+        tail = tail.lstrip(" \"'")
+        if tail.startswith("="):
+            value = tail[1:].lstrip(" \"'")
+            etw_bypass = value.startswith("0")
+    amsi_bypass = any(
+        phrase in text for phrase in (
+            "amsi bypass", "amsi-bypass", "amsi_bypass", "amsibypass",
+            "amsi 绕过", "amsi绕过", "绕过 amsi", "绕过amsi"))
+    return (bool(etw_bypass or amsi_bypass), False)
+
+
+def _amsi_evasion_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    hit, strong = _amsi_evasion_command(command_line)
+    if not hit:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    critical = strong or _is_suspicious_caller_path(caller)
+    severity = "critical" if critical else "high"
+    return (severity, "AMSI/ETW 安全接口绕过",
+            f"主体通过进程创建 API 执行 AMSI/ETW 绕过命令：{command_line}")
+
+
+def _credential_store_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    if str(api.get("operation") or "") != "credential_query":
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if caller and _is_windows_owned_path(caller):
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    return (severity, "Windows 凭据管理器访问",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 读取/枚举/写入/删除 "
+            "Windows 凭据管理器凭据，疑似窃取或持久化凭据。")
+
+
+def _debug_attach_finding(context: dict[str, Any],
+                          browser_targets: tuple[str, ...]
+                          ) -> tuple[str, str, str] | None:
+    api = context["api"]
+    if str(api.get("operation") or "") != "debug_attach":
+        return None
+    target = _normalize_path_text(context["object"].get("target_image"))
+    target_base = target.rsplit("\\", 1)[-1] if target else ""
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious = _is_suspicious_caller_path(caller)
+    caller_display = caller or "(未知映像)"
+    api_name = str(api.get("name") or "")
+    if target_base in _CRITICAL_SYSTEM_PROCESSES or target_base in _SECURITY_PROCESSES:
+        return ("critical", "敏感进程调试附加",
+                f"主体 {caller_display} 通过 {api_name} 对关键/安全进程 {target_base} 附加调试器，"
+                "可能窃取凭据或篡改受保护进程内存。")
+    if target_base and _pattern_matches(target_base, browser_targets):
+        severity = "critical" if suspicious else "high"
+        return (severity, "浏览器进程调试附加",
+                f"主体 {caller_display} 通过 {api_name} 对浏览器进程 {target_base} 附加调试器，"
+                "可能窃取会话/Cookie 或篡改浏览器内存。")
+    if not suspicious:
+        return None
+    target_display = target_base or "(未知目标)"
+    return ("high", "可疑进程调试附加",
+            f"来自可疑/未知路径的进程 {caller_display} 通过 {api_name} 对目标进程 "
+            f"{target_display} 附加调试器。")
+
+
+def _is_file_assoc_open_command(path: str) -> bool:
+    marker = "\\classes\\"
+    index = path.find(marker)
+    if index == -1:
+        return False
+    rest = path[index + len(marker):]
+    suffix = "\\shell\\open\\command"
+    if not rest.endswith(suffix):
+        return False
+    prefix = rest[:-len(suffix)].strip("\\")
+    if not prefix:
+        return False
+    if prefix.startswith("."):
+        return prefix[1:].lower() in _FILE_ASSOC_SENSITIVE_EXTENSIONS
+    return prefix.split("\\", 1)[0].lower() in _FILE_ASSOC_PROGIDS
+
+
+def _file_assoc_hijack_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or not _is_file_assoc_open_command(path):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value not in ("", "(default)", "default"):
+        return None
+    data = str(obj.get("value_data") or "").strip()
+    if not data:
+        return None
+    lower_data = data.lower()
+    suspicious = _payload_is_suspicious(data) or any(
+        marker in lower_data for marker in _FILE_ASSOC_COMMAND_MARKERS)
+    if not suspicious:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    critical = _is_suspicious_caller_path(caller) or any(
+        marker in lower_data for marker in _FILE_ASSOC_COMMAND_MARKERS)
+    severity = "critical" if critical else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    return (severity, "文件关联/打开命令劫持",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 篡改文件关联打开命令 "
+            f"{target}={data}，疑似劫持文件打开行为以执行恶意载荷。")
+
+
+def _office_trusted_location_suspicious(data: Any) -> bool:
+    lower = str(data or "").strip().lower()
+    if not lower:
+        return False
+    if lower.startswith("\\\\") or "http://" in lower or "https://" in lower:
+        return True
+    return any(part in lower for part in _OFFICE_TRUSTED_LOCATION_MARKERS)
+
+
+def _office_macro_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or "\\microsoft\\office\\" not in path:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value in ("", "(default)"):
+        value = ""
+    data = str(obj.get("value_data") or "").strip()
+    lower_data = data.lower()
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    api_name = str(api.get("name") or "")
+    path_display = str(obj.get("registry_path") or "")
+    target = f"{path_display}\\{value or '(默认)'}"
+    if "\\security\\" not in path and not path.endswith("\\security"):
+        return None
+    if value == "vbawarnings" and data == "1":
+        return ("critical", "Office 宏安全/受信任位置篡改",
+                f"主体 {caller or '(未知映像)'} 通过 {api_name} 修改 Office 宏安全设置 "
+                f"{target}={data}，可能允许恶意宏执行或绕过受保护视图。")
+    if value == "blockcontentexecutionfrominternet" and lower_data in ("0", "false"):
+        return ("critical", "Office 宏安全/受信任位置篡改",
+                f"主体 {caller or '(未知映像)'} 通过 {api_name} 修改 Office 宏安全设置 "
+                f"{target}={data}，可能允许恶意宏执行或绕过受保护视图。")
+    if value == "accessvbom" and lower_data in ("1", "true"):
+        severity = "critical" if suspicious_caller else "high"
+        return (severity, "Office 宏安全/受信任位置篡改",
+                f"主体 {caller or '(未知映像)'} 通过 {api_name} 修改 Office 宏安全设置 "
+                f"{target}={data}，可能允许恶意宏执行或绕过受保护视图。")
+    if "\\trusted locations" in path and value == "path" \
+            and _office_trusted_location_suspicious(data):
+        return ("critical", "Office 宏安全/受信任位置篡改",
+                f"主体 {caller or '(未知映像)'} 通过 {api_name} 将受信任位置 "
+                f"{target} 设置为可疑路径 {data}，可能诱导 Office 直接启用恶意宏/文档内容。")
+    return None
+
+
+def _lolbin_command_hit(command_line: Any) -> bool:
+    text = " ".join(str(command_line or "").lower().split())
+    if not text:
+        return False
+    tokens = _command_tokens(text)
+    basenames = {_token_basename(token) for token in tokens}
+    if not (basenames & _LOLBIN_DOWNLOAD_BASENAMES):
+        return False
+    has_url = "http://" in text or "https://" in text
+    if (basenames & {"certutil", "certutil.exe"}) and has_url \
+            and any(token in ("-urlcache", "/urlcache", "-verifyctl", "/verifyctl")
+                    for token in tokens):
+        return True
+    if (basenames & {"bitsadmin", "bitsadmin.exe"}) and has_url \
+            and any(token in ("transfer", "/transfer") for token in tokens):
+        return True
+    if (basenames & {"mshta", "mshta.exe"}) and (
+            has_url or "javascript:" in text or "vbscript:" in text):
+        return True
+    if (basenames & {"regsvr32", "regsvr32.exe"}) and (
+            "scrobj.dll" in text or (has_url and ("/i:" in text or "-i:" in text))):
+        return True
+    if (basenames & {"rundll32", "rundll32.exe"}) and (
+            "javascript:" in text or has_url):
+        return True
+    return False
+
+
+def _lolbin_command_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    command_line = str(context["object"].get("command_line") or "")
+    if not _lolbin_command_hit(command_line):
+        return None
+    lower = command_line.lower()
+    critical = any(marker in lower for marker in _LOLBIN_CRITICAL_MARKERS) \
+        or any(part in lower for part in _TASK_SUSPICIOUS_PATH_PARTS)
+    severity = "critical" if critical else "high"
+    return (severity, "LOLBin 下载/脚本执行命令行",
+            f"主体通过进程创建 API 执行高风险 LOLBin 命令：{command_line}")
+
+
+def _root_cert_install_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path:
+        return None
+    prefixes = (
+        "\\systemcertificates\\root\\certificates\\",
+        "\\systemcertificates\\root\\protectedroots",
+    )
+    if not any(prefix in path for prefix in prefixes):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if caller and _is_windows_owned_path(caller):
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    value = str(obj.get("value_name") or "").strip().strip("\"") or "(默认)"
+    return (severity, "根证书存储写入/安装",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 向 {obj.get('registry_path')} "
+            f"写入根证书配置（value={value}），可能尝试安装不受信任根证书实施中间人劫持。")
+
+
+def _shell_folder_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or not (
+            path.endswith("\\currentversion\\explorer\\user shell folders")
+            or path.endswith("\\currentversion\\explorer\\shell folders")):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    expected = _SHELL_FOLDER_EXPECTED_SUFFIX.get(value)
+    if expected is None:
+        return None
+    data = str(obj.get("value_data") or "").strip()
+    if not data:
+        return None
+    lower_data = data.lower().rstrip("\\")
+    unc_or_url = lower_data.startswith("\\\\") or "http://" in lower_data \
+        or "https://" in lower_data
+    if not unc_or_url and lower_data.endswith(expected):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    critical = _is_suspicious_caller_path(caller) or unc_or_url
+    severity = "critical" if critical else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    return (severity, "用户 Shell 文件夹重定向劫持",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 将用户 Shell 文件夹 {target} "
+            f"重定向为异常路径 {data}，偏离标准用户目录布局，可能用于劫持启动项/桌面/文档访问或隐藏持久化。")
+
+
+def _native_messaging_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or "\\nativemessaginghosts" not in path:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value not in ("", "(default)", "default"):
+        return None
+    data = str(obj.get("value_data") or "").strip().strip("\"")
+    if not data:
+        return None
+    lower_data = data.lower()
+    unc_or_url = lower_data.startswith("\\\\") or "http://" in lower_data \
+        or "https://" in lower_data
+    bad_suffix = lower_data.endswith(_NATIVE_MESSAGING_BAD_SUFFIXES)
+    suspicious = unc_or_url or bad_suffix or any(
+        marker in lower_data for marker in _NATIVE_MESSAGING_SUSPICIOUS_MARKERS)
+    if not suspicious:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    critical = _is_suspicious_caller_path(caller) or unc_or_url or bad_suffix
+    severity = "critical" if critical else "high"
+    return (severity, "浏览器本机消息宿主注册篡改",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 注册浏览器本机消息宿主 "
+            f"{obj.get('registry_path')} -> {data}，指向可疑/用户可写清单路径，可能用于扩展提权或持久化执行。")
+
+
+def _print_provider_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or "\\control\\print\\" not in path or not any(
+            part in path for part in _PRINT_PROVIDER_PATH_PARTS):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if caller and _is_windows_owned_path(caller):
+        return None
+    data = str(obj.get("value_data") or "").strip().strip("\"")
+    if not data:
+        return None
+    lower_data = data.lower()
+    normalized_data = _normalize_path_text(data)
+    unc_or_url = lower_data.startswith("\\\\") or "http://" in lower_data \
+        or "https://" in lower_data
+    suspicious = _payload_is_suspicious(data) or unc_or_url or (
+        normalized_data.endswith((".dll", ".exe"))
+        and not _is_windows_owned_path(normalized_data))
+    if not suspicious:
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    return (severity, "打印提供程序/监视器注册劫持",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 写入打印提供程序/监视器/处理器配置 "
+            f"{target}={data}，指向可疑模块路径，可能用于打印流程劫持或持久化。")
+
+
+def _lsa_package_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or not (
+            path.endswith("\\control\\lsa") or path.endswith("\\control\\lsa\\osconfig")):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value not in _LSA_PACKAGE_VALUES:
+        return None
+    data = str(obj.get("value_data") or "").strip()
+    if not data:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if caller and _is_windows_owned_path(caller):
+        return None
+    lower_data = data.lower()
+    normalized_data = _normalize_path_text(data)
+    suspicious = (
+        lower_data.startswith("\\\\") or "http://" in lower_data
+        or "https://" in lower_data
+        or any(marker in lower_data for marker in _LSA_PACKAGE_SUSPICIOUS_MARKERS)
+        or ".dll" in lower_data
+        or (("\\" in lower_data or "/" in lower_data)
+            and not _is_windows_owned_path(normalized_data)))
+    if not suspicious:
+        return None
+    severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    return (severity, "LSA 认证/安全包配置篡改",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 修改 LSA 包列表 {target}={data}，"
+            "可能注入恶意安全/认证包以劫持登录凭据或持久化。")
+
+
+def _office_addin_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or "\\microsoft\\office\\" not in path or "\\addins\\" not in path:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    data = str(obj.get("value_data") or "").strip()
+    if not data:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    if value in _OFFICE_ADDIN_MANIFEST_VALUES:
+        lower_data = data.lower()
+        normalized_data = _normalize_path_text(data)
+        unc_or_url = lower_data.startswith("\\\\") or "http://" in lower_data \
+            or "https://" in lower_data
+        suspicious = unc_or_url or any(
+            marker in lower_data for marker in _OFFICE_ADDIN_SUSPICIOUS_MARKERS) or (
+            normalized_data.endswith(_OFFICE_ADDIN_BAD_SUFFIXES)
+            and not _is_windows_owned_path(normalized_data))
+        if not suspicious:
+            return None
+        severity = "critical" if (suspicious_caller or unc_or_url) else "high"
+        return (severity, "Office 加载项注册劫持",
+                f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 将 Office 加载项 {target} "
+                f"指向可疑清单/路径 {data}，可能借加载项实现持久化或代码执行。")
+    if value == "loadbehavior" and data.lower() in ("3", "16", "18") \
+            and suspicious_caller:
+        return ("high", "Office 加载项注册劫持",
+                f"来自可疑/未知路径的进程 {caller} 通过 {api.get('name')} 修改 Office 加载项 "
+                f"{target}={data}（启动时加载），可能利用加载项实现持久化。")
+    return None
+
+
+def _winlogon_extension_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or "\\currentversion\\winlogon" not in path:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    data = str(obj.get("value_data") or "").strip()
+    if not data:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    if path.endswith("\\winlogon") and value == "ginadll":
+        return ("critical", "Winlogon 扩展配置篡改",
+                f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 修改 Winlogon 扩展项 "
+                f"{target}={data}，疑似配置恶意凭据采集 DLL（GinaDLL），可能劫持登录凭据。")
+    matched = (
+        (path.endswith("\\winlogon") and value in ("notify", "appsetup"))
+        or ("\\winlogon\\notify\\" in path and value == "dllname")
+    )
+    if not matched:
+        return None
+    lower_data = data.lower()
+    normalized_data = _normalize_path_text(data)
+    unc_or_url = lower_data.startswith("\\\\") or "http://" in lower_data \
+        or "https://" in lower_data
+    has_bad_module = normalized_data.endswith((".dll", ".exe")) \
+        and not _is_windows_owned_path(normalized_data) \
+        and not normalized_data.startswith("%")
+    suspicious = _payload_is_suspicious(data) or unc_or_url or has_bad_module
+    if not suspicious:
+        return None
+    severity = "critical" if suspicious_caller else "high"
+    return (severity, "Winlogon 扩展配置篡改",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 修改 Winlogon 扩展项 {target}={data}，"
+            "可能通过登录通知/配置脚本 DLL 实现持久化或凭据窃取。")
+
+
+def _service_mentioned(text: str, service: str) -> bool:
+    return re.search(rf"(?<![a-z0-9_]){re.escape(service)}(?![a-z0-9_])", text) is not None
+
+
+def _credential_dump_command_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    raw = str(context["object"].get("command_line") or "")
+    text = " ".join(raw.lower().split())
+    if not text:
+        return None
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    exe = _command_executable(text).lower()
+    exe_base = _token_basename(exe) if exe else ""
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    matched = False
+    strong = False
+    if basenames & _CREDENTIAL_DUMP_TOOL_BASENAMES or exe_base in _CREDENTIAL_DUMP_TOOL_BASENAMES:
+        matched = True
+        strong = True
+    if "comsvcs.dll" in text and ("minidump" in text or "#24" in text):
+        matched = True
+        strong = True
+    if exe_base in ("procdump", "procdump.exe", "procdump64", "procdump64.exe") \
+            or (basenames & {"procdump", "procdump.exe", "procdump64", "procdump64.exe"}):
+        if "lsass" in text:
+            matched = True
+            if token_set & {"-ma", "-mm", "-mp", "/ma", "/mm", "/mp", "-e", "/e"}:
+                strong = True
+    if (basenames & {"reg", "reg.exe"}) and "save" in token_set:
+        hive_tokens = [token for token in tokens
+                       if token.startswith(("hklm\\", "\\registry\\machine\\"))]
+        if any("\\sam" in token or "\\system" in token or "\\security" in token
+               for token in hive_tokens):
+            matched = True
+    if (basenames & {"ntdsutil", "ntdsutil.exe"}) and (
+            "ifm" in token_set or "install from media" in text
+            or ("create" in token_set and "full" in token_set)):
+        matched = True
+        strong = True
+    if (basenames & {"esentutl", "esentutl.exe"}) and "ntds.dit" in text:
+        matched = True
+    if (basenames & {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}) \
+            and "lsass" in text and any(marker in text for marker in (
+                "minidump", "out-minidump", "dumpminidump", "comsvcs", "procdump")):
+        matched = True
+        strong = True
+    if not matched:
+        return None
+    risky_target = any(part in text for part in _DUMP_OUTPUT_PATH_PARTS) \
+        or "\\\\" in text or "http://" in text or "https://" in text
+    severity = "critical" if (strong or suspicious_caller or risky_target) else "high"
+    return (severity, "凭据转储/窃取命令行",
+            f"主体通过进程创建 API 执行凭据转储/窃取相关命令：{raw}")
+
+
+def _security_service_command_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    raw = str(context["object"].get("command_line") or "")
+    text = " ".join(raw.lower().split())
+    if not text:
+        return None
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    exe = _command_executable(text).lower()
+    exe_base = _token_basename(exe) if exe else ""
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    ps = bool(basenames & {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+              or exe_base in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"))
+    wmic = bool(basenames & {"wmic", "wmic.exe"} or exe_base in ("wmic", "wmic.exe"))
+    sc = bool(basenames & {"sc", "sc.exe"} or exe_base in ("sc", "sc.exe"))
+    net = bool(basenames & {"net", "net.exe", "net1", "net1.exe"}
+               or exe_base in ("net", "net.exe", "net1", "net1.exe"))
+    reg = bool(basenames & {"reg", "reg.exe"} or exe_base in ("reg", "reg.exe"))
+    targets: set[str] = set()
+    process_hit = ""
+    if ps:
+        ps_stop = any(command in text for command in (
+            "stop-service", "suspend-service", "remove-service", "disable-service"))
+        ps_set = "set-service" in text and any(
+            marker in text for marker in ("disabled", "stopped"))
+        if ps_stop or ps_set:
+            for service in _SECURITY_GUARD_SERVICES:
+                if _service_mentioned(text, service):
+                    targets.add(service)
+        if any(command in text for command in ("stop-process", "kill ", "taskkill")):
+            for process in _SECURITY_GUARD_PROCESSES:
+                if process in text:
+                    process_hit = process
+                    break
+    if wmic and "service" in token_set and token_set & {"stopservice", "delete", "changeservice"}:
+        for service in _SECURITY_GUARD_SERVICES:
+            if _service_mentioned(text, service):
+                targets.add(service)
+    if reg and "add" in token_set and "\\services\\" in text and "start" in token_set \
+            and token_set & {"4", "0x4"}:
+        for service in _SECURITY_GUARD_SERVICES:
+            if f"\\services\\{service}" in text:
+                targets.add(service)
+    if sc and token_set & {"stop", "delete"}:
+        for service in _SECURITY_EXTRA_SERVICES:
+            if _service_mentioned(text, service):
+                targets.add(service)
+    elif sc and "config" in token_set and token_set & {"disabled", "4", "0x4"}:
+        for service in _SECURITY_EXTRA_SERVICES:
+            if _service_mentioned(text, service):
+                targets.add(service)
+    if net and "stop" in token_set:
+        for service in _SECURITY_EXTRA_SERVICES:
+            if _service_mentioned(text, service):
+                targets.add(service)
+    if (basenames & {"taskkill", "taskkill.exe"} or exe_base in ("taskkill", "taskkill.exe")):
+        if "sysmon64.exe" in text:
+            process_hit = process_hit or "sysmon64.exe"
+        elif "sysmon.exe" in text:
+            process_hit = process_hit or "sysmon.exe"
+    if not targets and not process_hit:
+        return None
+    critical = any(service in _SECURITY_CORE_SERVICES for service in targets) \
+        or process_hit in ("msmpeng.exe", "securityhealthservice.exe", "senseir.exe", "mpcmdrun.exe") \
+        or suspicious_caller \
+        or any(marker in text for marker in _TASK_ENCODED_MARKERS)
+    severity = "critical" if critical else "high"
+    target_text = "、".join(sorted(targets)) if targets else process_hit
+    return (severity, "安全/防火墙服务被命令停用",
+            f"主体通过进程创建 API 尝试停用/删除安全、防火墙或日志监控服务/进程（{target_text}）：{raw}")
+
+
+def _remote_access_enable_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    if operation == "registry_set":
+        path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+        value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+        data = str(obj.get("value_data") or "").strip().lower()
+        if not path:
+            return None
+        rdp_path = (
+            path.endswith("\\currentcontrolset\\control\\terminal server")
+            or path.endswith("\\policies\\microsoft\\windows nt\\terminal services")
+            or path.endswith("\\currentcontrolset\\control\\terminal server\\winstations\\rdp-tcp")
+        )
+        if rdp_path and value == "fdenytsconnections" and data in ("0", "false"):
+            severity = "critical" if suspicious_caller else "high"
+            return (severity, "远程桌面（RDP）被开放",
+                    f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 写入 "
+                    f"{obj.get('registry_path')}\\{obj.get('value_name')}={data}，"
+                    "将终端服务配置为允许远程桌面连接，可能被用于远程访问或攻击者持久化入口。")
+        return None
+    if operation != "process_create":
+        return None
+    raw = str(obj.get("command_line") or "")
+    text = " ".join(raw.lower().split())
+    if not text:
+        return None
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    exe = _command_executable(text).lower()
+    exe_base = _token_basename(exe) if exe else ""
+    matched = False
+    if (basenames & {"reg", "reg.exe"} or exe_base in ("reg", "reg.exe")) \
+            and "add" in token_set and "fdenytsconnections" in text \
+            and token_set & {"0", "false"}:
+        matched = True
+    if (basenames & {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+            or exe_base in ("powershell", "powershell.exe", "pwsh", "pwsh.exe")) \
+            and any(command in text for command in (
+                "set-itemproperty", "new-itemproperty", "set-item", "new-item")) \
+            and "fdenytsconnections" in text and token_set & {"0", "false"}:
+        matched = True
+    if (basenames & {"netsh", "netsh.exe"} or exe_base in ("netsh", "netsh.exe")):
+        if "advfirewall" in token_set and "add" in token_set and "rule" in token_set \
+                and any(token == "allow" or token.endswith("=allow") for token in tokens) and (
+                    "3389" in text or "remotedesktop" in text or "remote desktop" in text):
+            matched = True
+        elif "firewall" in token_set and "remotedesktop" in text and "enable" in token_set:
+            matched = True
+    if not matched:
+        return None
+    critical = suspicious_caller \
+        or any(marker in text for marker in _TASK_ENCODED_MARKERS) \
+        or any(part in text for part in _TASK_SUSPICIOUS_PATH_PARTS)
+    severity = "critical" if critical else "high"
+    return (severity, "远程桌面（RDP）/远程访问被命令开放",
+            f"主体通过进程创建 API 开放远程桌面或远程访问入口：{raw}")
+
+
+def _browser_data_theft_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    raw = str(context["object"].get("command_line") or "")
+    text = " ".join(raw.lower().split())
+    if not text:
+        return None
+    tokens = _command_tokens(text)
+    basenames = {_token_basename(token) for token in tokens}
+    exe = _command_executable(text).lower()
+    exe_base = _token_basename(exe) if exe else ""
+    if not (basenames & _COPY_OR_ARCHIVE_BASENAMES or exe_base in _COPY_OR_ARCHIVE_BASENAMES):
+        return None
+    if not any(marker in text for marker in _BROWSER_DATA_FILE_MARKERS):
+        return None
+    if not any(marker in text for marker in _BROWSER_PROFILE_MARKERS):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    archive_used = any(marker in text for marker in _ARCHIVE_TOOL_MARKERS) \
+        or bool(basenames & {"compress-archive", "7z", "7z.exe", "7za", "7za.exe",
+                             "rar", "rar.exe", "winrar.exe", "tar", "tar.exe"})
+    risky_destination = any(part in text for part in _BROWSER_THEFT_DEST_PARTS) \
+        or "\\\\" in text or "http://" in text or "https://" in text
+    critical = suspicious_caller or risky_destination or archive_used \
+        or any(marker in text for marker in _TASK_ENCODED_MARKERS)
+    severity = "critical" if critical else "high"
+    return (severity, "浏览器凭据/会话数据被复制导出",
+            f"主体通过进程创建 API 使用复制/打包工具导出浏览器凭据或会话数据文件：{raw}")
+
+
+def _webserver_shell_spawn_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    caller_base = caller.rsplit("\\", 1)[-1] if caller else ""
+    if not caller_base:
+        return None
+    is_web = caller_base in _WEB_SERVER_BASENAMES or (
+        caller_base.startswith("tomcat") and caller_base.endswith(".exe"))
+    is_database = caller_base in _DATABASE_SERVER_BASENAMES
+    if not (is_web or is_database):
+        return None
+    raw = str(context["object"].get("command_line") or "")
+    if not raw.strip():
+        return None
+    exe = _command_executable(raw).lower()
+    exe_base = exe.rsplit("\\", 1)[-1] if exe else ""
+    tokens = _command_tokens(raw)
+    basenames = {_token_basename(token) for token in tokens}
+    if exe_base not in _SHELL_CHILD_BASENAMES and not (basenames & _SHELL_CHILD_BASENAMES):
+        return None
+    lower = raw.lower()
+    suspicious = any(marker in lower for marker in _TASK_ENCODED_MARKERS) \
+        or any(part in lower for part in _TASK_SUSPICIOUS_PATH_PARTS) \
+        or "http://" in lower or "https://" in lower
+    critical = is_web or suspicious
+    severity = "critical" if critical else "high"
+    return (severity, "服务端进程派生脚本宿主命令",
+            f"Web/数据库服务进程 {caller_base} 通过进程创建 API 启动脚本宿主或系统工具子进程：{raw}")
+
+
+def _installer_lolbin_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    if context["api"]["operation"] != "process_create":
+        return None
+    raw = str(context["object"].get("command_line") or "")
+    text = " ".join(raw.lower().split())
+    if not text:
+        return None
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    exe = _command_executable(text).lower()
+    exe_base = _token_basename(exe) if exe else ""
+    has_url = "http://" in text or "https://" in text
+    has_unc = "\\\\" in text
+    has_temp = any(part in text for part in _INSTALLER_TEMP_PARTS)
+    matched = False
+    remote_only = False
+    if (basenames & {"msiexec", "msiexec.exe"} or exe_base in ("msiexec", "msiexec.exe")) \
+            and token_set & {"/i", "-i", "/package", "-package", "/update", "-update", "/f", "-f"}:
+        if has_url or has_unc:
+            matched = True
+            remote_only = not has_url
+    if (basenames & {"installutil", "installutil.exe"}
+            or exe_base in ("installutil", "installutil.exe")):
+        if has_url or has_unc or has_temp:
+            matched = True
+    if not matched:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    critical = suspicious_caller or has_url \
+        or (not remote_only and (has_temp or has_unc)) \
+        or any(marker in text for marker in _TASK_ENCODED_MARKERS)
+    severity = "critical" if critical else "high"
+    return (severity, "安装器 LOLBin 远程/临时路径执行",
+            f"主体通过进程创建 API 使用安装器/安装工具从远程或可疑临时路径执行载荷：{raw}")
+
+
+def _netsh_helper_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    if operation == "registry_set":
+        path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+        if not any(path.endswith(suffix) for suffix in _NETSH_HELPER_KEY_SUFFIXES):
+            return None
+        data = str(obj.get("value_data") or "").strip().strip("\"")
+        if not data or ".dll" not in data.lower():
+            return None
+        lower_data = data.lower()
+        normalized_data = _normalize_path_text(data)
+        unc_or_url = lower_data.startswith("\\\\") \
+            or "http://" in lower_data or "https://" in lower_data
+        # 系统/Program Files 目录内的 Helper DLL 大多为正常安装，只有可疑调用方
+        # 或 UNC/URL/可疑路径才告警，避免第三方 VPN/驱动安装被误报。
+        if _is_windows_owned_path(normalized_data) and not unc_or_url and not suspicious_caller:
+            return None
+        display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+        target = f"{obj.get('registry_path')}\\{display_value}"
+        critical = suspicious_caller or unc_or_url or _payload_is_suspicious(data)
+        severity = "critical" if critical else "high"
+        return (severity, "Netsh 助手 DLL 持久化",
+                f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 在 {target} 注册 Netsh 助手 DLL "
+                f"{data}，可能借 netsh add helper 实现持久化或命令劫持。")
+    if operation != "process_create":
+        return None
+    raw = str(obj.get("command_line") or "")
+    text = " ".join(raw.lower().split())
+    if not text or "netsh" not in text:
+        return None
+    tokens = _command_tokens(text)
+    token_set = set(tokens)
+    basenames = {_token_basename(token) for token in tokens}
+    exe = _command_executable(text).lower()
+    exe_base = _token_basename(exe) if exe else ""
+    if not ((basenames & {"netsh", "netsh.exe"}) or exe_base in ("netsh", "netsh.exe")):
+        return None
+    if not ("add" in token_set and "helper" in token_set):
+        return None
+    dll_tokens = [token.strip("\"'") for token in tokens
+                  if token.strip("\"'").lower().endswith(".dll")]
+    if not dll_tokens:
+        return None
+    dll = dll_tokens[-1]
+    lower_dll = dll.lower()
+    normalized_dll = _normalize_path_text(dll)
+    unc_or_url = lower_dll.startswith("\\\\") \
+        or "http://" in lower_dll or "https://" in lower_dll
+    if _is_windows_owned_path(normalized_dll) and not unc_or_url and not suspicious_caller:
+        return None
+    critical = suspicious_caller or unc_or_url or _payload_is_suspicious(dll)
+    severity = "critical" if critical else "high"
+    return (severity, "Netsh 助手 DLL 持久化",
+            f"主体通过进程创建 API 执行 netsh add helper 注册助手 DLL {dll}：{raw}")
+
+
+def _safeboot_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    if operation not in ("registry_set", "registry_delete"):
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path:
+        return None
+    index = path.rfind(_SAFEBOOT_KEY_SUFFIX)
+    if index < 0:
+        return None
+    tail = path[index + len(_SAFEBOOT_KEY_SUFFIX):]
+    if tail and not tail.startswith("\\"):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    if operation == "registry_delete":
+        target = str(obj.get("registry_path") or "")
+        if display_value != "(默认)":
+            target = f"{target}\\{display_value}"
+        return ("critical", "安全模式配置篡改（SafeBoot）",
+                f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 删除安全模式启动配置 {target}，"
+                "疑似阻止系统进入安全模式以便对抗安全排查。")
+    data = str(obj.get("value_data") or "").strip()
+    if "\\option" in tail or value in _SAFEBOOT_CRITICAL_VALUES:
+        severity = "critical"
+    elif suspicious_caller:
+        severity = "critical"
+    else:
+        severity = "high"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    return (severity, "安全模式配置篡改（SafeBoot）",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 修改安全模式配置 {target}={data}，"
+            "可能改变安全模式启动项（如 AlternateShell），用于持久化或阻断安全模式排查。")
+
+
+def _wdigest_credential_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path.endswith(_WDIGEST_KEY_SUFFIX):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    data = str(obj.get("value_data") or "").strip().strip("\"").lower()
+    if value != "uselogoncredential" or data not in ("1", "true", "0x1"):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    return ("critical", "WDigest 明文凭据缓存被启用",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 将 "
+            f"{obj.get('registry_path')}\\{display_value} 设为 {data}，"
+            "启用 WDigest 明文口令缓存，凭据可被内存窃取工具直接读取。")
+
+
+def _security_restriction_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path or not any(marker in path for marker in _SECURITY_RESTRICTION_PATH_MARKERS):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value not in _SECURITY_RESTRICTION_VALUES:
+        return None
+    data = str(obj.get("value_data") or "").strip().strip("\"").lower()
+    if data not in ("1", "true", "0x1"):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    basename = caller.rsplit("\\", 1)[-1] if caller else ""
+    # 组策略刷新（svchost/gpscript）正常写入限制策略时放行，避免企业终端误报。
+    if _is_windows_owned_path(caller) and basename in _GP_TRUSTED_WRITERS \
+            and "\\policies\\" in path:
+        return None
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    severity = "critical" if suspicious_caller else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    return (severity, "安全工具/管理限制策略被启用",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 将策略 "
+            f"{obj.get('registry_path')}\\{display_value} 设为 {data}，"
+            "限制任务管理器/注册表编辑器/命令行等系统管理工具，常见于恶意软件对抗排查。")
+
+
+def _appcert_dll_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path.endswith(_APPCERT_DLLS_SUFFIX):
+        return None
+    data = str(obj.get("value_data") or "").strip().strip("\"")
+    if not data:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    lower_data = data.lower()
+    normalized_data = _normalize_path_text(data)
+    unc_or_url = lower_data.startswith("\\\\") \
+        or "http://" in lower_data or "https://" in lower_data
+    suspicious_data = unc_or_url or _payload_is_suspicious(data) or (
+        not _is_windows_owned_path(normalized_data)
+        and ("\\" in normalized_data or normalized_data.endswith(".dll")))
+    severity = "critical" if (suspicious_caller or suspicious_data) else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    return (severity, "AppCertDlls 注入持久化",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 将 AppCertDlls 项 "
+            f"{display_value} 写入 {data}，系统将在进程创建时加载该 DLL，"
+            "常被用于注入与持久化。")
+
+
+def _shell_extension_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path:
+        return None
+    hook_key = any(path.endswith(suffix) or (suffix + "\\") in path
+                   for suffix in _SHELL_HOOK_REGISTRY_SUFFIXES)
+    extension_key = any(marker in path for marker in _SHELL_EXTENSION_MARKERS)
+    if not (hook_key or extension_key):
+        return None
+    data = str(obj.get("value_data") or "").strip().strip("\"")
+    if not data:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    lower_data = data.lower()
+    normalized_data = _normalize_path_text(data)
+    unc_or_url = lower_data.startswith("\\\\") \
+        or "http://" in lower_data or "https://" in lower_data
+    path_like = ("\\" in normalized_data or "/" in data) and (
+        normalized_data.endswith(_SHELL_EXTENSION_EXEC_SUFFIXES)
+        or lower_data.startswith("\\\\"))
+    suspicious_data = unc_or_url or _payload_is_suspicious(data) or (
+        path_like and not _is_windows_owned_path(normalized_data))
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    if hook_key:
+        # ShellExecuteHooks / ShellServiceObjectDelayLoad：现代软件很少直接写入，
+        # 任何写入先 high，带可疑路径/UNC/可疑调用方升级 critical。
+        severity = "critical" if (suspicious_caller or suspicious_data) else "high"
+        return (severity, "Shell 扩展/BHO 注册劫持",
+                f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 写入 Shell 扩展注册项 "
+                f"{target}={data}，可随资源管理器/Shell 执行加载任意模块。")
+    # 图标覆盖/BHO：正常软件常写 CLSID，仅可疑数据或可疑调用方才告警。
+    if not (suspicious_data or suspicious_caller):
+        return None
+    severity = "critical" if (suspicious_caller or unc_or_url or suspicious_data) else "high"
+    return (severity, "Shell 扩展/BHO 注册劫持",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 写入 Shell 扩展/BHO 注册项 "
+            f"{target}={data}，指向可疑路径，可能劫持 Shell 扩展或加载恶意对象。")
+
+
+def _ime_hijack_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    marker_index = path.find(_IME_KEYBOARD_LAYOUTS_MARKER)
+    if marker_index < 0:
+        return None
+    tail = path[marker_index + len(_IME_KEYBOARD_LAYOUTS_MARKER):]
+    if not tail or "\\" in tail:
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    if value not in _IME_MODULE_VALUES:
+        return None
+    data = str(obj.get("value_data") or "").strip().strip("\"")
+    if not data:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    lower_data = data.lower()
+    normalized_data = _normalize_path_text(data)
+    unc_or_url = lower_data.startswith("\\\\") \
+        or "http://" in lower_data or "https://" in lower_data
+    has_path = "\\" in normalized_data or "/" in data
+    suspicious_path = has_path and not _is_windows_owned_path(normalized_data)
+    suspicious = unc_or_url or suspicious_path or _payload_is_suspicious(data) or (
+        suspicious_caller and lower_data.endswith(_IME_MODULE_SUFFIXES))
+    if not suspicious:
+        return None
+    severity = "critical" if (suspicious_caller or unc_or_url) else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    target = f"{obj.get('registry_path')}\\{display_value}"
+    return (severity, "输入法(IME)模块加载劫持",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 修改输入法/键盘布局模块配置 "
+            f"{target}={data}，可能劫持输入法加载路径或指向可疑模块。")
+
+
+def _wsh_policy_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    if str(api.get("operation") or "") != "registry_set":
+        return None
+    path = _normalize_path_text(obj.get("registry_path")).rstrip("\\")
+    if not path.endswith(_WSH_SETTINGS_SUFFIX):
+        return None
+    value = str(obj.get("value_name") or "").strip().strip("\"").lower()
+    data = str(obj.get("value_data") or "").strip().strip("\"").lower()
+    if value != "enabled" or data not in ("0", "false", "0x0"):
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    severity = "critical" if suspicious_caller else "high"
+    display_value = str(obj.get("value_name") or "").strip() or "(默认)"
+    return (severity, "Windows Script Host 策略被禁用",
+            f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 将 "
+            f"{obj.get('registry_path')}\\{display_value} 设为 {data}，"
+            "禁用 Windows Script Host 脚本执行，常被恶意软件用于规避脚本排查。")
+
+
+def _startup_folder_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    obj = context["object"]
+    operation = str(api.get("operation") or "")
+    if operation not in ("file_write", "file_move"):
+        return None
+    if operation == "file_write":
+        path = _normalize_path_text(obj.get("file_path") or obj.get("file_target"))
+    else:
+        path = _normalize_path_text(obj.get("file_target"))
+    if not path:
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    suspicious_caller = _is_suspicious_caller_path(caller)
+    basename = caller.rsplit("\\", 1)[-1] if caller else ""
+    is_startup = path.endswith("\\start menu\\programs\\startup") \
+        or any(marker in path for marker in _STARTUP_DIR_MARKERS)
+    if is_startup:
+        leaf = path.rsplit("\\", 1)[-1]
+        suffix = ("." + leaf.rsplit(".", 1)[-1]) if "." in leaf else ""
+        if suspicious_caller:
+            return ("critical", "启动目录/计划任务目录写入",
+                    f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+                    f"向开机启动目录写入文件 {path}，可能用于持久化。")
+        if suffix in _STARTUP_DANGEROUS_SUFFIXES:
+            return ("critical", "启动目录/计划任务目录写入",
+                    f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+                    f"向开机启动目录写入可执行/脚本文件 {path}，可能用于持久化。")
+        return None
+    if any(marker in path for marker in _TASKS_DIR_MARKERS):
+        if _is_windows_owned_path(caller) and basename in _TASK_SERVICE_WRITERS:
+            return None
+        severity = "critical" if suspicious_caller else "high"
+        return (severity, "启动目录/计划任务目录写入",
+                f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} 直接写入计划任务目录 "
+                f"{path}，可能绕过任务计划服务创建持久化任务。")
+    return None
+
+
+def _clipboard_access_abuse_finding(context: dict[str, Any]) -> tuple[str, str, str] | None:
+    api = context["api"]
+    if str(api.get("operation") or "") != "clipboard_read":
+        return None
+    caller = _normalize_path_text(context["subject"].get("image"))
+    if not _is_suspicious_caller_path(caller):
+        return None
+    return ("critical", "可疑进程读取剪贴板数据",
+            f"来自可疑/未知路径的进程 {caller or '(未知映像)'} 通过 {api.get('name')} "
+            "读取剪贴板内容，可能窃取口令、令牌或敏感文本。")
+
+
 def _first(mapping: dict[str, Any], *names: str) -> Any:
     """Case-insensitive first present/non-empty value lookup."""
     lowered = {str(key).lower(): value for key, value in mapping.items()}
@@ -1715,6 +3635,8 @@ class _PythonApiBehaviorGuard:
         self._allow_pids: tuple[int, ...] = ()
         self._credential_targets: tuple[str, ...] = ("lsass.exe",)
         self._privileged_targets: tuple[str, ...] = _DEFAULT_PRIVILEGED_TARGETS
+        self._browser_targets: tuple[str, ...] = _DEFAULT_BROWSER_TARGETS
+        self._mass_file_threshold = _MASS_FILE_DEFAULT_THRESHOLD
         self._detectors: tuple[str, ...] = DETECTORS
         self._allow_kernel_callers = False
         self.configure(policy or {})
@@ -1729,7 +3651,7 @@ class _PythonApiBehaviorGuard:
         allowed = {
             "mode", "window_s", "cooldown_s", "auto_terminate", "allow_images",
             "allow_pids", "credential_targets", "privileged_targets", "detectors",
-            "allow_kernel_callers",
+            "allow_kernel_callers", "browser_targets", "mass_file_threshold",
         }
         unknown = sorted(set(patch) - allowed)
         if unknown:
@@ -1743,6 +3665,8 @@ class _PythonApiBehaviorGuard:
             allow_pids = self._allow_pids
             credential_targets = self._credential_targets
             privileged_targets = self._privileged_targets
+            browser_targets = self._browser_targets
+            mass_file_threshold = self._mass_file_threshold
             detectors = self._detectors
             allow_kernel_callers = self._allow_kernel_callers
             if "mode" in patch:
@@ -1771,6 +3695,15 @@ class _PythonApiBehaviorGuard:
                                                          "privileged_targets")
                 if not privileged_targets:
                     raise ValueError("privileged_targets must not be empty")
+            if "browser_targets" in patch:
+                browser_targets = _normalize_patterns(patch["browser_targets"],
+                                                      "browser_targets")
+                if not browser_targets:
+                    raise ValueError("browser_targets must not be empty")
+            if "mass_file_threshold" in patch:
+                mass_file_threshold = _bounded_int(
+                    patch["mass_file_threshold"], "mass_file_threshold",
+                    _MASS_FILE_MIN_THRESHOLD, _MASS_FILE_MAX_THRESHOLD)
             if "allow_pids" in patch:
                 raw = patch["allow_pids"]
                 if isinstance(raw, int) and not isinstance(raw, bool):
@@ -1804,6 +3737,8 @@ class _PythonApiBehaviorGuard:
             self._allow_pids = allow_pids
             self._credential_targets = credential_targets
             self._privileged_targets = privileged_targets
+            self._browser_targets = browser_targets
+            self._mass_file_threshold = mass_file_threshold
             self._detectors = detectors
             self._allow_kernel_callers = allow_kernel_callers
             return self.policy()
@@ -1819,6 +3754,8 @@ class _PythonApiBehaviorGuard:
                 "allow_pids": list(self._allow_pids),
                 "credential_targets": list(self._credential_targets),
                 "privileged_targets": list(self._privileged_targets),
+                "browser_targets": list(self._browser_targets),
+                "mass_file_threshold": int(self._mass_file_threshold),
                 "detectors": list(self._detectors),
                 "allow_kernel_callers": self._allow_kernel_callers,
             }
@@ -2001,6 +3938,23 @@ class _PythonApiBehaviorGuard:
             "image": image,
             "expires_at": now + CONTEXT_TTL_S,
         })
+
+    def _mass_file_finding(self, context: dict[str, Any],
+                           history: list[dict[str, Any]]) -> tuple[str, str, str] | None:
+        deletes = sum(1 for row in history if row["op"] == "file_delete")
+        moves = sum(1 for row in history if row["op"] == "file_move")
+        total = deletes + moves
+        threshold = int(self._mass_file_threshold)
+        if total <= 0 or total < threshold:
+            return None
+        caller = _normalize_path_text(context["subject"].get("image"))
+        if caller and _is_windows_owned_path(caller):
+            return None
+        severity = "critical" if _is_suspicious_caller_path(caller) else "high"
+        return (severity, "批量文件删除/移动",
+                f"主体 {caller or '(未知映像)'} 在滑动窗口内连续发起 {total} 次文件删除/移动"
+                f"（file_delete={deletes}、file_move={moves}），达到批量破坏阈值 {threshold}，"
+                "疑似勒索加密或破坏性删除行为。")
 
     def _detect(self, ops: set[str], history: list[dict[str, Any]],
                 context: dict[str, Any],
@@ -2197,6 +4151,258 @@ class _PythonApiBehaviorGuard:
                 severity, title, reason = network
                 add("network_download_abuse", severity,
                     95.0 if severity == "critical" else 86.0, title, reason)
+        if "lateral_execution_abuse" in enabled:
+            lateral = _lateral_command_finding(context)
+            if lateral is not None:
+                severity, title, reason = lateral
+                add("lateral_execution_abuse", severity,
+                    93.0 if severity == "critical" else 86.0, title, reason)
+        if "process_masquerade_abuse" in enabled:
+            masquerade = _process_masquerade_finding(context)
+            if masquerade is not None:
+                severity, title, reason = masquerade
+                add("process_masquerade_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "registry_secret_abuse" in enabled:
+            secret = _registry_secret_finding(context)
+            if secret is not None:
+                severity, title, reason = secret
+                add("registry_secret_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "mass_file_abuse" in enabled:
+            mass = self._mass_file_finding(context, history)
+            if mass is not None:
+                severity, title, reason = mass
+                add("mass_file_abuse", severity,
+                    94.0 if severity == "critical" else 88.0, title, reason)
+        if "browser_secret_abuse" in enabled:
+            browser = _browser_secret_finding(context, self._browser_targets)
+            if browser is not None:
+                severity, title, reason = browser
+                add("browser_secret_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "account_manipulation_abuse" in enabled:
+            account = _account_command_finding(context)
+            if account is not None:
+                severity, title, reason = account
+                add("account_manipulation_abuse", severity,
+                    92.0 if severity == "critical" else 85.0, title, reason)
+        if "firewall_tamper_abuse" in enabled:
+            firewall = _firewall_tamper_finding(context)
+            if firewall is not None:
+                severity, title, reason = firewall
+                add("firewall_tamper_abuse", severity, 93.0, title, reason)
+        if "office_spawn_abuse" in enabled:
+            office = _office_spawn_finding(context)
+            if office is not None:
+                severity, title, reason = office
+                add("office_spawn_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "wmi_abuse" in enabled:
+            wmi = _wmi_abuse_finding(context)
+            if wmi is not None:
+                severity, title, reason = wmi
+                add("wmi_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "browser_policy_abuse" in enabled:
+            policy_hit = _browser_policy_finding(context)
+            if policy_hit is not None:
+                severity, title, reason = policy_hit
+                add("browser_policy_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "network_config_abuse" in enabled:
+            network_cfg = _network_config_finding(context)
+            if network_cfg is not None:
+                severity, title, reason = network_cfg
+                add("network_config_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "lsa_query_abuse" in enabled:
+            lsa = _lsa_query_finding(context)
+            if lsa is not None:
+                severity, title, reason = lsa
+                add("lsa_query_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "log_tamper_abuse" in enabled:
+            log_hit = _log_tamper_finding(context)
+            if log_hit is not None:
+                severity, title, reason = log_hit
+                add("log_tamper_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "amsi_evasion_abuse" in enabled:
+            amsi_hit = _amsi_evasion_finding(context)
+            if amsi_hit is not None:
+                severity, title, reason = amsi_hit
+                add("amsi_evasion_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "credential_store_abuse" in enabled:
+            cred_store = _credential_store_finding(context)
+            if cred_store is not None:
+                severity, title, reason = cred_store
+                add("credential_store_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "debug_attach_abuse" in enabled:
+            debug_attach = _debug_attach_finding(context, self._browser_targets)
+            if debug_attach is not None:
+                severity, title, reason = debug_attach
+                add("debug_attach_abuse", severity,
+                    95.0 if (severity == "critical" and title == "敏感进程调试附加")
+                    else (94.0 if severity == "critical" else 86.0), title, reason)
+        if "file_assoc_hijack_abuse" in enabled:
+            assoc = _file_assoc_hijack_finding(context)
+            if assoc is not None:
+                severity, title, reason = assoc
+                add("file_assoc_hijack_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "office_macro_abuse" in enabled:
+            macro = _office_macro_finding(context)
+            if macro is not None:
+                severity, title, reason = macro
+                add("office_macro_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "lolbin_command_abuse" in enabled:
+            lolbin = _lolbin_command_finding(context)
+            if lolbin is not None:
+                severity, title, reason = lolbin
+                add("lolbin_command_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "root_cert_install_abuse" in enabled:
+            root_cert = _root_cert_install_finding(context)
+            if root_cert is not None:
+                severity, title, reason = root_cert
+                add("root_cert_install_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "shell_folder_abuse" in enabled:
+            shell_folder = _shell_folder_abuse_finding(context)
+            if shell_folder is not None:
+                severity, title, reason = shell_folder
+                add("shell_folder_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "native_messaging_abuse" in enabled:
+            native_msg = _native_messaging_abuse_finding(context)
+            if native_msg is not None:
+                severity, title, reason = native_msg
+                add("native_messaging_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "print_provider_abuse" in enabled:
+            print_provider = _print_provider_abuse_finding(context)
+            if print_provider is not None:
+                severity, title, reason = print_provider
+                add("print_provider_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "lsa_package_abuse" in enabled:
+            lsa_package = _lsa_package_abuse_finding(context)
+            if lsa_package is not None:
+                severity, title, reason = lsa_package
+                add("lsa_package_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "office_addin_abuse" in enabled:
+            addin = _office_addin_abuse_finding(context)
+            if addin is not None:
+                severity, title, reason = addin
+                add("office_addin_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "winlogon_extension_abuse" in enabled:
+            winlogon_ext = _winlogon_extension_abuse_finding(context)
+            if winlogon_ext is not None:
+                severity, title, reason = winlogon_ext
+                add("winlogon_extension_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "credential_dump_command_abuse" in enabled:
+            dump_cmd = _credential_dump_command_finding(context)
+            if dump_cmd is not None:
+                severity, title, reason = dump_cmd
+                add("credential_dump_command_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "security_service_command_abuse" in enabled:
+            svc_cmd = _security_service_command_finding(context)
+            if svc_cmd is not None:
+                severity, title, reason = svc_cmd
+                add("security_service_command_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "remote_access_enable_abuse" in enabled:
+            remote_access = _remote_access_enable_finding(context)
+            if remote_access is not None:
+                severity, title, reason = remote_access
+                add("remote_access_enable_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "browser_data_theft_abuse" in enabled:
+            browser_data = _browser_data_theft_finding(context)
+            if browser_data is not None:
+                severity, title, reason = browser_data
+                add("browser_data_theft_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "webserver_shell_spawn_abuse" in enabled:
+            web_spawn = _webserver_shell_spawn_finding(context)
+            if web_spawn is not None:
+                severity, title, reason = web_spawn
+                add("webserver_shell_spawn_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "installer_lolbin_abuse" in enabled:
+            installer = _installer_lolbin_finding(context)
+            if installer is not None:
+                severity, title, reason = installer
+                add("installer_lolbin_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "netsh_helper_abuse" in enabled:
+            netsh_helper = _netsh_helper_abuse_finding(context)
+            if netsh_helper is not None:
+                severity, title, reason = netsh_helper
+                add("netsh_helper_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "safeboot_tamper_abuse" in enabled:
+            safeboot = _safeboot_tamper_finding(context)
+            if safeboot is not None:
+                severity, title, reason = safeboot
+                add("safeboot_tamper_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "wdigest_credential_abuse" in enabled:
+            wdigest = _wdigest_credential_abuse_finding(context)
+            if wdigest is not None:
+                severity, title, reason = wdigest
+                add("wdigest_credential_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "security_restriction_abuse" in enabled:
+            restriction = _security_restriction_abuse_finding(context)
+            if restriction is not None:
+                severity, title, reason = restriction
+                add("security_restriction_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "appcert_dll_abuse" in enabled:
+            appcert = _appcert_dll_abuse_finding(context)
+            if appcert is not None:
+                severity, title, reason = appcert
+                add("appcert_dll_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "shell_extension_abuse" in enabled:
+            shell_ext = _shell_extension_abuse_finding(context)
+            if shell_ext is not None:
+                severity, title, reason = shell_ext
+                add("shell_extension_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "ime_hijack_abuse" in enabled:
+            ime = _ime_hijack_abuse_finding(context)
+            if ime is not None:
+                severity, title, reason = ime
+                add("ime_hijack_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "wsh_policy_abuse" in enabled:
+            wsh = _wsh_policy_abuse_finding(context)
+            if wsh is not None:
+                severity, title, reason = wsh
+                add("wsh_policy_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
+        if "startup_folder_abuse" in enabled:
+            startup = _startup_folder_abuse_finding(context)
+            if startup is not None:
+                severity, title, reason = startup
+                add("startup_folder_abuse", severity,
+                    94.0 if severity == "critical" else 86.0, title, reason)
+        if "clipboard_access_abuse" in enabled:
+            clipboard = _clipboard_access_abuse_finding(context)
+            if clipboard is not None:
+                severity, title, reason = clipboard
+                add("clipboard_access_abuse", severity,
+                    93.0 if severity == "critical" else 85.0, title, reason)
         if "behavior_context_chain" in enabled and inherited is not None:
             own = [row for row in findings
                    if row["detector"] != "behavior_context_chain"
@@ -2235,12 +4441,15 @@ class _PythonApiBehaviorGuard:
                     not context["object"].get("remote")
                     and operation not in ("hook", "process_create", "registry_set",
                                           "service", "token_use", "pipe_open",
-                                          "pipe_create", "registry_delete", "driver_load",
-                                          "file_delete", "file_move", "device_open",
+                                          "pipe_create", "registry_delete", "registry_query",
+                                          "driver_load",
+                                          "file_delete", "file_move", "file_write",
+                                          "clipboard_read", "device_open",
                                           "device_control", "network_download",
                                           "network_connect", "module_load",
                                           "defense_evasion", "driver_unload",
-                                          "dpapi_decrypt", "section")):
+                                          "dpapi_decrypt", "section", "lsa_query",
+                                          "credential_query", "debug_attach")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):
@@ -2348,6 +4557,8 @@ class _PythonApiBehaviorGuard:
                 "allow_pids": list(self._allow_pids),
                 "credential_targets": list(self._credential_targets),
                 "privileged_targets": list(self._privileged_targets),
+                "browser_targets": list(self._browser_targets),
+                "mass_file_threshold": int(self._mass_file_threshold),
                 "allow_kernel_callers": self._allow_kernel_callers,
                 "active_actors": len(self._actors),
                 "schema": API_CALL_SCHEMA,
@@ -2404,8 +4615,8 @@ def _event_for(assessment: dict[str, Any],
 
 _POLICY_KEYS = (
     "mode", "window_s", "cooldown_s", "auto_terminate", "allow_images",
-    "allow_pids", "credential_targets", "privileged_targets", "detectors",
-    "allow_kernel_callers",
+    "allow_pids", "credential_targets", "privileged_targets", "browser_targets",
+    "mass_file_threshold", "detectors", "allow_kernel_callers",
 )
 
 
@@ -2414,7 +4625,7 @@ def _policy_from_status(status: dict[str, Any]) -> dict[str, Any]:
     for key in _POLICY_KEYS:
         value = status.get(key)
         if key in ("allow_images", "allow_pids", "credential_targets",
-                   "privileged_targets", "detectors"):
+                   "privileged_targets", "browser_targets", "detectors"):
             result[key] = list(value or [])
         else:
             result[key] = value
@@ -2541,15 +4752,41 @@ class ApiBehaviorGuard:
             return self._python.ingest(raw, now=now)
         current = time.monotonic() if now is None else float(now)
         try:
+            direct_ingest = getattr(self._rust_core, "apiguard_ingest", None)
+            if callable(direct_ingest):
+                return direct_ingest(self._rust_handle, raw, now=current)
             return self._rust_call("apiguard.ingest", event=raw, now=current)
         except Exception:  # noqa: BLE001 - never leak backend failures into callers
             return self._fallback_python().ingest(raw, now=current)
+
+    def ingest_with_rules(self, raw: Any, *, now: float | None = None,
+                          limit: int = 4) -> dict[str, Any] | None:
+        """一次 Rust C ABI 调用完成事件摄入 + 内置规则评估（规则包已加载时）。
+
+        返回 ``{assessment, rules_ready, rule_evaluated, rule_matches}``；
+        非 Rust 后端、旧版核心或调用失败时返回 ``None``，调用方应回退到
+        :meth:`ingest` 与原有规则评估路径。
+        """
+        if self._backend != "rust" or self._rust_core is None:
+            return None
+        direct = getattr(self._rust_core, "apiguard_ingest_rules", None)
+        if not callable(direct):
+            return None
+        current = time.monotonic() if now is None else float(now)
+        try:
+            result = direct(self._rust_handle, raw, now=current, limit=int(limit))
+        except Exception:  # noqa: BLE001 - 回退标准 ingest 路径
+            return None
+        return result if isinstance(result, dict) else None
 
     def event_for(self, assessment: dict[str, Any],
                   finding: dict[str, Any] | None = None) -> dict[str, Any] | None:
         if self._backend == "python":
             return _event_for(assessment, finding)
         try:
+            direct_event_for = getattr(self._rust_core, "apiguard_event_for", None)
+            if callable(direct_event_for):
+                return direct_event_for(assessment, finding)
             return self._rust_call("apiguard.event_for", assessment=assessment,
                                    finding=finding)
         except Exception:  # noqa: BLE001 - audit event generation never breaks callers

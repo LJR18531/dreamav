@@ -725,6 +725,8 @@ _DISK_TTL = 7 * 24 * 3600.0
 _DISK_MAX = 20000
 _DISK_FLUSH_EVERY = 32
 _DISK_WRITES = 0
+# 总开关：ScanEngine 按 cache.enabled 设置（false → 不读不写磁盘缓存）。
+_DISK_ENABLED = True
 
 
 def _cache_namespace() -> str:
@@ -755,9 +757,26 @@ def _reset_disk_cache(*, path: Path | None = None) -> None:
         _DISK_CACHE_FILE = path
 
 
+def set_disk_cache_enabled(enabled: bool) -> None:
+    """签名校验磁盘缓存总开关（由 ``ScanEngine`` 按 ``cache.enabled`` 调用）。
+
+    ``cache.enabled=false``（BrewTotal 平台版 / 极深档等）时：不读也不写
+    ``data/cache/signature_cache.json``，未落盘的内存条目直接丢弃；进程内的
+    ``_CATALOG_CACHE`` / ``_CHAIN_CACHE`` 只是同进程去重，不受影响。
+    """
+    global _DISK_ENABLED, _DISK_LOADED, _DISK_DIRTY, _DISK_WRITES
+    with _DISK_LOCK:
+        _DISK_ENABLED = bool(enabled)
+        if not _DISK_ENABLED:
+            _DISK_CACHE.clear()
+            _DISK_LOADED = False
+            _DISK_DIRTY = False
+            _DISK_WRITES = 0
+
+
 def _load_disk_cache() -> None:
     global _DISK_LOADED, _DISK_CACHE, _DISK_NAMESPACE
-    if _DISK_LOADED:
+    if _DISK_LOADED or not _DISK_ENABLED:
         return
     _DISK_LOADED = True
     _DISK_NAMESPACE = _cache_namespace()
@@ -785,6 +804,8 @@ def _disk_key(path: str) -> str | None:
 
 
 def _disk_get(path: str, field: str) -> bool | None:
+    if not _DISK_ENABLED:
+        return None
     key = _disk_key(path)
     if key is None:
         return None
@@ -801,6 +822,8 @@ def _disk_get(path: str, field: str) -> bool | None:
 
 def _disk_put(path: str, field: str, value: bool) -> None:
     global _DISK_DIRTY, _DISK_WRITES
+    if not _DISK_ENABLED:
+        return
     key = _disk_key(path)
     if key is None:
         return
@@ -823,6 +846,8 @@ def _disk_put(path: str, field: str, value: bool) -> None:
 
 def _flush_disk_cache() -> None:
     global _DISK_DIRTY, _DISK_WRITES
+    if not _DISK_ENABLED:
+        return
     with _DISK_LOCK:
         if not _DISK_DIRTY:
             return
@@ -986,6 +1011,19 @@ def _chain_ok(path: str) -> bool:
     return ok
 
 
+def embedded_chain_valid(path: str) -> bool:
+    """公开入口：文件的嵌入式签名证书链是否通过 WinVerifyTrust 本地链校验。
+
+    只做链校验（带磁盘缓存），不哈希整文件、不校验发布者名单；与
+    ``verify_authenticode_file`` 的摘要校验配合，可区分「摘要一致但证书链
+    不可信（自签名/伪造主体）」与「有效签名」。
+    """
+    text = str(path or "")
+    if not text or not os.path.isfile(text):
+        return False
+    return bool(_chain_ok(text))
+
+
 def signature_trusted(path: str, subject: str, extra: Iterable[str] = ()) -> bool:
     """签名豁免的唯一入口：可信发布者 + 真实文件 + 链校验（嵌入式或 catalog）。
 
@@ -1017,6 +1055,7 @@ def cache_stats() -> dict[str, Any]:
         "cache_entries": entries,
         "cache_ttl_hours": round(_DISK_TTL / 3600, 1),
         "namespace": namespace,
+        "disk_cache_enabled": bool(_DISK_ENABLED),
     }
 
 

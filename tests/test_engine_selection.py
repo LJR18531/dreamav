@@ -66,6 +66,8 @@ def test_explicit_selection_overrides_legacy_flags():
 
 def test_legacy_flags_still_work_when_no_selection():
     cfg = load_config()
+    # 2026-12-19 生产默认已显式切候选 A；本用例专门验证「无显式选择」时旧开关仍生效
+    cfg.set("engines.enabled", None)
     cfg.set("cache.enabled", False)
     engine = ScanEngine(cfg, use_cnn=False, use_yara=False, use_enzyme=False, use_tree=True)
     try:

@@ -221,6 +221,7 @@ class VisionDetector:
         # 旧模型（V4）用 1024 维、前 1MB 熵图；新模型（V5）512 维、256KB 头+尾
         self.legacy_features = int(self.feature_spec.get("entropy_dim", ENTROPY_DIM)) == LEGACY_ENTROPY_DIM
         self._ort: Any = None
+        self.providers: list[str] = []
         self._ort_path: Path | None = None
         self._ort_error: str | None = None
         self.ort_intra_threads = int(ort_intra_threads if ort_intra_threads is not None else default_ort_threads())
@@ -269,8 +270,11 @@ class VisionDetector:
             so.intra_op_num_threads = int(intra_threads if intra_threads is not None else self.ort_intra_threads)
             so.inter_op_num_threads = 1
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            session = ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
+            from ..models.acceleration import create_session
+
+            session, providers = create_session(ort, str(path), so)
             self._ort = session
+            self.providers = list(providers)
             self._ort_path = Path(path)
             self._ort_error = None
             return True

@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=AntiVirus
 ClassGuid={b1d1a169-c54f-4379-81db-bee7d88d7454}
 Provider=%ProviderName%
-DriverVer=12/18/2026,0.15.3.0
+DriverVer=12/19/2026,0.18.0.0
 CatalogFile=DreamAVFilter.cat
 PnpLockdown=1
 

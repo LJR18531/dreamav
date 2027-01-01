@@ -33,6 +33,7 @@ byte_entropy      256   16×16 字节-熵二维直方图（加壳检测）
 from __future__ import annotations
 
 import math
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,21 @@ FEATURE_DIM = (
     + BYTE_HIST_DIM
     + BYTE_ENT_DIM
 )
+
+# Rust 共享特征向量的固定偏移（与非 PE 直通 ABI 布局逐位一致）。
+STRINGS_OFFSET = (
+    GENERAL_DIM
+    + HEADER_DIM
+    + SECTIONS_MAX * SECTION_FEATURES
+    + LIB_DIM
+    + FUNC_DIM
+    + IMPORTS_AGG_DIM
+    + SUSPICIOUS_API_DIM
+    + EXPORTS_DIM
+)
+KEYWORD_OFFSET = STRINGS_OFFSET + STRINGS_DIM
+BYTE_HIST_OFFSET = KEYWORD_OFFSET + KEYWORD_DIM
+BYTE_ENT_OFFSET = BYTE_HIST_OFFSET + BYTE_HIST_DIM
 
 FEATURE_SET_NAME = "dreamav-pe-v5-nostamp"
 
@@ -147,21 +163,86 @@ try:
 except Exception:  # pragma: no cover - 没装 pyahocorasick 时退回逐个 in
     _KEYWORD_AUTOMATON = None
 
+# 关键字扫描的向量化预筛（V10 性能优化，语义与 keyword_hits 旧实现逐位一致）：
+# 48 个关键字先按「小写后的前 2 字节」分桶，构造 65536 项查找表；用 numpy
+# 一次把样本的小写字节流编码成相邻 2 字节索引，只对命中前 2 字节的候选位置
+# 做逐字节校验。4MB 大样本实测 ~38ms -> ~21ms，且不需要把整段 4MB 解码成
+# Python str 再喂给 Aho-Corasick。关键字长度均 >=2（当前最短为 "\\\\"）。
+_KW_BY_FIRST2: dict[int, list[tuple[str, bytes]]] = {}
+for _kw, _kb in _KEYWORD_PAIRS:
+    if len(_kb) >= 2:
+        _KW_BY_FIRST2.setdefault((_kb[0] << 8) | _kb[1], []).append((_kw, _kb))
+_KW_FIRST2_LUT = np.zeros(65536, dtype=bool)
+for _key in _KW_BY_FIRST2:
+    _KW_FIRST2_LUT[_key] = True
+_KW_ALL_LEN2 = all(len(kb) >= 2 for _, kb in _KEYWORD_PAIRS)
+
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+_EMAIL_LOCAL_CHAR_RE = re.compile(r"[\w.+-]")
+_EMAIL_DOMAIN_RE = re.compile(r"[\w-]+\.[\w.]+")
+
+
+def _has_email(s: str) -> bool:
+    r"""等价于 ``_EMAIL_RE.search(s) is not None``，但不会在超长字符串上退化。
+
+    ``[\w.+-]+@...`` 在超长串上会对每个起始位置重扫整段前缀（O(n²)）：
+    实测一个 1.3MB UPX 样本里有 819KB 的字符串，特征提取被卡住 >20 分钟。
+    '@' 不属于本地字符集 [\w.+-]，所以任何匹配的本地部分必然紧贴某个 '@' 的
+    前一个字符；这里只在 '@' 位置做锚定检查，线性扫描。
+    """
+    start = 0
+    while True:
+        p = s.find("@", start)
+        if p < 0:
+            return False
+        start = p + 1
+        if p == 0:
+            continue
+        if not _EMAIL_LOCAL_CHAR_RE.match(s, p - 1):
+            continue
+        if _EMAIL_DOMAIN_RE.match(s, p + 1):
+            return True
 
 
 def keyword_hits(sample: bytes) -> set[str]:
     """返回样本里命中的关键字集合，语义与 `kb in sample.lower()` 完全一致。
 
-    先做字节级 lower（只翻 A-Z，与旧实现相同），再 latin-1 解码喂给 Aho-Corasick；
-    解码后不再做 str.lower()，否则非 ASCII 字节的大小写规则会和字节语义不一致。
-
-    为什么不用「bytes 自动机」省掉解码（V8 试过，已回退）：pyahocorasick 的
-    ``add_word`` 只接受 str（bytes 会抛 ``TypeError: string expected``，
-    ``KEY_SEQUENCE`` 模式也不接受 bytes），失败会让整个自动机退化为逐个
-    ``bytes in`` 扫描（4MB 样本 ~60ms）。所以这里保留 str 自动机。
+    V10：大样本走 numpy 前 2 字节预筛 + 候选逐字节校验（见 ``_KW_BY_FIRST2``），
+    不再把整段 lower 字节解码成 4MB 的 Python str 再跑 Aho-Corasick；
+    小样本保留 Aho-Corasick / 逐个 in 路径，避免 numpy 固定开销。
     """
+    if _KW_ALL_LEN2 and len(sample) >= 2048:
+        low = sample.lower()
+        arr = np.frombuffer(low, dtype=np.uint8)
+        n = arr.size
+        # 相邻 2 字节 -> uint16（hi<<8 | lo），只查一次 64K 查找表
+        pairs = arr[:-1].astype(np.uint16)
+        pairs <<= 8
+        pairs |= arr[1:]
+        pos = np.flatnonzero(_KW_FIRST2_LUT[pairs])
+        hits: set[str] = set()
+        if pos.size:
+            pv = pairs[pos]
+            for key, items in _KW_BY_FIRST2.items():
+                pp = pos[pv == key]
+                if pp.size == 0:
+                    continue
+                for kw, kb in items:
+                    klen = len(kb)
+                    if klen == 2:
+                        hits.add(kw)
+                        continue
+                    cand = pp[pp <= n - klen]
+                    if cand.size == 0:
+                        continue
+                    for k in range(2, klen):
+                        cand = cand[arr[cand + k] == kb[k]]
+                        if cand.size == 0:
+                            break
+                    if cand.size:
+                        hits.add(kw)
+        return hits
     lowered = sample.lower()
     if _KEYWORD_AUTOMATON is not None:
         return {kw for _, kw in _KEYWORD_AUTOMATON.iter(lowered.decode("latin-1"))}
@@ -170,9 +251,10 @@ def keyword_hits(sample: bytes) -> set[str]:
 
 # 常见加壳节区名特征
 PACKER_SECTION_HINTS = (
-    b"upx", b"aspack", b"asprotect", b"themida", b"vmp", b"enigma", b"petite",
-    b"mpress", b"fsg", b"lzma", b"nsp", b"pec", b"packed", b"armadillo",
-    b"obsidium", b"pecompact", b"neolite", b"winlicense", b".ndata",
+    b"upx", b"aspack", b"asprotect", b"aspr", b"themida", b"vmp", b"enigma", b"petite",
+    b"mpress", b"fsg", b"lzma", b"nsp", b"nspack", b"pec", b"packed", b"armadillo",
+    b"obsidium", b"pecompact", b"neolite", b"winlicense", b".ndata", b"molebox",
+    b"thinstall", b"winupac", b"winupack", b"upack", b"packman",
 )
 
 # PE 可选头文件对齐合法值
@@ -353,6 +435,17 @@ def _byte_entropy_grid(data: bytes, limit: int = 1 << 20) -> tuple[np.ndarray, n
     return hist.astype(np.float32), grid.ravel().astype(np.float32)
 
 
+def _rust_entropy_ranges(
+    data: bytes, ranges: list[tuple[int, int]]
+) -> list[float] | None:
+    """Rust 批量区间熵直通；不可用或异常时返回 None 由上层回退 Python。"""
+    try:
+        from .. import rust_core
+        return rust_core.entropy_ranges(data, ranges)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _popcount(value: int) -> int:
     return bin(int(value) & 0xFFFFFFFF).count("1")
 
@@ -454,13 +547,38 @@ class ExportInfo:
     dir_size: int = 0
 
 
-def parse_import_table(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
-    """按 PE 规范解析导入表，语义与 C# 端 <c>ParseImports</c> 完全一致。
+class _ExportSummary:
+    """Compact Rust-preaggregated export statistics (no full name/ordinal lists)."""
 
-    不用 pefile 的 DIRECTORY_ENTRY_IMPORT 的原因：它遇到解析不了的描述符会
-    静默丢弃，还会用内置的 ordinal→名字 表把按序号导入「翻译」成名字。这两点
-    都是版本相关的内部行为，C# 端无法复现，会让双端特征出现偏差。
-    """
+    __slots__ = (
+        "num_functions", "num_names", "names_len", "names_preview",
+        "name_byte_counts", "name_len_max", "name_len_sum", "no_name",
+        "forwarders", "ordinals_unique", "ordinal_span", "dir_size",
+    )
+
+    def __init__(self, row: dict[str, Any]) -> None:
+        preview = row.get("names_preview")
+        counts = row.get("name_byte_counts")
+        if not isinstance(preview, list) or not all(isinstance(x, str) for x in preview):
+            raise ValueError("invalid names_preview")
+        if not isinstance(counts, list) or len(counts) != 256:
+            raise ValueError("invalid name_byte_counts")
+        self.num_functions = int(row["num_functions"])
+        self.num_names = int(row["num_names"])
+        self.names_len = int(row["names_len"])
+        self.names_preview = list(preview)
+        self.name_byte_counts = [int(value) for value in counts]
+        self.name_len_max = int(row["name_len_max"])
+        self.name_len_sum = int(row["name_len_sum"])
+        self.no_name = int(row["no_name"])
+        self.forwarders = int(row["forwarders"])
+        self.ordinals_unique = int(row["ordinals_unique"])
+        self.ordinal_span = int(row["ordinal_span"])
+        self.dir_size = int(row["dir_size"])
+
+
+def _parse_import_table_python(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
+    """按 PE 规范解析导入表的纯 Python 参考实现（Rust 不可用时的回退）。"""
     out: list[ImportInfo] = []
     try:
         oh = pe.OPTIONAL_HEADER
@@ -524,8 +642,8 @@ def parse_import_table(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
     return out
 
 
-def parse_export_table(data: bytes, pe: "pefile.PE") -> ExportInfo:
-    """按 PE 规范解析导出表，语义与 C# 端一致。"""
+def _parse_export_table_python(data: bytes, pe: "pefile.PE") -> ExportInfo:
+    """按 PE 规范解析导出表的纯 Python 参考实现（Rust 不可用时的回退）。"""
     info = ExportInfo()
     try:
         oh = pe.OPTIONAL_HEADER
@@ -607,7 +725,319 @@ def parse_export_table(data: bytes, pe: "pefile.PE") -> ExportInfo:
     return info
 
 
+def _pe_table_inputs(pe: "pefile.PE") -> tuple[list[int], int, bool]:
+    oh = pe.OPTIONAL_HEADER
+    is64 = int(getattr(oh, "Magic", 0)) == 0x20B
+    size_of_headers = int(getattr(oh, "SizeOfHeaders", 0) or 0)
+    flat: list[int] = []
+    for sec in getattr(pe, "sections", []) or []:
+        flat.extend((
+            int(sec.VirtualAddress),
+            int(sec.Misc_VirtualSize),
+            int(sec.SizeOfRawData),
+            int(sec.PointerToRawData),
+        ))
+    return flat, size_of_headers, is64
+
+
+def _export_from_dict(raw_export: Any) -> ExportInfo | None:
+    if not isinstance(raw_export, dict):
+        return None
+    required = (
+        "num_functions", "num_names", "names", "no_name", "forwarders",
+        "ordinals", "dir_size",
+    )
+    if any(key not in raw_export for key in required):
+        return None
+    try:
+        return ExportInfo(
+            num_functions=int(raw_export["num_functions"]),
+            num_names=int(raw_export["num_names"]),
+            names=list(raw_export["names"]),
+            no_name=int(raw_export["no_name"]),
+            forwarders=int(raw_export["forwarders"]),
+            ordinals=[int(value) for value in raw_export["ordinals"]],
+            dir_size=int(raw_export["dir_size"]),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _import_summary_from_dict(raw_summary: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_summary, dict):
+        return None
+    lib_counts = raw_summary.get("lib_counts")
+    func_counts = raw_summary.get("func_counts")
+    dll_names = raw_summary.get("dll_names")
+    funcs_per_dll = raw_summary.get("funcs_per_dll")
+    import_names = raw_summary.get("import_names")
+    if not (isinstance(lib_counts, list) and len(lib_counts) == LIB_DIM
+            and isinstance(func_counts, list) and len(func_counts) == FUNC_DIM
+            and isinstance(dll_names, list)
+            and isinstance(funcs_per_dll, list)
+            and isinstance(import_names, list)):
+        return None
+    try:
+        return {
+            "lib_counts": lib_counts,
+            "func_counts": func_counts,
+            "dll_names": dll_names,
+            "funcs_per_dll": funcs_per_dll,
+            "total_funcs": int(raw_summary.get("total_funcs") or 0),
+            "ordinal_imports": int(raw_summary.get("ordinal_imports") or 0),
+            "import_names": import_names,
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def _pe_tables_rust(
+    data: bytes, pe: "pefile.PE"
+) -> tuple[list[ImportInfo], ExportInfo, dict[str, Any] | None] | None:
+    """Rust 直通解析导入/导出表及导入特征摘要；不可用或失败时返回 None。"""
+    try:
+        from .. import rust_core
+
+        flat, size_of_headers, is64 = _pe_table_inputs(pe)
+        result = rust_core.pe_tables(data, flat, size_of_headers, is64)
+        if not isinstance(result, dict):
+            return None
+        raw_imports = result.get("imports")
+        export = _export_from_dict(result.get("export"))
+        if not isinstance(raw_imports, list) or export is None:
+            return None
+        imports: list[ImportInfo] = []
+        for row in raw_imports:
+            if not isinstance(row, dict):
+                return None
+            dll = row.get("dll")
+            funcs = row.get("functions")
+            ordinals = row.get("ordinals")
+            if not isinstance(dll, str) or not isinstance(funcs, list) \
+                    or not isinstance(ordinals, int):
+                return None
+            imports.append(ImportInfo(dll, list(funcs), int(ordinals)))
+        summary = _import_summary_from_dict(result.get("import_features"))
+        return imports, export, summary
+    except Exception:  # noqa: BLE001 - 任何异常都交给 Python 同语义实现
+        return None
+
+
+def _pe_tables_summary_rust(
+    data: bytes, pe: "pefile.PE"
+) -> tuple[ExportInfo | _ExportSummary, dict[str, Any]] | None:
+    """热路径摘要：优先使用紧凑导出统计 + 预聚合导入特征。
+
+    新 DLL 提供 ``pe_feature_tables``（导出名/序号不再整体跨 ctypes JSON 边界）；
+    旧 DLL 或异常时回退到 ``pe_tables_summary`` 的完整导出路径，保证语义一致。
+    """
+    try:
+        from .. import rust_core
+
+        flat, size_of_headers, is64 = _pe_table_inputs(pe)
+        compact = rust_core.pe_feature_tables(data, flat, size_of_headers, is64)
+        if isinstance(compact, dict):
+            try:
+                export_summary = _ExportSummary(compact.get("export_features") or {})
+            except Exception:  # noqa: BLE001 - 紧凑字段异常时回退旧接口
+                export_summary = None
+            summary = _import_summary_from_dict(compact.get("import_features"))
+            if export_summary is not None and summary is not None:
+                return export_summary, summary
+        result = rust_core.pe_tables_summary(data, flat, size_of_headers, is64)
+        if not isinstance(result, dict):
+            return None
+        export = _export_from_dict(result.get("export"))
+        summary = _import_summary_from_dict(result.get("import_features"))
+        if export is None or summary is None:
+            return None
+        return export, summary
+    except Exception:  # noqa: BLE001 - 任何异常都交给 Python 同语义实现
+        return None
+
+
+def parse_import_table(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
+    """按 PE 规范解析导入表，语义与 C# 端 <c>ParseImports</c> 完全一致。
+
+    不用 pefile 的 DIRECTORY_ENTRY_IMPORT 的原因：它遇到解析不了的描述符会
+    静默丢弃，还会用内置的 ordinal→名字 表把按序号导入「翻译」成名字。这两点
+    都是版本相关的内部行为，C# 端无法复现，会让双端特征出现偏差。
+
+    优先走 Rust 直通 C ABI；Rust 不可用或返回异常时回退纯 Python 实现。
+    """
+    parsed = _pe_tables_rust(data, pe)
+    if parsed is not None:
+        return parsed[0]
+    return _parse_import_table_python(data, pe)
+
+
+def parse_export_table(data: bytes, pe: "pefile.PE") -> ExportInfo:
+    """按 PE 规范解析导出表，语义与 C# 端一致（优先 Rust，回退 Python）。"""
+    parsed = _pe_tables_rust(data, pe)
+    if parsed is not None:
+        return parsed[1]
+    return _parse_export_table_python(data, pe)
+
+
+def _parse_pe_tables_full(
+    data: bytes, pe: "pefile.PE"
+) -> tuple[list[ImportInfo], ExportInfo, dict[str, Any] | None]:
+    parsed = _pe_tables_rust(data, pe)
+    if parsed is not None:
+        return parsed
+    return _parse_import_table_python(data, pe), _parse_export_table_python(data, pe), None
+
+
+def parse_pe_tables(data: bytes, pe: "pefile.PE") -> tuple[list[ImportInfo], ExportInfo]:
+    """一次 Rust 直通解析同时取得导入表与导出表，避免两次跨边界调用。"""
+    imports, export, _summary = _parse_pe_tables_full(data, pe)
+    return imports, export
+
+
 # ------------------------------------------------------------------ 提取器
+class _PEInfoSection:
+    """Lightweight drop-in for the pefile SectionStructure fields we consume."""
+
+    __slots__ = (
+        "Name", "Misc_VirtualSize", "VirtualAddress", "SizeOfRawData",
+        "PointerToRawData", "Characteristics", "_data", "_section_alignment",
+    )
+
+    def __init__(self, row: dict[str, Any], data: bytes, section_alignment: int) -> None:
+        name_hex = str(row["name_hex"])
+        if len(name_hex) != 16:
+            raise ValueError("section name_hex must be 16 chars")
+        self.Name = bytes.fromhex(name_hex)
+        self.Misc_VirtualSize = int(row["virtual_size"])
+        self.VirtualAddress = int(row["virtual_address"])
+        self.SizeOfRawData = int(row["size_of_raw_data"])
+        self.PointerToRawData = int(row["pointer_to_raw_data"])
+        self.Characteristics = int(row["characteristics"])
+        self._data = data
+        self._section_alignment = int(section_alignment)
+
+    def get_PointerToRawData_adj(self) -> int:
+        ptr = self.PointerToRawData
+        adjusted = ptr & ~0x1FF
+        if self._section_alignment < 0x1000 and ptr == self.VirtualAddress:
+            adjusted = ptr
+        return adjusted
+
+    def get_data(self) -> bytes:
+        # Fast-path sections are only accepted when adjusted == PointerToRawData
+        # (see _pe_info_view_rust), matching pefile's get_data() slice bounds.
+        ptr = self.PointerToRawData
+        size = self.SizeOfRawData
+        end = ptr + size
+        if end > ptr + size:
+            end = ptr + size
+        return self._data[ptr:end]
+
+
+class _PEInfoView:
+    """Duck-typed PE metadata view built from the Rust parser.
+
+    Exposes the same attributes as the subset of `pefile.PE` that the feature
+    extractor reads (FILE_HEADER / OPTIONAL_HEADER / sections / debug PDB /
+    precomputed checksum), avoiding pefile's per-file object graph.
+    """
+
+    __slots__ = (
+        "FILE_HEADER", "OPTIONAL_HEADER", "sections",
+        "DIRECTORY_ENTRY_DEBUG", "_computed_checksum",
+        "_section_features",
+    )
+
+    def __init__(self, info: dict[str, Any], data: bytes) -> None:
+        fh = info["file_header"]
+        oh = info["optional_header"]
+        self.FILE_HEADER = types.SimpleNamespace(
+            Machine=int(fh["machine"]),
+            NumberOfSections=int(fh["number_of_sections"]),
+            TimeDateStamp=int(fh["time_date_stamp"]),
+            Characteristics=int(fh["characteristics"]),
+        )
+        dirs = []
+        for row in oh["data_directories"]:
+            dirs.append(types.SimpleNamespace(
+                VirtualAddress=int(row["rva"]),
+                Size=int(row["size"]),
+            ))
+        section_alignment = int(oh["section_alignment"])
+        self.OPTIONAL_HEADER = types.SimpleNamespace(
+            Magic=int(oh["magic"]),
+            MajorLinkerVersion=int(oh["major_linker_version"]),
+            MinorLinkerVersion=int(oh["minor_linker_version"]),
+            SizeOfCode=int(oh["size_of_code"]),
+            SizeOfInitializedData=int(oh["size_of_initialized_data"]),
+            SizeOfUninitializedData=int(oh["size_of_uninitialized_data"]),
+            AddressOfEntryPoint=int(oh["address_of_entry_point"]),
+            ImageBase=int(oh["image_base"]),
+            SectionAlignment=section_alignment,
+            FileAlignment=int(oh["file_alignment"]),
+            MajorOperatingSystemVersion=int(oh["major_os_version"]),
+            MinorOperatingSystemVersion=int(oh["minor_os_version"]),
+            MajorImageVersion=int(oh["major_image_version"]),
+            MinorImageVersion=int(oh["minor_image_version"]),
+            MajorSubsystemVersion=int(oh["major_subsystem_version"]),
+            MinorSubsystemVersion=int(oh["minor_subsystem_version"]),
+            SizeOfImage=int(oh["size_of_image"]),
+            SizeOfHeaders=int(oh["size_of_headers"]),
+            CheckSum=int(oh["checksum"]),
+            Subsystem=int(oh["subsystem"]),
+            DllCharacteristics=int(oh["dll_characteristics"]),
+            SizeOfStackReserve=int(oh["size_of_stack_reserve"]),
+            SizeOfHeapReserve=int(oh["size_of_heap_reserve"]),
+            NumberOfRvaAndSizes=int(oh["number_of_rva_and_sizes"]),
+            DATA_DIRECTORY=dirs,
+        )
+        self.sections = [
+            _PEInfoSection(row, data, section_alignment)
+            for row in info["sections"]
+        ]
+        pdb_hex = info.get("pdb_path_hex")
+        if isinstance(pdb_hex, str) and pdb_hex:
+            pdb_bytes = bytes.fromhex(pdb_hex)
+            self.DIRECTORY_ENTRY_DEBUG = [
+                types.SimpleNamespace(
+                    entry=types.SimpleNamespace(PdbFileName=pdb_bytes)
+                )
+            ]
+        else:
+            self.DIRECTORY_ENTRY_DEBUG = []
+        self._computed_checksum = int(info.get("computed_checksum") or 0)
+        section_features = info.get("section_features")
+        self._section_features = section_features if isinstance(section_features, dict) else None
+
+
+def _pe_info_view_rust(data: bytes) -> _PEInfoView | None:
+    """Build the lightweight PE view via Rust; fall back to pefile on any
+    missing symbol / malformed input / unaligned raw pointer edge case."""
+    try:
+        from .. import rust_core
+
+        info = rust_core.pe_info(data)
+        if not isinstance(info, dict):
+            return None
+        oh = info.get("optional_header")
+        fh = info.get("file_header")
+        rows = info.get("sections")
+        if not isinstance(oh, dict) or not isinstance(fh, dict) or not isinstance(rows, list):
+            return None
+        if len(rows) != int(fh.get("number_of_sections", -1)):
+            return None
+        view = _PEInfoView(info, data)
+        # pefile aligns section raw pointers down to 0x200 for get_data();
+        # unaligned section tables are rare and handled by the pefile fallback
+        # so section entropy / get_data semantics stay bit-identical.
+        for sec in view.sections:
+            if sec.get_PointerToRawData_adj() != sec.PointerToRawData:
+                return None
+        return view
+    except Exception:  # noqa: BLE001 - 任何异常交给 pefile 原路径
+        return None
+
+
 class PEFeatureExtractor:
     """把 PE 字节流转换为 1644 维特征向量 + 可解释证据。"""
 
@@ -619,10 +1049,74 @@ class PEFeatureExtractor:
 
     # ------------------------------------------------------------ 主入口
     def extract(self, data: bytes) -> ExtractResult:
+        """非 PE 走 Rust 全向量直通；PE 走 Rust 共享尾部特征 + Python 头部/区段/导入导出。"""
+        try:
+            if not looks_like_pe(data):
+                fast = self._extract_non_pe_rust(data)
+                if fast is not None:
+                    return fast
+                return self._extract_python(data)
+        except Exception:  # noqa: BLE001 - 保持旧语义：坏输入由 _extract_python 统一降级
+            return self._extract_python(data)
+        shared = self._extract_shared_rust(data)
+        if shared is not None:
+            try:
+                return self._extract_python(data, shared=shared)
+            except TypeError:
+                # 兼容外部/测试对 _extract_python(data) 的单参数 monkeypatch。
+                return self._extract_python(data)
+        return self._extract_python(data)
+
+    def _extract_shared_rust(self, data: bytes) -> dict[str, Any] | None:
+        """PE 分支预取 Rust 共享特征（字符串/关键词/字节网格/整体熵）。"""
+        try:
+            from .. import rust_core
+            got = rust_core.shared_features(data)
+        except Exception:  # noqa: BLE001 - 任何异常都回退 Python
+            return None
+        if not got:
+            return None
+        try:
+            raw_vector, meta = got
+            vector = np.frombuffer(raw_vector, dtype=np.float32).copy()
+            if vector.shape[0] != FEATURE_DIM:
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        return {"vector": vector, "meta": meta}
+
+    def _extract_non_pe_rust(self, data: bytes) -> ExtractResult | None:
+        try:
+            from .. import rust_core
+            got = rust_core.nonpe_features(data)
+        except Exception:  # noqa: BLE001 - 任何异常都回退 Python，不影响检测
+            return None
+        if not got:
+            return None
+        try:
+            raw_vector, meta = got
+            vector = np.frombuffer(raw_vector, dtype=np.float32).copy()
+            if vector.shape[0] != FEATURE_DIM:
+                return None
+            mask = int(meta.get("keyword_mask") or 0)
+            keywords = [kw for idx, kw in enumerate(KEYWORDS) if (mask >> idx) & 1]
+            factors: dict[str, Any] = {
+                "file_size": len(data),
+                "valid_pe": False,
+                "file_entropy": round(float(meta.get("file_entropy") or 0.0), 3),
+                "num_strings": int(meta.get("num_strings") or 0),
+                "urls": int(meta.get("urls") or 0),
+                "keywords": keywords,
+            }
+        except Exception:  # noqa: BLE001
+            return None
+        return ExtractResult(vector, factors, ok=False, error=None)
+
+    def _extract_python(self, data: bytes, *, shared: dict[str, Any] | None = None) -> ExtractResult:
         b = _Builder(with_names=False)
         factors: dict[str, Any] = {}
         try:
-            self._fill(b, data, factors)
+            self._fill(b, data, factors, shared=shared)
             # 维度自检：任何分支写错数量都会在此暴露，而不是训练时才崩
             if b.size != FEATURE_DIM:  # pragma: no cover - 防御性断言
                 raise RuntimeError(
@@ -651,7 +1145,14 @@ class PEFeatureExtractor:
         return result
 
     # ------------------------------------------------------------ 内部实现
-    def _fill(self, b: _Builder, data: bytes, factors: dict[str, Any]) -> None:
+    def _fill(
+        self,
+        b: _Builder,
+        data: bytes,
+        factors: dict[str, Any],
+        *,
+        shared: dict[str, Any] | None = None,
+    ) -> None:
         total = len(data)
         factors["file_size"] = total
         factors["valid_pe"] = looks_like_pe(data)
@@ -659,20 +1160,37 @@ class PEFeatureExtractor:
         # ---------- general ----------
         head, tail = data[:1024], data[-1024:]
         b.add("general/file_size_log", log1p_scaled(total))
-        file_entropy = entropy_array(data[: 4 << 20])
+        head_entropy = tail_entropy = 0.0
+        if shared is not None:
+            try:
+                vec = shared["vector"]
+                meta = shared["meta"]
+                file_entropy = float(meta.get("file_entropy") or 0.0)
+                head_entropy = float(vec[2])
+                tail_entropy = float(vec[3])
+            except Exception:  # noqa: BLE001 - 共享数据异常时回退 Python
+                shared = None
+        if shared is None:
+            file_entropy = entropy_array(data[: 4 << 20])
+            head_entropy = entropy_array(head)
+            tail_entropy = entropy_array(tail)
         b.add("general/file_entropy", file_entropy)
-        b.add("general/entropy_head_1k", entropy_array(head))
-        b.add("general/entropy_tail_1k", entropy_array(tail))
+        b.add("general/entropy_head_1k", head_entropy)
+        b.add("general/entropy_tail_1k", tail_entropy)
         factors["file_entropy"] = round(file_entropy, 3)
 
         pe = None
         if factors["valid_pe"]:
-            try:
-                pe = pefile.PE(data=data, fast_load=True)
-                self._parse_directories(pe)
-            except Exception as exc:
-                factors["error"] = f"pefile: {exc}"
-                pe = None
+            # 优先使用 Rust 原生 PE 头/节区/调试目录/校验和解析，跳过 pefile
+            # 的 Python 对象图构建；非标准 PE 或旧 DLL 自动回退 pefile。
+            pe = _pe_info_view_rust(data)
+            if pe is None:
+                try:
+                    pe = pefile.PE(data=data, fast_load=True)
+                    self._parse_directories(pe)
+                except Exception as exc:
+                    factors["error"] = f"pefile: {exc}"
+                    pe = None
         if pe is None:
             for name in (
                 "num_sections", "code_ratio", "initdata_ratio", "uninitdata_ratio",
@@ -685,20 +1203,30 @@ class PEFeatureExtractor:
             self._fill_sections_zeros(b)
             self._fill_imports_zeros(b)
             self._fill_exports_zeros(b)
-            self._fill_strings(b, data, factors)
-            hist, grid = _byte_entropy_grid(data)
+            self._fill_strings(b, data, factors, shared=shared)
+            if shared is not None:
+                vec = shared["vector"]
+                hist = vec[BYTE_HIST_OFFSET:BYTE_HIST_OFFSET + BYTE_HIST_DIM]
+                grid = vec[BYTE_ENT_OFFSET:BYTE_ENT_OFFSET + BYTE_ENT_DIM]
+            else:
+                hist, grid = _byte_entropy_grid(data)
             b.extend("byte_hist", hist)
             b.extend("byte_entropy", grid)
             return
 
         try:
-            self._fill_pe(b, pe, data, factors, total)
+            self._fill_pe(b, pe, data, factors, total, shared=shared)
         finally:
             # 不调用 pe.close()：pefile 的 close() 内部会 gc.collect()，
             # 单次约 40ms，全盘扫描时是致命的。这里直接断开引用让 GC 自己回收。
             pe = None  # noqa: F841
-        self._fill_strings(b, data, factors)
-        hist, grid = _byte_entropy_grid(data)
+        self._fill_strings(b, data, factors, shared=shared)
+        if shared is not None:
+            vec = shared["vector"]
+            hist = vec[BYTE_HIST_OFFSET:BYTE_HIST_OFFSET + BYTE_HIST_DIM]
+            grid = vec[BYTE_ENT_OFFSET:BYTE_ENT_OFFSET + BYTE_ENT_DIM]
+        else:
+            hist, grid = _byte_entropy_grid(data)
         b.extend("byte_hist", hist)
         b.extend("byte_entropy", grid)
 
@@ -717,7 +1245,16 @@ class PEFeatureExtractor:
             pass
 
     # ---------------------------------------------------------- 正常 PE 分支
-    def _fill_pe(self, b: _Builder, pe: pefile.PE, data: bytes, factors: dict, total: int) -> None:
+    def _fill_pe(
+        self,
+        b: _Builder,
+        pe: pefile.PE,
+        data: bytes,
+        factors: dict,
+        total: int,
+        *,
+        shared: dict[str, Any] | None = None,
+    ) -> None:
         oh = pe.OPTIONAL_HEADER
         fh = pe.FILE_HEADER
         sections = pe.sections or []
@@ -725,13 +1262,22 @@ class PEFeatureExtractor:
         # 覆盖层（自实现，保证与 C# 端逐位一致）
         overlay_off = overlay_start(pe, total)
         overlay_size = max(0, total - overlay_off) if overlay_off else 0
+        if overlay_off:
+            got_entropy = _rust_entropy_ranges(
+                data, [(overlay_off, max(0, total - overlay_off))]
+            )
+            overlay_entropy = (
+                got_entropy[0] if got_entropy else entropy_array(data[overlay_off:])
+            )
+        else:
+            overlay_entropy = 0.0
 
         b.add("general/num_sections", len(sections))
         b.add("general/code_ratio", _safe_div(oh.SizeOfCode, total))
         b.add("general/initdata_ratio", _safe_div(oh.SizeOfInitializedData, total))
         b.add("general/uninitdata_ratio", _safe_div(oh.SizeOfUninitializedData, total))
         b.add("general/overlay_size_log", log1p_scaled(overlay_size))
-        b.add("general/overlay_entropy", entropy_array(data[overlay_off:]) if overlay_off else 0.0)
+        b.add("general/overlay_entropy", overlay_entropy)
         b.add("general/has_overlay", 1.0 if overlay_size > 0 else 0.0)
         b.add("general/image_to_file_ratio", _safe_div(oh.SizeOfImage, total))
         b.add("general/headers_ratio", _safe_div(oh.SizeOfHeaders, total))
@@ -753,9 +1299,15 @@ class PEFeatureExtractor:
         factors["timestamp"] = ts
 
         self._fill_header(b, pe, factors, total, data)
-        self._fill_sections(b, pe, sections, factors)
-        self._fill_imports(b, pe, factors, data)
-        self._fill_exports(b, pe, factors, data)
+        self._fill_sections(b, pe, sections, factors, data)
+        summary_result = _pe_tables_summary_rust(data, pe)
+        if summary_result is not None:
+            export, import_summary = summary_result
+            imports: list[ImportInfo] | None = None
+        else:
+            imports, export, import_summary = _parse_pe_tables_full(data, pe)
+        self._fill_imports(b, pe, factors, data, parsed=imports, summary=import_summary)
+        self._fill_exports(b, pe, factors, data, parsed=export)
 
     def _fill_header(self, b: _Builder, pe: pefile.PE, factors: dict, total: int, data: bytes) -> None:
         oh = pe.OPTIONAL_HEADER
@@ -801,7 +1353,10 @@ class PEFeatureExtractor:
 
         checksum_ok = 0.0
         try:
-            checksum_ok = 1.0 if pe_checksum(data) == int(oh.CheckSum) else 0.0
+            if hasattr(pe, "_computed_checksum"):
+                checksum_ok = 1.0 if int(pe._computed_checksum) == int(oh.CheckSum) else 0.0
+            else:
+                checksum_ok = 1.0 if pe_checksum(data) == int(oh.CheckSum) else 0.0
         except Exception:
             checksum_ok = 0.0
         b.add("header/checksum_valid", checksum_ok)
@@ -842,23 +1397,109 @@ class PEFeatureExtractor:
             }
         )
 
-    def _fill_sections(self, b: _Builder, pe: pefile.PE, sections: list, factors: dict) -> None:
+    def _fill_sections(
+        self,
+        b: _Builder,
+        pe: pefile.PE,
+        sections: list,
+        factors: dict,
+        data: bytes,
+    ) -> None:
         from .utils import entropy_array as _ent
 
         def _flag(chars: int, flag: int) -> float:
             return 1.0 if (int(chars) & int(flag)) else 0.0
+
+        # Rust 已在 pe_info 中预计算 12×14 节区特征与因子行；仅在无名字模式
+        # （扫描热路径）且视图提供完整块时直通，所有公式保持与下面 Python 循环一致。
+        rust_sections = getattr(pe, "_section_features", None)
+        if b.names is None and isinstance(rust_sections, dict):
+            values = rust_sections.get("values")
+            rows = rust_sections.get("sections")
+            expected_rows = min(len(sections), SECTIONS_MAX)
+            if (
+                isinstance(values, list)
+                and len(values) == SECTIONS_MAX * SECTION_FEATURES
+                and isinstance(rows, list)
+                and len(rows) == expected_rows
+            ):
+                try:
+                    per_section = []
+                    high_entropy_sections = []
+                    for row in rows:
+                        ent = float(row["entropy"])
+                        label = str(row["name"])
+                        raw_size = int(row["raw_size"])
+                        item = {
+                            "name": label,
+                            "entropy": round(ent, 3),
+                            "va": int(row["va"]),
+                            "raw_size": raw_size,
+                            "virtual_size": int(row["virtual_size"]),
+                            "executable": bool(row["executable"]),
+                            "writable": bool(row["writable"]),
+                            "packer_hint": bool(row["packer_hint"]),
+                        }
+                        per_section.append(item)
+                        if ent > 7.2 and raw_size > 512:
+                            high_entropy_sections.append(label)
+                    start = b.size
+                    b.values[start : start + len(values)] = values
+                    b.size = start + len(values)
+                    factors["sections"] = per_section
+                    factors["high_entropy_sections"] = high_entropy_sections
+                    factors["section_entropy_max"] = max(
+                        (s["entropy"] for s in per_section), default=0.0
+                    )
+                    factors["packer_hint_sections"] = [
+                        s["name"] for s in per_section if s["packer_hint"]
+                    ]
+                    return
+                except Exception:  # noqa: BLE001 - 结构异常走下方完整回退
+                    pass
+
+        # 区段熵在 Rust 中批量计算（只传偏移/长度，不复制字节切片）；异常结构回退 Python。
+        count = min(len(sections), SECTIONS_MAX)
+        section_entropies: list[float | None] = [None] * count
+        ranges: list[tuple[int, int]] = []
+        positions: list[int] = []
+        for idx in range(count):
+            sec = sections[idx]
+            try:
+                raw_ptr = getattr(sec, "PointerToRawData", None)
+                raw_size = getattr(sec, "SizeOfRawData", None)
+                if raw_ptr is None or raw_size is None:
+                    continue
+                ptr_i = int(raw_ptr)
+                size_i = int(raw_size)
+                if size_i <= 0:
+                    section_entropies[idx] = 0.0
+                    continue
+                adjusted = int(sec.get_PointerToRawData_adj())
+                if ptr_i >= 0 and adjusted == ptr_i:
+                    ranges.append((ptr_i, size_i))
+                    positions.append(idx)
+            except Exception:  # noqa: BLE001 - 异常节区回退 pefile get_data
+                continue
+        if ranges:
+            got = _rust_entropy_ranges(data, ranges)
+            if got is not None and len(got) == len(ranges):
+                for idx, value in zip(positions, got):
+                    section_entropies[idx] = float(value)
 
         high_entropy_sections = []
         per_section = []
         for i in range(SECTIONS_MAX):
             if i < len(sections):
                 sec = sections[i]
-                raw = sec.get_data() or b""
                 virt = int(getattr(sec, "Misc_VirtualSize", 0) or 0)
                 raw_size = int(getattr(sec, "SizeOfRawData", 0) or 0)
                 chars = int(getattr(sec, "Characteristics", 0) or 0)
                 name = (sec.Name or b"").rstrip(b"\x00")
-                ent = _ent(raw) if raw else 0.0
+                ent = section_entropies[i] if i < count else None
+                if ent is None:
+                    raw = sec.get_data() or b""
+                    ent = _ent(raw) if raw else 0.0
                 name_hash = stable_hash(name.decode("latin-1").lower(), 1 << 16) / 65535.0
                 packer = 1.0 if any(h in name.lower() for h in PACKER_SECTION_HINTS) else 0.0
                 pad_ratio = _safe_div(max(0, virt - raw_size), max(1, virt))
@@ -904,33 +1545,51 @@ class PEFeatureExtractor:
         factors["section_entropy_max"] = max((s["entropy"] for s in per_section), default=0.0)
         factors["packer_hint_sections"] = [s["name"] for s in per_section if s["packer_hint"]]
 
-    def _fill_imports(self, b: _Builder, pe: pefile.PE, factors: dict, data: bytes) -> None:
-        lib_vec = np.zeros(LIB_DIM, dtype=np.float32)
-        func_vec = np.zeros(FUNC_DIM, dtype=np.float32)
-        dll_func_counts: list[int] = []
-        suspicious_hits: list[str] = []
-        total_funcs = 0
-        ordinal_imports = 0
-        dll_names: list[str] = []
-        # 导入组合启发式用：小写函数名集合（只给 static_intel 做集合运算，不进模型）
-        import_names: set[str] = set()
-
-        for entry in parse_import_table(data, pe):
-            if entry.dll:
-                dll_names.append(entry.dll)
-                lib_vec[stable_hash(entry.dll, LIB_DIM)] += 1.0
-            dll_func_counts.append(len(entry.functions) + entry.ordinals)
-            for fname in entry.functions:
-                total_funcs += 1
-                if not fname:
-                    continue
-                func_vec[stable_hash(fname.lower(), FUNC_DIM)] += 1.0
-                import_names.add(fname.lower())
-                idx = _SUSPICIOUS_API_INDEX.get(fname.lower())
+    def _fill_imports(self, b: _Builder, pe: pefile.PE, factors: dict, data: bytes,
+                      *, parsed: list[ImportInfo] | None = None,
+                      summary: dict[str, Any] | None = None) -> None:
+        if summary is not None:
+            lib_vec = np.array(summary["lib_counts"], dtype=np.float32)
+            func_vec = np.array(summary["func_counts"], dtype=np.float32)
+            dll_func_counts: list[int] = summary["funcs_per_dll"]
+            dll_names: list[str] = summary["dll_names"]
+            total_funcs = int(summary["total_funcs"])
+            ordinal_imports = int(summary["ordinal_imports"])
+            # static_intel 只需要小写函数名集合；suspicious 命中按集合去重即可
+            # （原实现逐条命中再 sorted(set(...))，最终位图/因子完全一致）。
+            import_names: set[str] = set(summary["import_names"])
+            suspicious_hits: list[str] = []
+            for lower_name in import_names:
+                idx = _SUSPICIOUS_API_INDEX.get(lower_name)
                 if idx is not None:
                     suspicious_hits.append(SUSPICIOUS_APIS[idx])
-            total_funcs += entry.ordinals
-            ordinal_imports += entry.ordinals
+        else:
+            lib_vec = np.zeros(LIB_DIM, dtype=np.float32)
+            func_vec = np.zeros(FUNC_DIM, dtype=np.float32)
+            dll_func_counts = []
+            suspicious_hits = []
+            total_funcs = 0
+            ordinal_imports = 0
+            dll_names = []
+            # 导入组合启发式用：小写函数名集合（只给 static_intel 做集合运算，不进模型）
+            import_names = set()
+
+            for entry in (parsed if parsed is not None else parse_import_table(data, pe)):
+                if entry.dll:
+                    dll_names.append(entry.dll)
+                    lib_vec[stable_hash(entry.dll, LIB_DIM)] += 1.0
+                dll_func_counts.append(len(entry.functions) + entry.ordinals)
+                for fname in entry.functions:
+                    total_funcs += 1
+                    if not fname:
+                        continue
+                    func_vec[stable_hash(fname.lower(), FUNC_DIM)] += 1.0
+                    import_names.add(fname.lower())
+                    idx = _SUSPICIOUS_API_INDEX.get(fname.lower())
+                    if idx is not None:
+                        suspicious_hits.append(SUSPICIOUS_APIS[idx])
+                total_funcs += entry.ordinals
+                ordinal_imports += entry.ordinals
 
         # 计数取 log1p 并归一化，减少「函数多的程序」主导
         if total_funcs:
@@ -998,45 +1657,99 @@ class PEFeatureExtractor:
         if total_funcs == 0 and len(dll_names) == 0:
             factors["no_imports"] = True
 
-    def _fill_exports(self, b: _Builder, pe: pefile.PE, factors: dict, data: bytes) -> None:
-        info = parse_export_table(data, pe)
-        names = info.names
-        name_entropy = 0.0
-        if names:
-            joined = "".join(names).encode("latin-1", "ignore")
-            name_entropy = entropy_array(joined)
-        lengths = [len(n) for n in names] or [0]
-        ordinals = info.ordinals
-        span = (max(ordinals) - min(ordinals)) if ordinals else 0
+    def _fill_exports(self, b: _Builder, pe: pefile.PE, factors: dict, data: bytes,
+                      *, parsed: ExportInfo | _ExportSummary | None = None) -> None:
+        info = parsed if parsed is not None else parse_export_table(data, pe)
+        if isinstance(info, _ExportSummary):
+            names_len = info.names_len
+            export_names = info.names_preview
+            name_entropy = 0.0
+            if names_len > 0 and info.name_len_sum > 0:
+                # 与 entropy_array("".join(names).encode("latin-1")) 完全同式：
+                # Rust 只传 256 桶字节直方图，numpy log2 舍入与 Python 参考路径一致。
+                counts = np.asarray(info.name_byte_counts, dtype=np.float64)
+                counts = counts[counts > 0]
+                if counts.size:
+                    probs = counts / float(info.name_len_sum)
+                    name_entropy = float(-(probs * np.log2(probs)).sum())
+            max_len = int(info.name_len_max) if names_len > 0 else 0
+            mean_len = (
+                float(info.name_len_sum) / float(names_len) if names_len > 0 else 0.0
+            )
+            ordinals_unique = int(info.ordinals_unique)
+            span = int(info.ordinal_span)
+            num_functions = int(info.num_functions)
+            no_name = int(info.no_name)
+            forwarders = int(info.forwarders)
+            dir_size = int(info.dir_size)
+        else:
+            export_names = info.names
+            names_len = len(export_names)
+            name_entropy = 0.0
+            if export_names:
+                joined = "".join(export_names).encode("latin-1", "ignore")
+                name_entropy = entropy_array(joined)
+            lengths = [len(n) for n in export_names] or [0]
+            max_len = max(lengths)
+            mean_len = float(sum(lengths) / len(lengths))
+            ordinals = info.ordinals
+            ordinals_unique = len(set(ordinals))
+            span = (max(ordinals) - min(ordinals)) if ordinals else 0
+            num_functions = int(info.num_functions)
+            no_name = int(info.no_name)
+            forwarders = int(info.forwarders)
+            dir_size = int(info.dir_size)
 
-        b.add("exports/has_exports", 1.0 if info.num_functions else 0.0)
-        b.add("exports/num_exports_log", log1p_scaled(info.num_functions))
-        b.add("exports/num_names_log", log1p_scaled(len(names)))
-        b.add("exports/num_ordinal_only_log", log1p_scaled(info.no_name))
+        b.add("exports/has_exports", 1.0 if num_functions else 0.0)
+        b.add("exports/num_exports_log", log1p_scaled(num_functions))
+        b.add("exports/num_names_log", log1p_scaled(names_len))
+        b.add("exports/num_ordinal_only_log", log1p_scaled(no_name))
         b.add("exports/name_entropy", name_entropy)
-        b.add("exports/forwarder_log", log1p_scaled(info.forwarders))
+        b.add("exports/forwarder_log", log1p_scaled(forwarders))
         is_dll = bool(getattr(pe.FILE_HEADER, "Characteristics", 0) & 0x2000)
         b.add("exports/is_dll", 1.0 if is_dll else 0.0)
-        b.add("exports/export_name_max_len", float(max(lengths)))
-        b.add("exports/export_name_mean_len", float(sum(lengths) / len(lengths)))
-        b.add("exports/no_name_ratio", _safe_div(info.no_name, max(1, info.num_functions)))
-        b.add("exports/has_export_dir", 1.0 if info.dir_size else 0.0)
-        b.add("exports/num_functions_log", log1p_scaled(info.num_functions))
-        b.add("exports/num_ordinals_log", log1p_scaled(len(set(ordinals))))
+        b.add("exports/export_name_max_len", float(max_len))
+        b.add("exports/export_name_mean_len", mean_len)
+        b.add("exports/no_name_ratio", _safe_div(no_name, max(1, num_functions)))
+        b.add("exports/has_export_dir", 1.0 if dir_size else 0.0)
+        b.add("exports/num_functions_log", log1p_scaled(num_functions))
+        b.add("exports/num_ordinals_log", log1p_scaled(ordinals_unique))
         b.add("exports/ordinal_span_log", log1p_scaled(span))
-        b.add("exports/export_dir_size_log", log1p_scaled(info.dir_size))
-        is_export_obfuscated = bool(len(names) > 20 and name_entropy > 4.6)
+        b.add("exports/export_dir_size_log", log1p_scaled(dir_size))
+        is_export_obfuscated = bool(names_len > 20 and name_entropy > 4.6)
         b.add("exports/is_export_obfuscated", 1.0 if is_export_obfuscated else 0.0)
 
-        factors["num_exports"] = info.num_functions
-        factors["export_names"] = names[:20]
+        factors["num_exports"] = num_functions
+        factors["export_names"] = export_names[:20]
         # 结构启发式读取的是 factors 的人话字段，不是 1653 维特征名；
         # 以前只写了 features 的 exports/is_dll 和 is_export_obfuscated，
         # 导致 dll_hijack / suspicious_exports 两条启发式实际永远不触发。
         factors["is_dll"] = is_dll
         factors["is_export_obfuscated"] = is_export_obfuscated
 
-    def _fill_strings(self, b: _Builder, data: bytes, factors: dict) -> None:
+    def _fill_strings(
+        self,
+        b: _Builder,
+        data: bytes,
+        factors: dict,
+        *,
+        shared: dict[str, Any] | None = None,
+    ) -> None:
+        if shared is not None:
+            vec = shared["vector"]
+            meta = shared["meta"]
+            b.extend("strings", vec[STRINGS_OFFSET:STRINGS_OFFSET + STRINGS_DIM])
+            mask = int(meta.get("keyword_mask") or 0)
+            hits: list[str] = []
+            for idx, kw in enumerate(KEYWORDS):
+                is_hit = bool((mask >> idx) & 1)
+                b.add(f"keyword/{kw}", 1.0 if is_hit else 0.0)
+                if is_hit:
+                    hits.append(kw)
+            factors["num_strings"] = int(meta.get("num_strings") or 0)
+            factors["urls"] = int(meta.get("urls") or 0)
+            factors["keywords"] = hits
+            return
         sample = data[: 4 << 20]
         ascii_count, wide_count, mean_len, max_len, strings = count_strings(sample)
         kb = max(1.0, len(sample) / 1024.0)
@@ -1054,7 +1767,6 @@ class PEFeatureExtractor:
         has_current_version = b"CurrentVersion" in sample
         # 局部化热点查找（列表切片一次，避免循环里反复查全局/属性）
         ip_search = _IP_RE.search
-        email_search = _EMAIL_RE.search
         for s in strings[:20000]:
             if s.startswith(("http://", "https://", "ftp://")):
                 urls += 1
@@ -1062,7 +1774,7 @@ class PEFeatureExtractor:
             # 这两个判断走 C 层，能把 7 万多次正则调用压到几百次。
             if "." in s and ip_search(s):
                 ips += 1
-            if "@" in s and email_search(s):
+            if "@" in s and _has_email(s):
                 emails += 1
             if has_current_version and "CurrentVersion" in s:
                 regs += 1

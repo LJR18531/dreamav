@@ -460,6 +460,7 @@ _GENERIC_WRITE = 0x40000000
 _DELETE = 0x10000
 _SHARE_READ = 1
 _SHARE_READ_WRITE = 3
+_RUST_HANDLE_READ_MAX = 128 * 1024  # Rust 句柄读取上限；超过走单次 Python 文件流
 _OPEN_REPARSE_POINT = 0x00200000
 _REPARSE_POINT = 0x400
 _DIRECTORY = 0x10
@@ -571,8 +572,13 @@ def _named_file_information(handle: int, path: Path, directory: bool) -> _FileIn
     info = _FileInformation()
     if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
         raise ctypes.WinError(ctypes.get_last_error())
-    actual = ctypes.create_unicode_buffer(32768)
+    # 常见路径小于 512 个宽字符：先用小缓冲，避免每次校验都清零 64 KiB。
+    # 超长路径再按 API 返回的所需长度扩容一次，语义与固定 32768 缓冲一致。
+    actual = ctypes.create_unicode_buffer(512)
     length = kernel32.GetFinalPathNameByHandleW(handle, actual, len(actual), 0)
+    if length >= len(actual):
+        actual = ctypes.create_unicode_buffer(length + 1)
+        length = kernel32.GetFinalPathNameByHandleW(handle, actual, len(actual), 0)
     text = str(path)
     extended = "\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text
     if (kernel32.GetFileType(handle) != 1 or info.attributes & _REPARSE_POINT
@@ -685,6 +691,27 @@ def checked_file(parent: PinnedDirectory, name: str, *, write: bool = False,
 
 
 @contextmanager
+def verified_file(path: str | Path, *, share: int = _SHARE_READ):
+    """Open a regular local file with verified final path and share-read handle.
+
+    The returned handle rejects writes/deletes/replacements while held.  Path
+    reparse points, hard links, aliases and non-disk objects are rejected so
+    callers can safely hand the handle to Rust for a stable scan.
+    """
+    target = safe_file_path(path)
+    raw = kernel32.CreateFileW(str(target), _GENERIC_READ, share, None, OPEN_EXISTING,
+                               _OPEN_REPARSE_POINT, None)
+    if not raw or raw == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    handle = int(raw)
+    try:
+        info = _check_handle(handle, target, False)
+        yield handle, info
+    finally:
+        close_handle(handle)
+
+
+@contextmanager
 def file_stream(handle: int, *, write: bool = False):
     process, duplicate = kernel32.GetCurrentProcess(), wintypes.HANDLE()
     if not kernel32.DuplicateHandle(process, handle, process, ctypes.byref(duplicate), 0, False, 2):
@@ -710,6 +737,28 @@ def read_open_file(handle: int, limit: int) -> bytes:
     if len(data) > limit:
         raise OSError("超过文件读取上限")
     return data
+
+
+def read_verified_handle(handle: int, expected_size: int) -> bytes:
+    """从已验证句柄读取精确长度内容；小文件优先走 Rust，失败时回退 Python 流。
+
+    调用方已通过 ``checked_file`` / ``verified_file`` 校验并持有只共享读句柄，
+    因此这里要求实际读取长度严格等于 ``expected_size``。Rust 路径不可用时
+    保持原 ``read_open_file`` 的异常语义。Rust C ABI 需要经 ctypes 再拷贝一次
+    到 Python bytes，因此仅在 <=128 KiB 的小文件上启用；更大文件继续用
+    Python 文件流单次读取，避免多一次内存拷贝拖慢中等文件。
+    """
+    size = int(expected_size)
+    if 0 < size <= _RUST_HANDLE_READ_MAX:
+        try:
+            from .. import rust_core
+
+            data = rust_core.read_handle_bytes(handle, size)
+        except Exception:  # noqa: BLE001 - 旧 DLL/桥异常回退 Python 读取
+            data = None
+        if isinstance(data, bytes) and len(data) == size:
+            return data
+    return read_open_file(handle, size)
 
 
 def delete_open_file(handle: int) -> None:
@@ -836,9 +885,12 @@ def nt_to_dos_path(path: str | Path) -> str:
 @dataclass(frozen=True)
 class FileChange:
     root: str
-    action: str  # added|removed|modified|renamed_old|renamed_new|overflow
+    action: str  # added|removed|modified|renamed_old|renamed_new|overflow|burst
     path: str
     source: int = 0
+    count: int = 0
+    burst_counted: bool = False
+    stabilized: bool = False
 
 
 _ACTION_NAMES = {

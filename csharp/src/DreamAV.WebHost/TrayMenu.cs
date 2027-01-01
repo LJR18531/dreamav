@@ -175,22 +175,22 @@ internal sealed class TrayMenuForm : Form
 
     // ------------------------------------------------------------ 绘制
 
-    private Color BrandIndigo => Color.FromArgb(79, 70, 229);
-    private Color BrandIndigoLight => Color.FromArgb(99, 102, 241);
-    private Color BrandViolet => Color.FromArgb(124, 58, 237);
-    private Color BrandVioletLight => Color.FromArgb(139, 92, 246);
+    private Color BrandIndigo => Color.FromArgb(59, 109, 246);
+    private Color BrandIndigoLight => Color.FromArgb(84, 128, 250);
+    private Color BrandViolet => Color.FromArgb(54, 103, 234);
+    private Color BrandVioletLight => Color.FromArgb(100, 142, 252);
     private Color BrandInk => _c.Accent;
     private Color HoverFill => _c.AccentSoft;
-    private Color PressedFill => _c.Dark ? Color.FromArgb(40, 53, 104) : Color.FromArgb(226, 231, 255);
-    private Color TileFill => _c.Dark ? Color.FromArgb(22, 31, 48) : Color.FromArgb(247, 249, 252);
-    private Color TilePressed => _c.Dark ? Color.FromArgb(25, 35, 56) : Color.FromArgb(235, 240, 250);
-    private Color TileLine => _c.Dark ? Color.FromArgb(36, 50, 72) : Color.FromArgb(230, 235, 243);
-    private Color HeaderTop => _c.Dark ? Color.FromArgb(24, 31, 61) : Color.FromArgb(240, 242, 255);
-    private Color HeaderAccent => _c.Dark ? Color.FromArgb(43, 54, 112) : Color.FromArgb(223, 230, 255);
-    private Color FooterFill => _c.Dark ? Color.FromArgb(22, 30, 46) : Color.FromArgb(247, 249, 252);
+    private Color PressedFill => _c.Dark ? Color.FromArgb(34, 42, 62) : Color.FromArgb(232, 240, 255);
+    private Color TileFill => _c.Dark ? Color.FromArgb(26, 31, 43) : Color.FromArgb(247, 249, 253);
+    private Color TilePressed => _c.Dark ? Color.FromArgb(30, 37, 51) : Color.FromArgb(237, 242, 252);
+    private Color TileLine => _c.Dark ? Color.FromArgb(42, 50, 66) : Color.FromArgb(230, 235, 243);
+    private Color HeaderTop => _c.Dark ? Color.FromArgb(22, 29, 46) : Color.FromArgb(243, 246, 252);
+    private Color HeaderAccent => _c.Dark ? Color.FromArgb(42, 54, 88) : Color.FromArgb(228, 236, 252);
+    private Color FooterFill => _c.Dark ? Color.FromArgb(22, 27, 38) : Color.FromArgb(247, 249, 253);
     private Color DangerInk => _c.Danger;
     private Color DangerHover => _c.DangerSoft;
-    private Color GreenDot => _c.Dark ? Color.FromArgb(74, 222, 128) : Color.FromArgb(22, 163, 74);
+    private Color GreenDot => _c.Dark ? Color.FromArgb(72, 196, 146) : Color.FromArgb(20, 135, 90);
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -256,8 +256,8 @@ internal sealed class TrayMenuForm : Form
                 rect.Height / 2.2f);
             g.FillPath(shadow, shadowPath);
         }
-        var from = pressed ? Color.FromArgb(67, 56, 202) : hover ? BrandIndigoLight : BrandIndigo;
-        var to = pressed ? Color.FromArgb(109, 40, 217) : hover ? BrandVioletLight : BrandViolet;
+        var from = pressed ? Color.FromArgb(42, 87, 214) : hover ? BrandIndigoLight : BrandIndigo;
+        var to = pressed ? Color.FromArgb(54, 103, 234) : hover ? BrandVioletLight : BrandViolet;
         PromptDraw.FillRoundedGradient(g, rect, rect.Height / 2.2f, from, to, 35f);
         PromptDraw.StrokeRounded(g, RectangleF.Inflate(rect, -0.5f * _s, -0.5f * _s),
             rect.Height / 2.2f, Color.FromArgb(54, 255, 255, 255), 1f * _s);
@@ -293,13 +293,13 @@ internal sealed class TrayMenuForm : Form
             if (hover || pressed)
             {
                 PromptDraw.FillRoundedGradient(g, chip, 10f * _s,
-                    pressed ? Color.FromArgb(67, 56, 202) : BrandIndigoLight,
-                    pressed ? Color.FromArgb(109, 40, 217) : BrandVioletLight, 45f);
+                    pressed ? Color.FromArgb(42, 87, 214) : BrandIndigoLight,
+                    pressed ? Color.FromArgb(54, 103, 234) : BrandVioletLight, 45f);
             }
             else
             {
                 PromptDraw.FillRounded(g, chip, 10f * _s,
-                    _c.Dark ? Color.FromArgb(34, 44, 82) : Color.FromArgb(234, 238, 255));
+                    _c.Dark ? Color.FromArgb(30, 39, 64) : Color.FromArgb(232, 240, 255));
             }
             var iconSize = 18f * _s;
             var iconRect = new RectangleF(chip.X + (chip.Width - iconSize) / 2f,

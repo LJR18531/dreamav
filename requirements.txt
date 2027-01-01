@@ -22,6 +22,11 @@ cryptography>=42
 # 字节级 CNN
 torch>=2.4
 
+# NPU 推理加速（Intel NPU / OpenVINO Execution Provider）
+# 注意：onnxruntime-openvino 替代 onnxruntime，二者不要同时安装；版本组合已实测。
+openvino==2025.4.1
+onnxruntime-openvino==1.24.1
+
 # GUI
 PyQt5>=5.15
 

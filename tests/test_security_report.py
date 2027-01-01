@@ -16,6 +16,7 @@ def test_security_report_writes_markdown_and_json(tmp_path: Path, monkeypatch) -
     assert markdown.is_file() and payload.is_file()
     text = markdown.read_text(encoding="utf-8")
     assert "DreamAV 安全体检报告" in text
-    assert "安全评分" in text
+    assert "防护检查" in text
+    assert "安全评分" not in text and "评分构成" not in text
     data = json.loads(payload.read_text(encoding="utf-8"))
     assert "score" in data and "guard" in data and "limitations" in data

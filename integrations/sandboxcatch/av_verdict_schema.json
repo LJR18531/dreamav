@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DreamAV 扫描结果（单个文件）",
+  "description": "`dreamav scan <path> --json -` 输出的是本 schema 对象组成的数组。",
+  "type": "object",
+  "required": ["path", "sha256", "verdict", "score", "engines", "reasons"],
+  "properties": {
+    "path": { "type": "string", "description": "被扫描文件的完整路径" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "size": { "type": "integer", "description": "文件字节数" },
+    "verdict": {
+      "type": "string",
+      "enum": ["clean", "suspicious", "malicious", "error"],
+      "description": "clean=安全, suspicious=可疑, malicious=恶意, error=无法判定（不是安全！）"
+    },
+    "verdict_label": { "type": "string", "description": "中文标签：安全/可疑/恶意/无法判定" },
+    "score": {
+      "type": "number", "minimum": 0, "maximum": 1,
+      "description": "融合分数，越接近 1 越可疑"
+    },
+    "engines": {
+      "type": "object",
+      "description": "各引擎原始分数；null 表示该引擎未参与",
+      "properties": {
+        "tree": { "type": ["number", "null"], "description": "LightGBM 树模型恶意概率" },
+        "cnn": { "type": ["number", "null"], "description": "字节级 CNN 恶意概率" },
+        "yara": { "type": ["number", "null"], "description": "YARA 硬命中时为 1.0" },
+        "hash": { "type": ["number", "null"], "description": "哈希黑名单命中时为 1.0" }
+      },
+      "additionalProperties": true
+    },
+    "reasons": {
+      "type": "array", "items": { "type": "string" },
+      "description": "人类可读的判定依据（证据链），按重要性排序"
+    },
+    "yara_hits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": { "type": "string" },
+          "namespace": { "type": "string" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "severity": { "type": "string" },
+          "matched_strings": { "type": "integer" }
+        }
+      }
+    },
+    "error": { "type": ["string", "null"], "description": "扫描过程中的错误，非 null 时 verdict 通常为 error" },
+    "elapsed_ms": { "type": "number", "description": "本次扫描耗时（毫秒）" },
+    "cached": { "type": "boolean", "description": "是否命中同 SHA256 的结果缓存" }
+  }
+}

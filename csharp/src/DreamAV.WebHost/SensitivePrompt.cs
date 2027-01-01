@@ -6,9 +6,9 @@ namespace DreamAV.WebHost;
 /// <summary>
 /// 核心防护进程发起的敏感操作确认（`DreamAV.WebHost.exe --sensitive-confirm`）。
 /// 只处理一次 stdin 里的 JSON 请求，把结果以 JSON 写到 stdout：
-/// - password 模式：调用 Windows 自带安全桌面凭据界面（CredUI + CREDUIWIN_SECURE_PROMPT）
-///   收集 DreamAV 访问密码，绝不使用自建临时桌面（避免黑屏）；
-/// - confirm 模式：在当前桌面显示 DreamAV 顶层自绘确认框（访问保护未启用时无密码可验）。
+/// - password 模式：进入 Windows 隔离安全桌面，铺满当前屏幕的模糊暗化背景，
+///   显示 DreamAV 自绘密码框收集 DreamAV 访问密码（不是 Windows 账户密码）；
+/// - confirm 模式：在同一个独立安全桌面中显示 DreamAV 自绘确认框。
 /// 不加载 WebView2、不连接本地 API，与普通网页 UI 隔离。
 /// </summary>
 internal static class SensitivePrompt
@@ -35,13 +35,9 @@ internal static class SensitivePrompt
             var confirm = StringProperty(root, "confirm") ?? "确认";
             var danger = !root.TryGetProperty("danger", out var dangerEl)
                          || dangerEl.ValueKind != JsonValueKind.False;
-            var authError = root.TryGetProperty("authError", out var authErrorEl)
-                && authErrorEl.TryGetInt32(out var parsedAuthError)
-                ? parsedAuthError
-                : 0;
             if (string.Equals(mode, "password", StringComparison.Ordinal))
             {
-                var (value, secure) = SecurePrompt.PromptPasswordEx(title, message, confirm, authError);
+                var (value, secure) = SecurePrompt.PromptPasswordEx(title, message, confirm);
                 if (value is null)
                 {
                     Write(new
@@ -50,21 +46,23 @@ internal static class SensitivePrompt
                         secure,
                         cancelled = true,
                         password = "",
-                        error = secure ? "用户已取消确认" : "Windows 安全桌面不可用，已取消操作",
+                        error = secure ? "用户已取消确认" : "安全桌面不可用，已取消操作",
                     });
                     return 0;
                 }
                 Write(new { ok = true, secure, cancelled = false, password = value, error = "" });
                 return 0;
             }
-            var (accepted, _) = SecurePrompt.ConfirmEx(title, message, confirm, danger);
+            var (accepted, confirmSecure) = SecurePrompt.ConfirmEx(title, message, confirm, danger);
             Write(new
             {
-                ok = accepted,
-                secure = false,
+                ok = accepted && confirmSecure,
+                secure = confirmSecure,
                 cancelled = !accepted,
                 password = "",
-                error = accepted ? "" : "用户已取消确认",
+                error = !confirmSecure
+                    ? "安全桌面不可用，已拒绝该操作"
+                    : accepted ? "" : "用户已取消确认",
             });
             return 0;
         }

@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   Build DreamAVApiGuard.sys (WDK 10.0.26100.0, x64 Native driver).

@@ -1,0 +1,202 @@
+"""DreamAV 安全中心聚合入口：保险库、文件解除占用、场景免打扰、通知、
+网址分类、隐私权限、邮件附件防护与右键菜单。
+
+每个子模块均可独立使用；本层只做懒加载聚合与统一的 status，方便 Web API 与
+桌面端复用。
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .experience import ExperienceCenter
+from .unlocker import FileUnlockService
+from .vault import RansomVault, VaultError
+
+
+class SecuritySuite:
+    def __init__(self, root: str | os.PathLike[str], *,
+                 clock: Callable[[], float] | None = None,
+                 scanner: Callable[[bytes, str], Any] | None = None,
+                 unlocker_state_path: str | os.PathLike[str] | None = None) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.vault = RansomVault(self.root / "ransom_vault", clock=clock)
+        self.unlocker = FileUnlockService(clock=clock, state_path=unlocker_state_path)
+        self.experience = ExperienceCenter(self.root / "experience.json", clock=clock)
+        self._scanner = scanner
+        self._tick_lock = threading.Lock()
+        self._last_tick = 0.0
+
+    def set_scanner(self, scanner: Callable[[bytes, str], Any] | None) -> None:
+        self._scanner = scanner
+
+    def _scan_attachment(self, data: bytes, name: str) -> Any:
+        if self._scanner is None:
+            return None
+        return self._scanner(data, name)
+
+    # ------------------------------------------------------------ 聚合状态
+    def status(self, *, run_due_backup: bool = False) -> dict[str, Any]:
+        backup_result = None
+        if run_due_backup:
+            backup_result = self._run_due_backup()
+        vault = self.vault.status()
+        exp = self.experience
+        scenario = exp.scenario_status()
+        notif = exp.notifications(limit=20)
+        mail = exp.mail_status()
+        return {
+            "ok": True,
+            "vault": vault,
+            "url_guard_whitelist": exp.url_whitelist(),
+            "unlocker": {"temp_rules": self.unlocker.temp_rules()},
+            "scenario": scenario,
+            "notifications": {
+                "visible": notif["visible"], "suppressed": notif["suppressed"],
+                "total": notif["total"], "items": notif["items"][:10],
+                "stats": notif["stats"],
+            },
+            "privacy": {k: v for k, v in exp.privacy_status().items() if k != "recent_events"},
+            "mail": {"clients": mail["clients"], "stats": mail["stats"],
+                     "quarantine_enabled": mail.get("quarantine_enabled", True),
+                     "quarantine": {k: v for k, v in exp.mail_quarantine_status(limit=20).items()
+                                    if k != "entries"}},
+            "backup_result": backup_result,
+            "checklist": [
+                {"id": "vault", "label": "防勒索保险库", "ready": bool(vault.get("initialized"))},
+                {"id": "scenario", "label": "场景免打扰", "ready": True},
+                {"id": "url_classify", "label": "恶意网址分类与白名单", "ready": True},
+                {"id": "privacy", "label": "隐私设备权限", "ready": True},
+                {"id": "mail", "label": "邮件附件防护", "ready": True},
+                {"id": "rightclick", "label": "右键菜单管理", "ready": os.name == "nt"},
+                {"id": "unlocker", "label": "文件解除占用", "ready": os.name == "nt"},
+            ],
+        }
+
+    def _run_due_backup(self) -> dict[str, Any] | None:
+        now = time.time()
+        with self._tick_lock:
+            if now - self._last_tick < 5.0:
+                return None
+            self._last_tick = now
+            try:
+                if self.vault.due_for_backup() and not self.vault.status().get("locked"):
+                    return self.vault.backup_now()
+            except VaultError as exc:
+                return {"ok": False, "error": str(exc)}
+        return None
+
+    # ------------------------------------------------------------ 保险库快捷方法
+    def vault_initialize(self, password: str, quota_mb: int | None = None) -> dict[str, Any]:
+        return self.vault.initialize(password, quota_mb=quota_mb)
+
+    def vault_unlock(self, password: str, ttl_s: float | None = None) -> dict[str, Any]:
+        return self.vault.unlock(password, ttl_s=ttl_s)
+
+    def vault_lock(self) -> dict[str, Any]:
+        return self.vault.lock()
+
+    def vault_add(self, paths: Any, *, move: bool = False, tags: Any = None) -> dict[str, Any]:
+        return self.vault.add_files(paths, move=move, tags=tags)
+
+    def vault_extract(self, entry_id: str, dest_dir: str, *, overwrite: bool = False) -> dict[str, Any]:
+        return self.vault.extract(entry_id, dest_dir, overwrite=overwrite)
+
+    def vault_delete(self, entry_id: str) -> dict[str, Any]:
+        return self.vault.delete(entry_id)
+
+    def vault_configure(self, patch: dict[str, Any]) -> dict[str, Any]:
+        return self.vault.configure(patch)
+
+    def vault_backup_now(self) -> dict[str, Any]:
+        return self.vault.backup_now()
+
+    def vault_change_password(self, old_password: str, new_password: str) -> dict[str, Any]:
+        return self.vault.change_password(old_password, new_password)
+
+    def vault_mount(self) -> dict[str, Any]:
+        return self.vault.mount()
+
+    def vault_unmount(self) -> dict[str, Any]:
+        return self.vault.unmount()
+
+    # ------------------------------------------------------------ 邮件附件
+    def mail_scan(self, path: str, *, scanner: Callable[..., Any] | None = None) -> dict[str, Any]:
+        return self.experience.scan_mail_file(path, scanner=scanner or self._scan_attachment)
+
+    def mail_scan_bytes(self, data: bytes, name: str = "attachment.bin") -> dict[str, Any]:
+        """直接对附件字节做风险裁决（供下载保护/实时扫描复用）。"""
+        verdict = self.experience._attachment_verdict(str(name or "attachment.bin"),
+                                                      bytes(data), self._scan_attachment)
+        return {"ok": True, "name": str(name or "attachment.bin"),
+                "size": len(data or b""), **verdict}
+
+    def mail_quarantine_status(self, limit: int | None = 100) -> dict[str, Any]:
+        return self.experience.mail_quarantine_status(limit=limit)
+
+    def mail_quarantine_configure(self, patch: dict[str, Any]) -> dict[str, Any]:
+        return self.experience.configure_mail_quarantine(patch)
+
+    def mail_quarantine_restore(self, entry_id: str, dest_dir: str) -> dict[str, Any]:
+        return self.experience.mail_quarantine_restore(entry_id, dest_dir)
+
+    def mail_quarantine_delete(self, entry_id: str) -> dict[str, Any]:
+        return self.experience.mail_quarantine_delete(entry_id)
+
+    def mail_quarantine_clear(self) -> dict[str, Any]:
+        return self.experience.mail_quarantine_clear()
+
+    # ------------------------------------------------------------ 文件解除占用
+    def unlocker_scan(self, path: str) -> dict[str, Any]:
+        return self.unlocker.scan(path)
+
+    def unlocker_terminate(self, path: str, pid: int) -> dict[str, Any]:
+        return self.unlocker.terminate(path, pid)
+
+    def unlocker_temp_rules(self) -> list[dict[str, Any]]:
+        return self.unlocker.temp_rules()
+
+    # ------------------------------------------------------------ 入口分派（供 API 使用）
+    def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload if isinstance(payload, dict) else {}
+        act = str(action or "").strip().lower()
+        try:
+            if act == "status":
+                return self.vault.status()
+            if act == "initialize":
+                return self.vault_initialize(str(p.get("password") or ""),
+                                             p.get("quota_mb") if "quota_mb" in p else None)
+            if act == "unlock":
+                return self.vault_unlock(str(p.get("password") or ""), p.get("ttl_s"))
+            if act == "lock":
+                return self.vault_lock()
+            if act == "mount":
+                return self.vault_mount()
+            if act == "unmount":
+                return self.vault_unmount()
+            if act == "add":
+                return self.vault_add(p.get("paths") or [], move=bool(p.get("move")),
+                                      tags=p.get("tags"))
+            if act == "extract":
+                return self.vault_extract(str(p.get("entry_id") or ""),
+                                          str(p.get("dest_dir") or ""),
+                                          overwrite=bool(p.get("overwrite")))
+            if act == "delete":
+                return self.vault_delete(str(p.get("entry_id") or ""))
+            if act == "configure":
+                return self.vault_configure(p)
+            if act == "backup_now":
+                return self.vault_backup_now()
+            if act == "change_password":
+                return self.vault_change_password(str(p.get("old_password") or ""),
+                                                  str(p.get("new_password") or ""))
+            return {"ok": False, "error": f"未知保险库操作: {action}"}
+        except VaultError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"保险库操作异常: {type(exc).__name__}: {exc}"}

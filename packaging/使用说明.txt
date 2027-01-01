@@ -1,0 +1,409 @@
+DreamAV 测试版（DreamAV 0.37.1 / 2026-12-18）
+===================================
+
+【怎么启动】
+1) 双击 DreamAV.exe
+   → 弹出一个原生桌面窗口（WebView2，1360×880，和普通杀毒软件一样有窗口、有标题栏、可最小化）
+   → 在窗口顶部的路径框里输入要扫的文件或目录（例如 C:\Windows\System32 或 D:\下载\setup.exe），回车
+   → 也可以用盘符按钮 / 快捷目标
+   → 关掉窗口就退出（那个黑色命令行窗口会自动结束）
+
+   如果窗口没弹出来（没装 .NET 11 桌面运行时或 WebView2 运行时），会自动退回浏览器打开同一个界面，
+   功能完全一样，只是没有原生窗口外壳。
+
+2) 命令行（同一个 exe）
+   DreamAV.exe status                         查看引擎与模型状态
+   DreamAV.exe scan C:\Windows\System32 --quiet
+   DreamAV.exe scan D:\样本  --json -         纯 JSON 输出，方便脚本对接
+   DreamAV.exe scan D:\样本 --deep            深度模式（kNN 证据 + 视觉分支 + 行为模拟）
+   DreamAV.exe log --limit 30                 查看火绒格式的安全日志
+   DreamAV.exe quarantine list                隔离区
+    DreamAV.exe brewtotal                      以 BrewTotal 协议常驻引擎运行（stdin/stdout）
+    DreamAV.exe network-control status         查看网络策略和 WFP 内核规则核验状态
+    DreamAV.exe network-control preview --mode blocked   预览规则，不改系统
+    DreamAV.exe network-control apply --mode blocked     应用策略（需管理员权限）
+    DreamAV.exe network-control restore         清理面板 WFP 规则并恢复已保存的旧防火墙状态
+
+【网络控制边界】
+- DreamAVWfp 1.2.0 在 WFP ALE 连接授权层处理 TCP/UDP 新连接；不是逐包过滤，不覆盖所有
+  IP 协议，也不主动切断已建立连接。回环流量跳过面板策略。
+- 默认拒绝规则独立于 Windows 防火墙配置文件开关；网络面板不会退回配置 Windows 防火墙规则。
+  `PERMIT` 仍会继续经过其他 WFP provider，不能覆盖它们的阻止决定。
+- 驱动策略表为易失状态；正常退出 DreamAV 不会移除规则。BFE 重启、驱动停止或本机管理员
+  修改策略可能使保护失效。仅在隔离 VM 验证限制模式；测试签名不是正式签名。
+- “仅局域网”按应用时已连接的接口网段计算，切换网络后要重新应用。域名在应用时解析，
+  不会自动跟随 DNS/CDN 变化。
+
+3) 平台接入（BrewTotal）
+   DreamAV.BrewTotal.exe                      无参数启动即进入 NDJSON 常驻服务
+   → 先输出一行 ready JSON；之后一行请求一行响应；stderr 全程静默（日志写
+     data\logs\brewtotal-engine.log）；支持 EXIT/EOF、畸形输入、超时、zip/7z 拆包。
+   → 平台测试脚本：test-engine-protocol.ps1 -ExePath "...\DreamAV.BrewTotal.exe"
+   → 实测 17/17 全过；细节见发布包 docs\BREWTOTAL.md（仓库 docs/BREWTOTAL.md）。
+
+   退出码：0 扫描完成（无恶意）/ 3 发现恶意 / 4 发现可疑 / 1 出错
+
+【判定口径】
+- 分数 >= 0.75 → 恶意；>= 0.35 → 可疑（待复核）；其余 → 安全
+- 引擎组成：PE 结构树模型（LightGBM，0.8）+ 字节 CNN（MalConv，0.2）
+  + 现代样本层（Authenticode 摘要重算 / 品牌仿冒 / PUP 规则）
+  + YARA 规则（有规则库时）+ Enzyme 拆包（含 UPX 去壳）+ 行为模拟（可疑样本才跑）
+- CNN 这次用 ONNX Runtime 跑（已和 torch 逐样本对齐：最大误差 1.2e-07，判定 0 分歧，快 1.9 倍）
+
+【高召回档（本版默认启用）】
+发布包 data\models 下除了默认 tree_lgbm，还带了 tree_v11_12b（1:1.2，124 棵）、
+tree_v14_1to1（2026-03~10 新鲜样本，300 棵）、tree_v19_all（全量恶意 11,140 +
+严格 1:1 白 11,140 + SHAP 对抗增强 1,000 行）和本版新增的 **tree_v20_hdr**
+（与 v19 同数据，另加 3,000 条「PE 头字段伪造」增强，专门封堵靠签名/PDB/debug 等
+元数据判良性的捷径；300 棵）。
+本版发布包自带 config.json，默认就是下面这份（想回到纯生产模型：删掉 config.json）：
+
+{
+  "models": {
+    "tree_aux": "tree_v20_hdr.txt",
+    "tree_aux_meta": "tree_v20_hdr.meta.json",
+    "tree_aux_threshold": 0.85
+  },
+  "verdict": {
+    "malicious_threshold": 0.75
+  }
+}
+
+- tree_aux 只有分数 ≥0.85 才参与，与主树/CNN 融合分取 max；这样只在“新样本树非常确信”时
+  才抬判定，不会把日常误报拉高。
+- **真实引擎实测**（1,156 条 2026 新鲜恶意：1,015 条 48 家族整体留出 + 141 条 2026-10 时间留出）：
+  - 默认生产模型：检出 360/1,156 = **31.14%**（纯恶意 18.51%），4,000 条干净良性误报 **0.05%**
+  - 加 v20 辅助档：检出 1,029/1,156 = **89.01%**（纯恶意 87.63%），4,000 条误报 **0.25%**
+    （10 条）；另外 6,775 条完全没参与训练的白样本误报 **0.40%**（27 条，软误报 0.75%）
+  - 扫描速度：10 进程 25.7 条/秒（含读样本、特征、双树 + CNN）
+- 单用 tree_v20_hdr（阈值 0.75，纯树分）：新鲜 1,015 条 **90.44%**、2026-10 的 141 条 **80.14%**、
+  13,397 干净良性 FP **0.54%**、4,000 条 FP **0.53%**；阈值 0.85 时新鲜 89.46%。
+- 单用 tree_v19_all 仍是纯指标最高档（新鲜 89.85%、Oct 81.56%、13k FP 0.45%），
+  但它可以被“伪造 PE 头元数据”廉价打穿（见下），所以默认换成 v20。
+- **PE 头伪造攻击实测**（只改 9 个头部字段，不改代码/不破坏文件）：
+  - 对 v19：干净 89.85% → 改 4 个字段 50.05% → 8 个字段 36.55% → 9 个字段 **12.61%**
+  - 对 v20：干净 90.44% → 改 4 个字段 82.07% → 8 个字段 94.88% → 9 个字段 **94.98%**
+  - 结论：v19 的高分有相当一部分来自“干净文件才有签名/PDB/debug”的数据集相关性；
+    v20 把这些信号变成不可依赖，改看熵/字符串/导入/节结构。这是本版最重要的修复。
+- 0.3% 误报约束下的真实上限（拿 6,775 条没参与训练的白样本定阈值）：新鲜 87.78%、
+  2026-10 79.43%（v19）/ 78.72%（v20）；反过来要 98% 检出，需要约 50% 的误报。
+  “误报 0.3% 以下 + 检出 98% 以上”在当前数据上仍做不到，这是实测边界，不是调参问题。
+- 对抗鲁棒性（特征空间攻击，不生成真实 PE）：20 特征自适应攻击下 v19 82.17%、v20 74.29%
+  （v16 74.78%、v15 只有 25.02%）；v20 用 8pp 的自适应攻击生存率换掉了 82pp 的头字段伪造漏洞。
+  100 特征强攻击仍会明显掉分，不能宣称对抗鲁棒。
+- 换阈值：把 tree_aux_threshold 改成 0.80（更激进，新鲜约 90.0%，FP 更高）或 0.90（更稳）。
+- 完整评测与复现见仓库 docs\V11_UPDATE.md 第 16 节、docs\EXPERIMENTS_2026_11_21.md。
+
+【这次实测的数字（不是广告词）】
+- 语料 38,022 条（恶意 12,451 / 良性 25,571；恶意含 Zenodo 3,473 条旧家族变种
+  + Live-Malware-DB 2026-03~10 的 6,309 条 PE，白样本 25,571 条未动）
+- 本版高召回档完整引擎：2026 新鲜恶意 1,156 条检出 89.01%、4k 白样本误报 0.25%、
+  6,775 条纯净白样本误报 0.40%（见“高召回档”一节的逐项口径）；PE 头伪造攻击下
+  单树仍有 94.98%（v19 是 12.61%）
+- 默认生产模型（tree_lgbm）完整引擎：wave6 最新样本 131/144 = 90.97%；
+  难样本 72 条 70/72 = 97.22%；干净良性 13,397 条硬误报 13 条（0.10%），
+  另 4,000 条良性误报 3 条（0.07%）；Qt 的 1,579 个 DLL 0 误报
+- 训练语料内：检出 98.93%、误报 0.07%  ← 这两个是 in-sample，别当泛化能力
+- 模型没见过的新样本：恶意 72 条里 PE 26/26 全中；非 PE 脚本 5/46（40 条 BAT 全漏）
+- 模型没见过的良性 13,397 条：误报 0.15%；其中"最陌生"的 1,747 条误报 0.29%
+- 1:1.2 训练清单：5,287 恶意 : 6,344 良性（不剔除 >8MB 大样本的原始口径）
+- 视觉分支重训（2026 全量语料）：1,015 条新鲜留出召回@0.5 从旧模型 4.7% →
+  **86.4%**，2026-10 的 141 条 83.7%；按 6,775 白样本校准到 FP 0.3% 时
+  新鲜召回 38.9%。视觉默认不参与判定（权重 0），需要时在面板勾选。
+
+【已知短板（如实说）】
+1. 脚本类（.bat/.vbs/.ps1）基本没有检测能力：非 PE 走 CNN，而 CNN 是拿 PE 字节训的，
+   引擎策略是非 PE 置信度 <0.90 一律按安全 → 40 条服务看门狗 BAT 全部漏报。
+2. x64 的 VMProtect 样本解不出来（x86 VMProtect 1.70 可解 3/5，UPX 5/5）。
+3. 超过 256MB 的文件只分析前 256MB（SHA256 仍是整文件真实哈希）。
+4. 签名只校验"摘要是否与文件一致"，不校验证书链/吊销/时间戳。
+5. 打开界面后在浏览器里，原生文件夹选择器不可用（那是 WebView2 才有的），
+   直接在路径框输入/粘贴路径即可。
+
+【已知限制（V8）】
+1. 脚本类（.bat/.cmd/.ps1/.vbs/.js/.hta）走独立的证据组合检测链，**最高只判"可疑"**（不会判恶意），
+   实测恶意脚本 51/51 命中、700 条良性脚本误报 1 条。
+2. **超过 256MB 的单个 PE 安装包**在当前打包版里可能崩溃（原生层 0xC0000409，源码运行正常）。
+   遇到时加 `--no-tree --no-cnn`：仍会做结构解析 + 规则 + **全文件流式签名校验**，
+   例如 283MB 微信安装包会给出 clean（签名有效 / Tencent）。小于 256MB 的文件不受影响。
+3. 大文件（>100MB）若**全文件签名有效且发布者可信**（微软/Google/腾讯等），会按安全处理——
+   这是有意策略，风险是被盗证书签名的超大恶意文件也会被放行。
+4. x64 VMProtect 仍解不出；脚本无版本信息、不可验签；证书只校验摘要一致性，不验证书链/吊销。
+
+【浏览器网站拦截（测试扩展）】
+- 扩展源码位于 `browser-extension`，构建包会随 DreamAV 发布。按 `browser-extension\README.md` 在 Edge/Chromium 以“加载解压缩的扩展”安装。
+- 规则由用户手工维护；添加域名时申请该域名及子域名的 HTTP/HTTPS 站点权限。移除规则不会自动撤销已授予的浏览器权限。仅阻止匹配域名的顶层页面导航，浏览器显示扩展内置的本地告警页。
+- 不等同于系统级网络连接拦截：不检查其他应用流量，不解密 HTTPS，不拦截子资源、IP 直连或未录入的别名域名；当前没有远程钓鱼情报源。
+- 当前仅静态检查，扩展尚未在浏览器加载或运行验证。
+
+【R0 文件门控（测试功能）】
+- 主动防御页的「R0 文件门控」区可查看 broker/过滤器状态、事件、计数与错误。
+- 先显式启动 broker；门控默认关闭。只有 broker 与过滤器连接后，才可手动启用门控。
+- broker 停止时会尝试关闭门控；如果无法确认，会在界面显示警告。当前界面不提供恢复、临时放行或信任操作。
+- CLI：`DreamAV.exe r0 file-broker --duration 10` 只运行 broker，默认不启用门控；测试门控需显式使用 `DreamAV.exe r0 file-broker --gate --duration 10`。
+- 过滤器未加载或 broker 未连接时，不代表文件已受到 R0 保护。驱动安装、加载和门控行为当前未由本次静态检查验证。
+- 测试包安装/卸载脚本见仓库 `driver\README.md`；仅限可回滚测试机。文件微过滤器使用 Driver Store 包 API；控制驱动通过架构修饰 INF 节注册 demand-start 服务。不要手工删除系统驱动文件。
+
+【R0 可选内核驱动】
+- 发布构建只有显式使用 -IncludeDrivers 并提供驱动输出目录时才携带驱动二进制；默认只提供源码，不会安装、启动或加载驱动。
+- 若包中包含驱动，文件位于 bin\x64\Release。驱动未签名，不能直接加载；仅在可回滚测试机上由管理员显式执行安装脚本。控制驱动使用 driver\install-test.ps1 -Configuration Release，服务为 demand-start，只有追加 -Start 才启动；文件过滤器使用 driver\install-filter-test.ps1 -Configuration Release，只有追加 -Load 才挂载。安装或构建本身不会启动或加载驱动。
+- 句柄防护初始关闭且名单为空。需在驱动已运行时用 `DreamAV.exe r0 add-protected-process <PID>` 登记目标，再用 `DreamAV.exe r0 protection-mode enabled` 显式启用；`protection-status` 查询，`protection-mode disabled` 关闭，`clear-protected-processes` 清空。
+- 线程创建/退出仅审计，不阻止线程生命周期事件：`DreamAV.exe r0 thread-audit-status` 查看状态，`DreamAV.exe r0 thread-events --limit 20` 读取事件。映像加载仅审计，不阻止加载：`DreamAV.exe r0 image-audit-status` 查看状态，`DreamAV.exe r0 image-events` 读取事件。回调不可用和丢弃数会由状态接口报告。
+- 进程创建策略只对已配置映像规则生效；线程和进程退出、映像加载是审计而非拦截。句柄削权不覆盖所有查询、读取内存、同进程行为、Token 全路径或内核代码；不能宣称与商业安全产品等价或完整阻止内核级木马。
+
+【目录说明】
+  DreamAV.exe            主程序（无参数=界面，有参数=命令行）
+  DreamAV.BrewTotal.exe  BrewTotal 平台常驻引擎（无参数启动，NDJSON stdin/stdout）
+  config.json            可选：用户配置（不存在=全用默认；高召回档见上文）
+  data\models\           树模型 / CNN(onnx) / 视觉分支(onnx) / kNN 索引
+                         （含可选的 tree_v11_12b.* 高召回档）
+  data\rules\            PEiD 签名库
+  data\rules_external\   YARA 规则（随包带的那份）
+  data\logs\             安全日志（火绒格式）
+  data\quarantine\       隔离区（如果用了 --quarantine）
+  tools\upx\             UPX 去壳用的 upx.exe
+  tools\unpack_tools\    Inno/7z 安装包解包器（innoextract、7z）
+
+【安全说明】
+- 本程序只做静态分析 + 受控模拟（unicorn 指令级），不会运行被扫描的样本。
+- 可以放心扫全盘；扫恶意样本本身不会被执行。
+
+【2026-11-21 修复（V11 第 2 版）】
+1) 文件夹扫描不再崩溃：Receptor 行为模拟现在跑在独立子进程里，个别样本触发
+   原生崩溃/超时只会显示“行为模拟已隔离（本次无行为证据）”，不会带崩整个扫描；
+   4 进程扫 220 个可疑样本实测 18.5s、错误 0。
+2) 视觉引擎可用：发布包不带 torch，视觉改为纯 ONNX 推理（与 torch 分数逐样本
+   一致）。在“引擎/深度”面板勾选 Bitremal 视觉即可参与融合（权重 0.2）。
+3) 引擎开关真正生效：大目录多进程扫描现在会把勾选的引擎/拆解深度传给 worker；
+   面板默认展开，按钮显示“引擎/深度”。
+4) “选择文件夹…”可用：WebView2 宿主改用 Win32 原生目录选择框，不再点了没反应。
+5) “无法判定”减少：无权访问/读取失败/非 PE 解析失败按“跳过（安全）”记录；
+   有效 PE 的分析异常按“可疑”保留证据；只有文件不存在仍显示 error。
+6) 壳支持扩展：ACProtect/Petite/Safeguard/MEW/MPRESS/Crinkler/ASProtect/
+   Themida/EXECryptor 在通用层无产出时尝试扩展脱壳层（strict-OEP 校验，上限 2s）；
+   72 样本固定集仍 39/72，不倒退。
+7) 解包不再带崩扫描：少数畸形 PE 会让 unicorn 在 `uc.mem_map` 触发原生
+   access violation（0xC0000409）；Enzyme 通用层和 VM 层现在都跑在独立子进程里，
+   崩溃只记“本次解包失败”，主进程继续。580 条 2026-10 新样本实测不再退出。
+8) 新增 2026-10 新样本辅助档：见“高召回档”一节（tree_v12b_1to1 + 0.85 阈值）。
+
+【2026-11-21 第 3 版（V12）】
+1) 新辅助树 tree_v19_all：全量恶意（除 1,015 条新鲜留出 + 141 条 2026-10 留出）
+   + 严格 1:1 白样本（11,140 : 11,140）+ SHAP 特征空间对抗增强（20 特征预算、1,000 行）。
+   20 特征攻击下留出集幸存率：v16 74.8% → v19 **82.2%**；100 特征强攻击仍会大幅掉分，
+   不能宣称对抗鲁棒。
+2) 发布包默认启用 v20 辅助档（config.json 已带）。完整引擎在 2026 新鲜恶意上
+   检出 31.1% → **89.01%**，4,000 条白样本误报 0.05% → **0.25%**。
+3) **v20_hdr：封堵 PE 头元数据捷径**。复核发现 v19 的 SHAP top 特征集中在
+   is_dll / checksum_valid / subsystem / pdb_present / has_debug / 签名目录等
+   可伪造的头字段：把这些字段改成良性中位数（不改代码、不破坏文件），v19 召回
+   从 89.85% 掉到 12.61%。v20 加入 3,000 条头字段伪造增强后，同一攻击下仍有
+   **94.98%**（改 4 个字段 82.07%、8 个字段 94.88%），代价是自适应 20 特征攻击
+   生存率从 82.2% 降到 74.3%、Oct 干净指标 81.56%→80.14%。默认因此换成 v20。
+4) 视觉分支用 2026 全量语料重训：旧模型在新鲜样本上召回 4.7%（等于失效），
+   新模型 86.4%；按 0.3% 误报校准后 38.9%。默认权重仍是 0（只作证据）。
+5) 数据侧：2026-03~10 共 6,309 条 PE 全部入库；2026-02 归档 part01 下载损坏，
+   未入库（需要重下），这是目前唯一缺的月份。
+6) 隔离口径：1,015 条 48 家族整体留出、141 条 2026-10 时间留出、
+   6,775 + 4,000 条白样本从未参与任何训练；v19/v20 的误报都在两套白样本上量。
+
+【2026-11-21 第 4 版（V13）：BrewTotal 平台接入】
+1) 新增 DreamAV.BrewTotal.exe：与主程序同一份二进制，按 exe 名自动进入
+   BrewTotal 常驻引擎模式（stdin/stdout 单行 JSON，stderr 全程静默）。
+2) 规范落实：ready 握手、NDJSON、EXIT/EOF、畸形输入恢复、timeout_ms 软超时、
+   zip/7z 拆包与最高水位判定、sha256 校验、engine_metadata。
+3) 官方一致性脚本 test-engine-protocol.ps1 实测 17/17 PASS；仓库单测
+   tests/test_brewtotal_protocol.py 5/5 PASS。
+4) 平台接入文档见发布包 docs\BREWTOTAL.md（源码仓库 docs/BREWTOTAL.md）。
+
+【2026-11-21 第 5 版（V14）：软件层修复】
+1) 命令行扫目录默认递归：`DreamAV.exe scan <目录>` 现在会扫子目录（以前不传
+   --recursive 就只扫顶层，顶层全是分类子目录时直接报“没有可扫描的文件”）。
+2) 发布包自带解包器：tools\unpack_tools\ 下有 innoextract 1.9 与 7z 26.06；
+   Inno Setup / NSIS / SFX 安装包会真正解出内层文件再扫，不再只回一条
+   “未找到 innoextract.exe”。安装包扫描会因此慢 0.9~2 秒，这是解包换来的。
+3) HTML 报告恢复可用：扫描结束后“导出报告”与 `--html <目录>` 都能生成
+   scan_*.html + scan_*.json。ROC/PR 等图表只属于训练报告；发布包不含
+   matplotlib 时图表自动降级为文字说明，表格与 JSON 数据不受影响。
+4) 多进程与单进程结果一致：`--no-hashes` 等开关现在会传给子进程；进程池
+   崩溃后的续扫路径不再把磁盘缓存关掉。
+5) 解包能力可见：`DreamAV.exe status` 的 unpack_tools 会显示 7z/innoextract
+   的路径与可用性；缺工具时会直接写在加载说明里，不会静默只看外壳。
+
+【2026-11-21 第 6 版（V14.1）：软件层第二批】
+1) 轻命令更快：`--version`、`log`、`quarantine list` 不再加载模型/规则栈，
+   `DreamAV.exe --version` 从 1 秒级降到 0.4 秒级（源码侧约 2.6s→0.45s）。
+2) 版本号统一：`--version` 现在显示 0.11.0（以前 0.1.0 与包名 0.11 不一致）。
+3) 报告可选全量清单：`DreamAV.exe scan <路径> --html <目录> --html-all`
+   会在 HTML 里附带安全/错误文件清单（默认仍只列告警，避免几万行不可读）。
+
+【2026-11-21 第 7 版（V14.2）：界面与体验】
+1) Receptor 状态改成真实值：它早就能做 unicorn 指令级行为模拟，以前界面却写
+   「未实现」并显示 4/6 引擎可用；现在显示 5/6，面板里写明运行条件。
+2) 引擎复选框跟配置走：不再用界面里写死的一份默认列表，config.json 的
+   engines.enabled 会被正确反映（首次加载同步一次，不覆盖手动勾选）。
+3) 键盘与详情：Esc 关闭详情抽屉/侧边面板；详情新增「复制路径」按钮。
+4) 文案修正：单模型参与融合时不再显示误导性的「仅 tree 引擎可用」。
+
+【2026-11-21 第 8 版（V14.3）：手动深入分析 / 放入沙箱】
+1) 结果详情新增「深入分析」按钮：一键对单个文件做本地“沙箱式”分析——
+   静态画像（节区/导入/熵/overlay/URL/IP 候选）+ unicorn 指令级行为模拟，
+   **不执行样本、不联网**，模拟在独立子进程里跑，崩溃只损失这一条分析。
+2) 报告在「沙箱」面板里展示：行为类别、高频 API、停止原因、限制说明；
+   分析完成会自动滚到报告位置。本地面板也可手动填路径后点「开始深入分析」。
+3) 真正隔离执行仍用 SandboxCatch 沙箱（同面板 MCP 连接 + 允许控制），
+   详情按钮会把样本路径一并填好；本地分析不能替代真机沙箱。
+4) 新增命令行等价入口：`DreamAV.exe deep <文件> [--seconds 8] [--json]`，
+   输出与界面同一份报告（脚本/批处理可用）。
+5) 修复发布包里的行为模拟隔离：以前冻结包里 Receptor 子进程不回包，可疑样本
+   只记「行为模拟已隔离: timeout」且白等几秒；现在改用独立子进程跑
+   `receptor-worker` 子命令。注意：本机发布包内 unicorn 仍会原生崩溃
+   （0xC0000409，连 notepad 也复现），所以「深入分析」在发布包里主要给静态画像，
+   行为模拟会如实报失败并跳过重试；动态行为请用 SandboxCatch 沙箱或源码环境。
+
+【2026-11-21 第 9 版（V14.4）：主动防御（R3 用户态）】
+1) 新增左侧「主动防御」面板：文件落地 / 自启动项 / 进程启动 三路监控。
+   默认保护桌面、下载、临时目录与两个启动目录；进程默认跳过 System32。
+2) 两种模式：监控（只告警，默认）与防护（恶意文件先入隔离区再删原件、恶意新进程
+   挂起、恶意 HKCU 自启动值删除；HKLM 需要管理员，只告警）。防护模式会二次确认。
+3) 命令行：`DreamAV.exe guard [--mode protect] [--dirs 路径...] [--duration 秒] [--json]`；
+   事件同时写入 data\logs\guard.jsonl，便于接入沙盘/SIEM。
+4) 边界：R3 只能监视与事后处置，做不到「打开前拦截」；那需要内核驱动（R0），
+   本轮未做。调研与路线见随包 docs\ACTIVE_DEFENSE.md。
+
+【2026-11-21 第 10 版（V14.5）：启动自动申请管理员】
+1) 双击启动（无参数）时自动弹 UAC 申请管理员；同意后在新窗口以管理员继续。
+   取消则降级运行，主动防御面板会显示「管理员：否（HKLM 自启动/高完整性进程受限）」。
+2) 命令行/平台常驻引擎默认不弹 UAC（服务/CI 非交互启动会因错误 740 失败）；
+   需要时用 `DreamAV.exe guard --elevate` 或 `DreamAV.exe --elevate <命令>`。
+3) 管理员权限只影响：HKLM 自启动值删除、高完整性进程挂起；其它扫描/隔离功能不需要。
+
+
+
+
+
+
+
+【2026-11-21 第 11 版（V15）：完整 R3 主动防御】
+1) 主动防御从三路监控扩成完整 R3：文件落地、自启动、进程、注册表加固、服务/驱动、
+   计划任务、浏览器设置、受保护文件/注册表、自我保护、弹窗处置、审计与性能指标。
+2) 文件监控改为 ReadDirectoryChangesW（递归、可取消），打开失败才降级轮询；文件先
+   稳定 0.35s 再扫，避免判到写一半的文件。受保护文件改/删会从备份还原，启动时也会
+   校验一次；目录保护可选「禁止新增可执行」。
+3) 注册表用 RegNotifyChangeKeyValue 实时通知，覆盖 Winlogon/AppInit/LSA/KnownDLLs/
+   Session Manager/IFEO/Defender/防火墙/浏览器主页与代理等 22 个目标。默认只告警；
+   在面板把「系统加固」改成「自动回滚」才按启动基线回滚值级变化（需要管理员）。
+4) 服务/驱动与计划任务：新增或改 ImagePath/ServiceDll 时扫映像；任务解析 XML 的
+   Command/Arguments 再扫目标；判定恶意后按设置删除（需管理员）。
+5) 弹窗处置：GUI 可勾「发现恶意行为时弹窗询问」，支持允许/阻止/隔离、记住选择与
+   25 秒默认动作；最多 32 条待处理，避免事件风暴。CLI 默认自动处置。
+6) 进程轮询改用 psutil.pids()（只对新 PID 取 exe/name），1 秒轮询空闲 CPU 从约
+   1.25% 降到约 0.31%；启动时异步预热引擎，第一个恶意文件不再等模型加载。
+7) 实测（本机 Win11 / Ultra 5 125H）：全模块假引擎空闲 CPU 0.0%、内存 29.3MB；
+   100 个文件 1.14s、丢弃 0；真引擎预热 1.99s、5 文件 2.26s、空闲 0.31%。
+8) 命令行新增：`--hardening off|alert|restore`、`--protect <路径>`、
+   `--protect-reg <HKCU\...>`、`--process-action suspend|terminate`、
+   `--no-registry/--no-services/--no-tasks/--no-browser/--no-self/--no-hardening`。
+9) 边界不变：R3 没有 minifilter/内核进程回调，做不到打开前拦截；处置都是事后回滚/
+   删除/挂起。HKLM、服务删除、高完整性进程需要管理员。详见随包 docs\ACTIVE_DEFENSE.md。
+10) 测试：pytest 73 passed（新增 test_guard_r3.py 13 项）；界面冒烟 16/16 PASS。
+
+
+【2026-11-22 第 12 版（V15.1）：日志写入优化】
+1) 主动防御事件日志改为异步批量写：事件线程只入有界队列，独立线程每 0.5s/128 条
+   批量写 data\logs\guard.jsonl，不再每条 write+flush；崩溃最多丢最后 0.5s，界面事件
+   环形缓冲仍实时。
+2) 默认只写安全相关事件（检测/处置/弹窗/自启动/注册表/服务/任务/受保护文件）；
+   干净的“新进程已观察”不写盘。GUI「防护策略 → 事件日志」或 CLI
+   `--log-events important|all|off` 可切换；日志状态显示已写/待写/过滤/大小。
+3) security.log 只记恶意/可疑，每 20 条或扫描结束 flush，并在 8 MiB 时轮转 .1；
+   不再长期增长成超大文件。
+4) 实测 100 个告警 → guard.jsonl 101 行 / 35.9 KB，待写 0、丢弃 0；空闲进程轮询
+   0.31%。全量测试 80 passed、界面冒烟 16/16。
+
+
+【2026-11-22 第 13 版（V15.2）：规则可靠性、准确性、实用性】
+1) 目标上下文参与严重度：系统目录/用户可写目录、MOTW 下载标记、WinVerifyTrust 内嵌签名、
+   Microsoft 版本信息、脚本/快捷方式、命令行可疑参数。签名只作证据，仍会扫描，不直接放行。
+2) 加固值做语义判断：Winlogon Shell=explorer.exe、Userinit=System32\userinit.exe、
+   AppInit_DLLs 为空、Defender Disable*=0、EnableFirewall=1 等视为安全值，不回滚、不刷盘；
+   改成 C:\Temp\explorer.exe、Defender Disable*=1 等才是 critical。
+3) 用户规则新增「信任（不扫描/不处置）」动作；file 规则还可直接隔离或只告警；allow 优先
+   于同匹配的告警/处置；重复规则会被拒绝。
+4) 新增规则测试：GUI「规则与加固项 → 测试规则」输入路径或 HIVE\Key\Value，显示命中的
+   内置/自定义规则、动作、来源和级别；API `guard_rule_test`。
+5) 修复 `HIVE\Key\*` 不匹配根键本身、Winlogon Shell/Userinit 只看文件名误判
+   `C:\Temp\explorer.exe` 等准确性问题。
+6) 验证：pytest 89 passed；界面冒烟 18/18（含规则测试命中 Hosts）；allow 命中后引擎扫描 0 次。
+
+
+【2026-11-22 第 14 版（V15.3）：规则严格校验 + R0 内核骨架】
+1) 规则动作按目标强校验：文件只允许 信任/告警/隔离，注册表只允许 信任/告警/还原，
+   进程只允许 信任/告警/挂起/终止；不再接受“文件禁止新增可执行”“进程隔离”这类
+   实际只告警的组合。旧规则里非法组合不加载，并在规则列表上方显示原因。
+2) 多规则命中改为确定性优先级：信任规则最高；其余「更具体 → 处置更强 → 更早创建」。
+   宽规则不再因为先创建而覆盖窄规则；规则测试显示最终生效规则和冲突提示。
+3) 修复值级注册表规则：HKCU\Key|Value 现在只关注该值，同键其他值变化不会误触发回滚；
+   支持值名通配符。新增 AppCertDlls、Winlogon Notify、打印监视器、W32Time 提供程序、
+   ShellServiceObjectDelayLoad、Netsh 帮助程序、策略 Run 等 8 个高信号持久化目标。
+4) 新增 R0 内核骨架（源码/驱动构建，未加载）：注册表写前拒绝、进程创建前拒绝/事件、
+   SYSTEM/管理员 DACL、固定布局 IOCTL、有界事件队列；用户态 `python -m dreamav.r0`。
+5) R0 边界必须看清：当前机器无管理员、未开启 test signing，没有真机加载验证；
+   文件打开前拦截仍未实现（需 minifilter）；block 模式没有 allow-list，可能拦住 R3
+   自己的回滚；正式分发需要 Microsoft/WHQL 签名。详见 docs\R0_KERNEL.md。
+6) 验证：pytest 104 passed；界面冒烟 19/19；Debug/Release 驱动编译通过，PE 为 Native +
+   Check integrity（未签名）。
+
+
+【2026-11-22 第 15 版（V15.4）：规则安全优先级 + R0 值级/allow-list，历史状态】
+1) 规则优先级修正：更具体的规则优先，同一具体程度下信任才优先。以前宽泛的
+   “信任整个目录”会压掉更具体的隔离规则；现在不会。规则测试会提示哪个更具体规则
+   覆盖了更宽信任。
+2) 用户规则显示累计命中次数，便于判断规则是否真在工作；新增 UAC、凭据提供程序、
+   BHO 三组高信号目标；Winlogon 增加 GinaDLL；UAC 关闭/提权无提示等有明确语义。
+3) R0 注册表规则支持精确值名（HKCU\Key|Value），驱动按 ValueName 匹配；通配值名
+   仍跳过并报告。新增固定 2572 B 的 DREAMAV_KEY_INPUT，C/Python 布局一致。
+4) R0 新增管理员配置的精确原生镜像 allow-list（最多 16 个）；桥接自动把当前
+   DreamAV 进程加入，避免 block 模式拦住自己的回滚。allow-list 只豁免注册表回调，
+   不豁免进程创建阻止，不是不可信进程的免死金牌。
+5) R0 当时仍未加载：该版尚无文件 minifilter；当前源码状态与验证边界见后续 V15.5/V15.6 说明及 docs\R0_KERNEL.md。
+6) 验证：pytest 105 passed；界面冒烟 19/19；Debug/Release 驱动编译通过，
+   InfVerif 通过，PE 为 Native + Check integrity（未签名）。
+
+
+【2026-11-22 第 16 版（V15.5）：信任库 + R0 文件引擎扫描，历史状态】
+1) 新增持久化信任库 data\trust\trust.json：记录 SHA256、来源路径、大小、来源与时间；
+   路径信任绑定内容哈希，并同步写旧 data\models\hash_whitelist.txt 供现有引擎使用。
+   GUI 信任区显示来源/路径；API 新增 trust_entries；CLI 可 `r0 trust-list/add/add-file/remove`。
+2) 文件仍由引擎判定：R0 文件 broker 对事件路径调用 ScanEngine.scan_file；信任库只提供
+   trusted 元数据和引擎哈希快路径，不在 broker 里按路径名直接判安全/恶意。
+3) 当时的 DreamAVFilter 版本（Altitude 328800）只通过 \DreamAVFilterPort 发 executable
+   open/close 事件，由用户态 broker 扫描并写 data\logs\r0_files.jsonl；门控能力属于后续版本。
+4) 当时两个驱动都未加载，当前运行状态与验证范围见本说明前面的 V15.6 R0 文件门控章节。
+   正式分发仍需要适用的 Microsoft 驱动签名与发布验证。
+5) 验证：pytest 124 passed；界面冒烟 19/19；DreamAVKernel + DreamAVFilter Debug/Release
+   编译通过，PE Native，InfVerif 通过，均未签名。
+
+【2026-12-12：实时 ETW 进程源（R3 增强）】
+1) 完整包新增 `rust\dreamav-etw\dreamav-etw.exe`。主动防御的进程启动监控在管理员
+   且该文件存在时，优先用实时 ETW `Microsoft-Windows-Kernel-Process`；否则回退
+   `psutil` 1 秒轮询。ETW 启动失败/运行中退出也会自动回退，不会让 Guard 停摆。
+2) 这不是 ETW-TI：`Microsoft-Windows-Threat-Intelligence` 仍是受保护 provider，
+   sidecar 会明确返回退出码 2，不能冒充 PPL/ETW-TI。
+3) sidecar 用 stdin 常驻，Guard 停止时关闭 stdin，sidecar 自己停止 ETW session
+   并退出 0；不会留下 `DreamAV-ETW-*` 会话。
+4) CLI：`DreamAV.exe guard --etw off|auto|on`；`auto` 是默认。`--etw-sidecar <路径>`
+   可覆盖 sidecar 位置。完整包构建时 `build.ps1` 会把 `rust\` 放到 exe 旁边；
+   `DreamAV.BrewTotal` 扫描包不含 Guard，因此不带 sidecar。
+
+【内存防护（病毒防御模块）】
+1) 主动防御页新增「病毒防御」分区，可开启内存防护；周期检查进程私有可执行内存，
+   发现 MZ/PE 映射、shellcode 标记或可执行 sled。
+2) 扫描灵敏度低/中/高分别调整扫描深度、进程数和周期；发现病毒时可选择仅记录、
+   弹窗提示终端自主选择，或自动处理。
+3) 勾选「清除病毒时，将病毒文件备份至隔离区」后，清除时会先把进程映像备份到
+   隔离区；备份不会删除原件。自动处理的实际动作是结束命中进程，并弹出桌面提示。
+4) 只有高置信 MZ/PE 私有可执行映射会触发自动处置；低置信 shellcode/JIT 线索只记录。
+   这是 R3 只读检查，不是内核内存保护，不能修改目标进程内存，也不能在首次执行前拦截。
+5) CLI：`guard --memory-protect --memory-sensitivity low|medium|high
+   --memory-action record|prompt|auto [--no-memory-quarantine]`。

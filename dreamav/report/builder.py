@@ -9,6 +9,8 @@ import base64
 import html
 import io
 import json
+import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -402,6 +404,37 @@ def build_html(
     return "".join(parts)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录临时文件 + fsync + 原子替换，避免半截报告文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                    dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _scan_report_paths(out_dir: Path, stamp: str) -> tuple[Path, Path]:
+    """同一秒内连续导出不覆盖已有报告：冲突时追加 _1、_2…。"""
+    html_path = out_dir / f"scan_{stamp}.html"
+    json_path = out_dir / f"scan_{stamp}.json"
+    suffix = 1
+    while html_path.exists() or json_path.exists():
+        html_path = out_dir / f"scan_{stamp}_{suffix}.html"
+        json_path = out_dir / f"scan_{stamp}_{suffix}.json"
+        suffix += 1
+    return html_path, json_path
+
+
 def build_scan_report(
     results: Iterable[ScanResult],
     engine_info: dict[str, Any] | None = None,
@@ -412,24 +445,31 @@ def build_scan_report(
     """保存扫描报告（HTML + JSON），返回路径。
 
     ``include_clean=True`` 时 HTML 里附带安全/错误文件清单（默认只列告警）。
+    同名报告（同一秒内多次导出）不会互相覆盖，而是追加序号。
     """
     out_dir = Path(out_dir) if out_dir else REPORTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     results = list(results)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    html_path = out_dir / f"scan_{stamp}.html"
-    json_path = out_dir / f"scan_{stamp}.json"
-    html_path.write_text(
-        build_html(title, scan_results=results, engine_info=engine_info, include_clean=include_clean),
-        encoding="utf-8",
-    )
+    html_path, json_path = _scan_report_paths(out_dir, stamp)
+    html_text = build_html(title, scan_results=results, engine_info=engine_info,
+                           include_clean=include_clean)
     payload = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "engine": engine_info or {},
         "count": len(results),
         "results": [r.to_dict() for r in results],
     }
-    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    json_text = json.dumps(payload, indent=2, ensure_ascii=False)
+    _atomic_write_text(html_path, html_text)
+    try:
+        _atomic_write_text(json_path, json_text)
+    except Exception:
+        try:
+            html_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return html_path, json_path
 
 
@@ -437,5 +477,5 @@ def build_train_report(train_result: dict[str, Any], out_dir: Path | None = None
     out_dir = Path(out_dir) if out_dir else REPORTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "train_report.html"
-    path.write_text(build_html(title, train_result=train_result), encoding="utf-8")
+    _atomic_write_text(path, build_html(title, train_result=train_result))
     return path

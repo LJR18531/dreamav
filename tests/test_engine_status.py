@@ -14,7 +14,10 @@ from dreamav.scan.engine import ScanEngine
 
 
 def _build_engine() -> ScanEngine:
-    return ScanEngine(load_config(), use_cnn=True, use_yara=True, use_enzyme=True)
+    cfg = load_config()
+    # 本文件验证无显式选择时的旧标志/惰性加载状态；生产默认已显式切候选 A。
+    cfg.set("engines.enabled", None)
+    return ScanEngine(cfg, use_cnn=True, use_yara=True, use_enzyme=True)
 
 
 def test_receptor_status_matches_real_dependencies() -> None:

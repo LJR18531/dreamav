@@ -38,6 +38,7 @@ class OnnxVisionDetector:
 
     def __init__(self, session: Any, meta: dict[str, Any] | None = None) -> None:
         self._session = session
+        self.providers: list[str] = []
         self.meta = dict(meta or {})
         spec = self.meta.get("feature_spec") or {}
         self.feature_spec = dict(spec) if spec else feature_spec()
@@ -124,9 +125,12 @@ def load_detector(
 
     import onnxruntime as ort
 
-    session = ort.InferenceSession(str(candidate), sess_options=_session_options(),
-                                   providers=["CPUExecutionProvider"])
-    return OnnxVisionDetector(session, meta_data)
+    from ..models.acceleration import create_session
+
+    session, providers = create_session(ort, str(candidate), _session_options())
+    detector = OnnxVisionDetector(session, meta_data)
+    detector.providers = list(providers)
+    return detector
 
 
 def score_vision(

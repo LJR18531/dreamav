@@ -114,6 +114,9 @@ def test_load_rejects_mismatched_production_trees(tmp_path):
 def test_engine_falls_back_when_stack_model_missing():
     cfg = load_config()
     cfg.set("cache.enabled", False)
+    # 与外部 data/config.json 隔离：显式提供存在的辅助树，确保进入 stack 加载分支。
+    cfg.set("models.tree_aux", "tree_lgbm.txt")
+    cfg.set("models.tree_aux_meta", "tree_lgbm.meta.json")
     cfg.set("stack.enabled", True)
     cfg.set("stack.model", "does-not-exist-stack.json")
     engine = ScanEngine(cfg, engines=["tree"])

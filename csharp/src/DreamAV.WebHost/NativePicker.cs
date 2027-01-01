@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 
 namespace DreamAV.WebHost;
 
@@ -16,6 +18,47 @@ internal static class NativePicker
     private const uint SigdnFileSysPath = 0x80058000;
     private const int ErrorCancelled = unchecked((int)0x800704C7);
     private const uint CoInitApartmentThreaded = 0x2;
+    private const int GwlStyle = -16;
+    private const long WsThickFrame = 0x00040000L;
+    private const long WsMinimizeBox = 0x00020000L;
+    private const long WsMaximizeBox = 0x00010000L;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpFrameChanged = 0x0020;
+    private delegate bool EnumThreadWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumThreadWindows(uint dwThreadId, EnumThreadWindowsProc lpfn, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern IntPtr GetWindowLong32(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+        int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("ole32.dll")]
     private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
@@ -91,6 +134,83 @@ internal static class NativePicker
         void GetSelectedItems(out IShellItemArray ppsai);
     }
 
+    private static IntPtr GetWindowLongPtrValue(IntPtr hWnd, int nIndex)
+    {
+        return IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : GetWindowLong32(hWnd, nIndex);
+    }
+
+    private static void SetWindowLongPtrValue(IntPtr hWnd, int nIndex, IntPtr value)
+    {
+        if (IntPtr.Size == 8) SetWindowLongPtr64(hWnd, nIndex, value);
+        else SetWindowLong32(hWnd, nIndex, value);
+    }
+
+    /// <summary>为系统文件选择框补上最大化按钮与可拖拽缩放边框（高分辨率屏幕便于操作）。</summary>
+    private static void EnableMaximizeAndResize(IntPtr hWnd)
+    {
+        try
+        {
+            var style = GetWindowLongPtrValue(hWnd, GwlStyle).ToInt64();
+            style |= WsThickFrame | WsMinimizeBox | WsMaximizeBox;
+            SetWindowLongPtrValue(hWnd, GwlStyle, new IntPtr(style));
+            SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0,
+                SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+        }
+        catch
+        {
+            // 样式增强失败时保持系统默认行为，不影响文件选择。
+        }
+    }
+
+    private static void WatchDialogWindow(uint threadId, string? title, int[] stop)
+    {
+        var watcher = new Thread(() =>
+        {
+            try
+            {
+                var expected = (title ?? string.Empty).Trim();
+                for (var attempt = 0; attempt < 300 && Volatile.Read(ref stop[0]) == 0; attempt++)
+                {
+                    IntPtr found = IntPtr.Zero;
+                    EnumThreadWindows(threadId, (hwnd, _) =>
+                    {
+                        if (!IsWindowVisible(hwnd)) return true;
+                        var cls = new StringBuilder(64);
+                        if (GetClassName(hwnd, cls, cls.Capacity) <= 0 || cls.ToString() != "#32770") return true;
+                        if (expected.Length > 0)
+                        {
+                            var text = new StringBuilder(256);
+                            GetWindowText(hwnd, text, text.Capacity);
+                            var actual = text.ToString();
+                            if (actual.Length > 0 && !actual.Contains(expected, StringComparison.OrdinalIgnoreCase)
+                                && !expected.Contains(actual, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return true;
+                            }
+                        }
+                        found = hwnd;
+                        return false;
+                    }, IntPtr.Zero);
+                    if (found != IntPtr.Zero)
+                    {
+                        EnableMaximizeAndResize(found);
+                        return;
+                    }
+                    Thread.Sleep(20);
+                }
+            }
+            catch
+            {
+                // 后台样式增强线程的任何异常都不应影响主流程。
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "dreamav-picker-style",
+        };
+        watcher.Start();
+    }
+
     public static string[] Pick(IntPtr owner, bool folders, bool multiple, string title, string? filter)
     {
         var comReady = false;
@@ -147,7 +267,11 @@ internal static class NativePicker
                     }
                 }
 
+                var pickerThread = GetCurrentThreadId();
+                var stopWatcher = new int[1];
+                WatchDialogWindow(pickerThread, title, stopWatcher);
                 var hr = dialog.Show(owner);
+                Volatile.Write(ref stopWatcher[0], 1);
                 if (hr == ErrorCancelled)
                 {
                     return Array.Empty<string>();

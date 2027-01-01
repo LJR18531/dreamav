@@ -27,6 +27,11 @@ internal static class AlertWindows
 
     public static void Notify(Form owner, string title, string message)
     {
+        // 优先走 Windows 原生 Toast（操作中心可见、不抢焦点）；系统不支持或发送失败才回退自绘小窗。
+        if (NativeToast.Show(title, message))
+        {
+            return;
+        }
         ShowToast(owner, title, message);
     }
 
@@ -72,7 +77,7 @@ internal static class AlertWindows
         }
         else
         {
-            ShowToast(owner, title, message);
+            Notify(owner, title, message);
         }
     }
 

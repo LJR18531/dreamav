@@ -1,28 +1,127 @@
-* { box-sizing: border-box; }
-body {
-  display: grid;
-  min-height: 100vh;
-  margin: 0;
-  padding: 32px 20px;
-  place-items: center;
-  color: #24313a;
-  background: #f2f5f6;
-  font: 16px/1.55 "Segoe UI", sans-serif;
+:root {
+  color-scheme: light dark;
+  --bg: #f3f5fa;
+  --bg-glow: rgba(76, 107, 245, 0.07);
+  --surface: #ffffff;
+  --surface-2: #f6f8fc;
+  --line: #e5e9f2;
+  --line-strong: #d5dbe9;
+  --text: #171c28;
+  --text-2: #4c566a;
+  --text-3: #7c8699;
+  --accent: #4c6bf5;
+  --accent-soft: #eef2ff;
+  --danger: #c94b4b;
+  --danger-soft: #fdf1f1;
+  --danger-line: #f4d6d6;
+  --shadow: 0 24px 60px -34px rgba(23, 28, 40, 0.38), 0 4px 16px rgba(23, 28, 40, 0.05);
+  --font: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
 }
-main { width: min(100%, 620px); padding: 34px 38px; background: #fff; border-top: 5px solid #bd2732; }
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c1018;
+    --bg-glow: rgba(96, 122, 255, 0.12);
+    --surface: #161b26;
+    --surface-2: #1c2331;
+    --line: #293143;
+    --line-strong: #384257;
+    --text: #eef2fb;
+    --text-2: #b5bed0;
+    --text-3: #808b9f;
+    --accent: #8b9fff;
+    --accent-soft: rgba(91, 117, 255, 0.18);
+    --danger: #f08a8a;
+    --danger-soft: rgba(240, 138, 138, 0.13);
+    --danger-line: rgba(240, 138, 138, 0.28);
+    --shadow: 0 28px 64px -34px rgba(0, 0, 0, 0.76), 0 4px 16px rgba(0, 0, 0, 0.24);
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  min-height: 100vh;
+  padding: 32px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(760px 420px at 50% -120px, var(--bg-glow), transparent 70%),
+    var(--bg);
+  color: var(--text);
+  font: 14px/1.6 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+.shell { width: min(100%, 560px); }
+
+/* —— 品牌条 —— */
+.brandbar { display: flex; align-items: center; justify-content: center; gap: 9px; margin-bottom: 20px; }
+.mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: linear-gradient(160deg, #5b79ff 0%, #3f5be8 100%);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1;
+  box-shadow: 0 5px 12px -7px rgba(63, 91, 232, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+.brand-name { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; }
+.brand-divider { width: 1px; height: 12px; background: var(--line-strong); }
+.brand-sub { font-size: 11.5px; color: var(--text-3); }
+
+/* —— 告警卡片 —— */
+.card {
+  padding: 34px 34px 30px;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
 .badge {
   display: grid;
-  width: 48px;
-  height: 48px;
-  margin-bottom: 20px;
   place-items: center;
-  border-radius: 50%;
-  color: #fff;
-  background: #bd2732;
-  font-size: 28px;
-  font-weight: 700;
+  width: 52px;
+  height: 52px;
+  margin-bottom: 18px;
+  border: 1px solid var(--danger-line);
+  border-radius: 15px;
+  background: var(--danger-soft);
+  color: var(--danger);
 }
-.eyebrow { margin: 0 0 6px; color: #687780; font-size: 13px; }
-h1 { margin: 0; color: #a91e29; font-size: 28px; }
-.detail { margin: 12px 0 0; color: #59676f; }
-@media (max-width: 480px) { main { padding: 26px 22px; } h1 { font-size: 24px; } }
+.badge svg { width: 27px; height: 27px; }
+
+.eyebrow { margin: 0 0 6px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; color: var(--danger); }
+h1 { margin: 0 0 12px; font-size: 26px; font-weight: 740; line-height: 1.28; letter-spacing: -0.02em; color: var(--text); }
+.lead { margin: 0 0 16px; font-size: 13.8px; line-height: 1.75; color: var(--text-2); }
+.detail { margin: 0 0 9px; font-size: 12.8px; line-height: 1.75; color: var(--text-3); }
+.detail:last-child { margin-bottom: 0; }
+.detail.mono {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font: 12px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+.detail.mono:empty { display: none; }
+
+.foot { margin-top: 16px; text-align: center; font-size: 11px; color: var(--text-3); }
+
+@media (max-width: 520px) {
+  body { padding: 22px 14px; align-items: flex-start; }
+  .card { padding: 24px 20px 22px; border-radius: 18px; }
+  h1 { font-size: 22px; }
+  .lead { font-size: 13.2px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}

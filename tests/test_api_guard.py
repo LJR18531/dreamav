@@ -167,6 +167,27 @@ def test_normalize_api_hook_and_aliases():
     assert ctx["action"] == "api_call"
 
 
+@pytest.mark.parametrize("api_name,canonical", [
+    ("NtQueryKey", "NtQueryKey"),
+    ("NtQueryValueKey", "NtQueryValueKey"),
+    ("NtEnumerateKey", "NtEnumerateKey"),
+    ("NtEnumerateValueKey", "NtEnumerateValueKey"),
+    ("RegQueryValueExW", "RegQueryValueExW"),
+    ("RegQueryValueExA", "RegQueryValueExA"),
+    ("RegEnumKeyExW", "RegEnumKeyExW"),
+    ("RegEnumValueW", "RegEnumValueW"),
+    ("RegQueryInfoKeyW", "RegQueryInfoKeyW"),
+])
+def test_normalize_registry_query_aliases(api_name, canonical):
+    ctx = normalize_api_call(_api(
+        api_name, registry_path=r"HKLM\SECURITY\Policy\Secrets", value_name="Default"))
+    assert ctx["api"]["name"] == canonical
+    assert ctx["api"]["operation"] == "registry_query"
+    assert ctx["api"]["family"] == "registry"
+    assert ctx["object"]["registry_path"] == r"HKLM\SECURITY\Policy\Secrets"
+    assert ctx["object"]["value_name"] == "Default"
+
+
 def test_normalize_same_pid_is_not_remote():
     ctx = normalize_api_call(_api("NtWriteVirtualMemory", pid=100, target=100))
     assert ctx["object"]["remote"] is False
@@ -877,6 +898,63 @@ def test_api_guard_named_pipe_abuse_detector(backend):
         assert opened["event"]["object"]["pipe_name"] == r"\\.\pipe\lsarpc"
     finally:
         forged.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_registry_query_reads_are_benign(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        result = guard.ingest(_api(
+            "NtQueryValueKey", pid=1600, target=1600,
+            image=r"C:\Program Files\Vendor\app.exe",
+            registry_path=r"HKLM\SOFTWARE\Vendor\App", value_name="Default",
+            synchronous=True))
+        assert not result["findings"]
+        assert result["event"]["api"]["operation"] == "registry_query"
+        assert result["decision"]["action"] != "block"
+    finally:
+        guard.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+@pytest.mark.parametrize("api_name,expected_operation", [
+    ("NtOpenKey", "registry_query"),
+    ("NtOpenKeyEx", "registry_query"),
+    ("NtQuerySecurityObject", "registry_query"),
+    ("RegGetKeySecurity", "registry_query"),
+    ("RegOpenKeyExW", "registry_query"),
+    ("RegOpenKeyW", "registry_query"),
+])
+def test_registry_open_and_security_reads_are_benign(
+        backend, api_name, expected_operation):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        result = guard.ingest(_api(
+            api_name, pid=1601, target=1601,
+            image=r"C:\Program Files\Vendor\app.exe",
+            registry_path=r"HKLM\SOFTWARE\Vendor\App", desired_access=0x20019,
+            synchronous=True))
+        assert not result["findings"], (api_name, result)
+        assert result["event"]["api"]["operation"] == expected_operation
+        assert result["decision"]["action"] != "block"
+    finally:
+        guard.close()
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_registry_set_information_key_maps_to_registry_set(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        result = guard.ingest(_api(
+            "NtSetInformationKey", pid=1602, target=1602,
+            image=r"C:\Program Files\Vendor\app.exe",
+            registry_path=r"HKLM\SOFTWARE\Vendor\App",
+            synchronous=True))
+        assert not result["findings"], result
+        assert result["event"]["api"]["operation"] == "registry_set"
+        assert result["decision"]["action"] != "block"
+    finally:
+        guard.close()
 
 
 @pytest.mark.parametrize("backend", _guard_backends())

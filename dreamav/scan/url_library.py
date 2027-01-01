@@ -1,9 +1,9 @@
-"""恶意网址库：从火绒「恶意网址拦截」官方导出文件导入域名。
+"""恶意网址库：支持本地导入、公开订阅源与 DreamAV 情报库（含火绒只读转换库）。
 
 边界（重要）：
-- **不抓取火绒服务器、不解密火绒私有数据库**。火绒的 ``db/malurl.db`` /
-  ``db/urlcls.db`` 是 ``VARDYHFS`` 私有格式且被占用，本模块只检测其存在并提示
-  用户在火绒界面里「导出」规则文件。
+- **不抓取第三方私有云**；火绒私有 ``db/malurl.db`` / ``db/urlcls.db`` 不在这里
+  直接解密，而是由 ``dreamav.intel.huorong_extract`` 只读提取并转换为 DreamAV
+  自有格式 ``data/intel/dreamav_intel.sqlite3`` 后，在查询时自动合并。
 - 支持 JSON / CSV / TXT 等文本导出；从文本中递归提取 URL/域名。
 - 只接受域名/URL，不接受 IP、localhost、私网域名；去重后最多 5000 条
   （Chromium DNR 动态规则上限）。
@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -114,6 +115,21 @@ def _db_path() -> Path:
     return URL_LIBRARY_FILE.with_name(URL_LIBRARY_FILE.name + ".sqlite3")
 
 
+def _gzip_path() -> Path:
+    """发布包用 gzip 压缩主库（约 60MB -> 6MB）；运行时仍优先读明文 JSON。"""
+    return URL_LIBRARY_FILE.with_name(URL_LIBRARY_FILE.name + ".gz")
+
+
+def _payload_mtime() -> float:
+    for path in (URL_LIBRARY_FILE, _gzip_path()):
+        try:
+            if path.is_file():
+                return float(path.stat().st_mtime)
+        except OSError:
+            continue
+    return 0.0
+
+
 def _write_sqlite(payload: dict[str, Any]) -> None:
     """为 30 万/500 万条提供 O(log n) 查询；失败时搜索回退 JSON。"""
     path = _db_path()
@@ -137,7 +153,6 @@ def _write_sqlite(payload: dict[str, Any]) -> None:
                              ",".join(str(c) for c in (item.get("categories") or [])),
                              ",".join(str(s) for s in (item.get("sources") or []))))
             con.executemany("INSERT OR REPLACE INTO domains VALUES (?,?,?)", rows)
-            con.execute("CREATE INDEX idx_domains_domain ON domains(domain)")
             con.commit()
         finally:
             con.close()
@@ -203,6 +218,12 @@ def _write(payload: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, URL_LIBRARY_FILE)
+        # 导入/清空后明文 JSON 成为最新主库；移除旧压缩回退副本，避免以后
+        # 明文被移走时回退到过期内容。
+        try:
+            _gzip_path().unlink(missing_ok=True)
+        except OSError:
+            pass
         _write_index(payload)
         _write_sqlite(payload)
     finally:
@@ -213,9 +234,28 @@ def _write(payload: dict[str, Any]) -> None:
             pass
 
 
+def _read_payload_text() -> str:
+    try:
+        if URL_LIBRARY_FILE.is_file():
+            return URL_LIBRARY_FILE.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    gz_path = _gzip_path()
+    if gz_path.is_file():
+        try:
+            with gzip.open(gz_path, "rt", encoding="utf-8") as handle:
+                return handle.read()
+        except (OSError, EOFError, ValueError):
+            pass
+    return ""
+
+
 def load() -> dict[str, Any]:
     try:
-        data = json.loads(URL_LIBRARY_FILE.read_text(encoding="utf-8"))
+        text = _read_payload_text()
+        if not text:
+            raise ValueError("empty url library payload")
+        data = json.loads(text)
         if isinstance(data, dict):
             entries = data.get("entries")
             if not isinstance(entries, list):
@@ -324,7 +364,19 @@ def search(query: str, limit: int = 50) -> list[dict[str, Any]]:
                     "WHERE domain LIKE ? OR domain LIKE ? ORDER BY domain LIMIT ?",
                     (q + "%", "%" + q + "%", limit),
                 ).fetchall()
-                return [_row_dict(*row) for row in rows]
+                out = [_row_dict(*row) for row in rows]
+                if len(out) < limit:
+                    try:
+                        from ..intel.store import get_intel_store
+                        seen = {item["domain"] for item in out}
+                        for item in get_intel_store().search_domains(q, limit - len(out)):
+                            if item.get("domain") not in seen:
+                                out.append(item)
+                            if len(out) >= limit:
+                                break
+                    except Exception:  # noqa: BLE001 - 情报库异常不影响主库查询
+                        pass
+                return out[:limit]
             finally:
                 con.close()
         except sqlite3.Error:
@@ -338,7 +390,18 @@ def search(query: str, limit: int = 50) -> list[dict[str, Any]]:
                         "sources": item.get("sources") or []})
             if len(out) >= limit:
                 break
-    return out
+    if len(out) < limit:
+        try:
+            from ..intel.store import get_intel_store
+            seen = {item["domain"] for item in out}
+            for item in get_intel_store().search_domains(q, limit - len(out)):
+                if item.get("domain") not in seen:
+                    out.append(item)
+                if len(out) >= limit:
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+    return out[:limit]
 
 
 def lookup(domain: str) -> dict[str, Any] | None:
@@ -354,7 +417,8 @@ def lookup(domain: str) -> dict[str, Any] | None:
                     "SELECT domain, categories, sources FROM domains WHERE domain = ?",
                     (value,),
                 ).fetchone()
-                return _row_dict(*row) if row else None
+                if row:
+                    return _row_dict(*row)
             finally:
                 con.close()
         except sqlite3.Error:
@@ -364,6 +428,13 @@ def lookup(domain: str) -> dict[str, Any] | None:
             return {"domain": value,
                     "categories": item.get("categories") or [],
                     "sources": item.get("sources") or []}
+    try:
+        from ..intel.store import get_intel_store
+        hit = get_intel_store().lookup_domain(value)
+        if hit:
+            return hit
+    except Exception:  # noqa: BLE001 - 情报库异常不影响主库查询
+        pass
     return None
 
 
@@ -407,7 +478,7 @@ def _huorong_roots() -> list[Path]:
 
 
 def huorong_status() -> dict[str, Any]:
-    """只读探测火绒安装/数据库文件；不解析私有格式。"""
+    """只读探测火绒库文件，并报告 DreamAV 自有情报库转换状态。"""
     roots = _huorong_roots()
     dbs: list[dict[str, Any]] = []
     for root in roots:
@@ -431,20 +502,35 @@ def huorong_status() -> dict[str, Any]:
                 "readable_text": False,
                 "note": "火绒私有格式/被占用，本程序不解密；请使用火绒界面导出规则。",
             })
+    intel = None
+    try:
+        from ..intel.store import get_intel_store
+        intel = get_intel_store().status()
+    except Exception:  # noqa: BLE001
+        intel = None
     return {
         "installed": bool(roots),
         "roots": [str(path) for path in roots],
         "databases": dbs,
         "db_detected": bool(dbs),
-        "note": "可从火绒「恶意网址拦截 / 临时黑名单」导出规则文件，再在 DreamAV 或浏览器扩展中导入。",
+        "dreamav_intel": intel,
+        "note": "火绒 VARDYHFS 库由 DreamAV 转换器只读解析为 data/intel/dreamav_intel.sqlite3 后自动参与查询；也可继续导入文本规则导出。",
     }
+
+
+def _intel_pack_status() -> dict[str, Any] | None:
+    try:
+        from ..intel.store import get_intel_store
+        return get_intel_store().status()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def status() -> dict[str, Any]:
     # 优先读小索引：30 万条主库 35MB，界面状态不能每次解析整份 JSON。
     index_path = _index_path()
     try:
-        if index_path.is_file() and index_path.stat().st_mtime >= URL_LIBRARY_FILE.stat().st_mtime:
+        if index_path.is_file() and index_path.stat().st_mtime >= _payload_mtime():
             index = json.loads(index_path.read_text(encoding="utf-8"))
             if isinstance(index, dict):
                 return {
@@ -459,6 +545,7 @@ def status() -> dict[str, Any]:
                     "categories": index.get("categories") or {},
                     "feeds": index.get("feeds") if isinstance(index.get("feeds"), list) else [],
                     "note": index.get("note") or "",
+                    "intel_pack": _intel_pack_status(),
                 }
     except (OSError, ValueError, TypeError):
         pass
@@ -479,4 +566,5 @@ def status() -> dict[str, Any]:
         "categories": counts,
         "feeds": data.get("feeds") if isinstance(data.get("feeds"), list) else [],
         "note": "只使用用户本地导入的清单与公开源；不抓取第三方私有云，不解密私有数据库。",
+        "intel_pack": _intel_pack_status(),
     }

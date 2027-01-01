@@ -625,7 +625,11 @@ class DNADatabase:
             if containment < min_containment:
                 continue
             # 基因组家族要求样本覆盖率 >= 30%；在线 YARA 种子家族只要求家族覆盖率
-            # >= min_containment（且 hits >= 4、至少 4 个种子片段），避免稀疏字面量被误杀
+            # >= min_containment（且 hits >= 4、至少 4 个种子片段），避免稀疏字面量被误杀。
+            # 4 次命中的弱种子额外要求家族覆盖率 >= 50%，避免大型文件中少量通用
+            # 调试字符串/驱动 API 字面量（如 4/20）造成误报。
+            if is_seed and hits < 5 and family_cov < 0.50:
+                continue
             if not is_seed and sample_cov < min_sample_coverage:
                 continue
             confidence = max(jaccard, sample_cov * 0.85, family_cov * 0.6)

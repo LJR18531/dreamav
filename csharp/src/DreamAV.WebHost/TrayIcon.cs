@@ -8,8 +8,8 @@ using Microsoft.Web.WebView2.WinForms;
 namespace DreamAV.WebHost;
 
 /// <summary>
-/// 托盘图标与右键菜单入口：托盘图标使用 DreamAV 自有品牌标识（靛蓝-紫罗兰渐变圆角方形 +
-/// 白色盾牌对勾），与 WebUI 左上角品牌标一致，多尺寸 ICO；右键弹出 DreamAV 自研自绘菜单
+/// 托盘图标与右键菜单入口：托盘图标使用 DreamAV 自有品牌标识（「星芒护盾」——靛蓝渐变圆角方形 +
+/// 白色盾牌内嵌字母 D + 右上角四芒星），与 WebUI 左上角品牌标一致，多尺寸 ICO；右键弹出 DreamAV 自研自绘菜单
 /// （TrayMenuForm），不再使用系统默认 ContextMenuStrip。
 /// 最小化仍走系统默认行为，托盘只提供快捷入口，不改变窗口生命周期。
 /// </summary>
@@ -146,8 +146,9 @@ internal static class TrayIcon
     // ------------------------------------------------------------ 图标绘制
 
     /// <summary>
-    /// 绘制 DreamAV 品牌标识：靛蓝-紫罗兰渐变圆角方形 + 白色盾牌对勾（与 WebUI 品牌标一致），
-    /// 归一化到 256 网格。小尺寸下加粗对勾并去掉高光细节，保证任务栏/托盘清晰可辨。
+    /// 绘制 DreamAV 品牌标识「星芒护盾」：靛蓝渐变圆角方形 + 白色盾牌 + 盾牌内嵌字母 D，
+    /// 右上角点缀代表“Dream”的四芒星，与 WebUI 左上角品牌标一致。归一化到 256 网格。
+    /// 小尺寸下保留厚实的 D 字孔洞并把星芒简化为光点，保证任务栏/托盘清晰可辨。
     /// </summary>
     internal static void DrawBrandMark(Graphics g, RectangleF rect, bool small = false)
     {
@@ -162,7 +163,7 @@ internal static class TrayIcon
         g.TranslateTransform(rect.X, rect.Y);
         g.ScaleTransform(rect.Width / 256f, rect.Height / 256f);
 
-        // 圆角方形品牌底板：靛蓝 → 紫罗兰，左上柔光 + 细内描边。
+        // 圆角方形品牌底板：明亮靛蓝 → 深海靛蓝，左上柔光 + 细内描边。
         const float radius = 58f;
         using var tile = new GraphicsPath();
         tile.AddArc(6f, 6f, radius * 2f, radius * 2f, 180f, 90f);
@@ -173,7 +174,7 @@ internal static class TrayIcon
 
         using (var fill = new LinearGradientBrush(
                    new RectangleF(0f, 0f, 256f, 256f),
-                   Color.FromArgb(99, 102, 241), Color.FromArgb(109, 40, 217), 52f))
+                   Color.FromArgb(100, 140, 255), Color.FromArgb(42, 86, 214), 52f))
         {
             g.FillPath(fill, tile);
         }
@@ -182,7 +183,7 @@ internal static class TrayIcon
         if (!small)
         {
             using var glowPath = new GraphicsPath();
-            glowPath.AddEllipse(-38f, -62f, 236f, 196f);
+            glowPath.AddEllipse(-42f, -70f, 240f, 200f);
             using var glow = new PathGradientBrush(glowPath)
             {
                 CenterColor = Color.FromArgb(58, 255, 255, 255),
@@ -190,48 +191,82 @@ internal static class TrayIcon
             };
             g.FillPath(glow, glowPath);
             using var coolPath = new GraphicsPath();
-            coolPath.AddEllipse(150f, 152f, 150f, 150f);
+            coolPath.AddEllipse(146f, 158f, 148f, 148f);
             using var cool = new PathGradientBrush(coolPath)
             {
-                CenterColor = Color.FromArgb(50, 56, 189, 248),
-                SurroundColors = new[] { Color.FromArgb(0, 56, 189, 248) },
+                CenterColor = Color.FromArgb(46, 124, 192, 255),
+                SurroundColors = new[] { Color.FromArgb(0, 124, 192, 255) },
             };
             g.FillPath(cool, coolPath);
         }
         g.Restore(tileClip);
 
-        // 白色盾牌 + 品牌靛蓝对勾。
+        // 白色盾牌：更饱满的宽肩轮廓，整体放大并左移一点，为右上角星芒留出呼吸空间。
         using var shield = new GraphicsPath();
-        shield.AddLine(128f, 54f, 184f, 75f);
-        shield.AddLine(184f, 75f, 184f, 136f);
-        shield.AddBezier(184f, 136f, 184f, 168f, 161f, 193f, 128f, 207f);
-        shield.AddBezier(128f, 207f, 95f, 193f, 72f, 168f, 72f, 136f);
-        shield.AddLine(72f, 136f, 72f, 75f);
+        shield.StartFigure();
+        shield.AddBezier(112f, 40f, 132f, 52f, 158f, 60f, 178f, 62f);
+        shield.AddBezier(178f, 62f, 186f, 63f, 192f, 68f, 192f, 76f);
+        shield.AddLine(192f, 76f, 192f, 118f);
+        shield.AddBezier(192f, 118f, 192f, 158f, 168f, 194f, 118f, 219f);
+        shield.AddBezier(118f, 219f, 115f, 220.5f, 109f, 220.5f, 106f, 219f);
+        shield.AddBezier(106f, 219f, 56f, 194f, 32f, 158f, 32f, 118f);
+        shield.AddLine(32f, 118f, 32f, 76f);
+        shield.AddBezier(32f, 76f, 32f, 68f, 38f, 63f, 46f, 62f);
+        shield.AddBezier(46f, 62f, 66f, 60f, 92f, 52f, 112f, 40f);
         shield.CloseFigure();
 
         using (var shieldFill = new LinearGradientBrush(
-                   new RectangleF(72f, 54f, 112f, 153f),
-                   Color.FromArgb(255, 255, 255), Color.FromArgb(235, 238, 255), 90f))
+                   new RectangleF(32f, 40f, 160f, 180f),
+                   Color.FromArgb(255, 255, 255), Color.FromArgb(233, 241, 255), 90f))
         {
             g.FillPath(shieldFill, shield);
         }
 
-        using (var check = new Pen(Color.FromArgb(67, 56, 202), small ? 28f : 21f)
-               {
-                   StartCap = LineCap.Round,
-                   EndCap = LineCap.Round,
-                   LineJoin = LineJoin.Round,
-               })
+        // 盾牌内的「D」：代表 DreamAV 的首字母，实心字身 + 镂空字腔，小尺寸下轮廓依然清楚。
+        using (var dGlyph = new GraphicsPath(FillMode.Alternate))
         {
-            g.DrawLines(check, new[]
-            {
-                new PointF(96f, 132f),
-                new PointF(119f, 155f),
-                new PointF(166f, 103f),
-            });
+            dGlyph.StartFigure();
+            dGlyph.AddLine(84f, 76f, 110f, 76f);
+            dGlyph.AddBezier(110f, 76f, 138f, 76f, 161f, 98f, 161f, 127f);
+            dGlyph.AddBezier(161f, 127f, 161f, 156f, 138f, 178f, 110f, 178f);
+            dGlyph.AddLine(110f, 178f, 84f, 178f);
+            dGlyph.AddBezier(84f, 178f, 79.6f, 178f, 76f, 174.4f, 76f, 170f);
+            dGlyph.AddLine(76f, 170f, 76f, 84f);
+            dGlyph.AddBezier(76f, 84f, 76f, 79.6f, 79.6f, 76f, 84f, 76f);
+            dGlyph.CloseFigure();
+
+            dGlyph.StartFigure();
+            dGlyph.AddLine(101f, 101f, 110f, 101f);
+            dGlyph.AddBezier(110f, 101f, 124.5f, 101f, 136f, 112.5f, 136f, 127f);
+            dGlyph.AddBezier(136f, 127f, 136f, 141.5f, 124.5f, 153f, 110f, 153f);
+            dGlyph.AddLine(110f, 153f, 101f, 153f);
+            dGlyph.CloseFigure();
+
+            using var dBrush = new SolidBrush(Color.FromArgb(43, 85, 214));
+            g.FillPath(dBrush, dGlyph);
         }
 
-        using (var edge = new Pen(Color.FromArgb(small ? 60 : 42, 39, 32, 120), small ? 4f : 3f)
+        // 右上角星芒：代表 Dream 的灵感与警惕之光；小尺寸简化为光点。
+        using (var starFill = new SolidBrush(Color.FromArgb(213, 231, 255)))
+        {
+            if (small)
+            {
+                g.FillEllipse(starFill, 200f, 34f, 24f, 24f);
+            }
+            else
+            {
+                using var star = new GraphicsPath();
+                star.StartFigure();
+                star.AddBezier(212f, 25f, 214.6f, 38.4f, 219.6f, 43.4f, 233f, 46f);
+                star.AddBezier(233f, 46f, 219.6f, 48.6f, 214.6f, 53.6f, 212f, 67f);
+                star.AddBezier(212f, 67f, 209.4f, 53.6f, 204.4f, 48.6f, 191f, 46f);
+                star.AddBezier(191f, 46f, 204.4f, 43.4f, 209.4f, 38.4f, 212f, 25f);
+                star.CloseFigure();
+                g.FillPath(starFill, star);
+            }
+        }
+
+        using (var edge = new Pen(Color.FromArgb(small ? 60 : 42, 24, 46, 112), small ? 4f : 3f)
                {
                    LineJoin = LineJoin.Round,
                })
@@ -240,7 +275,7 @@ internal static class TrayIcon
         }
         if (!small)
         {
-            using var inner = new Pen(Color.FromArgb(36, 255, 255, 255), 3f);
+            using var inner = new Pen(Color.FromArgb(38, 255, 255, 255), 3f);
             using var innerPath = new GraphicsPath();
             innerPath.AddArc(12f, 12f, radius * 2f - 12f, radius * 2f - 12f, 180f, 90f);
             innerPath.AddArc(244f - radius * 2f + 12f, 12f, radius * 2f - 12f, radius * 2f - 12f, 270f, 90f);

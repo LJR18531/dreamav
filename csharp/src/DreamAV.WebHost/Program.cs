@@ -45,6 +45,15 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Length > 0 && string.Equals(args[0], "--toast", StringComparison.Ordinal))
+        {
+            // 命令行原生 Toast：供 Guard/高级防护/计划任务等后台进程调用，不启动窗口。
+            // 参数：--toast <标题> [正文]
+            var toastTitle = args.Length > 1 ? args[1] : "DreamAV 安全提醒";
+            var toastMessage = args.Length > 2 ? args[2] : "";
+            Environment.ExitCode = NativeToast.Show(toastTitle, toastMessage) ? 0 : 2;
+            return;
+        }
         if (args.Length > 0 && string.Equals(args[0], "--sensitive-confirm", StringComparison.Ordinal))
         {
             // 由核心防护进程拉起的独立安全桌面确认子进程；不初始化 WebView2/主窗口。
@@ -238,7 +247,7 @@ internal static class Program
                 var verifyReason = root.TryGetProperty("reason", out var reasonElement)
                     ? reasonElement.GetString() ?? ""
                     : "";
-                // Windows 安全桌面凭据界面会阻塞等待用户输入，不能卡住 WebView2 的 UI 线程。
+                // 独立安全桌面会阻塞等待用户输入，不能卡住 WebView2 的 UI 线程。
                 Task.Run(() =>
                 {
                     var result = AccessGate.VerifyInteractive(verifyReason);

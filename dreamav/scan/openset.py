@@ -245,6 +245,7 @@ class OpenSetGate:
         gray_high: float = 0.75,
         suspicious_floor: float = 0.35,
         malicious_threshold: float = 0.75,
+        return_evidence: bool = True,
     ) -> dict[str, Any]:
         """两阶段影子接口：给定树分数与开集证据，输出单调的最终分。
 
@@ -253,14 +254,17 @@ class OpenSetGate:
         2. ``final_score <= max(tree_score, suspicious_floor)`` 且 lift 后 <= malicious_threshold
            —— 只抬到「可疑」，不直接判恶意；
         3. 只有 ``novel_flag`` 且树分数在灰区 ``[gray_low, gray_high)`` 才 lift。
+
+        ``return_evidence=False`` 且树分在灰区外时跳过 embedding 推理（结果与
+        ``outside_gray_zone`` 完全一致，只省掉不会被使用的证据）。
         """
         ts = float(tree_score)
-        ev = self.score(feature_vec)
         in_gray = bool(gray_low <= ts < gray_high)
+        ev = self.score(feature_vec) if (in_gray or return_evidence) else None
         already_suspicious = ts >= suspicious_floor
-        lift = bool(in_gray and ev["novel_flag"] and not already_suspicious)
+        lift = bool(in_gray and ev is not None and ev["novel_flag"] and not already_suspicious)
         final = max(ts, float(suspicious_floor)) if lift else ts
-        if not (gray_low <= ts < gray_high):
+        if not in_gray:
             action = "outside_gray_zone"
         elif not ev["novel_flag"]:
             action = "known_like"
@@ -271,7 +275,7 @@ class OpenSetGate:
         assert final >= ts - 1e-9, "单调性被破坏：final < tree_score"
         assert final <= max(ts, suspicious_floor) + 1e-9, "lift 超过可疑带上限"
         assert final < malicious_threshold + 1e-9 or ts >= malicious_threshold, "lift 越过了恶意阈值"
-        return {
+        out: dict[str, Any] = {
             "tree_score": ts,
             "final_score": float(final),
             "action": action,
@@ -280,6 +284,9 @@ class OpenSetGate:
             "openset": ev,
             "monotone_ok": True,
         }
+        if ev is None:
+            out["evidence_skipped"] = "outside_gray_zone"
+        return out
 
     def shadow_batch(
         self,
@@ -379,8 +386,12 @@ def load(model_dir: Path | str = DEFAULT_MODEL_DIR) -> OpenSetGate:
             # 单样本推理，关闭 arena 预留和内存复用模式，降低常驻 RSS。
             opts.enable_cpu_mem_arena = False
             opts.enable_mem_pattern = False
-            session = ort.InferenceSession(
-                str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"]
+            # 开集编码器在当前 OpenVINO 2025.4.1 NPU 插件上会输出 NaN（已实测复现），
+            # 因此固定 CPU，待驱动/运行时修复或完成数值自检后再开放 NPU。
+            from ..models.acceleration import create_session
+
+            session, _providers = create_session(
+                ort, str(onnx_path), opts, preference="cpu"
             )
             cfg = {
                 "in_dim": int(meta["feature_dim"]),

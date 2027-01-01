@@ -186,6 +186,7 @@ class SecurityLog:
         self._buffer: list[SecurityEvent] = []
         self._loaded = False
         self._index = 0
+        self.last_error = ""
 
     # ---------------------------------------------------------- 加载/保存
     def load(self) -> "SecurityLog":
@@ -222,17 +223,14 @@ class SecurityLog:
         with self._lock:
             if not self._buffer:
                 return
-            events, self._buffer = self._buffer, []
-            base = getattr(self, "_existing_text", "")
+            events = list(self._buffer)
             start = self._index - len(events) + 1
-            chunks = []
-            for offset, event in enumerate(events):
-                chunks.append(event.to_text(start + offset))
+            chunks = [event.to_text(start + offset) for offset, event in enumerate(events)]
             text = "\n".join(chunks)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            # 先按“写入后会不会超过上限”决定轮转，再追加；这样 export() 读当前文件
-            # 一定能看到刚写入的事件，旧日志留在 .1。
             try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                # 先按“写入后会不会超过上限”决定轮转，再追加；这样 export() 读当前文件
+                # 一定能看到刚写入的事件，旧日志留在 .1。
                 if self.max_bytes > 0 and self.path.exists():
                     current = self.path.stat().st_size
                     if current + len(text.encode("utf-8", "replace")) + 1 > self.max_bytes:
@@ -245,11 +243,45 @@ class SecurityLog:
                             pass
                 with self.path.open("a", encoding="utf-8") as fh:
                     fh.write(text + "\n")
-                self._existing_text = ""
-            except OSError:
-                pass
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+            except OSError as exc:
+                # 保留缓冲与序号，下次 flush/export 还能重试，不能静默丢安全事件。
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                return
+            del self._buffer[:len(events)]
+            self._existing_text = ""
+            self.last_error = ""
 
     # ---------------------------------------------------------- 导出
+    def clear(self, *, remove_backup: bool = True) -> int:
+        """清空当前安全日志、轮转备份和未落盘缓冲，返回释放字节数。
+
+        同步清掉 ``_existing_text`` 缓存，否则下一次 flush 会把清空前读入的旧文本
+        重新写回日志文件（清空后旧事件“复活”）。
+        """
+        with self._lock:
+            self._buffer = []
+            self._existing_text = ""
+            self._index = 0
+            self._loaded = True
+            freed = 0
+            candidates = [self.path]
+            if remove_backup:
+                candidates.append(self.path.with_suffix(self.path.suffix + ".1"))
+            for candidate in candidates:
+                try:
+                    if candidate.is_file():
+                        freed += int(candidate.stat().st_size)
+                        with candidate.open("r+b") as handle:
+                            handle.truncate(0)
+                except OSError:
+                    pass
+            return freed
+
     def export(self, limit: int = 200) -> str:
         """返回最近 N 条事件的火绒格式文本（从磁盘重新编号，便于直接复制）。"""
         self.flush()

@@ -79,6 +79,19 @@ class PromptManager:
         self.load()
 
     # ------------------------------------------------------------ 持久化
+    @staticmethod
+    def _clean_meta(meta: Any) -> dict[str, Any]:
+        """只保留可 JSON 序列化的简单元数据，避免持久化失败或注入异常对象。"""
+        if not isinstance(meta, dict):
+            return {}
+        cleaned: dict[str, Any] = {}
+        for key, value in meta.items():
+            if not isinstance(key, str) or not key:
+                continue
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                cleaned[key[:64]] = value if not isinstance(value, str) else value[:512]
+        return cleaned
+
     def load(self) -> None:
         self._decisions = {}
         if self.path is None or not self.path.exists():
@@ -96,7 +109,11 @@ class PromptManager:
             created = item.get("created", 0.0)
             if type(created) not in (int, float) or not 0 <= created < math.inf:
                 continue
-            self._decisions[key] = {"action": item["action"], "created": created}
+            entry: dict[str, Any] = {"action": item["action"], "created": created}
+            meta = self._clean_meta(item.get("meta"))
+            if meta:
+                entry["meta"] = meta
+            self._decisions[key] = entry
 
     def _save_locked(self, decisions: dict[str, dict[str, Any]]) -> None:
         assert self.path is not None
@@ -115,14 +132,54 @@ class PromptManager:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
 
-    def remember(self, key: str, action: str) -> bool:
+    def remember(self, key: str, action: str, meta: dict[str, Any] | None = None) -> bool:
         if not key:
             return False
+        cleaned = self._clean_meta(meta)
         with self._lock:
             if self._stopped:
                 return False
-            decisions = {**self._decisions, key: {"action": action, "created": time.time()}}
+            entry: dict[str, Any] = {"action": action, "created": time.time()}
+            if cleaned:
+                entry["meta"] = cleaned
+            decisions = {**self._decisions, key: entry}
             decisions = dict(sorted(decisions.items(), key=lambda item: item[1]["created"])[-MAX_DECISIONS:])
+            if self.path is not None:
+                self._save_locked(decisions)
+            self._decisions = decisions
+            return True
+
+    def remembered_action(self, key: str) -> str:
+        """查询某个记忆键已记住的动作；未记住时返回空串。"""
+        if not key:
+            return ""
+        with self._lock:
+            item = self._decisions.get(key)
+            return str(item.get("action") or "") if isinstance(item, dict) else ""
+
+    def decisions(self) -> list[dict[str, Any]]:
+        """列出全部已记住的处置选择（按记忆时间倒序），包含可选 meta。"""
+        with self._lock:
+            rows = []
+            for key, entry in self._decisions.items():
+                meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+                rows.append({
+                    "key": key,
+                    "action": str(entry.get("action") or ""),
+                    "created": float(entry.get("created") or 0.0),
+                    "meta": dict(meta),
+                })
+        rows.sort(key=lambda item: item["created"], reverse=True)
+        return rows
+
+    def forget(self, key: str) -> bool:
+        """撤销一条已记住的处置选择并持久化。"""
+        if not key:
+            return False
+        with self._lock:
+            if key not in self._decisions:
+                return False
+            decisions = {item: value for item, value in self._decisions.items() if item != key}
             if self.path is not None:
                 self._save_locked(decisions)
             self._decisions = decisions

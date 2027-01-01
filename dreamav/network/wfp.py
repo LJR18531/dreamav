@@ -27,9 +27,22 @@ def _run(script: str, timeout: int = 20) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _parse_port(raw: int | str, label: str = "端口") -> tuple[int, str]:
+    text = str(raw or "").strip()
+    if not text:
+        return 0, ""
+    try:
+        port = int(text)
+    except ValueError:
+        return 0, f"{label}必须是数字"
+    if port < 0 or port > 65535:
+        return 0, f"{label}必须在 0..65535，0 表示任意"
+    return port, ""
+
+
 def validate_rule(remote_address: str = "", remote_port: int | str = "",
                   protocol: str = "TCP", direction: str = "Outbound",
-                  program: str = "") -> dict[str, Any]:
+                  program: str = "", local_port: int | str = "") -> dict[str, Any]:
     address = str(remote_address or "").strip()
     if address:
         try:
@@ -38,24 +51,21 @@ def validate_rule(remote_address: str = "", remote_port: int | str = "",
             address = str(ipaddress.ip_address(address))
         except ValueError:
             return {"ok": False, "error": "远端地址必须是无区域编号的 IPv4/IPv6 地址"}
-    port_text = str(remote_port or "").strip()
-    port = 0
-    if port_text:
-        try:
-            port = int(port_text)
-        except ValueError:
-            return {"ok": False, "error": "端口必须是数字"}
-        if port < 0 or port > 65535:
-            return {"ok": False, "error": "端口必须在 0..65535，0 表示任意"}
+    port, error = _parse_port(remote_port, "端口")
+    if error:
+        return {"ok": False, "error": error}
+    bound_port, error = _parse_port(local_port, "本机端口")
+    if error:
+        return {"ok": False, "error": error}
     protocol = str(protocol or "TCP").upper()
     if protocol not in ("TCP", "UDP", "ANY"):
         return {"ok": False, "error": "协议只能是 TCP/UDP/ANY"}
     direction = str(direction or "Outbound").capitalize()
     if direction not in ("Outbound", "Inbound"):
         return {"ok": False, "error": "方向只能是 Outbound/Inbound"}
-    if not address and not port and not str(program or "").strip():
+    if not address and not port and not bound_port and not str(program or "").strip():
         return {"ok": False, "error": "至少填写远端地址、端口或程序"}
-    return {"ok": True, "address": address, "port": port,
+    return {"ok": True, "address": address, "port": port, "local_port": bound_port,
             "protocol": protocol, "direction": direction,
             "program": str(program or "").strip()}
 
@@ -100,8 +110,9 @@ def list_rules() -> dict[str, Any]:
 
 def block(remote_address: str = "", remote_port: int | str = "",
           protocol: str = "TCP", direction: str = "Outbound",
-          program: str = "", name: str = "") -> dict[str, Any]:
-    checked = validate_rule(remote_address, remote_port, protocol, direction, program)
+          program: str = "", name: str = "", local_port: int | str = "") -> dict[str, Any]:
+    checked = validate_rule(remote_address, remote_port, protocol, direction, program,
+                            local_port=local_port)
     if not checked["ok"]:
         return checked
     import uuid
@@ -116,11 +127,14 @@ def block(remote_address: str = "", remote_port: int | str = "",
     ]
     if checked["address"]:
         parts.append(f"-RemoteAddress {_ps_quote(checked['address'])}")
-    if checked["port"]:
+    if checked["port"] or checked["local_port"]:
         if checked["protocol"] == "ANY":
             return {"ok": False, "error": "Windows 防火墙的端口规则需要指定 TCP 或 UDP"}
         parts.append(f"-Protocol {checked['protocol']}")
-        parts.append(f"-RemotePort {checked['port']}")
+        if checked["local_port"]:
+            parts.append(f"-LocalPort {checked['local_port']}")
+        if checked["port"]:
+            parts.append(f"-RemotePort {checked['port']}")
     elif checked["protocol"] != "ANY":
         parts.append(f"-Protocol {checked['protocol']}")
     if checked["program"]:
@@ -132,7 +146,9 @@ def block(remote_address: str = "", remote_port: int | str = "",
             return {"ok": False, "error": (proc.stderr or proc.stdout or "防火墙规则创建失败").strip()[:500]}
         return {"ok": True, "rule": {"DisplayName": display,
                                     "Direction": checked["direction"],
-                                    "Action": "Block"},
+                                    "Action": "Block",
+                                    "LocalPort": checked["local_port"] or None,
+                                    "RemotePort": checked["port"] or None},
                 "backend": "windows-firewall/wfp"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}

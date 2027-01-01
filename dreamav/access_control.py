@@ -1,31 +1,30 @@
 """访问密码与安全桌面验证。
 
-两种验证方式：
+DreamAV 只使用自己的访问密码，不要求输入 Windows 账户密码：
 
-1. ``windows_secure``：调用微软凭据界面
-   ``CredUIPromptForWindowsCredentialsW``（``CREDUIWIN_SECURE_PROMPT``），在
-   Windows 安全桌面输入当前 Windows 账户密码，再用 ``LogonUserW`` 验证。
-   本模块不会看到或保存 Windows 密码明文之外的任何东西，验证后立即释放缓冲区。
-2. ``app_password``：DreamAV 自己的访问密码，以 PBKDF2-HMAC-SHA256（随机盐）保存，
-   不保存明文；连续失败会短暂锁定。
+1. ``windows_secure``（安全桌面验证，默认推荐）：验证时由桌面宿主
+   （C# ``SecurePrompt.PromptPassword``）通过 Windows 桌面隔离机制
+   （``CreateDesktopW`` + ``SwitchDesktop``）进入独立安全桌面，铺满当前屏幕的
+   模糊暗化背景，并显示 DreamAV 自绘的密码输入框收集 DreamAV 访问密码，
+   再把密码交给本模块校验。输入不经过当前网页，不弹 Windows 凭据界面，
+   也不出现自建桌面黑屏，更不验证 Windows 账户密码。
+2. ``app_password``（页面内验证，快捷）：直接在界面里输入 DreamAV 访问密码。
 
-验证成功只发一个短时、进程内的随机令牌；关键 Web API 与 C# 托盘退出都要求先
-拿令牌。忘记应用密码时，可在本机管理员命令行运行
-``python -m dreamav access reset``（或删除 data/security/access.json）。
+两种方式共用同一个 DreamAV 访问密码，以 PBKDF2-HMAC-SHA256（随机盐）保存，
+不保存明文；连续失败会短暂锁定。验证成功只发一个短时、进程内的随机令牌；
+关键 Web API 与 C# 托盘退出都要求先拿令牌。忘记应用密码时，可在本机管理员
+命令行运行 ``python -m dreamav access reset``（或删除 data/security/access.json）。
 """
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import hmac
 import json
 import os
 import secrets
-import sys
 import tempfile
 import threading
 import time
-from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +36,8 @@ METHOD_WINDOWS = "windows_secure"
 METHOD_PASSWORD = "app_password"
 METHODS = (METHOD_WINDOWS, METHOD_PASSWORD)
 METHOD_LABELS = {
-    METHOD_WINDOWS: "Windows 安全桌面验证",
-    METHOD_PASSWORD: "DreamAV 访问密码",
+    METHOD_WINDOWS: "安全桌面验证（DreamAV 密码）",
+    METHOD_PASSWORD: "页面内访问密码",
 }
 TOKEN_TTL = 300.0
 PBKDF2_ITERATIONS = 310_000
@@ -47,6 +46,10 @@ MAX_PASSWORD_LEN = 256
 MAX_FAILURES = 5
 LOCK_BASE_SECONDS = 30.0
 LOCK_MAX_SECONDS = 300.0
+SECURE_DESKTOP_PROVIDER = (
+    "DreamAV 独立安全桌面（Windows 隔离桌面 CreateDesktopW/SwitchDesktop + "
+    "模糊暗化全景背景 + DreamAV 自绘密码框，校验 DreamAV 访问密码）"
+)
 
 
 class AccessError(ValueError):
@@ -102,140 +105,8 @@ def _check_password(password: str, stored: dict[str, Any]) -> bool:
     return hmac.compare_digest(digest, expected)
 
 
-# --------------------------------------------------------------------- Windows
-class _CREDUI_INFOW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("hwndParent", wintypes.HWND),
-        ("pszMessageText", wintypes.LPWSTR),
-        ("pszCaptionText", wintypes.LPWSTR),
-        ("hbmBanner", ctypes.c_void_p),
-    ]
-
-
-def _windows_secure_available() -> bool:
-    if os.name != "nt":
-        return False
-    try:
-        ctypes.WinDLL("credui", use_last_error=True)
-        ctypes.WinDLL("advapi32", use_last_error=True)
-        return True
-    except OSError:
-        return False
-
-
-def _prompt_windows_credentials(reason: str = "") -> dict[str, Any]:
-    """显示微软安全桌面凭据窗口；返回用户名/域/密码供 LogonUserW 校验。
-
-    仅由交互式桌面进程调用。测试中可替换本函数，不弹真实窗口。
-    """
-    if os.name != "nt":
-        return {"ok": False, "error": "Windows 安全桌面只在 Windows 上可用"}
-    try:
-        credui = ctypes.WinDLL("credui", use_last_error=True)
-        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-        prompt = credui.CredUIPromptForWindowsCredentialsW
-        prompt.argtypes = [
-            ctypes.POINTER(_CREDUI_INFOW), wintypes.DWORD, ctypes.POINTER(wintypes.ULONG),
-            ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(wintypes.ULONG), ctypes.POINTER(wintypes.BOOL), wintypes.DWORD,
-        ]
-        prompt.restype = wintypes.DWORD
-        unpack = credui.CredUnPackAuthenticationBufferW
-        unpack.argtypes = [
-            wintypes.DWORD, ctypes.c_void_p, wintypes.ULONG,
-            wintypes.LPWSTR, ctypes.POINTER(wintypes.ULONG),
-            wintypes.LPWSTR, ctypes.POINTER(wintypes.ULONG),
-            wintypes.LPWSTR, ctypes.POINTER(wintypes.ULONG),
-        ]
-        unpack.restype = wintypes.BOOL
-        cred_free = advapi.CredFree
-        cred_free.argtypes = [ctypes.c_void_p]
-        cred_free.restype = None
-
-        message = (str(reason or "验证后继续").strip() or "验证后继续")
-        info = _CREDUI_INFOW()
-        info.cbSize = ctypes.sizeof(_CREDUI_INFOW)
-        info.hwndParent = 0
-        info.pszMessageText = "请输入当前 Windows 账户密码以继续。"
-        info.pszCaptionText = "DreamAV 安全验证"
-        info.hbmBanner = None
-        auth_package = wintypes.ULONG(0)
-        out_buffer = ctypes.c_void_p()
-        out_size = wintypes.ULONG()
-        save = wintypes.BOOL(False)
-        # Microsoft 安全桌面；仅验证本次操作，不保存凭据。
-        flags = 0x00000001 | 0x00001000  # CREDUIWIN_GENERIC | CREDUIWIN_SECURE_PROMPT
-        del message
-        rc = int(prompt(
-            ctypes.byref(info), 0, ctypes.byref(auth_package), None, 0,
-            ctypes.byref(out_buffer), ctypes.byref(out_size), ctypes.byref(save), flags,
-        ))
-        if rc != 0:
-            if rc in (0x4C7,):  # ERROR_CANCELLED
-                return {"ok": False, "cancelled": True, "error": "已取消验证"}
-            return {"ok": False, "error": f"安全桌面凭据窗口返回错误 0x{rc & 0xFFFFFFFF:08X}"}
-        if not out_buffer.value or not out_size.value:
-            return {"ok": False, "error": "安全桌面没有返回凭据"}
-        user_buf = ctypes.create_unicode_buffer(256)
-        domain_buf = ctypes.create_unicode_buffer(256)
-        pass_buf = ctypes.create_unicode_buffer(512)
-        user_len = wintypes.ULONG(256)
-        domain_len = wintypes.ULONG(256)
-        pass_len = wintypes.ULONG(512)
-        try:
-            ok = unpack(
-                0x00000001, out_buffer, out_size,  # CRED_PACK_PROTECTED_CREDENTIALS
-                user_buf, ctypes.byref(user_len),
-                domain_buf, ctypes.byref(domain_len),
-                pass_buf, ctypes.byref(pass_len),
-            )
-            if not ok:
-                return {"ok": False, "error": f"凭据解包失败（0x{ctypes.get_last_error() & 0xFFFFFFFF:08X}）"}
-            return {
-                "ok": True,
-                "username": user_buf.value,
-                "domain": domain_buf.value,
-                "password": pass_buf.value,
-            }
-        finally:
-            try:
-                ctypes.memset(ctypes.addressof(pass_buf), 0, ctypes.sizeof(pass_buf))
-            except Exception:
-                pass
-            try:
-                cred_free(out_buffer)
-            except Exception:
-                pass
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"安全桌面不可用：{type(exc).__name__}: {exc}"}
-
-
-def _logon_user_windows(username: str, domain: str, password: str) -> tuple[bool, str]:
-    """用 LogonUserW 验证凭据；只返回 bool/错误文本，不保留密码。"""
-    if os.name != "nt":
-        return False, "Windows 安全验证只在 Windows 上可用"
-    try:
-        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        logon = advapi.LogonUserW
-        logon.argtypes = [
-            wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
-            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
-        ]
-        logon.restype = wintypes.BOOL
-        close = kernel.CloseHandle
-        close.argtypes = [wintypes.HANDLE]
-        close.restype = wintypes.BOOL
-        token = wintypes.HANDLE()
-        ok = logon(username, domain or None, password, 2, 0, ctypes.byref(token))
-        if ok:
-            if token.value:
-                close(token)
-            return True, ""
-        return False, f"Windows 凭据验证失败（错误码 {ctypes.get_last_error()}）"
-    except Exception as exc:  # noqa: BLE001
-        return False, f"Windows 凭据验证异常：{type(exc).__name__}: {exc}"
+def _secure_desktop_available() -> bool:
+    return os.name == "nt"
 
 
 class AccessControl:
@@ -276,13 +147,9 @@ class AccessControl:
             return bool(self._config.get("enabled")) and self._configured_locked()
 
     def _configured_locked(self) -> bool:
-        method = self._config.get("method")
-        if method == METHOD_WINDOWS:
-            return True
-        if method == METHOD_PASSWORD:
-            stored = self._config.get("password") or {}
-            return bool(stored.get("salt") and stored.get("hash"))
-        return False
+        # 两种验证方式都使用 DreamAV 自己的访问密码。
+        stored = self._config.get("password") or {}
+        return bool(stored.get("salt") and stored.get("hash"))
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -301,8 +168,9 @@ class AccessControl:
                 "token_ttl_seconds": int(TOKEN_TTL),
                 "min_password_length": MIN_PASSWORD_LEN,
                 "secure_desktop": {
-                    "available": _windows_secure_available(),
-                    "provider": "Microsoft CredUIPromptForWindowsCredentials (CREDUIWIN_SECURE_PROMPT)",
+                    "available": _secure_desktop_available(),
+                    "provider": SECURE_DESKTOP_PROVIDER,
+                    "uses_app_password": True,
                 },
                 "path": str(self.path),
             }
@@ -312,7 +180,7 @@ class AccessControl:
                   enabled: bool = True) -> dict[str, Any]:
         method = str(method or METHOD_WINDOWS)
         if method not in METHODS:
-            raise AccessError("验证方式只能是 windows_secure 或 app_password")
+            raise AccessError("验证方式只能是安全桌面验证或页面内访问密码")
         with self._lock:
             if not enabled:
                 self._config["enabled"] = False
@@ -320,25 +188,17 @@ class AccessControl:
                 self._revoke_all_locked()
                 self._save()
                 return self.status()
-            if method == METHOD_PASSWORD:
-                if password is not None:
-                    if len(password) < MIN_PASSWORD_LEN:
-                        raise AccessError(f"访问密码至少 {MIN_PASSWORD_LEN} 位")
-                    if len(password) > MAX_PASSWORD_LEN:
-                        raise AccessError("访问密码过长")
-                    if not password.strip():
-                        raise AccessError("访问密码不能全是空白")
-                    self._config["password"] = _hash_password(password)
-                elif not ((self._config.get("password") or {}).get("salt")
-                          and (self._config.get("password") or {}).get("hash")):
-                    raise AccessError("请设置访问密码")
-                self._config["method"] = METHOD_PASSWORD
-            else:
-                if password:
-                    raise AccessError("Windows 安全桌面验证不使用应用密码")
-                self._config["method"] = METHOD_WINDOWS
-                # 切到 Windows 安全桌面后不保留旧的本地密码哈希。
-                self._config["password"] = {}
+            if password is not None:
+                if len(password) < MIN_PASSWORD_LEN:
+                    raise AccessError(f"访问密码至少 {MIN_PASSWORD_LEN} 位")
+                if len(password) > MAX_PASSWORD_LEN:
+                    raise AccessError("访问密码过长")
+                if not password.strip():
+                    raise AccessError("访问密码不能全是空白")
+                self._config["password"] = _hash_password(password)
+            elif not self._configured_locked():
+                raise AccessError("请设置 DreamAV 访问密码（至少 6 位）")
+            self._config["method"] = method
             self._config["enabled"] = True
             self._config["updated_at"] = int(time.time())
             self._save()
@@ -388,11 +248,10 @@ class AccessControl:
             return bool(expires and expires > now)
 
     def verify_password(self, password: str) -> dict[str, Any]:
+        """校验 DreamAV 访问密码；安全桌面与页面内验证都走这里。"""
         with self._lock:
             if not self.is_enabled():
-                return {"ok": False, "error": "访问保护尚未启用"}
-            if self._config.get("method") != METHOD_PASSWORD:
-                return {"ok": False, "error": "当前使用 Windows 安全桌面验证，不使用应用密码"}
+                return {"ok": False, "error": "访问保护尚未启用或尚未设置访问密码"}
             remaining = self._lock_remaining()
             if remaining > 0:
                 return {"ok": False, "error": f"尝试次数过多，请 {int(remaining + 0.999)} 秒后再试",
@@ -404,39 +263,7 @@ class AccessControl:
             self._failures.clear()
             self._locked_until = 0.0
             result = self._issue_token_locked()
-            return {"ok": True, **result}
-
-    def verify_windows_secure(self, reason: str = "") -> dict[str, Any]:
-        with self._lock:
-            if not self.is_enabled():
-                return {"ok": False, "error": "访问保护尚未启用"}
-            if self._config.get("method") != METHOD_WINDOWS:
-                return {"ok": False, "error": "当前使用 DreamAV 访问密码，不调用安全桌面"}
-            remaining = self._lock_remaining()
-            if remaining > 0:
-                return {"ok": False, "error": f"验证失败次数过多，请 {int(remaining + 0.999)} 秒后再试",
-                        "locked": True, "retry_after": int(remaining + 0.999)}
-        prompted = _prompt_windows_credentials(str(reason or "验证后继续"))
-        if not prompted.get("ok"):
-            return {"ok": False, "cancelled": bool(prompted.get("cancelled")),
-                    "error": str(prompted.get("error") or "安全桌面验证已取消")}
-        # 凭据只在本地栈上用于 LogonUserW；不写入日志、不返回给调用方。
-        username = str(prompted.get("username") or "")
-        domain = str(prompted.get("domain") or "")
-        password = str(prompted.get("password") or "")
-        try:
-            verified, detail = _logon_user_windows(username, domain, password)
-        finally:
-            prompted.pop("password", None)
-        if not verified:
-            with self._lock:
-                self._record_failure_locked()
-            return {"ok": False, "error": detail or "Windows 账户密码不正确"}
-        with self._lock:
-            self._failures.clear()
-            self._locked_until = 0.0
-            result = self._issue_token_locked()
-            return {"ok": True, "method": METHOD_WINDOWS, **result}
+            return {"ok": True, "method": self._config.get("method"), **result}
 
     def reset(self) -> dict[str, Any]:
         """本机管理员重置访问保护（删除配置与令牌）。"""

@@ -28,6 +28,8 @@ log = get_logger("gui")
 _HOST_CANDIDATES = (
     # 发布包：exe 旁边放一个 webhost/ 目录（build.ps1 从 csharp/dist/webhost-fd 复制）
     PROJECT_ROOT / "webhost" / "DreamAV.WebHost.exe",
+    PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Release" / "net11.0-windows10.0.19041.0" / "DreamAV.WebHost.exe",
+    PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Debug" / "net11.0-windows10.0.19041.0" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Debug" / "net11.0-windows" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Release" / "net11.0-windows" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "dist" / "webhost" / "DreamAV.WebHost.exe",
@@ -45,8 +47,21 @@ def find_host() -> Path | None:
 def run(initial_path: str | None = None) -> int:
     setup_logging(level="INFO")
     api = WebApi()
+    exit_reason = ""
+    abnormal = False
+    try:
+        api.record_app_start(reason="图形界面启动")
+    except Exception:  # noqa: BLE001 - 生命周期日志失败不阻断界面启动
+        pass
     server = ApiServer(api)
-    server.start()
+    try:
+        server.start()
+    except Exception as exc:
+        try:
+            api.record_app_exit(f"界面服务启动失败：{type(exc).__name__}: {exc}", abnormal=True)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     url = server.launch_url
     log.info("界面已就绪: %s", server.url)
     print(f"本地界面服务: {server.url}")
@@ -70,6 +85,7 @@ def run(initial_path: str | None = None) -> int:
                 print(f"宿主启动失败（{exc}），改用默认浏览器")
                 code = 1
             if code == 0 and api.consume_exit_request():
+                exit_reason = api.last_exit_reason() or "用户确认退出（界面关闭）"
                 return 0
             if code == 0:
                 print("桌面宿主已退出但未收到退出确认，主动防御继续后台运行；改用默认浏览器")
@@ -83,8 +99,16 @@ def run(initial_path: str | None = None) -> int:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        pass
+        exit_reason = "用户中断（Ctrl+C）"
+    except BaseException as exc:
+        abnormal = True
+        exit_reason = f"未捕获异常：{type(exc).__name__}: {exc}"
+        raise
     finally:
+        try:
+            api.record_app_exit(exit_reason or "程序正常结束", abnormal=abnormal)
+        except Exception:  # noqa: BLE001
+            pass
         server.stop()
     return 0
 

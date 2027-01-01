@@ -1,26 +1,23 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace DreamAV.WebHost;
 
 /// <summary>
-/// DreamAV 原生提示框与 Windows 安全桌面验证。
+/// DreamAV 原生提示框与独立安全桌面。
 ///
-/// 安全桌面不再自建临时桌面（自建桌面只有黑屏，且不是 Windows 的 Winlogon 安全桌面）：
-/// 访问验证调用 Windows 自带的 <c>CredUIPromptForWindowsCredentialsW</c> 并传入
-/// <c>CREDUIWIN_SECURE_PROMPT</c>，由系统把凭据界面切到 Windows 安全桌面显示；
-/// 用户输入的密码再交回 DreamAV 校验自己的访问密码哈希，不要求 Windows 账户密码。
-/// 普通确认框仍在当前桌面以 DreamAV 顶层自绘窗口显示，不再切换黑屏。
+/// 安全桌面使用 Windows 桌面隔离机制（CreateDesktopW + SwitchDesktop）切到独立桌面，
+/// 并在其上铺满当前屏幕的「模糊 + 暗化」全景背景，避免自建桌面只剩黑屏；中央显示
+/// DreamAV 自绘的密码输入框 / 确认框，用户输入的是 DreamAV 自己的访问密码（由本地
+/// 后端校验哈希，不询问也不验证 Windows 账户密码）。不使用 Windows 凭据 UI，
+/// 也不向 Winlogon 桌面注入第三方窗口。
 /// </summary>
 internal static class SecurePrompt
 {
-    private const uint CredUiWinGeneric = 0x00000001;
-    private const uint CredUiWinSecurePrompt = 0x00001000;
-    private const uint CredPackProtectedCredentials = 0x00000001;
-    private const uint CredPackGenericCredentials = 0x00000004;
-    private const int ErrorSuccess = 0;
-    private const int ErrorCancelled = 1223;
+    private const uint GenericAll = 0x10000000;
     private const int DialogLogicalWidth = 600;
 
     public static bool Confirm(string title, string message,
@@ -29,11 +26,20 @@ internal static class SecurePrompt
         return ConfirmEx(title, message, confirmText, danger).Accepted;
     }
 
-    /// <summary>DreamAV 顶层确认框；返回是否确认。不再切换自建桌面。</summary>
+    /// <summary>在独立安全桌面显示 DreamAV 自绘确认框；返回是否确认以及是否确实进入安全桌面。</summary>
     public static (bool Accepted, bool Secure) ConfirmEx(string title, string message,
                                string confirmText = "继续", bool danger = true)
     {
-        return (ShowNormal(title, message, confirmText, danger), false);
+        var result = (Accepted: false, Secure: false);
+        var thread = new Thread(() => result = ShowOnSecureDesktop(title, message, confirmText, danger))
+        {
+            IsBackground = true,
+            Name = "DreamAV-SecurePrompt",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        return result;
     }
 
     /// <summary>在普通桌面显示统一样式的提示 / 错误窗口（替代系统 MessageBox）。</summary>
@@ -58,189 +64,170 @@ internal static class SecurePrompt
     }
 
     /// <summary>
-    /// 在 Windows 自带安全桌面中收集密码（由本地后端校验 DreamAV 自己的密码哈希）。
-    /// 优先调用 <c>CredUIPromptForWindowsCredentialsW(CREDUIWIN_GENERIC | CREDUIWIN_SECURE_PROMPT)</c>；
-    /// 系统安全桌面不可用时退回当前桌面的应用内密码框，并返回 Secure=false。
-    /// 返回 null 表示用户取消。
+    /// 在 Windows 隔离安全桌面中显示 DreamAV 自绘密码框，收集的是 DreamAV 自己的访问密码
+    /// （由本地后端校验加盐哈希，不询问也不验证 Windows 账户密码）。
+    /// 安全桌面背景是当前屏幕的模糊暗化全景画面，不再出现黑屏。返回 null 表示取消。
     /// </summary>
-    public static string? PromptPassword(string title, string message, string confirmText = "验证",
-                                         int authError = 0)
+    public static string? PromptPassword(string title, string message, string confirmText = "验证")
     {
-        return PromptPasswordEx(title, message, confirmText, authError).Value;
+        return PromptPasswordEx(title, message, confirmText).Value;
     }
 
-    /// <summary>收集 DreamAV 访问密码；返回值与是否确实由 Windows 安全桌面收集。</summary>
+    /// <summary>收集 DreamAV 访问密码；返回密码与是否确实运行在独立安全桌面。</summary>
     public static (string? Value, bool Secure) PromptPasswordEx(
-        string title, string message, string confirmText = "验证", int authError = 0)
+        string title, string message, string confirmText = "验证")
     {
-        if (OperatingSystem.IsWindows())
+        var result = (Value: (string?)null, Secure: false);
+        var thread = new Thread(() => result = ShowPasswordOnSecureDesktop(title, message, confirmText))
         {
-            var (handled, value) = TryWindowsSecurePrompt(title, message, authError);
-            if (handled)
-            {
-                return (value, true);
-            }
-        }
-        return (ShowNormalPassword(title, message, confirmText), false);
-    }
-
-    private static string Clip(string? text, int maxChars)
-    {
-        var value = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n').Trim();
-        return value.Length <= maxChars ? value : value[..maxChars];
-    }
-
-    /// <summary>
-    /// 调用 Windows 自带的安全桌面凭据界面收集 DreamAV 密码。
-    /// Handled=true 表示系统界面已处理（包括用户取消）；Handled=false 表示系统安全桌面不可用。
-    /// </summary>
-    private static (bool Handled, string? Value) TryWindowsSecurePrompt(string title, string message, int authError)
-    {
-        var caption = Clip(title, 120);
-        if (caption.Length == 0)
-        {
-            caption = "DreamAV 访问验证";
-        }
-        var text = Clip(message, 900);
-        if (text.Length == 0)
-        {
-            text = "请输入 DreamAV 访问密码（不是 Windows 账户密码）。";
-        }
-
-        var info = new CredUiInfo
-        {
-            cbSize = Marshal.SizeOf<CredUiInfo>(),
-            hwndParent = IntPtr.Zero,
-            pszMessageText = text,
-            pszCaptionText = caption,
-            hbmBanner = IntPtr.Zero,
+            IsBackground = true,
+            Name = "DreamAV-PasswordPrompt",
         };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        return result;
+    }
 
-        var packedUser = IntPtr.Zero;
-        var outBuffer = IntPtr.Zero;
+    /// <summary>创建并切换到 Windows 隔离桌面；失败时恢复原线程桌面并清理新桌面。</summary>
+    private static bool TryEnterSecureDesktop(out IntPtr desktop, out IntPtr original, out string desktopName)
+    {
+        desktop = IntPtr.Zero;
+        original = IntPtr.Zero;
+        desktopName = "DreamAV-Secure-" + Guid.NewGuid().ToString("N");
+        var created = CreateDesktopW(desktopName, IntPtr.Zero, IntPtr.Zero, 0,
+                                     GenericAll, IntPtr.Zero);
+        if (created == IntPtr.Zero)
+        {
+            return false;
+        }
+        original = GetThreadDesktop(GetCurrentThreadId());
+        if (!SetThreadDesktop(created))
+        {
+            CloseDesktop(created);
+            return false;
+        }
+        if (!SwitchDesktop(created))
+        {
+            if (original != IntPtr.Zero)
+            {
+                SetThreadDesktop(original);
+            }
+            CloseDesktop(created);
+            return false;
+        }
+        desktop = created;
+        return true;
+    }
+
+    private static void LeaveSecureDesktop(IntPtr desktop, IntPtr original, SecureBackdropForm? backdrop)
+    {
         try
         {
-            var inSize = 0u;
-            uint outBufferSize = 0;
-            var inBuffer = PackUserName("DreamAV", out inSize);
-            packedUser = inBuffer;
-            var status = ShowCredUi(ref info, authError, inBuffer, inSize, out outBuffer, out outBufferSize);
-            if (status != ErrorSuccess && status != ErrorCancelled && inBuffer != IntPtr.Zero)
+            if (backdrop != null)
             {
-                // 个别系统不接受预填凭据缓冲；退回空输入，仍由 Windows 安全桌面收集密码。
-                if (outBuffer != IntPtr.Zero)
+                if (!backdrop.IsDisposed)
                 {
-                    CredFree(outBuffer);
-                    outBuffer = IntPtr.Zero;
+                    backdrop.Close();
+                    backdrop.Dispose();
                 }
-                status = ShowCredUi(ref info, authError, IntPtr.Zero, 0, out outBuffer, out outBufferSize);
             }
-            if (status == ErrorCancelled)
-            {
-                return (true, null);
-            }
-            if (status == ErrorSuccess && outBuffer != IntPtr.Zero)
-            {
-                var password = UnpackPassword(outBuffer, outBufferSize);
-                return (true, password ?? string.Empty);
-            }
-            return (false, null);
+            Application.DoEvents();
         }
         catch
         {
-            return (false, null);
+            // 恢复原桌面优先于窗口清理异常
         }
         finally
         {
-            if (outBuffer != IntPtr.Zero)
-            {
-                CredFree(outBuffer);
-            }
-            if (packedUser != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(packedUser);
-            }
-        }
-    }
-
-    private static uint ShowCredUi(ref CredUiInfo info, int authError, IntPtr inBuffer, uint inSize,
-                                   out IntPtr outBuffer, out uint outSize)
-    {
-        uint authPackage = 0;
-        var save = false;
-        outBuffer = IntPtr.Zero;
-        outSize = 0;
-        var flags = CredUiWinGeneric | CredUiWinSecurePrompt;
-        return CredUIPromptForWindowsCredentialsW(
-            ref info,
-            (uint)Math.Max(0, authError),
-            ref authPackage,
-            inBuffer,
-            inSize,
-            out outBuffer,
-            out outSize,
-            ref save,
-            flags);
-    }
-
-    private static IntPtr PackUserName(string userName, out uint packedSize)
-    {
-        packedSize = 0;
-        var flags = CredPackGenericCredentials;
-        CredPackAuthenticationBufferW(flags, userName, "", IntPtr.Zero, ref packedSize);
-        if (packedSize == 0)
-        {
-            flags = 0;
-            CredPackAuthenticationBufferW(flags, userName, "", IntPtr.Zero, ref packedSize);
-        }
-        if (packedSize == 0)
-        {
-            return IntPtr.Zero;
-        }
-        var buffer = Marshal.AllocHGlobal((int)packedSize);
-        if (CredPackAuthenticationBufferW(flags, userName, "", buffer, ref packedSize))
-        {
-            return buffer;
-        }
-        Marshal.FreeHGlobal(buffer);
-        packedSize = 0;
-        return IntPtr.Zero;
-    }
-
-    private static string? UnpackPassword(IntPtr buffer, uint size)
-    {
-        // Windows 不同版本返回的凭据缓冲可能带保护标志或通用标志，依次尝试。
-        foreach (var flags in new[] { 0u, CredPackProtectedCredentials, CredPackGenericCredentials })
-        {
-            const int capacity = 1024;
-            var user = new char[capacity];
-            var domain = new char[capacity];
-            var password = new char[capacity];
-            var userLen = (uint)capacity;
-            var domainLen = (uint)capacity;
-            var passwordLen = (uint)capacity;
             try
             {
-                var ok = CredUnPackAuthenticationBufferW(flags, buffer, size,
-                    user, ref userLen, domain, ref domainLen, password, ref passwordLen);
-                if (ok)
+                if (original != IntPtr.Zero)
                 {
-                    var length = (int)Math.Min(passwordLen, (uint)capacity);
-                    if (length > 0 && password[length - 1] == '\0')
-                    {
-                        length--;
-                    }
-                    return new string(password, 0, length);
+                    SetThreadDesktop(original);
+                    SwitchDesktop(original);
                 }
             }
             finally
             {
-                Array.Clear(user, 0, user.Length);
-                Array.Clear(domain, 0, domain.Length);
-                Array.Clear(password, 0, password.Length);
+                if (desktop != IntPtr.Zero)
+                {
+                    CloseDesktop(desktop);
+                }
             }
         }
-        return null;
+    }
+
+    private static (string? Value, bool Secure) ShowPasswordOnSecureDesktop(
+        string title, string message, string confirmText)
+    {
+        var backdropImage = CaptureSecureBackdrop();
+        if (!TryEnterSecureDesktop(out var desktop, out var original, out _))
+        {
+            backdropImage?.Dispose();
+            return (ShowNormalPassword(title, message, confirmText), false);
+        }
+
+        var backdrop = new SecureBackdropForm(backdropImage);
+        try
+        {
+            backdrop.Show();
+            backdrop.Refresh();
+            Application.DoEvents();
+            using var form = BuildPasswordForm(title, message, confirmText);
+            if (form is PromptDialogForm passwordDialog)
+            {
+                passwordDialog.SecureDesktop = true;
+                passwordDialog.KickerText = "安全桌面 · 访问密码验证";
+            }
+            form.Shown += (_, _) => form.Activate();
+            var accepted = form.ShowDialog(backdrop) == DialogResult.OK;
+            return (accepted ? form.Tag as string : null, true);
+        }
+        catch
+        {
+            return (null, true);
+        }
+        finally
+        {
+            LeaveSecureDesktop(desktop, original, backdrop);
+        }
+    }
+
+    private static (bool Accepted, bool Secure) ShowOnSecureDesktop(
+        string title, string message, string confirmText, bool danger)
+    {
+        var backdropImage = CaptureSecureBackdrop();
+        if (!TryEnterSecureDesktop(out var desktop, out var original, out _))
+        {
+            backdropImage?.Dispose();
+            return (ShowNormal(title, message, confirmText, danger), false);
+        }
+
+        var backdrop = new SecureBackdropForm(backdropImage);
+        try
+        {
+            backdrop.Show();
+            backdrop.Refresh();
+            Application.DoEvents();
+            using var form = BuildForm(title, message, confirmText, danger);
+            if (form is PromptDialogForm secureDialog)
+            {
+                secureDialog.SecureDesktop = true;
+                secureDialog.KickerText = danger ? "安全桌面确认 · 请确认操作" : "安全桌面确认 · 请确认";
+            }
+            form.Shown += (_, _) => form.Activate();
+            var accepted = form.ShowDialog(backdrop) == DialogResult.OK;
+            return (accepted, true);
+        }
+        catch
+        {
+            return (false, true);
+        }
+        finally
+        {
+            LeaveSecureDesktop(desktop, original, backdrop);
+        }
     }
 
     private static string? ShowNormalPassword(string title, string message, string confirmText)
@@ -586,48 +573,149 @@ internal static class SecurePrompt
         return form.ShowDialog() == DialogResult.OK;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct CredUiInfo
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateDesktopW(string lpszDesktop, IntPtr lpszDevice, IntPtr pDevmode,
+        uint dwFlags, uint dwDesiredAccess, IntPtr lpsa);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SwitchDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDesktop(uint dwThreadId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    /// <summary>
+    /// 在切换桌面前抓取当前屏幕，缩小做强模糊后铺回安全桌面，并压暗成深色毛玻璃背景；
+    /// 这样独立安全桌面不会只剩黑屏。抓屏失败时由 SecureBackdropForm 绘制深色渐变兜底。
+    /// </summary>
+    private static Bitmap? CaptureSecureBackdrop()
     {
-        public int cbSize;
-        public IntPtr hwndParent;
-        public string pszMessageText;
-        public string pszCaptionText;
-        public IntPtr hbmBanner;
+        try
+        {
+            var bounds = SystemInformation.VirtualScreen;
+            if (bounds.Width < 64 || bounds.Height < 64)
+            {
+                return null;
+            }
+            using var shot = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(shot))
+            {
+                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+            }
+            var sw = Math.Max(12, bounds.Width / 28);
+            var sh = Math.Max(12, bounds.Height / 28);
+            using var small = new Bitmap(sw, sh, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(small))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(shot, new Rectangle(0, 0, sw, sh));
+            }
+            var result = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(result))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(small, new Rectangle(0, 0, bounds.Width, bounds.Height));
+                using var veil = new LinearGradientBrush(
+                    new Rectangle(0, 0, bounds.Width, bounds.Height),
+                    Color.FromArgb(192, 12, 17, 38),
+                    Color.FromArgb(216, 7, 10, 23),
+                    130f);
+                g.FillRectangle(veil, 0, 0, bounds.Width, bounds.Height);
+            }
+            return result;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
-    [DllImport("credui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint CredUIPromptForWindowsCredentialsW(
-        ref CredUiInfo pUiInfo,
-        uint dwAuthError,
-        ref uint pulAuthPackage,
-        IntPtr pvInAuthBuffer,
-        uint ulInAuthBufferSize,
-        out IntPtr ppvOutAuthBuffer,
-        out uint pulOutAuthBufferSize,
-        ref bool pfSave,
-        uint dwFlags);
+    /// <summary>安全桌面全屏背景窗口：承接模糊暗化画面与底部安全说明，所有输入都落到上层的 DreamAV 自绘对话框。</summary>
+    private sealed class SecureBackdropForm : Form
+    {
+        private readonly Bitmap? _background;
 
-    [DllImport("credui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CredPackAuthenticationBufferW(
-        uint dwFlags,
-        string pszUserName,
-        string pszPassword,
-        IntPtr pPackedCredentials,
-        ref uint pcbPackedCredentials);
+        public SecureBackdropForm(Bitmap? background)
+        {
+            _background = background;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer, true);
+            BackColor = Color.FromArgb(9, 12, 24);
+            Bounds = SystemInformation.VirtualScreen;
+            Text = "DreamAV 安全桌面";
+            TopMost = true;
+        }
 
-    [DllImport("credui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CredUnPackAuthenticationBufferW(
-        uint dwFlags,
-        IntPtr pAuthBuffer,
-        uint cbAuthBuffer,
-        [Out] char[] pszUserName,
-        ref uint pcchMaxUserName,
-        [Out] char[] pszDomainName,
-        ref uint pcchMaxDomainName,
-        [Out] char[] pszPassword,
-        ref uint pcchMaxPassword);
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // OnPaint 负责整幅背景，避免双缓冲下先刷底色造成闪烁。
+        }
 
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern void CredFree(IntPtr buffer);
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var rect = ClientRectangle;
+            if (rect.Width <= 0 || rect.Height <= 0)
+            {
+                return;
+            }
+            if (_background != null)
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(_background, rect);
+            }
+            else
+            {
+                using var fallback = new LinearGradientBrush(rect,
+                    Color.FromArgb(24, 31, 62), Color.FromArgb(8, 11, 25), 132f);
+                g.FillRectangle(fallback, rect);
+            }
+
+            // 四周轻微暗角，让中央 DreamAV 验证窗口更聚焦。
+            using (var edge = new LinearGradientBrush(rect,
+                       Color.FromArgb(90, 2, 4, 12), Color.FromArgb(0, 2, 4, 12), 90f))
+            {
+                g.FillRectangle(edge, 0, 0, rect.Width, Math.Min(rect.Height / 6, 160));
+                g.FillRectangle(edge, 0, rect.Height - Math.Min(rect.Height / 6, 160),
+                    rect.Width, Math.Min(rect.Height / 6, 160));
+            }
+
+            using var captionFont = PromptText.CreateFont(10.5f, FontStyle.Regular, 1f);
+            using var captionBrush = new SolidBrush(Color.FromArgb(166, 226, 232, 255));
+            using var format = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Far,
+            };
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            var caption = "DreamAV 安全桌面  ·  背景已模糊暗化  ·  仅 DreamAV 自绘验证窗口可接收输入";
+            var captionRect = new RectangleF(24f, rect.Height - 68f, rect.Width - 48f, 40f);
+            g.DrawString(caption, captionFont, captionBrush, captionRect, format);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _background?.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
 }

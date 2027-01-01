@@ -3,18 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>访问已被拦截</title>
+  <meta name="color-scheme" content="light dark">
+  <title>DreamAV 网站访问拦截</title>
   <link rel="stylesheet" href="blocked.css">
 </head>
 <body>
-  <main>
-    <div class="badge" aria-hidden="true">!</div>
-    <p class="eyebrow">DreamAV 网站防护</p>
-    <h1>访问已被拦截</h1>
-    <p class="lead">此网站与本机维护的拦截规则匹配。</p>
-    <p class="detail">此地址匹配本机维护的域名拦截规则。导航在浏览器本地被阻止，目标页面未加载。若认为这是误报，请在扩展中移除对应域名规则。</p>
-    <p class="detail mono" id="blocked-target"></p>
-  </main>
+  <div class="shell">
+    <header class="brandbar">
+      <span class="mark" aria-hidden="true">D</span>
+      <span class="brand-name">DreamAV</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-sub">网站安全防护</span>
+    </header>
+
+    <main class="card">
+      <div class="badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3.2 19 6v5.1c0 4.4-2.9 8.2-7 9.7-4.1-1.5-7-5.3-7-9.7V6l7-2.8Z"/>
+          <path d="m9.2 9.4 5.6 5.6M14.8 9.4l-5.6 5.6"/>
+        </svg>
+      </div>
+
+      <p class="eyebrow">DreamAV 网站访问拦截</p>
+      <h1>已阻止访问这个网站</h1>
+      <p class="lead">该域名命中本地恶意域名规则或实时风险检测结果。为避免浏览器继续连接该站点，页面已在本地拦截。</p>
+
+      <p class="detail mono" id="blocked-target"></p>
+      <p class="detail">拦截发生在浏览器本地，目标页面未被加载，浏览记录也未上传。</p>
+      <p class="detail">如果你确认它是安全的，可以在 DreamAV 中调整恶意网址库或网络控制规则后重试。</p>
+    </main>
+
+    <footer class="foot">DreamAV · 本地防护 · 不上传浏览记录</footer>
+  </div>
   <script src="blocked.js"></script>
 </body>
 </html>

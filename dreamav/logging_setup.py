@@ -68,12 +68,114 @@ def get_logger(name: str = "core") -> logging.Logger:
 
 
 def tail(path: Path | str | None = None, lines: int = 400) -> list[str]:
-    """读取日志尾部若干行（GUI 日志页用）。"""
-    target = Path(path) if path else LOG_FILE
-    if not target.exists():
-        return []
+    """高效读取日志尾部若干行（GUI 日志页兼容入口）。
+
+    从文件末尾按 64KB 块向前读取，不再把几十 MB 的整份日志读进内存；行数做了上限
+    保护，缺失/无权限/空文件均返回空列表。
+    """
     try:
-        with target.open("r", encoding="utf-8", errors="replace") as handle:
-            return handle.readlines()[-lines:]
+        wanted = max(1, min(int(lines), 10_000))
+    except (TypeError, ValueError):
+        wanted = 400
+    target = Path(path) if path else LOG_FILE
+    try:
+        if not target.is_file():
+            return []
+        size = target.stat().st_size
     except OSError:
         return []
+    if size <= 0:
+        return []
+    chunk_size = 64 * 1024
+    max_read = 8 * 1024 * 1024
+    position = size
+    data = b""
+    boundary = b"\n"
+    try:
+        with target.open("rb") as handle:
+            while position > 0 and data.count(b"\n") <= wanted and len(data) < max_read:
+                read_size = min(chunk_size, position)
+                position -= read_size
+                handle.seek(position)
+                data = handle.read(read_size) + data
+            if position > 0:
+                # 判断读取起点是否正好落在行首，避免把完整的第一行也丢掉。
+                handle.seek(position - 1)
+                boundary = handle.read(1)
+    except OSError:
+        return []
+    if position > 0 and boundary != b"\n":
+        # 从块中间开始时丢掉第一段不完整行，避免输出半行乱码。
+        newline = data.find(b"\n")
+        if newline >= 0:
+            data = data[newline + 1:]
+    return data.decode("utf-8", "replace").splitlines(keepends=True)[-wanted:]
+
+
+def clear_log_file(path: Path | str | None = None, backups: bool = True) -> int:
+    """安全清空日志文件，返回释放的字节数。
+
+    - 如果根日志器的 RotatingFileHandler 正持有该文件，在 handler 锁内 flush 后
+      直接截断同一个流，避免 Windows 上句柄/偏移不同步导致轮转异常或清空失败；
+    - 同时清理数字轮转备份（.1/.2/.3），不触碰非数字后缀文件。
+    """
+    target = Path(path) if path else LOG_FILE
+    freed = 0
+    cleared_by_handler = False
+    logger = logging.getLogger(LOGGER_NAME)
+    try:
+        resolved_target = target.resolve()
+    except OSError:
+        resolved_target = target
+    for handler in list(logger.handlers):
+        if not isinstance(handler, logging.handlers.RotatingFileHandler):
+            continue
+        try:
+            handler_path = Path(handler.baseFilename).resolve()
+        except OSError:
+            handler_path = Path(handler.baseFilename)
+        if handler_path != resolved_target:
+            continue
+        handler.acquire()
+        try:
+            stream = getattr(handler, "stream", None)
+            if stream is None:
+                continue
+            handler.flush()
+            try:
+                freed += max(0, target.stat().st_size)
+            except OSError:
+                pass
+            stream.seek(0)
+            stream.truncate(0)
+            stream.flush()
+            cleared_by_handler = True
+        except OSError:
+            pass
+        finally:
+            handler.release()
+    if not cleared_by_handler:
+        try:
+            if target.is_file():
+                freed += target.stat().st_size
+                with target.open("r+b") as handle:
+                    handle.truncate(0)
+        except OSError:
+            pass
+    if backups and target.parent.is_dir():
+        prefix = target.name + "."
+        try:
+            candidates = list(target.parent.glob(target.name + ".*"))
+        except OSError:
+            candidates = []
+        for candidate in candidates:
+            suffix = candidate.name[len(prefix):] if candidate.name.startswith(prefix) else ""
+            if not suffix.isdigit() or not candidate.is_file():
+                continue
+            try:
+                size = candidate.stat().st_size
+                candidate.unlink()
+                freed += size
+            except OSError:
+                pass
+    return freed

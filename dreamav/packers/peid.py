@@ -52,7 +52,7 @@ DEFAULT_DB = RULES_DIR / "peid" / "userdb.txt"
 PACKER_NAME_PATTERN = re.compile(
     r"upx|aspack|asprotect|aspr|themida|winlicense|vmprotect|vmp|enigma|mpress|pecompact|"
     r"petite|fsg|nspack|npack|armadillo|obsidium|packman|pex|pelock|mew|neolite|"
-    r"yoda|morphine|kkrunchy|tElock|telock|svkp|sdprotector|crypt|packed|protect|"
+    r"yoda|morphine|kkrunchy|tElock|telock|svkp|sdprotector|winupack|upack|crypt|packed|protect|"
     r"silent|pklite|exestealth|shrink|compress|obfus|molebox|thinstall|boxed",
     re.IGNORECASE,
 )

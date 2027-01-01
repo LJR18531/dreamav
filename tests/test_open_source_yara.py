@@ -227,3 +227,55 @@ def test_sync_all_conflict_is_atomic_and_check_passes(tmp_path: Path, monkeypatc
         tool.sync_all(dest, source_dirs={"test_pack": src2}, conflict_dirs=conflict_dirs)
     assert tool.check_installed(dest)["ok"] is True
     assert not (dest / "test_pack" / "local.yar").exists()
+
+
+def test_sync_stage_include_filters_and_nested_license(tmp_path: Path) -> None:
+    tool = _load_sync_tool()
+    src = tmp_path / "upstream_filtered"
+    (src / "rules" / "keep").mkdir(parents=True)
+    (src / "rules" / "drop").mkdir(parents=True)
+    (src / "licenses").mkdir()
+    (src / "licenses" / "LICENSE.txt").write_text(
+        "BSD 2-Clause License\n"
+        "Redistributions of source code must retain the above copyright notice\n"
+        "Redistributions in binary form must reproduce the above copyright notice\n"
+        "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS\n",
+        encoding="utf-8",
+    )
+    (src / "rules" / "keep" / "good.yar").write_text(
+        'rule KeepGood { strings: $a = "FILTER_KEEP_MARKER" condition: $a }\n', encoding="utf-8"
+    )
+    (src / "rules" / "drop" / "noise.yar").write_text(
+        'rule DropNoise { condition: true }\n', encoding="utf-8"
+    )
+    spec = {
+        "name": "filtered_pack",
+        "title": "Filtered Pack",
+        "repo_url": "https://example.invalid/filtered.git",
+        "repo_url_human": "https://example.invalid/filtered",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "license_spdx": "BSD-2-Clause",
+        "license_file": "licenses/LICENSE.txt",
+        "license_markers": ("Redistributions of source code must retain", "THIS SOFTWARE IS PROVIDED"),
+        "rule_root": "rules",
+        "include_paths": ("keep/good.yar",),
+        "include_globs": ("keep/*.yar",),
+        "default_severity": "medium",
+    }
+    stage = tmp_path / "stage_filtered"
+    manifest = tool.build_pack_stage(spec, src, stage)
+    assert manifest["rules"] == 1 and manifest["rule_files"] == 1
+    assert manifest["source_license_file"] == "licenses/LICENSE.txt"
+    assert manifest["selection"]["include_paths"] == ["keep/good.yar"]
+    assert manifest["selection"]["include_globs"] == ["keep/*.yar"]
+    assert (stage / "keep" / "good.yar").is_file()
+    assert not (stage / "drop" / "noise.yar").exists()
+    assert (stage / "LICENSE").read_text(encoding="utf-8").startswith("BSD 2-Clause License")
+
+    bad = dict(spec, include_paths=("keep/missing.yar",), include_globs=())
+    with pytest.raises(tool.SyncError, match="include_paths 中的文件不存在"):
+        tool.build_pack_stage(bad, src, tmp_path / "stage_filtered_bad")
+
+    bad_glob = dict(spec, include_paths=(), include_globs=("missing/*.yar",))
+    with pytest.raises(tool.SyncError, match="include_globs 未匹配到任何规则文件"):
+        tool.build_pack_stage(bad_glob, src, tmp_path / "stage_filtered_bad_glob")

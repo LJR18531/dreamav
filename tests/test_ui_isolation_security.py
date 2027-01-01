@@ -142,22 +142,29 @@ def test_interactive_confirmer_requires_secure_desktop_and_rechecks_password() -
                 return {"ok": True}
             return {"ok": False, "error": "访问密码不正确"}
 
-    # 访问保护启用时必须由 Windows 系统安全桌面收集密码；系统安全桌面不可用则拒绝。
+    # 访问保护启用时必须由 DreamAV 独立安全桌面收集密码；安全桌面不可用则拒绝。
     confirmer = InteractiveConfirmer(host_finder=lambda: Path("fake.exe"))
     confirmer._run_helper = lambda host, request: {
-        "ok": True, "secure": False, "error": "Windows 安全桌面不可用"}
+        "ok": True, "secure": False, "error": "安全桌面不可用"}
     denied = confirmer.confirm(FakeAccessApi(True), "request_exit", [], "退出")
     assert denied["ok"] is False
-    assert "Windows 安全桌面不可用" in denied["error"]
+    assert "安全桌面不可用" in denied["error"]
 
-    # 访问保护未启用时没有密码可验，在当前桌面显示 DreamAV 顶层确认框（不再自建黑屏桌面）。
+    # 访问保护未启用时同样进入 DreamAV 安全桌面显示自绘确认框；安全桌面不可用则拒绝。
     confirmer = InteractiveConfirmer(host_finder=lambda: Path("fake.exe"))
     confirmer._run_helper = lambda host, request: {
-        "ok": True, "secure": False, "cancelled": False, "error": ""}
+        "ok": True, "secure": False, "cancelled": False, "error": "安全桌面不可用"}
+    denied_confirm = confirmer.confirm(FakeAccessApi(False), "request_exit", [], "退出")
+    assert denied_confirm["ok"] is False
+    assert "安全桌面不可用" in denied_confirm["error"]
+
+    confirmer = InteractiveConfirmer(host_finder=lambda: Path("fake.exe"))
+    confirmer._run_helper = lambda host, request: {
+        "ok": True, "secure": True, "cancelled": False, "error": ""}
     confirmed = confirmer.confirm(FakeAccessApi(False), "request_exit", [], "退出")
     assert confirmed["ok"] is True
 
-    # 两次输入：第一次密码错误，第二次正确 -> 允许；两次都在 Windows 系统安全桌面完成。
+    # 两次输入：第一次密码错误，第二次正确 -> 允许；两次都在 DreamAV 独立安全桌面完成。
     confirmer = InteractiveConfirmer(host_finder=lambda: Path("fake.exe"))
     replies = iter([
         {"ok": True, "secure": True, "password": "wrong"},
@@ -175,11 +182,10 @@ def test_interactive_confirmer_requires_secure_desktop_and_rechecks_password() -
     assert allowed["ok"] is True
     assert access_api.passwords == ["wrong", "right"]
     assert [item["mode"] for item in requests] == ["password", "password"]
-    assert requests[0].get("authError") == 0
-    assert requests[1].get("authError") == 1326
+    assert all("authError" not in item for item in requests)
     assert "访问密码不正确" in requests[1]["message"]
 
-    # 用户在 Windows 系统安全桌面取消 -> 取消，不执行操作。
+    # 用户在 DreamAV 安全桌面取消 -> 取消，不执行操作。
     confirmer = InteractiveConfirmer(host_finder=lambda: Path("fake.exe"))
     confirmer._run_helper = lambda host, request: {
         "ok": False, "secure": True, "cancelled": True, "error": "用户已取消确认"}

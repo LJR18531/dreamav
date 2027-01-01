@@ -6,9 +6,10 @@ namespace DreamAV.WebHost;
 
 /// <summary>
 /// 访问保护验证（主界面与托盘退出共用）。
-/// 验证时由 Windows 自带安全桌面（CredUIPromptForWindowsCredentialsW +
-/// CREDUIWIN_SECURE_PROMPT）收集 DreamAV 自己的访问密码，再把密码交给本地后端
-/// 校验加盐哈希；不要求也不接触 Windows 账户密码，也不自建临时黑屏桌面。
+/// 验证时进入 Windows 隔离安全桌面（CreateDesktopW + SwitchDesktop），铺满当前屏幕的
+/// 模糊暗化背景，并显示 DreamAV 自绘的密码输入框收集 DreamAV 自己的访问密码，
+/// 再交给本地后端校验加盐哈希；不要求也不接触 Windows 账户密码，不使用 Windows
+/// 凭据界面，也不再出现自建桌面黑屏。
 /// </summary>
 internal static class AccessGate
 {
@@ -106,8 +107,8 @@ internal static class AccessGate
     }
 
     /// <summary>
-    /// 在 Windows 自带安全桌面内收集密码，并用本地后端校验 DreamAV 访问密码。
-    /// 密码不正确时带着系统错误提示重试（最多 3 次）；用户取消返回 Cancelled。
+    /// 在独立安全桌面内用 DreamAV 自绘密码框收集密码，并用本地后端校验 DreamAV 访问密码。
+    /// 密码不正确时带回错误文案重试（最多 3 次）；用户取消返回 Cancelled。
     /// </summary>
     public static VerifyResult VerifyInteractive(
         string reason = "",
@@ -125,11 +126,8 @@ internal static class AccessGate
             {
                 message = $"{message}\n{reason.Trim()}";
             }
-            // 登录失败错误码让 Windows 自带安全桌面显示标准错误提示；
-            // 实际密码仍由 DreamAV 本地后端校验，不验证 Windows 账户。
-            var authError = attempt == 0 ? 0 : 1326;
             var password = SecurePrompt.PromptPassword(
-                title, message, attempt == 0 ? confirmText : "重试验证", authError);
+                title, message, attempt == 0 ? confirmText : "重试验证");
             if (password is null)
             {
                 return new VerifyResult(false, true, "", "");
@@ -175,7 +173,7 @@ internal static class AccessGate
             return SecurePrompt.Confirm("退出 DreamAV",
                 "退出后主动防御、后台监控和托盘图标都会停止。确认退出？", "退出", true);
         }
-        // 无论哪种验证方式，都在 Windows 自带安全桌面内输入 DreamAV 自己的访问密码。
+        // 无论哪种验证方式，都在独立安全桌面内输入 DreamAV 自己的访问密码。
         var result = VerifyInteractive(
             "退出后主动防御、后台监控和托盘图标都会停止。",
             "退出 DreamAV",

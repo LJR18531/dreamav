@@ -27,9 +27,9 @@ KERNEL_GUARD_OWNER_ID = ag.OWNER_SYSTEM
 POLL_BATCH_ROUNDS = 4
 
 # DreamAV 主程序内置的内核 API 拦截规则（仅上传到系统租户 owner 0）。
-# 规则包位于 apiguard_rulepack.py：319 条原创规则（233 条高置信 block + 86 条
-# monitor），系统租户占用共享 512 规则池中的 319 槽；单租户上限 480 条并至少为
-# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 193 个槽位。
+# 规则包位于 apiguard_rulepack.py：329 条原创规则（243 条高置信 block + 86 条
+# monitor），系统租户占用共享 512 规则池中的 329 槽；单租户上限 480 条并至少为
+# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 183 个槽位。
 # 驱动本身不内置任何规则，由主程序启动时上传到 owner 0；set_rules 池满时
 # 驱动返回资源不足且不会驱逐对方规则。
 _BUILTIN_SYSTEM_RULES = _BUILTIN_SYSTEM_RULES_SOURCE
@@ -61,15 +61,27 @@ _REGISTRY_HIVE_OPS = frozenset({"load_key", "replace_key", "save_key", "restore"
 
 def builtin_system_rules() -> list[dict[str, Any]]:
     """Return a defensive copy of DreamAV's own built-in system rules."""
-    return [dict(rule) for rule in copy.deepcopy(_BUILTIN_SYSTEM_RULES)]
+    return copy.deepcopy(_BUILTIN_SYSTEM_RULES)
+
+
+_BUILTIN_RULE_COUNT = len(_BUILTIN_SYSTEM_RULES)
+_BUILTIN_RULE_SUMMARY_TEMPLATE = tuple(
+    (row.get("type"), row.get("action"), row.get("target"), row.get("value", ""),
+     tuple(row.get("operations") or ()))
+    for row in _BUILTIN_SYSTEM_RULES
+)
+
+
+def builtin_rule_count() -> int:
+    """O(1) built-in rule count without copying the 329-rule pack."""
+    return _BUILTIN_RULE_COUNT
 
 
 def builtin_rule_summaries() -> list[dict[str, Any]]:
     return [
-        {"type": row.get("type"), "action": row.get("action"),
-         "target": row.get("target"), "value": row.get("value", ""),
-         "operations": copy.deepcopy(row.get("operations"))}
-        for row in _BUILTIN_SYSTEM_RULES
+        {"type": rule_type, "action": action, "target": target, "value": value,
+         "operations": list(operations)}
+        for rule_type, action, target, value, operations in _BUILTIN_RULE_SUMMARY_TEMPLATE
     ]
 
 
@@ -676,7 +688,7 @@ class KernelApiGuardService:
                 return self.status()
         return self.refresh_rules(use_builtin=bool(enabled))
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, include_rules: bool = True) -> dict[str, Any]:
         with self._lock:
             thread = self._thread
             running = bool(thread is not None and thread.is_alive())
@@ -711,7 +723,7 @@ class KernelApiGuardService:
                 "anchor_enabled": bool(self._anchor_enabled),
                 "anchor_pid": int(driver.get("anchor_pid") or 0),
                 "rule_count": int(driver.get("rule_count") or 0),
-                "builtin_rule_count": len(builtin_system_rules()) if self._use_builtin
+                "builtin_rule_count": builtin_rule_count() if self._use_builtin
                                       else len(self._rules),
                 "event_count": int(driver.get("event_count") or 0),
                 "event_capacity": int(driver.get("event_capacity")
@@ -723,8 +735,9 @@ class KernelApiGuardService:
                 "callback_mask": int(driver.get("callback_mask") or 0),
                 "callback_names": list(driver.get("callback_names") or []),
                 "poll_interval": self._poll_interval,
-                "rules": builtin_rule_summaries() if self._use_builtin
-                         else copy.deepcopy(self._rules),
+                "rules": ((builtin_rule_summaries() if self._use_builtin
+                           else copy.deepcopy(self._rules)) if include_rules else []),
+                "rules_omitted": not include_rules,
                 "stats": dict(self._stats),
             }
             return result
@@ -734,6 +747,7 @@ __all__ = [
     "KERNEL_GUARD_OWNER_ID",
     "KERNEL_GUARD_TENANT",
     "KernelApiGuardService",
+    "builtin_rule_count",
     "builtin_rule_summaries",
     "builtin_system_rules",
     "kernel_event_audit",

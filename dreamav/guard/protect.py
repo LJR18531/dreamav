@@ -746,5 +746,186 @@ def quarantine_file(quarantine: Any, path: str | Path, result: Any, *,
     return "quarantined", ""
 
 
+def repair_infected_file(
+    quarantine: Any,
+    path: str | Path,
+    result: Any,
+    *,
+    max_bytes: int,
+    parent_identity: tuple[int, int, int] | None = None,
+    file_identity: tuple[int, int, int] | None = None,
+    root: str | Path | None = None,
+    root_identity: tuple[int, int, int] | None = None,
+    authorize_write: Callable[[], None] | None = None,
+) -> tuple[str, str, dict[str, Any]]:
+    """实时保护专用：清除被感染 PE 的病毒代码并把修复后的宿主写回原位。
+
+    安全顺序（任何一步失败都不覆盖原件）：
+    1. 通过固定父目录句柄重新核对文件对象身份、大小、SHA-256 与扫描结果一致；
+    2. 纯函数修复并校验 PE 头/校验和/感染特征消失；
+    3. 先把**原始感染文件**加密写入隔离区并回读校验（保留可还原备份）；
+    4. 再次确认文件未被替换后，用同目录临时文件 + 原子替换写回修复后的宿主；
+    5. 回读校验修复结果，不一致则尝试用原件恢复并报失败。
+
+    与手动「清毒副本」按钮不同：这里只在 Guard protect 模式处置恶意文件时调用，
+    会真实替换原文件；安装目录/系统文件之外仍受 Guard 原有可处置前提约束。
+    """
+    from ..cobra.pe_infection import inspect_pe_infection, repair_pe_infection_bytes
+
+    source = Path(path)
+    root_path = Path(root) if root is not None else source.parent
+    info_out: dict[str, Any] = {"strategy": "repair-pe-infection", "applied": False}
+
+    def fail(message: str) -> tuple[str, str, dict[str, Any]]:
+        return "failed", message, info_out
+
+    try:
+        with winapi.pinned_parent(source, root_path, root_identity) as parent:
+            if parent_identity is not None and parent.identity != parent_identity:
+                return fail("文件父目录已更换，未执行清毒修复")
+            if not 0 < int(getattr(result, "size", 0) or 0) <= int(max_bytes):
+                return fail("文件大小超过修复上限，未改动原文件")
+
+            def read_verified() -> bytes:
+                with winapi.checked_file(parent, source.name) as (handle, info):
+                    if file_identity is not None and info.identity != file_identity:
+                        raise OSError("文件对象已更换，未执行清毒修复")
+                    if info.size != result.size:
+                        raise OSError("文件大小已变化，未执行清毒修复")
+                    data = winapi.read_open_file(handle, info.size)
+                    if len(data) != info.size or hashlib.sha256(data).hexdigest() != result.sha256:
+                        raise OSError("文件内容已变化，未执行清毒修复")
+                    return data
+
+            data = read_verified()
+            cleaned, report = repair_pe_infection_bytes(data)
+            if cleaned is None or not report.get("ok") or len(cleaned) > int(max_bytes):
+                info_out["report"] = {k: v for k, v in report.items() if k != "_clean_bytes"}
+                reason = str(report.get("reason") or "清毒修复校验未通过")
+                return fail(f"清毒修复失败（未改动原文件）：{reason}")
+            ver = report.get("verification") or {}
+            required = report.get("verification_required")
+            if not isinstance(required, (list, tuple)) or not required:
+                required = ("pe_valid", "hook_restored", "injected_code_cleared",
+                            "infection_absent", "header_consistent", "checksum_valid")
+            if not all(ver.get(key) is True for key in required):
+                info_out["report"] = {k: v for k, v in report.items() if k != "_clean_bytes"}
+                return fail("清毒修复校验未全部通过（未改动原文件）")
+            if inspect_pe_infection(cleaned).get("detected"):
+                return fail("清毒后复检仍发现感染特征（未改动原文件）")
+            if cleaned == data:
+                return fail("清毒结果与原文件相同（未改动原文件）")
+
+            # ---- 先备份原始感染文件到隔离区并回读校验 ----
+            try:
+                if authorize_write is not None:
+                    authorize_write()
+                quarantine.add_bytes(
+                    str(source), data, result.sha256, result.verdict.value,
+                    float(result.score or 0.0), list(result.reasons or [])[:5],
+                )
+                if quarantine.read_bytes(result.sha256) != data:
+                    return fail("隔离备份回读校验失败，未写回修复后的宿主")
+            except winapi.WriteCancelled as exc:
+                return "cancelled", str(exc), info_out
+            except Exception as exc:  # noqa: BLE001 - 隔离区写入/回读任何异常都不得覆盖原件
+                return fail(f"原文件隔离备份失败，未写回修复后的宿主：{exc}")
+
+            # ---- 原子替换前再次确认文件没有被别的进程写入/替换 ----
+            try:
+                if read_verified() != data:
+                    return fail("文件在修复期间发生变化，隔离备份已保留，未覆盖原文件")
+                new_identity = winapi.atomic_file(
+                    parent, source.name, cleaned, replace=True,
+                    authorize_write=authorize_write,
+                )
+            except winapi.WriteCancelled as exc:
+                return "cancelled", str(exc), info_out
+            except OSError as exc:
+                return fail(f"写回修复后的宿主失败（隔离备份已保留）：{exc}")
+
+            # ---- 回读校验；不一致则尝试还原原件并如实报失败 ----
+            try:
+                with winapi.checked_file(parent, source.name) as (handle, info):
+                    written = winapi.read_open_file(handle, len(cleaned))
+                    ok = info.identity == new_identity and written == cleaned
+            except OSError:
+                ok = False
+            if not ok:
+                restored = False
+                try:
+                    winapi.atomic_file(parent, source.name, data, replace=True,
+                                       authorize_write=authorize_write)
+                    restored = True
+                except Exception:  # noqa: BLE001 - 还原失败时保留隔离备份
+                    restored = False
+                info_out["restored_original"] = restored
+                detail = "写回校验失败；已尝试还原原件" if restored else "写回校验失败，原件仍在隔离区，请手动还原"
+                return fail(detail)
+
+            clean_report = {k: v for k, v in report.items() if k != "_clean_bytes"}
+            section = clean_report.get("section_repair") or {}
+            info_out.update({
+                "applied": True,
+                "backup_quarantined": True,
+                "quarantine_backup_sha256": result.sha256,
+                "original_sha256": result.sha256,
+                "repaired_sha256": hashlib.sha256(cleaned).hexdigest(),
+                "new_size": len(cleaned),
+                "removed_bytes": int(clean_report.get("removed_bytes") or 0),
+                "cleared_code_bytes": int(clean_report.get("cleared_code_bytes") or 0),
+                "variant": str(clean_report.get("variant") or ""),
+                "variant_label": str(clean_report.get("variant_label") or ""),
+                "repair_mode": str(clean_report.get("repair_mode") or ""),
+                "payload_removed_bytes": int(clean_report.get("payload_removed_bytes") or 0),
+                "reloc_blocks_preserved": int(clean_report.get("reloc_blocks_preserved") or 0),
+                "resource_leaves_preserved": int(clean_report.get("resource_leaves_preserved") or 0),
+                "removed_section_name": str(clean_report.get("removed_section_name") or ""),
+                "removed_sections": int(clean_report.get("removed_sections") or 0),
+                "remaining_sections": int(clean_report.get("remaining_sections") or 0),
+                "hook_type": str(clean_report.get("hook_type") or ""),
+                "hook_label": str(clean_report.get("hook_label") or "PE 感染型代码劫持"),
+                "section_name": str(section.get("section_name") or ""),
+                "truncated_bytes": int(section.get("truncated_bytes") or 0),
+                "verification": dict(ver),
+                "report": clean_report,
+            })
+    except winapi.WriteCancelled as exc:
+        return "cancelled", str(exc), info_out
+    except (OSError, ValueError) as exc:
+        return fail(f"清毒修复失败，未改动原文件：{exc}")
+    if info_out.get("variant") in ("A", "B", "C"):
+        detail = (
+            f"已剥离感染载荷并修复宿主：{info_out.get('variant_label') or info_out.get('hook_label', 'PE 感染型')}，"
+            f"移除载荷 {info_out.get('removed_bytes', 0)} 字节，"
+            f"保留合法重定位块 {info_out.get('reloc_blocks_preserved', 0)} 个并恢复 .reloc"
+            + ("，重定位目录已恢复" if info_out.get("repair_mode") == "truncate_reloc_payload" and info_out.get("hook_type") == "reloc_payload_variant_b" else "")
+            + "；原始感染文件已加密备份到隔离区"
+        )
+    elif info_out.get("variant") == "D":
+        detail = (
+            f"已剥离感染载荷并修复宿主：{info_out.get('variant_label') or info_out.get('hook_label', 'PE 感染型变种 D')}，"
+            f"移除 .rsrc 尾部载荷 {info_out.get('removed_bytes', 0)} 字节，"
+            f"保留资源目录数据项 {info_out.get('resource_leaves_preserved', 0)} 个并恢复 .rsrc 资源节；"
+            "原始感染文件已加密备份到隔离区"
+        )
+    elif info_out.get("variant") == "E":
+        detail = (
+            f"已移除追加载荷节并修复宿主：{info_out.get('variant_label') or info_out.get('hook_label', 'PE 感染型变种 E')}，"
+            f"移除同名 .rsrc 节 {info_out.get('removed_bytes', 0)} 字节，"
+            f"保留原有 {info_out.get('remaining_sections', 0)} 个节及资源目录；"
+            "原始感染文件已加密备份到隔离区"
+        )
+    else:
+        detail = (
+            f"已清除感染代码并修复宿主：{info_out.get('hook_label', 'PE 感染型')}，"
+            f"清除注入代码 {info_out.get('cleared_code_bytes', 0)} 字节"
+            + (f"，末节截断 {info_out.get('truncated_bytes', 0)} 字节"
+               if info_out.get("truncated_bytes") else "")
+            + "；原始感染文件已加密备份到隔离区"
+        )
+    return "repaired", detail, info_out
+
+
 def remove_autostart_value(key: str, name: str) -> tuple[bool, str]:
     return winapi.delete_reg_value(key, name)

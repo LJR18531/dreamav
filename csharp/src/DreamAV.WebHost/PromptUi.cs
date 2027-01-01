@@ -42,40 +42,40 @@ internal sealed class PromptColors
         Dark = dark;
     }
 
-    public Color Surface => Dark ? Color.FromArgb(18, 26, 38) : Color.White;
-    public Color Surface2 => Dark ? Color.FromArgb(13, 20, 30) : Color.FromArgb(248, 250, 252);
-    public Color Subtle => Dark ? Color.FromArgb(28, 39, 54) : Color.FromArgb(246, 248, 251);
-    public Color SubtleHover => Dark ? Color.FromArgb(38, 52, 71) : Color.FromArgb(237, 241, 247);
-    public Color KeyCap => Dark ? Color.FromArgb(30, 42, 59) : Color.FromArgb(241, 245, 249);
-    public Color Line => Dark ? Color.FromArgb(46, 60, 80) : Color.FromArgb(222, 228, 237);
-    public Color LineSoft => Dark ? Color.FromArgb(34, 46, 62) : Color.FromArgb(237, 241, 246);
-    public Color Ink => Dark ? Color.FromArgb(235, 241, 249) : Color.FromArgb(15, 23, 42);
-    public Color Ink2 => Dark ? Color.FromArgb(196, 206, 221) : Color.FromArgb(71, 85, 105);
-    public Color Ink3 => Dark ? Color.FromArgb(148, 163, 184) : Color.FromArgb(118, 131, 149);
-    public Color Accent => Dark ? Color.FromArgb(141, 152, 255) : Color.FromArgb(79, 70, 229);
-    public Color AccentSolid => Color.FromArgb(79, 70, 229);
-    public Color AccentLight => Color.FromArgb(124, 140, 250);
-    public Color AccentHover => Color.FromArgb(67, 56, 202);
-    public Color AccentPressed => Color.FromArgb(55, 48, 163);
-    public Color AccentSoft => Dark ? Color.FromArgb(30, 40, 78) : Color.FromArgb(238, 241, 255);
-    public Color AccentLine => Dark ? Color.FromArgb(59, 72, 130) : Color.FromArgb(207, 214, 255);
-    public Color Danger => Dark ? Color.FromArgb(252, 136, 136) : Color.FromArgb(220, 38, 38);
-    public Color DangerSolid => Color.FromArgb(220, 38, 38);
-    public Color DangerLight => Color.FromArgb(249, 115, 22);
-    public Color DangerHover => Color.FromArgb(185, 28, 28);
-    public Color DangerPressed => Color.FromArgb(153, 27, 27);
-    public Color DangerSoft => Dark ? Color.FromArgb(48, 23, 26) : Color.FromArgb(255, 241, 242);
-    public Color DangerLine => Dark ? Color.FromArgb(95, 42, 48) : Color.FromArgb(254, 202, 202);
-    public Color Warning => Dark ? Color.FromArgb(252, 197, 66) : Color.FromArgb(180, 83, 9);
-    public Color WarningSolid => Color.FromArgb(217, 119, 6);
-    public Color WarningLight => Color.FromArgb(251, 191, 36);
-    public Color WarningSoft => Dark ? Color.FromArgb(44, 33, 18) : Color.FromArgb(255, 247, 232);
-    public Color WarningLine => Dark ? Color.FromArgb(93, 74, 27) : Color.FromArgb(252, 217, 160);
-    public Color InfoSolid => Color.FromArgb(37, 99, 235);
-    public Color InfoLight => Color.FromArgb(56, 189, 248);
-    public Color InfoSoft => Dark ? Color.FromArgb(20, 36, 63) : Color.FromArgb(239, 246, 255);
-    public Color InfoLine => Dark ? Color.FromArgb(36, 64, 107) : Color.FromArgb(191, 219, 254);
-    public Color InfoInk => Dark ? Color.FromArgb(125, 211, 252) : Color.FromArgb(29, 78, 216);
+    public Color Surface => Dark ? Color.FromArgb(20, 24, 33) : Color.White;
+    public Color Surface2 => Dark ? Color.FromArgb(13, 16, 23) : Color.FromArgb(246, 248, 252);
+    public Color Subtle => Dark ? Color.FromArgb(26, 31, 43) : Color.FromArgb(246, 248, 252);
+    public Color SubtleHover => Dark ? Color.FromArgb(34, 41, 57) : Color.FromArgb(237, 241, 247);
+    public Color KeyCap => Dark ? Color.FromArgb(30, 36, 49) : Color.FromArgb(237, 241, 247);
+    public Color Line => Dark ? Color.FromArgb(44, 51, 67) : Color.FromArgb(223, 228, 237);
+    public Color LineSoft => Dark ? Color.FromArgb(33, 39, 52) : Color.FromArgb(237, 241, 246);
+    public Color Ink => Dark ? Color.FromArgb(242, 245, 251) : Color.FromArgb(17, 24, 39);
+    public Color Ink2 => Dark ? Color.FromArgb(196, 204, 219) : Color.FromArgb(59, 70, 92);
+    public Color Ink3 => Dark ? Color.FromArgb(152, 165, 188) : Color.FromArgb(95, 108, 133);
+    public Color Accent => Dark ? Color.FromArgb(126, 157, 255) : Color.FromArgb(59, 109, 246);
+    public Color AccentSolid => Color.FromArgb(59, 109, 246);
+    public Color AccentLight => Color.FromArgb(84, 128, 250);
+    public Color AccentHover => Color.FromArgb(74, 119, 242);
+    public Color AccentPressed => Color.FromArgb(42, 87, 214);
+    public Color AccentSoft => Dark ? Color.FromArgb(28, 38, 64) : Color.FromArgb(237, 243, 255);
+    public Color AccentLine => Dark ? Color.FromArgb(48, 65, 112) : Color.FromArgb(200, 217, 255);
+    public Color Danger => Dark ? Color.FromArgb(244, 124, 128) : Color.FromArgb(190, 49, 57);
+    public Color DangerSolid => Color.FromArgb(203, 63, 71);
+    public Color DangerLight => Color.FromArgb(230, 96, 101);
+    public Color DangerHover => Color.FromArgb(185, 53, 61);
+    public Color DangerPressed => Color.FromArgb(158, 44, 52);
+    public Color DangerSoft => Dark ? Color.FromArgb(48, 25, 28) : Color.FromArgb(255, 241, 242);
+    public Color DangerLine => Dark ? Color.FromArgb(96, 45, 50) : Color.FromArgb(250, 205, 208);
+    public Color Warning => Dark ? Color.FromArgb(229, 174, 72) : Color.FromArgb(163, 98, 13);
+    public Color WarningSolid => Color.FromArgb(180, 108, 14);
+    public Color WarningLight => Color.FromArgb(226, 170, 78);
+    public Color WarningSoft => Dark ? Color.FromArgb(42, 34, 21) : Color.FromArgb(255, 247, 233);
+    public Color WarningLine => Dark ? Color.FromArgb(84, 68, 34) : Color.FromArgb(243, 214, 170);
+    public Color InfoSolid => Color.FromArgb(59, 109, 246);
+    public Color InfoLight => Color.FromArgb(100, 140, 250);
+    public Color InfoSoft => Dark ? Color.FromArgb(24, 34, 58) : Color.FromArgb(237, 243, 255);
+    public Color InfoLine => Dark ? Color.FromArgb(42, 62, 105) : Color.FromArgb(200, 217, 255);
+    public Color InfoInk => Dark ? Color.FromArgb(150, 177, 255) : Color.FromArgb(42, 87, 214);
 }
 
 internal readonly struct PromptTonePalette
@@ -115,25 +115,25 @@ internal static class PromptTones
                 return new PromptTonePalette(
                     c.DangerSolid, c.DangerLight, c.DangerHover, c.DangerPressed,
                     c.DangerSoft, c.DangerLine, c.Danger,
-                    c.Dark ? Color.FromArgb(46, 23, 27) : Color.FromArgb(255, 241, 242),
+                    c.Dark ? Color.FromArgb(48, 25, 28) : Color.FromArgb(255, 241, 242),
                     c.DangerLine);
             case PromptTone.Warning:
                 return new PromptTonePalette(
-                    c.WarningSolid, c.WarningLight, Color.FromArgb(180, 83, 9), Color.FromArgb(146, 64, 14),
+                    c.WarningSolid, c.WarningLight, Color.FromArgb(160, 94, 12), Color.FromArgb(132, 76, 10),
                     c.WarningSoft, c.WarningLine, c.Warning,
-                    c.Dark ? Color.FromArgb(42, 32, 18) : Color.FromArgb(255, 248, 236),
+                    c.Dark ? Color.FromArgb(40, 33, 20) : Color.FromArgb(255, 247, 233),
                     c.WarningLine);
             case PromptTone.Info:
                 return new PromptTonePalette(
-                    c.InfoSolid, c.InfoLight, Color.FromArgb(29, 78, 216), Color.FromArgb(30, 64, 175),
+                    c.InfoSolid, c.InfoLight, Color.FromArgb(48, 94, 224), Color.FromArgb(40, 79, 190),
                     c.InfoSoft, c.InfoLine, c.InfoInk,
-                    c.Dark ? Color.FromArgb(21, 36, 61) : Color.FromArgb(239, 246, 255),
+                    c.Dark ? Color.FromArgb(24, 34, 58) : Color.FromArgb(237, 243, 255),
                     c.InfoLine);
             default:
                 return new PromptTonePalette(
                     c.AccentSolid, c.AccentLight, c.AccentHover, c.AccentPressed,
                     c.AccentSoft, c.AccentLine, c.Accent,
-                    c.Dark ? Color.FromArgb(27, 36, 66) : Color.FromArgb(238, 242, 255),
+                    c.Dark ? Color.FromArgb(26, 35, 60) : Color.FromArgb(237, 243, 255),
                     c.Dark ? Color.FromArgb(47, 59, 85) : Color.FromArgb(217, 221, 243));
         }
     }
@@ -1182,7 +1182,7 @@ internal sealed class PromptButton : Button
         {
             case PromptButtonKind.Primary:
                 gradStart = _down ? c.AccentPressed : _hover ? c.AccentHover : c.AccentSolid;
-                gradEnd = _down ? Color.FromArgb(79, 70, 229) : _hover ? Color.FromArgb(99, 102, 241) : c.AccentLight;
+                gradEnd = _down ? Color.FromArgb(54, 103, 234) : _hover ? Color.FromArgb(96, 140, 252) : c.AccentLight;
                 text = Color.White;
                 break;
             case PromptButtonKind.Danger:
@@ -1204,7 +1204,7 @@ internal sealed class PromptButton : Button
                 }
                 else
                 {
-                    solidFill = c.Dark ? Color.FromArgb(24, 35, 50) : Color.White;
+                    solidFill = c.Dark ? Color.FromArgb(26, 31, 43) : Color.White;
                     border = c.Line;
                 }
                 text = _hover ? c.Ink : c.Ink2;
@@ -1401,7 +1401,7 @@ internal sealed class PromptCheckBox : Control
         else
         {
             PromptDraw.FillRounded(g, box, 5.5f * s,
-                _hover ? c.SubtleHover : (c.Dark ? Color.FromArgb(23, 33, 47) : Color.White));
+                _hover ? c.SubtleHover : (c.Dark ? Color.FromArgb(26, 31, 43) : Color.White));
             PromptDraw.StrokeRounded(g, box, 5.5f * s,
                 _hover ? c.Accent : (c.Dark ? c.Line : Color.FromArgb(190, 200, 213)), 1.3f * s);
         }

@@ -141,6 +141,32 @@ def test_access_disabled_allows_protected_actions_without_token(tmp_path) -> Non
         server.stop()
 
 
+def test_secure_desktop_method_uses_dreamav_password_not_windows_credentials(tmp_path) -> None:
+    api, fake_net, server, http = _make(tmp_path)
+    try:
+        # 安全桌面验证同样必须设置 DreamAV 访问密码。
+        code, data = http.post("access_configure", "windows_secure", "", True)
+        assert code == 200 and data["ok"] is False
+        code, status = http.post("access_status")
+        assert code == 200 and status["enabled"] is False and status["has_password"] is False
+        code, data = http.post("access_configure", "windows_secure", "dreamav-pass", True)
+        assert code == 200 and data["ok"] is True and data["enabled"] is True
+        assert data["method"] == "windows_secure"
+        assert data["has_password"] is True
+
+        # 密码由安全桌面输入后交由 access_verify_password 校验。
+        code, data = http.post("access_verify_password", "wrong-pass")
+        assert code == 200 and data["ok"] is False
+        code, data = http.post("access_verify_password", "dreamav-pass")
+        assert code == 200 and data["ok"] is True and data["token"]
+
+        # 旧的 Windows 凭据验证接口已移除。
+        code, data = http.post("access_verify_windows", "验证")
+        assert code != 200
+    finally:
+        server.stop()
+
+
 def test_network_control_pick_program_does_not_create_core_dialog(tmp_path, monkeypatch) -> None:
     api, fake_net, server, http = _make(tmp_path)
     try:

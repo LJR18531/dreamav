@@ -105,8 +105,19 @@ def _elf_header(*, bits: int = 32, e_type: int = 2, machine: int = 40,
     return bytes(buf)
 
 
-def test_iot_arch_elf_executable_is_malicious():
+def test_non_x86_elf_executable_without_markers_is_low_confidence_only():
+    # 非 x86 ELF（如 cuDNN 内层 ARM64 fatbin）不能仅凭架构判恶意：无可用引擎/模型不是恶意证据
     finding = analyze(_elf_header(bits=32, machine=40), "drop.bin")
+    assert finding is not None
+    assert finding.kind == "elf"
+    assert finding.verdict == "suspicious"
+    assert finding.score < 0.75
+    assert "elf_non_x86_low_confidence" in finding.signals
+
+
+def test_iot_arch_elf_executable_with_botnet_markers_is_malicious():
+    raw = _elf_header(bits=32, machine=40) + b"\x00" * 64 + b"mirai\x00gafgyt"
+    finding = analyze(raw, "drop.bin")
     assert finding is not None
     assert finding.kind == "elf"
     assert finding.verdict == "malicious"

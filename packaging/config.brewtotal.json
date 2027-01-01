@@ -1,0 +1,285 @@
+{
+  "scan": {
+    "workers": 0,
+    "max_file_bytes": 536870912,
+    "timeout_seconds": 300.0,
+    "max_walk_files": 200000,
+    "recursive": true,
+    "skip_over_bytes": 0,
+    "use_index": false,
+    "debug_log": false,
+    "extra_trusted_publishers": [],
+    "temp_dir": "data/tmp"
+  },
+  "security": {
+    "backend": "wesp"
+  },
+  "wesp": {
+    "enabled": true,
+    "client_guid": "9ef74208-d75b-41fc-a14a-f4051a4c603b",
+    "altitude": "385000.45065",
+    "file_events": true,
+    "scan_strength": "deep",
+    "all_events": true,
+    "dedupe_seconds": 2
+  },
+  "removable": {
+    "auto_scan": false
+  },
+  "url_feeds": {
+    "auto_update": false,
+    "interval_hours": 6
+  },
+  "verdict": {
+    "malicious_threshold": 0.75,
+    "suspicious_threshold": 0.35
+  },
+  "fusion": {
+    "tree_weight": 0.8,
+    "cnn_weight": 0.2,
+    "vision_weight": 0.25,
+    "vision_skip_below_tree": 0.005,
+    "tree_short_circuit": 0.995,
+    "cnn_short_circuit": 1.01,
+    "escalation_min_tree": 0.3,
+    "tree_protect_threshold": 0.95,
+    "tree_protect_margin": 0.02
+  },
+  "models": {
+    "tree": "leakfree_v1_tree.txt",
+    "tree_meta": "leakfree_v1_tree.meta.json",
+    "tree_aux": "",
+    "tree_aux_meta": "",
+    "tree_aux_weight": 0.0,
+    "tree_aux_threshold": 0.85,
+    "cnn": "malconv.onnx",
+    "cnn_meta": "malconv.onnx.meta.json"
+  },
+  "stack": {
+    "enabled": false,
+    "model": "stack_v2.json"
+  },
+  "engines": {
+    "enabled": [
+      "tree",
+      "cnn",
+      "yara",
+      "hashes",
+      "packers",
+      "enzyme",
+      "knn",
+      "openset",
+      "modern",
+      "scripts",
+      "fpguard",
+      "cobra",
+      "vision"
+    ]
+  },
+  "sandbox": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:8765",
+    "mcp_endpoint": "http://127.0.0.1:18765/mcp",
+    "mcp_token": "",
+    "mcp_allow_control": false,
+    "submit_path": "/v1/submit",
+    "result_path": "/v1/result/{job_id}",
+    "timeout_s": 90,
+    "poll_interval_s": 1.0,
+    "network": "sinkhole",
+    "profile": "win10_x64",
+    "api_token": "",
+    "run_on": "clean",
+    "lift_suspicious": true,
+    "allow_malicious": false
+  },
+  "cloudmirror": {
+    "enabled": false,
+    "agent_exe": "",
+    "host": "127.0.0.1",
+    "port": 0,
+    "token_file": "",
+    "out_dir": "",
+    "mode": "static",
+    "duration_s": 60,
+    "allow_dynamic": false,
+    "allow_malicious": false,
+    "timeout_s": 300,
+    "discovery": false,
+    "derivative_scan": true,
+    "derivative_max_files": 10,
+    "derivative_max_bytes": 134217728,
+    "derivative_engines": [
+      "tree",
+      "hashes",
+      "yara",
+      "modern",
+      "scripts"
+    ],
+    "native_scl": true,
+    "transport": "auto",
+    "discovery_port": 47101,
+    "download_derivatives": true,
+    "artifact_max_files": 20,
+    "artifact_max_bytes": 134217728,
+    "auto_submit": false,
+    "auto_submit_verdicts": [
+      "suspicious"
+    ],
+    "auto_submit_min_score": 0.35,
+    "auto_submit_sources": [
+      "scan",
+      "manual",
+      "schedule",
+      "removable",
+      "r0"
+    ],
+    "auto_submit_max_per_minute": 6,
+    "auto_submit_cooldown_s": 600,
+    "auto_submit_max_queue": 32,
+    "auto_quarantine": false,
+    "auto_quarantine_verdicts": [
+      "malicious"
+    ],
+    "auto_block_hash": false,
+    "auto_block_verdicts": [
+      "malicious"
+    ],
+    "block_derivative_hashes": true,
+    "notify": true,
+    "keepalive": true,
+    "keepalive_interval_s": 120,
+    "auto_reconnect": false,
+    "max_quarantine_bytes": 268435456
+  },
+  "yara": {
+    "enabled": true,
+    "hard_block": true,
+    "hard_block_min_severity": "high",
+    "require_model_agreement": true,
+    "block_min_model_score": 0.5,
+    "tree_override_score": 0.9,
+    "high_precision_prefixes": [
+      "APT_AhaDoctor_"
+    ],
+    "high_precision_rules": [
+      "DreamAV_PowerShell_Download_Cradle",
+      "DreamAV_Infostealer_Browser_Wallet_Paths",
+      "DreamAV_Telegram_Exfiltration",
+      "DreamAV_UAC_Bypass_Autoelevate",
+      "DreamAV_ShadowCopy_Deletion",
+      "DreamAV_Ransomware_Note_Marker"
+    ],
+    "timeout_seconds": 60
+  },
+  "packers": {
+    "enabled": true,
+    "peid_db": "data/rules/peid/userdb.txt",
+    "scan_limit_bytes": 131072
+  },
+  "unpack": {
+    "enabled": true,
+    "max_depth": 4,
+    "max_candidates": 4,
+    "upx_path": "tools/upx/upx-5.3.0-win64/upx.exe",
+    "timeout_seconds": 60,
+    "warm_worker": true,
+    "vm_enabled": false,
+    "skip_signed_clean_below": 0.005,
+    "generic": true,
+    "generic_seconds": 1.5,
+    "extra": true,
+    "extra_seconds": 2.0,
+    "installer_model_scan": true,
+    "installer_script_scan": true,
+    "installer_inner_use_aux": false,
+    "installer_inner_calibration": "installer_inner_platt.json",
+    "inner_joint_cnn_support": 0.5,
+    "inner_joint_min_mal_count": 2,
+    "inner_joint_mal_ratio": 0.2,
+    "installer_model_scan_max_bytes": 0,
+    "installer_scan_candidates": 0,
+    "installer_inner_workers": 8,
+    "installer_inner_dedupe": false,
+    "installer_all_files_model": true,
+    "installer_model_batch": 32,
+    "installer_candidate_max_bytes": 0,
+    "installer_candidate_total_bytes": 0,
+    "installer_max_entries": 0,
+    "installer_max_bytes": 0,
+    "installer_timeout_seconds": 600.0,
+    "installer_allow_msiexec": true,
+    "inner_joint_rule_downgrade_repromote_ratio": 0.5,
+    "inner_joint_rule_downgrade_min_scored": 4
+  },
+  "hashes": {
+    "enabled": true,
+    "blacklist": "hash_blacklist.txt",
+    "whitelist": "hash_whitelist.txt"
+  },
+  "cnn": {
+    "max_input_bytes": 262144,
+    "stride": 8,
+    "batch_size": 32
+  },
+  "cache": {
+    "enabled": false,
+    "path": "verdicts.jsonl",
+    "max_entries": 200000,
+    "clean_ttl_hours": 168,
+    "malicious_ttl_hours": 720,
+    "decisive_clean": 0.05,
+    "decisive_malicious": 0.95
+  },
+  "knn": {
+    "enabled": true,
+    "k": 5,
+    "min_ratio": 1.0,
+    "min_similarity": 0.7
+  },
+  "scripts": {
+    "enabled": true
+  },
+  "fpguard": {
+    "enabled": true
+  },
+  "openset": {
+    "enabled": true,
+    "model_dir": "data/models/openset/prod",
+    "escalate": false,
+    "gray_low": 0.05,
+    "gray_high": 0.75
+  },
+  "logging": {
+    "security_log_enabled": true,
+    "security_log": "data/logs/security.log"
+  },
+  "modern": {
+    "enabled": true
+  },
+  "receptor": {
+    "enabled": false,
+    "gray_low": 0.03,
+    "budget_seconds": 1.2,
+    "raise_threshold": 0.6,
+    "raise_verdict": false
+  },
+  "cobra": {
+    "enabled": true,
+    "dna_path": "data/cobra/dna.json",
+    "clean_dir": "data/cobra/cleaned",
+    "hvm_seconds": 1.8
+  },
+  "vision": {
+    "enabled": true,
+    "mode": "pe",
+    "deep_weight": 0.25,
+    "model": "vision/bitremal.pt",
+    "meta": "vision/bitremal.meta.json"
+  },
+  "quarantine": {
+    "encrypt": true,
+    "password": "infected",
+    "pq": true
+  }
+}

@@ -1038,13 +1038,24 @@ def _scan_elf(data: bytes, label: str) -> FormatFinding | None:
         combo_markers.append("linux_agent_lsbexec")
 
     if machine not in (3, 62):
-        # Windows 主机上出现 ARM/MIPS/SPARC/SuperH/PowerPC 的 Linux 可执行文件，
-        # 这是 Mirai/Gafgyt 样本的典型形态（正常应用几乎不会带这些架构的 ET_EXEC）。
+        # 非 x86 ELF（ARM/MIPS/SPARC/machine-190 等）：Windows 主机没有对应模型，
+        # 但跨平台组件/工具链产物（实测 NVIDIA cuDNN 内层 fatbin 的 ARM64 ELF）也会
+        # 出现在 Windows 软件的容器载荷里 ——「无可用引擎/无模型」不是恶意证据。
+        # 只有命中僵尸网络/勒索等高置信行为特征串才判恶意；否则只给低置信可疑提示。
+        if markers or combo_markers:
+            kinds = ([f"字符串: {', '.join(markers[:4])}"] if markers else []) + list(combo_markers[:3])
+            return FormatFinding(
+                "elf", "malicious", 0.88,
+                [f"非 x86 Linux/IoT ELF 可执行文件（{bits} 位 {arch}）命中高置信行为特征："
+                 + "；".join(kinds)],
+                ["elf_iot_exec", f"elf_{arch.lower()}"],
+            )
         return FormatFinding(
-            "elf", "malicious", 0.9,
-            [f"非 x86 Linux/IoT ELF 可执行文件（{bits} 位 {arch}）："
-             "Windows 主机通常不会运行，符合 Mirai/Gafgyt 类僵尸网络样本特征"],
-            ["elf_iot_exec", f"elf_{arch.lower()}"],
+            "elf", "suspicious", 0.5,
+            [f"非 x86 Linux/IoT ELF 可执行文件（{bits} 位 {arch}）：Windows 主机无可用引擎/模型，"
+             "无法用 Windows 模型判定；去壳产物或跨平台组件（如 cuDNN/工具链）都可能包含，"
+             "仅低置信提示，不判恶意"],
+            ["elf_non_x86_low_confidence"],
         )
     if markers:
         return FormatFinding(

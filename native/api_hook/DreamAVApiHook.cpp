@@ -595,6 +595,8 @@ bool OperationIsEvaluatedLocally(const char* operation) {
         || std::strcmp(operation, "driver_load") == 0
         || std::strcmp(operation, "file_delete") == 0
         || std::strcmp(operation, "file_move") == 0
+        || std::strcmp(operation, "file_write") == 0
+        || std::strcmp(operation, "clipboard_read") == 0
         || std::strcmp(operation, "device_open") == 0
         || std::strcmp(operation, "device_control") == 0
         || std::strcmp(operation, "network_download") == 0
@@ -1072,6 +1074,36 @@ std::string BuildFileMoveEvent(const char* api, const std::wstring& source,
     return event;
 }
 
+std::string BuildFileWriteEvent(const char* api, const std::wstring& path,
+                                DWORD desired_access) {
+    std::string event = BuildEvent(api);
+    event += ",\"operation\":\"file_write\",\"file_path\":";
+    event += JsonString(ToUtf8(path));
+    AppendU64Field(event, "desired_access", desired_access);
+    return event;
+}
+
+bool IsSensitiveStartupWritePath(const std::wstring& path) {
+    if (path.empty()) {
+        return false;
+    }
+    std::wstring lower;
+    lower.reserve(path.size());
+    for (wchar_t ch : path) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        lower.push_back(ch);
+    }
+    return lower.find(L"\\start menu\\programs\\startup\\") != std::wstring::npos
+        || lower.find(L"\\windows\\system32\\tasks\\") != std::wstring::npos
+        || lower.find(L"\\windows\\syswow64\\tasks\\") != std::wstring::npos;
+}
+
+bool HasWriteIntent(DWORD desired_access) {
+    return (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+}
+
 // ------------------------------------------------------------------ function pointers
 using FnVirtualAllocEx = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
 using FnVirtualProtectEx = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
@@ -1087,6 +1119,7 @@ using FnQueueUserAPC = DWORD(WINAPI*)(PAPCFUNC, HANDLE, ULONG_PTR);
 using FnThreadSimple = DWORD(WINAPI*)(HANDLE);
 using FnSetThreadContext = BOOL(WINAPI*)(HANDLE, const CONTEXT*);
 using FnSetWindowsHookEx = HHOOK(WINAPI*)(int, HOOKPROC, HINSTANCE, DWORD);
+using FnGetClipboardData = HANDLE(WINAPI*)(UINT);
 using FnCreateProcessW = BOOL(WINAPI*)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES,
                                       LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR,
                                       LPSTARTUPINFOW, LPPROCESS_INFORMATION);
@@ -1252,6 +1285,7 @@ FnThreadSimple p_ResumeThread = nullptr;
 FnSetThreadContext p_SetThreadContext = nullptr;
 FnSetWindowsHookEx p_SetWindowsHookExW = nullptr;
 FnSetWindowsHookEx p_SetWindowsHookExA = nullptr;
+FnGetClipboardData p_GetClipboardData = nullptr;
 FnCreateProcessW p_CreateProcessW = nullptr;
 FnCreateProcessA p_CreateProcessA = nullptr;
 FnWinExec p_WinExec = nullptr;
@@ -1673,6 +1707,22 @@ HHOOK WINAPI Detour_SetWindowsHookExA(int idHook, HOOKPROC lpfn, HINSTANCE hmod,
         return nullptr;
     }
     return p_SetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
+}
+
+HANDLE WINAPI Detour_GetClipboardData(UINT uFormat) {
+    if (t_in_hook > 0 || p_GetClipboardData == nullptr) {
+        return p_GetClipboardData != nullptr ? p_GetClipboardData(uFormat) : nullptr;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("GetClipboardData");
+    event += ",\"operation\":\"clipboard_read\"";
+    AppendU64Field(event, "format", static_cast<uint32_t>(uFormat));
+    event += "}";
+    if (EvaluateEvent(event, "clipboard_read", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    return p_GetClipboardData(uFormat);
 }
 
 BOOL WINAPI Detour_CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
@@ -2442,6 +2492,17 @@ HANDLE WINAPI Detour_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWOR
             return INVALID_HANDLE_VALUE;
         }
     }
+    if (length > 0 && HasWriteIntent(dwDesiredAccess)) {
+        const std::wstring written_path(buffer, length);
+        if (IsSensitiveStartupWritePath(written_path)) {
+            std::string event = BuildFileWriteEvent("CreateFileW", written_path, dwDesiredAccess);
+            event += "}";
+            if (EvaluateEvent(event, "file_write", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+    }
     return p_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                          dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
@@ -2478,6 +2539,14 @@ HANDLE WINAPI Detour_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD
                 "CreateFileA", "device_open", "device", device_name, dwDesiredAccess);
             event += "}";
             if (EvaluateEvent(event, "device_open", false)) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+        if (HasWriteIntent(dwDesiredAccess) && IsSensitiveStartupWritePath(wide)) {
+            std::string event = BuildFileWriteEvent("CreateFileA", wide, dwDesiredAccess);
+            event += "}";
+            if (EvaluateEvent(event, "file_write", false)) {
                 SetLastError(ERROR_ACCESS_DENIED);
                 return INVALID_HANDLE_VALUE;
             }
@@ -4841,6 +4910,9 @@ void InstallAllHooks() {
     InstallOne("SetWindowsHookExA", L"user32.dll", "SetWindowsHookExA",
                reinterpret_cast<void*>(&Detour_SetWindowsHookExA),
                reinterpret_cast<void**>(&p_SetWindowsHookExA));
+    InstallOne("GetClipboardData", L"user32.dll", "GetClipboardData",
+               reinterpret_cast<void*>(&Detour_GetClipboardData),
+               reinterpret_cast<void**>(&p_GetClipboardData));
     InstallOne("CreateProcessW", L"kernel32.dll", "CreateProcessW",
                reinterpret_cast<void*>(&Detour_CreateProcessW),
                reinterpret_cast<void**>(&p_CreateProcessW));
@@ -5178,6 +5250,7 @@ void ClearFunctionPointers() {
     p_SetThreadContext = nullptr;
     p_SetWindowsHookExW = nullptr;
     p_SetWindowsHookExA = nullptr;
+    p_GetClipboardData = nullptr;
     p_CreateProcessW = nullptr;
     p_CreateProcessA = nullptr;
     p_WinExec = nullptr;

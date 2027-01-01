@@ -50,6 +50,11 @@ def _init_worker(project_root: str, options: dict[str, Any]) -> None:
     from dreamav.scan.engine import ScanEngine
 
     cfg = load_config()
+    # config.json 的 engines.enabled 优先级高于 ScanEngine 的 use_* 构造参数，会覆盖
+    # 本脚本的 --no-yara / --no-enzyme 以及 cnn/tree/vision 开关（实测 cnn 因此从未运行，
+    # 指标与声明配置不符）。评估时清空它，让下方 use_* 参数与评估选项真正生效。
+    if cfg.get("engines.enabled") is not None:
+        cfg.set("engines.enabled", None)
     # 评估时必须能关掉「知识库式」组件：kNN 索引里含全部已知样本，
     # 拿它去评同一批样本会自己命中自己，指标虚高。缓存同理。
     if not options.get("knn", True):

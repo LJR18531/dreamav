@@ -18,6 +18,8 @@ try:
 except Exception:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
+from .hvm_recheck import DualViewHvmRechecker, HvmRecheckPolicy
+
 SENSITIVITIES = ("low", "medium", "high")
 ACTIONS = ("record", "prompt", "auto")
 GUARD_MODES = ("disabled", "monitor", "block")
@@ -78,6 +80,8 @@ class MemoryPolicy:
     sensitivity: str = "medium"
     action: str = "record"
     quarantine_backup: bool = True
+    hvm_recheck: bool = True
+    hvm_user_read: bool = True
     guard_mode: str = "disabled"
     event_driven: bool = True
 
@@ -101,6 +105,8 @@ class MemoryPolicy:
             sensitivity=sensitivity,
             action=action,
             quarantine_backup=_as_bool(cfg.get("memory_quarantine"), True),
+            hvm_recheck=_as_bool(cfg.get("memory_hvm_recheck", cfg.get("hvm_recheck")), True),
+            hvm_user_read=_as_bool(cfg.get("memory_hvm_user_read"), True),
             guard_mode=guard_mode,
             event_driven=_as_bool(cfg.get("memory_event_driven"), True),
         )
@@ -137,6 +143,8 @@ class MemoryPolicy:
             "sensitivity": self.sensitivity,
             "action": self.action,
             "quarantine_backup": self.quarantine_backup,
+            "hvm_recheck_enabled": self.hvm_recheck,
+            "hvm_user_read": self.hvm_user_read,
             "guard_mode": self.guard_mode,
             "interval_s": self.interval,
             "deep": self.deep,
@@ -161,6 +169,7 @@ class MemoryProtectionMonitor:
         scan_fn: Callable[..., dict[str, Any]] | None = None,
         on_error: Callable[[str], None] | None = None,
         max_seen: int = 2000,
+        hvm_rechecker: DualViewHvmRechecker | None = None,
         event_interval: float = 0.5,
         event_max_pids: int = 4,
     ) -> None:
@@ -187,6 +196,13 @@ class MemoryProtectionMonitor:
         self.backend = "unknown"
         self._kernel_info: dict[str, Any] = {}
         self._fallback_reason = ""
+        self._hvm_rechecker: DualViewHvmRechecker | None = hvm_rechecker
+        if self._hvm_rechecker is None and policy.hvm_recheck:
+            self._hvm_rechecker = DualViewHvmRechecker(HvmRecheckPolicy(
+                enabled=True, allow_user_read=policy.hvm_user_read))
+        self._last_hvm_summary: dict[str, Any] = {}
+        self._hvm_checked = 0
+        self._hvm_errors = 0
 
     def start(self) -> "MemoryProtectionMonitor":
         if not self.policy.enabled or self._thread is not None:
@@ -314,6 +330,18 @@ class MemoryProtectionMonitor:
                 self._findings += 1
                 fresh.append(item)
             self._last_findings = len(fresh)
+        if fresh and self._hvm_rechecker is not None:
+            try:
+                batch = self._hvm_rechecker.recheck_batch(fresh)
+                fresh = list(batch.get("findings") or fresh)
+                self._last_hvm_summary = dict(batch.get("summary") or {})
+                self._hvm_checked += int(self._last_hvm_summary.get("checked") or 0)
+            except Exception as exc:  # noqa: BLE001 - 复核异常保留内核原判
+                self._hvm_errors += 1
+                self._last_hvm_summary = {
+                    "enabled": True, "checked": 0, "verdict": "error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
         for item in fresh:
             try:
                 self._on_finding(item, result)
@@ -358,6 +386,16 @@ class MemoryProtectionMonitor:
             or (self._event_thread and self._event_thread.is_alive())
         )
 
+    def hvm_status(self) -> dict[str, Any]:
+        rechecker = self._hvm_rechecker
+        return {
+            "enabled": bool(self.policy.hvm_recheck and rechecker is not None),
+            "checked": self._hvm_checked,
+            "errors": self._hvm_errors,
+            "last_summary": dict(self._last_hvm_summary),
+            "rechecker": rechecker.status() if rechecker is not None else {},
+        }
+
     def status(self) -> dict[str, Any]:
         return {
             **self.policy.to_dict(),
@@ -374,4 +412,5 @@ class MemoryProtectionMonitor:
             "backend": self.backend,
             "kernel": dict(self._kernel_info),
             "fallback_reason": self._fallback_reason,
+            "hvm_recheck": self.hvm_status(),
         }

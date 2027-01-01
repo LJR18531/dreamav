@@ -112,7 +112,9 @@ class TestEngine:
     def engine(self):
         from dreamav.scan.engine import ScanEngine
 
-        return ScanEngine(Config(), use_cnn=False, use_yara=False, use_hashes=False, use_tree=False)
+        # 显式只启用 tree：避免默认配置里的哈希白名单把系统 notepad 直接短路，
+        # 同时不加载 CNN/YARA 等重引擎，保持该夹具“轻量特征提取 + 缓存”的测试意图。
+        return ScanEngine(Config(), engines=["tree"])
 
     def test_scan_real_pe(self, engine):
         result = engine.scan_file(NOTEPAD)

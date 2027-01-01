@@ -76,6 +76,15 @@ from typing import Any, Iterable
 MALICIOUS_SCORE = 0.75
 SUSPICIOUS_SCORE = 0.35
 
+# modern 层弱证据总贡献上限：低于恶意阈值，弱子项最多把分数抬到「可疑待复核」，
+# 不能独立把样本判成恶意（实测 QQPinyin 安装器被品牌仿冒+静默参数+其它子项
+# 线性相加叠到 1.0 → 硬误报）。强/确定性证据（signature_mismatch）不受此上限约束。
+MODERN_TOTAL_CAP = 0.60
+# 确定性/强证据子项：不参与弱证据封顶（Authenticode 摘要不匹配 0.90 → 判恶意）。
+MODERN_STRONG_COMPONENTS = frozenset({"signature_mismatch"})
+# 多子规则不再线性相加：取最强分项 + 次要分项 × 0.25，再受总上限约束。
+MODERN_SECONDARY_WEIGHT = 0.25
+
 # 本层最多读入做版本信息/字符串检查的字节数（防止把几百 MB 的安装包整份扫描）。
 # 注意：Authenticode 摘要必须覆盖整个镜像（除了证书表），不能截断。
 VERSION_RESOURCE_MAX_BYTES = 4 * 1024 * 1024
@@ -1001,6 +1010,50 @@ _SYSTEM_DIR_HINTS = (
     "/windows/system32/", "/windows/syswow64/", "/windows/winsxs/", "/windows/servicing/",
 )
 
+# 输入法产品白名单：产品名与其它品牌词重叠（QQPinyin → 声称 QQ、Sogou/搜狗 等）是
+# 正常的命名现象；静默安装参数也是安装器的常见行为。命中这些产品时不做品牌仿冒/PUP 计分。
+_IME_WHITELIST_TOKENS = (
+    "qqpinyin", "qq拼音", "qq输入法", "sogou", "搜狗", "sogoupy", "微软拼音", "microsoft pinyin",
+    "baidupinyin", "百度输入法", "iflytek", "讯飞输入法", "rime", "小狼毫", "weasel",
+    "微信输入法", "wubi", "五笔输入法", "极点五笔", "万能五笔", "fcitx", "ibus",
+)
+
+
+def aggregate_modern_score(components: dict[str, float]) -> float:
+    """把 modern 各子项聚合成总分：弱证据「最强一项 + 次要项 × 0.25」，封顶 MODERN_TOTAL_CAP。
+
+    线性累加会让多个弱子项（品牌仿冒 + 未签名 + 安装器参数 + PUP 字符串 …）叠到
+    1.0 独立判恶意（实测 QQPinyin 安装器）；弱证据只允许把分数抬到「可疑待复核」。
+    确定性强证据（``signature_mismatch`` 0.90）不受弱证据封顶影响，仍可判恶意。
+    """
+    if not components:
+        return 0.0
+    strong = max(
+        (float(v) for k, v in components.items() if k in MODERN_STRONG_COMPONENTS),
+        default=0.0,
+    )
+    weak = {k: float(v) for k, v in components.items() if k not in MODERN_STRONG_COMPONENTS}
+    weak_score = 0.0
+    if weak:
+        primary = max(weak.values())
+        secondary = max(0.0, sum(weak.values()) - primary)
+        weak_score = min(MODERN_TOTAL_CAP, primary + MODERN_SECONDARY_WEIGHT * secondary)
+    return min(1.0, max(strong, weak_score))
+
+
+def _is_ime_product(filename: str, version_info: dict[str, str]) -> bool:
+    """文件名/版本信息是否指向已知输入法产品（白名单豁免）。"""
+    parts = [
+        str(filename or ""),
+        str(version_info.get("ProductName") or ""),
+        str(version_info.get("InternalName") or ""),
+        str(version_info.get("OriginalFilename") or ""),
+        str(version_info.get("FileDescription") or ""),
+        str(version_info.get("CompanyName") or ""),
+    ]
+    low = " ".join(parts).lower()
+    return any(tok in low for tok in _IME_WHITELIST_TOKENS)
+
 
 def _looks_like_opaque_filename(path: str) -> bool:
     """文件名是哈希/UUID/下载临时名 → 不能据此认定「伪装系统组件」。
@@ -1504,6 +1557,14 @@ def analyze(
         version_info = extract_version_info(data, layout)
     result.version_info = dict(version_info)
 
+    # 白名单豁免（P0 收紧）：
+    # 1) 有效签名（sig.status == "ok"）：签名本身已经证明文件未被篡改，品牌声明差异
+    #    只是分销/代签/打包差异，不再做品牌仿冒 / 伪装 / PUP 计分（HashMismatch 除外）。
+    # 2) 输入法产品（QQPinyin 等）：产品名里的品牌词与其它品牌重叠属正常，豁免。
+    signed_ok = sig.status == "ok"
+    ime_exempt = _is_ime_product(filename, version_info)
+    whitelist_exempt = signed_ok or ime_exempt
+
     brand = detect_brand_mismatch(filename, version_info, sig)
     result.brand = brand
     mismatched: list[BrandClaim] = brand.get("mismatched_claims", [])
@@ -1521,6 +1582,8 @@ def analyze(
     os_brands = {"Microsoft", "Windows", "Edge"}
     os_claims = [c for c in mismatched if c.brand in os_brands]
     scored_mismatched = [c for c in mismatched if c.brand not in os_brands]
+    if whitelist_exempt:
+        scored_mismatched = []
     # 库/驱动文件只保留「近似拼写」的品牌声明（例如 chorme_elf.dll）。
     # 合法软件内嵌 Chromium/CEF 组件的文件名、CompanyName、InternalName 里本来就
     # 会出现 Chrome/Google，按普通文件规则会大面积误报（6000 良性实测 31 条，
@@ -1533,11 +1596,15 @@ def analyze(
     sys_masq_scored = (
         bool(sys_masq)
         and not signed_by_microsoft
+        and not whitelist_exempt
         and sig.status != "mismatch"
         and not _masquerade_exempt(filename, sig.status)
     )
     mutated_ms = _mutated_microsoft_company(version_info)
-    mutated_ms_scored = bool(mutated_ms) and not signed_by_microsoft and sig.status != "mismatch"
+    mutated_ms_scored = (
+        bool(mutated_ms) and not signed_by_microsoft and not whitelist_exempt
+        and sig.status != "mismatch"
+    )
     brand["scored_brands"] = sorted({c.brand for c in scored_mismatched})
     brand["ignored_os_claims"] = sorted({c.brand for c in os_claims})
     brand["system_component_masquerade"] = sys_declared if sys_masq_scored else None
@@ -1583,6 +1650,14 @@ def analyze(
     score = 0.0
     components: dict[str, float] = {}
     reasons: list[str] = []
+    if ime_exempt:
+        brand["whitelist_exempt"] = "ime"
+        reasons.append(
+            "输入法产品白名单豁免：品牌声明/PUP 不计分（输入法产品名与品牌词重叠、静默安装参数均属正常）"
+        )
+    elif signed_ok and claims:
+        brand["whitelist_exempt"] = "valid_signature"
+        reasons.append("有效签名白名单豁免：品牌声明/PUP 不计分（Authenticode 摘要校验通过）")
 
     # ---- 1) 签名完整性：HashMismatch 是强证据（签名内摘要与重算摘要不一致） ----
     if sig.status == "mismatch":
@@ -1663,7 +1738,7 @@ def analyze(
             components["mutated_ms_installer"] = 0.05
 
     # ---- 3) 占位符版本信息（伪造者没填完的痕迹） ----
-    if placeholder:
+    if placeholder and not whitelist_exempt:
         add = 0.15 if (scored_mismatched or sys_masq_scored or mutated_ms_scored) else 0.08
         score += add
         components["placeholder_version_info"] = add
@@ -1689,6 +1764,10 @@ def analyze(
         score += pup_score
         components["pup_strings"] = round(pup_score, 3)
 
+    # ---- 多子规则聚合（P0）：不再线性相加到 1.0 ----
+    # 取最强分项 + 次要分项 × 0.25；弱证据受 MODERN_TOTAL_CAP（0.60 < 恶意阈值 0.75）
+    # 约束（只能抬到「可疑待复核」）；signature_mismatch 等强证据不受弱封顶影响。
+    score = aggregate_modern_score(components) if components else score
     score = round(min(max(score, 0.0), 1.0), 4)
     verdict = _verdict_for(score)
     category = ""

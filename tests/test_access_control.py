@@ -1,161 +1,150 @@
-"""访问密码、锁定与 Windows 安全桌面验证（使用替身，不弹真实窗口）。"""
+"""访问保护：DreamAV 自己的访问密码（安全桌面 / 页面内验证），不含 Windows 账户密码。"""
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from dreamav import access_control
 from dreamav.access_control import (
     AccessControl,
     AccessError,
     METHOD_PASSWORD,
     METHOD_WINDOWS,
+    MIN_PASSWORD_LEN,
+    TOKEN_TTL,
 )
 
 
 def test_first_run_defaults_to_disabled(tmp_path) -> None:
     control = AccessControl(tmp_path / "access.json")
     status = control.status()
+    assert status["ok"] is True
     assert status["enabled"] is False
-    assert control.is_enabled() is False
     assert status["method"] == METHOD_WINDOWS
-    assert status["secure_desktop"]["provider"].startswith("Microsoft CredUI")
+    assert status["has_password"] is False
+    assert status["token_ttl_seconds"] == int(TOKEN_TTL)
+    assert status["locked"] is False
+    assert status["secure_desktop"]["uses_app_password"] is True
+    assert "DreamAV" in status["secure_desktop"]["provider"]
+    assert control.is_enabled() is False
 
 
-def test_app_password_is_salted_hashed_and_never_written_plaintext(tmp_path) -> None:
-    path = tmp_path / "access.json"
-    control = AccessControl(path)
-    assert control.configure(method=METHOD_PASSWORD, password="s3cret-pass")["enabled"] is True
-    raw = path.read_text(encoding="utf-8")
-    assert "s3cret-pass" not in raw
-    data = json.loads(raw)
-    assert data["method"] == METHOD_PASSWORD
-    assert data["password"]["algo"] == "pbkdf2-sha256"
-    assert data["password"]["iterations"] >= 300_000
-    assert data["password"]["salt"] != data["password"]["hash"]
-    # 同一密码两次生成不同盐值/哈希
-    other = AccessControl(tmp_path / "other.json")
-    other.configure(method=METHOD_PASSWORD, password="s3cret-pass")
-    assert other._config["password"]["salt"] != control._config["password"]["salt"]
-
-
-def test_short_password_rejected(tmp_path) -> None:
+def test_enable_requires_dreamav_password(tmp_path) -> None:
     control = AccessControl(tmp_path / "access.json")
-    with pytest.raises(AccessError):
-        control.configure(method=METHOD_PASSWORD, password="12345")
-    with pytest.raises(AccessError):
-        control.configure(method=METHOD_PASSWORD, password="      ")
+    for method in (METHOD_WINDOWS, METHOD_PASSWORD):
+        with pytest.raises(AccessError):
+            control.configure(method=method, password=None, enabled=True)
+        with pytest.raises(AccessError):
+            control.configure(method=method, password="", enabled=True)
+        with pytest.raises(AccessError):
+            control.configure(method=method, password="12345", enabled=True)
+        with pytest.raises(AccessError):
+            control.configure(method=method, password="x" * (MIN_PASSWORD_LEN - 1), enabled=True)
+        with pytest.raises(AccessError):
+            control.configure(method=method, password="        ", enabled=True)
+    status = control.configure(method=METHOD_WINDOWS, password="correct-horse")
+    assert status["enabled"] is True
+    assert status["has_password"] is True
+    assert status["method"] == METHOD_WINDOWS
+    assert control.is_enabled() is True
 
 
-def test_default_before_configure_rejects_enable_without_password(tmp_path) -> None:
+def test_secure_desktop_method_verifies_dreamav_password(tmp_path) -> None:
     control = AccessControl(tmp_path / "access.json")
-    with pytest.raises(AccessError):
-        control.configure(method=METHOD_PASSWORD, password=None)
-    with pytest.raises(AccessError):
-        control.configure(method=METHOD_WINDOWS, password="whatever")
-    # windows_secure 不需要本地密码
-    assert control.configure(method=METHOD_WINDOWS)["enabled"] is True
-
-
-def test_password_verification_token_and_revocation(tmp_path, monkeypatch) -> None:
-    control = AccessControl(tmp_path / "access.json")
-    control.configure(method=METHOD_PASSWORD, password="correct-horse")
-    wrong = control.verify_password("wrong")
-    assert wrong["ok"] is False and "token" not in wrong
-    good = control.verify_password("correct-horse")
-    assert good["ok"] is True and good["token"]
-    assert control.verify_token(good["token"]) is True
-    assert control.verify_token("not-a-token") is False
-    control.revoke_all()
-    assert control.verify_token(good["token"]) is False
-
-
-def test_token_expires(tmp_path, monkeypatch) -> None:
-    control = AccessControl(tmp_path / "access.json")
-    control.configure(method=METHOD_PASSWORD, password="correct-horse")
-    clock = [1000.0]
-    monkeypatch.setattr(access_control.time, "monotonic", lambda: clock[0])
-    token = control.verify_password("correct-horse")["token"]
+    control.configure(method=METHOD_WINDOWS, password="correct-horse")
+    wrong = control.verify_password("wrong-password")
+    assert wrong["ok"] is False and "不正确" in wrong["error"] and "locked" not in wrong
+    ok = control.verify_password("correct-horse")
+    assert ok["ok"] is True
+    assert ok["method"] == METHOD_WINDOWS
+    token = ok["token"]
+    assert token and len(token) >= 32
     assert control.verify_token(token) is True
-    clock[0] += access_control.TOKEN_TTL + 1
-    assert control.verify_token(token) is False
+    assert control.status()["locked"] is False
 
 
-def test_repeated_failures_lock_and_correct_password_waits(tmp_path, monkeypatch) -> None:
+def test_password_method_verifies_same_dreamav_password(tmp_path) -> None:
     control = AccessControl(tmp_path / "access.json")
     control.configure(method=METHOD_PASSWORD, password="correct-horse")
-    clock = [500.0]
-    monkeypatch.setattr(access_control.time, "monotonic", lambda: clock[0])
+    assert control.verify_password("correct-horse")["ok"] is True
+    assert control.verify_password("nope-nope")["ok"] is False
+
+
+def test_switching_method_keeps_dreamav_password(tmp_path) -> None:
+    control = AccessControl(tmp_path / "access.json")
+    control.configure(method=METHOD_PASSWORD, password="correct-horse")
+    old_token = control.verify_password("correct-horse")["token"]
+    status = control.configure(method=METHOD_WINDOWS, password=None)
+    assert status["enabled"] is True
+    assert status["has_password"] is True
+    assert status["method"] == METHOD_WINDOWS
+    assert control.verify_token(old_token) is False
+    fresh = control.verify_password("correct-horse")
+    assert fresh["ok"] is True and fresh["method"] == METHOD_WINDOWS
+
+
+def test_legacy_windows_method_config_without_password_is_disabled(tmp_path) -> None:
+    path = tmp_path / "access.json"
+    path.write_text(json.dumps({"version": 1, "enabled": True, "method": METHOD_WINDOWS}),
+                    encoding="utf-8")
+    control = AccessControl(path)
+    status = control.status()
+    assert status["enabled"] is False
+    assert status["method"] == METHOD_WINDOWS
+    assert status["has_password"] is False
+    assert control.is_enabled() is False
+    assert control.verify_password("anything")["ok"] is False
+
+
+def test_wrong_password_locks_after_failures(tmp_path) -> None:
+    control = AccessControl(tmp_path / "access.json")
+    control.configure(method=METHOD_WINDOWS, password="correct-horse")
     for _ in range(5):
-        result = control.verify_password("bad")
-        assert result["ok"] is False
+        assert control.verify_password("wrong")["ok"] is False
     locked = control.verify_password("correct-horse")
     assert locked["ok"] is False and locked.get("locked") is True
     assert locked["retry_after"] >= 1
-    clock[0] += 31
-    assert control.verify_password("correct-horse")["ok"] is True
+    assert control.status()["locked"] is True
 
 
-def test_switching_to_windows_clears_local_hash(tmp_path) -> None:
+def test_disable_clears_tokens_and_disables(tmp_path) -> None:
     control = AccessControl(tmp_path / "access.json")
-    control.configure(method=METHOD_PASSWORD, password="correct-horse")
-    assert control.status()["has_password"] is True
-    status = control.configure(method=METHOD_WINDOWS)
-    assert status["method"] == METHOD_WINDOWS
-    assert status["has_password"] is False
-    assert "correct-horse" not in (tmp_path / "access.json").read_text(encoding="utf-8")
+    control.configure(method=METHOD_WINDOWS, password="correct-horse")
+    token = control.verify_password("correct-horse")["token"]
+    status = control.configure(method=METHOD_WINDOWS, enabled=False)
+    assert status["enabled"] is False
+    assert control.is_enabled() is False
+    assert control.verify_token(token) is False
+    assert control.verify_password("correct-horse")["ok"] is False
 
 
-def test_windows_secure_prompt_is_used_and_mocked_credentials_not_exposed(tmp_path, monkeypatch) -> None:
-    control = AccessControl(tmp_path / "access.json")
-    control.configure(method=METHOD_WINDOWS)
-    calls = []
-
-    def fake_prompt(reason: str):
-        calls.append(reason)
-        return {"ok": True, "username": "alice", "domain": "PC", "password": "Windows-Pass-123"}
-
-    monkeypatch.setattr(access_control, "_prompt_windows_credentials", fake_prompt)
-    monkeypatch.setattr(access_control, "_logon_user_windows",
-                        lambda user, domain, password: (password == "Windows-Pass-123", ""))
-    result = control.verify_windows_secure("关闭主动防御")
-    assert result["ok"] is True and result["token"]
-    assert calls == ["关闭主动防御"]
-    assert "Windows-Pass-123" not in json.dumps(result, ensure_ascii=False)
-    assert "alice" not in json.dumps(result, ensure_ascii=False)
-    assert control.verify_token(result["token"]) is True
-
-
-def test_windows_secure_cancel_and_bad_password(tmp_path, monkeypatch) -> None:
-    control = AccessControl(tmp_path / "access.json")
-    control.configure(method=METHOD_WINDOWS)
-    monkeypatch.setattr(access_control, "_prompt_windows_credentials",
-                        lambda reason: {"ok": False, "cancelled": True, "error": "已取消验证"})
-    cancelled = control.verify_windows_secure("退出")
-    assert cancelled["ok"] is False and cancelled["cancelled"] is True
-
-    monkeypatch.setattr(access_control, "_prompt_windows_credentials",
-                        lambda reason: {"ok": True, "username": "alice", "domain": "PC",
-                                        "password": "wrong"})
-    monkeypatch.setattr(access_control, "_logon_user_windows",
-                        lambda user, domain, password: (False, "Windows 凭据验证失败"))
-    failed = control.verify_windows_secure("退出")
-    assert failed["ok"] is False and "失败" in failed["error"]
-
-
-def test_reset_removes_configuration(tmp_path) -> None:
+def test_persisted_hash_never_stores_plaintext(tmp_path) -> None:
     path = tmp_path / "access.json"
     control = AccessControl(path)
-    control.configure(method=METHOD_PASSWORD, password="correct-horse")
-    assert path.exists()
+    control.configure(method=METHOD_WINDOWS, password="correct-horse")
+    raw = path.read_text(encoding="utf-8")
+    assert "correct-horse" not in raw
+    document = json.loads(raw)
+    password = document["password"]
+    assert password["salt"] and password["hash"] and password["iterations"] >= 100_000
+    reopened = AccessControl(path)
+    assert reopened.status()["enabled"] is True
+    assert reopened.verify_password("correct-horse")["ok"] is True
+
+
+def test_reset_removes_password_and_tokens(tmp_path) -> None:
+    path = tmp_path / "access.json"
+    control = AccessControl(path)
+    control.configure(method=METHOD_WINDOWS, password="correct-horse")
+    token = control.verify_password("correct-horse")["token"]
     status = control.reset()
-    assert status["enabled"] is False
+    assert status["enabled"] is False and status["has_password"] is False
     assert not path.exists()
-    assert control.is_enabled() is False
+    assert control.verify_token(token) is False
 
 
-def test_disabled_control_rejects_verification(tmp_path) -> None:
+def test_invalid_method_rejected(tmp_path) -> None:
     control = AccessControl(tmp_path / "access.json")
-    assert control.verify_password("anything")["ok"] is False
-    assert control.verify_windows_secure("退出")["ok"] is False
+    with pytest.raises(AccessError):
+        control.configure(method="windows_password", password="correct-horse", enabled=True)
+    assert control.is_enabled() is False

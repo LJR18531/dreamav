@@ -8,19 +8,33 @@
 <script>
   // 在样式加载前决定主题，避免打开时先闪一下白底。
   try {
-    var pref = localStorage.getItem('dreamav.theme') || 'system';
+    var pref = localStorage.getItem('dreamav.theme') || 'light';
     var dark = pref === 'dark' ||
       (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     document.documentElement.dataset.themePref = pref;
-  } catch (error) { /* 隐私模式禁用 localStorage 时跟随浅色 */ }
+    var uiMode = localStorage.getItem('dreamav.uiMode.v1') === 'expert' ? 'expert' : 'standard';
+    document.documentElement.dataset.uiMode = uiMode;
+  } catch (error) { document.documentElement.dataset.uiMode = 'standard'; }
 </script>
 <title>DreamAV</title>
 <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="enhancements.css" />
+<link rel="stylesheet" href="minimal.css" />
+<link rel="stylesheet" href="refined.css" />
+<link rel="stylesheet" href="advanced_suite.css" />
+  <link rel="stylesheet" href="log_center.css" />
+  <link rel="stylesheet" href="polish.css" />
+  <link rel="stylesheet" href="clarity.css" />
+  <link rel="stylesheet" href="guard_clean.css" />
+  <link rel="stylesheet" href="tools_clean.css" />
+  <link rel="stylesheet" href="ux.css" />
+<link rel="stylesheet" href="beauty.css" />
 </head>
 <body>
 <!-- 线性图标：全部内联 SVG，无外部字体/图标/CDN -->
 <svg class="svg-sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-brand-mark" viewBox="0 0 256 256"><path d="M112 40C132 52 158 60 178 62C186 63 192 68 192 76V118C192 158 168 194 118 219C115 220.5 109 220.5 106 219C56 194 32 158 32 118V76C32 68 38 63 46 62C66 60 92 52 112 40Z" fill="#fff"/><path d="M84 76H110C138 76 161 98 161 127C161 156 138 178 110 178H84C79.6 178 76 174.4 76 170V84C76 79.6 79.6 76 84 76ZM101 101V153H110C124.5 153 136 141.5 136 127C136 112.5 124.5 101 110 101H101Z" fill="#2b55d6" fill-rule="evenodd"/><path d="M212 25C214.6 38.4 219.6 43.4 233 46C219.6 48.6 214.6 53.6 212 67C209.4 53.6 204.4 48.6 191 46C204.4 43.4 209.4 38.4 212 25Z" fill="#d5e7ff"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.2 19 6v5.1c0 4.4-2.9 7.8-7 9.7-4.1-1.9-7-5.3-7-9.7V6l7-2.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="m9.2 11.8 2 2 3.6-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V5.6C4 4.7 4.7 4 5.6 4H8M16 4h2.4c.9 0 1.6.7 1.6 1.6V8M20 16v2.4c0 .9-.7 1.6-1.6 1.6H16M8 20H5.6C4.7 20 4 19.3 4 18.4V16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M4.8 12h14.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
   <symbol id="i-quarantine" viewBox="0 0 24 24"><path d="M12 3.4 19.4 7v9.8L12 20.6 4.6 16.8V7L12 3.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4.8 7.1 12 10.7l7.2-3.6M12 10.7v9.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
@@ -52,11 +66,13 @@
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.4" y="8.4" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M15.6 8.4V6.6a2 2 0 0 0-2-2H6.6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h1.8" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 20 18.4H4L12 4.2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M12 9.2v4M12 16.2v.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5.4" y="10.2" width="13.2" height="9.2" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8.4 10.2V8a3.6 3.6 0 0 1 7.2 0v2.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+  <symbol id="i-fileprotect" viewBox="0 0 24 24"><path d="M3.8 7.6c0-1.1.9-2 2-2h3.6l2 2.2h6.8c1.1 0 2 .9 2 2v1.6M3.8 7.6v8.8c0 1.1.9 2 2 2h6.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="13.6" y="12.6" width="7.2" height="5.8" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M15.2 12.6v-1.4a2 2 0 0 1 4 0v1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
   <symbol id="i-sandbox" viewBox="0 0 24 24"><path d="M12 3.3 19.2 6.6v5.1c0 4.4-2.9 7.8-7.2 9.7-4.3-1.9-7.2-5.3-7.2-9.7V6.6L12 3.3Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 10.2h8M8 13.4h8M8 16.6h4.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 7.4V12l3.1 1.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="18" cy="12" r="1.7" fill="currentColor"/></symbol>
   <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3.8 12h16.4M12 3.8c2.4 2.2 3.8 5 3.8 8.2s-1.4 6-3.8 8.2c-2.4-2.2-3.8-5-3.8-8.2s1.4-6 3.8-8.2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
   <symbol id="i-history" viewBox="0 0 24 24"><path d="M4.4 11.2a7.8 7.8 0 1 1 1.9 6.1M4.4 6.2v5h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8.2V12l2.7 1.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+  <symbol id="i-trace" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="18" cy="12" r="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="7" cy="18" r="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m8.2 6.7 7.6 4.4M15.8 13.4l-6.9 3.5M7.2 8.4l-.1 7.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M3.6 12s3-5.4 8.4-5.4S20.4 12 20.4 12s-3 5.4-8.4 5.4S3.6 12 3.6 12Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M4.2 4.2l15.6 15.6M9.9 6.8A8.9 8.9 0 0 1 12 6.6c5.4 0 8.4 5.4 8.4 5.4a14 14 0 0 1-2.8 3.4M6.4 8.2A13.6 13.6 0 0 0 3.6 12s3 5.4 8.4 5.4c1 0 2-.2 2.8-.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8.4" cy="15.6" r="3.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m10.8 13.2 8.2-8.2M15.8 8.2l2.4 2.4M18.2 5.8l2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
@@ -69,68 +85,28 @@
 
 <div class="app">
   <!-- ================= 左侧图标导航 ================= -->
-  <nav class="rail" aria-label="功能导航">
+  <nav class="rail" aria-label="主导航">
     <div class="rail-brand" title="DreamAV">
-      <svg class="brand-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6 20 6v5.8c0 5-3.3 8.9-8 11-4.7-2.1-8-6-8-11V6l8-3.4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m8.6 11.6 2.4 2.4 4.4-4.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <svg class="brand-svg" viewBox="0 0 256 256" aria-hidden="true"><use href="#i-brand-mark"/></svg>
     </div>
     <div class="rail-nav">
-      <button class="rail-btn is-active" type="button" data-panel="" data-tip="安全扫描" aria-label="安全扫描">
+      <button class="rail-btn is-active" type="button" data-workspace="scan" data-panel="" data-tip="安全扫描 (Alt+1)" aria-label="安全扫描">
         <svg class="icon"><use href="#i-scan"/></svg>
       </button>
-      <button class="rail-btn rail-secondary" type="button" data-panel="startup" data-tip="启动项管理" aria-label="启动项管理">
-        <svg class="icon"><use href="#i-zap"/></svg>
-      </button>
-      <button class="rail-btn rail-secondary" type="button" data-panel="schedule" data-tip="计划与历史" aria-label="计划与历史">
-        <svg class="icon"><use href="#i-clock"/></svg>
-      </button>
-      <button class="rail-btn" type="button" data-panel="guard" data-tip="主动防御（R3）" aria-label="主动防御">
+      <button class="rail-btn" type="button" data-workspace="guard" data-panel="guard" data-tip="主动防御 (Alt+2)" aria-label="主动防御">
         <svg class="icon"><use href="#i-shield"/></svg>
       </button>
-      <button class="rail-btn" type="button" data-panel="network" data-tip="网络控制" aria-label="网络控制">
-        <svg class="icon"><use href="#i-network"/></svg>
-      </button>
-      <button class="rail-btn" type="button" data-panel="quarantine" data-tip="隔离区" aria-label="隔离区">
+      <button class="rail-btn" type="button" data-workspace="toolbox" data-panel="toolbox" data-tip="工具箱 (Alt+3)" aria-label="工具箱">
         <svg class="icon"><use href="#i-quarantine"/></svg>
       </button>
-      <button class="rail-btn rail-secondary" type="button" data-panel="trust" data-tip="信任区" aria-label="信任区">
-        <svg class="icon"><use href="#i-trust"/></svg>
-      </button>
-      <button class="rail-btn rail-secondary" type="button" data-panel="urls" data-tip="恶意网址库" aria-label="恶意网址库">
-        <svg class="icon"><use href="#i-lock"/></svg>
-      </button>
-      <button class="rail-btn" type="button" data-panel="log" data-tip="日志" aria-label="日志">
+      <button class="rail-btn" type="button" data-workspace="logs" data-panel="logs" data-tip="日志与报告 (Alt+4)" aria-label="日志与报告">
         <svg class="icon"><use href="#i-log"/></svg>
       </button>
-      <button class="rail-btn" type="button" data-panel="timeline" data-tip="安全时间线" aria-label="安全时间线">
-        <svg class="icon"><use href="#i-history"/></svg>
+      <button class="rail-btn" type="button" data-workspace="settings" data-panel="settings" data-tip="设置与关于 (Alt+5)" aria-label="设置与关于">
+        <svg class="icon"><use href="#i-sliders"/></svg>
       </button>
-      <button class="rail-btn" type="button" data-panel="reports" data-tip="报告" aria-label="报告">
-        <svg class="icon"><use href="#i-report"/></svg>
-      </button>
-      <button class="rail-btn rail-secondary" type="button" data-panel="engines" data-tip="引擎详情" aria-label="引擎详情">
-        <svg class="icon"><use href="#i-engines"/></svg>
-      </button>
-      <button class="rail-btn rail-secondary" type="button" data-panel="sandbox" data-tip="SandboxCatch" aria-label="SandboxCatch 沙箱与 AI">
-        <svg class="icon"><use href="#i-sandbox"/></svg>
-      </button>
-    </div>
-    <button class="rail-btn rail-more-btn" type="button" id="rail-more-btn" aria-label="更多工具" aria-expanded="false" title="更多工具">
-      <svg class="icon"><use href="#i-more"/></svg>
-    </button>
-    <div class="rail-more-pop" id="rail-more-pop" hidden>
-      <div class="rail-more-title">更多工具</div>
-      <button type="button" data-rail-panel="startup">启动项管理</button>
-      <button type="button" data-rail-panel="schedule">计划与历史</button>
-      <button type="button" data-rail-panel="trust">信任区</button>
-      <button type="button" data-rail-panel="urls">恶意网址库</button>
-      <button type="button" data-rail-panel="engines">引擎详情</button>
-      <button type="button" data-rail-panel="sandbox">SandboxCatch</button>
-      <button type="button" data-rail-panel="about">关于</button>
     </div>
     <div class="rail-spacer"></div>
-    <button class="rail-btn rail-secondary" type="button" data-panel="about" data-tip="关于" aria-label="关于">
-      <svg class="icon"><use href="#i-info"/></svg>
-    </button>
   </nav>
 
   <div class="stage">
@@ -142,7 +118,10 @@
         <span class="topbar-section" id="topbar-section">安全扫描</span>
       </div>
       <div class="topbar-right">
-        <div class="engine-pills" id="engine-pills" role="status" aria-live="polite" aria-label="六引擎状态"></div>
+        <button class="enh-palette-btn" type="button" id="enh-palette-btn" title="全局搜索与命令面板 (Ctrl+K)" aria-label="打开命令面板">
+          <svg class="icon icon-12" aria-hidden="true"><use href="#i-search"/></svg><span>搜索 / 命令</span><kbd>Ctrl K</kbd>
+        </button>
+        <div class="engine-pills" id="engine-pills" role="status" aria-live="polite" aria-label="引擎状态"></div>
         <span class="topbar-divider" aria-hidden="true"></span>
         <button class="link-btn" type="button" id="engine-detail-btn">
           引擎详情
@@ -266,44 +245,69 @@
 
           <div class="options" id="options">
             <div class="intensity-row">
-              <span class="intensity-label">扫描强度</span>
-              <div class="seg" role="group" aria-label="扫描强度">
-                <button class="seg-btn is-active" type="button" data-intensity="fast" aria-pressed="true">快速</button>
-                <button class="seg-btn" type="button" data-intensity="deep" aria-pressed="false">深度</button>
-                <button class="seg-btn" type="button" data-intensity="ultra" aria-pressed="false">极深</button>
+              <div class="intensity-head">
+                <span class="intensity-label">扫描强度</span>
+                <div class="seg" role="group" aria-label="扫描强度">
+                  <button class="seg-btn is-active" type="button" data-intensity="fast" aria-pressed="true">快速</button>
+                  <button class="seg-btn" type="button" data-intensity="deep" aria-pressed="false">深度</button>
+                  <button class="seg-btn" type="button" data-intensity="ultra" aria-pressed="false">极深</button>
+                </div>
               </div>
               <span class="intensity-hint" id="intensity-hint">只跑快速引擎、不拆包；适合快速/全盘，可跳过未变化的文件</span>
             </div>
-            <div class="options-title">引擎开关（只跑勾选的；默认按扫描强度预设，勾选视觉/沙箱会启用对应慢分支）</div>
+            <div class="options-title">
+              <span class="options-title-main">引擎开关</span>
+              <small class="options-title-sub" title="只跑勾选的引擎；默认按扫描强度预设，勾选视觉/沙箱会启用对应慢分支">按强度预设 · 可自由微调</small>
+              <div class="options-actions">
+                <button class="btn btn-ghost btn-sm" type="button" id="engines-default" title="恢复当前扫描强度的默认引擎组合">恢复默认</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="engines-all" title="开启全部引擎（扫描会更慢）">全部开启</button>
+              </div>
+            </div>
             <div class="engine-grid">
-              <label class="check"><input type="checkbox" id="opt-tree" checked /><span>Neuron 树模型</span></label>
-              <label class="check"><input type="checkbox" id="opt-cnn" checked /><span>Neuron 字节 CNN</span></label>
-              <label class="check"><input type="checkbox" id="opt-yara" checked /><span>Motif YARA 规则</span></label>
-              <label class="check"><input type="checkbox" id="opt-hashes" checked /><span>哈希黑白名单</span></label>
-              <label class="check"><input type="checkbox" id="opt-packers" checked /><span>PEiD 壳识别</span></label>
-              <label class="check"><input type="checkbox" id="opt-enzyme" checked /><span>Enzyme 拆包/去壳</span></label>
-              <label class="check"><input type="checkbox" id="opt-knn" checked /><span>kNN 近邻检索</span></label>
-              <label class="check"><input type="checkbox" id="opt-openset" checked /><span>开集门控</span></label>
-              <label class="check"><input type="checkbox" id="opt-modern" checked /><span>现代样本层</span></label>
-              <label class="check"><input type="checkbox" id="opt-scripts" checked /><span>脚本检测链</span></label>
-              <label class="check"><input type="checkbox" id="opt-fpguard" checked /><span>误报治理</span></label>
-              <label class="check"><input type="checkbox" id="opt-receptor" checked /><span>Receptor 行为模拟</span></label>
-              <label class="check"><input type="checkbox" id="opt-vision" /><span>Bitremal 视觉（慢）</span></label>
-              <label class="check"><input type="checkbox" id="opt-sandbox" /><span>沙箱动态分析</span></label>
+              <label class="check" title="Neuron 树模型：传统树特征主引擎"><input type="checkbox" id="opt-tree" checked /><span>Neuron 树模型</span></label>
+              <label class="check" title="Neuron 字节 CNN：字节级卷积模型（较慢）"><input type="checkbox" id="opt-cnn" /><span>Neuron 字节 CNN</span></label>
+              <label class="check" title="Motif YARA 规则：规则匹配与家族特征"><input type="checkbox" id="opt-yara" checked /><span>Motif YARA</span></label>
+              <label class="check" title="哈希黑白名单：按已知样本哈希快速判定"><input type="checkbox" id="opt-hashes" /><span>哈希名单</span></label>
+              <label class="check" title="PEiD 壳识别：检测加壳与保护器"><input type="checkbox" id="opt-packers" checked /><span>PEiD 壳识别</span></label>
+              <label class="check" title="Enzyme 拆包/去壳：解包常见安装包与压缩壳"><input type="checkbox" id="opt-enzyme" checked /><span>Enzyme 去壳</span></label>
+              <label class="check" title="kNN 近邻检索：相似样本检索"><input type="checkbox" id="opt-knn" checked /><span>kNN 近邻检索</span></label>
+              <label class="check" title="开集门控：识别未知或越界样本"><input type="checkbox" id="opt-openset" checked /><span>开集门控</span></label>
+              <label class="check" title="现代样本层：新版威胁与多格式特征"><input type="checkbox" id="opt-modern" checked /><span>现代样本层</span></label>
+              <label class="check" title="脚本检测链：PowerShell / JS / VBS 等脚本"><input type="checkbox" id="opt-scripts" checked /><span>脚本检测</span></label>
+              <label class="check" title="误报治理：相似度与白名单抑制误报"><input type="checkbox" id="opt-fpguard" checked /><span>误报治理</span></label>
+              <label class="check" title="Receptor 行为模拟：指令级行为模拟（较慢）"><input type="checkbox" id="opt-receptor" checked /><span>Receptor 模拟</span></label>
+              <label class="check" title="烛龙反病毒引擎（暂不默认启用）"><input type="checkbox" id="opt-cobra" /><span>烛龙引擎</span></label>
+              <label class="check" title="Bitremal 视觉：截图式视觉检测（慢）"><input type="checkbox" id="opt-vision" /><span>Bitremal 视觉</span></label>
+              <label class="check" title="沙箱动态分析：SandboxCatch 动态行为（慢）"><input type="checkbox" id="opt-sandbox" /><span>沙箱动态分析</span></label>
             </div>
-            <div class="options-actions">
-              <button class="btn btn-ghost btn-sm" type="button" id="engines-default">默认</button>
-              <button class="btn btn-ghost btn-sm" type="button" id="engines-all">全开</button>
+            <div class="options-footer">
+              <label class="depth-row" title="控制安装包、压缩包与壳体的拆解层数，越深越慢">
+                <span class="depth-label">拆解深度</span>
+                <input type="range" id="opt-depth" min="0" max="4" value="0" />
+                <span class="depth-value" id="depth-value">0</span>
+              </label>
+              <label class="check debug-check" title="显示全部文件（含调试信息）；默认只列威胁，明细始终写入扫描日志">
+                <input type="checkbox" id="opt-show-all" /><span>显示全部文件</span>
+              </label>
             </div>
-            <label class="depth-row">拆解深度
-              <input type="range" id="opt-depth" min="0" max="4" value="0" />
-              <span class="depth-value" id="depth-value">0</span>
-            </label>
-            <label class="check debug-check"><input type="checkbox" id="opt-show-all" /><span>显示全部文件（含调试信息；默认只列威胁，明细始终写入扫描日志）</span></label>
           </div>
         </div>
 
         <div class="target-chips" id="target-chips" aria-label="已选扫描位置"></div>
+        <div class="ux-plan-bar" id="scan-plans" role="group" aria-label="我的扫描方案">
+          <span class="ux-plan-label"><svg class="icon"><use href="#i-sliders"/></svg>扫描方案</span>
+          <div class="ux-plan-chips" id="scan-plan-chips"></div>
+          <div class="ux-plan-actions">
+            <button class="btn btn-ghost btn-sm ux-plan-save" type="button" id="scan-plan-save" aria-expanded="false" aria-controls="scan-plan-form" title="把当前扫描模式、目标、引擎、强度与拆解深度保存为可复用方案">＋ 保存当前</button>
+          </div>
+          <form class="ux-plan-form" id="scan-plan-form" hidden>
+            <input id="scan-plan-name" type="text" maxlength="40" autocomplete="off" spellcheck="false"
+                   placeholder="方案名称，例如：下载目录深度扫描" aria-label="扫描方案名称" />
+            <button class="btn btn-primary btn-sm" type="submit" id="scan-plan-confirm">保存方案</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="scan-plan-cancel">取消</button>
+          </form>
+        </div>
+        <div class="ux-recent-paths" id="recent-paths" aria-label="最近使用的扫描路径" hidden></div>
 
         <div class="path-add" id="path-add" hidden>
           <svg class="icon path-add-icon"><use href="#i-file"/></svg>
@@ -351,10 +355,21 @@
               <input id="result-filter-input" type="search" autocomplete="off"
                      placeholder="筛选结果…" aria-label="筛选扫描结果" />
             </label>
+            <select class="select enh-mini-select" id="enh-result-sort" aria-label="扫描结果排序" title="扫描结果排序">
+              <option value="default">默认顺序</option>
+              <option value="verdict">判定优先</option>
+              <option value="risk-desc">风险分从高到低</option>
+              <option value="risk-asc">风险分从低到高</option>
+              <option value="name">按文件名</option>
+              <option value="size-desc">按大小</option>
+              <option value="elapsed-desc">按耗时</option>
+            </select>
+            <button class="btn btn-sm btn-ghost" type="button" id="enh-result-fp-btn" title="把选中的结果标记为误报（用于人工复核记录）">标记误报</button>
             <button class="btn btn-sm btn-ghost" type="button" id="btn-trust">加入信任</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-quarantine">隔离选中</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-quarantine-all" disabled>隔离全部恶意</button>
             <button class="btn btn-sm btn-ghost" type="button" id="btn-export-results-csv">导出 CSV</button>
+            <button class="btn btn-sm btn-ghost" type="button" id="enh-result-summary-btn" title="复制本次扫描统计与重点威胁明细（最多 20 条），便于粘贴到工单或聊天记录">复制摘要</button>
             <button class="btn btn-sm btn-ghost" type="button" id="btn-report">
               <svg class="icon"><use href="#i-download"/></svg>导出报告
             </button>
@@ -366,6 +381,10 @@
             <span class="empty-icon"><svg class="icon"><use href="#i-shield"/></svg></span>
             <h3>还没有扫描结果</h3>
             <p>选择上方的扫描方式开始检查，结果会逐条出现在这里。</p>
+            <button class="btn btn-secondary btn-sm enh-empty-summary-btn" type="button" id="enh-result-summary-empty-btn" hidden title="复制本次扫描的统计摘要（无威胁时也可用）">复制扫描摘要</button>
+            <button class="btn btn-secondary btn-sm ux-retry-btn" type="button" id="retry-connection" hidden>
+              <svg class="icon icon-14" aria-hidden="true"><use href="#i-refresh"/></svg>重新连接本地服务
+            </button>
           </div>
 
           <div class="table-scroll" id="table-wrap" hidden>
@@ -425,8 +444,9 @@
     <aside class="side-panel" id="side-panel" aria-hidden="true" aria-labelledby="panel-title">
       <div class="panel-head">
         <div class="panel-heading">
-          <span class="eyebrow">DreamAV</span>
+          <span class="eyebrow" id="panel-eyebrow">DreamAV</span>
           <h2 class="panel-title" id="panel-title">隔离区</h2>
+          <button class="min-info-btn" type="button" id="panel-info" aria-label="查看本页说明" hidden><span aria-hidden="true">i</span></button>
         </div>
         <div class="panel-head-actions">
           <button class="icon-btn" type="button" id="panel-detach" title="在独立窗口打开" aria-label="在独立窗口打开">↗</button>
@@ -435,11 +455,12 @@
           </button>
         </div>
       </div>
+      <div class="workspace-bar" id="workspace-bar" hidden></div>
       <div class="panel-body">
         <!-- 隔离区 -->
         <section class="panel-view" data-view="quarantine" hidden>
-          <p class="panel-desc">被隔离的文件以加密形式保存在本机，确认安全后可还原。</p>
-          <div class="panel-toolbar">
+          <p class="panel-desc">被隔离的文件以加密形式保存在本机，可批量还原或删除；还原前会先校验隔离副本，目标位置已有文件时默认不覆盖。自动清理默认关闭，保存设置不会删除任何文件。</p>
+          <div class="panel-toolbar" hidden>
             <label class="checkbox-label"><input type="checkbox" id="select-all-quarantine" /><span>全选</span></label>
             <span class="spacer"></span>
             <button class="btn btn-sm btn-icon" type="button" id="btn-q-refresh" title="刷新">
@@ -450,22 +471,110 @@
             <button class="btn btn-sm btn-secondary" type="button" id="btn-q-restore">还原</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-q-delete">删除</button>
           </div>
-          <div class="entry-list" id="quarantine-list"></div>
-          <p class="panel-note" id="quarantine-summary">共 0 条</p>
+          <div class="entry-list" id="quarantine-list" hidden></div>
+          <p class="panel-note" id="quarantine-summary" hidden>共 0 条</p>
+          <div class="enh-quarantine" id="enh-quarantine">
+            <div class="enh-stat-grid" id="enh-q-stats"></div>
+            <div class="enh-auto-note" id="enh-q-verify-note" hidden></div>
+            <div class="enh-card enh-auto-card">
+              <div class="enh-card-head">
+                <div>
+                  <div class="enh-card-title">自动清理 <span class="enh-eib" data-tip="自动清理默认关闭。只有你手动打开开关并设置天数后，后台每小时最多检查一次；且只清理“打开开关之后新隔离、并且超过天数”的条目。打开开关前已存在的旧条目始终保留，必须在下方预览后手动确认清理。保存开关或天数本身不会删除任何文件。">i</span></div>
+                  <div class="enh-card-sub">默认关闭 · 修改天数或开关不会删除任何文件 · 仅处理开启后新隔离且已过期的条目</div>
+                </div>
+                <span class="enh-pill" id="enh-q-auto-state">未开启</span>
+              </div>
+              <div class="enh-auto-controls">
+                <label class="enh-switch"><input type="checkbox" id="enh-q-auto-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">开启自动清理（手动）</span></label>
+                <label class="enh-inline-field"><span>保留天数</span><input class="enh-input enh-input-num" id="enh-q-auto-days" type="number" min="1" max="3650" step="1" value="30" /><span>天</span></label>
+                <button class="btn btn-sm btn-primary" type="button" id="enh-q-auto-save">保存设置</button>
+                <span class="spacer"></span>
+                <button class="btn btn-sm btn-secondary" type="button" id="enh-q-preview-btn">预览过期项</button>
+                <button class="btn btn-sm btn-secondary" type="button" id="enh-q-auto-run" disabled>清理自动项…</button>
+                <button class="btn btn-sm btn-danger-ghost" type="button" id="enh-q-manual-run">清理全部过期项…</button>
+              </div>
+              <div class="enh-auto-note" id="enh-q-auto-note">自动清理未开启；请手动勾选开关并保存。开启前已隔离的旧条目不会自动删除。</div>
+              <div class="enh-preview" id="enh-q-preview" hidden></div>
+            </div>
+            <div class="enh-toolbar">
+              <label class="enh-search"><svg class="icon icon-12" aria-hidden="true"><use href="#i-search"/></svg><input id="enh-q-search" type="search" placeholder="搜索文件名 / 路径 / SHA256 / 判定" autocomplete="off" /></label>
+              <select class="select enh-mini-select" id="enh-q-verdict" aria-label="判定筛选">
+                <option value="">全部判定</option>
+                <option value="malicious">恶意</option>
+                <option value="suspicious">可疑</option>
+                <option value="clean">安全</option>
+              </select>
+              <select class="select enh-mini-select" id="enh-q-sort" aria-label="排序">
+                <option value="newest">最新隔离优先</option>
+                <option value="oldest">最早隔离优先</option>
+                <option value="age">按隔离天数</option>
+                <option value="size">按大小</option>
+                <option value="name">按文件名</option>
+              </select>
+              <button class="btn btn-sm btn-icon" type="button" id="enh-q-refresh" title="刷新"><svg class="icon"><use href="#i-refresh"/></svg></button>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-q-verify" title="解密并核对隔离区每条密文、元数据与内容 SHA-256（只读，不还原文件）">校验完整性</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-q-export">导出 CSV</button>
+            </div>
+            <div class="enh-batchbar" id="enh-q-batchbar">
+              <label class="enh-check"><input type="checkbox" id="enh-q-select-all" /><span>全选当前列表</span></label>
+              <span class="enh-batch-info" id="enh-q-selected">已选 0 项</span>
+              <span class="spacer"></span>
+              <button class="btn btn-sm btn-secondary" type="button" id="enh-q-restore" disabled>还原所选</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="enh-q-delete" disabled>永久删除所选</button>
+            </div>
+            <div class="enh-list" id="enh-q-list"><div class="enh-empty">正在读取隔离区…</div></div>
+          </div>
         </section>
 
         <!-- 信任区 -->
         <section class="panel-view" data-view="trust" hidden>
-          <p class="panel-desc">信任库按内容 SHA256 匹配，并记录来源路径；文件仍交给引擎扫描，命中信任库时由引擎快速返回，不按路径名放行。</p>
-          <div class="panel-toolbar">
+          <p class="panel-desc">信任库按内容 SHA256 匹配，并记录来源路径；文件仍交给引擎扫描，命中信任库时由引擎快速返回。支持文件 / 仅哈希分类、临时信任（到期自动撤销）以及失效路径清理。</p>
+          <div class="panel-toolbar" hidden>
             <label class="checkbox-label"><input type="checkbox" id="select-all-trust" /><span>全选</span></label>
             <span class="spacer"></span>
             <button class="btn btn-sm btn-ghost" type="button" id="btn-t-export">导出 CSV</button>
             <button class="btn btn-sm btn-secondary" type="button" id="btn-t-add-file">从文件添加…</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-t-remove">移除</button>
           </div>
-          <div class="entry-list" id="trust-list"></div>
-          <p class="panel-note" id="trust-summary">共 0 条白名单</p>
+          <div class="entry-list" id="trust-list" hidden></div>
+          <p class="panel-note" id="trust-summary" hidden>共 0 条白名单</p>
+          <div class="enh-trust" id="enh-trust">
+            <div class="enh-stat-grid" id="enh-t-stats"></div>
+            <div class="enh-toolbar">
+              <label class="enh-search"><svg class="icon icon-12" aria-hidden="true"><use href="#i-search"/></svg><input id="enh-t-search" type="search" placeholder="搜索 SHA256 / 路径 / 备注" autocomplete="off" /></label>
+              <select class="select enh-mini-select" id="enh-t-kind" aria-label="分类筛选">
+                <option value="all">全部分类</option>
+                <option value="file">文件信任</option>
+                <option value="hash">仅哈希</option>
+                <option value="temporary">临时信任</option>
+              </select>
+              <select class="select enh-mini-select" id="enh-t-status" aria-label="状态筛选">
+                <option value="all">全部状态</option>
+                <option value="valid">有效</option>
+                <option value="invalid">路径失效 / 内容变化</option>
+                <option value="hash_only">仅哈希有效</option>
+                <option value="temporary">临时信任</option>
+              </select>
+              <select class="select enh-mini-select" id="enh-t-sort" aria-label="排序">
+                <option value="newest">最近使用优先</option>
+                <option value="oldest">最早添加优先</option>
+                <option value="expires">即将过期优先</option>
+                <option value="name">按文件名</option>
+                <option value="size">按大小</option>
+              </select>
+              <button class="btn btn-sm btn-icon" type="button" id="enh-t-refresh" title="刷新"><svg class="icon"><use href="#i-refresh"/></svg></button>
+            </div>
+            <div class="enh-toolbar enh-toolbar-actions">
+              <button class="btn btn-sm btn-primary" type="button" id="enh-t-add">＋ 添加信任</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="enh-t-cleanup">清理失效 / 过期…</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-t-export">导出 CSV</button>
+              <span class="spacer"></span>
+              <label class="enh-check"><input type="checkbox" id="enh-t-select-all" /><span>全选当前显示</span></label>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="enh-t-remove" disabled>移除所选</button>
+            </div>
+            <div class="enh-note-line" id="enh-t-note">正在读取信任库…</div>
+            <div class="enh-list" id="enh-t-list"><div class="enh-empty">正在读取信任库（条目较多时首次读取约需 1–2 秒）…</div></div>
+          </div>
         </section>
 
         <!-- 恶意网址库 -->
@@ -476,10 +585,12 @@
           </p>
           <div class="panel-card">
             <div class="card-title">本地网址库 <span class="guard-count" id="url-count">0</span></div>
-            <div class="kv"><span>来源</span><b id="url-source">—</b></div>
-            <div class="kv"><span>导入时间</span><b id="url-imported">—</b></div>
-            <div class="kv"><span>公开源</span><b id="url-feeds-summary">未更新</b></div>
-            <div class="kv"><span>分类</span><b id="url-categories">—</b></div>
+            <div class="url-meta-grid">
+              <div class="kv"><span>来源</span><b id="url-source">—</b></div>
+              <div class="kv"><span>导入时间</span><b id="url-imported">—</b></div>
+              <div class="kv"><span>公开源</span><b id="url-feeds-summary">未更新</b></div>
+              <div class="kv"><span>分类</span><b id="url-categories">—</b></div>
+            </div>
             <label class="check"><input type="checkbox" id="url-auto" /><span>应用运行时自动更新（默认 6 小时）</span></label>
             <div class="url-search-row">
               <input class="path-input" id="url-search-input" placeholder="搜索域名，例如 login 或 bad-site.com" spellcheck="false" />
@@ -510,22 +621,140 @@
 
         <!-- 日志 -->
         <section class="panel-view panel-view-log" data-view="log" hidden>
-          <div class="panel-toolbar">
-            <select class="select" id="log-lines" aria-label="日志行数">
-              <option value="200">200 行</option>
-              <option value="500" selected>500 行</option>
-              <option value="1000">1000 行</option>
-              <option value="3000">3000 行</option>
-            </select>
-            <label class="switch"><input type="checkbox" id="log-live" checked /><span>实时</span></label>
-            <span class="spacer"></span>
-            <button class="btn btn-sm btn-icon" type="button" id="btn-log-refresh" title="刷新">
-              <svg class="icon"><use href="#i-refresh"/></svg>
-            </button>
-            <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-log-clear">清空</button>
+          <div class="log-center" id="log-center">
+            <div class="log-source-tabs" id="log-source-tabs" role="tablist" aria-label="日志来源">
+              <button type="button" class="log-source-tab is-active" data-log-source="security" role="tab" aria-selected="true">安全日志</button>
+              <button type="button" class="log-source-tab" data-log-source="guard" role="tab" aria-selected="false">主动防御</button>
+              <button type="button" class="log-source-tab" data-log-source="app" role="tab" aria-selected="false">运行日志</button>
+              <button type="button" class="log-source-tab" data-log-source="scan" role="tab" aria-selected="false">扫描日志</button>
+              <button type="button" class="log-source-tab" data-log-source="ops" role="tab" aria-selected="false">操作审计</button>
+              <button type="button" class="log-source-tab" data-log-source="network" role="tab" aria-selected="false">网络控制</button>
+            </div>
+            <p class="log-source-desc" id="log-source-desc">正在读取日志来源…</p>
+            <div class="log-filter-card">
+              <div class="log-toolbar log-toolbar-primary">
+                <div class="log-search-box">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input id="log-search" class="path-input log-search-input" type="search" placeholder="搜索进程、路径、规则、级别或关键词，空格分隔多个词" autocomplete="off" spellcheck="false" aria-label="搜索日志" />
+                  <button id="log-search-clear" class="log-search-clear" type="button" title="清空搜索" aria-label="清空搜索" hidden><svg class="icon"><use href="#i-close"/></svg></button>
+                </div>
+                <select id="log-level" class="select log-filter-select" aria-label="日志级别">
+                  <option value="">全部级别</option>
+                  <option value="critical">严重</option>
+                  <option value="error">错误（含严重）</option>
+                  <option value="warn">警告</option>
+                  <option value="info">信息</option>
+                </select>
+                <select id="log-category" class="select log-filter-select" aria-label="日志分类"><option value="">全部分类</option></select>
+                <select id="log-range" class="select log-filter-select log-range-select" aria-label="时间范围">
+                  <option value="">全部时间</option>
+                  <option value="900">最近 15 分钟</option>
+                  <option value="3600">最近 1 小时</option>
+                  <option value="86400">最近 24 小时</option>
+                  <option value="604800">最近 7 天</option>
+                  <option value="2592000">最近 30 天</option>
+                  <option value="today">今天</option>
+                  <option value="yesterday">昨天</option>
+                  <option value="custom">自定义时间…</option>
+                </select>
+                <select id="log-scan-file" class="select log-scan-select" aria-label="扫描日志批次" hidden></select>
+                <button class="log-icon-btn" type="button" id="btn-log-refresh" title="刷新" aria-label="刷新日志"><svg class="icon"><use href="#i-refresh"/></svg></button>
+              </div>
+              <div class="log-preset-row" id="log-preset-row" aria-label="筛选预设">
+                <span class="log-preset-label">筛选预设</span>
+                <div class="log-preset-chips" id="log-preset-chips"></div>
+                <button class="log-preset-save" type="button" id="log-preset-save" title="把当前来源、关键词、级别、分类、时间范围与载入条数收藏为一键预设">＋ 收藏当前筛选</button>
+                <form class="log-preset-form" id="log-preset-form" hidden>
+                  <input id="log-preset-name" type="text" maxlength="24" placeholder="预设名称，如：今日告警" autocomplete="off" spellcheck="false" aria-label="预设名称" />
+                  <button class="log-preset-confirm" type="submit" id="log-preset-confirm">保存</button>
+                  <button class="log-preset-cancel" type="button" id="log-preset-cancel">取消</button>
+                </form>
+              </div>
+              <div class="log-time-panel" id="log-time-panel" hidden>
+                <div class="log-time-panel-head">
+                  <span class="log-time-title"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>自定义时间范围</span>
+                  <div class="log-time-quick">
+                    <button type="button" class="log-time-chip" data-log-time-quick="today">今天</button>
+                    <button type="button" class="log-time-chip" data-log-time-quick="yesterday">昨天</button>
+                    <button type="button" class="log-time-chip" data-log-time-quick="week">近 7 天</button>
+                  </div>
+                </div>
+                <div class="log-time-panel-fields">
+                  <label class="log-time-field"><span>开始</span><input type="datetime-local" id="log-time-start" step="1" aria-label="开始时间" /></label>
+                  <span class="log-time-sep">至</span>
+                  <label class="log-time-field"><span>结束</span><input type="datetime-local" id="log-time-end" step="1" aria-label="结束时间" /></label>
+                  <button class="btn btn-sm btn-primary" type="button" id="btn-log-time-apply">应用</button>
+                  <button class="btn btn-sm btn-ghost" type="button" id="btn-log-time-clear">清除</button>
+                  <span class="log-time-hint" id="log-time-hint" role="status"></span>
+                </div>
+              </div>
+            </div>
+            <div class="log-summary-row">
+              <div class="log-stats-bar" id="log-stats-bar">正在读取日志…</div>
+              <div class="log-summary-actions">
+                <label class="log-inline-select" title="每次从文件末尾载入的条数"><span>载入</span>
+                  <select id="log-lines" class="select" aria-label="读取条数">
+                    <option value="200">200 条</option>
+                    <option value="500" selected>500 条</option>
+                    <option value="1000">1000 条</option>
+                    <option value="3000">3000 条</option>
+                  </select>
+                </label>
+                <label class="log-switch" title="每 2 秒自动刷新"><input type="checkbox" id="log-live" checked /><span>实时</span></label>
+                <label class="log-switch" title="长文本自动换行"><input type="checkbox" id="log-wrap" checked /><span>换行</span></label>
+                <span class="log-action-divider" aria-hidden="true"></span>
+                <button class="log-action-btn" type="button" id="btn-log-copy" title="复制当前筛选出的日志文本"><svg class="icon"><use href="#i-copy"/></svg><span>复制</span></button>
+                <button class="log-action-btn" type="button" id="btn-log-export" title="导出当前筛选结果为 TXT 文件"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                <button class="log-action-btn" type="button" id="btn-log-settings" title="设置日志大小上限、查看占用与清空全部日志"><svg class="icon"><use href="#i-sliders"/></svg><span id="btn-log-settings-label">日志大小</span></button>
+                <button class="log-action-btn log-action-danger" type="button" id="btn-log-clear" title="清空当前来源的日志"><svg class="icon"><use href="#i-trash"/></svg><span>清空</span></button>
+              </div>
+            </div>
+            <div class="log-export-result" id="log-export-result" hidden></div>
+            <div class="log-list-wrap">
+              <div class="log-list-head" aria-hidden="true"><span>级别</span><span>时间</span><span>分类</span><span>事件</span></div>
+              <div class="log-list" id="log-list" tabindex="-1" role="log" aria-label="日志列表"></div>
+              <button class="log-jump-latest" id="log-jump-latest" type="button" hidden>↓ 回到最新</button>
+            </div>
+            <p class="panel-note mono" id="log-path">—</p>
+            <div class="log-modal-backdrop" id="log-settings-modal" hidden>
+              <div class="log-modal" role="dialog" aria-modal="true" aria-labelledby="log-settings-title">
+                <div class="log-modal-head">
+                  <span class="log-modal-icon" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+                  <div class="log-modal-head-text">
+                    <h3 id="log-settings-title">日志存储管理</h3>
+                    <p>限制日志占用的磁盘空间；超出上限时优先保留最新记录。</p>
+                  </div>
+                  <button class="log-modal-close" type="button" id="btn-log-settings-close" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
+                </div>
+                <div class="log-modal-body">
+                  <div class="log-usage-card">
+                    <div class="log-usage-top">
+                      <span class="log-usage-label">当前日志占用</span>
+                      <span class="log-usage-value" id="log-usage-value">读取中…</span>
+                    </div>
+                    <div class="log-usage-track" aria-hidden="true"><span id="log-usage-bar" style="width:0%"></span></div>
+                    <div class="log-usage-sources" id="log-usage-sources"></div>
+                  </div>
+                  <div class="log-size-field">
+                    <label for="log-size-input">日志大小上限</label>
+                    <div class="log-size-presets" id="log-size-presets" role="group" aria-label="预设日志大小上限"></div>
+                    <div class="log-size-custom">
+                      <input id="log-size-input" type="number" min="4" max="4096" step="1" inputmode="numeric" aria-label="自定义日志大小上限（MB）" />
+                      <span class="log-size-unit">MB</span>
+                      <span class="log-size-range">可设置 4–4096 MB</span>
+                    </div>
+                  </div>
+                  <p class="log-modal-hint">单个日志文件达到分配额度后会自动轮转，较早的轮转备份与旧扫描批次会在超出总上限时被清理，最新日志始终保留。</p>
+                  <div class="log-modal-footer">
+                    <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-log-clear-all"><svg class="icon"><use href="#i-trash"/></svg><span>清空全部日志</span></button>
+                    <span class="log-modal-footer-spacer"></span>
+                    <button class="btn btn-sm btn-ghost" type="button" id="btn-log-settings-cancel">取消</button>
+                    <button class="btn btn-sm btn-primary" type="button" id="btn-log-size-save">保存设置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
-          <pre class="log-view" id="log-view">正在读取日志…</pre>
-          <p class="panel-note mono" id="log-path">—</p>
         </section>
 
         <!-- 安全时间线 -->
@@ -549,10 +778,13 @@
               <option value="medium">中危</option>
               <option value="info">信息</option>
             </select>
+            <label class="enh-check enh-timeline-check" title="只显示已标记的关键事件"><input type="checkbox" id="timeline-marked-only" /><span>仅看关键标记</span></label>
+            <button class="btn btn-sm btn-ghost" type="button" id="timeline-export-csv" disabled title="导出当前筛选已加载的时间线事件（最多 1000 条），包含关键标记与备注">导出 CSV</button>
             <button class="btn btn-sm btn-icon" type="button" id="timeline-refresh" title="刷新时间线">
               <svg class="icon"><use href="#i-refresh"/></svg>
             </button>
           </div>
+          <div class="enh-timeline-chips" id="enh-timeline-chips"></div>
           <div class="timeline-stats" id="timeline-stats">尚未读取</div>
           <div class="timeline-tree" id="timeline-tree" hidden></div>
           <div class="timeline-list" id="timeline-list">
@@ -562,35 +794,519 @@
               <p class="tl-empty-text">启动主动防御或执行一次扫描后，文件、进程、注册表和网络事件会按时间出现在这里。</p>
             </div>
           </div>
+          <div class="timeline-error" id="timeline-error" role="alert" hidden></div>
+          <div class="timeline-more-row">
+            <button class="btn btn-sm btn-ghost" type="button" id="timeline-more" hidden>加载更早的事件</button>
+            <span class="timeline-more-hint" id="timeline-more-hint"></span>
+          </div>
           <div class="panel-toolbar">
             <span class="spacer"></span>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="timeline-clear">清空时间线索引</button>
           </div>
         </section>
 
+        <!-- 威胁溯源 -->
+        <section class="panel-view panel-view-trace" data-view="trace" hidden>
+          <div class="trace-view" id="trace-list-view">
+            <div class="trace-hero">
+              <div class="trace-hero-main">
+                <span class="trace-eyebrow">THREAT TRACE</span>
+                <h2 class="trace-hero-title">威胁溯源</h2>
+                <p class="trace-hero-sub">把每次检出与拦截还原为操作时间线和攻击链；只读取本机防护与扫描日志，不包含文件内容。</p>
+                <div class="trace-hero-tags">
+                  <span class="trace-telemetry-pill" id="trace-telemetry-pill">遥测状态检查中…</span>
+                  <span class="trace-hero-tip">快捷键：← → 切换节点 · 空格 播放回放 · Esc 返回列表</span>
+                </div>
+              </div>
+              <div class="trace-hero-stats" aria-label="溯源统计">
+                <div class="trace-stat"><b id="trace-stat-total">0</b><small>威胁总数</small></div>
+                <div class="trace-stat is-blocked"><b id="trace-stat-blocked">0</b><small id="trace-stat-blocked-label">已处置</small></div>
+                <div class="trace-stat is-alert"><b id="trace-stat-alert">0</b><small>仅告警</small></div>
+              </div>
+            </div>
+            <div class="trace-insights">
+              <div class="trace-insight-card trace-trend-card">
+                <div class="trace-insight-head"><span>近 7 天威胁趋势</span><span class="trace-insight-sub" id="trace-trend-sub">—</span></div>
+                <div class="trace-trend-bars" id="trace-trend-bars"><span class="trace-insight-empty">暂无数据</span></div>
+              </div>
+              <div class="trace-insight-card trace-top-card">
+                <div class="trace-insight-head"><span>ATT&amp;CK 热点</span><span class="trace-insight-sub" id="trace-top-sub">—</span></div>
+                <div class="trace-top-chips" id="trace-top-tech"><span class="trace-insight-empty">暂无数据</span></div>
+              </div>
+            </div>
+            <div class="trace-toolbar">
+              <label class="trace-search">
+                <svg class="icon"><use href="#i-search"/></svg>
+                <input id="trace-search" type="search" placeholder="搜索威胁 / 进程 / 路径 / 规则 / IOC" spellcheck="false" autocomplete="off" />
+              </label>
+              <select class="select" id="trace-decision" aria-label="裁决筛选">
+                <option value="">全部裁决</option>
+                <option value="blocked">已阻止</option>
+                <option value="quarantined">已隔离</option>
+                <option value="alert">已告警</option>
+                <option value="allowed">已放行</option>
+              </select>
+              <select class="select" id="trace-severity" aria-label="严重度筛选">
+                <option value="">全部级别</option>
+                <option value="critical">严重</option>
+                <option value="high">高危</option>
+                <option value="medium">中危</option>
+                <option value="low">低危</option>
+              </select>
+              <select class="select" id="trace-range" aria-label="时间范围">
+                <option value="all">全部时间</option>
+                <option value="today">今天</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+              </select>
+              <select class="select" id="trace-status" aria-label="处置状态筛选">
+                <option value="all">全部状态</option>
+                <option value="open">待处理</option>
+                <option value="investigating">处理中</option>
+                <option value="closed">已闭环</option>
+                <option value="ignored">已忽略</option>
+              </select>
+              <select class="select" id="trace-sort" aria-label="排序方式">
+                <option value="newest">最新优先</option>
+                <option value="oldest">最早优先</option>
+                <option value="severity">严重度优先</option>
+                <option value="handled">已处置优先</option>
+                <option value="nodes">节点数最多</option>
+                <option value="ioc">IOC 最多</option>
+                <option value="related">同源最多</option>
+              </select>
+              <label class="trace-check" title="合并同一操作先观察后阻断的重复记录">
+                <input type="checkbox" id="trace-fold-duplicates" checked /><span>合并重复告警</span>
+              </label>
+              <label class="trace-check" title="显示已标记为误报的案件">
+                <input type="checkbox" id="trace-include-ignored" /><span id="trace-ignore-toggle-label">显示已忽略</span>
+              </label>
+              <button class="btn btn-sm btn-secondary trace-batch-toggle" type="button" id="trace-batch-toggle" title="批量选择、忽略、导出证据包">批量管理</button>
+              <button class="btn btn-sm btn-secondary trace-demo-btn" type="button" id="trace-demo-run" title="在隔离沙箱配置中运行无害演示样本，还原完整攻击链与阻断链">
+                <span class="trace-demo-play">▶</span><span id="trace-demo-run-label">运行样本演练</span>
+              </button>
+              <button class="btn btn-sm btn-icon" type="button" id="trace-refresh" title="刷新威胁溯源" aria-label="刷新威胁溯源">
+                <svg class="icon"><use href="#i-refresh"/></svg>
+              </button>
+            </div>
+            <div class="trace-batch-bar" id="trace-batch-bar" hidden>
+              <div class="trace-batch-left">
+                <label class="trace-check"><input type="checkbox" id="trace-batch-select-all" /><span>全选当前页</span></label>
+                <span class="trace-batch-info" id="trace-batch-info">已选 0 个案件</span>
+              </div>
+              <div class="trace-batch-actions">
+                <label class="trace-check" title="导出证据包时包含命令行"><input type="checkbox" id="trace-batch-commands" checked /><span>导出含命令行</span></label>
+                <button class="btn btn-sm btn-secondary" type="button" data-trace-batch="ignore">标记误报</button>
+                <button class="btn btn-sm btn-secondary" type="button" data-trace-batch="unignore">恢复所选</button>
+                <button class="btn btn-sm btn-primary" type="button" data-trace-batch="export">导出证据包 ZIP</button>
+                <button class="btn btn-sm btn-secondary" type="button" data-trace-batch="clear_ignored" title="清空全部误报忽略标记（不删除日志）">清理忽略标记</button>
+              </div>
+            </div>
+            <div class="trace-batch-result" id="trace-batch-result" hidden></div>
+            <div class="trace-demo-strip" id="trace-demo-strip" hidden>
+              <span class="trace-demo-spinner" id="trace-demo-spinner"></span>
+              <span id="trace-demo-text">正在运行样本演练…</span>
+            </div>
+            <div class="trace-list" id="trace-list"></div>
+          </div>
+
+          <div class="trace-detail" id="trace-detail-view" hidden>
+            <div class="trace-detail-head">
+              <button class="trace-back" type="button" id="trace-back" aria-label="返回威胁列表" title="返回威胁列表 (Esc)">
+                <svg class="icon"><use href="#i-chevron-left"/></svg>
+              </button>
+              <div class="trace-detail-heading">
+                <h2 class="trace-detail-title" id="trace-detail-title">—</h2>
+                <div class="trace-detail-sub" id="trace-detail-sub">—</div>
+              </div>
+              <div class="trace-head-actions">
+                <button class="btn btn-sm btn-primary trace-head-btn" type="button" id="trace-playbook-btn" title="一键应急处置剧本：证据包、结束进程、隔离样本、封禁外联、禁用启动项、更新案件">一键应急处置</button>
+                <button class="btn btn-sm btn-secondary trace-head-btn" type="button" id="trace-copy-summary" title="复制 Markdown 摘要">复制摘要</button>
+                <button class="btn btn-sm btn-secondary trace-head-btn" type="button" id="trace-mark-fp" title="把当前案件标记为误报，不再出现在默认列表">标记误报</button>
+                <div class="trace-export" id="trace-export">
+                  <button class="btn btn-sm btn-secondary trace-export-btn" type="button" id="trace-export-btn" aria-haspopup="menu" aria-expanded="false">
+                    导出攻击链
+                    <svg class="icon icon-12"><use href="#i-chevron-right"/></svg>
+                  </button>
+                  <div class="trace-export-menu" id="trace-export-menu" role="menu" hidden>
+                    <label class="trace-export-option"><input type="checkbox" id="trace-export-commands" checked /><span>包含完整命令行</span></label>
+                    <button type="button" role="menuitem" data-trace-export="json"><b>JSON</b><span>完整节点、连边与 IOC</span></button>
+                    <button type="button" role="menuitem" data-trace-export="csv"><b>CSV</b><span>操作时间线表格</span></button>
+                    <button type="button" role="menuitem" data-trace-export="html"><b>HTML</b><span>可读报告（含结论 / IOC / 可打印 PDF）</span></button>
+                    <button type="button" role="menuitem" data-trace-export="svg"><b>SVG</b><span>可缩放攻击链长图</span></button>
+                    <button type="button" role="menuitem" data-trace-export="png"><b>PNG</b><span>高清攻击链长图</span></button>
+                    <button type="button" role="menuitem" data-trace-export="zip"><b>证据包 ZIP</b><span>5 种格式 + SHA-256 完整性清单</span></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="trace-case-bar" id="trace-case-bar">
+              <span class="trace-case-status-chip" id="trace-case-status-chip" data-status="open">待处理</span>
+              <label class="trace-case-field">
+                <span>处置状态</span>
+                <select class="select trace-case-select" id="trace-case-status" aria-label="案件处置状态">
+                  <option value="open">待处理</option>
+                  <option value="investigating">处理中</option>
+                  <option value="closed">已闭环</option>
+                </select>
+              </label>
+              <label class="trace-case-field trace-case-note-field">
+                <span>案件备注</span>
+                <input id="trace-case-note" type="text" maxlength="500" placeholder="记录研判结论 / 处置进展（最多 500 字）" spellcheck="false" autocomplete="off" />
+              </label>
+              <button class="btn btn-sm btn-primary trace-case-save" type="button" id="trace-case-save">保存状态</button>
+              <span class="trace-case-updated" id="trace-case-updated"></span>
+            </div>
+            <div class="trace-export-result" id="trace-export-result" hidden></div>
+
+            <div class="trace-block">
+              <div class="trace-block-head">
+                <h3>操作时间线</h3>
+                <div class="trace-playback" id="trace-playback" aria-label="时间线回放">
+                  <button type="button" class="trace-play-btn" id="trace-play-prev" title="上一步 (←)">‹</button>
+                  <button type="button" class="trace-play-btn is-primary" id="trace-play-toggle" title="播放 / 暂停 (空格)">▶ 播放</button>
+                  <button type="button" class="trace-play-btn" id="trace-play-next" title="下一步 (→)">›</button>
+                  <span class="trace-play-pos" id="trace-play-pos">0 / 0</span>
+                </div>
+                <div class="trace-filters" id="trace-filters" role="tablist" aria-label="按裁决筛选操作时间线">
+                  <button type="button" class="is-active" data-trace-filter="all">全部</button>
+                  <button type="button" data-trace-filter="blocked">已阻止</button>
+                  <button type="button" data-trace-filter="quarantined">已隔离</button>
+                  <button type="button" data-trace-filter="allowed">已放行</button>
+                  <button type="button" data-trace-filter="alert">已告警</button>
+                </div>
+              </div>
+              <div class="trace-timeline" id="trace-timeline"></div>
+            </div>
+
+            <div class="trace-extras" id="trace-extras">
+              <div class="trace-mini-block trace-ioc-block">
+                <div class="trace-mini-head">
+                  <span>IOC 汇总 <i id="trace-ioc-count">0</i></span>
+                  <span class="trace-mini-hint">点击复制</span>
+                </div>
+                <div class="trace-ioc-list" id="trace-ioc-list"></div>
+              </div>
+              <div class="trace-mini-block trace-related-block" id="trace-related-block">
+                <div class="trace-mini-head">
+                  <span>同源案件 <i id="trace-related-count">0</i></span>
+                  <span class="trace-mini-hint">共享规则 / 路径 / 进程</span>
+                </div>
+                <div class="trace-related-list" id="trace-related-list"></div>
+              </div>
+            </div>
+
+            <div class="trace-detail-grid">
+              <div class="trace-block trace-chain-block">
+                <div class="trace-block-head">
+                  <h3>攻击链</h3>
+                  <span class="trace-hint">按住空白处拖动 · Shift+滚轮横移 · 点击节点查看详情</span>
+                </div>
+                <div class="trace-chain-viewport" id="trace-chain-viewport">
+                  <div class="trace-chain-canvas" id="trace-chain-canvas" hidden>
+                    <svg class="trace-chain-edges" id="trace-chain-edges" aria-hidden="true"></svg>
+                  </div>
+                  <div class="trace-chain-empty" id="trace-chain-empty" hidden>当前筛选下没有可展示的节点</div>
+                  <button class="trace-chain-reset" type="button" id="trace-chain-reset" title="重置视图" hidden>重置视图</button>
+                </div>
+              </div>
+              <aside class="trace-block trace-node-panel" aria-live="polite">
+                <div class="trace-block-head"><h3>节点详情</h3></div>
+                <div class="trace-node-body" id="trace-node-body">
+                  <p class="panel-note">点击攻击链或时间线中的任意节点查看详情。</p>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </section>
+
+        <!-- 安全体验中心 -->
+        <section class="panel-view" data-view="suite" data-active-tab="efficiency" hidden>
+          <p class="panel-desc">防勒索保险库、文件解除占用、游戏/办公场景免打扰、通知聚合、恶意网址分类与白名单、隐私权限、邮件附件防护、右键菜单管理。所有能力均为 DreamAV 原创实现。</p>
+          <div class="clarity-tabs" id="suite-tabs" role="tablist" aria-label="安全体验中心分类">
+            <button class="clarity-tab is-active" type="button" role="tab" aria-selected="true" data-suite-tab="efficiency">场景与效率</button>
+            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-suite-tab="privacy">数据与隐私</button>
+          </div>
+          <div class="panel-card" id="suite-scenario-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">场景识别与免打扰</div><div class="enh-card-sub" id="suite-scenario-sub">只调整通知展示，不关闭任何防护。</div></div><span class="enh-pill" id="suite-scenario-pill">读取中…</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-scenario-detect">立即识别</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-scenario-manual">手动免打扰：关</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="suite-scenario-save">保存场景设置</button>
+            </div>
+            <div class="enh-form-grid">
+              <label class="enh-switch"><input type="checkbox" id="suite-scenario-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">启用场景识别</span></label>
+              <label class="enh-switch"><input type="checkbox" id="suite-scenario-auto" /><span class="enh-switch-track"></span><span class="enh-switch-text">自动识别场景并免打扰</span></label>
+              <label class="enh-inline-field"><span>游戏程序（逗号分隔）</span><input class="enh-input" id="suite-game-apps" placeholder="steam.exe, genshinimpact.exe" /></label>
+              <label class="enh-inline-field"><span>办公程序</span><input class="enh-input" id="suite-office-apps" placeholder="winword.exe, wps.exe" /></label>
+              <label class="enh-inline-field"><span>会议程序</span><input class="enh-input" id="suite-meeting-apps" placeholder="teams.exe, zoom.exe, txmeeting.exe" /></label>
+              <label class="enh-inline-field"><span>自动切换确认次数（1-10 次轮询）</span><input class="enh-input" id="suite-scenario-polls" type="number" min="1" max="10" value="2" /></label>
+            </div>
+            <div class="enh-toolbar" id="suite-scenario-muted-row">
+              <span class="enh-muted">自动免打扰场景：</span>
+              <label class="enh-check"><input type="checkbox" id="suite-mute-game" /><span>游戏</span></label>
+              <label class="enh-check"><input type="checkbox" id="suite-mute-office" /><span>办公</span></label>
+              <label class="enh-check"><input type="checkbox" id="suite-mute-meeting" /><span>会议</span></label>
+            </div>
+            <div class="enh-muted" id="suite-scenario-live">前台窗口：—</div>
+            <div class="enh-muted" id="suite-scenario-evidence">—</div>
+          </div>
+
+          <div class="panel-card" id="suite-vault-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">防勒索保险库（独立加密容器）</div><div class="enh-card-sub">AES-256-GCM + scrypt；未解锁时无法列出、读取、写入或恢复库内文件。与隔离区不同，这是用户主动存放核心资料的安全空间。</div></div><span class="enh-pill" id="suite-vault-pill">未初始化</span></div>
+            <div class="enh-toolbar" id="suite-vault-init-row">
+              <input class="enh-input" id="suite-vault-init-password" type="password" placeholder="设置保险库密码（至少 4 位）" />
+              <input class="enh-input" id="suite-vault-init-quota" type="number" min="1" max="102400" value="512" title="容量上限 MB" style="max-width:130px" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-vault-init">创建保险库</button>
+            </div>
+            <div class="enh-toolbar" id="suite-vault-lock-row" hidden>
+              <input class="enh-input" id="suite-vault-password" type="password" placeholder="输入保险库密码解锁" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-vault-unlock">解锁</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-vault-lock">立即回锁</button>
+              <span class="enh-muted" id="suite-vault-meta">—</span>
+            </div>
+            <div id="suite-vault-body" hidden>
+              <div class="enh-toolbar">
+                <button class="btn btn-sm btn-primary" type="button" id="suite-vault-mount">挂载只读虚拟盘</button>
+                <button class="btn btn-sm btn-secondary" type="button" id="suite-vault-unmount" hidden>卸载虚拟盘</button>
+                <span class="enh-muted" id="suite-vault-mount-info">只读快照挂载：未挂载</span>
+              </div>
+              <div class="enh-toolbar">
+                <input class="enh-input" id="suite-vault-add-paths" placeholder="要入库的文件/文件夹路径，多个用 ; 分隔" />
+                <button class="btn btn-sm btn-primary" type="button" id="suite-vault-add">加密入库</button>
+                <button class="btn btn-sm btn-secondary" type="button" id="suite-vault-backup-now">立即备份入库</button>
+              </div>
+              <div class="enh-toolbar">
+                <input class="enh-input" id="suite-vault-backup-paths" placeholder="定时备份源路径，多个用 ; 分隔" />
+                <input class="enh-input" id="suite-vault-interval" type="number" min="0.1" max="720" step="0.5" value="24" title="备份间隔小时" style="max-width:120px" />
+                <label class="enh-switch"><input type="checkbox" id="suite-vault-auto" /><span class="enh-switch-track"></span><span class="enh-switch-text">定时备份</span></label>
+                <button class="btn btn-sm btn-secondary" type="button" id="suite-vault-save-config">保存备份设置</button>
+              </div>
+              <div class="enh-toolbar">
+                <input class="enh-input" id="suite-vault-dest" placeholder="恢复到文件夹（默认：文档目录）" />
+                <span class="enh-muted">容量：<span id="suite-vault-usage">—</span></span>
+              </div>
+              <div class="enh-list enh-compact" id="suite-vault-list"><div class="enh-empty">保险库为空</div></div>
+            </div>
+          </div>
+
+          <div class="panel-card" id="suite-unlocker-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">文件解除占用</div><div class="enh-card-sub">独立安全工具：扫描占用文件的进程并安全结束；解除后 30 秒内自动赋予临时程序执行控制规则，防止服务竞态拉起。</div></div><span class="enh-pill" id="suite-unlocker-pill">就绪</span></div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-unlocker-path" placeholder="输入被占用的文件路径" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-unlocker-scan">扫描占用</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-unlocker-hung">扫描无响应进程</button>
+            </div>
+            <div class="enh-list enh-compact" id="suite-unlocker-list"><div class="enh-empty">尚未扫描</div></div>
+            <div class="enh-muted" id="suite-unlocker-temp">临时执行控制规则：无</div>
+          </div>
+
+          <div class="panel-card" id="suite-notification-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">通知中心与弹窗管理</div><div class="enh-card-sub">同类通知自动折叠；静音应用/分类仅记录日志，不弹窗。严重安全事件始终显示。</div></div><span class="enh-pill" id="suite-notification-pill">0 条</span></div>
+            <div class="enh-toolbar">
+              <label class="enh-switch"><input type="checkbox" id="suite-notification-desktop" /><span class="enh-switch-track"></span><span class="enh-switch-text">显示托盘/系统消息提示</span></label>
+              <label class="enh-switch"><input type="checkbox" id="suite-notification-critical-only" /><span class="enh-switch-track"></span><span class="enh-switch-text">仅高危及严重事件弹出系统通知</span></label>
+            </div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-notification-muted" placeholder="静音应用（逗号分隔，如 SogouComMgr.exe）" />
+              <input class="enh-input" id="suite-notification-categories" placeholder="静默分类（逗号分隔，默认 update,promo）" />
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-notification-save">保存通知设置</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="suite-notification-clear">清空</button>
+            </div>
+            <div class="enh-list enh-compact" id="suite-notification-list"><div class="enh-empty">暂无通知</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-url-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">恶意网址分类与场景化拦截</div><div class="enh-card-sub">分类：远控/盗号/钓鱼/仿冒/勒索/诈骗等。用户主动浏览时返回整页拦截提示；软件后台调用时静默拦截并按应用聚合引导，不刷屏。</div></div><span class="enh-pill" id="suite-url-pill">就绪</span></div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-url-input" placeholder="测试网址，如 http://steamcomunnity-login.example" />
+              <input class="enh-input" id="suite-url-process" placeholder="调用进程（可选，如 qq.exe）" style="max-width:180px" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-url-classify">分类</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-url-handle">模拟处置</button>
+            </div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-url-whitelist-add" placeholder="添加白规则，如 *.dp.cleanip.io" />
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-url-whitelist-btn">添加白规则</button>
+            </div>
+            <div class="enh-muted" id="suite-url-result">—</div>
+            <div class="enh-list enh-compact" id="suite-url-whitelist"><div class="enh-empty">暂无白规则</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-privacy-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">隐私设备与敏感行为权限</div><div class="enh-card-sub">摄像头、麦克风、位置、屏幕录制/截屏、剪贴板、浏览器会话、聊天缓存：支持允许 / 询问 / 拦截 / 仅提示。</div></div><span class="enh-pill" id="suite-privacy-pill">0 条规则</span></div>
+            <div class="enh-toolbar">
+              <select class="select enh-mini-select" id="suite-privacy-device"><option value="camera">摄像头</option><option value="microphone">麦克风</option><option value="location">位置信息</option><option value="screen">屏幕录制/截屏</option><option value="clipboard">剪贴板</option><option value="cookies">浏览器 Cookies</option><option value="chat_data">聊天工具缓存</option></select>
+              <input class="enh-input" id="suite-privacy-process" placeholder="进程名/路径或 *" />
+              <select class="select enh-mini-select" id="suite-privacy-action"><option value="ask">询问</option><option value="allow">允许</option><option value="block">拦截</option><option value="notify">仅提示</option></select>
+              <button class="btn btn-sm btn-primary" type="button" id="suite-privacy-add">添加规则</button>
+            </div>
+            <div class="enh-list enh-compact" id="suite-privacy-list"><div class="enh-empty">暂无隐私规则</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-mail-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">邮件附件防护</div><div class="enh-card-sub">解析 .eml 与 Outlook .msg 邮件并递归扫描附件：可执行文件、宏文档、双扩展名、压缩包/Office 内嵌内容、钓鱼链接；恶意/可疑附件可自动加密隔离并支持恢复。</div></div><span class="enh-pill" id="suite-mail-pill">就绪</span></div>
+            <div class="enh-muted" id="suite-mail-clients">支持的客户端：读取中…</div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-mail-path" placeholder="输入 .eml / .msg 邮件文件路径" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-mail-scan">扫描邮件附件</button>
+            </div>
+            <div class="enh-muted" id="suite-mail-watch-info">邮件实时监听：读取中…</div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-mail-watch-dirs" placeholder="监控目录（留空自动检测 Outlook/Foxmail/Thunderbird，支持 .eml/.msg，多个用 ; 分隔）" />
+              <input class="enh-input" id="suite-mail-watch-interval" type="number" min="1" max="300" step="1" value="5" title="轮询间隔（秒）" style="max-width:96px" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-mail-watch-toggle">开启实时监听</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-mail-watch-scan">立即扫描监控目录</button>
+            </div>
+            <div class="enh-toolbar">
+              <label class="enh-switch"><input type="checkbox" id="suite-mail-outlook-live" /><span class="enh-switch-track"></span><span class="enh-switch-text">Outlook 新邮件实时事件（COM，需桌面版 Outlook）</span></label>
+              <span class="enh-muted" id="suite-mail-outlook-info">Outlook 实时事件：—</span>
+            </div>
+            <div class="enh-toolbar">
+              <label class="enh-switch"><input type="checkbox" id="suite-mail-quarantine-enabled" checked /><span class="enh-switch-track"></span><span class="enh-switch-text">自动隔离恶意/可疑附件（加密存储，不改动原邮件）</span></label>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-mail-quarantine-clear">清空隔离区</button>
+              <span class="enh-muted" id="suite-mail-quarantine-info">邮件附件隔离区：读取中…</span>
+            </div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-mail-quarantine-dest" placeholder="恢复目标文件夹（填写已有目录；同名文件自动加序号）" />
+            </div>
+            <div class="enh-list enh-compact" id="suite-mail-quarantine-list"><div class="enh-empty">暂无已隔离的邮件附件</div></div>
+            <div class="enh-list enh-compact" id="suite-mail-result"><div class="enh-empty">尚未扫描</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-rightclick-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">右键菜单管理</div><div class="enh-card-sub">非破坏性开关：通过当前用户 Shell Extensions\Blocked 停用/恢复右键扩展；与 Win11 系统设置同步，系统已关闭的项不会在此被重新启用。</div></div><span class="enh-pill" id="suite-rightclick-pill">0 项</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-rightclick-scan">扫描右键菜单</button>
+            </div>
+            <div class="enh-list enh-compact" id="suite-rightclick-list"><div class="enh-empty">点击扫描查看已注册的右键扩展</div></div>
+          </div>
+        </section>
+
+        <!-- 高级防护中心 -->
+        <section class="panel-view" data-view="advanced" data-active-tab="common" hidden>
+          <p class="panel-desc" data-i18n="adv.subtitle">软件安装拦截、驱动控制、程序执行控制、敏感数据权限、零信任勒索、智能日志、密码保护、爆破询问、流量内容抓取、加密流量与后量子证书、Web 排除项、高启发范围、0 日攻击行为链、NPU 加速、内存自适应优化、可选外部引擎、密码管理器、身份泄漏监控、隐私清理、浏览器插件管理与多语言界面。</p>
+          <div class="clarity-tabs" id="adv-tabs" role="tablist" aria-label="高级防护分类">
+            <button class="clarity-tab is-active" type="button" role="tab" aria-selected="true" data-adv-tab="common">常用防护</button>
+            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-adv-tab="system">系统控制</button>
+            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-adv-tab="network">网络与隐私</button>
+            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-adv-tab="ui">界面语言</button>
+          </div>
+          <div class="panel-card" id="adv-overview-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title" data-i18n="adv.title">高级防护中心</div>
+                <div class="enh-card-sub" data-i18n="adv.dnd.note">免打扰只影响通知展示，不关闭任何防护与拦截。</div>
+              </div>
+              <span class="enh-pill" id="adv-overview-pill">读取中…</span>
+            </div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="adv-refresh-all" data-i18n="adv.refresh">刷新</button>
+              <span class="enh-muted" id="adv-overview-meta">—</span>
+            </div>
+            <div class="enh-list enh-compact" id="adv-checklist"><div class="enh-empty">读取中…</div></div>
+          </div>
+          <div id="adv-cards">
+            <div class="panel-card"><div class="enh-empty">正在加载高级防护中心…</div></div>
+          </div>
+        </section>
+
         <!-- 报告 -->
         <section class="panel-view" data-view="reports" hidden>
           <p class="panel-desc">把当前扫描结果导出为自包含 HTML 报告与 JSON 数据，报告只写入本机报告目录。</p>
-          <div class="panel-card">
-            <div class="kv"><span>本次扫描</span><b id="report-count">0 个文件</b></div>
-            <button class="btn btn-primary btn-block" type="button" id="btn-export">导出报告</button>
-            <button class="btn btn-secondary btn-block" type="button" id="btn-security-report">生成安全体检报告</button>
-            <button class="btn btn-secondary btn-block" type="button" id="btn-extract-threats">一键提取报毒文件（不隔离）</button>
+          <div class="panel-card report-export-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">导出与体检</div>
+                <div class="enh-card-sub">把当前扫描结果导出为自包含 HTML 报告与 JSON 数据；或生成逐项防护检查的综合报告。</div>
+              </div>
+              <span class="enh-pill"><b id="report-count">0 个文件</b></span>
+            </div>
+            <div class="report-action-grid">
+              <button class="btn btn-primary" type="button" id="btn-export">
+                <svg class="icon"><use href="#i-download"/></svg>导出报告
+              </button>
+              <button class="btn btn-secondary" type="button" id="btn-security-report">
+                <svg class="icon"><use href="#i-shield"/></svg>生成安全体检报告
+              </button>
+              <button class="btn btn-secondary" type="button" id="btn-extract-threats">
+                <svg class="icon"><use href="#i-file"/></svg>一键提取报毒文件（不隔离）
+              </button>
+            </div>
             <p class="panel-note" id="extract-threats-note">从扫描历史/守卫日志复制报毒文件到指定文件夹，供引擎优化；不移动、不隔离原文件。</p>
             <div class="report-output" id="report-output" hidden></div>
           </div>
-          <div class="panel-card">
-            <div class="card-title">报告目录</div>
-            <p class="path-line mono" id="report-dir">—</p>
-            <button class="btn btn-sm btn-secondary" type="button" id="btn-open-report-dir">
-              <svg class="icon"><use href="#i-external"/></svg>打开目录
-            </button>
+          <div class="panel-card report-dir-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">报告目录</div>
+                <div class="enh-card-sub">导出的报告与数据只写入本机目录，不会上传到网络。</div>
+              </div>
+            </div>
+            <div class="report-dir-row">
+              <p class="path-line mono" id="report-dir">—</p>
+              <button class="btn btn-sm btn-secondary" type="button" id="btn-open-report-dir">
+                <svg class="icon"><use href="#i-external"/></svg>打开目录
+              </button>
+            </div>
+          </div>
+          <div class="panel-card enh-report-schedule" id="enh-report-schedule-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">定时安全体检报告</div>
+                <div class="enh-card-sub">按计划自动生成安全体检报告并记录逐项检查结论快照，与上期对比隔离 / 信任 / 外联 / 启动项数量变化。关闭 DreamAV 后不会运行。</div>
+              </div>
+              <span class="enh-pill" id="enh-report-state">读取中…</span>
+            </div>
+            <div class="enh-form-grid">
+              <label class="enh-switch"><input type="checkbox" id="enh-report-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">启用定时报告</span></label>
+              <label class="enh-inline-field"><span>频率</span>
+                <select class="select enh-mini-select" id="enh-report-frequency"><option value="daily">每天</option><option value="weekly">每周</option></select>
+              </label>
+              <label class="enh-inline-field" id="enh-report-weekday-field"><span>星期</span>
+                <select class="select enh-mini-select" id="enh-report-weekday">
+                  <option value="0">周一</option><option value="1">周二</option><option value="2">周三</option><option value="3">周四</option>
+                  <option value="4">周五</option><option value="5">周六</option><option value="6">周日</option>
+                </select>
+              </label>
+              <label class="enh-inline-field"><span>时间</span><input class="enh-input enh-input-time" id="enh-report-time" type="time" value="09:00" /></label>
+              <div class="enh-form-actions">
+                <button class="btn btn-sm btn-primary" type="button" id="enh-report-save">保存计划</button>
+                <button class="btn btn-sm btn-secondary" type="button" id="enh-report-run">立即生成并对比</button>
+              </div>
+            </div>
+            <div class="enh-report-status" id="enh-report-status">尚未读取计划。</div>
+            <div class="enh-compare" id="enh-report-compare" hidden></div>
+            <div class="enh-subhead">最近报告快照 <span class="enh-muted" id="enh-report-history-meta"></span></div>
+            <div class="enh-list enh-compact" id="enh-report-history"><div class="enh-empty">暂无快照</div></div>
+          </div>
+          <div class="panel-card enh-backup" id="enh-backup-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">配置备份与恢复</div>
+                <div class="enh-card-sub">仅备份白名单内的配置文件（规则、信任库、排除项、计划、网址库、自动清理与定时报告设置等），不包含隔离样本和扫描结果。恢复前会校验 SHA-256 并自动保存当前配置备份。</div>
+              </div>
+              <span class="enh-pill" id="enh-backup-count">0 份</span>
+            </div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="enh-backup-label" placeholder="备份备注（可选，例如：修改规则前）" maxlength="80" />
+              <button class="btn btn-sm btn-primary" type="button" id="enh-backup-export">导出配置备份</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-backup-refresh">刷新列表</button>
+            </div>
+            <div class="enh-preview" id="enh-backup-preview" hidden></div>
+            <div class="enh-list enh-compact" id="enh-backup-list"><div class="enh-empty">暂无配置备份</div></div>
+          </div>
+          <div class="panel-card enh-audit-card" id="enh-audit-card">
+            <div class="enh-card-head">
+              <div><div class="enh-card-title">最近操作审计</div><div class="enh-card-sub">记录隔离清理、剧本处置、快捷封禁、配置恢复等敏感操作（本机 data/ops/audit.jsonl）</div></div>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-audit-refresh">刷新</button>
+            </div>
+            <div class="enh-audit-list" id="enh-audit-list"><div class="enh-empty">展开报告页时自动读取</div></div>
           </div>
         </section>
 
         <!-- 引擎详情 -->
         <section class="panel-view" data-view="engines" hidden>
-          <p class="panel-desc">六引擎分层状态，来自实际加载结果；未加载的引擎不会显示为可用。</p>
+          <p class="panel-desc">七引擎分层状态，来自实际加载结果；未加载的引擎不会显示为可用。烛龙引擎整合对象类型识别、核心调度、HVM 虚拟脱壳、自适应 DNA 与宏/感染型清除副本。</p>
           <div class="engine-list" id="engine-list"></div>
           <div class="panel-card">
             <div class="card-title">判定阈值</div>
@@ -608,6 +1324,61 @@
             <ul class="note-list" id="engine-notes"></ul>
           </div>
           <p class="panel-foot mono" id="engine-foot"></p>
+        </section>
+
+        <!-- 烛龙 反病毒引擎（内部 key 兼容 cobra） -->
+        <section class="panel-view" data-view="cobra" hidden>
+          <p class="panel-desc">烛龙引擎：内容优先的对象类型识别 → 核心调度器按类型调度宏 / 脚本 / 格式 / PE 壳与 HVM 虚拟脱壳 / 自适应病毒 DNA；宏文档与感染型 PE 可生成可验证的清毒副本（绝不改动原文件）。</p>
+          <div class="enh-cobra" id="enh-cobra">
+            <div class="enh-stat-grid" id="cobra-cap-grid"></div>
+            <div class="enh-card">
+              <div class="enh-card-head">
+                <div>
+                  <div class="enh-card-title">对象识别与调度预览 <span class="enh-eib" data-tip="只读识别文件类型、扩展名错配、内嵌 PE、宏/脚本/PE 调度计划、DNA 匹配与清毒副本是否可用；不修改任何文件，不触发外部沙箱。">i</span></div>
+                  <div class="enh-card-sub">输入本机文件路径，查看烛龙会识别成什么对象、调度哪些扫描核心</div>
+                </div>
+                <span class="enh-pill" id="cobra-engine-state">读取中</span>
+              </div>
+              <div class="enh-cobra-form">
+                <input class="enh-input enh-cobra-path" id="cobra-inspect-path" type="text" spellcheck="false" autocomplete="off" placeholder="例如 C:\Users\...\suspicious.docm" />
+                <button class="btn btn-sm btn-primary" type="button" id="cobra-inspect-btn">识别对象</button>
+                <button class="btn btn-sm btn-ghost" type="button" id="cobra-refresh-btn">刷新能力</button>
+              </div>
+              <div class="enh-preview" id="cobra-inspect-out" hidden></div>
+            </div>
+            <div class="enh-card">
+              <div class="enh-card-head">
+                <div>
+                  <div class="enh-card-title">自适应病毒 DNA 数据库 <span class="enh-eib" data-tip="把样本切成 12 字节位置无关片段并按家族聚合；DNA 命中只作家族关联证据（最高抬到可疑），不会单独判恶意。可手动学习确认恶意样本，也可删除已学习家族。">i</span></div>
+                  <div class="enh-card-sub">细粒度分解 + 家族聚合复用；默认只内置 EICAR 测试串，其余由你手动学习</div>
+                </div>
+                <span class="enh-pill" id="cobra-dna-pill">—</span>
+              </div>
+              <div class="enh-stat-grid" id="cobra-dna-stats"></div>
+              <div class="enh-cobra-form">
+                <input class="enh-input enh-cobra-path" id="cobra-learn-path" type="text" spellcheck="false" autocomplete="off" placeholder="确认恶意的样本文件路径（≤32MB）" />
+                <input class="enh-input enh-cobra-family" id="cobra-learn-family" type="text" maxlength="80" autocomplete="off" placeholder="家族名，例如 Trojan.PS.Dropper" />
+                <input class="enh-input enh-cobra-note" id="cobra-learn-note" type="text" maxlength="240" autocomplete="off" placeholder="备注（可选）" />
+                <button class="btn btn-sm btn-primary" type="button" id="cobra-learn-btn">学习为 DNA 家族</button>
+              </div>
+              <div class="enh-preview" id="cobra-learn-result" hidden></div>
+              <div class="enh-cobra-family-list" id="cobra-family-list"></div>
+            </div>
+            <div class="enh-card">
+              <div class="enh-card-head">
+                <div>
+                  <div class="enh-card-title">宏 / 感染型清除副本 <span class="enh-eib" data-tip="只生成新副本，绝不改原文件。PE 感染型病毒：识别入口/导入/TLS 劫持与末节扩展，清除注入代码并还原被劫持调用、thunk、TLS 回调与末节原始边界，重算校验并复检无感染；OOXML 宏文档：剥离 vbaProject.bin/vbaData.xml 并清理关系与内容类型引用，保留正文/样式/媒体并逐字节校验；仅带可疑 overlay 的 PE：剥离后保留本体并校验；老式 OLE/RTF 容器不冒险改写。">i</span></div>
+                  <div class="enh-card-sub">PE 感染修复宿主（清除病毒代码）· OOXML 剥离 VBA 保留正文 · 可疑 overlay 剥离；原文件保持不变</div>
+                </div>
+                <span class="enh-pill" id="cobra-clean-pill">仅副本</span>
+              </div>
+              <div class="enh-cobra-form">
+                <input class="enh-input enh-cobra-path" id="cobra-clean-path" type="text" spellcheck="false" autocomplete="off" placeholder="宏文档、感染型 PE 或带可疑 overlay 的 PE 文件路径" />
+                <button class="btn btn-sm btn-secondary" type="button" id="cobra-clean-btn">生成清毒副本</button>
+              </div>
+              <div class="enh-preview" id="cobra-clean-result" hidden></div>
+            </div>
+          </div>
         </section>
 
         <!-- SandboxCatch MCP：共享沙箱控制与 AI 工具 -->
@@ -694,6 +1465,10 @@
               <button class="btn btn-primary btn-sm" type="button" id="deep-start">开始深入分析</button>
             </div>
             <p class="panel-note" id="deep-state">未开始。</p>
+            <div class="enh-report-actions" id="deep-report-actions" hidden>
+              <button class="btn btn-sm btn-ghost" type="button" id="deep-report-copy">复制报告</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="deep-report-export">导出 TXT</button>
+            </div>
             <pre class="sandbox-ai-output" id="deep-report" hidden></pre>
           </div>
           <div class="panel-card">
@@ -705,6 +1480,10 @@
               <button class="btn btn-ghost btn-sm" type="button" id="sandbox-ai-cancel">取消</button>
             </div>
             <p class="panel-note" id="sandbox-ai-state">AI 未请求。</p>
+            <div class="enh-report-actions" id="sandbox-ai-actions" hidden>
+              <button class="btn btn-sm btn-ghost" type="button" id="sandbox-ai-copy">复制解读</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="sandbox-ai-export">导出 TXT</button>
+            </div>
             <pre class="sandbox-ai-output" id="sandbox-ai-output" hidden></pre>
           </div>
         </section>
@@ -712,7 +1491,7 @@
         <!-- 计划扫描与历史 -->
         <section class="panel-view" data-view="schedule" hidden>
           <p class="panel-desc">
-            按本机时间自动发起快速/全盘扫描，并保留最近 200 次扫描摘要。
+            按本机时间自动发起快速/全盘扫描或套用已保存的扫描方案，并保留最近 200 次扫描摘要。
             计划只在 DreamAV 主程序（含托盘）运行时生效，不会注册系统服务；退出后不会假装仍在防护。
           </p>
           <div class="schedule-stats">
@@ -724,32 +1503,241 @@
 
           <div class="panel-card">
             <div class="card-title">可移动盘
-              <button class="btn btn-ghost btn-sm" type="button" id="removable-refresh">刷新</button>
+              <span><button class="btn btn-ghost btn-sm" type="button" id="removable-autorun-audit">检查 autorun.inf</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="removable-refresh">刷新</button></span>
             </div>
-            <p class="panel-note">插入 U 盘/移动硬盘时自动提示；开启下方开关后，插入时自动做一次快速扫描。点「扫描」可手动查杀，点「安全弹出」走系统弹出流程。</p>
+            <p class="panel-note">插入 U 盘/移动硬盘时自动提示；开启下方开关后，插入时自动做一次快速扫描。点「扫描」可手动查杀，点「安全弹出」走系统弹出流程；「检查 autorun.inf」只读识别自动运行入口，不执行盘内程序。</p>
             <label class="check"><input type="checkbox" id="removable-auto" /><span>插入后自动快速扫描</span></label>
             <div class="removable-list" id="removable-list">
               <p class="panel-note">正在检测可移动盘…</p>
             </div>
+            <div class="removable-list" id="removable-autorun-list"></div>
+          </div>
+
+          <div class="panel-card" id="hardening-audit-card">
+            <div class="card-title">服务与 Hosts 加固巡检
+              <span><span class="startup-badge" id="service-audit-badge">未巡检</span>
+              <button class="btn btn-ghost btn-sm" type="button" id="service-audit-refresh">巡检服务</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="hosts-audit-refresh">检查 Hosts</button></span>
+            </div>
+            <p class="panel-note" id="hardening-audit-summary">只读巡检 Windows 服务/驱动配置与 hosts 文件：识别未加引号服务路径、用户可写目录服务、可疑脚本命令、敏感域名劫持与 hosts 路径篡改；不启停服务、不修改注册表或 hosts。</p>
+            <div class="guard-events" id="service-audit-list"><p class="panel-note">点击「巡检服务」开始只读检查。</p></div>
+            <div class="guard-events" id="hosts-audit-list"></div>
+            <details class="rule-editor" id="hardening-more-audit">
+              <summary>更多只读巡检：计划任务 / 启动劫持 / 启动项风险 / Shell 扩展与 BHO / COM 服务器劫持 / 文件关联 / 网络配置 / SMB 共享 / 驱动服务 / 注入与调试配置 / UAC 提权与辅助功能 / 网络协议栈与网络提供程序 / 防火墙与端口转发 / 远程访问与 OpenSSH / 凭据暴露面 / PowerShell 配置与日志 / 登录自动执行点 / 应用兼容性垫片 / svchost 托管服务 / 待重启文件操作 / Firefox 策略与配置 / 浏览器策略与扩展 / 浏览器本机消息宿主 / DNS 与 NRPT / 默认路由与 ARP / 持久化 / 安全基线 / WMI 订阅 / 环境变量 / 受信任根证书 / Office 宏与加载项</summary>
+              <div class="card-title">计划任务
+                <span><span class="startup-badge" id="task-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="task-audit-refresh">巡检计划任务</button></span>
+              </div>
+              <p class="panel-note" id="task-audit-summary">只读解析 Windows 计划任务定义：识别用户可写目录动作、脚本宿主/下载/隐藏窗口/编码参数、隐藏任务、UNC/相对路径与损坏项；不注册、不运行、不删除任务，不调用 schtasks。</p>
+              <div class="guard-events" id="task-audit-list"><p class="panel-note">点击「巡检计划任务」开始只读检查。</p></div>
+              <div class="card-title">启动劫持
+                <span><span class="startup-badge" id="hijack-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="hijack-audit-refresh">检查启动劫持</button></span>
+              </div>
+              <p class="panel-note" id="hijack-audit-summary">只读检查 IFEO Debugger/SilentProcessExit、Winlogon Shell/Userinit/Notify、AppInit_DLLs、CMD AutoRun 与登录脚本；不修改注册表、不加载 DLL、不执行命令。</p>
+              <div class="guard-events" id="hijack-audit-list"><p class="panel-note">点击「检查启动劫持」开始只读检查。</p></div>
+              <div class="card-title">启动项风险
+                <span><span class="startup-badge" id="startup-risk-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="startup-risk-refresh">检查启动项</button></span>
+              </div>
+              <p class="panel-note" id="startup-risk-summary">只读检查注册表 Run/RunOnce（含 WOW6432/Policies）与启动目录项（含 .lnk 目标解析）：识别临时/公共目录、用户可写脚本、脚本宿主编码/隐藏/下载命令、远程路径与失效项；不修改或禁用启动项、不执行命令、不加载 DLL。</p>
+              <div class="guard-events" id="startup-risk-list"><p class="panel-note">点击「检查启动项」开始只读检查。</p></div>
+              <div class="card-title">Shell 扩展与 BHO 劫持
+                <span><span class="startup-badge" id="shellex-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="shellex-audit-refresh">检查 Shell 扩展</button></span>
+              </div>
+              <p class="panel-note" id="shellex-audit-summary">只读检查资源管理器右键菜单/属性页/拖放处理程序、ShellExecuteHooks、ShellIconOverlayIdentifiers 与浏览器辅助对象（BHO）：解析 CLSID 的 InprocServer32/LocalServer32，识别暂存目录、远程 UNC/URL、用户可写目录、未限定路径与 HKCU 覆盖 HKLM 的不同 DLL；不加载 DLL、不修改注册表。</p>
+              <div class="guard-events" id="shellex-audit-list"><p class="panel-note">点击「检查 Shell 扩展」开始只读检查。</p></div>
+              <div class="card-title">文件关联
+                <span><span class="startup-badge" id="assoc-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="assoc-audit-refresh">检查文件关联</button></span>
+              </div>
+              <p class="panel-note" id="assoc-audit-summary">只读检查 exe/com/bat/cmd/scr/pif/lnk/reg/hta 的扩展名默认类与打开命令：识别被改为脚本宿主/用户可写目录/UNC 远程路径的命令；不修改注册表、不执行命令。</p>
+              <div class="guard-events" id="assoc-audit-list"><p class="panel-note">点击「检查文件关联」开始只读检查。</p></div>
+              <div class="card-title">网络配置
+                <span><span class="startup-badge" id="netcfg-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="netcfg-audit-refresh">检查网络配置</button></span>
+              </div>
+              <p class="panel-note" id="netcfg-audit-summary">只读检查系统代理/PAC 自动配置脚本、机器级 WinHTTP 代理、代理环境变量（HTTP_PROXY 等）、Winsock LSP 分层服务与 Winsock 命名空间提供程序（NSP）DLL：识别远程 PAC、用户可写 PAC、外部/SOCKS/本机代理、异常代理环境变量与用户可写或非系统目录 LSP/NSP；不修改代理或网络配置、不加载 DLL、不发网络请求。每次检查会记录配置快照并留痕后续变更。</p>
+              <div class="guard-events" id="netcfg-audit-list"><p class="panel-note">点击「检查网络配置」开始只读检查。</p></div>
+              <div class="card-title">网络配置变更记录
+                <span><span class="startup-badge" id="netcfg-history-badge">未加载</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="netcfg-history-refresh">刷新变更记录</button></span>
+              </div>
+              <p class="panel-note" id="netcfg-history-summary">记录代理/PAC、Winsock LSP、Winsock 命名空间提供程序（NSP）、WinHTTP、DNS、NRPT、IPv4 默认路由、网关 ARP 与 hosts 的快照变化；变更者优先读取 Windows 安全日志 4657 / Sysmon 13，未检测到时明确标注未归因，不编造操作者。</p>
+              <div class="guard-events" id="netcfg-history-list"><p class="panel-note">点击「刷新变更记录」查看最近变更。</p></div>
+              <div class="card-title">SMB 共享与安全设置
+                <span><span class="startup-badge" id="smb-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="smb-audit-refresh">检查 SMB 暴露</button></span>
+              </div>
+              <p class="panel-note" id="smb-audit-summary">只读检查本机 SMB 共享（路径、是否内置管理共享与共享级 ACL）与 SMB 服务端/客户端/LSA 安全参数：识别暴露磁盘根目录/Windows/用户配置目录的共享、Guest/匿名或 Everyone 过宽授权、未强制 SMB 签名、不安全来宾登录、空会话与明文密码/弱 NTLM 设置；不修改共享/ACL/注册表、不连接远端共享、不发网络探测请求。</p>
+              <div class="guard-events" id="smb-audit-list"><p class="panel-note">点击「检查 SMB 暴露」开始只读检查。</p></div>
+              <div class="card-title">驱动服务
+                <span><span class="startup-badge" id="driver-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="driver-audit-refresh">检查驱动服务</button></span>
+              </div>
+              <p class="panel-note" id="driver-audit-summary">只读检查 Windows 内核/文件系统/识别器驱动服务的注册表 ImagePath 与 Start：识别临时/下载/公共可写目录、用户可写目录、UNC/远程路径、带命令行参数或脚本宿主、非标准目录驱动及残留失效项；不加载或卸载驱动、不启动或停止服务、不修改注册表。</p>
+              <div class="guard-events" id="driver-audit-list"><p class="panel-note">点击「检查驱动服务」开始只读检查。</p></div>
+              <div class="card-title">注入与调试配置
+                <span><span class="startup-badge" id="injection-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="injection-audit-refresh">检查注入与调试配置</button></span>
+              </div>
+              <p class="panel-note" id="injection-audit-summary">只读检查 AppCertDlls 注入 DLL、AeDebug 崩溃调试器（64/32 位与当前用户）、WER LocalDumps 本地转储目录（全局/按映像）与 BootExecute 启动执行项：识别临时/下载/公共可写目录、用户可写目录、UNC/远程路径、脚本宿主与非标准自定义路径；系统默认配置视为正常，按映像转储只对系统/高权限进程告警。不修改注册表、不加载 DLL、不执行调试器、不触发崩溃转储。</p>
+              <div class="guard-events" id="injection-audit-list"><p class="panel-note">点击「检查注入与调试配置」开始只读检查。</p></div>
+              <div class="card-title">UAC 提权与辅助功能
+                <span><span class="startup-badge" id="uac-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="uac-audit-refresh">检查 UAC 与辅助功能</button></span>
+              </div>
+              <p class="panel-note" id="uac-audit-summary">只读检查 HKCU/HKLM 高风险文件类型与协议（ms-settings、mscfile、exefile、cmdfile、batfile、piffile、comfile、scrfile、lnkfile、Folder、* 的 runas）的 Shell 命令覆盖，以及 sethc/osk/utilman/magnify/narrator/AtBroker/DisplaySwitch/charmap 等登录界面辅助功能系统程序的 catalog 签名、发布者与版本 OriginalFilename：识别 fodhelper/eventvwr 等 UAC 绕过覆盖、用户可写/临时/远程命令与 cmd.exe 替换粘滞键后门；不修改注册表、不替换或删除文件、不执行命令。</p>
+              <div class="guard-events" id="uac-audit-list"><p class="panel-note">点击「检查 UAC 与辅助功能」开始只读检查。</p></div>
+              <div class="card-title">网络协议栈与网络提供程序
+                <span><span class="startup-badge" id="network-stack-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="network-stack-audit-refresh">检查网络协议栈</button></span>
+              </div>
+              <p class="panel-note" id="network-stack-audit-summary">只读检查 LLMNR/mDNS 多播名称解析策略、各接口 NetBIOS over TCP/IP 与 NetBT 全局参数、IPv6 过渡隧道（DisabledComponents 与 Teredo/6to4/ISATAP 服务启动类型）、网络提供程序顺序 ProviderOrder 及其 ProviderPath、64/32 位 Netsh 辅助 DLL：识别组播名称解析投毒/NTLM 中继面、用户可写/临时/远程/脚本宿主路径与非内置网络提供程序；不修改注册表或网络设置、不加载 DLL、不执行 netsh 或任何命令、不发起网络请求。</p>
+              <div class="guard-events" id="network-stack-audit-list"><p class="panel-note">点击「检查网络协议栈」开始只读检查。</p></div>
+              <div class="card-title">持久化位置
+                <span><span class="startup-badge" id="persist-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="persist-audit-refresh">检查持久化</button></span>
+              </div>
+              <p class="panel-note" id="persist-audit-summary">只读检查 LSA 安全/认证/通知包、凭据提供程序与打印监视器/处理器 DLL：识别用户可写目录、UNC/远程路径、可疑脚本命令与未知密码筛选器；不修改注册表、不加载 DLL、不执行命令。</p>
+              <div class="guard-events" id="persist-audit-list"><p class="panel-note">点击「检查持久化」开始只读检查。</p></div>
+              <div class="card-title">系统安全基线
+                <span><span class="startup-badge" id="baseline-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="baseline-audit-refresh">检查安全基线</button></span>
+              </div>
+              <p class="panel-note" id="baseline-audit-summary">只读检查 UAC、Defender 策略与排除项、SmartScreen、防火墙配置文件、SMBv1、RDP/NLA、PowerShell 执行策略与 LSA 保护，并给出可操作加固建议；不修改系统设置。</p>
+              <div class="guard-events" id="baseline-audit-list"><p class="panel-note">点击「检查安全基线」开始只读检查。</p></div>
+              <div class="card-title">WMI 事件订阅
+                <span><span class="startup-badge" id="wmi-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="wmi-audit-refresh">检查 WMI 订阅</button></span>
+              </div>
+              <p class="panel-note" id="wmi-audit-summary">只读查询 root/subscription 的 WMI 事件过滤器、事件消费者与绑定关系：识别命令行消费者、脚本消费者、可疑参数与用户可写路径；Windows 内置 SCM 事件日志订阅视为正常。不创建/修改/删除订阅、不执行消费者命令或脚本。</p>
+              <div class="guard-events" id="wmi-audit-list"><p class="panel-note">点击「检查 WMI 订阅」开始只读检查。</p></div>
+              <div class="card-title">PATH 与环境变量
+                <span><span class="startup-badge" id="path-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="path-audit-refresh">检查 PATH/环境变量</button></span>
+              </div>
+              <p class="panel-note" id="path-audit-summary">只读检查系统/用户 PATH、ComSpec/SystemRoot/windir/PATHEXT/PSModulePath 与 App Paths 注册项：识别系统 PATH 中的用户可写目录、UNC/相对路径/空条目、被篡改的命令解释器与受保护程序名覆盖；不修改注册表或环境变量、不执行命令。</p>
+              <div class="guard-events" id="path-audit-list"><p class="panel-note">点击「检查 PATH/环境变量」开始只读检查。</p></div>
+              <div class="card-title">DNS / NRPT / 浏览器安全 DNS
+                <span><span class="startup-badge" id="dns-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="dns-audit-refresh">检查 DNS/NRPT</button></span>
+              </div>
+              <p class="panel-note" id="dns-audit-summary">只读检查各网卡 IPv4/IPv6 DNS（静态与 DHCP 下发）、全局/组策略 DNS 覆盖、NRPT 名称解析策略与 Edge/Chrome 安全 DNS（DoH）：识别回环 DNS、全局/组策略覆盖、通配或敏感域名 NRPT 劫持规则与外部 DoH 配置；不修改注册表或浏览器设置、不发起 DNS/网络请求。</p>
+              <div class="guard-events" id="dns-audit-list"><p class="panel-note">点击「检查 DNS/NRPT」开始只读检查。</p></div>
+              <div class="card-title">默认路由与 ARP 网关
+                <span><span class="startup-badge" id="route-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="route-audit-refresh">检查路由/ARP</button></span>
+              </div>
+              <p class="panel-note" id="route-audit-summary">只读检查 IPv4 默认路由、接口地址与 ARP 邻居缓存：识别下一跳不在本地子网的异常默认路由、网关 MAC 同时对应其他 IP（ARP 欺骗线索）、同一 IP 跨接口 MAC 冲突与静态网关 ARP 项；不修改路由表、不发送 ARP 请求、不加载驱动。</p>
+              <div class="guard-events" id="route-audit-list"><p class="panel-note">点击「检查路由/ARP」开始只读检查。</p></div>
+              <div class="card-title">浏览器策略与扩展
+                <span><span class="startup-badge" id="browser-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="browser-audit-refresh">检查浏览器劫持</button></span>
+              </div>
+              <p class="panel-note" id="browser-audit-summary">只读检查 Edge/Chrome 策略（强制主页/启动页、强制安装扩展、浏览器级代理、DoH）与配置文件中的扩展：识别非官方更新源/解包扩展及可疑策略；不修改浏览器设置、不联网、不执行扩展代码。</p>
+              <div class="guard-events" id="browser-audit-list"><p class="panel-note">点击「检查浏览器劫持」开始只读检查。</p></div>
+              <div class="card-title">COM 服务器劫持（HKCU 覆盖）
+                <span><span class="startup-badge" id="com-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="com-audit-refresh">检查 COM 劫持</button></span>
+              </div>
+              <p class="panel-note" id="com-audit-summary">只读枚举当前用户 COM 服务器注册（HKCU 64/32 位视图）并与 HKLM 同 CLSID 比对：识别 HKCU 覆盖 HKLM 的 CLSID 劫持、用户可写目录/临时目录/UNC 远程路径/脚本宿主服务器，以及失效注册；不修改注册表、不加载 DLL、不实例化 COM、不执行命令。</p>
+              <div class="guard-events" id="com-audit-list"><p class="panel-note">点击「检查 COM 劫持」开始只读检查。</p></div>
+              <div class="card-title">防火墙与端口转发
+                <span><span class="startup-badge" id="fw-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="fw-audit-refresh">检查防火墙/端口转发</button></span>
+              </div>
+              <p class="panel-note" id="fw-audit-summary">只读检查 Windows 防火墙已启用的入站允许规则与 netsh portproxy 端口转发：识别脚本宿主/临时目录入站放行、任意程序开放高危端口（RDP/SMB/RPC/SSH/WinRM 等）、无限制入站规则与异常端口转发；不调用 netsh、不修改或删除规则、不探测端口。</p>
+              <div class="guard-events" id="fw-audit-list"><p class="panel-note">点击「检查防火墙/端口转发」开始只读检查。</p></div>
+              <div class="card-title">浏览器本机消息宿主
+                <span><span class="startup-badge" id="nm-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="nm-audit-refresh">检查本机消息宿主</button></span>
+              </div>
+              <p class="panel-note" id="nm-audit-summary">只读枚举 Chrome/Edge/Firefox/Chromium/Brave 的 NativeMessagingHosts 注册表（HKLM/HKCU、64/32 位视图）并解析宿主清单 JSON：识别暂存/公共目录、UNC/远程路径、脚本宿主/批处理宿主、用户可写目录宿主、机器级用户可写清单、通配符允许来源与 HKCU 覆盖 HKLM；不修改注册表或清单、不执行宿主程序、不启动浏览器、不联网。</p>
+              <div class="guard-events" id="nm-audit-list"><p class="panel-note">点击「检查本机消息宿主」开始只读检查。</p></div>
+              <div class="card-title">远程访问与 OpenSSH
+                <span><span class="startup-badge" id="ra-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ra-audit-refresh">检查远程访问</button></span>
+              </div>
+              <p class="panel-note" id="ra-audit-summary">只读检查 RDP（启用状态/NLA/安全层/加密级别/端口）、远程协助、WinRM/RemoteRegistry/Telnet 服务启动类型与 WSMan 未加密/Basic 认证、OpenSSH sshd_config（root 登录/口令认证/空口令/GatewayPorts/StrictModes/AuthorizedKeysFile）与授权公钥（弱 RSA/DSA、强制命令、通配来源、管理员密钥）；不修改配置、不启停服务、不连接远程主机、不做 SSH 握手。</p>
+              <div class="guard-events" id="ra-audit-list"><p class="panel-note">点击「检查远程访问」开始只读检查。</p></div>
+              <div class="card-title">凭据暴露面
+                <span><span class="startup-badge" id="cred-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="cred-audit-refresh">检查凭据暴露</button></span>
+              </div>
+              <p class="panel-note" id="cred-audit-summary">只读检查 Winlogon 自动登录（AutoAdminLogon/DefaultPassword 明文口令）、WDigest UseLogonCredential 明文缓存与 Panther/Sysprep 无人值守安装文件残留凭据（Password/AdministratorPassword/cpassword）：报告与界面不回显任何口令原文，不解析 DOCTYPE/ENTITY；不修改注册表或文件、不执行命令、不联网。</p>
+              <div class="guard-events" id="cred-audit-list"><p class="panel-note">点击「检查凭据暴露」开始只读检查。</p></div>
+              <div class="card-title">PowerShell 配置与日志
+                <span><span class="startup-badge" id="ps-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ps-audit-refresh">检查 PS 配置</button></span>
+              </div>
+              <p class="panel-note" id="ps-audit-summary">只读检查 Windows PowerShell / PowerShell 7 配置文件（AllUsers/CurrentUser profile.ps1 等，按高置信度指标识别 AMSI 绕过、Defender 排除/关闭保护、LSASS 转储/Mimikatz、下载执行调用链、-EncodedCommand/Base64、Reflection.Assembly 加载与超长 Base64 块，不回显脚本内容）、日志组策略与执行策略；不修改配置、不运行脚本、不加载 PowerShell 引擎、不联网。</p>
+              <div class="guard-events" id="ps-audit-list"><p class="panel-note">点击「检查 PS 配置」开始只读检查。</p></div>
+              <div class="card-title">登录自动执行点
+                <span><span class="startup-badge" id="la-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="la-audit-refresh">检查登录自动执行</button></span>
+              </div>
+              <p class="panel-note" id="la-audit-summary">只读检查 Active Setup StubPath（HKLM/HKCU、64/32 位视图，覆盖/用户可写/暂存/远程/脚本宿主）、屏幕保护程序 SCRNSAVE.EXE 与组策略登录/启动脚本（scripts.ini/psscripts.ini 引用及目录内脚本高置信指标）：识别登录阶段持久化与登录时执行的恶意脚本，脚本内容不回显；不修改注册表/文件、不执行命令、不加载 DLL、不联网。</p>
+              <div class="guard-events" id="la-audit-list"><p class="panel-note">点击「检查登录自动执行」开始只读检查。</p></div>
+              <div class="card-title">应用兼容性垫片
+                <span><span class="startup-badge" id="ac-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ac-audit-refresh">检查兼容性垫片</button></span>
+              </div>
+              <p class="panel-note" id="ac-audit-summary">只读检查 AppCompatFlags 的 InstalledSDB 数据库路径、Custom 垫片引用（HKCU 自定义垫片、敏感系统程序目标、未知或缺失数据库）与 Layers 兼容层设置（远程目标、可自动提权程序的 RUNASADMIN、暂存/用户可写目录程序）：识别应用兼容性垫片持久化（MITRE T1546.011）与异常兼容层；不修改注册表/文件、不加载 SDB、不执行程序、不联网。</p>
+              <div class="guard-events" id="ac-audit-list"><p class="panel-note">点击「检查兼容性垫片」开始只读检查。</p></div>
+              <div class="card-title">svchost 托管服务
+                <span><span class="startup-badge" id="sh-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="sh-audit-refresh">检查 svchost 服务</button></span>
+              </div>
+              <p class="panel-note" id="sh-audit-summary">只读检查 svchost 托管服务的 Parameters\ServiceDll 路径（用户可写/暂存/远程 DLL、非标准目录、非 .dll 目标）与 Svchost 服务组成员清单（服务组缺失、服务不在组清单、成员服务并非 svchost 托管），识别 ServiceDll 劫持与服务配置篡改；不修改注册表/服务、不加载 DLL、不启停服务、不联网。</p>
+              <div class="guard-events" id="sh-audit-list"><p class="panel-note">点击「检查 svchost 服务」开始只读检查。</p></div>
+              <div class="card-title">待重启文件操作
+                <span><span class="startup-badge" id="po-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="po-audit-refresh">检查待重启操作</button></span>
+              </div>
+              <p class="panel-note" id="po-audit-summary">只读检查会话管理器 PendingFileRenameOperations / PendingFileRenameOperations2 待重启文件队列：待删除按目录聚合（系统核心目录删除提示），待移动逐条识别远程来源、临时/用户可写来源替换系统核心或安全软件文件、受信任来源更新替换等组合；不修改/清空队列、不注册新操作、不重启系统。</p>
+              <div class="guard-events" id="po-audit-list"><p class="panel-note">点击「检查待重启操作」开始只读检查。</p></div>
+              <div class="card-title">Firefox 策略与配置
+                <span><span class="startup-badge" id="ff-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ff-audit-refresh">检查 Firefox</button></span>
+              </div>
+              <p class="panel-note" id="ff-audit-summary">只读检查 Firefox 策略（HKLM/HKCU Policies\Mozilla\Firefox 与安装目录 distribution\policies.json）与用户配置目录（prefs.js/user.js）：识别强制远端代理/PAC、强制扩展（非 Mozilla 源）、强制主页、DoH 策略、禁用更新，以及更新地址被改为非 Mozilla 主机、PAC 指向用户可写目录、关闭扩展签名校验、autoconfig 启动脚本、自定义 DoH 与 user.js 强制主页；不修改策略/配置/扩展、不启动浏览器、不联网。</p>
+              <div class="guard-events" id="ff-audit-list"><p class="panel-note">点击「检查 Firefox」开始只读检查。</p></div>
+              <div class="card-title">受信任根证书
+                <span><span class="startup-badge" id="cert-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="cert-audit-refresh">检查根证书</button></span>
+              </div>
+              <p class="panel-note" id="cert-audit-summary">只读枚举 Cert:\LocalMachine\Root 与 Cert:\CurrentUser\Root 受信任根证书：识别 MITM/抓包代理根（Yakit/Fiddler/Burp/机器名根等）、私有/测试根、未知自签名根、安全软件 TLS 审查根、SHA-1/弱密钥与过期/未生效证书；不导入/导出/删除证书、不修改信任库、不发起网络请求。</p>
+              <div class="guard-events" id="cert-audit-list"><p class="panel-note">点击「检查根证书」开始只读检查。</p></div>
+              <div class="card-title">Office 宏与加载项
+                <span><span class="startup-badge" id="office-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="office-audit-refresh">检查 Office 宏</button></span>
+              </div>
+              <p class="panel-note" id="office-audit-summary">只读检查 Office 宏安全设置（VBAWarnings/AccessVBOM/BlockContentExecutionFromInternet）、受信任位置（HKLM/HKCU/组策略）与 COM/VBA 加载项：识别启用所有宏不提示、受信任位置指向暂存/公共/网络/宽泛目录、用户可写目录自动加载项与启动目录 VBA 加载项；不修改 Office 设置、不注册/卸载加载项、不执行宏、不加载 DLL。</p>
+              <div class="guard-events" id="office-audit-list"><p class="panel-note">点击「检查 Office 宏」开始只读检查。</p></div>
+            </details>
           </div>
 
           <div class="panel-card">
             <div class="card-title">新建计划</div>
             <div class="schedule-form">
-              <input class="path-input" id="schedule-name" placeholder="计划名称（例如：每天下班前快扫）" maxlength="60" />
-              <select class="select" id="schedule-kind">
+              <label class="tc-sched-field"><span>计划名称</span><input class="path-input" id="schedule-name" placeholder="计划名称（例如：每天下班前快扫）" maxlength="60" /></label>
+              <label class="tc-sched-field"><span>重复</span><select class="select" id="schedule-kind">
                 <option value="daily">每天</option>
                 <option value="weekly">每周</option>
-              </select>
-              <input class="path-input schedule-time" id="schedule-time" type="time" value="09:00" step="60" />
-              <select class="select" id="schedule-mode">
+              </select></label>
+              <label class="tc-sched-field"><span>时间</span><input class="path-input schedule-time" id="schedule-time" type="time" value="09:00" step="60" /></label>
+              <label class="tc-sched-field"><span>扫描模式</span><select class="select" id="schedule-mode" title="可选内置扫描模式，或套用扫描页「我的扫描方案」中保存的方案">
                 <option value="quick">快速扫描</option>
                 <option value="full">全盘深度扫描</option>
                 <option value="custom">指定目录</option>
-              </select>
+              </select></label>
             </div>
+            <p class="schedule-plan-hint" id="schedule-plan-hint" hidden></p>
             <input class="path-input schedule-targets" id="schedule-targets"
-                   placeholder="指定目录：每行一个路径（仅「指定目录」模式使用）"
+                   placeholder="指定目录：每行一个路径（仅内置「指定目录」模式使用）"
                    spellcheck="false" hidden />
             <div class="schedule-weekdays" id="schedule-weekdays" hidden>
               <label class="check"><input type="checkbox" value="0" /><span>一</span></label>
@@ -793,28 +1781,75 @@
         <!-- 启动项管理 -->
         <section class="panel-view" data-view="startup" hidden>
           <p class="panel-desc">
-            查看登录时自动运行的程序（Run / RunOnce / 启动目录）。
-            禁用只对注册表值生效：先把原值备份到 <span class="mono">data/startup/disabled.json</span>，
-            可一键恢复；系统级项目需要管理员。启动目录项目请手动处理。
+            查看登录时自动运行的程序（Run / RunOnce / 启动目录），按风险标签评分并可批量启用 / 禁用。禁用只对注册表值生效：先把原值备份到 <span class="mono">data/startup/disabled.json</span>，可一键恢复；系统级项目需要管理员。
           </p>
-          <div class="panel-toolbar">
+          <div class="panel-toolbar" hidden>
             <button class="btn btn-secondary btn-sm" type="button" id="startup-refresh">刷新</button>
             <button class="btn btn-primary btn-sm" type="button" id="startup-scan-all">全部加入扫描</button>
             <span class="panel-note" id="startup-summary">正在读取…</span>
           </div>
-          <div class="panel-card">
+          <div class="panel-card" hidden>
             <div class="card-title">启动项 <span class="guard-count" id="startup-count">0</span></div>
-            <div class="entry-list" id="startup-list">
-              <p class="panel-note">正在读取启动项…</p>
-            </div>
+            <div class="entry-list" id="startup-list"><p class="panel-note">正在读取启动项…</p></div>
           </div>
-          <p class="panel-note" id="startup-note"></p>
+          <p class="panel-note" id="startup-note" hidden></p>
+          <div class="enh-startup" id="enh-startup">
+            <div class="enh-stat-grid" id="enh-s-stats"></div>
+            <div class="enh-snapshot-bar" id="enh-s-snapshot">
+              <div class="enh-snapshot-copy">
+                <span class="enh-snapshot-title">状态快照</span>
+                <span class="enh-snapshot-meta" id="enh-s-snapshot-meta">正在读取快照…</span>
+              </div>
+              <div class="enh-snapshot-actions">
+                <button class="btn btn-sm btn-secondary" type="button" id="enh-s-snapshot-save" title="记录当前全部启动项的启用 / 禁用状态，覆盖上一份快照">备份当前状态</button>
+                <button class="btn btn-sm btn-secondary" type="button" id="enh-s-snapshot-restore" disabled title="先预览与快照的差异，确认后只恢复仍存在且可启停的项">恢复…</button>
+                <button class="btn btn-sm btn-ghost" type="button" id="enh-s-snapshot-delete" disabled title="删除已保存的启动项状态快照">删除快照</button>
+              </div>
+            </div>
+            <div class="enh-toolbar">
+              <label class="enh-search"><svg class="icon icon-12" aria-hidden="true"><use href="#i-search"/></svg><input id="enh-s-search" type="search" placeholder="搜索名称 / 命令 / 路径 / 发布者" autocomplete="off" /></label>
+              <select class="select enh-mini-select" id="enh-s-status" aria-label="状态筛选">
+                <option value="all">全部状态</option>
+                <option value="enabled">已启用</option>
+                <option value="disabled">已禁用</option>
+              </select>
+              <select class="select enh-mini-select" id="enh-s-risk" aria-label="风险筛选">
+                <option value="all">全部风险</option>
+                <option value="risky">有风险（中/高/严重）</option>
+                <option value="critical">严重</option>
+                <option value="high">高危</option>
+                <option value="medium">中危</option>
+                <option value="low">低危</option>
+                <option value="none">无明显风险</option>
+                <option value="broken">已失效（非风险）</option>
+              </select>
+              <select class="select enh-mini-select" id="enh-s-sort" aria-label="排序">
+                <option value="risk">风险从高到低</option>
+                <option value="broken">失效项优先</option>
+                <option value="name">按名称</option>
+                <option value="status">启用优先</option>
+                <option value="newest">按位置</option>
+              </select>
+              <button class="btn btn-sm btn-icon" type="button" id="enh-s-refresh" title="刷新"><svg class="icon"><use href="#i-refresh"/></svg></button>
+            </div>
+            <div class="enh-batchbar">
+              <label class="enh-check"><input type="checkbox" id="enh-s-select-all" /><span>全选当前可启停项</span></label>
+              <span class="enh-batch-info" id="enh-s-selected">已选 0 项</span>
+              <span class="spacer"></span>
+              <button class="btn btn-sm btn-secondary" type="button" id="enh-s-enable" disabled>批量启用</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="enh-s-disable" disabled>批量禁用</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="enh-s-clean-broken">清理失效项</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-s-scan">全部加入扫描</button>
+            </div>
+            <div class="enh-list" id="enh-s-list"><div class="enh-empty">正在读取启动项…</div></div>
+            <div class="enh-note-line" id="enh-s-note"></div>
+          </div>
         </section>
 
         <!-- 主动防御（R3 用户态） -->
         <section class="panel-view" data-view="guard" hidden>
           <p class="panel-desc">
-            R3 用户态主动防御监控文件落地、注册表、自启动、进程、服务/驱动、计划任务、浏览器设置与自我保护。内存防护默认由 DreamAVKernel 内核扫描/结束（驱动未加载时显式回退 R3）；R0 文件防护独立运行，默认关闭。
+            R3 用户态主动防御监控文件落地、注册表、自启动、进程、服务/驱动、计划任务、浏览器设置与自我保护。首选后端可选微软 WESP 事件监控或自研 DreamAVKernel R0（进程阻止、注册表写前阻断、关键进程句柄保护与 self-PPL）；规则中心的命令行 / 注册表 / 文件规则在两种后端下统一生效。内存防护默认由 DreamAVKernel 内核扫描/结束（驱动未加载时显式回退 R3）；R0 文件防护独立运行，默认关闭。
           </p>
           <div class="subtabs" role="tablist" aria-label="主动防御分区">
             <button class="subtab is-active" type="button" data-guard-tab="overview">概览</button>
@@ -828,12 +1863,13 @@
             <div class="card-title">驱动后端
               <span class="startup-badge" id="wesp-badge">未连接</span>
             </div>
-            <label class="field"><span>首选后端</span>
+            <label class="field"><span>首选主动防御后端</span>
               <select class="select" id="backend-select">
-                <option value="wesp">WESP</option>
-                <option value="r0">自研驱动（R0）</option>
+                <option value="wesp">WESP 事件监控（微软平台）</option>
+                <option value="r0">自研驱动（DreamAVKernel R0）</option>
               </select>
             </label>
+            <p class="backend-hint" id="backend-hint">正在读取后端状态…</p>
             <label class="check"><input type="checkbox" id="wesp-file-events" /><span>文件落地事件（可选，按用户可写/启动目录过滤）</span></label>
             <label class="field"><span>文件扫描强度</span>
               <select class="select" id="wesp-scan-strength">
@@ -896,17 +1932,26 @@
             </div>
           </div>
 
+          <div class="panel-card" id="settings-guide-card" hidden>
+            <div class="card-title">首次引导与界面设置</div>
+            <p class="panel-note">可随时在设置窗口重新播放首次使用向导，或重新查看界面导览；不会重置已有扫描历史、隔离区和规则。</p>
+            <div class="sandbox-actions">
+              <button class="btn btn-secondary btn-sm" type="button" id="reopen-guide-settings">重新打开首次使用向导</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="reopen-tour-settings">重新查看界面导览</button>
+            </div>
+          </div>
+
           <div class="panel-card" id="access-card">
             <div class="card-title">访问保护
               <span class="startup-badge" id="access-badge">未检查</span>
             </div>
-            <p class="panel-note" id="access-text">启用后，停止防护、改网络策略、安装驱动、删除隔离/信任项和退出程序时，都会先要求验证。</p>
+            <p class="panel-note" id="access-text">启用后，停止防护、改网络策略、安装驱动、删除隔离/信任项和退出程序时，都会先要求验证 DreamAV 访问密码。DreamAV 只使用自己的密码（本机保存加盐哈希），不要求输入 Windows 账户密码。</p>
             <div class="guard-form">
               <select class="select" id="access-method">
-                <option value="windows_secure">Windows 安全桌面验证（推荐）</option>
-                <option value="app_password">DreamAV 访问密码</option>
+                <option value="windows_secure">安全桌面验证（推荐）</option>
+                <option value="app_password">页面内输入密码（快捷）</option>
               </select>
-              <input class="path-input" id="access-password" type="password" autocomplete="new-password" placeholder="访问密码（至少 6 位；Windows 安全桌面方式无需设置）" />
+              <input class="path-input" id="access-password" type="password" autocomplete="new-password" placeholder="访问密码（至少 6 位）" />
             </div>
             <div class="sandbox-actions">
               <button class="btn btn-primary btn-sm" type="button" id="access-save">启用 / 更新访问保护</button>
@@ -934,10 +1979,44 @@
             <p class="panel-note" id="self-ppl-note">未加载 DreamAVKernel 时不可用。</p>
           </div>
 
+          <div class="panel-card" id="guard-health-card">
+            <div class="card-head-row">
+              <div class="card-title">防护体检</div>
+              <span class="health-grade" id="guard-health-grade">评估中</span>
+            </div>
+            <div class="health-overview" id="guard-health-overview">
+              <div class="health-emblem" id="guard-health-emblem" data-tone="neutral" aria-hidden="true">
+                <svg class="icon" aria-hidden="true"><use id="guard-health-emblem-use" href="#i-shield"/></svg>
+              </div>
+              <div class="health-summary-wrap">
+                <div class="health-summary" id="guard-health-summary">正在评估主动防御配置…</div>
+                <div class="health-sub" id="guard-health-sub">逐项检查运行状态、后端、模式、内存防护与规则覆盖，并给出处理建议</div>
+              </div>
+            </div>
+            <div class="health-checks" id="guard-health-checks"></div>
+          </div>
+
+          <div class="panel-card" id="defense-posture-card">
+            <div class="card-head-row">
+              <div class="card-title">主动防御态势 · 原创矩阵</div>
+              <span class="health-grade" id="defense-posture-grade">评估中</span>
+            </div>
+            <p class="panel-note" id="defense-posture-summary">将 R0/R3 实际运行状态与本地情报覆盖对齐，给出可执行的防护缺口建议。</p>
+            <div class="health-checks" id="defense-posture-list"></div>
+          </div>
+
           <div class="panel-card" id="guard-policy-card">
             <div class="card-title">防护策略
               <span class="status-chip" id="guard-state"><span class="status-dot"></span><span id="guard-state-text">未启动</span></span>
             </div>
+            <label class="field guard-preset-field"><span>规则档位</span>
+              <select class="select" id="guard-preset-select">
+                <option value="balanced">标准防护（推荐）</option>
+                <option value="strict">严格防护（强力）</option>
+                <option value="monitor">仅监控（观察）</option>
+              </select>
+            </label>
+            <p class="panel-note" id="guard-preset-note">切换档位会把对应的主动防御规则策略套用到下面的表单并保存；启动主动防御后按此执行。首次使用向导中也会询问后端与档位。</p>
             <div class="guard-grid">
               <label class="field"><span>模式</span>
                 <select class="select" id="guard-mode">
@@ -960,7 +2039,8 @@
                 </select>
               </label>
             </div>
-            <label class="check"><input type="checkbox" id="guard-ask" /><span>发现恶意行为时弹窗询问（无界面或超时按默认动作）</span></label>
+            <label class="check"><input type="checkbox" id="guard-ask" /><span>发现恶意行为时弹窗询问（含 API 主动防御命中，可选择拦截/放行；无界面或超时默认放行）</span></label>
+            <label class="check"><input type="checkbox" id="guard-api-defense" checked /><span>启用 API 级主动防御（行为链 + 内核 API 守卫；高危命中弹窗可拦截/放行）</span></label>
             <div class="guard-modules">
               <label class="check"><input type="checkbox" id="guard-file" checked /><span>文件落地</span></label>
               <label class="check"><input type="checkbox" id="guard-autostart" checked /><span>自启动</span></label>
@@ -973,6 +2053,9 @@
             </div>
             <label class="check"><input type="checkbox" id="guard-system" /><span>进程监控包含系统目录（噪声大）</span></label>
             <label class="check"><input type="checkbox" id="guard-behavior" checked /><span>父子链行为规则（Office/浏览器/脚本宿主拉起 shell 等）</span></label>
+            <label class="check"><input type="checkbox" id="guard-realtime" checked /><span>实时文件扫描：文件落地立即查杀（烛龙感染快速通道 + 完整引擎 + HVM 虚拟脱壳）</span></label>
+            <label class="check"><input type="checkbox" id="guard-realtime-hvm" checked /><span>实时扫描启用 HVM 指令沙盘（对强壳/VM 壳 PE 虚拟脱壳并复核内存候选）</span></label>
+            <label class="check"><input type="checkbox" id="guard-realtime-repair" checked /><span>感染型 PE 自动清毒：先把原件加密备份到隔离区，再清除病毒代码并把修复后的宿主写回原位（仅 protect 模式）</span></label>
             <label class="check"><input type="checkbox" id="guard-self-ppl" checked /><span>self-only PPL-like 自保护（加载 DreamAVKernel 后自动启用当前 Guard 进程；实验性，非官方 PPL/ELAM）</span></label>
             <label class="check"><input type="checkbox" id="guard-etw-ti" checked /><span>ETW-TI 内核行为源（需 DreamAVKernel；告警远程内存/线程操作，实验性）</span></label>
             <label class="check"><input type="checkbox" id="guard-vulnerable-driver" /><span>漏洞驱动拦截（BYOVD；需 DreamAVKernel 0.13.11+，按名单与路径拒绝驱动服务加载）</span></label>
@@ -983,6 +2066,14 @@
             <label class="check"><input type="checkbox" id="guard-lateral-block" /><span>横向渗透命中后临时封禁来源 IP（默认只告警）</span></label>
             <label class="check"><input type="checkbox" id="guard-bruteforce" /><span>暴破攻击防护（统计 4625 失败登录；需开启审核登录失败）</span></label>
             <label class="check"><input type="checkbox" id="guard-bruteforce-block" /><span>暴破超阈值后临时封禁来源 IP（默认只告警）</span></label>
+            <label class="check"><input type="checkbox" id="guard-adaptive" checked /><span>自适应熔断（跨来源风险积分与时间衰减，按 watch / contain / lockdown 分级；默认只告警）</span></label>
+            <label class="field"><span>自适应熔断处置（仅 protect + 挂起/结束生效；仍核对信任与进程身份）</span>
+              <select class="select" id="guard-adaptive-action">
+                <option value="alert">只告警</option>
+                <option value="suspend">挂起调用方</option>
+                <option value="terminate">结束调用方</option>
+              </select>
+            </label>
             <label class="field"><span>行为链处置（仅 protect 模式生效；默认只告警）</span>
               <select class="select" id="guard-behavior-action">
                 <option value="alert">只告警</option>
@@ -1005,6 +2096,62 @@
               <button class="btn btn-ghost btn-sm" type="button" id="guard-refresh">刷新</button>
             </div>
             <p class="panel-note" id="guard-note">未启动。protect 模式会真实隔离文件、回滚注册表；行为链默认只告警，选择挂起/结束后才会处置子进程。</p>
+          </div>
+
+          <div class="panel-card" id="api-defense-card">
+            <div class="card-title">API 级主动防御
+              <span class="status-chip" id="api-defense-state"><span class="status-dot"></span><span id="api-defense-state-text">未启动</span></span>
+            </div>
+            <p class="panel-note">R3 用户态 API 行为链 + 内核 API 拦截（DreamAVApiGuard 系统租户）。检测器在 Rust 原生核心中运行；可单独设置监控/防护，并对高风险检测器定向阻断而不改变全局模式。</p>
+            <div class="kv"><span>运行状态</span><b id="api-defense-backend">—</b></div>
+            <div class="kv"><span>事件 / 命中 / 阻断</span><b id="api-defense-stats">—</b></div>
+            <div class="kv"><span>内核 API 守卫</span><b id="api-defense-kernel">—</b></div>
+            <div class="kv"><span>熔断 / 攻击链</span><b id="api-defense-fuse-chain">—</b></div>
+            <div class="guard-grid">
+              <label class="field"><span>API 防御模式</span>
+                <select class="select" id="api-defense-mode">
+                  <option value="monitor">监控（只告警）</option>
+                  <option value="protect">防护（同步 API 阻断 / 异步处置）</option>
+                </select>
+              </label>
+              <label class="field"><span>内核 API 守卫模式</span>
+                <select class="select" id="api-defense-kernel-mode">
+                  <option value="auto">跟随行为链模式</option>
+                  <option value="monitor">仅监控</option>
+                  <option value="block">阻断（调用前拦截）</option>
+                </select>
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" id="api-defense-builtin-rules" /><span>启用内置 API 行为规则包（仅系统租户，不进入合作租户）</span></label>
+            <label class="check"><input type="checkbox" id="api-defense-auto-fuse" /><span>critical 命中后短期熔断该进程的同步 API 调用（仅 protect）</span></label>
+            <div class="guard-grid">
+              <label class="field"><span>多阶段攻击链阈值（0 关闭，2–10）</span>
+                <input class="path-input" id="api-defense-chain-threshold" type="number" min="0" max="10" step="1" value="0" />
+              </label>
+              <label class="field"><span>攻击链窗口（秒，10–3600）</span>
+                <input class="path-input" id="api-defense-chain-window" type="number" min="10" max="3600" step="10" value="300" />
+              </label>
+            </div>
+            <details id="api-defense-block-details">
+              <summary class="panel-note" id="api-defense-block-summary">定向阻断检测器（已选 0 项）</summary>
+              <div class="guard-events"><div class="guard-grid" id="api-defense-detectors"></div></div>
+            </details>
+            <label class="field"><span>信任映像（每行一个，支持通配符 * ?；留空不豁免）</span>
+              <textarea class="path-input" id="api-defense-allow-images" rows="2" placeholder="例如 C:\Program Files\MyApp\*.exe" spellcheck="false"></textarea>
+            </label>
+            <div class="api-decisions-head">
+              <span class="panel-note" id="api-defense-decisions-summary">已记住的 API 处置选择（0）</span>
+              <button class="btn btn-ghost btn-sm" type="button" id="api-defense-decisions-clear" disabled>清空全部</button>
+            </div>
+            <div class="guard-events" id="api-defense-decisions"><p class="panel-note">暂无已记住选择。</p></div>
+            <div class="sandbox-actions">
+              <button class="btn btn-primary btn-sm" type="button" id="api-defense-save">保存并应用</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="api-defense-refresh">刷新</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="api-defense-recommend-btn" title="只填入推荐策略（防护模式、内核自动、内置规则、熔断与攻击链阈值 3），不会自动保存；保留现有白名单与定向阻断设置，仍需点击「保存并应用」并确认后生效">推荐配置</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="api-defense-selftest-btn" title="用临时管理器验证 Rust 行为链、内置规则、允许映像白名单与正常行为不误报，不加载驱动、不结束进程">一键自检</button>
+            </div>
+            <div class="guard-events" id="api-defense-selftest-result"><p class="panel-note">尚未自检。点击「一键自检」可在不加载驱动、不结束任何进程的前提下验证主动防御检测链路。</p></div>
+            <p class="panel-note" id="api-defense-note">策略在主动防御启动后热应用；未启动时保存后会在下次启动时生效。标准/严格档位默认开启“发现恶意行为时弹窗询问”：API 主动防御命中高危行为会弹出“拦截/放行”询问（含进程完整路径、API 与评分），选择拦截将结束对应进程，放行仅本次不处置；勾选“记住选择”后同一映像+检测器按已选动作自动处理，可在上方列表中逐条“忘记”或清空；同一进程同一检测器处置后 30 秒内不重复弹窗（事件仍记录）。</p>
           </div>
 
           <div class="panel-card" id="amsi-card">
@@ -1073,6 +2220,7 @@
               </label>
             </div>
             <label class="check"><input type="checkbox" id="memory-quarantine" checked /><span>清除病毒时，将病毒文件备份至隔离区</span></label>
+            <label class="check"><input type="checkbox" id="memory-hvm-recheck" checked /><span>HVM 双视图复核：将内核内存命中与模块/磁盘/PE 视图交叉验证，降级 JIT/模块内误报，保留或提升隐藏 PE 置信度</span></label>
             <div class="guard-grid">
               <label class="field"><span>内核内存写入守卫</span>
                 <select class="select" id="memory-guard-mode">
@@ -1089,11 +2237,172 @@
             </div>
             <div class="kv"><span>扫描后端</span><b id="memory-backend">正在检测…</b></div>
             <div class="kv"><span>最近扫描</span><b id="memory-last">—</b></div>
+            <div class="kv"><span>HVM 双视图</span><b id="memory-hvm-status">—</b></div>
             <div class="kv"><span>内核写入守卫</span><b id="memory-guard-status">—</b></div>
             <div class="guard-events" id="memory-results"><p class="panel-note">还没有检查。</p></div>
           </div>
 
-          <div class="panel-card" id="guard-network-card">
+          <div class="panel-card enh-defense-card" id="enhanced-defense-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">原创主动防御增强 · 证据治理与可逆处置</div>
+                <div class="enh-card-sub">HVM 双视图复核、统一策略快照、事件预算/证据环、行为因果图、事件二次确认、驱动准入护照、自保护健康证明、短期决策租约与可撤销分级处置台账。全部为本地只读证据与可逆操作，状态实时来自 Guard。</div>
+              </div>
+              <span>
+                <button class="btn btn-ghost btn-sm" type="button" id="enh-defense-refresh">刷新</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="enh-policy-rollback">回退策略快照</button>
+              </span>
+            </div>
+            <div class="kv"><span>HVM 复核</span><b id="enh-hvm">—</b></div>
+            <div class="kv"><span>事件预算</span><b id="enh-budget">—</b></div>
+            <div class="kv"><span>行为因果图</span><b id="enh-graph">—</b></div>
+            <div class="kv"><span>二次确认</span><b id="enh-confirm">—</b></div>
+            <div class="kv"><span>策略快照</span><b id="enh-snapshot">—</b></div>
+            <div class="kv"><span>驱动护照</span><b id="enh-passport">—</b></div>
+            <div class="kv"><span>自保护证明</span><b id="enh-attest">—</b></div>
+            <div class="kv"><span>可逆处置台账</span><b id="enh-containment">—</b></div>
+            <div class="sandbox-actions">
+              <input class="path-input" id="enh-behavior-query" placeholder="输入 PID / 进程名 / 路径 / 规则，解释行为因果链" spellcheck="false" />
+              <button class="btn btn-secondary btn-sm" type="button" id="enh-behavior-explain">解释因果链</button>
+            </div>
+            <div class="guard-events" id="enh-behavior-result"><p class="panel-note">输入对象后展示行为节点与证据边。</p></div>
+            <div class="guard-events" id="enh-containment-list"><p class="panel-note">暂无分级处置台账条目。</p></div>
+          </div>
+
+          <div class="panel-card enh-defense-card" id="rule-studio-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">原创行为规则工作台 · 模板匹配与回放体检</div>
+                <div class="enh-card-sub">自研声明式行为规则层：模板化条件树、all/any/not 布尔匹配、按规则作用域信任例外、动作安全排序、导入合并模式与隔离预检、静态规则体检（宽泛/矛盾/同条件动作冲突/遮蔽/过期例外）、修订历史与单步回滚、内置原创场景规则包与规则自测回归、事件类型预筛索引、回放模拟、最近事件回放与条件级解释。规则命中以 rule_match 审计事件输出，不直接绕过既有处置与可逆台账；内置规则包默认不安装、不启用任何第三方规则。</div>
+              </div>
+              <span>
+                <button class="btn btn-ghost btn-sm" type="button" id="rs-refresh">刷新</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="rs-run-tests-btn">运行规则自测</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="rs-replay-btn">回放最近事件</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="rs-lint-btn">规则体检</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="rs-export-btn">导出</button>
+              </span>
+            </div>
+            <div class="kv"><span>规则 / 模板 / 自测</span><b id="rs-summary">—</b></div>
+            <div class="kv"><span>体检结果</span><b id="rs-lint-summary">—</b></div>
+            <div class="kv"><span>决策缓存 / 策略摘要</span><b id="rs-cache">—</b></div>
+            <div class="kv"><span>执行性能 / 修订历史</span><b id="rs-perf">—</b></div>
+            <div class="enh-subhead">原创场景规则包（默认不安装，可一键安装并附带正反自测样例）</div>
+            <div class="guard-events" id="rs-packs-list"><p class="panel-note">正在读取内置规则包…</p></div>
+            <div class="enh-subhead">行为规则 · 自测用例</div>
+            <div class="guard-events" id="rs-rules-list"><p class="panel-note">暂无行为规则；可在下方粘贴规则 JSON 导入，或从上方安装原创场景规则包。</p></div>
+            <div class="guard-events" id="rs-test-result"><p class="panel-note">点击「运行规则自测」验证每条规则的正反事件样例是否符合预期（只读，不改变命中统计与决策缓存）。</p></div>
+            <div class="guard-events" id="rs-lint-result"><p class="panel-note">点击「规则体检」查看宽泛条件、矛盾条件、同条件动作冲突、遮蔽、过期例外与缺少自测用例提示。</p></div>
+            <div class="guard-events" id="rs-replay-result"><p class="panel-note">点击「回放最近事件」用当前规则回放最近的 Guard 行为事件（只读，不改变命中统计）。</p></div>
+            <div class="sandbox-actions">
+              <select class="select" id="rs-import-mode" aria-label="导入合并模式">
+                <option value="keep_trust">保留现有信任列表</option>
+                <option value="merge_trust">合并信任列表</option>
+                <option value="overwrite">覆盖同名规则</option>
+                <option value="duplicate">另存为副本</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" type="button" id="rs-preview-import-btn">导入预检</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="rs-import-btn">导入 JSON</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="rs-clear-cache-btn">清空决策缓存</button>
+            </div>
+            <div class="enh-note-line" id="rs-import-preview">尚未执行导入预检；预检在隔离副本上计算变更、体检结果与策略摘要，不修改现有规则。</div>
+            <textarea class="path-input" id="rs-import-json" rows="3" placeholder='粘贴单条规则或导出包 JSON，例如 {"rules":[{"name":"示例","template":"command_behavior","params":{"process":"*powershell.exe","command":"*-enc*"},"actions":["observe","notify"]}]}' spellcheck="false"></textarea>
+            <div class="enh-subhead">修订历史与回滚</div>
+            <div class="guard-events" id="rs-history-list"><p class="panel-note">暂无修订历史；新增、修改、启停、信任项变更与导入都会记录可回滚修订。</p></div>
+          </div>
+
+          <div class="panel-card enh-defense-card" id="ai-assistant-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">AI 配置助手 · 接入大模型配置规则与防护设置</div>
+                <div class="enh-card-sub">支持任意 OpenAI 兼容的 /chat/completions 接口（云端或本地推理）。可以用自然语言生成、修改、启停或删除行为规则，以及调整已开放的防护设置；对话中可按需调用只读诊断工具（查规则详情、规则体检、修订历史、最近告警），并可先在隔离副本上校验规则草稿与自测用例；所有修改仍只能提交待确认计划，经本地校验、预览并由你确认后才写入配置。API Key 仅保存在本机，不会回显或写入日志。</div>
+              </div>
+              <span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ai-refresh">刷新</button>
+              </span>
+            </div>
+            <div class="kv"><span>连接状态</span><b id="ai-state-summary">—</b></div>
+            <div class="kv"><span>可配置范围</span><b id="ai-scope-summary">—</b></div>
+            <div class="enh-subhead">接口配置</div>
+            <div class="enh-form-grid">
+              <label class="enh-inline-field"><span>服务预设</span><select class="select enh-mini-select" id="ai-provider" aria-label="AI 服务预设"></select></label>
+              <label class="enh-inline-field" style="flex:1; min-width:220px;"><span>接口地址</span><input class="enh-input" id="ai-base-url" type="text" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off" /></label>
+              <label class="enh-inline-field"><span>模型</span><input class="enh-input" id="ai-model" type="text" placeholder="gpt-4o-mini" spellcheck="false" autocomplete="off" /></label>
+              <label class="enh-inline-field"><span>API Key</span><input class="enh-input" id="ai-api-key" type="password" placeholder="未设置（本地服务可留空）" spellcheck="false" autocomplete="new-password" /></label>
+            </div>
+            <div class="enh-form-grid">
+              <label class="enh-switch"><input type="checkbox" id="ai-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">启用 AI 助手</span></label>
+              <label class="enh-switch"><input type="checkbox" id="ai-allow-apply" disabled /><span class="enh-switch-track"></span><span class="enh-switch-text">人工确认后应用（强制）</span></label>
+              <label class="enh-inline-field"><span>温度</span><input class="enh-input enh-input-num" id="ai-temperature" type="number" min="0" max="2" step="0.1" /></label>
+              <label class="enh-inline-field"><span>最大输出</span><input class="enh-input enh-input-num" id="ai-max-tokens" type="number" min="64" max="4096" step="64" /></label>
+              <label class="enh-inline-field"><span>超时(秒)</span><input class="enh-input enh-input-num" id="ai-timeout-s" type="number" min="5" max="180" step="5" /></label>
+            </div>
+            <div class="enh-form-grid">
+              <label class="enh-inline-field" style="flex:1; min-width:260px;"><span>附加系统提示</span><input class="enh-input" id="ai-system-prompt" type="text" placeholder="可选：告诉 AI 你偏好的规则风格（最多 2000 字）" spellcheck="false" /></label>
+              <button class="btn btn-primary btn-sm" type="button" id="ai-save-config">保存配置</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="ai-test-connection">测试连接</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="ai-clear-key">清除密钥</button>
+            </div>
+            <div class="enh-note-line" id="ai-config-note">尚未读取 AI 配置。</div>
+            <div class="enh-subhead">语音朗读 · 可选接入绿豆 TTS（lvdou-tts）</div>
+            <div class="enh-form-grid">
+              <label class="enh-switch"><input type="checkbox" id="ai-tts-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">启用语音朗读</span></label>
+              <label class="enh-switch"><input type="checkbox" id="ai-tts-auto-read" /><span class="enh-switch-track"></span><span class="enh-switch-text">收到回复自动朗读</span></label>
+              <label class="enh-inline-field"><span>语速</span><input class="enh-input enh-input-num" id="ai-tts-speed" type="number" min="0.6" max="1.6" step="0.05" /></label>
+              <label class="enh-inline-field"><span>最多朗读字数</span><input class="enh-input enh-input-num" id="ai-tts-max-chars" type="number" min="80" max="2000" step="20" /></label>
+              <label class="enh-inline-field" style="flex:1; min-width:280px;"><span>绿豆 TTS 资源地址（可选）</span><input class="enh-input" id="ai-tts-asset-base" type="text" placeholder="留空使用内置本地资源 lvdou/；也可填 http(s) 静态资源地址" spellcheck="false" autocomplete="off" title="留空默认从随 DreamAV 内置的本地资源 lvdou/ 离线加载；也可填写包含 lvdou.wasm、g2p.wasm 与 models 目录的 http(s) 静态资源根地址" /></label>
+              <button class="btn btn-secondary btn-sm" type="button" id="ai-tts-test">试听</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="ai-tts-stop">停止朗读</button>
+            </div>
+            <div class="enh-note-line" id="ai-tts-note">可选功能：默认关闭；默认从随程序内置的本地资源 lvdou/ 加载 89 KB 中文语音模型（浏览器 WebAssembly 本地离线合成，不发送对话内容）。启用后点击「保存配置」生效。</div>
+            <div class="enh-subhead">自然语言配置</div>
+            <div class="guard-events ai-chat-log" id="ai-chat-log"><p class="panel-note">配置并启用 AI 后，可以在这里用自然语言生成规则或调整设置。例如：「新增一条规则，PowerShell 使用 -enc 编码命令时只记录并通知」「把自适应阈值改为 70」「检查当前规则有没有误报风险」「最近有什么告警？帮我解释命中原因」。</p></div>
+            <textarea class="path-input" id="ai-chat-input" rows="2" placeholder="描述你想要的规则或设置，例如：新增规则，检测 powershell -enc 编码命令，只观察并通知；然后解释它的效果" spellcheck="false"></textarea>
+            <div class="sandbox-actions">
+              <button class="btn btn-primary btn-sm" type="button" id="ai-chat-send">发送给 AI</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="ai-chat-clear">清空对话</button>
+              <span class="enh-muted">AI 输出先转为待确认计划；校验通过后由你点击应用。支持 Ctrl+Enter 发送。</span>
+            </div>
+            <div id="ai-plan-box" hidden></div>
+          </div>
+
+          <div class="panel-card enh-network-card" id="network-enh-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">网络连接 · 风险评分与外联封禁</div>
+                <div class="enh-card-sub">本地出站 / 入站连接低误报风险评分 v2：普通外联与非常用端口不加分、未验证签名保持中性；有效/可信签名抵消用户目录轻量加分，仅临时/下载目录、签名异常、系统进程路径异常、脚本宿主外联、高风险端口等高置信信号显著计分。支持按风险筛选排序，并对单条连接快捷封禁 IP 或程序。</div>
+              </div>
+              <span>
+                <button class="btn btn-ghost btn-sm" type="button" id="enh-net-export">导出 CSV</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="enh-net-refresh">刷新</button>
+              </span>
+            </div>
+            <div class="enh-stat-grid" id="enh-net-stats"></div>
+            <div class="enh-toolbar">
+              <label class="enh-search"><svg class="icon icon-12" aria-hidden="true"><use href="#i-search"/></svg><input id="enh-net-search" type="search" placeholder="筛选进程名、PID、路径或远端地址" autocomplete="off" /></label>
+              <select class="select enh-mini-select" id="enh-net-risk" aria-label="风险筛选">
+                <option value="all">全部风险</option>
+                <option value="risky">有风险（中/高/严重）</option>
+                <option value="critical">严重</option>
+                <option value="high">高危</option>
+                <option value="medium">中危</option>
+                <option value="low">低危</option>
+                <option value="blocked">已有阻断规则</option>
+              </select>
+              <select class="select enh-mini-select" id="enh-net-sort" aria-label="排序">
+                <option value="risk">风险从高到低</option>
+                <option value="process">按进程名</option>
+                <option value="remote">按远端地址</option>
+                <option value="pid">按 PID</option>
+                <option value="newest">新进程优先</option>
+              </select>
+              <label class="enh-check"><input type="checkbox" id="enh-net-auto" /><span>自动刷新（5 秒）</span></label>
+              <span class="enh-muted" id="enh-net-summary">未刷新</span>
+            </div>
+            <div class="enh-list" id="enh-net-list"><div class="enh-empty">点「刷新」查看带风险评分的当前连接。</div></div>
+          </div>
+
+          <div class="panel-card" id="guard-network-card" hidden>
             <div class="card-title">网络连接
               <span>
                 <button class="btn btn-ghost btn-sm" type="button" id="net-export">导出 CSV</button>
@@ -1135,7 +2444,7 @@
             <p class="panel-note" id="wfp-status-text" role="status">正在读取网络后端…</p>
             <div class="guard-form">
               <input class="path-input" id="wfp-address" placeholder="远端 IP（可空）" spellcheck="false" />
-              <input class="path-input" id="wfp-port" placeholder="端口（可空）" inputmode="numeric" />
+              <input class="path-input" id="wfp-port" placeholder="端口（出站=远端，入站=本机）" inputmode="numeric" />
               <select class="select" id="wfp-protocol">
                 <option value="TCP">TCP</option><option value="UDP">UDP</option><option value="ANY">ANY</option>
               </select>
@@ -1184,6 +2493,8 @@
               <button class="btn btn-ghost btn-sm" type="button" id="guard-rule-reload">重载</button>
             </div>
             <div class="rule-stats" id="guard-rules-summary">正在统计…</div>
+            <div class="rule-audit" id="guard-rule-audit"></div>
+            <div class="enh-rule-stats" id="enh-rule-stats"><span class="enh-muted">正在统计规则命中情况…</span></div>
             <div class="rule-pack-row">
               <button class="btn btn-ghost btn-sm" type="button" id="guard-pack-export">导出规则包</button>
               <button class="btn btn-ghost btn-sm" type="button" id="guard-pack-import">导入规则包</button>
@@ -1236,7 +2547,7 @@
             <div class="guard-rules" id="guard-rules"><p class="panel-note">加载中…</p></div>
           </div>
 
-          <div class="panel-card">
+          <div class="panel-card" id="guard-status-card">
             <div class="card-title">防护状态</div>
             <div class="kv"><span>运行</span><b id="guard-running">—</b></div>
             <div class="kv"><span>R0 内核</span><b id="guard-r0">—</b></div>
@@ -1247,6 +2558,7 @@
             <div class="kv"><span>恶意 / 可疑</span><b id="guard-mal">0 / 0</b></div>
             <div class="kv"><span>处置</span><b id="guard-actioned">隔离 0 · 还原 0 · 删项 0</b></div>
             <div class="kv"><span>扫描队列 / 缓存</span><b id="guard-queue">—</b></div>
+            <div class="kv"><span>实时查毒 / HVM</span><b id="guard-realtime-status">—</b></div>
             <div class="kv"><span>CPU / 内存</span><b id="guard-perf">—</b></div>
             <div class="kv"><span>监视</span><b id="guard-watchers">—</b></div>
             <div class="kv"><span>警告</span><b id="guard-warnings">—</b></div>
@@ -1254,7 +2566,7 @@
             <div class="kv"><span>日志写入</span><b id="guard-log-stat">—</b></div>
           </div>
 
-          <div class="panel-card">
+          <div class="panel-card" id="guard-events-card">
             <div class="card-title">事件
               <select class="select guard-filter" id="guard-filter">
                 <option value="">全部</option>
@@ -1276,6 +2588,116 @@
           </div>
         </section>
 
+        <!-- 高级文件保护 -->
+        <section class="panel-view" data-view="fileprotect" hidden>
+          <p class="panel-desc">按文件或文件夹设置访问权限：只有被授权的程序（按 EXE 完整路径精确匹配）可以读取或修改，其他所有程序——包括资源管理器、命令提示符、脚本以及管理员启动的未授权程序——都会被内核直接拒绝访问，包括您当前登录的账户。</p>
+
+          <div class="fp-hero" id="fp-hero" data-state="disabled">
+            <div class="fp-hero-main">
+              <span class="fp-hero-icon"><svg class="icon"><use href="#i-fileprotect"/></svg></span>
+              <div class="fp-hero-copy">
+                <div class="fp-hero-kicker">内核级访问控制 · DreamAVFilter</div>
+                <div class="fp-hero-title" id="fp-state-title">高级文件保护未启用</div>
+                <p class="fp-hero-sub" id="fp-state-sub">添加要保护的文件或文件夹，为它授权可访问的程序（权限细分读取 / 修改 / 删除 / 重命名），然后启用保护。</p>
+              </div>
+              <span class="fp-state-pill" id="fp-state-pill">未配置</span>
+            </div>
+            <div class="fp-hero-actions">
+              <button class="btn btn-primary btn-sm" type="button" id="fp-enable"><svg class="icon icon-12" aria-hidden="true"><use href="#i-shield"/></svg>启用保护</button>
+              <button class="btn btn-danger-ghost btn-sm" type="button" id="fp-disable">停用保护</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="fp-reapply"><svg class="icon icon-12" aria-hidden="true"><use href="#i-refresh"/></svg>重新下发</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="fp-refresh">刷新</button>
+            </div>
+          </div>
+
+          <div class="fp-alert" id="fp-alert" hidden role="alert">
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+            <div class="fp-alert-copy">
+              <b id="fp-alert-title">保护未生效</b>
+              <p id="fp-alert-text"></p>
+            </div>
+          </div>
+
+          <div class="fp-stats" aria-label="内核拦截统计">
+            <div class="fp-stat fp-stat-danger">
+              <span class="fp-stat-label">拦截总数</span>
+              <b id="fp-stat-blocked">0</b>
+              <small>所有被拒绝的访问</small>
+            </div>
+            <div class="fp-stat">
+              <span class="fp-stat-label">拦截打开 / 列目录</span>
+              <b id="fp-stat-open">0</b>
+              <small>未授权程序尝试打开</small>
+            </div>
+            <div class="fp-stat">
+              <span class="fp-stat-label">拦截读取</span>
+              <b id="fp-stat-read">0</b>
+              <small>句柄读取与查询</small>
+            </div>
+            <div class="fp-stat">
+              <span class="fp-stat-label">拦截写入 / 删除 / 改名</span>
+              <b id="fp-stat-write">0</b>
+              <small>写入、删除、改名、改权限</small>
+            </div>
+            <div class="fp-stat fp-stat-ok">
+              <span class="fp-stat-label">已放行</span>
+              <b id="fp-stat-allowed">0</b>
+              <small>授权程序成功访问</small>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-title fp-card-title">
+              <span>受保护的文件与文件夹</span>
+              <span class="startup-badge" id="fp-count-badge">0 项 · 不限</span>
+            </div>
+            <div class="fp-add-row">
+              <button class="btn btn-secondary btn-sm" type="button" id="fp-add-file"><svg class="icon icon-12" aria-hidden="true"><use href="#i-file"/></svg>添加文件…</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="fp-add-folder"><svg class="icon icon-12" aria-hidden="true"><use href="#i-folder"/></svg>添加文件夹…</button>
+            </div>
+            <div class="fp-manual">
+              <input class="path-input" id="fp-manual-path" type="text" spellcheck="false" autocomplete="off" placeholder="或粘贴完整路径，例如 D:\Private\docs" />
+              <select class="select" id="fp-manual-kind" aria-label="路径类型">
+                <option value="">自动识别</option>
+                <option value="directory">文件夹</option>
+                <option value="file">文件</option>
+              </select>
+              <button class="btn btn-secondary btn-sm" type="button" id="fp-add-manual">添加</button>
+            </div>
+            <div class="fp-list" id="fp-item-list"><p class="panel-note">正在读取受保护路径…</p></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-title">保护状态与内核统计</div>
+            <div class="kv"><span>保护状态</span><b id="fp-kv-state">—</b></div>
+            <div class="kv"><span>高级文件保护端口</span><b id="fp-kv-driver">—</b></div>
+            <div class="kv"><span>内核生效规则</span><b id="fp-kv-rules">—</b></div>
+            <div class="kv"><span>已授权程序</span><b id="fp-kv-procs">—</b></div>
+            <div class="kv"><span>策略版本号</span><b id="fp-kv-generation">—</b></div>
+            <div class="kv"><span>最近成功同步</span><b id="fp-kv-sync">—</b></div>
+            <div class="kv"><span>路径 / 进程解析异常</span><b id="fp-kv-errors">—</b></div>
+            <p class="panel-note" id="fp-kv-pid"></p>
+          </div>
+
+          <div class="panel-card fp-notes-card">
+            <div class="card-title">工作原理与注意事项</div>
+            <ul class="fp-notes" id="fp-notes">
+              <li>受保护的文件夹覆盖其自身和全部子项；受保护的文件覆盖自身（含备用数据流）。</li>
+              <li>只有被授权且具备对应权限位的程序可以访问；其他程序包括当前用户都会被内核拒绝访问。</li>
+              <li>权限细分为「读取」「修改」「删除」「重命名」，可按需任意组合；删除或重命名受保护文件通常还需读取权限来定位路径。</li>
+            </ul>
+            <p class="fp-selfwarn"><svg class="icon icon-12" aria-hidden="true"><use href="#i-alert"/></svg><span>提醒：如果受保护路径还没有授权任何程序，启用后包括您自己在内的所有程序都会被拒绝访问；您仍可以回到这里点击「移除保护」或「停用保护」来解除。</span></p>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-title fp-card-title">
+              <span>最近操作记录</span>
+              <button class="btn btn-ghost btn-sm" type="button" id="fp-events-refresh">刷新记录</button>
+            </div>
+            <div class="fp-events" id="fp-events"><p class="panel-note">还没有操作记录。</p></div>
+          </div>
+        </section>
+
         <!-- 网络控制 -->
         <section class="panel-view" data-view="network" hidden>
           <p class="panel-desc">策略由 DreamAVWfp 内核驱动执行，不修改 Windows 防火墙设置。退出 DreamAV 不会撤销已下发的规则。</p>
@@ -1287,25 +2709,44 @@
             <p class="panel-note" id="net-control-state" role="status">正在读取网络控制状态…</p>
             <div class="net-mode-grid" id="net-mode-grid" role="radiogroup" aria-label="网络控制模式">
               <label class="net-mode"><input type="radio" name="net-mode" value="normal" /><b>正常上网</b><span>不限制；只对下面“禁止联网的程序”添加阻止规则。</span></label>
-              <label class="net-mode"><input type="radio" name="net-mode" value="outbound_only" /><b>只允许出站</b><span>这台电脑可以访问外面，外面不能主动连进来。</span></label>
-              <label class="net-mode"><input type="radio" name="net-mode" value="inbound_only" /><b>只允许入站</b><span>只接受外部连接，默认不允许主动访问外面。</span></label>
-              <label class="net-mode"><input type="radio" name="net-mode" value="lan_only" /><b>仅局域网</b><span>只能和同一局域网内的设备通信，不能访问互联网。</span></label>
-              <label class="net-mode"><input type="radio" name="net-mode" value="whitelist" /><b>仅白名单</b><span>默认禁止访问外面，只放行下面列出的程序、地址或端口。</span></label>
-              <label class="net-mode"><input type="radio" name="net-mode" value="blocked" /><b>拒绝外部连接</b><span>拒绝新的外部入站和出站连接，保留本机回环。</span></label>
+              <label class="net-mode"><input type="radio" name="net-mode" value="outbound_only" /><b>阻止入站 TCP/UDP 新连接</b><span>出站不限制；阻止新的入站 TCP/UDP 连接。</span></label>
+              <label class="net-mode"><input type="radio" name="net-mode" value="inbound_only" /><b>阻止出站 TCP/UDP 新连接</b><span>配置的程序、地址、端口及 DNS/DHCP 例外仍可放行。</span></label>
+              <label class="net-mode"><input type="radio" name="net-mode" value="lan_only" /><b>TCP/UDP 局域网限制</b><span>新连接按已连接接口网段限制；不覆盖其他 IP 协议或既有连接。</span></label>
+              <label class="net-mode"><input type="radio" name="net-mode" value="whitelist" /><b>TCP/UDP 白名单</b><span>对新建 TCP/UDP 连接应用默认阻止和放行规则。</span></label>
+              <label class="net-mode"><input type="radio" name="net-mode" value="blocked" /><b>阻止 TCP/UDP 新连接</b><span>阻止新的 TCP/UDP 入站和出站连接，保留本机回环；不主动切断既有连接。</span></label>
+              <p class="panel-note">DreamAVWfp 在 ALE 连接授权层处理规则，不检查每个数据包；不覆盖所有 IP 协议。本机管理员仍可停止驱动或相关服务。</p>
             </div>
             <div class="net-form-grid">
-              <label>允许联网的程序 <span class="net-field-hint">每行一个完整路径；仅白名单/只允许入站时生效</span>
+              <div class="net-field">
+                <div class="net-field-head"><span>允许联网的程序</span><span class="net-field-hint">每行一个完整路径；TCP/UDP 白名单 / 阻止出站模式时生效</span></div>
                 <textarea class="net-textarea" id="net-allow-programs" rows="3" spellcheck="false" placeholder="C:\\Program Files\\App\\app.exe"></textarea>
-                <button class="btn btn-ghost btn-sm" type="button" id="net-pick-allow">选择程序…</button>
-              </label>
-              <label>禁止联网的程序 <span class="net-field-hint">每行一个完整路径；所有模式都生效</span>
+                <div class="net-field-actions">
+                  <button class="btn btn-ghost btn-sm" type="button" id="net-pick-allow"><svg class="icon icon-12" aria-hidden="true"><use href="#i-folder"/></svg>选择程序文件…</button>
+                  <span class="net-pick-count" id="net-allow-count"></span>
+                </div>
+              </div>
+              <div class="net-field">
+                <div class="net-field-head"><span>禁止联网的程序（程序黑名单）</span><span class="net-field-hint">每行一个完整路径；所有模式都生效</span></div>
                 <textarea class="net-textarea" id="net-block-programs" rows="3" spellcheck="false" placeholder="C:\\Program Files\\App\\game.exe"></textarea>
-                <button class="btn btn-ghost btn-sm" type="button" id="net-pick-block">选择程序…</button>
+                <div class="net-field-actions">
+                  <button class="btn btn-ghost btn-sm" type="button" id="net-pick-block"><svg class="icon icon-12" aria-hidden="true"><use href="#i-folder"/></svg>选择程序文件…</button>
+                  <span class="net-pick-count" id="net-block-count"></span>
+                </div>
+              </div>
+              <label class="net-field">
+                <span class="net-field-head"><span>黑名单 IP / 域名</span><span class="net-field-hint">每行一个 IP、网段或域名；出站和入站都禁止访问，所有模式都生效</span></span>
+                <textarea class="net-textarea" id="net-block-addresses" rows="3" spellcheck="false" placeholder="203.0.113.10&#10;malware.example.com"></textarea>
               </label>
-              <label>允许访问的地址或域名 <span class="net-field-hint">每行一个 IP、网段或域名；域名会在应用时解析</span>
+              <label class="net-field">
+                <span class="net-field-head"><span>黑名单端口</span><span class="net-field-hint">每行一个，格式 TCP:445；阻止出站访问远端该端口及入站访问本机该端口</span></span>
+                <textarea class="net-textarea" id="net-block-ports" rows="3" spellcheck="false" placeholder="TCP:445&#10;UDP:1900"></textarea>
+              </label>
+              <label class="net-field">
+                <span class="net-field-head"><span>允许访问的地址或域名</span><span class="net-field-hint">每行一个 IP、网段或域名；域名会在应用时解析，TCP/UDP 白名单 / 阻止出站模式时生效</span></span>
                 <textarea class="net-textarea" id="net-allow-addresses" rows="3" spellcheck="false" placeholder="10.0.0.0/8&#10;example.com"></textarea>
               </label>
-              <label>允许的端口 <span class="net-field-hint">每行一个，格式 TCP:443</span>
+              <label class="net-field">
+                <span class="net-field-head"><span>允许的端口</span><span class="net-field-hint">每行一个，格式 TCP:443；TCP/UDP 白名单 / 阻止出站模式时生效</span></span>
                 <textarea class="net-textarea" id="net-allow-ports" rows="3" spellcheck="false" placeholder="TCP:443&#10;UDP:53"></textarea>
               </label>
             </div>
@@ -1324,24 +2765,233 @@
               <pre class="net-plan" id="net-plan-preview">还没有预览。</pre>
             </details>
           </div>
+          <div class="panel-card" id="port-guard-card">
+            <div class="card-title">监听端口暴露巡检
+              <span><span class="startup-badge" id="port-audit-badge">未巡检</span>
+              <button class="btn btn-ghost btn-sm" type="button" id="port-audit-refresh">巡检</button>
+              <button class="btn btn-primary btn-sm" type="button" id="port-audit-add" disabled>高危端口加入黑名单</button></span>
+            </div>
+            <p class="panel-note" id="port-audit-summary">只读枚举本机 TCP/UDP 监听端口，识别人人可连的远程桌面、SMB、VNC、数据库、缓存和容器 API 等高危服务。加入黑名单只会填写上方「黑名单端口」，仍需点击「应用网络策略」才会生效，不会自动修改防火墙。</p>
+            <div class="guard-events" id="port-audit-list"><p class="panel-note">点击「巡检」查看当前监听端口。</p></div>
+          </div>
           <div class="panel-card">
             <div class="card-title">强制层状态</div>
             <div class="kv"><span>网络控制</span><b id="net-state-active">未启用</b></div>
             <div class="kv"><span>DreamAVWfp 内核强制</span><b id="net-wfp-state">—</b></div>
             <div class="kv"><span>WFP 驱动</span><b id="net-wfp-driver">—</b></div>
             <div class="kv"><span>WFP 网络控制规则</span><b id="net-wfp-rules">—</b></div>
-            <div class="kv"><span>Windows 防火墙服务</span><b id="net-fw-service">—</b></div>
-            <div class="kv"><span>配置文件</span><b id="net-fw-profiles">—</b></div>
-            <div class="kv"><span>Windows 防火墙规则</span><b id="net-fw-rules">—</b></div>
+            <div class="kv"><span>旧版恢复：防火墙服务</span><b id="net-fw-service">—</b></div>
+            <div class="kv"><span>旧版恢复：配置文件</span><b id="net-fw-profiles">—</b></div>
+            <div class="kv"><span>旧版 DreamAV 规则</span><b id="net-fw-rules">—</b></div>
             <p class="panel-note" id="net-fw-warnings"></p>
           </div>
           <p class="panel-note">提醒：修改网络策略可能断开远程桌面。远程管理服务器时，请先在本地控制台或有带外管理的情况下操作。若无法连接，可运行 <code>python -m dreamav network-control restore</code> 恢复。</p>
         </section>
 
+        <!-- 工具箱 -->
+        <section class="panel-view" data-view="toolbox" hidden>
+          <div class="ws-hero">
+            <div class="ws-hero-copy">
+              <h2>需要什么工具？</h2>
+              <p>常用工具直接打开；低频工具与深度分析已分组收起，也可以直接搜索名称。</p>
+            </div>
+            <label class="ws-search">
+              <svg class="icon icon-14" aria-hidden="true"><use href="#i-search"/></svg>
+              <input id="toolbox-search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索工具，例如 隔离、网络、启动项" aria-label="搜索工具" />
+              <button class="ws-search-clear" type="button" id="toolbox-search-clear" aria-label="清空搜索" hidden>×</button>
+            </label>
+          </div>
+          <section class="tool-group" data-tool-group="common">
+            <div class="tool-group-head">
+              <h3>常用工具</h3>
+              <span>隔离、启动项、网络、信任与文件校验</span>
+            </div>
+            <div class="tool-grid">
+              <button class="tool-link" type="button" data-toolbox-target="quarantine" data-tool-search="隔离区 quarantine 恢复 删除 病毒 样本">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-quarantine"/></svg></span>
+                <span class="tool-link-copy"><b>隔离区</b><small>查看、还原或删除已隔离文件</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="startup" data-tool-search="启动项 startup autorun 自启动 开机">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg></span>
+                <span class="tool-link-copy"><b>启动项管理</b><small>检查开机自启动并启用或停用</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="network" data-tool-search="网络控制 wfp 防火墙 联网 外联 ip 端口">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-network"/></svg></span>
+                <span class="tool-link-copy"><b>网络控制</b><small>按程序管理联网与出站规则</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="trust" data-tool-search="信任区 trust 白名单 排除 可信">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-trust"/></svg></span>
+                <span class="tool-link-copy"><b>信任区</b><small>管理不再查杀的路径与样本</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="fingerprint" data-tool-search="文件指纹 fingerprint hash 哈希 md5 sha1 sha256 sha512 校验 校验码 摘要">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-fileprotect"/></svg></span>
+                <span class="tool-link-copy"><b>文件指纹校验</b><small>计算哈希并比对官方 SHA-256 摘要</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+            </div>
+          </section>
+          <details class="tool-group tool-group-fold" data-tool-group="protect" id="tool-group-protect">
+            <summary><span>防护与隐私</span><small>文件保护、高级防护、安全体验与网址库</small></summary>
+            <div class="tool-grid">
+              <button class="tool-link" type="button" data-toolbox-target="fileprotect" data-tool-search="高级文件保护 fileprotect 文件 权限 加密 过滤">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-fileprotect"/></svg></span>
+                <span class="tool-link-copy"><b>高级文件保护</b><small>限制指定程序访问重要文件</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="suite" data-tool-search="安全体验中心 场景 免打扰 保险库 解除占用 邮件 隐私 通知 右键">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-compass"/></svg></span>
+                <span class="tool-link-copy"><b>安全体验中心</b><small>场景免打扰、保险库、邮件与隐私工具</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="advanced" data-tool-search="高级防护中心 安装拦截 驱动控制 程序执行 零信任 网络 密码 清理 插件">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span>
+                <span class="tool-link-copy"><b>高级防护中心</b><small>细粒度规则、隐私与系统防护</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="urls" data-tool-search="恶意网址库 urls 网址 域名 钓鱼 拦截">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span>
+                <span class="tool-link-copy"><b>恶意网址库</b><small>维护本地恶意网址规则与白名单</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+            </div>
+          </details>
+          <details class="tool-group tool-group-fold" data-tool-group="deep" id="tool-group-deep">
+            <summary><span>深度分析</span><small>威胁溯源、引擎状态、烛龙与 SandboxCatch</small></summary>
+            <div class="tool-grid">
+              <button class="tool-link" type="button" data-toolbox-target="trace" data-tool-search="威胁溯源 trace 攻击链 案件 证据 溯源">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-trace"/></svg></span>
+                <span class="tool-link-copy"><b>威胁溯源</b><small>查看行为链、案件与证据包</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="engines" data-tool-search="引擎详情 engines 模型 引擎 状态">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-engines"/></svg></span>
+                <span class="tool-link-copy"><b>引擎详情</b><small>查看各检测引擎与模型状态</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="cobra" data-tool-search="烛龙引擎 cobra 反病毒 感染型 修复">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-engines"/></svg></span>
+                <span class="tool-link-copy"><b>烛龙引擎</b><small>反病毒综合引擎与感染修复能力</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+              <button class="tool-link" type="button" data-toolbox-target="sandbox" data-tool-search="sandboxcatch 沙箱 云镜 动态分析 ai">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-sandbox"/></svg></span>
+                <span class="tool-link-copy"><b>SandboxCatch</b><small>沙箱联动与云镜动态分析</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
+            </div>
+          </details>
+          <p class="ws-empty" id="toolbox-empty" hidden>没有匹配的工具，换一个关键词试试。</p>
+        </section>
+
+        <!-- 文件指纹校验 -->
+        <section class="panel-view" data-view="fingerprint" hidden>
+          <p class="panel-desc">本地流式计算文件指纹并与官方摘要比对；只读取文件内容，不联网、不上传、不修改文件。支持把文件拖入窗口。</p>
+          <div class="enh-fp" id="enh-fp">
+            <div class="enh-fp-card">
+              <div class="enh-fp-head">
+                <div class="enh-fp-title">文件指纹校验</div>
+                <div class="enh-fp-sub">支持 MD5 / SHA-1 / SHA-256 / SHA-512；粘贴期望摘要会自动识别算法并比对。</div>
+              </div>
+              <label class="field" for="enh-fp-path"><span>文件路径</span>
+                <input id="enh-fp-path" class="enh-fp-input" type="text" spellcheck="false" autocomplete="off" placeholder="粘贴文件完整路径，或把文件拖到下方区域" />
+              </label>
+              <div class="enh-fp-row">
+                <button class="btn btn-primary" type="button" id="enh-fp-run">计算指纹</button>
+                <button class="btn btn-ghost" type="button" id="enh-fp-clear">清空</button>
+              </div>
+              <div class="enh-fp-drop" id="enh-fp-drop" tabindex="0" role="button" aria-label="把文件拖到这里进行指纹校验">
+                <svg class="icon" aria-hidden="true"><use href="#i-fileprotect"/></svg>
+                <div class="enh-fp-drop-copy">
+                  <b>把文件拖到这里</b>
+                  <span>自动填入路径并开始计算；也可以直接在上方粘贴路径。</span>
+                </div>
+              </div>
+              <label class="field" for="enh-fp-expected"><span>期望摘要 <small class="enh-fp-optional">可选 · 粘贴 MD5 / SHA-1 / SHA-256 / SHA-512，自动识别并比对</small></span>
+                <input id="enh-fp-expected" class="enh-fp-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="例如：e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" />
+              </label>
+              <p class="enh-fp-hint" id="enh-fp-hint">按长度自动识别：32 位 MD5 · 40 位 SHA-1 · 64 位 SHA-256 · 128 位 SHA-512；支持空格、冒号与“SHA256:”前缀。修改期望值后会立即重新比对已算出的指纹。</p>
+            </div>
+            <div class="enh-fp-result" id="enh-fp-result" hidden></div>
+          </div>
+        </section>
+
+        <!-- 设置 -->
+        <section class="panel-view" data-view="settings" hidden>
+          <div class="ws-hero">
+            <div class="ws-hero-copy">
+              <h2>常用设置</h2>
+              <p>这里只放真正需要改的选项；其余细节留在对应防护页面中。</p>
+            </div>
+          </div>
+          <div class="panel-card ws-card" id="settings-ui-mode-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">界面模式</div>
+                <div class="enh-card-sub">标准模式只显示常用功能；专家模式展开高级选项与低频工具，随时可以切换。</div>
+              </div>
+              <span class="enh-pill" id="settings-ui-mode-pill">标准模式</span>
+            </div>
+            <div class="ws-choice-row" role="group" aria-label="界面模式">
+              <button class="ws-choice" type="button" data-ui-mode-set="standard">
+                <b>标准模式</b><span>界面干净、聚焦常用操作</span>
+              </button>
+              <button class="ws-choice" type="button" data-ui-mode-set="expert">
+                <b>专家模式</b><span>展开高级选项与全部工具分组</span>
+              </button>
+            </div>
+          </div>
+          <div class="panel-card ws-card" id="settings-theme-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">外观主题</div>
+                <div class="enh-card-sub">与顶栏的主题按钮保持同步。</div>
+              </div>
+            </div>
+            <div class="ws-choice-row ws-choice-row-3" role="group" aria-label="外观主题">
+              <button class="ws-choice" type="button" data-theme-set="light"><b>浅色</b><span>明亮、清晰</span></button>
+              <button class="ws-choice" type="button" data-theme-set="dark"><b>深色</b><span>低亮度环境</span></button>
+              <button class="ws-choice" type="button" data-theme-set="system"><b>跟随系统</b><span>自动切换</span></button>
+            </div>
+          </div>
+          <div class="panel-card ws-card" id="settings-links-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">引导与组件</div>
+                <div class="enh-card-sub">首次使用时可以重新播放引导，也可以直接检查或安装驱动组件。</div>
+              </div>
+            </div>
+            <div class="ws-link-grid">
+              <button class="ws-link" type="button" id="settings-open-guide"><b>重新打开首次使用向导</b><span>重新选择防护后端、档位与基础设置</span></button>
+              <button class="ws-link" type="button" id="settings-open-tour"><b>重新查看界面导览</b><span>快速了解五个一级入口</span></button>
+              <button class="ws-link" type="button" id="settings-open-driver"><b>驱动与组件</b><span>检查、安装并加载内核驱动、网络与文件过滤组件</span></button>
+            </div>
+          </div>
+          <details class="panel-card ws-card ux-shortcuts" id="settings-shortcuts">
+            <summary>
+              <span class="ux-shortcuts-title">键盘快捷键</span>
+              <span class="ux-shortcuts-sub">不用鼠标也能快速切换页面、搜索和关闭浮层</span>
+              <svg class="icon icon-14 ux-shortcuts-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+            </summary>
+            <div class="ux-shortcut-grid">
+              <div class="ux-shortcut-row"><span class="ux-keys"><kbd>Alt</kbd><kbd>1</kbd>…<kbd>5</kbd></span><span>切换 安全扫描 / 主动防御 / 工具箱 / 日志与报告 / 设置与关于</span></div>
+              <div class="ux-shortcut-row"><span class="ux-keys"><kbd>Ctrl</kbd>+<kbd>K</kbd></span><span>打开全局搜索与命令面板，可跳转页面或执行快速扫描</span></div>
+              <div class="ux-shortcut-row"><span class="ux-keys"><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span>扫描结果出现后，定位到结果筛选框</span></div>
+              <div class="ux-shortcut-row"><span class="ux-keys"><kbd>Esc</kbd></span><span>逐层关闭详情、侧面板、命令面板或当前弹窗</span></div>
+            </div>
+          </details>
+        </section>
+
+        <!-- 设置 · AI 配置助手（卡片由 clarity.js 归位，保留原有控件与事件） -->
+        <section class="panel-view" data-view="settings-ai" hidden></section>
+
         <!-- 关于 -->
         <section class="panel-view" data-view="about" hidden>
           <div class="about-brand">
-            <span class="about-mark"><svg class="icon"><use href="#i-shield"/></svg></span>
+            <span class="about-mark"><svg class="brand-svg" viewBox="0 0 256 256" aria-hidden="true"><use href="#i-brand-mark"/></svg></span>
             <div>
               <div class="about-name">DreamAV</div>
               <div class="about-sub">本地扫描与主动防护 · <span id="about-version">—</span></div>
@@ -1352,6 +3002,21 @@
             <div class="kv"><span>项目目录</span><code id="about-root">—</code></div>
             <div class="kv"><span>日志文件</span><code id="about-log">—</code></div>
             <div class="kv"><span>报告目录</span><code id="about-reports">—</code></div>
+          </div>
+          <div class="panel-card enh-diag" id="enh-diag-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">运行诊断</div>
+                <div class="enh-card-sub">只读检查磁盘、数据目录、日志、隔离区、驱动安装组件与引擎资产；可复制文本摘要用于排障，不会上传任何信息。</div>
+              </div>
+              <span class="enh-pill" id="enh-diag-pill">尚未检查</span>
+            </div>
+            <div class="enh-diag-summary" id="enh-diag-summary">正在读取运行环境…</div>
+            <div class="enh-diag-actions">
+              <button class="btn btn-sm btn-secondary" type="button" id="enh-diag-refresh">重新检查</button>
+              <button class="btn btn-sm btn-ghost" type="button" id="enh-diag-copy" disabled>复制诊断信息</button>
+            </div>
+            <div class="enh-diag-checks" id="enh-diag-checks"></div>
           </div>
           <div class="panel-card">
             <div class="card-title">资源管理器右键扫描
@@ -1384,7 +3049,7 @@
   <div class="wizard-box" role="dialog" aria-modal="true" aria-labelledby="wizard-title" aria-describedby="wizard-subtitle">
     <aside class="wizard-aside">
       <div class="wizard-brand">
-        <span class="wizard-brand-mark"><svg class="icon"><use href="#i-shield"/></svg></span>
+        <span class="wizard-brand-mark"><svg class="brand-svg" viewBox="0 0 256 256" aria-hidden="true"><use href="#i-brand-mark"/></svg></span>
         <div>
           <div class="wizard-brand-name">Dream<span>AV</span></div>
           <div class="wizard-brand-sub">首次使用向导</div>
@@ -1393,13 +3058,13 @@
       <ol class="wizard-step-list" id="wizard-steps" aria-label="向导步骤"></ol>
       <div class="wizard-aside-note">
         <svg class="icon icon-12" aria-hidden="true"><use href="#i-lock"/></svg>
-        <span>扫描与判定都在本机完成，不会上传文件。</span>
+        <span>扫描在本机完成；向导里的设置与 AI 密钥只保存在这台电脑。</span>
       </div>
     </aside>
     <div class="wizard-main">
       <div class="wizard-head">
         <div class="wizard-head-copy">
-          <div class="wizard-kicker" id="wizard-kicker">第 1 步，共 5 步</div>
+          <div class="wizard-kicker" id="wizard-kicker">第 1 步，共 7 步</div>
           <h2 id="wizard-title">认识 DreamAV</h2>
           <p class="wizard-sub" id="wizard-subtitle"></p>
         </div>
@@ -1410,7 +3075,7 @@
       <div class="wizard-progress" aria-hidden="true"><span id="wizard-progress-bar"></span></div>
       <div class="wizard-body" id="wizard-body"></div>
       <div class="wizard-foot">
-        <span class="wizard-hint" id="wizard-hint">约 1 分钟完成，之后都能修改</span>
+        <span class="wizard-hint" id="wizard-hint">约 3 分钟完成，之后都能修改</span>
         <div class="wizard-actions">
           <button class="btn btn-ghost btn-sm" type="button" id="wizard-skip">暂时跳过</button>
           <button class="btn btn-ghost btn-sm" type="button" id="wizard-back">上一步</button>
@@ -1432,8 +3097,8 @@
     </div>
     <p class="access-gate-message" id="access-gate-message">这一步需要验证访问密码。</p>
     <div class="access-gate-panel" id="access-gate-windows" hidden>
-      <p class="access-gate-note">会打开 Windows 自己的安全桌面验证窗口，请输入当前 Windows 账户密码。</p>
-      <button class="btn btn-primary btn-sm" type="button" id="access-gate-win">打开 Windows 安全桌面</button>
+      <p class="access-gate-note">将进入 DreamAV 独立安全桌面（全屏背景为当前画面的模糊暗化，不会黑屏），在那里用 DreamAV 自绘密码框输入访问密码（不是 Windows 账户密码，也不弹 Windows 凭据界面）。</p>
+      <button class="btn btn-primary btn-sm" type="button" id="access-gate-win">打开安全桌面验证</button>
     </div>
     <div class="access-gate-panel" id="access-gate-password" hidden>
       <div class="guard-form">
@@ -1473,10 +3138,17 @@
 </div>
 
 <div class="desktop-alerts" id="desktop-alerts" role="status" aria-live="assertive"></div>
-<div class="toast" id="toast" role="status" aria-live="polite" data-tone="info">
-  <span class="toast-icon" id="toast-icon" aria-hidden="true"></span>
-  <span class="toast-text" id="toast-text"></span>
-</div>
+<div class="toast-stack" id="toast-stack" role="region" aria-label="操作提示" aria-live="polite" aria-relevant="additions"></div>
+<script src="lvdou_tts.js"></script>
 <script src="app.js"></script>
+<script src="log_center.js"></script>
+<script src="enhancements.js"></script>
+<script src="security_suite.js"></script>
+<script src="advanced_suite.js"></script>
+<script src="clarity.js"></script>
+<script src="guard_clean.js"></script>
+<script src="tools_clean.js"></script>
+<script src="ux.js"></script>
+<script src="beauty.js"></script>
 </body>
 </html>

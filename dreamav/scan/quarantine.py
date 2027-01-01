@@ -21,6 +21,8 @@ import base64
 import hashlib
 import json
 import os
+import re
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -31,6 +33,38 @@ from ..crypto.pq import HYBRID_SCHEME, PQCryptoError, PQUnavailable, PQVault, op
 
 _KEY = b"DreamAV-quarantine"
 _VAULT_NAME = "pq_vault.json"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _normalize_sha(sha: str) -> str:
+    """只接受 64 位十六进制 SHA-256，避免把任意字符串拼进文件名。"""
+    value = str(sha or "").strip().lower()
+    if not _SHA256_RE.match(value):
+        raise ValueError("隔离条目的 SHA256 无效")
+    return value
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """同目录临时文件 + fsync + 原子替换，避免崩溃时留下半截隔离文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                    dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _keystream(nonce: bytes, length: int) -> bytes:
@@ -81,7 +115,8 @@ class Quarantine:
         self._vault: PQVault | None = None
 
     def _paths(self, sha: str) -> tuple[Path, Path]:
-        return self.root / f"{sha}.quar", self.root / f"{sha}.json"
+        digest = _normalize_sha(sha)
+        return self.root / f"{digest}.quar", self.root / f"{digest}.json"
 
     def _get_vault(self) -> PQVault:
         if self._vault is None:
@@ -89,7 +124,10 @@ class Quarantine:
         return self._vault
 
     def contains(self, sha: str) -> bool:
-        blob, meta = self._paths(sha)
+        try:
+            blob, meta = self._paths(sha)
+        except ValueError:
+            return False
         return blob.exists() and meta.exists()
 
     # ------------------------------------------------------------ add
@@ -107,9 +145,7 @@ class Quarantine:
     def _write_entry(self, original_path: str, data: bytes, sha256: str, verdict: str,
                      score: float, reasons: list[str], *, force_pq: bool,
                      quarantined_at: str | None = None) -> QuarantineEntry:
-        sha256 = str(sha256 or "").strip().lower()
-        if len(sha256) != 64:
-            raise ValueError("隔离条目的 SHA256 无效")
+        sha256 = _normalize_sha(sha256)
         stamp = quarantined_at or time.strftime("%Y-%m-%dT%H:%M:%S")
         content_sha256 = hashlib.sha256(data).hexdigest()
         header = {
@@ -134,15 +170,18 @@ class Quarantine:
                 public_x, public_ml = self._get_vault().hybrid_public()
                 envelope = seal_hybrid(data, x25519_public=public_x,
                                        mlkem_public=public_ml, aad=aad)
-                blob_path.write_bytes(b"QPQ2" + base64.b64decode(envelope["ciphertext"]))
-                encryption = HYBRID_SCHEME
             except (PQCryptoError, PQUnavailable, OSError):
                 envelope = None
-        if envelope is None:
+        if envelope is not None:
+            blob_bytes = b"QPQ2" + base64.b64decode(envelope["ciphertext"])
+            encryption = HYBRID_SCHEME
+        else:
             nonce = os.urandom(16)
             nonce_hex = nonce.hex()
-            blob_path.write_bytes(_xor(data, nonce))
+            blob_bytes = _xor(data, nonce)
             encryption = "xor-obfuscation"
+            header = dict(header)
+            header["version"] = 1
         entry = QuarantineEntry(
             sha256=sha256, original_path=str(original_path), size=len(data),
             verdict=str(verdict), score=float(score), reasons=list(reasons),
@@ -155,26 +194,44 @@ class Quarantine:
         meta["aad_header"] = header
         if envelope is not None:
             meta["envelope"] = envelope
-        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False),
-                             encoding="utf-8")
+        old_blob = blob_path.read_bytes() if blob_path.is_file() else None
+        try:
+            _atomic_write_bytes(blob_path, blob_bytes)
+            _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False))
+        except Exception:
+            # 写元数据失败时尽量恢复旧密文，避免留下“新密文 + 旧元数据”的错配。
+            try:
+                if old_blob is None:
+                    if blob_path.exists():
+                        blob_path.unlink()
+                else:
+                    _atomic_write_bytes(blob_path, old_blob)
+            except OSError:
+                pass
+            raise
         return entry
 
     # ------------------------------------------------------------ read
     def _read_meta(self, sha256: str) -> dict[str, Any]:
-        _, meta_path = self._paths(sha256)
+        digest = _normalize_sha(sha256)
+        _, meta_path = self._paths(digest)
         if not meta_path.is_file():
-            raise FileNotFoundError(f"隔离区无此条目: {sha256}")
+            raise FileNotFoundError(f"隔离区无此条目: {digest}")
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise PQCryptoError(f"隔离元数据损坏: {exc}") from exc
         if not isinstance(data, dict):
             raise PQCryptoError("隔离元数据不是 JSON 对象")
+        declared = str(data.get("sha256") or "").strip().lower()
+        if declared and declared != digest:
+            raise PQCryptoError("隔离元数据 SHA256 与条目文件名不一致")
         return data
 
     def _entry_bytes(self, sha256: str) -> tuple[dict[str, Any], bytes]:
-        meta = self._read_meta(sha256)
-        blob_path, _ = self._paths(sha256)
+        digest = _normalize_sha(sha256)
+        meta = self._read_meta(digest)
+        blob_path, _ = self._paths(digest)
         if not blob_path.is_file():
             raise FileNotFoundError(f"隔离区无此条目: {sha256}")
         if meta.get("version") == 2 and isinstance(meta.get("envelope"), dict):
@@ -197,7 +254,7 @@ class Quarantine:
         expected = str(
             meta.get("content_sha256")
             or (meta.get("aad_header") or {}).get("content_sha256")
-            or meta.get("sha256") or sha256).lower()
+            or meta.get("sha256") or digest).strip().lower()
         if hashlib.sha256(data).hexdigest() != expected:
             raise PQCryptoError("隔离内容 SHA-256 校验失败")
         return meta, data
@@ -206,21 +263,124 @@ class Quarantine:
         """不还原到磁盘，直接取明文（用于二次分析）。"""
         return self._entry_bytes(sha256)[1]
 
-    def restore(self, sha256: str, target: Path | str | None = None) -> Path:
+    def restore(self, sha256: str, target: Path | str | None = None, *,
+                overwrite: bool = False) -> Path:
+        """还原隔离文件。
+
+        默认拒绝覆盖已存在的目标文件，并以原子写入避免只写回半截内容。
+        ``overwrite=True`` 时才替换已有目标（先写同目录临时文件再原子替换）。
+        """
         meta, data = self._entry_bytes(sha256)
-        dest = Path(target) if target else Path(str(meta.get("original_path") or sha256))
+        if target is None:
+            original = str(meta.get("original_path") or "").strip()
+            if not original:
+                raise ValueError("隔离条目缺少原路径，请显式指定还原目标")
+            dest = Path(original)
+            if not dest.is_absolute():
+                raise ValueError("隔离条目的原路径不是绝对路径，已拒绝还原")
+        else:
+            dest = Path(target)
+        if dest.exists() and not overwrite:
+            raise FileExistsError(f"目标已存在，拒绝覆盖：{dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+        if overwrite:
+            _atomic_write_bytes(dest, data)
+        else:
+            # "xb" 原子拒绝覆盖，即使预检之后出现了同名文件。
+            with open(dest, "xb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
         return dest
 
     def remove(self, sha256: str) -> bool:
-        blob, meta_path = self._paths(sha256)
+        try:
+            blob, meta_path = self._paths(sha256)
+        except ValueError:
+            return False
         removed = False
         for path in (blob, meta_path):
             if path.exists():
                 path.unlink()
                 removed = True
         return removed
+
+    def verify_entry(self, sha256: str) -> dict[str, Any]:
+        """校验单条隔离项：元数据、密文、解密结果、内容哈希与大小。"""
+        result: dict[str, Any] = {
+            "ok": False, "sha256": str(sha256 or "").strip().lower(),
+            "version": 0, "encryption": "", "size": 0,
+            "expected_size": None, "original_path": "", "errors": [],
+        }
+        try:
+            digest = _normalize_sha(sha256)
+            result["sha256"] = digest
+            blob_path, meta_path = self._paths(digest)
+            if not meta_path.is_file():
+                result["errors"].append("缺少元数据文件")
+            if not blob_path.is_file():
+                result["errors"].append("缺少密文文件")
+            if result["errors"]:
+                return result
+            meta = self._read_meta(digest)
+            result["version"] = int(meta.get("version") or 1)
+            result["encryption"] = str(meta.get("encryption") or "")
+            result["original_path"] = str(meta.get("original_path") or "")
+            declared_size = meta.get("size")
+            if isinstance(declared_size, int) and declared_size >= 0:
+                result["expected_size"] = declared_size
+            _meta, data = self._entry_bytes(digest)
+            result["size"] = len(data)
+            if result["expected_size"] is not None and result["expected_size"] != len(data):
+                result["errors"].append(
+                    f"大小不一致：元数据 {result['expected_size']} 字节，实际 {len(data)} 字节")
+            if meta.get("content_sha256"):
+                actual_sha = hashlib.sha256(data).hexdigest()
+                if str(meta.get("content_sha256")).strip().lower() != actual_sha:
+                    result["errors"].append("content_sha256 与解密内容不一致")
+        except (ValueError, OSError, PQCryptoError, KeyError, TypeError) as exc:
+            result["errors"].append(f"{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 单条校验不能中断整库校验
+            result["errors"].append(f"{type(exc).__name__}: {exc}")
+        result["ok"] = not result["errors"]
+        return result
+
+    def verify_all(self) -> dict[str, Any]:
+        """校验整个隔离区，并列出缺少元数据的孤立密文文件。"""
+        failed: list[dict[str, Any]] = []
+        checked = 0
+        valid = 0
+        orphan_blobs: list[str] = []
+        meta_stems: set[str] = set()
+        for meta_path in sorted(self.root.glob("*.json")):
+            if meta_path.name == _VAULT_NAME:
+                continue
+            checked += 1
+            stem = meta_path.stem
+            meta_stems.add(stem.lower())
+            report = self.verify_entry(stem)
+            if report.get("ok"):
+                valid += 1
+            else:
+                failed.append({
+                    "sha256": report.get("sha256", stem),
+                    "errors": report.get("errors", []),
+                })
+        for blob_path in sorted(self.root.glob("*.quar")):
+            stem = blob_path.stem.lower()
+            if stem not in meta_stems:
+                orphan_blobs.append(stem)
+        for stem in orphan_blobs:
+            failed.append({"sha256": stem, "errors": ["孤立密文文件（缺少元数据）"]})
+        return {
+            "ok": not failed,
+            "checked": checked,
+            "valid": valid,
+            "failed": failed[:200],
+            "failed_count": len(failed),
+            "orphan_blobs": orphan_blobs[:200],
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
 
     def migrate_pq(self) -> dict[str, Any]:
         """把旧 XOR 条目原地升级为 PQ 混合加密；失败条目保持原样。"""
@@ -232,7 +392,13 @@ class Quarantine:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            sha = str(meta.get("sha256") or meta_path.stem).lower()
+            if not isinstance(meta, dict):
+                continue
+            sha = str(meta.get("sha256") or meta_path.stem).strip().lower()
+            if sha != meta_path.stem.lower() or not _SHA256_RE.match(sha):
+                failed.append({"sha256": sha,
+                               "error": "元数据 SHA256 与文件名不一致或格式无效"})
+                continue
             if meta.get("version") == 2 and meta.get("envelope"):
                 skipped += 1
                 continue

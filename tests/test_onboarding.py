@@ -148,6 +148,59 @@ def test_install_drivers_reports_partial_failure(tmp_path, monkeypatch) -> None:
     assert "completed_at" not in marker
 
 
+def test_install_drivers_reports_script_failure_when_components_already_ready(tmp_path, monkeypatch) -> None:
+    """安装包漏带脚本/驱动时组件可能已就绪，不能因此返回空错误（界面会显示未知错误）。"""
+    monkeypatch.setattr(onboarding, "is_admin", lambda: True)
+    monkeypatch.setattr(onboarding, "probe_setup",
+                        lambda root=None: _components(kernel=True, wfp=True, filter=True))
+
+    def runner(command, timeout):
+        return subprocess.CompletedProcess(command, 1, "", "找不到完整控制驱动包文件")
+
+    result = onboarding.install_drivers(data_dir=tmp_path, runner=runner)
+    assert result["ok"] is False
+    assert result["failed"] == ["kernel", "wfp", "filter"]
+    assert "驱动安装脚本执行失败" in result["error"]
+    assert "找不到完整控制驱动包文件" in result["error"]
+    marker = onboarding.load_marker(tmp_path)
+    assert marker["last_ok"] is False
+    assert marker["last_error"] == result["error"]
+
+
+def test_install_drivers_missing_bundle_reports_clear_error(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(onboarding, "is_admin", lambda: True)
+    monkeypatch.setattr(onboarding, "probe_setup",
+                        lambda root=None: _components(kernel=True, wfp=True, filter=True))
+    called: list[list[str]] = []
+
+    def runner(command, timeout):
+        called.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    result = onboarding.install_drivers(data_dir=tmp_path, project_root=tmp_path, runner=runner)
+    assert result["ok"] is False
+    assert called == []
+    assert set(result["failed"]) == {"kernel", "wfp", "filter"}
+    assert "找不到安装脚本" in result["error"]
+    assert "install-test.ps1" in result["error"]
+    payload = onboarding.driver_payload_status(project_root=tmp_path)
+    assert payload["ok"] is False
+    assert any("install-test.ps1" in item for item in payload["missing"])
+    assert any("DreamAVKernelPackage" in item for item in payload["missing"])
+
+
+def test_onboarding_apply_reports_missing_payload_before_elevation(tmp_path, monkeypatch) -> None:
+    from dreamav.gui_web.api import WebApi
+
+    monkeypatch.setattr(onboarding, "PROJECT_ROOT", tmp_path)
+    result = WebApi(project_root=tmp_path).onboarding_apply()
+    assert result["ok"] is False
+    assert "缺少驱动安装组件" in result["error"]
+    assert "install-test.ps1" in result["error"]
+    assert result["missing_payload"]
+    assert not onboarding.marker_path(tmp_path).exists()
+
+
 def test_install_drivers_rejects_unknown_component(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(onboarding, "is_admin", lambda: True)
     result = onboarding.install_drivers(["kernel", "nope"], data_dir=tmp_path)

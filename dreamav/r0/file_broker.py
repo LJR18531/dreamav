@@ -52,6 +52,7 @@ class FileScanBroker:
         suspicious_policy: str = "block",
         deny_all: bool = False,
         deny_all_path: str = "",
+        fast_scan_threshold: int = 16 * 1024 * 1024,
     ) -> None:
         self._engine_factory = engine_factory
         self._engine: Any = None
@@ -65,6 +66,12 @@ class FileScanBroker:
         self._audit = AuditLog(audit_path or (Path(DATA_DIR) / "logs" / "r0_files.jsonl"),
                                persist_mode="important", max_bytes=16 * 1024 * 1024)
         self.include_system = bool(include_system)
+        # 路径过滤发生在每次门控请求与文件事件上；DATA_DIR/安装目录/系统目录
+        # 在进程生命周期内不变，启动时归一化一次，避免逐事件重复 abspath/normcase。
+        self._data_prefix = os.path.normcase(os.path.abspath(str(DATA_DIR))) + os.sep
+        self._root_prefix = os.path.normcase(os.path.abspath(str(PROJECT_ROOT))) + os.sep
+        self._windows_prefix = os.path.normcase(os.path.abspath(
+            os.environ.get("SystemRoot") or r"C:\Windows")) + os.sep
         self.gate = bool(gate)
         self.fail_closed = bool(fail_closed)
         self.on_result = on_result
@@ -78,6 +85,7 @@ class FileScanBroker:
         self.suspicious_policy = suspicious_policy
         self.deny_all = bool(deny_all)
         self.deny_all_path = os.path.abspath(deny_all_path) if deny_all_path else ""
+        self.fast_scan_threshold = max(0, int(fast_scan_threshold))
         if self.deny_all and (not self.gate or not self.deny_all_path or self.fail_closed):
             raise ValueError("--deny-all 需要 gate、精确测试文件路径，并使用 fail-open")
 
@@ -104,7 +112,10 @@ class FileScanBroker:
                         "trusted": 0, "malicious": 0, "suspicious": 0,
                         "blocked": 0, "allowed": 0, "errors": 0,
                         "cache_hits": 0, "cache_misses": 0,
-                        "queue_dropped": 0}
+                        "queue_dropped": 0,
+                        "rust_fast_scans": 0, "rust_fast_clean": 0,
+                        "rust_fast_malicious": 0, "rust_deep_scans": 0,
+                        "rust_fast_errors": 0}
 
     @property
     def running(self) -> bool:
@@ -359,6 +370,9 @@ class FileScanBroker:
         try:
             identity = self._file_identity(path)
         except OSError as exc:
+            if self._is_missing_error(exc):
+                return self._finish_missing_gate(message_id, request_id, path, event,
+                                                 "file-identity", exc)
             return self._finish_gate(message_id, request_id, path, event, DECISION_ERROR,
                                      "file-identity", f"无法读取文件身份: {type(exc).__name__}: {exc}")
         cached = self._cache_get(identity)
@@ -374,11 +388,20 @@ class FileScanBroker:
         with self._lock:
             self._counts["cache_misses"] += 1
 
+        large = self.fast_scan_threshold > 0 and int(identity[2]) > self.fast_scan_threshold
+        rust_raw: dict[str, Any] | None = None
+        if large:
+            # 大文件只读一遍：Rust realtime_scan 流式校验整文件 SHA-256，
+            # 直接拿它的哈希继续信任判定，避免 Python hashlib 再完整读一遍。
+            rust_raw = self._run_rust_large_scan(path, identity)
         try:
-            digest = sha256_file(path)
+            digest = rust_raw["sha256"] if rust_raw is not None else sha256_file(path)
             if self._file_identity(path) != identity:
                 raise OSError("计算 SHA256 期间文件身份或元数据发生变化")
         except Exception as exc:  # noqa: BLE001
+            if self._is_missing_error(exc):
+                return self._finish_missing_gate(message_id, request_id, path, event,
+                                                 "hash", exc)
             return self._finish_gate(message_id, request_id, path, event, DECISION_ERROR,
                                      "hash", f"无法计算 SHA256: {type(exc).__name__}: {exc}")
         trusted = self._trust.is_trusted_path(path, digest)
@@ -398,7 +421,8 @@ class FileScanBroker:
             self._emit(entry)
             return entry
 
-        entry, error = self._scan_gate(path, digest, event, identity)
+        entry, error = self._scan_gate(path, digest, event, identity,
+                                       rust_raw=rust_raw, rust_attempted=large)
         if error:
             decision = DECISION_ERROR
             return self._finish_gate(message_id, request_id, path, event, decision,
@@ -431,6 +455,25 @@ class FileScanBroker:
                 self._counts["suspicious"] += 1
         return self._finish_gate(message_id, request_id, path, event, decision,
                                  verdict, "引擎判定", entry=entry)
+
+    @staticmethod
+    def _is_missing_error(exc: BaseException) -> bool:
+        """文件在门控/扫描前已被删除或改名（Windows 错误 2/3 或 FileNotFoundError）。"""
+        if isinstance(exc, FileNotFoundError):
+            return True
+        return isinstance(exc, OSError) and getattr(exc, "winerror", None) in (2, 3)
+
+    def _finish_missing_gate(self, message_id: int, request_id: int, path: str,
+                             event: dict[str, Any], stage: str,
+                             exc: BaseException) -> dict[str, Any]:
+        detail = f"文件在扫描前已消失（{stage}），跳过扫描: {type(exc).__name__}: {exc}"
+        if not self.fail_closed:
+            with self._lock:
+                self._counts["skipped"] += 1
+            return self._finish_gate(message_id, request_id, path, event,
+                                     DECISION_ALLOW, "missing", detail)
+        return self._finish_gate(message_id, request_id, path, event,
+                                 DECISION_ERROR, f"{stage}-missing", detail)
 
     def _finish_gate(self, message_id: int, request_id: int, path: str,
                      event: dict[str, Any], decision: int, verdict: str, detail: str,
@@ -505,9 +548,166 @@ class FileScanBroker:
             while len(self._decision_cache) > self.cache_capacity:
                 self._decision_cache.popitem(last=False)
 
-    def _scan_gate(self, path: str, digest: str, event: dict[str, Any],
-                   identity: tuple[int, int, int, int]) -> tuple[dict[str, Any], str]:
+    @staticmethod
+    def _win_identity_matches(identity: tuple[int, int, int, int], info: Any) -> bool:
+        """对比 os.stat 身份与 Win32 句柄身份。
+
+        CPython 在 Windows 的 ``st_dev`` 编码与 ``GetFileInformationByHandle`` 的
+        卷序列号不同，但 ``st_ino``/大小/mtime_ns 一致，因此这里核验后三项。
+        """
+        index = (int(info.index_high) << 32) | int(info.index_low)
+        return (int(identity[1]) == index and int(identity[2]) == int(info.size)
+                and int(identity[3]) == int(info.mtime_ns))
+
+    def _run_rust_large_scan(self, path: str,
+                             identity: tuple[int, int, int, int]) -> dict[str, Any] | None:
+        """运行一次大文件 Rust 快扫，校验大小/文件身份后返回规范化原始结果。"""
+        if self.fast_scan_threshold <= 0 or int(identity[2]) <= self.fast_scan_threshold:
+            return None
         try:
+            from .. import rust_core
+
+            if not rust_core.available():
+                return None
+            started = time.perf_counter()
+            result: Any = None
+            # 优先在已验证的只共享读句柄上执行 Rust 快扫：既不再按路径重开文件，
+            # 也在扫描期间阻止写入/替换/删除。已验证文件拒绝非 NTFS、重解析点与
+            # 硬链接；旧 DLL 或句柄不可用时保持原路径扫描回退。
+            try:
+                from ..guard.winapi import verified_file
+
+                with verified_file(path) as (handle, info):
+                    if self._win_identity_matches(identity, info):
+                        result = rust_core.realtime_scan_handle(
+                            handle, path, expected_size=info.size)
+            except Exception:  # noqa: BLE001 - 回退原路径扫描
+                result = None
+            if not isinstance(result, dict):
+                result = rust_core.realtime_scan(path)
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._counts["rust_fast_errors"] += 1
+            self._last_error = f"Rust 实时快扫失败，回退完整扫描: {type(exc).__name__}: {exc}"
+            return None
+        if not isinstance(result, dict):
+            return None
+        try:
+            size = int(result.get("size") or 0)
+            sha = str(result.get("sha256") or "")
+            recommended = str(result.get("recommended") or "")
+            needs_deep = bool(result.get("needs_deep_scan"))
+            flags = [str(item) for item in (result.get("risk_flags") or [])]
+            prefix = int(result.get("analyzed_prefix_bytes") or 0)
+            version = str(result.get("version") or "")
+            infection = result.get("pe_infection") if isinstance(result.get("pe_infection"), dict) else {}
+        except Exception:  # noqa: BLE001
+            with self._lock:
+                self._counts["rust_fast_errors"] += 1
+            return None
+        if size != int(identity[2]) or not sha:
+            with self._lock:
+                self._counts["rust_fast_errors"] += 1
+            return None
+        try:
+            if self._file_identity(path) != identity:
+                return None
+        except OSError:
+            return None
+        return {
+            "sha256": sha.casefold(), "size": size, "recommended": recommended,
+            "needs_deep": needs_deep, "flags": flags, "prefix": prefix,
+            "version": version, "infection": infection,
+            "elapsed_ms": elapsed_ms,
+            "fast_path_limit_hit": bool(result.get("fast_path_limit_hit")),
+        }
+
+    def _rust_large_scan(self, path: str, digest: str,
+                         identity: tuple[int, int, int, int],
+                         raw: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, bool]:
+        """大文件 Rust 实时快扫：返回 (entry, deep_needed)。
+
+        只对超过 ``fast_scan_threshold`` 的文件启用；Rust 流式校验整文件
+        SHA-256 后只分析 4MB 前缀/64KB 尾部特征与 PE 资源节感染快速判据。
+        - 命中可确认感染 / 强风险：返回 malicious 条目，直接阻断；
+        - 建议深扫：返回 (None, True)，由完整引擎接管；
+        - 无强信号：返回 clean 条目与完整哈希，避免把数百 MB 数据整块喂给 YARA。
+        Rust 缺失或校验不一致时返回 (None, False)，自动回退完整引擎。
+        """
+        if raw is None:
+            raw = self._run_rust_large_scan(path, identity)
+            if raw is None:
+                return None, False
+        if raw["size"] != int(identity[2]) or raw["sha256"] != digest.casefold():
+            with self._lock:
+                self._counts["rust_fast_errors"] += 1
+            return None, False
+        size = raw["size"]
+        sha = raw["sha256"]
+        recommended = raw["recommended"]
+        needs_deep = raw["needs_deep"]
+        flags = raw["flags"]
+        prefix = raw["prefix"]
+        version = raw["version"]
+        infection = raw["infection"]
+        elapsed_ms = raw["elapsed_ms"]
+        with self._lock:
+            self._counts["rust_fast_scans"] += 1
+        base = {
+            "path": path, "sha256": sha, "size": size, "trusted": False,
+            "fast_path": "rust-realtime", "rust_version": version,
+            "rust_elapsed_ms": elapsed_ms, "rust_risk_flags": flags[:8],
+            "analyzed_prefix_bytes": prefix,
+            "fast_path_limit_hit": raw["fast_path_limit_hit"],
+        }
+        if recommended == "malicious" and bool(infection.get("detected")):
+            reasons = [f"Rust 实时快扫：PE 感染型快速判据命中（变种 {str(infection.get('variant') or '?')}，未将整文件送入 YARA）"]
+            reason_text = str(infection.get("reason") or "").strip()
+            if reason_text:
+                reasons.append(reason_text)
+            if flags:
+                reasons.append("Rust 快扫风险标记：" + ", ".join(flags[:6]))
+            with self._lock:
+                self._counts["rust_fast_malicious"] += 1
+            entry = {**base, "verdict": "malicious", "score": 0.97,
+                     "reasons": reasons[:6], "verdict_source": "rust-realtime-quick"}
+            return entry, False
+        # 只有明确的 fast_clean 才能直接放行；deep_scan、needs_deep 或
+        # malicious 但缺少可确认感染证据的异常组合一律交完整引擎深扫。
+        if recommended != "fast_clean" or needs_deep:
+            with self._lock:
+                self._counts["rust_deep_scans"] += 1
+            return None, True
+        size_mb = size / (1024.0 * 1024.0)
+        prefix_mb = prefix / (1024.0 * 1024.0)
+        reasons = [f"Rust 实时快扫：整文件 {size_mb:.1f}MB 已流式校验 SHA-256，并分析前 {prefix_mb:.1f}MB 头部/尾部特征，未命中需深扫的感染或高风险信号"]
+        if flags:
+            reasons.append("Rust 快扫标记（仅记录）：" + ", ".join(flags[:6]))
+        with self._lock:
+            self._counts["rust_fast_clean"] += 1
+        entry = {**base, "verdict": "clean", "score": 0.0,
+                 "reasons": reasons[:4], "verdict_source": "rust-realtime-fast-clean"}
+        return entry, False
+
+    def _scan_gate(self, path: str, digest: str, event: dict[str, Any],
+                   identity: tuple[int, int, int, int], *,
+                   rust_raw: dict[str, Any] | None = None,
+                   rust_attempted: bool = False) -> tuple[dict[str, Any], str]:
+        try:
+            if rust_attempted:
+                fast_entry, _deep = self._rust_large_scan(
+                    path, digest, identity, raw=rust_raw) if rust_raw is not None else (None, False)
+            else:
+                fast_entry, _deep = self._rust_large_scan(path, digest, identity)
+            if fast_entry is not None:
+                fast_entry.update({
+                    "source": "r0-gate",
+                    "native_path": event.get("native_path", ""),
+                    "process_id": event.get("process_id"),
+                    "process_path": event.get("process_path", ""),
+                })
+                return fast_entry, ""
             with self._engine_lock:
                 result = self._engine_get().scan_file(path)
             verdict = getattr(getattr(result, "verdict", None), "value", "unknown")
@@ -534,6 +734,14 @@ class FileScanBroker:
                                  event: dict[str, Any]) -> None:
         now = time.monotonic()
         with self._lock:
+            # 长期运行时可信文件会不断累积身份；定期淘汰超过复扫冷却期的
+            # 旧记录，避免 _trusted_rescan_last 无界增长。
+            if len(self._trusted_rescan_last) > max(4096, self.cache_capacity * 2):
+                cutoff = now - max(self.cache_ttl_seconds, 60.0)
+                self._trusted_rescan_last = {
+                    key: stamp for key, stamp in self._trusted_rescan_last.items()
+                    if stamp >= cutoff
+                }
             if identity in self._trusted_rescan_pending or \
                     now - self._trusted_rescan_last.get(identity, 0.0) < self.cache_ttl_seconds:
                 return
@@ -554,8 +762,14 @@ class FileScanBroker:
     def _trusted_rescan(self, identity: tuple[int, int, int, int], path: str,
                         event: dict[str, Any]) -> None:
         try:
-            digest = sha256_file(path)
-            entry, error = self._scan_gate(path, digest, event, identity)
+            large = self.fast_scan_threshold > 0 and int(identity[2]) > self.fast_scan_threshold
+            # 大文件只读一遍：Rust 流式哈希结果直接用进门控深扫，避免先
+            # Python sha256_file 读完整文件、随后 Rust 又读第二遍。
+            rust_raw = self._run_rust_large_scan(path, identity) if large else None
+            digest = rust_raw["sha256"] if rust_raw is not None else sha256_file(path)
+            entry, error = self._scan_gate(
+                path, digest, event, identity, rust_raw=rust_raw, rust_attempted=large,
+            )
             if error:
                 with self._lock:
                     cached = self._decision_cache.get(identity)
@@ -616,17 +830,12 @@ class FileScanBroker:
         if os.path.splitext(path)[1].lower() not in EXECUTABLE_EXT:
             return "过滤器执行请求不在已配置的文件类型范围内"
         norm = os.path.normcase(os.path.abspath(path))
-        data_norm = os.path.normcase(os.path.abspath(str(DATA_DIR)))
-        root_norm = os.path.normcase(os.path.abspath(str(PROJECT_ROOT)))
-        if norm == data_norm or norm.startswith(data_norm + os.sep):
+        if norm == self._data_prefix[:-1] or norm.startswith(self._data_prefix):
             return "DreamAV 数据目录"
-        if norm == root_norm or norm.startswith(root_norm + os.sep):
+        if norm == self._root_prefix[:-1] or norm.startswith(self._root_prefix):
             return "DreamAV 安装目录"
-        if not self.include_system:
-            windows = os.path.normcase(os.path.abspath(
-                os.environ.get("SystemRoot") or r"C:\Windows"))
-            if norm.startswith(windows + os.sep):
-                return "系统目录（默认不扫，避免噪声）"
+        if not self.include_system and norm.startswith(self._windows_prefix):
+            return "系统目录（默认不扫，避免噪声）"
         return ""
 
     def _event_signature(self, path: str) -> tuple[str, int, int] | None:
@@ -678,7 +887,14 @@ class FileScanBroker:
                     self._counts["skipped"] += 1
                 return None
         try:
-            stat = os.stat(path)
+            try:
+                stat = os.stat(path)
+            except OSError as exc:
+                if self._is_missing_error(exc):
+                    with self._lock:
+                        self._counts["skipped"] += 1
+                    return None
+                raise
             if not reserved:
                 signature = (os.path.normcase(os.path.abspath(path)), int(stat.st_size),
                              int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))))
@@ -693,8 +909,41 @@ class FileScanBroker:
                         cutoff = now - 60
                         self._seen = {key: stamp for key, stamp in self._seen.items()
                                       if stamp >= cutoff}
-            digest = sha256_file(path)
+            identity: tuple[int, int, int, int] | None = None
+            try:
+                identity = self._file_identity(path)
+            except OSError:
+                identity = None
+            rust_raw: dict[str, Any] | None = None
+            if identity is not None:
+                rust_raw = self._run_rust_large_scan(path, identity)
+            digest = rust_raw["sha256"] if rust_raw is not None else sha256_file(path)
             trusted = self._trust.is_trusted_path(path, digest)
+            if identity is not None and rust_raw is not None:
+                fast_entry, _deep = self._rust_large_scan(
+                    path, digest, identity, raw=rust_raw)
+                if fast_entry is not None:
+                    verdict = str(fast_entry.get("verdict") or "clean")
+                    entry = {
+                        **fast_entry,
+                        "kind": "file", "action": "scanned", "source": "r0-filter",
+                        "native_path": event.get("native_path", ""),
+                        "operation": event.get("operation", ""),
+                        "process_id": event.get("process_id"),
+                        "process_path": event.get("process_path", ""),
+                        "trusted": trusted,
+                        "reasons": list(fast_entry.get("reasons") or [])[:6],
+                    }
+                    with self._lock:
+                        self._counts["scanned"] += 1
+                        if trusted:
+                            self._counts["trusted"] += 1
+                        if verdict == "malicious":
+                            self._counts["malicious"] += 1
+                        elif verdict == "suspicious":
+                            self._counts["suspicious"] += 1
+                    self._emit(entry)
+                    return entry
             with self._engine_lock:
                 result = self._engine_get().scan_file(path)
             result_digest = str(getattr(result, "sha256", "") or "")
@@ -721,6 +970,10 @@ class FileScanBroker:
             self._emit(entry)
             return entry
         except Exception as exc:  # noqa: BLE001
+            if self._is_missing_error(exc):
+                with self._lock:
+                    self._counts["skipped"] += 1
+                return None
             self._record_error("event-scan", exc, path=path)
             return None
 
@@ -766,6 +1019,7 @@ class FileScanBroker:
             "warmup_ms": self._warmup_ms,
             "warmup_error": self._warmup_error,
             "include_system": self.include_system,
+            "fast_scan_threshold_bytes": self.fast_scan_threshold,
             "counts": counts,
             "dedupe_entries": seen,
             "cache_entries": cache_entries,

@@ -20,7 +20,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+from types import SimpleNamespace
 import os
 import re
 import threading
@@ -32,7 +34,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 
-from ..config import CACHE_DIR, EXTERNAL_RULE_DIRS, PROJECT_ROOT, RULES_DIR, Config, load_config
+from ..config import CACHE_DIR, EXTERNAL_RULE_DIRS, MODELS_DIR, PROJECT_ROOT, RULES_DIR, Config, load_config, resolve_scan_temp_dir
 from ..engines import (
     EngineRegistry,
     available_engine_keys,
@@ -54,6 +56,21 @@ from .trusted_signers import signature_trusted
 from .verdict import ScanResult, Verdict, decide, now_ms
 
 _log = __import__("logging").getLogger("dreamav.engine")
+
+
+class ScanCancelled(BaseException):
+    """调用方主动取消扫描（例如平台单请求超时）。
+
+    继承 BaseException 而非 Exception：各阶段大量 ``except Exception`` 降级
+    分支不能把它吞掉，否则取消信号会在某个阶段被悄悄转成普通错误继续扫描；
+    只有调用方（如 BrewTotal 协议层）显式捕获。
+    """
+
+# 安装器桶内层树分 Platt 校准兜底参数（**非 fast** val 安装器样本重拟合，见
+# tools/installer_inner_collect_val_nonfast.py / tools/nonfast_inner_calibration_compare.py
+# 与 data/models/installer_inner_platt.json；fast 拟合旧参数备份在
+# data/models/installer_inner_platt_fast.json 可离线回滚）。
+_INNER_PLATT_FALLBACK: tuple[float, float] = (0.28561776077091305, -1.0213201227786766)
 
 
 def _heuristic_lift_allowed(hits: list[dict[str, Any]]) -> bool:
@@ -179,7 +196,24 @@ def _read_capped_with_sha256(path: Path, max_bytes: int) -> tuple[bytes, str, bo
     为什么不能只对读到的字节算哈希（V8 修掉的老 bug）：文件超过上限时，
     只哈希前缀会让日志/缓存/哈希名单里出现一个「根本不是这个文件」的 SHA256——
     同一前缀不同尾部的两个文件会被当成同一个，缓存也会串。
+
+    优先走 Rust 核心（``rust_core.read_file_capped``）一次流式完成前缀读取与整文件
+    SHA-256；设置 ``DREAMAV_SCAN_RUST=0``、共享库不可用或读失败时回退纯 Python。
     """
+    if max_bytes >= 0 and os.environ.get("DREAMAV_SCAN_RUST", "1").strip() != "0":
+        try:
+            from .. import rust_core
+            if rust_core.available():
+                size_hint = None
+                try:
+                    size_hint = path.stat().st_size
+                except OSError:
+                    size_hint = None
+                fast = rust_core.read_file_capped(path, max_bytes, size_hint=size_hint)
+                if fast is not None:
+                    return fast
+        except Exception:  # noqa: BLE001 - 任何桥接异常都回退 Python，保证扫描不中断
+            pass
     hasher = hashlib.sha256()
     with path.open("rb") as fh:
         data = fh.read(max_bytes)
@@ -300,9 +334,14 @@ class ScanEngine:
         use_packers: bool | None = None,
         use_enzyme: bool | None = None,
         use_vision: bool | None = None,
+        use_cobra: bool | None = None,
         cache_size: int = 4096,
+        heuristic_scope: Any = None,
     ) -> None:
         self.config = config or load_config()
+        # 高启发范围策略（HighHeuristicPolicy，可选）：仅当调用方提供 source 时生效。
+        self.heuristic_scope: Any = heuristic_scope
+        self._heuristic_scope_lock = threading.Lock()
         self.extractor = PEFeatureExtractor()
         # 额外可信发布者（完整组织名），用于不改代码扩充签名白名单。
         self._extra_trusted_publishers = tuple(
@@ -328,6 +367,7 @@ class ScanEngine:
             use_packers = ("packers" in selection) or ("enzyme" in selection)
             use_enzyme = "enzyme" in selection
             use_vision = "vision" in selection
+            use_cobra = "cobra" in selection
         self.enabled_engines: set[str] = set(selection or ())
         self.sandbox_client: Any = None
         self._sandbox_healthy = False
@@ -342,14 +382,24 @@ class ScanEngine:
         self.openset: Any = None  # 开集门控（OpenSetGate），只读
         self.yara: YaraEngine | None = None
         self.hashes: HashFilter | None = None
+        self.intel: Any = None  # DreamAV 本地情报库（火绒只读转换：指纹/域名/IP/驱动等）
         self.peid: Any = None          # PeidMatcher
         self.enzyme: Any = None        # EnzymeEngine
+        self.cobra: Any = None         # CobraEngine
         self.packer_catalog: Any = None
         self.engines_registry = EngineRegistry()
 
         self.load_notes: list[str] = []
         self._cache: OrderedDict[str | tuple[str, str], ScanResult] = OrderedDict()
         self._cache_size = max(16, cache_size)
+        # cache.enabled=false（BrewTotal 平台版 / 极深档等）→ 结果缓存一律不用：
+        # 不进内存 LRU、不初始化 verdict 磁盘缓存（Enzyme 临时目录也移出 data/cache）。
+        # 注意：签名校验磁盘缓存是进程级开关，由 BrewTotalEngine.initialize() 显式关闭
+        # （不在这里改，避免同进程里不同配置的引擎互相影响全局状态）。
+        self._cache_enabled = bool(self.config.get("cache.enabled", True))
+        # scan.temp_dir：扫描期临时/解包工作目录（BrewTotal 固定设到安装目录下
+        # data/tmp，避免 %TEMP% 被平台拦截）；None = 沿用系统临时目录。
+        self._scan_temp_root_override: Path | None = resolve_scan_temp_dir(self.config)
         self._lock = threading.Lock()
         self._vision_lock = threading.Lock()
         self._vision_wanted = False
@@ -391,6 +441,7 @@ class ScanEngine:
             self.load_notes.append("视觉分支: 按需加载（ready 后后台预热，首次 PE 扫描可用）")
         if use_hashes:
             self._load_hashes()
+            self._load_intel()
         if use_yara is None:
             use_yara = bool(self.config.get("yara.enabled", True))
         if use_yara:
@@ -402,6 +453,34 @@ class ScanEngine:
             use_enzyme = bool(self.config.get("unpack.enabled", True))
         if use_packers or use_enzyme:
             self._load_packers(use_packers, use_enzyme)
+
+        # ---- 烛龙 反病毒综合引擎（内部 key/模块兼容 cobra；对象识别 / 调度 / HVM / DNA / 清除副本）----
+        # 第七引擎默认关闭（用户要求「第七个模型先不添加」）；显式 engines=["cobra"] 或配置 true 才加载。
+        if use_cobra is None:
+            use_cobra = bool(self.config.get("cobra.enabled", False))
+        self._cobra_load_error = ""
+        if use_cobra:
+            try:
+                from ..cobra import CobraEngine
+
+                dna_raw = str(self.config.get("cobra.dna_path", "") or "").strip()
+                clean_raw = str(self.config.get("cobra.clean_dir", "") or "").strip()
+                dna_path = Path(dna_raw) if dna_raw else None
+                if dna_path is not None and not dna_path.is_absolute():
+                    dna_path = PROJECT_ROOT / dna_path
+                clean_dir = Path(clean_raw) if clean_raw else None
+                if clean_dir is not None and not clean_dir.is_absolute():
+                    clean_dir = PROJECT_ROOT / clean_dir
+                self.cobra = CobraEngine(dna_path=dna_path, clean_dir=clean_dir)
+                dna_stats = self.cobra.stats()
+                self.load_notes.append(
+                    f"烛龙引擎: 就绪（DNA 家族 {dna_stats.get('families', 0)} 个 / "
+                    f"片段 {dna_stats.get('fragments', 0)} 个；HVM 虚拟脱壳与清理副本可用）"
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.cobra = None
+                self._cobra_load_error = f"{type(exc).__name__}: {exc}"
+                self.load_notes.append(f"烛龙引擎加载失败（已跳过）: {self._cobra_load_error}")
 
         # 解包能力（只查文件，不起子进程）：发布包/开发环境缺 innoextract 时，
         # 安装包只能看外壳，必须在加载说明里说清楚，别让用户以为「扫过了」。
@@ -439,7 +518,7 @@ class ScanEngine:
         # 4/6 引擎可用，用户会以为勾了也没用（2026-11-21 实测灰区样本确实产出了
         # behavior 证据与 receptor=0.48 分）。这里按真实依赖 + 配置标状态。
         receptor_ready = False
-        receptor_note = "指令级行为模拟（unicorn，仅灰区/强壳样本执行，不真执行）"
+        receptor_note = "纯指令级行为模拟（unicorn，不真执行；所有判定只来自模拟期行为）"
         try:
             import importlib.util as _importlib_util
 
@@ -454,10 +533,77 @@ class ScanEngine:
             receptor_note = f"状态探测失败: {type(exc).__name__}: {exc}"
         self.engines_registry.mark(
             "receptor", receptor_ready,
-            {"deps": ["unicorn", "capstone"], "gate": "gray_zone_or_strong_packer"},
+            {"deps": ["unicorn", "capstone"], "gate": "pure_behavior_all_samples"},
             note=receptor_note,
             status="ready" if receptor_ready else "unavailable",
         )
+        # 烛龙第七引擎：记录真实加载状态（DNA 库家族数 / HVM 依赖 / 可用能力）
+        if self.cobra is not None:
+            try:
+                caps = self.cobra.capabilities()
+                self.engines_registry.mark(
+                    "cobra", True,
+                    {
+                        "version": caps.get("version"),
+                        "dna_families": int((caps.get("dna") or {}).get("families", 0)),
+                        "dna_fragments": int((caps.get("dna") or {}).get("fragments", 0)),
+                        "hvm_available": bool((caps.get("hvm") or {}).get("available")),
+                        "cleaner_ready": bool((caps.get("cleaner") or {}).get("ready")),
+                    },
+                    note="对象识别 + 核心调度 + HVM 虚拟脱壳 + 自适应 DNA + 宏/感染型清除副本",
+                    status="ready",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.engines_registry.mark(
+                    "cobra", True, {"capabilities_error": type(exc).__name__},
+                    note=f"烛龙已加载，但能力摘要读取失败: {type(exc).__name__}", status="ready",
+                )
+        elif use_cobra:
+            self.engines_registry.mark(
+                "cobra", False, {},
+                note=f"烛龙加载失败: {self._cobra_load_error or '未知错误'}",
+                status="unavailable",
+            )
+        else:
+            self.engines_registry.mark(
+                "cobra", False, {},
+                note="已在引擎配置中关闭（engines.enabled 不含 cobra）", status="disabled",
+            )
+
+        # 烛鉴 哈希与指纹扫描引擎（2026-12-19 正式纳入引擎注册表；自有格式 HashPack v1 + 情报库）
+        if self.hashes is not None:
+            intel_counts: dict[str, Any] = {}
+            if self.intel is not None:
+                try:
+                    intel_counts = dict(self.intel.status().get("counts") or {})
+                except Exception:  # noqa: BLE001
+                    intel_counts = {}
+            self.engines_registry.mark(
+                "hashes", True,
+                {
+                    "format": "DreamAV HashPack v1 + Intel SQLite",
+                    "sha256_black": len(self.hashes.blacklist),
+                    "sha256_white": len(self.hashes.whitelist),
+                    "fingerprint_black": int(intel_counts.get("fingerprint_black", 0) or 0),
+                    "fingerprint_white": int(intel_counts.get("fingerprint_white", 0) or 0),
+                    "risk_software": int(intel_counts.get("risk_software", 0) or 0),
+                    "behavior_rules": int(intel_counts.get("behavior_rules", 0) or 0),
+                    "autorun_profiles": int(intel_counts.get("autorun_profiles", 0) or 0),
+                    "intel_available": self.intel is not None,
+                },
+                note="DreamAV 自有格式：SHA-256 黑白名单 + Fingerprint Pack v1（h1/h2 流指纹）+ 本地情报库",
+                status="ready",
+            )
+        elif use_hashes:
+            self.engines_registry.mark(
+                "hashes", False, {"enabled": True},
+                note="哈希/指纹引擎加载失败（已跳过，不阻断主扫描链路）", status="unavailable",
+            )
+        else:
+            self.engines_registry.mark(
+                "hashes", False, {"enabled": False},
+                note="未启用：在引擎开关勾选「烛鉴 哈希/指纹扫描」", status="disabled",
+            )
 
         # 最终生效的引擎集合：显式选择时就是选择本身；旧路径按实际加载/配置推导。
         if self._engine_selection is None:
@@ -486,6 +632,8 @@ class ScanEngine:
             ):
                 if bool(self.config.get(key, True)):
                     enabled.add(name)
+            if self.cobra is not None:
+                enabled.add("cobra")
             self.enabled_engines = enabled
         else:
             self.enabled_engines = set(self._engine_selection)
@@ -534,13 +682,17 @@ class ScanEngine:
 
         cutoff = _time.time() - 3600
         removed = 0
-        for path in glob.glob(os.path.join(tempfile.gettempdir(), "dreamav-receptor-*")):
-            try:
-                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                    os.unlink(path)
-                    removed += 1
-            except OSError:
-                pass
+        roots = {tempfile.gettempdir()}
+        if self._scan_temp_root_override is not None:
+            roots.add(str(self._scan_temp_root_override))
+        for root in roots:
+            for path in glob.glob(os.path.join(root, "dreamav-receptor-*")):
+                try:
+                    if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                        os.unlink(path)
+                        removed += 1
+                except OSError:
+                    pass
         if removed:
             self.load_notes.append(f"已清理 {removed} 个残留的 receptor 临时文件（超 1 小时）")
 
@@ -704,11 +856,21 @@ class ScanEngine:
         ]
         return decoded
 
-    def _emu_isolated(self, data: bytes, mode: str, options: dict[str, Any], timeout: float) -> dict[str, Any]:
+    def _emu_isolated(
+        self,
+        data: bytes,
+        mode: str,
+        options: dict[str, Any],
+        timeout: float,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         """在独立子进程里跑 Enzyme/VM 解包；unicorn 原生崩溃只影响这一条样本。
 
         优先复用常驻 worker（``unpack.warm_worker=true``）；常驻进程崩溃/超时
         仍回退到一次性的 spawn 路径。安全边界不变：原生崩溃只丢本次拆解结果。
+        ``cancel_check`` 为真时立即终止等待中的拆解子进程并抛出 ScanCancelled，
+        释放平台请求线程（安装包拆解预算可达数分钟，不能只靠上层扫描完再检查）。
         """
         import multiprocessing as mp
         import os
@@ -717,12 +879,21 @@ class ScanEngine:
 
         from ..packers.emu_worker import run_worker
 
-        fd, path = tempfile.mkstemp(prefix="dreamav-emu-", suffix=".bin")
+        def _check_cancel() -> None:
+            if cancel_check is not None and cancel_check():
+                raise ScanCancelled()
+
+        _check_cancel()
+        fd, path = tempfile.mkstemp(
+            prefix="dreamav-emu-", suffix=".bin", dir=str(self._scan_temp_root())
+        )
         os.close(fd)
         proc = None
         parent = None
         try:
+            _check_cancel()
             Path(path).write_bytes(data)
+            _check_cancel()
             payload_options = dict(options)
             payload_options["mode"] = mode
             payload: dict[str, Any] | None = None
@@ -732,7 +903,12 @@ class ScanEngine:
                 try:
                     from ..packers.emu_pool import get_warm_worker
 
-                    payload = get_warm_worker().request(path, payload_options, timeout)
+                    payload = get_warm_worker().request(
+                        path, payload_options, timeout, cancel_check=cancel_check,
+                    )
+                    _check_cancel()
+                except ScanCancelled:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - 常驻失败回退一次性 worker
                     self.load_notes.append(f"常驻拆解 worker 不可用，回退一次性进程: {exc}")
                     payload = None
@@ -744,6 +920,7 @@ class ScanEngine:
                 proc.start()
                 deadline = _time.time() + max(3.0, float(timeout))
                 while _time.time() < deadline:
+                    _check_cancel()
                     if parent.poll(0.1):
                         try:
                             payload = parent.recv()
@@ -819,6 +996,14 @@ class ScanEngine:
             info = self.stack.describe()
             ecsa_n = int((info.get("ecsa") or {}).get("sessions") or 0)
             extra = f" + {ecsa_n} 个 ECSA ONNX" if ecsa_n else ""
+            if ecsa_n:
+                try:
+                    from ..models.acceleration import session_provider_label
+
+                    ecsa_providers = (info.get("ecsa") or {}).get("providers") or []
+                    extra += f"（{session_provider_label(ecsa_providers)}）"
+                except Exception:
+                    pass
             self.load_notes.append(
                 f"二级融合已加载（{info['model']}，{len(info['boosters'])} 棵基树{extra}，"
                 f"blend={info['blend_weight']:.2f}）"
@@ -838,6 +1023,14 @@ class ScanEngine:
                 return
             self.cnn = load_cnn(pt_path, self.config.cnn_meta_path)
             backend = "ONNX Runtime" if type(self.cnn).__name__ == "MalConvOnnx" else "torch"
+            if backend == "ONNX Runtime":
+                try:
+                    from ..models.acceleration import session_provider_label
+
+                    providers = getattr(self.cnn, "providers", []) or []
+                    backend += f" · {session_provider_label(providers)}"
+                except Exception:
+                    pass
             self.load_notes.append(f"CNN 已加载（{backend}）")
         except Exception as exc:
             self.load_notes.append(f"CNN 未加载: {type(exc).__name__}: {exc}")
@@ -866,8 +1059,16 @@ class ScanEngine:
             thr = float(detector.meta.get("threshold", 0.0) or 0.0)
             if 0.0 < thr < 1.0:
                 self._vision_bias = -math.log(thr / (1.0 - thr))
+            vision_backend = ""
+            try:
+                from ..models.acceleration import session_provider_label
+
+                if getattr(detector, "providers", None):
+                    vision_backend = f"，{session_provider_label(detector.providers)}"
+            except Exception:
+                pass
             self.load_notes.append(
-                f"视觉分支已加载（Bitremal，验证阈值 {thr:.5f} → 校准 {math.exp(self._vision_bias):.1f}× logit 平移）"
+                f"视觉分支已加载（Bitremal{vision_backend}，验证阈值 {thr:.5f} → 校准 {math.exp(self._vision_bias):.1f}× logit 平移）"
             )
         except FileNotFoundError:
             self.load_notes.append("视觉分支未加载: 模型文件不存在")
@@ -902,15 +1103,48 @@ class ScanEngine:
         except Exception as exc:
             self.load_notes.append(f"哈希名单加载失败: {exc}")
 
+    def _load_intel(self) -> None:
+        """加载 DreamAV 自有情报库（存在才启用；异常不影响主扫描链路）。"""
+        try:
+            from ..intel.store import get_intel_store
+            store = get_intel_store(refresh=True)
+            if store.available():
+                self.intel = store
+                summary = store.status()
+                counts = summary.get("counts") or {}
+                self.load_notes.append(
+                    "情报库: 白指纹 {0} / 黑指纹 {1} / 恶意域名 {2}".format(
+                        counts.get("fingerprint_white", 0),
+                        counts.get("fingerprint_black", 0),
+                        counts.get("domains", 0),
+                    )
+                )
+            else:
+                self.intel = None
+        except Exception as exc:  # noqa: BLE001 - 情报库失败不影响主引擎
+            self.intel = None
+            self.load_notes.append(f"情报库加载失败: {exc}")
+
     def reload_hashes(self) -> dict[str, int]:
         """Reload trust hashes after a GUI trust add/remove without restarting."""
         before = (len(self.hashes.blacklist), len(self.hashes.whitelist)) if self.hashes else (0, 0)
         self._load_hashes()
+        self._load_intel()
         after = (len(self.hashes.blacklist), len(self.hashes.whitelist)) if self.hashes else (0, 0)
         # 不无限追加 load_notes：只保留最后一条名单状态
         self.load_notes = [note for note in self.load_notes
-                           if not note.startswith("哈希名单") and not note.startswith("哈希名单加载失败")]
+                           if not note.startswith("哈希名单") and not note.startswith("哈希名单加载失败")
+                           and not note.startswith("情报库")]
         self.load_notes.append(f"哈希名单: 黑 {after[0]} / 白 {after[1]}")
+        if self.intel is not None:
+            counts = (self.intel.status().get("counts") or {})
+            self.load_notes.append(
+                "情报库: 白指纹 {0} / 黑指纹 {1} / 恶意域名 {2}".format(
+                    counts.get("fingerprint_white", 0),
+                    counts.get("fingerprint_black", 0),
+                    counts.get("domains", 0),
+                )
+            )
         return {"before_black": before[0], "before_white": before[1],
                 "black": after[0], "white": after[1]}
 
@@ -921,13 +1155,46 @@ class ScanEngine:
         local = RULES_DIR
         if local.exists():
             dirs.append(local)
-        engine = YaraEngine(dirs, enabled=True)
+        # 编译缓存属于可选的加速缓存：cache.enabled=false（BrewTotal 扫描平台）
+        # 时完全不读写 data/cache，保持「包内不落任何缓存」的既有约定。
+        engine = YaraEngine(
+            dirs,
+            enabled=True,
+            cache_dir=(CACHE_DIR / "yara") if self._cache_enabled else None,
+        )
         count = engine.load()
         if engine.available:
             self.yara = engine
             self.load_notes.append(f"YARA 已加载 {count} 个规则文件")
         else:
             self.load_notes.append("YARA 未启用: " + "; ".join(engine.load_errors[:2]))
+
+    def _scan_temp_root(self) -> Path:
+        """扫描期临时文件根目录：scan.temp_dir 配了就放那里，否则系统临时目录。"""
+        if self._scan_temp_root_override is not None:
+            try:
+                self._scan_temp_root_override.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            return self._scan_temp_root_override
+        import tempfile
+
+        return Path(tempfile.gettempdir())
+
+    def _enzyme_temp_dir(self) -> Path:
+        """Enzyme 解包临时目录。
+
+        优先级：``scan.temp_dir``（BrewTotal 平台版固定设到安装目录下 data/tmp，
+        扫描期提取物不放 %TEMP%，也不碰 data/cache）→ 启用缓存时
+        ``data/cache/enzyme`` → 否则系统临时目录 ``%TEMP%/dreamav-enzyme``。
+        """
+        if self._scan_temp_root_override is not None:
+            return self._scan_temp_root() / "enzyme"
+        if self._cache_enabled:
+            return CACHE_DIR / "enzyme"
+        import tempfile
+
+        return Path(tempfile.gettempdir()) / "dreamav-enzyme"
 
     # ------------------------------------------------------------ 壳识别 / 拆解
     def _load_packers(self, use_packers: bool, use_enzyme: bool) -> None:
@@ -958,7 +1225,7 @@ class ScanEngine:
                     upx if upx.exists() else None,
                     max_depth=int(self.config.get("unpack.max_depth", 2)),
                     max_candidates=int(self.config.get("unpack.max_candidates", 4)),
-                    temp_dir=CACHE_DIR / "enzyme",
+                    temp_dir=self._enzyme_temp_dir(),
                     timeout_seconds=float(self.config.get("unpack.timeout_seconds", 60)),
                     enable_generic=bool(self.config.get("unpack.generic", True)),
                     generic_max_seconds=float(self.config.get("unpack.generic_seconds", 1.5)),
@@ -979,8 +1246,23 @@ class ScanEngine:
             except Exception as exc:
                 self.load_notes.append(f"Enzyme 未启用: {type(exc).__name__}: {exc}")
 
+    # ------------------------------------------------------------ 高启发范围
+    def set_heuristic_scope(self, policy: Any) -> None:
+        """绑定 HighHeuristicPolicy；扫描入口传入 source（usb/download/web）时生效。"""
+        self.heuristic_scope = policy
+
+    def _heuristic_decide(self, source: str | None, label: str) -> dict[str, Any] | None:
+        policy = self.heuristic_scope
+        if policy is None or not source:
+            return None
+        try:
+            row = policy.decide(str(source), os.path.basename(str(label)))
+        except Exception:  # noqa: BLE001 - 策略异常不能阻断扫描
+            return None
+        return row if isinstance(row, dict) and row.get("ok") else None
+
     # ------------------------------------------------------------ 扫描
-    def scan_file(self, path: str | Path) -> ScanResult:
+    def scan_file(self, path: str | Path, *, source: str | None = None) -> ScanResult:
         """扫描磁盘文件：分析前 ``scan.max_file_bytes`` 字节，SHA256 覆盖整文件。"""
         p = Path(path)
         started = time.perf_counter()
@@ -1010,7 +1292,7 @@ class ScanEngine:
         # 大小口径：被截断时用磁盘上的原始大小；未截断时用真实读到的字节数
         size = stat.st_size if truncated else len(data)
         return self.scan_bytes(
-            data, label=str(p), size_hint=size, sha256=sha, truncated=truncated
+            data, label=str(p), size_hint=size, sha256=sha, truncated=truncated, source=source
         )
 
     def scan_bytes(
@@ -1023,21 +1305,34 @@ class ScanEngine:
         sha256: str | None = None,
         truncated: bool = False,
         detached: bool = False,
+        source: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> ScanResult:
         """扫描一段字节。
+
+        ``source``：扫描来源（usb/download/web，可为空）。提供且引擎绑定了
+        ``HighHeuristicPolicy`` 时，开启对应范围后强制高启发全量扫描（跳过判定缓存、
+        不跳过 CNN），并把决策写入 ``factors["high_heuristic"]``。
 
         ``sha256``：调用方已知的**真实整文件**哈希（文件被截断时必须传，否则缓存的
         哈希只是前缀摘要）。不传则对 ``data`` 计算。
         ``truncated``：``data`` 只是文件前 N 字节。``size_hint`` 大于 ``len(data)``
         时也会自动推断为截断，避免调用方忘记传。
         ``detached``：label 只用于报告和名称启发式，不作为可重新打开的磁盘路径。
+        ``cancel_check``：可选的协作式取消回调；返回 True 时抛出 ScanCancelled，
+        包括立即终止等待中的 Enzyme/VM 隔离拆解子进程，避免大安装包长时间占用
+        调用方请求线程。
         """
+        if cancel_check is not None and cancel_check():
+            raise ScanCancelled()
         started = time.perf_counter()
         sha = sha256 or hashlib.sha256(data).hexdigest()
         cache_key = (sha, label) if detached else sha
         size = size_hint if size_hint is not None else len(data)
         truncated = bool(truncated or int(size) > len(data))
         analyzed_bytes = len(data)
+        scope_decision = self._heuristic_decide(source, label)
+        force_heuristic = bool(scope_decision and scope_decision.get("apply"))
 
         # ---- 0. 哈希名单优先于任何缓存 ----
         # 必须放在内存/磁盘/判定缓存之前：否则用户刚把误报加入白名单，旧缓存
@@ -1051,28 +1346,54 @@ class ScanEngine:
                 )
             if self.hashes.is_blacklisted(sha):
                 return self._finish(
-                    label, sha, size, Verdict.MALICIOUS, 1.0, {"hash": 1.0},
+                    label, sha, size, Verdict.MALICIOUS, 1.0, {"hash": 1.0, "hashes": 1.0},
                     ["SHA256 命中黑名单（已知恶意样本）"], [], {}, None, started,
                     truncated=truncated, analyzed_bytes=analyzed_bytes, cache_key=None,
                 )
 
-        with self._lock:
-            cached = self._cache.get(cache_key)
-            if cached is not None and (
-                int(cached.size) == int(size)
-                and int(cached.analyzed_bytes or len(data)) == analyzed_bytes
-                and cached.truncated == truncated
-            ):
-                self._cache.move_to_end(cache_key)
-                self.stats["cached"] += 1
-                out = ScanResult(**{**cached.__dict__, "path": label, "cached": True, "elapsed_ms": now_ms(started)})
-                return out
+        # ---- 0.1 DreamAV 本地情报库（火绒兼容指纹，当前覆盖非 PE 数据流）----
+        if self.intel is not None and not truncated and not (
+            len(data) >= 2 and data[:2] == b"MZ"
+        ):
+            try:
+                from ..intel.store import huorong_stream_fingerprint
+                h1, h2 = huorong_stream_fingerprint(data, size=size)
+                fp_hit = self.intel.lookup_fingerprint(h1, h2)
+                if fp_hit is not None:
+                    hit_name = str(fp_hit.get("name") or "unknown")
+                    if fp_hit.get("kind") == "white":
+                        return self._finish(
+                            label, sha, size, Verdict.CLEAN, 0.0, {},
+                            [f"情报库白名单指纹命中：{hit_name}"], [], {}, None, started,
+                            truncated=truncated, analyzed_bytes=analyzed_bytes, cache_key=None,
+                        )
+                    return self._finish(
+                        label, sha, size, Verdict.MALICIOUS, 1.0,
+                        {"intel_fingerprint": 1.0, "hashes": 1.0},
+                        [f"情报库黑名单指纹命中：{hit_name}"], [], {}, None, started,
+                        truncated=truncated, analyzed_bytes=analyzed_bytes, cache_key=None,
+                    )
+            except Exception:  # noqa: BLE001 - 情报库查询失败不阻断主链路
+                pass
+
+        if self._cache_enabled and not force_heuristic:
+            with self._lock:
+                cached = self._cache.get(cache_key)
+                if cached is not None and (
+                    int(cached.size) == int(size)
+                    and int(cached.analyzed_bytes or len(data)) == analyzed_bytes
+                    and cached.truncated == truncated
+                ):
+                    self._cache.move_to_end(cache_key)
+                    self.stats["cached"] += 1
+                    out = ScanResult(**{**cached.__dict__, "path": label, "cached": True, "elapsed_ms": now_ms(started)})
+                    return out
 
         # ---- 0. 磁盘缓存 ----
         # 键是「整文件真实字节的 SHA256」+ 文件大小 + 分析字节数。所以缓存条目只对
         # 完全相同的文件生效：恶意软件无法借良性文件的判定，改一个字节就必然 miss；
         # 同前缀不同尾部的两个大文件也不会因为「前缀一样」互相命中。
-        if not detached and self.verdict_cache is not None:
+        if not detached and self.verdict_cache is not None and not force_heuristic:
             entry = self.verdict_cache.get(sha, size, analyzed_bytes)
             if entry is not None:
                 out = entry.to_result(label)
@@ -1147,6 +1468,32 @@ class ScanEngine:
                     reasons.append(f"解析问题: {result.error}")
         except Exception as exc:
             error = f"特征提取失败: {type(exc).__name__}: {exc}"
+        if scope_decision is not None:
+            # 读取真实签名状态后再记录范围事件，保证日志与扫描结论一致。
+            try:
+                recorded = self.heuristic_scope.evaluate(
+                    str(source), os.path.basename(str(label)),
+                    signed=bool(factors.get("is_signed")),
+                    archive=bool(scope_decision.get("archive")), size=size,
+                )
+                if isinstance(recorded, dict) and recorded.get("ok"):
+                    scope_decision = recorded
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"高启发范围记录失败（已忽略）: {type(exc).__name__}: {exc}")
+            factors["high_heuristic"] = {
+                "source": scope_decision.get("source") or str(source),
+                "enabled": bool(scope_decision.get("enabled")),
+                "apply": bool(scope_decision.get("apply")),
+                "action": scope_decision.get("action") or "standard",
+                "record_only": bool(scope_decision.get("record_only")),
+                "archive": bool(scope_decision.get("archive")),
+                "reason": str(scope_decision.get("reason") or ""),
+            }
+            if force_heuristic:
+                reasons.append(
+                    f"高启发范围（{factors['high_heuristic']['source']}）: "
+                    f"{factors['high_heuristic']['reason']}；已跳过判定缓存并执行全量扫描"
+                )
         if truncated:
             # 特征只覆盖前 analyzed_bytes 字节：显式标注，别让报告看起来像看了全文
             factors["truncated"] = True
@@ -1272,6 +1619,18 @@ class ScanEngine:
             tree_score is not None
             and bool(factors.get("valid_pe"))
             and tree_score <= skip_below
+            and not force_heuristic
+        )
+        # 与 CNN 同口径：树模型已极度确信安全时，视觉分支（Bitremal）融合权重
+        # 最高只能把分数抬到约 0.24（远低于 suspicious 0.35），且 YARA 硬阻断
+        # 还要求 tree >= block_floor，跳过不改变裁决；默认 0 关闭，BrewTotal 启用。
+        vision_skip_below = float(self.config.get("fusion.vision_skip_below_tree", 0.0))
+        skip_vision = (
+            vision_skip_below > 0.0
+            and tree_score is not None
+            and bool(factors.get("valid_pe"))
+            and tree_score <= vision_skip_below
+            and not force_heuristic
         )
         # 非 PE 且**内容**是媒体/压缩包/纯文本时才跳过 CNN（按魔数/可打印比例，
         # 不按扩展名——改名绕过在这里不成立）。二进制非 PE 仍然跑 CNN，
@@ -1283,6 +1642,10 @@ class ScanEngine:
         if skip_cnn:
             reasons.append(
                 f"树模型高度确信安全（{tree_score:.4f} ≤ {skip_below}），跳过 CNN 以提速"
+            )
+        if skip_vision:
+            reasons.append(
+                f"树模型高度确信安全（{tree_score:.4f} ≤ {vision_skip_below}），跳过视觉以提速"
             )
         if media_skip:
             if non_windows_binary:
@@ -1307,7 +1670,7 @@ class ScanEngine:
         # 非 PE 没有代码节，跑了也是空输入。mode 支持 off / pe / always。
         # 权重为 0 时直接跳过——算出一个不参与决策的分数只是浪费 CPU。
         vision_score: float | None = None
-        if self._vision_wanted and len(data) > 0 and self._vision_weight > 0:
+        if self._vision_wanted and len(data) > 0 and self._vision_weight > 0 and not skip_vision:
             vision_mode = str(self.config.get("vision.mode", "pe")).lower()
             run_vision = vision_mode == "always" or (
                 vision_mode == "pe" and bool(factors.get("valid_pe"))
@@ -1335,6 +1698,8 @@ class ScanEngine:
             vision_weight=float(getattr(self, "_vision_weight", 0.0)),
             escalation_min_tree=float(self.config.get("fusion.escalation_min_tree", 0.3)),
             disagreement_lift=bool(self.config.get("fusion.disagreement_lift", False)),
+            tree_protect_threshold=float(self.config.get("fusion.tree_protect_threshold", 0.0)),
+            tree_protect_margin=float(self.config.get("fusion.tree_protect_margin", 0.0)),
         )
         score = outcome.score
         if outcome.short_circuit:
@@ -1434,9 +1799,12 @@ class ScanEngine:
                     gray_high=float(self.config.get("openset.gray_high", 0.75)),
                     suspicious_floor=self.config.suspicious_threshold,
                     malicious_threshold=self.config.malicious_threshold,
+                    # 灰区外不会 lift；跳过 embedding 证据，省掉每次扫描的 ONNX forward。
+                    return_evidence=bool(self.config.get("openset.outside_gray_evidence", False)),
                 )
                 openset_info = shadow
-                engines["openset"] = float(shadow["openset"]["calibrated_score"])
+                if shadow.get("openset") is not None:
+                    engines["openset"] = float(shadow["openset"]["calibrated_score"])
                 if shadow["lifted"]:
                     ev = shadow["openset"]
                     if bool(self.config.get("openset.escalate", False)) and verdict is Verdict.CLEAN:
@@ -1455,6 +1823,7 @@ class ScanEngine:
         # ---- 6.46 Receptor 行为模拟（指令级，不真执行）----
         # 门控很严：只对 PE 且「灰区」或「强壳」的样本跑，避免每个文件多付 100~200ms。
         behavior_info: dict[str, Any] | None = None
+        hvm_detection = ""
         if (
             self._layer_enabled("receptor", "receptor.enabled")
             and factors.get("valid_pe")
@@ -1468,16 +1837,26 @@ class ScanEngine:
             # - 只在「已经是可疑待复核」的样本上跑，用来补行为证据（不引入新误报）；
             # - 或强壳家族（VMProtect/Themida 这类）无论判定都跑，因为它们本身就可疑。
             # 早先"灰区分就模拟"让 2,000 个良性里 24 个多花 100~3600ms、可疑打扰涨到 1.2%，故收紧。
+            # 评分默认只作证据（receptor.raise_verdict=false）：见下方抬分分支说明。
             is_review = verdict is Verdict.SUSPICIOUS and score < self.config.malicious_threshold
-            if not (is_strong or is_review):
+            # HVM 行为沙盒门控：树分数落在灰区 [gray_low, gray_high) 的样本也做一次模拟，
+            # 但**不**按受体连续评分抬分——只有「高置信 HVM 行为链完整命中」（如写入系统目录
+            # 后执行、隐蔽 PowerShell、rundll32 非系统路径执行…）才允许改变判定，见下方 HVM 分支。
+            is_hvm_gray = (
+                bool(self.config.get("hvm.enabled", True))
+                and bool(self.config.get("hvm.gray_emulate", True))
+                and tree_score is not None
+                and gray_low <= float(tree_score) < float(self.config.get("hvm.gray_high", 0.75))
+            )
+            if not (is_strong or is_review or is_hvm_gray):
                 # 不静默跳过：UI/报告必须能看见“云镜为什么没跑”。
                 behavior_info = {
                     "status": "skipped", "emulated": False,
-                    "reason": "非灰区且非强壳；Receptor 只在可疑复核/强壳样本上运行",
+                    "reason": "非灰区且非强壳；Receptor 只在可疑复核/强壳/灰区(HVM)样本上运行",
                     "tree_score": tree_score, "verdict": verdict.value,
-                    "gate": "suspicious_or_strong_packer",
+                    "gate": "suspicious_or_strong_packer_or_hvm_gray",
                 }
-            if is_strong or is_review:
+            if is_strong or is_review or is_hvm_gray:
                 try:
                     seconds = float(self.config.get("receptor.budget_seconds", 1.2))
                     isolate = bool(self.config.get("receptor.isolate", False)) or bool(
@@ -1509,11 +1888,49 @@ class ScanEngine:
                         behavior_info["status"] = "emulated"
                         r_score = float(payload.get("_score", payload.get("score", 0.0)) or 0.0)
                         engines["receptor"] = r_score
-                        if r_score >= float(self.config.get("receptor.raise_threshold", 0.6)) and verdict is Verdict.CLEAN:
-                            score = max(score, self.config.suspicious_threshold)
-                            verdict = Verdict.SUSPICIOUS
+                        raise_at = float(self.config.get("receptor.raise_threshold", 0.6))
+                        # 云镜只作证据：默认不再凭行为模拟单独把 CLEAN 抬到可疑。
+                        # 行为模拟只跑入口点一小段指令（预算 1.2s），强壳/保护器/安装器的
+                        # 初始化代码（GetProcAddress + VirtualAlloc、CreateProcess、socket…）
+                        # 就足以把 packing_evasion/execution 等类别顶过阈值，普通软件也会
+                        # “扫什么都被抬成可疑”。只有显式打开 receptor.raise_verdict=true
+                        # （保留旧行为，供消融/回归）才允许抬分。
+                        if r_score >= raise_at:
                             cats = "、".join((payload.get("active_categories") or [])[:4]) or "行为"
-                            reasons.append(f"行为模拟: {cats}（评分 {r_score:.2f}）→ 抬到可疑")
+                            if (verdict is Verdict.CLEAN
+                                    and bool(self.config.get("receptor.raise_verdict", False))):
+                                score = max(score, self.config.suspicious_threshold)
+                                verdict = Verdict.SUSPICIOUS
+                                reasons.append(f"行为模拟: {cats}（评分 {r_score:.2f}）→ 抬到可疑")
+                            else:
+                                reasons.append(
+                                    f"行为模拟: {cats}（评分 {r_score:.2f}，仅作证据，不单独改变判定）"
+                                )
+                        # ---- HVM 行为沙盒：行为链模式命中（有序 token 阶段匹配）----
+                        # 与上面的「类别连续评分」不同：这里要求一整条行为链按顺序成立
+                        # （例如：写入/复制可执行体到系统目录 → 执行；隐蔽 PowerShell；
+                        # rundll32 非系统路径加载…），属离散的模式级证据，因此允许在
+                        # 置信度达到门槛时直接给出恶意判定，并对齐 HVM:<TYPE>/<Name>.gen 检测名。
+                        hvm_info = payload.get("hvm") if isinstance(payload.get("hvm"), dict) else {}
+                        hvm_verdict = str(hvm_info.get("verdict") or "")
+                        hvm_name = str(hvm_info.get("detection") or "")
+                        hvm_conf = float(hvm_info.get("confidence") or 0.0)
+                        if hvm_verdict in ("malicious", "suspicious") and hvm_name:
+                            reasons.append(
+                                f"HVM 行为沙盒命中 {hvm_name}（行为链置信 {hvm_conf:.2f}）"
+                            )
+                            if (
+                                hvm_verdict == "malicious"
+                                and hvm_conf >= float(self.config.get("hvm.raise_confidence", 0.85))
+                                and bool(self.config.get("hvm.raise_verdict", True))
+                                and verdict is not Verdict.MALICIOUS
+                            ):
+                                verdict = Verdict.MALICIOUS
+                                score = max(score, float(self.config.malicious_threshold))
+                                hvm_detection = hvm_name
+                                reasons.append(
+                                    f"HVM 行为链证据完整（{hvm_name}）→ 判恶意（不依赖静态模型分数）"
+                                )
                 except Exception as exc:
                     reasons.append(f"行为模拟失败（已跳过）: {exc}")
                     behavior_info = {"status": "error", "emulated": False, "error": str(exc),
@@ -1528,6 +1945,8 @@ class ScanEngine:
         # 所以硬阻断要满足严重度阈值，并且在模型没有强烈反对时才生效；
         # 模型强烈认为是安全文件时降级为「可疑」并显式记录冲突，交由人工复核。
         # ---- 6.5 YARA 裁决（含级联触发）----
+        # 降级/封顶反证审计：记录每条「本可判恶意但被压低」的规则与依据
+        counter_evidence: list[dict[str, Any]] = []
         if self._layer_enabled("yara") and self.yara is not None and self.yara.available:
             # 模型很确定时跳过规则扫描；没有模型时一律扫描。
             decisive = tree_score is not None and (tree_score >= 0.98 or tree_score <= 0.02)
@@ -1580,67 +1999,152 @@ class ScanEngine:
                 tree_s = float(tree_score or 0.0)
                 cnn_s = float(cnn_score or 0.0)
                 vision_s = float(engines.get("vision") or 0.0)
-                model_max = max(tree_s, cnn_s, vision_s)
-                # 「模型未反对」不能只用 max(tree, cnn)：树的高分可能来自 PDB/
-                # checksum/header 捷径，而 CNN 接近 0。实测 app-builder/7za 这类
-                # 官方工具就是 tree 0.86~0.96 + cnn 0.000~0.166，YARA 直接写 1.0。
-                # 现在要求：PE 上树高时必须有一个字节/视觉模型提供支持，或 CNN
-                # 自己就达到阈值；非 PE 不靠 Windows 模型硬阻断。
+                valid_pe = bool(factors.get("valid_pe"))
+                # 模型共识（P0 收紧）：必须树模型也过半且字节/视觉模型提供支持；
+                # 只有树模型未加载时才允许 CNN 单独高置信（≥0.9）。不再接受
+                # 「CNN≥0.5 单路同意」——实测 Visio 查看器（tree 0.21/cnn 0.83）、
+                # IBM 组件（tree 0.41/cnn 0.57）被 HVM_Persistence_Registry 硬阻断到 1.0。
                 byte_support = cnn_s >= 0.2 or vision_s >= 0.5
-                model_agrees = bool(factors.get("valid_pe")) and (
-                    (tree_s >= block_floor and byte_support) or cnn_s >= block_floor
+                # 树模型高置信（≥0.9）本身就是强模型共识：不再因 CNN 低而否定
+                # （HVM 规则命中的恶意样本常见 tree 0.93 / cnn 0.00）。
+                tree_strong = tree_s >= float(self.config.get("yara.tree_override_score", 0.90))
+                model_agrees = valid_pe and (
+                    (tree_s >= block_floor and (byte_support or tree_strong))
+                    or (tree_score is None and cnn_s >= 0.9)
                 )
-                # 但降级不能把「已有确定性证据」的恶意结论压成可疑，否则会出现
-                # 「分数 1.0、判定却只是可疑」这种自相矛盾的裁决（V8 实测到的缺陷）：
-                # 117MB DingTalk 篡改样本被 modern 层 HashMismatch 抬到 1.0 后，
-                # 只因树/CNN 分数是 0.09 就被这里降成 SUSPICIOUS。
-                evidence = self._deterministic_malicious_evidence(
-                    score, modern_info, malicious_threshold=self.config.malicious_threshold
+                # 安装器 / 有效签名上下文：注册表 Run 键等持久化字符串在安装器、企业软件里
+                # 很常见（InstallShield 等，实测 HVM_Persistence_Registry 误报 3 例）。
+                # 这类上下文不能仅凭规则 + 模型硬阻断，必须另有第二强证据，否则降级可疑。
+                sig_ctx = (modern_info or {}).get("signature") or {}
+                signed_ok = str(sig_ctx.get("status") or "").lower() == "ok"
+                installer_ctx = False
+                if valid_pe:
+                    try:
+                        from ..packers.installer import detect_installer
+
+                        installer_ctx = detect_installer(data, Path(str(label)).name) is not None
+                    except Exception:  # noqa: BLE001
+                        installer_ctx = False
+                    if not installer_ctx:
+                        installer_ctx = bool(
+                            ((modern_info or {}).get("pup") or {}).get("installer_context")
+                        )
+                guard_ctx = signed_ok or installer_ctx
+                # 第二强证据：现代层确定性证据（HashMismatch 等）/ 强结构组合启发式 /
+                # critical 级规则。命中任一条才允许在受限上下文里维持硬阻断。
+                evidence = self._modern_deterministic_evidence(modern_info)
+                strong_heuristic = any(
+                    str(h.get("severity") or "") == "strong" for h in heuristic_hits
                 )
+                second_evidence = bool(evidence) or strong_heuristic or best_rank >= 4
                 # 本地高置信「链条断点」规则可显式声明不要求模型共识：
                 # 例如已经拿到完整 DoH 配置、导出桩和宿主侧载链的 campaign 规则。
                 # 这是规则作者显式 opt-in，外部规则默认仍走模型共识降级。
                 bypass_model = bool(
                     getattr(best, "meta", {}).get("dreamav_bypass_model_agreement", False)
                 )
-                if (not model_agrees and not bypass_model
-                        and bool(self.config.get("yara.require_model_agreement", True))):
-                    if evidence:
-                        # 保留当前（恶意）判定与分数，不冒充「YARA 硬阻断」的权威
-                        engines["yara"] = None
-                        reasons.append(
-                            f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
-                            f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
-                            f"但已有确定性恶意证据：{evidence}；维持当前判定，不做降级"
-                        )
-                    else:
-                        verdict = Verdict.SUSPICIOUS
-                        score = max(score, self.config.suspicious_threshold)
-                        engines["yara"] = None
-                        yara_downgraded = True
-                        reasons.append(
-                            f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
-                            f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
-                            "降级为可疑待复核"
-                        )
-                else:
+                # 规则 precision 分级：高 precision 硬规则（本地 DreamAV 定向规则 /
+                # critical campaign 规则）保留硬阻断，不要求模型共识；低 precision
+                # 的通用 HVM 规则才要求模型共识/受限上下文条件。
+                hp_prefixes = tuple(
+                    str(x) for x in (self.config.get("yara.high_precision_prefixes")
+                                     or ["APT_AhaDoctor_"])
+                )
+                hp_rules = {str(x) for x in (self.config.get("yara.high_precision_rules") or [])}
+                hit_rules = [str(h.get("rule") or "") for h in yara_hits]
+                is_high_precision = any(
+                    r in hp_rules or (hp_prefixes and r.startswith(hp_prefixes))
+                    for r in hit_rules
+                )
+                require_agree = bool(self.config.get("yara.require_model_agreement", True))
+                allow_block = (
+                    is_high_precision or bypass_model or (not require_agree)
+                    or (model_agrees and ((not guard_ctx) or second_evidence))
+                )
+                if allow_block:
                     engines["yara"] = 1.0
                     score = 1.0
                     verdict = Verdict.MALICIOUS
-                    if bypass_model and not model_agrees:
+                    if is_high_precision and not model_agrees:
+                        reasons.append(
+                            f"YARA 高 precision 规则 {yara_hits[0].get('rule')} "
+                            "命中，直接判恶意（不要求低 precision 规则的模型共识）"
+                        )
+                    elif bypass_model and not model_agrees:
                         reasons.append(
                             f"YARA 本地高置信规则 {yara_hits[0].get('rule')} "
                             "显式允许绕过模型共识，直接判恶意"
                         )
+                    elif guard_ctx and second_evidence:
+                        second_desc = (
+                            "现代层确定性证据" if evidence
+                            else ("强结构启发式" if strong_heuristic else "critical 规则")
+                        )
+                        reasons.append(
+                            f"YARA 高危规则 {yara_hits[0].get('rule')} 命中 + 模型高置信 + "
+                            f"第二强证据（{second_desc}），直接判恶意"
+                        )
                     else:
                         reasons.append("YARA 高危规则命中（模型未反对），直接判恶意")
+                elif model_agrees and guard_ctx:
+                    # 安装器 / 有效签名上下文 + 无第二强证据：不得硬阻断 → 可疑待复核
+                    prev_verdict, prev_score = verdict.value, float(score)
+                    verdict = Verdict.SUSPICIOUS
+                    score = max(score, self.config.suspicious_threshold)
+                    engines["yara"] = None
+                    yara_downgraded = True
+                    ctx_name = "有效签名" if signed_ok else "安装器"
+                    reasons.append(
+                        f"规则命中但处于{ctx_name}上下文（tree={tree_s:.3f} cnn={cnn_s:.3f} "
+                        f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
+                        "无第二强证据 → 降级为可疑待复核"
+                    )
+                    counter_evidence.append({
+                        "stage": "yara", "action": "downgrade", "reason": f"{ctx_name}上下文无第二强证据",
+                        "rule": yara_hits[0].get("rule"), "from_verdict": prev_verdict,
+                        "from_score": round(prev_score, 6), "to_verdict": "suspicious",
+                        "to_score": round(float(score), 6), "tree": tree_s, "cnn": cnn_s,
+                        "vision": vision_s, "rule_precision": "low",
+                    })
+                elif evidence:
+                    # 保留当前判定与分数，不冒充「YARA 硬阻断」的权威
+                    engines["yara"] = None
+                    reasons.append(
+                        f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
+                        f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
+                        f"但已有确定性恶意证据：{evidence}；维持当前判定，不做降级"
+                    )
+                else:
+                    prev_verdict, prev_score = verdict.value, float(score)
+                    verdict = Verdict.SUSPICIOUS
+                    score = max(score, self.config.suspicious_threshold)
+                    engines["yara"] = None
+                    yara_downgraded = True
+                    reasons.append(
+                        f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
+                        f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
+                        "降级为可疑待复核"
+                    )
+                    counter_evidence.append({
+                        "stage": "yara", "action": "downgrade", "reason": "低 precision 规则且无模型共识",
+                        "rule": yara_hits[0].get("rule"), "from_verdict": prev_verdict,
+                        "from_score": round(prev_score, 6), "to_verdict": "suspicious",
+                        "to_score": round(float(score), 6), "tree": tree_s, "cnn": cnn_s,
+                        "vision": vision_s, "rule_precision": "low",
+                    })
 
         # ---- 6.6 Enzyme：识别到壳 / 安装包就尝试拆出来再扫一遍 ----
         enzyme_overrode = False
+        inner_effective_malicious = False
         unpacked_info: dict[str, Any] | None = None
         installer_hit = False
         inner_evidence = False
         inner_best = None
+        # 内层证据审计/校准用：外层基线分与反证记录（不改判定口径）
+        outer_score_before_inner = float(score)
+        outer_verdict_before_inner = verdict.value
+        outer_tree_before_inner = float(tree_score) if tree_score is not None else engines.get("tree")
+        outer_cnn_before_inner = float(cnn_score) if cnn_score is not None else engines.get("cnn")
         if self._layer_enabled("enzyme") and self.enzyme is not None and _depth < self.enzyme.max_depth:
             packed_evidence = bool(packer_info and packer_info.get("name"))
             high_entropy = float(factors.get("section_entropy_max", 0.0) or 0.0) > 7.0
@@ -1665,12 +2169,28 @@ class ScanEngine:
             container_hit: str = ""
             if not factors.get("valid_pe"):
                 container_hit = _container_evidence(data)
+            unpack_skip_below = float(self.config.get("unpack.skip_signed_clean_below", 0.0))
+            sig_status_unpack = str(((modern_info or {}).get("signature") or {}).get("status") or "").lower()
+            # BrewTotal 快速路径：有效签名 + 树模型高度确信安全 + 非安装包/容器时，
+            # 即使 PEiD 误报壳签名（如 Armadillo）也不值得排队拆解 worker；默认 0 关闭。
+            skip_clean_unpack = (
+                unpack_skip_below > 0.0
+                and verdict is Verdict.CLEAN
+                and bool(factors.get("valid_pe"))
+                and tree_score is not None
+                and tree_score <= unpack_skip_below
+                and sig_status_unpack == "ok"
+                and not installer_hit
+                and not bool(container_hit)
+            )
             # 安装包/容器即使已被判恶意也要拆：里面往往还有载荷，报告要看得见。
             should_unpack = (
                 packed_evidence or high_entropy or installer_hit or bool(container_hit)
             ) and (
                 verdict is not Verdict.MALICIOUS or installer_hit or bool(container_hit)
-            )
+            ) and not skip_clean_unpack
+            if skip_clean_unpack:
+                reasons.append("有效签名且树模型高度确信安全，跳过拆解以提速")
             if should_unpack:
                 try:
                     hint = (packer_info or {}).get("name")
@@ -1689,7 +2209,7 @@ class ScanEngine:
                         "upx": str(upx_path) if upx_path else "",
                         "max_depth": int(self.config.get("unpack.max_depth", 2)),
                         "max_candidates": int(self.config.get("unpack.max_candidates", 4)),
-                        "temp_dir": str(CACHE_DIR / "enzyme"),
+                        "temp_dir": str(self._enzyme_temp_dir()),
                         "timeout_seconds": float(self.config.get("unpack.timeout_seconds", 60)),
                         "enable_generic": bool(self.config.get("unpack.generic", True)),
                         "generic_max_seconds": float(self.config.get("unpack.generic_seconds", 1.5)),
@@ -1729,7 +2249,8 @@ class ScanEngine:
                         "verdict.malicious_threshold", "verdict.suspicious_threshold",
                         "fusion.tree_weight", "fusion.cnn_weight",
                         "fusion.tree_short_circuit", "fusion.cnn_short_circuit",
-                        "fusion.cnn_skip_below_tree", "fusion.escalation_min_tree",
+                        "fusion.cnn_skip_below_tree", "fusion.vision_skip_below_tree",
+                        "fusion.escalation_min_tree",
                         "yara.enabled", "yara.hard_block", "yara.hard_block_min_severity",
                         "yara.require_model_agreement", "yara.block_min_model_score",
                     ):
@@ -1751,6 +2272,7 @@ class ScanEngine:
                         "enzyme",
                         emu_options,
                         enzyme_timeout,
+                        cancel_check=cancel_check,
                     )
                     if payload.get("error"):
                         # unicorn 层（generic/extra）崩了就退到静态层重试一次：
@@ -1760,6 +2282,7 @@ class ScanEngine:
                         payload = self._emu_isolated(
                             data, "enzyme", fallback,
                             enzyme_timeout,
+                            cancel_check=cancel_check,
                         )
                         if not payload.get("error"):
                             payload.setdefault("report", {})
@@ -1769,19 +2292,39 @@ class ScanEngine:
                     report_candidates = payload.get("_candidates", [])
                     best: ScanResult | None = None
                     best_kind = ""
+                    cand_results: list[dict[str, Any]] = []
                     for candidate in report_candidates:
+                        if cancel_check is not None and cancel_check():
+                            raise ScanCancelled()
                         inner = self.scan_bytes(
                             candidate.data,
                             label=f"{label}!{candidate.kind}",
                             _depth=_depth + 1,
                             truncated=bool(getattr(candidate, "truncated", False)),
                             detached=True,
+                            cancel_check=cancel_check,
                         )
+                        cand_results.append({
+                            "name": str(getattr(candidate, "note", "") or candidate.kind)[:160],
+                            "kind": str(candidate.kind or "pe"),
+                            "verdict": inner.verdict.value,
+                            "score": round(float(inner.score), 6),
+                            "tree": (None if inner.engines.get("tree") is None
+                                     else round(float(inner.engines["tree"]), 6)),
+                            "cnn": (None if inner.engines.get("cnn") is None
+                                    else round(float(inner.engines["cnn"]), 6)),
+                            "signed": bool(inner.factors.get("is_signed")),
+                        })
                         if best is None or inner.score > best.score:
                             best, best_kind = inner, candidate.kind
                     inner_scan = payload.get("inner_scan") or []
                     inner_best = best
                     unpacked_info = payload.get("report") or {}
+                    inner_items_for_agg: list[dict[str, Any]] = []
+                    inner_agg_mode = ""
+                    if cand_results:
+                        inner_agg_mode = "candidates"
+                        inner_items_for_agg = list(cand_results[:100])
                     if inner_scan:
                         # 报告里保留逐文件判定，供 GUI 显示安装包内层路径与结果。
                         unpacked_info["inner_scan"] = [
@@ -1801,8 +2344,6 @@ class ScanEngine:
                     if inner_scan:
                         # 安装包完整扫描：worker 已把每个内层 PE 喂给模型、把
                         # PYZ/pyc/脚本做高信号静态检查；这里只汇总，不搬字节。
-                        from types import SimpleNamespace
-
                         scored = [item for item in inner_scan
                                   if str(item.get("verdict")) in ("malicious", "suspicious", "clean")]
                         # kind 由 worker 给出：pe / script / data。旧实现把所有非 script
@@ -1826,6 +2367,20 @@ class ScanEngine:
                         pe_hist = _hist(pe_scored)
                         script_hist = _hist(script_scored)
                         pool = list(pe_scored) + list(script_scored)
+                        inner_agg_mode = "inner_scan"
+                        inner_items_for_agg = [
+                            {
+                                "name": str(item.get("name") or "")[:160],
+                                "kind": str(item.get("kind") or "pe"),
+                                "verdict": str(item.get("verdict") or ""),
+                                "score": round(float(item.get("score") or 0.0), 6),
+                                "tree": (None if item.get("tree") is None
+                                         else round(float(item.get("tree")), 6)),
+                                "cnn": (None if item.get("cnn") is None
+                                        else round(float(item.get("cnn")), 6)),
+                            }
+                            for item in pool[:100]
+                        ]
                         top = max(pool, key=lambda item: float(item.get("score") or 0.0), default=None)
                         if pe_scored:
                             pe_top = max(pe_scored, key=lambda item: float(item.get("score") or 0.0))
@@ -1868,43 +2423,8 @@ class ScanEngine:
                                 name=str(top.get("name") or ""),
                                 kind=str(top.get("kind") or "pe"),
                             )
-                            # 内层证据优先：取比外层更高的分（恶意脚本/载荷都算）
-                            # 单个内层 Suspicious 不得抬升整包（正常安装器常有一个组件被判可疑），
-                            # 需 >=2 个 Suspicious 或内层 Malicious 才允许覆盖。
-                            inner_suspicious_n = int(pe_hist.get("suspicious", 0)) + int(
-                                script_hist.get("suspicious", 0))
-                            inner_scored_n = max(1, len(pool))
-                            inner_susp_ratio = inner_suspicious_n / inner_scored_n
-                            try:
-                                outer_signed = str(
-                                    ((modern_info or {}).get("signature") or {}).get("status") or ""
-                                ).lower() == "ok"
-                            except Exception:
-                                outer_signed = False
-                            # 联合判断（数量 + 比例 + 外层签名）：单个 Suspicious 不抬整包；
-                            # 2 个及以上且占已扫内层比例 >=25% 才采信；未签名包 3 个及以上也采信。
-                            # 外层有有效签名时更保守（签名安装器里的少量可疑更可能是打包噪声）。
-                            inner_lift_ok = inner_verdict is Verdict.MALICIOUS or (
-                                inner_verdict is Verdict.SUSPICIOUS
-                                and (
-                                    (inner_suspicious_n >= 2 and inner_susp_ratio >= 0.25)
-                                    or (not outer_signed and inner_suspicious_n >= 3
-                                        and inner_susp_ratio >= 0.15)
-                                )
-                            )
-                            if inner_lift_ok and inner_best.score > score:
-                                enzyme_overrode = True
-                                inner_evidence = True
-                                score = inner_best.score
-                                verdict = inner_verdict
-                                engines["installer_inner"] = inner_best.score
-                                if top.get("tree") is not None:
-                                    engines["tree"] = float(top["tree"])
-                                if top.get("cnn") is not None:
-                                    engines["cnn"] = float(top["cnn"])
-                                reasons.insert(
-                                    0, f"安装包内层{'代码' if inner_best.kind == 'script' else '载荷'}判定"
-                                       f"（{inner_best.name}）")
+                            # 内层证据聚合统一放到 VM 阶段之后：外层分与校准内层分联合聚合
+                            # （不再在这里直接用 inner_best.score 覆盖 score/verdict）。
                     elif installer_hit and inner_best is not None:
                         reasons.append(
                             f"安装包内层复扫 {len(report_candidates)} 个载荷，最高判定 "
@@ -1922,28 +2442,44 @@ class ScanEngine:
                                     "codevirtualizer", "execryptor", "armadillo")
                         name_l = str(hint or "").lower()
                         worth_vm = verdict is not Verdict.CLEAN or any(k in name_l for k in vm_names)
-                        if worth_vm and looks_like_strong_packer(data, hint):
+                        vm_enabled = bool(self.config.get("unpack.vm_enabled", True))
+                        if vm_enabled and worth_vm and looks_like_strong_packer(data, hint):
                             vm_seconds = float(self.config.get("unpack.vm_seconds", 2.0))
                             vm_payload = self._emu_isolated(
                                 data,
                                 "vm",
                                 {"hint": hint, "seconds": vm_seconds, "filename": Path(str(label)).name},
                                 vm_seconds + 8.0,
+                                cancel_check=cancel_check,
                             )
                             if vm_payload.get("error"):
                                 raise RuntimeError(f"VM 子进程: {vm_payload['error']}")
                             vm_candidates = vm_payload.get("_candidates", [])
                             vm_info = []
                             for cand in vm_candidates:
-                                inner = self.scan_bytes(
+                                if cancel_check is not None and cancel_check():
+                                    raise ScanCancelled()
+                                vm_inner = self.scan_bytes(
                                     cand.data,
                                     label=f"{label}!vm-memory",
                                     _depth=_depth + 1,
                                     detached=True,
+                                    cancel_check=cancel_check,
                                 )
                                 vm_info.append({"kind": cand.kind, "note": cand.note, "size": len(cand.data)})
-                                if best is None or inner.score > best.score:
-                                    best, best_kind = inner, "vm-memory"
+                                cand_results.append({
+                                    "name": f"vm-memory:{cand.note}"[:160],
+                                    "kind": "vm-memory",
+                                    "verdict": vm_inner.verdict.value,
+                                    "score": round(float(vm_inner.score), 6),
+                                    "tree": (None if vm_inner.engines.get("tree") is None
+                                             else round(float(vm_inner.engines["tree"]), 6)),
+                                    "cnn": (None if vm_inner.engines.get("cnn") is None
+                                            else round(float(vm_inner.engines["cnn"]), 6)),
+                                    "signed": bool(vm_inner.factors.get("is_signed")),
+                                })
+                                if best is None or vm_inner.score > best.score:
+                                    best, best_kind = vm_inner, "vm-memory"
                             unpacked_info["vm_unpack"] = {
                                 "attempted": True,
                                 "candidates": vm_info,
@@ -1956,29 +2492,165 @@ class ScanEngine:
                             "error": f"{type(exc).__name__}: {exc}",
                             "input_truncated": bool(truncated),
                         }
-                    if best is not None and best.score > score:
-                        margin = float(self.config.get("unpack.malicious_margin", 0.05))
-                        near_threshold = (
-                            best.verdict is Verdict.MALICIOUS
-                            and best.score < self.config.malicious_threshold + margin
+                    if inner_agg_mode == "candidates":
+                        inner_items_for_agg = list(cand_results[:100])
+                    # 外层可信签名状态（内层联合聚合与审计都要用）
+                    _sig_now = (modern_info or {}).get("signature") or {}
+                    _sig_ok_now = str(_sig_now.get("status") or "").lower() == "ok"
+                    _sig_subject_now = str(_sig_now.get("signer_subject") or "")
+                    try:
+                        _sig_trusted_now = bool(_sig_ok_now and signature_trusted(
+                            label, _sig_subject_now, self._extra_trusted_publishers))
+                    except Exception:
+                        _sig_trusted_now = False
+                    # ---- 内层证据联合聚合（P0）：外层分/树 与（校准后的）内层分联合，不再直接替换 ----
+                    _agg = self._joint_inner_aggregate(
+                        outer_score=outer_score_before_inner,
+                        outer_verdict=outer_verdict_before_inner,
+                        outer_tree=(None if outer_tree_before_inner is None else float(outer_tree_before_inner)),
+                        outer_cnn=(None if outer_cnn_before_inner is None else float(outer_cnn_before_inner)),
+                        items=inner_items_for_agg,
+                        installer_ctx=bool(installer_hit or inner_agg_mode == "inner_scan"),
+                        outer_signed_ok=bool(_sig_ok_now),
+                        outer_signed_trusted=bool(_sig_trusted_now),
+                        outer_rule_downgraded=bool(yara_downgraded),
+                    )
+                    inner_effective_malicious = False
+                    if _agg.get("usable"):
+                        _new_v = Verdict(str(_agg.get("new_verdict") or verdict.value))
+                        _joint = float(_agg.get("joint_score") or outer_score_before_inner)
+                        _action = str(_agg.get("action") or "none")
+                        _top_raw = _agg.get("top") or {}
+                        _top_name = str(_top_raw.get("name") or "")
+                        _top_kind = str(_top_raw.get("kind") or "pe")
+                        _outer_was_malicious = outer_verdict_before_inner == "malicious"
+                        _prev_score_for_inner = float(score)
+                        _prev_verdict_for_inner = verdict.value
+                        _downgrade_to_susp = (
+                            _action == "cap_suspicious"
+                            and _new_v is Verdict.SUSPICIOUS
+                            and verdict is Verdict.MALICIOUS
                         )
-                        if near_threshold:
-                            # 阈值 margin 内需要第二证据：去壳结果单独不能把外层判成恶意
-                            enzyme_overrode = True
-                            score = max(score, min(best.score, self.config.suspicious_threshold))
-                            if verdict is Verdict.CLEAN:
-                                verdict = Verdict.SUSPICIOUS
-                            engines = dict(best.engines)
-                            reasons = [
-                                f"去壳后判定（{best_kind}，{best.score:.3f} 距阈值 "
-                                f"{self.config.malicious_threshold:.2f} 不足 {margin:.2f}，需第二证据 → 按可疑处理）"
-                            ] + list(best.reasons)
-                        else:
-                            enzyme_overrode = True
-                            score = best.score
-                            verdict = best.verdict
-                            engines = dict(best.engines)
-                            reasons = [f"去壳后判定（{best_kind}）"] + list(best.reasons)
+                        if _new_v.rank > verdict.rank or _downgrade_to_susp:
+                            verdict = _new_v
+                        if _new_v is Verdict.MALICIOUS and _joint >= self.config.malicious_threshold:
+                            if _outer_was_malicious:
+                                score = max(float(score), _joint)
+                            else:
+                                score = _joint
+                        elif _new_v is Verdict.SUSPICIOUS:
+                            _cap_score = min(_joint, float(self.config.malicious_threshold) - 0.01)
+                            if _downgrade_to_susp:
+                                score = min(float(score), _cap_score)
+                            else:
+                                score = max(float(score), _cap_score)
+                        if _action == "allow_malicious" and _new_v is Verdict.MALICIOUS:
+                            inner_effective_malicious = True
+                        if _action in ("allow_malicious", "calibrated_below_threshold",
+                                       "allow_suspicious", "cap_suspicious"):
+                            if _action != "keep_outer_malicious":
+                                enzyme_overrode = True
+                                if _action in ("allow_malicious", "allow_suspicious"):
+                                    inner_evidence = True
+                            engines["installer_inner"] = float(_agg.get("effective_inner") or 0.0)
+                            _cal = _agg.get("calibrated_inner")
+                            _detail = (
+                                f"内层联合聚合：外层 {outer_score_before_inner:.3f} / 内层 {(_agg.get('effective_inner') or 0):.3f}"
+                                + (f"（树分校准后 {_cal:.3f}）" if _cal is not None else "")
+                                + f" → {score:.3f}"
+                            )
+                            if _action == "allow_malicious" and _new_v is Verdict.MALICIOUS:
+                                _inner_changed = (not _outer_was_malicious) or (
+                                    float(score) > _prev_score_for_inner + 1e-9)
+                                if _inner_changed:
+                                    if inner_agg_mode == "inner_scan":
+                                        reasons.insert(0, f"安装包内层{'代码' if _top_kind == 'script' else '载荷'}判定"
+                                                           f"（{_top_name}）")
+                                    else:
+                                        reasons.insert(0, f"去壳后判定（{_top_kind}）")
+                                    reasons.insert(1, _detail)
+                            elif _action == "cap_suspicious":
+                                if inner_agg_mode != "inner_scan":
+                                    reasons.insert(0, f"去壳后判定（{_top_kind}，内层证据不足以独立判恶意 → 最高可疑）")
+                                reasons.append(_detail)
+                            elif _action == "calibrated_below_threshold":
+                                reasons.append(_detail + "（未达恶意阈值，不直接替换外层）")
+                            else:
+                                reasons.append(_detail)
+                            counter_evidence.append({
+                                "stage": "inner_joint", "action": _action,
+                                "reason": (
+                                    "外层虽被低 precision YARA 规则降级，但内层多数（≥50%）为 Malicious（第二证据），允许回抬为恶意"
+                                    if (bool(yara_downgraded) and _action == "allow_malicious")
+                                    else (
+                                        "外层已被低 precision YARA 规则降级，内层未达多数恶意，不得回抬为恶意"
+                                        if bool(yara_downgraded)
+                                        else "内层树分校准 + 与外层分联合聚合"
+                                    )
+                                ),
+                                "from_verdict": _prev_verdict_for_inner,
+                                "from_score": round(_prev_score_for_inner, 6),
+                                "to_verdict": _new_v.value,
+                                "to_score": round(float(score), 6),
+                                "outer_score": round(outer_score_before_inner, 6),
+                                "outer_tree": (None if outer_tree_before_inner is None
+                                               else round(float(outer_tree_before_inner), 6)),
+                                "calibrated_inner": (None if _cal is None else round(float(_cal), 6)),
+                                "effective_inner": round(float(_agg.get("effective_inner") or 0.0), 6),
+                                "top_inner_tree": _top_raw.get("tree"),
+                                "top_inner_verdict": _top_raw.get("verdict"),
+                                "installer_ctx": bool(installer_hit or inner_agg_mode == "inner_scan"),
+                                "outer_rule_downgraded": bool(yara_downgraded),
+                                "multi_malicious": bool(_agg.get("multi_malicious")),
+                                "inner_majority_malicious": bool(_agg.get("inner_majority_malicious")),
+                                "malicious_n": int(_agg.get("malicious_n") or 0),
+                                "scored_n": int(_agg.get("scored_n") or 0),
+                            })
+                        # 后续 §6.7/§6.8 以「联合聚合后的内层判定」为准，而不是原始内层最高分
+                        if inner_effective_malicious and _new_v is Verdict.MALICIOUS:
+                            inner_best = SimpleNamespace(
+                                verdict=Verdict.MALICIOUS, score=float(score),
+                                name=_top_name, kind=_top_kind,
+                            )
+                        elif str(_top_raw.get("verdict") or "") == "malicious" and not inner_effective_malicious:
+                            inner_best = SimpleNamespace(
+                                verdict=Verdict.SUSPICIOUS,
+                                score=min(float(_agg.get("effective_inner") or 0.0),
+                                          float(self.config.malicious_threshold) - 0.01),
+                                name=_top_name, kind=_top_kind,
+                            )
+                    # 内层证据审计摘要（报告/校准用）
+                    unpacked_info["inner_agg"] = {
+                        "mode": inner_agg_mode,
+                        "outer_score": round(outer_score_before_inner, 6),
+                        "outer_verdict": outer_verdict_before_inner,
+                        "outer_tree": (None if outer_tree_before_inner is None
+                                       else round(float(outer_tree_before_inner), 6)),
+                        "outer_cnn": (None if outer_cnn_before_inner is None
+                                      else round(float(outer_cnn_before_inner), 6)),
+                        "installer_hit": bool(installer_hit),
+                        "signed_ok": bool(_sig_ok_now),
+                        "signed_trusted": bool(_sig_trusted_now),
+                        "scored_n": int(_agg.get("scored_n") or len(inner_items_for_agg)),
+                        "malicious_n": int(_agg.get("malicious_n") or 0),
+                        "suspicious_n": int(_agg.get("suspicious_n") or 0),
+                        "top": _agg.get("top"),
+                        "items": inner_items_for_agg[:30],
+                        "applied": bool(enzyme_overrode),
+                        "action": _agg.get("action"),
+                        "calibrated_inner": _agg.get("calibrated_inner"),
+                        "effective_inner": _agg.get("effective_inner"),
+                        "allow_malicious": _agg.get("allow_malicious"),
+                        "outer_rule_downgraded": _agg.get("outer_rule_downgraded"),
+                        "inner_majority_malicious": _agg.get("inner_majority_malicious"),
+                        "multi_malicious": _agg.get("multi_malicious"),
+                        "single_strong": _agg.get("single_strong"),
+                        "top_cnn_low": _agg.get("top_cnn_low"),
+                        "malicious_ratio": _agg.get("malicious_ratio"),
+                        "final_score": round(float(score), 6),
+                        "final_verdict": verdict.value,
+                        "inner_effective_malicious": bool(inner_effective_malicious),
+                    }
                 except Exception as exc:
                     unpacked_info = {"attempted": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1993,7 +2665,7 @@ class ScanEngine:
             installer_hit
             and verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS)
             and inner_best is not None
-            and inner_best.verdict is not Verdict.MALICIOUS
+            and inner_best.verdict is Verdict.CLEAN
         ):
             info = unpacked_info or {}
             installers = info.get("installers") or []
@@ -2029,17 +2701,32 @@ class ScanEngine:
                     self._extra_trusted_publishers,
                 )
             )
-            # enzyme_overrode 表示「内层判定压过外壳」。若安装包有可信签名、内层只是
-            # 低分可疑（<0.7）而非恶意，仍允许 §6.7 用「完整拆开 + 内层无恶意」判安全；
-            # 否则正常 Inno/NSIS 安装器（火绒 sysdiag、带插件的正规安装包）会被内层
-            # 一个 0.5x 的 DLL 拖成可疑。恶意内层（>=0.7 或 verdict=malicious）不放行。
-            override_ok = (not enzyme_overrode) or (
-                inner_best is not None
-                and inner_best.verdict is Verdict.SUSPICIOUS
-                and float(inner_best.score or 0.0) < float(self.config.malicious_threshold)
+            # 只有内层**全部安全（CLEAN）**才允许「外壳结构分不定罪」判安全；
+            # 内层有可疑项（未达恶意阈值）时最多保持外层判定/可疑，绝不能把
+            # 外层 0.999 的恶意安装器洗成 clean（非 fast 全量实测：503 条
+            # installer_clean_shell 中 492 条是恶意包，被误洗成 clean 0 分）。
+            # 另外，外层树已经是极端置信（>=0.98）且没有可信签名时，也不能
+            # 仅凭「内层拆出来是干净文件」洗白：非 fast 全量有 30 条恶意安装器
+            # （PyInstaller/SFX/加壳壳）内层全干净但外层树 0.96~0.9999，被
+            # clean_shell 洗掉后 PE 池 TPR@FPR0.1% 掉约 0.2pp。生产树给 7z SFX
+            # 的外壳分是 0.973（<0.98），仍保留合法安装器的清白豁免。
+            outer_tree_now = engines.get("tree")
+            outer_cnn_now = engines.get("cnn")
+            extreme_outer_tree = (
+                outer_tree_now is not None and float(outer_tree_now) >= 0.98
             )
+            # 未可信签名且外壳「高树 + 高 CNN」双高（tree≥0.95 且 cnn≥0.40）时也不能
+            # 仅凭内层干净洗白：实测恶意安装器外层 tree 0.96~0.98、cnn 0.45~0.71、
+            # 内层仅 1 个干净 PE/4 个干净脚本即被清零漏检；合法 7z SFX 外壳
+            # tree≈0.04 / cnn≈0.05，不落入该区间，合法安装器豁免不受影响。
+            dual_high_shell = (
+                not signed_trusted
+                and outer_tree_now is not None and float(outer_tree_now) >= 0.95
+                and outer_cnn_now is not None and float(outer_cnn_now) >= 0.40
+            )
+            override_ok = bool(signed_trusted) or (not extreme_outer_tree and not dual_high_shell)
             if complete and not evidence and not hash_blocked and not script_flagged and override_ok:
-                inner_suspicious = inner_best.verdict is Verdict.SUSPICIOUS
+                inner_suspicious = False
                 dl = evaluate_downloader(
                     data,
                     signed_ok=(str(signature.get("status") or "").lower() == "ok"),
@@ -2056,9 +2743,17 @@ class ScanEngine:
                     score = 0.55
                     reasons.append(base_reason + dl.reason())
                 else:
+                    _prev_v7, _prev_s7 = verdict.value, float(score)
                     verdict = Verdict.CLEAN
                     score = 0.0
                     reasons.append(base_reason + "外壳的加壳/覆盖层结构分不单独定罪 → 按安全处理")
+                    counter_evidence.append({
+                        "stage": "installer_clean_shell", "action": "downgrade_clean",
+                        "reason": "安装包完整拆开且内层无恶意/无确定性证据",
+                        "from_verdict": _prev_v7, "from_score": round(_prev_s7, 6),
+                        "to_verdict": "clean", "to_score": 0.0,
+                        "installer_hit": True,
+                    })
 
         # ---- 7. 证据链 ----
         if self.tree is not None and (verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS)):
@@ -2113,12 +2808,36 @@ class ScanEngine:
         if verdict is Verdict.MALICIOUS and factors.get("is_signed") and not engines.get("yara"):
             _base = str(label).replace("\\", "/").rsplit("/", 1)[-1]
             signed_evidence = self._modern_deterministic_evidence(modern_info)
-            if _UNINSTALLER_RE.match(_base) and not signed_evidence:
+            _sig_u = (modern_info or {}).get("signature") or {}
+            try:
+                _trusted_u = (
+                    str(_sig_u.get("status") or "").lower() == "ok"
+                    and signature_trusted(
+                        label, str(_sig_u.get("signer_subject") or ""),
+                        self._extra_trusted_publishers,
+                    )
+                )
+            except Exception:
+                _trusted_u = False
+            if (
+                _UNINSTALLER_RE.match(_base)
+                and _trusted_u
+                and not signed_evidence
+                and not self._is_suspicious_path(label)
+            ):
+                _prev_v, _prev_s = verdict.value, float(score)
                 reasons.append(
-                    f"已签名的卸载程序 {_base}：结构与自解压器相似，降级为可疑待复核"
+                    f"已签名（可信颁发者）的卸载程序 {_base}：结构与自解压器相似 → 降级为可疑待复核"
                 )
                 verdict = Verdict.SUSPICIOUS
                 score = min(score, self.config.malicious_threshold - 0.01)
+                counter_evidence.append({
+                    "stage": "uninstaller_signed", "action": "cap_suspicious",
+                    "reason": "可信签名 + 卸载器文件名 + 无确定性证据 + 非可疑路径",
+                    "from_verdict": _prev_v, "from_score": round(_prev_s, 6),
+                    "to_verdict": "suspicious", "to_score": round(float(score), 6),
+                    "signer": str(_sig_u.get("signer_subject") or "")[:120],
+                })
 
         # ---- 6.8 安装器上下文封顶：有效签名的安装器、且内层无 Malware → 整包最高可疑 ----
         # 安装器外壳结构分高是常态（自解压 + 覆盖层 + 提权 API）。有有效签名、内层
@@ -2127,21 +2846,146 @@ class ScanEngine:
             verdict is Verdict.MALICIOUS
             and installer_hit
             and not detached
-            and str(((modern_info or {}).get("signature") or {}).get("status") or "").lower() == "ok"
             and not engines.get("yara")
             and not (engines.get("hash") is not None and float(engines.get("hash") or 0.0) >= 0.9)
             and not self._modern_deterministic_evidence(modern_info)
+            and not self._is_suspicious_path(label)
         ):
-            _inner_items = (unpacked_info or {}).get("inner_scan") or []
-            inner_has_malware = any(
-                str(item.get("verdict") or "").lower() == "malicious" for item in _inner_items
-            ) or (inner_best is not None and inner_best.verdict is Verdict.MALICIOUS)
-            if not inner_has_malware:
+            _sig_i = (modern_info or {}).get("signature") or {}
+            try:
+                _sig_ok_i = str(_sig_i.get("status") or "").lower() == "ok"
+                _sig_trusted_i = bool(_sig_ok_i and signature_trusted(
+                    label, str(_sig_i.get("signer_subject") or ""),
+                    self._extra_trusted_publishers,
+                ))
+            except Exception:
+                _sig_trusted_i = False
+            _agg_i = (unpacked_info or {}).get("inner_agg")
+            if isinstance(_agg_i, dict) and "inner_effective_malicious" in _agg_i:
+                # 以联合聚合后的口径为准：单个弱内层恶意被压成可疑后，不再阻断可信签名安装器封顶
+                inner_has_malware = bool(_agg_i.get("inner_effective_malicious"))
+            else:
+                _inner_items = (unpacked_info or {}).get("inner_scan") or []
+                inner_has_malware = any(
+                    str(item.get("verdict") or "").lower() == "malicious" for item in _inner_items
+                ) or (inner_best is not None and inner_best.verdict is Verdict.MALICIOUS)
+            # 必须同时满足：可信签名（不是只 status=ok 的自签/未知颁发者）+ 内层无恶意
+            # + 非可疑路径，才允许安装器上下文封顶；否则正常按恶意处理（实测 70 条
+            # 带 ISBRInstaller/ISfreemium 等不可信签名的下载器被旧规则封顶到 0.74）。
+            if _sig_trusted_i and not inner_has_malware:
+                _prev_v, _prev_s = verdict.value, float(score)
                 reasons.append(
-                    "安装器上下文：外壳有有效数字签名、内层未发现恶意载荷 → 整包最高判可疑待复核"
+                    "安装器上下文：外壳有可信数字签名、内层未发现恶意载荷 → 整包最高判可疑待复核"
                 )
                 verdict = Verdict.SUSPICIOUS
                 score = min(score, self.config.malicious_threshold - 0.01)
+                counter_evidence.append({
+                    "stage": "installer_signed", "action": "cap_suspicious",
+                    "reason": "可信签名 + 内层无恶意 + 非可疑路径",
+                    "from_verdict": _prev_v, "from_score": round(_prev_s, 6),
+                    "to_verdict": "suspicious", "to_score": round(float(score), 6),
+                    "signer": str(_sig_i.get("signer_subject") or "")[:120],
+                    "inner_has_malware": False,
+                })
+            elif not _sig_trusted_i:
+                reasons.append(
+                    "安装器上下文：外层签名非可信颁发者（或无效），不适用签名安装器封顶"
+                )
+
+        # ---- 6.9 有效签名 + 加壳且模型置信未达极端 → 最高可疑 ----
+        # 合法加壳软件常被壳结构分推到恶意区（GPU-Z/Rufus 为 UPX，tree 0.78~0.84）。
+        # 有效 Authenticode 签名 + 无确定性证据 + tree<0.95 时封顶可疑，不自动定罪。
+        # 判别边界：600 恶意中带有效签名 + 加壳且 tree 0.959~0.989 的 6 条仍按恶意处理
+        # （阈值若放宽到 0.99 会误降它们）；带有效签名 + UPX 的 7 条 tree 全 ≥0.9989。
+        if (
+            verdict is Verdict.MALICIOUS
+            and not detached
+            and not engines.get("yara")
+            and not (engines.get("hash") is not None and float(engines.get("hash") or 0.0) >= 0.9)
+            and not self._modern_deterministic_evidence(modern_info)
+            and not self._is_suspicious_path(label)
+            and bool(factors.get("is_signed"))
+            and packer_info
+        ):
+            _sig_p = (modern_info or {}).get("signature") or {}
+            _sig_ok_p = str(_sig_p.get("status") or "").lower() == "ok"
+            _tree_p = engines.get("tree")
+            _upx_p = "upx" in str(packer_info.get("name") or "").lower()
+            # 统一阈值 tree<0.95：600 恶意中有签名 + 加壳且 tree 0.959~0.989 的 6 条
+            # 若放宽到 0.99 会被误降为可疑；合法加壳工具（GPU-Z/Rufus）tree 仅 0.78~0.84。
+            _tree_limit_p = 0.95
+            if _sig_ok_p and _tree_p is not None and float(_tree_p) < _tree_limit_p:
+                _prev_v, _prev_s = verdict.value, float(score)
+                _stage_p = "signed_upx_shell" if _upx_p else "signed_packed_shell"
+                _kind_p = "UPX" if _upx_p else str(packer_info.get("name") or "加壳")
+                reasons.append(
+                    f"有效数字签名 + {_kind_p} 加壳且模型置信未达极端（tree<{_tree_limit_p}）："
+                    "加壳结构分不自动定罪 → 降级为可疑待复核"
+                )
+                verdict = Verdict.SUSPICIOUS
+                score = min(score, self.config.malicious_threshold - 0.01)
+                counter_evidence.append({
+                    "stage": _stage_p, "action": "cap_suspicious",
+                    "reason": f"有效签名 + {_kind_p} 加壳 + tree<{_tree_limit_p} + 无确定性证据 + 非可疑路径",
+                    "from_verdict": _prev_v, "from_score": round(_prev_s, 6),
+                    "to_verdict": "suspicious", "to_score": round(float(score), 6),
+                    "signer": str(_sig_p.get("signer_subject") or "")[:120],
+                    "tree": round(float(_tree_p), 6),
+                })
+
+        # ---- 6.10 Python 扩展模块（.pyd）与 Go 工具链豁免 ----
+        # 30k 白样本实测：真实 Python C 扩展（Py2 导出 init<name> / Py3 导出 PyInit_<name>，
+        # 导入 pythonXX.dll / libpython*.dll）被旧工具链编译后树模型常给 0.93~0.99；
+        # Go 工具链自带工具（\Go\pkg\tool\*、\Go\bin\*，含 Go buildinf）被误认成 tElock 壳。
+        # 仅在结构确认 + 无任何确定性证据 + 非可疑路径时豁免；Go 恶意样本 tree 可达 0.99+
+        # （600 恶意中 8 个 Go 二进制全部仍按恶意处理），故 Go 豁免严格限定工具链路径。
+        if (
+            verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS)
+            and factors.get("valid_pe")
+            and not engines.get("yara")
+            and not (engines.get("hash") is not None and float(engines.get("hash") or 0.0) >= 0.9)
+            and not self._modern_deterministic_evidence(modern_info)
+            and not self._is_suspicious_path(label)
+        ):
+            _lbl_low = str(label).replace("/", "\\").lower()
+            _dlls_low = [str(d).lower() for d in (factors.get("dll_names") or [])]
+            _py_dll = any(
+                (d.startswith("python") or d.startswith("libpython")) and d.endswith(".dll")
+                for d in _dlls_low
+            )
+            _py_init = any(
+                str(x).startswith(("PyInit_", "init"))
+                for x in (factors.get("export_names") or [])
+            )
+            _is_pyd = _lbl_low.endswith(".pyd")
+            _go_tool = (
+                ("\\go\\pkg\\tool\\" in _lbl_low or "\\go\\bin\\" in _lbl_low)
+                and (b"Go buildinf:" in data or b"Go build ID:" in data)
+            )
+            _high_yara = any(
+                str(((h or {}).get("meta") or {}).get("severity") or "").lower() in ("high", "critical")
+                for h in (yara_hits or [])
+            )
+            _why = ""
+            if ((_is_pyd and (_py_dll or _py_init)) or (_py_dll and _py_init)) and not yara_hits:
+                _why = "Python 扩展模块（导入 Python 运行时 DLL / 导出 PyInit_/init 入口）"
+                _stage_e = "python_extension"
+            elif _go_tool and not _high_yara:
+                _why = "Go 工具链自带工具（Go buildinf + 工具链目录）"
+                _stage_e = "go_toolchain_tool"
+            if _why:
+                _prev_v, _prev_s = verdict.value, float(score)
+                reasons.append(f"{_why}，且无确定性证据 → 不按模型分定罪，按安全处理")
+                verdict = Verdict.CLEAN
+                score = 0.0
+                counter_evidence.append({
+                    "stage": _stage_e, "action": "downgrade_clean",
+                    "reason": f"{_why} + 无确定性证据 + 非可疑路径",
+                    "from_verdict": _prev_v, "from_score": round(_prev_s, 6),
+                    "to_verdict": "clean", "to_score": 0.0,
+                    "python_dll": bool(_py_dll), "python_init_export": bool(_py_init),
+                    "go_tool": bool(_go_tool),
+                })
 
         # 结构线索（如 DLL 劫持）不硬判恶意，但高置信线索可以抬到「可疑」。
         # 单条弱线索（节区异常、WE 节区、TLS 无导入、带签名同名 DLL）只展示，
@@ -2262,6 +3106,188 @@ class ScanEngine:
                     })
             except Exception as exc:  # noqa: BLE001
                 reasons.append(f"格式检测链失败（已跳过）: {type(exc).__name__}")
+
+        # ---- 6.9d 烛龙 反病毒综合引擎（对象识别 → 核心调度 → HVM/DNA → 清毒建议）----
+        cobra_info: dict[str, Any] | None = None
+        cobra_enabled = self.cobra is not None and self._layer_enabled("cobra", "cobra.enabled")
+        # 感染型 PE 确定性核：不依赖第七引擎是否开启；即使 CLI/普通扫描未加载完整烛龙，
+        # 只要字节级确认 PE 感染（入口/导入/TLS 劫持或重定位节载荷变种 A/B/C），就给出恶意结论与清毒建议。
+        if factors.get("valid_pe") and not truncated and not cobra_enabled:
+            try:
+                from ..cobra.pe_infection import inspect_pe_infection
+
+                infection_info = inspect_pe_infection(data)
+            except Exception as exc:  # noqa: BLE001
+                infection_info = None
+                reasons.append(f"PE 感染核失败（已跳过）: {type(exc).__name__}")
+            if isinstance(infection_info, dict) and infection_info.get("detected"):
+                hook_label = str(infection_info.get("hook_label") or "PE 感染型代码劫持")
+                variant = str(infection_info.get("variant") or "")
+                variant_label = str(infection_info.get("variant_label") or "")
+                repair_mode = str(infection_info.get("repair_mode") or "")
+                cleanable = bool(infection_info.get("cleanable"))
+                plan = infection_info.get("section_repair") or {}
+                if repair_mode == "truncate_reloc_payload":
+                    mode_label = "剥离感染载荷并修复宿主" if cleanable else "PE 感染型载荷变种（暂不可安全自动修复）"
+                    mode_text = "重定位节尾部载荷扩展，保留合法重定位块前缀"
+                    dispatch_detail = (
+                        f"{hook_label}，可剥离载荷 {plan.get('truncated_bytes', 0)} 字节"
+                        f"（{'可剥离载荷并修复宿主' if cleanable else '检出但需人工复核'}）"
+                    )
+                    effect_text = f"末节扩展 {plan.get('truncated_bytes', 0)} 字节"
+                    clean_target = "剥离病毒代码并修复宿主"
+                elif repair_mode == "truncate_rsrc_payload":
+                    mode_label = "剥离 .rsrc 尾部载荷并修复宿主" if cleanable else "PE 感染型载荷变种（暂不可安全自动修复）"
+                    mode_text = ".rsrc 资源节尾部载荷扩展，按资源目录树边界恢复资源节"
+                    dispatch_detail = (
+                        f"{hook_label}，可剥离 .rsrc 尾部载荷 "
+                        f"{plan.get('payload_removed_bytes', plan.get('truncated_bytes', 0))} 字节"
+                        f"（{'可剥离载荷并修复宿主' if cleanable else '检出但需人工复核'}）"
+                    )
+                    effect_text = (
+                        f".rsrc 尾部载荷 "
+                        f"{plan.get('payload_removed_bytes', plan.get('truncated_bytes', 0))} 字节"
+                    )
+                    clean_target = "剥离 .rsrc 载荷并修复宿主"
+                elif repair_mode == "remove_appended_rsrc_section":
+                    mode_label = "移除追加同名 .rsrc 节并修复宿主" if cleanable else "PE 感染型载荷变种（暂不可安全自动修复）"
+                    mode_text = "追加同名可写 .rsrc 节，移除追加节并恢复原节表"
+                    dispatch_detail = (
+                        f"{hook_label}，可移除追加 .rsrc 节 "
+                        f"{plan.get('old_raw_size', plan.get('truncated_bytes', 0))} 字节"
+                        f"（{'可移除载荷节并修复宿主' if cleanable else '检出但需人工复核'}）"
+                    )
+                    effect_text = (
+                        f"追加 .rsrc 节 "
+                        f"{plan.get('old_raw_size', plan.get('truncated_bytes', 0))} 字节"
+                    )
+                    clean_target = "移除追加 .rsrc 节并修复宿主"
+                else:
+                    mode_label = "清除感染代码并修复宿主" if cleanable else "PE 感染型（暂不可安全自动修复）"
+                    mode_text = "入口/导入/TLS 被改指病毒代码"
+                    dispatch_detail = (
+                        f"{hook_label}，末节可恢复 {plan.get('truncated_bytes', 0)} 字节"
+                        f"（{'可清除并修复宿主' if cleanable else '检出但需人工复核'}）"
+                    )
+                    effect_text = f"末节扩展 {plan.get('truncated_bytes', 0)} 字节"
+                    clean_target = "剥离病毒代码并修复宿主"
+                inf_reasons = [str(x) for x in (infection_info.get("reasons") or [])]
+                repair = {
+                    "available": cleanable,
+                    "strategy": "repair-pe-infection",
+                    "label": (mode_label + "（生成副本）") if cleanable else mode_label,
+                    "auto_applied": False,
+                    "hook_type": str(infection_info.get("hook_type") or ""),
+                    "hook_label": hook_label,
+                    "variant": variant,
+                    "variant_label": variant_label,
+                    "repair_mode": repair_mode,
+                    "reloc_blocks_preserved": int(plan.get("reloc_blocks") or infection_info.get("reloc_blocks") or 0),
+                    "resource_leaves_preserved": int(
+                        plan.get("resource_leaves") or infection_info.get("resource_leaves") or 0
+                    ),
+                    "removed_section_name": str(plan.get("removed_section_name") or ""),
+                    "cleanable": cleanable,
+                    "section_name": str(plan.get("section_name_after") or ""),
+                    "truncated_bytes": int(plan.get("truncated_bytes") or 0),
+                    "payload_removed_bytes": int(
+                        plan.get("payload_removed_bytes") or plan.get("truncated_bytes") or 0
+                    ),
+                    "remaining_sections": int(plan.get("remaining_sections") or 0),
+                    "reasons": inf_reasons[:6],
+                }
+                cobra_info = {
+                    "engine": "cobra",
+                    "display_name": "烛龙",
+                    "mode": "infection_core",
+                    "object": {"kind": "pe", "label": "PE 可执行文件（感染核）", "confidence": 1.0,
+                               "attributes": {"valid_pe": True, "infection_core": True}},
+                    "dispatch": [
+                        {"core": "infection", "status": "detected", "detail": dispatch_detail},
+                        {"core": "repair", "status": "available" if cleanable else "manual_review",
+                         "detail": mode_label},
+                    ],
+                    "cores": {
+                        "infection": {
+                            "detected": True,
+                            "cleanable": cleanable,
+                            "family": str(infection_info.get("family") or ""),
+                            "hook_type": str(infection_info.get("hook_type") or ""),
+                            "hook_label": hook_label,
+                            "variant": variant,
+                            "variant_label": variant_label,
+                            "repair_mode": repair_mode,
+                            "architecture": str(infection_info.get("architecture") or ""),
+                            "repairs": list(infection_info.get("repairs") or [])[:8],
+                            "section_repair": plan,
+                            "reasons": inf_reasons[:6],
+                        },
+                        "repair": repair,
+                    },
+                    "repair": repair,
+                    "verdict": "malicious",
+                    "score": 0.93,
+                    "reasons": inf_reasons[:8],
+                    "elapsed_ms": 0.0,
+                }
+                engines["cobra"] = 0.93
+                verdict = Verdict.MALICIOUS
+                score = max(float(score), 0.93)
+                reasons.append(
+                    f"烛龙感染核: {hook_label}（{mode_text}，{effect_text}；"
+                    f"{'可生成' + clean_target + '的副本' if cleanable else '可检出但暂无法安全自动修复'}）"
+                )
+                for _ir in inf_reasons[:3]:
+                    if _ir not in reasons:
+                        reasons.append(_ir)
+                factors["pe_infection_hook"] = str(infection_info.get("hook_type") or "")
+                if variant:
+                    factors["pe_infection_variant"] = variant
+        if self.cobra is not None and self._layer_enabled("cobra", "cobra.enabled"):
+            try:
+                cobra_hvm_runner = None
+                # 即使 Enzyme 已加载，只要它没有真正跑过 VM 沙盘，烛龙命中强壳/VM
+                # 壳门槛时仍可自行调用隔离 HVM；Enzyme 已跑过时下方 analyze 会复用
+                # unpacked.vm_unpack，不会重复模拟（实时文件扫描因此始终有 HVM）。
+                if factors.get("valid_pe") and bool(self.config.get("unpack.vm_enabled", True)):
+                    def cobra_hvm_runner(blob: bytes, hint_text: str) -> dict[str, Any]:
+                        seconds = max(0.4, min(float(self.config.get("cobra.hvm_seconds", 1.8)), 4.0))
+                        return self._emu_isolated(
+                            blob, "vm",
+                            {"hint": hint_text, "seconds": seconds,
+                             "filename": Path(str(label)).name},
+                            seconds + 7.0,
+                            cancel_check=cancel_check,
+                        )
+
+                if cancel_check is not None and cancel_check():
+                    raise ScanCancelled()
+                cobra_info = self.cobra.analyze(
+                    data, str(label),
+                    macro_info=macro_info,
+                    format_info=format_info,
+                    script_info=script_info,
+                    unpacked_info=unpacked_info,
+                    hint=str((packer_info or {}).get("name") or ""),
+                    hvm_runner=cobra_hvm_runner,
+                )
+                cobra_score = float(cobra_info.get("score") or 0.0)
+                cobra_verdict = str(cobra_info.get("verdict") or "clean")
+                engines["cobra"] = round(cobra_score, 4)
+                if cobra_verdict == "malicious" and verdict is not Verdict.MALICIOUS:
+                    verdict = Verdict.MALICIOUS
+                    score = max(score, 0.9)
+                elif cobra_verdict == "suspicious" and verdict is Verdict.CLEAN:
+                    verdict = Verdict.SUSPICIOUS
+                    score = max(score, min(0.74, max(cobra_score, self.config.suspicious_threshold)))
+                    if cobra_score < self.config.suspicious_threshold:
+                        cobra_info["score"] = round(float(score), 4)
+                        engines["cobra"] = round(float(score), 4)
+                for _cr in (cobra_info.get("reasons") or [])[:4]:
+                    reasons.append(str(_cr))
+            except Exception as exc:  # noqa: BLE001
+                cobra_info = None
+                reasons.append(f"烛龙引擎失败（已跳过）: {type(exc).__name__}: {exc}")
 
         # 截断分析（文件 > scan.max_file_bytes，只看了前 N 字节）：
         # 前缀里的证据不足以支撑「恶意」这种不可逆结论——尤其大体积已签名安装包
@@ -2395,6 +3421,8 @@ class ScanEngine:
                     primary = "motif"
                 elif engines.get("tree") is not None or engines.get("cnn") is not None:
                     primary = "neuron"
+                elif engines.get("cobra") is not None and engines.get("cobra", 0) > 0:
+                    primary = "cobra"
                 elif heuristic_hits:
                     primary = "motif"
                 else:
@@ -2402,12 +3430,18 @@ class ScanEngine:
                 texts = [str(h.get("rule", "")) for h in yara_hits]
                 texts += [str(x) for x in (factors.get("keywords") or [])]
                 texts += [str(h.get("kind", "")) for h in heuristic_hits]
+                if isinstance(cobra_info, dict):
+                    texts += [str(r) for r in (cobra_info.get("reasons") or [])[:4]]
                 detection = build_detection_name(
                     primary,
                     via="enzyme" if unpacked_used else None,
                     packer=packer_family,
                     threat_class=classify_threat(texts),
                 )
+                # HVM 行为沙盒驱动的判定：检测名直接用 HVM:<TYPE>/<Name>.gen 命名，
+                # 让报告能看出「这一条是行为链证据判的」而不是静态模型判的。
+                if hvm_detection:
+                    detection = hvm_detection
             except Exception:
                 detection = ""
 
@@ -2429,7 +3463,10 @@ class ScanEngine:
             packer=packer_info, unpacked=unpacked_info, heuristics=heuristic_hits, detection=detection,
             neighbors=knn_evidence, modern=modern_info, behavior=behavior_info,
             openset=openset_info, script=script_info, sandbox=sandbox_info,
-            truncated=truncated, analyzed_bytes=analyzed_bytes, cache_key=cache_key,
+            cobra=cobra_info,
+            truncated=truncated, analyzed_bytes=analyzed_bytes,
+            cache_key=None if force_heuristic else cache_key,
+            counter_evidence=counter_evidence,
         )
 
     # ------------------------------------------------------------ 裁决辅助
@@ -2449,7 +3486,9 @@ class ScanEngine:
 
         from .deep import run_receptor_worker
 
-        fd, path = tempfile.mkstemp(prefix="dreamav-receptor-", suffix=".bin")
+        fd, path = tempfile.mkstemp(
+            prefix="dreamav-receptor-", suffix=".bin", dir=str(self._scan_temp_root())
+        )
         os.close(fd)
         try:
             Path(path).write_bytes(data)
@@ -2464,6 +3503,230 @@ class ScanEngine:
                 os.unlink(path)
             except OSError:
                 pass
+
+    def _inner_installer_platt_params(self) -> tuple[float, float]:
+        """安装器桶内层树分 Platt 校准参数（val 拟合；配置/模型文件缺失时用内置同参兜底）。"""
+        cached = getattr(self, "_inner_platt_cache", None)
+        if cached is not None:
+            return cached
+        a, b = _INNER_PLATT_FALLBACK
+        try:
+            raw = str(self.config.get("unpack.installer_inner_calibration") or "").strip()
+            p = Path(raw) if raw else (MODELS_DIR / "installer_inner_platt.json")
+            if not p.is_absolute():
+                p = PROJECT_ROOT / p
+                if not p.is_file():
+                    p = MODELS_DIR / p.name
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                a = float(data.get("a", a))
+                b = float(data.get("b", b))
+        except Exception:
+            a, b = _INNER_PLATT_FALLBACK
+        self._inner_platt_cache = (a, b)
+        return self._inner_platt_cache
+
+    def _calibrate_installer_inner_tree(self, raw_tree: float) -> float:
+        a, b = self._inner_installer_platt_params()
+        x = min(max(float(raw_tree), 1e-5), 1.0 - 1e-5)
+        z = a * math.log(x / (1.0 - x)) + b
+        z = min(max(z, -60.0), 60.0)
+        return 1.0 / (1.0 + math.exp(-z))
+
+    def _joint_inner_aggregate(
+        self,
+        *,
+        outer_score: float,
+        outer_verdict: str,
+        outer_tree: float | None,
+        outer_cnn: float | None,
+        items: list[dict[str, Any]],
+        installer_ctx: bool,
+        outer_signed_ok: bool,
+        outer_signed_trusted: bool,
+        outer_rule_downgraded: bool = False,
+    ) -> dict[str, Any]:
+        """内层证据联合聚合（P0）：不再用内层原始分直接替换外层分/判定。
+
+        规则：
+        - 安装器桶内层树分先做 Platt 校准（val 拟合），final 取外层分与校准内层分的联合
+          （max，一般不降外层；但外层仅阈值边缘恶意且安装器内层校准不支持恶意时封顶可疑）；
+        - 单个内层 Malicious：若 CNN 低（<0.5）/ 无签名（外层非可信签名）/ 安装器上下文，
+          最高只到 Suspicious；
+        - 多个内层 Malicious（>=2 且占比 >=0.20）或单个非安装器强佐证（CNN>=0.5 且外层可信签名）
+          才允许 Malicious；
+        - 若外层 verdict 已被低 precision YARA 规则降级为 Suspicious（outer_rule_downgraded），
+          默认不得把降级结果回抬成 Malicious（非 fast 深拆壳会改变内层分布：InstallShield
+          fast 下只有 1 个内层恶意被压住，非 fast 拆出多个内层恶意后曾把 YARA 降级回抬为恶意）；
+          例外（第二证据）：内层已扫载荷中 Malicious 占多数（>=50%），且 scored_n>=4、
+          malicious_n>=2 时允许回抬为 Malicious，避免把「真恶意安装器 + 安装器上下文规则降级 +
+          内层多数恶意」压成 Suspicious，也避免 1/2 之类小样本误放；
+        - 内层 Suspicious 仍需 >=2 且占比>=25%（或未签名 >=3 且占比>=15%）才允许抬到可疑。
+        """
+        scored = [x for x in items if str(x.get("verdict")) in ("malicious", "suspicious", "clean")]
+        if not scored:
+            return {
+                "usable": False, "action": "none", "top": None, "scored_n": 0, "malicious_n": 0,
+                "suspicious_n": 0, "malicious_ratio": 0.0, "calibrated_inner": None,
+                "effective_inner": None, "joint_score": round(float(outer_score), 6),
+                "new_verdict": outer_verdict, "allow_malicious": False,
+                "inner_majority_malicious": False,
+            }
+        # 内存模拟（enzyme vm-memory/generic-memory）一次运行可能产出多份
+        # 同一镜像的快照；它们是同一个载荷，不能当作「多个独立内层恶意文件」
+        # 用来把外层可疑/干净样本直接抬成恶意。实测 BASS 良性 DLL 外层树 0.522，
+        # 2 份内存镜像都被树判 0.99 → 被 multi_mal 抬到 0.9902 成硬误报。
+        memory_items = [
+            x for x in scored
+            if str(x.get("kind") or "").endswith("-memory")
+        ]
+        if len(memory_items) > 1:
+            best_mem = max(memory_items, key=lambda x: float(x.get("score") or 0.0))
+            counted = [x for x in scored if not str(x.get("kind") or "").endswith("-memory")]
+            counted.append(best_mem)
+        else:
+            counted = scored
+        top = max(counted, key=lambda x: float(x.get("score") or 0.0))
+        n = len(counted)
+        mal_n = sum(1 for x in counted if str(x.get("verdict")) == "malicious")
+        susp_n = sum(1 for x in counted if str(x.get("verdict")) == "suspicious")
+        ratio = mal_n / max(1, n)
+        top_tree = top.get("tree")
+        top_cnn = top.get("cnn")
+        top_score = float(top.get("score") or 0.0)
+        top_verdict = str(top.get("verdict") or "")
+        calibrated = None
+        if installer_ctx and top_tree is not None:
+            calibrated = self._calibrate_installer_inner_tree(float(top_tree))
+        effective = calibrated if calibrated is not None else top_score
+        cnn_min = float(self.config.get("unpack.inner_joint_cnn_support", 0.5))
+        cnn_low = top_cnn is None or float(top_cnn) < cnn_min
+        min_mal = int(self.config.get("unpack.inner_joint_min_mal_count", 2))
+        ratio_thr = float(self.config.get("unpack.inner_joint_mal_ratio", 0.20))
+        multi_mal = mal_n >= min_mal and ratio >= ratio_thr
+        # 规则降级后的「第二证据」：内层多数已扫载荷为恶意（>=50%），且
+        # 至少扫描 4 个内层载荷、至少 2 个恶意（避免 1/2=50% 之类的小样本放行）。
+        # 区分 InstallShield（非 fast 3/13=23%、fast 4/34=12%，保持可疑）与
+        # val 两个真恶意安装器（3/6=50%、2/4=50%，内层多数恶意，允许回抬）。
+        repromote_ratio = float(
+            self.config.get("unpack.inner_joint_rule_downgrade_repromote_ratio", 0.5)
+        )
+        repromote_min_scored = int(
+            self.config.get("unpack.inner_joint_rule_downgrade_min_scored", 4)
+        )
+        inner_majority_malicious = bool(
+            multi_mal and mal_n >= 2 and n >= repromote_min_scored and ratio >= repromote_ratio
+        )
+        single_strong = (
+            mal_n == 1
+            and not installer_ctx
+            and not cnn_low
+            and bool(outer_signed_trusted)
+            # 单个内层恶意只能「确认」本就可疑的外层，不能把外层的干净分单独抬成恶意
+            # （实测 val 两个外层 tree=0.002 的良性 third_dll 被单个内层 embedded-pe 0.995
+            # 抬到高分段，直接拉低 TPR@FPR0.1% 3.4pp）
+            and outer_verdict != "clean"
+            and float(outer_score) >= float(self.config.suspicious_threshold)
+        )
+        # 内层证据只能「确认」外层本就可疑/恶意的样本；外层 clean 时不得靠内层把
+        # 整包独立抬成恶意（val 两个 outer tree=0.002 的良性 third_dll 被内嵌 PE
+        # 多个 Malicious 抬到 0.995，直接把 TPR@FPR0.1% 拉低约 3.4pp）。
+        outer_supports_malicious = (
+            outer_verdict != "clean" or float(outer_score) >= float(self.config.suspicious_threshold)
+        )
+        allow_mal = (
+            ((not outer_rule_downgraded) or inner_majority_malicious)
+            and (top_verdict == "malicious") and outer_supports_malicious
+            and (multi_mal or single_strong)
+        )
+        allow_susp = (top_verdict == "suspicious") and (
+            (susp_n >= 2 and susp_n / max(1, n) >= 0.25)
+            or (not outer_signed_trusted and susp_n >= 3 and susp_n / max(1, n) >= 0.15)
+        )
+        mal_thr = float(self.config.malicious_threshold)
+        susp_thr = float(self.config.suspicious_threshold)
+        cap_susp = max(susp_thr, mal_thr - 0.01)
+        # 安装器上下文下，外层只是阈值边缘的恶意（<0.85）且内层校准并不支持恶意时，
+        # 将整包封顶为 Suspicious（QQPinyin 等正常安装器曾被单树 0.78 直接判恶意）。
+        weak_installer_outer = (
+            outer_verdict == "malicious"
+            and installer_ctx
+            and outer_tree is not None
+            and float(outer_tree) < 0.85
+            and float(outer_score) < 0.85
+            and not allow_mal
+        )
+        joint = float(outer_score)
+        new_verdict = outer_verdict
+        action = "none"
+        if top_verdict == "malicious":
+            if allow_mal:
+                boosted = max(joint, min(1.0, float(effective)))
+                if outer_verdict == "malicious" or boosted >= mal_thr:
+                    joint = boosted
+                    if outer_verdict != "malicious":
+                        new_verdict = "malicious"
+                    action = "allow_malicious"
+                else:
+                    # 允许但校准分不足恶意阈值：保持外层；外层干净时最多可疑
+                    if outer_verdict == "clean":
+                        joint = max(joint, min(float(effective), cap_susp))
+                        new_verdict = "suspicious" if joint >= susp_thr else outer_verdict
+                    action = "calibrated_below_threshold"
+            else:
+                # 单个弱内层：最高可疑（不得把外层拉到恶意，也不覆盖外层已有的更高判定）
+                capped = min(float(effective), cap_susp)
+                if outer_verdict == "malicious" and not weak_installer_outer:
+                    action = "keep_outer_malicious"
+                else:
+                    joint = max(joint, capped)
+                    if weak_installer_outer:
+                        joint = min(joint, cap_susp)
+                        new_verdict = "suspicious"
+                    elif outer_verdict == "clean" and joint >= susp_thr:
+                        new_verdict = "suspicious"
+                    action = "cap_suspicious"
+        elif top_verdict == "suspicious":
+            if allow_susp:
+                joint = max(joint, min(float(effective), cap_susp))
+                if outer_verdict == "clean" and joint >= susp_thr:
+                    new_verdict = "suspicious"
+                action = "allow_suspicious"
+            else:
+                action = "keep_outer"
+        return {
+            "usable": True,
+            "action": action,
+            "top": top,
+            "scored_n": n,
+            "malicious_n": mal_n,
+            "suspicious_n": susp_n,
+            "malicious_ratio": round(ratio, 4),
+            "calibrated_inner": (None if calibrated is None else round(float(calibrated), 6)),
+            "effective_inner": round(float(effective), 6),
+            "top_cnn_low": bool(cnn_low),
+            "multi_malicious": bool(multi_mal),
+            "single_strong": bool(single_strong),
+            "allow_malicious": bool(allow_mal),
+            "outer_rule_downgraded": bool(outer_rule_downgraded),
+            "inner_majority_malicious": bool(inner_majority_malicious),
+            "allow_suspicious": bool(allow_susp),
+            "outer_tree": outer_tree,
+            "outer_cnn": outer_cnn,
+            "signed_ok": bool(outer_signed_ok),
+            "signed_trusted": bool(outer_signed_trusted),
+            "joint_score": round(float(joint), 6),
+            "new_verdict": new_verdict,
+        }
+
+    def _is_suspicious_path(self, label: str) -> bool:
+        """扫描路径是否处于临时/下载/缓存等可疑目录（用于签名安装器封顶的反证条件）。"""
+        norm = str(label or "").replace("\\", "/").lower()
+        tokens = ("/temp/", "/tmp/", "/downloads/", "/download/", "/cache/", "/recycle",
+                  "/appdata/local/temp/", "/windows/temp/")
+        if any(tok in norm for tok in tokens):
+            return True
+        return norm.endswith(("/temp", "/tmp", "/downloads", "/download", "/cache"))
 
     def _modern_deterministic_evidence(self, modern_info: dict[str, Any] | None) -> str | None:
         """modern 层给出的**确定性**恶意证据（不是「像可疑」这种弱信号）。
@@ -2625,8 +3888,10 @@ class ScanEngine:
         openset: dict[str, Any] | None = None,
         script: dict[str, Any] | None = None,
         sandbox: dict[str, Any] | None = None,
+        cobra: dict[str, Any] | None = None,
         truncated: bool = False,
         analyzed_bytes: int | None = None,
+        counter_evidence: list[dict[str, Any]] | None = None,
         *,
         cache_key: str | tuple[str, str] | None,
     ) -> ScanResult:
@@ -2650,13 +3915,15 @@ class ScanEngine:
             openset=openset,
             script=script,
             sandbox=sandbox,
+            cobra=cobra,
             error=error,
             elapsed_ms=now_ms(started),
             truncated=bool(truncated),
             analyzed_bytes=int(analyzed_bytes if analyzed_bytes is not None else size),
+            counter_evidence=list(counter_evidence or []),
         )
         with self._lock:
-            if cache_key is not None:
+            if cache_key is not None and self._cache_enabled:
                 self._cache[cache_key] = result
                 self._cache.move_to_end(cache_key)
                 while len(self._cache) > self._cache_size:
@@ -2776,6 +4043,7 @@ class ScanEngine:
             "vision_loaded": self.vision is not None,
             "yara": bool(self.yara and self.yara.available),
             "hashes": self.hashes.describe() if self.hashes else None,
+            "intel": self.intel.status() if self.intel is not None else None,
             "cache": self.verdict_cache.describe() if self.verdict_cache is not None else {"enabled": False},
             "signature_trust": signature_cache_stats(),
             "knn": self.knn.describe() if self.knn is not None else None,
@@ -2821,5 +4089,5 @@ _SAFE_FACTOR_KEYS = {
     "sections", "dll_names", "timestamp", "ordinal_imports", "truncated",
     "analyzed_bytes", "behavior_tags", "behavior_tag_ids", "behavior_strong_ids",
     "behavior_score", "framework", "framework_label", "framework_evidence",
-    "entry_point",
+    "entry_point", "high_heuristic",
 }

@@ -653,15 +653,26 @@ def renew_lease(lease_id: int, ttl_seconds: int) -> dict:
 
 
 def block(remote_address: str = "", remote_port: int | str = "", protocol: str = "TCP",
-          direction: str = "Outbound", program: str = "", name: str = "", backend: str = "") -> dict:
-    checked = wfp.validate_rule(remote_address, remote_port, protocol, direction, program)
+          direction: str = "Outbound", program: str = "", name: str = "", backend: str = "",
+          local_port: int | str = "") -> dict:
+    checked = wfp.validate_rule(remote_address, remote_port, protocol, direction, program,
+                                local_port=local_port)
     if not checked["ok"]:
         return checked
     selected = _DRIVER if abi.driver_status()["ready"] else _FIREWALL
+    if checked["local_port"] and selected == _DRIVER:
+        # 自定义驱动规则结构只带远端端口，不伪造本机端口语义；本机端口阻断走系统防火墙。
+        result = wfp.block(checked["address"], checked["port"], checked["protocol"],
+                           checked["direction"], checked["program"], name,
+                           local_port=checked["local_port"])
+        if result.get("ok"):
+            result["fallback_reason"] = "自定义驱动不支持本机端口选择器，已回退 Windows 防火墙"
+        return result
     if backend and backend != selected:
         return {"ok": False, "error": "网络后端已切换，请刷新后重试"}
     if selected == _FIREWALL:
-        return wfp.block(remote_address, remote_port, protocol, direction, program, name)
+        return wfp.block(remote_address, remote_port, protocol, direction, program, name,
+                         local_port=local_port)
     with abi.WfpClient(write=True) as client:
         _require_ready(client)
         generation, rows = client.rules()

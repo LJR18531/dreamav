@@ -33,6 +33,14 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+
+def _child_temp_env(temp_dir: Path) -> dict[str, str]:
+    """子进程（7z/expand/upx）的 TEMP/TMP 指向工作目录，避免临时文件落到 %TEMP%。"""
+    env = dict(os.environ)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    return env
+
 try:  # 安装包解析是可选能力，导入失败时 Enzyme 其余部分仍然可用
     from .installer import detect_installer, unpack_installer_bytes
 except Exception:  # pragma: no cover - 仅在文件被裁剪/损坏时触发
@@ -203,7 +211,7 @@ def _extract_with_7z(
         out_dir.mkdir(parents=True, exist_ok=True)
         completed = subprocess.run(
             [str(seven), "x", str(src), f"-o{out_dir}", "-y", "-bso0", "-bsp0"],
-            capture_output=True, timeout=90, check=False,
+            capture_output=True, timeout=90, check=False, env=_child_temp_env(base),
         )
         for file in sorted(path for path in out_dir.rglob("*") if path.is_file()):
             if len(results) >= max_entries:
@@ -488,7 +496,7 @@ def _expand_cab(
         subprocess.run(
             # -I：按 CAB 内部文件名展开并忽略目录结构，避免恶意 CAB 的 ..\ 路径逃逸
             ["expand.exe", "-I", str(cab), "-F:*", str(out_dir)],
-            capture_output=True, timeout=30, check=False,
+            capture_output=True, timeout=30, check=False, env=_child_temp_env(base),
         )
         for file in list(out_dir.iterdir())[:max_entries]:
             try:
@@ -962,6 +970,7 @@ class EnzymeEngine:
                 max_entries=self.installer_max_entries,
                 max_total_bytes=self.installer_max_bytes,
                 timeout=self.installer_timeout_seconds,
+                temp_dir=self.temp_dir,
                 allow_msiexec=self.installer_allow_msiexec,
                 filename=filename,
             )
@@ -997,6 +1006,7 @@ class EnzymeEngine:
                 capture_output=True,
                 timeout=self.timeout_seconds,
                 check=False,
+                env=_child_temp_env(self.temp_dir),
             )
             if result.returncode != 0 or not output.exists():
                 return None

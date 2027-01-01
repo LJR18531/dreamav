@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 from tools.ui_smoke import _Page, _WS, _devtools_target, _find_edge  # noqa: E402
 
 VIEWS = ("home", "home-dark", "guard", "guard-rules", "guard-driver",
-         "guard-network", "timeline", "quarantine", "trust", "log", "reports")
+         "guard-network", "timeline", "trace", "quarantine", "trust", "log", "reports")
 
 
 def main() -> int:
@@ -60,9 +60,14 @@ def main() -> int:
             "width": args.width, "height": args.height,
             "deviceScaleFactor": 1, "mobile": False,
         })
-        page.ws.call("Page.navigate", {"url": base + "?fresh=1"})
+        page.ws.call("Page.navigate", {"url": f"{base}?fresh=1#r0-session={server.session_token}"})
         page.wait_for("document.documentElement.dataset.ready === 'true'", timeout=90)
         time.sleep(0.6)
+        # 首次运行会弹出设置向导；截图前先跳过，避免遮住各个面板。
+        page.js("(() => { const w = document.querySelector('#setup-wizard');"
+                " const s = document.querySelector('#wizard-skip');"
+                " if (w && !w.hidden && s) s.click(); })()")
+        time.sleep(0.4)
 
         for view in views:
             if view == "home-dark":
@@ -73,19 +78,16 @@ def main() -> int:
                 time.sleep(0.4)
                 continue
             if view == "home":
-                page.js("(() => { const b = document.querySelector('.rail-btn[data-panel=\"\"]');"
-                        " if (b && !b.classList.contains('is-active')) b.click(); })()")
+                page.js("document.querySelector('.rail-btn[data-workspace=\"scan\"]')?.click()")
             elif view.startswith("guard"):
-                page.js("(() => { const b = document.querySelector('.rail-btn[data-panel=\"guard\"]');"
-                        " if (b && !b.classList.contains('is-active')) b.click(); })()")
+                page.js("document.querySelector('.rail-btn[data-workspace=\"guard\"]')?.click()")
                 time.sleep(1.2)
                 tab = {"guard": "overview", "guard-rules": "rules",
                        "guard-driver": "driver", "guard-network": "network"}.get(view)
                 if tab:
                     page.js(f"document.querySelector('[data-guard-tab=\"{tab}\"]')?.click()")
             else:
-                page.js(f"(() => {{ const b = document.querySelector('.rail-btn[data-panel=\"{view}\"]');"
-                        " if (b && !b.classList.contains('is-active')) b.click(); })()")
+                page.js(f"window.DreamAVBridge?.openPanel({view!r})")
             time.sleep(1.0)
             page.shot(shots / f"{view}.png")
             print("shot", view)

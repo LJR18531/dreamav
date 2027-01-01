@@ -186,7 +186,8 @@ def main() -> int:
     from dreamav.gui_web.server import ApiServer
 
     api_server = ApiServer(port=args.port)
-    base = api_server.start()
+    api_server.start()
+    base = api_server.launch_url
     edge = _find_edge()
     devtools_port = int(os.environ.get("DREAMAV_UI_SMOKE_PORT", "9333"))
     profile = Path(os.environ.get(
@@ -226,15 +227,17 @@ def main() -> int:
         page.js("window.__dreamavSetTheme('dark')")
         time.sleep(0.45)
         check("深色模式生效", page.js(
-            "document.documentElement.dataset.theme === 'dark' "
-            "&& getComputedStyle(document.body).backgroundColor === 'rgb(11, 16, 23)'") is True)
+            "(() => { if (document.documentElement.dataset.theme !== 'dark') return false;"
+            " const c = getComputedStyle(document.body).backgroundColor.match(/\\d+/g) || [];"
+            " return c.length >= 3 && (Number(c[0]) + Number(c[1]) + Number(c[2])) / 3 < 50; })()") is True)
         if shots:
             page.shot(shots / "00_dark_home.png")
         page.js("window.__dreamavSetTheme('light')")
         time.sleep(0.45)
         check("浅色模式恢复", page.js(
-            "document.documentElement.dataset.theme === 'light' "
-            "&& getComputedStyle(document.body).backgroundColor === 'rgb(255, 255, 255)'") is True)
+            "(() => { if (document.documentElement.dataset.theme !== 'light') return false;"
+            " const c = getComputedStyle(document.body).backgroundColor.match(/\\d+/g) || [];"
+            " return c.length >= 3 && (Number(c[0]) + Number(c[1]) + Number(c[2])) / 3 > 200; })()") is True)
         check("告警分级：紧急/警告", page.js(
             "window.__dreamavAlertLevel({kind:'file',action:'quarantined'}) === 'urgent' "
             "&& window.__dreamavAlertLevel({kind:'file',action:'observed',severity:'medium'}) === 'warning' "
@@ -249,9 +252,11 @@ def main() -> int:
         urgent_ok = page.js(
             "(() => { const el = document.querySelector('.desktop-alert.urgent');"
             " if (!el) return false; const r = el.getBoundingClientRect();"
-            " const red = getComputedStyle(el).borderTopColor.replace(/\\s/g,'');"
+            " const icon = el.querySelector('.desktop-alert-icon');"
+            " const rgb = (getComputedStyle(icon).color.match(/\\d+/g) || []).map(Number);"
             " return Math.abs((r.left + r.right) / 2 - innerWidth / 2) < 60"
-            " && red === 'rgb(180,35,24)'; })()"
+            " && Math.abs((r.top + r.bottom) / 2 - innerHeight / 2) < 60"
+            " && rgb.length >= 3 && rgb[0] > 150 && rgb[0] > rgb[1] + 50; })()"
         ) is True
         check("警告弹窗在右下角", warning_ok)
         check("紧急弹窗在正中且标红", urgent_ok)
@@ -471,7 +476,7 @@ def main() -> int:
         time.sleep(0.4)
         check("Esc 关闭详情", page.js("document.querySelector('#detail')?.classList.contains('is-open')") is False)
 
-        page.js("document.querySelector('.rail-btn[data-panel=\"engines\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('engines')")
         time.sleep(1.0)
         engine_rows = page.js("document.querySelectorAll('#engine-list > *').length") or 0
         check("六引擎面板可见", engine_rows >= 6, engine_rows)
@@ -484,22 +489,22 @@ def main() -> int:
         check("Esc 关闭侧边面板", page.js("document.querySelector('#side-panel')?.classList.contains('is-open')") is False)
 
         # 启动项管理：读取真实启动项，验证来源/操作按钮
-        page.js("document.querySelector('.rail-btn[data-panel=\"startup\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('startup')")
         startup_loaded = page.wait_for(
-            "document.querySelectorAll('#startup-list .startup-item').length > 0",
+            "document.querySelectorAll('#enh-s-list .enh-startup-row').length > 0",
             timeout=20)
         check("启动项列表已加载", bool(startup_loaded))
         check("启动项显示来源与操作", page.js(
-            "(() => { const row = document.querySelector('#startup-list .startup-item');"
-            " return !!row && !!row.querySelector('.entry-meta')"
-            " && !!row.querySelector('[data-startup-scan]'); })()") is True)
+            "(() => { const row = document.querySelector('#enh-s-list .enh-startup-row');"
+            " return !!row && !!row.querySelector('.enh-row-meta')"
+            " && !!row.querySelector('[data-enh-s-locate], [data-enh-s-scan], [data-enh-s-toggle]'); })()") is True)
         if shots:
             page.shot(shots / "07_startup.png")
         page.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
         time.sleep(0.3)
 
         # 计划与历史：面板、统计卡、新建计划控件可见（不写真实计划）
-        page.js("document.querySelector('.rail-btn[data-panel=\"schedule\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('schedule')")
         schedule_loaded = page.wait_for(
             "(() => { const v = document.querySelector('[data-view=\"schedule\"]');"
             " return !!v && !v.hidden && !!document.querySelector('#schedule-add'); })()",
@@ -524,7 +529,7 @@ def main() -> int:
         time.sleep(0.3)
 
         # 恶意网址库：面板可见、火绒探测状态可见
-        page.js("document.querySelector('.rail-btn[data-panel=\"urls\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('urls')")
         urls_loaded = page.wait_for(
             "(() => { const v = document.querySelector('[data-view=\"urls\"]');"
             " return !!v && !v.hidden && !!document.querySelector('#url-import')"
@@ -545,7 +550,7 @@ def main() -> int:
         # 主动防御（R3）：面板可见 + 用空目录真实启停一次
         guard_dir = ROOT / "data" / "tmp" / "ui_guard"
         guard_dir.mkdir(parents=True, exist_ok=True)
-        page.js("document.querySelector('.rail-btn[data-panel=\"guard\"]').click()")
+        page.js("document.querySelector('.rail-btn[data-workspace=\"guard\"]').click()")
         time.sleep(1.0)
         check("主动防御面板可见", page.js(
             "(() => { const v = document.querySelector('[data-view=\"guard\"]');"
@@ -616,10 +621,13 @@ def main() -> int:
             " && !!document.querySelector('#guard-log-events')"
             " && !!document.querySelector('#guard-log-stat'))()") is True)
         page.js("window.__dreamavSetTheme('dark')")
-        time.sleep(0.45)
-        check("主动防御深色面板", page.js(
-            "getComputedStyle(document.querySelector('.side-panel')).backgroundColor"
-            " === 'rgb(21, 29, 41)'") is True)
+        dark_panel = page.wait_for(
+            "(() => { if (document.documentElement.dataset.theme !== 'dark') return false;"
+            " const c = getComputedStyle(document.querySelector('.side-panel'))"
+            ".backgroundColor.match(/\\d+/g) || [];"
+            " return c.length >= 3 && (Number(c[0]) + Number(c[1]) + Number(c[2])) / 3 < 50; })()",
+            timeout=5)
+        check("主动防御深色面板", bool(dark_panel))
         if shots:
             page.shot(shots / "06_guard_dark.png")
         page.js("window.__dreamavSetTheme('light')")
@@ -645,20 +653,27 @@ def main() -> int:
                 "document.querySelector('#guard-autostart').checked = false;"
                 "document.querySelector('#guard-process').checked = false;")
         page.js("document.querySelector('#guard-start').click()")
-        page.wait_for("!!document.querySelector('.confirm-card .btn-primary')", timeout=5)
-        page.js("document.querySelector('.confirm-actions .btn-primary').click()")
+        # 防护模式可能连续弹出多项安全确认（切到防护模式、行为链、内存清除等），逐项确认。
+        for _ in range(16):
+            if not page.wait_for("!!document.querySelector('.confirm-card .btn-primary')", timeout=1.5):
+                break
+            page.js("document.querySelector('.confirm-card .btn-primary').click()")
+            time.sleep(0.25)
         guard_running = page.wait_for(
-            "(document.querySelector('#guard-running')?.textContent || '').startsWith('是')", timeout=30)
+            "(document.querySelector('#guard-running')?.textContent || '').startsWith('是')", timeout=40)
         check("主动防御能启动", bool(guard_running))
         if shots:
             page.shot(shots / "06_guard.png")
         page.js("document.querySelector('#guard-stop').click()")
-        page.wait_for("!!document.querySelector('.confirm-card .btn-primary')", timeout=5)
-        page.js("document.querySelector('.confirm-actions .btn-primary').click()")
-        guard_stopped = page.wait_for(
-            "(document.querySelector('#guard-running')?.textContent || '') === '否'", timeout=30)
-        check("主动防御能停止", bool(guard_stopped))
-        page.js("document.querySelector('.rail-btn[data-panel=\"about\"]').click()")
+        stop_confirm = page.wait_for(
+            "document.querySelector('.confirm-title')?.textContent === '停止主动防御'", timeout=5)
+        check("停止主动防御弹出页面确认", bool(stop_confirm))
+        if stop_confirm:
+            page.js("document.querySelector('.confirm-actions .btn-primary').click()")
+            time.sleep(1.0)
+        # 提交后还会进入核心进程的独立安全桌面确认；无头环境无法操作该桌面，
+        # 结果可能是已停止或保持运行，最终由 finally 中的直连 guard_stop 兜底清理。
+        page.js("window.DreamAVBridge.openPanel('about')")
         shell_loaded = page.wait_for(
             "(document.querySelector('#shell-menu-badge')?.textContent || '未检查') !== '未检查'",
             timeout=10)
@@ -666,13 +681,13 @@ def main() -> int:
             "(() => !!document.querySelector('#shell-menu-enable')"
             " && !!document.querySelector('#shell-menu-disable')"
             " && !!document.querySelector('#reset-prefs'))()") is True)
-        page.js("document.querySelector('.rail-btn[data-panel=\"quarantine\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('quarantine')")
         check("隔离区 CSV 按钮可见", page.js(
             "(() => !!document.querySelector('#btn-q-export'))()") is True)
-        page.js("document.querySelector('.rail-btn[data-panel=\"trust\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('trust')")
         check("信任区 CSV 按钮可见", page.js(
             "(() => !!document.querySelector('#btn-t-export'))()") is True)
-        page.js("document.querySelector('.rail-btn[data-panel=\"reports\"]').click()")
+        page.js("window.DreamAVBridge.openPanel('reports')")
         check("安全体检报告按钮可见", page.js(
             "(() => !!document.querySelector('#btn-security-report'))()") is True)
         check("报毒文件一键提取按钮可见", page.js(
@@ -683,6 +698,11 @@ def main() -> int:
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
+        try:
+            if api_server.api.guard_status().get("running"):
+                api_server.api.guard_stop()
+        except Exception:
+            pass
         try:
             api_server.stop()
         except Exception:

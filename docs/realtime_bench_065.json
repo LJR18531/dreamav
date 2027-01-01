@@ -1,0 +1,52 @@
+{
+  "tool": "tools/bench_realtime_065.py",
+  "date": "2026-12-31",
+  "note": "真实本机基准；不同轮次机器负载会造成波动，所有样本均为实测。",
+  "small_file_bytes": 65536,
+  "medium_file_bytes": 17825792,
+  "path_scan_small_direct": {
+    "iterations": 400,
+    "median_us": 1146.75,
+    "mean_us": 1315.18,
+    "p90_us": 1752.2,
+    "min_us": 833.8
+  },
+  "path_scan_small_json": {
+    "iterations": 400,
+    "median_us": 1126.65,
+    "mean_us": 1224.13,
+    "p90_us": 1433.9,
+    "min_us": 821.4
+  },
+  "path_scan_small_saved_us": -20.1,
+  "handle_scan_small_direct": {
+    "iterations": 400,
+    "median_us": 839.4,
+    "mean_us": 1020.13,
+    "p90_us": 1471.3,
+    "min_us": 598.2
+  },
+  "handle_scan_small_json": {
+    "iterations": 400,
+    "median_us": 872.25,
+    "mean_us": 959.02,
+    "p90_us": 1140.5,
+    "min_us": 677.8
+  },
+  "handle_scan_small_saved_us": 32.85,
+  "path_scan_medium_direct": {
+    "iterations": 5,
+    "median_us": 66414.9,
+    "mean_us": 61546.2,
+    "p90_us": 67838.2,
+    "min_us": 50980.3
+  },
+  "path_scan_medium_json": {
+    "iterations": 5,
+    "median_us": 61472.2,
+    "mean_us": 63155.66,
+    "p90_us": 70801.9,
+    "min_us": 57767.0
+  },
+  "path_scan_medium_saved_ms": -4.94
+}

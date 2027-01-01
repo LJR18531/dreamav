@@ -28,7 +28,10 @@ def _aux_config():
 
 @pytest.mark.skipif(not SAMPLE.exists(), reason="7z SFX 样本不在仓库")
 def test_7z_sfx_installer_is_not_convicted_by_shell_score() -> None:
-    engine = ScanEngine(load_config(), use_cnn=True)
+    cfg = load_config()
+    # 验证旧 use_cnn=True 行为；生产默认已切候选 A 显式引擎列表。
+    cfg.set("engines.enabled", None)
+    engine = ScanEngine(cfg, use_cnn=True)
     result = engine.scan_file(SAMPLE)
     assert result.verdict.value == "clean", result.reasons
     scan = (result.unpacked or {}).get("installer_scan") or {}
@@ -92,3 +95,60 @@ def test_installer_inner_malicious_still_escalates(tmp_path: Path) -> None:
     result = engine.scan_file(installer)
     assert result.verdict.value == "malicious", result.reasons
     assert any("安装包内层" in reason for reason in result.reasons), result.reasons
+
+
+def test_high_tree_malicious_installer_with_inner_suspicious_not_cleaned_as_clean_shell() -> None:
+    """非 fast 完整拆壳：内层只是可疑（未达恶意）时，不能把外层高置信恶意安装器洗成 clean。
+
+    回归样本来自 leakfree test：tree=0.9995，内层 1/1 PE 最高 0.68(suspicious)，
+    旧 §6.7 因 inner_best=SUSPICIOUS 误判「内层无恶意」→ verdict=clean/score=0。
+    """
+    sample = ROOT / "data" / "dataset" / "train" / "black" / (
+        "d90fc802442928843fb81116741880dad5d6b0b29067129e8c8c66bc0ceb7dcf.exe")
+    if not sample.exists():
+        pytest.skip("缺回归样本")
+    cfg = load_config()
+    cfg.set("models.tree", "leakfree_v1_tree.txt")
+    cfg.set("models.tree_meta", "leakfree_v1_tree.meta.json")
+    cfg.set("models.tree_aux", "")
+    cfg.set("models.tree_aux_weight", 0.0)
+    cfg.set("stack.enabled", False)
+    cfg.set("sandbox.enabled", False)
+    cfg.set("vision.enabled", False)
+    cfg.set("cache.enabled", False)
+    cfg.set("openset.escalate", False)
+    engine = ScanEngine(
+        cfg,
+        engines=["tree", "packers", "enzyme", "yara", "knn", "openset",
+                 "modern", "scripts", "receptor", "fpguard"],
+        use_cnn=False,
+    )
+    result = engine.scan_file(sample)
+    assert result.verdict.value == "malicious", result.reasons
+    assert result.score >= 0.75, result.reasons
+    assert not any("installer_clean_shell" == str(c.get("rule")) for c in result.counter_evidence), result.counter_evidence
+
+
+MAL_INSTALLER = ROOT / "data" / "dataset" / "test" / "black" / (
+    "a1840b15c1cb1a7da67a23c2f83ec9a6378a91813fe9a95ec5c2304142f236d4.kcbk-"
+    "a1840b15c1cb1a7da67a23c2f83ec9a6378a91813fe9a95ec5c2304142f236d4")
+
+
+def test_unsigned_dual_high_shell_installer_with_clean_inner_is_not_washed_clean() -> None:
+    """未可信签名且外壳 tree≥0.95 + cnn≥0.40 时，内层干净也不能被 installer_clean_shell 清零。
+
+    回归样本来自 test/black：外层 tree≈0.979 / cnn≈0.451，内层仅 1 个干净 PE，
+    旧规则因 tree<0.98 被洗成 clean/score=0 漏检。合法 7z SFX 外壳 tree≈0.04/cnn≈0.05，
+    不受该条件影响。
+    """
+    if not MAL_INSTALLER.exists():
+        pytest.skip("缺恶意安装器回归样本")
+    cfg = load_config()
+    cfg.set("engines.enabled", None)
+    cfg.set("cache.enabled", False)
+    cfg.set("knn.enabled", False)
+    engine = ScanEngine(cfg, use_cnn=True, use_yara=True, use_enzyme=True, use_tree=True)
+    result = engine.scan_file(MAL_INSTALLER)
+    assert result.verdict.value == "malicious", result.reasons
+    assert result.score >= 0.75, result.reasons
+    assert not any(c.get("stage") == "installer_clean_shell" for c in (result.counter_evidence or [])), result.counter_evidence

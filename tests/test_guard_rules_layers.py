@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
+import psutil
+
 from dreamav.guard import Guard, winapi
 from dreamav.guard.rules import RuleSet
 
@@ -181,10 +183,12 @@ def test_guard_process_prompt_layer_asks_before_terminate(tmp_path: Path) -> Non
                                 "prompt": {"id": "p-proc"}}
     manager.cancel_all.return_value = 0
     guard._prompts = manager
-    exe = tmp_path / "evil.exe"
+    # 进程询问前会校验 PID 对应的真实映像，测试使用当前进程模拟被命中的程序。
+    current = psutil.Process()
+    exe = Path(current.exe())
     added = guard.add_rule("终止询问", "process", str(exe), "terminate", layer="prompt")
     assert added["ok"], added
-    guard._on_process(str(exe), 424242, "evil.exe", "")
+    guard._on_process(str(exe), current.pid, "evil.exe", "")
     manager.ask.assert_called_once()
     kwargs = manager.ask.call_args.kwargs
     assert kwargs["kind"] == "process" and kwargs["subject"] == str(exe)

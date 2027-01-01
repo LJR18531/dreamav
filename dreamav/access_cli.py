@@ -1,4 +1,4 @@
-"""CLI for DreamAV access protection (status / reset / set-app-password)."""
+"""CLI for DreamAV access protection (status / reset / set)."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ def register(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="access_command", required=True)
     commands.add_parser("status", help="查看访问保护状态")
     commands.add_parser("reset", help="本机管理员重置访问保护（忘记密码时使用）")
-    setup = commands.add_parser("set", help="设置验证方式（在交互终端输入密码）")
+    setup = commands.add_parser("set", help="设置验证方式（在交互终端输入 DreamAV 访问密码）")
     setup.add_argument("--method", choices=(METHOD_WINDOWS, METHOD_PASSWORD), required=True)
     setup.add_argument("--disable", action="store_true", help="关闭访问保护")
     parser.set_defaults(func=run)
@@ -28,13 +28,18 @@ def run(args: argparse.Namespace) -> int:
             result = control.reset()
         elif args.access_command == "set":
             password = None
-            if args.method == METHOD_PASSWORD and not args.disable:
-                first = getpass.getpass("设置 DreamAV 访问密码（至少 6 位）：")
-                second = getpass.getpass("再输入一次：")
-                if first != second:
-                    print(json.dumps({"ok": False, "error": "两次输入不一致"}, ensure_ascii=False))
-                    return 1
-                password = first
+            if not args.disable:
+                has_password = bool(control.status().get("has_password"))
+                hint = "（留空沿用已设置的密码）" if has_password else "（至少 6 位）"
+                first = getpass.getpass(f"设置 DreamAV 访问密码{hint}：")
+                if not first and has_password:
+                    password = None
+                else:
+                    second = getpass.getpass("再输入一次：")
+                    if first != second:
+                        print(json.dumps({"ok": False, "error": "两次输入不一致"}, ensure_ascii=False))
+                        return 1
+                    password = first
             result = control.configure(method=args.method, password=password,
                                        enabled=not bool(args.disable))
         else:  # pragma: no cover

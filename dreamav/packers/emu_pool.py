@@ -15,7 +15,7 @@ import atexit
 import multiprocessing as mp
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .emu_worker import run_worker_loop
 
@@ -72,8 +72,51 @@ class WarmEmuWorker:
             except Exception:  # noqa: BLE001
                 pass
 
-    def request(self, path: str, options: dict[str, Any], timeout: float) -> dict[str, Any] | None:
-        """串行发一个拆解请求；失败/超时返回 None，由调用方回退一次性路径。"""
+    def warm(self, timeout: float = 20.0) -> bool:
+        """预启动常驻 worker 并等待其完成重模块导入。"""
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                if self._proc is None or not self._proc.is_alive():
+                    self._reset()
+                    self._start()
+                self._conn.send({"warmup": True})
+                deadline = time.monotonic() + max(1.0, float(timeout))
+                while time.monotonic() < deadline:
+                    try:
+                        if self._conn.poll(min(0.2, max(0.01, deadline - time.monotonic()))):
+                            payload = self._conn.recv()
+                            if isinstance(payload, dict) and payload.get("ready"):
+                                return True
+                            self.last_error = "worker warmup 失败: " + str(payload)
+                            self._reset()
+                            return False
+                    except (EOFError, BrokenPipeError, OSError) as exc:
+                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        self._reset()
+                        return False
+                    if not self._proc.is_alive():
+                        self.last_error = f"worker 在 warmup 时提前退出（exit {self._proc.exitcode}）"
+                        self._reset()
+                        return False
+                self.last_error = f"worker warmup 超时（{timeout:g}s）"
+                self._reset()
+                return False
+            except Exception as exc:  # noqa: BLE001 - 预热失败不影响按需启动
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self._reset()
+                return False
+
+    def request(
+        self, path: str, options: dict[str, Any], timeout: float,
+        *, cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """串行发一个拆解请求；失败/超时返回 None，由调用方回退一次性路径。
+
+        ``cancel_check`` 为真时立刻终止常驻 worker（正在跑的安装包拆解/模拟
+        无法协作中断，只能结束子进程），并返回 None；调用方据此区分取消/失败。
+        """
         with self._lock:
             if self._closed:
                 return None
@@ -85,6 +128,10 @@ class WarmEmuWorker:
                 self._conn.send({"path": str(path), "options": dict(options)})
                 deadline = time.monotonic() + max(1.0, float(timeout))
                 while time.monotonic() < deadline:
+                    if cancel_check is not None and cancel_check():
+                        self.last_error = "worker 请求已取消"
+                        self._reset()
+                        return None
                     try:
                         if self._conn.poll(min(0.2, max(0.01, deadline - time.monotonic()))):
                             payload = self._conn.recv()

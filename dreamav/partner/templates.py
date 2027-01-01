@@ -353,10 +353,13 @@ def _build_kernel_api_guard(params: dict[str, Any]) -> dict[str, Any]:
     if types is not None:
         if isinstance(types, str):
             types = [types]
-        if not isinstance(types, list) or not 1 <= len(types) <= 3 or any(
-                item not in ("process_access", "registry", "process_create")
+        if not isinstance(types, list) or not 1 <= len(types) <= 5 or any(
+                item not in ("process_access", "registry", "process_create",
+                             "kernel_image", "thread_create")
                 for item in types):
-            raise _invalid("types must contain process_access, registry and/or process_create")
+            raise _invalid(
+                "types must contain process_access, registry, process_create, "
+                "kernel_image and/or thread_create")
         parts.append({"field": "object.type", "op": "in", "value": list(types)})
     callers = _pattern_list(params.get("callers"), "callers", required=False) \
         if params.get("callers") is not None else []
@@ -556,12 +559,13 @@ _TEMPLATES: dict[str, dict[str, Any]] = {item["id"]: item for item in [
     ),
     _template(
         "kernel_api_guard", "内核 API 拦截守卫", "api",
-        "匹配 DreamAVApiGuard 内核回调事件（进程/线程句柄访问剥离、注册表写/建/删/改权限拒绝、进程创建拒绝），仅告警不重复阻断。",
+        "匹配 DreamAVApiGuard 内核回调事件（进程/线程句柄访问剥离、注册表写/建/删/改权限拒绝、1.5.0 注册表 Hive 装载/卸载/替换/保存拒绝、1.6.0 可选注册表查询/枚举规则拒绝/告警、1.7.0 可选注册表打开/元数据写入/安全描述符查询规则拒绝/告警、进程创建拒绝，以及 1.4.0 映像加载/远程线程创建 Hook 观测），仅告警不重复阻断。",
         {
             "types": {"type": "choice_list",
-                      "choices": ["process_access", "registry", "process_create"],
+                      "choices": ["process_access", "registry", "process_create",
+                                  "kernel_image", "thread_create"],
                       "required": False,
-                      "description": "回调事件类型：process_access/registry/process_create；省略表示全部。"},
+                      "description": "事件类型：process_access/registry/process_create/kernel_image/thread_create；省略表示全部。"},
             "callers": {"type": "path_list", "required": False,
                         "description": "调用方镜像路径通配列表（subject.image）。"},
             "targets": {"type": "path_list", "required": False,

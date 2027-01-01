@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-31",
+  "environment": "Windows 本机，UAC 提权，DreamAVKernel 0.17.0 / DreamAVFilter / DreamAVWfp 1.8.0 已加载",
+  "driver_install": {
+    "first_onboard_apply": {
+      "ok": false,
+      "kernel": "ok: DreamAVKernel 0.17.0 RUNNING",
+      "filter": "ok: DreamAVFilter loaded",
+      "wfp": "failed: Windows PowerShell 5.1 parser error because driver/install-wfp.ps1 was UTF-8 without BOM"
+    },
+    "after_bom_fix": {
+      "ok": true,
+      "kernel": "ready, 0.17.0",
+      "filter": "ready, port \\\\DreamAVFilterPort",
+      "wfp": "ready, 1.8.0, ABI 2, default_deny=true"
+    }
+  },
+  "file_size_bytes": 445644800,
+  "filter_gate_benchmark": {
+    "method": "独立子进程 FILE_EXECUTE 打开测试 .exe；过滤驱动 PreCreate 门控；broker 在 16MB 阈值以上走 Rust 流式快扫",
+    "baseline_idle_driver_plain_read_ms": {"median": 110.82, "runs": [94.54, 168.73, 110.82, 108.74, 110.94]},
+    "gate_active_plain_read_ms": {"median": 155.3, "runs": [156.24, 155.3, 134.27, 111.74, 207.32]},
+    "baseline_child_exec_open_ms": 0.09,
+    "gate_first_exec_open_ms": 586.625,
+    "gate_first_rust_fast_scan_ms": 582.13,
+    "gate_cached_exec_open_ms": {"median": 1.063, "runs": [1.42, 0.938, 0.681, 1.228, 1.063]},
+    "target_gate_verdict": "clean / rust-realtime-fast-clean / decision allow",
+    "target_rust_sha256": "a858da1e2911d1822a568b0ba2398cb530d118dd3ef847f29ae264289a886336",
+    "notes": [
+      "过滤驱动只在带 FILE_EXECUTE 的打开上触发门控；普通数据读取不进入门控与扫描，gate 活跃期间的普通读取没有产生该目标文件的门控事件。",
+      "首次执行打开需要等待整文件 Rust 哈希+头部/尾部快扫（约 0.59s），同文件 60s 决策缓存内后续执行打开约 1ms；不是每次读取都扫描。",
+      "机器同时有外部负载，读取耗时波动较大，因此不把 110.82ms 与 155.30ms 的差异宣称为驱动开销。"
+    ]
+  },
+  "guard_realtime_benchmark": {
+    "method": "Guard(settings: dirs=[temp工作目录], file=True, realtime_scan=True, realtime_fast_scan_mb=16, max_file_mb=1024)，写入 425MiB 后等待异步扫描并测热缓存读取",
+    "baseline_write_ms": 147.24,
+    "baseline_read_ms": {"median": 99.69, "runs": [97.04, 89.11, 101.07, 108.27, 99.69]},
+    "guard_active_write_ms": 239.87,
+    "guard_active_read_ms": {"median": 132.75, "runs": [146.3, 132.75, 144.76, 128.43, 124.45]},
+    "guard_active_read_second_ms": {"median": 134.97, "runs": [134.97, 133.25, 145.39]},
+    "realtime_scan_engine": {
+      "scans_full_engine": 0,
+      "rust_fast_scans": 1,
+      "rust_fast_clean": 1,
+      "rust_fast_malicious": 0,
+      "rust_fast_errors": 0,
+      "rust_fast_avg_ms": 895.2
+    },
+    "clean_file_event_emitted": false,
+    "guard_stop": {"ok": true},
+    "notes": [
+      "默认 max_file_mb=64 时 425MiB 文件被 Guard 跳过（scans=0、rust_fast_scans=0）；本轮显式设置 max_file_mb=1024 后才进入大文件 Rust 快扫。",
+      "425MiB 写入后由 Guard 异步做一次 Rust 句柄快扫（single sample 895.2ms，机器有噪声），后续读取不重复整文件扫描；热缓存读取约 133ms（约 3.2 GiB/s），未出现读取被压到百 MB/s 级的现象。"
+    ]
+  }
+}

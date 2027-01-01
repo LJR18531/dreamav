@@ -35,6 +35,9 @@ _MIME = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".lvd": "application/octet-stream",
+    ".zg2u": "application/octet-stream",
     ".png": "image/png",
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
@@ -47,22 +50,97 @@ _R0_WRITES = {"r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root",
 _R0_READS = {"r0_file_status", "r0_file_events", "wfp_status",
              "r0_system_protection_status", "r0_self_protection_status"}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
+                 "api_defense_configure",
+                 "guard_containment_rollback", "guard_policy_snapshot_rollback",
+                 "guard_driver_passport_check",
+                 "guard_rule_studio_add", "guard_rule_studio_update", "guard_rule_studio_delete",
+                 "guard_rule_studio_toggle", "guard_rule_studio_import",
+                 "guard_rule_studio_remember_choice", "guard_rule_studio_remember_trust",
+                 "guard_rule_studio_remove_trust", "guard_rule_studio_clear_decisions",
+                 "guard_rule_studio_rollback", "guard_rule_studio_install_pack",
+                 "guard_rule_studio_set_tests",
+                 "guard_ai_configure", "guard_ai_test", "guard_ai_chat",
+                 "guard_ai_apply_plan", "guard_ai_reject_plan", "guard_ai_clear_history",
                  "request_exit",
                  "guard_clear_events", "guard_decide",
+                 "guard_forget_prompt_decision", "guard_clear_prompt_decisions",
                  "onboarding_apply", "onboarding_decline",
                  "amsi_start", "amsi_stop",
                  "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
                  "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
                  "guard_protected_add", "guard_protected_remove", "backend_set",
                  "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength"}
-_ACCESS_WRITES = {"access_configure", "access_verify_password", "access_verify_windows",
-                  "access_revoke_tokens"}
+_ACCESS_WRITES = {"access_configure", "access_verify_password", "access_revoke_tokens"}
 _NETWORK_WRITES = {"network_control_apply", "network_control_disable",
                    "network_control_restore"}
+_TRACE_WRITES = {"threat_trace_demo_start", "threat_trace_act",
+                 "threat_trace_ignore", "threat_trace_prefs",
+                 "threat_trace_case", "threat_trace_batch"}
+_FILE_ACCESS_WRITES = {
+    "file_protect_enable", "file_protect_disable", "file_protect_add",
+    "file_protect_remove", "file_protect_grant", "file_protect_revoke",
+    "file_protect_reapply", "file_protect_pick_file", "file_protect_pick_folder",
+    "file_protect_pick_program",
+}
+_FILE_ACCESS_READS = {"file_protect_status", "file_protect_events"}
+_OPS_WRITES = {
+    "cobra_dna_learn", "cobra_dna_remove", "cobra_clean",
+    "quarantine_batch", "quarantine_auto_clean_set", "quarantine_auto_clean_run",
+    "startup_batch", "trust_cleanup", "guard_rule_feedback", "network_quick_block",
+    "timeline_mark", "report_schedule_set", "report_schedule_run_now",
+    "scan_history_remove",
+    "config_backup_export", "config_backup_restore", "scan_mark_false_positive",
+    "incident_playbook_execute",
+    "quarantine_delete", "quarantine_restore", "quarantine_add",
+    "trust_add", "trust_add_file", "trust_remove", "startup_disable", "startup_enable",
+}
+# 安全体验中心（防勒索保险库/文件解除占用/场景/通知/网址/隐私/邮件/右键）
+_SECURITY_WRITES = {
+    "ransom_vault_initialize", "ransom_vault_unlock", "ransom_vault_lock",
+    "ransom_vault_add", "ransom_vault_extract", "ransom_vault_delete",
+    "ransom_vault_configure", "ransom_vault_backup_now", "ransom_vault_change_password",
+    "ransom_vault_mount", "ransom_vault_unmount",
+    "file_unlock_terminate",
+    "scenario_detect", "scenario_configure",
+    "notification_center_push", "notification_center_dismiss",
+    "notification_center_clear", "notification_center_configure",
+    "url_guard_handle", "url_guard_whitelist_add", "url_guard_whitelist_remove",
+    "privacy_guard_set_rule", "privacy_guard_remove_rule",
+    "rightclick_toggle",
+    "mail_guard_watch_configure", "mail_guard_watch_scan",
+    "mail_guard_quarantine_configure", "mail_guard_quarantine_restore",
+    "mail_guard_quarantine_delete", "mail_guard_quarantine_clear",
+}
+_SECURITY_READS = {
+    "security_center_status", "ransom_vault_status",
+    "file_unlock_scan", "file_unlock_unresponsive", "file_unlock_temp_rules",
+    "scenario_status", "notification_center_status",
+    "url_guard_classify", "url_guard_events",
+    "privacy_guard_status", "privacy_guard_check",
+    "mail_guard_status", "mail_guard_scan", "mail_guard_scan_bytes",
+    "mail_guard_watch_status", "mail_guard_quarantine_status",
+    "rightclick_scan",
+}
+# 高级防护中心：advanced_action 为写入口，advanced_query/status/i18n_bundle 只读
+_ADVANCED_WRITES = {"advanced_action"}
+_ADVANCED_READS = {"advanced_status", "advanced_query", "i18n_bundle"}
 _ACCESS_PROTECTED = {
-    "guard_start", "guard_stop", "guard_memory_configure", "request_exit",
+    "guard_start", "guard_stop", "guard_memory_configure", "api_defense_configure", "request_exit",
+    "guard_containment_rollback", "guard_policy_snapshot_rollback",
+    "guard_driver_passport_check",
+    "guard_rule_studio_add", "guard_rule_studio_update", "guard_rule_studio_delete",
+    "guard_rule_studio_toggle", "guard_rule_studio_import",
+    "guard_rule_studio_remember_choice", "guard_rule_studio_remember_trust",
+    "guard_rule_studio_remove_trust", "guard_rule_studio_clear_decisions",
+    "guard_rule_studio_rollback", "guard_rule_studio_install_pack",
+    "guard_rule_studio_set_tests",
+    "guard_ai_configure", "guard_ai_test", "guard_ai_chat",
+    "guard_ai_apply_plan", "guard_ai_reject_plan", "guard_ai_clear_history",
+    *_SECURITY_WRITES,
+    *_ADVANCED_WRITES,
     "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
     "guard_clear_events", "guard_decide",
+    "guard_forget_prompt_decision", "guard_clear_prompt_decisions",
     "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
     "guard_protected_add", "guard_protected_remove", "guard_rule_pack_import",
     "onboarding_apply", "amsi_start", "amsi_stop", "wesp_start", "wesp_stop",
@@ -71,12 +149,17 @@ _ACCESS_PROTECTED = {
     "r0_protect_self", "r0_protect_system_processes", "r0_self_protection_set",
     "wfp_block", "wfp_unblock", "wfp_clear",
     "network_control_apply", "network_control_disable", "network_control_restore",
+    "file_protect_enable", "file_protect_disable", "file_protect_add",
+    "file_protect_remove", "file_protect_grant", "file_protect_revoke",
+    "file_protect_reapply",
     "quarantine_add", "quarantine_restore", "quarantine_delete",
     "trust_add", "trust_add_file", "trust_remove",
     "exclusions_add", "exclusions_remove", "url_import_text", "url_clear", "url_feeds_update",
     "startup_disable", "startup_enable", "schedule_add", "schedule_remove",
-    "schedule_toggle", "schedule_run_now", "clear_log",
+    "schedule_toggle", "schedule_run_now", "scan_plans_save", "scan_plans_delete",
+    "clear_log", "set_log_settings",
     "shell_menu_enable", "shell_menu_disable", "network_terminate",
+    "threat_trace_demo_start", "threat_trace_act",
     "mcp_save_config", "mcp_start", "mcp_stop", "mcp_ai", "mcp_ai_cancel",
 }
 _SESSION_HEADER = "X-DreamAV-R0-Session"
@@ -85,34 +168,70 @@ _ACCESS_HEADER = "X-DreamAV-Auth"
 # 只允许这些方法被 HTTP 调用，避免把整个对象暴露出去
 _ALLOWED = {
     "get_status", "list_drives", "quick_targets", "pick_folders",
-    "access_status", "access_configure", "access_verify_password", "access_verify_windows",
+    "access_status", "access_configure", "access_verify_password",
     "access_revoke_tokens",
     "network_control_status", "network_control_preview", "network_control_apply",
     "network_control_disable", "network_control_restore", "network_control_pick_program",
+    *_FILE_ACCESS_READS, *_FILE_ACCESS_WRITES,
     "scan_presets", "list_dirs", "scan_categories", "resolve_scan_category",
     "start_scan", "stop_scan", "poll_events", "scan_running", "scan_set_show_clean",
     "timeline_events", "timeline_sessions", "timeline_tree", "timeline_clear", "timeline_prune",
+    "threat_trace_list", "threat_trace_detail", "threat_trace_export",
+    "threat_trace_demo_start", "threat_trace_demo_status", "threat_trace_act",
+    "threat_trace_ignore", "threat_trace_prefs",
+    "threat_trace_case", "threat_trace_batch",
     "incident_evidence", "incident_respond",
     "mcp_config", "mcp_save_config", "mcp_status", "mcp_tools",
     "mcp_open_sample", "mcp_start", "mcp_stop",
     "mcp_ai", "mcp_ai_poll", "mcp_ai_cancel",
     "deep_capabilities", "deep_start", "deep_poll",
-    "guard_start", "guard_stop", "guard_memory_configure", "request_exit", "guard_status", "guard_events", "guard_clear_events",
+    "cobra_status", "cobra_inspect", "cobra_dna_learn", "cobra_dna_remove", "cobra_clean",
+    "guard_start", "guard_stop", "guard_memory_configure", "api_defense_status",
+    "api_defense_configure", "api_defense_self_test", "request_exit", "guard_status", "guard_events", "guard_clear_events",
+    "guard_enhanced_status", "guard_behavior_explain", "guard_containment_rollback",
+    "guard_policy_snapshot_rollback", "guard_driver_passport_check",
+    "guard_rule_studio_status", "guard_rule_studio_list", "guard_rule_studio_lint",
+    "guard_rule_studio_simulate", "guard_rule_studio_explain", "guard_rule_studio_export",
+    "guard_rule_studio_preview_import", "guard_rule_studio_history",
+    "guard_rule_studio_simulate_recent", "guard_rule_studio_packs",
+    "guard_rule_studio_run_tests",
+    "guard_rule_studio_add", "guard_rule_studio_update", "guard_rule_studio_delete",
+    "guard_rule_studio_toggle", "guard_rule_studio_import",
+    "guard_rule_studio_remember_choice", "guard_rule_studio_remember_trust",
+    "guard_rule_studio_remove_trust", "guard_rule_studio_clear_decisions",
+    "guard_rule_studio_rollback", "guard_rule_studio_install_pack",
+    "guard_rule_studio_set_tests",
+    "guard_ai_status", "guard_ai_history", "guard_ai_plans",
+    "guard_ai_configure", "guard_ai_test", "guard_ai_chat",
+    "guard_ai_apply_plan", "guard_ai_reject_plan", "guard_ai_clear_history",
     "onboarding_status", "onboarding_apply", "onboarding_decline", "onboarding_guide_complete",
     "amsi_start", "amsi_stop", "amsi_status",
     "guard_decoys", "guard_decoys_enable", "guard_decoys_disable", "guard_decoys_repair",
     *_R0_READS, *_R0_WRITES,
-    "guard_prompts", "guard_decide", "guard_rules", "guard_rules_search", "guard_rule_add",
+    "guard_prompts", "guard_decide", "guard_prompt_decisions",
+    "guard_forget_prompt_decision", "guard_clear_prompt_decisions", "guard_rules", "guard_rules_search", "guard_rule_add",
     "guard_rule_pack_export", "guard_rule_pack_preview", "guard_rule_pack_import",
     "guard_rule_remove", "guard_rule_toggle", "guard_rule_test", "guard_protected_add",
     "guard_protected_remove", "guard_rule_reload",
     "startup_items", "startup_disable", "startup_enable",
     "scan_schedules", "schedule_add", "schedule_remove", "schedule_toggle",
-    "schedule_run_now", "scan_history", "scan_history_clear", "removable_drives",
-    "removable_eject", "removable_auto",
+    "schedule_run_now", "scan_history", "scan_history_clear", "scan_history_remove",
+    "scan_plans_list", "scan_plans_save", "scan_plans_delete", "removable_drives",
+    "removable_eject", "removable_auto", "removable_autorun_audit",
     "url_library_status", "url_driver_status", "url_import_text", "url_export", "url_clear",
+    "intel_status", "intel_lookup", "defense_posture",
     "url_search", "url_lookup", "url_feeds_status", "url_feeds_update",
     "url_feeds_auto", "memory_scan", "network_connections", "network_terminate", "network_export",
+    "network_listening_audit", "service_audit", "hosts_audit",
+    "task_audit", "startup_hijack_audit",
+    "assoc_audit", "network_config_audit", "network_change_history",
+    "persistence_audit", "baseline_audit", "wmi_audit", "bits_audit", "path_audit",
+    "dns_audit", "route_audit", "browser_audit", "startup_risk_audit",
+    "com_hijack_audit", "firewall_audit", "native_messaging_audit", "remote_access_audit",
+    "credential_audit", "ps_audit", "logon_autostart_audit", "appcompat_audit", "svchost_audit",
+    "pending_ops_audit", "firefox_audit", "browser_hijack_audit",
+    "shellex_audit", "smb_audit", "cert_audit", "driver_audit", "injection_audit", "uac_audit", "office_audit",
+    "network_stack_audit",
     "wfp_status", "wfp_block", "wfp_unblock", "wfp_clear",
     "etw_status", "etw_start", "etw_stop", "etw_events",
     "exclusions_status", "exclusions_add", "exclusions_remove",
@@ -120,10 +239,25 @@ _ALLOWED = {
     "backend_get", "backend_set", "wesp_status", "wesp_start", "wesp_stop", "wesp_events",
     "wesp_set_file_events", "wesp_set_scan_strength",
     "quarantine_add", "quarantine_list", "quarantine_restore", "quarantine_delete",
+    "quarantine_verify",
     "trust_list", "trust_entries", "trust_add", "trust_remove", "trust_add_file",
-    "log_tail", "clear_log", "export_report", "export_results_csv",
+    "log_tail", "log_query", "log_export", "log_settings", "clear_log", "set_log_settings",
+    "export_report", "export_results_csv",
     "export_quarantine_csv", "export_trust_csv", "security_report", "overview", "open_path",
     "extract_reported_files",
+    "quarantine_enhanced", "quarantine_batch", "quarantine_auto_clean_get",
+    "quarantine_auto_clean_set", "quarantine_auto_clean_preview", "quarantine_auto_clean_run",
+    "startup_enhanced", "startup_batch", "startup_snapshot_status",
+    "startup_snapshot_save", "startup_snapshot_restore", "startup_snapshot_delete",
+    "file_fingerprint", "diagnostics_report", "trust_enhanced", "trust_cleanup",
+    "guard_rule_stats", "guard_rule_feedback", "network_enhanced", "network_quick_block",
+    "timeline_mark", "timeline_marks", "report_schedule_get", "report_schedule_set",
+    "report_schedule_run_now", "report_history", "config_backup_export", "config_backup_list",
+    "config_backup_preview", "config_backup_restore", "scan_fp_list", "scan_mark_false_positive",
+    "incident_playbook_preview", "incident_playbook_execute", "incident_playbook_history",
+    "global_search", "ops_audit",
+    *_SECURITY_READS, *_SECURITY_WRITES,
+    *_ADVANCED_READS, *_ADVANCED_WRITES,
 }
 
 
@@ -168,8 +302,11 @@ class _Handler(BaseHTTPRequestHandler):
             return
         is_r0 = name in _R0_WRITES or name in _R0_READS
         writes_policy = (name in _R0_WRITES or name in _GUARD_WRITES
-                         or name in _ACCESS_WRITES or name in _NETWORK_WRITES)
-        protected = is_r0 or writes_policy
+                         or name in _ACCESS_WRITES or name in _NETWORK_WRITES
+                         or name in _FILE_ACCESS_WRITES or name in _TRACE_WRITES
+                         or name in _OPS_WRITES or name in _SECURITY_WRITES
+                         or name in _ADVANCED_WRITES)
+        protected = is_r0 or writes_policy or name in _FILE_ACCESS_READS
         if protected and self.headers.get_all("Host") != [self.r0_authority]:
             self._json(403, {"ok": False, "error": "防护接口仅接受本地服务地址"})
             return
@@ -206,7 +343,7 @@ class _Handler(BaseHTTPRequestHandler):
             # request_exit 例外：托盘退出不依赖页面令牌，访问保护改由核心侧
             # 独立安全桌面的确认器重新校验密码，避免界面进程缓存令牌绕过确认。
             required = name in _ACCESS_PROTECTED or self.api.access_is_enabled()
-            if name in ("access_verify_password", "access_verify_windows"):
+            if name == "access_verify_password":
                 required = False
             if name == "access_configure" and not self.api.access_is_enabled():
                 required = False
@@ -333,9 +470,11 @@ class _LookupHandler(BaseHTTPRequestHandler):
         if parsed.path != "/api/url_lookup":
             self._json(404, {"ok": False, "error": "not found"})
             return
-        domain = str((parse_qs(parsed.query).get("domain") or [""])[0])
+        query = parse_qs(parsed.query)
+        domain = str((query.get("domain") or [""])[0])
+        url = str((query.get("url") or [""])[0])
         try:
-            result = self.api.url_lookup(domain)
+            result = self.api.url_lookup(domain, url)
             self._json(200, result)
         except Exception as exc:  # noqa: BLE001
             self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -425,6 +564,12 @@ class ApiServer:
         except Exception as exc:  # noqa: BLE001 - 恢复失败不影响界面启动，状态面板会显示降级
             log.warning("网络控制 WFP 规则启动恢复异常: %s", exc)
         try:
+            restored = self.api.restore_file_protection()
+            if isinstance(restored, dict) and not restored.get("ok", True) and not restored.get("skipped"):
+                log.warning("高级文件保护策略启动恢复未完成: %s", restored.get("error"))
+        except Exception as exc:  # noqa: BLE001 - 恢复失败不影响界面启动，保护面板会显示降级
+            log.warning("高级文件保护启动恢复异常: %s", exc)
+        try:
             from ..config import load_config
 
             cfg = load_config()
@@ -449,6 +594,10 @@ class ApiServer:
                 stop_monitor()
         except Exception as exc:
             log.warning("网络控制动态监测停止失败: %s", exc)
+        try:
+            self.api.shutdown_file_protect()
+        except Exception as exc:
+            log.warning("高级文件保护关闭失败: %s", exc)
         try:
             self.api.shutdown_r0_file()
         except Exception as exc:

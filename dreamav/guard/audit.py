@@ -67,12 +67,16 @@ class AuditLog:
             return False
         if self._persist_mode == "all":
             return True
+        # 系统生命周期事件（本体启动/退出原因、进程创建、驱动加载、防火墙变更）
+        # 是审计证据，不随 audit_mode=important 的噪声过滤被丢弃。
+        if event.get("persist") is True or event.get("source") == "lifecycle":
+            return True
         kind = str(event.get("kind") or "")
         action = str(event.get("action") or "")
         verdict = str(event.get("verdict") or "info")
         if action in _IMPORTANT_ACTIONS:
             return True
-        if verdict in ("malicious", "suspicious", "error"):
+        if verdict in ("malicious", "suspicious", "error", "high", "critical"):
             return True
         # 干净进程的“observed”是噪声；文件/注册表/自启动/服务/任务的观察要留
         if kind == "process" and action in _PROCESS_NOISE and verdict in ("clean", "info", "unknown"):
@@ -80,7 +84,7 @@ class AuditLog:
         # ETW-TI/correlation 的跨进程访问即使处置动作仍为 observed 也必须留盘；
         # 注入链告警不能因为 verdict 未升级或 action 命名而被 important 模式过滤。
         if kind in ("threat", "memory", "autostart", "service", "task", "registry",
-                    "browser", "self", "file"):
+                    "browser", "self", "file", "install", "driver", "firewall"):
             return True
         return False
 
@@ -272,6 +276,40 @@ class AuditLog:
         with self._lock:
             self._events.clear()
         return {"ok": True}
+
+    def clear_persisted(self) -> int:
+        """清空当前审计文件与 .1 轮转备份，不中断写入线程。
+
+        先关闭写句柄再截断，避免 Windows 下已打开句柄与文件大小状态不一致导致
+        下一次轮转把空文件搬成 .1 或旧内容残留；写入线程随后按需自动重新打开文件。
+        返回释放的字节数。
+        """
+        if self.path is None:
+            return 0
+        with self._lifecycle_lock, self._lock:
+            freed = 0
+            if self._handle is not None:
+                try:
+                    self._handle.flush()
+                except OSError:
+                    pass
+                try:
+                    self._handle.close()
+                except OSError:
+                    pass
+                self._handle = None
+            for candidate in (self.path, self.path.with_suffix(self.path.suffix + ".1")):
+                try:
+                    if candidate.is_file():
+                        freed += int(candidate.stat().st_size)
+                        with candidate.open("r+b") as handle:
+                            handle.truncate(0)
+                except OSError:
+                    self._write_errors += 1
+            self._size = 0
+            self._written = 0
+            self._last_flush = 0.0
+            return freed
 
     @property
     def total(self) -> int:

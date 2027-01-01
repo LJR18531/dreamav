@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..scan.verdict import ScanResult, Verdict
-from .winapi import checked_file, norm_path, pinned_parent, read_open_file, safe_file_path
+from .winapi import checked_file, norm_path, pinned_parent, read_open_file, read_verified_handle, safe_file_path
 
 PRIORITY = {"process": 0, "autostart": 1, "service": 1, "task": 1,
             "startup": 2, "file": 3, "baseline": 4, "overflow": 5}
@@ -118,7 +118,15 @@ class ScanService:
             if self._stop.is_set():
                 return False
             self._seq += 1
-            task = ScanTask(PRIORITY[kind], self._seq, str(path), kind, generation, dict(extra or {}))
+            payload = dict(extra or {})
+            priority = PRIORITY[kind]
+            requested = payload.get("scan_priority")
+            if requested is not None:
+                try:
+                    priority = max(0, min(9, int(requested)))
+                except (TypeError, ValueError):
+                    pass
+            task = ScanTask(priority, self._seq, str(path), kind, generation, payload)
             key = task.queue_key
             if key in self._pending:
                 self._counts["deduped"] += 1
@@ -194,7 +202,15 @@ class ScanService:
                 if not stat.S_ISREG(info.st_mode) or not 0 < size <= self.max_file_bytes:
                     result = None
                 else:
-                    result = self._ensure_engine().scan_file(task.path)
+                    heuristic_source = task.extra.get("heuristic_source")
+                    engine = self._ensure_engine()
+                    if heuristic_source:
+                        try:
+                            result = engine.scan_file(task.path, source=heuristic_source)
+                        except TypeError:
+                            result = engine.scan_file(task.path)
+                    else:
+                        result = engine.scan_file(task.path)
                     after = path.stat()
                     if (info.st_dev, info.st_ino, size, info.st_mtime_ns) != (
                             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
@@ -223,6 +239,7 @@ class ScanService:
     def _scan_snapshot(self, task: ScanTask) -> tuple[ScanTask, ScanResult | None]:
         path = safe_file_path(task.path)
         root = Path(task.extra["watch_root"]) if "watch_root" in task.extra else path.parent
+        data = b""
         with pinned_parent(path, root, task.extra.get("root_identity")) as parent:
             expected_parent = task.extra.get("overflow_parent")
             if expected_parent is not None and parent.identity != expected_parent:
@@ -230,13 +247,44 @@ class ScanService:
             with checked_file(parent, path.name) as (handle, info):
                 if not 0 < info.size <= self.max_file_bytes:
                     return task, None
-                data = read_open_file(handle, info.size)
+                engine_hint = self._engine if self._engine_ready else None
+                threshold = int(getattr(engine_hint, "fast_scan_threshold", 0) or 0)
+                fast_large = bool(
+                    threshold > 0 and info.size > threshold
+                    and callable(getattr(engine_hint, "fast_scan_file", None)))
+                task = replace(task, file_identity=info.identity, parent_identity=parent.identity)
+                if fast_large:
+                    if self._stop.is_set() or (
+                            self._should_scan is not None and not self._should_scan(task)):
+                        return task, None
+                    engine = self._ensure_engine()
+                    fast_scan = getattr(engine, "fast_scan_file", None)
+                    if callable(fast_scan):
+                        # 句柄保持打开且仅共享读：Rust 直接扫描已验证句柄，
+                        # 扫描期间其他进程无法写入/替换该文件，消除按路径重开的竞态。
+                        # 外层 parent（目录句柄，无 FILE_SHARE_DELETE）与 checked_file
+                        # 句柄在 fast_scan 期间一直持有，已阻止父目录/文件被重命名或
+                        # 替换，无需在扫描后再按路径重新固定父目录校验一次。
+                        try:
+                            result = fast_scan(task.path, handle=handle, size=info.size)
+                        except TypeError:
+                            result = fast_scan(task.path)
+                        return task, result
+                if self._stop.is_set() or (
+                        self._should_scan is not None and not self._should_scan(task)):
+                    return task, None
+                data = read_verified_handle(handle, info.size)
                 if len(data) != info.size:
                     raise OSError("读取期间文件大小已变化")
-                task = replace(task, file_identity=info.identity, parent_identity=parent.identity)
-        if self._stop.is_set() or (self._should_scan is not None and not self._should_scan(task)):
-            return task, None
-        return task, self._ensure_engine().scan_bytes(data, label=task.path, detached=True)
+        engine = self._ensure_engine()
+        heuristic_source = task.extra.get("heuristic_source")
+        if heuristic_source:
+            try:
+                return task, engine.scan_bytes(
+                    data, label=task.path, detached=True, source=heuristic_source)
+            except TypeError:
+                pass
+        return task, engine.scan_bytes(data, label=task.path, detached=True)
 
     def _latency(self, task: ScanTask) -> None:
         latency = (time.perf_counter() - task.enqueued_at) * 1000.0
@@ -254,6 +302,20 @@ class ScanService:
                     pass
 
     # ------------------------------------------------------------ 状态
+    def engine_status(self) -> dict[str, Any] | None:
+        """当前扫描引擎的附加状态（实时文件扫描包装层用它汇报 HVM/快速通道统计）。"""
+        engine = self._engine if self._engine_ready else None
+        if engine is None:
+            return None
+        fn = getattr(engine, "status", None)
+        if not callable(fn):
+            return None
+        try:
+            value = fn()
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        return value if isinstance(value, dict) else None
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             counts = dict(self._counts)

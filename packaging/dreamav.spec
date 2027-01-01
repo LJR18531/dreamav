@@ -9,6 +9,7 @@
 - pandas / sklearn / matplotlib：训练、评测和源码版研究工具依赖，扫描运行时用不到。
 """
 
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -45,6 +46,11 @@ MODEL_FILES = [
     # 对“伪造 is_dll/checksum/PDB/debug/签名目录”的廉价规避更稳，默认辅助树。
     "tree_v20_hdr.txt",
     "tree_v20_hdr.meta.json",
+    # 2026-12-19 生产候选 A 主树（无泄漏重训单树）+ 内层 Platt 校准（非 fast 参数 + fast 回滚备份）
+    "leakfree_v1_tree.txt",
+    "leakfree_v1_tree.meta.json",
+    "installer_inner_platt.json",
+    "installer_inner_platt_fast.json",
     "malconv.onnx",
     "malconv.onnx.meta.json",
     "malconv.onnx.json",
@@ -72,6 +78,11 @@ for rel in MODEL_FILES:
 # 规则：内置 PEiD 库 + 用户 YARA 规则（随包复制到 data/rules_external）
 if (DATA / "rules").exists():
     datas.append((str(DATA / "rules"), "data/rules"))
+# DreamAV 自有情报库：烛鉴指纹/风险库运行期 SQLite + manifest（不含 TSV 导出）。
+for intel_name in ("dreamav_intel.sqlite3", "dreamav_intel_manifest.json"):
+    intel_src = DATA / "intel" / intel_name
+    if intel_src.exists():
+        datas.append((str(intel_src), "data/intel"))
 external_rules = Path(r"E:\le\rules")
 if external_rules.exists():
     datas.append((str(external_rules), "data/rules_external"))
@@ -125,11 +136,43 @@ if etw_exe.exists():
     if ferrisetw_license.exists():
         datas.append((str(ferrisetw_license), "rust/dreamav-etw/vendor/ferrisetw"))
 
+# DreamAV Rust 核心（后量子密码 + 扫描加速）：DLL 随包，Python 通过 ctypes 进程内加载；
+# CLI 一并带上便于诊断与离线证书/哈希操作。缺 DLL 时后量子与扫描自动回退 Python。
+core_dir = ROOT / "rust" / "dreamav-core"
+core_dll = core_dir / "target" / "release" / ("dreamav_core.dll" if os.name == "nt" else "libdreamav_core.so")
+if core_dll.exists():
+    datas.append((str(core_dll), "rust/dreamav-core"))
+    for cli_name in ("dreamav-core-cli.exe", "dreamav-core-cli") if os.name == "nt" else ("dreamav-core-cli",):
+        core_cli = core_dir / "target" / "release" / cli_name
+        if core_cli.exists():
+            datas.append((str(core_cli), "rust/dreamav-core"))
+            break
+    realtime_name = "dreamav-realtime.exe" if os.name == "nt" else "dreamav-realtime"
+    realtime_exe = core_dir / "target" / "release" / realtime_name
+    if realtime_exe.exists():
+        datas.append((str(realtime_exe), "rust/dreamav-core"))
+    for name in ("README.md", "THIRD_PARTY_NOTICES.md"):
+        notice = core_dir / name
+        if notice.exists():
+            datas.append((str(notice), "rust/dreamav-core"))
+
 hiddenimports = [
     "dreamav.cli.__main__",
     "dreamav.gui_web.api",
     "dreamav.gui_web.server",
+    "dreamav.rust_core",
+    "dreamav.crypto.pq",
+    "dreamav.crypto.pq_cert",
     "dreamav.scan.engine",
+    "dreamav.guard.advanced_defense",
+    "dreamav.guard.network_privacy",
+    "dreamav.guard.protection_policies",
+    "dreamav.guard.privacy_tools",
+    "dreamav.guard.kernel_bridge",
+    "dreamav.guard.windows_toast",
+    "dreamav.network",
+    "dreamav.network.tls_proxy",
+    "dreamav.models.acceleration",
     "dreamav.scan.modern",
     "dreamav.packers.emu_worker",
     "dreamav.packers.enzyme",
@@ -141,6 +184,7 @@ hiddenimports = [
     "dreamav.guard.core",
     "dreamav.guard.winapi",
     "dreamav.guard.watchers",
+    "dreamav.guard.rust_watcher",
     "dreamav.guard.rules",
     "dreamav.guard.memory_protect",
     "dreamav.scan.memory",
@@ -151,6 +195,7 @@ hiddenimports = [
     "dreamav.r0",
     "dreamav.r0.client",
     "dreamav.r0.bridge",
+    "dreamav.r0.defense",
     "dreamav.r0.__main__",
     "dreamav.r0.filter_client",
     "dreamav.r0.file_broker",
@@ -165,28 +210,93 @@ hiddenimports = [
 ]
 
 binaries = []
-for pkg in ("lightgbm", "onnxruntime", "yara", "capstone", "unicorn", "py7zr", "pefile"):
+# onnxruntime / lightgbm / capstone 由 PyInstaller hooks 收集原生库；不再用
+# collect_all，避免把 onnxruntime.transformers/quantization 及 scipy/onnx 等
+# 训练期依赖带进发布包。unicorn 没有官方 hook，需要手动收集其 ctypes DLL，
+# 但静态导入库 unicorn.lib 运行期不需要，统一过滤掉。
+for pkg in ("unicorn", "yara", "py7zr", "pefile"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
-        datas += pkg_datas
-        binaries += pkg_binaries
+        datas += [item for item in pkg_datas if not str(item[0]).lower().endswith((".lib", ".a"))]
+        binaries += [item for item in pkg_binaries if not str(item[0]).lower().endswith((".lib", ".a"))]
         hiddenimports += pkg_hidden
     except Exception as exc:  # 某个包没有 hook 就只退化成普通 import
         print(f"[spec] collect_all({pkg}) 跳过: {exc}")
 
-# LightGBM 的 lib_lightgbm.dll 在包目录下，显式收一下更稳
+for pkg in ("onnxruntime", "lightgbm", "capstone"):
+    try:
+        binaries += [
+            item for item in collect_dynamic_libs(pkg)
+            if not str(item[0]).lower().endswith((".lib", ".a"))
+        ]
+    except Exception as exc:
+        print(f"[spec] collect_dynamic_libs({pkg}) 跳过: {exc}")
+
+# Intel NPU 最小 OpenVINO 运行时（6 个 DLL，未压缩约 23.5 MB）。
+# 运行期 dreamav.models.acceleration 会从 sys._MEIPASS/openvino_npu/libs
+# 加入 Windows DLL 搜索路径并做真实 NPU 自检；缺失时自动回退 CPU。
+_OPENVINO_NPU_DLLS = (
+    "openvino.dll",
+    "openvino_intel_npu_plugin.dll",
+    "openvino_onnx_frontend.dll",
+    "tbb12.dll",
+    "tbbbind_2_5.dll",
+    "tbbmalloc.dll",
+)
+_ov_libs = None
 try:
-    binaries += collect_dynamic_libs("lightgbm")
-except Exception:
-    pass
+    _ov_spec = importlib.util.find_spec("openvino")
+    if _ov_spec and _ov_spec.origin:
+        _ov_libs = Path(_ov_spec.origin).resolve().parent / "libs"
+except Exception as exc:
+    print(f"[spec] 定位 OpenVINO 运行库失败: {exc}")
+if _ov_libs is None or not _ov_libs.is_dir():
+    _fallback = ROOT / ".venv" / "Lib" / "site-packages" / "openvino" / "libs"
+    if _fallback.is_dir():
+        _ov_libs = _fallback
+if _ov_libs and _ov_libs.is_dir():
+    for _dll in _OPENVINO_NPU_DLLS:
+        _src = _ov_libs / _dll
+        if _src.is_file():
+            datas.append((str(_src), "openvino_npu/libs"))
+        else:
+            print(f"[spec] 警告: 缺少 OpenVINO NPU 运行库 {_dll}")
+else:
+    print("[spec] 警告: 未找到 OpenVINO 运行库，发布包将仅使用 CPU 推理")
+_npu_notices = ROOT / "third_party" / "openvino-npu"
+if _npu_notices.is_dir():
+    for _name in ("LICENSE-APACHE-2.0.txt", "LICENSE-ONNXRUNTIME-MIT.txt", "README.md"):
+        _notice = _npu_notices / _name
+        if _notice.is_file():
+            datas.append((str(_notice), "third_party/openvino-npu"))
 
 excludes = [
     "torch", "torchvision", "torchaudio",
     "PyQt5", "PyQt6", "PySide2", "PySide6",
-    "pandas", "sklearn", "matplotlib", "IPython", "notebook", "jupyter",
+    "pandas", "sklearn", "scipy", "matplotlib", "IPython", "notebook", "jupyter",
+    "onnx", "ml_dtypes", "sympy",
     "dreamav.cli.etf_signal", "third_party.etf_dual_momentum_core",
     "tkinter",
 ]
+
+_SLIM_BLOCKED_PARTS = {
+    "scipy", "scipy.libs", "sklearn", "onnx", "onnx.libs", "ml_dtypes", "sympy",
+}
+
+
+def _slim_toc(items):
+    """去掉训练/转换期依赖与静态链接库等运行期不需要的条目。"""
+    out = []
+    for item in items:
+        text = " ".join(str(part) for part in item[:2]).replace("\\", "/").lower()
+        parts = {part for part in text.split("/") if part}
+        if parts & _SLIM_BLOCKED_PARTS:
+            continue
+        if text.endswith((".lib", ".a", ".pdb")):
+            continue
+        out.append(item)
+    return out
+
 
 a = Analysis(
     [str(ROOT / "packaging" / "dreamav_launcher.py")],
@@ -194,12 +304,14 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    hookspath=[],
+    hookspath=[str(ROOT / "packaging" / "pyi_hooks")],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(ROOT / "packaging" / "pyi_hooks" / "rthook_scipy_shim.py")],
     excludes=excludes,
     noarchive=False,
 )
+a.binaries = _slim_toc(a.binaries)
+a.datas = _slim_toc(a.datas)
 
 pyz = PYZ(a.pure)
 

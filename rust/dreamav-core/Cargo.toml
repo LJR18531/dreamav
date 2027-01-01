@@ -13,9 +13,13 @@ crate-type = ["cdylib", "rlib"]
 name = "dreamav-core-cli"
 path = "src/main.rs"
 
+[[bin]]
+name = "dreamav-realtime"
+path = "src/bin/dreamav-realtime.rs"
+
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 debug = 0

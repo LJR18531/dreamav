@@ -12,8 +12,9 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 try:  # psutil is optional; timeline still works without ancestry.
     import psutil
@@ -43,13 +44,71 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT,
     command TEXT,
     ancestry TEXT,
-    root_pid INTEGER
+    root_pid INTEGER,
+    meta TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_pid ON events(pid);
 CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
 CREATE INDEX IF NOT EXISTS idx_events_rule ON events(rule_id);
 """
+
+# 时间线表只保留固定列；威胁溯源还需要父子进程、关联命中、ATT&CK 技术、检出名称等
+# 结构化上下文，统一放进 meta JSON 列（仍按本机 SQLite 保存，不上传）。
+_META_KEYS = (
+    "correlation", "technique", "mitre", "steps", "parent", "parent_pid",
+    "target", "target_pid", "target_process", "calling_process", "operation",
+    "event_id", "action_hint", "detection", "reasons", "score", "scan_score",
+    "count", "window_s", "backend", "policy_generation", "trust", "layer",
+    "signature", "renamed_from", "event_type", "rule_label", "confidence",
+    "category", "trusted", "smart", "suppressed_total", "memory_address",
+    "quarantine", "error", "calling_create_time", "target_create_time",
+    "entry", "service", "task", "field", "severity_hint", "mode",
+    # 遥测来源标注：Guard 原始事件来源（etw-ti / correlator / guard）、
+    # 样本自报标记（sample-self-report）以及可选文件哈希。
+    "event_source", "telemetry_source", "sha256",
+)
+_META_LIMIT = 6000
+_ANCESTRY_CACHE_LIMIT = 512
+
+
+def _extract_meta(event: dict[str, Any]) -> str:
+    meta: dict[str, Any] = {}
+    for key in _META_KEYS:
+        value = event.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, (str, int, float, bool, list, dict)):
+            meta[key] = value
+        else:
+            meta[key] = str(value)
+    if not meta:
+        return ""
+    try:
+        text = json.dumps(meta, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return ""
+    if len(text) > _META_LIMIT:
+        # 超大字段优先丢弃体积大的说明性字段，保留关联键。
+        compact = {key: value for key, value in meta.items()
+                   if isinstance(value, (str, int, float, bool))}
+        text = json.dumps(compact, ensure_ascii=False, default=str)[:_META_LIMIT]
+    return text
+
+
+def _derive_severity(severity: Any, verdict: Any) -> str:
+    """guard 旧日志只有 verdict 没有 severity；推导后时间线级别筛选才准确。"""
+    text = _text(severity, 40).lower()
+    if text and text != "info":
+        return text
+    raw = _text(verdict, 40).lower()
+    if raw in ("critical", "high", "medium", "low"):
+        return raw
+    if raw == "malicious":
+        return "high"
+    if raw == "suspicious":
+        return "medium"
+    return text or "info"
 
 # 安装会话只关心这些事件；system/prompt/scan 等噪声不参与聚合。
 SESSION_KINDS = frozenset({"file", "registry", "autostart", "service", "task", "process"})
@@ -153,10 +212,12 @@ def _proc_ancestry(pid: Any) -> tuple[int | None, list[dict[str, Any]]]:
                 if ppid <= 0:
                     break
                 cursor = cursor.parent()
-            except (psutil.Error, OSError):
+                if cursor is None:  # 父进程已退出 / 无法访问，ancestry 到此为止
+                    break
+            except (psutil.Error, OSError, AttributeError):
                 break
         return parent if parent > 0 else None, rows
-    except (psutil.Error, OSError, ValueError):
+    except (psutil.Error, OSError, ValueError, AttributeError):
         return None, []
 
 
@@ -165,16 +226,18 @@ class TimelineStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self._connect() as db:
+        with self._db() as db:
             db.executescript(SCHEMA)
             self._migrate(db)
 
     @staticmethod
     def _migrate(db: sqlite3.Connection) -> None:
-        """旧库补 root_pid 列；旧数据保持可用（会话按 ancestry 回退重建）。"""
+        """旧库补 root_pid / meta 列；旧数据保持可用（会话按 ancestry 回退重建）。"""
         columns = {row[1] for row in db.execute("PRAGMA table_info(events)").fetchall()}
         if "root_pid" not in columns:
             db.execute("ALTER TABLE events ADD COLUMN root_pid INTEGER")
+        if "meta" not in columns:
+            db.execute("ALTER TABLE events ADD COLUMN meta TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_events_root_ts ON events(root_pid, ts DESC)")
 
     def _connect(self) -> sqlite3.Connection:
@@ -184,9 +247,33 @@ class TimelineStore:
         connection.execute("PRAGMA synchronous=NORMAL")
         return connection
 
-    def add(self, event: dict[str, Any]) -> bool:
-        if not isinstance(event, dict):
-            return False
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        """单次连接 + 自动提交/回滚 + 关闭，避免逐条事件泄漏 SQLite 连接。"""
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _cached_ancestry(pid: Any,
+                         cache: dict[int, tuple[int | None, list[dict[str, Any]]]]
+                         ) -> tuple[int | None, list[dict[str, Any]]]:
+        key = int(pid) if isinstance(pid, int) and pid > 0 else 0
+        if key <= 0:
+            return None, []
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        result = _proc_ancestry(key)
+        if len(cache) < _ANCESTRY_CACHE_LIMIT:
+            cache[key] = result
+        return result
+
+    @staticmethod
+    def _prepare(event: dict[str, Any]) -> dict[str, Any]:
         ts = float(event.get("ts") or event.get("time_ts") or time.time())
         kind = _text(event.get("kind") or event.get("event") or "event", 80).lower()
         source = _text(event.get("source") or "dreamav", 40).lower()
@@ -196,14 +283,9 @@ class TimelineStore:
             pid = int(pid) if pid is not None and int(pid) > 0 else None
         except (TypeError, ValueError):
             pid = None
-        ppid, ancestry = _proc_ancestry(pid)
         supplied = event.get("ancestry")
-        if isinstance(supplied, list) and supplied:
-            ancestry = [item for item in supplied if isinstance(item, dict)]
-            try:
-                ppid = int(ancestry[0].get("ppid") or ppid or 0) or None
-            except (TypeError, ValueError):
-                pass
+        supplied = [item for item in supplied if isinstance(item, dict)] \
+            if isinstance(supplied, list) and supplied else []
         process_path = _text(event.get("process_path") or event.get("image") or "", 2000)
         process = _text(event.get("process") or event.get("name") or "", 240)
         path = _text(event.get("path") or event.get("file") or "", 4000)
@@ -217,34 +299,91 @@ class TimelineStore:
         detail = _text(event.get("detail") or event.get("message") or "", 4000)
         command = _text(event.get("command") or event.get("command_line") or "", 4000)
         verdict = _text(event.get("verdict") or "", 80).lower()
-        severity = _text(event.get("severity") or "info", 40).lower()
+        severity = _derive_severity(event.get("severity"), verdict)
         try:
             root_pid = int(event.get("root_pid") or 0) or None
         except (TypeError, ValueError):
             root_pid = None
-        if root_pid is None:
-            root_pid = _root_pid_from_ancestry(ancestry, pid)
         explicit = _text(event.get("fingerprint"), 200)
         fingerprint = explicit or hashlib.sha256(
             f"{source}|{round(ts, 3)}|{kind}|{pid}|{path}|{rule_id}|{action}|{detail}".encode(
                 "utf-8", "replace")
         ).hexdigest()
-        with self._lock, self._connect() as db:
-            cur = db.execute(
+        return {
+            "fingerprint": fingerprint, "ts": ts,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)),
+            "source": source, "kind": kind, "action": action, "severity": severity,
+            "pid": pid, "process": process, "process_path": process_path, "path": path,
+            "registry_key": registry, "remote_ip": remote_ip, "remote_port": remote_port,
+            "verdict": verdict, "rule_id": rule_id, "detail": detail, "command": command,
+            "root_pid": root_pid, "meta": _extract_meta(event),
+            "_supplied_ancestry": supplied,
+        }
+
+    def add_many(self, events: Iterable[dict[str, Any]]) -> int:
+        """批量写入：单连接 + 先查已存在指纹 + 祖先快照缓存，不再逐条开库/查进程表。"""
+        prepared: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for event in events or []:
+            if not isinstance(event, dict):
+                continue
+            row = self._prepare(event)
+            if row["fingerprint"] in seen:
+                continue
+            seen.add(row["fingerprint"])
+            prepared.append(row)
+        if not prepared:
+            return 0
+        added = 0
+        with self._lock, self._db() as db:
+            existing: set[str] = set()
+            fingerprints = [row["fingerprint"] for row in prepared]
+            for start in range(0, len(fingerprints), 400):
+                chunk = fingerprints[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                existing.update(
+                    item[0] for item in db.execute(
+                        f"SELECT fingerprint FROM events WHERE fingerprint IN ({marks})", chunk))
+            fresh = [row for row in prepared if row["fingerprint"] not in existing]
+            if not fresh:
+                return 0
+            ancestry_cache: dict[int, tuple[int | None, list[dict[str, Any]]]] = {}
+            rows = []
+            for row in fresh:
+                pid = row["pid"]
+                supplied = row["_supplied_ancestry"]
+                if supplied:
+                    ancestry = supplied
+                    ppid = None
+                    try:
+                        ppid = int(ancestry[0].get("ppid") or 0) or None
+                    except (TypeError, ValueError, IndexError):
+                        ppid = None
+                    if ppid is None and pid:
+                        ppid = self._cached_ancestry(pid, ancestry_cache)[0]
+                else:
+                    ppid, ancestry = self._cached_ancestry(pid, ancestry_cache)
+                root_pid = row["root_pid"] or _root_pid_from_ancestry(ancestry, pid)
+                rows.append((
+                    row["fingerprint"], row["ts"], row["time"], row["source"], row["kind"],
+                    row["action"], row["severity"], pid, ppid, row["process"],
+                    row["process_path"], row["path"], row["registry_key"], row["remote_ip"],
+                    row["remote_port"], row["verdict"], row["rule_id"], row["detail"],
+                    row["command"], json.dumps(ancestry, ensure_ascii=False), root_pid,
+                    row["meta"],
+                ))
+            before = db.total_changes
+            db.executemany(
                 """INSERT OR IGNORE INTO events
                 (fingerprint,ts,time,source,kind,action,severity,pid,ppid,process,
                  process_path,path,registry_key,remote_ip,remote_port,verdict,rule_id,
-                 detail,command,ancestry,root_pid)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (fingerprint, ts, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)),
-                 source, kind, action, severity, pid, ppid, process, process_path,
-                 path, registry, remote_ip, remote_port, verdict, rule_id, detail,
-                 command, json.dumps(ancestry, ensure_ascii=False), root_pid),
-            )
-            return cur.rowcount > 0
+                 detail,command,ancestry,root_pid,meta)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+            added = db.total_changes - before
+        return added
 
-    def add_many(self, events: Iterable[dict[str, Any]]) -> int:
-        return sum(1 for event in events if self.add(event))
+    def add(self, event: dict[str, Any]) -> bool:
+        return self.add_many([event]) > 0
 
     def sync_guard(self, events: Iterable[dict[str, Any]]) -> int:
         rows = []
@@ -252,6 +391,9 @@ class TimelineStore:
             if not isinstance(event, dict):
                 continue
             row = dict(event)
+            original_source = _text(event.get("source") or "", 40).lower()
+            if original_source and original_source != "guard":
+                row.setdefault("event_source", original_source)
             row["source"] = "guard"
             row.setdefault("kind", event.get("kind") or "event")
             rows.append(row)
@@ -280,6 +422,54 @@ class TimelineStore:
             row.setdefault("kind", "scan")
             rows.append(row)
         return self.add_many(rows)
+
+    def sync_jsonl(self, path: Path | str, *, source: str = "guard", offset: int = 0,
+                   max_bytes: int = 4 * 1024 * 1024) -> tuple[int, int]:
+        """从持久化 JSONL 审计日志增量读取新事件；返回 (新增条数, 新偏移)。"""
+        target = Path(path)
+        try:
+            if not target.is_file():
+                return 0, int(offset or 0)
+            size = target.stat().st_size
+        except OSError:
+            return 0, int(offset or 0)
+        offset = max(0, int(offset or 0))
+        if offset > size:
+            offset = 0
+        if offset == size:
+            return 0, offset
+        try:
+            with target.open("rb") as handle:
+                handle.seek(offset)
+                data = handle.read(max(1, int(max_bytes)))
+        except OSError:
+            return 0, offset
+        if not data:
+            return 0, offset
+        end = data.rfind(b"\n")
+        if end < 0:
+            if size - offset < max_bytes:
+                return 0, offset          # 只有半行：等下一次写完整再读
+            end = len(data) - 1
+        rows: list[dict[str, Any]] = []
+        for raw in data[:end + 1].splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                item = json.loads(raw.decode("utf-8", "replace"))
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(item, dict):
+                continue
+            item = dict(item)
+            original_source = _text(item.get("source") or "", 40).lower()
+            if original_source and original_source != source:
+                item.setdefault("event_source", original_source)
+            item["source"] = source
+            rows.append(item)
+        added = self.add_many(rows) if rows else 0
+        return added, offset + end + 1
 
     def query(self, *, limit: int = 200, query: str = "", kind: str = "",
               severity: str = "", pid: Any = None, since: float = 0) -> list[dict[str, Any]]:
@@ -312,8 +502,29 @@ class TimelineStore:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"SELECT * FROM events{where} ORDER BY ts DESC, id DESC LIMIT ?"
         args.append(limit)
-        with self._lock, self._connect() as db:
+        with self._lock, self._db() as db:
             rows = db.execute(sql, args).fetchall()
+        return [self._row(item) for item in rows]
+
+    def recent(self, limit: int = 4000, since: float = 0.0) -> list[dict[str, Any]]:
+        """按时间升序返回最近事件（威胁溯源批量建链用，上限高于界面查询）。"""
+        try:
+            limit = max(1, min(int(limit), 20000))
+        except (TypeError, ValueError):
+            limit = 4000
+        sql = "SELECT * FROM events"
+        args: list[Any] = []
+        if since:
+            try:
+                sql += " WHERE ts >= ?"
+                args.append(float(since))
+            except (TypeError, ValueError):
+                pass
+        sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+        args.append(limit)
+        with self._lock, self._db() as db:
+            rows = db.execute(sql, args).fetchall()
+        rows.reverse()
         return [self._row(item) for item in rows]
 
     @staticmethod
@@ -323,6 +534,18 @@ class TimelineStore:
             item["ancestry"] = json.loads(item.get("ancestry") or "[]")
         except (TypeError, json.JSONDecodeError):
             item["ancestry"] = []
+        raw_meta = item.get("meta")
+        meta: dict[str, Any] = {}
+        if raw_meta:
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (TypeError, json.JSONDecodeError):
+                meta = {}
+        item["meta"] = meta
+        for key, value in meta.items():
+            item.setdefault(key, value)
         return item
 
     def process_tree(self, pid: int | None = None, limit: int = 400) -> dict[str, Any]:
@@ -473,7 +696,7 @@ class TimelineStore:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY ts DESC, id DESC LIMIT ?"
         args.append(10000)
-        with self._lock, self._connect() as db:
+        with self._lock, self._db() as db:
             rows = db.execute(sql, args).fetchall()
         groups: dict[int, list[tuple[dict[str, Any], str, str]]] = {}
         for row in reversed(rows):
@@ -585,7 +808,7 @@ class TimelineStore:
             })
 
     def stats(self) -> dict[str, Any]:
-        with self._lock, self._connect() as db:
+        with self._lock, self._db() as db:
             total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             by_source = {str(k): int(v) for k, v in db.execute(
                 "SELECT source, COUNT(*) FROM events GROUP BY source").fetchall()}
@@ -593,11 +816,11 @@ class TimelineStore:
         return {"total": int(total), "by_source": by_source, "newest": newest or 0}
 
     def clear(self) -> None:
-        with self._lock, self._connect() as db:
+        with self._lock, self._db() as db:
             db.execute("DELETE FROM events")
 
     def prune(self, keep_days: int = 14) -> int:
         cutoff = time.time() - max(1, int(keep_days)) * 86400
-        with self._lock, self._connect() as db:
+        with self._lock, self._db() as db:
             cur = db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
             return cur.rowcount

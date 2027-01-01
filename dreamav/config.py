@@ -77,6 +77,11 @@ def _default_config() -> dict[str, Any]:
             # 额外可信发布者（证书 O/CN 的完整组织名），不改代码扩充签名白名单；
             # 仍然要求 WinVerifyTrust 链校验通过，详见 dreamav/scan/trusted_signers.py。
             "extra_trusted_publishers": [],
+            # 扫描期临时工作目录（解包/模拟/安装器拆出来的文件放这里）。
+            # 空串 = 沿用系统临时目录（%TEMP%）；BrewTotal 平台版固定设到安装目录下
+            # （<安装目录>/data/tmp）—— 扫描期提取物不放系统临时目录，避免被平台拦截。
+            # 注意：这是临时工作区，不是扫描缓存（cache.enabled=false 时不读写）。
+            "temp_dir": "",
         },
         "security": {
             # wesp：微软平台；r0：DreamAV 自研驱动。WESP 不可用时 UI 会明确回退。
@@ -135,17 +140,22 @@ def _default_config() -> dict[str, Any]:
             # 是安装器、带壳正常软件的常见形态（WinRAR、Progress 组件），无条件抬到
             # 0.5*top+0.5*blended 会制造误报。默认只按加权，并提示人工复核。
             "disagreement_lift": False,
+            # 高树分保护（P0）：树模型 ≥ 该阈值时 final = max(加权分, tree - margin)，
+            # CNN 不得把高置信树分拉低（实测固定融合把恶意高分尾部压扁，TPR@FPR0.1%
+            # 比单树低 4.73pp）。0 = 关闭（保留旧行为）。
+            "tree_protect_threshold": 0.95,
+            "tree_protect_margin": 0.02,
         },
         "models": {
             # 树模型文件名（相对 MODELS_DIR）
-            # v20 高召回 + v28 低误报；0.9/0.1 加权在 live 上 90.25% 检出 /
-            # hard-negative FPR 0.47% / benign_4k FPR 0.43%（阈值 0.75）。
-            "tree": "tree_v20_hdr.txt",
-            "tree_meta": "tree_v20_hdr.meta.json",
-            "tree_aux": "tree_v28.txt",
-            "tree_aux_meta": "tree_v28.meta.json",
+            # 2026-12-19 生产切换：候选 A（无泄漏重训单树 leakfree_v1_tree + 证据层）。
+            # 无 CNN / vision / hashes，stack 关闭；详见 configs/candidate_a_v1.json。
+            "tree": "leakfree_v1_tree.txt",
+            "tree_meta": "leakfree_v1_tree.meta.json",
+            "tree_aux": "",
+            "tree_aux_meta": "",
             # >0 时 tree_aux 按 (1-w)*主树 + w*辅树 加权；=0 时保留旧的 max 行为。
-            "tree_aux_weight": 0.1,
+            "tree_aux_weight": 0.0,
             "tree_aux_threshold": 0.85,
             # CNN 权重文件名
             "cnn": "malconv.pt",
@@ -159,10 +169,14 @@ def _default_config() -> dict[str, Any]:
         },
         "engines": {
             # 用户可见的引擎开关（CLI --engines / GUI 复选框 / 本配置共用）。
-            # null = 用各引擎自己的默认值（vision/sandbox 默认关）；
+            # 2026-12-19 默认切候选 A（生产）+ 烛鉴哈希/指纹扫描（hashes 正式纳入引擎注册表并默认启用）。
+            # 需要旧默认或自定义组合时，改这里或用 --engines / 版本化配置。
             # 例：["tree","cnn","yara","modern"] 只开这四个；
             #     ["-vision","-sandbox"] 在默认基础上排除。
-            "enabled": None,
+            "enabled": [
+                "hashes", "tree", "packers", "enzyme", "yara", "knn",
+                "openset", "modern", "scripts", "receptor", "fpguard",
+            ],
         },
         "sandbox": {
             # 沙箱动态分析（外部服务，默认关闭）
@@ -258,6 +272,20 @@ def _default_config() -> dict[str, Any]:
             # 允许规则硬阻断所需的最低模型分（取树/CNN 的最大值）。
             # 0.5 的含义：模型至少要「倾向可疑」，单凭一条 API 名规则不足以判死。
             "block_min_model_score": 0.5,
+            # P0：树分达到该值视为「模型高置信恶意」，低 precision YARA 规则也需要它才可硬阻断
+            "tree_override_score": 0.9,
+            # P0：高 precision 硬阻断规则的前缀/规则名单（不满足模型共识也允许直接判恶意）
+            "high_precision_prefixes": ["APT_AhaDoctor_"],
+            # 经 val 审计为高 precision 的 DreamAV 定向规则（泛匹配的 DreamAV_Office_Macro_AutoExec
+            # 曾误中 2 个良性第三方便携工具，不再按前缀放行，仍要求模型共识）
+            "high_precision_rules": [
+                "DreamAV_PowerShell_Download_Cradle",
+                "DreamAV_Infostealer_Browser_Wallet_Paths",
+                "DreamAV_Telegram_Exfiltration",
+                "DreamAV_UAC_Bypass_Autoelevate",
+                "DreamAV_ShadowCopy_Deletion",
+                "DreamAV_Ransomware_Note_Marker",
+            ],
             # 单文件 YARA 扫描超时（秒）
             "timeout_seconds": 60,
         },
@@ -300,6 +328,18 @@ def _default_config() -> dict[str, Any]:
             # 6 个被 aux 打到 0.88~1.00），所以内层默认只用主树 + CNN + kNN/开集；
             # 外层照常使用 aux，检测召回不受影响。
             "installer_inner_use_aux": False,
+            # P0：内层证据联合聚合（不再用内层原始分直接替换外层分/判定）
+            # 安装器桶内层树分的 Platt 校准文件（相对 MODELS_DIR 或 PROJECT_ROOT）
+            "installer_inner_calibration": "installer_inner_platt.json",
+            # 单个内层 Malicious 需要 CNN >= 该值且外层可信签名（非安装器上下文）才允许判恶意
+            "inner_joint_cnn_support": 0.5,
+            # 多个内层 Malicious 才允许判恶意：至少 N 个且占已扫内层比例 >= ratio
+            "inner_joint_min_mal_count": 2,
+            "inner_joint_mal_ratio": 0.20,
+            # outer_rule_downgraded 后仅当内层多数恶意才允许回抬为 Malicious；
+            # 且要求 scored_n >= 4、malicious_n >= 2，避免 1/2 小样本误放。
+            "inner_joint_rule_downgrade_repromote_ratio": 0.50,
+            "inner_joint_rule_downgrade_min_scored": 4,
             # 单个内层 PE 超过该字节数才跳过喂模型；0 = 不限
             "installer_model_scan_max_bytes": 0,
             # 安装包内层扫描：默认全部喂模型（0=不限）；用并行 worker 提速。
@@ -385,6 +425,15 @@ def _default_config() -> dict[str, Any]:
             # 只升不降（与引擎分数取 max），单文件目标 <10ms
             "enabled": True,
         },
+        "cobra": {
+            # 烛龙反病毒综合引擎（第七引擎，内部 key 兼容 cobra）：对象类型识别 + 核心调度 + HVM 虚拟脱壳 + DNA + 清除副本。
+            # 按用户要求「第七个模型先不添加」：默认关闭，不参与默认扫描/融合；需要时显式开启。
+            "enabled": False,
+            "dna_path": "data/cobra/dna.json",
+            "clean_dir": "data/cobra/cleaned",
+            # 仅当 Enzyme 未启用且烛龙独立遇到强壳 PE 时使用的 HVM 预算上限
+            "hvm_seconds": 1.8,
+        },
         "receptor": {
             # Receptor 行为模拟（unicorn 指令级模拟，不真执行）。
             # 门控很严：只对 PE 且「灰区分数」或「强壳」的样本跑，单样本预算 1.2s。
@@ -392,10 +441,30 @@ def _default_config() -> dict[str, Any]:
             "gray_low": 0.03,
             "budget_seconds": 1.2,
             "raise_threshold": 0.6,
+            # 行为模拟默认只作证据、不单独改变判定：入口点一小段初始化代码（动态解析 API、
+            # 分配可执行内存、CreateProcess、socket…）就足以顶过行为类别阈值，强壳/保护器/
+            # 安装器几乎必然命中，旧的「评分≥raise_threshold 且 CLEAN → 可疑」等于扫什么都抬。
+            # 置 true 才恢复旧的抬分行为（消融/回归用）。
+            "raise_verdict": False,
+        },
+        "hvm": {
+            # HVM 行为沙盒模式识别（dreamav/scan/hvm_behavior.py）：把 Receptor 的有序行为
+            # 事件归一化成行为 token 序列，按声明式行为特征做**有序阶段匹配**，输出
+            # HVM:<TYPE>/<Name>.gen 检测名与同源骨架相似度。与受体「类别连续评分」独立：
+            # 只有完整行为链（模式级证据）才允许改变判定。
+            "enabled": True,
+            # 树分数落在灰区 [receptor.gray_low, gray_high) 时也跑一次行为模拟（供 HVM 模式
+            # 匹配）；仍不按受体连续评分抬分，只有高置信 HVM 行为链才改判定。
+            "gray_emulate": True,
+            "gray_high": 0.75,
+            # HVM 命中的恶意行为链是否允许直接把判定抬为恶意；置信门槛默认 0.85。
+            "raise_verdict": True,
+            "raise_confidence": 0.85,
         },
         "vision": {
             # Bitremal 多模态视觉分支（原始字节灰度图 / 汇编序列 / 熵图 / 导入表）
-            "enabled": True,
+            # 候选 A 生产默认关闭（引擎列表也不含 vision）；BrewTotal 极深档会强制打开。
+            "enabled": False,
             # 运行范围：off=不跑；pe=只对 PE 跑（默认，非 PE 没有代码节）；
             # always=所有文件都跑
             "mode": "pe",
@@ -554,3 +623,28 @@ def ensure_dirs() -> None:
     """确保运行时目录存在。"""
     for d in (DATA_DIR, RAW_DIR, CORPUS_DIR, CACHE_DIR, MODELS_DIR, REPORTS_DIR, RULES_DIR, QUARANTINE_DIR):
         d.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_scan_temp_dir(config: Any = None) -> Path | None:
+    """解析 ``scan.temp_dir``：扫描期临时/解包工作目录。
+
+    返回 ``None`` 表示未配置（调用方沿用系统临时目录）；配置了相对路径时按
+    ``PROJECT_ROOT`` 解析（冻结包即安装目录）。目录不存在时尝试创建，创建失败
+    仍返回路径，由调用方决定是否降级。
+    """
+    raw = ""
+    try:
+        if config is not None:
+            raw = str(config.get("scan.temp_dir", "") or "").strip()
+    except Exception:  # noqa: BLE001 - 配置读取异常不应影响扫描
+        raw = ""
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return path

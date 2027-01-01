@@ -32,17 +32,51 @@ EXIT_MALICIOUS = 3
 EXIT_SUSPICIOUS = 4
 
 
+_FALLBACK_STDERR = None
+
+
 def _setup_stdout() -> None:
     """Windows 控制台默认 GBK，中文会乱码；统一切到 UTF-8。"""
     for stream in (sys.stdout, sys.stderr):
+        if stream is None or getattr(stream, "closed", False):
+            continue
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except Exception:
             pass
 
 
+def _fallback_stderr():
+    """Return a writable sink used when the inherited stderr is missing/broken."""
+    global _FALLBACK_STDERR
+    stream = _FALLBACK_STDERR
+    if stream is None or getattr(stream, "closed", False):
+        stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        _FALLBACK_STDERR = stream
+    return stream
+
+
 def _log(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
+    """Best-effort stderr logging.
+
+    Windowed/frozen builds or callers that close the inherited pipe can leave
+    ``sys.stderr`` pointing at an invalid handle; ``print(..., file=sys.stderr)``
+    then raises ``OSError: [Errno 22] Invalid argument`` and turns a normal
+    "path not found" message into a crash (and the exception handler crashes
+    again while trying to log the error).  Never let diagnostics writing kill
+    the CLI; switch to a devnull sink after the first failure.
+    """
+    stream = sys.stderr
+    try:
+        if stream is None or getattr(stream, "closed", False):
+            raise OSError("stderr is unavailable")
+        stream.write(f"{msg}\n")
+        stream.flush()
+    except (OSError, ValueError, AttributeError, TypeError):
+        try:
+            sys.stderr = _fallback_stderr()
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------ scan
@@ -921,8 +955,38 @@ def cmd_quarantine(args: argparse.Namespace) -> int:
             for e in entries:
                 print(f"  {e['sha256'][:16]}…  {e['verdict']:9s}  {e['quarantined_at']}  {e['original_path']}")
     elif args.action == "restore":
-        dest = q.restore(args.sha256, args.target)
-        print(f"已还原 -> {dest}")
+        try:
+            dest = q.restore(args.sha256, args.target,
+                             overwrite=bool(getattr(args, "overwrite", False)))
+        except Exception as exc:  # noqa: BLE001 - CLI 友好报错
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                                 ensure_ascii=False, indent=2))
+            else:
+                print(f"还原失败：{type(exc).__name__}: {exc}")
+            return EXIT_ERROR
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "path": str(dest)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"已还原 -> {dest}")
+    elif args.action == "verify":
+        report = (q.verify_entry(args.sha256) if getattr(args, "sha256", None)
+                  else q.verify_all())
+        if getattr(args, "json", False):
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif getattr(args, "sha256", None):
+            digest = str(report.get("sha256") or "")[:16]
+            print(f"隔离条目 {digest}…：{'校验通过' if report.get('ok') else '校验失败'}"
+                  f"（v{int(report.get('version') or 1)}，{int(report.get('size') or 0)} 字节）")
+            for err in report.get("errors") or []:
+                print(f"  - {err}")
+        else:
+            print(f"隔离区完整性校验：{report.get('valid', 0)}/{report.get('checked', 0)} 条有效，"
+                  f"失败 {report.get('failed_count', 0)} 条，"
+                  f"孤立密文 {len(report.get('orphan_blobs') or [])} 个")
+            for item in (report.get("failed") or [])[:20]:
+                print(f"  - {str(item.get('sha256') or '')[:16]}…：{'；'.join(item.get('errors') or [])}")
+        return EXIT_OK if report.get("ok") else EXIT_ERROR
     elif args.action == "remove":
         print("已删除" if q.remove(args.sha256) else "未找到条目")
     elif args.action == "migrate-pq":
@@ -1036,7 +1100,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_guard_driver(sub.add_parser("guard-driver", help="Guard 内核状态、策略与文件事务"))
     register_capture_analysis(sub.add_parser("net-analyze", help="离线分析抓包内的 HTTP、DNS 和 TLS"))
     register_network_control(sub.add_parser("network-control", help="网络控制：按程序/单向/白名单/断网"))
-    register_access_control(sub.add_parser("access", help="访问密码与 Windows 安全桌面验证"))
+    register_access_control(sub.add_parser("access", help="访问密码与安全桌面验证（DreamAV 自己的密码）"))
 
     if not getattr(sys, "frozen", False):
         from .etf_backtest import register as register_etf_backtest
@@ -1401,10 +1465,16 @@ def build_parser() -> argparse.ArgumentParser:
     q2 = qsub.add_parser("restore", help="还原隔离文件")
     q2.add_argument("sha256")
     q2.add_argument("--target", help="还原到指定路径")
+    q2.add_argument("--overwrite", action="store_true",
+                    help="允许覆盖已存在的目标文件（默认拒绝覆盖）")
+    q2.add_argument("--json", action="store_true")
     q3 = qsub.add_parser("remove", help="删除隔离条目")
     q3.add_argument("sha256")
     q4 = qsub.add_parser("migrate-pq", help="把旧 XOR 隔离条目升级为后量子混合加密")
     q4.add_argument("--json", action="store_true")
+    q5 = qsub.add_parser("verify", help="校验隔离区密文/元数据/解密完整性")
+    q5.add_argument("sha256", nargs="?", help="只校验指定 SHA256；省略则校验整个隔离区")
+    q5.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_quarantine)
 
     # log（安全事件日志，火绒格式）
@@ -1412,6 +1482,278 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=100, help="导出最近多少条")
     p.add_argument("--clear", action="store_true", help="清除日志")
     p.set_defaults(func=cmd_log)
+
+    # port-audit（只读巡检本机监听端口暴露）
+    p = sub.add_parser("port-audit", help="只读巡检本机监听端口暴露风险")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_port_audit)
+
+    # autorun-audit（只读巡检可移动盘 autorun.inf）
+    p = sub.add_parser("autorun-audit", help="只读巡检可移动盘 autorun.inf 自动运行入口")
+    p.add_argument("paths", nargs="*", help="可选根目录/盘符；省略则检查当前可移动盘")
+    p.add_argument("--hash-targets", action="store_true", help="对盘内被引用目标计算 SHA-256")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_autorun_audit)
+
+    # service-audit（只读巡检服务/驱动配置）
+    p = sub.add_parser("service-audit", help="只读巡检服务/驱动的未加引号路径/可写目录/可疑命令")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的服务")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_service_audit)
+
+    # hosts-audit（只读巡检 hosts 劫持线索）
+    p = sub.add_parser("hosts-audit", help="只读巡检 hosts 映射与路径劫持线索")
+    p.add_argument("--file", default="", help="可选 hosts 文件路径（默认系统 hosts）")
+    p.add_argument("--data-base-path", default="", help="可选 DataBasePath 值（默认读取注册表，仅诊断）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_hosts_audit)
+
+    # task-audit（只读巡检计划任务定义）
+    p = sub.add_parser("task-audit", help="只读巡检计划任务的可疑命令/可写目录/隐藏与失效项")
+    p.add_argument("--root", default="", help="可选任务定义目录（默认系统 Tasks 目录，仅诊断/离线）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的任务")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_task_audit)
+
+    # hijack-audit（只读巡检注册表启动劫持）
+    p = sub.add_parser("hijack-audit", help="只读巡检 IFEO/Winlogon/AppInit_DLLs/AutoRun 等启动劫持")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的检查项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_hijack_audit)
+
+    # assoc-audit（只读巡检文件关联劫持）
+    p = sub.add_parser("assoc-audit", help="只读巡检文件关联/打开命令劫持（exe/bat/cmd/scr/hta/reg 等）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的关联项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_assoc_audit)
+
+    # net-config-audit（只读巡检代理/PAC、WinHTTP 与 Winsock LSP/NSP）
+    p = sub.add_parser("net-config-audit", help="只读巡检系统代理/PAC、WinHTTP 代理、Winsock LSP 与命名空间提供程序劫持线索")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的网络配置项")
+    p.add_argument("--record", action="store_true", help="记录本次快照并对比上次基线，写入变更历史（含变更者归因尝试）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_net_config_audit)
+
+    # net-config-history（查看网络配置变更历史与变更者）
+    p = sub.add_parser("net-config-history", help="查看代理/PAC/Winsock LSP/NSP/WinHTTP/DNS/NRPT/默认路由/网关 ARP/hosts 变更历史与变更者")
+    p.add_argument("--limit", type=int, default=50, help="最多显示多少条")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_net_config_history)
+
+    # persistence-audit（只读巡检 LSA 包/凭据提供程序/打印驱动持久化）
+    p = sub.add_parser("persistence-audit", help="只读巡检 LSA 包、凭据提供程序与打印监视器/处理器持久化")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的持久化项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_persistence_audit)
+
+    # baseline-audit（只读巡检系统安全基线）
+    p = sub.add_parser("baseline-audit", help="只读巡检 UAC/Defender 策略与排除项/SmartScreen/防火墙/SMBv1/RDP 等安全基线与加固建议")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的基线项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_baseline_audit)
+
+    # wmi-audit（只读巡检 WMI 事件订阅持久化）
+    p = sub.add_parser("wmi-audit", help="只读巡检 WMI 事件订阅持久化（事件过滤器/消费者/绑定）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的订阅项（如 Windows 内置 SCM 订阅）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_wmi_audit)
+
+    # bits-audit（只读巡检 BITS 后台传输任务持久化/下载执行）
+    p = sub.add_parser("bits-audit", help="只读巡检 BITS 后台传输任务持久化（NotifyCmdLine/可疑载荷/下载来源）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的正常 BITS 任务")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_bits_audit)
+
+    # path-audit（只读巡检 PATH/环境变量/App Paths 劫持）
+    p = sub.add_parser("path-audit", help="只读巡检 PATH、ComSpec/PSModulePath 环境变量与 App Paths 劫持")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的路径/环境变量项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_path_audit)
+
+    # dns-audit（只读巡检网卡/全局/组策略 DNS、NRPT 与浏览器 DoH）
+    p = sub.add_parser("dns-audit", help="只读巡检网卡/全局/组策略 DNS、NRPT 名称解析策略与浏览器安全 DNS（DoH）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的 DNS/NRPT/DoH 项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_dns_audit)
+
+    # route-audit（只读巡检 IPv4 默认路由与 ARP 网关邻居缓存）
+    p = sub.add_parser("route-audit", help="只读巡检 IPv4 默认路由与 ARP 网关/邻居缓存劫持线索")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的路由/ARP 项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_route_audit)
+
+    # browser-audit（只读巡检浏览器策略与扩展劫持）
+    p = sub.add_parser("browser-audit", help="只读巡检 Edge/Chrome 策略（主页/扩展/代理/DoH）与扩展劫持线索")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的浏览器策略/扩展项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_browser_audit)
+
+    # startup-risk-audit（只读巡检 Run/RunOnce 与启动目录项风险）
+    p = sub.add_parser("startup-risk-audit", help="只读巡检注册表 Run/RunOnce 与启动目录项风险")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的启动项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_startup_risk_audit)
+
+    # com-audit（只读巡检 HKCU COM 服务器注册覆盖 HKLM 的 CLSID 劫持）
+    p = sub.add_parser("com-audit", help="只读巡检 COM 服务器注册劫持（HKCU 覆盖 HKLM 的 CLSID）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的 COM 注册项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_com_audit)
+
+    # firewall-audit（只读巡检 Windows 防火墙入站规则与 PortProxy 端口转发）
+    p = sub.add_parser("firewall-audit", help="只读巡检 Windows 防火墙入站允许规则与 netsh portproxy 端口转发")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的防火墙规则/端口转发项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_firewall_audit)
+
+    # shellex-audit（只读巡检 Shell 扩展/BHO/COM 劫持）
+    p = sub.add_parser("shellex-audit", help="只读巡检 Shell 扩展处理程序、ShellExecuteHooks、BHO 与 COM 劫持线索")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的 Shell 扩展/BHO 项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_shellex_audit)
+
+    # smb-audit（只读巡检 SMB 共享暴露与 SMB/LSA 安全设置）
+    p = sub.add_parser("smb-audit", help="只读巡检本机 SMB 共享路径/ACL 与 SMB/LSA 安全设置")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的共享与设置项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_smb_audit)
+
+    # driver-audit（只读巡检内核/文件系统驱动服务配置）
+    p = sub.add_parser("driver-audit", help="只读巡检内核/文件系统/识别器驱动服务 ImagePath 与启动配置")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的驱动服务项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_driver_audit)
+
+    # injection-audit（只读巡检 AppCertDlls/AeDebug/WER LocalDumps/BootExecute 配置）
+    p = sub.add_parser("injection-audit", help="只读巡检 AppCertDlls、AeDebug、WER LocalDumps 与 BootExecute 配置")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含系统默认/未发现问题的配置项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_injection_audit)
+
+    # uac-audit（只读巡检 UAC/Shell 命令覆盖与辅助功能系统程序）
+    p = sub.add_parser("uac-audit", help="只读巡检 UAC/Shell 命令覆盖与辅助功能系统程序签名/身份")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含系统默认/未发现问题的配置项与程序")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_uac_audit)
+
+    # network-stack-audit（只读巡检 LLMNR/mDNS/NetBIOS/IPv6 过渡/网络提供程序/Netsh 辅助 DLL）
+    p = sub.add_parser("network-stack-audit", help="只读巡检 LLMNR/mDNS、NetBIOS/NetBT、IPv6 过渡隧道、网络提供程序与 Netsh 辅助 DLL")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含正常配置项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_network_stack_audit)
+
+    # cert-audit（只读巡检受信任根证书信任库 MITM 线索）
+    p = sub.add_parser("cert-audit", help="只读巡检本机/当前用户受信任根证书（未知自签名根/MITM 代理根/弱密码学）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的根证书")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_cert_audit)
+
+    # office-audit（只读巡检 Office 宏安全设置、受信任位置与加载项）
+    p = sub.add_parser("office-audit", help="只读巡检 Office 宏安全设置（VBAWarnings/AccessVBOM）、受信任位置与 COM/VBA 加载项")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的 Office 设置/受信任位置/加载项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_office_audit)
+
+    # native-messaging-audit（只读巡检浏览器本机消息宿主 NativeMessagingHosts）
+    p = sub.add_parser("native-messaging-audit", help="只读巡检 Chrome/Edge/Firefox/Chromium/Brave 本机消息宿主注册与清单")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的本机消息宿主")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_native_messaging_audit)
+
+    # remote-access-audit（只读巡检 RDP/远程协助/远程服务与 OpenSSH 配置/授权公钥）
+    p = sub.add_parser("remote-access-audit", help="只读巡检 RDP/远程协助/远程访问服务与 OpenSSH sshd_config/授权公钥")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的远程访问配置/公钥")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_remote_access_audit)
+
+    # credential-audit（只读巡检自动登录明文口令/WDigest/无人值守安装残留凭据）
+    p = sub.add_parser("credential-audit", help="只读巡检自动登录明文口令、WDigest 明文缓存与无人值守安装残留凭据")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的凭据配置项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_credential_audit)
+
+    # ps-audit（只读巡检 PowerShell 配置文件/日志策略/执行策略）
+    p = sub.add_parser("ps-audit", help="只读巡检 PowerShell 配置文件高置信度恶意指标、日志策略与执行策略")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的配置项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_ps_audit)
+
+    # logon-autostart-audit（只读巡检 Active Setup / 屏保 / 组策略登录启动脚本）
+    p = sub.add_parser("logon-autostart-audit",
+                       help="只读巡检 Active Setup、屏幕保护程序与组策略登录/启动脚本")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的入口")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_logon_autostart_audit)
+
+    # appcompat-audit（只读巡检应用兼容性垫片与兼容层设置）
+    p = sub.add_parser("appcompat-audit",
+                       help="只读巡检应用兼容性数据库/垫片（InstalledSDB/Custom）与兼容层设置（Layers）")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的配置项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_appcompat_audit)
+
+    # svchost-audit（只读巡检 svchost 托管服务 ServiceDll 与服务组成员）
+    p = sub.add_parser("svchost-audit",
+                       help="只读巡检 svchost 托管服务的 ServiceDll 路径与 Svchost 服务组成员清单")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的服务/组成员")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_svchost_audit)
+
+    # pending-ops-audit（只读检查待重启文件操作队列）
+    p = sub.add_parser("pending-ops-audit",
+                       help="只读检查 PendingFileRenameOperations 待重启文件删除/移动队列")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的项")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_pending_ops_audit)
+
+    # firefox-audit（只读巡检 Firefox 策略与配置文件劫持）
+    p = sub.add_parser("firefox-audit",
+                       help="只读巡检 Firefox 策略（注册表/policies.json）与配置目录 prefs.js/user.js")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的策略/配置")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_firefox_audit)
+
+    # browser-hijack-audit（只读巡检浏览器外部扩展与快捷方式参数）
+    p = sub.add_parser("browser-hijack-audit",
+                       help="只读巡检 Edge/Chrome 等外部扩展注册项与浏览器快捷方式参数劫持")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的快捷方式/扩展")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_browser_hijack_audit)
 
     # YARA 规则审计（只读；不修改规则）
     p = sub.add_parser("rules", help="YARA 规则审计/优化检查（只读）")
@@ -1460,6 +1802,1171 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_gui)
 
     return parser
+
+
+# ------------------------------------------------------------------ port-audit / autorun-audit
+def cmd_port_audit(args: argparse.Namespace) -> int:
+    """只读巡检本机监听端口暴露风险；不发包、不改防火墙。"""
+    import json as _json
+    from ..scan import netmon
+
+    data = netmon.audit_listening_ports(limit=getattr(args, "limit", 200))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    items = data.get("items") or []
+    print(f"监听端口巡检：共 {data.get('total', len(items))} 个，"
+          f"非回环暴露 {data.get('exposed', 0)} 个，高危 {data.get('high_risk', 0)} 个")
+    for item in items:
+        mark = {"critical": "严重", "high": "高危", "medium": "中危",
+                "low": "低危", "info": "本机"}.get(item.get("severity"), "提示")
+        print(f"  [{mark}] {item.get('rule_hint', '')}  {item.get('process') or 'PID ' + str(item.get('pid', 0))}"
+              f"  {item.get('exposure_label', '')}  {item.get('risk_reason', '')}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_autorun_audit(args: argparse.Namespace) -> int:
+    """只读巡检可移动盘 autorun.inf；不执行盘内程序。"""
+    import json as _json
+    from ..scan import removable
+
+    roots = list(getattr(args, "paths", []) or [])
+    data = removable.audit_removable_autoruns(
+        roots or None, hash_targets=bool(getattr(args, "hash_targets", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"autorun.inf 巡检：检查 {data.get('checked', 0)} 个盘，发现 {data.get('present_count', 0)} 个，"
+          f"高风险 {data.get('risky_count', 0)} 个")
+    policy = data.get("policy") or {}
+    if policy.get("supported"):
+        print("系统策略提示：可移动盘自动运行" + ("已禁用。" if policy.get("removable_autorun_disabled") else "未检测到禁用策略值。"))
+    for item in data.get("findings") or []:
+        print(f"  [{item.get('severity', 'low')}] {item.get('drive', '')} autorun.inf"
+              f"  {'；'.join(item.get('reasons') or [])}")
+        for command in item.get("commands") or []:
+            print(f"      {command.get('command', '')}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_service_audit(args: argparse.Namespace) -> int:
+    """只读巡检服务/驱动配置；不修改注册表、不启停服务。"""
+    import json as _json
+    from ..scan import service_audit
+
+    data = service_audit.audit_services(
+        limit=getattr(args, "limit", 200), include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"服务/驱动巡检：共 {data.get('total', 0)} 个，风险 {data.get('risky_count', 0)} 个，"
+          f"失效 {data.get('invalid_count', 0)} 个，正常 {data.get('clean_count', 0)} 个")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "invalid": "失效/损坏",
+              "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('name', '')}"
+              f" ({item.get('kind', 'service')}, {item.get('start_label', '')})"
+              f"  {item.get('image_path', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_hosts_audit(args: argparse.Namespace) -> int:
+    """只读巡检 hosts 映射与路径劫持线索；不修改文件或注册表。"""
+    import json as _json
+    from ..scan import hosts_guard
+
+    path = str(getattr(args, "file", "") or "").strip() or None
+    dbp = getattr(args, "data_base_path", None)
+    data = hosts_guard.audit_hosts(path=path, data_base_path=(str(dbp) if dbp else None))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    if not data.get("present") and data.get("severity", "none") == "none":
+        print(f"未发现 hosts 文件：{data.get('path', '')}")
+        return 0
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危", "none": "正常"}
+    print(f"Hosts 巡检：[{labels.get(data.get('severity'), data.get('severity'))}] "
+          f"{data.get('path', '')}，共 {data.get('entries_count', 0)} 条映射，"
+          f"外部映射 {data.get('external_mappings', 0)} 条")
+    for reason in data.get("reasons") or []:
+        print(f"  - {reason}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_task_audit(args: argparse.Namespace) -> int:
+    """只读巡检计划任务定义；不注册、不运行、不删除任务。"""
+    import json as _json
+    from ..scan import task_audit
+
+    root = str(getattr(args, "root", "") or "").strip() or None
+    data = task_audit.audit_tasks(
+        root=root, limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"计划任务巡检：共 {data.get('total', 0)} 个，风险 {data.get('risky_count', 0)} 个，"
+          f"失效 {data.get('invalid_count', 0)} 个，正常 {data.get('clean_count', 0)} 个")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('name', '')}"
+              f" ({item.get('user_id', '')}, {item.get('run_level', '')})"
+              f"  {item.get('command', '')} {item.get('arguments', '')}".rstrip())
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_hijack_audit(args: argparse.Namespace) -> int:
+    """只读巡检注册表启动劫持；不修改/删除任何键值。"""
+    import json as _json
+    from ..scan import startup_hijack
+
+    data = startup_hijack.audit_hijacks(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"启动劫持巡检：共检查 {data.get('total', 0)} 项，风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('location', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_assoc_audit(args: argparse.Namespace) -> int:
+    """只读巡检文件关联劫持；不修改注册表、不执行命令。"""
+    import json as _json
+    from ..scan import assoc_guard
+
+    data = assoc_guard.audit_associations(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"文件关联巡检：共检查 {data.get('total', 0)} 项，风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('name', '')} "
+              f"({item.get('hive', '')}) = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_net_config_audit(args: argparse.Namespace) -> int:
+    """只读巡检代理/PAC、WinHTTP 代理与 Winsock LSP；不修改网络配置、不加载 DLL。"""
+    import json as _json
+    from ..scan import net_config_guard
+
+    data = net_config_guard.audit_network_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "record", False) and data.get("ok"):
+        try:
+            from ..scan import network_change_log
+
+            data["change_record"] = network_change_log.record_network_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            data["change_record"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"网络配置巡检：共检查 {data.get('total', 0)} 项，风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('location', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    rec = data.get("change_record")
+    if rec:
+        if not rec.get("ok"):
+            print(f"变更记录失败：{rec.get('error', '未知错误')}")
+        elif rec.get("initialized"):
+            print(f"已建立网络配置变更基线（历史记录 {rec.get('history_count', 0)} 条）")
+        elif rec.get("changed"):
+            entry = rec.get("entry") or {}
+            print(f"检测到 {rec.get('changes_count', 0)} 项变更，已写入变更历史：")
+            for change in rec.get("changes") or []:
+                print(f"  - [{change.get('severity', '')}] {change.get('summary', '')}")
+            changed_by = (entry.get("changed_by") or {})
+            print(f"  变更者：{changed_by.get('display', '未归因')}")
+            if changed_by.get("note"):
+                print(f"      {changed_by['note']}")
+        else:
+            print("与上次基线一致，无变更")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_net_config_history(args: argparse.Namespace) -> int:
+    """查看代理/PAC/Winsock LSP/WinHTTP/DNS/NRPT/默认路由/hosts 变更历史与变更者归因。"""
+    import json as _json
+    from ..scan import network_change_log
+
+    data = network_change_log.network_change_history(limit=getattr(args, "limit", 50))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"读取失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"网络配置变更历史：共 {data.get('total', 0)} 条，基线时间 {data.get('baseline_at') or '未建立'}")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危"}
+    for entry in data.get("items") or []:
+        print(f"  [{labels.get(entry.get('risk_severity'), entry.get('risk_severity', '提示'))}] "
+              f"{entry.get('detected_at', '')}  {entry.get('summary', '')}")
+        changed_by = entry.get("changed_by") or {}
+        print(f"      变更者：{changed_by.get('display', '未归因')}")
+        if changed_by.get("note"):
+            print(f"      {changed_by['note']}")
+        for change in entry.get("changes") or []:
+            print(f"      - {change.get('category_label', change.get('category', ''))}："
+                  f"{change.get('summary', '')}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_persistence_audit(args: argparse.Namespace) -> int:
+    """只读巡检 LSA 包、凭据提供程序与打印驱动持久化；不修改注册表、不加载 DLL。"""
+    import json as _json
+    from ..scan import persistence_guard
+
+    data = persistence_guard.audit_persistence(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"持久化巡检：共检查 {data.get('total', 0)} 项，风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_baseline_audit(args: argparse.Namespace) -> int:
+    """只读巡检系统安全基线并输出可操作加固建议；不修改任何系统设置。"""
+    import json as _json
+    from ..scan import baseline_guard
+
+    data = baseline_guard.audit_baseline(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"安全基线巡检：共检查 {data.get('total', 0)} 项，风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f" · {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+        if item.get("advice"):
+            print(f"      建议：{item['advice']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_wmi_audit(args: argparse.Namespace) -> int:
+    """只读巡检 WMI 事件订阅持久化；不修改/删除订阅、不执行消费者命令或脚本。"""
+    import json as _json
+    from ..scan import wmi_guard
+
+    data = wmi_guard.audit_wmi_subscriptions(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"WMI 事件订阅巡检：共检查 {data.get('total', 0)} 项（过滤器 {data.get('filters_count', 0)} / "
+          f"消费者 {data.get('consumers_count', 0)} / 绑定 {data.get('bindings_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_bits_audit(args: argparse.Namespace) -> int:
+    """只读巡检 BITS 后台传输任务持久化；不修改/完成/取消任务、不执行通知命令。"""
+    import json as _json
+    from ..scan import bits_guard
+
+    data = bits_guard.audit_bits_jobs(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    scopes = data.get("scope_counts") or {}
+    print(f"BITS 任务巡检：共检查 {data.get('total', 0)} 项"
+          f"（当前用户 {scopes.get('current_user', 0)} / 全部用户 {scopes.get('all_users', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] "
+              f"{item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    for note in data.get("notes") or []:
+        print(f"  提示：{note}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_path_audit(args: argparse.Namespace) -> int:
+    """只读巡检 PATH/环境变量/App Paths 劫持；不修改注册表或环境变量。"""
+    import json as _json
+    from ..scan import path_guard
+
+    data = path_guard.audit_path_environment(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"PATH/环境变量巡检：共检查 {data.get('total', 0)} 项，风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_dns_audit(args: argparse.Namespace) -> int:
+    """只读巡检网卡/全局/组策略 DNS、NRPT 与浏览器 DoH；不修改配置、不发起网络请求。"""
+    import json as _json
+    from ..scan import dns_guard
+
+    data = dns_guard.audit_dns_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"DNS/NRPT/DoH 巡检：共检查 {data.get('total', 0)} 项（网卡 {data.get('interfaces_count', 0)} / "
+          f"NRPT {data.get('nrpt_count', 0)} / 浏览器 DoH {data.get('browser_doh_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_route_audit(args: argparse.Namespace) -> int:
+    """只读巡检 IPv4 默认路由与 ARP 网关/邻居缓存；不修改路由表、不发送网络请求。"""
+    import json as _json
+    from ..scan import network_route_guard
+
+    data = network_route_guard.audit_network_routes(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"默认路由/ARP 巡检：共检查 {data.get('total', 0)} 项（默认路由 {data.get('routes_count', 0)} / "
+          f"邻居 {data.get('neighbors_count', 0)} / 接口地址 {data.get('addresses_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_browser_audit(args: argparse.Namespace) -> int:
+    """只读巡检浏览器策略与扩展；不修改策略/扩展，不联网、不执行扩展代码。"""
+    import json as _json
+    from ..scan import browser_guard
+
+    data = browser_guard.audit_browser_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"浏览器策略/扩展巡检：共检查 {data.get('total', 0)} 项（策略 {data.get('policy_count', 0)} / "
+          f"扩展 {data.get('extension_count', 0)}），风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_startup_risk_audit(args: argparse.Namespace) -> int:
+    """只读巡检 Run/RunOnce 与启动目录项；不修改/禁用启动项、不执行命令。"""
+    import json as _json
+    from ..scan import startup_risk_guard
+
+    data = startup_risk_guard.audit_startup_items(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"启动项巡检：共检查 {data.get('total', 0)} 项（注册表 {data.get('run_key_count', 0)} / "
+          f"启动目录 {data.get('startup_folder_count', 0)}），风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_shellex_audit(args: argparse.Namespace) -> int:
+    """只读巡检 Shell 扩展/BHO/COM 劫持；不加载 DLL、不修改注册表。"""
+    import json as _json
+    from ..scan import shellex_guard
+
+    data = shellex_guard.audit_shellex(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"Shell 扩展/BHO 劫持巡检：共检查 {data.get('total', 0)} 项"
+          f"（处理程序/钩子 {data.get('handler_count', 0)} / ShellExecuteHooks 与 BHO {data.get('hook_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        extra = f"（聚合 {item['clsid_count']} 个 CLSID）" if item.get("clsid_count") else ""
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')}{extra} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_smb_audit(args: argparse.Namespace) -> int:
+    """只读巡检 SMB 共享暴露与安全设置；不修改共享/ACL/注册表、不连接远端共享。"""
+    import json as _json
+    from ..scan import smb_guard
+
+    data = smb_guard.audit_smb_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"SMB 共享与安全设置巡检：共检查 {data.get('total', 0)} 项"
+          f"（共享 {data.get('share_count', 0)} 个：自定义 {data.get('custom_share_count', 0)} / "
+          f"内置 {data.get('special_share_count', 0)}；设置 {data.get('setting_count', 0)} 项），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_driver_audit(args: argparse.Namespace) -> int:
+    """只读巡检内核/文件系统/识别器驱动服务；不加载/卸载驱动、不启停服务、不修改注册表。"""
+    import json as _json
+    from ..scan import driver_guard
+
+    data = driver_guard.audit_driver_services(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"驱动服务巡检：共检查 {data.get('total', 0)} 项（内核驱动 {data.get('kernel_driver_count', 0)} / "
+          f"文件系统驱动 {data.get('filesystem_driver_count', 0)} / "
+          f"识别器驱动 {data.get('recognizer_driver_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        extra = f"（{item['display_name']}）" if item.get("display_name") else ""
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')}{extra} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_injection_audit(args: argparse.Namespace) -> int:
+    """只读巡检注入/调试配置面；不修改注册表、不加载 DLL、不执行调试器、不触发转储。"""
+    import json as _json
+    from ..scan import injection_guard
+
+    data = injection_guard.audit_injection_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"注入与调试配置巡检：共检查 {data.get('total', 0)} 项"
+          f"（AppCertDlls / AeDebug / WER LocalDumps / BootExecute），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_uac_audit(args: argparse.Namespace) -> int:
+    """只读巡检 UAC/Shell 命令覆盖与辅助功能系统程序；不修改注册表/文件、不执行命令。"""
+    import json as _json
+    from ..scan import uac_guard
+
+    data = uac_guard.audit_uac_hijacks(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"UAC 提权与辅助功能巡检：共检查 {data.get('total', 0)} 项"
+          f"（Shell 命令覆盖 {data.get('uac_override_count', 0)} 项 / "
+          f"辅助功能程序 {data.get('accessibility_binary_count', 0)} 个），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_network_stack_audit(args: argparse.Namespace) -> int:
+    """只读巡检网络协议栈与提供程序；不修改注册表/网络、不加载 DLL、不调用 netsh。"""
+    import json as _json
+    from ..scan import network_stack_guard
+
+    data = network_stack_guard.audit_network_stack(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    kc = data.get("kind_counts") or {}
+    llmnr_mdns = int(kc.get("llmnr", 0)) + int(kc.get("mdns", 0))
+    netbios = int(kc.get("netbios", 0)) + int(kc.get("netbt_global", 0))
+    print(f"网络协议栈与网络提供程序巡检：共检查 {data.get('total', 0)} 项"
+          f"（LLMNR/mDNS {llmnr_mdns} 项 / NetBIOS 与 NetBT {netbios} 项 / "
+          f"IPv6 过渡 {kc.get('ipv6_transition', 0)} 项 / 网络提供程序 {kc.get('network_provider', 0)} 个 / "
+          f"Netsh 辅助 DLL {kc.get('netsh_helper', 0)} 个），风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，低危 {data.get('low_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+        if item.get("advice"):
+            print(f"      建议：{item['advice']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_cert_audit(args: argparse.Namespace) -> int:
+    """只读巡检受信任根证书信任库；不导入/导出/删除证书、不修改信任库、不发起网络请求。"""
+    import json as _json
+    from ..scan import cert_guard
+
+    data = cert_guard.audit_root_certs(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"受信任根证书巡检：共检查 {data.get('total', 0)} 项（本机 {data.get('machine_count', 0)} / "
+          f"当前用户 {data.get('user_count', 0)}），风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_office_audit(args: argparse.Namespace) -> int:
+    """只读巡检 Office 宏安全设置/受信任位置/加载项；不修改 Office 设置、不执行宏、不加载 DLL。"""
+    import json as _json
+    from ..scan import office_guard
+
+    data = office_guard.audit_office_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"Office 宏/受信任位置/加载项巡检：共检查 {data.get('total', 0)} 项（宏设置 {data.get('setting_count', 0)} / "
+          f"受信任位置 {data.get('trusted_location_count', 0)} / 加载项 {data.get('addin_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_native_messaging_audit(args: argparse.Namespace) -> int:
+    """只读巡检浏览器本机消息宿主；不修改注册表/清单、不执行宿主程序、不启动浏览器。"""
+    import json as _json
+    from ..scan import native_messaging_guard
+
+    data = native_messaging_guard.audit_native_messaging_hosts(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"本机消息宿主巡检：共检查 {data.get('total', 0)} 项（按宿主与清单聚合），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        browsers = "/".join(item.get("browsers") or []) or item.get("browser", "")
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} ({item.get('hive', '')}; {browsers}) = "
+              f"{item.get('target') or item.get('manifest_path') or item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_remote_access_audit(args: argparse.Namespace) -> int:
+    """只读巡检远程访问面与 OpenSSH；不修改配置、不启停服务、不连接远程主机。"""
+    import json as _json
+    from ..scan import remote_access_guard
+
+    data = remote_access_guard.audit_remote_access(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"远程访问/OpenSSH 巡检：共检查 {data.get('total', 0)} 项"
+          f"（RDP {data.get('rdp_count', 0)} / 远程服务 {data.get('remote_service_count', 0)} / "
+          f"sshd_config {data.get('sshd_config_count', 0)} / 授权公钥 {data.get('authorized_key_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_credential_audit(args: argparse.Namespace) -> int:
+    """只读巡检凭据暴露面；不修改注册表/文件、不回显任何口令、不联网。"""
+    import json as _json
+    from ..scan import credential_guard
+
+    data = credential_guard.audit_credential_exposure(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"凭据暴露面巡检：共检查 {data.get('total', 0)} 项"
+          f"（自动登录 {data.get('autologon_count', 0)} / WDigest {data.get('wdigest_count', 0)} / "
+          f"无人值守残留 {data.get('unattend_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_ps_audit(args: argparse.Namespace) -> int:
+    """只读巡检 PowerShell 配置文件与策略；不运行脚本、不修改配置、不联网。"""
+    import json as _json
+    from ..scan import ps_guard
+
+    data = ps_guard.audit_ps_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"PowerShell 配置巡检：共检查 {data.get('total', 0)} 项"
+          f"（配置文件 {data.get('profile_count', 0)} / 日志策略 {data.get('logging_count', 0)} / "
+          f"执行策略 {data.get('execution_policy_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_logon_autostart_audit(args: argparse.Namespace) -> int:
+    """只读巡检 Active Setup、屏幕保护程序与组策略登录/启动脚本；不执行任何命令。"""
+    import json as _json
+    from ..scan import logon_autostart_guard
+
+    data = logon_autostart_guard.audit_logon_autostart(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"登录阶段自动执行点巡检：共检查 {data.get('total', 0)} 项"
+          f"（Active Setup {data.get('active_setup_count', 0)} / 屏保 {data.get('screensaver_count', 0)} / "
+          f"组策略脚本 {data.get('gpo_script_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_appcompat_audit(args: argparse.Namespace) -> int:
+    """只读巡检应用兼容性垫片与兼容层；不加载 SDB、不修改注册表、不执行程序。"""
+    import json as _json
+    from ..scan import appcompat_guard
+
+    data = appcompat_guard.audit_appcompat(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"应用兼容性巡检：共检查 {data.get('total', 0)} 项"
+          f"（数据库 {data.get('sdb_count', 0)} / 垫片引用 {data.get('custom_shim_count', 0)} / "
+          f"兼容层 {data.get('compat_layer_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_svchost_audit(args: argparse.Namespace) -> int:
+    """只读巡检 svchost 托管服务 ServiceDll 与服务组配置；不加载 DLL、不启停服务。"""
+    import json as _json
+    from ..scan import svchost_guard
+
+    data = svchost_guard.audit_svchost(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"svchost 托管服务巡检：共检查 {data.get('total', 0)} 项"
+          f"（ServiceDll {data.get('service_dll_count', 0)} / 宿主服务组配置 {data.get('svchost_host_count', 0)} / "
+          f"组成员 {data.get('svchost_member_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_pending_ops_audit(args: argparse.Namespace) -> int:
+    """只读检查待重启文件操作队列；不修改/清空队列、不注册新操作、不重启系统。"""
+    import json as _json
+    from ..scan import pending_ops_guard
+
+    data = pending_ops_guard.audit_pending_ops(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"待重启文件操作巡检：共 {data.get('entry_count', 0)} 个条目"
+          f"（待删除聚合 {data.get('pending_delete_count', 0)} 项 / 待移动 {data.get('pending_rename_count', 0)} 项），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_firefox_audit(args: argparse.Namespace) -> int:
+    """只读巡检 Firefox 策略与配置文件劫持；不修改配置、不启动浏览器、不联网。"""
+    import json as _json
+    from ..scan import firefox_guard
+
+    data = firefox_guard.audit_firefox(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"Firefox 策略与配置巡检：共检查 {data.get('total', 0)} 项"
+          f"（策略 {data.get('policy_count', 0)} / 配置目录 {data.get('profile_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_browser_hijack_audit(args: argparse.Namespace) -> int:
+    """只读巡检浏览器外部扩展与快捷方式参数；不修改系统、不启动浏览器。"""
+    import json as _json
+    from ..scan import browser_hijack_guard
+
+    data = browser_hijack_guard.audit_browser_hijacks(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"浏览器快捷方式与外部扩展巡检：共检查 {data.get('total', 0)} 项"
+          f"（外部扩展 {data.get('external_extension_count', 0)} / 浏览器快捷方式 {data.get('browser_shortcut_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_com_audit(args: argparse.Namespace) -> int:
+    """只读巡检 COM 劫持与 Shell 扩展；不修改注册表、不加载 DLL、不实例化 COM。"""
+    import json as _json
+    from ..scan import com_hijack_guard
+
+    data = com_hijack_guard.audit_com_hijacks(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"COM 劫持巡检：共检查 {data.get('total', 0)} 项外部注册（按服务器聚合），"
+          f"风险 {data.get('risky_count', 0)} 项，"
+          f"失效 {data.get('invalid_count', 0)} 项，正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('target') or item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_firewall_audit(args: argparse.Namespace) -> int:
+    """只读巡检防火墙入站允许规则与 PortProxy 端口转发；不修改规则、不探测端口。"""
+    import json as _json
+    from ..scan import firewall_guard
+
+    data = firewall_guard.audit_firewall_settings(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"防火墙/端口转发巡检：共检查 {data.get('total', 0)} 项（规则 {data.get('rule_count', 0)} / "
+          f"端口转发 {data.get('portproxy_count', 0)}；已启用入站允许 {data.get('active_inbound_allow_count', 0)}），"
+          f"风险 {data.get('risky_count', 0)} 项，失效 {data.get('invalid_count', 0)} 项，"
+          f"正常 {data.get('clean_count', 0)} 项")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('kind_label', item.get('kind', ''))}"
+              f"  {item.get('name', '')} = {item.get('value', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+        if item.get("advice"):
+            print(f"      建议：{item['advice']}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
 
 
 # ------------------------------------------------------------------ cloudmirror
@@ -1635,9 +3142,15 @@ def cmd_cloudmirror(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _setup_stdout()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        _setup_stdout()
+        parser = build_parser()
+        args = parser.parse_args(argv)
+    except OSError:
+        # stderr/stdout 句柄失效时 argparse 打印帮助/用法也会抛 OSError；
+        # 保持 CLI 约定（内部错误返回 1），不要把 traceback 抛给调用方。
+        _log("[错误] 标准输出/错误流不可用")
+        return EXIT_ERROR
     log = None
     if args.command != "etf-signal":
         from ..logging_setup import setup_logging

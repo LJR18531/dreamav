@@ -686,8 +686,19 @@ def detect_installer_file(path: str | Path) -> InstallerFormat | None:
 # --------------------------------------------------------------------------- 工具定位
 
 
-def _run_tool(cmd: list[str], timeout: float, encoding: str = "utf-8") -> tuple[int, str, str, bool]:
-    """跑外部工具，返回 (退出码, stdout, stderr, 是否超时)。超时杀进程树。"""
+def _run_tool(
+    cmd: list[str], timeout: float, encoding: str = "utf-8", temp_dir: Path | None = None
+) -> tuple[int, str, str, bool]:
+    """跑外部工具，返回 (退出码, stdout, stderr, 是否超时)。超时杀进程树。
+
+    temp_dir 非空时把子进程的 TEMP/TMP 也指到工作目录下（BrewTotal 平台版要求
+    扫描期提取物全部落在安装目录内，msiexec/7z/expand 自身的临时文件同理）。
+    """
+    env = None
+    if temp_dir is not None:
+        env = dict(os.environ)
+        env["TEMP"] = str(temp_dir)
+        env["TMP"] = str(temp_dir)
     try:
         process = subprocess.Popen(
             cmd,
@@ -696,6 +707,7 @@ def _run_tool(cmd: list[str], timeout: float, encoding: str = "utf-8") -> tuple[
             text=True,
             encoding=encoding,
             errors="replace",
+            env=env,
         )
     except OSError as exc:
         return -1, "", f"无法启动 {cmd[0]}：{exc}", False
@@ -820,7 +832,14 @@ def tools_available(tools_dir: str | Path | None = None) -> dict:
 
 
 def _temp_root(temp_dir: str | Path | None) -> Path:
-    base = Path(temp_dir or os.environ.get("DREAMAV_INSTALLER_TEMP") or DEFAULT_TEMP_ROOT)
+    explicit = temp_dir or os.environ.get("DREAMAV_INSTALLER_TEMP")
+    if explicit:
+        # 显式指定的临时目录（BrewTotal 平台版 = 安装目录下 data/tmp）：只在那里
+        # 创建，绝不静默回落到 %TEMP%（扫描期提取物放外部目录会被平台拦截）。
+        base = Path(explicit)
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    base = DEFAULT_TEMP_ROOT
     try:
         base.mkdir(parents=True, exist_ok=True)
         return base
@@ -890,7 +909,7 @@ def _extract_msi(source: Path, out: Path, tools: Toolset, timeout: float) -> tup
         str(log_path),
         "/norestart",
     ]
-    return_code, stdout, stderr, timed_out = _run_tool(command, timeout)
+    return_code, stdout, stderr, timed_out = _run_tool(command, timeout, temp_dir=out.parent)
     log_text = _read_text_tail(log_path)
     succeeded = "installation operation completed successfully" in log_text.lower()
     has_files = any(path.is_file() for path in out.rglob("*"))
@@ -964,7 +983,7 @@ def _extract_7z(source: Path, out: Path, tools: Toolset, timeout: float) -> tupl
     out.mkdir(parents=True, exist_ok=True)
     command = [str(tools.seven), "x", str(source), f"-o{out}", "-y", "-bso0", "-bsp0",
                "-mmt=on"]
-    return_code, stdout, stderr, timed_out = _run_tool(command, timeout)
+    return_code, stdout, stderr, timed_out = _run_tool(command, timeout, temp_dir=out.parent)
     if timed_out:
         return False, "7z", f"7z 超时（{timeout:g}s）"
     if return_code in (0, 1):
@@ -996,7 +1015,7 @@ def _extract_inno(source: Path, out: Path, tools: Toolset, timeout: float) -> tu
         return False, "innoextract", "未找到 innoextract.exe（先运行 tools/fetch_unpack_tools.py）"
     out.mkdir(parents=True, exist_ok=True)
     command = [str(tools.inno), "-e", "-s", "-d", str(out), "-T", "none", str(source)]
-    return_code, stdout, stderr, timed_out = _run_tool(command, timeout)
+    return_code, stdout, stderr, timed_out = _run_tool(command, timeout, temp_dir=out.parent)
     if timed_out:
         return False, "innoextract", f"innoextract 超时（{timeout:g}s）"
     if return_code == 0:
@@ -1058,7 +1077,7 @@ def _extract_cab_python(source: Path, out: Path, timeout: float) -> tuple[bool, 
     # -I：按 CAB 内部文件名展开（不加会以 .cab 文件名写出内容），同时忽略目录结构，
     # 避免恶意 CAB 里的 ..\ 路径写出临时目录。
     return_code, stdout, stderr, timed_out = _run_tool(
-        [str(expand), "-I", str(cab_path), "-F:*", str(out)], timeout
+        [str(expand), "-I", str(cab_path), "-F:*", str(out)], timeout, temp_dir=out.parent
     )
     if timed_out:
         return False, "expand", f"expand 超时（{timeout:g}s）"

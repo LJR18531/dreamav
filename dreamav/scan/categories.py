@@ -9,7 +9,7 @@
 * **引导区**没有经过验证的 bootkit 判定逻辑，明确标记为不可用，不拿 512 字节
   乱猜一个判决；
 * 启动项尽量覆盖 Run/RunOnce、启动文件夹、计划任务、Winlogon、AppInit_DLLs、
-  IFEO Debugger，但 VMI/浏览器扩展等持久化点没有覆盖；
+  IFEO Debugger、AeDebug 崩溃调试器与 BootExecute，但 VMI/浏览器扩展等持久化点没有覆盖；
 * 服务/驱动只扫 ImagePath 与 ServiceDll 指向的映像，不判断注册表配置语义。
 
 所有解析都是只读的（注册表读取、psutil 枚举、计划任务 XML 解析），不修改系统。
@@ -380,6 +380,68 @@ def _ifeo_debugger_paths() -> list[str]:
     return [path for path in out if path]
 
 
+def _aedebug_paths() -> list[str]:
+    """AeDebug 崩溃调试器（HKLM 64/32 位与 HKCU）指向的可执行文件。"""
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    out: list[str] = []
+    for root, sub in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug"),
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT\CurrentVersion\AeDebug"),
+    ):
+        value = _registry_string(root, sub, "Debugger")
+        if value.strip():
+            path = _parse_command(value)
+            if path:
+                out.append(path)
+    return [path for path in out if path]
+
+
+def _bootexecute_paths() -> list[str]:
+    """Session Manager\\BootExecute 中非默认 autocheck 的原生启动程序。"""
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    sub = r"SYSTEM\CurrentControlSet\Control\Session Manager"
+    access = winreg.KEY_READ
+    if hasattr(winreg, "KEY_WOW64_64KEY"):
+        access |= winreg.KEY_WOW64_64KEY
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub, 0, access)
+    except OSError:
+        return []
+    with key:
+        try:
+            raw = winreg.QueryValueEx(key, "BootExecute")[0]
+        except OSError:
+            return []
+    if isinstance(raw, (list, tuple)):
+        entries = [str(item).strip() for item in raw if str(item).strip()]
+    elif isinstance(raw, str) and raw.strip():
+        entries = [raw.strip()]
+    else:
+        entries = []
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    out: list[str] = []
+    for entry in entries:
+        if re.match(r"(?i)^autocheck\s+autochk(?:\s|$)", entry):
+            continue
+        path = _parse_command(entry)
+        low = path.lower()
+        if low.startswith("\\??\\") or low.startswith("\\\\?\\"):
+            path = path[4:]
+        elif low.startswith("\\systemroot\\"):
+            path = os.path.join(system_root, path[len("\\SystemRoot\\"):])
+        if path:
+            out.append(path)
+    return out
+
+
 def _bho_paths() -> list[str]:
     """浏览器辅助对象（BHO）注册的 InprocServer32 DLL。"""
     if sys.platform != "win32":
@@ -666,10 +728,12 @@ def _resolve_uncached(category_id: str) -> dict[str, Any]:
     elif category_id == "autostart":
         raw = (_run_registry_paths() + _startup_folder_paths() + _scheduled_task_paths()
                + _winlogon_paths() + _appinit_paths() + _ifeo_debugger_paths()
+               + _aedebug_paths() + _bootexecute_paths()
                + _bho_paths() + _appcert_paths() + _winlogon_notify_paths()
                + _browser_extension_paths())
         note = ("Run/RunOnce、启动文件夹、计划任务、Winlogon、AppInit_DLLs、IFEO Debugger、"
-                "BHO、AppCertDlls、Winlogon Notify、Chrome/Edge/Brave 扩展目录；VMI 未覆盖")
+                "AeDebug、BootExecute、BHO、AppCertDlls、Winlogon Notify、"
+                "Chrome/Edge/Brave 扩展目录；VMI 未覆盖")
     elif category_id == "services":
         raw = _service_paths_from_registry() or _service_paths_from_psutil()
         note = "服务/驱动的 ImagePath 与 Parameters\\ServiceDll；不判断注册表配置语义"

@@ -12,6 +12,9 @@ from .pq import (
     mldsa_sign,
     mldsa_verify,
     open_hybrid,
+    pq_backend,
+    pq_status,
+    resolve_backend,
     seal_hybrid,
 )
 
@@ -27,5 +30,8 @@ __all__ = [
     "mldsa_sign",
     "mldsa_verify",
     "open_hybrid",
+    "pq_backend",
+    "pq_status",
+    "resolve_backend",
     "seal_hybrid",
 ]

@@ -17,7 +17,7 @@ def test_win32_abi_struct_sizes_match_driver_headers():
     assert ctypes.sizeof(rc._BootGuardInput) == 48
     assert ctypes.sizeof(rc._BootGuardStatus) == 84
     assert ctypes.sizeof(rc._BootEvent) == 56
-    assert rc.DRIVER_VERSION == 0x00001000
+    assert rc.DRIVER_VERSION == 0x00001100
     assert ac.DRIVER_VERSION == 0x00010000
 
 

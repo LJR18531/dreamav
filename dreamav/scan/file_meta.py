@@ -93,6 +93,33 @@ def _read_company_pefile(path: str) -> str:
     return ""
 
 
+def file_version(path: str | os.PathLike[str]) -> str:
+    """读取 PE 固定文件版本（a.b.c.d），用于驱动例外版本匹配；失败返回空串。"""
+    text = str(path or "")
+    if not text:
+        return ""
+    try:
+        dummy = wintypes.DWORD(0)
+        size = _version.GetFileVersionInfoSizeW(text, ctypes.byref(dummy))
+        if not size:
+            return ""
+        buffer = ctypes.create_string_buffer(int(size))
+        if not _version.GetFileVersionInfoW(text, 0, int(size), buffer):
+            return ""
+        pointer = ctypes.c_void_p()
+        length = wintypes.UINT(0)
+        if not _version.VerQueryValueW(buffer, "\\", ctypes.byref(pointer), ctypes.byref(length)):
+            return ""
+        if not pointer.value or length.value < 16:
+            return ""
+        signature, _struc, ms, ls = struct.unpack("<IIII", ctypes.string_at(pointer.value, 16))
+        if signature != 0xFEEF04BD:
+            return ""
+        return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+    except Exception:  # noqa: BLE001 - 无版本资源/损坏时返回空串
+        return ""
+
+
 def company_name(path: str | os.PathLike[str]) -> str:
     """返回文件的 CompanyName；读不到返回空串（缓存）。"""
     text = str(path or "")

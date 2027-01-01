@@ -48,8 +48,44 @@ INSTALL_SCRIPTS = {
     "arp": ("install-arp.ps1", ["-Configuration", "Release"]),
     "api_guard": ("install-api-guard.ps1", ["-Configuration", "Release", "-Start"]),
 }
+# 安装脚本依赖的冻结包文件/目录（相对程序根目录）。发布包若漏带 driver/ 或
+# bin/x64/Release 驱动包，必须在请求 UAC 前明确报错，不能让提权子进程静默失败。
+PAYLOAD_PACKAGE_DIRS = {
+    "kernel": "DreamAVKernelPackage",
+    "wfp": "DreamAVWfpPackage",
+    "filter": "DreamAVFilterPackage",
+    "arp": "DreamAVArpPackage",
+    "api_guard": "DreamAVApiGuardPackage",
+}
+PAYLOAD_EXTRA_FILES = {
+    "filter": ("driver/filter-package.ps1",),
+}
 
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
+
+
+def driver_payload_status(
+    project_root: Path | str | None = None,
+    components: Iterable[str] = COMPONENTS,
+) -> dict[str, Any]:
+    """只读检查安装包是否随包携带指定组件的安装脚本与驱动包。"""
+    root = Path(project_root or PROJECT_ROOT)
+    selected = [str(item) for item in components]
+    missing: list[str] = []
+    for name in selected:
+        script_name, _ = INSTALL_SCRIPTS.get(name, ("", []))
+        if not script_name or not (root / "driver" / script_name).is_file():
+            missing.append(str(root / "driver" / script_name) if script_name else f"未知组件 {name}")
+        package_name = PAYLOAD_PACKAGE_DIRS.get(name)
+        if package_name:
+            package = root / "bin" / "x64" / "Release" / package_name
+            for suffix in (".sys", ".inf", ".cat"):
+                if not list(package.glob(f"*{suffix}")):
+                    missing.append(str(package / f"*{suffix}"))
+        for relative in PAYLOAD_EXTRA_FILES.get(name, ()):
+            if not (root / relative).is_file():
+                missing.append(str(root / relative))
+    return {"ok": not missing, "root": str(root), "components": selected, "missing": missing}
 
 
 def marker_path(data_dir: Path | str | None = None) -> Path:
@@ -304,19 +340,36 @@ def install_drivers(
     status = probe_setup(root)
     requested_ready = all(bool(status["components"].get(name, {}).get("ready"))
                           for name in selected)
+    script_failed = [name for name, item in results.items() if not item.get("ok")]
     payload: dict[str, Any] = {
-        "ok": bool(requested_ready and all(item.get("ok") for item in results.values())),
+        "ok": bool(requested_ready and not script_failed),
         "admin": True,
         "results": results,
         "status": status,
         "requested": selected,
         "completed_at": int(time.time()),
     }
+    errors: list[str] = []
+    failed_names: list[str] = []
     if not requested_ready:
         failed = [name for name in selected
                   if not status["components"].get(name, {}).get("ready")]
-        payload["error"] = "驱动未全部就绪：" + "、".join(failed)
-        payload["failed"] = failed
+        errors.append("驱动未全部就绪：" + "、".join(failed))
+        failed_names.extend(failed)
+    if script_failed:
+        details: list[str] = []
+        for name in script_failed:
+            item = results.get(name) or {}
+            reason = str(item.get("error") or "安装脚本返回非零退出码").strip()
+            if len(reason) > 300:
+                reason = reason[-300:]
+            details.append(f"{name}（{reason}）")
+            if name not in failed_names:
+                failed_names.append(name)
+        errors.append("驱动安装脚本执行失败：" + "；".join(details))
+    if errors:
+        payload["error"] = "；".join(errors)
+        payload["failed"] = failed_names
     document = load_marker(data_dir)
     recorded_names = list(COMPONENTS) + [name for name in selected if name not in COMPONENTS]
     document.update({

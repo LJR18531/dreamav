@@ -24,9 +24,9 @@ Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
 
 Copy-Item -LiteralPath (Join-Path $root 'packaging/config.brewtotal-scanonly.json') -Destination (Join-Path $dst 'config.json') -Force
 
-# PyInstaller keeps datas under _internal; move the engine-visible data/tools
+# PyInstaller keeps datas under _internal; move the engine-visible data/tools/rust
 # next to the exe, as the normal DreamAV build does.
-foreach ($name in @('data', 'tools')) {
+foreach ($name in @('data', 'tools', 'rust')) {
     $s = Join-Path $dst "_internal/$name"
     if (Test-Path -LiteralPath $s) {
         $d = Join-Path $dst $name
@@ -46,6 +46,13 @@ $remove = @(
 foreach ($rel in $remove) {
     $p = Join-Path $dst $rel
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+}
+
+$python = Join-Path $root '.venv\Scripts\python.exe'
+$slim = Join-Path $root 'packaging\slim_release.py'
+if ((Test-Path -LiteralPath $python) -and (Test-Path -LiteralPath $slim)) {
+    & $python $slim $dst
+    if ($LASTEXITCODE -ne 0) { throw "发布包瘦身失败（退出码 $LASTEXITCODE）" }
 }
 
 $total = (Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object Length -Sum)

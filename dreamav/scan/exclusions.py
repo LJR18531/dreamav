@@ -64,6 +64,23 @@ def _norm(value: str | Path) -> str:
     return os.path.normcase(os.path.abspath(text)).rstrip("\\/") or "\\"
 
 
+def _critical_dirs() -> list[str]:
+    """返回不允许作为排除项的系统关键目录（含其全部子目录）。"""
+    system = _norm(os.environ.get("SystemRoot") or r"C:\Windows")
+    roots = [
+        os.path.join(system, name)
+        for name in ("System32", "SysWOW64", "WinSxS", "Boot", "servicing")
+    ]
+    for env in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env)
+        if base:
+            roots.append(os.path.join(base, "Windows Defender"))
+    program_data = os.environ.get("ProgramData")
+    if program_data:
+        roots.append(os.path.join(program_data, "Microsoft", "Windows Defender"))
+    return [_norm(item) for item in roots]
+
+
 def _forbidden(path: str) -> str:
     norm = _norm(path)
     drive, tail = os.path.splitdrive(norm)
@@ -72,6 +89,9 @@ def _forbidden(path: str) -> str:
     system = _norm(os.environ.get("SystemRoot") or r"C:\Windows")
     if norm == system or system.startswith(norm + "\\"):
         return "不能排除 Windows 系统目录或其上级"
+    for critical in _critical_dirs():
+        if norm == critical or norm.startswith(critical + "\\"):
+            return "不能排除 Windows 系统关键目录（System32/SysWOW64/WinSxS 等）"
     return ""
 
 
@@ -88,6 +108,13 @@ def add(path: str, *, kind: str = "auto",
     if not os.path.exists(resolved):
         raise ValueError("路径不存在（请先创建或选择已有文件/目录）")
     error = _forbidden(resolved)
+    if not error:
+        try:
+            real = os.path.realpath(resolved)
+        except OSError:
+            real = resolved
+        if os.path.normcase(real) != os.path.normcase(resolved):
+            error = _forbidden(real)
     if error:
         raise ValueError(error)
     item = {
@@ -128,6 +155,9 @@ def is_excluded(path: str | Path, items: Iterable[dict[str, Any]] | None = None)
     for item in (items if items is not None else list_items()):
         base = _norm(item.get("path") or "")
         if not base:
+            continue
+        # 防止被手工改坏的排除文件把磁盘根目录或系统关键目录当作排除项。
+        if _forbidden(base):
             continue
         if target == base or target.startswith(base + "\\"):
             return True

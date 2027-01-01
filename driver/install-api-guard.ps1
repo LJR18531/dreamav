@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   Install/load the DreamAVApiGuard kernel API interception driver (test-signed package).

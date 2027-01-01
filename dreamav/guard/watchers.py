@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import ntpath
 import os
 import stat
@@ -24,6 +25,7 @@ except Exception:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 from . import winapi
+from .rust_watcher import RustFileRootWatcher, RustRealtimeSidecar
 from .winapi import FileChange, RegistryWatchSpec
 
 MAX_POLL_FILES = 20000
@@ -124,21 +126,34 @@ class PollingDirWatcher:
 
 class FileWatcherManager:
     def __init__(self, on_change: Callable[[FileChange], None], stop_event: threading.Event,
-                 on_error: Callable[[str, str], None] | None = None) -> None:
+                 on_error: Callable[[str, str], None] | None = None, *,
+                 rust_backend: bool = True,
+                 rust_executable: Path | str | None = None) -> None:
         self._on_change = on_change
         self._stop = stop_event
         self._on_error = on_error
         self._specs: dict[str, bool] = {}
-        self._watchers: dict[str, winapi.DirChangeWatcher] = {}
+        self._watchers: dict[str, Any] = {}
         self._pollers: dict[str, PollingDirWatcher] = {}
-        self._retiring: list[winapi.DirChangeWatcher | PollingDirWatcher] = []
+        self._retiring: list[Any] = []
         self._identities: dict[str, tuple[int, int, int]] = {}
+        self._sources: dict[str, int] = {}
         self._next_source = 1
         self.skipped: list[dict[str, str]] = []
         self.degraded: dict[str, str] = {}
         self.unavailable: dict[str, str] = {}
+        self._rust_enabled = bool(rust_backend) and os.name == "nt"
+        self._rust_executable = Path(rust_executable) if rust_executable else None
+        self._rust_policy: dict[str, Any] = {}
+        self._rust_sidecar: RustRealtimeSidecar | None = None
+        self._rust_config_key: tuple[Any, ...] | None = None
+        self._rust_fallback = ""
 
-    def configure(self, roots: list[tuple[str, bool]]) -> None:
+    def configure(self, roots: list[tuple[str, bool]], *,
+                  policy: dict[str, Any] | None = None) -> None:
+        if policy is not None:
+            self._rust_policy = dict(policy)
+        self._rust_fallback = ""
         specs: dict[str, bool] = {}
         skipped = []
         for raw, recursive in roots:
@@ -160,6 +175,7 @@ class FileWatcherManager:
             self.degraded.pop(path, None)
             self.unavailable.pop(path, None)
             self._identities.pop(path, None)
+            self._sources.pop(path, None)
         self._specs = dict(sorted(specs.items(), key=lambda item: (len(item[0]), item[0])))
         self.skipped = skipped
         self._reap()
@@ -176,8 +192,170 @@ class FileWatcherManager:
         self.unavailable.pop(path, None)
         return identity
 
+    def _source_for(self, path: str) -> int:
+        source = self._sources.get(path)
+        if source is None:
+            source = self._next_source
+            self._next_source += 1
+            self._sources[path] = source
+        return source
+
+    def _stop_rust_backend(self) -> None:
+        sidecar = self._rust_sidecar
+        self._rust_sidecar = None
+        self._rust_config_key = None
+        for path, watcher in list(self._watchers.items()):
+            if isinstance(watcher, RustFileRootWatcher):
+                watcher.stop()
+                self._watchers.pop(path, None)
+        self._retiring = [w for w in self._retiring if not isinstance(w, RustFileRootWatcher)]
+        if sidecar is not None:
+            try:
+                sidecar.stop(timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_rust_root_error(
+        self, root: str, source: int, message: str, *,
+        origin: RustRealtimeSidecar | None = None,
+    ) -> None:
+        if origin is not None and origin is not self._rust_sidecar:
+            return
+        key = winapi.norm_path(root)
+        watcher = self._watchers.get(key)
+        if isinstance(watcher, RustFileRootWatcher):
+            # 只标记根失败；下一次 health_check 会摘除并走 _mark_degraded 上报一次，
+            # 避免此处和 _mark_degraded 重复触发 on_error。
+            watcher.fail(message)
+            return
+        if self._on_error is not None:
+            try:
+                self._on_error(key, message)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_rust_exit(self, message: str, *,
+                      source: RustRealtimeSidecar | None = None) -> None:
+        # 旧 sidecar 的退出回调迟到时，不能把已经切换/重启的新 sidecar 标成失败。
+        if source is not None and source is not self._rust_sidecar:
+            return
+        self._rust_fallback = message
+        for key, watcher in list(self._watchers.items()):
+            if isinstance(watcher, RustFileRootWatcher):
+                watcher.fail(message)
+
+    def _start_rust_backend(self) -> set[str]:
+        handled: set[str] = set()
+        if not self._rust_enabled or not self._specs or self._stop.is_set() or self._rust_fallback:
+            return handled
+        executable = self._rust_executable
+        if executable is None:
+            try:
+                from .. import rust_core
+
+                executable = rust_core.realtime_watcher_path()
+            except Exception:  # noqa: BLE001
+                executable = None
+            if executable is not None:
+                self._rust_executable = executable
+        if executable is None:
+            self._rust_fallback = "未找到 dreamav-realtime，回退 Python 文件监控"
+            return handled
+        candidates: list[tuple[str, bool, int, tuple[int, int, int]]] = []
+        for path, recursive in self._specs.items():
+            if path in self.degraded:
+                continue
+            existing = self._watchers.get(path)
+            identity = self._identities.get(path)
+            if isinstance(existing, RustFileRootWatcher) and identity is not None:
+                candidates.append((path, recursive, existing.source, identity))
+                continue
+            identity = self._check_root(path)
+            if identity is None:
+                continue
+            candidates.append((path, recursive, self._source_for(path), identity))
+        if not candidates:
+            return handled
+        policy_text = json.dumps(self._rust_policy, sort_keys=True, ensure_ascii=False,
+                                 separators=(",", ":"))
+        config_key = (
+            str(executable), policy_text,
+            tuple((path, recursive, source, identity) for path, recursive, source, identity in candidates),
+        )
+        if self._rust_sidecar is not None and self._rust_sidecar.alive() and self._rust_config_key == config_key:
+            for path, recursive, source, identity in candidates:
+                watcher = self._watchers.get(path)
+                if not isinstance(watcher, RustFileRootWatcher):
+                    watcher = RustFileRootWatcher(path, recursive, source, self._rust_sidecar)
+                    self._watchers[path] = watcher
+                self._identities[path] = identity
+                handled.add(path)
+            return handled
+        if self._rust_sidecar is not None or any(
+                isinstance(watcher, RustFileRootWatcher) for watcher in self._watchers.values()):
+            self._stop_rust_backend()
+        sidecar_box: list[RustRealtimeSidecar] = []
+
+        def _rust_exit(message: str) -> None:
+            self._on_rust_exit(message, source=sidecar_box[0] if sidecar_box else None)
+
+        def _rust_root_error(root: str, source: int, message: str) -> None:
+            self._on_rust_root_error(
+                root, source, message, origin=sidecar_box[0] if sidecar_box else None)
+
+        sidecar = RustRealtimeSidecar(
+            executable, self._on_change,
+            on_root_error=_rust_root_error,
+            on_exit=_rust_exit,
+        )
+        sidecar_box.append(sidecar)
+        roots_payload = [
+            {"path": path, "recursive": recursive, "source": source}
+            for path, recursive, source, _ in candidates
+        ]
+        try:
+            response = sidecar.configure(roots_payload, self._rust_policy, timeout=6.0)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                sidecar.stop(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._rust_fallback = f"Rust 实时监控启动失败，回退 Python 文件监控：{exc}"
+            return handled
+        ready_paths = {
+            winapi.norm_path(str(item.get("path") or ""))
+            for item in (response.get("roots") or []) if isinstance(item, dict)
+        }
+        root_errors: dict[str, str] = {}
+        for item in (response.get("errors") or []):
+            if isinstance(item, dict):
+                key = winapi.norm_path(str(item.get("path") or ""))
+                if key:
+                    root_errors[key] = str(item.get("message") or "Rust 实时监控打开根失败")
+        for path, recursive, source, identity in candidates:
+            if path in root_errors:
+                self._mark_degraded(path, root_errors[path])
+                continue
+            if path not in ready_paths:
+                self._mark_degraded(path, "Rust 实时监控未确认该根目录")
+                continue
+            self._watchers[path] = RustFileRootWatcher(path, recursive, source, sidecar)
+            self._identities[path] = identity
+            handled.add(path)
+        if not handled:
+            try:
+                sidecar.stop(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._rust_fallback = "Rust 实时监控未能打开任何监听根，回退 Python 文件监控"
+            return handled
+        self._rust_sidecar = sidecar
+        self._rust_config_key = config_key
+        return handled
+
     def start(self) -> None:
         self._reap()
+        self._start_rust_backend()
         retiring = {watcher.root for watcher in self._retiring}
         for path, recursive in self._specs.items():
             if self._stop.is_set():
@@ -187,8 +365,7 @@ class FileWatcherManager:
             identity = self._check_root(path)
             if identity is None:
                 continue
-            source = self._next_source
-            self._next_source += 1
+            source = self._source_for(path)
             if path in self.degraded:
                 self._pollers[path] = PollingDirWatcher(
                     path, self._on_change, self._stop, recursive=recursive,
@@ -228,8 +405,16 @@ class FileWatcherManager:
         self._watchers.clear()
         self._pollers.clear()
         self._identities.clear()
+        sidecar = self._rust_sidecar
+        self._rust_sidecar = None
+        self._rust_config_key = None
         for watcher in self._retiring:
             watcher.stop()
+        if sidecar is not None:
+            try:
+                sidecar.stop(timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
         deadline = time.monotonic() + 1.5
         for watcher in self._retiring:
             watcher.join(max(0.0, deadline - time.monotonic()))
@@ -270,21 +455,39 @@ class FileWatcherManager:
         roots = []
         unavailable = dict(self.unavailable)
         retiring = {watcher.root for watcher in self._retiring if watcher.alive()}
+        rust_active = False
         for path, recursive in self._specs.items():
             watcher = self._watchers.get(path) or self._pollers.get(path)
+            backend = "python"
             if watcher is not None:
                 mode = "rdcw" if path in self._watchers else "polling"
                 alive, error = watcher.alive(), watcher.error
                 ready = alive and watcher.ready.is_set() and not error
+                if isinstance(watcher, RustFileRootWatcher):
+                    backend = "rust"
+                    rust_active = rust_active or alive
                 if error or not alive:
                     unavailable[path] = error or "订阅线程已退出"
             else:
                 mode = "unavailable" if path in unavailable else "retiring" if path in retiring else "pending"
                 alive = ready = False
             roots.append({"path": path, "recursive": recursive, "mode": mode,
-                          "alive": alive, "ready": ready})
+                          "backend": backend, "alive": alive, "ready": ready})
+        sidecar = self._rust_sidecar
+        rust_info: dict[str, Any] = {
+            "enabled": self._rust_enabled,
+            "backend": "rust-rdcw" if rust_active else "python",
+            "error": self._rust_fallback,
+        }
+        if sidecar is not None:
+            try:
+                rust_info.update(sidecar.status(timeout=0.5))
+            except Exception as exc:  # noqa: BLE001
+                rust_info["error"] = str(exc) or self._rust_fallback
         return {"roots": roots, "skipped": list(self.skipped),
                 "degraded": dict(self.degraded), "unavailable": unavailable,
+                "backend": "rust-rdcw" if rust_active else "python",
+                "rust": rust_info,
                 "retiring": len(retiring)}
 
 

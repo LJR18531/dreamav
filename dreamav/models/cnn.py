@@ -24,17 +24,87 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
+torch: Any = None
+nn: Any = None
+F: Any = None
+TORCH_AVAILABLE = False
+_TORCH_ERROR = ""
+_TORCH_ATTEMPTED = False
+MalConvLite: Any = None
 
+
+def _build_lite_class() -> None:
+    """在确认需要 PyTorch 后端后才定义 nn.Module 子类。"""
+    global MalConvLite
+    if MalConvLite is not None or nn is None or torch is None:
+        return
+    _nn = nn
+    _torch = torch
+    _F = F
+
+    class _MalConvLite(_nn.Module):
+        def __init__(self, cfg: dict[str, Any] | None = None) -> None:
+            super().__init__()
+            cfg = {**DEFAULT_CNN_CONFIG, **(cfg or {})}
+            self.cfg = cfg
+            self.embed = _nn.Embedding(VOCAB, cfg["embed_dim"], padding_idx=PAD_INDEX)
+            self.conv_a = _nn.Conv1d(cfg["embed_dim"], cfg["channels"], cfg["kernel1"], stride=1)
+            self.conv_g = _nn.Conv1d(cfg["embed_dim"], cfg["channels"], cfg["kernel1"], stride=1)
+            self.pool = _nn.MaxPool1d(cfg["pool1"], stride=cfg["pool1"])
+            self.conv2 = _nn.Conv1d(cfg["channels"], cfg["channels"], cfg["kernel2"], stride=1)
+            self.global_pool = _nn.AdaptiveMaxPool1d(cfg["adaptive_pool"])
+            self.dropout = _nn.Dropout(cfg["dropout"])
+            self.fc1 = _nn.Linear(cfg["channels"] * cfg["adaptive_pool"], cfg["fc_hidden"])
+            self.fc2 = _nn.Linear(cfg["fc_hidden"], 1)
+
+        def forward(self, x: Any) -> Any:
+            x = self.embed(x).transpose(1, 2)          # (B, E, L)
+            a = _F.relu(self.conv_a(x))
+            g = _torch.sigmoid(self.conv_g(x))
+            h = a * g                                   # 门控卷积
+            h = self.pool(h)
+            h = _F.relu(self.conv2(h))
+            h = self.global_pool(h).flatten(1)
+            h = self.dropout(h)
+            h = _F.relu(self.fc1(h))
+            return self.fc2(h).squeeze(-1)              # logits
+
+    _MalConvLite.__name__ = "MalConvLite"
+    _MalConvLite.__qualname__ = "MalConvLite"
+    MalConvLite = _MalConvLite
+
+
+def _ensure_torch() -> Any:
+    """按需导入 PyTorch。
+
+    ONNX 推理路径（发布包 / BrewTotal / 默认 malconv.onnx）完全不需要 torch；
+    顶层 import torch 会拖慢首个需要 CNN 的扫描 4~5 秒，因此只在真正回退到
+    ``malconv.pt`` 时再导入。
+    """
+    global torch, nn, F, TORCH_AVAILABLE, _TORCH_ERROR, _TORCH_ATTEMPTED
+    if _TORCH_ATTEMPTED:
+        if not TORCH_AVAILABLE:
+            raise RuntimeError("torch 不可用: " + _TORCH_ERROR)
+        return torch
+    _TORCH_ATTEMPTED = True
+    try:
+        import torch as _torch
+        import torch.nn as _nn
+        import torch.nn.functional as _F
+    except Exception as exc:  # pragma: no cover - 环境无 torch 时走此分支
+        torch = None  # type: ignore[assignment]
+        nn = None  # type: ignore[assignment]
+        F = None  # type: ignore[assignment]
+        TORCH_AVAILABLE = False
+        _TORCH_ERROR = f"{type(exc).__name__}: {exc}"
+        raise RuntimeError("torch 不可用: " + _TORCH_ERROR) from exc
+    torch = _torch
+    nn = _nn
+    F = _F
     TORCH_AVAILABLE = True
-except Exception as exc:  # pragma: no cover
-    torch = None  # type: ignore
-    nn = None  # type: ignore
-    TORCH_AVAILABLE = False
-    _TORCH_ERROR = f"{type(exc).__name__}: {exc}"
+    _TORCH_ERROR = ""
+    _build_lite_class()
+    return torch
 
 PAD_INDEX = 256
 VOCAB = 257
@@ -117,93 +187,57 @@ def build_byte_matrix(
     return matrix
 
 
-if TORCH_AVAILABLE:
+class MalConvModel:
+    """CNN 封装：训练好的权重 + 编码配置（PyTorch 延迟加载）。"""
 
-    class MalConvLite(nn.Module):
-        def __init__(self, cfg: dict[str, Any] | None = None) -> None:
-            super().__init__()
-            cfg = {**DEFAULT_CNN_CONFIG, **(cfg or {})}
-            self.cfg = cfg
-            self.embed = nn.Embedding(VOCAB, cfg["embed_dim"], padding_idx=PAD_INDEX)
-            self.conv_a = nn.Conv1d(cfg["embed_dim"], cfg["channels"], cfg["kernel1"], stride=1)
-            self.conv_g = nn.Conv1d(cfg["embed_dim"], cfg["channels"], cfg["kernel1"], stride=1)
-            self.pool = nn.MaxPool1d(cfg["pool1"], stride=cfg["pool1"])
-            self.conv2 = nn.Conv1d(cfg["channels"], cfg["channels"], cfg["kernel2"], stride=1)
-            self.global_pool = nn.AdaptiveMaxPool1d(cfg["adaptive_pool"])
-            self.dropout = nn.Dropout(cfg["dropout"])
-            self.fc1 = nn.Linear(cfg["channels"] * cfg["adaptive_pool"], cfg["fc_hidden"])
-            self.fc2 = nn.Linear(cfg["fc_hidden"], 1)
+    def __init__(self, net: Any, cfg: dict[str, Any] | None = None, meta: dict[str, Any] | None = None) -> None:
+        self.net = net.eval()
+        self.cfg = dict(cfg or net.cfg)
+        self.meta = dict(meta or {})
 
-        def forward(self, x: "torch.Tensor") -> "torch.Tensor":
-            x = self.embed(x).transpose(1, 2)          # (B, E, L)
-            a = F.relu(self.conv_a(x))
-            g = torch.sigmoid(self.conv_g(x))
-            h = a * g                                   # 门控卷积
-            h = self.pool(h)
-            h = F.relu(self.conv2(h))
-            h = self.global_pool(h).flatten(1)
-            h = self.dropout(h)
-            h = F.relu(self.fc1(h))
-            return self.fc2(h).squeeze(-1)              # logits
+    @classmethod
+    def load(cls, path: Path | str, meta_path: Path | str | None = None) -> "MalConvModel":
+        torch = _ensure_torch()
+        blob = torch.load(str(path), map_location="cpu", weights_only=False)
+        cfg = blob.get("cfg") or DEFAULT_CNN_CONFIG
+        net = MalConvLite(cfg)
+        net.load_state_dict(blob["state_dict"])
+        meta = {}
+        mp = Path(meta_path) if meta_path else None
+        if mp and mp.exists():
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+        _tune_inference_threads()
+        return cls(net, cfg, meta)
 
-    class MalConvModel:
-        """CNN 封装：训练好的权重 + 编码配置。"""
+    def save(self, path: Path | str, meta_path: Path | str | None = None) -> None:
+        torch = _ensure_torch()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"state_dict": self.net.state_dict(), "cfg": self.cfg}, str(path))
+        if meta_path:
+            Path(meta_path).write_text(json.dumps(self.meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        def __init__(self, net: "MalConvLite", cfg: dict[str, Any] | None = None, meta: dict[str, Any] | None = None) -> None:
-            self.net = net.eval()
-            self.cfg = dict(cfg or net.cfg)
-            self.meta = dict(meta or {})
+    def predict_encoded(self, batch: np.ndarray) -> np.ndarray:
+        torch = _ensure_torch()
+        self.net.eval()
+        with torch.no_grad():
+            arr = np.asarray(batch)
+            if arr.dtype == np.uint16:
+                x = torch.from_numpy(arr.astype(np.int64))
+            elif arr.dtype == np.uint8:  # 兼容旧缓存
+                x = torch.from_numpy(arr.astype(np.int64))
+            else:
+                x = torch.from_numpy(arr).long()
+            logits = self.net(x)
+            return torch.sigmoid(logits).numpy().astype(np.float64).ravel()
 
-        @classmethod
-        def load(cls, path: Path | str, meta_path: Path | str | None = None) -> "MalConvModel":
-            blob = torch.load(str(path), map_location="cpu", weights_only=False)
-            cfg = blob.get("cfg") or DEFAULT_CNN_CONFIG
-            net = MalConvLite(cfg)
-            net.load_state_dict(blob["state_dict"])
-            meta = {}
-            mp = Path(meta_path) if meta_path else None
-            if mp and mp.exists():
-                meta = json.loads(mp.read_text(encoding="utf-8"))
-            _tune_inference_threads()
-            return cls(net, cfg, meta)
-
-        def save(self, path: Path | str, meta_path: Path | str | None = None) -> None:
-            path = Path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"state_dict": self.net.state_dict(), "cfg": self.cfg}, str(path))
-            if meta_path:
-                Path(meta_path).write_text(json.dumps(self.meta, indent=2, ensure_ascii=False), encoding="utf-8")
-
-        def predict_encoded(self, batch: np.ndarray) -> np.ndarray:
-            self.net.eval()
-            with torch.no_grad():
-                arr = np.asarray(batch)
-                if arr.dtype == np.uint16:
-                    x = torch.from_numpy(arr.astype(np.int64))
-                elif arr.dtype == np.uint8:  # 兼容旧缓存
-                    x = torch.from_numpy(arr.astype(np.int64))
-                else:
-                    x = torch.from_numpy(arr).long()
-                logits = self.net(x)
-                return torch.sigmoid(logits).numpy().astype(np.float64).ravel()
-
-        def predict_bytes(self, data: bytes) -> float:
-            encoded = encode_bytes(
-                data,
-                int(self.cfg.get("max_input_bytes", 131072)),
-                int(self.cfg.get("stride", 32)),
-            )
-            return float(self.predict_encoded(encoded[None, :])[0])
-
-else:  # pragma: no cover - torch 缺失时的占位，保证导入不炸
-
-    class MalConvLite:  # type: ignore
-        def __init__(self, *args, **kwargs) -> None:
-            raise RuntimeError("torch 不可用: " + _TORCH_ERROR)  # type: ignore[name-defined]
-
-    class MalConvModel:  # type: ignore
-        def __init__(self, *args, **kwargs) -> None:
-            raise RuntimeError("torch 不可用: " + _TORCH_ERROR)  # type: ignore[name-defined]
+    def predict_bytes(self, data: bytes) -> float:
+        encoded = encode_bytes(
+            data,
+            int(self.cfg.get("max_input_bytes", 131072)),
+            int(self.cfg.get("stride", 32)),
+        )
+        return float(self.predict_encoded(encoded[None, :])[0])
 
 
 # ---------------------------------------------------------------- ONNX 推理
@@ -241,9 +275,12 @@ class MalConvOnnx:
         # 单样本常驻扫描不需要 arena 预留；关掉可少占一块 RSS，推理速度影响很小。
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
-        session = ort.InferenceSession(str(onnx_path), sess_options=opts,
-                                       providers=["CPUExecutionProvider"])
-        return cls(session, cfg, payload)
+        from .acceleration import create_session
+
+        session, _providers = create_session(ort, str(onnx_path), opts)
+        out = cls(session, cfg, payload)
+        out.providers = _providers
+        return out
 
     def predict_encoded(self, batch: np.ndarray) -> np.ndarray:
         arr = np.asarray(batch)
@@ -269,15 +306,22 @@ def load_cnn(path: Path | str, meta_path: Path | str | None = None) -> Any:
     """
     pt_path = Path(path)
     onnx_path = pt_path.with_suffix(".onnx")
+    onnx_error: Exception | None = None
     if onnx_path.exists():
         try:
             return MalConvOnnx.load(onnx_path)
         except Exception as exc:  # ONNX 坏了才回退，不静默退化
-            if not TORCH_AVAILABLE:
-                raise RuntimeError(f"ONNX 推理不可用且没有 torch: {type(exc).__name__}: {exc}") from exc
-            print(f"[CNN] ONNX 加载失败（{type(exc).__name__}: {exc}），回退 torch")
-    if not TORCH_AVAILABLE:
-        raise RuntimeError("CNN 不可用：既没有 malconv.onnx 也没有 torch（" + _TORCH_ERROR + "）")
+            onnx_error = exc
+    try:
+        _ensure_torch()
+    except RuntimeError as torch_exc:
+        if onnx_error is not None:
+            raise RuntimeError(
+                f"ONNX 推理不可用且没有 torch: {type(onnx_error).__name__}: {onnx_error}"
+            ) from torch_exc
+        raise RuntimeError("CNN 不可用：既没有 malconv.onnx 也没有 torch（" + _TORCH_ERROR + "）") from torch_exc
+    if onnx_error is not None:
+        print(f"[CNN] ONNX 加载失败（{type(onnx_error).__name__}: {onnx_error}），回退 torch")
     return MalConvModel.load(pt_path, meta_path)
 
 
@@ -296,8 +340,7 @@ def train_cnn(
     on_epoch: Callable[[int, dict[str, float]], None] | None = None,
 ) -> tuple["MalConvModel", list[dict[str, float]]]:
     """训练 CNN，返回 (模型, 每轮指标)。"""
-    if not TORCH_AVAILABLE:
-        raise RuntimeError("torch 不可用")
+    torch = _ensure_torch()
     merged = {**DEFAULT_CNN_CONFIG, **(cfg or {})}
     torch.manual_seed(20261114)
     net = MalConvLite(merged).to(device)

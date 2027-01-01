@@ -560,6 +560,47 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"(?:sc(?:\.exe)?\s+\\\\[^\s]+\s+create\b|\\\\[^\s]+\\admin\$[^\n]*\\(?:psexec|paexec))",
                 severity="high",
                 note="通过远程 Service Control/管理共享部署服务，常见于横向移动，也可能是合法运维。"),
+    # ---------------- 2026-12 补充：现代 LOLBin / 持久化 / 凭据与外传覆盖
+    CommandRule("cmd.wscript_unc", "脚本宿主执行网络路径脚本",
+                r"(?:wscript|cscript)(?:\.exe)?\b[^\n]*(?:\\\\[a-z0-9_.\-]+\\|https?://)",
+                severity="high",
+                note="wscript/cscript 直接执行 UNC 或 HTTP 脚本，常被用于无文件投递；脚本维护也可能访问共享目录，保留告警。"),
+    CommandRule("cmd.ps_new_service", "PowerShell 从用户可写目录注册服务",
+                r"\bnew-service\b[^\n]*(?:\\appdata\\|\\temp\\|\\users\\public\\|\\downloads\\|%appdata%|%temp%|%userprofile%|\$env:(?:appdata|temp|userprofile|public))",
+                severity="critical",
+                note="New-Service 的可执行文件位于用户可写目录，是常见持久化方式；软件安装器正常不会指向这些目录。"),
+    CommandRule("cmd.ps_register_scheduled_task", "PowerShell 注册隐藏/用户目录计划任务",
+                r"\bregister-scheduledtask\b[^\n]*(?:\s-hidden\b|\\appdata\\|\\temp\\|\\users\\public\\|\\downloads\\|%appdata%|%temp%|%userprofile%|\$env:(?:appdata|temp|userprofile|public))",
+                severity="high",
+                note="Register-ScheduledTask 使用隐藏选项或用户可写目录载荷，常见于持久化；运维脚本也可能从用户目录运行，保留告警。"),
+    CommandRule("cmd.pnputil_add_driver", "PnPUtil 安装外部驱动",
+                r"\bpnputil(?:\.exe)?\b[^\n]*\/(?:add-driver|install)\b[^\n]*(?:\\appdata\\|\\temp\\|\\users\\public\\|\\downloads\\|%appdata%|%temp%|%userprofile%|\$env:(?:appdata|temp|userprofile|public)|\\\\[a-z0-9_.\-]+\\|https?://)",
+                severity="high",
+                note="从用户目录/网络路径安装驱动包，常被用于 BYOVD（自带易受攻击驱动）；正常驱动安装请核对来源。"),
+    CommandRule("cmd.dism_disable_defender", "DISM 移除/禁用安全组件",
+                r"\bdism(?:\.exe)?\b[^\n]*\/(?:disable-feature|remove-package|remove-provisionedappxpackage)\b[^\n]*(?:windefend|windows-defender|securityhealth|sense|defender)",
+                severity="critical",
+                note="通过 DISM 禁用或移除 Defender 组件，会直接削弱系统安全防护；仅告警，开启敏感动作阻断后可终止调用进程。"),
+    CommandRule("cmd.wlan_key_export", "导出 Wi-Fi 明文密码",
+                r"\bnetsh(?:\.exe)?\b[^\n]*\bwlan\b[^\n]*\bshow\s+profile\b[^\n]*\bkey\s*=\s*clear\b",
+                severity="medium",
+                note="netsh wlan show profile key=clear 会显示已保存 Wi-Fi 密码，常被信息窃取脚本调用；管理员排障也可能使用。"),
+    CommandRule("cmd.curl_upload", "curl 上传本地数据到外网",
+                r"\bcurl(?:\.exe)?\b[^\n]*(?:\s-T\s+|--upload-file\b|\s-F\s+|(?:\s-d|--data-binary)\s+@)[^\n]*https?://",
+                severity="high",
+                note="curl 以 -T/-F/-d @/--data-binary @ 把本地文件或数据发往远端，可能是数据外传；开发/运维上传也可能触发。"),
+    CommandRule("cmd.reg_import_temp", "从临时目录导入注册表文件",
+                r"\breg(?:\.exe)?\s+import\b[^\n]*(?:\\appdata\\|\\temp\\|\\users\\public\\|\\downloads\\|%appdata%|%temp%|%userprofile%|\$env:(?:appdata|temp|userprofile|public))",
+                severity="high",
+                note="reg import 从用户可写目录导入 .reg，常用于批量写入持久化或策略项；安装器也可能使用，保留告警。"),
+    CommandRule("cmd.forensic_clean", "清除 Prefetch 或近期痕迹",
+                r"\b(?:del|erase|remove-item|rm)\b[^\n]*(?:\\prefetch\\|\\eventlogs\\|\\recent\\)[^\n]*(?:\*|\.pf\b|\.evtx\b)",
+                severity="medium",
+                note="批量删除 Prefetch、事件日志或 Recent 记录可能用于反取证；清理工具/管理员排障也可能执行。"),
+    CommandRule("cmd.uac_bypass_registry", "写入 UAC 绕过注册表项",
+                r"(?:reg(?:\.exe)?\s+add\b[^\n]*(?:\\ms-settings\\shell\\open\\command|\\mscfile\\shell\\open\\command)|\b(?:fodhelper|eventvwr|computerdefaults|sdclt)(?:\.exe)?\b[^\n]*\breg(?:\.exe)?\s+add\b)",
+                severity="critical",
+                note="向 ms-settings/mscfile 的 shell\\open\\command 写入或配合 fodhelper/eventvwr 等自动提权程序写注册表，是典型 UAC 绕过手法。"),
     # 通用规则必须排在专用规则之后，否则会用更宽的 /create 命中抢走
     # schtasks 远程/安全任务/临时 XML 等更具体的证据。
     CommandRule("cmd.schtasks_create", "创建计划任务",
@@ -943,6 +984,30 @@ REG_TARGETS = (
          r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers",
          subtree=True, subkeys=True,
          category="系统持久化", severity="high"),
+
+    # ---------------- 2026-12 补充：崩溃调试劫持 / 文件关联 / 策略限制 / 自动登录 / UAC 绕过
+    _reg("ae_debug", "崩溃调试器劫持（AeDebug）",
+         r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug",
+         values=("Debugger", "Auto", "UserDebuggerHotKey"),
+         category="系统加固", severity="critical"),
+    _reg("exefile_command", "可执行文件关联劫持（exefile\\shell\\open\\command）",
+         r"HKLM\SOFTWARE\Classes\exefile\shell\open\command",
+         values=(), category="系统加固", severity="critical"),
+    _reg("policy_system_restrict", "系统策略限制（任务管理器/注册表/命令行）",
+         r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+         values=("DisableTaskMgr", "DisableRegistryTools", "DisableCMD", "NoRun",
+                 "NoFolderOptions", "NoControlPanel"),
+         category="系统加固", severity="high"),
+    _reg("winlogon_autologon", "Winlogon 自动登录配置（可能保存明文密码）",
+         r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+         values=("AutoAdminLogon", "DefaultUserName", "DefaultPassword"),
+         category="凭据保护", severity="high"),
+    _reg("uac_bypass_ms_settings", "UAC 绕过注册表（ms-settings COM 劫持）",
+         r"HKCU\SOFTWARE\Classes\ms-settings\shell\open\command",
+         values=(), category="系统加固", severity="critical"),
+    _reg("uac_bypass_mscfile", "UAC 绕过注册表（mscfile COM 劫持）",
+         r"HKCU\SOFTWARE\Classes\mscfile\shell\open\command",
+         values=(), category="系统加固", severity="critical"),
 )
 
 
@@ -1334,15 +1399,32 @@ class RuleSet:
             return changed
 
     def _with_hits(self, rule: Rule) -> Rule:
-        hits, last_hit = self._stats.get(rule.id, (rule.hits, rule.last_hit))
+        with self._lock:
+            hits, last_hit = self._stats.get(rule.id, (rule.hits, rule.last_hit))
         return replace(rule, hits=hits, last_hit=last_hit)
 
     def _reconcile_hits(self, previous: GuardPolicy) -> None:
         keys = {rule.id: (rule.target, rule.pattern, rule.action, rule.layer)
                 for rule in previous.rules}
-        self._stats = {rule.id: self._stats[rule.id] for rule in self.snapshot[1].rules
-                       if rule.id in self._stats
-                       and keys.get(rule.id) == (rule.target, rule.pattern, rule.action, rule.layer)}
+        next_keys = {rule.id: (rule.target, rule.pattern, rule.action, rule.layer)
+                     for rule in self.snapshot[1].rules}
+        kept = {rid: stat for rid, stat in self._stats.items()
+                if rid in next_keys and keys.get(rid) == next_keys[rid]}
+        # 内置规则的命中统计同样保留（用户规则 id 为 user-*，不会与内置 id 冲突）。
+        builtin_ids = {rule.id for rule in self.builtin_rules()}
+        for rid, stat in self._stats.items():
+            if rid in builtin_ids:
+                kept[rid] = stat
+        self._stats = kept
+
+    def record_command_hit(self, rule_id: str) -> None:
+        """记录一次内置命令行规则命中（用于规则中心展示命中次数与最近命中时间）。"""
+        rid = str(rule_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            hits, _ = self._stats.get(rid, (0, 0.0))
+            self._stats[rid] = (hits + 1, time.time())
 
     def _save(self, candidate: GuardPolicy) -> tuple[bool, str]:
         previous = self.snapshot[1]
@@ -1391,7 +1473,7 @@ class RuleSet:
                 action=target.action, severity=target.severity, category=target.category,
                 source="builtin", enabled=rid not in self.disabled,
             ))
-        return out
+        return [self._with_hits(rule) for rule in out]
 
     def match_command(self, command: str) -> CommandRule | None:
         return match_command_rule(command, self.disabled)
@@ -1457,6 +1539,138 @@ class RuleSet:
             if len(out) >= max_rows:
                 break
         return out
+
+    def audit(self) -> dict[str, Any]:
+        """规则体检：统计启用情况并找出停用关键规则、过宽信任、重复/冲突规则。"""
+        with self._lock:
+            builtin = self.builtin_rules()
+            user = [self._with_hits(rule) for rule in self.snapshot[1].rules]
+            load_error = self.load_error
+        rows = builtin + user
+        by_target: dict[str, dict[str, int]] = {}
+        by_severity: dict[str, dict[str, int]] = {}
+        for rule in rows:
+            target_stats = by_target.setdefault(rule.target or "other", {"total": 0, "enabled": 0})
+            target_stats["total"] += 1
+            target_stats["enabled"] += 1 if rule.enabled else 0
+            severity_stats = by_severity.setdefault(rule.severity or "medium", {"total": 0, "enabled": 0})
+            severity_stats["total"] += 1
+            severity_stats["enabled"] += 1 if rule.enabled else 0
+        total = len(rows)
+        enabled = sum(1 for rule in rows if rule.enabled)
+        disabled = total - enabled
+        critical_disabled = [rule for rule in rows
+                             if not rule.enabled and str(rule.severity).lower() == "critical"]
+        broad_allow = [
+            rule for rule in user
+            if rule.enabled and rule.target in ("file", "process", "registry")
+            and (rule.action == "allow" or rule.resolved_layer() == "trust")
+            and pattern_specificity(rule.pattern) < 15000
+        ]
+        grouped: dict[tuple[str, str], list[Rule]] = {}
+        for rule in user:
+            grouped.setdefault((rule.target.lower(), rule.pattern.strip().lower()), []).append(rule)
+        duplicate_groups = [group for group in grouped.values() if len(group) > 1]
+        conflict_groups = [
+            group for group in duplicate_groups
+            if len({(rule.action, rule.resolved_layer()) for rule in group}) > 1
+        ]
+
+        findings: list[dict[str, Any]] = []
+        deduct = 0
+        if load_error:
+            findings.append({
+                "level": "risk",
+                "title": "自定义规则文件校验失败，当前仅使用内置规则",
+                "detail": str(load_error),
+                "rule_ids": [],
+                "hint": "检查 data/guard/rules.json 的格式与签名，或恢复备份后重载规则。",
+            })
+            deduct += 12
+        if critical_disabled:
+            names = "、".join(rule.name for rule in critical_disabled[:4])
+            if len(critical_disabled) > 4:
+                names += f" 等 {len(critical_disabled)} 条"
+            findings.append({
+                "level": "risk",
+                "title": f"已停用 {len(critical_disabled)} 条严重级别规则",
+                "detail": names,
+                "rule_ids": [rule.id for rule in critical_disabled[:12]],
+                "hint": "到规则列表重新启用关键防护项，避免持久化/破坏行为失去覆盖。",
+            })
+            deduct += min(36, 12 * len(critical_disabled))
+        if broad_allow:
+            names = "、".join(f"「{rule.name}」" for rule in broad_allow[:4])
+            findings.append({
+                "level": "warn",
+                "title": f"存在 {len(broad_allow)} 条过宽的信任规则",
+                "detail": f"{names} 会放行较大范围的文件/进程/注册表对象，容易被恶意程序利用。",
+                "rule_ids": [rule.id for rule in broad_allow[:12]],
+                "hint": "把匹配范围收窄到具体文件名或完整路径，并尽量配合内容哈希/来源校验。",
+            })
+            deduct += min(24, 12 * len(broad_allow))
+        if conflict_groups:
+            names = "；".join(" / ".join(rule.name for rule in group[:3])
+                              for group in conflict_groups[:3])
+            findings.append({
+                "level": "warn",
+                "title": f"发现 {len(conflict_groups)} 组处置不一致的规则",
+                "detail": f"同一目标的相同模式被设置了不同处置：{names}。实际只会按具体度/优先级生效一条。",
+                "rule_ids": [rule.id for group in conflict_groups for rule in group][:12],
+                "hint": "合并或删除重复规则，只保留一个明确的处置动作。",
+            })
+            deduct += min(16, 8 * len(conflict_groups))
+        if duplicate_groups:
+            non_conflict = [group for group in duplicate_groups if group not in conflict_groups]
+            if non_conflict:
+                findings.append({
+                    "level": "info",
+                    "title": f"发现 {len(non_conflict)} 组重复的自定义规则",
+                    "detail": "同一目标与模式的规则重复定义，不影响生效但会增加维护成本。",
+                    "rule_ids": [rule.id for group in non_conflict for rule in group][:12],
+                    "hint": "可在规则列表删除多余条目保持配置简洁。",
+                })
+                deduct += min(8, 4 * len(non_conflict))
+        if not any(item["level"] in ("risk", "warn") for item in findings):
+            findings.insert(0, {
+                "level": "ok",
+                "title": "规则体检通过",
+                "detail": f"共 {total} 条规则，{enabled} 条启用；严重级别关键规则全部启用。",
+                "rule_ids": [],
+                "hint": "",
+            })
+
+        score = max(0, min(100, 100 - deduct))
+        if score >= 90:
+            grade, grade_label = "excellent", "优秀"
+        elif score >= 75:
+            grade, grade_label = "good", "良好"
+        elif score >= 60:
+            grade, grade_label = "attention", "需关注"
+        else:
+            grade, grade_label = "risk", "风险"
+        attention = sum(1 for item in findings if item["level"] in ("risk", "warn"))
+        summary = (f"共 {total} 条规则（启用 {enabled} / 停用 {disabled}）"
+                   + (f"，{attention} 项需要关注。" if attention else "，防护配置完整。"))
+        return {
+            "score": score,
+            "grade": grade,
+            "grade_label": grade_label,
+            "summary": summary,
+            "findings": findings,
+            "stats": {
+                "total": total,
+                "enabled": enabled,
+                "disabled": disabled,
+                "builtin": len(builtin),
+                "user": len(user),
+                "critical_disabled": len(critical_disabled),
+                "broad_allow": len(broad_allow),
+                "conflicts": len(conflict_groups),
+                "by_target": by_target,
+                "by_severity": by_severity,
+            },
+        }
 
     # ------------------------------------------------------------ 规则包
     def export_pack(self) -> dict[str, Any]:

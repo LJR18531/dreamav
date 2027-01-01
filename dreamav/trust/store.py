@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -26,6 +27,17 @@ from ..rules.hashes import load_hashes, save_hashes, _normalize
 
 
 def sha256_file(path: str | Path, chunk: int = 1024 * 1024) -> str:
+    # 默认块大小走 Rust 流式哈希，与实时快扫共享同一原生实现；共享库不可用、
+    # 读取失败或调用方显式指定分块大小时保持原有 Python 实现与异常语义。
+    if chunk == 1024 * 1024:
+        try:
+            from .. import rust_core
+
+            digest = rust_core.sha256_file_hex(path)
+            if digest:
+                return digest
+        except Exception:  # noqa: BLE001 - 回退 Python 哈希
+            pass
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         while True:
@@ -111,15 +123,51 @@ class TrustStore:
             "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "entries": [entry.to_dict() for entry in self.entries.values()],
         }
+        tmp_name = ""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                           encoding="utf-8")
-            os.replace(tmp, self.path)
+            fd, tmp_name = tempfile.mkstemp(prefix=self.path.name + ".",
+                                            suffix=".tmp", dir=str(self.path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.path)
+            tmp_name = ""
             return True, ""
         except OSError as exc:
             return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if tmp_name:
+                try:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+    def _snapshot(self) -> tuple[dict[str, TrustEntry], dict[str, str]]:
+        """复制内存状态，用于 JSON/旧白名单落盘失败时回滚。"""
+        entries = {digest: TrustEntry(**entry.to_dict())
+                   for digest, entry in self.entries.items()}
+        return entries, dict(self._path_index)
+
+    def _restore_snapshot(self, snapshot: tuple[dict[str, TrustEntry], dict[str, str]]) -> None:
+        self.entries, self._path_index = snapshot
+
+    def _persist(self, snapshot: tuple[dict[str, TrustEntry], dict[str, str]]) -> tuple[bool, str]:
+        """先写 JSON 再写旧白名单；任一步失败都回滚内存与已写出的 JSON。"""
+        ok, error = self._save()
+        if not ok:
+            self._restore_snapshot(snapshot)
+            return False, error
+        legacy_ok, legacy_error = self._save_legacy()
+        if not legacy_ok:
+            self._restore_snapshot(snapshot)
+            rollback_ok, rollback_error = self._save()
+            if rollback_ok:
+                return False, f"{legacy_error}（信任库已回滚）"
+            return False, f"{legacy_error}（信任库 JSON 回滚失败：{rollback_error}）"
+        return True, ""
 
     def _save_legacy(self) -> tuple[bool, str]:
         try:
@@ -135,7 +183,8 @@ class TrustStore:
             return set(self.entries)
 
     def get(self, digest: str) -> TrustEntry | None:
-        return self.entries.get(_normalize(digest))
+        with self._lock:
+            return self.entries.get(_normalize(digest))
 
     def is_trusted_hash(self, digest: str) -> bool:
         return self.get(digest) is not None
@@ -163,6 +212,7 @@ class TrustStore:
         with self._lock:
             if len(self.entries) >= self.MAX_ENTRIES and digest not in self.entries:
                 return None, "信任库条目已达上限"
+            snapshot = self._snapshot()
             old = self.entries.get(digest)
             if old is not None and old.path:
                 old_key = os.path.normcase(os.path.abspath(old.path))
@@ -179,10 +229,9 @@ class TrustStore:
             self.entries[digest] = entry
             if entry.path:
                 self._path_index[os.path.normcase(os.path.abspath(entry.path))] = digest
-            ok, error = self._save()
-            legacy_ok, legacy_error = self._save_legacy()
-            if not ok or not legacy_ok:
-                return None, error or legacy_error
+            ok, error = self._persist(snapshot)
+            if not ok:
+                return None, error
             return entry, ""
 
     def add_file(self, path: str | Path, source: str = "user",
@@ -202,20 +251,51 @@ class TrustStore:
         with self._lock:
             if digest not in self.entries:
                 return False, "条目不存在"
+            snapshot = self._snapshot()
             entry = self.entries[digest]
             if entry.path:
                 key = os.path.normcase(os.path.abspath(entry.path))
                 if self._path_index.get(key) == digest:
                     self._path_index.pop(key, None)
             del self.entries[digest]
-            ok, error = self._save()
-            legacy_ok, legacy_error = self._save_legacy()
-            return (ok and legacy_ok), error or legacy_error
+            ok, error = self._persist(snapshot)
+            return ok, error
+
+    def remove_many(self, digests: Iterable[str]) -> tuple[int, list[str], str]:
+        """Remove several hashes and persist JSON + legacy whitelist only once."""
+        wanted = []
+        seen: set[str] = set()
+        for raw in digests or []:
+            digest = _normalize(str(raw or ""))
+            if digest and digest not in seen:
+                seen.add(digest)
+                wanted.append(digest)
+        removed = 0
+        missing: list[str] = []
+        with self._lock:
+            snapshot = self._snapshot()
+            for digest in wanted:
+                entry = self.entries.get(digest)
+                if entry is None:
+                    missing.append(digest)
+                    continue
+                if entry.path:
+                    key = os.path.normcase(os.path.abspath(entry.path))
+                    if self._path_index.get(key) == digest:
+                        self._path_index.pop(key, None)
+                del self.entries[digest]
+                removed += 1
+            if removed:
+                ok, error = self._persist(snapshot)
+                if not ok:
+                    return 0, missing, error
+        return removed, missing, ""
 
     def import_legacy(self) -> int:
         """Import hashes that exist only in the legacy whitelist file."""
         imported = 0
         with self._lock:
+            snapshot = self._snapshot()
             for digest in load_hashes(self.legacy_path):
                 if digest in self.entries:
                     continue
@@ -223,7 +303,11 @@ class TrustStore:
                                                    note="legacy hash whitelist")
                 imported += 1
             if imported:
-                self._save()
+                ok, error = self._save()
+                if not ok:
+                    self._restore_snapshot(snapshot)
+                    self.load_error = f"legacy import not saved: {error}"
+                    return 0
         return imported
 
     def sync_legacy(self) -> int:

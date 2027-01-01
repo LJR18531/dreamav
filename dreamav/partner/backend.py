@@ -105,7 +105,13 @@ _API_GUARD_PROC_OPS = {0x1: "create", 0x2: "duplicate"}
 _API_GUARD_REG_OPS = {
     0x1: "set_value", 0x2: "delete_value", 0x4: "create_key", 0x8: "delete_key",
     0x10: "rename_key", 0x20: "set_security", 0x40: "restore",
+    0x80: "load_key", 0x100: "unload_key", 0x200: "replace_key",
+    0x400: "save_key", 0x800: "query_key", 0x1000: "query_value",
+    0x2000: "enumerate_key", 0x4000: "enumerate_value",
+    0x8000: "open_key", 0x10000: "set_information_key", 0x20000: "query_security",
 }
+_API_GUARD_IMAGE_OPS = {0x1: "load"}
+_API_GUARD_THREAD_OPS = {0x1: "create"}
 
 
 def _api_guard_operation_names(type_name: str, operation: int) -> list[str]:
@@ -113,6 +119,10 @@ def _api_guard_operation_names(type_name: str, operation: int) -> list[str]:
         return [name for bit, name in _API_GUARD_PROC_OPS.items() if operation & bit]
     if type_name == "registry":
         return [name for bit, name in _API_GUARD_REG_OPS.items() if operation & bit]
+    if type_name == "kernel_image":
+        return [name for bit, name in _API_GUARD_IMAGE_OPS.items() if operation & bit]
+    if type_name == "thread_create":
+        return [name for bit, name in _API_GUARD_THREAD_OPS.items() if operation & bit]
     return []
 
 
@@ -207,8 +217,10 @@ def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
     type_code = _safe_int(raw.get("type_code"))
     type_name = str(raw.get("type") or {
         1: "process_access", 2: "registry", 3: "process_create",
+        4: "kernel_image", 5: "thread_create",
     }.get(type_code, ""))
-    if type_name not in ("process_access", "registry", "process_create"):
+    if type_name not in ("process_access", "registry", "process_create",
+                         "kernel_image", "thread_create"):
         return None
     operation = _safe_int(raw.get("operation"))
     operation_names = raw.get("operation_names")
@@ -275,8 +287,22 @@ def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
     if type_name == "registry":
         obj["registry_path"] = target
         obj["value_name"] = extra
+        op_name = op_names[0] if op_names else ""
+        if op_name in ("load_key", "unload_key", "replace_key", "restore", "save_key"):
+            obj["hive_file"] = extra
+        elif op_name == "rename_key":
+            obj["new_name"] = extra
     elif type_name == "process_create":
         obj["command_line"] = extra
+    elif type_name == "kernel_image":
+        obj["driver_path"] = target
+        obj["image_kind"] = extra
+        obj["driver_service"] = ""
+    elif type_name == "thread_create":
+        try:
+            obj["thread_id"] = int(extra)
+        except (TypeError, ValueError):
+            obj["thread_id"] = 0
     action = "blocked" if blocked else ("would_block" if would_block else "observed")
     labels = ["source:dreamav-api-guard-kernel", "guard:api_guard",
               f"guard:api_guard:{owner}", f"owner:{owner}",
@@ -286,7 +312,10 @@ def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
     return {
         "event": "api_guard_event",
         "source": "dreamav-api-guard-kernel",
-        "category": "registry" if type_name == "registry" else "process",
+        "category": (
+            "registry" if type_name == "registry"
+            else "driver" if type_name == "kernel_image" else "process"
+        ),
         "action": action,
         "subject": {"pid": caller_pid, "image": caller},
         "object": obj,

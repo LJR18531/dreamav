@@ -36,15 +36,16 @@ from ..features.utils import entropy_array
 
 # 只有这些「强壳」才值得开模拟器；UPX 走第 2 层，不进这里。
 SUSPECT_HINT_RE = re.compile(
-    r"vmprotect|vmp|themida|winlicense|enigma|obsidium|pelock|mpress|asprotect|"
-    r"aspack|armadillo|pecompact|nspack|fsg|petite|kkrunchy|molebox|thinstall|"
-    r"svkp|sdprotector|protector|packed|packer|加壳|壳",
+    r"vmprotect|vmp|themida|winlicense|enigma|obsidium|pelock|mpress|asprotect|aspr|"
+    r"aspack|armadillo|pecompact|nspack|fsg1?\.?33|fsg|petite|kkrunchy|molebox|thinstall|"
+    r"winupack|upack|packman|yoda|svkp|sdprotector|protector|packed|packer|加壳|壳",
     re.IGNORECASE,
 )
 UPX_HINT_RE = re.compile(r"\bupx\b|upx[0-9]|nrv|lzma", re.IGNORECASE)
 STRONG_SECTION_RE = re.compile(
     r"^\.?(vmp\d?|themida|winlice|enigma\d?|obsidium|pelock|mpress\d?|aspack|"
-    r"asprotect|petite|nsp\d?|fsg|kkrunchy|molebox|thinstall|svkp|packed|\.?ndata)",
+    r"asprotect|aspr|petite|nsp\d?|nspack|fsg|kkrunchy|molebox|thinstall|"
+    r"winupac|winupack|upack|packman|yoda|svkp|packed|\.?ndata)",
     re.IGNORECASE,
 )
 

@@ -72,3 +72,59 @@ def test_scan_file_reads_meta_severity(tmp_path: Path):
     assert engine.load() > 0
     hits = engine.scan_file(sample)
     assert hits and hits[0].severity == "high"
+
+
+@pytest.mark.skipif(not YARA_AVAILABLE, reason="yara-python 未安装")
+def test_compile_cache_hit_invalidates_on_change_and_recovers_from_corruption(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "mz.yar").write_text(
+        'rule MZ_CACHE_RULE { strings: $a = "YARA_CACHE_MZ_MARK" '
+        'condition: uint16(0) == 0x5A4D and $a }\n',
+        encoding="utf-8",
+    )
+    (rules / "any.yara").write_text(
+        'rule ANY_CACHE_RULE { strings: $a = "YARA_CACHE_ANY_MARK" condition: $a }\n',
+        encoding="utf-8",
+    )
+    cache = tmp_path / "cache"
+
+    first = YaraEngine([rules], enabled=True, cache_dir=cache)
+    assert first.load() == 2
+    assert first.cache_status == "miss"
+    assert first.mz_gated_files == ["mz"]
+    full_hits = [h.rule for h in first.scan_bytes(b"MZ" + b"\x00" * 32 + b"YARA_CACHE_ANY_MARK")]
+    non_mz_hits = [h.rule for h in first.scan_bytes(b"plain YARA_CACHE_ANY_MARK")]
+    skipped = first.scan_bytes(b"plain YARA_CACHE_MZ_MARK")
+    assert full_hits == ["ANY_CACHE_RULE"]
+    assert non_mz_hits == ["ANY_CACHE_RULE"]
+    assert skipped == []
+
+    second = YaraEngine([rules], enabled=True, cache_dir=cache)
+    assert second.load() == 2
+    assert second.cache_status == "hit"
+    assert second.rule_count == first.rule_count
+    assert second.mz_gated_files == ["mz"]
+    assert [h.rule for h in second.scan_bytes(b"MZ" + b"\x00" * 32 + b"YARA_CACHE_ANY_MARK")] == full_hits
+    assert [h.rule for h in second.scan_bytes(b"plain YARA_CACHE_ANY_MARK")] == non_mz_hits
+    assert second.scan_bytes(b"plain YARA_CACHE_MZ_MARK") == []
+
+    # 规则正文变化后缓存键必须变化，不能复用旧编译结果。
+    (rules / "any.yara").write_text(
+        'rule ANY_CACHE_RULE_V2 { strings: $a = "YARA_CACHE_V2_MARK" condition: $a }\n',
+        encoding="utf-8",
+    )
+    third = YaraEngine([rules], enabled=True, cache_dir=cache)
+    assert third.load() == 2
+    assert third.cache_status == "miss"
+    assert third.scan_bytes(b"plain YARA_CACHE_ANY_MARK") == []
+    assert [h.rule for h in third.scan_bytes(b"plain YARA_CACHE_V2_MARK")] == ["ANY_CACHE_RULE_V2"]
+
+    # 缓存损坏时静默回退重新编译，不产生加载错误。
+    for body in cache.glob("*.yrc"):
+        body.write_bytes(b"corrupted-cache")
+    fourth = YaraEngine([rules], enabled=True, cache_dir=cache)
+    assert fourth.load() == 2
+    assert fourth.cache_status == "invalid"
+    assert fourth.load_errors == []
+    assert [h.rule for h in fourth.scan_bytes(b"plain YARA_CACHE_V2_MARK")] == ["ANY_CACHE_RULE_V2"]

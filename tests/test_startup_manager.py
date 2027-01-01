@@ -73,6 +73,49 @@ def test_disable_and_enable_roundtrip(tmp_path: Path, monkeypatch) -> None:
         _delete_tree(winreg.HKEY_CURRENT_USER, test_path)
 
 
+def test_startup_folder_disable_and_enable_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "Startup"
+    folder.mkdir()
+    bat = folder / "DemoTask.bat"
+    bat.write_text("@echo off\r\necho demo\r\n", encoding="utf-8")
+    monkeypatch.setattr(st, "STARTUP_DIRS", (str(folder),))
+    monkeypatch.setattr(st, "RUN_KEYS", ())
+    monkeypatch.setattr(st, "BACKUP_PATH", tmp_path / "data" / "disabled.json")
+
+    listed = st.startup_items()
+    item = next(entry for entry in listed["items"] if entry["name"] == "DemoTask.bat")
+    assert item["kind"] == "startup_folder"
+    assert item["enabled"] is True and item["exists"] is True and item["can_disable"] is True
+
+    disabled = st.disable_startup(item["id"])
+    assert disabled["ok"] is True, disabled
+    assert not bat.exists()
+    entry = st._load_backup()[item["id"]]
+    assert entry["kind"] == "startup_folder"
+    backup_file = Path(entry["backup_path"])
+    assert backup_file.is_file() and backup_file.parent == tmp_path / "data" / "files"
+
+    listed = st.startup_items()
+    off = next(entry for entry in listed["items"] if entry["id"] == item["id"])
+    assert off["enabled"] is False and off["can_disable"] is True
+    assert off["name"] == "DemoTask.bat" and off["original_path"] == str(bat)
+
+    restored = st.enable_startup(item["id"])
+    assert restored["ok"] is True, restored
+    assert bat.is_file() and "echo demo" in bat.read_text(encoding="utf-8")
+    assert not backup_file.exists()
+    assert item["id"] not in st._load_backup()
+    listed = st.startup_items()
+    on = next(entry for entry in listed["items"] if entry["id"] == item["id"])
+    assert on["enabled"] is True and on["can_disable"] is True
+
+    again = st.disable_startup(item["id"])
+    assert again["ok"] is True
+    (tmp_path / "data" / "files").joinpath(Path(st._load_backup()[item["id"]]["backup_path"]).name).unlink()
+    missing = st.enable_startup(item["id"])
+    assert missing["ok"] is False and "备份文件不存在" in missing["error"]
+
+
 def test_disable_unknown_item_rejected() -> None:
     result = st.disable_startup("HKCU|Software\\NoSuchKey|NoSuchValue")
     assert result["ok"] is False

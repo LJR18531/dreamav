@@ -1,0 +1,265 @@
+{
+  "version": "0.58.0",
+  "timestamp": "2026-12-27 11:02:11",
+  "size_mb": 425.0,
+  "paths": {
+    "big_exe": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\dreamav_rt_bench\\big_read_test.exe",
+    "big_dat": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\dreamav_rt_bench\\big_read_test.dat",
+    "guard_32mb": "C:\\Users\\Lenovo\\AppData\\Local\\Temp\\dreamav_rt_bench\\guard_32mb.exe"
+  },
+  "raw_read_425mb": {
+    "runs": 5,
+    "total_mb": 425.0,
+    "best_ms": 117.3,
+    "median_ms": 119.6,
+    "best_mb_s": 3622.8,
+    "all_ms": [
+      120.8,
+      119.6,
+      118.5,
+      121.5,
+      117.3
+    ]
+  },
+  "rust_realtime_scan_425mb": {
+    "repeats": 3,
+    "best_ms": 426.0,
+    "all_ms": [
+      450.4,
+      438.1,
+      426.0
+    ],
+    "best_mb_s": 997.6,
+    "sha256": "bf6ebec2f31f13fde944c30ccdebca37b7495d596c22cd6735f3331f90870d66",
+    "is_pe": true,
+    "recommended": "fast_clean",
+    "needs_deep_scan": false,
+    "risk_flags": [],
+    "analyzed_prefix_bytes": 4194304,
+    "fast_path_limit_hit": true,
+    "rust_reported_elapsed_us": 425721,
+    "backend": "rust",
+    "version": "1.0"
+  },
+  "r0_gate_425mb_rust": {
+    "mode": "rust",
+    "cold_ms": [
+      427.5,
+      432.8,
+      426.8
+    ],
+    "cold_median_ms": 427.5,
+    "cache_hit_ms": 1.19,
+    "entry": {
+      "decision": "allow",
+      "verdict": "clean",
+      "fast_path": "rust-realtime",
+      "verdict_source": "rust-realtime-fast-clean",
+      "rust_version": "1.0",
+      "rust_elapsed_ms": 424.81,
+      "size": 445644800,
+      "sha256": "bf6ebec2f31f13fde944c30ccdebca37b7495d596c22cd6735f3331f90870d66",
+      "analyzed_prefix_bytes": 4194304,
+      "fast_path_limit_hit": true,
+      "reasons": [
+        "Rust 实时快扫：整文件 425.0MB 已流式校验 SHA-256，并分析前 4.0MB 头部/尾部特征，未命中需深扫的感染或高风险信号"
+      ]
+    },
+    "engine_constructed": false,
+    "base_working_set_mb": 44.54,
+    "end_working_set_mb": 45.44,
+    "peak_working_set_mb": 51.35,
+    "peak_delta_mb": 6.81
+  },
+  "r0_gate_425mb_old_full_engine": {
+    "mode": "old_full",
+    "engine_init_ms": 3667.6,
+    "cold_ms": [
+      18945.1
+    ],
+    "cold_median_ms": 18945.1,
+    "entry": {
+      "decision": "allow",
+      "verdict": "clean",
+      "score": 0.125,
+      "size": 445644800,
+      "sha256": "bf6ebec2f31f13fde944c30ccdebca37b7495d596c22cd6735f3331f90870d66",
+      "reasons": [
+        "大文件截断分析：只分析了前 256.0MB / 共 425.0MB（SHA256 仍是整文件真实哈希）",
+        "本次只有 tree 参与融合（其余模型未参与：短路跳过或未启用）",
+        "YARA 命中 HVM_AntiDebug_APIs"
+      ]
+    },
+    "base_working_set_mb": 44.64,
+    "end_working_set_mb": 499.5,
+    "peak_working_set_mb": 3054.45,
+    "peak_delta_mb": 3009.81
+  },
+  "r0_gate_speedup_x": 44.3,
+  "guard_32mb": {
+    "realtime_scan_file": {
+      "file_mb": 32.0,
+      "best_ms": 46.1,
+      "all_ms": [
+        49.4,
+        46.1,
+        48.7
+      ],
+      "verdict": "clean",
+      "fast_path": "rust_fast_clean",
+      "sha256": "f8b3308a2a6cbe8c05f568fb103e551d35e55c71773ec043ebea8b4e06702fef",
+      "analyzed_bytes": 4194304,
+      "rust_summary": {
+        "backend": "rust",
+        "version": "1.0",
+        "size": 33554432,
+        "sha256": "f8b3308a2a6cbe8c05f568fb103e551d35e55c71773ec043ebea8b4e06702fef",
+        "recommended": "fast_clean",
+        "risk_flags": [],
+        "analyzed_prefix_bytes": 4194304,
+        "fast_path_limit_hit": true,
+        "elapsed_ms": 48.53
+      },
+      "engine_status": {
+        "wrapper": "realtime-file-scan",
+        "display_name": "烛龙实时文件扫描",
+        "engine": "烛龙（内部 key=cobra）+ 主扫描引擎",
+        "hvm_enabled": false,
+        "hvm_seconds": 1.5,
+        "hvm": {
+          "available": true,
+          "backend": "unicorn+capstone（指令沙盘，不真执行）",
+          "deps": [
+            "unicorn",
+            "capstone"
+          ],
+          "missing": [],
+          "note": "HVM 就绪：仅对疑似强壳/VM 壳的 PE 按需模拟脱壳"
+        },
+        "repair_hint": true,
+        "infection_fast_path": true,
+        "mode": "落地文件先快速查感染，再完整扫描；强壳 PE 按需 HVM",
+        "scans": 0,
+        "fast_path_hits": 0,
+        "fast_path_avg_ms": 0.0,
+        "fast_path_max_ms": 0.0,
+        "rust_fast_scans": 3,
+        "rust_fast_clean": 3,
+        "rust_fast_malicious": 0,
+        "rust_fast_deep": 0,
+        "rust_fast_errors": 0,
+        "rust_fast_avg_ms": 47.9,
+        "rust_fast_max_ms": 49.2,
+        "fast_scan_threshold_bytes": 16777216,
+        "cobra_merged": 0,
+        "hvm_runs": 0,
+        "hvm_candidates": 0,
+        "hvm_errors": 0,
+        "repair_candidates": 0,
+        "last_error": ""
+      }
+    },
+    "scan_service_snapshot": {
+      "file_mb": 32.0,
+      "elapsed_ms": 57.5,
+      "python_read_open_file_calls": 0,
+      "python_bytes_read": 0,
+      "verdict": "clean",
+      "fast_path": "rust_fast_clean",
+      "analyzed_bytes": 4194304
+    },
+    "old_full_engine": {
+      "file_mb": 32.0,
+      "engine_init_ms": 1247.5,
+      "scan_ms": 2345.1,
+      "verdict": "clean",
+      "score": 0.1982,
+      "reasons": [
+        "本次只有 tree 参与融合（其余模型未参与：短路跳过或未启用）",
+        "YARA 命中 HVM_AntiDebug_APIs"
+      ]
+    }
+  },
+  "sidecar_event_pipeline": {
+    "backend": "rust-rdcw",
+    "ready_ms": 57.4,
+    "stop_ok": true,
+    "workload": {
+      "noise_files": 200,
+      "candidate_files": 5
+    },
+    "python_callbacks": 5,
+    "raw_events": 410,
+    "emitted_events": 5,
+    "suppressed_events": 405,
+    "counts": {
+      "burst_alerts": 0,
+      "burst_suppressed_events": 10,
+      "candidate_events": 5,
+      "candidates_dropped": 0,
+      "candidates_merged": 5,
+      "emitted_events": 5,
+      "ignored_ext": 400,
+      "ignored_internal": 0,
+      "ignored_prefix": 0,
+      "overflow_events": 0,
+      "raw_events": 410,
+      "removed_suppressed": 0,
+      "sensitive_events": 0,
+      "skipped_missing": 0,
+      "skipped_oversize": 0,
+      "skipped_unstable": 0
+    },
+    "python_event_share": 0.012195121951219513,
+    "rust_handled_share": 0.9878048780487805,
+    "elapsed_ms": 418.0,
+    "sample_callbacks": [
+      {
+        "action": "modified",
+        "path": "document_0.txt",
+        "burst_counted": true,
+        "count": 0
+      },
+      {
+        "action": "modified",
+        "path": "document_1.txt",
+        "burst_counted": true,
+        "count": 0
+      },
+      {
+        "action": "modified",
+        "path": "document_3.txt",
+        "burst_counted": true,
+        "count": 0
+      },
+      {
+        "action": "modified",
+        "path": "document_2.txt",
+        "burst_counted": true,
+        "count": 0
+      },
+      {
+        "action": "modified",
+        "path": "document_4.txt",
+        "burst_counted": true,
+        "count": 0
+      }
+    ]
+  },
+  "code_composition": {
+    "scope": "本轮新增的实时文件防护事件热路径 + 大文件快扫核心 + sidecar 接入层（不含既有 Guard 规则/UI/历史深扫代码）",
+    "rust_lines": {
+      "realtime.rs（Rust 实时快扫核心）": 720,
+      "realtime_watch.rs（事件过滤/突发/去抖）": 693,
+      "bin/dreamav-realtime.rs（原生 RDCW sidecar）": 614
+    },
+    "python_lines": {
+      "guard/rust_watcher.py（sidecar 客户端接入）": 358
+    },
+    "rust_total": 2027,
+    "python_total": 358,
+    "rust_share_pct": 84.99,
+    "python_share_pct": 15.01,
+    "note": "Guard 既有 Python 规则/UI/深扫代码未重写；被迁出的实时监控事件循环、突发聚合与快扫核心已在 Rust 中实现。"
+  }
+}

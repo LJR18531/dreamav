@@ -4,17 +4,21 @@
 ------------------
 DreamAV 的 ``YaraEngine`` 会扫描 ``data/rules``（含 ``data/rules/oss``）与
 ``data/rules_external``。网上 YARA 仓库许可证差异很大（GPL/DRL/Elastic/无证），
-不能直接整包拷进产品；本工具只允许显式列入 ``PACK_SPECS`` 的 MIT 来源，并执行：
+不能直接整包拷进产品；本工具只允许显式列入 ``PACK_SPECS`` 的宽松许可来源
+（MIT / BSD-2-Clause / BSD-3-Clause / Apache-2.0），并执行：
 
 1. 固定提交号（commit pin），不随上游分支漂移；
-2. 校验上游 LICENSE 文本包含 MIT 授权条款，原样复制到规则包目录（保留版权声明）；
+2. 校验上游许可证文本包含对应授权条款标记，原样复制到规则包目录（保留版权声明）；
 3. 逐文件 + 包内合并编译校验，坏规则/缺省规则直接失败，不落盘半成品；
-4. 检查规则文件 stem 与本地规则/其它包冲突（YaraEngine 以文件 stem 作为 namespace，
+4. 支持按路径白名单（include_paths / include_globs）只取指定子目录或具名规则，
+   例如只取仓库的 production/yara、只取 malware 目录，避免 generic/INFO/TTP 噪声；
+5. 检查规则文件 stem 与本地规则/其它包冲突（YaraEngine 以文件 stem 作为 namespace，
    重名会静默覆盖，所以这里必须硬失败）；
-5. 原样复制规则正文（不修改第三方规则），另写 ``dreamav_pack.json`` 侧车清单记录
-   来源 URL、commit、许可证 SHA256、逐文件 SHA256、排除文件及原因、缺省严重度策略；
-6. 所有包先在临时目录构建并做跨包合并编译，通过后原子替换，失败不破坏已有安装；
-7. ``--prune`` 才清理不在白名单内的旧包目录，``--check`` 只读复核已安装内容。
+6. 原样复制规则正文（不修改第三方规则），另写 ``dreamav_pack.json`` 侧车清单记录
+   来源 URL、commit、许可证 SHA256、逐文件 SHA256、排除文件及原因、路径选择、
+   缺省严重度策略；
+7. 所有包先在临时目录构建并做跨包合并编译，通过后原子替换，失败不破坏已有安装；
+8. ``--prune`` 才清理不在白名单内的旧包目录，``--check`` 只读复核已安装内容。
 
 默认安装目录：``data/rules/oss``（随打包脚本进入发布包，部署时作为程序自带规则更新；
 用户自己的规则仍放 ``data/rules_external`` / ``E:\\le\\rules``，部署时保留）。
@@ -29,6 +33,7 @@ DreamAV 的 ``YaraEngine`` 会扫描 ``data/rules``（含 ``data/rules/oss``）�
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -96,6 +101,170 @@ PACK_SPECS: tuple[dict[str, Any], ...] = (
         "license_markers": ("Permission is hereby granted, free of charge", "THE SOFTWARE IS PROVIDED"),
         "rule_root": "rules",
         # 含通用启发式与 hacktools 规则，默认仅作 medium 证据，不单独硬阻断。
+        "default_severity": "medium",
+        # 全量 30,157 白样本复验发现以下 4 条规则在良性文件上误命中，显式排除：
+        # - Avaddon 以 5 个常见 JSON 字段名即可命中普通 PE（命中 12 条白样本）；
+        # - Extract_MachineKey_SharePoint（TOOL/Webshell）命中 9 条白样本；
+        # - DotNet_Reactor / PyInstaller 是 INFO 打包器识别规则（各命中 2 条白样本）。
+        "exclude_paths": (
+            "ransomware/Avaddon.yar",
+            "hacktools/Extract_MachineKey_SharePoint.yar",
+            "generic/DotNet_Reactor.yar",
+            "generic/PyInstaller.yar",
+        ),
+        "exclude_reasons": {
+            "ransomware/Avaddon.yar": "全量白样本误命中 12 条：5 个常见 JSON 字段名组合过宽",
+            "hacktools/Extract_MachineKey_SharePoint.yar": "全量白样本误命中 9 条：TOOL/Webshell 规则噪声高",
+            "generic/DotNet_Reactor.yar": "全量白样本误命中 2 条：INFO 打包器识别不是恶意判定",
+            "generic/PyInstaller.yar": "全量白样本误命中 2 条：INFO 打包器识别不是恶意判定",
+        },
+        "downgrade_meta": {},
+    },
+    {
+        "name": "bsd2_mandiant",
+        "title": "Mandiant Red Team Tool Countermeasures YARA",
+        "repo_url": "https://github.com/mandiant/red_team_tool_countermeasures.git",
+        "repo_url_human": "https://github.com/mandiant/red_team_tool_countermeasures",
+        "commit": "3561b71724dbfa3e2bb78106aaa2d7f8b892c43b",
+        "license_spdx": "BSD-2-Clause",
+        "license_file": "LICENSE.txt",
+        "license_markers": (
+            "Redistributions of source code must retain the above copyright notice",
+            "Redistributions in binary form must reproduce the above copyright notice",
+            "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS",
+        ),
+        "rule_root": "rules",
+        # 只取各家族 production/yara 的成品规则；supplemental 为实验/狩猎规则，不纳入默认扫描。
+        "include_globs": ("*/production/yara/*.yar",),
+        "default_severity": "medium",
+        "exclude_paths": (),
+        "downgrade_meta": {},
+    },
+    {
+        "name": "mit_100days2025",
+        "title": "100DaysofYARA 2025 精选恶意家族规则",
+        "repo_url": "https://github.com/100DaysofYARA/2025.git",
+        "repo_url_human": "https://github.com/100DaysofYARA/2025",
+        "commit": "85e4334287f0befc9ad46b99a716be1b8e4759aa",
+        "license_spdx": "MIT",
+        "license_markers": ("Permission is hereby granted, free of charge", "THE SOFTWARE IS PROVIDED"),
+        "rule_root": ".",
+        # 只取明确具名恶意家族/Webshell 规则；排除 ProgramLanguage、INFO、SUSP、TTP 与缺少
+        # condition 或依赖未启用模块的损坏文件（24 个文件中仅 10 个入选）。
+        # Day_20_qbit_stealer.yara 不纳入：其中 HUNT_QBIT_STEALER_DEV 用 any of 匹配
+        # 4 个短 dev 标识（如 N1k7/CrabCat），全量白样本误命中 4 条。
+        "include_paths": (
+            "albertzsigovits/day0_ToxicEyeRAT.yar",
+            "albertzsigovits/day1_CruLoader.yar",
+            "denice/agenda_ransomware.yara",
+            "glesnewich/MAL_SugarWraith_Loader.yar",
+            "intelcorgi/Day_53_Coyote_Banking_Trojan.yara",
+            "tenbite/CL0P_MOVEit_Webshell_CVE_2023_34362.yar",
+            "tenbite/Joomla_ CVE-2023-23752_exploit_detection.yar",
+            "tenbite/webc2_greencat_malware.yar",
+            "tenbite/webshell_alfa_obfuscated_php.yara",
+            "cioaonk/ROOT_SUTERUSU.yar",
+        ),
+        "default_severity": "medium",
+        "exclude_paths": (),
+        "downgrade_meta": {},
+    },
+    {
+        "name": "apache2_airbnb",
+        "title": "Airbnb BinaryAlert Public Malware Rules",
+        "repo_url": "https://github.com/airbnb/binaryalert.git",
+        "repo_url_human": "https://github.com/airbnb/binaryalert",
+        "commit": "f979bcfc295a0ab4daa810ee224d4e96c3d45174",
+        "license_spdx": "Apache-2.0",
+        "license_file": "LICENSE",
+        "license_markers": (
+            "Apache License",
+            "Version 2.0, January 2004",
+            "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+        ),
+        "rule_root": "rules/public/malware",
+        # 只取 public/malware（不取 hacktool）；两条 macOS 规则依赖 yara-python 4.5.4 未启用的
+        # MachO 模块，无法编译，显式排除。
+        "exclude_paths": (
+            "macos/malware_macos_apt_sofacy_xagent.yara",
+            "macos/malware_macos_proton_rat_generic.yara",
+        ),
+        "default_severity": "medium",
+        "downgrade_meta": {},
+    },
+    {
+        "name": "mit_godaddy",
+        "title": "GoDaddy YARA Rules（具名恶意家族子集）",
+        "repo_url": "https://github.com/godaddy/yara-rules.git",
+        "repo_url_human": "https://github.com/godaddy/yara-rules",
+        "commit": "08995c96ae01485c25dc55f912033eb1b2237231",
+        "license_spdx": "MIT",
+        "license_file": "LICENSE.md",
+        "license_markers": ("Permission is hereby granted, free of charge", "THE SOFTWARE IS PROVIDED"),
+        "rule_root": ".",
+        # 只取具名恶意家族规则；不取 packers/（正常加壳软件会命中）、features/、utility/
+        # 与 example/template，且排除依赖旧版 YARA 宏（IsPeFile 等）或 include 无法单独编译的文件。
+        "include_paths": (
+            "alphacrypt.yara",
+            "appraisel.yara",
+            "granite_coroner.yara",
+            "l_exe.yara",
+            "mimikatz.yara",
+            "regin.yara",
+            "turla.yara",
+            "wiper.yara",
+        ),
+        "default_severity": "medium",
+        "exclude_paths": (),
+        "downgrade_meta": {},
+    },
+    {
+        "name": "mit_stairwell",
+        "title": "Stairwell Threat Research — WhisperGate",
+        "repo_url": "https://github.com/stairwell-inc/threat-research.git",
+        "repo_url_human": "https://github.com/stairwell-inc/threat-research",
+        "commit": "e5d0aa858575768619c824ace1f512c241874980",
+        "license_spdx": "MIT",
+        "license_markers": ("Permission is hereby granted, free of charge", "THE SOFTWARE IS PROVIDED"),
+        "rule_root": "whispergate",
+        # cerebro-string-mutations 里的 Methodology_* 通用样本规则只用于方法演示，不进默认扫描。
+        "include_paths": ("WhiteBlackCrypt.yara",),
+        "default_severity": "medium",
+        "exclude_paths": (),
+        "downgrade_meta": {},
+    },
+    {
+        "name": "bsd3_tenable",
+        "title": "Tenable YARA Rules（Malware / Webshell）",
+        "repo_url": "https://github.com/tenable/yara-rules.git",
+        "repo_url_human": "https://github.com/tenable/yara-rules",
+        "commit": "e7e0a8947c3a798ee2f2b44f0c1b6fd0f8a0daba",
+        "license_spdx": "BSD-3-Clause",
+        "license_file": "LICENSE.md",
+        "license_markers": (
+            "Redistributions of source code must retain the above copyright notice",
+            "Redistributions in binary form must reproduce the above copyright notice",
+            "Neither the name of",
+            "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS",
+        ),
+        "rule_root": ".",
+        # generic/elf_format.yar 面向任意 ELF 的结构异常/通用特征，噪声大，不纳入默认文件扫描。
+        "exclude_paths": ("generic/elf_format.yar",),
+        "default_severity": "medium",
+        "downgrade_meta": {},
+    },
+    {
+        "name": "mit_telekom_icedid",
+        "title": "Telekom Security Malware Analysis — IcedID",
+        "repo_url": "https://github.com/telekom-security/malware_analysis.git",
+        "repo_url_human": "https://github.com/telekom-security/malware_analysis",
+        "commit": "755efb66586f53fea34926f78a8d2054a8e8e74b",
+        "license_spdx": "MIT",
+        # 该仓库仅 icedid/ 子目录带明确 MIT LICENSE；其余家族许可不明，不纳入。
+        "license_file": "icedid/LICENSE",
+        "license_markers": ("Permission is hereby granted, free of charge", "THE SOFTWARE IS PROVIDED"),
+        "rule_root": "icedid",
+        "include_paths": ("icedid_20210507.yar",),
         "default_severity": "medium",
         "exclude_paths": (),
         "downgrade_meta": {},
@@ -220,20 +389,27 @@ def build_pack_stage(spec: dict[str, Any], source_dir: Path, stage_dir: Path) ->
         raise SyncError(f"yara-python 不可用: {exc}") from exc
 
     name = str(spec["name"])
-    license_path = source_dir / LICENSE_NAME
+    license_rel = str(spec.get("license_file") or LICENSE_NAME)
+    license_path = source_dir / license_rel
     if not license_path.is_file():
-        raise SyncError(f"{name}: 上游缺少 {LICENSE_NAME} 文件")
+        raise SyncError(f"{name}: 上游缺少 {license_rel} 文件")
     license_bytes = license_path.read_bytes()
     try:
         license_text = license_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise SyncError(f"{name}: LICENSE 不是 UTF-8 文本: {exc}") from exc
+        raise SyncError(f"{name}: {license_rel} 不是 UTF-8 文本: {exc}") from exc
     check_license(license_text, spec)
 
     rule_root = source_dir / str(spec.get("rule_root") or ".")
     if not rule_root.is_dir():
         raise SyncError(f"{name}: 规则根目录不存在: {rule_root}")
     excludes = {str(p).replace("\\", "/") for p in spec.get("exclude_paths") or ()}
+    exclude_reasons = {
+        str(k).replace("\\", "/"): str(v)
+        for k, v in (spec.get("exclude_reasons") or {}).items()
+    }
+    include_paths = {str(p).replace("\\", "/") for p in spec.get("include_paths") or ()}
+    include_globs = tuple(str(p).replace("\\", "/") for p in spec.get("include_globs") or ())
     candidates = _rule_files(rule_root)
     if len(candidates) > MAX_PACK_FILES:
         raise SyncError(f"{name}: 规则文件数 {len(candidates)} 超过上限 {MAX_PACK_FILES}")
@@ -256,12 +432,26 @@ def build_pack_stage(spec: dict[str, Any], source_dir: Path, stage_dir: Path) ->
     total_bytes = 0
     total_rules = 0
     resolved_root = rule_root.resolve()
+    has_include_filter = bool(include_paths or include_globs)
+    matched_include_paths: set[str] = set()
+    matched_include_globs: set[str] = set()
 
     for path in candidates:
         rel = path.resolve().relative_to(resolved_root).as_posix()
         if rel in excludes:
-            excluded.append({"path": rel, "reason": "白名单显式排除（不适合默认文件扫描）"})
+            excluded.append({
+                "path": rel,
+                "reason": exclude_reasons.get(rel, "白名单显式排除（不适合默认文件扫描）"),
+            })
             continue
+        if has_include_filter:
+            hit_exact = rel in include_paths
+            hit_globs = [pat for pat in include_globs if fnmatch.fnmatchcase(rel, pat)]
+            if not (hit_exact or hit_globs):
+                continue
+            if hit_exact:
+                matched_include_paths.add(rel)
+            matched_include_globs.update(hit_globs)
         raw = path.read_bytes()
         if len(raw) > MAX_RULE_FILE_BYTES:
             raise SyncError(f"{name}: 规则文件过大 {rel} ({len(raw)} bytes)")
@@ -301,6 +491,12 @@ def build_pack_stage(spec: dict[str, Any], source_dir: Path, stage_dir: Path) ->
             "rules": len(parsed_rules),
         })
 
+    missing_paths = sorted(include_paths - matched_include_paths)
+    if missing_paths:
+        raise SyncError(f"{name}: include_paths 中的文件不存在或未通过选择: {missing_paths[:4]}")
+    missing_globs = sorted(set(include_globs) - matched_include_globs)
+    if missing_globs:
+        raise SyncError(f"{name}: include_globs 未匹配到任何规则文件: {missing_globs}")
     if not files_manifest:
         raise SyncError(f"{name}: 没有可导入的规则文件")
     try:
@@ -316,7 +512,12 @@ def build_pack_stage(spec: dict[str, Any], source_dir: Path, stage_dir: Path) ->
         "source_commit": str(spec.get("commit") or ""),
         "license": str(spec.get("license_spdx") or ""),
         "license_file": LICENSE_NAME,
+        "source_license_file": license_rel,
         "license_sha256": sha256_bytes(license_bytes),
+        "selection": {
+            "include_paths": sorted(include_paths),
+            "include_globs": list(include_globs),
+        },
         "default_severity": default_severity,
         "rule_severity": dict(sorted(rule_severity.items())),
         "rules": total_rules,

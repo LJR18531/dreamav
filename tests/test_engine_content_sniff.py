@@ -23,7 +23,9 @@ NOTEPAD = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "notepad.
 
 @pytest.fixture(scope="module")
 def engine():
-    return ScanEngine(Config(), use_cnn=True, use_yara=False, use_hashes=False,
+    # config.json 现含 engines.enabled（优先级高于旧 use_* 布尔参数），
+    # 这里显式只选 tree+cnn，等价于测试原本的 use_cnn=True/use_hashes=False 意图。
+    return ScanEngine(Config(), engines=["tree", "cnn"], use_yara=False,
                       use_packers=False, use_enzyme=False)
 
 

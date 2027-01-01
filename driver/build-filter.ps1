@@ -132,4 +132,8 @@ $info = [ordered]@{
 $info | ConvertTo-Json | Set-Content -Path (Join-Path $outDir 'filter-build-info.json') -Encoding utf8
 Write-Host "OK $sys" -ForegroundColor Green
 Write-Host "SHA256 $hash"
-Write-Host "签名状态：$($info.signed)（未签名，不能直接加载）"
+if ($info.signed -eq 'Valid') {
+    Write-Host "签名状态：Valid（已签名，可加载）"
+} else {
+    Write-Host "签名状态：$($info.signed)（未签名，不能直接加载）"
+}

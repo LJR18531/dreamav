@@ -69,22 +69,31 @@ def evaluate_driver_event(event: dict[str, Any], *,
 
 
 def evaluate_client_batch(client: Any, *, event_limit: int = 128,
-                          image_limit: int = 64, thread_limit: int = 32) -> list[dict[str, Any]]:
+                          image_limit: int = 64, thread_limit: int = 32,
+                          collect: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Drain the R0 control device queues and evaluate shared WESP defence rules.
 
     Each returned row is ``{"normalized": ..., "matches": [...], "blocked": bool}``.
     Events with neither a rule match nor a native block are dropped to keep the
     Guard audit readable.  Missing/unsupported drain methods are ignored so the
     poller also tolerates older or mocked clients.
+
+    When ``collect`` is provided, the raw drained ``events``, ``images`` and
+    ``threads`` lists are copied into it so higher-level bridges can consume
+    the same batch without racing on the kernel queues.
     """
     rows: list[dict[str, Any]] = []
+    collected_events: list[dict[str, Any]] = []
+    collected_images: list[dict[str, Any]] = []
+    collected_threads: list[dict[str, Any]] = []
     drain_events = getattr(client, "drain_events", None)
     if callable(drain_events):
         try:
             raw_events = drain_events(event_limit) or []
         except Exception:  # noqa: BLE001 - 队列读取失败由下一轮重试
             raw_events = []
-        for raw in raw_events:
+        collected_events = [raw for raw in raw_events if isinstance(raw, dict)]
+        for raw in collected_events:
             if not isinstance(raw, dict):
                 continue
             normalized = normalize_driver_event(raw)
@@ -100,9 +109,8 @@ def evaluate_client_batch(client: Any, *, event_limit: int = 128,
             raw_images = drain_images(image_limit) or []
         except Exception:  # noqa: BLE001
             raw_images = []
-        for raw in raw_images:
-            if not isinstance(raw, dict):
-                continue
+        collected_images = [raw for raw in raw_images if isinstance(raw, dict)]
+        for raw in collected_images:
             normalized = normalize_image_event(raw)
             matches = evaluate_event(normalized)
             if matches:
@@ -113,8 +121,9 @@ def evaluate_client_batch(client: Any, *, event_limit: int = 128,
             raw_threads = drain_threads(thread_limit) or []
         except Exception:  # noqa: BLE001
             raw_threads = []
-        for raw in raw_threads:
-            if not isinstance(raw, dict) or str(raw.get("event") or "") != "created":
+        collected_threads = [raw for raw in raw_threads if isinstance(raw, dict)]
+        for raw in collected_threads:
+            if str(raw.get("event") or "") != "created":
                 continue
             flags = int(raw.get("flags") or 0)
             remote = bool(raw.get("remote_create") or raw.get("remote") or (flags & 0x00000001))
@@ -127,6 +136,10 @@ def evaluate_client_batch(client: Any, *, event_limit: int = 128,
             matches = evaluate_event(normalized)
             if matches:
                 rows.append({"normalized": normalized, "matches": matches, "blocked": False})
+    if collect is not None:
+        collect["events"] = collected_events
+        collect["images"] = collected_images
+        collect["threads"] = collected_threads
     return rows
 
 
@@ -141,11 +154,11 @@ def parity_matrix() -> dict[str, Any]:
     return {
         "backend": "r0",
         "driver": "DreamAVKernel",
-        "version_expected": "0.15.0+",
+        "version_expected": "0.17.0+",
         "coverage": {
             "process_create": {"status": "native",
-                               "mechanism": "PsSetCreateProcessNotifyRoutineEx",
-                               "limitation": "无完整命令行，仅映像路径/父 PID"},
+                               "mechanism": "PsSetCreateProcessNotifyRoutineEx + 0.17.0 进程事件队列（含 PS_CREATE_NOTIFY_INFO.CommandLine）",
+                               "limitation": "命令行超过 1023 字符会截断并标记 command_truncated"},
             "process_terminate": {"status": "native", "mechanism": "process exit notify"},
             "process_load_image": {"status": "native",
                                    "mechanism": "PsSetLoadImageNotifyRoutine + 映像审计队列",

@@ -137,23 +137,25 @@ function domainFromUrl(rawUrl) {
   }
 }
 
-async function lookupLocalBridge(domain, config) {
+async function lookupLocalBridge(domain, config, rawUrl = "") {
   const now = Date.now();
-  const cached = bridgeCache.get(domain);
+  const cacheKey = rawUrl || domain;
+  const cached = bridgeCache.get(cacheKey);
   if (cached && now - cached.at < (cached.found ? 600000 : 60000)) {
     return cached.found;
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
   try {
+    const urlParam = rawUrl ? `&url=${encodeURIComponent(rawUrl)}` : "";
     const response = await fetch(
-      `${config.url}/api/url_lookup?domain=${encodeURIComponent(domain)}`,
+      `${config.url}/api/url_lookup?domain=${encodeURIComponent(domain)}${urlParam}`,
       { cache: "no-store", signal: controller.signal }
     );
     if (!response.ok) return false;
     const data = await response.json();
-    const found = Boolean(data && data.ok && data.found);
-    bridgeCache.set(domain, { found, at: now });
+    const found = Boolean(data && data.ok && (data.block || data.found));
+    bridgeCache.set(cacheKey, { found, at: now });
     while (bridgeCache.size > 1200) {
       bridgeCache.delete(bridgeCache.keys().next().value);
     }
@@ -172,7 +174,7 @@ async function handleBridgeNavigation(details) {
   if (!config.enabled) return;
   const domain = domainFromUrl(details.url);
   if (!domain) return;
-  if (await lookupLocalBridge(domain, config)) {
+  if (await lookupLocalBridge(domain, config, details.url)) {
     try {
       await chrome.tabs.update(details.tabId, {
         url: chrome.runtime.getURL(`blocked.html?domain=${encodeURIComponent(domain)}`)

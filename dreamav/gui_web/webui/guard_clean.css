@@ -1,0 +1,715 @@
+/* DreamAV · 主动防御信息减法（第九轮）
+ * 保留全部控件与 DOM ID，只收敛主动防御各分区的密度：
+ * 1) 页头说明按钮与标题同行；2) 概览策略区改为头部操作 + 2×2 字段 + 4 列模块胶囊；
+ * 3) 体检、驱动、内存、增强治理、网络、规则统一压缩留白，长说明收进悬停提示。
+ */
+
+/* ------------------------------------------------------------ 页头：标题与说明按钮同行 */
+html[data-theme] .panel-heading {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+  row-gap: 0;
+  min-width: 0;
+}
+html[data-theme] .panel-heading .eyebrow { flex: 0 0 100%; margin-bottom: 1px !important; }
+html[data-theme] .panel-heading .min-info-btn {
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px;
+  margin: 0 !important;
+  align-self: center !important;
+  border-radius: 50% !important;
+}
+
+/* 分区切换依赖 hidden 属性；下面这些卡片改为 flex/grid 后仍必须让 hidden 优先 */
+html[data-theme] #amsi-card[hidden],
+html[data-theme] #memory-card[hidden],
+html[data-theme] #enhanced-defense-card[hidden],
+html[data-theme] .panel-view[data-view="guard"] #wesp-card[hidden],
+html[data-theme] #r0-file-panel[hidden],
+html[data-theme] #guard-decoy-card[hidden],
+html[data-theme] #self-ppl-card[hidden],
+html[data-theme] #network-enh-card[hidden],
+html[data-theme] #etw-card[hidden],
+html[data-theme] #wfp-card[hidden],
+html[data-theme] #guard-protected-card[hidden],
+html[data-theme] #guard-rules-card[hidden],
+html[data-theme] #rule-studio-card[hidden],
+html[data-theme] #guard-health-card[hidden],
+html[data-theme] #guard-policy-card[hidden],
+html[data-theme] #onboarding-card[hidden],
+html[data-theme] #guard-pending-card[hidden],
+html[data-theme] #guard-events-card[hidden],
+html[data-theme] #guard-more[hidden] { display: none !important; }
+
+/* ------------------------------------------------------------ 通用：长说明折叠后的悬停提示 */
+html[data-theme] .gc-hidden-desc,
+html[data-theme] .gc-collapsed-desc { display: none !important; }
+html[data-theme] .gc-help { cursor: help; }
+html[data-theme] .gc-help::after {
+  content: "i";
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 6px;
+  border: 1px solid var(--c-line);
+  border-radius: 50%;
+  background: var(--c-surface-2);
+  color: var(--c-faint);
+  font: 700 9px/1 ui-sans-serif, system-ui, sans-serif;
+  font-style: normal;
+  vertical-align: 1px;
+  cursor: help;
+}
+html[data-theme="dark"] .gc-help::after { background: rgba(255, 255, 255, .05); }
+
+/* ------------------------------------------------------------ 主动防御整体节奏 */
+html[data-theme] .panel-view[data-view="guard"] { gap: 12px !important; }
+html[data-theme] .panel-view[data-view="guard"] > .subtabs { margin-bottom: 0 !important; }
+html[data-theme] .panel-view[data-view="guard"] > .panel-card {
+  margin-top: 0 !important;
+  gap: 10px !important;
+  border-radius: 16px !important;
+}
+html[data-theme] .panel-view[data-view="guard"] .card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+html[data-theme] .panel-view[data-view="guard"] .panel-card .kv { padding: 5px 0 !important; line-height: 1.45; }
+html[data-theme] .panel-view[data-view="guard"] .panel-card .kv > span { color: var(--c-muted); }
+html[data-theme] .panel-view[data-view="guard"] .sandbox-actions { margin: 2px 0 0 !important; padding: 0 !important; gap: 6px; }
+html[data-theme] .panel-view[data-view="guard"] .guard-grid { gap: 10px 14px !important; margin: 0 !important; }
+html[data-theme] .panel-view[data-view="guard"] .enh-card-head { align-items: flex-start; gap: 10px 14px; flex-wrap: wrap; }
+html[data-theme] .panel-view[data-view="guard"] .enh-card-head > span { display: flex; flex-wrap: wrap; gap: 6px; }
+html[data-theme] .panel-view[data-view="guard"] .enh-card-head .btn-sm { min-height: 28px; padding: 0 10px; }
+html[data-theme] .panel-view[data-view="guard"] .enh-card-title { margin: 0 !important; }
+html[data-theme] .panel-view[data-view="guard"] .gc-collapsed-desc { display: none !important; }
+
+/* ------------------------------------------------------------ 概览 · 防护体检 */
+html[data-theme] #guard-health-card { display: flex !important; flex-direction: column; gap: 9px !important; }
+html[data-theme] #guard-health-card .card-head-row { margin: 0 !important; }
+html[data-theme] #guard-health-card .health-overview {
+  display: flex !important;
+  align-items: center !important;
+  gap: 13px !important;
+  padding: 10px 14px !important;
+  border: 1px solid var(--c-line) !important;
+  border-radius: 12px !important;
+  background: var(--c-surface-2) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #guard-health-card .health-score {
+  flex: 0 0 52px;
+  width: 52px;
+  height: 52px;
+  min-width: 52px;
+  margin: 0 !important;
+  border-radius: 15px !important;
+  font-size: 23px !important;
+  line-height: 1 !important;
+  background: var(--c-surface) !important;
+  color: var(--c-accent) !important;
+  box-shadow: inset 0 0 0 1px var(--c-line) !important;
+}
+html[data-theme] #guard-health-card .health-summary { font-size: 13px !important; font-weight: 650; line-height: 1.4 !important; }
+html[data-theme] #guard-health-card .health-sub { margin-top: 2px !important; font-size: 11.3px !important; color: var(--c-faint) !important; line-height: 1.45; }
+html[data-theme] #guard-health-card .health-checks {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 7px !important;
+}
+html[data-theme] #guard-health-checks .health-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-height: 0 !important;
+  height: auto !important;
+  padding: 8px 10px !important;
+  border: 1px solid var(--c-line) !important;
+  border-radius: 10px !important;
+  background: var(--c-surface-2) !important;
+  cursor: help;
+}
+html[data-theme] #guard-health-checks .health-check.is-warn {
+  border-color: rgba(217, 119, 6, .26) !important;
+  background: rgba(245, 158, 11, .075) !important;
+}
+html[data-theme] #guard-health-checks .health-check.is-fail {
+  border-color: rgba(220, 38, 38, .26) !important;
+  background: rgba(239, 68, 68, .07) !important;
+}
+html[data-theme] #guard-health-checks .health-check-dot { margin-top: 4px; flex: 0 0 auto; }
+html[data-theme] #guard-health-checks .health-check-main { min-width: 0; flex: 1; }
+html[data-theme] #guard-health-checks .health-check-title { font-size: 12px !important; font-weight: 650 !important; line-height: 1.4; }
+html[data-theme] #guard-health-checks .health-check-detail {
+  margin-top: 1px !important;
+  font-size: 11px !important;
+  line-height: 1.45 !important;
+  color: var(--c-muted) !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] #guard-health-checks .health-check-hint { display: none !important; }
+
+/* ------------------------------------------------------------ 概览 · 防护策略 */
+html[data-theme] #guard-policy-card { display: flex !important; flex-direction: column; gap: 9px !important; }
+html[data-theme] .gc-policy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+html[data-theme] .gc-policy-head .card-title { margin: 0 !important; }
+html[data-theme] .gc-policy-head > .sandbox-actions {
+  margin: 0 !important;
+  padding: 0 !important;
+  display: flex !important;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px !important;
+}
+html[data-theme] .gc-policy-head > .sandbox-actions .btn-sm { min-height: 29px !important; padding: 0 12px !important; }
+html[data-theme] .gc-policy-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 14px;
+  padding: 11px 13px;
+  border: 1px solid var(--c-line);
+  border-radius: 12px;
+  background: var(--c-surface-2);
+}
+html[data-theme] .gc-policy-fields > .field { margin: 0 !important; gap: 4px !important; min-width: 0; }
+html[data-theme] .gc-policy-fields > .field > span { font-size: 11.3px !important; font-weight: 600; color: var(--c-muted); }
+html[data-theme] .gc-policy-fields .select {
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 28px 0 10px !important;
+  border-radius: 9px !important;
+  font-size: 12.3px !important;
+}
+html[data-theme] #guard-policy-card > label.check:has(#guard-ask) {
+  margin: 0 !important;
+  padding: 8px 11px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: var(--c-surface-2);
+  font-size: 11.8px;
+  line-height: 1.45;
+}
+html[data-theme] #guard-policy-card .guard-modules {
+  display: grid !important;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  gap: 6px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+html[data-theme] #guard-policy-card .guard-modules .check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 !important;
+  padding: 7px 9px;
+  border: 1px solid var(--c-line);
+  border-radius: 9px;
+  background: var(--c-surface);
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+html[data-theme] #guard-policy-card .guard-modules .check:hover { border-color: var(--c-accent-line); background: var(--c-accent-soft); }
+html[data-theme] #guard-policy-card .guard-modules .check input { margin: 0 !important; flex: 0 0 auto; }
+html[data-theme] #guard-policy-card .clarity-reveal,
+html[data-theme] #guard-policy-card .clarity-extra { margin-top: 0 !important; }
+html[data-theme] #guard-policy-card > #guard-note {
+  margin: 0 !important;
+  padding: 2px 2px 0 !important;
+  font-size: 11.3px !important;
+  line-height: 1.5 !important;
+  color: var(--c-faint) !important;
+}
+html[data-theme] #guard-advanced-options { gap: 9px 14px !important; padding: 11px 13px !important; border-radius: 12px !important; }
+
+/* ------------------------------------------------------------ 概览 · 防护组件条 / 空态卡 / 更多 */
+html[data-theme] #onboarding-card {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 14px;
+  row-gap: 4px;
+  padding: 11px 16px !important;
+}
+html[data-theme] #onboarding-card > .card-title { grid-column: 1; grid-row: 1; margin: 0 !important; }
+html[data-theme] #onboarding-card > #onboarding-text {
+  grid-column: 1;
+  grid-row: 2;
+  margin: 0 !important;
+  padding: 0 !important;
+  font-size: 11.3px !important;
+  line-height: 1.5 !important;
+  color: var(--c-faint) !important;
+}
+html[data-theme] #onboarding-card > .sandbox-actions {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  margin: 0 !important;
+  padding: 0 !important;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px !important;
+}
+html[data-theme] #guard-pending-card.gc-empty-card {
+  padding: 10px 16px !important;
+}
+html[data-theme] #guard-pending-card.gc-empty-card > .guard-prompts { display: none !important; }
+html[data-theme] #guard-pending-card.gc-empty-card > .card-title { margin: 0 !important; }
+html[data-theme] #guard-pending-card.gc-empty-card > .card-title::after {
+  content: "没有待处理事件";
+  margin-left: 2px;
+  font-size: 11.3px;
+  font-weight: 400;
+  color: var(--c-faint);
+}
+html[data-theme] #guard-events-card.gc-empty-card { padding: 10px 16px !important; }
+html[data-theme] #guard-events-card.gc-empty-card > .guard-events { display: none !important; }
+html[data-theme] #guard-events-card.gc-empty-card > .card-title { margin: 0 !important; }
+html[data-theme] #guard-events-card.gc-empty-card .guard-filter { height: 28px !important; }
+html[data-theme] #guard-more { margin-top: 0 !important; }
+html[data-theme] #guard-more .clarity-more-toggle { padding: 11px 14px !important; border-radius: 12px !important; }
+
+/* ------------------------------------------------------------ 病毒防御 · AMSI / 内存 / 增强治理 */
+html[data-theme] #amsi-card,
+html[data-theme] #memory-card { display: flex !important; flex-direction: column; gap: 9px !important; }
+html[data-theme] #amsi-card .sandbox-actions { margin-top: 0 !important; }
+html[data-theme] #memory-card .guard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+html[data-theme] #memory-card .check { font-size: 11.8px; line-height: 1.45; margin: 0 !important; }
+html[data-theme] #memory-card .sandbox-actions { margin-top: 2px !important; }
+html[data-theme] #memory-results { margin-top: 0 !important; }
+
+html[data-theme] #enhanced-defense-card,
+html[data-theme] #rule-studio-card {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 24px !important;
+  row-gap: 0 !important;
+  align-items: start;
+}
+html[data-theme] #enhanced-defense-card > *,
+html[data-theme] #rule-studio-card > * { grid-column: 1 / -1; min-width: 0; }
+html[data-theme] #enhanced-defense-card > .kv,
+html[data-theme] #rule-studio-card > .kv {
+  grid-column: span 1;
+  margin: 0 !important;
+  padding: 6px 0 !important;
+  border-bottom: 1px solid var(--c-line-soft);
+}
+html[data-theme] #enhanced-defense-card > .enh-card-head,
+html[data-theme] #rule-studio-card > .enh-card-head { padding-bottom: 2px; }
+html[data-theme] #enhanced-defense-card .enh-subhead,
+html[data-theme] #rule-studio-card .enh-subhead {
+  margin: 10px 0 0 !important;
+  padding-top: 9px;
+  border-top: 1px solid var(--c-line-soft);
+  font-size: 11.8px !important;
+  font-weight: 650;
+  color: var(--c-text-2);
+}
+html[data-theme] #enhanced-defense-card .guard-events,
+html[data-theme] #rule-studio-card .guard-events { margin: 2px 0 0 !important; }
+html[data-theme] #enhanced-defense-card .gc-empty,
+html[data-theme] #rule-studio-card .gc-empty,
+html[data-theme] .panel-view[data-view="guard"] .guard-events.gc-empty { display: none !important; }
+html[data-theme] #enhanced-defense-card .sandbox-actions { margin: 4px 0 0 !important; }
+html[data-theme] #enhanced-defense-card .sandbox-actions .path-input { flex: 1 1 280px; height: 32px !important; }
+html[data-theme] #rule-studio-card .sandbox-actions { margin: 4px 0 0 !important; }
+html[data-theme] #rule-studio-card .enh-note-line { margin: 0 !important; }
+html[data-theme] #rs-import-json { min-height: 64px; }
+
+/* ------------------------------------------------------------ 驱动后端 · WESP / R0 / 诱饵 / PPL */
+html[data-theme] .panel-view[data-view="guard"] #wesp-card {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 14px !important;
+  align-items: start;
+}
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > .card-title { grid-column: 1 / -1; grid-row: 1; margin: 0 !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > label.field:has(#backend-select) { grid-column: 1; grid-row: 2; margin: 0 !important; gap: 4px !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > label.field:has(#wesp-scan-strength) { grid-column: 2; grid-row: 2; margin: 0 !important; gap: 4px !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > label.field > span { font-size: 11.3px !important; font-weight: 600; color: var(--c-muted); }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > label.field .select { height: 32px !important; min-height: 32px !important; border-radius: 9px !important; font-size: 12.3px !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > label.check:has(#wesp-file-events) { grid-column: 1 / -1; grid-row: 3; margin: 0 !important; font-size: 11.8px; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > #backend-hint {
+  grid-column: 1 / -1;
+  grid-row: 4;
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  border: 1px solid var(--c-line) !important;
+  border-radius: 10px !important;
+  background: var(--c-surface-2) !important;
+  font-size: 11.3px !important;
+  line-height: 1.5 !important;
+  color: var(--c-muted) !important;
+}
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > .sandbox-actions { grid-column: 1 / -1; grid-row: 5; margin: 0 !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > #wesp-status-text { grid-column: 1 / -1; grid-row: 6; margin: 0 !important; font-size: 11.5px !important; color: var(--c-muted) !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > #wesp-diagnostics {
+  grid-column: 1 / -1;
+  grid-row: 7;
+  display: flex !important;
+  flex-wrap: wrap;
+  gap: 5px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  list-style: none !important;
+  font-size: 11px !important;
+}
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > #wesp-diagnostics li {
+  margin: 0 !important;
+  padding: 3px 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 999px;
+  background: var(--c-surface-2);
+  color: var(--c-muted);
+  line-height: 1.45;
+}
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > #wesp-policy-status { grid-column: 1 / -1; grid-row: 8; margin: 0 !important; font-size: 11.3px !important; color: var(--c-faint) !important; }
+html[data-theme] .panel-view[data-view="guard"] #wesp-card > #wesp-events { grid-column: 1 / -1; grid-row: 9; margin: 0 !important; }
+
+html[data-theme] #r0-file-panel,
+html[data-theme] #guard-decoy-card,
+html[data-theme] #self-ppl-card { display: flex !important; flex-direction: column; gap: 8px !important; }
+html[data-theme] #r0-file-panel > .sandbox-actions,
+html[data-theme] #guard-decoy-card > .sandbox-actions,
+html[data-theme] #self-ppl-card > .sandbox-actions { margin: 0 !important; }
+html[data-theme] #r0-file-error { margin: 2px 0 0 !important; }
+html[data-theme] #r0-file-error.gc-placeholder { display: none !important; }
+html[data-theme] #r0-file-panel .kv[hidden] { display: none !important; }
+
+/* ------------------------------------------------------------ 网络 / ETW · 统计条、工具栏、紧凑连接行与分页 */
+html[data-theme] #network-enh-card { display: flex !important; flex-direction: column; gap: 9px !important; }
+html[data-theme] #network-enh-card .enh-stat-grid {
+  display: grid !important;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px !important;
+  margin: 2px 0 0 !important;
+}
+html[data-theme] #network-enh-card .enh-stat {
+  min-height: 0 !important;
+  padding: 8px 10px !important;
+  border: 1px solid var(--c-line) !important;
+  border-radius: 10px !important;
+  background: var(--c-surface-2) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #network-enh-card .enh-stat-label { font-size: 10.5px !important; line-height: 1.3 !important; color: var(--c-muted) !important; }
+html[data-theme] #network-enh-card .enh-stat-value { margin: 1px 0 0 !important; font-size: 18px !important; line-height: 1.15 !important; }
+html[data-theme] #network-enh-card .enh-stat-sub {
+  margin-top: 1px !important;
+  font-size: 10px !important;
+  line-height: 1.35 !important;
+  color: var(--c-faint) !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] #network-enh-card .enh-stat.is-warn .enh-stat-value { color: #b45309; }
+html[data-theme] #network-enh-card .enh-stat.is-danger .enh-stat-value { color: #dc2626; }
+html[data-theme="dark"] #network-enh-card .enh-stat.is-warn .enh-stat-value { color: #fbbf24; }
+html[data-theme="dark"] #network-enh-card .enh-stat.is-danger .enh-stat-value { color: #f87171; }
+html[data-theme] #network-enh-card .enh-toolbar {
+  display: flex !important;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: none !important;
+}
+html[data-theme] #network-enh-card .enh-toolbar .enh-search {
+  flex: 1 1 260px;
+  min-width: 200px;
+  height: 32px !important;
+  border-radius: 9px !important;
+}
+html[data-theme] #network-enh-card .enh-toolbar .select {
+  height: 32px !important;
+  min-height: 32px !important;
+  min-width: 118px;
+  max-width: 156px;
+  padding: 0 26px 0 9px !important;
+  border-radius: 9px !important;
+  font-size: 12px !important;
+}
+html[data-theme] #network-enh-card .enh-toolbar .enh-check { font-size: 11.5px; white-space: nowrap; }
+html[data-theme] #network-enh-card #enh-net-summary {
+  flex: 0 0 100%;
+  display: block;
+  margin: 0 !important;
+  font-size: 10.8px !important;
+  line-height: 1.4 !important;
+  color: var(--c-faint) !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] #enh-net-list { display: flex; flex-direction: column; gap: 6px !important; margin: 0 !important; }
+html[data-theme] .enh-net-row {
+  display: grid !important;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center !important;
+  gap: 10px !important;
+  min-height: 0 !important;
+  padding: 8px 11px !important;
+  border: 1px solid var(--c-line) !important;
+  border-radius: 11px !important;
+  background: var(--c-surface-2) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] .enh-net-row[hidden] { display: none !important; }
+html[data-theme] .enh-net-row:hover { border-color: var(--c-line-strong, var(--c-line)) !important; }
+html[data-theme] .enh-net-row .enh-score-ring {
+  width: 34px !important;
+  height: 34px !important;
+  min-width: 34px;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-radius: 50% !important;
+  background-image: none !important;
+  box-shadow: inset 0 0 0 2px var(--c-line) !important;
+}
+html[data-theme] .enh-net-row .enh-score-ring b { font-size: 13px !important; line-height: 1.05 !important; }
+html[data-theme] .enh-net-row .enh-score-ring small { display: none !important; }
+html[data-theme] .enh-net-row .enh-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+html[data-theme] .enh-net-row .enh-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px !important;
+  font-weight: 650;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] .enh-net-row .enh-pid { font-size: 10.5px; font-weight: 500; color: var(--c-faint); }
+html[data-theme] .enh-net-row .enh-row-sub {
+  font-size: 11px !important;
+  line-height: 1.45;
+  color: var(--c-muted) !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] .enh-net-row .enh-row-meta { display: flex; flex-wrap: wrap; gap: 4px; margin: 1px 0 0 !important; }
+html[data-theme] .enh-net-row .enh-chip,
+html[data-theme] .enh-net-row .enh-tag {
+  padding: 1px 6px !important;
+  border-radius: 999px !important;
+  font-size: 10.3px !important;
+  line-height: 1.55 !important;
+}
+/* 风险标签与徽章多有重复，默认收起；悬停整行时并入 title */
+html[data-theme] .enh-net-row .enh-tags { display: none !important; }
+/* 路径与发布者默认收起，整行悬停时在进程标题的 title 中查看，避免每行多占一行高度 */
+html[data-theme] .enh-net-row .enh-row-foot {
+  display: none !important;
+}
+html[data-theme] .enh-net-row .enh-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px !important;
+  max-width: 230px;
+  margin: 0 !important;
+}
+html[data-theme] .enh-net-row .enh-row-actions .btn {
+  min-height: 26px !important;
+  padding: 0 8px !important;
+  border-radius: 7px !important;
+  font-size: 10.8px !important;
+  white-space: nowrap;
+}
+html[data-theme] #gc-net-more {
+  align-self: center;
+  margin: 3px auto 0;
+  padding: 7px 16px;
+  border: 1px solid var(--c-line);
+  border-radius: 999px;
+  background: var(--c-surface);
+  color: var(--c-text-2);
+  font: inherit;
+  font-size: 11.8px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .14s ease, background-color .14s ease;
+}
+html[data-theme] #gc-net-more:hover { border-color: var(--c-accent-line); background: var(--c-accent-soft); color: var(--c-accent); }
+html[data-theme] #gc-net-more[hidden] { display: none !important; }
+
+/* ------------------------------------------------------------ 网络 / ETW · ETW 与 WFP 卡 */
+html[data-theme] #etw-card,
+html[data-theme] #wfp-card { display: flex !important; flex-direction: column; gap: 7px !important; }
+html[data-theme] #etw-card .sandbox-actions,
+html[data-theme] #wfp-card .sandbox-actions { margin: 0 !important; }
+html[data-theme] #wfp-card .guard-form { gap: 6px !important; margin: 0 !important; }
+html[data-theme] #wfp-card .path-input,
+html[data-theme] #wfp-card .select { height: 32px !important; min-height: 32px !important; font-size: 12px !important; border-radius: 9px !important; }
+html[data-theme] #wfp-rules { margin-top: 1px; }
+
+/* ------------------------------------------------------------ 规则中心 · 保护项 / 规则列表 / 规则工作台 */
+html[data-theme] #guard-protected-card { display: flex !important; flex-direction: column; gap: 8px !important; }
+html[data-theme] #guard-protected-card .guard-form { gap: 6px !important; margin: 0 !important; }
+html[data-theme] #guard-protected-card .path-input,
+html[data-theme] #guard-protected-card .select { height: 32px !important; min-height: 32px !important; font-size: 12px !important; border-radius: 9px !important; }
+html[data-theme] #guard-protected-card .guard-list { margin-top: 1px !important; }
+
+html[data-theme] #guard-rules-card { display: flex !important; flex-direction: column; gap: 8px !important; }
+html[data-theme] #guard-rules-card .card-head-row { margin: 0 !important; }
+html[data-theme] #guard-rules-card .rule-stats { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 !important; }
+html[data-theme] #guard-rules-card .rule-audit:empty,
+html[data-theme] #guard-rules-card #guard-rule-reload-status:empty,
+html[data-theme] #guard-rules-card #enh-rule-stats:empty { display: none !important; }
+html[data-theme] #guard-rules-card .enh-rule-stats,
+html[data-theme] #guard-rules-card .rule-audit { margin: 0 !important; padding: 0 !important; }
+html[data-theme] #guard-rules-card .rule-pack-row { margin: 0 !important; gap: 6px !important; }
+html[data-theme] #guard-rules-card .rule-search-row { display: flex; gap: 7px !important; margin: 0 !important; flex-wrap: wrap; }
+html[data-theme] #guard-rules-card .rule-search-row .path-input {
+  height: 32px !important;
+  min-height: 32px !important;
+  font-size: 12px !important;
+  border-radius: 9px !important;
+}
+html[data-theme] #guard-rules-card .rule-search-row .rule-filter-select { flex: 0 0 128px; width: 128px; }
+html[data-theme] #guard-rules-card details.rule-editor {
+  margin: 0 !important;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: var(--c-surface-2);
+  overflow: hidden;
+}
+html[data-theme] #guard-rules-card details.rule-editor > summary {
+  padding: 8px 11px;
+  font-size: 11.8px;
+  font-weight: 600;
+  color: var(--c-muted);
+  cursor: pointer;
+  user-select: none;
+}
+html[data-theme] #guard-rules-card details.rule-editor[open] > summary { border-bottom: 1px solid var(--c-line); }
+html[data-theme] #guard-rules-card details.rule-editor .guard-form { padding: 8px 10px 0; gap: 6px !important; }
+html[data-theme] #guard-rules-card details.rule-editor .guard-form:last-child { padding-bottom: 9px; }
+html[data-theme] #guard-rules-card details.rule-editor .path-input,
+html[data-theme] #guard-rules-card details.rule-editor .select { height: 30px !important; min-height: 30px !important; font-size: 11.8px !important; border-radius: 8px !important; }
+html[data-theme] #guard-rule-test-result { margin: 0 !important; padding: 2px 2px !important; font-size: 11px !important; }
+html[data-theme] #guard-rules {
+  max-height: 520px;
+  overflow-y: auto;
+  padding: 0 4px 0 0;
+  scrollbar-width: thin;
+}
+html[data-theme] #guard-rules .rule-group { margin: 0 0 4px !important; border-radius: 10px; }
+html[data-theme] #guard-rules .rule-group > summary {
+  padding: 6px 8px !important;
+  border-radius: 8px;
+  font-size: 11.8px !important;
+  line-height: 1.4;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+html[data-theme] #guard-rules .guard-rule {
+  display: flex !important;
+  align-items: center;
+  gap: 8px !important;
+  min-height: 0 !important;
+  margin: 1px 0 !important;
+  padding: 6px 8px !important;
+  border: 0 !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #guard-rules .guard-rule:hover { background: var(--c-surface-2) !important; }
+html[data-theme] #guard-rules .guard-rule > input { margin: 0 !important; flex: 0 0 auto; }
+html[data-theme] #guard-rules .rule-main {
+  flex: 1 1 auto;
+  display: flex !important;
+  align-items: center;
+  gap: 8px !important;
+  min-width: 0;
+  margin: 0 !important;
+}
+html[data-theme] #guard-rules .rule-name {
+  flex: 0 1 auto;
+  max-width: 52%;
+  margin: 0 !important;
+  font-size: 12.2px !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] #guard-rules .rule-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0 !important;
+  font-size: 10.6px !important;
+  line-height: 1.4 !important;
+  color: var(--c-faint) !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme] #guard-rules .rule-pattern { display: none !important; }
+html[data-theme] #guard-rules .rule-actions { flex: 0 0 auto; margin: 0 !important; }
+html[data-theme] #guard-rules .rule-actions .btn { min-height: 24px !important; padding: 0 8px !important; font-size: 10.8px !important; }
+
+/* 规则工作台底部的空态说明更轻 */
+html[data-theme] #rule-studio-card .guard-events > .panel-note:only-child,
+html[data-theme] #enhanced-defense-card .guard-events > .panel-note:only-child {
+  margin: 0 !important;
+  padding: 2px 1px !important;
+  background: none !important;
+  border: 0 !important;
+  font-size: 11px !important;
+  color: var(--c-faint) !important;
+}
+html[data-theme] #rule-studio-card .guard-events:has(> .panel-note:only-child),
+html[data-theme] #enhanced-defense-card .guard-events:has(> .panel-note:only-child) {
+  background: transparent !important;
+  border-color: transparent !important;
+  padding: 1px 0 !important;
+}
+
+/* ------------------------------------------------------------ 响应式 */
+@media (max-width: 1020px) {
+  html[data-theme] #guard-policy-card .guard-modules { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  html[data-theme] #network-enh-card .enh-stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  html[data-theme] .enh-net-row { grid-template-columns: 36px minmax(0, 1fr); }
+  html[data-theme] .enh-net-row .enh-row-actions { grid-column: 2; justify-content: flex-start; max-width: none; }
+}
+@media (max-width: 820px) {
+  html[data-theme] .gc-policy-fields { grid-template-columns: 1fr; }
+  html[data-theme] #guard-health-card .health-checks { grid-template-columns: 1fr !important; }
+  html[data-theme] #enhanced-defense-card,
+  html[data-theme] #rule-studio-card { grid-template-columns: 1fr; }
+  html[data-theme] #enhanced-defense-card > .kv,
+  html[data-theme] #rule-studio-card > .kv { grid-column: 1 / -1; }
+  html[data-theme] .panel-view[data-view="guard"] #wesp-card { display: flex !important; flex-direction: column; }
+  html[data-theme] #onboarding-card { grid-template-columns: 1fr; }
+  html[data-theme] #onboarding-card > .sandbox-actions { grid-column: 1; grid-row: 3; justify-content: flex-start; }
+  html[data-theme] #network-enh-card .enh-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -12,7 +12,7 @@
 
 #![allow(clippy::collapsible_if)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde_json::{Map, Value, json};
@@ -198,6 +198,575 @@ const DOWNLOAD_LOLBINS: [&str; 13] = [
     "installutil.exe",
     "msiexec.exe",
 ];
+// 0.77.0 API 行为链扩展常量。
+const DEFAULT_BROWSER_TARGETS: [&str; 8] = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "chromium.exe",
+    "iexplore.exe",
+];
+const MASS_FILE_DEFAULT_THRESHOLD: u32 = 10;
+const MASS_FILE_MIN_THRESHOLD: u32 = 3;
+const MASS_FILE_MAX_THRESHOLD: u32 = 64;
+const SYSTEM_PROCESS_BASENAMES: [&str; 18] = [
+    "lsass.exe",
+    "winlogon.exe",
+    "services.exe",
+    "wininit.exe",
+    "csrss.exe",
+    "smss.exe",
+    "svchost.exe",
+    "explorer.exe",
+    "taskhostw.exe",
+    "spoolsv.exe",
+    "dwm.exe",
+    "sihost.exe",
+    "fontdrvhost.exe",
+    "logonui.exe",
+    "userinit.exe",
+    "conhost.exe",
+    "runtimebroker.exe",
+    "lsm.exe",
+];
+const SECRET_REGISTRY_PREFIXES: [&str; 5] = [
+    "hklm\\sam\\sam",
+    "hklm\\security\\policy\\secrets",
+    "hklm\\security\\cache",
+    "hklm\\system\\currentcontrolset\\control\\lsa\\secrets",
+    "hklm\\system\\currentcontrolset\\control\\lsa\\dpapi",
+];
+const LATERAL_TOOL_MARKERS: [&str; 7] = [
+    "psexec",
+    "wmiexec",
+    "smbexec",
+    "atexec",
+    "dcomexec",
+    "crackmapexec",
+    "evil-winrm",
+];
+const LATERAL_PS_MARKERS: [&str; 3] = ["invoke-command", "enter-pssession", "new-pssession"];
+const LATERAL_ENCODED_MARKERS: [&str; 11] = [
+    " -enc",
+    "-encodedcommand",
+    "frombase64string",
+    "downloadstring",
+    "invoke-expression",
+    "iex(",
+    "iex ",
+    "http://",
+    "https://",
+    "-w hidden",
+    "-windowstyle hidden",
+];
+const FILE_ASSOC_SENSITIVE_EXTENSIONS: [&str; 32] = [
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "hta",
+    "wsf",
+    "wsh",
+    "msi",
+    "msp",
+    "lnk",
+    "reg",
+    "scr",
+    "pif",
+    "cpl",
+    "txt",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "pdf",
+    "rtf",
+    "jpg",
+    "jpeg",
+    "png",
+    "zip",
+];
+const FILE_ASSOC_PROGIDS: [&str; 12] = [
+    "exefile",
+    "comfile",
+    "batfile",
+    "cmdfile",
+    "regfile",
+    "txtfile",
+    "inifile",
+    "lnkfile",
+    "scrfile",
+    "piffile",
+    "msiefile",
+    "docfile",
+];
+const FILE_ASSOC_COMMAND_MARKERS: [&str; 17] = [
+    "http://",
+    "https://",
+    "powershell",
+    "pwsh",
+    "mshta",
+    "wscript",
+    "cscript",
+    "cmd.exe /c",
+    "cmd.exe /k",
+    "rundll32",
+    "regsvr32",
+    "-enc",
+    "-encodedcommand",
+    "frombase64string",
+    "downloadstring",
+    "javascript:",
+    "vbscript:",
+];
+const OFFICE_TRUSTED_LOCATION_MARKERS: [&str; 8] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const LOLBIN_DOWNLOAD_BASENAMES: [&str; 10] = [
+    "certutil",
+    "certutil.exe",
+    "bitsadmin",
+    "bitsadmin.exe",
+    "mshta",
+    "mshta.exe",
+    "regsvr32",
+    "regsvr32.exe",
+    "rundll32",
+    "rundll32.exe",
+];
+const LOLBIN_CRITICAL_MARKERS: [&str; 12] = [
+    " -enc",
+    "-encodedcommand",
+    "frombase64string",
+    "downloadstring",
+    "invoke-expression",
+    "iex(",
+    "iex ",
+    "-w hidden",
+    "-windowstyle hidden",
+    "javascript:",
+    "vbscript:",
+    "scrobj.dll",
+];
+const SHELL_FOLDER_EXPECTED_SUFFIX: [(&str, &str); 10] = [
+    ("startup", "\\start menu\\programs\\startup"),
+    ("common startup", "\\start menu\\programs\\startup"),
+    ("desktop", "\\desktop"),
+    ("common desktop", "\\desktop"),
+    ("personal", "\\documents"),
+    ("appdata", "\\appdata\\roaming"),
+    ("local appdata", "\\appdata\\local"),
+    ("programs", "\\start menu\\programs"),
+    ("common programs", "\\start menu\\programs"),
+    ("recent", "\\recent"),
+];
+const NATIVE_MESSAGING_SUSPICIOUS_MARKERS: [&str; 6] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const NATIVE_MESSAGING_BAD_SUFFIXES: [&str; 10] = [
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".lnk",
+];
+const LSA_PACKAGE_VALUES: [&str; 3] = [
+    "security packages",
+    "authentication packages",
+    "notification packages",
+];
+const LSA_PACKAGE_SUSPICIOUS_MARKERS: [&str; 8] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\programdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const OFFICE_ADDIN_MANIFEST_VALUES: [&str; 2] = ["manifest", "manifestpath"];
+const OFFICE_ADDIN_SUSPICIOUS_MARKERS: [&str; 6] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const OFFICE_ADDIN_BAD_SUFFIXES: [&str; 8] = [
+    ".exe", ".dll", ".ps1", ".vbs", ".js", ".hta", ".bat", ".cmd",
+];
+const PRINT_PROVIDER_PATH_PARTS: [&str; 3] = ["\\monitors\\", "\\providers\\", "\\print processors\\"];
+// 0.88.0 API 行为链扩展常量。
+const SECURITY_GUARD_SERVICES: [&str; 17] = [
+    "windefend",
+    "wscsvc",
+    "securityhealthservice",
+    "sense",
+    "wdnissvc",
+    "wdfilter",
+    "wdnisdrv",
+    "msmpeng",
+    "mssense",
+    "mpssvc",
+    "mpsdrv",
+    "sharedaccess",
+    "bfe",
+    "eventlog",
+    "sysmon",
+    "sysmon64",
+    "mssecflt",
+];
+const SECURITY_CORE_SERVICES: [&str; 14] = [
+    "windefend",
+    "wscsvc",
+    "securityhealthservice",
+    "sense",
+    "wdnissvc",
+    "wdfilter",
+    "wdnisdrv",
+    "msmpeng",
+    "mssense",
+    "mpssvc",
+    "mpsdrv",
+    "sharedaccess",
+    "bfe",
+    "mssecflt",
+];
+const SECURITY_EXTRA_SERVICES: [&str; 5] = [
+    "sharedaccess",
+    "bfe",
+    "eventlog",
+    "sysmon",
+    "sysmon64",
+];
+const SECURITY_GUARD_PROCESSES: [&str; 6] = [
+    "msmpeng.exe",
+    "securityhealthservice.exe",
+    "senseir.exe",
+    "mpcmdrun.exe",
+    "sysmon.exe",
+    "sysmon64.exe",
+];
+const CREDENTIAL_DUMP_TOOL_BASENAMES: [&str; 21] = [
+    "mimikatz",
+    "mimikatz.exe",
+    "mimikatz_trunk",
+    "lazagne",
+    "lazagne.exe",
+    "secretsdump",
+    "secretsdump.py",
+    "pwdump",
+    "pwdump.py",
+    "pwdump7.exe",
+    "pwdump8.exe",
+    "gsecdump.exe",
+    "fgdump.exe",
+    "wce.exe",
+    "pypykatz",
+    "nanodump.exe",
+    "sharpdump.exe",
+    "safetykatz.exe",
+    "rubeus.exe",
+    "dumpert.exe",
+    "creddump7",
+];
+const DUMP_OUTPUT_PATH_PARTS: [&str; 7] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const BROWSER_DATA_FILE_MARKERS: [&str; 9] = [
+    "\\login data",
+    "\\login data for account",
+    "\\cookies",
+    "\\web data",
+    "\\local state",
+    "\\logins.json",
+    "\\key4.db",
+    "\\key3.db",
+    "\\cookies.sqlite",
+];
+const BROWSER_PROFILE_MARKERS: [&str; 7] = [
+    "\\user data\\",
+    "\\google\\chrome\\",
+    "\\microsoft\\edge\\",
+    "\\mozilla\\firefox\\profiles",
+    "\\bravesoftware\\",
+    "\\operagx stable\\",
+    "\\yandexbrowser\\",
+];
+const BROWSER_THEFT_DEST_PARTS: [&str; 6] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\users\\public\\",
+    "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const COPY_OR_ARCHIVE_BASENAMES: [&str; 17] = [
+    "copy",
+    "copy.exe",
+    "xcopy",
+    "xcopy.exe",
+    "robocopy",
+    "robocopy.exe",
+    "copy-item",
+    "compress-archive",
+    "tar",
+    "tar.exe",
+    "rar",
+    "rar.exe",
+    "7z",
+    "7z.exe",
+    "7za",
+    "7za.exe",
+    "winrar.exe",
+];
+const ARCHIVE_TOOL_MARKERS: [&str; 6] = [
+    "compress-archive",
+    "7z",
+    "winrar",
+    " rar ",
+    "\\rar.exe",
+    "tar -",
+];
+const WEB_SERVER_BASENAMES: [&str; 12] = [
+    "w3wp.exe",
+    "httpd.exe",
+    "apache.exe",
+    "nginx.exe",
+    "php-cgi.exe",
+    "tomcat.exe",
+    "tomcat6.exe",
+    "tomcat7.exe",
+    "tomcat8.exe",
+    "tomcat9.exe",
+    "tomcat10.exe",
+    "prunsrv.exe",
+];
+const DATABASE_SERVER_BASENAMES: [&str; 5] = [
+    "sqlservr.exe",
+    "mysqld.exe",
+    "mariadbd.exe",
+    "oracle.exe",
+    "postgres.exe",
+];
+const SHELL_CHILD_BASENAMES: [&str; 20] = [
+    "cmd.exe",
+    "cmd",
+    "powershell.exe",
+    "powershell",
+    "pwsh.exe",
+    "pwsh",
+    "wscript.exe",
+    "wscript",
+    "cscript.exe",
+    "cscript",
+    "mshta.exe",
+    "mshta",
+    "certutil.exe",
+    "certutil",
+    "bitsadmin.exe",
+    "bitsadmin",
+    "bash.exe",
+    "bash",
+    "wsl.exe",
+    "wsl",
+];
+const INSTALLER_TEMP_PARTS: [&str; 6] = [
+    "\\temp\\",
+    "\\windows\\temp\\",
+    "\\appdata\\",
+    "\\users\\public\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
+];
+const NETSH_HELPER_KEY_SUFFIXES: [&str; 2] = [
+    "\\software\\microsoft\\netsh",
+    "\\software\\wow6432node\\microsoft\\netsh",
+];
+const SAFEBOOT_KEY_SUFFIX: &str = "\\control\\safeboot";
+const SAFEBOOT_CRITICAL_VALUES: [&str; 3] = ["alternateshell", "optionvalue", "usealternateshell"];
+const WDIGEST_KEY_SUFFIX: &str = "\\control\\securityproviders\\wdigest";
+const SECURITY_RESTRICTION_VALUES: [&str; 10] = [
+    "disabletaskmgr",
+    "disableregistrytools",
+    "preventaccesstoregistryeditingtools",
+    "disablecmd",
+    "norun",
+    "nofolderoptions",
+    "noviewondrive",
+    "nodrives",
+    "nocontrolpanel",
+    "disablemsi",
+];
+const SECURITY_RESTRICTION_PATH_MARKERS: [&str; 4] = [
+    "\\policies\\system",
+    "\\policies\\explorer",
+    "\\policies\\microsoft\\windows\\system",
+    "\\policies\\microsoft\\windows\\explorer",
+];
+const GP_TRUSTED_WRITERS: [&str; 4] = ["svchost.exe", "gpscript.exe", "services.exe", "gpupdate.exe"];
+const APPCERT_DLLS_SUFFIX: &str = "\\control\\session manager\\appcertdlls";
+const SHELL_HOOK_REGISTRY_SUFFIXES: [&str; 2] = [
+    "\\explorer\\shellexecutehooks",
+    "\\explorer\\shellserviceobjectdelayload",
+];
+const SHELL_EXTENSION_MARKERS: [&str; 2] = [
+    "\\explorer\\shelliconoverlayidentifiers",
+    "\\explorer\\browser helper objects",
+];
+const SHELL_EXTENSION_EXEC_SUFFIXES: [&str; 12] = [
+    ".dll", ".exe", ".ocx", ".cpl", ".msi", ".scr", ".ps1", ".vbs", ".js",
+    ".cmd", ".bat", ".hta",
+];
+const IME_KEYBOARD_LAYOUTS_MARKER: &str = "\\control\\keyboard layouts\\";
+const IME_MODULE_VALUES: [&str; 2] = ["ime file", "layout file"];
+const IME_MODULE_SUFFIXES: [&str; 5] = [".dll", ".ime", ".exe", ".ocx", ".sys"];
+const WSH_SETTINGS_SUFFIX: &str = "\\windows script host\\settings";
+const STARTUP_DIR_MARKERS: [&str; 2] = [
+    "\\start menu\\programs\\startup\\",
+    "\\start menu\\programs\\startup",
+];
+const TASKS_DIR_MARKERS: [&str; 2] = [
+    "\\windows\\system32\\tasks\\",
+    "\\windows\\syswow64\\tasks\\",
+];
+const STARTUP_DANGEROUS_SUFFIXES: [&str; 18] = [
+    ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1",
+    ".hta", ".exe", ".scr", ".com", ".pif", ".msi", ".dll", ".reg", ".url",
+];
+const TASK_SERVICE_WRITERS: [&str; 4] = [
+    "svchost.exe", "taskhostw.exe", "taskeng.exe", "services.exe",
+];
+const DOCUMENT_HOST_BASENAMES: [&str; 25] = [
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "onenote.exe",
+    "msaccess.exe",
+    "mspub.exe",
+    "visio.exe",
+    "wps.exe",
+    "et.exe",
+    "wpp.exe",
+    "wpspdf.exe",
+    "acrord32.exe",
+    "acrobat.exe",
+    "foxitreader.exe",
+    "foxitpdfreader.exe",
+    "sumatrapdf.exe",
+    "thunderbird.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "iexplore.exe",
+];
+const SPAWN_SHELL_BASENAMES: [&str; 25] = [
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "cmd",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "installutil.exe",
+    "regasm.exe",
+    "regsvcs.exe",
+    "msiexec.exe",
+    "wmic.exe",
+    "schtasks.exe",
+    "bash.exe",
+    "wsl.exe",
+    "forfiles.exe",
+    "pcalua.exe",
+    "msbuild.exe",
+    "curl.exe",
+    "expand.exe",
+    "extrac32.exe",
+];
+const BROWSER_POLICY_ROOTS: [&str; 4] = [
+    "\\policies\\google\\chrome",
+    "\\policies\\microsoft\\edge",
+    "\\policies\\chromium",
+    "\\policies\\brave",
+];
+const BROWSER_POLICY_VALUES: [&str; 16] = [
+    "extensioninstallforcelist",
+    "extensioninstallsources",
+    "homepagelocation",
+    "restoreonstartup",
+    "restoreonstartupurls",
+    "newtabpagelocation",
+    "defaultsearchprovidersearchurl",
+    "defaultsearchproviderurl",
+    "defaultsearchproviderenabled",
+    "proxyserver",
+    "proxymode",
+    "proxypacurl",
+    "proxybypasslist",
+    "dnsoverhttpsmode",
+    "dnsoverhttpstemplates",
+    "safebrowsingenabled",
+];
+const OFFICIAL_EXTENSION_HOSTS: [&str; 4] = [
+    "clients2.google.com",
+    "chrome.google.com",
+    "edge.microsoft.com",
+    "microsoftedge.microsoft.com",
+];
+const NETWORK_PS_DNS_CMDLETS: [&str; 5] = [
+    "set-dnsclientserveraddress",
+    "add-dnsclientserveraddress",
+    "set-dnsclientglobalsetting",
+    "add-dnsclientnrptrule",
+    "set-dnsclientnrptrule",
+];
+const NETWORK_HOSTS_MARKERS: [&str; 11] = [
+    "echo",
+    "add-content",
+    "set-content",
+    "out-file",
+    "copy",
+    "move",
+    "remove-item",
+    "del ",
+    "icacls",
+    "takeown",
+    "attrib",
+];
 const DESTRUCTIVE_DISK_IOCTLS: [u32; 7] = [
     0x00070004, 0x00070048, 0x00070054, 0x0007C018, 0x0007C02C, 0x0007C058, 0x0007C080,
 ];
@@ -256,9 +825,11 @@ pub const API_OPERATIONS: &[&str] = &[
     "pipe_create",
     "process_terminate",
     "registry_delete",
+    "registry_query",
     "driver_load",
     "file_delete",
     "file_move",
+    "file_write",
     "device_open",
     "device_control",
     "network_download",
@@ -267,6 +838,10 @@ pub const API_OPERATIONS: &[&str] = &[
     "defense_evasion",
     "driver_unload",
     "dpapi_decrypt",
+    "lsa_query",
+    "credential_query",
+    "debug_attach",
+    "clipboard_read",
 ];
 
 pub const DETECTORS: &[&str] = &[
@@ -292,12 +867,54 @@ pub const DETECTORS: &[&str] = &[
     "dll_side_load_abuse",
     "evasion_abuse",
     "network_download_abuse",
+    "lateral_execution_abuse",
+    "process_masquerade_abuse",
+    "registry_secret_abuse",
+    "mass_file_abuse",
+    "browser_secret_abuse",
+    "account_manipulation_abuse",
+    "firewall_tamper_abuse",
+    "office_spawn_abuse",
+    "wmi_abuse",
+    "browser_policy_abuse",
+    "network_config_abuse",
+    "lsa_query_abuse",
+    "log_tamper_abuse",
+    "amsi_evasion_abuse",
+    "credential_store_abuse",
+    "debug_attach_abuse",
+    "file_assoc_hijack_abuse",
+    "office_macro_abuse",
+    "lolbin_command_abuse",
+    "root_cert_install_abuse",
+    "shell_folder_abuse",
+    "native_messaging_abuse",
+    "print_provider_abuse",
+    "lsa_package_abuse",
+    "office_addin_abuse",
+    "winlogon_extension_abuse",
+    "credential_dump_command_abuse",
+    "security_service_command_abuse",
+    "remote_access_enable_abuse",
+    "browser_data_theft_abuse",
+    "webserver_shell_spawn_abuse",
+    "installer_lolbin_abuse",
+    "netsh_helper_abuse",
+    "safeboot_tamper_abuse",
+    "wdigest_credential_abuse",
+    "security_restriction_abuse",
+    "appcert_dll_abuse",
+    "shell_extension_abuse",
+    "ime_hijack_abuse",
+    "wsh_policy_abuse",
+    "startup_folder_abuse",
+    "clipboard_access_abuse",
 ];
 
 fn allowed_multi_operation(api_name: &str, operation: &str) -> bool {
     match api_name {
         "CreateFileA" | "CreateFileW" | "NtCreateFile" | "NtOpenFile" => {
-            operation == "pipe_open" || operation == "device_open"
+            operation == "pipe_open" || operation == "device_open" || operation == "file_write"
         }
         "SetFileInformationByHandle" | "NtSetInformationFile" => {
             operation == "file_delete" || operation == "file_move"
@@ -437,6 +1054,7 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "openscmanagerw" => ("OpenSCManagerW", "service", "service"),
         "createfilea" => ("CreateFileA", "pipe_open", "pipe"),
         "createfilew" => ("CreateFileW", "pipe_open", "pipe"),
+        "getclipboarddata" => ("GetClipboardData", "clipboard_read", "other"),
         "ntcreatefile" => ("NtCreateFile", "pipe_open", "pipe"),
         "ntopenfile" => ("NtOpenFile", "pipe_open", "pipe"),
         "zwopenfile" => ("NtOpenFile", "pipe_open", "pipe"),
@@ -455,6 +1073,55 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "zwrenamekey" => ("NtRenameKey", "registry_set", "registry"),
         "ntrestorekey" => ("NtRestoreKey", "registry_set", "registry"),
         "zwrestorekey" => ("NtRestoreKey", "registry_set", "registry"),
+        "ntloadkey" => ("NtLoadKey", "registry_set", "registry"),
+        "zwloadkey" => ("NtLoadKey", "registry_set", "registry"),
+        "ntunloadkey" => ("NtUnloadKey", "registry_delete", "registry"),
+        "zwunloadkey" => ("NtUnloadKey", "registry_delete", "registry"),
+        "ntreplacekey" => ("NtReplaceKey", "registry_set", "registry"),
+        "zwreplacekey" => ("NtReplaceKey", "registry_set", "registry"),
+        "ntsavekey" => ("NtSaveKey", "registry_set", "registry"),
+        "zwsavekey" => ("NtSaveKey", "registry_set", "registry"),
+        "regloadkeya" => ("NtLoadKey", "registry_set", "registry"),
+        "regloadkeyw" => ("NtLoadKey", "registry_set", "registry"),
+        "regunloadkeya" => ("NtUnloadKey", "registry_delete", "registry"),
+        "regunloadkeyw" => ("NtUnloadKey", "registry_delete", "registry"),
+        "regreplacekeya" => ("NtReplaceKey", "registry_set", "registry"),
+        "regreplacekeyw" => ("NtReplaceKey", "registry_set", "registry"),
+        "regsavekeya" => ("NtSaveKey", "registry_set", "registry"),
+        "regsavekeyw" => ("NtSaveKey", "registry_set", "registry"),
+        "ntsetkeysecurity" => ("NtSetKeySecurity", "registry_set", "registry"),
+        "zwnsetkeysecurity" => ("NtSetKeySecurity", "registry_set", "registry"),
+        "ntquerykey" => ("NtQueryKey", "registry_query", "registry"),
+        "zwquerykey" => ("NtQueryKey", "registry_query", "registry"),
+        "ntopenkey" => ("NtOpenKey", "registry_query", "registry"),
+        "zwopenkey" => ("NtOpenKey", "registry_query", "registry"),
+        "ntopenkeyex" => ("NtOpenKeyEx", "registry_query", "registry"),
+        "zwopenkeyex" => ("NtOpenKeyEx", "registry_query", "registry"),
+        "ntquerysecurityobject" => ("NtQuerySecurityObject", "registry_query", "registry"),
+        "zwquerysecurityobject" => ("NtQuerySecurityObject", "registry_query", "registry"),
+        "reggetkeysecurity" => ("RegGetKeySecurity", "registry_query", "registry"),
+        "regopenkeya" => ("RegOpenKeyA", "registry_query", "registry"),
+        "regopenkeyw" => ("RegOpenKeyW", "registry_query", "registry"),
+        "regopenkeyexa" => ("RegOpenKeyExA", "registry_query", "registry"),
+        "regopenkeyexw" => ("RegOpenKeyExW", "registry_query", "registry"),
+        "ntsetinformationkey" => ("NtSetInformationKey", "registry_set", "registry"),
+        "zwsetinformationkey" => ("NtSetInformationKey", "registry_set", "registry"),
+        "ntqueryvaluekey" => ("NtQueryValueKey", "registry_query", "registry"),
+        "zwqueryvaluekey" => ("NtQueryValueKey", "registry_query", "registry"),
+        "ntenumeratekey" => ("NtEnumerateKey", "registry_query", "registry"),
+        "zwenumeratekey" => ("NtEnumerateKey", "registry_query", "registry"),
+        "ntenumeratevaluekey" => ("NtEnumerateValueKey", "registry_query", "registry"),
+        "zwenumeratevaluekey" => ("NtEnumerateValueKey", "registry_query", "registry"),
+        "regqueryvaluea" => ("RegQueryValueA", "registry_query", "registry"),
+        "regqueryvaluew" => ("RegQueryValueW", "registry_query", "registry"),
+        "regqueryvalueexa" => ("RegQueryValueExA", "registry_query", "registry"),
+        "regqueryvalueexw" => ("RegQueryValueExW", "registry_query", "registry"),
+        "regenumkeyexa" => ("RegEnumKeyExA", "registry_query", "registry"),
+        "regenumkeyexw" => ("RegEnumKeyExW", "registry_query", "registry"),
+        "regenumvaluea" => ("RegEnumValueA", "registry_query", "registry"),
+        "regenumvaluew" => ("RegEnumValueW", "registry_query", "registry"),
+        "regqueryinfokeya" => ("RegQueryInfoKeyA", "registry_query", "registry"),
+        "regqueryinfokeyw" => ("RegQueryInfoKeyW", "registry_query", "registry"),
         "openservicea" => ("OpenServiceA", "service", "service"),
         "openservicew" => ("OpenServiceW", "service", "service"),
         "closeservicehandle" => ("CloseServiceHandle", "service", "service"),
@@ -485,6 +1152,27 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "zwnsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
         "ntsetinformationprocess" => ("NtSetInformationProcess", "defense_evasion", "other"),
         "zwnsetinformationprocess" => ("NtSetInformationProcess", "defense_evasion", "other"),
+        "lsaenumeratelogonsessions" => ("LsaEnumerateLogonSessions", "lsa_query", "credential"),
+        "lsagetlogonsessiondata" => ("LsaGetLogonSessionData", "lsa_query", "credential"),
+        "lsacallauthenticationpackage" => {
+            ("LsaCallAuthenticationPackage", "lsa_query", "credential")
+        }
+        "lsaenumerateaccountswithuserright" => {
+            ("LsaEnumerateAccountsWithUserRight", "lsa_query", "credential")
+        }
+        "lsaqueryinformationpolicy" => ("LsaQueryInformationPolicy", "lsa_query", "credential"),
+        "lsaenumerateaccountrights" => ("LsaEnumerateAccountRights", "lsa_query", "credential"),
+        "credreadw" => ("CredReadW", "credential_query", "credential"),
+        "credreada" => ("CredReadA", "credential_query", "credential"),
+        "credenumeratew" => ("CredEnumerateW", "credential_query", "credential"),
+        "credenumeratea" => ("CredEnumerateA", "credential_query", "credential"),
+        "credwritew" => ("CredWriteW", "credential_query", "credential"),
+        "credwritea" => ("CredWriteA", "credential_query", "credential"),
+        "creddeletew" => ("CredDeleteW", "credential_query", "credential"),
+        "creddeletea" => ("CredDeleteA", "credential_query", "credential"),
+        "debugactiveprocess" => ("DebugActiveProcess", "debug_attach", "process"),
+        "ntdebugactiveprocess" => ("NtDebugActiveProcess", "debug_attach", "process"),
+        "zwdebugactiveprocess" => ("NtDebugActiveProcess", "debug_attach", "process"),
         _ => return None,
     };
     Some(row)
@@ -613,7 +1301,36 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "NtCreateKey",
         "NtRenameKey",
         "NtRestoreKey",
+        "NtLoadKey",
+        "NtUnloadKey",
+        "NtReplaceKey",
+        "NtSaveKey",
+        "NtSetKeySecurity",
+        "NtSetInformationKey",
+        "NtQueryKey",
+        "NtOpenKey",
+        "NtOpenKeyEx",
+        "NtQuerySecurityObject",
+        "RegGetKeySecurity",
+        "RegOpenKeyA",
+        "RegOpenKeyW",
+        "RegOpenKeyExA",
+        "RegOpenKeyExW",
+        "NtQueryValueKey",
+        "NtEnumerateKey",
+        "NtEnumerateValueKey",
+        "RegQueryValueA",
+        "RegQueryValueW",
+        "RegQueryValueExA",
+        "RegQueryValueExW",
+        "RegEnumKeyExA",
+        "RegEnumKeyExW",
+        "RegEnumValueA",
+        "RegEnumValueW",
+        "RegQueryInfoKeyA",
+        "RegQueryInfoKeyW",
         "DeleteFileA",
+        "GetClipboardData",
         "DeleteFileW",
         "MoveFileExA",
         "MoveFileExW",
@@ -632,6 +1349,22 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "CryptUnprotectData",
         "NtSetInformationThread",
         "NtSetInformationProcess",
+        "LsaEnumerateLogonSessions",
+        "LsaGetLogonSessionData",
+        "LsaCallAuthenticationPackage",
+        "LsaEnumerateAccountsWithUserRight",
+        "LsaQueryInformationPolicy",
+        "LsaEnumerateAccountRights",
+        "CredReadW",
+        "CredReadA",
+        "CredEnumerateW",
+        "CredEnumerateA",
+        "CredWriteW",
+        "CredWriteA",
+        "CredDeleteW",
+        "CredDeleteA",
+        "DebugActiveProcess",
+        "NtDebugActiveProcess",
     ];
     names.sort_unstable();
     names.dedup();
@@ -662,6 +1395,48 @@ pub enum Detector {
     DllSideLoadAbuse,
     EvasionAbuse,
     NetworkDownloadAbuse,
+    LateralExecutionAbuse,
+    ProcessMasqueradeAbuse,
+    RegistrySecretAbuse,
+    MassFileAbuse,
+    BrowserSecretAbuse,
+    AccountManipulationAbuse,
+    FirewallTamperAbuse,
+    OfficeSpawnAbuse,
+    WmiAbuse,
+    BrowserPolicyAbuse,
+    NetworkConfigAbuse,
+    LsaQueryAbuse,
+    LogTamperAbuse,
+    AmsiEvasionAbuse,
+    CredentialStoreAbuse,
+    DebugAttachAbuse,
+    FileAssocHijackAbuse,
+    OfficeMacroAbuse,
+    LolbinCommandAbuse,
+    RootCertInstallAbuse,
+    ShellFolderAbuse,
+    NativeMessagingAbuse,
+    PrintProviderAbuse,
+    LsaPackageAbuse,
+    OfficeAddinAbuse,
+    WinlogonExtensionAbuse,
+    CredentialDumpCommandAbuse,
+    SecurityServiceCommandAbuse,
+    RemoteAccessEnableAbuse,
+    BrowserDataTheftAbuse,
+    WebserverShellSpawnAbuse,
+    InstallerLolbinAbuse,
+    NetshHelperAbuse,
+    SafebootTamperAbuse,
+    WdigestCredentialAbuse,
+    SecurityRestrictionAbuse,
+    AppcertDllAbuse,
+    ShellExtensionAbuse,
+    ImeHijackAbuse,
+    WshPolicyAbuse,
+    StartupFolderAbuse,
+    ClipboardAccessAbuse,
 }
 
 impl Detector {
@@ -689,6 +1464,48 @@ impl Detector {
             Self::DllSideLoadAbuse => "dll_side_load_abuse",
             Self::EvasionAbuse => "evasion_abuse",
             Self::NetworkDownloadAbuse => "network_download_abuse",
+            Self::LateralExecutionAbuse => "lateral_execution_abuse",
+            Self::ProcessMasqueradeAbuse => "process_masquerade_abuse",
+            Self::RegistrySecretAbuse => "registry_secret_abuse",
+            Self::MassFileAbuse => "mass_file_abuse",
+            Self::BrowserSecretAbuse => "browser_secret_abuse",
+            Self::AccountManipulationAbuse => "account_manipulation_abuse",
+            Self::FirewallTamperAbuse => "firewall_tamper_abuse",
+            Self::OfficeSpawnAbuse => "office_spawn_abuse",
+            Self::WmiAbuse => "wmi_abuse",
+            Self::BrowserPolicyAbuse => "browser_policy_abuse",
+            Self::NetworkConfigAbuse => "network_config_abuse",
+            Self::LsaQueryAbuse => "lsa_query_abuse",
+            Self::LogTamperAbuse => "log_tamper_abuse",
+            Self::AmsiEvasionAbuse => "amsi_evasion_abuse",
+            Self::CredentialStoreAbuse => "credential_store_abuse",
+            Self::DebugAttachAbuse => "debug_attach_abuse",
+            Self::FileAssocHijackAbuse => "file_assoc_hijack_abuse",
+            Self::OfficeMacroAbuse => "office_macro_abuse",
+            Self::LolbinCommandAbuse => "lolbin_command_abuse",
+            Self::RootCertInstallAbuse => "root_cert_install_abuse",
+            Self::ShellFolderAbuse => "shell_folder_abuse",
+            Self::NativeMessagingAbuse => "native_messaging_abuse",
+            Self::PrintProviderAbuse => "print_provider_abuse",
+            Self::LsaPackageAbuse => "lsa_package_abuse",
+            Self::OfficeAddinAbuse => "office_addin_abuse",
+            Self::WinlogonExtensionAbuse => "winlogon_extension_abuse",
+            Self::CredentialDumpCommandAbuse => "credential_dump_command_abuse",
+            Self::SecurityServiceCommandAbuse => "security_service_command_abuse",
+            Self::RemoteAccessEnableAbuse => "remote_access_enable_abuse",
+            Self::BrowserDataTheftAbuse => "browser_data_theft_abuse",
+            Self::WebserverShellSpawnAbuse => "webserver_shell_spawn_abuse",
+            Self::InstallerLolbinAbuse => "installer_lolbin_abuse",
+            Self::NetshHelperAbuse => "netsh_helper_abuse",
+            Self::SafebootTamperAbuse => "safeboot_tamper_abuse",
+            Self::WdigestCredentialAbuse => "wdigest_credential_abuse",
+            Self::SecurityRestrictionAbuse => "security_restriction_abuse",
+            Self::AppcertDllAbuse => "appcert_dll_abuse",
+            Self::ShellExtensionAbuse => "shell_extension_abuse",
+            Self::ImeHijackAbuse => "ime_hijack_abuse",
+            Self::WshPolicyAbuse => "wsh_policy_abuse",
+            Self::StartupFolderAbuse => "startup_folder_abuse",
+            Self::ClipboardAccessAbuse => "clipboard_access_abuse",
         }
     }
 
@@ -716,6 +1533,48 @@ impl Detector {
             Self::DllSideLoadAbuse => 19,
             Self::EvasionAbuse => 20,
             Self::NetworkDownloadAbuse => 21,
+            Self::LateralExecutionAbuse => 22,
+            Self::ProcessMasqueradeAbuse => 23,
+            Self::RegistrySecretAbuse => 24,
+            Self::MassFileAbuse => 25,
+            Self::BrowserSecretAbuse => 26,
+            Self::AccountManipulationAbuse => 27,
+            Self::FirewallTamperAbuse => 28,
+            Self::OfficeSpawnAbuse => 29,
+            Self::WmiAbuse => 30,
+            Self::BrowserPolicyAbuse => 31,
+            Self::NetworkConfigAbuse => 32,
+            Self::LsaQueryAbuse => 33,
+            Self::LogTamperAbuse => 34,
+            Self::AmsiEvasionAbuse => 35,
+            Self::CredentialStoreAbuse => 36,
+            Self::DebugAttachAbuse => 37,
+            Self::FileAssocHijackAbuse => 38,
+            Self::OfficeMacroAbuse => 39,
+            Self::LolbinCommandAbuse => 40,
+            Self::RootCertInstallAbuse => 41,
+            Self::ShellFolderAbuse => 42,
+            Self::NativeMessagingAbuse => 43,
+            Self::PrintProviderAbuse => 44,
+            Self::LsaPackageAbuse => 45,
+            Self::OfficeAddinAbuse => 46,
+            Self::WinlogonExtensionAbuse => 47,
+            Self::CredentialDumpCommandAbuse => 48,
+            Self::SecurityServiceCommandAbuse => 49,
+            Self::RemoteAccessEnableAbuse => 50,
+            Self::BrowserDataTheftAbuse => 51,
+            Self::WebserverShellSpawnAbuse => 52,
+            Self::InstallerLolbinAbuse => 53,
+            Self::NetshHelperAbuse => 54,
+            Self::SafebootTamperAbuse => 55,
+            Self::WdigestCredentialAbuse => 56,
+            Self::SecurityRestrictionAbuse => 57,
+            Self::AppcertDllAbuse => 58,
+            Self::ShellExtensionAbuse => 59,
+            Self::ImeHijackAbuse => 60,
+            Self::WshPolicyAbuse => 61,
+            Self::StartupFolderAbuse => 62,
+            Self::ClipboardAccessAbuse => 63,
         }
     }
 
@@ -743,6 +1602,48 @@ impl Detector {
             "dll_side_load_abuse" => Some(Self::DllSideLoadAbuse),
             "evasion_abuse" => Some(Self::EvasionAbuse),
             "network_download_abuse" => Some(Self::NetworkDownloadAbuse),
+            "lateral_execution_abuse" => Some(Self::LateralExecutionAbuse),
+            "process_masquerade_abuse" => Some(Self::ProcessMasqueradeAbuse),
+            "registry_secret_abuse" => Some(Self::RegistrySecretAbuse),
+            "mass_file_abuse" => Some(Self::MassFileAbuse),
+            "browser_secret_abuse" => Some(Self::BrowserSecretAbuse),
+            "account_manipulation_abuse" => Some(Self::AccountManipulationAbuse),
+            "firewall_tamper_abuse" => Some(Self::FirewallTamperAbuse),
+            "office_spawn_abuse" => Some(Self::OfficeSpawnAbuse),
+            "wmi_abuse" => Some(Self::WmiAbuse),
+            "browser_policy_abuse" => Some(Self::BrowserPolicyAbuse),
+            "network_config_abuse" => Some(Self::NetworkConfigAbuse),
+            "lsa_query_abuse" => Some(Self::LsaQueryAbuse),
+            "log_tamper_abuse" => Some(Self::LogTamperAbuse),
+            "amsi_evasion_abuse" => Some(Self::AmsiEvasionAbuse),
+            "credential_store_abuse" => Some(Self::CredentialStoreAbuse),
+            "debug_attach_abuse" => Some(Self::DebugAttachAbuse),
+            "file_assoc_hijack_abuse" => Some(Self::FileAssocHijackAbuse),
+            "office_macro_abuse" => Some(Self::OfficeMacroAbuse),
+            "lolbin_command_abuse" => Some(Self::LolbinCommandAbuse),
+            "root_cert_install_abuse" => Some(Self::RootCertInstallAbuse),
+            "shell_folder_abuse" => Some(Self::ShellFolderAbuse),
+            "native_messaging_abuse" => Some(Self::NativeMessagingAbuse),
+            "print_provider_abuse" => Some(Self::PrintProviderAbuse),
+            "lsa_package_abuse" => Some(Self::LsaPackageAbuse),
+            "office_addin_abuse" => Some(Self::OfficeAddinAbuse),
+            "winlogon_extension_abuse" => Some(Self::WinlogonExtensionAbuse),
+            "credential_dump_command_abuse" => Some(Self::CredentialDumpCommandAbuse),
+            "security_service_command_abuse" => Some(Self::SecurityServiceCommandAbuse),
+            "remote_access_enable_abuse" => Some(Self::RemoteAccessEnableAbuse),
+            "browser_data_theft_abuse" => Some(Self::BrowserDataTheftAbuse),
+            "webserver_shell_spawn_abuse" => Some(Self::WebserverShellSpawnAbuse),
+            "installer_lolbin_abuse" => Some(Self::InstallerLolbinAbuse),
+            "netsh_helper_abuse" => Some(Self::NetshHelperAbuse),
+            "safeboot_tamper_abuse" => Some(Self::SafebootTamperAbuse),
+            "wdigest_credential_abuse" => Some(Self::WdigestCredentialAbuse),
+            "security_restriction_abuse" => Some(Self::SecurityRestrictionAbuse),
+            "appcert_dll_abuse" => Some(Self::AppcertDllAbuse),
+            "shell_extension_abuse" => Some(Self::ShellExtensionAbuse),
+            "ime_hijack_abuse" => Some(Self::ImeHijackAbuse),
+            "wsh_policy_abuse" => Some(Self::WshPolicyAbuse),
+            "startup_folder_abuse" => Some(Self::StartupFolderAbuse),
+            "clipboard_access_abuse" => Some(Self::ClipboardAccessAbuse),
             _ => None,
         }
     }
@@ -2037,6 +2938,8 @@ struct Policy {
     allow_pids: Vec<u32>,
     credential_targets: Vec<String>,
     privileged_targets: Vec<String>,
+    browser_targets: Vec<String>,
+    mass_file_threshold: u32,
     detectors: Vec<Detector>,
     allow_kernel_callers: bool,
 }
@@ -2057,6 +2960,11 @@ impl Default for Policy {
                 "services.exe".to_string(),
                 "wininit.exe".to_string(),
             ],
+            browser_targets: DEFAULT_BROWSER_TARGETS
+                .iter()
+                .map(|item| item.to_string())
+                .collect(),
+            mass_file_threshold: MASS_FILE_DEFAULT_THRESHOLD,
             detectors: vec![
                 Detector::RemoteInjection,
                 Detector::ThreadHijack,
@@ -2080,6 +2988,48 @@ impl Default for Policy {
                 Detector::DllSideLoadAbuse,
                 Detector::EvasionAbuse,
                 Detector::NetworkDownloadAbuse,
+                Detector::LateralExecutionAbuse,
+                Detector::ProcessMasqueradeAbuse,
+                Detector::RegistrySecretAbuse,
+                Detector::MassFileAbuse,
+                Detector::BrowserSecretAbuse,
+                Detector::AccountManipulationAbuse,
+                Detector::FirewallTamperAbuse,
+                Detector::OfficeSpawnAbuse,
+                Detector::WmiAbuse,
+                Detector::BrowserPolicyAbuse,
+                Detector::NetworkConfigAbuse,
+                Detector::LsaQueryAbuse,
+                Detector::LogTamperAbuse,
+                Detector::AmsiEvasionAbuse,
+                Detector::CredentialStoreAbuse,
+                Detector::DebugAttachAbuse,
+                Detector::FileAssocHijackAbuse,
+                Detector::OfficeMacroAbuse,
+                Detector::LolbinCommandAbuse,
+                Detector::RootCertInstallAbuse,
+                Detector::ShellFolderAbuse,
+                Detector::NativeMessagingAbuse,
+                Detector::PrintProviderAbuse,
+                Detector::LsaPackageAbuse,
+                Detector::OfficeAddinAbuse,
+                Detector::WinlogonExtensionAbuse,
+                Detector::CredentialDumpCommandAbuse,
+                Detector::SecurityServiceCommandAbuse,
+                Detector::RemoteAccessEnableAbuse,
+                Detector::BrowserDataTheftAbuse,
+                Detector::WebserverShellSpawnAbuse,
+                Detector::InstallerLolbinAbuse,
+                Detector::NetshHelperAbuse,
+                Detector::SafebootTamperAbuse,
+                Detector::WdigestCredentialAbuse,
+                Detector::SecurityRestrictionAbuse,
+                Detector::AppcertDllAbuse,
+                Detector::ShellExtensionAbuse,
+                Detector::ImeHijackAbuse,
+                Detector::WshPolicyAbuse,
+                Detector::StartupFolderAbuse,
+                Detector::ClipboardAccessAbuse,
             ],
             allow_kernel_callers: false,
         }
@@ -2097,6 +3047,8 @@ impl Policy {
             "allow_pids": self.allow_pids,
             "credential_targets": self.credential_targets,
             "privileged_targets": self.privileged_targets,
+            "browser_targets": self.browser_targets,
+            "mass_file_threshold": self.mass_file_threshold,
             "detectors": self.detectors.iter().map(|item| item.name()).collect::<Vec<_>>(),
             "allow_kernel_callers": self.allow_kernel_callers,
         })
@@ -2115,6 +3067,8 @@ impl Policy {
             "allow_pids",
             "credential_targets",
             "privileged_targets",
+            "browser_targets",
+            "mass_file_threshold",
             "detectors",
             "allow_kernel_callers",
         ];
@@ -2164,6 +3118,29 @@ impl Policy {
                 return Err("privileged_targets must not be empty".to_string());
             }
             next.privileged_targets = patterns;
+        }
+        if let Some(value) = patch.get("browser_targets") {
+            let patterns = normalize_patterns(Some(value), "browser_targets")?;
+            if patterns.is_empty() {
+                return Err("browser_targets must not be empty".to_string());
+            }
+            next.browser_targets = patterns;
+        }
+        if let Some(value) = patch.get("mass_file_threshold") {
+            let parsed = match value.as_u64() {
+                Some(number) => number,
+                None => {
+                    return Err(format!(
+                        "mass_file_threshold must be an integer in [{MASS_FILE_MIN_THRESHOLD}, {MASS_FILE_MAX_THRESHOLD}]"
+                    ));
+                }
+            };
+            if !(MASS_FILE_MIN_THRESHOLD as u64..=MASS_FILE_MAX_THRESHOLD as u64).contains(&parsed) {
+                return Err(format!(
+                    "mass_file_threshold must be an integer in [{MASS_FILE_MIN_THRESHOLD}, {MASS_FILE_MAX_THRESHOLD}]"
+                ));
+            }
+            next.mass_file_threshold = parsed as u32;
         }
         if let Some(value) = patch.get("allow_pids") {
             next.allow_pids = parse_allow_pids(value)?;
@@ -2295,7 +3272,6 @@ struct BehaviorContext {
     last_used: u64,
 }
 
-#[derive(Default)]
 struct Stats {
     events: u64,
     invalid: u64,
@@ -2303,7 +3279,21 @@ struct Stats {
     suppressed_allowlisted: u64,
     suppressed_cooldown: u64,
     findings: u64,
-    detector_counts: [u64; 22],
+    detector_counts: [u64; 64],
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            events: 0,
+            invalid: 0,
+            allowlisted: 0,
+            suppressed_allowlisted: 0,
+            suppressed_cooldown: 0,
+            findings: 0,
+            detector_counts: [0; 64],
+        }
+    }
 }
 
 impl Stats {
@@ -2332,6 +3322,48 @@ impl Stats {
             Detector::DllSideLoadAbuse,
             Detector::EvasionAbuse,
             Detector::NetworkDownloadAbuse,
+            Detector::LateralExecutionAbuse,
+            Detector::ProcessMasqueradeAbuse,
+            Detector::RegistrySecretAbuse,
+            Detector::MassFileAbuse,
+            Detector::BrowserSecretAbuse,
+            Detector::AccountManipulationAbuse,
+            Detector::FirewallTamperAbuse,
+            Detector::OfficeSpawnAbuse,
+            Detector::WmiAbuse,
+            Detector::BrowserPolicyAbuse,
+            Detector::NetworkConfigAbuse,
+            Detector::LsaQueryAbuse,
+            Detector::LogTamperAbuse,
+            Detector::AmsiEvasionAbuse,
+            Detector::CredentialStoreAbuse,
+            Detector::DebugAttachAbuse,
+            Detector::FileAssocHijackAbuse,
+            Detector::OfficeMacroAbuse,
+            Detector::LolbinCommandAbuse,
+            Detector::RootCertInstallAbuse,
+            Detector::ShellFolderAbuse,
+            Detector::NativeMessagingAbuse,
+            Detector::PrintProviderAbuse,
+            Detector::LsaPackageAbuse,
+            Detector::OfficeAddinAbuse,
+            Detector::WinlogonExtensionAbuse,
+            Detector::CredentialDumpCommandAbuse,
+            Detector::SecurityServiceCommandAbuse,
+            Detector::RemoteAccessEnableAbuse,
+            Detector::BrowserDataTheftAbuse,
+            Detector::WebserverShellSpawnAbuse,
+            Detector::InstallerLolbinAbuse,
+            Detector::NetshHelperAbuse,
+            Detector::SafebootTamperAbuse,
+            Detector::WdigestCredentialAbuse,
+            Detector::SecurityRestrictionAbuse,
+            Detector::AppcertDllAbuse,
+            Detector::ShellExtensionAbuse,
+            Detector::ImeHijackAbuse,
+            Detector::WshPolicyAbuse,
+            Detector::StartupFolderAbuse,
+            Detector::ClipboardAccessAbuse,
         ] {
             counts.insert(
                 detector.name().to_string(),
@@ -3006,17 +4038,14 @@ fn dll_side_load_finding(context: &Normalized) -> Option<(&'static str, &'static
     let leaf = leaf_name(&module);
     let caller = normalize_path_text(&context.caller_image);
     let trusted = !caller.is_empty() && is_windows_owned_path(&caller);
-    let severity;
-    let title;
-    if SIDELOAD_DLL_NAMES.iter().any(|name| *name == leaf.as_str()) {
-        severity = if trusted { "critical" } else { "high" };
-        title = "DLL 侧加载（已知可劫持模块名）";
+    let (severity, title) = if SIDELOAD_DLL_NAMES.contains(&leaf.as_str()) {
+        (if trusted { "critical" } else { "high" },
+         "DLL 侧加载（已知可劫持模块名）")
     } else if trusted {
-        severity = "critical";
-        title = "可信进程从可疑目录加载 DLL";
+        ("critical", "可信进程从可疑目录加载 DLL")
     } else {
         return None;
-    }
+    };
     Some((
         severity,
         title,
@@ -3177,6 +4206,2836 @@ fn network_abuse_finding(context: &Normalized) -> Option<(&'static str, &'static
         ));
     }
     None
+}
+
+fn token_basename(token: &str) -> &str {
+    token.rsplit('\\').next().unwrap_or(token)
+}
+
+fn command_tokens(command_line: &str) -> Vec<String> {
+    command_line
+        .to_lowercase()
+        .split_whitespace()
+        .map(|token| token.trim_matches(|ch| ch == '"' || ch == '\'').to_string())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn command_executable(command_line: &str) -> String {
+    let text = command_line.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let token = if let Some(rest) = text.strip_prefix('"') {
+        match rest.find('"') {
+            Some(end) => &rest[..end],
+            None => rest,
+        }
+    } else {
+        text.split_whitespace().next().unwrap_or("")
+    };
+    token.trim().replace('/', "\\")
+}
+
+fn is_lateral_command(command_line: &str) -> bool {
+    let text = command_line.trim().to_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    if tokens
+        .iter()
+        .any(|token| LATERAL_TOOL_MARKERS.iter().any(|marker| token.contains(marker)))
+    {
+        return true;
+    }
+    if (basenames.contains("wmic") || basenames.contains("wmic.exe"))
+        && tokens.iter().any(|token| token.starts_with("/node:"))
+    {
+        return true;
+    }
+    if text.contains("winrs")
+        && tokens
+            .iter()
+            .any(|token| token.starts_with("-r:") || token == "-r")
+    {
+        return true;
+    }
+    if (basenames.contains("schtasks") || basenames.contains("schtasks.exe"))
+        && token_set.contains("/s")
+    {
+        return true;
+    }
+    if (basenames.contains("sc") || basenames.contains("sc.exe"))
+        && tokens.iter().any(|token| token.starts_with("\\\\"))
+        && (token_set.contains("create")
+            || token_set.contains("start")
+            || token_set.contains("config")
+            || token_set.contains("stop")
+            || token_set.contains("delete"))
+    {
+        return true;
+    }
+    if LATERAL_PS_MARKERS.iter().any(|marker| text.contains(marker)) {
+        return true;
+    }
+    if (text.contains("admin$") || text.contains("ipc$"))
+        && tokens.iter().any(|token| {
+            matches!(
+                token_basename(token),
+                "copy" | "copy.exe" | "xcopy" | "xcopy.exe" | "robocopy" | "robocopy.exe"
+            )
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn lateral_command_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    if !is_lateral_command(command_line) {
+        return None;
+    }
+    let text = command_line.to_lowercase();
+    let critical = SUSPICIOUS_CALLER_PARTS
+        .iter()
+        .any(|marker| text.contains(marker))
+        || LATERAL_ENCODED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+        || (text.contains("\\\\") && (text.contains("admin$") || text.contains("ipc$")));
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "横向移动远程执行命令",
+        format!("主体通过进程创建 API 执行疑似横向移动的远程执行命令：{command_line}"),
+    ))
+}
+
+fn in_system_process_dir(path: &str) -> bool {
+    let normalized = normalize_path_text(path);
+    let Some((directory, _)) = normalized.rsplit_once('\\') else {
+        return false;
+    };
+    let stripped = strip_drive_prefix(directory);
+    stripped == "\\windows\\system32" || stripped == "\\windows\\syswow64"
+}
+
+fn process_masquerade_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let exe = command_executable(&context.command_line);
+    if exe.is_empty() {
+        return None;
+    }
+    let basename = exe.rsplit('\\').next().unwrap_or("").to_lowercase();
+    if !SYSTEM_PROCESS_BASENAMES.contains(&basename.as_str()) {
+        return None;
+    }
+    if in_system_process_dir(&exe) {
+        return None;
+    }
+    let normalized_exe = normalize_path_text(&exe);
+    if !normalized_exe.contains('\\') {
+        return Some((
+            "high",
+            "系统进程名伪装",
+            format!(
+                "进程创建命令行仅以裸文件名 {basename} 启动系统进程，未给出 Windows 系统目录完整路径，疑似系统进程名伪装。"
+            ),
+        ));
+    }
+    let severity = if is_suspicious_caller_path(&normalized_exe) {
+        "critical"
+    } else {
+        "high"
+    };
+    Some((
+        severity,
+        "系统进程名伪装",
+        format!(
+            "进程创建命令行以系统进程名 {basename} 启动，但可执行路径 {exe} 不在 Windows 系统目录，疑似系统进程名伪装。"
+        ),
+    ))
+}
+
+fn normalize_registry_root(path: &str) -> String {
+    let text = path.trim().replace('/', "\\").to_lowercase();
+    const ALIASES: [(&str, &str); 5] = [
+        ("\\registry\\machine\\", "hklm\\"),
+        ("\\registry\\user\\", "hku\\"),
+        ("hkey_local_machine\\", "hklm\\"),
+        ("hkey_users\\", "hku\\"),
+        ("hkey_current_user\\", "hku\\"),
+    ];
+    for (prefix, repl) in ALIASES {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return format!("{repl}{rest}");
+        }
+    }
+    text
+}
+
+fn is_secret_registry_path(path: &str) -> bool {
+    let normalized = normalize_registry_root(path);
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return false;
+    }
+    SECRET_REGISTRY_PREFIXES.iter().any(|prefix| {
+        trimmed == *prefix || trimmed.starts_with(&format!("{prefix}\\"))
+    })
+}
+
+fn registry_secret_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_query" {
+        return None;
+    }
+    if !is_secret_registry_path(&context.registry_path) {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_name = context.value_name.trim();
+    let mut target = context.registry_path.clone();
+    if !value_name.is_empty() {
+        target.push('\\');
+        target.push_str(value_name);
+    }
+    Some((
+        severity,
+        "敏感凭据注册表查询/枚举",
+        format!(
+            "主体 {caller_display} 通过 {} 读取/枚举敏感凭据注册表 {target}，可能尝试获取 SAM/SECURITY/LSA 机密。",
+            context.api_name
+        ),
+    ))
+}
+
+fn browser_secret_finding(
+    context: &Normalized,
+    browser_targets: &[String],
+) -> Option<(&'static str, &'static str, String)> {
+    let target_image = context.target_image.replace('/', "\\");
+    let basename = target_image
+        .rsplit('\\')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if basename.is_empty() || !basename_matches(&target_image, browser_targets) {
+        return None;
+    }
+    let hit = matches!(
+        context.operation.as_str(),
+        "read" | "write" | "dump" | "token"
+    ) || (context.operation == "open_process"
+        && context.desired_access & CREDENTIAL_ACCESS_MASK != 0);
+    if !hit {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !caller.is_empty() && is_windows_owned_path(&caller) {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    Some((
+        severity,
+        "浏览器进程凭据/内存访问",
+        format!(
+            "主体 {caller_display} 通过 {} 访问浏览器进程 {basename} 的内存/令牌/转储，疑似窃取浏览器凭据或会话数据。",
+            context.api_name
+        ),
+    ))
+}
+
+fn account_command_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    if command_line.trim().is_empty() {
+        return None;
+    }
+    let text = format!(
+        " {} ",
+        command_line
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let tokens = command_tokens(command_line);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let net_shell = basenames.contains("net")
+        || basenames.contains("net.exe")
+        || basenames.contains("net1")
+        || basenames.contains("net1.exe");
+    let mut matched = false;
+    let mut critical = false;
+    if net_shell
+        && token_set.contains("localgroup")
+        && token_set.contains("/add")
+        && token_set.contains("administrators")
+    {
+        matched = true;
+        critical = true;
+    }
+    if net_shell && token_set.contains("user") && token_set.contains("/add") {
+        matched = true;
+    }
+    if net_shell
+        && token_set.contains("user")
+        && tokens.iter().any(|token| token == "/active:yes")
+    {
+        matched = true;
+        critical = true;
+    }
+    if text.contains("new-localuser") {
+        matched = true;
+    }
+    if text.contains("add-localgroupmember") && text.contains("administrators") {
+        matched = true;
+        critical = true;
+    }
+    if !matched {
+        return None;
+    }
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "账户创建/提权命令",
+        format!("主体通过进程创建 API 执行账户操纵命令：{command_line}"),
+    ))
+}
+
+fn firewall_disable_command(command_line: &str) -> bool {
+    let text = command_line
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return false;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    if text.contains("netsh") {
+        if token_set.contains("advfirewall")
+            && token_set.contains("state")
+            && token_set.contains("off")
+        {
+            return true;
+        }
+        if token_set.contains("firewall")
+            && token_set.contains("opmode")
+            && (token_set.contains("disable") || token_set.contains("mode=disable"))
+        {
+            return true;
+        }
+    }
+    if let Some(position) = text.find("set-netfirewallprofile") {
+        let rest = &text[position..];
+        if let Some(enabled_position) = rest.find("-enabled") {
+            let mut tail = &rest[enabled_position + "-enabled".len()..];
+            tail = tail.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':');
+            let value = tail.split_whitespace().next().unwrap_or("");
+            let cleaned = value.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '$');
+            if matches!(cleaned, "false" | "$false" | "0") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn firewall_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    if !firewall_disable_command(command_line) {
+        return None;
+    }
+    Some((
+        "critical",
+        "防火墙配置关闭/禁用",
+        format!("主体通过进程创建 API 执行关闭/禁用系统防火墙的命令：{command_line}"),
+    ))
+}
+
+fn office_spawn_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let caller_base = caller.rsplit('\\').next().unwrap_or("").to_string();
+    if caller_base.is_empty() || !DOCUMENT_HOST_BASENAMES.contains(&caller_base.as_str()) {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    if command_line.trim().is_empty() {
+        return None;
+    }
+    let exe = command_executable(command_line).to_lowercase();
+    let exe_base = exe.rsplit('\\').next().unwrap_or("");
+    let tokens = command_tokens(command_line);
+    let spawn = SPAWN_SHELL_BASENAMES.contains(&exe_base)
+        || tokens
+            .iter()
+            .any(|token| SPAWN_SHELL_BASENAMES.contains(&token_basename(token)));
+    if !spawn {
+        return None;
+    }
+    let lower = command_line.to_lowercase();
+    let critical = LATERAL_ENCODED_MARKERS.iter().any(|marker| lower.contains(marker))
+        || SUSPICIOUS_CALLER_PARTS.iter().any(|part| lower.contains(part));
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "文档/浏览器衍生脚本宿主执行",
+        format!(
+            "文档/浏览器类进程 {caller_base} 通过进程创建 API 启动脚本宿主或系统工具子进程：{command_line}"
+        ),
+    ))
+}
+
+fn is_wmi_abuse_command(command_line: &str) -> bool {
+    let text = command_line
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return false;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    if (basenames.contains("wmic") || basenames.contains("wmic.exe"))
+        && token_set.contains("process")
+        && token_set.contains("call")
+        && token_set.contains("create")
+        && !tokens.iter().any(|token| token.starts_with("/node:"))
+    {
+        return true;
+    }
+    if (text.contains("invoke-cimmethod") || text.contains("invoke-wmimethod"))
+        && text.contains("win32_process")
+        && text.contains("create")
+    {
+        return true;
+    }
+    if text.contains("register-cimindicationevent") || text.contains("register-wmievent") {
+        return true;
+    }
+    false
+}
+
+fn wmi_abuse_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    if !is_wmi_abuse_command(command_line) {
+        return None;
+    }
+    let lower = command_line.to_lowercase();
+    let caller = normalize_path_text(&context.caller_image);
+    let critical = LATERAL_ENCODED_MARKERS.iter().any(|marker| lower.contains(marker))
+        || SUSPICIOUS_CALLER_PARTS.iter().any(|part| lower.contains(part))
+        || is_suspicious_caller_path(&caller);
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "WMI 进程创建/事件订阅滥用",
+        format!("主体通过进程创建 API 执行 WMI 本地进程创建或事件订阅命令：{command_line}"),
+    ))
+}
+
+fn browser_policy_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized_path = normalize_path_text(&context.registry_path);
+    let path = normalized_path.trim_end_matches('\\');
+    if path.is_empty() {
+        return None;
+    }
+    let mut root_rest: Option<String> = None;
+    for root in BROWSER_POLICY_ROOTS {
+        if let Some(index) = path.find(root) {
+            let after = &path[index + root.len()..];
+            if !after.is_empty() && !after.starts_with('\\') {
+                continue;
+            }
+            root_rest = Some(after.trim_start_matches('\\').to_string());
+            break;
+        }
+    }
+    let root_rest = root_rest?;
+    let mut value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if value == "(default)" {
+        value.clear();
+    }
+    let mut policy_name = String::new();
+    for segment in root_rest.split('\\') {
+        if BROWSER_POLICY_VALUES.contains(&segment) {
+            policy_name = segment.to_string();
+            break;
+        }
+    }
+    if policy_name.is_empty() && BROWSER_POLICY_VALUES.contains(&value.as_str()) {
+        policy_name = value.clone();
+    }
+    if policy_name.is_empty() {
+        return None;
+    }
+    let data = context.value_data.trim().to_string();
+    let lower_data = data.to_lowercase();
+    let caller = normalize_path_text(&context.caller_image);
+    let remote = lower_data.contains("http://") || lower_data.contains("https://");
+    let official = OFFICIAL_EXTENSION_HOSTS
+        .iter()
+        .any(|host| lower_data.contains(host));
+    let local_only = lower_data.contains("127.0.0.1") || lower_data.contains("localhost");
+    let critical =
+        is_suspicious_caller_path(&caller) || (remote && !official && !local_only);
+    let severity = if critical { "critical" } else { "high" };
+    let mut target = context.registry_path.clone();
+    if !value.is_empty() {
+        target.push('\\');
+        target.push_str(&value);
+    }
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let data_display = if data.is_empty() {
+        "(空)".to_string()
+    } else {
+        data
+    };
+    Some((
+        severity,
+        "浏览器策略/扩展强制配置篡改",
+        format!(
+            "主体 {caller_display} 通过 {} 写入浏览器策略 {target}={data_display}，疑似劫持浏览器扩展、主页、代理或安全 DNS 配置。",
+            context.api_name
+        ),
+    ))
+}
+
+fn network_config_command(command_line: &str) -> bool {
+    let text = command_line
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return false;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let has_netsh = basenames.contains("netsh") || basenames.contains("netsh.exe");
+    if has_netsh {
+        if (token_set.contains("dns") || token_set.contains("dnsservers"))
+            && (token_set.contains("set") || token_set.contains("add"))
+        {
+            return true;
+        }
+        if token_set.contains("winhttp")
+            && token_set.contains("proxy")
+            && token_set.contains("set")
+        {
+            return true;
+        }
+        if token_set.contains("portproxy")
+            && (token_set.contains("add") || token_set.contains("set"))
+        {
+            return true;
+        }
+    }
+    if NETWORK_PS_DNS_CMDLETS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return true;
+    }
+    if text.contains("\\drivers\\etc\\hosts")
+        && NETWORK_HOSTS_MARKERS.iter().any(|marker| text.contains(marker))
+    {
+        return true;
+    }
+    let has_reg = basenames.contains("reg") || basenames.contains("reg.exe");
+    if (has_netsh || has_reg) && token_set.contains("add") {
+        if text.contains("internet settings")
+            && ["proxyserver", "proxyenable", "autoconfigurl"]
+                .iter()
+                .any(|value| text.contains(value))
+        {
+            return true;
+        }
+        if text.contains("\\tcpip\\parameters") && text.contains("nameserver") {
+            return true;
+        }
+    }
+    false
+}
+
+fn network_config_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    let caller = normalize_path_text(&context.caller_image);
+    if context.operation == "process_create" {
+        let command_line = context.command_line.as_str();
+        if !network_config_command(command_line) {
+            return None;
+        }
+        let lower = command_line.to_lowercase();
+        let critical = LATERAL_ENCODED_MARKERS.iter().any(|marker| lower.contains(marker))
+            || SUSPICIOUS_CALLER_PARTS.iter().any(|part| lower.contains(part))
+            || is_suspicious_caller_path(&caller);
+        let severity = if critical { "critical" } else { "high" };
+        return Some((
+            severity,
+            "DNS/代理/主机解析配置篡改",
+            format!(
+                "主体通过进程创建 API 修改 DNS/代理/portproxy/hosts 网络解析配置：{command_line}"
+            ),
+        ));
+    }
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized_path = normalize_path_text(&context.registry_path);
+    let path = normalized_path.trim_end_matches('\\');
+    if path.is_empty() {
+        return None;
+    }
+    let mut value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if value == "(default)" {
+        value.clear();
+    }
+    let data = context.value_data.trim().to_string();
+    let mut matched = false;
+    if path.contains("\\internet settings")
+        && matches!(
+            value.as_str(),
+            "proxyserver" | "proxyenable" | "autoconfigurl" | "proxyoverride"
+        )
+    {
+        matched = true;
+    }
+    if path.contains("\\tcpip\\parameters")
+        && matches!(value.as_str(), "nameserver" | "dnsservers")
+    {
+        matched = true;
+    }
+    if !matched {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let mut target = context.registry_path.clone();
+    if !value.is_empty() {
+        target.push('\\');
+        target.push_str(&value);
+    }
+    let data_display = if data.is_empty() {
+        "(空)".to_string()
+    } else {
+        data
+    };
+    Some((
+        severity,
+        "DNS/代理/主机解析配置篡改",
+        format!(
+            "主体 {caller_display} 通过 {} 写入网络解析/代理配置 {target}={data_display}，可能劫持系统 DNS 或代理流量。",
+            context.api_name
+        ),
+    ))
+}
+
+fn lsa_query_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "lsa_query" {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !caller.is_empty() && is_windows_owned_path(&caller) {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    Some((
+        severity,
+        "LSA 会话/认证信息枚举访问",
+        format!(
+            "主体 {caller_display} 通过 {} 枚举 LSA 登录会话/认证包/账户权限信息，可能用于凭据收集或横向移动准备。",
+            context.api_name
+        ),
+    ))
+}
+
+fn log_tamper_command(command_line: &str) -> (bool, bool) {
+    let text = command_line
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return (false, false);
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    if (basenames.contains("wevtutil") || basenames.contains("wevtutil.exe"))
+        && (token_set.contains("cl") || token_set.contains("clear-log"))
+    {
+        return (true, false);
+    }
+    if text.contains("clear-eventlog") || text.contains("remove-eventlog") {
+        return (true, false);
+    }
+    if text.contains("auditpol") {
+        if text.contains("/clear") || text.contains(" clear") {
+            return (true, true);
+        }
+        if text.contains("/set")
+            && (text.contains("/success:disable")
+                || text.contains("/failure:disable")
+                || text.contains("disable"))
+        {
+            return (true, true);
+        }
+    }
+    (false, false)
+}
+
+fn log_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    let (hit, audit) = log_tamper_command(command_line);
+    if !hit {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let critical = audit || is_suspicious_caller_path(&caller);
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "事件日志/审计策略被清除或禁用",
+        format!("主体通过进程创建 API 清除事件日志或禁用审计策略：{command_line}"),
+    ))
+}
+
+fn amsi_evasion_command(command_line: &str) -> (bool, bool) {
+    let text = command_line
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return (false, false);
+    }
+    if text.contains("amsiinitfailed") {
+        return (true, true);
+    }
+    if text.contains("amsiutils")
+        && ["getfield", "getfields", "setvalue", "nonpublic", "assembly"]
+            .iter()
+            .any(|token| text.contains(token))
+    {
+        return (true, true);
+    }
+    if text.contains("amsiscanbuffer")
+        && ["virtualprotect", "writeprocessmemory", "memcpy", "patch", "0x", "address"]
+            .iter()
+            .any(|token| text.contains(token))
+    {
+        return (true, true);
+    }
+    if text.contains("amsi.dll")
+        && ["virtualprotect", "writeprocessmemory", "unhook", "patch"]
+            .iter()
+            .any(|token| text.contains(token))
+    {
+        return (true, true);
+    }
+    let mut etw_bypass = false;
+    let etw_name = "complus_etwenabled";
+    if let Some(index) = text.find(etw_name) {
+        let rest = &text[index + etw_name.len()..];
+        let tail: String = rest.chars().take(24).collect();
+        let trimmed = tail.trim_start_matches([' ', '"', '\'']);
+        if let Some(value) = trimmed.strip_prefix('=') {
+            etw_bypass = value.trim_start_matches([' ', '"', '\'']).starts_with('0');
+        }
+    }
+    let amsi_bypass = [
+        "amsi bypass",
+        "amsi-bypass",
+        "amsi_bypass",
+        "amsibypass",
+        "amsi 绕过",
+        "amsi绕过",
+        "绕过 amsi",
+        "绕过amsi",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase));
+    (etw_bypass || amsi_bypass, false)
+}
+
+fn amsi_evasion_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    let (hit, strong) = amsi_evasion_command(command_line);
+    if !hit {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let critical = strong || is_suspicious_caller_path(&caller);
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "AMSI/ETW 安全接口绕过",
+        format!("主体通过进程创建 API 执行 AMSI/ETW 绕过命令：{command_line}"),
+    ))
+}
+
+fn credential_store_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "credential_query" {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !caller.is_empty() && is_windows_owned_path(&caller) {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    Some((
+        severity,
+        "Windows 凭据管理器访问",
+        format!(
+            "主体 {caller_display} 通过 {} 读取/枚举/写入/删除 Windows 凭据管理器凭据，疑似窃取或持久化凭据。",
+            context.api_name
+        ),
+    ))
+}
+
+fn debug_attach_finding(
+    context: &Normalized,
+    browser_targets: &[String],
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "debug_attach" {
+        return None;
+    }
+    let target = normalize_path_text(&context.target_image);
+    let target_base = target.rsplit('\\').next().unwrap_or("").to_string();
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    if CRITICAL_SYSTEM_PROCESSES.contains(&target_base.as_str())
+        || SECURITY_PROCESSES.contains(&target_base.as_str())
+    {
+        return Some((
+            "critical",
+            "敏感进程调试附加",
+            format!(
+                "主体 {caller_display} 通过 {} 对关键/安全进程 {target_base} 附加调试器，可能窃取凭据或篡改受保护进程内存。",
+                context.api_name
+            ),
+        ));
+    }
+    if !target_base.is_empty() && basename_matches(&target_base, browser_targets) {
+        let severity = if suspicious { "critical" } else { "high" };
+        return Some((
+            severity,
+            "浏览器进程调试附加",
+            format!(
+                "主体 {caller_display} 通过 {} 对浏览器进程 {target_base} 附加调试器，可能窃取会话/Cookie 或篡改浏览器内存。",
+                context.api_name
+            ),
+        ));
+    }
+    if !suspicious {
+        return None;
+    }
+    let target_display = if target_base.is_empty() {
+        "(未知目标)".to_string()
+    } else {
+        target_base
+    };
+    Some((
+        "high",
+        "可疑进程调试附加",
+        format!(
+            "来自可疑/未知路径的进程 {caller_display} 通过 {} 对目标进程 {target_display} 附加调试器。",
+            context.api_name
+        ),
+    ))
+}
+
+fn is_file_assoc_open_command(path: &str) -> bool {
+    let Some(index) = path.find("\\classes\\") else {
+        return false;
+    };
+    let marker = "\\classes\\";
+    let rest = &path[index + marker.len()..];
+    let suffix = "\\shell\\open\\command";
+    let Some(prefix_raw) = rest.strip_suffix(suffix) else {
+        return false;
+    };
+    let prefix = prefix_raw.trim_matches('\\');
+    if prefix.is_empty() {
+        return false;
+    }
+    if let Some(ext) = prefix.strip_prefix('.') {
+        let lower = ext.to_lowercase();
+        return FILE_ASSOC_SENSITIVE_EXTENSIONS.contains(&lower.as_str());
+    }
+    let first = prefix.split('\\').next().unwrap_or("").to_lowercase();
+    FILE_ASSOC_PROGIDS.contains(&first.as_str())
+}
+
+fn file_assoc_hijack_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() || !is_file_assoc_open_command(path) {
+        return None;
+    }
+    let mut value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if value.is_empty() || value == "(default)" || value == "default" {
+        value.clear();
+    } else {
+        return None;
+    }
+    let data = context.value_data.trim().to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let lower_data = data.to_lowercase();
+    let suspicious = payload_is_suspicious(&data)
+        || FILE_ASSOC_COMMAND_MARKERS
+            .iter()
+            .any(|marker| lower_data.contains(marker));
+    if !suspicious {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let critical = is_suspicious_caller_path(&caller)
+        || FILE_ASSOC_COMMAND_MARKERS
+            .iter()
+            .any(|marker| lower_data.contains(marker));
+    let severity = if critical { "critical" } else { "high" };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let trimmed_value = context.value_name.trim();
+    let display_value = if trimmed_value.is_empty() {
+        "(默认)".to_string()
+    } else {
+        trimmed_value.to_string()
+    };
+    Some((
+        severity,
+        "文件关联/打开命令劫持",
+        format!(
+            "主体 {caller_display} 通过 {} 篡改文件关联打开命令 {}\\{display_value}={data}，疑似劫持文件打开行为以执行恶意载荷。",
+            context.api_name, context.registry_path
+        ),
+    ))
+}
+
+fn office_trusted_location_suspicious(data: &str) -> bool {
+    let lower = data.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.starts_with("\\\\")
+        || lower.contains("http://")
+        || lower.contains("https://")
+    {
+        return true;
+    }
+    OFFICE_TRUSTED_LOCATION_MARKERS
+        .iter()
+        .any(|part| lower.contains(part))
+}
+
+fn office_macro_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() || !path.contains("\\microsoft\\office\\") {
+        return None;
+    }
+    let mut value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if value == "(default)" {
+        value.clear();
+    }
+    let data = context.value_data.trim().to_string();
+    let lower_data = data.to_lowercase();
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    if !path.contains("\\security\\") && !path.ends_with("\\security") {
+        return None;
+    }
+    let value_display = if value.is_empty() {
+        "(默认)".to_string()
+    } else {
+        value.clone()
+    };
+    let target = format!("{}\\{value_display}", context.registry_path);
+    if value == "vbawarnings" && data == "1" {
+        return Some((
+            "critical",
+            "Office 宏安全/受信任位置篡改",
+            format!(
+                "主体 {caller_display} 通过 {} 修改 Office 宏安全设置 {target}={data}，可能允许恶意宏执行或绕过受保护视图。",
+                context.api_name
+            ),
+        ));
+    }
+    if value == "blockcontentexecutionfrominternet"
+        && (lower_data == "0" || lower_data == "false")
+    {
+        return Some((
+            "critical",
+            "Office 宏安全/受信任位置篡改",
+            format!(
+                "主体 {caller_display} 通过 {} 修改 Office 宏安全设置 {target}={data}，可能允许恶意宏执行或绕过受保护视图。",
+                context.api_name
+            ),
+        ));
+    }
+    if value == "accessvbom" && (lower_data == "1" || lower_data == "true") {
+        let severity = if suspicious_caller { "critical" } else { "high" };
+        return Some((
+            severity,
+            "Office 宏安全/受信任位置篡改",
+            format!(
+                "主体 {caller_display} 通过 {} 修改 Office 宏安全设置 {target}={data}，可能允许恶意宏执行或绕过受保护视图。",
+                context.api_name
+            ),
+        ));
+    }
+    if path.contains("\\trusted locations")
+        && value == "path"
+        && office_trusted_location_suspicious(&data)
+    {
+        return Some((
+            "critical",
+            "Office 宏安全/受信任位置篡改",
+            format!(
+                "主体 {caller_display} 通过 {} 将受信任位置 {target} 设置为可疑路径 {data}，可能诱导 Office 直接启用恶意宏/文档内容。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
+fn lolbin_command_hit(command_line: &str) -> bool {
+    let text = command_line
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return false;
+    }
+    let tokens = command_tokens(&text);
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    if !LOLBIN_DOWNLOAD_BASENAMES
+        .iter()
+        .any(|name| basenames.contains(name))
+    {
+        return false;
+    }
+    let has_url = text.contains("http://") || text.contains("https://");
+    let has_token = |name: &str| tokens.iter().any(|token| token == name);
+    if (basenames.contains("certutil") || basenames.contains("certutil.exe"))
+        && has_url
+        && (has_token("-urlcache")
+            || has_token("/urlcache")
+            || has_token("-verifyctl")
+            || has_token("/verifyctl"))
+    {
+        return true;
+    }
+    if (basenames.contains("bitsadmin") || basenames.contains("bitsadmin.exe"))
+        && has_url
+        && (has_token("transfer") || has_token("/transfer"))
+    {
+        return true;
+    }
+    if (basenames.contains("mshta") || basenames.contains("mshta.exe"))
+        && (has_url || text.contains("javascript:") || text.contains("vbscript:"))
+    {
+        return true;
+    }
+    if (basenames.contains("regsvr32") || basenames.contains("regsvr32.exe"))
+        && (text.contains("scrobj.dll")
+            || (has_url && (text.contains("/i:") || text.contains("-i:"))))
+    {
+        return true;
+    }
+    if (basenames.contains("rundll32") || basenames.contains("rundll32.exe"))
+        && (text.contains("javascript:") || has_url)
+    {
+        return true;
+    }
+    false
+}
+
+fn lolbin_command_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let command_line = context.command_line.as_str();
+    if !lolbin_command_hit(command_line) {
+        return None;
+    }
+    let lower = command_line.to_lowercase();
+    let critical = LOLBIN_CRITICAL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || SUSPICIOUS_CALLER_PARTS
+            .iter()
+            .any(|part| lower.contains(part));
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "LOLBin 下载/脚本执行命令行",
+        format!("主体通过进程创建 API 执行高风险 LOLBin 命令：{command_line}"),
+    ))
+}
+
+fn root_cert_install_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() {
+        return None;
+    }
+    if !path.contains("\\systemcertificates\\root\\certificates\\")
+        && !path.contains("\\systemcertificates\\root\\protectedroots")
+    {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !caller.is_empty() && is_windows_owned_path(&caller) {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim().trim_matches('"');
+    let value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    Some((
+        severity,
+        "根证书存储写入/安装",
+        format!(
+            "主体 {caller_display} 通过 {} 向 {} 写入根证书配置（value={value}），可能尝试安装不受信任根证书实施中间人劫持。",
+            context.api_name, context.registry_path
+        ),
+    ))
+}
+
+fn shell_folder_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty()
+        || !(path.ends_with("\\currentversion\\explorer\\user shell folders")
+            || path.ends_with("\\currentversion\\explorer\\shell folders"))
+    {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    let expected = SHELL_FOLDER_EXPECTED_SUFFIX
+        .iter()
+        .find(|(name, _)| *name == value)
+        .map(|(_, suffix)| *suffix)?;
+    let data = context.value_data.trim().to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let lower = data.to_lowercase();
+    let trimmed_lower = lower.trim_end_matches('\\');
+    let unc_or_url = trimmed_lower.starts_with("\\\\")
+        || trimmed_lower.contains("http://")
+        || trimmed_lower.contains("https://");
+    if !unc_or_url && trimmed_lower.ends_with(expected) {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let critical = is_suspicious_caller_path(&caller) || unc_or_url;
+    let severity = if critical { "critical" } else { "high" };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    Some((
+        severity,
+        "用户 Shell 文件夹重定向劫持",
+        format!(
+            "主体 {caller_display} 通过 {} 将用户 Shell 文件夹 {target} 重定向为异常路径 {data}，偏离标准用户目录布局，可能用于劫持启动项/桌面/文档访问或隐藏持久化。",
+            context.api_name
+        ),
+    ))
+}
+
+fn native_messaging_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() || !path.contains("\\nativemessaginghosts") {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if !matches!(value.as_str(), "" | "(default)" | "default") {
+        return None;
+    }
+    let data = context.value_data.trim().trim_matches('"').to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let lower_data = data.to_lowercase();
+    let unc_or_url = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://");
+    let bad_suffix = NATIVE_MESSAGING_BAD_SUFFIXES
+        .iter()
+        .any(|suffix| lower_data.ends_with(suffix));
+    let suspicious = unc_or_url
+        || bad_suffix
+        || NATIVE_MESSAGING_SUSPICIOUS_MARKERS
+            .iter()
+            .any(|marker| lower_data.contains(marker));
+    if !suspicious {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let critical = is_suspicious_caller_path(&caller) || unc_or_url || bad_suffix;
+    let severity = if critical { "critical" } else { "high" };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    Some((
+        severity,
+        "浏览器本机消息宿主注册篡改",
+        format!(
+            "主体 {caller_display} 通过 {} 注册浏览器本机消息宿主 {} -> {data}，指向可疑/用户可写清单路径，可能用于扩展提权或持久化执行。",
+            context.api_name, context.registry_path
+        ),
+    ))
+}
+
+fn print_provider_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty()
+        || !path.contains("\\control\\print\\")
+        || !PRINT_PROVIDER_PATH_PARTS
+            .iter()
+            .any(|part| path.contains(part))
+    {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !caller.is_empty() && is_windows_owned_path(&caller) {
+        return None;
+    }
+    let data = context.value_data.trim().trim_matches('"').to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let lower_data = data.to_lowercase();
+    let normalized_data = normalize_path_text(&data);
+    let unc_or_url = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://");
+    let suspicious = payload_is_suspicious(&data)
+        || unc_or_url
+        || ((normalized_data.ends_with(".dll") || normalized_data.ends_with(".exe"))
+            && !is_windows_owned_path(&normalized_data));
+    if !suspicious {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    Some((
+        severity,
+        "打印提供程序/监视器注册劫持",
+        format!(
+            "主体 {caller_display} 通过 {} 写入打印提供程序/监视器/处理器配置 {target}={data}，指向可疑模块路径，可能用于打印流程劫持或持久化。",
+            context.api_name
+        ),
+    ))
+}
+
+fn lsa_package_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty()
+        || !(path.ends_with("\\control\\lsa") || path.ends_with("\\control\\lsa\\osconfig"))
+    {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if !LSA_PACKAGE_VALUES.contains(&value.as_str()) {
+        return None;
+    }
+    let data = context.value_data.trim().to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !caller.is_empty() && is_windows_owned_path(&caller) {
+        return None;
+    }
+    let lower_data = data.to_lowercase();
+    let normalized_data = normalize_path_text(&data);
+    let suspicious = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://")
+        || LSA_PACKAGE_SUSPICIOUS_MARKERS
+            .iter()
+            .any(|marker| lower_data.contains(marker))
+        || lower_data.contains(".dll")
+        || ((lower_data.contains('\\') || lower_data.contains('/'))
+            && !is_windows_owned_path(&normalized_data));
+    if !suspicious {
+        return None;
+    }
+    let severity = if is_suspicious_caller_path(&caller) {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    Some((
+        severity,
+        "LSA 认证/安全包配置篡改",
+        format!(
+            "主体 {caller_display} 通过 {} 修改 LSA 包列表 {target}={data}，可能注入恶意安全/认证包以劫持登录凭据或持久化。",
+            context.api_name
+        ),
+    ))
+}
+
+fn office_addin_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty()
+        || !path.contains("\\microsoft\\office\\")
+        || !path.contains("\\addins\\")
+    {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    let data = context.value_data.trim().to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller.clone()
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    if OFFICE_ADDIN_MANIFEST_VALUES.contains(&value.as_str()) {
+        let lower_data = data.to_lowercase();
+        let normalized_data = normalize_path_text(&data);
+        let unc_or_url = lower_data.starts_with("\\\\")
+            || lower_data.contains("http://")
+            || lower_data.contains("https://");
+        let suspicious = unc_or_url
+            || OFFICE_ADDIN_SUSPICIOUS_MARKERS
+                .iter()
+                .any(|marker| lower_data.contains(marker))
+            || (OFFICE_ADDIN_BAD_SUFFIXES
+                .iter()
+                .any(|suffix| normalized_data.ends_with(suffix))
+                && !is_windows_owned_path(&normalized_data));
+        if !suspicious {
+            return None;
+        }
+        let severity = if suspicious_caller || unc_or_url {
+            "critical"
+        } else {
+            "high"
+        };
+        return Some((
+            severity,
+            "Office 加载项注册劫持",
+            format!(
+                "主体 {caller_display} 通过 {} 将 Office 加载项 {target} 指向可疑清单/路径 {data}，可能借加载项实现持久化或代码执行。",
+                context.api_name
+            ),
+        ));
+    }
+    if value == "loadbehavior"
+        && matches!(data.to_lowercase().as_str(), "3" | "16" | "18")
+        && suspicious_caller
+    {
+        return Some((
+            "high",
+            "Office 加载项注册劫持",
+            format!(
+                "来自可疑/未知路径的进程 {caller} 通过 {} 修改 Office 加载项 {target}={data}（启动时加载），可能利用加载项实现持久化。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
+fn winlogon_extension_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() || !path.contains("\\currentversion\\winlogon") {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    let data = context.value_data.trim().to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    if path.ends_with("\\winlogon") && value == "ginadll" {
+        return Some((
+            "critical",
+            "Winlogon 扩展配置篡改",
+            format!(
+                "主体 {caller_display} 通过 {} 修改 Winlogon 扩展项 {target}={data}，疑似配置恶意凭据采集 DLL（GinaDLL），可能劫持登录凭据。",
+                context.api_name
+            ),
+        ));
+    }
+    let matched = (path.ends_with("\\winlogon")
+        && (value == "notify" || value == "appsetup"))
+        || (path.contains("\\winlogon\\notify\\") && value == "dllname");
+    if !matched {
+        return None;
+    }
+    let lower_data = data.to_lowercase();
+    let normalized_data = normalize_path_text(&data);
+    let unc_or_url = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://");
+    let has_bad_module = (normalized_data.ends_with(".dll") || normalized_data.ends_with(".exe"))
+        && !is_windows_owned_path(&normalized_data)
+        && !normalized_data.starts_with('%');
+    let suspicious = payload_is_suspicious(&data) || unc_or_url || has_bad_module;
+    if !suspicious {
+        return None;
+    }
+    let severity = if suspicious_caller {
+        "critical"
+    } else {
+        "high"
+    };
+    Some((
+        severity,
+        "Winlogon 扩展配置篡改",
+        format!(
+            "主体 {caller_display} 通过 {} 修改 Winlogon 扩展项 {target}={data}，可能通过登录通知/配置脚本 DLL 实现持久化或凭据窃取。",
+            context.api_name
+        ),
+    ))
+}
+
+fn service_mentioned(text: &str, service: &str) -> bool {
+    if service.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for (idx, _) in text.match_indices(service) {
+        let before_ok = idx == 0 || !is_word(bytes[idx - 1]);
+        let after_idx = idx + service.len();
+        let after_ok = after_idx >= bytes.len() || !is_word(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn credential_dump_command_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let text = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let exe = command_executable(&text).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        token_basename(&exe).to_string()
+    };
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let mut matched = false;
+    let mut strong = false;
+    if basenames
+        .iter()
+        .any(|name| CREDENTIAL_DUMP_TOOL_BASENAMES.contains(name))
+        || CREDENTIAL_DUMP_TOOL_BASENAMES.contains(&exe_base.as_str())
+    {
+        matched = true;
+        strong = true;
+    }
+    if text.contains("comsvcs.dll") && (text.contains("minidump") || text.contains("#24")) {
+        matched = true;
+        strong = true;
+    }
+    let is_procdump = exe_base == "procdump"
+        || exe_base == "procdump.exe"
+        || exe_base == "procdump64"
+        || exe_base == "procdump64.exe"
+        || basenames.contains("procdump")
+        || basenames.contains("procdump.exe")
+        || basenames.contains("procdump64")
+        || basenames.contains("procdump64.exe");
+    if is_procdump && text.contains("lsass") {
+        matched = true;
+        if ["-ma", "-mm", "-mp", "/ma", "/mm", "/mp", "-e", "/e"]
+            .iter()
+            .any(|flag| token_set.contains(flag))
+        {
+            strong = true;
+        }
+    }
+    if (basenames.contains("reg") || basenames.contains("reg.exe")) && token_set.contains("save") {
+        let hive_tokens: Vec<&String> = tokens
+            .iter()
+            .filter(|token| {
+                token.starts_with("hklm\\") || token.starts_with("\\registry\\machine\\")
+            })
+            .collect();
+        if hive_tokens.iter().any(|token| {
+            token.contains("\\sam") || token.contains("\\system") || token.contains("\\security")
+        }) {
+            matched = true;
+        }
+    }
+    if (basenames.contains("ntdsutil") || basenames.contains("ntdsutil.exe"))
+        && (token_set.contains("ifm")
+            || text.contains("install from media")
+            || (token_set.contains("create") && token_set.contains("full")))
+    {
+        matched = true;
+        strong = true;
+    }
+    if (basenames.contains("esentutl") || basenames.contains("esentutl.exe"))
+        && text.contains("ntds.dit")
+    {
+        matched = true;
+    }
+    if (basenames.contains("powershell")
+        || basenames.contains("powershell.exe")
+        || basenames.contains("pwsh")
+        || basenames.contains("pwsh.exe"))
+        && text.contains("lsass")
+        && ["minidump", "out-minidump", "dumpminidump", "comsvcs", "procdump"]
+            .iter()
+            .any(|marker| text.contains(marker))
+    {
+        matched = true;
+        strong = true;
+    }
+    if !matched {
+        return None;
+    }
+    let risky_target = DUMP_OUTPUT_PATH_PARTS
+        .iter()
+        .any(|part| text.contains(part))
+        || text.contains("\\\\")
+        || text.contains("http://")
+        || text.contains("https://");
+    let severity = if strong || suspicious_caller || risky_target {
+        "critical"
+    } else {
+        "high"
+    };
+    Some((
+        severity,
+        "凭据转储/窃取命令行",
+        format!("主体通过进程创建 API 执行凭据转储/窃取相关命令：{raw}"),
+    ))
+}
+
+fn security_service_command_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let text = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let exe = command_executable(&text).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        token_basename(&exe).to_string()
+    };
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let ps = basenames.contains("powershell")
+        || basenames.contains("powershell.exe")
+        || basenames.contains("pwsh")
+        || basenames.contains("pwsh.exe")
+        || matches!(exe_base.as_str(), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe");
+    let wmic = basenames.contains("wmic")
+        || basenames.contains("wmic.exe")
+        || matches!(exe_base.as_str(), "wmic" | "wmic.exe");
+    let sc = basenames.contains("sc")
+        || basenames.contains("sc.exe")
+        || matches!(exe_base.as_str(), "sc" | "sc.exe");
+    let net = basenames.contains("net")
+        || basenames.contains("net.exe")
+        || basenames.contains("net1")
+        || basenames.contains("net1.exe")
+        || matches!(exe_base.as_str(), "net" | "net.exe" | "net1" | "net1.exe");
+    let reg = basenames.contains("reg")
+        || basenames.contains("reg.exe")
+        || matches!(exe_base.as_str(), "reg" | "reg.exe");
+    let mut targets: Vec<String> = Vec::new();
+    let mut process_hit = String::new();
+    if ps {
+        let ps_stop = ["stop-service", "suspend-service", "remove-service", "disable-service"]
+            .iter()
+            .any(|command| text.contains(command));
+        let ps_set = text.contains("set-service")
+            && ["disabled", "stopped"]
+                .iter()
+                .any(|marker| text.contains(marker));
+        if ps_stop || ps_set {
+            for service in SECURITY_GUARD_SERVICES {
+                if service_mentioned(&text, service) && !targets.iter().any(|item| item == service)
+                {
+                    targets.push(service.to_string());
+                }
+            }
+        }
+        if ["stop-process", "kill ", "taskkill"]
+            .iter()
+            .any(|command| text.contains(command))
+        {
+            for process in SECURITY_GUARD_PROCESSES {
+                if text.contains(process) {
+                    process_hit = process.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    if wmic
+        && token_set.contains("service")
+        && ["stopservice", "delete", "changeservice"]
+            .iter()
+            .any(|value| token_set.contains(value))
+    {
+        for service in SECURITY_GUARD_SERVICES {
+            if service_mentioned(&text, service) && !targets.iter().any(|item| item == service) {
+                targets.push(service.to_string());
+            }
+        }
+    }
+    if reg
+        && token_set.contains("add")
+        && text.contains("\\services\\")
+        && token_set.contains("start")
+        && ["4", "0x4"].iter().any(|value| token_set.contains(value))
+    {
+        for service in SECURITY_GUARD_SERVICES {
+            if text.contains(&format!("\\services\\{service}"))
+                && !targets.iter().any(|item| item == service)
+            {
+                targets.push(service.to_string());
+            }
+        }
+    }
+    if sc
+        && (token_set.contains("stop") || token_set.contains("delete"))
+    {
+        for service in SECURITY_EXTRA_SERVICES {
+            if service_mentioned(&text, service) && !targets.iter().any(|item| item == service) {
+                targets.push(service.to_string());
+            }
+        }
+    } else if sc
+        && token_set.contains("config")
+        && ["disabled", "4", "0x4"].iter().any(|value| token_set.contains(value))
+    {
+        for service in SECURITY_EXTRA_SERVICES {
+            if service_mentioned(&text, service) && !targets.iter().any(|item| item == service) {
+                targets.push(service.to_string());
+            }
+        }
+    }
+    if net && token_set.contains("stop") {
+        for service in SECURITY_EXTRA_SERVICES {
+            if service_mentioned(&text, service) && !targets.iter().any(|item| item == service) {
+                targets.push(service.to_string());
+            }
+        }
+    }
+    if (basenames.contains("taskkill")
+        || basenames.contains("taskkill.exe")
+        || matches!(exe_base.as_str(), "taskkill" | "taskkill.exe"))
+    {
+        if text.contains("sysmon64.exe") && process_hit.is_empty() {
+            process_hit = "sysmon64.exe".to_string();
+        } else if text.contains("sysmon.exe") && process_hit.is_empty() {
+            process_hit = "sysmon.exe".to_string();
+        }
+    }
+    if targets.is_empty() && process_hit.is_empty() {
+        return None;
+    }
+    let process_core = matches!(
+        process_hit.as_str(),
+        "msmpeng.exe" | "securityhealthservice.exe" | "senseir.exe" | "mpcmdrun.exe"
+    );
+    let critical = targets
+        .iter()
+        .any(|service| SECURITY_CORE_SERVICES.contains(&service.as_str()))
+        || process_core
+        || suspicious_caller
+        || LATERAL_ENCODED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker));
+    let severity = if critical { "critical" } else { "high" };
+    targets.sort();
+    let target_text = if targets.is_empty() {
+        process_hit
+    } else {
+        targets.join("、")
+    };
+    Some((
+        severity,
+        "安全/防火墙服务被命令停用",
+        format!(
+            "主体通过进程创建 API 尝试停用/删除安全、防火墙或日志监控服务/进程（{target_text}）：{raw}"
+        ),
+    ))
+}
+
+fn remote_access_enable_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    if context.operation == "registry_set" {
+        let normalized = normalize_path_text(&context.registry_path);
+        let path = normalized.trim_end_matches('\\');
+        let value = context.value_name.trim().trim_matches('"').to_lowercase();
+        let data = context.value_data.trim().to_lowercase();
+        if path.is_empty() {
+            return None;
+        }
+        let rdp_path = path.ends_with("\\currentcontrolset\\control\\terminal server")
+            || path.ends_with("\\policies\\microsoft\\windows nt\\terminal services")
+            || path.ends_with("\\currentcontrolset\\control\\terminal server\\winstations\\rdp-tcp");
+        if rdp_path && value == "fdenytsconnections" && (data == "0" || data == "false") {
+            let severity = if suspicious_caller { "critical" } else { "high" };
+            let caller_display = if caller.is_empty() {
+                "(未知映像)".to_string()
+            } else {
+                caller
+            };
+            return Some((
+                severity,
+                "远程桌面（RDP）被开放",
+                format!(
+                    "主体 {caller_display} 通过 {} 写入 {}\\{}={data}，将终端服务配置为允许远程桌面连接，可能被用于远程访问或攻击者持久化入口。",
+                    context.api_name, context.registry_path, context.value_name
+                ),
+            ));
+        }
+        return None;
+    }
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let text = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let exe = command_executable(&text).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        token_basename(&exe).to_string()
+    };
+    let mut matched = false;
+    if (basenames.contains("reg")
+        || basenames.contains("reg.exe")
+        || matches!(exe_base.as_str(), "reg" | "reg.exe"))
+        && token_set.contains("add")
+        && text.contains("fdenytsconnections")
+        && (token_set.contains("0") || token_set.contains("false"))
+    {
+        matched = true;
+    }
+    if (basenames.contains("powershell")
+        || basenames.contains("powershell.exe")
+        || basenames.contains("pwsh")
+        || basenames.contains("pwsh.exe")
+        || matches!(exe_base.as_str(), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"))
+        && ["set-itemproperty", "new-itemproperty", "set-item", "new-item"]
+            .iter()
+            .any(|command| text.contains(command))
+        && text.contains("fdenytsconnections")
+        && (token_set.contains("0") || token_set.contains("false"))
+    {
+        matched = true;
+    }
+    if basenames.contains("netsh")
+        || basenames.contains("netsh.exe")
+        || matches!(exe_base.as_str(), "netsh" | "netsh.exe")
+    {
+        if token_set.contains("advfirewall")
+            && token_set.contains("add")
+            && token_set.contains("rule")
+            && tokens
+                .iter()
+                .any(|token| token == "allow" || token.ends_with("=allow"))
+            && (text.contains("3389")
+                || text.contains("remotedesktop")
+                || text.contains("remote desktop"))
+        {
+            matched = true;
+        } else if token_set.contains("firewall")
+            && text.contains("remotedesktop")
+            && token_set.contains("enable")
+        {
+            matched = true;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let critical = suspicious_caller
+        || LATERAL_ENCODED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+        || SUSPICIOUS_CALLER_PARTS.iter().any(|part| text.contains(part));
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "远程桌面（RDP）/远程访问被命令开放",
+        format!("主体通过进程创建 API 开放远程桌面或远程访问入口：{raw}"),
+    ))
+}
+
+fn browser_data_theft_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let text = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let tokens = command_tokens(&text);
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let exe = command_executable(&text).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        token_basename(&exe).to_string()
+    };
+    if !basenames
+        .iter()
+        .any(|name| COPY_OR_ARCHIVE_BASENAMES.contains(name))
+        && !COPY_OR_ARCHIVE_BASENAMES.contains(&exe_base.as_str())
+    {
+        return None;
+    }
+    if !BROWSER_DATA_FILE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return None;
+    }
+    if !BROWSER_PROFILE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let archive_used = ARCHIVE_TOOL_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+        || basenames.iter().any(|name| {
+            matches!(
+                *name,
+                "compress-archive"
+                    | "7z"
+                    | "7z.exe"
+                    | "7za"
+                    | "7za.exe"
+                    | "rar"
+                    | "rar.exe"
+                    | "winrar.exe"
+                    | "tar"
+                    | "tar.exe"
+            )
+        });
+    let risky_destination = BROWSER_THEFT_DEST_PARTS
+        .iter()
+        .any(|part| text.contains(part))
+        || text.contains("\\\\")
+        || text.contains("http://")
+        || text.contains("https://");
+    let critical = suspicious_caller
+        || risky_destination
+        || archive_used
+        || LATERAL_ENCODED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker));
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "浏览器凭据/会话数据被复制导出",
+        format!("主体通过进程创建 API 使用复制/打包工具导出浏览器凭据或会话数据文件：{raw}"),
+    ))
+}
+
+fn webserver_shell_spawn_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let caller_base = caller.rsplit('\\').next().unwrap_or("").to_string();
+    if caller_base.is_empty() {
+        return None;
+    }
+    let is_web = WEB_SERVER_BASENAMES.contains(&caller_base.as_str())
+        || (caller_base.starts_with("tomcat") && caller_base.ends_with(".exe"));
+    let is_database = DATABASE_SERVER_BASENAMES.contains(&caller_base.as_str());
+    if !is_web && !is_database {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let exe = command_executable(raw).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        exe.rsplit('\\').next().unwrap_or("").to_string()
+    };
+    let tokens = command_tokens(raw);
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    if !SHELL_CHILD_BASENAMES.contains(&exe_base.as_str())
+        && !basenames.iter().any(|name| SHELL_CHILD_BASENAMES.contains(name))
+    {
+        return None;
+    }
+    let lower = raw.to_lowercase();
+    let suspicious = LATERAL_ENCODED_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || SUSPICIOUS_CALLER_PARTS.iter().any(|part| lower.contains(part))
+        || lower.contains("http://")
+        || lower.contains("https://");
+    let critical = is_web || suspicious;
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "服务端进程派生脚本宿主命令",
+        format!(
+            "Web/数据库服务进程 {caller_base} 通过进程创建 API 启动脚本宿主或系统工具子进程：{raw}"
+        ),
+    ))
+}
+
+fn installer_lolbin_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let text = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let exe = command_executable(&text).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        token_basename(&exe).to_string()
+    };
+    let has_url = text.contains("http://") || text.contains("https://");
+    let has_unc = text.contains("\\\\");
+    let has_temp = INSTALLER_TEMP_PARTS
+        .iter()
+        .any(|part| text.contains(part));
+    let mut matched = false;
+    let mut remote_only = false;
+    if (basenames.contains("msiexec")
+        || basenames.contains("msiexec.exe")
+        || matches!(exe_base.as_str(), "msiexec" | "msiexec.exe"))
+        && ["/i", "-i", "/package", "-package", "/update", "-update", "/f", "-f"]
+            .iter()
+            .any(|flag| token_set.contains(flag))
+        && (has_url || has_unc)
+    {
+        matched = true;
+        remote_only = !has_url;
+    }
+    if (basenames.contains("installutil")
+        || basenames.contains("installutil.exe")
+        || matches!(exe_base.as_str(), "installutil" | "installutil.exe"))
+        && (has_url || has_unc || has_temp)
+    {
+        matched = true;
+    }
+    if !matched {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let critical = suspicious_caller
+        || has_url
+        || (!remote_only && (has_temp || has_unc))
+        || LATERAL_ENCODED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker));
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "安装器 LOLBin 远程/临时路径执行",
+        format!("主体通过进程创建 API 使用安装器/安装工具从远程或可疑临时路径执行载荷：{raw}"),
+    ))
+}
+
+fn netsh_helper_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller.clone()
+    };
+    if context.operation == "registry_set" {
+        let normalized = normalize_path_text(&context.registry_path);
+        let path = normalized.trim_end_matches('\\');
+        if !NETSH_HELPER_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
+        {
+            return None;
+        }
+        let data = context.value_data.trim().trim_matches('"').to_string();
+        let lower_data = data.to_lowercase();
+        if data.is_empty() || !lower_data.contains(".dll") {
+            return None;
+        }
+        let normalized_data = normalize_path_text(&data);
+        let unc_or_url = lower_data.starts_with("\\\\")
+            || lower_data.contains("http://")
+            || lower_data.contains("https://");
+        if is_windows_owned_path(&normalized_data) && !unc_or_url && !suspicious_caller {
+            return None;
+        }
+        let value_raw = context.value_name.trim();
+        let display_value = if value_raw.is_empty() {
+            "(默认)"
+        } else {
+            value_raw
+        };
+        let target = format!("{}\\{}", context.registry_path, display_value);
+        let critical = suspicious_caller || unc_or_url || payload_is_suspicious(&data);
+        let severity = if critical { "critical" } else { "high" };
+        return Some((
+            severity,
+            "Netsh 助手 DLL 持久化",
+            format!(
+                "主体 {caller_display} 通过 {} 在 {target} 注册 Netsh 助手 DLL {data}，可能借 netsh add helper 实现持久化或命令劫持。",
+                context.api_name
+            ),
+        ));
+    }
+    if context.operation != "process_create" {
+        return None;
+    }
+    let raw = context.command_line.as_str();
+    let text = raw
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() || !text.contains("netsh") {
+        return None;
+    }
+    let tokens = command_tokens(&text);
+    let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+    let basenames: HashSet<&str> = tokens.iter().map(|token| token_basename(token)).collect();
+    let exe = command_executable(&text).to_lowercase();
+    let exe_base = if exe.is_empty() {
+        String::new()
+    } else {
+        token_basename(&exe).to_string()
+    };
+    if !(basenames.contains("netsh")
+        || basenames.contains("netsh.exe")
+        || matches!(exe_base.as_str(), "netsh" | "netsh.exe"))
+    {
+        return None;
+    }
+    if !(token_set.contains("add") && token_set.contains("helper")) {
+        return None;
+    }
+    let dll = tokens
+        .iter()
+        .rev()
+        .find(|token| token.to_lowercase().ends_with(".dll"))
+        .cloned()?;
+    let lower_dll = dll.to_lowercase();
+    let normalized_dll = normalize_path_text(&dll);
+    let unc_or_url = lower_dll.starts_with("\\\\")
+        || lower_dll.contains("http://")
+        || lower_dll.contains("https://");
+    if is_windows_owned_path(&normalized_dll) && !unc_or_url && !suspicious_caller {
+        return None;
+    }
+    let critical = suspicious_caller || unc_or_url || payload_is_suspicious(&dll);
+    let severity = if critical { "critical" } else { "high" };
+    Some((
+        severity,
+        "Netsh 助手 DLL 持久化",
+        format!("主体通过进程创建 API 执行 netsh add helper 注册助手 DLL {dll}：{raw}"),
+    ))
+}
+
+fn safeboot_tamper_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" && context.operation != "registry_delete" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() {
+        return None;
+    }
+    let index = path.rfind(SAFEBOOT_KEY_SUFFIX)?;
+    let tail = &path[index + SAFEBOOT_KEY_SUFFIX.len()..];
+    if !tail.is_empty() && !tail.starts_with('\\') {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    if context.operation == "registry_delete" {
+        let target = if display_value == "(默认)" {
+            context.registry_path.clone()
+        } else {
+            format!("{}\\{}", context.registry_path, display_value)
+        };
+        return Some((
+            "critical",
+            "安全模式配置篡改（SafeBoot）",
+            format!(
+                "主体 {caller_display} 通过 {} 删除安全模式启动配置 {target}，疑似阻止系统进入安全模式以便对抗安全排查。",
+                context.api_name
+            ),
+        ));
+    }
+    let data = context.value_data.trim().to_string();
+    let severity = if tail.contains("\\option")
+        || SAFEBOOT_CRITICAL_VALUES.contains(&value.as_str())
+        || suspicious_caller
+    {
+        "critical"
+    } else {
+        "high"
+    };
+    let target = format!("{}\\{}", context.registry_path, display_value);
+    Some((
+        severity,
+        "安全模式配置篡改（SafeBoot）",
+        format!(
+            "主体 {caller_display} 通过 {} 修改安全模式配置 {target}={data}，可能改变安全模式启动项（如 AlternateShell），用于持久化或阻断安全模式排查。",
+            context.api_name
+        ),
+    ))
+}
+
+fn wdigest_credential_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if !path.ends_with(WDIGEST_KEY_SUFFIX) {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    let data = context.value_data.trim().trim_matches('"').to_lowercase();
+    if value != "uselogoncredential" || !matches!(data.as_str(), "1" | "true" | "0x1") {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    Some((
+        "critical",
+        "WDigest 明文凭据缓存被启用",
+        format!(
+            "主体 {caller_display} 通过 {} 将 {}\\{display_value} 设为 {data}，启用 WDigest 明文口令缓存，凭据可被内存窃取工具直接读取。",
+            context.api_name, context.registry_path
+        ),
+    ))
+}
+
+fn security_restriction_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty()
+        || !SECURITY_RESTRICTION_PATH_MARKERS
+            .iter()
+            .any(|marker| path.contains(marker))
+    {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if !SECURITY_RESTRICTION_VALUES.contains(&value.as_str()) {
+        return None;
+    }
+    let data = context.value_data.trim().trim_matches('"').to_lowercase();
+    if !matches!(data.as_str(), "1" | "true" | "0x1") {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let basename = caller.rsplit('\\').next().unwrap_or("");
+    if is_windows_owned_path(&caller)
+        && GP_TRUSTED_WRITERS.contains(&basename)
+        && path.contains("\\policies\\")
+    {
+        return None;
+    }
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let severity = if suspicious_caller { "critical" } else { "high" };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    Some((
+        severity,
+        "安全工具/管理限制策略被启用",
+        format!(
+            "主体 {caller_display} 通过 {} 将策略 {}\\{display_value} 设为 {data}，限制任务管理器/注册表编辑器/命令行等系统管理工具，常见于恶意软件对抗排查。",
+            context.api_name, context.registry_path
+        ),
+    ))
+}
+
+fn appcert_dll_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if !path.ends_with(APPCERT_DLLS_SUFFIX) {
+        return None;
+    }
+    let data = context.value_data.trim().trim_matches('"').to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let lower_data = data.to_lowercase();
+    let normalized_data = normalize_path_text(&data);
+    let unc_or_url = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://");
+    let suspicious_data = unc_or_url
+        || payload_is_suspicious(&data)
+        || (!is_windows_owned_path(&normalized_data)
+            && (normalized_data.contains('\\') || normalized_data.ends_with(".dll")));
+    let severity = if suspicious_caller || suspicious_data {
+        "critical"
+    } else {
+        "high"
+    };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    Some((
+        severity,
+        "AppCertDlls 注入持久化",
+        format!(
+            "主体 {caller_display} 通过 {} 将 AppCertDlls 项 {display_value} 写入 {data}，系统将在进程创建时加载该 DLL，常被用于注入与持久化。",
+            context.api_name
+        ),
+    ))
+}
+
+fn shell_extension_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if path.is_empty() {
+        return None;
+    }
+    let hook_key = SHELL_HOOK_REGISTRY_SUFFIXES
+        .iter()
+        .any(|suffix| path.ends_with(suffix) || path.contains(&format!("{suffix}\\")));
+    let extension_key = SHELL_EXTENSION_MARKERS
+        .iter()
+        .any(|marker| path.contains(marker));
+    if !(hook_key || extension_key) {
+        return None;
+    }
+    let data = context.value_data.trim().trim_matches('"').to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller.clone()
+    };
+    let lower_data = data.to_lowercase();
+    let normalized_data = normalize_path_text(&data);
+    let unc_or_url = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://");
+    let path_like = (normalized_data.contains('\\') || data.contains('/'))
+        && (SHELL_EXTENSION_EXEC_SUFFIXES
+            .iter()
+            .any(|suffix| normalized_data.ends_with(suffix))
+            || lower_data.starts_with("\\\\"));
+    let suspicious_data = unc_or_url
+        || payload_is_suspicious(&data)
+        || (path_like && !is_windows_owned_path(&normalized_data));
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    if hook_key {
+        let severity = if suspicious_caller || suspicious_data {
+            "critical"
+        } else {
+            "high"
+        };
+        return Some((
+            severity,
+            "Shell 扩展/BHO 注册劫持",
+            format!(
+                "主体 {caller_display} 通过 {} 写入 Shell 扩展注册项 {target}={data}，可随资源管理器/Shell 执行加载任意模块。",
+                context.api_name
+            ),
+        ));
+    }
+    if !(suspicious_data || suspicious_caller) {
+        return None;
+    }
+    let severity = if suspicious_caller || unc_or_url || suspicious_data {
+        "critical"
+    } else {
+        "high"
+    };
+    Some((
+        severity,
+        "Shell 扩展/BHO 注册劫持",
+        format!(
+            "主体 {caller_display} 通过 {} 写入 Shell 扩展/BHO 注册项 {target}={data}，指向可疑路径，可能劫持 Shell 扩展或加载恶意对象。",
+            context.api_name
+        ),
+    ))
+}
+
+fn ime_hijack_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    let marker_index = path.find(IME_KEYBOARD_LAYOUTS_MARKER)?;
+    let tail = &path[marker_index + IME_KEYBOARD_LAYOUTS_MARKER.len()..];
+    if tail.is_empty() || tail.contains('\\') {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    if !IME_MODULE_VALUES.contains(&value.as_str()) {
+        return None;
+    }
+    let data = context.value_data.trim().trim_matches('"').to_string();
+    if data.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let lower_data = data.to_lowercase();
+    let normalized_data = normalize_path_text(&data);
+    let unc_or_url = lower_data.starts_with("\\\\")
+        || lower_data.contains("http://")
+        || lower_data.contains("https://");
+    let has_path = normalized_data.contains('\\') || data.contains('/');
+    let suspicious_path = has_path && !is_windows_owned_path(&normalized_data);
+    let suspicious = unc_or_url
+        || suspicious_path
+        || payload_is_suspicious(&data)
+        || (suspicious_caller
+            && IME_MODULE_SUFFIXES
+                .iter()
+                .any(|suffix| lower_data.ends_with(suffix)));
+    if !suspicious {
+        return None;
+    }
+    let severity = if suspicious_caller || unc_or_url {
+        "critical"
+    } else {
+        "high"
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    let target = format!("{}\\{display_value}", context.registry_path);
+    Some((
+        severity,
+        "输入法(IME)模块加载劫持",
+        format!(
+            "主体 {caller_display} 通过 {} 修改输入法/键盘布局模块配置 {target}={data}，可能劫持输入法加载路径或指向可疑模块。",
+            context.api_name
+        ),
+    ))
+}
+
+fn wsh_policy_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "registry_set" {
+        return None;
+    }
+    let normalized = normalize_path_text(&context.registry_path);
+    let path = normalized.trim_end_matches('\\');
+    if !path.ends_with(WSH_SETTINGS_SUFFIX) {
+        return None;
+    }
+    let value = context.value_name.trim().trim_matches('"').to_lowercase();
+    let data = context.value_data.trim().trim_matches('"').to_lowercase();
+    if value != "enabled" || !matches!(data.as_str(), "0" | "false" | "0x0") {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let severity = if suspicious_caller { "critical" } else { "high" };
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    let value_raw = context.value_name.trim();
+    let display_value = if value_raw.is_empty() {
+        "(默认)"
+    } else {
+        value_raw
+    };
+    Some((
+        severity,
+        "Windows Script Host 策略被禁用",
+        format!(
+            "主体 {caller_display} 通过 {} 将 {}\\{display_value} 设为 {data}，禁用 Windows Script Host 脚本执行，常被恶意软件用于规避脚本排查。",
+            context.api_name, context.registry_path
+        ),
+    ))
+}
+
+fn startup_folder_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    let operation = context.operation.as_str();
+    if operation != "file_write" && operation != "file_move" {
+        return None;
+    }
+    let raw_path = if operation == "file_write" {
+        if !context.file_path.is_empty() {
+            context.file_path.as_str()
+        } else {
+            context.file_target.as_str()
+        }
+    } else {
+        context.file_target.as_str()
+    };
+    let path = normalize_path_text(raw_path);
+    if path.is_empty() {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    let suspicious_caller = is_suspicious_caller_path(&caller);
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller.clone()
+    };
+    let basename = caller.rsplit('\\').next().unwrap_or("");
+    let is_startup = path.ends_with("\\start menu\\programs\\startup")
+        || STARTUP_DIR_MARKERS
+            .iter()
+            .any(|marker| path.contains(marker));
+    if is_startup {
+        let leaf = path.rsplit('\\').next().unwrap_or("");
+        let suffix = if leaf.contains('.') {
+            format!(".{}", leaf.rsplit('.').next().unwrap_or(""))
+        } else {
+            String::new()
+        };
+        if suspicious_caller {
+            return Some((
+                "critical",
+                "启动目录/计划任务目录写入",
+                format!(
+                    "来自可疑/未知路径的进程 {caller_display} 通过 {} 向开机启动目录写入文件 {path}，可能用于持久化。",
+                    context.api_name
+                ),
+            ));
+        }
+        if STARTUP_DANGEROUS_SUFFIXES.contains(&suffix.as_str()) {
+            return Some((
+                "critical",
+                "启动目录/计划任务目录写入",
+                format!(
+                    "进程 {caller_display} 通过 {} 向开机启动目录写入可执行/脚本文件 {path}，可能用于持久化。",
+                    context.api_name
+                ),
+            ));
+        }
+        return None;
+    }
+    if TASKS_DIR_MARKERS.iter().any(|marker| path.contains(marker)) {
+        if is_windows_owned_path(&caller) && TASK_SERVICE_WRITERS.contains(&basename) {
+            return None;
+        }
+        let severity = if suspicious_caller { "critical" } else { "high" };
+        return Some((
+            severity,
+            "启动目录/计划任务目录写入",
+            format!(
+                "进程 {caller_display} 通过 {} 直接写入计划任务目录 {path}，可能绕过任务计划服务创建持久化任务。",
+                context.api_name
+            ),
+        ));
+    }
+    None
+}
+
+fn clipboard_access_abuse_finding(
+    context: &Normalized,
+) -> Option<(&'static str, &'static str, String)> {
+    if context.operation != "clipboard_read" {
+        return None;
+    }
+    let caller = normalize_path_text(&context.caller_image);
+    if !is_suspicious_caller_path(&caller) {
+        return None;
+    }
+    let caller_display = if caller.is_empty() {
+        "(未知映像)".to_string()
+    } else {
+        caller
+    };
+    Some((
+        "critical",
+        "可疑进程读取剪贴板数据",
+        format!(
+            "来自可疑/未知路径的进程 {caller_display} 通过 {} 读取剪贴板内容，可能窃取口令、令牌或敏感文本。",
+            context.api_name
+        ),
+    ))
 }
 
 fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static str, String)> {
@@ -3356,7 +7215,7 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
                     format!("尝试通过服务 API 对安全服务执行 {action} 操作：{name}"),
                 ));
             }
-            if action == "control" && matches!(control, 1 | 2 | 3) {
+            if action == "control" && matches!(control, 1..=3) {
                 let forbidden = match control {
                     1 => "STOP",
                     2 => "PAUSE",
@@ -4053,9 +7912,12 @@ impl Engine {
                     context.operation.as_str(),
                     "hook" | "process_create" | "registry_set" | "service" | "token_use"
                         | "pipe_open" | "pipe_create" | "registry_delete" | "driver_load"
-                        | "file_delete" | "file_move" | "device_open" | "device_control"
+                        | "file_delete" | "file_move" | "file_write" | "device_open"
+                        | "device_control" | "clipboard_read"
                         | "network_download" | "network_connect" | "module_load"
                         | "defense_evasion" | "driver_unload" | "dpapi_decrypt" | "section"
+                        | "registry_query" | "lsa_query"
+                        | "credential_query" | "debug_attach"
                 ))
         {
             return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
@@ -4711,6 +8573,498 @@ impl Engine {
                 ));
             }
         }
+        if enabled(Detector::LateralExecutionAbuse) {
+            if let Some((severity, title, reason)) = lateral_command_finding(context) {
+                findings.push(make(
+                    Detector::LateralExecutionAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ProcessMasqueradeAbuse) {
+            if let Some((severity, title, reason)) = process_masquerade_finding(context) {
+                findings.push(make(
+                    Detector::ProcessMasqueradeAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::RegistrySecretAbuse) {
+            if let Some((severity, title, reason)) = registry_secret_finding(context) {
+                findings.push(make(
+                    Detector::RegistrySecretAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::MassFileAbuse) {
+            let deletes = history.iter().filter(|row| row.op == "file_delete").count();
+            let moves = history.iter().filter(|row| row.op == "file_move").count();
+            let total = deletes + moves;
+            let threshold = self.policy.mass_file_threshold as usize;
+            let caller = normalize_path_text(&context.caller_image);
+            if total > 0
+                && total >= threshold
+                && (caller.is_empty() || !is_windows_owned_path(&caller))
+            {
+                let severity = if is_suspicious_caller_path(&caller) {
+                    "critical"
+                } else {
+                    "high"
+                };
+                let caller_display = if caller.is_empty() {
+                    "(未知映像)".to_string()
+                } else {
+                    caller.clone()
+                };
+                let reason = format!(
+                    "主体 {caller_display} 在滑动窗口内连续发起 {total} 次文件删除/移动（file_delete={deletes}、file_move={moves}），达到批量破坏阈值 {threshold}，疑似勒索加密或破坏性删除行为。"
+                );
+                findings.push(make(
+                    Detector::MassFileAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 88.0 },
+                    "批量文件删除/移动",
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::BrowserSecretAbuse) {
+            if let Some((severity, title, reason)) =
+                browser_secret_finding(context, &self.policy.browser_targets)
+            {
+                findings.push(make(
+                    Detector::BrowserSecretAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::AccountManipulationAbuse) {
+            if let Some((severity, title, reason)) = account_command_finding(context) {
+                findings.push(make(
+                    Detector::AccountManipulationAbuse,
+                    severity,
+                    if severity == "critical" { 92.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::FirewallTamperAbuse) {
+            if let Some((severity, title, reason)) = firewall_tamper_finding(context) {
+                findings.push(make(
+                    Detector::FirewallTamperAbuse,
+                    severity,
+                    93.0,
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::OfficeSpawnAbuse) {
+            if let Some((severity, title, reason)) = office_spawn_finding(context) {
+                findings.push(make(
+                    Detector::OfficeSpawnAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::WmiAbuse) {
+            if let Some((severity, title, reason)) = wmi_abuse_finding(context) {
+                findings.push(make(
+                    Detector::WmiAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::BrowserPolicyAbuse) {
+            if let Some((severity, title, reason)) = browser_policy_finding(context) {
+                findings.push(make(
+                    Detector::BrowserPolicyAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::NetworkConfigAbuse) {
+            if let Some((severity, title, reason)) = network_config_finding(context) {
+                findings.push(make(
+                    Detector::NetworkConfigAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::LsaQueryAbuse) {
+            if let Some((severity, title, reason)) = lsa_query_finding(context) {
+                findings.push(make(
+                    Detector::LsaQueryAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::LogTamperAbuse) {
+            if let Some((severity, title, reason)) = log_tamper_finding(context) {
+                findings.push(make(
+                    Detector::LogTamperAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::AmsiEvasionAbuse) {
+            if let Some((severity, title, reason)) = amsi_evasion_finding(context) {
+                findings.push(make(
+                    Detector::AmsiEvasionAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::CredentialStoreAbuse) {
+            if let Some((severity, title, reason)) = credential_store_finding(context) {
+                findings.push(make(
+                    Detector::CredentialStoreAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::DebugAttachAbuse) {
+            if let Some((severity, title, reason)) =
+                debug_attach_finding(context, &self.policy.browser_targets)
+            {
+                let score = if severity == "critical" {
+                    if title == "敏感进程调试附加" { 95.0 } else { 94.0 }
+                } else {
+                    86.0
+                };
+                findings.push(make(
+                    Detector::DebugAttachAbuse,
+                    severity,
+                    score,
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::FileAssocHijackAbuse) {
+            if let Some((severity, title, reason)) = file_assoc_hijack_finding(context) {
+                findings.push(make(
+                    Detector::FileAssocHijackAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::OfficeMacroAbuse) {
+            if let Some((severity, title, reason)) = office_macro_finding(context) {
+                findings.push(make(
+                    Detector::OfficeMacroAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::LolbinCommandAbuse) {
+            if let Some((severity, title, reason)) = lolbin_command_finding(context) {
+                findings.push(make(
+                    Detector::LolbinCommandAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::RootCertInstallAbuse) {
+            if let Some((severity, title, reason)) = root_cert_install_finding(context) {
+                findings.push(make(
+                    Detector::RootCertInstallAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ShellFolderAbuse) {
+            if let Some((severity, title, reason)) = shell_folder_finding(context) {
+                findings.push(make(
+                    Detector::ShellFolderAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::NativeMessagingAbuse) {
+            if let Some((severity, title, reason)) = native_messaging_finding(context) {
+                findings.push(make(
+                    Detector::NativeMessagingAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::PrintProviderAbuse) {
+            if let Some((severity, title, reason)) = print_provider_finding(context) {
+                findings.push(make(
+                    Detector::PrintProviderAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::LsaPackageAbuse) {
+            if let Some((severity, title, reason)) = lsa_package_finding(context) {
+                findings.push(make(
+                    Detector::LsaPackageAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::OfficeAddinAbuse) {
+            if let Some((severity, title, reason)) = office_addin_finding(context) {
+                findings.push(make(
+                    Detector::OfficeAddinAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::WinlogonExtensionAbuse) {
+            if let Some((severity, title, reason)) = winlogon_extension_finding(context) {
+                findings.push(make(
+                    Detector::WinlogonExtensionAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::CredentialDumpCommandAbuse) {
+            if let Some((severity, title, reason)) = credential_dump_command_finding(context) {
+                findings.push(make(
+                    Detector::CredentialDumpCommandAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::SecurityServiceCommandAbuse) {
+            if let Some((severity, title, reason)) = security_service_command_finding(context) {
+                findings.push(make(
+                    Detector::SecurityServiceCommandAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::RemoteAccessEnableAbuse) {
+            if let Some((severity, title, reason)) = remote_access_enable_finding(context) {
+                findings.push(make(
+                    Detector::RemoteAccessEnableAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::BrowserDataTheftAbuse) {
+            if let Some((severity, title, reason)) = browser_data_theft_finding(context) {
+                findings.push(make(
+                    Detector::BrowserDataTheftAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::WebserverShellSpawnAbuse) {
+            if let Some((severity, title, reason)) = webserver_shell_spawn_finding(context) {
+                findings.push(make(
+                    Detector::WebserverShellSpawnAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::InstallerLolbinAbuse) {
+            if let Some((severity, title, reason)) = installer_lolbin_finding(context) {
+                findings.push(make(
+                    Detector::InstallerLolbinAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::NetshHelperAbuse) {
+            if let Some((severity, title, reason)) = netsh_helper_abuse_finding(context) {
+                findings.push(make(
+                    Detector::NetshHelperAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::SafebootTamperAbuse) {
+            if let Some((severity, title, reason)) = safeboot_tamper_finding(context) {
+                findings.push(make(
+                    Detector::SafebootTamperAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::WdigestCredentialAbuse) {
+            if let Some((severity, title, reason)) = wdigest_credential_abuse_finding(context) {
+                findings.push(make(
+                    Detector::WdigestCredentialAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::SecurityRestrictionAbuse) {
+            if let Some((severity, title, reason)) = security_restriction_abuse_finding(context) {
+                findings.push(make(
+                    Detector::SecurityRestrictionAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::AppcertDllAbuse) {
+            if let Some((severity, title, reason)) = appcert_dll_abuse_finding(context) {
+                findings.push(make(
+                    Detector::AppcertDllAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ShellExtensionAbuse) {
+            if let Some((severity, title, reason)) = shell_extension_abuse_finding(context) {
+                findings.push(make(
+                    Detector::ShellExtensionAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ImeHijackAbuse) {
+            if let Some((severity, title, reason)) = ime_hijack_abuse_finding(context) {
+                findings.push(make(
+                    Detector::ImeHijackAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::WshPolicyAbuse) {
+            if let Some((severity, title, reason)) = wsh_policy_abuse_finding(context) {
+                findings.push(make(
+                    Detector::WshPolicyAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::StartupFolderAbuse) {
+            if let Some((severity, title, reason)) = startup_folder_abuse_finding(context) {
+                findings.push(make(
+                    Detector::StartupFolderAbuse,
+                    severity,
+                    if severity == "critical" { 94.0 } else { 86.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
+        if enabled(Detector::ClipboardAccessAbuse) {
+            if let Some((severity, title, reason)) = clipboard_access_abuse_finding(context) {
+                findings.push(make(
+                    Detector::ClipboardAccessAbuse,
+                    severity,
+                    if severity == "critical" { 93.0 } else { 85.0 },
+                    title,
+                    reason,
+                ));
+            }
+        }
         if enabled(Detector::BehaviorContextChain) {
             if let Some(inherited) = inherited {
                 let mut top: Option<&Finding> = None;
@@ -5008,6 +9362,111 @@ pub fn info_json() -> Value {
     })
 }
 
+/// Direct C-ABI ingest path: parse the event JSON once and borrow it into the
+/// engine, avoiding the generic request envelope and the cloned `event` Value
+/// done by `apiguard.ingest` dispatch. Returns the same result object as the
+/// JSON op so Python can share one response parser.
+pub fn ingest_handle_json(handle: u64, event_bytes: &[u8], now: f64) -> Result<Value, String> {
+    if handle == 0 {
+        return Err("缺少有效的 handle 字段".to_string());
+    }
+    let engine = engine_by_handle(handle)?;
+    if !now.is_finite() {
+        return Err("now must be a finite number".to_string());
+    }
+    let event: Value = if event_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(event_bytes).map_err(|e| format!("事件 JSON 无效：{e}"))?
+    };
+    let mut guard = lock(&engine);
+    Ok(guard.ingest_raw(&event, now))
+}
+
+/// Combined direct C-ABI ingest + built-in rule evaluation.
+///
+/// Parses the event JSON once, runs the API behavior guard, and — when the
+/// guard returned a clean event that was not deduplicated — evaluates the
+/// already-loaded built-in rulepack directly on the normalized context. This
+/// removes a second JSON encode/decode + ctypes round-trip from the per-event
+/// hot path. `rules_ready=false` signals that the rulepack is not loaded yet so
+/// Python keeps its existing warmup / Python-fallback behavior.
+pub fn ingest_handle_rules_json(
+    handle: u64,
+    event_bytes: &[u8],
+    now: f64,
+    limit: usize,
+) -> Result<Value, String> {
+    if handle == 0 {
+        return Err("缺少有效的 handle 字段".to_string());
+    }
+    let engine = engine_by_handle(handle)?;
+    if !now.is_finite() {
+        return Err("now must be a finite number".to_string());
+    }
+    let event: Value = if event_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(event_bytes).map_err(|e| format!("事件 JSON 无效：{e}"))?
+    };
+    let assessment = {
+        let mut guard = lock(&engine);
+        guard.ingest_raw(&event, now)
+    };
+    let ok = assessment
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let findings_empty = assessment
+        .get("findings")
+        .and_then(Value::as_array)
+        .map(|items| items.is_empty())
+        .unwrap_or(true);
+    let deduplicated = assessment
+        .get("deduplicated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut rules_ready = true;
+    let mut rule_evaluated = false;
+    let mut rule_matches: Vec<Value> = Vec::new();
+    if ok && findings_empty && !deduplicated {
+        if let Some(context) = assessment.get("event").filter(|value| value.is_object()) {
+            match crate::apirules::evaluate_loaded(context, limit) {
+                Some(matches) => {
+                    rules_ready = true;
+                    rule_evaluated = true;
+                    rule_matches = matches;
+                }
+                None => {
+                    rules_ready = false;
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "assessment": assessment,
+        "rules_ready": rules_ready,
+        "rule_evaluated": rule_evaluated,
+        "rule_matches": rule_matches,
+    }))
+}
+
+/// Direct C-ABI companion for `apiguard.event_for`: both inputs are raw JSON
+/// bytes instead of a wrapped request object.
+pub fn event_for_json_bytes(assessment_bytes: &[u8], finding_bytes: &[u8]) -> Result<Value, String> {
+    let assessment: Value = if assessment_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(assessment_bytes).map_err(|e| format!("评估结果 JSON 无效：{e}"))?
+    };
+    let finding: Value = if finding_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(finding_bytes).map_err(|e| format!("命中项 JSON 无效：{e}"))?
+    };
+    Ok(event_for_json(&assessment, &finding))
+}
+
 pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
     match op {
         "apiguard.info" => Ok(info_json()),
@@ -5174,6 +9633,76 @@ mod tests {
 
         let bad = json!({"api": "VirtualAllocEx", "pid": 1, "target_pid": 2, "operation": "local"});
         assert!(normalize(&bad).is_err());
+    }
+
+    #[test]
+    fn lookup_registry_hive_lifecycle_aliases() {
+        let expected = [
+            ("ntloadkey", ("NtLoadKey", "registry_set", "registry")),
+            ("regloadkeyw", ("NtLoadKey", "registry_set", "registry")),
+            ("ntunloadkey", ("NtUnloadKey", "registry_delete", "registry")),
+            ("regunloadkeya", ("NtUnloadKey", "registry_delete", "registry")),
+            ("ntreplacekey", ("NtReplaceKey", "registry_set", "registry")),
+            ("regreplacekeyw", ("NtReplaceKey", "registry_set", "registry")),
+            ("ntsavekey", ("NtSaveKey", "registry_set", "registry")),
+            ("regsavekeyw", ("NtSaveKey", "registry_set", "registry")),
+            ("ntsetkeysecurity", ("NtSetKeySecurity", "registry_set", "registry")),
+        ];
+        for (name, want) in expected {
+            assert_eq!(lookup_api(name), Some(want), "alias {name}");
+        }
+        let supported = supported_api_names();
+        for canonical in [
+            "NtLoadKey",
+            "NtUnloadKey",
+            "NtReplaceKey",
+            "NtSaveKey",
+            "NtSetKeySecurity",
+        ] {
+            assert!(supported.contains(&canonical), "supported names missing {canonical}");
+        }
+    }
+
+    #[test]
+    fn lookup_registry_query_aliases() {
+        let expected = [
+            ("ntquerykey", ("NtQueryKey", "registry_query", "registry")),
+            ("ntqueryvaluekey", ("NtQueryValueKey", "registry_query", "registry")),
+            ("zwqueryvaluekey", ("NtQueryValueKey", "registry_query", "registry")),
+            ("ntenumeratekey", ("NtEnumerateKey", "registry_query", "registry")),
+            ("ntenumeratevaluekey", ("NtEnumerateValueKey", "registry_query", "registry")),
+            ("regqueryvalueexw", ("RegQueryValueExW", "registry_query", "registry")),
+            ("regenumkeyexa", ("RegEnumKeyExA", "registry_query", "registry")),
+            ("regenumvaluew", ("RegEnumValueW", "registry_query", "registry")),
+            ("regqueryinfokeyw", ("RegQueryInfoKeyW", "registry_query", "registry")),
+            ("ntopenkey", ("NtOpenKey", "registry_query", "registry")),
+            ("ntopenkeyex", ("NtOpenKeyEx", "registry_query", "registry")),
+            ("ntquerysecurityobject", ("NtQuerySecurityObject", "registry_query", "registry")),
+            ("reggetkeysecurity", ("RegGetKeySecurity", "registry_query", "registry")),
+            ("regopenkeyexw", ("RegOpenKeyExW", "registry_query", "registry")),
+            ("ntsetinformationkey", ("NtSetInformationKey", "registry_set", "registry")),
+        ];
+        for (name, want) in expected {
+            assert_eq!(lookup_api(name), Some(want), "alias {name}");
+        }
+        assert!(API_OPERATIONS.contains(&"registry_query"));
+        assert!(API_OPERATIONS.contains(&"registry_set"));
+        let supported = supported_api_names();
+        for canonical in [
+            "NtQueryKey",
+            "NtQueryValueKey",
+            "NtEnumerateKey",
+            "NtEnumerateValueKey",
+            "RegQueryValueExW",
+            "RegEnumKeyExA",
+            "NtOpenKey",
+            "NtOpenKeyEx",
+            "NtQuerySecurityObject",
+            "RegGetKeySecurity",
+            "NtSetInformationKey",
+        ] {
+            assert!(supported.contains(&canonical), "supported names missing {canonical}");
+        }
     }
 
     #[test]

@@ -1,16 +1,16 @@
 """核心防护进程侧的敏感操作确认。
 
-火绒论坛披露的绕过链路：攻击者注入非核心 UI 组件后，借助 UI 组件自身的
+已知绕过链路：攻击者注入非核心 UI 组件后，借助 UI 组件自身的
 权限/通道结束核心防护进程，单靠内核句柄剥离拦不住「核心进程被 UI 请求
 诱导自行退出/关闭防护」。因此凡是能停止/削弱核心防护的本地 API，都必须由
 **核心进程独立发起**一次交互确认——不能信任界面进程已经弹过确认框。
 
 确认程序是独立短命子进程（``DreamAV.WebHost.exe --sensitive-confirm``）：
-访问保护启用时调用 Windows 自带安全桌面凭据界面（``CredUIPromptForWindowsCredentialsW``
-+ ``CREDUIWIN_SECURE_PROMPT``）收集 DreamAV 访问密码，再由核心校验密码哈希；不再自建
-临时桌面（自建桌面只有黑屏）。访问保护未启用时在当前桌面显示 DreamAV 顶层确认框。
-通过 stdin/stdout 与核心交换结果；核心进程本身不创建任何 GUI 窗口（避免被
-SetWinEventHook 注入）。
+每次确认都会进入 Windows 隔离安全桌面（``CreateDesktopW`` + ``SwitchDesktop``），
+铺满当前屏幕的模糊暗化背景（不再黑屏），并显示 DreamAV 自绘的密码输入框或确认框；
+访问保护启用时收集 DreamAV 访问密码，再由核心校验密码哈希；决不弹 Windows 凭据界面
+或询问 Windows 账户密码。通过 stdin/stdout 与核心交换结果；核心进程本身不创建任何
+GUI 窗口（避免被 SetWinEventHook 注入）。
 """
 
 from __future__ import annotations
@@ -213,7 +213,7 @@ class InteractiveConfirmer:
                 previous_error = ""
                 for attempt in range(3):
                     message = (f"{reason}。\n"
-                               "该确认由 DreamAV 核心防护进程独立发起，请在 Windows 系统安全桌面输入 DreamAV 访问密码（不是 Windows 账户密码）。")
+                               "该确认由 DreamAV 核心防护进程独立发起，请在 DreamAV 安全桌面输入 DreamAV 访问密码（不是 Windows 账户密码）。")
                     if previous_error:
                         message = f"{previous_error}\n{message}"
                     result = self._run_helper(host, {
@@ -221,11 +221,10 @@ class InteractiveConfirmer:
                         "title": title,
                         "message": message,
                         "confirm": confirm_text if attempt == 0 else "重试验证",
-                        "authError": 1326 if attempt > 0 else 0,
                     })
                     if not result.get("secure"):
                         detail = str(result.get("error") or "").strip()
-                        error = "Windows 安全桌面不可用，已拒绝该操作" + (f"（{detail}）" if detail else "")
+                        error = "安全桌面不可用，已拒绝该操作" + (f"（{detail}）" if detail else "")
                         return self._reject(
                             cancelled=bool(result.get("cancelled")), error=error)
                     if result.get("cancelled") or not result.get("ok"):
@@ -256,10 +255,14 @@ class InteractiveConfirmer:
                 "mode": "confirm",
                 "title": title,
                 "message": (f"{reason}。\n"
-                            "该确认由 DreamAV 核心防护进程独立发起；取消不会停止防护。"),
+                            "该确认由 DreamAV 核心防护进程独立发起，将在 DreamAV 安全桌面中确认；取消不会停止防护。"),
                 "confirm": confirm_text,
                 "danger": danger,
             })
+            if not result.get("secure"):
+                detail = str(result.get("error") or "").strip()
+                error = "安全桌面不可用，已拒绝该操作" + (f"（{detail}）" if detail else "")
+                return self._reject(cancelled=False, error=error)
             if result.get("ok"):
                 self._rejects = 0
                 self._last_reject = 0.0

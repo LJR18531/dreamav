@@ -13,10 +13,15 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::hash::FileSha256;
+
 pub const SCAN_PREFIX_CAP: usize = 4 * 1024 * 1024;
 pub const STRING_SCAN_CAP: usize = 1024 * 1024;
 const TAIL_CAP: usize = 64 * 1024;
-const READ_CHUNK: usize = 64 * 1024;
+// Larger streaming chunks reduce ReadFile syscall count on multi-hundred-MB
+// files without enlarging the retained prefix (still capped at 4 MiB).
+const READ_CHUNK: usize = 256 * 1024;
+const MIN_READ_CHUNK: usize = 4 * 1024;
 const MAX_SAMPLE_STRINGS: usize = 64;
 const MAX_COUNTED_STRINGS: usize = 20_000;
 const MAX_STRING_LEN: usize = 128;
@@ -122,20 +127,27 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
     entropy
 }
 
+fn read_chunk_size(size_hint: Option<u64>) -> usize {
+    size_hint
+        .map(|size| (size as usize).clamp(MIN_READ_CHUNK, READ_CHUNK))
+        .unwrap_or(READ_CHUNK)
+}
+
 pub fn hash_file(path: &str) -> Result<HashResult, String> {
     let mut file = File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; READ_CHUNK];
+    let size_hint = file.metadata().ok().map(|meta| meta.len());
+    let mut hasher = FileSha256::for_size(size_hint);
+    let mut buf = vec![0u8; read_chunk_size(size_hint)];
     let mut size = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(|e| format!("读取文件失败：{e}"))?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(&buf[..n])?;
         size += n as u64;
     }
-    let digest = hasher.finalize();
+    let digest = hasher.finalize()?;
     Ok(HashResult {
         path: path.to_string(),
         size,
@@ -392,15 +404,45 @@ fn extract_strings_utf16le(data: &[u8], sample: &mut Vec<String>) -> usize {
 }
 
 pub fn file_features(path: &str, max_scan_prefix: Option<usize>) -> Result<FeatureResult, String> {
-    let p = Path::new(path);
-    let mut file = File::open(p).map_err(|e| format!("打开文件失败：{e}"))?;
+    let (features, _sample) = file_features_with_sample(path, max_scan_prefix)?;
+    Ok(features)
+}
+
+/// Like [`file_features`], also returns the retained prefix sample so callers
+/// such as `realtime::scan_path` can reuse it for PE header/data-directory and
+/// resource-section inspection without reopening and re-reading the file.
+/// Parse features + retain the prefix sample from an already-open file.
+///
+/// The file position is reset to zero first.  Shared by path-based callers and
+/// the Windows handle scan path so both use identical streaming/hash logic.
+pub fn file_features_with_sample_from_file(
+    file: &mut File,
+    path: &str,
+    max_scan_prefix: Option<usize>,
+) -> Result<(FeatureResult, Vec<u8>), String> {
+    let size_hint = file.metadata().ok().map(|meta| meta.len());
+    file_features_with_sample_from_file_hint(file, path, max_scan_prefix, size_hint)
+}
+
+/// Same as [`file_features_with_sample_from_file`] but reuses a size already
+/// obtained from the caller's metadata call, avoiding a second stat syscall on
+/// the real-time hot path.
+pub fn file_features_with_sample_from_file_hint(
+    file: &mut File,
+    path: &str,
+    max_scan_prefix: Option<usize>,
+    size_hint: Option<u64>,
+) -> Result<(FeatureResult, Vec<u8>), String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("重置文件读取位置失败：{e}"))?;
     let prefix_cap = max_scan_prefix
         .unwrap_or(SCAN_PREFIX_CAP)
         .clamp(4096, SCAN_PREFIX_CAP);
-    let mut hasher = Sha256::new();
-    let mut prefix: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut hasher = FileSha256::for_size(size_hint);
+    let initial_prefix_cap = prefix_cap.min(size_hint.unwrap_or(prefix_cap as u64) as usize).max(1);
+    let mut prefix: Vec<u8> = Vec::with_capacity(initial_prefix_cap);
     let mut tail: Vec<u8> = Vec::new();
-    let mut buf = [0u8; READ_CHUNK];
+    let mut buf = vec![0u8; read_chunk_size(size_hint)];
     let mut size = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(|e| format!("读取文件失败：{e}"))?;
@@ -408,7 +450,7 @@ pub fn file_features(path: &str, max_scan_prefix: Option<usize>) -> Result<Featu
             break;
         }
         let chunk = &buf[..n];
-        hasher.update(chunk);
+        hasher.update(chunk)?;
         size += n as u64;
         if prefix.len() < prefix_cap {
             let take = (prefix_cap - prefix.len()).min(chunk.len());
@@ -425,7 +467,7 @@ pub fn file_features(path: &str, max_scan_prefix: Option<usize>) -> Result<Featu
             }
         }
     }
-    let digest = hasher.finalize();
+    let digest = hasher.finalize()?;
     let sha256 = hex_lower(&digest);
     let entropy_head_4m = shannon_entropy(&prefix);
     let entropy_tail_64k = compute_tail_entropy(&tail, size);
@@ -461,7 +503,7 @@ pub fn file_features(path: &str, max_scan_prefix: Option<usize>) -> Result<Featu
         extract_strings_ascii(string_region, &mut sample);
     let utf16_string_count = extract_strings_utf16le(string_region, &mut sample);
 
-    Ok(FeatureResult {
+    let features = FeatureResult {
         path: path.to_string(),
         size,
         sha256,
@@ -476,7 +518,17 @@ pub fn file_features(path: &str, max_scan_prefix: Option<usize>) -> Result<Featu
         registry_count,
         strings_sample: sample,
         analyzed_prefix_bytes: prefix.len(),
-    })
+    };
+    Ok((features, prefix))
+}
+
+pub fn file_features_with_sample(
+    path: &str,
+    max_scan_prefix: Option<usize>,
+) -> Result<(FeatureResult, Vec<u8>), String> {
+    let p = Path::new(path);
+    let mut file = File::open(p).map_err(|e| format!("打开文件失败：{e}"))?;
+    file_features_with_sample_from_file(&mut file, path, max_scan_prefix)
 }
 
 fn round4(v: f64) -> f64 {
@@ -530,6 +582,7 @@ pub fn batch_features(
 pub enum ReadCappedError {
     Open(String),
     Read(String),
+    Hash(String),
     BufferTooSmall,
 }
 
@@ -540,6 +593,76 @@ pub struct ReadCapped {
     pub truncated: bool,
 }
 
+/// Read a Windows file handle's exact bytes using a borrowed `File`, without
+/// taking ownership or moving the caller's file pointer permanently.
+///
+/// The caller must guarantee `handle` is a valid readable file handle for the
+/// duration of this call (Guard's verified handle context does).  A size
+/// mismatch or a read that does not produce exactly `expected_size` bytes is
+/// rejected so callers never scan a torn/changed snapshot.
+#[cfg(windows)]
+pub fn read_handle_bytes(
+    handle: usize,
+    expected_size: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ReadCappedError> {
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+
+    if handle == 0 || expected_size == 0 || max_bytes == 0 || expected_size > max_bytes {
+        return Err(ReadCappedError::BufferTooSmall);
+    }
+    let mut file = ManuallyDrop::new(unsafe {
+        File::from_raw_handle(handle as RawHandle)
+    });
+    let metadata = file
+        .metadata()
+        .map_err(|e| ReadCappedError::Open(e.to_string()))?;
+    if !metadata.is_file() {
+        return Err(ReadCappedError::Open("不是普通文件".to_string()));
+    }
+    let actual = metadata.len();
+    if actual != expected_size || actual > max_bytes {
+        return Err(ReadCappedError::BufferTooSmall);
+    }
+    let original = file
+        .stream_position()
+        .map_err(|e| ReadCappedError::Read(e.to_string()))?;
+    if let Err(err) = file.seek(SeekFrom::Start(0)) {
+        let _ = file.seek(SeekFrom::Start(original));
+        return Err(ReadCappedError::Read(err.to_string()));
+    }
+    let mut data = Vec::with_capacity(actual as usize);
+    let read_result = (&mut *file)
+        .take(actual.saturating_add(1))
+        .read_to_end(&mut data);
+    let restore_result = file.seek(SeekFrom::Start(original));
+    if let Err(err) = read_result {
+        let _ = restore_result;
+        return Err(ReadCappedError::Read(err.to_string()));
+    }
+    if let Err(err) = restore_result {
+        return Err(ReadCappedError::Read(err.to_string()));
+    }
+    if data.len() as u64 != actual {
+        return Err(ReadCappedError::Read(
+            "读取期间文件大小发生变化".to_string(),
+        ));
+    }
+    Ok(data)
+}
+
+#[cfg(not(windows))]
+pub fn read_handle_bytes(
+    _handle: usize,
+    _expected_size: u64,
+    _max_bytes: u64,
+) -> Result<Vec<u8>, ReadCappedError> {
+    Err(ReadCappedError::Open(
+        "read_handle_bytes 仅支持 Windows 文件句柄".to_string(),
+    ))
+}
+
 /// Read up to `max_bytes` into `out` while streaming the entire file through
 /// SHA-256. Returns the number of bytes stored in `out`.
 pub fn read_file_capped_into(
@@ -548,8 +671,9 @@ pub fn read_file_capped_into(
     out: &mut [u8],
 ) -> Result<ReadCapped, ReadCappedError> {
     let mut file = File::open(path).map_err(|e| ReadCappedError::Open(e.to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; READ_CHUNK];
+    let size_hint = file.metadata().ok().map(|meta| meta.len());
+    let mut hasher = FileSha256::for_size(size_hint);
+    let mut buf = vec![0u8; read_chunk_size(size_hint)];
     let mut total: u64 = 0;
     let mut stored: usize = 0;
     let mut truncated = false;
@@ -558,7 +682,7 @@ pub fn read_file_capped_into(
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(&buf[..n]).map_err(ReadCappedError::Hash)?;
         let prev_total = total;
         total += n as u64;
         let need_total = total.min(max_bytes) as usize;
@@ -583,7 +707,7 @@ pub fn read_file_capped_into(
             truncated = true;
         }
     }
-    let digest = hasher.finalize();
+    let digest = hasher.finalize().map_err(ReadCappedError::Hash)?;
     Ok(ReadCapped {
         bytes_written: stored,
         sha256: hex_lower(&digest),
@@ -601,6 +725,25 @@ mod tests {
         let mut f = File::create(&path).unwrap();
         f.write_all(data).unwrap();
         path
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn handle_read_checks_size_and_restores_cursor() {
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::io::AsRawHandle;
+
+        let path = temp_file("handle-read.bin", b"abcdef");
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(2)).unwrap();
+        let handle = file.as_raw_handle() as usize;
+        let data = read_handle_bytes(handle, 6, 16).unwrap();
+        assert_eq!(data, b"abcdef");
+        assert_eq!(file.stream_position().unwrap(), 2);
+        assert!(read_handle_bytes(handle, 5, 16).is_err());
+        assert!(read_handle_bytes(handle, 6, 5).is_err());
+        assert_eq!(file.stream_position().unwrap(), 2);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

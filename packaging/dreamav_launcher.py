@@ -44,7 +44,8 @@ def _ensure_streams(attach_console: bool = False) -> None:
         except OSError:
             pass
     for name in ("stdout", "stderr"):
-        if getattr(sys, name) is not None:
+        existing = getattr(sys, name)
+        if existing is not None and not getattr(existing, "closed", False):
             continue
         try:
             if attach_console:
@@ -57,6 +58,22 @@ def _ensure_streams(attach_console: bool = False) -> None:
         except Exception:
             stream = open(os.devnull, "w", encoding="utf-8")
         setattr(sys, name, stream)
+
+
+def _safe_print(message: str, *, flush: bool = False) -> None:
+    """Print launcher notices without crashing on a closed/invalid stdout."""
+    stream = sys.stdout
+    try:
+        print(message, file=stream, flush=flush)
+    except (OSError, ValueError, AttributeError):
+        try:
+            fallback = open(os.devnull, "w", encoding="utf-8")
+            if stream is sys.stdout:
+                sys.stdout = fallback
+            elif stream is sys.stderr:
+                sys.stderr = fallback
+        except Exception:
+            pass
 
 
 def _ensure_worker_streams() -> None:
@@ -112,9 +129,10 @@ def main() -> int:
             if not is_admin():
                 result = request_elevation(stripped)
                 if result["ok"]:
-                    print("已请求管理员权限，请在新窗口继续。", flush=True)
+                    _safe_print("已请求管理员权限，请在新窗口继续。", flush=True)
                     return 0
-                print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限继续。", flush=True)
+                _safe_print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限继续。",
+                            flush=True)
             argv = stripped
         from dreamav.cli.__main__ import main as cli_main
 
@@ -124,10 +142,10 @@ def main() -> int:
     if should_request_elevation():
         result = request_elevation([])
         if result["ok"]:
-            print("已请求管理员权限，请在新出现的 DreamAV 窗口继续（本窗口可关闭）。", flush=True)
+            _safe_print("已请求管理员权限，请在新出现的 DreamAV 窗口继续（本窗口可关闭）。", flush=True)
             return 0
-        print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限启动；"
-              "主动防御的 HKLM 自启动处置与部分进程操作不可用。", flush=True)
+        _safe_print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限启动；"
+                    "主动防御的 HKLM 自启动处置与部分进程操作不可用。", flush=True)
 
     # ---- 图形界面：优先原生 WebView2 窗口，宿主要是不在/起不来就退回浏览器 ----
     from dreamav.gui_web.app import run as run_gui
@@ -137,17 +155,22 @@ def main() -> int:
   ────────────────────────────────────────────────
   正在启动桌面窗口（找不到 WebView2 宿主时改用浏览器）；关闭窗口即退出。
 """
-    print(banner, flush=True)
+    _safe_print(banner, flush=True)
     try:
         return int(run_gui())
     except KeyboardInterrupt:
-        print("\n  已退出。", flush=True)
+        _safe_print("\n  已退出。", flush=True)
         return 0
     except Exception as exc:
-        print(f"\n[错误] 界面启动失败: {type(exc).__name__}: {exc}", flush=True)
-        print("        可改用命令行: DreamAV.exe scan <文件或目录>", flush=True)
+        _safe_print(f"\n[错误] 界面启动失败: {type(exc).__name__}: {exc}", flush=True)
+        _safe_print("        可改用命令行: DreamAV.exe scan <文件或目录>", flush=True)
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except OSError:
+        # A frozen windowed process may have no usable stdio at all; fail with
+        # a status code instead of dumping a traceback to a broken stderr.
+        raise SystemExit(1)
