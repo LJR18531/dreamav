@@ -178,7 +178,14 @@ def _signature_state(path: str, in_windows: bool) -> tuple[str, str, str]:
     if rc == 0:
         return "embedded", _embedded_subject(path), ""
     if rc in (TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN):
-        # Windows 目录大量文件只有 catalog 签名，PE 里没有证书表。
+        # Windows catalog 可能签名系统目录与驱动文件；不能只看 PE 证书表。
+        try:
+            from ..trust.catalog import verify_catalog
+            cat = verify_catalog(path)
+            if cat.get("verified"):
+                return "catalog", "Windows catalog", ""
+        except Exception:  # noqa: BLE001 - catalog 校验失败继续按原逻辑降级
+            pass
         if in_windows:
             try:
                 from ..scan.trusted_signers import catalog_trusted

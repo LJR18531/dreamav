@@ -4,8 +4,8 @@
 像脚本/下载器”参与严重度，而不是一有变化就同等告警。它是**证据**，不是放行白名单：
 
 - 签名只代表“系统/厂商签名可验证”，不保证文件一定安全；
-- 系统目录 + Microsoft 版本信息视为 system 信任（WinVerifyTrust 对 catalog 签名
-  覆盖不全，必须如实标注这个限制）；
+- 嵌入式签名失败时继续做 Windows Catalog 校验（CryptCATAdmin + WinVerifyTrust，
+  离线缓存策略），系统目录文件仅作为 Catalog 不可用时的降级证据；
 - 用户可写目录 + 未签名/脚本/命令行可疑 → 高风险。
 """
 
@@ -213,6 +213,8 @@ class TargetRisk:
     script: bool = False
     signed: str = "unknown"       # trusted|system|unsigned|invalid|unknown
     signature_rc: int = 0
+    signature_kind: str = ""      # embedded|catalog
+    catalog_path: str = ""
     company: str = ""
     motw_zone: int = 0
     risk: int = 0
@@ -224,7 +226,10 @@ class TargetRisk:
             "path": self.path, "exists": self.exists,
             "user_writable": self.user_writable, "system_path": self.system_path,
             "script": self.script, "signed": self.signed,
-            "signature_rc": self.signature_rc, "company": self.company,
+            "signature_rc": self.signature_rc,
+            "signature_kind": self.signature_kind,
+            "catalog_path": self.catalog_path,
+            "company": self.company,
             "motw_zone": self.motw_zone, "risk": self.risk,
             "severity": self.severity, "reasons": list(self.reasons),
         }
@@ -254,24 +259,52 @@ def assess(path: str | Path, command: str = "", *, signature: bool = True) -> Ta
             if cached is None:
                 rc = verify_embedded(text) if signature else TRUST_E_NOSIGNATURE
                 company = _version_company(text) if (risk.system_path or risk.script) else ""
+                signature_kind = ""
+                catalog_path = ""
+                catalog_rc = 0
+                signed = "unsigned"
                 if rc == 0:
                     signed = "trusted"
+                    signature_kind = "embedded"
                     risk.reasons.append("嵌入式签名可验证")
-                elif risk.system_path and "microsoft" in company.lower():
-                    signed = "system"
-                    risk.reasons.append("Windows 系统目录 + Microsoft 版本信息（catalog 签名未由 WinVerifyTrust 覆盖）")
-                elif rc == TRUST_E_NOSIGNATURE or rc == TRUST_E_SUBJECT_FORM_UNKNOWN:
-                    signed = "unsigned"
                 else:
-                    signed = "invalid"
-                    risk.reasons.append(f"签名校验异常 0x{rc:08X}")
-                cached = {"signed": signed, "rc": rc, "company": company}
+                    if signature:
+                        try:
+                            from ..trust.catalog import verify_catalog
+                            cat = verify_catalog(text)
+                        except Exception:  # noqa: BLE001 - catalog 校验异常按未签名/降级处理
+                            cat = {}
+                        if cat.get("verified"):
+                            signed = "trusted"
+                            signature_kind = "catalog"
+                            catalog_path = str(cat.get("catalog") or "")
+                            rc = 0
+                            risk.reasons.append("Catalog 签名可验证")
+                        else:
+                            catalog_rc = int(cat.get("hr") or 0)
+                    if signed != "trusted":
+                        if risk.system_path and "microsoft" in company.lower():
+                            signed = "system"
+                            risk.reasons.append(
+                                "Windows 系统目录 + Microsoft 版本信息（Catalog 校验未通过，降级信任）")
+                        elif rc == TRUST_E_NOSIGNATURE or rc == TRUST_E_SUBJECT_FORM_UNKNOWN:
+                            signed = "unsigned"
+                        else:
+                            signed = "invalid"
+                            risk.reasons.append(f"签名校验异常 0x{rc:08X}")
+                    if catalog_rc and catalog_rc != rc:
+                        risk.reasons.append(f"Catalog 校验 HRESULT 0x{catalog_rc:08X}")
+                cached = {"signed": signed, "rc": rc, "company": company,
+                          "signature_kind": signature_kind,
+                          "catalog_path": catalog_path}
                 with _CACHE_LOCK:
                     if len(_SIGNATURE_CACHE) > MAX_CACHE:
                         _SIGNATURE_CACHE.clear()
                     _SIGNATURE_CACHE[key] = cached
             risk.signed = str(cached.get("signed") or "unknown")
             risk.signature_rc = int(cached.get("rc") or 0)
+            risk.signature_kind = str(cached.get("signature_kind") or "")
+            risk.catalog_path = str(cached.get("catalog_path") or "")
             risk.company = str(cached.get("company") or "")
             if risk.signed == "trusted":
                 risk.risk -= 1
