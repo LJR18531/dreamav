@@ -747,6 +747,163 @@ def test_collect_round23_yara_sources_maps_families(tmp_path: Path) -> None:
         assert meta["license"] and meta["author"]
 
 
+def test_collect_round24_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def unique_literals(prefix: str, count: int = 5) -> list[str]:
+        out: list[str] = []
+        i = 0
+        while len(out) < count:
+            cand = (
+                hashlib.sha256(f"{prefix}:{i}:a".encode("ascii")).hexdigest()
+                + hashlib.sha256(f"{prefix}:{i}:b".encode("ascii")).hexdigest()
+            )
+            if tool._hash_windows(cand.encode("ascii")):
+                out.append(cand)
+            i += 1
+        return out
+
+    def make_unique_rule(
+        name: str, prefix: str, extra: list[str] | None = None, count: int = 5,
+    ) -> str:
+        literals = unique_literals(prefix, count)
+        lines = [f'    $s{idx} = "{lit}"' for idx, lit in enumerate(literals)]
+        lines += [f'    $x{idx} = "{lit}"' for idx, lit in enumerate(extra or [])]
+        return (
+            f"rule {name} {{\n  strings:\n" + "\n".join(lines) +
+            "\n  condition:\n    any of them\n}\n"
+        )
+
+    def write_rule(rel_path: str, rule_text: str) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rule_text, encoding="utf-8")
+
+    # RedKelpie：通用服务安装命令与 DInvoke 包装名被跳过，仅保留专有片段。
+    write_rule(
+        "redkelpie_yara/repo/yara/red_kelpie.yar",
+        make_unique_rule(
+            "red_kelpie", "rk_keep",
+            [
+                'sc stop %SERVICE_NAME%',
+                'net start "%SERVICE_NAME%"',
+                'set "WORK_DIR=',
+                "mb_WriteProcessMemory",
+                "get_CloseHandle",
+            ],
+        ),
+    )
+    # xStart：单规则聚合。
+    write_rule(
+        "xstart_yara/repo/yara/xstart.yar",
+        make_unique_rule("xstart", "xs_keep"),
+    )
+    # iam-py-test：只取两个 specific 家族，跳过 generic 与合法工具。
+    write_rule(
+        "iam_py_test_rules/repo/rules/specific/web/betterjspop.yar",
+        make_unique_rule("betterjspop", "iam_bjp"),
+    )
+    write_rule(
+        "iam_py_test_rules/repo/rules/specific/windows/remcos iexplorer takeover.yar",
+        make_unique_rule("remcos_ie", "iam_remcos"),
+    )
+    write_rule(
+        "iam_py_test_rules/repo/rules/specific/windows/processhacker.yar",
+        make_unique_rule("processhacker", "iam_skip_ph"),
+    )
+    write_rule(
+        "iam_py_test_rules/repo/rules/generic/generic.yar",
+        make_unique_rule("generic", "iam_skip_gen"),
+    )
+    # imp0rtp3：acmi 剔除浏览器 UA 后保留 4 片段；SoWaT 保留 5 片段。
+    write_rule(
+        "imp0rtp3_rules/repo/2021-06-08 acmi botnet/yar.yar",
+        make_unique_rule(
+            "acmi", "imp_acmi",
+            ["Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36"],
+            count=4,
+        ),
+    )
+    write_rule(
+        "imp0rtp3_rules/repo/2021-11-25 SoWaT/sowat.yar",
+        make_unique_rule("sowat", "imp_sowat"),
+    )
+    # SignatureBase 补录文件：绕过 cert 子串误跳过与 gen_ 白名单缺口；
+    # 未列入白名单的通用 gen_ 规则仍跳过。
+    sb_yara = tmp_path / "signaturebase/repo/yara"
+    for filename, prefix in (
+        ("apt_grizzlybear_uscert.yar", "sb_grizzly"),
+        ("apt_uscert_ta17-1117a.yar", "sb_uscert"),
+        ("hktl_bruteratel_c4.yar", "sb_brc4"),
+        ("gen_gen_cactustorch.yar", "sb_cactus"),
+        ("gen_powershell_toolkit.yar", "sb_skip_toolkit"),
+        ("expl_fake_cve.yar", "sb_skip_expl"),
+    ):
+        write_rule(
+            f"signaturebase/repo/yara/{filename}",
+            make_unique_rule(filename.replace(".", "_").replace("-", "_"), prefix),
+        )
+    assert sb_yara.is_dir()
+
+    for repo in (
+        "redkelpie_yara/repo",
+        "xstart_yara/repo",
+        "iam_py_test_rules/repo",
+        "imp0rtp3_rules/repo",
+        "signaturebase/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+
+    def tokens_of(texts: list[str]) -> set[str]:
+        out: set[str] = set()
+        for text in texts:
+            hs = tool._hash_windows(text.encode("ascii"))
+            if hs:
+                out.add(min(hs))
+        return out
+
+    rk = groups["PwC.RedKelpie"]
+    assert rk["origin"] == "PwCRedKelpie"
+    assert rk["files"] == {"yara/red_kelpie.yar"}
+    assert len(rk["tokens"]) == 5
+    assert not (rk["tokens"] & tokens_of([
+        "sc stop %SERVICE_NAME%",
+        'net start "%SERVICE_NAME%"',
+        'set "WORK_DIR=',
+        "mb_WriteProcessMemory",
+        "get_CloseHandle",
+    ]))
+
+    assert groups["PwC.xStart"]["origin"] == "PwCxStart"
+    assert len(groups["PwC.xStart"]["tokens"]) == 5
+    assert groups["IamPyTest.BetterJsPop"]["origin"] == "IamPyTest"
+    assert groups["IamPyTest.RemcosIETakeover"]["origin"] == "IamPyTest"
+    assert not any("ProcessHacker" in name or "Generic" in name for name in groups)
+
+    acmi = groups["Imp0rtp3.AcmiBotnet"]
+    assert acmi["origin"] == "Imp0rtp3"
+    assert len(acmi["tokens"]) == 4
+    assert not (acmi["tokens"] & tokens_of([
+        "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36",
+    ]))
+    assert groups["Imp0rtp3.SoWaT"]["origin"] == "Imp0rtp3"
+    assert len(groups["Imp0rtp3.SoWaT"]["tokens"]) == 5
+
+    assert groups["SignatureBase.apt.grizzlybear.uscert"]["origin"] == "SignatureBase"
+    assert groups["SignatureBase.apt.uscert.ta17.1117a"]["origin"] == "SignatureBase"
+    assert groups["SignatureBase.hktl.bruteratel.c4"]["origin"] == "SignatureBase"
+    assert groups["SignatureBase.gen.gen.cactustorch"]["origin"] == "SignatureBase"
+    assert "SignatureBase.gen.powershell.toolkit" not in groups
+    assert not any("expl.fake.cve" in name for name in groups)
+
+    for origin in ("PwCRedKelpie", "PwCxStart", "IamPyTest", "Imp0rtp3"):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
 def test_merge_seeds_preserves_other_origins(tmp_path: Path) -> None:
     tool = _load_tool()
     _write_unique_rule(tool, tmp_path / "rules/deadbits_rules/repo/rules/APT32_KerrDown.yara", "merge_deadbits")

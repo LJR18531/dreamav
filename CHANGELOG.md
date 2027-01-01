@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（烛龙 DNA 家族库 第 24 轮）
+
+- `tools/import_online_yara_dna.py`：评估许可兼容的 YARA 规则仓库，新增 4 个来源：PwCRedKelpie（Apache-2.0，PwCUK-CTO/TheSAS2021-Red-Kelpie，APT41 RedKelpie 加载器）、PwCxStart（Apache-2.0，PwCUK-CTO/SANSCTISummit2021-xStart）、IamPyTest（CC0-1.0，iam-py-test/yara-rules，仅 BetterJsPop 与 RemcosIETakeover 两条 specific 规则）与 Imp0rtp3（DRL 1.1，imp0rtp3/yara-rules，仅 acmi botnet 与 SoWaT 两条具名规则）；新增 `skip_prefixes` 语义，RedKelpie 剔除通用 Windows 服务安装命令模板与 DInvoke 包装名，Imp0rtp3 acmi 剔除常见浏览器 UA，IamPyTest 跳过 generic 行为规则与合法工具 ProcessHacker，PwC 跳过 ms13_098.yar 启发式；SignatureBase 逐文件审计补录 12 条具名规则（修复 `cert` 子串误跳过 apt_grizzlybear_uscert/apt_uscert_ta17-1117a，以及 hktl_bruteratel_c4、gen_powershell_empire、gen_pirpi、gen_pupy_rat、gen_merlin_agent、gen_gen_cactustorch、gen_mimikatz、gen_mimipenguin、gen_redsails、gen_qakbot_uninstaller），仍跳过通用 gen/expl/vuln/webshell 规则；Malpedia signator-rules（CC BY-SA 4.0 ShareAlike 不兼容）、无明确许可或低产来源不纳入。
+- 本地 `data/cobra/dna.json`：从 963 家族 / 161,210 片段扩至 **981 家族 / 161,543 片段**；新增 18 个种子家族 / 333 片段：PwC.RedKelpie 11 片段、PwC.xStart 6 片段、IamPyTest.BetterJsPop/IamPyTest.RemcosIETakeover 各 4 片段、Imp0rtp3.AcmiBotnet 4 片段、Imp0rtp3.SoWaT 6 片段，SignatureBase 由 205 家族 / 2800 片段增至 217 家族 / 3098 片段（+12 家族 / +298 片段）。
+- 许可与来源：`data/cobra/licenses/` 新增 4 份许可全文（Apache-2.0-PwCRedKelpie、Apache-2.0-PwCxStart、CC0-1.0-iam-py-test、DRL-1.1-Imp0rtp3），`data/cobra/THIRD_PARTY_NOTICES.md` 更新 SignatureBase 补录说明与计数（217 家族 / 3098 片段），并追加 4 个新来源的署名、筛选范围与修改说明（data/ 按仓库规则不入库）。
+- `tests/test_import_online_yara_dna.py`：新增第 24 轮来源映射测试，覆盖 `skip_prefixes` 对 RedKelpie 通用命令/DInvoke 名称和 acmi 浏览器 UA 的过滤、IamPyTest generic/ProcessHacker 跳过、Imp0rtp3 双家族映射、SignatureBase 补录文件绕过 `cert`/`gen_` 限制且普通 gen/expl 仍跳过，以及新来源元数据完整性。
+验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 32 passed；`DNADatabase` 加载 982 个家族（含内置 EICAR）/ 161,549 片段；`data/dataset/test/white` 全量 14,907 个白样本 DNA 扫描 0 命中（19.0s）与 `data/dataset/val/white` 全量 15,250 个白样本扫描 0 命中（23.0s），合计 30,157 个白样本 0 误报、0 错误。
+
 ## 2027-01-02（烛龙 DNA 家族库 第 23 轮）
 
 - `tools/import_online_yara_dna.py`：评估近期许可兼容的 YARA 规则仓库，新增 Orion（DRL 1.1，StrangerealIntel/Orion）、Magonia（DRL 1.1，Magonia-Research/detection-content）、NaoSec（MIT，nao-sec/yara_rules）与 GhostCring（MIT，yankywilson/ghost-cring-defender-toolkit）四个来源；Orion 按类别/平台/日期前后缀归一化跨平台同家族并跳过 Tools/，Magonia 仅收 linux-ransomware.yar 中达 4 片段门槛的 6 个 Linux/ESXi 勒索家族（eSXI_Ransomware 与 DarkSide_BlackMatter 合并），NaoSec 仅取 CotX 并新增 `skip_literals` 机制剔除 OpenSSL/zlib/通用注册表命令等噪声字面量，GhostCring 过滤 .NET 通用 RSA XML 包装串；无明确许可、含 AGPL 混入或通用安装器/文档规则来源不纳入。

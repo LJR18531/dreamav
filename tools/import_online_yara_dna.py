@@ -565,6 +565,30 @@ SOURCE_META = {
         "license_url": "https://opensource.org/licenses/MIT",
         "author": "Ghost-Cring Defender Toolkit Contributors",
     },
+    "PwCRedKelpie": {
+        "url": "https://github.com/PwCUK-CTO/TheSAS2021-Red-Kelpie",
+        "license": "Apache-2.0",
+        "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "author": "PwC UK CTO",
+    },
+    "PwCxStart": {
+        "url": "https://github.com/PwCUK-CTO/SANSCTISummit2021-xStart",
+        "license": "Apache-2.0",
+        "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "author": "PwC UK CTO",
+    },
+    "IamPyTest": {
+        "url": "https://github.com/iam-py-test/yara-rules",
+        "license": "CC0-1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "author": "iam-py-test",
+    },
+    "Imp0rtp3": {
+        "url": "https://github.com/imp0rtp3/yara-rules",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/imp0rtp3/yara-rules/blob/main/LICENSE",
+        "author": "imp0rtp3",
+    },
 }
 
 # Android YARA 家族目录映射（仅纳入背景过滤后可独立成家的具名家族）。
@@ -640,6 +664,43 @@ GHOSTCRING_SKIP_LITERALS = frozenset({
     rb"<RSAKeyValue><Modulus>",
     rb"</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>",
 })
+
+# PwCUK-CTO/TheSAS2021-Red-Kelpie（Apache-2.0）：APT41 RedKelpie 加载器规则聚合为
+# 一个家族；剔除通用 Windows 服务安装/临时目录命令模板与 DInvoke 通用包装方法名，
+# 保留互斥体名、ChaCha/内存加载代码片段与专有方法名，降低正常管理脚本误报。
+PWCREDKELPIE_SKIP_PREFIXES = (
+    rb'set "',
+    rb"sc stop %SERVICE_NAME%",
+    rb"sc delete %SERVICE_NAME%",
+    rb'sc create "%SERVICE_NAME%"',
+    rb'SC failure "%SERVICE_NAME%"',
+    rb'sc description "%SERVICE_NAME%"',
+    rb'reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Svchost"',
+    rb'reg add "HKLM\SYSTEM\CurrentControlSet\Services\%SERVICE_NAME%\Parameters"',
+    rb'dp0%DLL_NAME%"',
+    rb'net start "%SERVICE_NAME%"',
+    rb"mb_",
+    rb"get_",
+)
+
+# iam-py-test/yara-rules（CC0-1.0）：仅收录逐文件审计后具备明确家族专有度的两条
+# specific 规则；排除通用行为规则、合法工具（ProcessHacker）与重复合集 all.yar。
+IAM_PY_TEST_RULE_FILES = {
+    "rules/specific/web/betterjspop.yar": "IamPyTest.BetterJsPop",
+    "rules/specific/windows/remcos iexplorer takeover.yar": (
+        "IamPyTest.RemcosIETakeover"
+    ),
+}
+
+# imp0rtp3/yara-rules（DRL 1.1）：仅收录逐条审计后的两个具名家族规则；
+# 其余 JS 混淆器/浏览器指纹/单片段规则因泛化或不足 4 片段不纳入。
+IMP0RTP3_RULE_FILES = {
+    "2021-06-08 acmi botnet/yar.yar": "Imp0rtp3.AcmiBotnet",
+    "2021-11-25 SoWaT/sowat.yar": "Imp0rtp3.SoWaT",
+}
+# acmi 规则中的浏览器 UA 列表在正常 HTTP 客户端/安装包中常见，剔除后以 4 个
+# 构建路径/函数名/响应特征片段成家，避免正常软件命中多数 UA 片段触发误报。
+IMP0RTP3_ACMI_SKIP_PREFIXES = (b"Mozilla/5.0",)
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
 # - botnet_gafgyt / botnet_mirai：HTTP/通用协议字符串 + ELF 门控，DNA 字面量过于泛化；
@@ -1013,6 +1074,22 @@ SIGNATUREBASE_EXTRA_GEN = {
     "gen_ysoserial_payloads", "gen_tempracer", "gen_autocad_lsp_malware",
     "gen_wmi_implant",
 }
+# 经逐文件审计补录的 SignatureBase 具名规则：修复 cert 子串误跳过（*uscert*）与
+# gen_ 白名单未覆盖的明确工具/植入体规则，仍不放开通用 gen/expl/vuln/hacktool 集合。
+SIGNATUREBASE_EXTRA_FILES = {
+    "apt_grizzlybear_uscert.yar",
+    "apt_uscert_ta17-1117a.yar",
+    "hktl_bruteratel_c4.yar",
+    "gen_powershell_empire.yar",
+    "gen_pirpi.yar",
+    "gen_pupy_rat.yar",
+    "gen_merlin_agent.yar",
+    "gen_gen_cactustorch.yar",
+    "gen_mimikatz.yar",
+    "gen_mimipenguin.yar",
+    "gen_redsails.yar",
+    "gen_qakbot_uninstaller.yar",
+}
 # 通用/工具/活动汇总型规则容易在良性管理脚本上误报，或并非单一恶意家族，不纳入种子家族
 SIGNATUREBASE_SKIP_PARTS = (
     "pentestset_tools", "pentestset_webshells", "pentestset_scripts",
@@ -1188,10 +1265,13 @@ def _add_rule_text(
     rel_name: str,
     *,
     skip_literals: set[bytes] | frozenset[bytes] | None = None,
+    skip_prefixes: tuple[bytes, ...] | None = None,
 ) -> None:
     tokens: set[str] = set()
     for raw in _extract_literal_patterns(text):
         if skip_literals and raw in skip_literals:
+            continue
+        if skip_prefixes and raw.startswith(skip_prefixes):
             continue
         # 每个独立字面量最多贡献 1 个 DNA 片段：避免同一段长字符串的 4 个重叠窗口
         # 被当成 4 份独立证据（如 HNetGetFirewallSettingsPage 这类通用 API 名误报）。
@@ -1217,12 +1297,16 @@ def _add_rule(
     rel_name: str,
     *,
     skip_literals: set[bytes] | frozenset[bytes] | None = None,
+    skip_prefixes: tuple[bytes, ...] | None = None,
 ) -> None:
     try:
         text = rule_file.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return
-    _add_rule_text(groups, family, origin, text, rel_name, skip_literals=skip_literals)
+    _add_rule_text(
+        groups, family, origin, text, rel_name,
+        skip_literals=skip_literals, skip_prefixes=skip_prefixes,
+    )
 
 
 def _orion_family_name(stem: str) -> str | None:
@@ -1307,13 +1391,14 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
             for p in _rule_files(yara_dir):
                 pref = p.stem.split("_")[0].lower()
                 low = p.stem.lower()
-                if pref == "gen":
-                    if low not in SIGNATUREBASE_EXTRA_GEN:
+                if p.name.lower() not in SIGNATUREBASE_EXTRA_FILES:
+                    if pref == "gen":
+                        if low not in SIGNATUREBASE_EXTRA_GEN:
+                            continue
+                    elif pref not in SIGNATUREBASE_PREFIXES:
                         continue
-                elif pref not in SIGNATUREBASE_PREFIXES:
-                    continue
-                if any(part in low for part in SIGNATUREBASE_SKIP_PARTS):
-                    continue
+                    if any(part in low for part in SIGNATUREBASE_SKIP_PARTS):
+                        continue
                 fam = "SignatureBase." + re.sub(r"[-_]+", ".", p.stem)
                 _add_rule(groups, fam, "SignatureBase", p, p.name)
     # Bartblaze（MIT）：只取 APT / crimeware / ransomware 家族规则，跳过 generic / hacktools
@@ -2554,6 +2639,52 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
             _add_rule(
                 groups, "GhostCring.Cring", "GhostCring", cring,
                 "detection/yara/cring.yar", skip_literals=GHOSTCRING_SKIP_LITERALS,
+            )
+    # PwCUK-CTO/TheSAS2021-Red-Kelpie（Apache-2.0）：APT41 RedKelpie 加载器规则
+    # 聚合为一个家族，剔除通用服务安装命令模板与 DInvoke 包装名；不采用启发式
+    # ms13_098.yar（签名 DLL 高熵检测）。
+    rk_parent = rules_root / "redkelpie_yara"
+    rk_base = _repo_base(rk_parent)
+    if rk_base is not None:
+        rk_rule = rk_base / "yara" / "red_kelpie.yar"
+        if rk_rule.is_file():
+            _add_rule(
+                groups, "PwC.RedKelpie", "PwCRedKelpie", rk_rule,
+                "yara/red_kelpie.yar", skip_prefixes=PWCREDKELPIE_SKIP_PREFIXES,
+            )
+    # PwCUK-CTO/SANSCTISummit2021-xStart（Apache-2.0）：xStart 后门规则聚合。
+    xs_parent = rules_root / "xstart_yara"
+    xs_base = _repo_base(xs_parent)
+    if xs_base is not None:
+        xs_rule = xs_base / "yara" / "xstart.yar"
+        if xs_rule.is_file():
+            _add_rule(
+                groups, "PwC.xStart", "PwCxStart", xs_rule, "yara/xstart.yar",
+            )
+    # iam-py-test/yara-rules（CC0-1.0）：仅取审计通过的 specific 具名家族规则。
+    iam_parent = rules_root / "iam_py_test_rules"
+    iam_base = _repo_base(iam_parent)
+    if iam_base is not None:
+        for rel_name, fam in IAM_PY_TEST_RULE_FILES.items():
+            iam_rule = iam_base / rel_name
+            if iam_rule.is_file():
+                _add_rule(groups, fam, "IamPyTest", iam_rule, rel_name)
+    # imp0rtp3/yara-rules（DRL 1.1）：仅取审计通过的两个具名家族规则。
+    imp_parent = rules_root / "imp0rtp3_rules"
+    imp_base = _repo_base(imp_parent)
+    if imp_base is not None:
+        for rel_name, fam in IMP0RTP3_RULE_FILES.items():
+            imp_rule = imp_base / rel_name
+            if not imp_rule.is_file():
+                continue
+            skip_prefixes = (
+                IMP0RTP3_ACMI_SKIP_PREFIXES
+                if fam == "Imp0rtp3.AcmiBotnet"
+                else None
+            )
+            _add_rule(
+                groups, fam, "Imp0rtp3", imp_rule, rel_name,
+                skip_prefixes=skip_prefixes,
             )
     return groups
 
