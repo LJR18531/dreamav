@@ -184,12 +184,12 @@ def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     from collections import Counter
 
     rules = builtin_system_rules()
-    assert len(rules) == len(builtin_rule_summaries()) == 319
-    assert sum(1 for r in rules if r["action"] == "block") == 233
+    assert len(rules) == len(builtin_rule_summaries()) == 335
+    assert sum(1 for r in rules if r["action"] == "block") == 249
     counts = Counter((r["type"], r["action"]) for r in rules)
     assert counts[("process_access", "block")] == 56
     assert counts[("registry", "block")] == 33
-    assert counts[("process_create", "block")] == 144
+    assert counts[("process_create", "block")] == 160
     assert counts[("process_access", "monitor")] == 1
     assert counts[("registry", "monitor")] == 30
     assert counts[("process_create", "monitor")] == 26
@@ -205,13 +205,13 @@ def test_builtin_rules_are_bounded_low_noise_and_normalizable():
     assert rules[0]["access_mask"] & 0x1
     assert next(r for r in rules if r["target"] == "lsaiso.exe")["access_mask"] == rulepack.PROCESS_STRIP_MASK
     normalized = ag.normalize_rules(rules)
-    assert len(normalized) == 319
+    assert len(normalized) == 335
     signatures = {
         (r["type"], r["action"], r["caller"], r["target"], r["value"],
          r.get("operations"), r.get("access_mask"))
         for r in normalized
     }
-    assert len(signatures) == 319
+    assert len(signatures) == 335
     # block rules stay ahead of monitor rules within each type so narrow blocks
     # are never shadowed by broader monitor rules of the same type.
     for rule_type in ("process_access", "registry", "process_create"):
@@ -905,9 +905,9 @@ def test_round17_capacity_and_new_rules():
     import fnmatch
 
     rules = builtin_system_rules()
-    assert len(rules) == 319 <= ag.MAX_OWNER_RULES == 480
+    assert len(rules) == 335 <= ag.MAX_OWNER_RULES == 480
     assert ag.MAX_RULES == 512 and ag.MAX_RULES - ag.MAX_OWNER_RULES == 32
-    assert ag.MAX_RULES - len(rules) == 193
+    assert ag.MAX_RULES - len(rules) == 177
 
     # Round 17: Defender for Endpoint sensor is a core full-mask block target.
     core = {r["target"].lower(): r for r in rules
@@ -1013,10 +1013,10 @@ def test_service_start_claims_system_tenant_and_uploads_builtin_rules():
     assert fake.open_fallback is False
     assert fake.anchor_pid == os.getpid()
     assert fake.mode == "monitor"
-    assert len(fake.rules) == 319
+    assert len(fake.rules) == 335
     assert fake.rules[0]["owner_id"] == ag.OWNER_SYSTEM
-    assert status["builtin_rule_count"] == 319
-    assert status["rule_count"] == 319
+    assert status["builtin_rule_count"] == 335
+    assert status["rule_count"] == 335
     assert status["max_rules"] == 512 and status["max_owner_rules"] == 480
     assert status["reserved_rules"] == 32
     assert status["events_per_owner"] == 64
@@ -1311,9 +1311,9 @@ def test_manager_auto_mode_tracks_guard_mode_and_ingests_kernel_events():
     assert len(fake.rules) == 1 and manager.status()["kernel_policy"]["builtin_rules"] is False
     manager.set_kernel_guard_mode("auto")
     assert fake.mode == "block" and len(fake.rules) == 1
-    # Explicit builtin toggle re-installs DreamAV's 319 built-in system rules.
+    # Explicit builtin toggle re-installs DreamAV's 335 built-in system rules.
     manager.configure({"kernel_guard_builtin_rules": True})
-    assert len(fake.rules) == 319 and manager.status()["kernel_policy"]["builtin_rules"] is True
+    assert len(fake.rules) == 335 and manager.status()["kernel_policy"]["builtin_rules"] is True
     with pytest.raises(ValueError):
         manager.configure({"kernel_guard_mode": "off"})
     with pytest.raises(ValueError):
@@ -1460,8 +1460,8 @@ def test_round18_high_confidence_rules_and_false_positive_guards():
     import fnmatch
 
     rules = builtin_system_rules()
-    assert len(rules) == 319
-    assert ag.MAX_RULES - len(rules) == 193
+    assert len(rules) == 335
+    assert ag.MAX_RULES - len(rules) == 177
 
     # process_access: Sense helper processes are full-mask block targets.
     core = {(r["target"].lower(), r["access_mask"]) for r in rules
@@ -1530,8 +1530,83 @@ def test_round18_high_confidence_rules_and_false_positive_guards():
         ("schtasks.exe", "*delete*windows defender*"),
         ("rundll32.exe", "*vbscript:*"),
         ("mshta.exe", r"*\appdata\*"),
+        ("p*w*sh*.exe", "*amsiinitfailed*"),
+        ("p*w*sh*.exe", "*amsiutils*getfield*"),
+        ("p*w*sh*.exe", "*amsiutils*setvalue*"),
+        ("p*w*sh*.exe", "*amsiscanbuffer*virtualprotect*"),
+        ("p*w*sh*.exe", "*amsiscanbuffer*writeprocessmemory*"),
+        ("p*w*sh*.exe", "*amsi.dll*virtualprotect*"),
+        ("p*w*sh*.exe", "*complus_etwenabled=0*"),
+        ("p*w*sh*.exe", "*amsi bypass*"),
+        ("p*w*sh*.exe", "*amsi-bypass*"),
+        ("p*w*sh*.exe", "*amsi_bypass*"),
     ):
         assert (target, value) in pc_blocks, (target, value)
+
+    for command, pattern in (
+        (r"powershell -c $a=[Ref].Assembly.GetType('System.Management.Automation.AmsiUtils');"
+         r"$a.GetField('amsiInitFailed','NonPublic,Static').SetValue($null,$true)",
+         "*amsiinitfailed*"),
+        (r"powershell -c $a=[Ref].Assembly.GetType('System.Management.Automation.AmsiUtils');"
+         r"$a.GetField('amsiContext','NonPublic,Static').SetValue($null,[IntPtr]::Zero)",
+         "*amsiutils*setvalue*"),
+        (r"powershell -c $p=[Runtime.InteropServices.Marshal]::GetProcAddress("
+         r"$m,'AmsiScanBuffer'); VirtualProtect($p,0x1000,0x40,[ref]$old)",
+         "*amsiscanbuffer*virtualprotect*"),
+        (r"cmd /c set COMPlus_ETWEnabled=0 && powershell -nop -c whoami",
+         "*complus_etwenabled=0*"),
+        ("powershell -File amsi-bypass.ps1", "*amsi-bypass*"),
+    ):
+        assert fnmatch.fnmatchcase(command.lower(), pattern), (command, pattern)
+    for command in (
+        "powershell -NoProfile -Command Get-Process",
+        r"powershell -ExecutionPolicy Bypass -File C:\Tools\amsi_audit.ps1",
+        r"powershell -c echo AmsiScanBuffer documentation",
+        r"cmd /c set COMPlus_ETWEnabled=1 && echo 0",
+    ):
+        for pattern in (
+            "*amsiinitfailed*", "*amsiutils*getfield*", "*amsiutils*setvalue*",
+            "*amsiscanbuffer*virtualprotect*", "*amsiscanbuffer*writeprocessmemory*",
+            "*amsi.dll*virtualprotect*", "*complus_etwenabled=0*",
+            "*amsi bypass*", "*amsi-bypass*", "*amsi_bypass*",
+        ):
+            assert not fnmatch.fnmatchcase(command.lower(), pattern), (command, pattern)
+
+    # Signed LOLBin / minidumper LSASS dump tools: block only when lsass is named.
+    for target, value in (
+        ("*minidumper*.exe", "*lsass*"),
+        ("*minidump64*.exe", "*lsass*"),
+        ("*createdump*.exe", "*lsass*"),
+        ("*sqldumper*.exe", "*lsass*"),
+        ("*procdump*.exe", "*lsass*"),
+        ("*rundll32*.exe", "*comsvcs*lsass*"),
+    ):
+        assert (target, value) in pc_blocks, (target, value)
+    for image, command, target, pattern in (
+        (r"C:\Tools\minidumper.exe", r"minidumper.exe -n -t 0x2 lsass_gitmd 1468",
+         "*minidumper*.exe", "*lsass*"),
+        (r"C:\Tools\minidump64.exe", r"minidump64.exe 700 lsass.dmp",
+         "*minidump64*.exe", "*lsass*"),
+        (r"C:\Tools\procdump.exe", r"procdump.exe -ma lsass.exe out.dmp",
+         "*procdump*.exe", "*lsass*"),
+        (r"C:\Windows\System32\rundll32.exe",
+         r"rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump 640 C:\Temp\lsass.dmp full",
+         "*rundll32*.exe", "*comsvcs*lsass*"),
+    ):
+        assert fnmatch.fnmatchcase(image.lower(), target), (image, target)
+        assert fnmatch.fnmatchcase(command.lower(), pattern), (command, pattern)
+    for image, command, target, pattern in (
+        (r"C:\Tools\minidumper.exe", r"minidumper.exe -n -t 0x2 app_crash 1468",
+         "*minidumper*.exe", "*lsass*"),
+        (r"C:\Tools\minidumper.exe", r"minidumper.exe -n -t 0x2 crashdump 1468",
+         "*minidumper*.exe", "*lsass*"),
+        (r"C:\Windows\System32\rundll32.exe", r"rundll32.exe comsvcs.dll, MiniDump 640 app.dmp full",
+         "*rundll32*.exe", "*comsvcs*lsass*"),
+        (r"C:\Tools\procdump.exe", r"procdump.exe -ma 1468 out.dmp",
+         "*procdump*.exe", "*lsass*"),
+    ):
+        assert not (fnmatch.fnmatchcase(image.lower(), target)
+                    and fnmatch.fnmatchcase(command.lower(), pattern)), (image, command)
 
     # False-positive guards: re-enabling Defender, automatic service repair and
     # Program Files exclusions must not match the new block patterns.

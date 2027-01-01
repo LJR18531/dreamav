@@ -21,6 +21,8 @@ from typing import Any, Callable
 from .constants import (BOOT_LOAD_DRIVER, EVENT_TYPE_BY_NAME, FILE_OBJECT_PROPERTY_IDS,
                         EVENT_TYPES, PROCESS_CREATE, PROCESS_PROPERTY_IDS,
                         BLOCK_REASON_ACCESS_DENIED, BLOCK_REASON_VIRUS_INFECTED)
+from ..magicdot import (commandline_findings as magicdot_commandline_findings,
+                         has_nt_device_prefix, is_magicdot_path)
 
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 VERDICT_BY_SEVERITY = {"info": "info", "low": "info", "medium": "suspicious",
@@ -61,6 +63,7 @@ SECURITY_PROCESS_NAMES = {
     "securityhealthservice.exe", "securityhealthsystray.exe", "smartscreen.exe",
     "senseir.exe", "sensecncproxy.exe", "wscsvc.exe",
     "dreamav.exe", "dreamavd.exe", "dreamavservice.exe",
+    "dreamav.webhost.exe", "dreamav.guard.exe", "dreamav.brewtotalservice.exe",
 }
 CREDENTIAL_FILE_TOKENS = (
     "\\windows\\system32\\config\\sam", "\\windows\\system32\\config\\system",
@@ -181,7 +184,13 @@ EVENTLOG_TAMPER_RE = re.compile(
     r"\bset-service\b[^\n]*\beventlog\b[^\n]*-startuptype\s+disabled\b)", re.I)
 CREDENTIAL_DUMP_RE = re.compile(
     r"(?:procdump(?:64)?(?:\.exe)?\b[^\n]*\blsass(?:\.exe)?\b|"
+    # Signed/whitelisted LOLBins used for LSASS minidumps: Git minidumper,
+    # minidump64, .NET createdump, sqldumper, WerFault.  Output filename often
+    # contains lsass_gitmd, so match lsass without requiring a trailing dot.
+    r"(?:(?:minidumper|minidump64|minidump)(?:\.exe)?\b|"
+    r"(?:createdump|sqldumper|werfault)(?:\.exe)?\b[^\n]*lsass)|"
     r"comsvcs\.dll[^\n]*(?:minidump|#24)|"
+    r"dbgcore\.dll[^\n]*minidumpwritedump|dbghelp\.dll[^\n]*minidumpwritedump|"
     r"reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b|"
     r"ntdsutil(?:\.exe)?\b[^\n]*(?:ac\s+i\s+ntds|ifm|create\s+full)|"
     r"esentutl(?:\.exe)?\b[^\n]*\bntds\.dit\b)", re.I)
@@ -396,6 +405,19 @@ def _process_create_credential_dump(event: dict[str, Any]) -> bool:
     return bool(CREDENTIAL_DUMP_RE.search(str(event.get("command_line") or "")))
 
 
+def _process_create_magicdot(event: dict[str, Any]) -> bool:
+    """Detect MagicDot-style trailing dot/space aliases in image/command line."""
+    image = str(event.get("image") or "")
+    if image and (is_magicdot_path(image) or has_nt_device_prefix(image)):
+        return True
+    return bool(magicdot_commandline_findings(event.get("command_line") or ""))
+
+
+def _file_magicdot(event: dict[str, Any]) -> bool:
+    path = str(_event_path(event) or "")
+    return bool(path) and is_magicdot_path(path)
+
+
 def _process_create_security_masquerade(event: dict[str, Any]) -> bool:
     image = str(event.get("image") or "")
     return bool(image) and _base(image) in SECURITY_PROCESS_NAMES and \
@@ -553,6 +575,16 @@ def _handle_critical_process_write(event: dict[str, Any]) -> bool:
         return False
     access = int(event.get("desired_access") or 0)
     return bool(access & (PROCESS_VM_WRITE | PROCESS_CREATE_THREAD))
+
+
+def _handle_dreamav_token_query(event: dict[str, Any]) -> bool:
+    """Query-info handle to DreamAV's own processes is the token-blinding prerequisite."""
+    target = event.get("target_image") or ""
+    base = _base(target)
+    if not base.startswith("dreamav"):
+        return False
+    access = int(event.get("desired_access") or 0)
+    return bool(access & (0x0400 | 0x1000))  # PROCESS_QUERY_INFORMATION | LIMITED
 
 
 def _driver_user_writable(event: dict[str, Any]) -> bool:
@@ -723,9 +755,16 @@ RULES: tuple[DefenseRule, ...] = (
                 ("T1490", "T1562.001"), "block_candidate", _process_create_tamper),
     DefenseRule("wesp.process.credential_dump_command",
                 "WESP 凭据转储命令", ("process_create",), "critical",
-                "Procdump/comsvcs 转储 LSASS、reg save 导出 SAM/SYSTEM/SECURITY、ntdsutil/esentutl 提取 NTDS",
+                "Procdump/minidumper/minidump64/createdump/sqldumper/comsvcs 转储 LSASS、"
+                "reg save 导出 SAM/SYSTEM/SECURITY、ntdsutil/esentutl 提取 NTDS",
                 ("T1003.001", "T1003.002", "T1003.003"), "block_candidate",
                 _process_create_credential_dump),
+    DefenseRule("wesp.process.magicdot_path",
+                "WESP MagicDot 路径伪装", ("process_create",), "critical",
+                "进程映像或命令行使用尾部点/空格路径分量、\\??\\ NT 设备前缀，"
+                "可隐藏目录或伪装系统路径（如 C:\\Windows.\\System32\\svchost.exe）",
+                ("T1036.005", "T1036.006", "T1562.001"), "block_candidate",
+                _process_create_magicdot),
     DefenseRule("wesp.process.security_masquerade",
                 "WESP 用户可写目录伪装安全组件", ("process_create",), "high",
                 "Defender/安全中心/DreamAV 进程名出现在临时、下载或公共等用户可写目录",
@@ -774,9 +813,9 @@ RULES: tuple[DefenseRule, ...] = (
                 "写入伪装成文档或图片的可执行文件",
                 ("T1036.007",), "block_candidate", _file_double_extension),
     DefenseRule("wesp.file.trailing_dot_space",
-                "WESP 尾部点/空格伪装文件", ("file_create", "file_write"), "high",
-                "文件名以点或空格结尾以绕过扩展名检查",
-                ("T1036.006",), "block_candidate", _file_trailing_dot_space),
+                "WESP 尾部点/空格伪装文件", ("file_create", "file_write", "file_open"), "high",
+                "文件名或任一目录分量以点或空格结尾（MagicDot 别名），可能绕过扩展名检查或隐藏文件",
+                ("T1036.006",), "block_candidate", _file_magicdot),
     DefenseRule("wesp.file.startup_drop",
                 "WESP 启动目录落地脚本/程序", ("file_create", "file_write"), "critical",
                 "在启动目录创建可执行文件或脚本", ("T1547.001",),
@@ -842,6 +881,12 @@ RULES: tuple[DefenseRule, ...] = (
                 "WESP 关键系统进程写入句柄", ("ob_create_handle", "ob_duplicate_handle"), "high",
                 "进程请求对关键系统进程的写入或远程线程权限",
                 ("T1055",), "block_candidate", _handle_critical_process_write),
+    DefenseRule("wesp.handle.dreamav_token_query",
+                "WESP 安全进程令牌查询句柄（令牌盲化前兆）",
+                ("ob_create_handle", "ob_duplicate_handle"), "high",
+                "其他进程以 PROCESS_QUERY_INFORMATION/PROCESS_QUERY_LIMITED_INFORMATION "
+                "打开 DreamAV 进程，可能准备 OpenProcessToken 后清空特权或降低完整性级别",
+                ("T1134.001", "T1562.001"), "alert", _handle_dreamav_token_query),
     # Boot / driver
     DefenseRule("wesp.driver.boot_user_writable",
                 "WESP 用户可写目录启动驱动", ("boot_load_driver",), "critical",
@@ -1021,6 +1066,18 @@ NATIVE_BLOCK_RULES: tuple[NativeBlockRule, ...] = (
     NativeBlockRule("native.process.comsvcs_minidump", PROCESS_CREATE,
                     PROCESS_PROPERTY_IDS["command_line"], "*comsvcs*minidump*",
                     description="阻止 comsvcs.dll MiniDump 转储 LSASS"),
+    NativeBlockRule("native.process.minidumper_lsass", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*minidumper*lsass*",
+                    description="阻止 minidumper 等白名单转储工具读取 LSASS"),
+    NativeBlockRule("native.process.minidump64_lsass", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*minidump64*lsass*",
+                    description="阻止 minidump64 转储 LSASS"),
+    NativeBlockRule("native.process.createdump_lsass", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*createdump*lsass*",
+                    description="阻止 .NET createdump 转储 LSASS"),
+    NativeBlockRule("native.process.sqldumper_lsass", PROCESS_CREATE,
+                    PROCESS_PROPERTY_IDS["command_line"], "*sqldumper*lsass*",
+                    description="阻止 sqldumper 转储 LSASS"),
     NativeBlockRule("native.process.reg_save_hive", PROCESS_CREATE,
                     PROCESS_PROPERTY_IDS["command_line"], "*reg*save*hklm*",
                     description="阻止 reg save 导出 HKLM 配置单元（SAM/SYSTEM/SECURITY）"),

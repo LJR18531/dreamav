@@ -330,6 +330,13 @@ class SelfProtectionMonitor:
         self._checks = 0
         self._issues = 0
         self._capped = False
+        # 运行时自保护附加项：进程令牌基线（Ring3 令牌盲化）与 MagicDot 进程路径巡检。
+        self._token_guard: Any = None
+        self._token_last_check = 0.0
+        self._magicdot_last = 0.0
+        self._magicdot_checks = 0
+        self._magicdot_checked = 0
+        self._magicdot_errors = 0
 
     # ------------------------------------------------------------ 状态
     def status(self) -> dict[str, Any]:
@@ -354,7 +361,67 @@ class SelfProtectionMonitor:
                 "warnings": warnings,
                 "last_error": self._last_error,
                 "state_path": str(self.state_path),
+                "token_guard": (self._token_guard.status()
+                                if self._token_guard is not None else {"supported": os.name == "nt",
+                                                                        "tracked": 0, "checks": 0,
+                                                                        "findings": 0}),
+                "magicdot": {"checks": self._magicdot_checks, "last_check": self._magicdot_last,
+                             "checked_processes": self._magicdot_checked,
+                             "errors": self._magicdot_errors},
             }
+
+    # ------------------------------------------------------------ 运行时附加自保护
+    @staticmethod
+    def _runtime_issue(issue_id: str, kind: str, path: str, reason: str,
+                       severity: str = "critical") -> dict[str, Any]:
+        return {
+            "id": issue_id,
+            "kind": kind,
+            "path": path,
+            "reason": reason,
+            "severity": severity,
+            "source": "self_protection_runtime",
+            "exists": True,
+            "error": "",
+        }
+
+    def _runtime_issues_locked(self) -> list[dict[str, Any]]:
+        """进程令牌降级/清空巡检（Windows，best effort）。
+
+        令牌快照是毫秒级只读查询，可随周期自检运行；MagicDot 进程枚举耗时
+        可达秒级，不在此处同步执行（由 WESP 实时规则与按需
+        ``dreamav.magicdot.collect_process_findings()`` 覆盖）。
+        """
+        issues: list[dict[str, Any]] = []
+        if os.name != "nt":
+            return issues
+        now = time.time()
+        if self._token_guard is None:
+            try:
+                from .token_guard import TokenBaselineGuard
+                self._token_guard = TokenBaselineGuard(
+                    include_self=True, discover_names=False,
+                    interval_s=max(1.0, float(self.config.interval)))
+                self._token_guard.capture_baseline()
+                self._token_last_check = now
+            except Exception:  # noqa: BLE001 - 自保护附加项失败不得影响主校验
+                self._token_guard = None
+            return issues
+        # 低频令牌基线比对：避免每次周期自检都增加持锁时间。
+        token_interval = max(30.0, float(self.config.interval))
+        if now - self._token_last_check < token_interval:
+            return issues
+        self._token_last_check = now
+        try:
+            for finding in self._token_guard.check_once():
+                pid = int(finding.get("pid") or 0)
+                issues.append(self._runtime_issue(
+                    f"token:{pid}", "token", f"pid:{pid}",
+                    "进程令牌被降级/清空（疑似 Ring3 令牌盲化）："
+                    + str(finding.get("reason") or "令牌状态异常")))
+        except Exception:  # noqa: BLE001
+            pass
+        return issues
 
     # ------------------------------------------------------------ 目标展开
     def _expand_targets(self) -> dict[str, dict[str, Any]]:
@@ -470,6 +537,7 @@ class SelfProtectionMonitor:
                 self._last_error = str(exc)
                 self._warnings.append(f"自保护基线无法保存：{exc}")
             self._last_check = time.time()
+            issues.extend(self._runtime_issues_locked())
             self._issues += len(issues)
             return issues
 
@@ -483,6 +551,7 @@ class SelfProtectionMonitor:
                 if reason:
                     issues.append(self._issue(baseline, current, reason))
             self._last_check = time.time()
+            issues.extend(self._runtime_issues_locked())
             self._checks += 1
             self._issues += len(issues)
             return issues

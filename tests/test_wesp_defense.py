@@ -74,6 +74,20 @@ from dreamav.wesp.monitor import WespMonitor
     ({"event": "process_create", "image": r"C:\Tools\procdump64.exe",
       "command_line": r"procdump64.exe -ma -accepteula 640 C:\Temp\lsass.dmp"},
      "wesp.process.credential_dump_command"),
+    ({"event": "process_create", "image": r"C:\Tools\minidumper.exe",
+      "command_line": r"minidumper.exe -n -t 0x2 lsass_gitmd 1468"},
+     "wesp.process.credential_dump_command"),
+    ({"event": "process_create", "image": r"C:\Tools\minidump64.exe",
+      "command_line": r"minidump64.exe 1468 C:\Temp\out.dmp"},
+     "wesp.process.credential_dump_command"),
+    ({"event": "process_create", "image": r"C:\Windows.\System32\svchost.exe",
+      "command_line": r"C:\Windows.\System32\svchost.exe -k netsvcs"},
+     "wesp.process.magicdot_path"),
+    ({"event": "process_create", "image": r"C:\Windows\System32\cmd.exe",
+      "command_line": r'cmd /c "C:\Users\x\exp_dot.\loader.exe" -run'},
+     "wesp.process.magicdot_path"),
+    ({"event": "file_open", "path": r"C:\Users\x\exp_dot.\mimikatz.exe"},
+     "wesp.file.trailing_dot_space"),
     ({"event": "process_create", "image": r"C:\Windows\System32\rundll32.exe",
       "command_line": r"rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump 640 C:\Temp\lsass.dmp full"},
      "wesp.process.credential_dump_command"),
@@ -112,6 +126,12 @@ from dreamav.wesp.monitor import WespMonitor
      "wesp.handle.lsass_dangerous_access"),
     ({"event": "ob_create_handle", "target_image": r"C:\Windows\System32\services.exe", "desired_access": 0x20},
      "wesp.handle.critical_process_write"),
+    ({"event": "ob_create_handle", "target_image": r"C:\Program Files\DreamAV\DreamAV.exe",
+      "desired_access": 0x1000},
+     "wesp.handle.dreamav_token_query"),
+    ({"event": "ob_create_handle", "target_image": r"C:\Program Files\DreamAV\DreamAV.WebHost.exe",
+      "desired_access": 0x0400},
+     "wesp.handle.dreamav_token_query"),
     ({"event": "boot_load_driver", "path": r"C:\Users\x\Downloads\evil.sys", "publisher": "Evil"},
      "wesp.driver.boot_user_writable"),
     ({"event": "boot_load_driver", "path": r"C:\Temp\thirdparty.sys", "publisher": "Example", "issuer": "Example CA"},
@@ -217,19 +237,21 @@ def test_defense_rules_do_not_flag_benign_event(event) -> None:
 
 def test_defense_catalog_summary_shape() -> None:
     summary = defense.catalog_summary()
-    assert summary["rule_count"] == len(defense.RULES) == 50
+    assert summary["rule_count"] == len(defense.RULES) == 52
     assert summary["events_total"] == 46
     assert len(summary["events_covered"]) == 38
     assert summary["unclassified_events"] == []
     assert set(summary["telemetry_only"]).isdisjoint(summary["events_covered"])
     assert len(summary["telemetry_only"]) == 8
-    assert summary["by_severity"] == {"critical": 9, "high": 30, "medium": 11, "low": 0, "info": 0}
-    assert len(summary["block_candidates"]) >= 13
+    assert summary["by_severity"] == {"critical": 10, "high": 31, "medium": 11, "low": 0, "info": 0}
+    assert len(summary["block_candidates"]) >= 14
     assert "process_create" in summary["events_covered"]
-    assert len(defense.NATIVE_BLOCK_RULES) == 12
+    assert len(defense.NATIVE_BLOCK_RULES) == 16
     native_ids = {rule.id for rule in defense.NATIVE_BLOCK_RULES}
     assert {"native.process.procdump_lsass", "native.process.comsvcs_minidump",
-            "native.process.reg_save_hive", "native.process.certutil_download"} <= native_ids
+            "native.process.reg_save_hive", "native.process.certutil_download",
+            "native.process.minidumper_lsass", "native.process.minidump64_lsass",
+            "native.process.createdump_lsass", "native.process.sqldumper_lsass"} <= native_ids
 
 
 def _wesp_string(text: str):

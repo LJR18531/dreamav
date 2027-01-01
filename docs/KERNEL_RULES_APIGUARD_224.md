@@ -1,21 +1,21 @@
-# DreamAVApiGuard 内核层系统规则包（319 条，2026-12-27 十八次优化）
+# DreamAVApiGuard 内核层系统规则包（335 条，2027-01-01 二十次优化）
 
-规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1）。驱动 **1.8.1**（wire layout 与 1.8.0 完全一致，仅将租户规则压缩的重叠拷贝改为 overlap-safe 的 `RtlMoveMemory`；共享池仍为 **512** 条：单租户上限 480 条、至少为另一租户保留 32 槽）。系统租户当前 **319 条（233 block / 86 monitor）**，系统常驻时合作租户仍可使用最多 **193** 槽。驱动保留 1.7.3 的单向路径分隔符匹配（规则 `\` 匹配文本 `/`，`/` 不匹配 `\`）、1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤。`SET_RULES`/`GET_RULES` wire 尺寸 675,848 字节，客户端上传按实际规则数发送前缀（`8 + N×1320`），未命中路径与规则索引热路径不变。
+规则唯一真源：`dreamav/guard/apiguard_rulepack.py` 的 `BUILTIN_SYSTEM_RULES`（主程序直连驱动 owner 0 时上传；驱动本体仍然零内置规则，ABI 1）。驱动 **1.8.1**（wire layout 与 1.8.0 完全一致，仅将租户规则压缩的重叠拷贝改为 overlap-safe 的 `RtlMoveMemory`；共享池仍为 **512** 条：单租户上限 480 条、至少为另一租户保留 32 槽）。系统租户当前 **335 条（249 block / 86 monitor）**，系统常驻时合作租户仍可使用最多 **177** 槽。驱动保留 1.7.3 的单向路径分隔符匹配（规则 `\` 匹配文本 `/`，`/` 不匹配 `\`）、1.7.2 的完整命令行长度匹配与 1.7.1 的 `DesiredAccess` 交集过滤。`SET_RULES`/`GET_RULES` wire 尺寸 675,848 字节，客户端上传按实际规则数发送前缀（`8 + N×1320`），未命中路径与规则索引热路径不变。
 
-> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是更早的历史计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**233 block / 86 monitor**）为准，驱动版本与 1.8.1 变更见第 22 节。
+> `docs/KERNEL_HOOKS_APIGUARD_170.md` 中“block 57 / monitor 167”是更早的历史计数；该文的 1.7.0 驱动能力、ABI 与接口描述仍然有效，当前规则计数以本文与 `apiguard_rulepack.py`（**249 block / 86 monitor**）为准，驱动版本与 1.8.1 变更见第 22 节，十九次新增见第 23 节，二十次 LSASS 转储 LOLBin 阻断见第 24 节。
 
 ## 1. 计数
 
-总计 **319** 条：**233 block + 86 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60；十七次扩容并增至 271 条：197/74；十八次 319 条：233/86）。
+总计 **335** 条：**249 block + 86 monitor**（首轮优化前 57/167；首轮 78/146；次轮 93/131；三次 116/108；四次 120/104；五次 130/94；六次 134/90；七次 135/89；八次 141/83；九次 147/77；十次 149/75；十一次 152/72；十二次 153/71；十三次 154/70；十四次 160/64；十五次 162/62；十六次 164/60；十七次扩容并增至 271 条：197/74；十八次 319 条：233/86；十九次 329 条：243/86；二十次 335 条：249/86）。
 
 | 类型 | block | monitor | 小计 |
 | --- | ---: | ---: | ---: |
 | `process_access` | 56 | 1 | 57 |
 | `registry` | 33 | 30 | 63 |
-| `process_create` | 144 | 26 | 170 |
+| `process_create` | 160 | 26 | 186 |
 | `kernel_image` | 0 | 8 | 8 |
 | `thread_create` | 0 | 21 | 21 |
-| **合计** | **233** | **86** | **319** |
+| **合计** | **249** | **86** | **335** |
 
 ## 2. 关键修复
 
@@ -551,3 +551,45 @@
 - 规则计数：319 条（233 block / 86 monitor），类型分布 57/63/170/8/21；规范化签名唯一，block 均在同类型 monitor 之前；系统常驻占 319 槽，合作租户剩余 193 槽（仍高于 32 槽硬保留与 480 单租户上限约束）。`py_compile` 通过。
 - 测试：`tests/test_guard_kernel_api.py` 新增 `test_round18_high_confidence_rules_and_false_positive_guards`，校验全部新增规则及 false-positive 守卫（`Set-MpPreference -Disable... $false/0/False`、`Set-Service ... Automatic`、`Program Files` 排除路径不命中）；更新精确计数与版本断言；`tests/test_kernel_api_guard.py` 检验 `DRIVER_VERSION=0x00010801` 与两处 `RtlMoveMemory` 压缩。8 文件相关回归 **151 passed**。
 - 驱动签名构建：`driver/build-api-guard.ps1 -Configuration Release -RequireSign` 通过，InfVerif/Inf2Cat 无错误；`DreamAVApiGuard.sys` 41,416 字节、SHA-256 `33E1A453ED8F135426D60728A5A01389BE43B11DBA7A9A3ECD103B22D9283FAD`，`dreamavapiguard.cat` 2,946 字节、SHA-256 `45570EEB5D5034F1A0776DFBA190D0DBCB3E26D425A13E8319170D28AD026436`；**未在本机安装加载**。实机加载需管理员 + testsigning 环境；本轮未与第三方产品实测对比，未做端到端样本量化。
+
+## 23. 十九次优化：新增 10 条 AMSI/ETW 绕过阻断规则 + 驱动进程事件环覆盖最旧（329 条：243 block / 86 monitor）
+
+### 23.1 新增规则（+10 block）
+
+- **process_create（PowerShell `p*w*sh*.exe`，144 → 154 block）**：`*amsiinitfailed*`、`*amsiutils*getfield*`、`*amsiutils*setvalue*`、`*amsiscanbuffer*virtualprotect*`、`*amsiscanbuffer*writeprocessmemory*`、`*amsi.dll*virtualprotect*`、`*complus_etwenabled=0*`、`*amsi bypass*`、`*amsi-bypass*`、`*amsi_bypass*`。与 API 行为链 `amsi_evasion_abuse` 同源，但在进程创建回调阶段即阻断，覆盖 fileless AMSI/ETW 绕过；规则全部为窄技术 token，`Get-Process`、`-ExecutionPolicy Bypass -File amsi_audit.ps1`、`COMPlus_ETWEnabled=1 && echo 0` 及无补丁动作的 `AmsiScanBuffer` 文本均不命中（`test_round18_high_confidence_rules_and_false_positive_guards` 已加入正反例断言）。
+
+### 23.2 驱动队列与桥接修复
+
+- **`driver/DreamAVKernel/Queue.c`**：`DreamAVProcessQueuePush` 在 128 条进程命令环满时由“丢弃新事件”改为“推进 head 覆盖最旧事件并累计 dropped”，避免攻击者用大量空进程刷满队列后真实恶意行为事件被静默丢弃；保持 4136 字节 wire 结构、IOCTL 与锁外字符串拷贝的 IRQL 安全修复不变。
+- **`dreamav/guard/kernel_bridge.py`**：`action=blocked` 的进程现在在 `_handle_process_event` 中直接发布 `kernel_blocked` 并返回，不再进入安装器检测/拓扑跟踪。修复了被阻断的安装器可能进入 `_installers` 留下过期跟踪、以及安装决策为 ignore 时被阻断事件漏审计的问题；新增 `tests/test_kernel_bridge_blocked_fix.py` 覆盖。
+
+### 23.3 验证
+
+- 规则计数：329 条（243 block / 86 monitor），类型分布 57/63/180/8/21；规范化签名唯一，block 位于同类型 monitor 之前；系统常驻 329 槽，合作租户剩余 183 槽（仍高于 32 槽硬保留与 480 单租户上限）；`apiguard_rulepack.py` / `kernel_api_guard.py` 注释与测试计数同步。
+- 测试：`py_compile` 通过；内核规则/桥接/合作租户 9 文件回归 **520 passed**（含 `tests/test_guard_kernel_api.py` 17 passed、新增 `tests/test_kernel_bridge_blocked_fix.py` 1 passed）。
+- 驱动构建：`driver/build.ps1 -Configuration Release -SkipSign` staging 输出通过（InfVerif/Inf2Cat 无错误，`DreamAVKernel.sys` 60,928 字节，SHA-256 `7CA885BAC208CEA1F120A9F418831ABB614C6C840B1AC308EBFFB6EA529D1991`，未签名、未加载替换当前运行驱动）。
+## 24. 二十次优化：新增 6 条白名单转储工具 LSASS 阻断规则（335 条：249 block / 86 monitor）
+
+### 24.1 新增规则（+6 block，process_create 154 → 160 block）
+
+针对博客中“用带签名的 LOLBin/minidumper 绕过白名单转储 LSASS”的链路，在 `_PROCESS_CREATE_BLOCK` 追加窄规则（均要求命令行同时出现 lsass，避免正常崩溃转储误报）：
+
+- `*minidumper*.exe` + `*lsass*`
+- `*minidump64*.exe` + `*lsass*`
+- `*createdump*.exe` + `*lsass*`
+- `*sqldumper*.exe` + `*lsass*`
+- `*procdump*.exe` + `*lsass*`
+- `*rundll32*.exe` + `*comsvcs*lsass*`
+
+边界：当工具只用数字 PID 而不在命令行写 lsass 时，规则不会命中；此时仍由 `process_access` 对 `lsass.exe` 的 `0x7B` 掩码（含 `PROCESS_VM_READ=0x10`）在驱动对象回调中剥离读取权限，`MiniDumpWriteDump` 无法取得可读句柄而失败。两条路径互补，覆盖命令行可识别与纯 PID 调用两类情况。
+
+### 24.2 同步的 WESP 与 R3 防护
+
+- `dreamav/wesp/defense.py` 的 `CREDENTIAL_DUMP_RE` 扩展匹配 minidumper/minidump64/minidump/createdump/sqldumper/werfault 以及 dbgcore/dbghelp MiniDumpWriteDump；新增 `NATIVE_BLOCK_RULES` 4 条（minidumper/minidump64/createdump/sqldumper + lsass）。
+- 新增 MagicDot 路径伪装检测与安全进程令牌查询句柄检测；详见 `docs/TOKEN_MAGICDOT_DEFENSE.md`。
+
+### 24.3 验证
+
+- 规则计数：335 条（249 block / 86 monitor），类型分布 57/63/186/8/21；系统常驻 335 槽，合作租户剩余 177 槽。
+- 测试：`tests/test_guard_kernel_api.py` 17 passed；`tests/test_wesp_defense.py`、`tests/test_magicdot_token_guard.py`、`tests/test_guard_self_protection.py` 合计 153 passed。
+- 未改驱动二进制、未重新加载驱动；本轮未执行真实恶意样本或真实 LSASS 转储验证。

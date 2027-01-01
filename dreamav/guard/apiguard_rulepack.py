@@ -15,8 +15,10 @@ process_create 按完整 UNICODE_STRING 长度匹配命令行，不再受 260 �
 正斜杠开关模式不误匹配路径反斜杠；1.8.1 驱动将租户规则压缩的重叠拷贝改为
 overlap-safe 的 RtlMoveMemory，wire layout 不变。1.8.0 将驱动共享规则池扩展到
 512 条（单租户上限 480，至少为另一租户保留 32 槽），1.8.1 规则包共 319 条
-（233 block / 86 monitor），系统常驻时仍为合作租户留出 193 个可用槽位（且至少
-32 槽有硬性保留）。系统规则与共享规则池的关系由 ``kernel_api_guard`` 与测试校验。
+（233 block / 86 monitor），后续新增 AMSI/ETW 绕过与 LSASS 转储 LOLBin 等高置信阻断规则后当前为
+335 条（249 block / 86 monitor），系统常驻时仍为合作租户留出 177 个可用槽位
+（且至少 32 槽有硬性保留）。系统规则与共享规则池的关系由 ``kernel_api_guard``
+与测试校验。
 """
 from __future__ import annotations
 
@@ -497,6 +499,30 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "p*w*sh*.exe", "*set-service*manual*wscsvc*"),
     _pc("block", "p*w*sh*.exe", "*set-service*sense*manual*"),
     _pc("block", "p*w*sh*.exe", "*set-service*manual*sense*"),
+    # AMSI/ETW defense-evasion command lines are fileless-malware primitives
+    # with no normal business use; narrow technical tokens keep false positives
+    # near zero while blocking before the script can run.
+    _pc("block", "p*w*sh*.exe", "*amsiinitfailed*"),
+    _pc("block", "p*w*sh*.exe", "*amsiutils*getfield*"),
+    _pc("block", "p*w*sh*.exe", "*amsiutils*setvalue*"),
+    _pc("block", "p*w*sh*.exe", "*amsiscanbuffer*virtualprotect*"),
+    _pc("block", "p*w*sh*.exe", "*amsiscanbuffer*writeprocessmemory*"),
+    _pc("block", "p*w*sh*.exe", "*amsi.dll*virtualprotect*"),
+    _pc("block", "p*w*sh*.exe", "*complus_etwenabled=0*"),
+    _pc("block", "p*w*sh*.exe", "*amsi bypass*"),
+    _pc("block", "p*w*sh*.exe", "*amsi-bypass*"),
+    _pc("block", "p*w*sh*.exe", "*amsi_bypass*"),
+    # Signed/whitelisted LOLBin LSASS minidump tools: block before execution
+    # when the command line names lsass.  Numeric-PID invocations (e.g. a
+    # minidumper call that only carries lsass_gitmd output text) are still
+    # stopped at the kernel process-access callback by stripping VM_READ from
+    # lsass handles, so MiniDumpWriteDump cannot open a readable handle.
+    _pc("block", "*minidumper*.exe", "*lsass*"),
+    _pc("block", "*minidump64*.exe", "*lsass*"),
+    _pc("block", "*createdump*.exe", "*lsass*"),
+    _pc("block", "*sqldumper*.exe", "*lsass*"),
+    _pc("block", "*procdump*.exe", "*lsass*"),
+    _pc("block", "*rundll32*.exe", "*comsvcs*lsass*"),
     # WMIC process creation launching an encoded PowerShell command or a
     # high-risk script/DLL host (WMIC is a common fileless execution trampoline).
     _pc("block", "wmic.exe", "*process*call*create*p*w*sh* -enc*"),
