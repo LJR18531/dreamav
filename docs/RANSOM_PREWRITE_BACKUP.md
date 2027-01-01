@@ -23,6 +23,8 @@
 - 默认限制单文件 16 MiB；同路径 300 秒去重保留第一次原始版本；缺失/空文件/超限文件跳过；
   备份目录内路径跳过；备份失败默认 fail-open 放行，`block_on_failure=True` 时可回复 BLOCK。
 - `start_backup_broker()` 可启动后台线程连接备份端口；驱动未加载时线程安全退出。
+- CLI：`python -m dreamav.r0 backup-broker [--backup-dir DIR] [--block-on-failure] [--max-file-mb 16] [--duration 秒]`，
+  需要管理员权限加载 DreamAVFilter 后运行。
 
 ## 验证
 

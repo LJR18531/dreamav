@@ -4144,6 +4144,7 @@ static VOID NTAPI StreamClassify(const FWPS_INCOMING_VALUES0 *fixed,
                     InterlockedIncrement64(&g_UrlHttpBlocked);
                     RecordStreamExploitEvent(layer, fixed, ruleIndex, rule);
                     out->actionType = FWP_ACTION_BLOCK;
+                    out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
                     ioPacket->streamAction = FWPS_STREAM_ACTION_DROP_CONNECTION;
                     ioPacket->countBytesEnforced = stream->dataLength;
                 }

@@ -132,6 +132,15 @@ def main(argv: list[str] | None = None) -> int:
     file_broker.add_argument("--json", action="store_true", help="每个扫描结果输出 JSON 行")
     file_broker.add_argument("--deny-all", default="", metavar="PATH",
                              help="定向拒绝自检：只拒绝该精确路径的执行门控（需 --gate，fail-open）")
+    backup_broker = sub.add_parser("backup-broker", help="勒索写前备份 broker（连接 DreamAVFilterBackupPort）")
+    backup_broker.add_argument("--backup-dir", default="",
+                               help="备份目录；默认 %%LOCALAPPDATA%%\\DreamAV\\RansomBackups")
+    backup_broker.add_argument("--duration", type=float, default=0.0,
+                               help="运行秒数；0=按 Ctrl+C 停止")
+    backup_broker.add_argument("--block-on-failure", action="store_true",
+                               help="备份失败时阻断写入（默认 fail-open 放行）")
+    backup_broker.add_argument("--max-file-mb", type=int, default=16,
+                               help="单文件备份上限（MiB，默认 16）")
     sub.add_parser("trust-list", help="列出信任库 SHA256")
     trust_add = sub.add_parser("trust-add", help="加入信任库（SHA256）")
     trust_add.add_argument("hashes", nargs="+")
@@ -296,6 +305,37 @@ def main(argv: list[str] | None = None) -> int:
             stopped = broker.stop()
             _print(stopped)
             return 0 if stopped.get("ok") else 1
+        if args.command == "backup-broker":
+            import os
+            import threading
+            from ..guard.ransom_backup import PreWriteBackupBroker
+            from .filter_client import BACKUP_PORT, FilterClient
+            backup_dir = args.backup_dir or os.path.join(
+                os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                "DreamAV", "RansomBackups")
+            broker = PreWriteBackupBroker(
+                backup_dir, block_on_failure=bool(args.block_on_failure),
+                max_file_bytes=max(1, int(args.max_file_mb)) * 1024 * 1024)
+            stop = threading.Event()
+            if args.duration and args.duration > 0:
+                timer = threading.Timer(args.duration, stop.set)
+                timer.daemon = True
+                timer.start()
+            try:
+                with FilterClient(BACKUP_PORT) as client:
+                    _print({"ok": True, "port": BACKUP_PORT,
+                            "backup_dir": str(broker.backup_dir),
+                            "block_on_failure": bool(args.block_on_failure)})
+                    try:
+                        broker.run_forever(client, stop_event=stop, poll_timeout=0.5)
+                    except KeyboardInterrupt:
+                        pass
+            except Exception as exc:  # noqa: BLE001
+                _print({"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                        "stats": broker.stats})
+                return 1
+            _print({"ok": True, "stats": broker.stats})
+            return 0
         if args.command == "trust-list":
             store = TrustStore()
             _print({"ok": True, **store.describe(), "hashes": sorted(store.hashes)})
