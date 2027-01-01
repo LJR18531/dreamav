@@ -1329,6 +1329,33 @@
             <div class="enh-muted" id="suite-firewall-summary">只读巡检；普通应用入站规则与仅本地子网共享不误报，请结合使用场景判断。</div>
             <div class="enh-list enh-compact" id="suite-firewall-list"><div class="enh-empty">点击「扫描防火墙规则」查看入站暴露与端口转发风险线索</div></div>
           </div>
+
+          <div class="panel-card" id="suite-clock-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">系统时钟与时间同步体检</div><div class="enh-card-sub">只读检查 Windows Time 服务启动类型、同步类型（NTP/NT5DS/AllSync/NoSync）、NtpServer 配置与当前时区；识别时间服务禁用、NoSync 或已启用同步却缺少有效服务器等配置问题。不调用 w32tm、不修改服务或时钟、不联网探测 NTP。</div></div><span class="enh-pill" id="suite-clock-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-clock-scan">扫描时间同步配置</button>
+            </div>
+            <div class="enh-muted" id="suite-clock-summary">只读体检；时钟漂移会影响证书校验与日志时间线，发现项为配置风险线索，不直接代表系统被入侵。</div>
+            <div class="enh-list enh-compact" id="suite-clock-list"><div class="enh-empty">点击「扫描时间同步配置」检查系统校时设置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-platform-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">固件与启动安全体检</div><div class="enh-card-sub">只读检查 UEFI 安全启动状态、VBS/内存完整性（HVCI）与 LSA 保护（RunAsPPL）配置，并展示机型和 BIOS 版本；不调用 bcdedit、不修改固件/注册表/组策略，不启用或关闭任何安全功能。</div></div><span class="enh-pill" id="suite-platform-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-platform-scan">扫描固件与启动安全</button>
+            </div>
+            <div class="enh-muted" id="suite-platform-summary">只读体检；安全启动/VBS/HVCI/LSA 保护未启用属于加固缺口或常见默认状态，不等于系统被入侵。</div>
+            <div class="enh-list enh-compact" id="suite-platform-list"><div class="enh-empty">点击「扫描固件与启动安全」查看平台安全配置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-usb-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">USB 存储设备与写保护策略体检</div><div class="enh-card-sub">只读枚举注册表 USBSTOR 历史接入记录（厂商、型号、序列号、驱动服务）与 USB 写保护/可移动存储策略；不读取 U 盘内容、不区分当前是否插入、不修改注册表或策略。</div></div><span class="enh-pill" id="suite-usb-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-usb-scan">扫描 USB 存储记录</button>
+            </div>
+            <div class="enh-muted" id="suite-usb-summary">只读体检；历史接入记录仅用于核对设备来源，未配置写保护属于 Windows 默认状态。</div>
+            <div class="enh-list enh-compact" id="suite-usb-list"><div class="enh-empty">点击「扫描 USB 存储记录」查看历史设备与策略状态</div></div>
+          </div>
         </section>
 
         <!-- 高级防护中心 -->

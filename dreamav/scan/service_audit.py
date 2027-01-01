@@ -28,8 +28,8 @@ START_LABELS = {
     0: "boot", 1: "system", 2: "automatic", 3: "manual", 4: "disabled",
 }
 _DRIVER_TYPES = {1, 2, 11, 12}
-_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "invalid": 1, "none": 0}
-_SCORES = {"critical": 92, "high": 78, "medium": 55, "invalid": 0, "none": 0}
+_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "invalid": 1, "none": 0}
+_SCORES = {"critical": 92, "high": 78, "medium": 55, "low": 25, "invalid": 0, "none": 0}
 _SUSPICIOUS_COMMAND_TOKENS = (
     "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
     "certutil", "bitsadmin", "cmd.exe", "cmd /c", "cmd /k", "http://", "https://",
@@ -229,6 +229,12 @@ def analyze_service(record: dict[str, Any]) -> dict[str, Any]:
         severity = "invalid"
     else:
         severity = "none"
+    disabled_downgraded = False
+    if start_type == 4 and severity in ("critical", "high"):
+        # 已禁用服务不会随系统启动；保留风险线索但降低告警等级，减少噪声。
+        severity = "medium" if severity == "critical" else "low"
+        disabled_downgraded = True
+        reasons.append("服务启动类型为已禁用（disabled），不会自动启动，已降低告警等级")
     score = min(100, _SCORES.get(severity, 0) + (
         5 if severity in ("critical", "high", "medium") and start_type in (0, 1, 2) else 0))
     return {
@@ -241,6 +247,8 @@ def analyze_service(record: dict[str, Any]) -> dict[str, Any]:
         "unquoted": parsed["unquoted"],
         "start_type": start_type,
         "start_label": START_LABELS.get(start_type, "unknown") if start_type is not None else "unknown",
+        "start_disabled": bool(start_type == 4),
+        "disabled_downgraded": bool(disabled_downgraded),
         "service_type": requested_type,
         "kind": kind,
         "account": account or "LocalSystem",

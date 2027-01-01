@@ -4111,7 +4111,7 @@
       box.innerHTML = `<p class="panel-note">未发现未加引号路径、用户可写目录或可疑命令等服务配置问题（共检查 ${data.total || 0} 个）。</p>`;
       return;
     }
-    const labels = { critical: '严重', high: '高危', medium: '中危', invalid: '失效/损坏', none: '正常' };
+    const labels = { critical: '严重', high: '高危', medium: '中危', low: '低危', invalid: '失效/损坏', none: '正常' };
     box.innerHTML = items.map((item) => {
       const label = labels[item.severity] || item.severity || '提示';
       const kind = item.kind === 'driver' ? '驱动' : '服务';

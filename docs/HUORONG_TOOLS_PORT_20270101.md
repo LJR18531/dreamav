@@ -219,3 +219,43 @@
 - 新增 `tests/test_suite_tools_099.py`（11 项）：PATH 发现项/去重/可写目录/空路径/控制字符；证书高/中/低判定、过期聚合、SHA1 聚合、跨存储去重、采集异常与部分错误；磁盘阈值、同型号双盘保留、跳过光驱/可移动盘/过小卷、采集降级与容量钳制；端口公共目录修复、清理 ancestor 二次复核、Windows Update GUID 归一化、卸载残留大小写去重；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_r0_client.py`，结果 **115 passed in 18.98s**；`node --check security_suite.js clarity.js` 通过；`compileall` 通过。
 - 真实只读冒烟（2027-01-01，本机）：PATH 39 条目（4 提示）、证书 308 张/4 存储（5 关注项 + 8 聚合提示）、磁盘 2 块/5 卷（1 高关注剩余空间）、防火墙 1167 条规则（17 条发现）。均为只读查询，未修改环境变量/注册表/证书/磁盘/防火墙，未加载任何内核驱动；新卡片未在浏览器中实际点击验证，写入/删除类工具未在真实系统执行清理。
+
+## 10. 新增只读体检小工具（时钟同步/固件安全/USB 存储）与既有服务巡检降噪（2027-01-01）
+
+### 10.1 系统时钟与时间同步体检（`dreamav/scan/clock_sync_audit.py`）
+
+- **只读来源**：`winreg` 只读读取 `HKLM\SYSTEM\CurrentControlSet\Services\W32Time`（Start、DelayedAutoStart）、`W32Time\Parameters`（Type、NtpServer）、`W32Time\Config`（MaxPosPhaseCorrection、MaxNegPhaseCorrection）与 `Control\TimeZoneInformation`（时区名称/夏令时开关）；`snapshot` 与 `collector` 可注入。不调用 `w32tm`，不修改服务/时钟/时区，不联网探测 NTP。
+- **判定规则**：
+  - W32Time 服务注册表项缺失：需关注；启动类型为「已禁用」（4）：需关注；「手动」（3）：提示；
+  - 同步类型 `NoSync`：需关注；类型为 `NTP`/`AllSync` 但 NtpServer 为空或没有有效地址：需关注；
+  - 缺少 `Type` 值、NtpServer 中存在格式异常条目：提示；
+  - 解析 `host,flags` 形式 NtpServer（如 `time.windows.com,0x9`），去重并限制 16 个；所有发现只描述配置风险，不直接判定恶意；`status=warn` 仅当存在需关注项。
+- API `clock_sync_scan`（只读）；WebUI 新增「系统时钟与时间同步体检」卡片（时间服务/同步类型/NTP 服务器/时区摘要与发现项）。本机真实只读扫描（2027-01-01）：时间服务自动、同步类型 NTP、NTP 服务器 time.windows.com，未发现风险项。
+
+### 10.2 固件与启动安全体检（`dreamav/scan/platform_security_audit.py`）
+
+- **只读来源**：`HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State`（UEFISecureBootEnabled）、`Control\DeviceGuard`（VBS）、`DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity`（HVCI）、`DeviceGuard\Scenarios\CredentialGuard`、`Control\Lsa`（RunAsPPL）与 `Control\SystemInformation`（厂商/机型/BIOS）；`snapshot` 与 `collector` 可注入。不调用 `bcdedit`，不修改固件/注册表/组策略，不启用或关闭任何安全功能。
+- **判定规则**：
+  - 安全启动状态为 0：需关注（启动链完整性保护减弱）；注册表状态缺失（可能为 Legacy BIOS 或系统未暴露）：标为「未知」，不当作风险；
+  - VBS/HVCI 未启用或未配置：聚合为一条低关注加固建议；
+  - LSA 保护（RunAsPPL）未启用：低关注加固建议（RunAsPPL=2 标为 UEFI 锁定）；明确说明加固缺口不等于系统被入侵。
+- API `platform_security_scan`（只读）；WebUI 新增「固件与启动安全体检」卡片（设备/BIOS 信息、安全启动/VBS/HVCI/LSA 状态与发现项）。本机真实只读扫描（2027-01-01）：安全启动未启用（1 项需关注）、VBS/HVCI 与 LSA 保护未启用（2 项提示）。
+
+### 10.3 USB 存储设备与写保护策略体检（`dreamav/scan/usb_storage_audit.py`）
+
+- **只读来源**：`HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR`（枚举设备类与实例，读取 FriendlyName/DeviceDesc/Mfg/Service，解析 Ven_/Prod_/Rev_）、`Control\StorageDevicePolicies`（WriteProtect）、`SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices`（Deny_All/Read/Write/Execute）与 Explorer 自动播放策略；`snapshot` 与 `collector` 可注入。不读取 U 盘内容、不区分当前是否插入、不修改注册表或策略。
+- **展示与判定**：
+  - 历史 USB 存储设备清单（按设备类+序列号去重，最多展示 200 条）；设备类上限 200、单类实例上限 50、总实例上限 500，超出标记 `truncated`；
+  - 写保护策略状态（已启用/已关闭/未配置）、可移动存储策略与自动播放策略事实；未配置写保护仅作信息展示，不作为风险告警；
+  - WriteProtect 或 Deny_* 值非 0/1、USB 存储实例 Service 不在常见存储服务列表：低关注提示；存在历史设备记录与可移动存储限制同时出现时给出说明性信息项，不误判为当前仍可访问。
+- API `usb_storage_scan`（只读）；WebUI 新增「USB 存储设备与写保护策略体检」卡片（写保护/策略摘要、信息项与历史设备清单）。本机真实只读扫描（2027-01-01）：1 个设备类/1 条历史记录，写保护策略未配置（仅信息项，无风险告警）。
+
+### 10.4 既有服务巡检降噪修复
+
+- **服务/驱动只读巡检 `service_audit`**：当服务启动类型 `Start=4`（已禁用）时，不再按自动启动服务给出 critical/high 告警：critical→medium、high→low，并在 `issues/reasons` 与返回字段中明确标注 `start_disabled/disabled_downgraded` 及降级说明；已禁用服务不会随系统启动，风险线索仍保留但减少噪声。正常/自动/手动服务的既有评分与测试断言保持不变。
+
+### 10.5 验证（2027-01-01）
+
+- 新增 `tests/test_suite_tools_100.py`（8 项）：时钟同步正常/禁用/NoSync/手动/缺少服务/缺少 Type/NTP 解析/采集异常；固件安全启用/未启用/未知/加固建议/采集异常；USB 历史清单/去重/写保护与拒绝策略/异常值/非预期服务/采集异常；服务巡检已禁用服务降级与正常服务不回归；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **147 passed in 40.91s**；`node --check security_suite.js clarity.js` 通过；`compileall` 通过。
+- 真实只读冒烟（2027-01-01，本机，通过 SecuritySuite 聚合入口）：时钟同步 `ok` 无发现；固件与启动安全 `warn`（1 需关注 + 2 提示）；USB 存储 `ok`（1 条历史记录 + 2 信息项，无风险告警）。均为只读查询，未修改注册表/服务/时钟/策略/固件，未读取 U 盘内容，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。

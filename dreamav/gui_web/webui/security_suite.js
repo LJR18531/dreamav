@@ -1915,6 +1915,162 @@
     $('#suite-firewall-scan')?.addEventListener('click', scanFirewallAudit);
   }
 
+  /* ------------------------------------------------------------ 系统时钟与时间同步体检 */
+  function renderClockSync(res) {
+    const pill = $('#suite-clock-pill');
+    const summary = $('#suite-clock-summary');
+    const list = $('#suite-clock-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描时间同步配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描时间同步配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const servers = res.ntp_servers || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '校时配置正常');
+    if (summary) {
+      summary.textContent = `只读检查：时间服务 ${res.service_start_label || '未知'} · 同步类型 ${res.sync_type_label || '未知'} · NTP 服务器 ${servers.join('、') || '未配置'} · 时区 ${res.timezone_name || '未知'}；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 40).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    if (!rows.length) rows.push('<div class="enh-empty">时间服务与同步配置未发现风险项</div>');
+    list.innerHTML = rows.join('');
+  }
+
+  async function scanClockSync() {
+    const pill = $('#suite-clock-pill');
+    const scanBtn = $('#suite-clock-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderClockSync(await api('clock_sync_scan'));
+    } catch (error) {
+      renderClockSync({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindClockSync() {
+    $('#suite-clock-scan')?.addEventListener('click', scanClockSync);
+  }
+
+  /* ------------------------------------------------------------ 固件与启动安全体检 */
+  function renderPlatformSecurity(res) {
+    const pill = $('#suite-platform-pill');
+    const summary = $('#suite-platform-summary');
+    const list = $('#suite-platform-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描固件与启动安全失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描固件与启动安全失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const platform = res.platform || {};
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现需关注项');
+    if (summary) {
+      summary.textContent = `只读检查：安全启动 ${res.secure_boot_label || '未知'} · VBS ${res.vbs_label || '未知'} · 内存完整性 ${res.hvci_label || '未知'} · LSA 保护 ${res.lsa_ppl_label || '未知'}；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    if (platform.manufacturer || platform.product || platform.bios_version) {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">设备：${esc([platform.manufacturer, platform.product].filter(Boolean).join(' ') || '未知')} <span class="enh-chip">BIOS ${esc(platform.bios_version || '未知')}</span></div>` +
+        `<div class="enh-row-sub">BIOS 日期：${esc(platform.bios_date || '未知')}</div></div></div>`);
+    }
+    findings.slice(0, 40).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现固件与启动安全加固项</div>';
+  }
+
+  async function scanPlatformSecurity() {
+    const pill = $('#suite-platform-pill');
+    const scanBtn = $('#suite-platform-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderPlatformSecurity(await api('platform_security_scan'));
+    } catch (error) {
+      renderPlatformSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindPlatformSecurity() {
+    $('#suite-platform-scan')?.addEventListener('click', scanPlatformSecurity);
+  }
+
+  /* ------------------------------------------------------------ USB 存储设备与写保护策略体检 */
+  function renderUsbStorage(res) {
+    const pill = $('#suite-usb-pill');
+    const summary = $('#suite-usb-summary');
+    const list = $('#suite-usb-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 USB 存储记录失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 USB 存储记录失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const devices = res.devices || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) {
+      if (need) pill.textContent = `${need} 项需关注`;
+      else if (res.low_count) pill.textContent = '仅提示项';
+      else if (res.device_count) pill.textContent = `${res.device_count} 条历史记录`;
+      else pill.textContent = '未发现历史记录';
+    }
+    if (summary) {
+      summary.textContent = `只读枚举 ${res.device_count || 0} 条历史 USB 存储设备记录（${res.class_count || 0} 个设备类${res.truncated ? '，已截断' : ''}）：需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项；写保护策略：${res.write_protect_label || '未知'}；可移动存储策略：${res.removable_policy_label || '未知'}。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    devices.slice(0, 40).forEach((d) => {
+      const meta = [d.vendor, d.product, d.revision ? 'Rev ' + d.revision : ''].filter(Boolean).join(' · ');
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(d.label || 'USB 存储设备')} <span class="enh-chip">${esc(d.device_kind || 'USB')}</span>${d.service ? ` <span class="enh-chip">服务 ${esc(d.service)}</span>` : ''}</div>` +
+        `<div class="enh-row-sub">${meta ? '型号：' + esc(meta) + ' · ' : ''}序列号：${esc(d.serial || '未知')}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">注册表中没有 USB 存储设备历史记录</div>';
+  }
+
+  async function scanUsbStorage() {
+    const pill = $('#suite-usb-pill');
+    const scanBtn = $('#suite-usb-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderUsbStorage(await api('usb_storage_scan'));
+    } catch (error) {
+      renderUsbStorage({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindUsbStorage() {
+    $('#suite-usb-scan')?.addEventListener('click', scanUsbStorage);
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -1954,6 +2110,9 @@
     bindCertHealth();
     bindDiskHealth();
     bindFirewallAudit();
+    bindClockSync();
+    bindPlatformSecurity();
+    bindUsbStorage();
   }
 
   window.DreamAVSecuritySuite = {

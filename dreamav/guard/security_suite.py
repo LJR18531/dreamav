@@ -15,14 +15,17 @@ from typing import Any, Callable
 
 from ..scan import (
     cert_health,
+    clock_sync_audit,
     crash_doctor,
     disk_health,
     firewall_guard,
     junk_cleaner,
     path_env_audit,
+    platform_security_audit,
     port_exposure,
     system_repair,
     uninstall_leftover,
+    usb_storage_audit,
     windows_update,
 )
 from .experience import ExperienceCenter
@@ -107,6 +110,9 @@ class SecuritySuite:
                 {"id": "cert_health", "label": "系统证书信任库体检", "ready": os.name == "nt"},
                 {"id": "disk_health", "label": "磁盘健康与空间体检", "ready": os.name == "nt"},
                 {"id": "firewall_audit", "label": "防火墙入站规则与端口转发体检", "ready": os.name == "nt"},
+                {"id": "clock_sync", "label": "系统时钟与时间同步体检", "ready": os.name == "nt"},
+                {"id": "platform_security", "label": "固件与启动安全体检", "ready": os.name == "nt"},
+                {"id": "usb_storage", "label": "USB 存储设备与写保护策略体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -308,6 +314,18 @@ class SecuritySuite:
     # ------------------------------------------------------------ 防火墙入站规则与端口转发体检
     def firewall_audit(self, *, include_clean: bool = False) -> dict[str, Any]:
         return firewall_guard.audit_firewall_settings(include_clean=include_clean is True)
+
+    # ------------------------------------------------------------ 系统时钟与时间同步体检
+    def clock_sync_scan(self) -> dict[str, Any]:
+        return clock_sync_audit.scan_clock_sync()
+
+    # ------------------------------------------------------------ 固件与启动安全体检
+    def platform_security_scan(self) -> dict[str, Any]:
+        return platform_security_audit.scan_platform_security()
+
+    # ------------------------------------------------------------ USB 存储设备与写保护策略体检
+    def usb_storage_scan(self) -> dict[str, Any]:
+        return usb_storage_audit.scan_usb_storage()
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -4393,6 +4393,30 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "items": [], "total": 0, "risky_count": 0}
 
+    # ---- 系统时钟与时间同步体检（只读）
+    def clock_sync_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().clock_sync_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "ntp_servers": []}
+
+    # ---- 固件与启动安全体检（只读）
+    def platform_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().platform_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "platform": {}}
+
+    # ---- USB 存储设备与写保护策略体检（只读）
+    def usb_storage_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().usb_storage_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "devices": []}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:
