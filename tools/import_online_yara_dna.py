@@ -541,6 +541,30 @@ SOURCE_META = {
         "license_url": "https://github.com/tajapps/android-yara-rules/blob/main/LICENSE",
         "author": "tajapps and rule metadata authors",
     },
+    "Orion": {
+        "url": "https://github.com/StrangerealIntel/Orion",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/StrangerealIntel/Orion/blob/main/LICENSE.md",
+        "author": "Arkbird_SOLG / StrangerealIntel",
+    },
+    "Magonia": {
+        "url": "https://github.com/Magonia-Research/detection-content",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/Magonia-Research/detection-content/blob/main/LICENSE.md",
+        "author": "Magonia Research (signalblur)",
+    },
+    "NaoSec": {
+        "url": "https://github.com/nao-sec/yara_rules",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "nao_sec",
+    },
+    "GhostCring": {
+        "url": "https://github.com/yankywilson/ghost-cring-defender-toolkit",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Ghost-Cring Defender Toolkit Contributors",
+    },
 }
 
 # Android YARA 家族目录映射（仅纳入背景过滤后可独立成家的具名家族）。
@@ -565,6 +589,57 @@ ANDROID_YARA_FAMILY_NAMES = {
     "ultramob": "UltraMob",
     "ykauyu-rat": "Ykauyu",
 }
+
+# StrangerealIntel/Orion（DRL 1.1）：176 个规则文件覆盖 APT/Crimeware/勒索/擦除器；
+# 按文件名去掉类别/平台/日期前后缀聚合跨平台同家族，跳过 Tools/ 通用工具，
+# 同一家族的多个变体/组件规则合并为同一 DNA 家族。
+ORION_FAMILY_PREFIXES = (
+    "APT_", "CRIM_", "EXF_", "MAL_", "RAN_", "TA_", "TOOL_", "WIP_", "HUN_",
+)
+ORION_PLATFORM_PREFIXES = ("ELF_", "MACH_", "Mach_", "ESXI_", "ESXi_", "Driver_P2P_", "Windows_")
+ORION_MONTH_SUFFIX_RE = re.compile(
+    r"_(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
+    r"Dec(?:ember)?)_\d{4}(?:_\d+)?$",
+    re.IGNORECASE,
+)
+ORION_SKIP_DIRS = {"tools"}
+
+# Magonia-Research/detection-content（DRL 1.1）：仅取 linux-ransomware.yar 中
+# 经背景过滤后达到 4 片段门槛的具名勒索家族；eSXI_Ransomware 与 DarkSide_BlackMatter
+# 的 ESXi 规则共享核心字面量，合并为同一家族；其余不足 4 片段规则不纳入。
+MAGONIA_RULE_FAMILIES = {
+    "eSXI_Ransomware": "DarkSideBlackMatterESXi",
+    "DarkSide_BlackMatter": "DarkSideBlackMatterESXi",
+    "BlackBasta": "BlackBasta",
+    "Cylance": "Cylance",
+    "RedAlert": "RedAlert",
+    "Sodinokibi": "Sodinokibi",
+    "Conti": "Conti",
+}
+
+# nao-sec/yara_rules（MIT）：CotX/KeyBoy 远控聚合为一个家族；移除与 OpenSSL/zlib、
+# 通用 cmd/注册表操作重合的字面量（正常工具也会包含，避免污染种子库）；
+# ABK/Avirra/Bisonal 不足 4 片段，RoyalRoad 以 Office Equation 通用对象为主，跳过。
+NAOSEC_COTX_SKIP_LITERALS = frozenset({
+    rb"reg delete HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v %s /f",
+    rb"CONNECT %s:%d HTTP/1.0",
+    rb'taskkill /pid %d /f && del /f/s/q "%s"',
+    rb"cannot delete directory:",
+    rb"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    rb"-----END ENCRYPTED PRIVATE KEY-----",
+    rb"-----END DSA PRIVATE KEY-----",
+    rb"deflate 1.2.3 Copyright 1995-2005 Jean-loup Gailly",
+    rb"/emailAddress=",
+})
+
+# yankywilson/ghost-cring-defender-toolkit（MIT）：Cring/Ghost 勒索各规则聚合为
+# 同一家族；.NET 通用 RSA XML 包装串在正常 .NET 程序中常见，不纳入（其余 5 个
+# 模数/勒索信/邮箱/PDB/GUID 片段已达 4 片段门槛）。
+GHOSTCRING_SKIP_LITERALS = frozenset({
+    rb"<RSAKeyValue><Modulus>",
+    rb"</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>",
+})
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
 # - botnet_gafgyt / botnet_mirai：HTTP/通用协议字符串 + ELF 门控，DNA 字面量过于泛化；
@@ -1111,9 +1186,13 @@ def _add_rule_text(
     origin: str,
     text: str,
     rel_name: str,
+    *,
+    skip_literals: set[bytes] | frozenset[bytes] | None = None,
 ) -> None:
     tokens: set[str] = set()
     for raw in _extract_literal_patterns(text):
+        if skip_literals and raw in skip_literals:
+            continue
         # 每个独立字面量最多贡献 1 个 DNA 片段：避免同一段长字符串的 4 个重叠窗口
         # 被当成 4 份独立证据（如 HNetGetFirewallSettingsPage 这类通用 API 名误报）。
         # 这样 hits >= 4 实际意味着至少命中 4 条不同字面量，更接近 YARA 多字符串语义。
@@ -1136,12 +1215,31 @@ def _add_rule(
     origin: str,
     rule_file: Path,
     rel_name: str,
+    *,
+    skip_literals: set[bytes] | frozenset[bytes] | None = None,
 ) -> None:
     try:
         text = rule_file.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return
-    _add_rule_text(groups, family, origin, text, rel_name)
+    _add_rule_text(groups, family, origin, text, rel_name, skip_literals=skip_literals)
+
+
+def _orion_family_name(stem: str) -> str | None:
+    """从 Orion 规则文件名提取跨平台族名（去掉类别/平台/日期前后缀）。"""
+    name = stem
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ORION_FAMILY_PREFIXES:
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                changed = True
+    for prefix in ORION_PLATFORM_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    name = ORION_MONTH_SUFFIX_RE.sub("", name).strip("_")
+    return name or None
 
 
 def _child_dir(parent: Path) -> Path | None:
@@ -2403,6 +2501,60 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
                     groups, f"AndroidYara.{fam_name}", "AndroidYara", p,
                     f"rules/{rel.as_posix()}",
                 )
+    # StrangerealIntel/Orion（DRL 1.1）：按类别/平台/日期归一化聚合家族；
+    # Tools/ 下的通用管理工具规则不纳入。
+    orion_parent = rules_root / "orion_yara"
+    orion_base = _repo_base(orion_parent)
+    if orion_base is not None:
+        for p in _rule_files(orion_base):
+            rel = p.relative_to(orion_base)
+            if not rel.parts or rel.parts[0].lower() in ORION_SKIP_DIRS:
+                continue
+            fam_name = _orion_family_name(p.stem)
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Orion.{fam_name}", "Orion", p, rel.as_posix())
+    # Magonia-Research/detection-content（DRL 1.1）：仅取 linux-ransomware.yar
+    # 中映射的具名勒索家族规则，按规则名分家族。
+    mag_parent = rules_root / "magonia_content"
+    mag_base = _repo_base(mag_parent)
+    if mag_base is not None:
+        mag_rule = mag_base / "yara" / "linux-ransomware.yar"
+        if mag_rule.is_file():
+            try:
+                text = mag_rule.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                fam_name = MAGONIA_RULE_FAMILIES.get(rule_name)
+                if not fam_name:
+                    continue
+                _add_rule_text(
+                    groups, f"Magonia.{fam_name}", "Magonia", block,
+                    "yara/linux-ransomware.yar",
+                )
+    # nao-sec/yara_rules（MIT）：仅取 CotX/KeyBoy 远控家族规则，剔除与 OpenSSL/
+    # zlib/通用命令行重合的字面量，避免误报正常工具。
+    nao_parent = rules_root / "naosec_rules"
+    nao_base = _repo_base(nao_parent)
+    if nao_base is not None:
+        cotx = nao_base / "Malware" / "cotx.yar"
+        if cotx.is_file():
+            _add_rule(
+                groups, "NaoSec.CotX", "NaoSec", cotx, "Malware/cotx.yar",
+                skip_literals=NAOSEC_COTX_SKIP_LITERALS,
+            )
+    # yankywilson/ghost-cring-defender-toolkit（MIT）：Cring/Ghost 勒索规则聚合；
+    # 剔除 .NET 通用 RSA XML 包装串，保留模数/勒索信/邮箱/PDB/GUID 专有片段。
+    gc_parent = rules_root / "ghostcring_toolkit"
+    gc_base = _repo_base(gc_parent)
+    if gc_base is not None:
+        cring = gc_base / "detection" / "yara" / "cring.yar"
+        if cring.is_file():
+            _add_rule(
+                groups, "GhostCring.Cring", "GhostCring", cring,
+                "detection/yara/cring.yar", skip_literals=GHOSTCRING_SKIP_LITERALS,
+            )
     return groups
 
 

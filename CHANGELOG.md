@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（烛龙 DNA 家族库 第 23 轮）
+
+- `tools/import_online_yara_dna.py`：评估近期许可兼容的 YARA 规则仓库，新增 Orion（DRL 1.1，StrangerealIntel/Orion）、Magonia（DRL 1.1，Magonia-Research/detection-content）、NaoSec（MIT，nao-sec/yara_rules）与 GhostCring（MIT，yankywilson/ghost-cring-defender-toolkit）四个来源；Orion 按类别/平台/日期前后缀归一化跨平台同家族并跳过 Tools/，Magonia 仅收 linux-ransomware.yar 中达 4 片段门槛的 6 个 Linux/ESXi 勒索家族（eSXI_Ransomware 与 DarkSide_BlackMatter 合并），NaoSec 仅取 CotX 并新增 `skip_literals` 机制剔除 OpenSSL/zlib/通用注册表命令等噪声字面量，GhostCring 过滤 .NET 通用 RSA XML 包装串；无明确许可、含 AGPL 混入或通用安装器/文档规则来源不纳入。
+- 本地 `data/cobra/dna.json`：从 880 家族 / 160,558 片段扩至 **963 家族 / 161,210 片段**；新增 83 个种子家族 / 652 片段：Orion 75 家族 598 片段（ALPHV、Hive、Conti、Lockbit、Babuk_Loader、SysJoker、DeimosC2_Beacon 等）、Magonia 6 家族 41 片段（DarkSideBlackMatterESXi、BlackBasta、Conti、Cylance、RedAlert、Sodinokibi）、NaoSec.CotX 8 片段、GhostCring.Cring 5 片段。
+- 许可与来源：`data/cobra/licenses/` 新增 4 份许可全文（DRL-1.1-Orion、DRL-1.1-Magonia、MIT-NaoSec、MIT-GhostCring），`data/cobra/THIRD_PARTY_NOTICES.md` 追加 4 个来源的署名、筛选范围与修改说明（data/ 按仓库规则不入库）。
+- `tests/test_import_online_yara_dna.py`：新增第 23 轮来源映射、Orion 跨平台/日期家族归一化与 Tools/ 跳过、Magonia 规则合并、NaoSec/GhostCring 通用字面量过滤及来源元数据完整性测试。
+验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 31 passed；`DNADatabase` 加载 964 个家族（含内置 EICAR）/ 161,216 片段且新增 83 个家族全部可索引；`data/dataset/test/white` 全量 14,907 个白样本 DNA 扫描 0 命中（19.6s）。
+
 ## 2027-01-02（Anvil-SAMS 完整 ABI 接入：精确引擎、热行与诊断）
 
 - `dreamav/scan/sams.py`：完整绑定上游 v0.1 全部 8 个 C 导出（Create/CreateEx/CreateMasked/Destroy/Search/NodeCount/HotRows/MemoryBytes），新增原生精确 AC `ExactMatcher`（支持 `merge_outputs`、`sample`/`hot_rows` 与二进制字面量），`LiteralMatcher` 改为继承精确引擎并移除全 `0xFF` 掩码模拟；`MaskedMatcher` 透传 `sample`/`hot_rows`，统一句柄生命周期、结果校验、异常安全销毁与 `nodes`/`hot_rows`/`memory_bytes`/`pattern_count`/`closed` 指标；按上游源码对齐线程模型（精确引擎 const 并发搜索、掩码引擎实例锁串行），补 `python -m dreamav.scan.sams` JSON 诊断入口与扩展自检（掩码通配、精确重叠/后缀输出、CreateEx 路径）。

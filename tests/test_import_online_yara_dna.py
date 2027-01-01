@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -590,6 +591,157 @@ def test_collect_round22_yara_sources_maps_families(tmp_path: Path) -> None:
     assert "AndroidYara.UnknownFamily" not in groups
 
     for origin in ("DetectionLab", "Raimurokko", "PackClient", "AndroidYara"):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
+def test_collect_round23_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def unique_literals(prefix: str, count: int = 5) -> list[str]:
+        out: list[str] = []
+        i = 0
+        while len(out) < count:
+            cand = (
+                hashlib.sha256(f"{prefix}:{i}:a".encode("ascii")).hexdigest()
+                + hashlib.sha256(f"{prefix}:{i}:b".encode("ascii")).hexdigest()
+            )
+            if tool._hash_windows(cand.encode("ascii")):
+                out.append(cand)
+            i += 1
+        return out
+
+    def make_unique_rule(name: str, prefix: str, extra: list[str] | None = None) -> str:
+        literals = unique_literals(prefix)
+        lines = [f'    $s{idx} = "{lit}"' for idx, lit in enumerate(literals)]
+        lines += [f'    $x{idx} = "{lit}"' for idx, lit in enumerate(extra or [])]
+        return (
+            f"rule {name} {{\n  strings:\n" + "\n".join(lines) +
+            "\n  condition:\n    any of them\n}\n"
+        )
+
+    def write_rules(rel_path: str, rules: list[tuple[str, str]]) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(make_unique_rule(name, prefix) for name, prefix in rules),
+            encoding="utf-8",
+        )
+
+    # Orion：跨平台/日期变体归一化为同一家族，Tools/ 通用工具规则跳过。
+    write_rules(
+        "orion_yara/repo/Ransomware/RAN_ELF_Hive_March_2022_1.yar",
+        [("RAN_ELF_Hive_March_2022_1", "orion_hive_a")],
+    )
+    write_rules(
+        "orion_yara/repo/Ransomware/RAN_ESXI_Hive_Oct_2022_2.yar",
+        [("RAN_ESXI_Hive_Oct_2022_2", "orion_hive_b")],
+    )
+    write_rules(
+        "orion_yara/repo/Ransomware/RAN_Windows_Lockbit_Green_Jan_2023_1.yar",
+        [("RAN_Windows_Lockbit_Green_Jan_2023_1", "orion_lockbit")],
+    )
+    write_rules(
+        "orion_yara/repo/APT/APT23_USBFerry_Jan_2024.yar",
+        [("APT23_USBFerry_Jan_2024", "orion_usbferry")],
+    )
+    write_rules(
+        "orion_yara/repo/Tools/MAL_Tool_Generic.yar",
+        [("MAL_Tool_Generic", "orion_tool_skip")],
+    )
+
+    # Magonia：eSXI_Ransomware 与 DarkSide_BlackMatter 合并，未映射规则跳过。
+    write_rules(
+        "magonia_content/repo/yara/linux-ransomware.yar",
+        [
+            ("eSXI_Ransomware", "mag_esxi"),
+            ("DarkSide_BlackMatter", "mag_dark"),
+            ("BlackBasta", "mag_bb"),
+            ("GonnaCry", "mag_skip"),
+        ],
+    )
+
+    # NaoSec：CotX 保留专有字面量，过滤 OpenSSL/zlib 与通用命令串。
+    nao_path = tmp_path / "naosec_rules/repo/Malware/cotx.yar"
+    nao_path.parent.mkdir(parents=True, exist_ok=True)
+    nao_path.write_text(
+        make_unique_rule(
+            "cotx",
+            "nao_keep",
+            [
+                "CONNECT %s:%d HTTP/1.0",
+                "deflate 1.2.3 Copyright 1995-2005 Jean-loup Gailly",
+            ],
+        ),
+        encoding="utf-8",
+    )
+
+    # GhostCring：过滤 .NET 通用 RSA XML 包装串，保留专有片段。
+    gc_path = tmp_path / "ghostcring_toolkit/repo/detection/yara/cring.yar"
+    gc_path.parent.mkdir(parents=True, exist_ok=True)
+    gc_path.write_text(
+        make_unique_rule(
+            "cring",
+            "gc_keep",
+            [
+                "<RSAKeyValue><Modulus>",
+                "</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>",
+            ],
+        ),
+        encoding="utf-8",
+    )
+
+    for repo in (
+        "orion_yara/repo",
+        "magonia_content/repo",
+        "naosec_rules/repo",
+        "ghostcring_toolkit/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+
+    hive = groups["Orion.Hive"]
+    assert hive["origin"] == "Orion"
+    assert hive["files"] == {
+        "Ransomware/RAN_ELF_Hive_March_2022_1.yar",
+        "Ransomware/RAN_ESXI_Hive_Oct_2022_2.yar",
+    }
+    assert len(hive["tokens"]) >= 10
+    assert "Orion.Lockbit_Green" in groups
+    assert "Orion.APT23_USBFerry" in groups
+    assert not any("Tool_Generic" in name for name in groups)
+
+    mag_merged = groups["Magonia.DarkSideBlackMatterESXi"]
+    assert mag_merged["files"] == {"yara/linux-ransomware.yar"}
+    assert len(mag_merged["tokens"]) >= 10
+    assert len(groups["Magonia.BlackBasta"]["tokens"]) >= 5
+    assert "Magonia.GonnaCry" not in groups
+
+    def tokens_of(texts: list[str]) -> set[str]:
+        out: set[str] = set()
+        for text in texts:
+            hs = tool._hash_windows(text.encode("ascii"))
+            if hs:
+                out.add(min(hs))
+        return out
+
+    nao = groups["NaoSec.CotX"]
+    assert len(nao["tokens"]) == 5
+    assert not (nao["tokens"] & tokens_of([
+        "CONNECT %s:%d HTTP/1.0",
+        "deflate 1.2.3 Copyright 1995-2005 Jean-loup Gailly",
+    ]))
+
+    gc = groups["GhostCring.Cring"]
+    assert len(gc["tokens"]) == 5
+    assert not (gc["tokens"] & tokens_of([
+        "<RSAKeyValue><Modulus>",
+        "</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>",
+    ]))
+
+    for origin in ("Orion", "Magonia", "NaoSec", "GhostCring"):
         meta = tool.SOURCE_META[origin]
         assert meta["url"].startswith("https://github.com/")
         assert meta["license"] and meta["author"]
