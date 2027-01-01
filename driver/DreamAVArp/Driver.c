@@ -488,63 +488,13 @@ static VOID DreamAVArpCancelSend(_In_ NDIS_HANDLE FilterModuleContext, _In_ PVOI
     }
 }
 
-static NDIS_STATUS DreamAVArpOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                        _In_ PNDIS_OID_REQUEST OidRequest)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx == NULL) {
-        return NDIS_STATUS_FAILURE;
-    }
-    return NdisFOidRequest(ctx->NdisFilterHandle, OidRequest);
-}
-
-static VOID DreamAVArpOidRequestComplete(_In_ NDIS_HANDLE FilterModuleContext,
-                                         _In_ PNDIS_OID_REQUEST OidRequest,
-                                         _In_ NDIS_STATUS Status)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFOidRequestComplete(ctx->NdisFilterHandle, OidRequest, Status);
-    }
-}
-
-static VOID DreamAVArpCancelOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                       _In_ PVOID RequestId)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFCancelOidRequest(ctx->NdisFilterHandle, RequestId);
-    }
-}
-
-static NDIS_STATUS DreamAVArpDirectOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                              _In_ PNDIS_OID_REQUEST OidRequest)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx == NULL) {
-        return NDIS_STATUS_FAILURE;
-    }
-    return NdisFDirectOidRequest(ctx->NdisFilterHandle, OidRequest);
-}
-
-static VOID DreamAVArpDirectOidRequestComplete(_In_ NDIS_HANDLE FilterModuleContext,
-                                               _In_ PNDIS_OID_REQUEST OidRequest,
-                                               _In_ NDIS_STATUS Status)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFDirectOidRequestComplete(ctx->NdisFilterHandle, OidRequest, Status);
-    }
-}
-
-static VOID DreamAVArpCancelDirectOidRequest(_In_ NDIS_HANDLE FilterModuleContext,
-                                             _In_ PVOID RequestId)
-{
-    PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
-    if (ctx != NULL) {
-        NdisFCancelDirectOidRequest(ctx->NdisFilterHandle, RequestId);
-    }
-}
+/* OID and direct-OID request handlers are intentionally not registered.
+ * This filter never inspects or modifies OID requests, so NDIS's built-in
+ * pass-through handles them.  Forwarding the original NDIS_OID_REQUEST
+ * directly from FilterOidRequest and returning a synchronous status breaks
+ * NDIS's clone/original completion bookkeeping (and crashed inside
+ * ndis!ndisOidRequestComplete for a synchronous OID_GEN_STATISTICS request
+ * during filter attach when an upper filter was pending). */
 
 static NDIS_STATUS DreamAVArpNetPnPEvent(_In_ NDIS_HANDLE FilterModuleContext,
                                          _In_ PNET_PNP_EVENT_NOTIFICATION NetPnPEventNotification)
@@ -999,15 +949,12 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     characteristics.CancelSendNetBufferListsHandler = DreamAVArpCancelSend;
     characteristics.ReceiveNetBufferListsHandler = DreamAVArpReceiveNetBufferLists;
     characteristics.ReturnNetBufferListsHandler = DreamAVArpReturnNetBufferLists;
-    characteristics.OidRequestHandler = DreamAVArpOidRequest;
-    characteristics.OidRequestCompleteHandler = DreamAVArpOidRequestComplete;
-    characteristics.CancelOidRequestHandler = DreamAVArpCancelOidRequest;
+    /* OID and direct-OID handlers stay NULL (zero-initialized) so NDIS
+     * performs the default pass-through.  See the note above
+     * DreamAVArpNetPnPEvent for the crash root cause. */
     characteristics.DevicePnPEventNotifyHandler = DreamAVArpDevicePnPEventNotify;
     characteristics.NetPnPEventHandler = DreamAVArpNetPnPEvent;
     characteristics.StatusHandler = DreamAVArpStatus;
-    characteristics.DirectOidRequestHandler = DreamAVArpDirectOidRequest;
-    characteristics.DirectOidRequestCompleteHandler = DreamAVArpDirectOidRequestComplete;
-    characteristics.CancelDirectOidRequestHandler = DreamAVArpCancelDirectOidRequest;
 
     DriverObject->DriverUnload = DreamAVArpDriverUnload;
     status = NdisFRegisterFilterDriver(DriverObject, NULL, &characteristics,
