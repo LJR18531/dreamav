@@ -305,6 +305,7 @@ class ECSAv2(nn.Module):
         vocab = load_vocab()
         cats = torch.as_tensor(vocab["categories"], dtype=torch.long)
         self.register_buffer("cat_table", cats, persistent=False)
+        self.register_buffer("pos_ids", torch.arange(c.seq_len, dtype=torch.long), persistent=False)
         self.token_emb = nn.Embedding(c.vocab_size, c.d_model, padding_idx=c.pad_id)
         self.cat_emb = nn.Embedding(c.n_categories, c.d_model)
         self.pos_emb = nn.Embedding(c.seq_len, c.d_model)
@@ -335,7 +336,7 @@ class ECSAv2(nn.Module):
         ids = ids.long()
         mask = ids.ne(self.cfg.pad_id)
         cat = self.cat_table[ids.clamp(0, self.cfg.vocab_size - 1)]
-        pos = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)
+        pos = self.pos_ids[: ids.shape[1]].unsqueeze(0)
         x = self.token_emb(ids) + self.cat_emb(cat) + self.pos_emb(pos)
         x = self.in_norm(x)
         x = self.stem(x, mask)
@@ -376,6 +377,17 @@ class ECSAv2(nn.Module):
             "hier_importance": hier_imp,
             "attn_last": attn_last,
         }
+
+    def predict_proba(self, ids: torch.Tensor) -> torch.Tensor:
+        """推理便捷接口：eval + inference_mode + sigmoid（不改变模型权重）。"""
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.inference_mode():
+                return torch.sigmoid(self.forward(ids))
+        finally:
+            if was_training:
+                self.train()
 
 
 def save_checkpoint(path, model: ECSAv2, extra: dict | None = None) -> None:

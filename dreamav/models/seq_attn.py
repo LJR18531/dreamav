@@ -317,6 +317,17 @@ class SeqAttnClassifier(nn.Module):
         x = torch.cat([x.mean(dim=1), x.max(dim=1).values], dim=-1)
         return self.head(x).squeeze(-1)
 
+    def predict_proba(self, tokens: torch.Tensor) -> torch.Tensor:
+        """推理便捷接口：eval + inference_mode + sigmoid。"""
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.inference_mode():
+                return torch.sigmoid(self.forward(tokens))
+        finally:
+            if was_training:
+                self.train()
+
     @property
     def num_parameters(self) -> int:
         return parameter_count(self)

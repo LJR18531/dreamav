@@ -28,6 +28,7 @@ from typing import Any, Sequence
 __all__ = [
     "available",
     "describe",
+    "selftest",
     "MaskedMatcher",
     "SAMS_DLL_ENV",
     "SAMS_DLL_NAME",
@@ -69,12 +70,15 @@ _lock = threading.Lock()
 _loaded: Any = None
 _load_error = ""
 _probed = False
+_probed_env = ""
 _variant = ""
 _cpu_avx2: bool | None = None
 _cpu_lock = threading.Lock()
+_selftest_cache: tuple[str, dict[str, Any]] | None = None
 _MAX_SAMS_PATTERNS = 100_000
 _MAX_SAMS_TOKENS = 8_000_000
 _MAX_SEARCH_CAPACITY = 1_000_000
+_SAMS_DISABLE_VALUES = {"0", "off", "none", "false", "disable", "disabled"}
 
 
 def _cpu_has_avx2_cached() -> bool:
@@ -90,10 +94,14 @@ def _cpu_has_avx2_cached() -> bool:
 
 def _candidates() -> list[tuple[Path, str]]:
     env = os.environ.get(SAMS_DLL_ENV, "").strip()
+    # 显式指定（或显式关闭）时不再回退内置 DLL：文档承诺
+    # "DREAMAV_SAMS_DLL 指向不存在路径即可退回纯 Python/AC"，关闭用 0/off。
+    if env:
+        if env.lower() in _SAMS_DISABLE_VALUES:
+            return []
+        return [(Path(env), "env")]
     base = _ROOT / "tools" / "anvil-sams"
     paths: list[tuple[Path, str]] = []
-    if env:
-        paths.append((Path(env), "env"))
     # AVX2 版优先，但只在 CPU 真支持时尝试（否则非法指令会直接崩进程）
     if _cpu_has_avx2_cached():
         paths.append((base / SAMS_AVX2_NAME, "avx2"))
@@ -103,11 +111,18 @@ def _candidates() -> list[tuple[Path, str]]:
 
 
 def _load() -> Any:
-    global _loaded, _load_error, _probed, _variant
+    global _loaded, _load_error, _probed, _probed_env, _variant, _selftest_cache
+    env_key = os.environ.get(SAMS_DLL_ENV, "").strip()
     with _lock:
-        if _probed:
+        if _probed and _probed_env == env_key:
             return _loaded
+        # 环境变量在进程运行期发生变化：重新探测，避免测试/诊断脚本切换后端失效。
         _probed = True
+        _probed_env = env_key
+        _loaded = None
+        _load_error = ""
+        _variant = ""
+        _selftest_cache = None
         for path, variant in _candidates():
             if not path.is_file():
                 continue
@@ -147,12 +162,49 @@ def _load() -> Any:
                 _load_error = f"{path.name}: {exc}"
                 continue
         if not _load_error:
-            _load_error = "未找到 anvil-sams DLL（tools/anvil-sams/）"
+            if env_key and env_key.lower() in _SAMS_DISABLE_VALUES:
+                _load_error = f"已通过 {SAMS_DLL_ENV}={env_key} 禁用"
+            elif env_key:
+                _load_error = f"未找到 {SAMS_DLL_ENV} 指定的 DLL: {env_key}"
+            else:
+                _load_error = "未找到 anvil-sams DLL（tools/anvil-sams/）"
         return None
 
 
 def available() -> bool:
     return _load() is not None
+
+
+def selftest() -> dict[str, Any]:
+    """运行时 ABI 自检：构造带通配的掩码模式并校验命中位置与总数。
+
+    结果按当前变体缓存；PEiD 加载前或 ``dreamav --sams-status`` 可调用，不触碰样本。
+    """
+    global _selftest_cache
+    lib = _load()
+    if lib is None:
+        return {"ok": False, "variant": "", "error": _load_error}
+    variant = _variant
+    if _selftest_cache is not None and _selftest_cache[0] == variant:
+        return dict(_selftest_cache[1])
+    try:
+        sample = b"AA" + b"PK\x03\x04" + b"UPX0" + b"\x60\xe8\x7f\x11"
+        matcher = MaskedMatcher([
+            (1, b"PK\x03\x04", b"\xff" * 4),
+            (2, b"\x60\xe8\x00\x11", bytes([0xFF, 0xFF, 0x00, 0xFF])),
+        ])
+        try:
+            matches, total = matcher.search(sample)
+        finally:
+            matcher.close()
+        got = sorted(matches)
+        want = [(1, 2), (2, sample.index(b"\x60\xe8\x7f\x11"))]
+        result = {"ok": bool(got == want and total >= 2), "variant": variant,
+                  "hits": len(got), "error": "" if got == want else f"unexpected {got!r}"}
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "variant": variant, "error": f"{type(exc).__name__}: {exc}"}
+    _selftest_cache = (variant, dict(result))
+    return result
 
 
 def describe() -> dict[str, Any]:
@@ -163,6 +215,8 @@ def describe() -> dict[str, Any]:
         "cpu_avx2": _cpu_has_avx2_cached(),
         "error": _load_error,
         "candidates": [f"{path} ({variant})" for path, variant in _candidates()],
+        "selftest": selftest() if lib is not None else {"ok": False, "variant": "",
+                                                        "error": _load_error},
     }
 
 

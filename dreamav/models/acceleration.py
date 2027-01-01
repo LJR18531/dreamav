@@ -51,6 +51,8 @@ _RUNTIME_STATE: dict[str, Any] = {
 
 _PREF_LOCK = threading.RLock()
 _PREF_OVERRIDE: str | None = None
+# 磁盘偏好文件缓存：(path, mtime_ns, size) -> preference；避免每次建会话都读盘解析 JSON。
+_PREF_FILE_CACHE: tuple[tuple[str, int, int] | None, str] = (None, DEFAULT_PREFERENCE)
 
 _SESSION_LOCK = threading.RLock()
 _SESSION_STATS: dict[str, Any] = {
@@ -89,12 +91,14 @@ def set_runtime_preference(preference: str) -> None:
 
 def reset_runtime_preference() -> None:
     """清除进程内覆盖（测试隔离用）。"""
-    global _PREF_OVERRIDE
+    global _PREF_OVERRIDE, _PREF_FILE_CACHE
     with _PREF_LOCK:
         _PREF_OVERRIDE = None
+        _PREF_FILE_CACHE = (None, DEFAULT_PREFERENCE)
 
 
 def _runtime_preference() -> str:
+    global _PREF_FILE_CACHE
     env = _valid_preference(os.environ.get("DREAMAV_NPU_ACCEL", ""))
     if env:
         return env
@@ -103,13 +107,26 @@ def _runtime_preference() -> str:
             return _PREF_OVERRIDE
     path = _default_config_path()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        pref = _valid_preference(raw.get("preference") if isinstance(raw, dict) else None)
-        if pref:
-            return pref
-    except Exception:  # noqa: BLE001
-        pass
-    return DEFAULT_PREFERENCE
+        st = path.stat()
+        key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        key = (str(path), -1, -1)
+    with _PREF_LOCK:
+        cached_key, cached_pref = _PREF_FILE_CACHE
+        if cached_key == key:
+            return cached_pref
+    pref = DEFAULT_PREFERENCE
+    if key[1] >= 0:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            parsed = _valid_preference(raw.get("preference") if isinstance(raw, dict) else None)
+            if parsed:
+                pref = parsed
+        except Exception:  # noqa: BLE001
+            pass
+    with _PREF_LOCK:
+        _PREF_FILE_CACHE = (key, pref)
+    return pref
 
 
 def _candidate_openvino_libs() -> list[Path]:
@@ -611,7 +628,7 @@ def _select_provider_entries(ort_module: Any, *, preference: str | None = None) 
     pref = _valid_preference(preference) or _runtime_preference()
     if pref == "cpu" or ort_module is None:
         return [CPU_PROVIDER]
-    prepare_openvino_runtime()
+    runtime = prepare_openvino_runtime()
     try:
         available = [str(p) for p in ort_module.get_available_providers()]
     except Exception:  # noqa: BLE001
@@ -621,8 +638,7 @@ def _select_provider_entries(ort_module: Any, *, preference: str | None = None) 
             if name not in available:
                 continue
             if name == "OpenVINOExecutionProvider":
-                found = prepare_openvino_runtime()
-                if found.get("error") or not found.get("openvino_dll"):
+                if runtime.get("error") or not runtime.get("openvino_dll"):
                     continue
                 return [("OpenVINOExecutionProvider", {"device_type": "NPU"}), CPU_PROVIDER]
             return [name, CPU_PROVIDER]

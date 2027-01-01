@@ -10,6 +10,7 @@ from its validation medians (never crashes the scan).
 """
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,13 @@ class ECSAOnnx:
         self._tp_lock = threading.Lock()
         self._tok_lock = threading.Lock()
         self.providers: list[str] = ["CPUExecutionProvider"]
+        # ORT 的 get_inputs() 每次会构造 Python 包装对象；ECSA 每样本跑 3 个会话，
+        # 缓存输入名避免重复查询。
+        self._input_names: dict[str, str] = {
+            str(name): str(sess.get_inputs()[0].name)
+            for name, sess in self.sessions.items()
+            if hasattr(sess, "get_inputs")
+        }
 
     @classmethod
     def load(cls, models_dir: Path, mapping: dict[str, str]) -> "ECSAOnnx":
@@ -44,6 +52,8 @@ class ECSAOnnx:
         sessions: dict[str, Any] = {}
         models: dict[str, str] = {}
         used_providers: list[str] = []
+        raw_pref = os.environ.get("DREAMAV_ECSA_PROVIDER", "cpu").strip().lower()
+        preference = raw_pref if raw_pref in ("cpu", "npu", "auto") else "cpu"
         for feature, rel in mapping.items():
             path = models_dir / str(rel)
             if not path.is_file():
@@ -62,7 +72,13 @@ class ECSAOnnx:
             so.add_session_config_entry("session.inter_op.allow_spinning", "0")
             from .acceleration import create_session
 
-            sessions[feature], _providers = create_session(ort, str(path), so)
+            # 实测本机（NPU/OpenVINO vs CPU，256-token，预热后）：
+            # v2 2.06 vs 4.14ms、4x64 3.65 vs 5.70ms、v3 4.60 vs 6.81ms；
+            # 三个小模型在 CPU 上合计快约 38%，因此 ECSA 默认 cpu，可用
+            # DREAMAV_ECSA_PROVIDER=npu/auto 显式覆盖。
+            sessions[feature], _providers = create_session(
+                ort, str(path), so, preference=preference,
+            )
             models[feature] = str(rel)
             if _providers and not used_providers:
                 used_providers = list(_providers)
@@ -88,14 +104,22 @@ class ECSAOnnx:
         return np.asarray(tokens, dtype=np.int64).reshape(1, -1)
 
     # ---------------------------------------------------------------- predict
-    def predict(self, data: bytes) -> dict[str, float]:
-        tokens = self._tokenize(data)
+    def predict_tokens(self, tokens: np.ndarray) -> dict[str, float]:
+        arr = np.asarray(tokens, dtype=np.int64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
         out: dict[str, float] = {}
         for feature, sess in self.sessions.items():
-            name = sess.get_inputs()[0].name
-            value = sess.run(None, {name: tokens})[0]
+            name = self._input_names.get(feature)
+            if name is None:
+                name = str(sess.get_inputs()[0].name)
+                self._input_names[feature] = name
+            value = sess.run(None, {name: arr})[0]
             out[feature] = float(np.asarray(value, dtype=np.float64).reshape(-1)[0])
         return out
+
+    def predict(self, data: bytes) -> dict[str, float]:
+        return self.predict_tokens(self._tokenize(data))
 
     def describe(self) -> dict[str, Any]:
         return {"models": dict(self.models),

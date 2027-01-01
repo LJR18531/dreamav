@@ -1,5 +1,15 @@
 # 升级日志
 
+## 2027-01-02（模型推理热路径、批量融合与 Anvil-SAMS 自检）
+
+- `dreamav/models/inference_worker.py`：大 ndarray 改紧凑 base64 协议并兼容旧列表/旧客户端；客户端缓存已加载模型，重启后自动重载重试一次。
+- `dreamav/models/cnn.py`：`encode_bytes` 对齐 stride 时直接从原字节首尾取样；`MalConvOnnx` 分段稳定 sigmoid 并记录 provider。`tree.py` 复用线程局部特征提取器、连续 float32 输入零拷贝。`ecsa_onnx.py` 缓存输入名、新增 `predict_tokens`、默认 CPU provider（`DREAMAV_ECSA_PROVIDER` 可覆盖）。
+- `dreamav/models/stack_fusion.py`：向量化 `_postprocess` 并新增 `predict_batch`，整批每个 booster 只推理一次；`stage2.py` 缺失内容特征时置 `content/error`、内容与 PE 均缺失返回 `None`，批量推理统一单线程 LightGBM。
+- `dreamav/models/fusion.py`：非有限分数按缺失清洗并裁剪到 [0,1]，新增 `calibrate_probability` 与可选 `cnn_temperature/cnn_bias`（默认不变）。`metrics.py`：NumPy 混淆矩阵、低 FPR 阈值、ECE/Brier/bootstrap 与空输入/单类安全处理。`ecsa_v2.py`/`ecsa_v3.py`/`seq_attn.py`/`seq_attn_v2.py` 新增 `pos_ids` buffer、向量化统计与 `predict_proba`；`acceleration.py` 缓存磁盘 provider 偏好并复用 OpenVINO 探测。
+- `dreamav/scan/sams.py`：新增带半字节通配的 ABI `selftest()`；显式 `DREAMAV_SAMS_DLL` 指向缺失路径时不再回退内置 DLL，禁用值直接关闭，环境变量变化自动重探。
+- 质量复核：离线 30,532 行（阈值 0.75）当前 0.8×tree+0.2×cnn TPR 0.980256/FP 35，单树 TPR 0.987157/FP 54；CNN 温度/偏置网格仅边际变化（如 TPR 0.98044/FP 34），未改生产融合权重。
+验证：`pytest tests/test_models_quality_round.py` 21 passed，模型/引擎/SAMS 关联测试 98 passed；Worker 50 次 run 0.1706ms/次、51 次请求（基线 0.234ms/101 次）；metrics evaluate 30k 样本 30.6ms（基线 47.6ms）；StackFusion 真实 booster 64 行批量 20.89ms vs 逐条 82.79ms（3.96×，最大差 2.8e-16）；Stage2 64/512/2048 行加速 6.05×/8.12×/6.86×（最大差 1.1e-16）；SAMS selftest ok、禁用/缺失路径语义通过；`compileall` 通过。
+
 ## 2027-01-02（脚本意图引擎重度混淆还原与 HTML 内联脚本扩面）
 
 - `dreamav/scan/script_intent.py`：新增 VBScript/JScript 整数表达式求值（`&H`/`0x`、算术与位运算）、JS 模板字面量、`[...s]`/`Array.from(s)` 字符数组、`.map(c => String.fromCharCode(c.charCodeAt(0)^k))` 字符变换、`Buffer.from(...,'base64').toString()`、`new Function(...)`、`setTimeout/setInterval` 字符串载荷与 Node.js `child_process` 执行还原；动态求值 `CreateObject/ActiveXObject` 的 ProgID 拼接（`"WScript"+".Shell"` 等），补 VBS `Execute(...)` 括号形式与 `Chr(算术)`；PowerShell 新增 `.ToCharArray() | ForEach-Object/% { [char]($_ -bxor k) }`、`.ForEach({...})` 字符流 XOR 还原、`MemoryStream/GZipStream/DeflateStream/StreamReader` 别名链与 `.ReadToEnd()` 静态跟踪，并修复 `[ScriptBlock]::Create` 外层括号/命名空间前缀与括号内管道的语句误拆。
