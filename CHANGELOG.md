@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（烛龙 DNA 家族库 第 22 轮）
+
+- `tools/import_online_yara_dna.py`：评估近期许可兼容的 YARA 仓库，新增 DetectionLab（MIT，mustafaemre-re/detection-lab）、Raimurokko（CC0-1.0 检测规则，raimurokko/macos-threat-tracking）、PackClient（MIT，ivanimmanuel-dev/PackClient）、AndroidYara（DRL 1.1，tajapps/android-yara-rules）四个来源映射；DetectionLab 按 `yara/` 单文件家族聚合（BLOATDROP、FAKEHELLO、SALAT、VSSGIT、XORTOR、POLYDROP，短字面量规则由门槛过滤）；Raimurokko 只取 2026-08 Cloudflare ClickFix 活动规则并跳过 yarahub 副本；PackClient 将 Core 与 Launcher 标记聚合为 ModularRAT；AndroidYara 仅取 `rules/` 下具名 Android 家族目录、跳过 `packs/` 合并包与未映射目录；Foundry KeyDis 因背景过滤后仅 3 片段未入库，Webspec 通用 JS/DOM API 规则、EarthLamia 通用 .NET 类名字符串、Pushpendra 的 Malpedia 快照及无明确许可仓库不纳入。
+- `data/cobra/dna.json`：从 857 家族 / 160409 片段扩至 **880 家族 / 160558 片段**；新增 23 个种子家族 / 149 片段：`AndroidYara.AccWatcher`、`AndroidYara.AryanAppStore`、`AndroidYara.BasBanke`、`AndroidYara.FoxRemote`、`AndroidYara.GhostBat`、`AndroidYara.GigaBud`、`AndroidYara.KIODropper`、`AndroidYara.NetAxiom`、`AndroidYara.NFCRelay`、`AndroidYara.Octo`、`AndroidYara.RatHat`、`AndroidYara.Remo`、`AndroidYara.RootRemote`、`AndroidYara.ShellVPNInstaller`、`AndroidYara.SpyNote`、`AndroidYara.TwinGuard`、`AndroidYara.UltraMob`、`AndroidYara.Ykauyu`、`DetectionLab.BLOATDROP`、`DetectionLab.FAKEHELLO`、`DetectionLab.SALAT`、`PackClient.ModularRAT`、`Raimurokko.ClickFixCloudflare2026`。
+- 许可与来源：`data/cobra/licenses/` 新增 4 份许可全文（MIT-DetectionLab、MIT-PackClient、CC0-1.0-Raimurokko、DRL-1.1-AndroidYara），`data/cobra/THIRD_PARTY_NOTICES.md` 追加 4 个入库来源的署名、筛选范围与修改说明。
+- `tests/test_import_online_yara_dna.py`：新增第 22 轮来源映射、按家族聚合、跳过未映射/合并包/副本规则及来源元数据完整性测试。
+验证：`pytest tests/test_import_online_yara_dna.py -q` 7 passed；`test_cobra_engine.py test_cobra_stream.py` 关联回归 23 passed；`DNADatabase` 成功加载 881 个家族（含内置 EICAR）且新增 23 个家族全部可索引；`data/dataset/test/white` 全量 14,907 个白样本 DNA 扫描 0 命中（102.64s）。
+
 ## 2027-01-01（烛龙 DNA 家族库 第 20 轮）
 
 - 烛龙 DNA 库新增 christian-michoal/yara-rules、kirkderp/yara、z0mb13w4r/yara-rules、eSentire/yara-rules、cgsec-labs/nemesiis-kuaigominer-2026、meese-enterprises/yara-rules、struttonpigeon/cobaltstrike-yara、Wortexz/ClickFix-NodeRAT、boredchilada/cyfar-detections、RustyNoob-619/YARA 十个许可兼容来源（MIT / CC0-1.0 / MIT / MIT / DRL 1.1 / BSD-3-Clause / MIT / DRL 1.1 / Apache-2.0 / CC0-1.0），新增 56 个种子家族、450 个片段。

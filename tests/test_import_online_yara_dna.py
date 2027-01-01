@@ -504,6 +504,97 @@ def test_collect_round21_yara_sources_maps_families(tmp_path: Path) -> None:
         assert meta["license"] and meta["author"]
 
 
+def test_collect_round22_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def write_rules(rel_path: str, rules: list[tuple[str, str]]) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(_make_rule(tool, name, prefix) for name, prefix in rules),
+            encoding="utf-8",
+        )
+
+    write_rules(
+        "detectionlab_yara/repo/yara/bloatdrop.yar",
+        [("BLOATDROP_Runtime_Config", "dl_bloatdrop")],
+    )
+    write_rules(
+        "detectionlab_yara/repo/yara/other.yar",
+        [("Unmapped_Other", "dl_skip")],
+    )
+    write_rules(
+        "raimurokko_yara/repo/detection/yara/clickfix_campaign_2026_08_04.yar",
+        [
+            ("ClickFix_Campaign_Cloudflare_2026_08", "rm_clickfix"),
+            ("Unrelated_Stage3", "rm_skip"),
+        ],
+    )
+    write_rules(
+        "raimurokko_yara/repo/detection/yara/yarahub/clickfix_campaign_2026_08_04.yar",
+        [("ClickFix_Campaign_Cloudflare_2026_08", "rm_duplicate")],
+    )
+    write_rules(
+        "packclient_yara/repo/detections/yara/packclient_core.yar",
+        [
+            ("PackClient_Core_Marker_Constellation_2026", "pc_core"),
+            ("Unrelated_Core_Rule", "pc_skip"),
+        ],
+    )
+    write_rules(
+        "packclient_yara/repo/detections/yara/packclient_launcher.yar",
+        [("PackClient_Launcher_Marker_Constellation_2026", "pc_launcher")],
+    )
+    write_rules(
+        "android_yara/repo/rules/twinguard/twinguard.yar",
+        [("TwinGuard_RAT_dex", "ay_twin")],
+    )
+    write_rules(
+        "android_yara/repo/rules/coper-octo/coper-octo.yar",
+        [("Octo_Coper_dex", "ay_octo_a"), ("Octo_Coper_payload", "ay_octo_b")],
+    )
+    write_rules(
+        "android_yara/repo/rules/unknown-dir/unknown.yar",
+        [("Unknown_Family", "ay_skip1")],
+    )
+    write_rules(
+        "android_yara/repo/packs/android-all.yar",
+        [("TwinGuard_RAT_dex", "ay_skip2")],
+    )
+    for repo in (
+        "detectionlab_yara/repo",
+        "raimurokko_yara/repo",
+        "packclient_yara/repo",
+        "android_yara/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+
+    assert groups["DetectionLab.BLOATDROP"]["files"] == {"yara/bloatdrop.yar"}
+    assert "DetectionLab.Unmapped_Other" not in groups
+    rm = groups["Raimurokko.ClickFixCloudflare2026"]
+    assert rm["files"] == {"detection/yara/clickfix_campaign_2026_08_04.yar"}
+    assert len(rm["tokens"]) >= 5
+    assert "Unrelated_Stage3" not in groups
+    pc = groups["PackClient.ModularRAT"]
+    assert pc["files"] == {
+        "detections/yara/packclient_core.yar",
+        "detections/yara/packclient_launcher.yar",
+    }
+    assert len(pc["tokens"]) >= 5
+    assert "PackClient.Unrelated_Core_Rule" not in groups
+    assert groups["AndroidYara.TwinGuard"]["files"] == {"rules/twinguard/twinguard.yar"}
+    assert groups["AndroidYara.Octo"]["files"] == {"rules/coper-octo/coper-octo.yar"}
+    assert len(groups["AndroidYara.Octo"]["tokens"]) >= 5
+    assert "AndroidYara.UnknownFamily" not in groups
+
+    for origin in ("DetectionLab", "Raimurokko", "PackClient", "AndroidYara"):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
 def test_merge_seeds_preserves_other_origins(tmp_path: Path) -> None:
     tool = _load_tool()
     _write_unique_rule(tool, tmp_path / "rules/deadbits_rules/repo/rules/APT32_KerrDown.yara", "merge_deadbits")

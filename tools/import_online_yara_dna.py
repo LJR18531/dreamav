@@ -517,6 +517,53 @@ SOURCE_META = {
         "license_url": "https://unlicense.org/",
         "author": "c3rb3ru5d3d53c",
     },
+    "DetectionLab": {
+        "url": "https://github.com/mustafaemre-re/detection-lab",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Mustafa Emre (mustafaemre-re)",
+    },
+    "Raimurokko": {
+        "url": "https://github.com/raimurokko/macos-threat-tracking",
+        "license": "CC0-1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "author": "Novum Analytica GmbH (raimurokko)",
+    },
+    "PackClient": {
+        "url": "https://github.com/ivanimmanuel-dev/PackClient",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Ivan Immanuel Shaji (ivanimmanuel-dev)",
+    },
+    "AndroidYara": {
+        "url": "https://github.com/tajapps/android-yara-rules",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/tajapps/android-yara-rules/blob/main/LICENSE",
+        "author": "tajapps and rule metadata authors",
+    },
+}
+
+# Android YARA 家族目录映射（仅纳入背景过滤后可独立成家的具名家族）。
+ANDROID_YARA_FAMILY_NAMES = {
+    "accwatcher": "AccWatcher",
+    "basbanke": "BasBanke",
+    "coper-octo": "Octo",
+    "ermac-and-hook": "ERMACHook",
+    "fake-icici-and-axis-card-apps": "AryanAppStore",
+    "foxremote": "FoxRemote",
+    "ghostbat-rat": "GhostBat",
+    "gigabud": "GigaBud",
+    "kio-dropper-kit": "KIODropper",
+    "netaxiom": "NetAxiom",
+    "nfcrelay": "NFCRelay",
+    "rathat": "RatHat",
+    "remo": "Remo",
+    "rootremote": "RootRemote",
+    "shell-installer": "ShellVPNInstaller",
+    "spynote": "SpyNote",
+    "twinguard": "TwinGuard",
+    "ultramob": "UltraMob",
+    "ykauyu-rat": "Ykauyu",
 }
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
@@ -2278,6 +2325,84 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
         if p.is_file():
             _add_rule(groups, "C3rb.RisePro", "C3rb", p,
                       "signatures/malware/risepro/risepro.yara-4.0.2.yara")
+    # mustafaemre-re/detection-lab（MIT）：按 yara/ 下单文件单家族聚合；
+    # 结构型/短字面量规则由 min-fragments 自然过滤。
+    dl_parent = rules_root / "detectionlab_yara"
+    dl_base = _repo_base(dl_parent)
+    if dl_base is not None:
+        dl_yara = dl_base / "yara"
+        if dl_yara.is_dir():
+            dl_families = {
+                "bloatdrop": "BLOATDROP",
+                "fakehello": "FAKEHELLO",
+                "salat": "SALAT",
+                "vssgit": "VSSGIT",
+                "xortor": "XORTOR",
+                "polydrop": "POLYDROP",
+            }
+            for p in _rule_files(dl_yara):
+                fam_name = dl_families.get(p.stem.lower())
+                if not fam_name:
+                    continue
+                _add_rule(groups, f"DetectionLab.{fam_name}", "DetectionLab", p,
+                          p.relative_to(dl_base).as_posix())
+    # raimurokko/macos-threat-tracking（检测规则 CC0）：仅取 2026-08 Cloudflare
+    # ClickFix 活动规则；通用执行形状与样本哈希规则不纳入。
+    rm_parent = rules_root / "raimurokko_yara"
+    rm_base = _repo_base(rm_parent)
+    if rm_base is not None:
+        p = rm_base / "detection" / "yara" / "clickfix_campaign_2026_08_04.yar"
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name == "ClickFix_Campaign_Cloudflare_2026_08":
+                    _add_rule_text(
+                        groups, "Raimurokko.ClickFixCloudflare2026", "Raimurokko",
+                        block, p.relative_to(rm_base).as_posix(),
+                    )
+    # ivanimmanuel-dev/PackClient（MIT）：Core 与 Launcher 标记聚合为同一 RAT 家族。
+    pc_parent = rules_root / "packclient_yara"
+    pc_base = _repo_base(pc_parent)
+    if pc_base is not None:
+        pc_yara = pc_base / "detections" / "yara"
+        if pc_yara.is_dir():
+            for p in _rule_files(pc_yara):
+                if p.stem.lower() not in ("packclient_core", "packclient_launcher"):
+                    continue
+                try:
+                    text = p.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                rel = p.relative_to(pc_base).as_posix()
+                for rule_name, block in _iter_rule_blocks(text):
+                    if rule_name in (
+                        "PackClient_Core_Marker_Constellation_2026",
+                        "PackClient_Launcher_Marker_Constellation_2026",
+                    ):
+                        _add_rule_text(
+                            groups, "PackClient.ModularRAT", "PackClient", block, rel,
+                        )
+    # tajapps/android-yara-rules（DRL 1.1）：仅取 rules/ 下具名 Android 家族目录，
+    # 跳过 packs/ 合并包（避免同一规则重复贡献片段）与未映射/通用目录。
+    ay_parent = rules_root / "android_yara"
+    ay_base = _repo_base(ay_parent)
+    if ay_base is not None:
+        ay_rules = ay_base / "rules"
+        if ay_rules.is_dir():
+            for p in _rule_files(ay_rules):
+                rel = p.relative_to(ay_rules)
+                if not rel.parts:
+                    continue
+                fam_name = ANDROID_YARA_FAMILY_NAMES.get(rel.parts[0].lower())
+                if not fam_name:
+                    continue
+                _add_rule(
+                    groups, f"AndroidYara.{fam_name}", "AndroidYara", p,
+                    f"rules/{rel.as_posix()}",
+                )
     return groups
 
 
