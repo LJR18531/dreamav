@@ -2071,6 +2071,184 @@
     $('#suite-usb-scan')?.addEventListener('click', scanUsbStorage);
   }
 
+  /* ------------------------------------------------------------ 本地账户与管理员组体检 */
+  function renderLocalAccounts(res) {
+    const pill = $('#suite-accounts-pill');
+    const summary = $('#suite-accounts-summary');
+    const list = $('#suite-accounts-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描本地账户失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描本地账户失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const users = res.users || [];
+    const admins = res.admin_members || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现需关注项');
+    const adminNames = admins.map((a) => a.name || a.sid || '').filter(Boolean);
+    if (summary) {
+      summary.textContent = `只读检查：本地账户 ${res.user_count || 0} 个（启用 ${res.enabled_count || 0} 个）· 管理员组 ${res.admin_count || 0} 人${adminNames.length ? '（' + adminNames.join('、') + '）' : ''}；需关注 ${res.medium_count || 0} 项。`;
+    }
+    const adminKeys = new Set();
+    admins.forEach((a) => { if (a.sid) adminKeys.add(String(a.sid).toLowerCase()); if (a.name) adminKeys.add('n:' + String(a.name).toLowerCase()); });
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    users.slice(0, 30).forEach((u) => {
+      const isAdmin = (u.sid && adminKeys.has(String(u.sid).toLowerCase())) || adminKeys.has('n:' + String(u.name || '').toLowerCase());
+      const state = u.enabled === true ? '已启用' : (u.enabled === false ? '已禁用' : '状态未知');
+      const pwd = u.password_required === true ? '需要密码' : (u.password_required === false ? '未要求密码' : '密码要求未知');
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(u.name || '未知账户')} <span class="enh-chip">${esc(state)}</span>${isAdmin ? ' <span class="enh-chip">管理员组</span>' : ''}${u.builtin_administrator ? ' <span class="enh-chip">内置管理员</span>' : ''}${u.builtin_guest ? ' <span class="enh-chip">内置来宾</span>' : ''}</div>` +
+        `<div class="enh-row-sub">${esc(pwd)}${u.last_logon ? ' · 最近登录 ' + esc(u.last_logon) : ''}${u.description ? ' · ' + esc(u.description) : ''}</div></div></div>`);
+    });
+    if (users.length > 30) {
+      rows.push(`<div class="enh-empty">另有 ${users.length - 30} 个账户未展示</div>`);
+    }
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未读取到本地账户信息</div>';
+  }
+
+  async function scanLocalAccounts() {
+    const pill = $('#suite-accounts-pill');
+    const scanBtn = $('#suite-accounts-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderLocalAccounts(await api('local_account_scan'));
+    } catch (error) {
+      renderLocalAccounts({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindLocalAccounts() {
+    $('#suite-accounts-scan')?.addEventListener('click', scanLocalAccounts);
+  }
+
+  /* ------------------------------------------------------------ 活动网络连接与进程外联体检 */
+  function renderConnections(res) {
+    const pill = $('#suite-conns-pill');
+    const summary = $('#suite-conns-summary');
+    const list = $('#suite-conns-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描活动连接失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描活动连接失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const processes = res.processes || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) {
+      if (need) pill.textContent = `${need} 项需关注`;
+      else if (res.process_count) pill.textContent = `${res.process_count} 个进程有外联`;
+      else pill.textContent = '未发现已建立外联';
+    }
+    if (summary) {
+      summary.textContent = `只读解析：已建立 TCP ${res.total_established_count || 0} 条（回环 ${res.loopback_count || 0} 条），非回环外联 ${res.connection_count || 0} 条（公网 ${res.public_count || 0}、内网 ${res.private_count || 0}），涉及 ${res.process_count || 0} 个进程；需关注 ${res.medium_count || 0} 项、高关注 ${res.high_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    const ordered = processes.slice().sort((a, b) => Number(Boolean(b.staging)) - Number(Boolean(a.staging)) || (b.connections || 0) - (a.connections || 0));
+    ordered.slice(0, 15).forEach((p) => {
+      const scopes = [`公网 ${p.public_count || 0}`, `内网 ${p.private_count || 0}`];
+      if (p.unknown_count) scopes.push(`未知 ${p.unknown_count}`);
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(p.process_name || '未知进程')} <span class="enh-chip">PID ${esc(p.pid)}</span>${p.staging ? ' <span class="enh-chip">暂存目录</span>' : ''}</div>` +
+        `<div class="enh-row-sub">${esc(p.connections || 0)} 条外联（${esc(scopes.join('、'))}）${(p.remote_samples || []).length ? ' · 远端示例：' + esc(p.remote_samples.slice(0, 3).join('、')) : ''}</div>` +
+        `${p.executable_path ? `<div class="enh-row-sub">路径：${esc(p.executable_path)}</div>` : (p.path_available === false ? '<div class="enh-row-sub">路径：读取受限或进程已退出</div>' : '')}</div></div>`);
+    });
+    if (processes.length > 15) rows.push(`<div class="enh-empty">另有 ${processes.length - 15} 个进程未展示</div>`);
+    list.innerHTML = rows.join('') || '<div class="enh-empty">当前没有已建立的非回环 TCP 外联</div>';
+  }
+
+  async function scanConnections() {
+    const pill = $('#suite-conns-pill');
+    const scanBtn = $('#suite-conns-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderConnections(await api('connection_scan'));
+    } catch (error) {
+      renderConnections({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindConnections() {
+    $('#suite-conns-scan')?.addEventListener('click', scanConnections);
+  }
+
+  /* ------------------------------------------------------------ 系统日志服务与审计可见性体检 */
+  function renderEventLog(res) {
+    const pill = $('#suite-eventlog-pill');
+    const summary = $('#suite-eventlog-summary');
+    const list = $('#suite-eventlog-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描事件日志配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描事件日志配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const logs = res.logs || [];
+    const cleared = res.cleared_events || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '日志配置正常');
+    if (summary) {
+      summary.textContent = `只读检查：EventLog 服务 ${res.service_start_label || '未知'} · 读取到 ${res.log_count || 0} 个关键日志${logs.length ? '（' + logs.map((l) => l.label || l.name).join('、') + '）' : ''} · 近 30 天清空事件 ${res.cleared_count || 0} 条；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 20).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    logs.forEach((l) => {
+      const state = l.enabled === true ? '已启用' : (l.enabled === false ? '已禁用' : '状态未知');
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(l.label || l.name || '事件日志')} <span class="enh-chip">${esc(state)}</span>${l.mode ? ` <span class="enh-chip">${esc(l.mode)}</span>` : ''}</div>` +
+        `<div class="enh-row-sub">最大容量 ${esc(l.max_size_text || '未知')} · 记录数 ${esc(l.record_count || 0)}${l.file_size_text ? ' · 当前文件 ' + esc(l.file_size_text) : ''}</div></div></div>`);
+    });
+    cleared.slice(0, 10).forEach((c) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">日志清空事件 <span class="enh-chip">${esc(c.log || '')} / ${esc(c.id || '')}</span></div>` +
+        `<div class="enh-row-sub">时间：${esc(c.time || '未知')}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">事件日志服务与关键日志未发现需关注项</div>';
+  }
+
+  async function scanEventLog() {
+    const pill = $('#suite-eventlog-pill');
+    const scanBtn = $('#suite-eventlog-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderEventLog(await api('eventlog_scan'));
+    } catch (error) {
+      renderEventLog({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindEventLog() {
+    $('#suite-eventlog-scan')?.addEventListener('click', scanEventLog);
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -2113,6 +2291,9 @@
     bindClockSync();
     bindPlatformSecurity();
     bindUsbStorage();
+    bindLocalAccounts();
+    bindConnections();
+    bindEventLog();
   }
 
   window.DreamAVSecuritySuite = {

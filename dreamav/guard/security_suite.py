@@ -16,10 +16,13 @@ from typing import Any, Callable
 from ..scan import (
     cert_health,
     clock_sync_audit,
+    connection_audit,
     crash_doctor,
     disk_health,
+    eventlog_audit,
     firewall_guard,
     junk_cleaner,
+    local_account_audit,
     path_env_audit,
     platform_security_audit,
     port_exposure,
@@ -113,6 +116,9 @@ class SecuritySuite:
                 {"id": "clock_sync", "label": "系统时钟与时间同步体检", "ready": os.name == "nt"},
                 {"id": "platform_security", "label": "固件与启动安全体检", "ready": os.name == "nt"},
                 {"id": "usb_storage", "label": "USB 存储设备与写保护策略体检", "ready": os.name == "nt"},
+                {"id": "local_account", "label": "本地账户与管理员组体检", "ready": os.name == "nt"},
+                {"id": "connection_audit", "label": "活动网络连接与进程外联体检", "ready": os.name == "nt"},
+                {"id": "eventlog_audit", "label": "系统日志服务与审计可见性体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -326,6 +332,18 @@ class SecuritySuite:
     # ------------------------------------------------------------ USB 存储设备与写保护策略体检
     def usb_storage_scan(self) -> dict[str, Any]:
         return usb_storage_audit.scan_usb_storage()
+
+    # ------------------------------------------------------------ 本地账户与管理员组体检
+    def local_account_scan(self) -> dict[str, Any]:
+        return local_account_audit.scan_local_accounts()
+
+    # ------------------------------------------------------------ 活动网络连接与进程外联体检
+    def connection_scan(self) -> dict[str, Any]:
+        return connection_audit.scan_connections()
+
+    # ------------------------------------------------------------ 系统日志服务与审计可见性体检
+    def eventlog_scan(self) -> dict[str, Any]:
+        return eventlog_audit.scan_eventlog_audit()
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

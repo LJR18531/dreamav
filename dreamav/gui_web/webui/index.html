@@ -1356,6 +1356,33 @@
             <div class="enh-muted" id="suite-usb-summary">只读体检；历史接入记录仅用于核对设备来源，未配置写保护属于 Windows 默认状态。</div>
             <div class="enh-list enh-compact" id="suite-usb-list"><div class="enh-empty">点击「扫描 USB 存储记录」查看历史设备与策略状态</div></div>
           </div>
+
+          <div class="panel-card" id="suite-accounts-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">本地账户与管理员组体检</div><div class="enh-card-sub" title="通过系统自带 PowerShell 只读查询本地用户与内置 Administrators 组（按 SID S-1-5-32-544 定位）；不读取密码哈希或明文，不修改账户、口令、组策略或启用状态。">只读核对本地账户启用状态、密码要求与管理员组成员。</div></div><span class="enh-pill" id="suite-accounts-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-accounts-scan">扫描本地账户</button>
+            </div>
+            <div class="enh-muted" id="suite-accounts-summary">只读体检；禁用账户与系统默认账户不告警，发现项为配置风险线索。</div>
+            <div class="enh-list enh-compact" id="suite-accounts-list"><div class="enh-empty">点击「扫描本地账户」检查内置管理员/来宾与密码要求</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-conns-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">活动网络连接与进程外联体检</div><div class="enh-card-sub" title="只读解析 netstat -ano 的已建立 TCP 连接并映射进程路径；不发起连接、不探测远端、不结束进程、不修改防火墙。仅对可执行文件位于临时/下载/公共目录的进程给出外联关注提示，回环与普通应用目录不误报。">只读查看已建立的 TCP 外联，重点关注临时/下载/公共目录进程。</div></div><span class="enh-pill" id="suite-conns-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-conns-scan">扫描活动连接</button>
+            </div>
+            <div class="enh-muted" id="suite-conns-summary">只读体检；按进程汇总公网/内网连接，不把普通应用目录与回环连接当作风险。</div>
+            <div class="enh-list enh-compact" id="suite-conns-list"><div class="enh-empty">点击「扫描活动连接」查看进程外联与暂存目录线索</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-eventlog-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">系统日志服务与审计可见性体检</div><div class="enh-card-sub" title="只读检查 EventLog 服务启动类型与 Application/System/Security 日志启用状态、最大容量，以及近 30 天 System 104/Security 1102 日志清空事件；不调用 wevtutil、不清空或修改日志、不修改服务；Security 日志读取需要管理员权限，权限不足仅作读取提示。">只读检查事件日志服务、关键日志容量与近期日志清空记录。</div></div><span class="enh-pill" id="suite-eventlog-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-eventlog-scan">扫描事件日志配置</button>
+            </div>
+            <div class="enh-muted" id="suite-eventlog-summary">只读体检；管理员维护也可能清空日志，清空记录仅作需结合变更记录核实的线索。</div>
+            <div class="enh-list enh-compact" id="suite-eventlog-list"><div class="enh-empty">点击「扫描事件日志配置」检查日志服务与关键日志状态</div></div>
+          </div>
         </section>
 
         <!-- 高级防护中心 -->

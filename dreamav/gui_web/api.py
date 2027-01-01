@@ -4417,6 +4417,30 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "findings": [], "devices": []}
 
+    # ---- 本地账户与管理员组体检（只读）
+    def local_account_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().local_account_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "users": [], "admin_members": []}
+
+    # ---- 活动网络连接与进程外联体检（只读）
+    def connection_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().connection_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "processes": [], "connections": []}
+
+    # ---- 系统日志服务与审计可见性体检（只读）
+    def eventlog_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().eventlog_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "logs": [], "cleared_events": []}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:

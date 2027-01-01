@@ -345,8 +345,8 @@ def analyze_usb_storage(snapshot: dict[str, Any]) -> dict[str, Any]:
     if devices:
         _add_finding(
             findings, "info", "usb_storage_history",
-            f"发现 {len(devices)} 条历史 USB 存储设备记录",
-            f"共 {len(class_keys)} 个设备类、{len(devices)} 条实例记录（仅枚举注册表历史，不代表当前已接入，也不读取设备内容）。",
+            f"发现 {len(seen)} 条历史 USB 存储设备记录",
+            f"共 {len(class_keys)} 个设备类、{len(seen)} 条实例记录（仅枚举注册表历史，不代表当前已接入，也不读取设备内容）。",
             "如发现陌生设备，可结合设备接入时间与文件访问记录排查数据拷贝风险。",
         )
         if wp_label.startswith("未配置"):
@@ -356,11 +356,11 @@ def analyze_usb_storage(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "系统未配置 StorageDevicePolicies\\WriteProtect，默认允许对 USB 存储设备读写；这是 Windows 默认状态，不是入侵迹象。",
                 "在需要防止数据被写入/拷贝的环境中，可通过组策略或 WriteProtect=1 启用 USB 写保护。",
             )
-    if policies and policy_labels and devices:
+    if policies and policy_labels and len(seen):
         _add_finding(
             findings, "info", "removable_policy_with_history",
             "已配置可移动存储限制但存在历史接入记录",
-            f"当前策略：{removable_policy_label}；注册表中仍保留 {len(devices)} 条历史设备记录（策略通常不会清除历史枚举项）。",
+            f"当前策略：{removable_policy_label}；注册表中仍保留 {len(seen)} 条历史设备记录（策略通常不会清除历史枚举项）。",
             "策略已限制访问；历史记录仅用于核对设备来源，不代表当前仍可访问。",
         )
 
@@ -372,9 +372,9 @@ def analyze_usb_storage(snapshot: dict[str, Any]) -> dict[str, Any]:
         "ok": True,
         "status": "warn" if counts["medium"] or counts["high"] else "ok",
         "devices": devices,
-        "device_count": len(devices),
+        "device_count": len(seen),
         "class_count": len(class_keys),
-        "truncated": bool(snapshot.get("truncated")),
+        "truncated": bool(snapshot.get("truncated")) or len(seen) > len(devices),
         "write_protect": write_protect,
         "write_protect_label": wp_label,
         "removable_policies": policies,

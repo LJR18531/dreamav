@@ -259,3 +259,46 @@
 - 新增 `tests/test_suite_tools_100.py`（8 项）：时钟同步正常/禁用/NoSync/手动/缺少服务/缺少 Type/NTP 解析/采集异常；固件安全启用/未启用/未知/加固建议/采集异常；USB 历史清单/去重/写保护与拒绝策略/异常值/非预期服务/采集异常；服务巡检已禁用服务降级与正常服务不回归；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **147 passed in 40.91s**；`node --check security_suite.js clarity.js` 通过；`compileall` 通过。
 - 真实只读冒烟（2027-01-01，本机，通过 SecuritySuite 聚合入口）：时钟同步 `ok` 无发现；固件与启动安全 `warn`（1 需关注 + 2 提示）；USB 存储 `ok`（1 条历史记录 + 2 信息项，无风险告警）。均为只读查询，未修改注册表/服务/时钟/策略/固件，未读取 U 盘内容，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。
+
+## 11. 新增只读体检小工具（本地账户/活动连接/事件日志）与 USB 截断修复（2027-01-01）
+
+### 11.1 本地账户与管理员组体检（`dreamav/scan/local_account_audit.py`）
+
+- **只读来源**：固定 Windows PowerShell 脚本调用 `Get-LocalUser` 与 `Get-LocalGroup -SID 'S-1-5-32-544'`（按 SID 定位内置 Administrators 组，避免系统语言差异）只读输出 JSON；不读取密码哈希或明文，不修改账户/口令/启用状态/组策略，不导出账户数据库；`snapshot` 与 `collector` 可注入。
+- **判定规则**：
+  - 内置 Administrator（SID 以 `-500` 结尾）启用：需关注；
+  - 内置 Guest（SID 以 `-501` 结尾）启用：需关注（不再重复按“未要求密码”告警）；
+  - 已启用普通本地账户 `PasswordRequired=False`：需关注；
+  - 禁用账户、`DefaultAccount`/`WDAGUtilityAccount` 等系统默认账户不告警；去重按 SID/名称（大小写不敏感），最多保留 200 个用户与 100 个管理员组成员，计数按全部去重条目统计。
+- API `local_account_scan`（只读）；WebUI 新增「本地账户与管理员组体检」卡片（`suite-accounts-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：8 个本地账户/5 个启用/2 个管理员组成员，发现 2 项需关注（内置 Guest 启用、Lenovo 未要求密码），无读取提示。
+
+### 11.2 活动网络连接与进程外联体检（`dreamav/scan/connection_audit.py`）
+
+- **只读来源**：固定执行 `netstat -ano` 并解析状态为 `ESTABLISHED`/「已建立」的 TCP（兼容 IPv4、IPv6 与方括号端点），按 PID 通过 `QueryFullProcessImageNameW` 只读映射可执行文件路径；不发起连接、不探测远端、不结束进程、不修改防火墙；`connections`/`collector`/`path_resolver`/`env` 可注入。
+- **降噪与判定**：
+  - 仅当进程可执行文件位于用户临时目录、`AppData\Local\Temp`、`Windows\Temp`、下载目录或公共目录，且存在非回环已建立外联时告警：有公网连接为高关注，仅内网/未知为需关注；
+  - 仅整个 `AppData` 不视为暂存目录（正常应用如即时通讯/更新器位于 `AppData\Local` 下不误报）；路径未知或进程已退出时如实留空、不告警；回环连接单独计数不计入外联；
+  - 对外展示最多 100 条连接、30 个进程、100 条发现，`truncated` 仅在非回环外联超过 100 条时为真。
+- API `connection_scan`（只读）；WebUI 新增「活动网络连接与进程外联体检」卡片（`suite-conns-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：已建立 TCP 223 条（回环 134 条），非回环外联 89 条（公网 89、内网 0），涉及 19 个进程，未发现暂存目录进程外联，未误报 `Doubao.exe`、`frpc.exe`、`gtgzgh.exe` 等 `AppData\Local` 下正常应用。
+
+### 11.3 系统日志服务与审计可见性体检（`dreamav/scan/eventlog_audit.py`）
+
+- **只读来源**：`winreg` 只读读取 `HKLM\SYSTEM\CurrentControlSet\Services\EventLog` 的 `Start`；固定 PowerShell 脚本调用 `Get-WinEvent -ListLog` 只读获取 Application/System/Security 的启用状态、最大容量、当前文件大小、记录数与循环模式，并用 `FilterHashtable` 查询近 30 天 System 104 / Security 1102 日志清空事件；不调用 `wevtutil`、不清空或修改日志、不修改服务；`snapshot` 与 `collector` 可注入。
+- **判定规则**：
+  - EventLog 服务缺失或已禁用：需关注；手动启动：提示；注册表读取失败只进读取提示，不误报“服务缺失”；
+  - 关键日志已禁用：需关注；最大容量小于 5 MiB：提示；
+  - 近 30 天出现日志清空事件：按日志聚合为需关注线索，并明确提示管理员维护也可能清空日志，需结合变更记录核实；
+  - Security 日志通常需管理员权限读取，权限不足时仅显示读取提示、不判定为风险；重复日志项按名称去重。
+- API `eventlog_scan`（只读）；WebUI 新增「系统日志服务与审计可见性体检」卡片（`suite-eventlog-card`）。本机真实只读扫描（2027-01-01）：EventLog 服务自动启动，读取到 Application/System 两个关键日志（均启用、最大容量 20.0 MB），近 30 天无清空事件，0 项发现；Security 日志读取权限提示 1 条（非管理员）。
+
+### 11.4 既有缺陷修复与降噪
+
+- **USB 存储体检截断计数修复**：`usb_storage_audit.analyze_usb_storage` 原先用展示列表 `devices` 长度作为 `device_count`，当去重设备超过 200 条时总数错误且 `truncated` 可能为假；现按全部去重设备统计 `device_count`，超过展示上限时强制 `truncated=True`，历史记录说明与策略提示同步使用真实总数。新增 205 条设备回归验证（展示 200 条、总数 205、截断标记为真、无服务误报）。
+- **本地账户体检边界修复**：`enabled_count` 改为按全部去重账户统计（不再只统计前 200 个展示条目）；`snapshot.ok=False` 时把 `warnings` 合并进错误信息；移除冗余空扩展。
+- **事件日志 PowerShell 查询降噪**：修复中文系统“找不到任何与指定的选择条件匹配的事件”被误列为读取警告的问题；仅在日志可读（`-ListLog` 成功）时查询清空事件，避免非管理员环境对 Security 日志产生误导性查询；Security 权限提示改为简明中文说明。
+
+### 11.5 验证（2027-01-01）
+
+- 新增 `tests/test_suite_tools_101.py`（10 项）：本地账户正常/风险组合（内置管理员、Guest、普通账户未要求密码、系统账户跳过、禁用账户跳过）、去重/205 用户计数/错误与警告合并；活动连接 `netstat` 解析（含中文状态、IPv6、去重）、暂存目录判定与低噪声（普通 AppData/边界目录/路径未知不误报）、120 条连接截断与错误注入；事件日志正常/服务禁用/手动/缺失/读取失败不误报、日志禁用与小容量、清空事件按日志聚合与重复日志去重、错误与警告保留；USB 205 条设备截断修复；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **157 passed in 14.32s**；`node --check dreamav\gui_web\webui\security_suite.js clarity.js app.js` 通过；`compileall` 通过。
+- 真实只读冒烟（2027-01-01，本机，经 `WebApi`）：本地账户 `warn`（2 需关注）；活动连接 `ok`（89 条非回环外联/19 进程/0 发现）；事件日志 `ok`（0 发现，Security 权限读取提示 1 条）。均为只读查询，未修改账户/注册表/服务/日志/网络，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。
