@@ -811,3 +811,154 @@ def test_html_hta_embedded_obfuscated_script_uses_intent_engine() -> None:
         b'document.title = "ok";</script></body></html>'
     )
     assert formats.analyze(benign, label="index.html") is None
+
+
+def test_powershell_index_slice_replace_chain_and_dotnet_helpers() -> None:
+    cmd = "vssadmin delete shadows /all /quiet"
+    rev = cmd[::-1]
+    cases = {
+        "index_reverse_join": (
+            f"$a='{rev}'\n"
+            "iex (-join $a[($a.Length-1)..0])\n"
+        ),
+        "index_forward_join": (
+            f"$a='{cmd}'\n"
+            "iex (-join $a[0..($a.Length-1)])\n"
+        ),
+        "index_negative_range": (
+            f"$a='{rev}'\n"
+            "iex $a[-1..-40]\n"
+        ),
+        "replace_chain": (
+            "iex ('vssxadmin delete shadows /all /qZZuiet' "
+            "-replace 'x','' -replace 'ZZ','')\n"
+        ),
+        "regex_replace": (
+            "iex ([regex]::Replace('vssxadmin delete shadows /all /quiet','x',''))\n"
+        ),
+        "string_remove": (
+            "$s='vssxadmin delete shadows /all /quiet'.Remove(3,1)\n"
+            "iex $s\n"
+        ),
+        "string_insert": (
+            "$t='ssadmin delete shadows /all /quiet'.Insert(0,'v')\n"
+            "iex $t\n"
+        ),
+        "string_concat": (
+            "iex ([string]::Concat('vssadmin ','delete shadows /all /quiet'))\n"
+        ),
+        "dollar_subexpression": "iex $('vssadmin delete shadows /all /quiet')\n",
+    }
+    for name, script in cases.items():
+        res = analyze_text(script, filename=f"{name}.ps1")
+        assert res.verdict in ("suspicious", "malicious"), (name, res.to_dict())
+        assert "intent_shadow_wipe" in res.signals, (name, res.signals)
+
+
+def test_powershell_com_dispatch_reconstructed_commands() -> None:
+    cases = {
+        "com_var_run": (
+            "$sh = New-Object -ComObject WScript.Shell\n"
+            "$sh.Run('vssadmin delete shadows /all /quiet', 0, $false)\n"
+        ),
+        "com_var_exec": (
+            "$sh = New-Object -ComObject WScript.Shell\n"
+            "$sh.Exec('vssadmin delete shadows /all /quiet')\n"
+        ),
+        "com_inline_run": (
+            '(New-Object -ComObject WScript.Shell).Run("vssadmin delete shadows /all /quiet")\n'
+        ),
+        "com_shellapp_var": (
+            "$app = New-Object -ComObject Shell.Application\n"
+            "$app.ShellExecute('cmd.exe', '/c vssadmin delete shadows /all /quiet')\n"
+        ),
+        "com_shellapp_inline": (
+            "(New-Object -ComObject Shell.Application)."
+            "ShellExecute('cmd.exe', '/c vssadmin delete shadows /all /quiet')\n"
+        ),
+    }
+    for name, script in cases.items():
+        res = analyze_text(script, filename=f"{name}.ps1")
+        assert res.verdict in ("suspicious", "malicious"), (name, res.to_dict())
+        assert "intent_shadow_wipe" in res.signals, (name, res.signals)
+        assert "intent_ps_com_exec" in res.signals, (name, res.signals)
+
+    benign = analyze_text(
+        "$sh = New-Object -ComObject WScript.Shell\n$sh.Run('notepad.exe')\n",
+        filename="com_benign.ps1",
+    )
+    assert benign.verdict == "clean", benign.to_dict()
+
+
+def test_js_packer_mshta_inline_vbs_colon_and_delayed_expansion() -> None:
+    def _packed(payload: str, words: str, count: int) -> str:
+        return (
+            "eval(function(p,a,c,k,e,d){e=function(c){return c};"
+            "if(!''.replace(/^/,String)){while(c--)d[e(c)]=k[c]||e(c);"
+            "k=[function(e){return d[e]}];e=function(){return'\\\\w+'};c=1};"
+            "while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+e(c)+'\\\\b','g'),k[c]);"
+            f"return p}}('{payload}',62,{count},'{words}'.split('|'),0,{{}}))"
+        )
+
+    packed = _packed(
+        'var 0=new ActiveXObject("WScript.Shell");0.Run("1");',
+        "sh|vssadmin delete shadows /all /quiet|unused",
+        2,
+    )
+    res = analyze_text(packed, filename="packed.js")
+    assert res.verdict in ("suspicious", "malicious"), res.to_dict()
+    assert "intent_shadow_wipe" in res.signals
+    assert "intent_obfuscated_command" in res.signals
+
+    benign_packed = _packed(
+        'var 0=new ActiveXObject("WScript.Shell");0.Popup("1");',
+        "sh|hello|unused",
+        2,
+    )
+    benign_res = analyze_text(benign_packed, filename="packed_benign.js")
+    assert benign_res.verdict == "clean", benign_res.to_dict()
+
+    mshta_cases = {
+        "mshta_vbs": (
+            'mshta vbscript:Execute("CreateObject(""WScript.Shell"").'
+            'Run ""vssadmin delete shadows /all /quiet"",0")\n'
+        ),
+        "mshta_js": (
+            "mshta \"javascript:var sh=new ActiveXObject('WScript.Shell');"
+            "sh.Run('vssadmin delete shadows /all /quiet');\"\n"
+        ),
+    }
+    for name, script in mshta_cases.items():
+        r = analyze_text(script, filename=f"{name}.bat")
+        assert r.verdict in ("suspicious", "malicious"), (name, r.to_dict())
+        assert "intent_shadow_wipe" in r.signals, (name, r.signals)
+        assert "intent_inline_exec" in r.signals, (name, r.signals)
+
+    vbs_cases = {
+        "vbs_colon_exec": (
+            'x = "vssadmin delete shadows /all /quiet": Execute x\n'
+        ),
+        "vbs_colon_run": (
+            'Set sh = CreateObject("WScript.Shell"): '
+            'sh.Run "vssadmin delete shadows /all /quiet", 0\n'
+        ),
+    }
+    for name, script in vbs_cases.items():
+        r = analyze_text(script, filename=f"{name}.vbs")
+        assert r.verdict in ("suspicious", "malicious"), (name, r.to_dict())
+        assert "intent_shadow_wipe" in r.signals, (name, r.signals)
+
+    delayed = analyze_text(
+        'cmd /v:on /c "set x=vssadmin delete shadows /all /quiet & !x!"\n',
+        filename="delayed.bat",
+    )
+    assert delayed.verdict in ("suspicious", "malicious"), delayed.to_dict()
+    assert "intent_shadow_wipe" in delayed.signals
+    assert "intent_obfuscated_command" in delayed.signals
+
+    benign_batch = analyze_text(
+        "mshta about:blank\n"
+        'Set sh = CreateObject("WScript.Shell"): sh.Run "notepad.exe", 0\n',
+        filename="benign.bat",
+    )
+    assert benign_batch.verdict == "clean", benign_batch.to_dict()
