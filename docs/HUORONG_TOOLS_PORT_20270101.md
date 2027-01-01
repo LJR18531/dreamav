@@ -51,3 +51,32 @@
   .\.venv\Scripts\python.exe -m pytest tests\test_network_tools_094.py tests\test_file_shredder_094.py -q
   ```
 - 结果：**20 passed**（2027-01-01）。未在实机执行文件粉碎/修复动作（仅单测注入 mock 执行器与临时目录），不涉及驱动加载。
+
+## 6. 后续增强：R0 文件粉碎与新增原创小工具（0.20.0）
+
+### 6.1 R0 级文件粉碎（`driver/DreamAVKernel/Shred.c` + IOCTL 0x835）
+
+- 驱动版本升至 `0.20.0`（`DREAMAV_DRIVER_VERSION = 0x1400`），新增 `DREAMAV_IOCTL_SHRED_FILE = 0x835`（`METHOD_BUFFERED`，`FILE_WRITE_DATA`）与 `DREAMAV_SHRED_INPUT`（2080 字节）/ `DREAMAV_SHRED_OUTPUT`（32 字节）。
+- 内核路径：严格校验 DOS 绝对路径（拒绝 UNC/设备路径、相对路径、ADS、控制字符、`/`、结尾空格/点、`.`/`..`、受保护根目录与关键系统文件名）→ `IoCreateFileSpecifyDeviceObjectHint` 以 `OBJ_KERNEL_HANDLE | FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | IO_IGNORE_SHARE_ACCESS_CHECK` 打开 → `BCryptGenRandom` 64 KiB 分块随机覆写 1–7 遍并每遍 `ZwFlushBuffersFile` → 截断为 0 并 flush → 优先 POSIX 语义 `FileDispositionInformationEx`（含忽略只读），不支持时回退经典 `FileDispositionInformation`。单文件上限 16 GiB，异步 IRP 由内核同步处理（PASSIVE_LEVEL），返回 `STATUS_SUCCESS` 并由输出结构携带实际 NTSTATUS 与标志位。
+- 用户态 `R0Client.shred_file(path, passes=3, max_bytes=0)` 负责严格参数校验、请求编码、结果解码与删除后 `lexists` 复核（目录项仍存在绝不报成功，挂起删除标记时标 `delete_pending` 并给出中文 NTSTATUS 提示）；`version()` 增加 `secure_delete` 能力位（>= 0x1400）。
+- `FileShredder` 默认 **R0 优先、R3 回退**：驱动缺失/旧版/无权限（winerror 1/2/3/5/50/87/1168）时自动回退 R3，并如实记录 `engine`（`r0` / `r3` / `mixed` / `none`）、`r0_files`、`r3_files` 与回退原因；R0 真实失败（如文件被占用）不回退 R3 重复覆写，保留原文件并记录失败；随机源注入模式跳过 R0。新增 `r0_status()` 与 `file_shred_r0_status` 只读接口，WebUI 卡片显示当前 R0 可用性与历史引擎标签。
+- 本轮只完成静态审计与 Release 构建，**未加载驱动**；驱动需在真实管理员环境按既有驱动审计流程验证后再启用。
+
+### 6.2 弹窗窗口管控（`dreamav/guard/popup_guard.py`）
+
+- 只读枚举当前可见且有标题的顶层窗口（`EnumWindows` + `IsWindowVisible` + 标题/类名/进程路径/PID/owner/用户可写路径），跳过桌面/任务栏等 Shell 类；每个窗口仅保留必要字段，不采集窗口内容。
+- 规则由用户显式维护（最多 200 条，持久化到 `security_suite/popup_guard.json`）：`process`（精确进程名）、`title`（标题子串，忽略大小写）、`class_name`（精确类名），非空字段须全部匹配才命中；默认无规则、无后台循环拦截。
+- `scan()` 只读；`apply_once(confirm=True)` 重新枚举窗口后仅对命中窗口调用 `ShowWindow(SW_HIDE)`，**不结束任何进程、不修改注册表**，不信任客户端窗口句柄；未传严格布尔 `confirm=True` 或规则未启用时不执行并返回 `confirmation_required`。
+- API：`popup_guard_status`、`popup_guard_scan`（读）；`popup_guard_add_rule`、`popup_guard_remove_rule`、`popup_guard_toggle_rule`、`popup_guard_clear_rules`、`popup_guard_apply`（写，受本地会话保护）。WebUI 新增「弹窗窗口管控」卡片（规则增删/启停、扫描窗口、二次确认隐藏、清空规则）。
+
+### 6.3 系统修复与补丁巡检（`dreamav/scan/system_repair.py`）
+
+- 只读体检 `system_health_report()` 聚合：系统版本/UBR（注册表 `CurrentVersion`）、挂起重启标记（CBS `RebootPending`、Windows Update `RebootRequired`、`PendingFileRenameOperations`）、`wuauserv` 与 `TrustedInstaller` 启动类型（仅提示，不自动改动服务）、已安装补丁列表（`Win32_QuickFixEngineering`，解析日期并对超过 120 天无新补丁作提示，不声称缺少具体补丁）、核心系统文件签名/Catalog 完整性（复用 `system_integrity` 只读校验，可关闭）。
+- 修复动作仅两条固定白名单命令：`sfc_scan` → `System32\sfc.exe /scannow`、`dism_restorehealth` → `System32\Dism.exe /Online /Cleanup-Image /RestoreHealth`；均使用绝对路径、不经 shell、不接受任意参数，必须 `confirm is True`（字符串/数字无效）且需要管理员权限；不自动重启，超时（30–7200 秒区间）可中止并如实返回输出末尾与退出码。
+- API：`system_repair_report`（读）、`system_repair_execute`（写，受本地会话保护）；WebUI 新增「系统修复与补丁巡检」卡片（开始巡检、可选核心文件校验、SFC / DISM 二次确认执行）。
+- `clarity.js` 将两张新卡片归入「效率」分组；`SecuritySuite.status()["checklist"]` 增加 `popup_guard` 与 `system_repair`。
+
+### 6.4 验证（2027-01-01）
+
+- 新增 `tests/test_r0_shred_095.py`（R0 结构体/IOCTL 布局、请求编码、删除复核、NTSTATUS 中文提示、参数/只读拒绝、R0 优先、目录 R0、旧驱动回退 R3、R0 真实失败不回退、r0_status）与 `tests/test_system_tools_096.py`（系统巡检正常/警告/错误、补丁解析与陈旧提示、修复命令确认门控与白名单、命令结果/超时/异常、弹窗规则 CRUD/持久化/校验、匹配与只读扫描、确认门控/只隐藏命中/失败计数、UI 与 server 静态接线），两文件 **20 passed in 1.77s**；`node --check` 通过。
+- 驱动 `driver/build.ps1 -Configuration Release` 通过（修复 `ZwWriteFile` 偏移指针 C4133 警告后构建），产物仅签名/校验，未加载。

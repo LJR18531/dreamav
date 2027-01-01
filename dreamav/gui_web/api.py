@@ -4226,6 +4226,77 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "items": []}
 
+    def file_shred_r0_status(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().file_shred_r0_status()
+        except Exception as exc:  # noqa: BLE001
+            return {"available": False, "connected": False, "driver_version": "",
+                    "reason": f"{type(exc).__name__}: {exc}"}
+
+    # ---- 弹窗窗口管控（默认无规则；拦截只隐藏不结束进程，必须显式 confirm=True）
+    def popup_guard_status(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "rules": []}
+
+    def popup_guard_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "windows": [], "matched": []}
+
+    def popup_guard_add_rule(self, process: str = "", title: str = "",
+                             class_name: str = "", note: str = "") -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_add_rule({
+                "process": str(process or ""), "title": str(title or ""),
+                "class_name": str(class_name or ""), "note": str(note or ""),
+                "enabled": True,
+            })
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def popup_guard_remove_rule(self, rule_id: str = "") -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_remove_rule(str(rule_id or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def popup_guard_toggle_rule(self, rule_id: str = "", enabled: bool = True) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_toggle_rule(
+                str(rule_id or ""), enabled is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def popup_guard_clear_rules(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_clear_rules()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def popup_guard_apply(self, confirm: bool = False) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().popup_apply(confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ---- 系统修复与补丁巡检（只读体检；修复命令必须显式 confirm=True）
+    def system_repair_report(self, include_integrity: bool = True) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().system_repair_report(
+                include_integrity=include_integrity is not False)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "checks": [], "actions": []}
+
+    def system_repair_execute(self, action: str = "", confirm: bool = False) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().system_repair_execute(
+                str(action or ""), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:

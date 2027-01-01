@@ -13,7 +13,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from ..scan import system_repair
 from .experience import ExperienceCenter
+from .popup_guard import PopupGuard
 from .shredder import FileShredder
 from .unlocker import FileUnlockService
 from .vault import RansomVault, VaultError
@@ -23,13 +25,16 @@ class SecuritySuite:
     def __init__(self, root: str | os.PathLike[str], *,
                  clock: Callable[[], float] | None = None,
                  scanner: Callable[[bytes, str], Any] | None = None,
-                 unlocker_state_path: str | os.PathLike[str] | None = None) -> None:
+                 unlocker_state_path: str | os.PathLike[str] | None = None,
+                 r0_shred_client: Any | None = None) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.vault = RansomVault(self.root / "ransom_vault", clock=clock)
         self.unlocker = FileUnlockService(clock=clock, state_path=unlocker_state_path)
-        self.shredder = FileShredder(self.root / "file_shred", clock=clock)
+        self.shredder = FileShredder(self.root / "file_shred", clock=clock,
+                                     r0_client=r0_shred_client)
         self.experience = ExperienceCenter(self.root / "experience.json", clock=clock)
+        self.popup_guard = PopupGuard(self.root / "popup_guard.json")
         self._scanner = scanner
         self._tick_lock = threading.Lock()
         self._last_tick = 0.0
@@ -77,7 +82,11 @@ class SecuritySuite:
                 {"id": "mail", "label": "邮件附件防护", "ready": True},
                 {"id": "rightclick", "label": "右键菜单管理", "ready": os.name == "nt"},
                 {"id": "unlocker", "label": "文件解除占用", "ready": os.name == "nt"},
-                {"id": "file_shred", "label": "安全文件粉碎", "ready": True},
+                {"id": "file_shred", "label": "安全文件粉碎", "ready": True,
+                 "r0": self.shredder.r0_status()},
+                {"id": "popup_guard", "label": "弹窗窗口管控", "ready": True,
+                 "rules": self.popup_guard.status()["enabled_rule_count"]},
+                {"id": "system_repair", "label": "系统修复与补丁巡检", "ready": True},
             ],
         }
 
@@ -181,6 +190,38 @@ class SecuritySuite:
             limit_n = 50
         rows = self.shredder.history(limit=limit_n)
         return {"ok": True, "items": rows, "total": len(rows)}
+
+    def file_shred_r0_status(self) -> dict[str, Any]:
+        return self.shredder.r0_status()
+
+    # ------------------------------------------------------------ 弹窗窗口管控
+    def popup_status(self) -> dict[str, Any]:
+        return self.popup_guard.status()
+
+    def popup_scan(self) -> dict[str, Any]:
+        return self.popup_guard.scan()
+
+    def popup_add_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        return self.popup_guard.add_rule(rule if isinstance(rule, dict) else {})
+
+    def popup_remove_rule(self, rule_id: str) -> dict[str, Any]:
+        return self.popup_guard.remove_rule(str(rule_id or ""))
+
+    def popup_toggle_rule(self, rule_id: str, enabled: bool) -> dict[str, Any]:
+        return self.popup_guard.toggle_rule(str(rule_id or ""), bool(enabled))
+
+    def popup_clear_rules(self) -> dict[str, Any]:
+        return self.popup_guard.clear_rules()
+
+    def popup_apply(self, *, confirm: bool = False) -> dict[str, Any]:
+        return self.popup_guard.apply_once(confirm=confirm is True)
+
+    # ------------------------------------------------------------ 系统修复与补丁巡检
+    def system_repair_report(self, *, include_integrity: bool = True) -> dict[str, Any]:
+        return system_repair.system_health_report(include_integrity=include_integrity is not False)
+
+    def system_repair_execute(self, action: str, *, confirm: bool = False) -> dict[str, Any]:
+        return system_repair.repair_system(str(action or ""), confirm=confirm is True)
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

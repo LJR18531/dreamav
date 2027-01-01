@@ -196,6 +196,7 @@ NTSTATUS DreamAVTerminateThread(_In_ const DREAMAV_THREAD_TERMINATE_INPUT *Input
                                 _Out_ PDREAMAV_THREAD_TERMINATE_OUTPUT Output);
 
 /* BootGuard.c */
+NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp);
 VOID DreamAVBootGuardInitialize(_In_ PDRIVER_OBJECT DriverObject);
 VOID DreamAVBootGuardShutdown(VOID);
 NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
@@ -210,7 +211,7 @@ VOID DreamAVBootGuardClearEvents(VOID);
 NTSTATUS DreamAVGetSelfProtection(_Out_ PDREAMAV_SELF_PROTECTION_OUTPUT Output);
 NTSTATUS DreamAVSetSelfProtection(_In_ const DREAMAV_SELF_PROTECTION_INPUT *Input,
                                   _Out_ PDREAMAV_SELF_PROTECTION_OUTPUT Output);
-VOID DreamAVKernelSelfProtectionInitialize(_In_ PDRIVER_OBJECT DriverObject);
+VOID DreamAVKernelSelfProtectionInitialize(VOID);
 VOID DreamAVKernelSelfProtectionShutdown(VOID);
 BOOLEAN DreamAVIsKernelSelfProtectedProcess(_In_opt_ PEPROCESS Process);
 VOID DreamAVKernelSelfProtectionProcessExit(_In_ PEPROCESS Process);
@@ -224,7 +225,7 @@ NTSTATUS DreamAVSetKernelSelfProtection(
     _In_ const DREAMAV_KERNEL_SELF_PROTECTION_INPUT *Input,
     _Out_ PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT Output);
 
-/* Ppl.c */
+/* PplUnavailable.c: legacy status replies only. */
 NTSTATUS DreamAVProcessPplInitialize(VOID);
 VOID DreamAVProcessPplShutdown(VOID);
 VOID DreamAVProcessPplProcessExit(_In_ PEPROCESS Process);
@@ -232,3 +233,7 @@ NTSTATUS DreamAVGetProcessPpl(_In_ const DREAMAV_PROCESS_ID_INPUT *Input,
                               _Out_ PDREAMAV_PROCESS_PPL_OUTPUT Output);
 NTSTATUS DreamAVSetProcessPpl(_In_ const DREAMAV_PROCESS_PPL_INPUT *Input,
                               _Out_ PDREAMAV_PROCESS_PPL_OUTPUT Output);
+
+/* Shred.c: R0 random overwrite + truncate + delete for one validated file. */
+NTSTATUS DreamAVShredFile(_In_ const DREAMAV_SHRED_INPUT *Input,
+                          _Out_ PDREAMAV_SHRED_OUTPUT Output);

@@ -14,7 +14,7 @@ def test_single_file_plan_and_explicit_confirmation(tmp_path: Path) -> None:
     state = tmp_path / "state"
     target = tmp_path / "secret.txt"
     target.write_bytes(b"top-secret-data-" * 64)
-    shredder = FileShredder(state)
+    shredder = FileShredder(state, prefer_r0=False)
 
     plan = shredder.plan(str(target), passes=3)
     assert plan["ok"] is True and plan["kind"] == "file"
@@ -55,7 +55,7 @@ def test_directory_requires_recursive_and_removes_tree(tmp_path: Path) -> None:
     f2 = sub / "b.bin"
     f1.write_bytes(b"A" * 1000)
     f2.write_bytes(b"B" * 2000)
-    shredder = FileShredder(state)
+    shredder = FileShredder(state, prefer_r0=False)
 
     plan = shredder.plan(str(folder))
     assert plan["ok"] is False and "recursive=True" in "；".join(plan["reasons"])
@@ -80,7 +80,7 @@ def test_directory_requires_recursive_and_removes_tree(tmp_path: Path) -> None:
 
 
 def test_empty_directory_and_missing_target(tmp_path: Path) -> None:
-    shredder = FileShredder(tmp_path / "state")
+    shredder = FileShredder(tmp_path / "state", prefer_r0=False)
     empty = tmp_path / "empty"
     empty.mkdir()
     plan = shredder.plan(str(empty))
@@ -131,7 +131,7 @@ def test_failed_file_keeps_original_and_records_partial(tmp_path: Path, monkeypa
     state = tmp_path / "state"
     target = tmp_path / "locked.bin"
     target.write_bytes(b"still here")
-    shredder = FileShredder(state)
+    shredder = FileShredder(state, prefer_r0=False)
     monkeypatch.setattr(FileShredder, "_overwrite_file",
                         staticmethod(lambda path, passes, **kwargs: {"ok": False, "error": "文件被占用"}))
     res = shredder.shred(str(target), confirm=True, passes=1)

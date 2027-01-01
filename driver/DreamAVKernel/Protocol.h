@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00001300u /* 0.19.0: memory scanner v3 embedded PE + scattered deep sampling */
+#define DREAMAV_DRIVER_VERSION 0x00001400u /* 0.20.0: adds R0 secure overwrite+delete IOCTL 0x835 */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -114,7 +114,7 @@
 
 /* 0.13.16 kernel-level self-protection (no EPROCESS patch). The caller becomes
  * the sticky self-protected anchor: object callbacks strip termination/write
- * access, the driver unload pointer is locked, and destructive control IOCTLs
+ * access and destructive control IOCTLs
  * are refused for every other process until the anchor exits or disables it. */
 #define DREAMAV_IOCTL_GET_KERNEL_SELF_PROTECTION \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_READ_DATA)
@@ -122,9 +122,7 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_REMOVE_PROTECTED_PROCESS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x822, METHOD_BUFFERED, FILE_WRITE_DATA)
-/* 0.13.18 experimental PPL-like protection (writes EPROCESS protection bytes
- * only for explicitly confirmed, bounded, non-system targets; not a Microsoft
- * PPL/ELAM grant). 0x823 = set/clear, 0x824 = query. */
+/* Legacy PPL experiment: reserved for compatibility, unsupported since 0.19.1. */
 #define DREAMAV_IOCTL_SET_PROCESS_PPL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x823, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_GET_PROCESS_PPL \
@@ -146,12 +144,9 @@
 #define DREAMAV_IOCTL_GET_THREAD_EVENT_V2 \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82A, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 
-/* 0.16.0: MBR/GPT/boot-sector write guard.  The driver lazily attaches a
- * small filter above each disk FDO when the guard is enabled.  The protected
- * range defaults to the first 1 MiB of every disk; raw writes overlapping that
- * range, partition-table controls and write/format SCSI pass-through commands
- * are recorded in monitor mode and denied in block mode unless the caller is
- * PID 4, the enabling PID, or an explicit allow-list PID. */
+/* 0.16.0 BootGuard ABI retained for compatibility. Disk attachment is disabled:
+ * SET in MONITOR/BLOCK returns STATUS_NOT_SUPPORTED. GET, SET OFF and CLEAR
+ * report OFF, Active=0, AttachedDisks=0 and LastError=STATUS_NOT_SUPPORTED. */
 #define DREAMAV_IOCTL_SET_BOOT_GUARD \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82B, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_GET_BOOT_GUARD \
@@ -179,6 +174,40 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x833, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_IOCTL_GET_MEMORY_GUARD \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x834, METHOD_BUFFERED, FILE_READ_DATA)
+
+/* 0.20.0: R0 secure overwrite+delete for one regular file. Admin-only write
+ * IOCTL; runs synchronously at PASSIVE_LEVEL and reports the detailed result
+ * in DREAMAV_SHRED_OUTPUT (IOCTL status is SUCCESS once buffers are valid). */
+#define DREAMAV_IOCTL_SHRED_FILE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x835, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+#define DREAMAV_SHRED_MAX_PASSES 7u
+#define DREAMAV_SHRED_MAX_FILE_BYTES (16ull * 1024ull * 1024ull * 1024ull)
+#define DREAMAV_SHRED_FLAG_OVERWRITTEN 0x00000001u
+#define DREAMAV_SHRED_FLAG_TRUNCATED 0x00000002u
+#define DREAMAV_SHRED_FLAG_DELETED 0x00000004u
+#define DREAMAV_SHRED_FLAG_DELETE_PENDING 0x00000008u
+#define DREAMAV_SHRED_FLAG_FALLBACK_DISPOSITION 0x00000010u
+
+typedef struct _DREAMAV_SHRED_INPUT {
+    ULONG Size;       /* sizeof(DREAMAV_SHRED_INPUT) */
+    ULONG Flags;      /* must be zero */
+    ULONG Passes;     /* 1..DREAMAV_SHRED_MAX_PASSES */
+    ULONG PathChars;  /* Path length in WCHARs, excluding NUL */
+    ULONG64 MaxBytes; /* 0 = driver hard cap, else caller cap (clamped by cap) */
+    ULONG Reserved;
+    ULONG Reserved2;
+    WCHAR Path[DREAMAV_MAX_PATH_CHARS];
+} DREAMAV_SHRED_INPUT, *PDREAMAV_SHRED_INPUT;
+
+typedef struct _DREAMAV_SHRED_OUTPUT {
+    ULONG NtStatus;
+    ULONG PassesCompleted;
+    ULONG Flags;
+    ULONG Reserved;
+    ULONG64 FileSize;
+    ULONG64 BytesWritten;
+} DREAMAV_SHRED_OUTPUT, *PDREAMAV_SHRED_OUTPUT;
 
 #define DREAMAV_BOOT_MODE_OFF 0u
 #define DREAMAV_BOOT_MODE_MONITOR 1u
@@ -349,8 +378,8 @@ typedef struct _DREAMAV_THREAD_TERMINATE_OUTPUT {
     ULONG Terminated;
 } DREAMAV_THREAD_TERMINATE_OUTPUT, *PDREAMAV_THREAD_TERMINATE_OUTPUT;
 
-/* Experimental self-only PPL-like protection. This is a direct EPROCESS patch,
- * not a Microsoft PPL/ELAM grant. The target is always the caller process. */
+/* Legacy self-only experiment: layout retained for unsupported replies.
+ * These constants do not advertise a PPL/ELAM capability. */
 #define DREAMAV_SELF_PROTECTION_FLAG_CONFIRMED 0x00000001u
 #define DREAMAV_SELF_PROTECTION_LEVEL 0x31u /* PPL light, Antimalware signer */
 #define DREAMAV_SELF_PROTECTION_SIGNATURE 0x07u
@@ -376,7 +405,7 @@ typedef struct _DREAMAV_SELF_PROTECTION_OUTPUT {
 
 /* 0.13.16 kernel-level self-protection status. No PPL/signature fields are
  * faked: this protection is enforced by process/thread object callbacks,
- * sticky control-plane checks and the locked driver unload path. */
+ * and control-plane checks. UnloadLocked is always zero since 0.19.1. */
 #define DREAMAV_KERNEL_SELF_FLAG_CONFIRMED 0x00000001u
 
 typedef struct _DREAMAV_KERNEL_SELF_PROTECTION_INPUT {
@@ -399,10 +428,7 @@ typedef struct _DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT {
     ULONG RegistryBlocked;
 } DREAMAV_KERNEL_SELF_PROTECTION_OUTPUT, *PDREAMAV_KERNEL_SELF_PROTECTION_OUTPUT;
 
-/* 0.13.18 process PPL-like (experimental EPROCESS approximation). Not an
- * official PPL/ELAM grant: requires an explicit CONFIRMED flag, refuses
- * critical system images and already-protected processes, keeps original
- * bytes and reverts them on clear/exit/driver unload. */
+/* Existing clients expect a fixed reply with NtStatus and Reason. */
 #define DREAMAV_MAX_PPL_PROCESSES 16u
 #define DREAMAV_PPL_FLAG_CONFIRMED 0x00000001u
 #define DREAMAV_PPL_LEVEL_ANTIMALWARE 1u

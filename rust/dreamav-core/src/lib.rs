@@ -9,6 +9,7 @@
 //!     `dreamav_core_free_string`)
 //!   - `dreamav-core` CLI for standalone checks and scripts.
 
+pub mod adaptive;
 pub mod apiguard;
 pub mod apirules;
 pub mod behaviorgraph;
@@ -175,6 +176,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             "guardcmd": guardcmd::info_json(),
             "behaviorgraph": behaviorgraph::info_json(),
             "correlator": correlator::info_json(),
+            "adaptive": adaptive::info_json(),
             "smartguard": smartguard::info_json(),
         })),
 
@@ -411,6 +413,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         other if other.starts_with("guardcmd.") => guardcmd::dispatch(other, req),
         other if other.starts_with("behaviorgraph.") => behaviorgraph::dispatch(other, req),
         other if other.starts_with("correlator.") => correlator::dispatch(other, req),
+        other if other.starts_with("adaptive.") => adaptive::dispatch(other, req),
         other if other.starts_with("smartguard.") => smartguard::dispatch(other, req),
 
         other => Err(format!("未知操作：{other}")),

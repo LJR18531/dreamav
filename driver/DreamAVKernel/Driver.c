@@ -4,6 +4,17 @@
  * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
 #pragma warning(disable: 4996)
 
+DRIVER_INITIALIZE DriverEntry;
+static DRIVER_UNLOAD DreamAVUnload;
+_Dispatch_type_(IRP_MJ_CREATE)
+_Dispatch_type_(IRP_MJ_CLEANUP)
+_Dispatch_type_(IRP_MJ_CLOSE)
+_Dispatch_type_(IRP_MJ_READ)
+_Dispatch_type_(IRP_MJ_WRITE)
+_Dispatch_type_(IRP_MJ_FLUSH_BUFFERS)
+_Dispatch_type_(IRP_MJ_DEVICE_CONTROL)
+static DRIVER_DISPATCH DreamAVDispatch;
+static NTSTATUS DreamAVDeviceControl(_Inout_ PIRP Irp);
 
 /* Status-only telemetry for the interactive user: read access is enough for
  * GET_VERSION/GET_STATUS/GET_PROTECTION_STATUS/audit-status queries. Every
@@ -31,6 +42,9 @@ C_ASSERT(sizeof(DREAMAV_HANDLE_AUDIT_STATUS) == 32);
 C_ASSERT(sizeof(DREAMAV_HANDLE_EVENT) == 40);
 C_ASSERT(sizeof(DREAMAV_THREAD_GUARD_INPUT) == 8);
 C_ASSERT(sizeof(DREAMAV_THREAD_GUARD_STATUS) == 32);
+C_ASSERT(sizeof(DREAMAV_BOOT_GUARD_INPUT) == 48);
+C_ASSERT(sizeof(DREAMAV_BOOT_GUARD_STATUS) == 84);
+C_ASSERT(sizeof(DREAMAV_BOOT_EVENT) == 56);
 C_ASSERT(sizeof(DREAMAV_PATH_INPUT) == 2056);
 C_ASSERT(sizeof(DREAMAV_KEY_INPUT) == 2572);
 C_ASSERT(sizeof(DREAMAV_EVENT) == 4640);
@@ -109,23 +123,44 @@ LIST_ENTRY g_EventList;
 
 static UNICODE_STRING g_DeviceName;
 static UNICODE_STRING g_SymbolicLinkName;
+static BOOLEAN g_SymbolicLinkCreated;
 static const GUID g_DeviceClassGuid =
     {0x9b2f0e11, 0x4c5a, 0x4c2e, {0x9a, 0x36, 0x6d, 0x0f, 0x5a, 0x2e, 0x71, 0x01}};
 
-static VOID DreamAVCopyPath(_Out_ PUNICODE_STRING Destination, _Out_writes_(Chars) PWCHAR Buffer,
-                            _In_ ULONG Chars, _In_ PCUNICODE_STRING Source)
+/* The caller holds the captured METHOD_BUFFERED input until the entry has
+ * been copied. A counted string need not have a readable trailing NUL. */
+static ULONG DreamAVTrimmedPathChars(_In_opt_ PCUNICODE_STRING Path, _In_ ULONG Capacity)
 {
-    ULONG count = Source->Length / sizeof(WCHAR);
-    if (count >= Chars) {
-        count = Chars - 1;
+    ULONG chars;
+    if (Path == NULL || Path->Buffer == NULL || Path->Length % sizeof(WCHAR) != 0) {
+        return 0;
     }
-    if (count != 0) {
-        RtlCopyMemory(Buffer, Source->Buffer, count * sizeof(WCHAR));
+    chars = Path->Length / sizeof(WCHAR);
+    if (chars >= Capacity || chars >= DREAMAV_MAX_PATH_CHARS) {
+        return 0;
     }
-    Buffer[count] = L'\0';
-    Destination->Buffer = Buffer;
-    Destination->Length = (USHORT)(count * sizeof(WCHAR));
-    Destination->MaximumLength = (USHORT)(Chars * sizeof(WCHAR));
+    while (chars != 0 && Path->Buffer[chars - 1] == L'\\') {
+        --chars;
+    }
+    return chars;
+}
+
+static PDREAMAV_PATH_ENTRY DreamAVAllocatePathEntry(_In_ PCUNICODE_STRING Path,
+                                                    _In_ ULONG Chars)
+{
+    PDREAMAV_PATH_ENTRY entry;
+    if (Chars == 0 || Chars >= DREAMAV_MAX_PATH_CHARS || Chars > Path->Length / sizeof(WCHAR)) {
+        return NULL;
+    }
+    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
+    if (entry != NULL) {
+        RtlZeroMemory(entry, sizeof(*entry));
+        RtlCopyMemory(entry->Buffer, Path->Buffer, Chars * sizeof(WCHAR));
+        entry->Name.Buffer = entry->Buffer;
+        entry->Name.Length = (USHORT)(Chars * sizeof(WCHAR));
+        entry->Name.MaximumLength = (USHORT)sizeof(entry->Buffer);
+    }
+    return entry;
 }
 
 static BOOLEAN DreamAVPathHasPrefix(_In_ PCUNICODE_STRING Path, _In_ PCWSTR Prefix, _In_ ULONG PrefixChars)
@@ -141,59 +176,30 @@ NTSTATUS DreamAVAddKey(_In_ PCUNICODE_STRING Path, _In_ ULONG Flags,
                        _In_opt_ PCUNICODE_STRING ValuePattern)
 {
     PDREAMAV_PATH_ENTRY entry;
-    UNICODE_STRING normalized;
-    UNICODE_STRING normalizedValue;
-    WCHAR buffer[DREAMAV_MAX_PATH_CHARS];
-    WCHAR valueBuffer[DREAMAV_MAX_VALUE_CHARS];
-    ULONG length;
-    ULONG valueLength = 0;
+    ULONG length = DreamAVTrimmedPathChars(Path, DREAMAV_MAX_PATH_CHARS);
 
-    if ((Flags & ~DREAMAV_PROTECT_SUBTREE) != 0 ||
-        Path == NULL || Path->Buffer == NULL || Path->Length == 0 ||
-        Path->Length >= sizeof(buffer)) {
+    if ((Flags & ~DREAMAV_PROTECT_SUBTREE) != 0 || length == 0 ||
+        length + 1 >= DREAMAV_MAX_PATH_CHARS) {
         return STATUS_INVALID_PARAMETER;
     }
     if (!DreamAVPathHasPrefix(Path, L"\\Registry\\", 10)) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (ValuePattern != NULL && ValuePattern->Length >= sizeof(valueBuffer)) {
+    if (ValuePattern != NULL && ValuePattern->Length != 0 &&
+        (ValuePattern->Buffer == NULL || ValuePattern->Length % sizeof(WCHAR) != 0 ||
+         ValuePattern->Length >= sizeof(entry->ValueBuffer))) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    DreamAVCopyPath(&normalized, buffer, RTL_NUMBER_OF(buffer), Path);
-    length = normalized.Length / sizeof(WCHAR);
-    while (length > 0 && buffer[length - 1] == L'\\') {
-        length--;
-    }
-    if (length == 0 || length + 1 >= RTL_NUMBER_OF(buffer)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    buffer[length] = L'\0';
-    normalized.Length = (USHORT)(length * sizeof(WCHAR));
-
-    RtlZeroMemory(&normalizedValue, sizeof(normalizedValue));
-    if (ValuePattern != NULL && ValuePattern->Length != 0) {
-        DreamAVCopyPath(&normalizedValue, valueBuffer, RTL_NUMBER_OF(valueBuffer), ValuePattern);
-        valueLength = normalizedValue.Length / sizeof(WCHAR);
-        if (valueLength == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
-    }
-
-    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
+    entry = DreamAVAllocatePathEntry(Path, length);
     if (entry == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(entry, sizeof(*entry));
     entry->Flags = Flags & DREAMAV_PROTECT_SUBTREE;
-    RtlCopyMemory(entry->Buffer, buffer, (length + 1) * sizeof(WCHAR));
-    entry->Name.Buffer = entry->Buffer;
-    entry->Name.Length = (USHORT)(length * sizeof(WCHAR));
-    entry->Name.MaximumLength = (USHORT)sizeof(entry->Buffer);
-    if (valueLength != 0) {
-        RtlCopyMemory(entry->ValueBuffer, valueBuffer, (valueLength + 1) * sizeof(WCHAR));
+    if (ValuePattern != NULL && ValuePattern->Length != 0) {
+        RtlCopyMemory(entry->ValueBuffer, ValuePattern->Buffer, ValuePattern->Length);
         entry->ValuePattern.Buffer = entry->ValueBuffer;
-        entry->ValuePattern.Length = (USHORT)(valueLength * sizeof(WCHAR));
+        entry->ValuePattern.Length = ValuePattern->Length;
         entry->ValuePattern.MaximumLength = (USHORT)sizeof(entry->ValueBuffer);
     }
 
@@ -246,12 +252,9 @@ VOID DreamAVClearKeys(VOID)
 NTSTATUS DreamAVAddProcessRule(_In_ PCUNICODE_STRING Path)
 {
     PDREAMAV_PATH_ENTRY entry;
-    UNICODE_STRING normalized;
-    WCHAR buffer[DREAMAV_MAX_PROCESS_CHARS];
-    ULONG length;
+    ULONG length = DreamAVTrimmedPathChars(Path, DREAMAV_MAX_PROCESS_CHARS);
 
-    if (Path == NULL || Path->Buffer == NULL || Path->Length == 0 ||
-        Path->Length >= sizeof(buffer)) {
+    if (length == 0) {
         return STATUS_INVALID_PARAMETER;
     }
     if (!((Path->Buffer[0] >= L'A' && Path->Buffer[0] <= L'Z') ||
@@ -260,26 +263,10 @@ NTSTATUS DreamAVAddProcessRule(_In_ PCUNICODE_STRING Path)
         return STATUS_INVALID_PARAMETER;
     }
 
-    DreamAVCopyPath(&normalized, buffer, RTL_NUMBER_OF(buffer), Path);
-    length = normalized.Length / sizeof(WCHAR);
-    while (length > 0 && buffer[length - 1] == L'\\') {
-        length--;
-    }
-    if (length == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    buffer[length] = L'\0';
-    normalized.Length = (USHORT)(length * sizeof(WCHAR));
-
-    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
+    entry = DreamAVAllocatePathEntry(Path, length);
     if (entry == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(entry, sizeof(*entry));
-    RtlCopyMemory(entry->Buffer, buffer, (length + 1) * sizeof(WCHAR));
-    entry->Name.Buffer = entry->Buffer;
-    entry->Name.Length = (USHORT)(length * sizeof(WCHAR));
-    entry->Name.MaximumLength = (USHORT)sizeof(entry->Buffer);
 
     DreamAVAcquireExclusiveLock(&g_ProcessLock);
     if (g_ProcessRuleCount >= DREAMAV_MAX_PROCESS_RULES) {
@@ -326,37 +313,19 @@ VOID DreamAVClearProcessRules(VOID)
 NTSTATUS DreamAVAddAllowProcess(_In_ PCUNICODE_STRING Path)
 {
     PDREAMAV_PATH_ENTRY entry;
-    UNICODE_STRING normalized;
-    WCHAR buffer[DREAMAV_MAX_PATH_CHARS];
-    ULONG length;
+    ULONG length = DreamAVTrimmedPathChars(Path, DREAMAV_MAX_PATH_CHARS);
 
-    if (Path == NULL || Path->Buffer == NULL || Path->Length == 0 ||
-        Path->Length >= sizeof(buffer)) {
+    if (length == 0) {
         return STATUS_INVALID_PARAMETER;
     }
     if (!DreamAVPathHasPrefix(Path, L"\\Device\\", 8)) {
         return STATUS_INVALID_PARAMETER;
     }
-    DreamAVCopyPath(&normalized, buffer, RTL_NUMBER_OF(buffer), Path);
-    length = normalized.Length / sizeof(WCHAR);
-    while (length > 0 && buffer[length - 1] == L'\\') {
-        length--;
-    }
-    if (length == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    buffer[length] = L'\0';
-    normalized.Length = (USHORT)(length * sizeof(WCHAR));
 
-    entry = (PDREAMAV_PATH_ENTRY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*entry), DREAMAV_TAG);
+    entry = DreamAVAllocatePathEntry(Path, length);
     if (entry == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(entry, sizeof(*entry));
-    RtlCopyMemory(entry->Buffer, buffer, (length + 1) * sizeof(WCHAR));
-    entry->Name.Buffer = entry->Buffer;
-    entry->Name.Length = (USHORT)(length * sizeof(WCHAR));
-    entry->Name.MaximumLength = (USHORT)sizeof(entry->Buffer);
 
     DreamAVAcquireExclusiveLock(&g_AllowLock);
     if (g_AllowProcessCount >= DREAMAV_MAX_ALLOW_PROCESSES) {
@@ -839,7 +808,9 @@ static BOOLEAN DreamAVHashFile(_In_ PCUNICODE_STRING Path, _Out_writes_(32) UCHA
         return FALSE;
     }
     RtlZeroMemory(Digest, 32);
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Path == NULL) {
+    /* Synchronous file I/O requires special kernel APCs even at PASSIVE_LEVEL.
+     * Skip only the optional hash lookup when the registry caller masks them. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || Path == NULL) {
         return FALSE;
     }
     RtlZeroMemory(localDigest, sizeof(localDigest));
@@ -967,7 +938,7 @@ BOOLEAN DreamAVSelfServiceKey(_In_ PCUNICODE_STRING Key)
 
 BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
 {
-    WCHAR buffer[DREAMAV_MAX_PATH_CHARS];
+    PWCHAR buffer;
     UNICODE_STRING image;
     UNICODE_STRING base;
     ULONG chars;
@@ -983,16 +954,18 @@ BOOLEAN DreamAVShouldBlockDriverImage(_In_ PCUNICODE_STRING ImagePath)
 
     if (!DreamAVDriverPolicyActive() || ImagePath == NULL ||
         ImagePath->Buffer == NULL || ImagePath->Length == 0 ||
-        ImagePath->Length >= sizeof(buffer)) {
+        ImagePath->Length >= DREAMAV_MAX_PATH_CHARS * sizeof(WCHAR)) {
         return FALSE;
     }
+    /* Registry.c already captured this counted string in pool memory. Trim
+     * by length only; do not keep a second 2 KiB copy on the callback stack
+     * across the nested file-system and CNG calls. */
+    buffer = ImagePath->Buffer;
     chars = ImagePath->Length / sizeof(WCHAR);
-    RtlCopyMemory(buffer, ImagePath->Buffer, chars * sizeof(WCHAR));
-    buffer[chars] = L'\0';
     while (chars > 0 && (buffer[chars - 1] == L' ' || buffer[chars - 1] == L'\t' ||
                          buffer[chars - 1] == L'\r' || buffer[chars - 1] == L'\n' ||
                          buffer[chars - 1] == L'\0' || buffer[chars - 1] == L'"')) {
-        buffer[--chars] = L'\0';
+        chars--;
     }
     while (start < chars && (buffer[start] == L' ' || buffer[start] == L'\t' || buffer[start] == L'"')) {
         start++;
@@ -1414,18 +1387,26 @@ static VOID DreamAVCompleteIrp(_Inout_ PIRP Irp, _In_ NTSTATUS Status, _In_ ULON
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 }
 
-static NTSTATUS DreamAVUnsupportedRequest(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+/* All objects owned by this driver share one dispatch table. Never interpret
+ * a storage request as a control IOCTL or a control handle as a disk. */
+_Use_decl_annotations_
+static NTSTATUS DreamAVDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-    DreamAVCompleteIrp(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-    return STATUS_INVALID_DEVICE_REQUEST;
-}
-
-static NTSTATUS DreamAVCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
-{
-    UNREFERENCED_PARAMETER(DeviceObject);
-    DreamAVCompleteIrp(Irp, STATUS_SUCCESS, 0);
-    return STATUS_SUCCESS;
+    if (DeviceObject != g_DeviceObject) {
+        return DreamAVBootDispatch(DeviceObject, Irp);
+    }
+    switch (IoGetCurrentIrpStackLocation(Irp)->MajorFunction) {
+    case IRP_MJ_CREATE:
+    case IRP_MJ_CLEANUP:
+    case IRP_MJ_CLOSE:
+        DreamAVCompleteIrp(Irp, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    case IRP_MJ_DEVICE_CONTROL:
+        return DreamAVDeviceControl(Irp);
+    default:
+        DreamAVCompleteIrp(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 }
 
 /* Destructive / control-plane IOCTLs that only the kernel self-protection
@@ -1454,6 +1435,7 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     case DREAMAV_IOCTL_TERMINATE_PROCESS:
     case DREAMAV_IOCTL_TERMINATE_THREAD:
     case DREAMAV_IOCTL_SET_MEMORY_GUARD:
+    case DREAMAV_IOCTL_SHRED_FILE:
     case DREAMAV_IOCTL_SET_DRIVER_POLICY:
     case DREAMAV_IOCTL_SET_DRIVER_HASHES:
     case DREAMAV_IOCTL_BEGIN_DRIVER_HASHES:
@@ -1465,7 +1447,7 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     }
 }
 
-static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+static NTSTATUS DreamAVDeviceControl(_Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
@@ -1475,7 +1457,13 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
     PVOID output = Irp->AssociatedIrp.SystemBuffer;
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR information = 0;
-    UNREFERENCED_PARAMETER(DeviceObject);
+
+    /* This is the control device, not a storage dispatch routine. Its handlers
+     * use pageable data, push locks and PASSIVE_LEVEL-only DDIs. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        DreamAVCompleteIrp(Irp, STATUS_INVALID_DEVICE_STATE, 0);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
 
     if (DreamAVKernelSelfGuardedControl(code) && DreamAVKernelSelfProtectionDenied()) {
         DreamAVCompleteIrp(Irp, STATUS_ACCESS_DENIED, 0);
@@ -1920,26 +1908,18 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
         DreamAVClearAllowProcesses();
         break;
 
-    case DREAMAV_IOCTL_GET_EVENT: {
-        PDREAMAV_EVENT event;
+    case DREAMAV_IOCTL_GET_EVENT:
         if (output == NULL || outputLength < sizeof(DREAMAV_EVENT)) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        event = (PDREAMAV_EVENT)ExAllocatePoolWithTag(
-            NonPagedPoolNx, sizeof(DREAMAV_EVENT), DREAMAV_TAG);
-        if (event == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            break;
-        }
-        status = DreamAVQueuePop(event);
+        /* METHOD_BUFFERED already gives us a writable system buffer. Don't
+         * require a second nonpaged allocation just to drain the queue. */
+        status = DreamAVQueuePop((PDREAMAV_EVENT)output);
         if (NT_SUCCESS(status)) {
-            RtlCopyMemory(output, event, sizeof(DREAMAV_EVENT));
             information = sizeof(DREAMAV_EVENT);
         }
-        ExFreePoolWithTag(event, DREAMAV_TAG);
         break;
-    }
 
     case DREAMAV_IOCTL_CLEAR_EVENTS:
         DreamAVQueueClear();
@@ -2035,6 +2015,20 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
         DreamAVBootGuardClearEvents();
         break;
 
+    case DREAMAV_IOCTL_SHRED_FILE:
+        if (input == NULL || inputLength < sizeof(DREAMAV_SHRED_INPUT) ||
+            output == NULL || outputLength < sizeof(DREAMAV_SHRED_OUTPUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = DreamAVShredFile(
+                (const DREAMAV_SHRED_INPUT *)input,
+                (PDREAMAV_SHRED_OUTPUT)output);
+            if (NT_SUCCESS(status)) {
+                information = sizeof(DREAMAV_SHRED_OUTPUT);
+            }
+        }
+        break;
+
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -2047,16 +2041,25 @@ static NTSTATUS DreamAVDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ P
 static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
+    /* Also used for DriverEntry rollback. A failed IoCreateSymbolicLink
+     * may mean the name belongs to someone else; never delete that link. */
+    if (g_SymbolicLinkCreated) {
+        IoDeleteSymbolicLink(&g_SymbolicLinkName);
+        g_SymbolicLinkCreated = FALSE;
+    }
+
+    /* Unregister all producers before freeing state shared by callbacks. */
     DreamAVThreadAuditShutdown();
     DreamAVImageAuditShutdown();
-    DreamAVBootGuardShutdown();
     DreamAVObjectShutdown();
     DreamAVProcessShutdown();
+    DreamAVRegistryShutdown();
+
+    DreamAVBootGuardShutdown();
     DreamAVProcessQueueClear();
     DreamAVKernelSelfProtectionShutdown();
     DreamAVProcessPplShutdown();
     DreamAVClearProtectedProcesses();
-    DreamAVRegistryShutdown();
     DreamAVClearProcessRules();
     DreamAVClearAllowProcesses();
     DreamAVClearKeys();
@@ -2064,7 +2067,6 @@ static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
     DreamAVQueueDrain();
 
     if (g_DeviceObject != NULL) {
-        IoDeleteSymbolicLink(&g_SymbolicLinkName);
         IoDeleteDevice(g_DeviceObject);
         g_DeviceObject = NULL;
     }
@@ -2073,7 +2075,6 @@ static VOID DreamAVUnload(_In_ PDRIVER_OBJECT DriverObject)
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
-    ULONG majorFunction;
     UNREFERENCED_PARAMETER(RegistryPath);
 
     ExInitializePushLock(&g_KeyLock);
@@ -2089,8 +2090,6 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     InitializeListHead(&g_ProtectedProcessList);
     KeInitializeSpinLock(&g_EventLock);
     InitializeListHead(&g_EventList);
-    DreamAVHandleAuditInitialize();
-    DreamAVBootGuardInitialize(DriverObject);
 
     RtlInitUnicodeString(&g_DeviceName, DREAMAV_DEVICE_NAME);
     RtlInitUnicodeString(&g_SymbolicLinkName, DREAMAV_SYMLINK_NAME);
@@ -2098,16 +2097,19 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     if (!NT_SUCCESS(status)) {
         return status;
     }
+    DreamAVHandleAuditInitialize();
+    DreamAVBootGuardInitialize(DriverObject);
 
-    for (majorFunction = 0; majorFunction <= IRP_MJ_MAXIMUM_FUNCTION; majorFunction++) {
-        DriverObject->MajorFunction[majorFunction] = DreamAVUnsupportedRequest;
-    }
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = DreamAVCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = DreamAVCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DreamAVCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DreamAVDeviceControl;
+    /* Leave unsupported IRPs on the I/O manager's invalid-request handler. */
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = DreamAVDispatch;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = DreamAVDispatch;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DreamAVDispatch;
+    DriverObject->MajorFunction[IRP_MJ_READ] = DreamAVDispatch;
+    DriverObject->MajorFunction[IRP_MJ_WRITE] = DreamAVDispatch;
+    DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = DreamAVDispatch;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DreamAVDispatch;
     DriverObject->DriverUnload = DreamAVUnload;
-    DreamAVKernelSelfProtectionInitialize(DriverObject);
+    DreamAVKernelSelfProtectionInitialize();
     DreamAVProcessPplInitialize();
 
     status = IoCreateDeviceSecure(DriverObject, 0, &g_DeviceName, FILE_DEVICE_UNKNOWN,
@@ -2115,36 +2117,36 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
                                   &DreamAVDeviceSddl, &g_DeviceClassGuid,
                                   &g_DeviceObject);
     if (!NT_SUCCESS(status)) {
-        DreamAVQueueDrain();
-        return status;
+        g_DeviceObject = NULL;
+        goto Fail;
     }
     g_DeviceObject->Flags |= DO_BUFFERED_IO;
 
-    status = IoCreateSymbolicLink(&g_SymbolicLinkName, &g_DeviceName);
-    if (!NT_SUCCESS(status)) {
-        IoDeleteDevice(g_DeviceObject);
-        g_DeviceObject = NULL;
-        DreamAVQueueDrain();
-        return status;
-    }
-
     status = DreamAVRegistryInitialize();
     if (!NT_SUCCESS(status)) {
-        DreamAVUnload(DriverObject);
-        return status;
+        goto Fail;
     }
     status = DreamAVProcessInitialize();
     if (!NT_SUCCESS(status)) {
-        DreamAVUnload(DriverObject);
-        return status;
+        goto Fail;
     }
     status = DreamAVObjectInitialize();
     if (!NT_SUCCESS(status)) {
-        DreamAVUnload(DriverObject);
-        return status;
+        goto Fail;
     }
     DreamAVImageAuditInitialize();
     DreamAVThreadAuditInitialize();
+
+    /* Publish only once all dispatch dependencies are initialized. */
+    status = IoCreateSymbolicLink(&g_SymbolicLinkName, &g_DeviceName);
+    if (!NT_SUCCESS(status)) {
+        goto Fail;
+    }
+    g_SymbolicLinkCreated = TRUE;
     g_DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
+
+Fail:
+    DreamAVUnload(DriverObject);
+    return status;
 }

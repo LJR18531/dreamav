@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00001300  # 0.19.0
+DRIVER_VERSION = 0x00001400  # 0.20.0
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -43,6 +43,7 @@ BOOT_GUARD_DEFAULT_PROTECTED_BYTES = 1024 * 1024
 BOOT_MODE_OFF = 0
 BOOT_MODE_MONITOR = 1
 BOOT_MODE_BLOCK = 2
+BOOT_GUARD_HOLD = "BootGuard 磁盘过滤已暂停，避免影响正常磁盘 I/O；仅支持查询和关闭。"
 BOOT_MODES = {"off": BOOT_MODE_OFF, "monitor": BOOT_MODE_MONITOR, "block": BOOT_MODE_BLOCK}
 BOOT_OPERATIONS = {1: "raw_write", 2: "partition_table", 3: "scsi_passthrough"}
 MAX_DRIVER_RULES = 64
@@ -84,6 +85,23 @@ MEMORY_GUARD_MODE_NAMES = {
     MEMORY_GUARD_DISABLED: "disabled",
     MEMORY_GUARD_MONITOR: "monitor",
     MEMORY_GUARD_BLOCK: "block",
+}
+SHRED_MAX_PASSES = 7
+SHRED_MAX_FILE_BYTES = 16 * 1024 * 1024 * 1024
+SHRED_FLAG_OVERWRITTEN = 0x00000001
+SHRED_FLAG_TRUNCATED = 0x00000002
+SHRED_FLAG_DELETED = 0x00000004
+SHRED_FLAG_DELETE_PENDING = 0x00000008
+SHRED_FLAG_FALLBACK_DISPOSITION = 0x00000010
+SHRED_NTSTATUS_HINTS = {
+    0xC0000022: "拒绝访问",
+    0xC0000034: "文件不存在",
+    0xC0000043: "共享冲突",
+    0xC00000BA: "目标是目录",
+    0xC00000BB: "驱动不支持该操作",
+    0xC000007F: "磁盘空间不足或写入失败",
+    0xC0000280: "拒绝重解析点或符号链接",
+    0xC0000904: "文件超过 R0 粉碎上限（16 GiB）",
 }
 
 MODE_MONITOR = 0
@@ -181,6 +199,7 @@ IOCTL_GET_PROCESS_EVENT = _ctl_code(0x831)
 IOCTL_CLEAR_PROCESS_EVENTS = _ctl_code(0x832, FILE_WRITE_DATA)
 IOCTL_SET_MEMORY_GUARD = _ctl_code(0x833, FILE_WRITE_DATA)
 IOCTL_GET_MEMORY_GUARD = _ctl_code(0x834, FILE_READ_DATA)
+IOCTL_SHRED_FILE = _ctl_code(0x835, FILE_WRITE_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 PROCESS_PPL_FLAG_CONFIRMED = 0x00000001
@@ -472,6 +491,30 @@ class _MemoryGuardStatus(ctypes.Structure):
         ("reduced", wintypes.ULONG),
         ("enable_pid", wintypes.ULONG),
         ("reserved", wintypes.ULONG * 3),
+    ]
+
+
+class _ShredInput(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("passes", wintypes.ULONG),
+        ("path_chars", wintypes.ULONG),
+        ("max_bytes", ctypes.c_uint64),
+        ("reserved", wintypes.ULONG),
+        ("reserved2", wintypes.ULONG),
+        ("path", wintypes.WCHAR * MAX_PATH_CHARS),
+    ]
+
+
+class _ShredOutput(ctypes.Structure):
+    _fields_ = [
+        ("ntstatus", wintypes.ULONG),
+        ("passes_completed", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("file_size", ctypes.c_uint64),
+        ("bytes_written", ctypes.c_uint64),
     ]
 
 
@@ -1039,11 +1082,11 @@ class R0Client:
             "thread_terminate": bool(0x00000D09 <= value.driver_version < 0x00000D0F),
             "self_protection": bool(0x00000D0A <= value.driver_version < 0x00000D0F),
             # 0.13.16: 内核级自保护（锚定调用进程 + 回调粘性剥离句柄权限 +
-            # 控制面锁定 + 卸载锁定），不修改 EPROCESS、不伪造 PPL 字段。
+            # 控制面锁定）。0.19.1 不再改写卸载入口。
             "kernel_self_protection": bool(value.driver_version >= 0x00000D10),
-            # 0.13.18: experimental per-process PPL-like protection (EPROCESS
-            # approximation, not a Microsoft PPL/ELAM grant).
-            "process_ppl": bool(value.driver_version >= 0x00000D12),
+            # The old private-structure experiment is not a supported capability.
+            "process_ppl": False,
+            "process_ppl_ioctl": bool(value.driver_version >= 0x00000D12),
             # 0.13.19: anchor self-protection also shields DreamAV service and
             # software registry keys from non-anchor writers.
             "registry_shield": bool(value.driver_version >= 0x00000D13),
@@ -1057,10 +1100,13 @@ class R0Client:
             "driver_hash_block": bool(value.driver_version >= 0x00000D0C),
             "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
             "driver_hash_unlimited": bool(value.driver_version >= 0x00000D0E),
-            "boot_guard": bool(value.driver_version >= 0x00001000),
+            "boot_guard": False,
+            "boot_guard_ioctl": bool(value.driver_version >= 0x00001000),
             "process_command_line": bool(value.driver_version >= 0x00001100),
             "memory_guard": bool(value.driver_version >= 0x00001200),
             "memory_scanner_v3": bool(value.driver_version >= 0x00001300),
+            # 0.20.0: 内核级随机覆写 + 截断 + POSIX 删除（0x835）。
+            "secure_delete": bool(value.driver_version >= 0x00001400),
         }
 
     def status(self) -> dict[str, Any]:
@@ -1635,9 +1681,8 @@ class R0Client:
 
         Enabling anchors the caller process in the driver: handle access is
         stripped even if the generic list/mode is changed, destructive control
-        IOCTLs are refused for every other process, and the driver unload
-        pointer is cleared until the anchor disables it or exits. Disabling
-        is only accepted from the anchor process itself.
+        IOCTLs are refused for other processes. This no longer changes the
+        driver's unload entry point.
         """
         self._require_write("修改内核级自保护")
         flags = KERNEL_SELF_PROTECTION_FLAG_CONFIRMED if confirmed else 0
@@ -1744,22 +1789,15 @@ class R0Client:
     def set_process_ppl(self, process_id: int, enabled: bool = True, *,
                         level: str = "antimalware",
                         confirmed: bool = True) -> dict[str, Any]:
-        """Enable/disable experimental PPL-like protection for one process.
-
-        Requires driver 0.13.18+ (IOCTL 0x823). This is a PPLcontrol-style
-        EPROCESS approximation (Protection=0x31, SignatureLevel/Section=7 for
-        level ``antimalware``), NOT a Microsoft PPL/ELAM grant. Only
-        non-system, currently-unprotected processes are accepted; clear with
-        ``enabled=False`` to restore the saved original bytes.
-        """
+        """Only legacy cleanup is permitted; do not enable private OS patches."""
         pid = self._validate_pid(process_id)
         level_text = str(level or "antimalware").strip().lower()
         if level_text not in PROCESS_PPL_LEVELS:
             raise ValueError("PPL 等级仅支持 antimalware（PPL-like 反恶意软件签名者）")
-        level_value = PROCESS_PPL_LEVELS[level_text] if enabled else 0
+        if enabled:
+            raise R0Error("实验性进程 PPL 修改已停用，不支持启用。", 50)
         self._require_write("设置进程 PPL 近似保护")
-        flags = PROCESS_PPL_FLAG_CONFIRMED if (enabled and confirmed) else 0
-        request = _ProcessPplInput(pid, 1 if enabled else 0, level_value, flags)
+        request = _ProcessPplInput(pid, 0, 0, 0)
         raw = self._ioctl(IOCTL_SET_PROCESS_PPL, request,
                           output_size=ctypes.sizeof(_ProcessPplOutput))
         result = self._decode_process_ppl(raw)
@@ -1933,6 +1971,8 @@ class R0Client:
         allow = [int(pid) for pid in value.allow_pids[:int(value.allow_count)]]
         return {
             "available": True,
+            "can_enable": False,
+            "disabled_reason": BOOT_GUARD_HOLD,
             "version": int(value.version),
             "mode": names.get(int(value.mode), f"unknown:{int(value.mode)}"),
             "active": bool(value.active),
@@ -1965,12 +2005,7 @@ class R0Client:
     def set_boot_guard(self, mode: Any = "monitor", *,
                        protected_bytes: int = 0,
                        allow_pids: Any = ()) -> dict[str, Any]:
-        """Enable/disable MBR/GPT/boot-sector write protection.
-
-        ``protected_bytes=0`` selects the driver default (1 MiB); explicit
-        values must be 512..16 MiB.  ``allow_pids`` has at most 8 trusted PIDs.
-        The enabling process is always trusted by the driver.
-        """
+        """Allow OFF only. Even monitor mode would attach a disk filter."""
         mode_value = self._boot_mode_value(mode)
         if isinstance(protected_bytes, bool) or not isinstance(protected_bytes, int):
             raise ValueError("protected_bytes must be an integer")
@@ -1983,12 +2018,14 @@ class R0Client:
         pids: list[int] = []
         for raw_pid in allow_pids:
             if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) \
-                    or not 1 <= raw_pid <= 0xFFFFFFFF:
-                raise ValueError("allow_pids entries must be PID integers 1..4294967295")
+                    or not 1 <= raw_pid < 0xFFFFFFFF:
+                raise ValueError("allow_pids entries must be PID integers 1..4294967294")
             if raw_pid not in pids:
                 pids.append(raw_pid)
         if len(pids) > MAX_BOOT_GUARD_ALLOW_PIDS:
             raise ValueError(f"allow_pids supports at most {MAX_BOOT_GUARD_ALLOW_PIDS} PIDs")
+        if mode_value != BOOT_MODE_OFF:
+            raise R0Error(BOOT_GUARD_HOLD, 50)  # ERROR_NOT_SUPPORTED, even on old drivers
         data = _BootGuardInput()
         data.mode = mode_value
         data.flags = 0
@@ -2066,6 +2103,84 @@ class R0Client:
     def clear_events(self) -> None:
         self._require_write("清空驱动事件队列")
         self._ioctl(IOCTL_CLEAR_EVENTS, _ModeInput(0), 0)
+
+    def shred_file(self, path: str, *, passes: int = 3,
+                   max_bytes: int = 0) -> dict[str, Any]:
+        """Ask R0 to random-overwrite, truncate and delete one regular file.
+
+        Only strict absolute local drive paths (``X:\\...``) are accepted.
+        The driver repeats path validation and refuses system directories and
+        critical files. Requires driver 0.20.0+ (IOCTL 0x835); missing/older
+        drivers raise :class:`R0Error` with ``winerror`` so callers can fall
+        back to the user-mode shredder explicitly.
+        """
+        self._require_write("通过内核粉碎文件")
+        if isinstance(passes, bool) or not isinstance(passes, int) or not (
+                1 <= passes <= SHRED_MAX_PASSES):
+            raise ValueError("passes 必须是 1 到 7 的整数")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("max_bytes 必须是非负整数")
+        raw = os.fspath(path) if path is not None else ""
+        if not isinstance(raw, str) or not raw:
+            raise ValueError("路径不能为空")
+        if len(raw) < 4 or not raw[0].isalpha() or raw[1:3] != ":\\":
+            raise ValueError("R0 粉碎只接受绝对本地盘符路径（例如 C:\\dir\\file）")
+        if ":" in raw[2:]:
+            raise ValueError("R0 粉碎不接受备用数据流或设备路径")
+        if "\x00" in raw or "\n" in raw or "\r" in raw:
+            raise ValueError("路径包含非法字符")
+        encoded = raw.encode("utf-16-le")
+        chars = len(encoded) // 2
+        if chars >= MAX_PATH_CHARS:
+            raise ValueError(f"路径过长（最多 {MAX_PATH_CHARS - 1} 个 UTF-16 单元）")
+
+        request = _ShredInput()
+        request.size = ctypes.sizeof(_ShredInput)
+        request.flags = 0
+        request.passes = passes
+        request.path_chars = chars
+        request.max_bytes = int(max_bytes)
+        request.reserved = 0
+        request.reserved2 = 0
+        _write_wide_array(ctypes.addressof(request) + _ShredInput.path.offset,
+                          raw, MAX_PATH_CHARS)
+        raw_out = self._ioctl(IOCTL_SHRED_FILE, request,
+                              output_size=ctypes.sizeof(_ShredOutput))
+        if len(raw_out) < ctypes.sizeof(_ShredOutput):
+            raise R0Error("内核粉碎返回长度无效")
+        value = _ShredOutput.from_buffer_copy(raw_out)
+        ntstatus = int(value.ntstatus)
+        flags = int(value.flags)
+        nt_ok = ntstatus == 0
+        # 文件系统删除在 IOCTL 返回前已经发生（POSIX）或随最后一个句柄关闭发生；
+        # 以目录项是否真正消失作为成功标准，避免把“仅置删除标记”误报为已删除。
+        exists = os.path.lexists(raw)
+        deleted_flag = bool(flags & (SHRED_FLAG_DELETED | SHRED_FLAG_DELETE_PENDING))
+        deleted = bool(nt_ok and deleted_flag and not exists)
+        delete_pending = bool(nt_ok and exists and (flags & SHRED_FLAG_DELETE_PENDING))
+        error = ""
+        if not deleted:
+            if not nt_ok:
+                hint = SHRED_NTSTATUS_HINTS.get(ntstatus, "")
+                error = f"内核粉碎失败: NTSTATUS 0x{ntstatus:08X}" + (f"（{hint}）" if hint else "")
+            elif exists:
+                error = "内核已置删除标记，但文件仍存在（可能被其他句柄映射或占用）"
+            else:
+                error = "内核未确认删除目录项"
+        return {
+            "ok": deleted,
+            "deleted": deleted,
+            "delete_pending": delete_pending,
+            "ntstatus": ntstatus,
+            "flags": flags,
+            "passes_completed": int(value.passes_completed),
+            "file_size": int(value.file_size),
+            "bytes_written": int(value.bytes_written),
+            "overwritten": bool(flags & SHRED_FLAG_OVERWRITTEN),
+            "truncated": bool(flags & SHRED_FLAG_TRUNCATED),
+            "fallback_disposition": bool(flags & SHRED_FLAG_FALLBACK_DISPOSITION),
+            "error": error,
+        }
 
 
 def open_control(device: str = DEFAULT_DEVICE) -> R0Client:

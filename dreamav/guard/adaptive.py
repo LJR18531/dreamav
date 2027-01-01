@@ -29,6 +29,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
+from .. import rust_core as _rust_core
+
 __all__ = [
     "AdaptiveDefenseEngine",
     "AdaptivePolicy",
@@ -180,6 +182,36 @@ class _Actor:
 class AdaptiveDefenseEngine:
     """风险账本 + 分段熔断 + 自动恢复；线程安全，回调在锁外执行。"""
 
+    @property
+    def policy(self) -> AdaptivePolicy:
+        return self._policy
+
+    @policy.setter
+    def policy(self, value: AdaptivePolicy) -> None:
+        self._policy = value
+        handle = getattr(self, "_rust_handle", None)
+        if handle is not None:
+            try:
+                _rust_core.call(
+                    "adaptive.set_policy",
+                    handle=int(handle),
+                    **self._policy_payload(value),
+                )
+            except Exception:  # noqa: BLE001 - 策略同步失败时自动回退 Python
+                self._rust_disable()
+
+    @staticmethod
+    def _policy_payload(policy: AdaptivePolicy) -> dict[str, float]:
+        return {
+            "threshold": float(policy.threshold),
+            "half_life_s": float(policy.half_life_s),
+            "recovery_quiet_s": float(policy.recovery_quiet_s),
+            "cooldown_s": float(policy.cooldown_s),
+            "repeat_window_s": float(policy.repeat_window_s),
+            "signal_retention_s": float(policy.signal_retention_s),
+            "actor_ttl_s": float(policy.actor_ttl_s),
+        }
+
     def __init__(
         self,
         on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -192,6 +224,7 @@ class AdaptiveDefenseEngine:
         signal_retention_s: float = 300.0,
         actor_ttl_s: float = 1800.0,
         clock: Callable[[], float] = time.monotonic,
+        use_rust: bool = True,
     ) -> None:
         self.policy = AdaptivePolicy(
             threshold=threshold, half_life_s=half_life_s,
@@ -207,21 +240,126 @@ class AdaptiveDefenseEngine:
         self.transitions = 0
         self.suppressed = 0
         self.observed = 0
+        self._rust_handle: int | None = None
+        if use_rust:
+            self._init_rust_backend()
+
+    @property
+    def backend(self) -> str:
+        return "rust" if self._rust_handle is not None else "python"
+
+    def _init_rust_backend(self) -> None:
+        try:
+            if not (_rust_core.available() and _rust_core.adaptive_available()):
+                return
+            created = _rust_core.call(
+                "adaptive.create",
+                **self._policy_payload(self._policy),
+            )
+            handle = int((created or {}).get("handle") or 0)
+        except Exception:  # noqa: BLE001 - 旧 DLL/接口异常时自动回退 Python
+            self._rust_handle = None
+            return
+        self._rust_handle = handle if handle > 0 else None
+        if self._rust_handle is not None and isinstance(created, dict):
+            self._sync_rust_counters(created)
+
+    def _rust_disable(self) -> None:
+        handle = self._rust_handle
+        self._rust_handle = None
+        if handle is not None:
+            try:
+                _rust_core.call("adaptive.destroy", handle=int(handle))
+            except BaseException:  # noqa: BLE001 - 退出/回退阶段不再抛出
+                pass
+        if hasattr(self, "_actors"):
+            self._reset_python_state()
+
+    def close(self) -> None:
+        self._rust_disable()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except BaseException:  # noqa: BLE001
+            pass
+
+    def _sync_rust_counters(self, response: dict[str, Any]) -> None:
+        counters = response.get("counters")
+        source = counters if isinstance(counters, dict) else response
+        for key in ("observed", "transitions", "suppressed"):
+            if key in source:
+                try:
+                    setattr(self, key, int(source[key] or 0))
+                except (TypeError, ValueError):
+                    pass
 
     # ------------------------------------------------------------ 外部接口
     def observe(self, signal: dict[str, Any]) -> dict[str, Any] | None:
         """消费一条归一化事件；仅在等级变化时返回并触发熔断事件。"""
-        now = float(self._clock())
+        handle = self._rust_handle
+        if handle is not None:
+            now = float(self._clock())
+            try:
+                response = _rust_core.call(
+                    "adaptive.observe",
+                    handle=int(handle),
+                    now=repr(now),
+                    signal=signal,
+                )
+            except Exception:  # noqa: BLE001 - 运行时异常自动回退 Python
+                self._rust_disable()
+            else:
+                if isinstance(response, dict):
+                    self._sync_rust_counters(response)
+                    event = response.get("event")
+                    if isinstance(event, dict):
+                        if self._on_event is not None:
+                            self._on_event(event)
+                        return event
+                    return None
+                self._rust_disable()
+            return self._observe_python(signal, now)
+        return self._observe_python(signal)
+
+    def _observe_python(
+        self,
+        signal: dict[str, Any],
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        current = float(self._clock() if now is None else now)
         event: dict[str, Any] | None = None
         with self._lock:
-            processed = self._observe_locked(signal, now)
-            event = processed
+            event = self._observe_locked(signal, current)
         if event is not None and self._on_event is not None:
             self._on_event(event)
         return event
 
     def tick(self, now: float | None = None) -> list[dict[str, Any]]:
         """推进衰减：自动降级/释放长时间无新信号的 actor。"""
+        current = float(self._clock() if now is None else now)
+        handle = self._rust_handle
+        if handle is not None:
+            try:
+                response = _rust_core.call("adaptive.tick", handle=int(handle), now=repr(current))
+            except Exception:  # noqa: BLE001
+                self._rust_disable()
+            else:
+                if isinstance(response, dict):
+                    self._sync_rust_counters(response)
+                    events = [
+                        item for item in (response.get("events") or [])
+                        if isinstance(item, dict)
+                    ]
+                    if self._on_event is not None:
+                        for event in events:
+                            self._on_event(event)
+                    return events
+                self._rust_disable()
+            return self._tick_python(current)
+        return self._tick_python(current)
+
+    def _tick_python(self, now: float | None = None) -> list[dict[str, Any]]:
         current = float(self._clock() if now is None else now)
         events: list[dict[str, Any]] = []
         with self._lock:
@@ -253,14 +391,30 @@ class AdaptiveDefenseEngine:
         return events
 
     def status(self) -> dict[str, Any]:
-        now = float(self._clock())
+        handle = self._rust_handle
+        if handle is not None:
+            now = float(self._clock())
+            try:
+                response = _rust_core.call("adaptive.status", handle=int(handle), now=repr(now))
+            except Exception:  # noqa: BLE001
+                self._rust_disable()
+            else:
+                if isinstance(response, dict):
+                    self._sync_rust_counters(response)
+                    return response
+                self._rust_disable()
+            return self._status_python(now)
+        return self._status_python()
+
+    def _status_python(self, now: float | None = None) -> dict[str, Any]:
+        current = float(self._clock() if now is None else now)
         with self._lock:
             levels = {"watch": 0, "contain": 0, "lockdown": 0}
             rows: list[dict[str, Any]] = []
             for actor in self._actors.values():
-                risk = self._decay(actor, now)
+                risk = self._decay(actor, current)
                 tier = self.policy.tier_for(risk)
-                distinct = self._distinct_count(actor, now)
+                distinct = self._distinct_count(actor, current)
                 if tier != "normal":
                     levels[tier] += 1
                 rows.append({
@@ -292,6 +446,20 @@ class AdaptiveDefenseEngine:
             }
 
     def reset(self) -> None:
+        handle = self._rust_handle
+        if handle is not None:
+            try:
+                response = _rust_core.call("adaptive.reset", handle=int(handle))
+            except Exception:  # noqa: BLE001
+                self._rust_disable()
+            else:
+                if isinstance(response, dict):
+                    self._sync_rust_counters(response)
+                else:
+                    self._rust_disable()
+        self._reset_python_state()
+
+    def _reset_python_state(self) -> None:
         with self._lock:
             self._actors.clear()
             self._recent.clear()

@@ -962,6 +962,19 @@
     setShredExecEnabled(true);
   }
 
+  async function refreshShredEngine() {
+    const info = $('#suite-shred-engine-info');
+    if (!info) return;
+    const res = await api('file_shred_r0_status');
+    if (res && res.available) {
+      info.textContent = `R0 引擎可用（驱动 ${res.driver_version || '0.20.0+'}）：随机覆写、截断与删除在驱动内完成。`;
+    } else if (res && res.connected && res.reason && res.reason.includes('0.20.0')) {
+      info.textContent = `R0 驱动版本过旧${res.driver_version ? `（当前 ${res.driver_version}）` : ''}：将回退 R3 用户态覆写删除。`;
+    } else {
+      info.textContent = `R0 引擎不可用（${(res && res.reason) || '驱动未加载'}）：将回退 R3 用户态覆写删除，结果会标注所用引擎。`;
+    }
+  }
+
   async function loadShredHistory() {
     const list = $('#suite-shred-history');
     const info = $('#suite-shred-history-info');
@@ -977,8 +990,11 @@
       list.innerHTML = '<div class="enh-empty">暂无粉碎记录</div>';
       return;
     }
-    list.innerHTML = items.map((row) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(row.path || '')} <span class="enh-chip">${esc(row.status === 'shredded' ? '已完成' : row.status === 'partial' ? '部分完成' : '失败')}</span></div>` +
-      `<div class="enh-row-sub">${esc(row.time || '')} · ${row.files || 0} 文件 · ${esc(fmtSize(row.bytes || 0))} · ${row.passes || 0} 遍${row.failed_count ? ` · 失败 ${row.failed_count}` : ''}</div></div></div>`).join('');
+    list.innerHTML = items.map((row) => {
+      const engineLabel = row.engine === 'r0' ? 'R0 内核' : row.engine === 'mixed' ? `R0 ${row.r0_files || 0} / R3 ${row.r3_files || 0}` : row.engine === 'r3' ? 'R3 用户态' : '';
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(row.path || '')} <span class="enh-chip">${esc(row.status === 'shredded' ? '已完成' : row.status === 'partial' ? '部分完成' : '失败')}</span>${engineLabel ? ` <span class="enh-chip">${esc(engineLabel)}</span>` : ''}</div>` +
+        `<div class="enh-row-sub">${esc(row.time || '')} · ${row.files || 0} 文件 · ${esc(fmtSize(row.bytes || 0))} · ${row.passes || 0} 遍${row.failed_count ? ` · 失败 ${row.failed_count}` : ''}</div></div></div>`;
+    }).join('');
   }
 
   function readShredForm() {
@@ -1008,6 +1024,9 @@
     });
     $('#suite-shred-exec')?.addEventListener('click', async () => {
       if (!shredPlan || !shredPlan.plan) return;
+      const pill = $('#suite-shred-pill');
+      const info = $('#suite-shred-plan-info');
+      const list = $('#suite-shred-plan-list');
       const form = readShredForm();
       if (form.path !== shredPlan.path || form.recursive !== shredPlan.recursive || form.passes !== shredPlan.passes) {
         clearShredPlan('输入已变化，请重新生成粉碎计划');
@@ -1017,15 +1036,15 @@
       const plan = shredPlan.plan;
       const detail = `即将不可恢复地粉碎：${plan.path}\n` +
         `类型：${plan.kind === 'directory' ? '目录（递归）' : '文件'}；文件数：${plan.file_count || 0}；大小：${plan.total_size_text || '0 B'}；覆写遍数：${plan.passes || 3}。\n` +
+        '优先使用 R0 内核随机覆写 + 截断 + 删除；驱动不可用时回退 R3 用户态覆写删除。\n' +
         '执行后将无法恢复。请再次确认这是你要永久删除的内容。';
       const ok = await secureConfirm('确认永久粉碎', detail, '确认粉碎', true);
       if (!ok) return;
+      if (pill) pill.textContent = '粉碎中…';
+      if (info) info.textContent = '正在执行粉碎（R0 内核优先，必要时回退 R3）…';
       const res = await api('file_shred_execute', plan.path, true, form.recursive, form.passes);
       shredPlan = null;
       setShredExecEnabled(false);
-      const pill = $('#suite-shred-pill');
-      const info = $('#suite-shred-plan-info');
-      const list = $('#suite-shred-plan-list');
       if (res && res.ok) {
         if (pill) pill.textContent = `已粉碎 ${res.files_shredded || 0} 个文件`;
         if (info) info.textContent = res.message || '文件粉碎已完成。';
@@ -1043,6 +1062,227 @@
         toast(`粉碎失败：${(res && (res.error || res.message)) || '未知错误'}`, 'error');
       }
       void loadShredHistory();
+      void refreshShredEngine();
+    });
+  }
+
+  /* ------------------------------------------------------------ 系统修复与补丁巡检 */
+  const SYSREPAIR_STATUS_LABELS = { ok: '正常', info: '信息', warn: '注意', error: '异常' };
+
+  function renderSystemRepair(data) {
+    const pill = $('#suite-sysrepair-pill');
+    const summary = $('#suite-sysrepair-summary');
+    const list = $('#suite-sysrepair-list');
+    const sfcBtn = $('#suite-sysrepair-sfc');
+    const dismBtn = $('#suite-sysrepair-dism');
+    if (!list) return;
+    if (!data || data.ok === false) {
+      if (pill) pill.textContent = '巡检失败';
+      if (summary) summary.textContent = (data && data.error) || '系统巡检失败';
+      list.innerHTML = `<div class="enh-empty">${esc((data && data.error) || '系统巡检失败')}</div>`;
+      if (sfcBtn) sfcBtn.disabled = true;
+      if (dismBtn) dismBtn.disabled = true;
+      return;
+    }
+    const checks = data.checks || [];
+    if (pill) pill.textContent = data.status === 'error' ? '发现异常' : data.status === 'warn' ? `${data.warnings || 0} 项注意` : '状态正常';
+    if (summary) {
+      const latest = data.latest_hotfix && data.latest_hotfix.installed_on ? `；最新可读补丁 ${data.latest_hotfix.installed_on}` : '';
+      summary.textContent = `只读巡检：${checks.length} 项检查，${data.warnings || 0} 项注意、${data.errors || 0} 项异常；已读取补丁记录 ${data.hotfix_count || 0} 条${latest}。`;
+    }
+    list.innerHTML = checks.map((c) => {
+      const st = c.status || 'info';
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(c.label || c.id || '')} <span class="enh-chip">${esc(SYSREPAIR_STATUS_LABELS[st] || st)}</span></div>` +
+        `<div class="enh-row-sub">${esc(c.summary || '')}${c.detail ? ' · ' + esc(c.detail) : ''}</div></div></div>`;
+    }).join('') || '<div class="enh-empty">未返回检查项</div>';
+    if (sfcBtn) sfcBtn.disabled = false;
+    if (dismBtn) dismBtn.disabled = false;
+  }
+
+  async function runSystemRepairReport() {
+    const pill = $('#suite-sysrepair-pill');
+    const summary = $('#suite-sysrepair-summary');
+    const sfcBtn = $('#suite-sysrepair-sfc');
+    const dismBtn = $('#suite-sysrepair-dism');
+    if (pill) pill.textContent = '巡检中…';
+    if (summary) summary.textContent = '正在读取系统状态与补丁记录；勾选核心文件校验时可能需要数秒…';
+    if (sfcBtn) sfcBtn.disabled = true;
+    if (dismBtn) dismBtn.disabled = true;
+    const includeIntegrity = Boolean($('#suite-sysrepair-integrity')?.checked);
+    try {
+      const data = await api('system_repair_report', includeIntegrity);
+      renderSystemRepair(data);
+    } catch (error) {
+      renderSystemRepair({ ok: false, error: (error && error.message) || String(error) });
+    }
+  }
+
+  async function runSystemRepairAction(action) {
+    const label = action === 'sfc_scan' ? 'SFC 系统文件扫描修复' : 'DISM 组件存储修复';
+    const commandText = action === 'sfc_scan' ? 'sfc /scannow' : 'DISM /Online /Cleanup-Image /RestoreHealth';
+    const ok = await secureConfirm(label,
+      `将运行固定系统命令 ${commandText}（使用 System32 绝对路径，不经 shell，无其他参数）。\n需要管理员权限，可能耗时数分钟到数十分钟，期间系统可能变慢；不会自动重启。是否继续？`,
+      '确认运行', true);
+    if (!ok) return;
+    const pill = $('#suite-sysrepair-pill');
+    const info = $('#suite-sysrepair-action-info');
+    const list = $('#suite-sysrepair-list');
+    if (pill) pill.textContent = '修复中…';
+    if (info) info.textContent = `正在运行 ${commandText}，请耐心等待，不要关闭程序…`;
+    const res = await api('system_repair_execute', action, true);
+    if (res && res.ok) {
+      if (pill) pill.textContent = '修复命令完成';
+      if (info) info.textContent = `${label} 已完成（退出码 0，耗时 ${Math.round((res.elapsed_ms || 0) / 1000)} 秒）。${res.note || ''}`;
+      toast(`${label} 已完成`);
+    } else if (res && res.executed) {
+      if (pill) pill.textContent = res.timed_out ? '执行超时' : '修复失败';
+      const tail = [res.stdout_tail, res.stderr_tail].filter(Boolean).join('\n').slice(-1800);
+      if (info) info.textContent = `${label} 未成功：${res.error || '未知错误'}${res.timed_out ? '（执行超时）' : ''}。${res.note || ''}`;
+      if (list && tail) list.innerHTML = `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(label)} 输出末尾</div><div class="enh-row-sub" style="white-space:pre-wrap">${esc(tail)}</div></div></div>`;
+      toast(`${label} 未成功：${res.error || '未知错误'}`, 'error');
+    } else {
+      if (pill) pill.textContent = '未执行';
+      if (info) info.textContent = (res && (res.message || res.error)) || '未执行系统修复';
+      toast((res && (res.error || res.message)) || '未执行系统修复', 'error');
+    }
+  }
+
+  function bindSystemRepair() {
+    $('#suite-sysrepair-run')?.addEventListener('click', runSystemRepairReport);
+    $('#suite-sysrepair-sfc')?.addEventListener('click', () => runSystemRepairAction('sfc_scan'));
+    $('#suite-sysrepair-dism')?.addEventListener('click', () => runSystemRepairAction('dism_restorehealth'));
+  }
+
+  /* ------------------------------------------------------------ 弹窗窗口管控 */
+  let popupStatus = null;
+
+  function renderPopupRules(status) {
+    popupStatus = status || null;
+    const list = $('#suite-popup-rules');
+    const pill = $('#suite-popup-pill');
+    const applyBtn = $('#suite-popup-apply');
+    const rules = (status && status.rules) || [];
+    const enabled = (status && status.enabled_rule_count) || 0;
+    if (applyBtn) applyBtn.disabled = enabled === 0;
+    if (pill && pill.textContent === '未扫描') pill.textContent = `${enabled} 条启用`;
+    if (!list) return;
+    if (!rules.length) {
+      list.innerHTML = '<div class="enh-empty">暂无弹窗拦截规则（默认不拦截任何窗口）</div>';
+      return;
+    }
+    list.innerHTML = rules.map((r) => {
+      const rid = esc(r.id || '');
+      const conds = [r.process ? `进程=${r.process}` : '', r.title ? `标题含“${r.title}”` : '', r.class_name ? `类=${r.class_name}` : ''].filter(Boolean).join(' 且 ');
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(conds)} <span class="enh-chip">${r.enabled ? '已启用' : '已停用'}</span></div>` +
+        `<div class="enh-row-sub">规则 ${rid}</div></div>` +
+        `<button class="btn btn-sm btn-secondary" type="button" data-popup-toggle="${rid}" data-enabled="${r.enabled ? '0' : '1'}">${r.enabled ? '停用' : '启用'}</button>` +
+        `<button class="btn btn-sm btn-danger-ghost" type="button" data-popup-remove="${rid}">删除</button></div>`;
+    }).join('');
+  }
+
+  function renderPopupWindows(res) {
+    const list = $('#suite-popup-windows');
+    const pill = $('#suite-popup-pill');
+    const summary = $('#suite-popup-summary');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描窗口失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描窗口失败')}</div>`;
+      return;
+    }
+    const windows = res.windows || [];
+    const matched = res.matched || [];
+    if (pill) pill.textContent = `${windows.length} 窗口 · ${matched.length} 命中`;
+    if (summary) summary.textContent = `只读扫描到 ${windows.length} 个可见有标题顶层窗口，${matched.length} 个匹配已启用规则；未隐藏或关闭任何窗口。`;
+    const hitKeys = new Set(matched.map((w) => `${w.hwnd}|${w.pid}`));
+    const rows = windows.slice(0, 30).map((w) => {
+      const hit = hitKeys.has(`${w.hwnd}|${w.pid}`);
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(w.title || '')} ${hit ? '<span class="enh-chip">命中规则</span>' : ''}</div>` +
+        `<div class="enh-row-sub">${esc(w.process_name || '未知进程')}${w.pid ? `（PID ${w.pid}）` : ''} · 类 ${esc(w.class_name || '—')}${w.has_owner ? ' · 有 owner 窗口' : ''}${w.user_writable ? ' · 用户可写路径' : ''}</div></div></div>`;
+    });
+    if (windows.length > 30) rows.push(`<div class="enh-empty">仅展示前 30 个窗口，共 ${windows.length} 个</div>`);
+    list.innerHTML = rows.join('') || '<div class="enh-empty">当前没有可见且有标题的顶层窗口</div>';
+  }
+
+  async function refreshPopupRules() {
+    const res = await api('popup_guard_status');
+    renderPopupRules(res && res.ok ? res : { rules: [], enabled_rule_count: 0 });
+  }
+
+  async function scanPopupWindows() {
+    const pill = $('#suite-popup-pill');
+    if (pill) pill.textContent = '扫描中…';
+    const res = await api('popup_guard_scan');
+    renderPopupWindows(res);
+  }
+
+  function bindPopup() {
+    $('#suite-popup-add')?.addEventListener('click', async () => {
+      const processName = String($('#suite-popup-process')?.value || '').trim();
+      const title = String($('#suite-popup-title')?.value || '').trim();
+      const className = String($('#suite-popup-class')?.value || '').trim();
+      if (!processName && !title && !className) {
+        toast('进程名、标题关键字、窗口类名至少填写一项', 'error');
+        return;
+      }
+      const res = await api('popup_guard_add_rule', processName, title, className, '');
+      if (res && res.ok) {
+        const pe = $('#suite-popup-process'); const te = $('#suite-popup-title'); const ce = $('#suite-popup-class');
+        if (pe) pe.value = ''; if (te) te.value = ''; if (ce) ce.value = '';
+        renderPopupRules(res.status || {});
+        toast('弹窗拦截规则已添加（仅匹配时隐藏窗口，不结束进程）');
+      } else {
+        toast(`添加规则失败：${(res && res.error) || '未知错误'}`, 'error');
+      }
+    });
+    $('#suite-popup-rules')?.addEventListener('click', async (event) => {
+      const toggleBtn = event.target.closest('[data-popup-toggle]');
+      const removeBtn = event.target.closest('[data-popup-remove]');
+      if (toggleBtn) {
+        const rid = toggleBtn.getAttribute('data-popup-toggle') || '';
+        const enabled = toggleBtn.getAttribute('data-enabled') === '1';
+        const res = await api('popup_guard_toggle_rule', rid, enabled);
+        if (res && res.ok) renderPopupRules(res.status || {});
+        else toast(`更新规则失败：${(res && res.error) || '未知错误'}`, 'error');
+      } else if (removeBtn) {
+        const rid = removeBtn.getAttribute('data-popup-remove') || '';
+        const res = await api('popup_guard_remove_rule', rid);
+        if (res && res.ok) renderPopupRules(res.status || {});
+        else toast(`删除规则失败：${(res && res.error) || '未知错误'}`, 'error');
+      }
+    });
+    $('#suite-popup-scan')?.addEventListener('click', scanPopupWindows);
+    $('#suite-popup-apply')?.addEventListener('click', async () => {
+      const enabled = (popupStatus && popupStatus.enabled_rule_count) || 0;
+      if (!enabled) { toast('请先添加并启用至少一条弹窗规则', 'error'); return; }
+      const ok = await secureConfirm('隐藏匹配窗口',
+        `将重新枚举当前可见窗口，仅对匹配 ${enabled} 条已启用规则的窗口调用 ShowWindow 隐藏；\n不会结束任何进程，也不修改注册表。目标程序可能自行重新显示窗口，本工具不会后台循环拦截。是否继续？`,
+        '确认隐藏', false);
+      if (!ok) return;
+      const pill = $('#suite-popup-pill');
+      if (pill) pill.textContent = '隐藏中…';
+      const res = await api('popup_guard_apply', true);
+      const summary = $('#suite-popup-summary');
+      if (res && res.executed) {
+        if (summary) summary.textContent = (res.message || `已隐藏 ${res.hidden_count || 0} 个窗口`) + (res.note ? `；${res.note}` : '');
+        toast(res.message || `已隐藏 ${res.hidden_count || 0} 个窗口`, res.ok ? 'success' : 'error');
+      } else if (res && res.confirmation_required) {
+        if (summary) summary.textContent = res.message || '需要二次确认';
+      } else {
+        if (summary) summary.textContent = (res && (res.message || res.error)) || '未执行任何操作';
+        toast((res && (res.error || res.message)) || '未执行任何操作', 'error');
+      }
+      await scanPopupWindows();
+    });
+    $('#suite-popup-clear')?.addEventListener('click', async () => {
+      const count = (popupStatus && popupStatus.rule_count) || 0;
+      if (!count) { toast('当前没有弹窗规则'); return; }
+      const ok = await secureConfirm('清空弹窗规则', `将删除全部 ${count} 条弹窗拦截规则；不会影响已经隐藏的窗口。`, '确认清空', true);
+      if (!ok) return;
+      const res = await api('popup_guard_clear_rules');
+      if (res && res.ok) { renderPopupRules(res.status || {}); toast('弹窗规则已清空'); }
+      else toast(`清空失败：${(res && res.error) || '未知错误'}`, 'error');
     });
   }
 
@@ -1059,7 +1299,7 @@
       const mc = $('#suite-mail-clients');
       if (mc) mc.textContent = '支持的邮件客户端：' + (mailClients.map((c) => `${c.name}${c.detected ? '（已检测到）' : ''}`).join('、') || '—');
     }
-    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine(), loadShredHistory()]);
+    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine(), loadShredHistory(), refreshShredEngine(), refreshPopupRules()]);
   }
 
   function bindOnce() {
@@ -1075,6 +1315,8 @@
     bindRightclick();
     bindNetworkDoctor();
     bindShred();
+    bindSystemRepair();
+    bindPopup();
   }
 
   window.DreamAVSecuritySuite = {

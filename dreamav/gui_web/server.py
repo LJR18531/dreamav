@@ -116,11 +116,13 @@ _SECURITY_WRITES = {
     "mail_guard_watch_configure", "mail_guard_watch_scan",
     "mail_guard_quarantine_configure", "mail_guard_quarantine_restore",
     "mail_guard_quarantine_delete", "mail_guard_quarantine_clear",
+    "popup_guard_add_rule", "popup_guard_remove_rule", "popup_guard_toggle_rule",
+    "popup_guard_clear_rules", "popup_guard_apply", "system_repair_execute",
 }
 _SECURITY_READS = {
     "security_center_status", "ransom_vault_status",
     "file_unlock_scan", "file_unlock_unresponsive", "file_unlock_temp_rules",
-    "file_shred_plan", "file_shred_history",
+    "file_shred_plan", "file_shred_history", "file_shred_r0_status",
     "network_doctor_report", "dhcp_guard_audit",
     "scenario_status", "notification_center_status",
     "url_guard_classify", "url_guard_events",
@@ -128,6 +130,7 @@ _SECURITY_READS = {
     "mail_guard_status", "mail_guard_scan", "mail_guard_scan_bytes",
     "mail_guard_watch_status", "mail_guard_quarantine_status",
     "rightclick_scan",
+    "popup_guard_status", "popup_guard_scan", "system_repair_report",
 }
 # 高级防护中心：advanced_action 为写入口，advanced_query/status/i18n_bundle 只读
 _ADVANCED_WRITES = {"advanced_action"}

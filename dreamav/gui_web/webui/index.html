@@ -1199,7 +1199,7 @@
           </div>
 
           <div class="panel-card" id="suite-shred-card">
-            <div class="enh-card-head"><div><div class="enh-card-title">安全文件粉碎</div><div class="enh-card-sub">先生成计划并二次确认，再以多遍随机覆写、截断、随机改名后删除；拒绝系统目录、符号链接与关键系统文件，不结束占用进程；SSD/快照介质无法保证物理彻底擦除。</div></div><span class="enh-pill" id="suite-shred-pill">就绪</span></div>
+            <div class="enh-card-head"><div><div class="enh-card-title">安全文件粉碎</div><div class="enh-card-sub">优先由 R0 内核驱动完成多遍随机覆写、刷新、截断与删除（支持 POSIX 删除）；驱动未加载或版本过旧时回退 R3 用户态覆写并如实标注引擎。先生成计划并二次确认，拒绝系统目录、符号链接与关键系统文件；SSD/快照介质无法保证物理彻底擦除。</div></div><span class="enh-pill" id="suite-shred-pill">就绪</span></div>
             <div class="enh-toolbar">
               <input class="enh-input" id="suite-shred-path" placeholder="输入要粉碎的文件或目录绝对路径" />
               <input class="enh-input" id="suite-shred-passes" type="number" min="1" max="7" value="3" title="覆写遍数 1-7" style="max-width:96px" />
@@ -1209,10 +1209,44 @@
               <button class="btn btn-sm btn-primary" type="button" id="suite-shred-plan">生成粉碎计划</button>
               <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-shred-exec" disabled>确认并执行粉碎</button>
             </div>
+            <div class="enh-muted" id="suite-shred-engine-info">R0 引擎检测中…</div>
             <div class="enh-muted" id="suite-shred-plan-info">尚未生成粉碎计划；不会自动粉碎任何文件。</div>
             <div class="enh-list enh-compact" id="suite-shred-plan-list"><div class="enh-empty">输入路径后生成计划，确认文件清单后再执行</div></div>
             <div class="enh-muted" id="suite-shred-history-info">粉碎历史：读取中…</div>
             <div class="enh-list enh-compact" id="suite-shred-history"><div class="enh-empty">暂无粉碎记录</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-sysrepair-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">系统修复与补丁巡检</div><div class="enh-card-sub">只读检查挂起重启标记、Windows Update / Modules Installer 服务配置、系统版本、已安装补丁日期与核心系统文件签名；SFC / DISM 修复须管理员权限并经二次确认，不自动重启。</div></div><span class="enh-pill" id="suite-sysrepair-pill">未体检</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-sysrepair-run">开始巡检</button>
+              <label class="enh-check"><input type="checkbox" id="suite-sysrepair-integrity" checked /><span>校验核心系统文件签名</span></label>
+            </div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-sysrepair-sfc" disabled>运行 SFC 修复</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-sysrepair-dism" disabled>运行 DISM 修复</button>
+            </div>
+            <div class="enh-muted" id="suite-sysrepair-summary">巡检只读；不会自动安装补丁、改动服务或重启系统。</div>
+            <div class="enh-list enh-compact" id="suite-sysrepair-list"><div class="enh-empty">点击「开始巡检」查看系统与补丁状态</div></div>
+            <div class="enh-muted" id="suite-sysrepair-action-info">SFC / DISM 耗时较长，执行前会先请求确认。</div>
+          </div>
+
+          <div class="panel-card" id="suite-popup-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">弹窗窗口管控</div><div class="enh-card-sub">枚举可见顶层窗口并按自定义规则（进程名 / 标题关键字 / 窗口类名，须全部匹配）隐藏弹窗；只调用 ShowWindow 隐藏，不结束进程，默认无规则。</div></div><span class="enh-pill" id="suite-popup-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <input class="enh-input" id="suite-popup-process" placeholder="进程名（可选，如 NotifyApp.exe）" style="max-width:190px" />
+              <input class="enh-input" id="suite-popup-title" placeholder="标题关键字（可选，如 广告）" style="max-width:190px" />
+              <input class="enh-input" id="suite-popup-class" placeholder="窗口类名（可选，精确匹配）" style="max-width:190px" />
+              <button class="btn btn-sm btn-primary" type="button" id="suite-popup-add">添加规则</button>
+            </div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-popup-scan">扫描窗口</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-popup-apply" disabled>隐藏匹配窗口</button>
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-popup-clear">清空规则</button>
+            </div>
+            <div class="enh-muted" id="suite-popup-summary">默认无规则；扫描只读，隐藏前会二次确认，且不会结束任何进程。</div>
+            <div class="enh-list enh-compact" id="suite-popup-rules"><div class="enh-empty">暂无弹窗拦截规则</div></div>
+            <div class="enh-list enh-compact" id="suite-popup-windows"><div class="enh-empty">点击「扫描窗口」查看当前可见窗口与规则命中情况</div></div>
           </div>
         </section>
 
