@@ -197,11 +197,12 @@ def test_client_version_reports_events_capability_and_clear_events() -> None:
         "port_scan_guard_ports": 0, "port_scan_guard_evict": False,
         "packet_filter": False, "policy_eviction": False,
         "loopback_policy": False,
+        "url_filter": False, "url_domains": 0,
     }
     client.clear_events()
     assert client.calls[-1] == (abi.CLEAR_EVENTS, abi.REQUEST.pack(abi.REQUEST.size, abi.ABI))
     with pytest.raises(OSError):
-        VersionClient(abi.READY | 2048).version()
+        VersionClient(abi.READY | 4096).version()
 
     lease_client = VersionClient(abi.READY | abi.CAP_POLICY | abi.CAP_EVENTS | abi.CAP_LEASES)
     lease_version = lease_client.version()

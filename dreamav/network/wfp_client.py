@@ -66,13 +66,20 @@ READY, CAP_POLICY, CAP_EVENTS, CAP_LEASES, CAP_FLOW_EVICT, CAP_LOCKDOWN, CAP_EGR
 CAP_PORT_SCAN_GUARD = 256
 CAP_PACKET_FILTER = 512
 CAP_POLICY_EVICT = 1024
+CAP_URL_FILTER = 2048
+MAX_URL_DOMAINS = 524288
+URL_MAX_DOMAIN_LENGTH = 253
 EVENT_FLAG_LOOPBACK, EVENT_FLAG_V4_MAPPED, EVENT_FLAG_FLOW_EVICTED, EVENT_FLAG_LOCKDOWN, EVENT_FLAG_VELOCITY, EVENT_FLAG_SWEEP = 1, 2, 4, 8, 16, 32
 EVENT_FLAG_PORT_SCAN = 64
+EVENT_FLAG_URL_FILTER = 128
+EVENT_FLAG_URL_DNS = 256
+EVENT_FLAG_URL_TLS = 512
+EVENT_FLAG_URL_HTTP = 1024
 # Driver-owned rule bit: default-deny rule that is safe to enforce per packet at
 # the transport layers without app/PID context (only emitted when no panel
 # permit rule depends on a program selector).
 PACKET_DEFAULT = 0x800
-POLICY_DRIVER_VERSION = "1.9.0"
+POLICY_DRIVER_VERSION = "2.0.0"
 ERROR_REVISION_MISMATCH = 1306
 DIRECTIONS = {"outbound": 0, "inbound": 1}
 PROTOCOLS = {"ANY": 0, "TCP": 6, "UDP": 17}
@@ -109,6 +116,9 @@ SWEEP_CONFIG = struct.Struct("<10I" + "I16sI" * 8 + "128s")
 SWEEP_STATUS = struct.Struct("<12I9Q" + "I16sI" * 8 + "128sII")
 PORT_SCAN_CONFIG = struct.Struct("<10I16Q128s")
 PORT_SCAN_STATUS = struct.Struct("<12I9Q16Q128sII")
+URL_FILTER_HEADER = struct.Struct("<IIIIQ")
+URL_ENTRY = struct.Struct("<QII")
+URL_FILTER_STATUS = struct.Struct("<IIIIQQQQQiI")
 FILETIME_EPOCH_DELTA = 116444736000000000
 
 
@@ -140,6 +150,9 @@ CLEAR_SWEEP_GUARD = _code(0x814, 2)
 SET_PORT_SCAN_GUARD = _code(0x815, 2)
 GET_PORT_SCAN_GUARD = _code(0x816, 1)
 CLEAR_PORT_SCAN_GUARD = _code(0x817, 2)
+SET_URL_FILTER = _code(0x818, 2)
+GET_URL_FILTER = _code(0x819, 1)
+CLEAR_URL_FILTER = _code(0x81A, 2)
 
 
 class _Blob(ct.Structure):
@@ -288,6 +301,52 @@ def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str | int 
                      len(app), reserved, app, label)
 
 
+def normalize_url_domain(value: object) -> str:
+    """Normalize a malicious-site domain to the driver's lower-case ASCII form."""
+    text = str(value or "").strip().lower().rstrip(".")
+    if text.startswith("*."):
+        text = text[2:]
+    if not text or len(text) > URL_MAX_DOMAIN_LENGTH or not text.isascii():
+        return ""
+    if text.startswith(".") or ".." in text:
+        return ""
+    labels = text.split(".")
+    if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") or
+           any(not (ch.islower() or ch.isdigit() or ch in "-_") for ch in label)
+           for label in labels):
+        return ""
+    return text
+
+
+def url_domain_hash(domain: str) -> int:
+    """FNV-1a 64-bit over the normalized lower-case domain (same as DreamAVWfp)."""
+    text = normalize_url_domain(domain)
+    if not text:
+        raise ValueError(f"无效的恶意网址域名：{domain!r}")
+    value = 14695981039346656037
+    for byte in text.encode("ascii"):
+        value ^= byte
+        value = (value * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return value or 1
+
+
+def url_filter_request(domains: Iterable[str], generation: int = ANY_GENERATION) -> bytes:
+    """Build the sorted hash table consumed by SET_URL_FILTER (2.0.0+)."""
+    hashes: dict[int, str] = {}
+    for raw in domains:
+        text = normalize_url_domain(raw)
+        if not text:
+            raise ValueError(f"无效的恶意网址域名：{raw!r}")
+        digest = url_domain_hash(text)
+        hashes.setdefault(digest, text)
+    if len(hashes) > MAX_URL_DOMAINS:
+        raise ValueError(f"恶意网址域名数量超过驱动上限 {MAX_URL_DOMAINS}")
+    ordered = sorted(hashes)
+    rows = [URL_ENTRY.pack(digest, index + 1, 0) for index, digest in enumerate(ordered)]
+    header = URL_FILTER_HEADER.pack(URL_FILTER_HEADER.size, ABI, len(rows), 0, generation)
+    return header + b"".join(rows)
+
+
 def table_request(rows: Iterable[bytes], generation: int = ANY_GENERATION) -> bytes:
     items = []
     ids = set()
@@ -394,6 +453,17 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         remote_address = remote_raw.hex()
     seconds, time_iso = _filetime_to_iso(time_filetime)
     app_bytes = app_raw[:app_id_bytes]
+    url_filter = bool(flags & EVENT_FLAG_URL_FILTER)
+    if url_filter:
+        url_kind = ("dns" if flags & EVENT_FLAG_URL_DNS else
+                    "tls" if flags & EVENT_FLAG_URL_TLS else
+                    "http" if flags & EVENT_FLAG_URL_HTTP else "")
+        url_domain = app_bytes.decode("ascii", errors="replace").rstrip("\x00")
+        app_id = url_domain
+    else:
+        url_kind = ""
+        url_domain = ""
+        app_id = _decode_app_id(app_bytes)
     return {
         "size": size, "sequence": sequence, "rule_id": rule_id,
         "flags": flags, "loopback": bool(flags & EVENT_FLAG_LOOPBACK),
@@ -403,12 +473,13 @@ def decode_event(raw: bytes, offset: int = 0) -> dict:
         "velocity": bool(flags & EVENT_FLAG_VELOCITY),
         "sweep": bool(flags & EVENT_FLAG_SWEEP),
         "port_scan": bool(flags & EVENT_FLAG_PORT_SCAN),
+        "url_filter": url_filter, "url_kind": url_kind, "url_domain": url_domain,
         "direction": _DIRECTION_NAMES.get(direction, str(direction)),
         "action": _ACTION_NAMES.get(action, str(action)),
         "family": family, "protocol": _PROTOCOL_NAMES.get(protocol, str(protocol)),
         "local_address": local_address, "local_port": local_port,
         "remote_address": remote_address, "remote_port": remote_port,
-        "process_id": process_id, "app_id": _decode_app_id(app_bytes),
+        "process_id": process_id, "app_id": app_id,
         "app_id_bytes": app_id_bytes, "app_id_total": app_id_total,
         "rule_flags": rule_flags,
         "rule_network_policy": bool(rule_flags & NETWORK_POLICY),
@@ -674,6 +745,24 @@ def _decode_port_scan_status(raw: bytes) -> dict:
     }
 
 
+def _decode_url_filter_status(raw: bytes) -> dict:
+    if len(raw) != URL_FILTER_STATUS.size:
+        raise OSError("WFP 恶意网址过滤响应长度错误")
+    (size, version, count, capacity, generation, inspected, dns_blocked,
+     tls_blocked, http_blocked, last_set_status, reserved) = URL_FILTER_STATUS.unpack(raw)
+    if (size, version) != (URL_FILTER_STATUS.size, ABI) or capacity != MAX_URL_DOMAINS or \
+            count > capacity or reserved != 0:
+        raise OSError("WFP 恶意网址过滤响应不符合 ABI")
+    return {
+        "size": size, "count": count, "capacity": capacity, "generation": generation,
+        "inspected": inspected, "dns_blocked": dns_blocked, "tls_blocked": tls_blocked,
+        "http_blocked": http_blocked,
+        "blocked_total": dns_blocked + tls_blocked + http_blocked,
+        "last_set_status": last_set_status,
+        "last_set_status_hex": f"0x{last_set_status & 0xffffffff:08x}",
+    }
+
+
 def _sweep_source_parts(value: object) -> tuple[int, bytes, int, str]:
     if not isinstance(value, str) or not value or "%" in value or "/" in value:
         raise ValueError("允许来源必须是单个不带 zone 的 IPv4/IPv6 地址")
@@ -732,7 +821,8 @@ class WfpClient:
         if (size, abi, limit) != (VERSION.size, ABI, MAX_RULES) or \
                 flags & ~(READY | CAP_POLICY | CAP_EVENTS | CAP_LEASES | CAP_FLOW_EVICT |
                           CAP_LOCKDOWN | CAP_EGRESS_GUARD | CAP_SWEEP_GUARD |
-                          CAP_PORT_SCAN_GUARD | CAP_PACKET_FILTER | CAP_POLICY_EVICT):
+                          CAP_PORT_SCAN_GUARD | CAP_PACKET_FILTER | CAP_POLICY_EVICT |
+                          CAP_URL_FILTER):
             raise OSError("不兼容的 DreamAVWfp ABI")
         capability = bool(flags & CAP_POLICY)
         events = bool(flags & CAP_EVENTS)
@@ -744,6 +834,7 @@ class WfpClient:
         port_scan_guard = bool(flags & CAP_PORT_SCAN_GUARD)
         packet_filter = bool(flags & CAP_PACKET_FILTER)
         policy_evict = bool(flags & CAP_POLICY_EVICT)
+        url_filter = bool(flags & CAP_URL_FILTER)
         return {"loaded": True, "ready": bool(flags & READY), "abi": abi,
                 "version": f"{version >> 16}.{(version >> 8) & 255}.{version & 255}",
                 "limit": limit, "engine_status": f"0x{status & 0xffffffff:08x}",
@@ -784,7 +875,9 @@ class WfpClient:
                                      MAX_PORT_SCAN_HOSTS if port_scan_guard else 0),
                                  "port_scan_guard_ports": (
                                      MAX_PORT_SCAN_PORTS if port_scan_guard else 0),
-                                 "port_scan_guard_evict": port_scan_guard}}
+                                 "port_scan_guard_evict": port_scan_guard,
+                                 "url_filter": url_filter,
+                                 "url_domains": MAX_URL_DOMAINS if url_filter else 0}}
 
     def rules(self) -> tuple[int, list[bytes]]:
         raw = self.query(GET_RULES, TABLE.size + MAX_RULES * RULE.size)
@@ -1184,6 +1277,24 @@ class WfpClient:
 
     def clear_port_scan_guard(self) -> None:
         self.ioctl(CLEAR_PORT_SCAN_GUARD, REQUEST.pack(REQUEST.size, ABI))
+
+    def set_url_filter(self, domains: Iterable[str],
+                       generation: int = ANY_GENERATION) -> dict:
+        """Replace the kernel malicious-domain hash table (2.0.0+)."""
+        payload = url_filter_request(domains, generation)
+        response = _decode_url_filter_status(
+            self.ioctl(SET_URL_FILTER, payload, URL_FILTER_STATUS.size))
+        return response
+
+    def url_filter_status(self) -> dict:
+        raw = self.ioctl(GET_URL_FILTER, REQUEST.pack(REQUEST.size, ABI),
+                         URL_FILTER_STATUS.size)
+        return _decode_url_filter_status(raw)
+
+    def clear_url_filter(self) -> dict:
+        raw = self.ioctl(CLEAR_URL_FILTER, REQUEST.pack(REQUEST.size, ABI),
+                         URL_FILTER_STATUS.size)
+        return _decode_url_filter_status(raw)
 
 
 def driver_status() -> dict:

@@ -328,3 +328,49 @@ python -m dreamav.network.wfp_cli flow-stats
 5. **动态跟随网络与 DNS**：`NetworkControl` 新增后台 monitor（默认 2 秒检查接口网段，20 秒强制重解析域名）；用 `plan_fingerprint(plan)` 与已保存指纹比较，只在网段/解析结果实际变化时重新下发，无变化不写驱动。`LocalSubnet` 不再一次性计算；DNS 解析失败或暂时无地址时保留最后一次成功的规则，不因 NXDOMAIN 删除旧封禁 IP。`status()["dynamic"]` 可观察运行状态，GUI 服务启动/停止自动接线。
 6. **ABI 与能力校验**：驱动版本 `0x00010900`（1.9.0），新增 `CAP_PACKET_FILTER (512)`、`CAP_POLICY_EVICT (1024)`；Python `POLICY_DRIVER_VERSION="1.9.0"`，`WfpPolicyBackend.apply` 强校验 `default_deny/packet_filter/policy_eviction`，旧驱动明确报缺失能力，不静默降级、不写规则。
 7. **测试与边界**：`tests/test_network_wfp_boundary.py` 覆盖 ANY/逐包默认位、旧驱动能力拒绝、网段切换重下发、无变化不写驱动、域名重解析且失败保留 last-known-good、monitor 启停与无回环网段；与 WFP/network 现有回归合计通过。真实内核加载后的逐包阻断、既有 TCP 流追断与卸载无 BSOD 仍需隔离 VM 测试签名包实测；本机构建产物未签名、不随仓库提交。程序级 BLOCK 对既有 UDP/ICMP 流没有 flow context 可追断；有程序级 PERMIT 的方向，既有 UDP/ICMP 会话不由传输层逐包默认拒绝覆盖。
+
+## 11. 2.0.0 内核恶意网址过滤（Kernel URL/Domain Filter，2027-01-01）
+
+把原先只在用户态查询/浏览器扩展生效的恶意网址库下沉到 `DreamAVWfp.sys`：用户态把域名归一化后只下发排序哈希表，驱动在出站传输层按包解析应用层主机名并在报文离开主机前阻断，不依赖浏览器、代理或用户态常驻进程。
+
+### 11.1 版本、ABI 与控制接口
+
+- 驱动版本：`DREAMAV_WFP_DRIVER_VERSION = 0x00020000`（2.0.0），`INF DriverVer=01/01/2027,2.0.0.0`；`GET_VERSION.Flags` 新增 `DREAMAV_WFP_CAP_URL_FILTER (2048)`，状态能力返回 `url_filter` 与 `url_domains=524288`；旧驱动无此位时用户态明确报“需要 2.0.0+”，不降级伪装已保护。
+- 新增控制码：
+
+| 控制码 | IOCTL | 访问 | 作用 |
+| --- | --- | --- | --- |
+| `0x818` | `DREAMAV_WFP_SET_URL_FILTER` | `FILE_WRITE_DATA` | 校验并原子替换域名哈希表（头部 + 排序条目），返回最新状态 |
+| `0x819` | `DREAMAV_WFP_GET_URL_FILTER` | `FILE_READ_DATA` | 只读查询条目数、容量、代次、累计检查/阻断计数与最近 SET 状态 |
+| `0x81A` | `DREAMAV_WFP_CLEAR_URL_FILTER` | `FILE_WRITE_DATA` | 清空域名表并关闭过滤（幂等） |
+
+- 结构（`pragma pack(push, 8)`，`C_ASSERT` 固定大小）：
+  - `DREAMAV_WFP_URL_FILTER_HEADER`：24B `{Size, Version, Count, Reserved, UINT64 Generation}`；
+  - `DREAMAV_WFP_URL_ENTRY`：16B `{UINT64 Hash, UINT32 RuleId, UINT32 Reserved}`，Hash 严格升序且非 0，RuleId 非 0，Reserved 为 0；
+  - `DREAMAV_WFP_URL_FILTER_STATUS`：64B `{Size, Version, Count, Capacity, Generation, Inspected, DnsBlocked, TlsBlocked, HttpBlocked, INT32 LastSetStatus, Reserved}`。
+- 哈希与归一化：域名转小写、去除首尾空白与尾部点、通配前缀 `*.` 去掉；仅允许 ASCII 标签（小写字母/数字/连字符/下划线，单标签 ≤63，总长 ≤253）。使用标准 FNV-1a 64（offset `14695981039346656037`，prime `1099511628211`，0 重映射为 1），用户态与驱动一致。
+- 事件：`EVENT_FLAG_URL_FILTER=128`，来源位 `URL_DNS=256`、`URL_TLS=512`、`URL_HTTP=1024`（恰好置一位）；`DREAMAV_WFP_EVENT.RuleId` 为命中条目编号，`AppId` 复用为小写 ASCII 域名（最多 128 字节），`AppIdTotal` 为完整主机名长度；驱动累计 `Inspected / DnsBlocked / TlsBlocked / HttpBlocked`，SET/CLEAR 时归零。
+
+### 11.2 内核行为与安全细节
+
+- **包级解析**：仅在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6` 且 `g_UrlActive` 非零且协议为 TCP/UDP 时执行，读取 `layerData` 的 `NET_BUFFER_LIST`/MDL 前 2048 字节：
+  - `DNS`：UDP 或 TCP 目的端口 53；校验 DNS 报文为查询（QR=0 且 QDCOUNT>0），解析 QNAME 标签序列（拒绝压缩指针/越界/保留长度）；TCP 兼容 2 字节长度前缀；
+  - `TLS`：TCP 非 53 端口，负载以 `16 03 00..04` 开头且握手类型为 ClientHello；解析 ServerName 扩展（type 0）中的 host_name；握手/记录声明长度超过当前段时按实际可用字节截断，尽量从分段前缀提取 SNI；
+  - `HTTP`：TCP 负载以常见 HTTP 方法开头（GET/POST/HEAD/PUT/DELETE/OPTIONS/PATCH/TRACE/CONNECT），逐行查找 `Host:` 头，忽略端口/空白，拒绝 IPv6 字面量；
+  - 每个包都独立检查，因此同一 TCP 连接后续请求中的新 Host 也会被检查；解析失败安全返回不阻断。
+- **匹配与阻断**：对完整主机名及其所有父后缀（如 `a.b.evil.com` → `b.evil.com` → `evil.com`）做哈希二分查找；**跳过不含点的单标签/TLD 后缀**（不匹配 `com` 这类裸 TLD），并在用户态选表时过滤单标签域名，防止污染列表或误配置造成整段 TLD 断网。命中即对该包返回 `FWP_ACTION_BLOCK` 并清 `FWPS_RIGHT_ACTION_WRITE`，优先于面板规则（即使面板有放行规则也不能绕过恶意网址库）；回环出站流量同样受检。命中后记录 URL 事件，未命中继续原静态规则/默认策略评估。
+- **内存与并发**：`URL_TABLE` 使用 `NonPagedPoolNx` 分配（最多 524,288 条，约 8MB 非分页池），`g_UrlLock` 自旋锁 + `EX_RUNDOWN_REF` 保护；SET 在 `g_UpdateLock` 下分配并校验新表、原子替换、旧表等待引用排空后释放；GET 返回一致快照；CLEAR 同 SET Count=0。分类热路径只取 `ExAcquireRundownProtection`，包解析缓冲使用每 CPU NPaged lookaside（`POOL_NX_ALLOCATION`，深度 16），热路径不追加动态分配。卸载先停引擎、排空分类引用后再释放表与 lookaside。
+- **参数校验**：SET 要求头 Size/Version/Reserved/Count 合法、`in == 24 + Count*16` 且 `out >= 64`；Count=0 允许空表且 entries 可为空；Count>0 时 entries 非空、逐条校验 Hash 非 0且严格递增、RuleId 非 0、Reserved 为 0；Generation 匹配当前代或 `0xFFFFFFFFFFFFFFFF`（任意代）。不合法输入整体拒绝、不改现有表。
+
+### 11.3 用户态同步、UI/API 与测试
+
+- `dreamav.network.wfp_client`：新增 `CAP_URL_FILTER/MAX_URL_DOMAINS/EVENT_FLAG_URL_*`、`normalize_url_domain`、`url_domain_hash`、`url_filter_request`、`_decode_url_filter_status`；`WfpClient.set_url_filter/url_filter_status/clear_url_filter`；`version().capabilities` 增加 `url_filter/url_domains`；`decode_event` 解析 `url_filter/url_kind/url_domain` 并把 `app_id` 置为域名。
+- `dreamav.network.wfp_url_guard.UrlDriverGuard`：后台同步器，默认 15 秒轮询；按 URL 库文件时间戳判断变更，并检查驱动当前 count 是否为 0 以在驱动重启/重载后自动重下发；按分类优先级 `ransomware → malware → scam → phishing → unknown` 在超 524,288 条时截断；显式域名同步用于管理接口/测试；驱动缺失或版本低于 2.0.0 时返回 `ok=false, available=false`，不抛异常中断 GUI。
+- GUI API/服务：`url_library_status` 增加 `driver` 状态字段，新增 `url_driver_status()` 与内部 `_url_driver_notify()`；导入网址库、更新公开源、自动更新循环、清空库后唤醒同步；`ApiServer.start()` 启动 `wfp_url_guard`，`stop()` 停止。
+- 测试：`tests/test_wfp_url_filter.py` 覆盖 ABI 布局/IOCTL、域名归一化与 FNV、排序去重/严格校验、状态与事件解码、分类优先级截断且去重、单标签/TLD 过滤、同步/清空/旧驱动不支持；`tests/test_wfp_deep.py` 更新能力字典与未知能力位测试。
+
+### 11.4 已知边界
+
+- 仅解析**未加密的 DNS 查询、TLS ClientHello 明文 SNI、HTTP Host**，不解析 HTTPS 路径/正文，不做 TLS 中间人解密；DoH/DoT/ECH/HTTP/2-3 加密传输、DNS over HTTPS、非首包分片导致 SNI/Host 不在当前段、或超过 2048 字节的头部可能绕过；这是内核包级解析与隐私/性能的明确边界。
+- 表为易失内核内存，重启/驱动重载后需重新下发；用户态同步器会在运行期间自动重下发。哈希碰撞概率约 2^-64 量级，不保存明文域名。
+- 本机 Release 构建已通过 MSVC `/analyze`（Driver.c 零诊断）、InfVerif/Inf2Cat 与打包到 `driver/bin/x64/Release/DreamAVWfpPackage`（测试签名包，构建产物不入库）；当前机器尚未安装/加载 2.0.0 测试签名包做联网验证，因此不能声称“内核拦截已实测生效”；需在隔离测试机启用测试签名（或正式签名）安装 2.0.0 包后验证 DNS/TLS/HTTP 阻断、事件、规则优先级与卸载无 BSOD。

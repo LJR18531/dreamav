@@ -1707,13 +1707,32 @@ class WebApi:
     def url_library_status(self) -> dict[str, Any]:
         try:
             from ..scan import url_library
+            from ..network import wfp_url_guard
 
             return {"ok": True, **url_library.status(),
+                    "driver": wfp_url_guard.status(),
                     "auto": {"enabled": self._url_auto_enabled,
                              "interval_hours": self._url_auto_interval_h,
                              "last": self._url_auto_last}}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def url_driver_status(self) -> dict[str, Any]:
+        try:
+            from ..network import wfp_url_guard
+
+            return {"ok": True, **wfp_url_guard.status()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @staticmethod
+    def _url_driver_notify() -> None:
+        try:
+            from ..network import wfp_url_guard
+
+            wfp_url_guard.notify()
+        except Exception:  # noqa: BLE001 - 驱动同步失败不影响网址库本身
+            pass
 
     def url_import_text(self, text: str, source: str = "Huorong 导出",
                         source_file: str = "") -> dict[str, Any]:
@@ -1722,6 +1741,7 @@ class WebApi:
 
             payload = url_library.import_text(
                 str(text or ""), source=source, source_file=source_file)
+            self._url_driver_notify()
             return {"ok": True, "count": payload["count"],
                     "truncated": bool(payload.get("truncated")),
                     "imported_at": payload.get("imported_at", ""),
@@ -1745,7 +1765,9 @@ class WebApi:
         try:
             from ..scan import url_feeds
 
-            return url_feeds.update(feed_ids, include_optional=bool(include_optional))
+            result = url_feeds.update(feed_ids, include_optional=bool(include_optional))
+            self._url_driver_notify()
+            return result
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1758,6 +1780,7 @@ class WebApi:
                 from ..scan import url_feeds
 
                 result = url_feeds.update()
+                self._url_driver_notify()
                 self._url_auto_last = {
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "ok": bool(result.get("ok")),
@@ -1838,7 +1861,9 @@ class WebApi:
         try:
             from ..scan import url_library
 
-            return {"ok": True, "removed": url_library.clear()}
+            removed = url_library.clear()
+            self._url_driver_notify()
+            return {"ok": True, "removed": removed}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

@@ -110,7 +110,7 @@ _ALLOWED = {
     "scan_schedules", "schedule_add", "schedule_remove", "schedule_toggle",
     "schedule_run_now", "scan_history", "scan_history_clear", "removable_drives",
     "removable_eject", "removable_auto",
-    "url_library_status", "url_import_text", "url_export", "url_clear",
+    "url_library_status", "url_driver_status", "url_import_text", "url_export", "url_clear",
     "url_search", "url_lookup", "url_feeds_status", "url_feeds_update",
     "url_feeds_auto", "memory_scan", "network_connections", "network_terminate", "network_export",
     "wfp_status", "wfp_block", "wfp_unblock", "wfp_clear",
@@ -419,6 +419,9 @@ class ApiServer:
             start_monitor = getattr(getattr(self.api, "_network_control", None), "start_monitor", None)
             if callable(start_monitor):
                 start_monitor()
+            # 把恶意网址库下发到 WFP 驱动内核过滤；驱动未加载/旧版时后台自动重试。
+            from ..network import wfp_url_guard
+            wfp_url_guard.start()
         except Exception as exc:  # noqa: BLE001 - 恢复失败不影响界面启动，状态面板会显示降级
             log.warning("网络控制 WFP 规则启动恢复异常: %s", exc)
         try:
@@ -434,6 +437,12 @@ class ApiServer:
         return self.url
 
     def stop(self) -> None:
+        try:
+            from ..network import wfp_url_guard
+
+            wfp_url_guard.stop()
+        except Exception as exc:
+            log.warning("恶意网址内核过滤同步停止失败: %s", exc)
         try:
             stop_monitor = getattr(getattr(self.api, "_network_control", None), "stop_monitor", None)
             if callable(stop_monitor):

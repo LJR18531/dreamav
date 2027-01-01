@@ -1,5 +1,6 @@
 #include <ntddk.h>
 #include <wdmsec.h>
+#include <ndis.h>
 #include <fwpsk.h>
 #include <initguid.h>
 #include <fwpmk.h>
@@ -10,6 +11,8 @@
 
 
 #define WFP_TAG 'pfWD'
+#define URL_INSPECT_BYTES 2048u
+#define URL_HOST_BYTES (DREAMAV_WFP_URL_MAX_LENGTH + 1u)
 #define TABLE_BYTES(Count, Type) (sizeof(DREAMAV_WFP_TABLE_HEADER) + (Count) * sizeof(Type))
 #define RULE_FLAGS (DREAMAV_WFP_ENABLED | DREAMAV_WFP_LOCAL_ADDRESS | DREAMAV_WFP_REMOTE_ADDRESS | \
                     DREAMAV_WFP_MATCH_ALL | DREAMAV_WFP_PREFIXED | DREAMAV_WFP_NETWORK_POLICY | \
@@ -39,6 +42,9 @@ C_ASSERT(sizeof(DREAMAV_WFP_EGRESS_GUARD_CONFIG) == 424);
 C_ASSERT(sizeof(DREAMAV_WFP_EGRESS_GUARD_STATUS) == 512);
 C_ASSERT(sizeof(DREAMAV_WFP_PORT_SCAN_GUARD_CONFIG) == 296);
 C_ASSERT(sizeof(DREAMAV_WFP_PORT_SCAN_GUARD_STATUS) == 384);
+C_ASSERT(sizeof(DREAMAV_WFP_URL_FILTER_HEADER) == 24);
+C_ASSERT(sizeof(DREAMAV_WFP_URL_ENTRY) == 16);
+C_ASSERT(sizeof(DREAMAV_WFP_URL_FILTER_STATUS) == 64);
 C_ASSERT((DREAMAV_WFP_MAX_EVENTS & (DREAMAV_WFP_MAX_EVENTS - 1)) == 0);
 C_ASSERT((DREAMAV_WFP_MAX_TRACKED_FLOWS & (DREAMAV_WFP_MAX_TRACKED_FLOWS - 1)) == 0);
 
@@ -69,6 +75,19 @@ typedef struct _RULE_TABLE {
     UINT32 Order[DREAMAV_WFP_MAX_RULES];
     RULE_ENTRY Entries[ANYSIZE_ARRAY];
 } RULE_TABLE;
+
+typedef struct _URL_TABLE {
+    EX_RUNDOWN_REF References;
+    UINT64 Generation;
+    UINT32 Count;
+    UINT32 Reserved;
+    DREAMAV_WFP_URL_ENTRY Entries[ANYSIZE_ARRAY];
+} URL_TABLE;
+
+typedef struct _URL_PACKET_BUFFER {
+    UINT8 Payload[URL_INSPECT_BYTES];
+    UINT8 Host[URL_HOST_BYTES];
+} URL_PACKET_BUFFER;
 
 typedef struct _ALE_LAYER {
     const GUID *Key;
@@ -311,6 +330,13 @@ static KSPIN_LOCK g_TableLock;
 static KMUTEX g_UpdateLock;
 static EX_RUNDOWN_REF g_ClassifyRundown, g_IoRundown;
 static RULE_TABLE *g_Table;
+static KSPIN_LOCK g_UrlLock;
+static URL_TABLE *g_UrlTable;
+static volatile LONG g_UrlActive;
+static volatile LONG64 g_UrlInspected, g_UrlDnsBlocked, g_UrlTlsBlocked, g_UrlHttpBlocked;
+static volatile LONG g_UrlLastSetStatus;
+static NPAGED_LOOKASIDE_LIST g_UrlLookaside;
+static BOOLEAN g_UrlLookasideReady;
 static volatile LONG64 g_Classified, g_Continued, g_Blocked, g_NoActionRight, g_Matched;
 static volatile LONG g_LastSetStatus;
 static KSPIN_LOCK g_EventLock;
@@ -3251,6 +3277,482 @@ static BOOLEAN PacketMatchesRule(const DREAMAV_WFP_RULE *rule, const PACKET_LAYE
     return TRUE;
 }
 
+static URL_TABLE *ReferenceUrlTable(VOID)
+{
+    URL_TABLE *table;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_UrlLock, &irql);
+    table = g_UrlTable;
+    if (table != NULL && !ExAcquireRundownProtection(&table->References)) {
+        table = NULL;
+    }
+    KeReleaseSpinLock(&g_UrlLock, irql);
+    return table;
+}
+
+static VOID FreeUrlTable(_In_opt_ URL_TABLE *table)
+{
+    if (table != NULL) {
+        ExWaitForRundownProtectionRelease(&table->References);
+        ExFreePoolWithTag(table, WFP_TAG);
+    }
+}
+
+static NTSTATUS ReplaceUrlFilter(_In_ const DREAMAV_WFP_URL_FILTER_HEADER *header,
+                                 _In_reads_opt_(header->Count) const DREAMAV_WFP_URL_ENTRY *entries)
+{
+    URL_TABLE *table, *old;
+    SIZE_T size;
+    KIRQL irql;
+    UINT32 i;
+    NTSTATUS status = STATUS_SUCCESS;
+    KeWaitForSingleObject(&g_UpdateLock, Executive, KernelMode, FALSE, NULL);
+    if (header == NULL || header->Size != sizeof(*header) ||
+        header->Version != DREAMAV_WFP_ABI_VERSION || header->Reserved != 0 ||
+        header->Count > DREAMAV_WFP_MAX_URL_DOMAINS) {
+        status = STATUS_INVALID_PARAMETER;
+        goto exit;
+    }
+    if (g_UrlTable == NULL) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto exit;
+    }
+    if (header->Generation != DREAMAV_WFP_ANY_GENERATION &&
+        header->Generation != g_UrlTable->Generation) {
+        status = STATUS_REVISION_MISMATCH;
+        goto exit;
+    }
+    if (header->Count != 0 && entries == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+        goto exit;
+    }
+    for (i = 0; i < header->Count; ++i) {
+        if (entries[i].Hash == 0 || entries[i].RuleId == 0 || entries[i].Reserved != 0 ||
+            (i > 0 && entries[i].Hash <= entries[i - 1].Hash)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto exit;
+        }
+    }
+    size = FIELD_OFFSET(URL_TABLE, Entries) +
+           (SIZE_T)header->Count * sizeof(DREAMAV_WFP_URL_ENTRY);
+    table = ExAllocatePoolWithTag(NonPagedPoolNx, size, WFP_TAG);
+    if (table == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto exit;
+    }
+    RtlZeroMemory(table, size);
+    ExInitializeRundownProtection(&table->References);
+    table->Generation = g_UrlTable->Generation + 1;
+    table->Count = header->Count;
+    if (header->Count != 0) {
+        RtlCopyMemory(table->Entries, entries,
+                      (SIZE_T)header->Count * sizeof(DREAMAV_WFP_URL_ENTRY));
+    }
+    KeAcquireSpinLock(&g_UrlLock, &irql);
+    old = g_UrlTable;
+    g_UrlTable = table;
+    InterlockedExchange64(&g_UrlInspected, 0);
+    InterlockedExchange64(&g_UrlDnsBlocked, 0);
+    InterlockedExchange64(&g_UrlTlsBlocked, 0);
+    InterlockedExchange64(&g_UrlHttpBlocked, 0);
+    InterlockedExchange(&g_UrlActive, table->Count != 0);
+    KeReleaseSpinLock(&g_UrlLock, irql);
+    FreeUrlTable(old);
+exit:
+    InterlockedExchange(&g_UrlLastSetStatus, status);
+    KeReleaseMutex(&g_UpdateLock, FALSE);
+    return status;
+}
+
+static NTSTATUS ClearUrlFilter(VOID)
+{
+    DREAMAV_WFP_URL_FILTER_HEADER header;
+    RtlZeroMemory(&header, sizeof(header));
+    header.Size = sizeof(header);
+    header.Version = DREAMAV_WFP_ABI_VERSION;
+    header.Generation = DREAMAV_WFP_ANY_GENERATION;
+    return ReplaceUrlFilter(&header, NULL);
+}
+
+static NTSTATUS QueryUrlFilterToBuffer(_Out_writes_bytes_(out) PVOID buffer, ULONG out,
+                                       _Out_ ULONG_PTR *written)
+{
+    DREAMAV_WFP_URL_FILTER_STATUS *status = buffer;
+    URL_TABLE *table;
+    if (out < sizeof(*status)) return STATUS_BUFFER_TOO_SMALL;
+    table = ReferenceUrlTable();
+    if (table == NULL) return STATUS_DEVICE_NOT_READY;
+    RtlZeroMemory(status, sizeof(*status));
+    status->Size = sizeof(*status);
+    status->Version = DREAMAV_WFP_ABI_VERSION;
+    status->Count = table->Count;
+    status->Capacity = DREAMAV_WFP_MAX_URL_DOMAINS;
+    status->Generation = table->Generation;
+    status->Inspected = (UINT64)InterlockedCompareExchange64(&g_UrlInspected, 0, 0);
+    status->DnsBlocked = (UINT64)InterlockedCompareExchange64(&g_UrlDnsBlocked, 0, 0);
+    status->TlsBlocked = (UINT64)InterlockedCompareExchange64(&g_UrlTlsBlocked, 0, 0);
+    status->HttpBlocked = (UINT64)InterlockedCompareExchange64(&g_UrlHttpBlocked, 0, 0);
+    status->LastSetStatus = g_UrlLastSetStatus;
+    ExReleaseRundownProtection(&table->References);
+    *written = sizeof(*status);
+    return STATUS_SUCCESS;
+}
+
+static UINT8 UrlLower(UINT8 c)
+{
+    return (c >= 'A' && c <= 'Z') ? (UINT8)(c + ('a' - 'A')) : c;
+}
+
+static BOOLEAN UrlHostChar(UINT8 c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+static UINT64 UrlHashHost(_In_reads_(length) const UINT8 *host, UINT32 length)
+{
+    UINT64 hash = 14695981039346656037ULL;
+    UINT32 i;
+    for (i = 0; i < length; ++i) {
+        hash ^= UrlLower(host[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash != 0 ? hash : 1;
+}
+
+static BOOLEAN UrlLookupHash(const URL_TABLE *table, UINT64 hash, _Out_ UINT32 *ruleId)
+{
+    UINT32 low = 0, high = table->Count;
+    *ruleId = 0;
+    while (low < high) {
+        UINT32 mid = low + (high - low) / 2;
+        const UINT64 candidate = table->Entries[mid].Hash;
+        if (candidate == hash) {
+            *ruleId = table->Entries[mid].RuleId;
+            return TRUE;
+        }
+        if (candidate < hash) low = mid + 1;
+        else high = mid;
+    }
+    return FALSE;
+}
+
+static BOOLEAN UrlHostBlocked(const URL_TABLE *table, _In_reads_(length) const UINT8 *host,
+                              UINT32 length, _Out_ UINT32 *ruleId)
+{
+    UINT32 start = 0;
+    *ruleId = 0;
+    if (table == NULL || table->Count == 0 || length == 0 ||
+        length > DREAMAV_WFP_URL_MAX_LENGTH) return FALSE;
+    if (host[length - 1] == '.') --length;
+    if (length == 0) return FALSE;
+    for (;;) {
+        UINT32 scan;
+        BOOLEAN hasDot = FALSE;
+        /* Never match a bare TLD/single-label suffix such as "com": a listing
+         * mistake or poisoned feed must not turn into a whole-TLD outage. */
+        for (scan = start; scan < length; ++scan) {
+            if (host[scan] == '.') { hasDot = TRUE; break; }
+        }
+        if (!hasDot) break;
+        if (UrlLookupHash(table, UrlHashHost(host + start, length - start), ruleId)) return TRUE;
+        while (start < length && host[start] != '.') ++start;
+        if (start >= length) break;
+        ++start;
+        if (start >= length) break;
+    }
+    return FALSE;
+}
+
+static UINT32 CopyPacketData(_In_opt_ VOID *layerData, _Out_writes_bytes_(capacity) UINT8 *output,
+                             UINT32 capacity)
+{
+    PNET_BUFFER_LIST list = (PNET_BUFFER_LIST)layerData;
+    PNET_BUFFER buffer;
+    PMDL mdl;
+    UINT32 total, copied = 0;
+    RtlZeroMemory(output, capacity);
+    if (list == NULL) return 0;
+    buffer = NET_BUFFER_LIST_FIRST_NB(list);
+    if (buffer == NULL) return 0;
+    total = NET_BUFFER_DATA_LENGTH(buffer);
+    if (total > capacity) total = capacity;
+    for (mdl = NET_BUFFER_FIRST_MDL(buffer); mdl != NULL && copied < total; mdl = mdl->Next) {
+        UINT32 bytes = MmGetMdlByteCount(mdl);
+        PUCHAR base;
+        if (bytes == 0) continue;
+        base = MmGetSystemAddressForMdlSafe(mdl, LowPagePriority | MdlMappingNoExecute);
+        if (base == NULL) break;
+        base += MmGetMdlByteOffset(mdl);
+        if (bytes > total - copied) bytes = total - copied;
+        RtlCopyMemory(output + copied, base, bytes);
+        copied += bytes;
+    }
+    return copied;
+}
+
+static UINT8 PacketByteAt(_In_reads_(length) const UINT8 *packet, UINT32 length, UINT32 index)
+{
+    if (index >= length) return 0;
+    return packet[index];
+}
+
+static BOOLEAN ParseDnsQname(_In_reads_(length) const UINT8 *packet, UINT32 length,
+                             _Out_writes_(URL_HOST_BYTES) UINT8 *host, _Out_ UINT32 *hostLength)
+{
+    UINT32 offset = 12, out = 0, labels = 0;
+    RtlZeroMemory(host, URL_HOST_BYTES);
+    *hostLength = 0;
+    if (length < 19 || (packet[2] & 0x80u) != 0) return FALSE;
+    if (packet[4] == 0 && packet[5] == 0) return FALSE;
+    while (offset < length && labels < 128) {
+        UINT8 size;
+        UINT32 i;
+        if (offset >= length) return FALSE;
+        size = PacketByteAt(packet, length, offset);
+        ++offset;
+        if (size == 0) {
+            if (out == 0) return FALSE;
+            host[out] = 0;
+            *hostLength = out;
+            return TRUE;
+        }
+        if ((size & 0xc0u) != 0 || size > 63 || size > length - offset ||
+            out + size + 2 > DREAMAV_WFP_URL_MAX_LENGTH) return FALSE;
+        if (out != 0) host[out++] = '.';
+        for (i = 0; i < size; ++i) {
+            const UINT8 c = UrlLower(PacketByteAt(packet, length, offset + i));
+            if (!UrlHostChar(c)) return FALSE;
+            host[out++] = c;
+        }
+        offset += size;
+        ++labels;
+    }
+    return FALSE;
+}
+
+static BOOLEAN ParseTlsSni(_In_reads_(length) const UINT8 *packet, UINT32 length,
+                           _Out_writes_(URL_HOST_BYTES) UINT8 *host, _Out_ UINT32 *hostLength)
+{
+    UINT32 recordLength, recordEnd, handshakeLength, end, position, extensionsLength, extensionsEnd, i;
+    RtlZeroMemory(host, URL_HOST_BYTES);
+    *hostLength = 0;
+    if (length < 9 || packet[0] != 0x16 || packet[1] != 0x03 || packet[2] > 0x04) return FALSE;
+    recordLength = ((UINT32)packet[3] << 8) | packet[4];
+    if (recordLength < 4 || packet[5] != 0x01) return FALSE;
+    handshakeLength = ((UINT32)packet[6] << 16) | ((UINT32)packet[7] << 8) | packet[8];
+    /* Parse what this TCP segment carries. A ClientHello split over several
+       TCP segments still exposes SNI near the front; do not discard the whole
+       prefix just because the declared record/handshake extends past it. */
+    recordEnd = 5 + (recordLength < length - 5 ? recordLength : length - 5);
+    end = 9 + handshakeLength;
+    if (end > recordEnd) end = recordEnd;
+    if (end <= 9) return FALSE;
+    position = 9 + 2 + 32;
+    if (position >= length || position + 1 > end) return FALSE;
+    i = packet[position++];
+    if (i > end - position) return FALSE;
+    position += i;
+    if (position >= length || position + 2 > end) return FALSE;
+    i = ((UINT32)packet[position] << 8) | packet[position + 1];
+    position += 2;
+    if (i > end - position) return FALSE;
+    position += i;
+    if (position >= length || position + 1 > end) return FALSE;
+    i = packet[position++];
+    if (i > end - position) return FALSE;
+    position += i;
+    if (position >= length || position + 2 > end) return FALSE;
+    extensionsLength = ((UINT32)packet[position] << 8) | packet[position + 1];
+    position += 2;
+    if (extensionsLength > end - position) extensionsLength = end - position;
+    extensionsEnd = position + extensionsLength;
+    while (position + 4 <= extensionsEnd) {
+        const UINT32 type = ((UINT32)packet[position] << 8) | packet[position + 1];
+        UINT32 size = ((UINT32)packet[position + 2] << 8) | packet[position + 3];
+        position += 4;
+        if (size > extensionsEnd - position) return FALSE;
+        if (type == 0) {
+            UINT32 listLength, nameEnd, namePos;
+            if (size < 2) return FALSE;
+            listLength = ((UINT32)packet[position] << 8) | packet[position + 1];
+            if (listLength + 2 > size) return FALSE;
+            namePos = position + 2;
+            nameEnd = namePos + listLength;
+            while (namePos + 3 <= nameEnd) {
+                const UINT8 nameType = packet[namePos];
+                UINT32 nameLength = ((UINT32)packet[namePos + 1] << 8) | packet[namePos + 2];
+                namePos += 3;
+                if (nameLength > nameEnd - namePos) return FALSE;
+                if (nameType == 0) {
+                    if (nameLength == 0 || nameLength > DREAMAV_WFP_URL_MAX_LENGTH) return FALSE;
+                    for (i = 0; i < nameLength; ++i) {
+                        const UINT8 c = UrlLower(packet[namePos + i]);
+                        if (!UrlHostChar(c)) return FALSE;
+                        host[i] = c;
+                    }
+                    host[nameLength] = 0;
+                    *hostLength = nameLength;
+                    return TRUE;
+                }
+                namePos += nameLength;
+            }
+            return FALSE;
+        }
+        position += size;
+    }
+    return FALSE;
+}
+
+static BOOLEAN HttpPrefix(_In_reads_(length) const UINT8 *data, UINT32 length)
+{
+    static const char *const methods[] = {"GET ", "POST ", "HEAD ", "PUT ", "DELETE ",
+                                          "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "};
+    UINT32 i, j;
+    for (i = 0; i < RTL_NUMBER_OF(methods); ++i) {
+        const char *method = methods[i];
+        UINT32 methodLength = 0;
+        while (method[methodLength] != 0) ++methodLength;
+        if (length < methodLength) continue;
+        for (j = 0; j < methodLength; ++j) {
+            if (data[j] != (UINT8)method[j]) break;
+        }
+        if (j == methodLength) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN ParseHttpHost(_In_reads_(length) const UINT8 *data, UINT32 length,
+                             _Out_writes_(URL_HOST_BYTES) UINT8 *host, _Out_ UINT32 *hostLength)
+{
+    UINT32 position = 0, lineStart, lineEnd;
+    RtlZeroMemory(host, URL_HOST_BYTES);
+    *hostLength = 0;
+    if (!HttpPrefix(data, length)) return FALSE;
+    while (position < length && data[position] != '\n') ++position;
+    if (position >= length) return FALSE;
+    ++position;
+    while (position < length) {
+        lineStart = position;
+        while (position < length && data[position] != '\n') ++position;
+        if (position >= length) return FALSE;
+        lineEnd = position++;
+        if (lineEnd > lineStart && data[lineEnd - 1] == '\r') --lineEnd;
+        if (lineEnd == lineStart) return FALSE;
+        if (lineEnd - lineStart >= 5 && UrlLower(data[lineStart]) == 'h' &&
+            UrlLower(data[lineStart + 1]) == 'o' && UrlLower(data[lineStart + 2]) == 's' &&
+            UrlLower(data[lineStart + 3]) == 't' && data[lineStart + 4] == ':') {
+            UINT32 start = lineStart + 5, end, i;
+            while (start < lineEnd && (data[start] == ' ' || data[start] == '\t')) ++start;
+            if (start >= lineEnd || data[start] == '[') return FALSE;
+            end = start;
+            while (end < lineEnd && data[end] != ':' && data[end] != ' ' && data[end] != '\t') ++end;
+            if (end == start || end - start > DREAMAV_WFP_URL_MAX_LENGTH) return FALSE;
+            for (i = 0; i < end - start; ++i) {
+                const UINT8 c = UrlLower(data[start + i]);
+                if (!UrlHostChar(c)) return FALSE;
+                host[i] = c;
+            }
+            host[end - start] = 0;
+            *hostLength = end - start;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static VOID RecordUrlBlockEvent(const PACKET_LAYER *layer, const FWPS_INCOMING_VALUES0 *fixed,
+                                UINT8 protocol, BOOLEAN loopback, BOOLEAN mapped, UINT64 now,
+                                UINT8 kind, UINT32 ruleId,
+                                _In_reads_(hostLength) const UINT8 *host, UINT32 hostLength)
+{
+    DREAMAV_WFP_EVENT event;
+    const FWPS_INCOMING_VALUE0 *values = fixed->incomingValue;
+    UINT32 appBytes = hostLength > DREAMAV_WFP_EVENT_APP_ID_BYTES ?
+                      DREAMAV_WFP_EVENT_APP_ID_BYTES : hostLength;
+    UINT32 kindFlag = kind == 1 ? DREAMAV_WFP_EVENT_FLAG_URL_DNS :
+                      (kind == 2 ? DREAMAV_WFP_EVENT_FLAG_URL_TLS :
+                       DREAMAV_WFP_EVENT_FLAG_URL_HTTP);
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.RuleId = ruleId;
+    event.Flags = DREAMAV_WFP_EVENT_FLAG_URL_FILTER | kindFlag |
+                  (loopback ? DREAMAV_WFP_EVENT_FLAG_LOOPBACK : 0u) |
+                  (mapped ? DREAMAV_WFP_EVENT_FLAG_V4_MAPPED : 0u);
+    event.Direction = layer->Direction;
+    event.Action = DREAMAV_WFP_BLOCK;
+    event.Family = layer->Family;
+    event.Protocol = protocol;
+    event.Time = now;
+    event.ProcessId = 0;
+    CaptureAddress(layer->Family, mapped, &values[layer->LocalAddress].value, event.LocalAddress);
+    CaptureAddress(layer->Family, mapped, &values[layer->RemoteAddress].value, event.RemoteAddress);
+    if (values[layer->LocalPort].value.type == FWP_UINT16) {
+        event.LocalPort = values[layer->LocalPort].value.uint16;
+    }
+    if (values[layer->RemotePort].value.type == FWP_UINT16) {
+        event.RemotePort = values[layer->RemotePort].value.uint16;
+    }
+    event.AppIdBytes = appBytes;
+    event.AppIdTotal = hostLength;
+    RtlCopyMemory(event.AppId, host, appBytes);
+    PushEvent(&event);
+}
+
+static BOOLEAN UrlInspectPacket(const URL_TABLE *table, const PACKET_LAYER *layer,
+                                _In_opt_ VOID *layerData, const FWPS_INCOMING_VALUES0 *fixed,
+                                UINT8 protocol, UINT16 remotePort, BOOLEAN loopback, BOOLEAN mapped)
+{
+    URL_PACKET_BUFFER *buffer;
+    UINT8 prefix[8];
+    UINT8 kind;
+    UINT32 prefixLength, length, hostLength = 0, ruleId = 0;
+    BOOLEAN parsed = FALSE, blocked = FALSE;
+    if (layer == NULL || layer->Direction != DREAMAV_WFP_OUTBOUND) return FALSE;
+    if (remotePort == 53 && (protocol == 6 || protocol == 17)) {
+        kind = 1; /* DNS */
+    } else {
+        if (protocol != 6) return FALSE;
+        prefixLength = CopyPacketData(layerData, prefix, sizeof(prefix));
+        if (prefixLength >= 3 && prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x04) {
+            kind = 2; /* TLS ClientHello */
+        } else if (HttpPrefix(prefix, prefixLength)) {
+            kind = 3; /* HTTP request Host */
+        } else {
+            return FALSE;
+        }
+    }
+    buffer = ExAllocateFromNPagedLookasideList(&g_UrlLookaside);
+    if (buffer == NULL) return FALSE;
+    length = CopyPacketData(layerData, buffer->Payload, URL_INSPECT_BYTES);
+    if (kind == 1) {
+        if (protocol == 17) {
+            parsed = ParseDnsQname(buffer->Payload, length, buffer->Host, &hostLength);
+        } else if (length >= 14 &&
+                   ((((UINT32)buffer->Payload[0] << 8) | buffer->Payload[1]) >= 12)) {
+            parsed = ParseDnsQname(buffer->Payload + 2, length - 2, buffer->Host, &hostLength);
+        }
+    } else if (kind == 2) {
+        parsed = ParseTlsSni(buffer->Payload, length, buffer->Host, &hostLength);
+    } else {
+        parsed = ParseHttpHost(buffer->Payload, length, buffer->Host, &hostLength);
+    }
+    if (parsed && hostLength != 0) {
+        InterlockedIncrement64(&g_UrlInspected);
+        if (UrlHostBlocked(table, buffer->Host, hostLength, &ruleId)) {
+            LARGE_INTEGER now;
+            KeQuerySystemTime(&now);
+            if (kind == 1) InterlockedIncrement64(&g_UrlDnsBlocked);
+            else if (kind == 2) InterlockedIncrement64(&g_UrlTlsBlocked);
+            else InterlockedIncrement64(&g_UrlHttpBlocked);
+            RecordUrlBlockEvent(layer, fixed, protocol, loopback, mapped, (UINT64)now.QuadPart,
+                                kind, ruleId, buffer->Host, hostLength);
+            blocked = TRUE;
+        }
+    }
+    ExFreeToNPagedLookasideList(&g_UrlLookaside, buffer);
+    return blocked;
+}
+
 static VOID NTAPI PacketClassify(const FWPS_INCOMING_VALUES0 *fixed,
                                  const FWPS_INCOMING_METADATA_VALUES0 *meta, VOID *layerData,
                                  const FWPS_FILTER0 *filter, UINT64 flowContext,
@@ -3260,7 +3762,6 @@ static VOID NTAPI PacketClassify(const FWPS_INCOMING_VALUES0 *fixed,
     RULE_TABLE *table;
     UINT32 i;
     UNREFERENCED_PARAMETER(meta);
-    UNREFERENCED_PARAMETER(layerData);
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flowContext);
     if (!ExAcquireRundownProtection(&g_ClassifyRundown)) {
@@ -3289,24 +3790,42 @@ static VOID NTAPI PacketClassify(const FWPS_INCOMING_VALUES0 *fixed,
                                      (flags->uint32 & FWP_CONDITION_FLAG_IS_LOOPBACK) != 0;
             const BOOLEAN mapped = layer->Family == 6 &&
                                    IsV4Mapped(&values[layer->RemoteAddress].value);
-            LARGE_INTEGER now;
-            table = ReferenceTable();
-            if (table != NULL) {
-                KeQuerySystemTime(&now);
-                for (i = 0; i < table->Count; ++i) {
-                    const DREAMAV_WFP_RULE *rule = &table->Entries[table->Order[i]].Rule;
-                    if (!PacketMatchesRule(rule, layer, fixed, protocol, loopback, mapped)) continue;
-                    InterlockedIncrement64(&g_Matched);
-                    InterlockedIncrement64(&table->Entries[table->Order[i]].Matches);
-                    if (rule->Action == DREAMAV_WFP_BLOCK) {
+            if (layer->Direction == DREAMAV_WFP_OUTBOUND && (protocol == 6 || protocol == 17) &&
+                InterlockedCompareExchange(&g_UrlActive, 0, 0) != 0) {
+                URL_TABLE *urlTable = ReferenceUrlTable();
+                if (urlTable != NULL) {
+                    UINT16 remotePort = 0;
+                    if (values[layer->RemotePort].value.type == FWP_UINT16) {
+                        remotePort = values[layer->RemotePort].value.uint16;
+                    }
+                    if (UrlInspectPacket(urlTable, layer, layerData, fixed, protocol, remotePort,
+                                         loopback, mapped)) {
                         out->actionType = FWP_ACTION_BLOCK;
                         out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
-                        RecordPacketBlockEvent(rule, layer, fixed, protocol, loopback, mapped,
-                                               (UINT64)now.QuadPart);
                     }
-                    break;
+                    ExReleaseRundownProtection(&urlTable->References);
                 }
-                ExReleaseRundownProtection(&table->References);
+            }
+            if (out->actionType != FWP_ACTION_BLOCK) {
+                LARGE_INTEGER now;
+                table = ReferenceTable();
+                if (table != NULL) {
+                    KeQuerySystemTime(&now);
+                    for (i = 0; i < table->Count; ++i) {
+                        const DREAMAV_WFP_RULE *rule = &table->Entries[table->Order[i]].Rule;
+                        if (!PacketMatchesRule(rule, layer, fixed, protocol, loopback, mapped)) continue;
+                        InterlockedIncrement64(&g_Matched);
+                        InterlockedIncrement64(&table->Entries[table->Order[i]].Matches);
+                        if (rule->Action == DREAMAV_WFP_BLOCK) {
+                            out->actionType = FWP_ACTION_BLOCK;
+                            out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+                            RecordPacketBlockEvent(rule, layer, fixed, protocol, loopback, mapped,
+                                                   (UINT64)now.QuadPart);
+                        }
+                        break;
+                    }
+                    ExReleaseRundownProtection(&table->References);
+                }
             }
         }
     }
@@ -3759,6 +4278,39 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
             ClearPortScanGuard();
             status = STATUS_SUCCESS;
         }
+    } else if (code == DREAMAV_WFP_GET_URL_FILTER) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = QueryUrlFilterToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+        }
+    } else if (code == DREAMAV_WFP_SET_URL_FILTER) {
+        const DREAMAV_WFP_URL_FILTER_HEADER *header =
+            (const DREAMAV_WFP_URL_FILTER_HEADER *)request;
+        if (in < sizeof(*header) || header->Size != sizeof(*header) ||
+            header->Version != DREAMAV_WFP_ABI_VERSION ||
+            header->Reserved != 0 || header->Count > DREAMAV_WFP_MAX_URL_DOMAINS ||
+            out < sizeof(DREAMAV_WFP_URL_FILTER_STATUS) ||
+            in != sizeof(*header) + (SIZE_T)header->Count * sizeof(DREAMAV_WFP_URL_ENTRY)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = ReplaceUrlFilter(header,
+                                      (const DREAMAV_WFP_URL_ENTRY *)(header + 1));
+            if (NT_SUCCESS(status)) {
+                status = QueryUrlFilterToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+            }
+        }
+    } else if (code == DREAMAV_WFP_CLEAR_URL_FILTER) {
+        if (in != sizeof(*request) || request->Size != sizeof(*request)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (out < sizeof(DREAMAV_WFP_URL_FILTER_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = ClearUrlFilter();
+            if (NT_SUCCESS(status)) {
+                status = QueryUrlFilterToBuffer(irp->AssociatedIrp.SystemBuffer, out, &bytes);
+            }
+        }
     } else if (write) {
         const DREAMAV_WFP_TABLE_HEADER *header = (const DREAMAV_WFP_TABLE_HEADER *)request;
         if (in < sizeof(*header) || header->Size != sizeof(*header) || header->Reserved != 0 ||
@@ -3785,6 +4337,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
                          DREAMAV_WFP_CAP_EGRESS_GUARD | DREAMAV_WFP_CAP_SWEEP_GUARD |
                          DREAMAV_WFP_CAP_PORT_SCAN_GUARD |
                          DREAMAV_WFP_CAP_PACKET_FILTER | DREAMAV_WFP_CAP_POLICY_EVICT |
+                         DREAMAV_WFP_CAP_URL_FILTER |
                          (NT_SUCCESS(version->EngineStatus) ? DREAMAV_WFP_READY : 0);
         bytes = sizeof(*version);
         status = STATUS_SUCCESS;
@@ -3866,6 +4419,13 @@ static VOID Unload(PDRIVER_OBJECT driver)
     /* Closing the dynamic engine removed every filter. Block new classify
      * entries and drain in-flight ones before touching flow contexts. */
     ExWaitForRundownProtectionRelease(&g_ClassifyRundown);
+    FreeUrlTable(g_UrlTable);
+    g_UrlTable = NULL;
+    InterlockedExchange(&g_UrlActive, 0);
+    if (g_UrlLookasideReady) {
+        ExDeleteNPagedLookasideList(&g_UrlLookaside);
+        g_UrlLookasideReady = FALSE;
+    }
     RemoveAllFlowContexts();
     /* FlowDelete callbacks take g_FlowRundown; drain them (later callbacks
      * fail the acquisition and leave cleanup to FlushRemainingFlows). */
@@ -3923,6 +4483,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     NTSTATUS status;
     UNREFERENCED_PARAMETER(registryPath);
     KeInitializeSpinLock(&g_TableLock);
+    KeInitializeSpinLock(&g_UrlLock);
     KeInitializeSpinLock(&g_EventLock);
     KeInitializeSpinLock(&g_LeaseLock);
     KeInitializeSpinLock(&g_FlowLock);
@@ -3967,6 +4528,20 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(g_Leases, DREAMAV_WFP_MAX_LEASES * sizeof(LEASE_ENTRY));
+    g_UrlTable = ExAllocatePoolWithTag(NonPagedPoolNx, FIELD_OFFSET(URL_TABLE, Entries), WFP_TAG);
+    if (g_UrlTable == NULL) {
+        ExFreePoolWithTag(g_Leases, WFP_TAG);
+        g_Leases = NULL;
+        FreeTable(g_Table);
+        g_Table = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(g_UrlTable, FIELD_OFFSET(URL_TABLE, Entries));
+    ExInitializeRundownProtection(&g_UrlTable->References);
+    InterlockedExchange(&g_UrlActive, 0);
+    ExInitializeNPagedLookasideList(&g_UrlLookaside, NULL, NULL, POOL_NX_ALLOCATION,
+                                    sizeof(URL_PACKET_BUFFER), WFP_TAG, 16);
+    g_UrlLookasideReady = TRUE;
     driver->MajorFunction[IRP_MJ_CREATE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLEANUP] = Dispatch;

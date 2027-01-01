@@ -1,7 +1,7 @@
 #pragma once
 
 #define DREAMAV_WFP_ABI_VERSION 2u
-#define DREAMAV_WFP_DRIVER_VERSION 0x00010900u
+#define DREAMAV_WFP_DRIVER_VERSION 0x00020000u
 #define DREAMAV_WFP_MAX_RULES 4096u
 #define DREAMAV_WFP_MAX_APP_ID_BYTES 1040u
 #define DREAMAV_WFP_MAX_EVENTS 256u
@@ -31,6 +31,12 @@
 /* 1.9.0: replacing the rule table re-evaluates already-established tracked TCP
  * flows and aborts every flow whose first matching rule is BLOCK. */
 #define DREAMAV_WFP_CAP_POLICY_EVICT 1024u
+/* 2.0.0: kernel-deep malicious URL/domain filter. The driver checks a sorted
+ * 64-bit domain-hash table from outbound packets for DNS queries, TLS
+ * ClientHello SNI and HTTP Host and blocks the packet before it leaves. */
+#define DREAMAV_WFP_CAP_URL_FILTER 2048u
+#define DREAMAV_WFP_MAX_URL_DOMAINS 524288u
+#define DREAMAV_WFP_URL_MAX_LENGTH 253u
 #define DREAMAV_WFP_EVENT_FLAG_LOOPBACK 1u
 #define DREAMAV_WFP_EVENT_FLAG_V4_MAPPED 2u
 /* An already-established TCP flow was aborted by FwpsFlowAbort0 when a
@@ -44,6 +50,14 @@
 #define DREAMAV_WFP_EVENT_FLAG_SWEEP 32u
 /* 1.8.0: event/rule provenance for the outbound port-scan guard. */
 #define DREAMAV_WFP_EVENT_FLAG_PORT_SCAN 64u
+/* 2.0.0: a malicious URL/domain packet blocked by the kernel URL filter.
+ * RuleId is the matched database entry, AppId carries the lower-case ASCII
+ * hostname (not a WFP AppId) and exactly one of the URL_DNS/TLS/HTTP bits
+ * describes how the hostname was observed. */
+#define DREAMAV_WFP_EVENT_FLAG_URL_FILTER 128u
+#define DREAMAV_WFP_EVENT_FLAG_URL_DNS 256u
+#define DREAMAV_WFP_EVENT_FLAG_URL_TLS 512u
+#define DREAMAV_WFP_EVENT_FLAG_URL_HTTP 1024u
 
 #define DREAMAV_WFP_ENABLED 0x01u
 #define DREAMAV_WFP_LOCAL_ADDRESS 0x02u
@@ -156,6 +170,9 @@
 #define DREAMAV_WFP_SET_PORT_SCAN_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x815, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define DREAMAV_WFP_GET_PORT_SCAN_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x816, METHOD_BUFFERED, FILE_READ_DATA)
 #define DREAMAV_WFP_CLEAR_PORT_SCAN_GUARD CTL_CODE(FILE_DEVICE_NETWORK, 0x817, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_SET_URL_FILTER CTL_CODE(FILE_DEVICE_NETWORK, 0x818, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_WFP_GET_URL_FILTER CTL_CODE(FILE_DEVICE_NETWORK, 0x819, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_WFP_CLEAR_URL_FILTER CTL_CODE(FILE_DEVICE_NETWORK, 0x81A, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 8)
 typedef struct _DREAMAV_WFP_REQUEST {
@@ -523,4 +540,39 @@ typedef struct _DREAMAV_WFP_PORT_SCAN_GUARD_STATUS {
     UINT32 Reserved;
     UINT32 Reserved2;
 } DREAMAV_WFP_PORT_SCAN_GUARD_STATUS;
+
+/* Kernel malicious URL/domain filter (2.0.0). SET input is this 24-byte header
+ * followed by Count 16-byte entries sorted strictly ascending by Hash. Hash is
+ * FNV-1a 64-bit over the lower-case ASCII domain without a trailing dot (0 is
+ * remapped to 1); RuleId must be non-zero and Reserved zero. The driver blocks
+ * matching domains and all subdomains seen in outbound DNS QNAME, TLS SNI or
+ * HTTP Host. Count=0 (or CLEAR) empties the filter; all entries and counters
+ * are volatile driver memory and must be re-sent after a reboot/reload. */
+typedef struct _DREAMAV_WFP_URL_FILTER_HEADER {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Count;
+    UINT32 Reserved;
+    UINT64 Generation;
+} DREAMAV_WFP_URL_FILTER_HEADER;
+
+typedef struct _DREAMAV_WFP_URL_ENTRY {
+    UINT64 Hash;
+    UINT32 RuleId;
+    UINT32 Reserved;
+} DREAMAV_WFP_URL_ENTRY;
+
+typedef struct _DREAMAV_WFP_URL_FILTER_STATUS {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Count;
+    UINT32 Capacity;
+    UINT64 Generation;
+    UINT64 Inspected;
+    UINT64 DnsBlocked;
+    UINT64 TlsBlocked;
+    UINT64 HttpBlocked;
+    INT32 LastSetStatus;
+    UINT32 Reserved;
+} DREAMAV_WFP_URL_FILTER_STATUS;
 #pragma pack(pop)
