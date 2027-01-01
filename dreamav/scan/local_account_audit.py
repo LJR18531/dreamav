@@ -19,6 +19,8 @@ import os
 import subprocess
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_USERS = 200
 _MAX_ANALYZE_USERS = 5000
 _MAX_ADMINS = 100
@@ -248,6 +250,10 @@ def _normalize_admin(raw: dict[str, Any]) -> dict[str, Any] | None:
 
 def analyze_local_accounts(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected local account snapshot; never reads passwords."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("local_account", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "本地账户体检快照格式无效"

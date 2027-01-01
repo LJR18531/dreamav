@@ -337,6 +337,38 @@ def call(op: str, **fields: Any) -> Any:
     return response.get("result")
 
 
+def tool_analyze(tool: str, snapshot: Any) -> dict[str, Any] | None:
+    """Run one read-only Security Suite analyzer in Rust.
+
+    Returns None when the loaded core does not provide ``tools.analyze`` or the
+    snapshot cannot be handled, so the caller falls back to the identical Python
+    implementation.
+    """
+    if not _ensure_loaded():
+        return None
+    try:
+        result = call("tools.analyze", tool=str(tool), snapshot=snapshot)
+    except Exception:  # noqa: BLE001 - fallback path is intentional
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def tools_available() -> bool:
+    """Whether the loaded Rust core advertises the read-only tools engine."""
+    try:
+        data = info()
+    except Exception:  # noqa: BLE001
+        return False
+    section = data.get("tools") if isinstance(data, dict) else None
+    return isinstance(section, dict) and "tools.analyze" in (section.get("ops") or [])
+
+
+def tools_info(*, refresh: bool = False) -> dict[str, Any]:
+    data = info(refresh=refresh)
+    section = data.get("tools") if isinstance(data, dict) else None
+    return dict(section) if isinstance(section, dict) else {}
+
+
 def apirules_load(rules: list[dict[str, Any]]) -> Any:
     """直通 C ABI 加载 API 规则包，避免通用 dispatch 构造整棵 JSON DOM。
 
@@ -789,6 +821,7 @@ def status() -> dict[str, Any]:
         "logs": data.get("logs") or {}, "apiguard": data.get("apiguard") or {},
         "apirules": data.get("apirules") or {},
         "realtime": data.get("realtime") or {}, "script": data.get("script") or {},
+        "tools": data.get("tools") or {},
     }
 
 

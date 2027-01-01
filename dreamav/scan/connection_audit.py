@@ -17,6 +17,8 @@ import os
 import subprocess
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_ROWS = 2000
 _MAX_CONNECTIONS = 100
 _MAX_PROCESSES = 30
@@ -260,10 +262,41 @@ def _add_finding(findings: list[dict[str, Any]], severity: str, code: str,
     })
 
 
+def _rust_analyze_connections(raw_connections: list[dict[str, Any]], *,
+                               path_resolver: Callable[[int], str] | None = None,
+                               env: dict[str, str] | None = None) -> dict[str, Any] | None:
+    if not isinstance(raw_connections, list):
+        return None
+    resolver = path_resolver or _query_process_path
+    paths: dict[int, str] = {}
+    for row in raw_connections:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("executable_path") or "").strip():
+            continue
+        pid = max(0, _to_int(row.get("pid"), 0))
+        if pid <= 0 or pid in paths:
+            continue
+        try:
+            paths[pid] = str(resolver(pid) or "")
+        except Exception:  # noqa: BLE001 - path unavailable is not an error
+            paths[pid] = ""
+    source = env if isinstance(env, dict) else os.environ
+    env_map = {str(k).upper(): str(v) for k, v in source.items()}
+    return rust_core.tool_analyze(
+        "connection_audit",
+        {"ok": True, "connections": raw_connections, "paths": paths, "env": env_map},
+    )
+
+
 def analyze_connections(raw_connections: list[dict[str, Any]], *,
                         path_resolver: Callable[[int], str] | None = None,
                         env: dict[str, str] | None = None) -> dict[str, Any]:
     """Analyze established TCP connections; never probes or modifies the network."""
+    rust_result = _rust_analyze_connections(
+        raw_connections, path_resolver=path_resolver, env=env)
+    if isinstance(rust_result, dict):
+        return rust_result
     resolver = path_resolver or _query_process_path
     roots = _staging_roots(env)
     path_cache: dict[int, str] = {}

@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import os
 from typing import Any, Callable
+
+from .. import rust_core
 from urllib.parse import urlparse
 
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}
@@ -218,6 +220,10 @@ def _url_display(value: str) -> str:
 
 def analyze_installer_update(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected Installer and Windows Update policy snapshot; read-only."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("installer_update", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "安装与更新源策略快照格式无效"

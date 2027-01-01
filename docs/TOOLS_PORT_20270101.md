@@ -384,3 +384,21 @@
 - 新增 `tests/test_suite_tools_103.py`（14 项）：Wi-Fi 正常与风险聚合/多网卡去重/截断、真实临时目录 XML 解析（含 `keyMaterial` 哨兵值确认不读取不泄露、忽略 `WLANAPProfile`、hex SSID、损坏 XML 计数、缺少目录与异常注入）；安装提权/更新源正常、有效 WSUS 源不告警、高风险提权+更新策略组合、单侧残留、URL/AUOptions 异常、策略值异常与异常注入；漏洞利用缓解默认未覆盖不告警、核心显式关闭与可选 OFF 区分、值异常/组件不可用/异常注入；本地账户同名普通账户不误判内置账户、SID 缺失回退；连接体检无效行不计数；事件日志第 20 条日志与第 50 条清空事件边界；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_suite_tools_102.py tests\test_suite_tools_103.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **182 passed in 19.99s**；`node --check dreamav\gui_web\webui\security_suite.js clarity.js app.js` 通过；`compileall` 通过。
 - 真实只读冒烟（2027-01-01，本机，经 `WebApi`）：Wi-Fi `warn`（15 个去重配置/自动连接 10/开放网络 4 且自动连接 3/WEP 0，2 项发现）；安装与更新源 `ok`（0 发现）；漏洞利用缓解 `ok`（13 项未覆盖/0 发现）。全程只读，未修改注册表/服务/策略/WLAN/更新设置，未读取 Wi-Fi 密钥，未发起网络请求，未运行 msiexec 或触发更新，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。
+
+## 14. 只读体检小工具 Rust 化（1.00–1.03 批次 12 个工具，2027-01-01）
+
+### 14.1 架构与 Rust 引擎
+
+- 在 `rust/dreamav-core/src/tools/` 新增 Rust 小工具引擎（`common.rs`、`audits_a.rs`、`audits_b.rs`、`audits_c.rs`、`audits_d.rs`、`mod.rs`），通过统一 JSON 操作 `tools.analyze` 与 `tools.info` 暴露；`system.info` 的 `tools` 段声明 `engine=rust`、`backend=rust`、12 个工具名与 `fallback=python`。
+- Rust 侧负责全部解析、归一化、规则判定、风险聚合、排序与统计，覆盖 12 个只读体检小工具：`clock_sync`、`platform_security`、`usb_storage`、`local_account`、`connection_audit`、`eventlog`、`tls_security`、`print_security`、`recovery_readiness`、`wifi_security`、`installer_update`、`exploit_mitigation`。
+- Python 侧 `dreamav/rust_core.py` 新增 `tool_analyze()`、`tools_available()`、`tools_info()`，`status()` 返回 `tools` 段；每个 `analyze_*` 在快照为 dict 时优先调用 Rust，不依赖 Rust 库、版本不匹配或 Rust 调用失败时自动回退到保持同语义的 Python 实现（`connection_audit` 在薄封装中预取 PID 路径后把连接、路径与环境快照交给 Rust）。
+- 只读边界不变：Rust 分析器不直接读注册表/文件/网络、不启动进程；操作系统采集仍由既有只读 Python 采集层负责（`winreg`、固定 PowerShell 查询、WLAN XML 只读解析、`netstat -ano` 等），不新增任何写入、服务变更、网络请求或驱动加载。
+- 连接体检 Rust 实现同时迁移了地址归域（loopback/private/public/unknown，含 IPv4/IPv6 映射）、临时/下载/公共目录暂存路径判定与进程聚合；Wi-Fi 分类、安装更新 URL 脱敏、TLS 协议分类/排序、事件日志聚合等逻辑均在 Rust 中执行。
+
+### 14.2 验证（2027-01-01）
+
+- `cargo check --offline` 通过；`cargo build --release --offline` 构建成功并部署 `rust/dreamav-core/dreamav_core.dll`；`rust_core.tools_available() == True`、`tools_info()["tool_count"] == 12`。
+- 新增 `tests/test_suite_tools_104.py`（4 项）：Rust 引擎广播与只读标记；12 个 `analyze_*` 入口全部把 dict 快照委派给 `tool_analyze` 且工具名一一对应；12 个工具在含告警/截断/异常值/回环连接/重复项/URL 凭据样例上 Rust 与 Python 回退结果逐字段完全一致；非 dict 快照同语义拒绝。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_suite_tools_102.py tests\test_suite_tools_103.py tests\test_suite_tools_104.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **186 passed in 68.93s**。
+- 真机只读冒烟（本机，经 `WebApi`，Rust 引擎已加载）：12 个扫描 API 全部 `ok=True`；Wi-Fi `profile_count=15`、自动连接 10、开放网络 4（自动 3）、WEP 0、WPA3 8，与迁移前一致；其余 11 个工具与关闭 Rust 委派后的 Python 回退结果逐字段一致（连接体检用同一份实时 `netstat` 原始快照比对，避免活动连接变化干扰，`parity_same_raw=True`）。
+- 全程只读：未修改注册表/服务/策略/WLAN/更新设置，未读取 Wi-Fi 密钥，未发起网络请求，未运行 `msiexec` 或触发更新，未加载或构建任何内核驱动；范围限于 1.00–1.03 批次的 12 个只读体检小工具，旧动作类/其他历史小工具不在此次 Rust 化范围内。

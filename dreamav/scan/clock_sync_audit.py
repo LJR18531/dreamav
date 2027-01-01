@@ -16,6 +16,8 @@ import os
 import re
 from typing import Any, Callable
 
+from .. import rust_core
+
 _SEVERITY_RANK = {"medium": 2, "low": 1, "info": 0}
 _SEVERITY_LABEL = {"medium": "需关注", "low": "提示", "info": "信息"}
 _START_LABELS = {
@@ -190,6 +192,10 @@ def _base_result() -> dict[str, Any]:
 
 def analyze_clock_sync(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze an injected/collected registry snapshot without touching the system."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("clock_sync", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "时间同步配置快照格式无效"

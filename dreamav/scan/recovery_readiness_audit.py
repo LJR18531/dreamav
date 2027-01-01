@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
+from .. import rust_core
+
 _SEVERITY_RANK = {"medium": 2, "low": 1, "info": 0}
 _SEVERITY_LABEL = {"medium": "需关注", "low": "提示", "info": "信息"}
 _START_LABELS = {
@@ -181,6 +183,10 @@ def _base_result() -> dict[str, Any]:
 
 def analyze_recovery_readiness(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected recovery readiness snapshot; read-only."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("recovery_readiness", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "恢复能力体检快照格式无效"

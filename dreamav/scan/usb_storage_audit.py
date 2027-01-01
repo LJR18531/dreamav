@@ -15,6 +15,8 @@ import os
 import re
 from typing import Any, Callable
 
+from .. import rust_core
+
 _SEVERITY_RANK = {"medium": 2, "low": 1, "info": 0}
 _SEVERITY_LABEL = {"medium": "需关注", "low": "提示", "info": "信息"}
 _MAX_TEXT = 200
@@ -240,6 +242,10 @@ def _base_result() -> dict[str, Any]:
 
 def analyze_usb_storage(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected USB storage snapshot; never reads device contents."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("usb_storage", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "USB 存储策略快照格式无效"

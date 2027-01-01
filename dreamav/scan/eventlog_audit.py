@@ -18,6 +18,8 @@ import os
 import subprocess
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_LOGS = 20
 _MAX_CLEARED = 50
 _MAX_TEXT = 300
@@ -265,6 +267,10 @@ def _base_result() -> dict[str, Any]:
 
 def analyze_eventlog_audit(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected event-log health snapshot; read-only."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("eventlog", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "事件日志体检快照格式无效"

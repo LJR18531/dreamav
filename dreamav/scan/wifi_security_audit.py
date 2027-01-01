@@ -20,6 +20,8 @@ import os
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_FILES = 400
 _MAX_PROFILES = 100
 _MAX_XML_BYTES = 512 * 1024
@@ -255,6 +257,10 @@ def _classify_profile(auth: str, enc: str) -> str:
 
 def analyze_wifi_security(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected WLAN profile snapshot; never handles keys."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("wifi_security", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "Wi-Fi 安全体检快照格式无效"

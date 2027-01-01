@@ -20,6 +20,8 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
+from .. import rust_core
+
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}
 _SEVERITY_LABEL = {"high": "高关注", "medium": "需关注", "low": "提示", "info": "信息"}
 _START_LABELS = {
@@ -220,6 +222,10 @@ def _policy_label(name: str, value: int | None, state: str) -> str:
 
 def analyze_print_security(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Analyze injected/collected print spooler/Point-and-Print snapshot; read-only."""
+    if isinstance(snapshot, dict):
+        rust_result = rust_core.tool_analyze("print_security", snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
     result = _base_result()
     if not isinstance(snapshot, dict):
         result["error"] = "打印安全配置快照格式无效"
