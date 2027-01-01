@@ -110,3 +110,26 @@ Desktop.ini
 .DS_Store
 /0
 /catalog_probe.spec
+
+# ---------- 本机运行配置、状态与工作区产物 ----------
+/config.json
+/configs/
+/state.json
+/state.lock
+/samples/
+/scan_run*.prof
+*.prof
+/vb_pcode_table.htm
+/_il_opcodes.txt
+/.workbuddy/
+/.agents/
+/.pytest_tmp_*/
+/.pytest-tmp/
+/.build-*/
+/rust/**/target/
+/rust/**/target-*/
+
+# ---------- Windows 驱动构建产物 ----------
+/driver/bin/
+/driver/obj/
+/driver/evidence/
