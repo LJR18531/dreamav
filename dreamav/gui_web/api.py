@@ -4247,12 +4247,13 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "windows": [], "matched": []}
 
     def popup_guard_add_rule(self, process: str = "", title: str = "",
-                             class_name: str = "", note: str = "") -> dict[str, Any]:
+                             class_name: str = "", note: str = "",
+                             notify: bool = True) -> dict[str, Any]:
         try:
             return self._enh_security_suite().popup_add_rule({
                 "process": str(process or ""), "title": str(title or ""),
                 "class_name": str(class_name or ""), "note": str(note or ""),
-                "enabled": True,
+                "enabled": True, "notify": notify is not False,
             })
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -4294,6 +4295,38 @@ class WebApi:
         try:
             return self._enh_security_suite().system_repair_execute(
                 str(action or ""), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def system_update_scan(self) -> dict[str, Any]:
+        """匹配当前系统版本并查询 Windows Update 官方更新（只读，不下载）。"""
+        try:
+            return self._enh_security_suite().system_update_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "updates": [], "error": f"{type(exc).__name__}: {exc}"}
+
+    def system_update_install(self, update_ids: Any = None, confirm: bool = False) -> dict[str, Any]:
+        """从 Windows Update 官方服务下载并安装所选更新；confirm 必须是严格布尔 true。"""
+        try:
+            ids: Any = update_ids if isinstance(update_ids, (list, tuple)) else update_ids
+            return self._enh_security_suite().system_update_install(
+                ids, confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}",
+                    "results": []}
+
+    # ---- 软件卸载残留清理（只清理残留注册表登记，先备份、不删除磁盘文件）
+    def uninstall_leftover_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().uninstall_leftover_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "stale": [], "stale_count": 0}
+
+    def uninstall_leftover_clean(self, keys: Any = None, confirm: bool = False) -> dict[str, Any]:
+        try:
+            selected = keys if isinstance(keys, (list, tuple)) else []
+            return self._enh_security_suite().uninstall_leftover_clean(
+                list(selected), confirm=confirm is True)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
 

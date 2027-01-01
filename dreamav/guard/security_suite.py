@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from ..scan import system_repair
+from ..scan import system_repair, uninstall_leftover, windows_update
 from .experience import ExperienceCenter
 from .popup_guard import PopupGuard
 from .shredder import FileShredder
@@ -35,6 +35,7 @@ class SecuritySuite:
                                      r0_client=r0_shred_client)
         self.experience = ExperienceCenter(self.root / "experience.json", clock=clock)
         self.popup_guard = PopupGuard(self.root / "popup_guard.json")
+        self.popup_guard.set_notification_sink(self._on_popup_event)
         self._scanner = scanner
         self._tick_lock = threading.Lock()
         self._last_tick = 0.0
@@ -87,6 +88,7 @@ class SecuritySuite:
                 {"id": "popup_guard", "label": "弹窗窗口管控", "ready": True,
                  "rules": self.popup_guard.status()["enabled_rule_count"]},
                 {"id": "system_repair", "label": "系统修复与补丁巡检", "ready": True},
+                {"id": "uninstall_leftover", "label": "软件卸载残留清理", "ready": True},
             ],
         }
 
@@ -214,7 +216,26 @@ class SecuritySuite:
         return self.popup_guard.clear_rules()
 
     def popup_apply(self, *, confirm: bool = False) -> dict[str, Any]:
-        return self.popup_guard.apply_once(confirm=confirm is True)
+        res = self.popup_guard.apply_once(confirm=confirm is True)
+        if isinstance(res, dict):
+            res["notification_center"] = {
+                "category": "popup_guard",
+                "delivered": int(res.get("notification_count") or 0),
+            }
+        return res
+
+    def _on_popup_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """弹窗管控事件写入现有通知中心（遵循静音应用/静默分类/免打扰/桌面通知）。"""
+        if not isinstance(event, dict):
+            return {"ok": False, "error": "无效的弹窗事件"}
+        return self.experience.push_notification(
+            str(event.get("title") or "弹窗已隐藏"),
+            str(event.get("body") or ""),
+            severity=str(event.get("severity") or "info"),
+            app=str(event.get("app") or ""),
+            category="popup_guard",
+            group_key=str(event.get("group_key") or ""),
+        )
 
     # ------------------------------------------------------------ 系统修复与补丁巡检
     def system_repair_report(self, *, include_integrity: bool = True) -> dict[str, Any]:
@@ -222,6 +243,21 @@ class SecuritySuite:
 
     def system_repair_execute(self, action: str, *, confirm: bool = False) -> dict[str, Any]:
         return system_repair.repair_system(str(action or ""), confirm=confirm is True)
+
+    def system_update_scan(self) -> dict[str, Any]:
+        """匹配当前系统版本并查询 Windows Update 官方更新（只读，不下载）。"""
+        return windows_update.scan_official_updates()
+
+    def system_update_install(self, update_ids: Any = None, *, confirm: bool = False) -> dict[str, Any]:
+        return windows_update.install_official_updates(update_ids, confirm=confirm is True)
+
+    # ------------------------------------------------------------ 软件卸载残留清理
+    def uninstall_leftover_scan(self) -> dict[str, Any]:
+        return uninstall_leftover.scan_uninstall_leftovers()
+
+    def uninstall_leftover_clean(self, keys: Any = None, *, confirm: bool = False) -> dict[str, Any]:
+        return uninstall_leftover.clean_uninstall_leftovers(
+            keys, confirm=confirm is True, backup_dir=self.root / "uninstall_leftover")
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

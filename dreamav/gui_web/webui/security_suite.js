@@ -1080,8 +1080,8 @@
       if (pill) pill.textContent = '巡检失败';
       if (summary) summary.textContent = (data && data.error) || '系统巡检失败';
       list.innerHTML = `<div class="enh-empty">${esc((data && data.error) || '系统巡检失败')}</div>`;
-      if (sfcBtn) sfcBtn.disabled = true;
-      if (dismBtn) dismBtn.disabled = true;
+      if (sfcBtn) sfcBtn.disabled = false;
+      if (dismBtn) dismBtn.disabled = false;
       return;
     }
     const checks = data.checks || [];
@@ -1147,10 +1147,117 @@
     }
   }
 
+  /* ---- 官方更新匹配、下载与安装（Windows Update 官方服务） */
+  let officialUpdates = [];
+  let officialMatchText = '';
+
+  function selectedOfficialUpdateIds() {
+    return $$('#suite-sysrepair-updates input[data-update-id]')
+      .filter((cb) => cb.checked).map((cb) => cb.getAttribute('data-update-id') || '').filter(Boolean);
+  }
+
+  function syncOfficialUpdateButton() {
+    const btn = $('#suite-sysrepair-update-install');
+    if (btn) btn.disabled = selectedOfficialUpdateIds().length === 0;
+  }
+
+  function renderOfficialUpdates(res) {
+    const list = $('#suite-sysrepair-updates');
+    const info = $('#suite-sysrepair-update-info');
+    const scanBtn = $('#suite-sysrepair-update-scan');
+    const installBtn = $('#suite-sysrepair-update-install');
+    if (scanBtn) scanBtn.disabled = false;
+    if (!list) return;
+    if (!res || res.ok === false) {
+      officialUpdates = [];
+      if (installBtn) installBtn.disabled = true;
+      if (info) info.textContent = `官方更新检查失败：${(res && res.error) || '未知错误'}`;
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '官方更新检查失败')}</div>`;
+      return;
+    }
+    officialUpdates = res.updates || [];
+    officialMatchText = (res.os && (res.os.match_text || res.os.match_key)) || '';
+    if (info) {
+      info.textContent = `已匹配版本：${officialMatchText || '当前系统'}；来源：${res.source || 'Windows Update 官方服务'}；待安装更新 ${officialUpdates.length} 个，勾选后确认下载安装（不自动重启）。`;
+    }
+    if (!officialUpdates.length) {
+      list.innerHTML = '<div class="enh-empty">当前系统版本在官方更新服务中没有待安装的软件更新。</div>';
+      syncOfficialUpdateButton();
+      return;
+    }
+    list.innerHTML = officialUpdates.map((u) => {
+      const kb = (u.kb || []).map((k) => `<span class="enh-chip">${esc(k)}</span>`).join(' ');
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title"><label class="enh-check"><input type="checkbox" class="suite-update-check" data-update-id="${esc(u.update_id || '')}" /><span>${esc(u.title || '')}</span></label></div>` +
+        `<div class="enh-row-sub">${kb ? kb + ' · ' : ''}${esc(u.size_text || '大小未知')}${u.severity ? ' · 严重级别 ' + esc(u.severity) : ''}${u.reboot_required ? ' · 可能需重启' : ''}${u.is_downloaded ? ' · 已下载' : ''}</div></div></div>`;
+    }).join('');
+    syncOfficialUpdateButton();
+  }
+
+  async function scanOfficialUpdates() {
+    const info = $('#suite-sysrepair-update-info');
+    const scanBtn = $('#suite-sysrepair-update-scan');
+    const installBtn = $('#suite-sysrepair-update-install');
+    if (scanBtn) scanBtn.disabled = true;
+    if (installBtn) installBtn.disabled = true;
+    if (info) info.textContent = '正在匹配当前系统版本并查询 Windows Update 官方服务（只读，不下载）…';
+    try {
+      const res = await api('system_update_scan');
+      renderOfficialUpdates(res);
+    } catch (error) {
+      renderOfficialUpdates({ ok: false, error: (error && error.message) || String(error) });
+    }
+  }
+
+  async function installOfficialUpdates() {
+    const ids = selectedOfficialUpdateIds();
+    if (!ids.length) { toast('请先勾选要安装的官方更新', 'error'); return; }
+    const chosen = officialUpdates.filter((u) => ids.includes(String(u.update_id || '')));
+    const names = chosen.slice(0, 8).map((u) => `· ${u.kb && u.kb.length ? u.kb.join('/') + ' ' : ''}${u.title || u.update_id}`).join('\n');
+    const detail = `将仅通过 Windows Update 官方服务（Microsoft）下载并安装所选 ${ids.length} 个更新（已匹配当前系统：${officialMatchText || '当前版本'}）。\n${names}${chosen.length > 8 ? `\n…其余 ${chosen.length - 8} 个` : ''}\n\n安装过程可能耗时较长并占用系统资源；可能需要重启后才生效，但本工具不会自动重启。是否继续？`;
+    const ok = await secureConfirm('下载并安装官方更新', detail, '确认安装', true);
+    if (!ok) return;
+    const pill = $('#suite-sysrepair-pill');
+    const info = $('#suite-sysrepair-update-info');
+    const list = $('#suite-sysrepair-updates');
+    if (pill) pill.textContent = '安装官方更新中…';
+    if (info) info.textContent = `正在从 Windows Update 官方服务下载并安装 ${ids.length} 个更新，请耐心等待，不要关闭程序…`;
+    const res = await api('system_update_install', ids, true);
+    if (res && res.ok) {
+      if (pill) pill.textContent = '官方更新安装完成';
+      if (info) info.textContent = `${res.message || '官方更新安装完成'}。${res.note || '不会自动重启。'}`;
+      toast('官方更新安装完成');
+    } else if (res && res.executed) {
+      if (pill) pill.textContent = res.partial ? '官方更新部分完成' : '官方更新未完成';
+      if (info) info.textContent = `官方更新未成功：${res.error || '未知错误'}。${res.note || ''}`;
+      toast(`官方更新未成功：${res.error || '未知错误'}`, 'error');
+    } else {
+      if (pill) pill.textContent = '官方更新未执行';
+      if (info) info.textContent = (res && (res.message || res.error)) || '官方更新未执行';
+      toast((res && (res.error || res.message)) || '官方更新未执行', 'error');
+    }
+    const results = (res && res.results) || [];
+    if (list && results.length) {
+      const codeLabel = (c) => c === 2 ? '成功' : c === 3 ? '部分成功' : c === 4 ? '失败' : c === 5 ? '已中止' : `结果码 ${c}`;
+      list.innerHTML = results.map((r) => `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(r.title || r.update_id || '')} <span class="enh-chip">${esc(codeLabel(r.result_code))}</span></div>` +
+        `<div class="enh-row-sub">${r.reboot_required ? '需要重启后生效' : '无需重启'}</div></div></div>`).join('');
+    } else if (list && res && res.executed && !res.ok) {
+      const tail = [res.stdout_tail, res.stderr_tail].filter(Boolean).join('\n').slice(-1200);
+      if (tail) list.innerHTML = `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">官方更新输出末尾</div><div class="enh-row-sub" style="white-space:pre-wrap">${esc(tail)}</div></div></div>`;
+    }
+    const scanBtn = $('#suite-sysrepair-update-scan');
+    if (scanBtn) scanBtn.disabled = false;
+    syncOfficialUpdateButton();
+  }
+
   function bindSystemRepair() {
     $('#suite-sysrepair-run')?.addEventListener('click', runSystemRepairReport);
     $('#suite-sysrepair-sfc')?.addEventListener('click', () => runSystemRepairAction('sfc_scan'));
     $('#suite-sysrepair-dism')?.addEventListener('click', () => runSystemRepairAction('dism_restorehealth'));
+    $('#suite-sysrepair-update-scan')?.addEventListener('click', scanOfficialUpdates);
+    $('#suite-sysrepair-update-install')?.addEventListener('click', installOfficialUpdates);
+    $('#suite-sysrepair-updates')?.addEventListener('change', (event) => {
+      if (event.target && event.target.classList && event.target.classList.contains('suite-update-check')) syncOfficialUpdateButton();
+    });
   }
 
   /* ------------------------------------------------------------ 弹窗窗口管控 */
@@ -1164,7 +1271,7 @@
     const rules = (status && status.rules) || [];
     const enabled = (status && status.enabled_rule_count) || 0;
     if (applyBtn) applyBtn.disabled = enabled === 0;
-    if (pill && pill.textContent === '未扫描') pill.textContent = `${enabled} 条启用`;
+    if (pill) pill.textContent = `${enabled} 条启用`;
     if (!list) return;
     if (!rules.length) {
       list.innerHTML = '<div class="enh-empty">暂无弹窗拦截规则（默认不拦截任何窗口）</div>';
@@ -1173,7 +1280,7 @@
     list.innerHTML = rules.map((r) => {
       const rid = esc(r.id || '');
       const conds = [r.process ? `进程=${r.process}` : '', r.title ? `标题含“${r.title}”` : '', r.class_name ? `类=${r.class_name}` : ''].filter(Boolean).join(' 且 ');
-      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(conds)} <span class="enh-chip">${r.enabled ? '已启用' : '已停用'}</span></div>` +
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(conds)} <span class="enh-chip">${r.enabled ? '已启用' : '已停用'}</span> <span class="enh-chip">${r.notify === false ? '不记录通知' : '记录通知'}</span></div>` +
         `<div class="enh-row-sub">规则 ${rid}</div></div>` +
         `<button class="btn btn-sm btn-secondary" type="button" data-popup-toggle="${rid}" data-enabled="${r.enabled ? '0' : '1'}">${r.enabled ? '停用' : '启用'}</button>` +
         `<button class="btn btn-sm btn-danger-ghost" type="button" data-popup-remove="${rid}">删除</button></div>`;
@@ -1226,12 +1333,13 @@
         toast('进程名、标题关键字、窗口类名至少填写一项', 'error');
         return;
       }
-      const res = await api('popup_guard_add_rule', processName, title, className, '');
+      const notify = $('#suite-popup-notify')?.checked !== false;
+      const res = await api('popup_guard_add_rule', processName, title, className, '', notify);
       if (res && res.ok) {
         const pe = $('#suite-popup-process'); const te = $('#suite-popup-title'); const ce = $('#suite-popup-class');
         if (pe) pe.value = ''; if (te) te.value = ''; if (ce) ce.value = '';
         renderPopupRules(res.status || {});
-        toast('弹窗拦截规则已添加（仅匹配时隐藏窗口，不结束进程）');
+        toast(notify ? '弹窗拦截规则已添加；隐藏事件会记录到通知中心并遵循其静音/免打扰设置' : '弹窗拦截规则已添加（不记录通知中心）');
       } else {
         toast(`添加规则失败：${(res && res.error) || '未知错误'}`, 'error');
       }
@@ -1257,7 +1365,7 @@
       const enabled = (popupStatus && popupStatus.enabled_rule_count) || 0;
       if (!enabled) { toast('请先添加并启用至少一条弹窗规则', 'error'); return; }
       const ok = await secureConfirm('隐藏匹配窗口',
-        `将重新枚举当前可见窗口，仅对匹配 ${enabled} 条已启用规则的窗口调用 ShowWindow 隐藏；\n不会结束任何进程，也不修改注册表。目标程序可能自行重新显示窗口，本工具不会后台循环拦截。是否继续？`,
+        `将重新枚举当前可见窗口，仅对匹配 ${enabled} 条已启用规则的窗口调用 ShowWindow 隐藏；\n不会结束任何进程，也不修改注册表。启用“记录通知”的规则会把隐藏事件写入通知中心，并遵循通知中心的静音应用/静默分类/免打扰/桌面通知设置。目标程序可能自行重新显示窗口，本工具不会后台循环拦截。是否继续？`,
         '确认隐藏', false);
       if (!ok) return;
       const pill = $('#suite-popup-pill');
@@ -1265,7 +1373,8 @@
       const res = await api('popup_guard_apply', true);
       const summary = $('#suite-popup-summary');
       if (res && res.executed) {
-        if (summary) summary.textContent = (res.message || `已隐藏 ${res.hidden_count || 0} 个窗口`) + (res.note ? `；${res.note}` : '');
+        const noteCount = (res.notification_center && res.notification_center.delivered) || res.notification_count || 0;
+        if (summary) summary.textContent = (res.message || `已隐藏 ${res.hidden_count || 0} 个窗口`) + (noteCount ? `；已记录到通知中心 ${noteCount} 条（静音/免打扰策略可能仅记录不弹窗）` : '') + (res.note ? `；${res.note}` : '');
         toast(res.message || `已隐藏 ${res.hidden_count || 0} 个窗口`, res.ok ? 'success' : 'error');
       } else if (res && res.confirmation_required) {
         if (summary) summary.textContent = res.message || '需要二次确认';
@@ -1273,6 +1382,7 @@
         if (summary) summary.textContent = (res && (res.message || res.error)) || '未执行任何操作';
         toast((res && (res.error || res.message)) || '未执行任何操作', 'error');
       }
+      await refreshNotifications();
       await scanPopupWindows();
     });
     $('#suite-popup-clear')?.addEventListener('click', async () => {
@@ -1283,6 +1393,103 @@
       const res = await api('popup_guard_clear_rules');
       if (res && res.ok) { renderPopupRules(res.status || {}); toast('弹窗规则已清空'); }
       else toast(`清空失败：${(res && res.error) || '未知错误'}`, 'error');
+    });
+  }
+
+  /* ------------------------------------------------------------ 软件卸载残留清理 */
+  let leftoverStale = [];
+
+  function selectedLeftoverKeys() {
+    return $$('#suite-leftover-list input[data-leftover-key]')
+      .filter((cb) => cb.checked).map((cb) => cb.getAttribute('data-leftover-key') || '').filter(Boolean);
+  }
+
+  function syncLeftoverButton() {
+    const btn = $('#suite-leftover-clean');
+    if (btn) btn.disabled = selectedLeftoverKeys().length === 0;
+  }
+
+  function renderLeftover(res) {
+    const pill = $('#suite-leftover-pill');
+    const summary = $('#suite-leftover-summary');
+    const list = $('#suite-leftover-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      leftoverStale = [];
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描卸载残留失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描卸载残留失败')}</div>`;
+      syncLeftoverButton();
+      return;
+    }
+    leftoverStale = res.stale || [];
+    if (pill) pill.textContent = `${res.stale_count || 0} 条残留`;
+    if (summary) {
+      summary.textContent = `只读检查 ${res.checked_count || 0} 条有效卸载登记：发现 ${res.stale_count || 0} 条残留、${res.incomplete_count || 0} 条无法判定（不提供清理）；清理只删除所选 Uninstall 注册表登记并先备份，不删除磁盘文件。`;
+    }
+    if (!leftoverStale.length) {
+      list.innerHTML = '<div class="enh-empty">未发现可清理的残留卸载登记项</div>';
+      syncLeftoverButton();
+      return;
+    }
+    list.innerHTML = leftoverStale.map((e) => {
+      const key = esc(e.key_id || '');
+      const reasons = (e.reasons || []).join('；');
+      return `<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title"><label class="enh-check"><input type="checkbox" class="suite-leftover-check" data-leftover-key="${key}" /><span>${esc(e.display_name || '')}</span></label>${e.display_version ? ` <span class="enh-chip">${esc(e.display_version)}</span>` : ''}</div>` +
+        `<div class="enh-row-sub">${esc(reasons)}${e.install_location ? ` · 安装目录：${esc(e.install_location)}` : ''}${e.publisher ? ` · 发布者：${esc(e.publisher)}` : ''} · 登记：${key}</div></div></div>`;
+    }).join('');
+    syncLeftoverButton();
+  }
+
+  async function scanLeftover() {
+    const pill = $('#suite-leftover-pill');
+    const summary = $('#suite-leftover-summary');
+    const scanBtn = $('#suite-leftover-scan');
+    const cleanBtn = $('#suite-leftover-clean');
+    if (pill) pill.textContent = '扫描中…';
+    if (summary) summary.textContent = '正在只读检查卸载登记项…';
+    if (scanBtn) scanBtn.disabled = true;
+    if (cleanBtn) cleanBtn.disabled = true;
+    try {
+      const res = await api('uninstall_leftover_scan');
+      renderLeftover(res);
+    } catch (error) {
+      renderLeftover({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindLeftover() {
+    $('#suite-leftover-scan')?.addEventListener('click', scanLeftover);
+    $('#suite-leftover-list')?.addEventListener('change', (event) => {
+      if (event.target && event.target.classList && event.target.classList.contains('suite-leftover-check')) syncLeftoverButton();
+    });
+    $('#suite-leftover-clean')?.addEventListener('click', async () => {
+      const keys = selectedLeftoverKeys();
+      if (!keys.length) { toast('请先勾选要清理的残留卸载登记项', 'error'); return; }
+      const names = leftoverStale.filter((e) => keys.includes(e.key_id)).slice(0, 8)
+        .map((e) => `· ${e.display_name || ''}${e.display_version ? ' ' + e.display_version : ''}（${e.key_id}）`).join('\n');
+      const ok = await secureConfirm('清理残留卸载登记项',
+        `将先把下列 ${keys.length} 个残留 Uninstall 注册表登记项备份为 JSON，再逐个复核并删除：\n${names}${keys.length > 8 ? `\n…其余 ${keys.length - 8} 项` : ''}\n\n只删除注册表登记项，不会删除任何磁盘文件或文件夹；已恢复或无法判定的登记项会被拒绝清理。是否继续？`,
+        '确认清理', true);
+      if (!ok) return;
+      const pill = $('#suite-leftover-pill');
+      const summary = $('#suite-leftover-summary');
+      if (pill) pill.textContent = '清理中…';
+      const res = await api('uninstall_leftover_clean', keys, true);
+      const backupPath = res && res.executed && res.backup_path ? res.backup_path : '';
+      if (res && res.executed) {
+        if (pill) pill.textContent = res.ok ? `已清理 ${res.removed_count || 0} 条` : `清理 ${res.removed_count || 0} 条，失败 ${res.failed_count || 0} 条`;
+        if (summary) summary.textContent = (res.message || '') + (backupPath ? ` 备份：${backupPath}` : '') + (res.rejected && res.rejected.length ? `；${res.rejected.length} 项被拒绝：${res.rejected.map((r) => r.error).join('；')}` : '');
+        toast(res.message || '残留清理完成', res.ok ? 'success' : 'error');
+      } else if (res && res.confirmation_required) {
+        if (summary) summary.textContent = res.message || '需要二次确认';
+      } else {
+        if (summary) summary.textContent = (res && (res.error || res.message)) || '残留清理未执行';
+        toast((res && (res.error || res.message)) || '残留清理未执行', 'error');
+      }
+      await scanLeftover();
+      if (backupPath && summary) summary.textContent += ` 上次清理备份：${backupPath}`;
     });
   }
 
@@ -1317,6 +1524,7 @@
     bindShred();
     bindSystemRepair();
     bindPopup();
+    bindLeftover();
   }
 
   window.DreamAVSecuritySuite = {

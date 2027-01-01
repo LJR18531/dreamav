@@ -1119,7 +1119,7 @@
           </div>
 
           <div class="panel-card" id="suite-notification-card">
-            <div class="enh-card-head"><div><div class="enh-card-title">通知中心与弹窗管理</div><div class="enh-card-sub">同类通知自动折叠；静音应用/分类仅记录日志，不弹窗。严重安全事件始终显示。</div></div><span class="enh-pill" id="suite-notification-pill">0 条</span></div>
+            <div class="enh-card-head"><div><div class="enh-card-title">通知中心与弹窗管理</div><div class="enh-card-sub">同类通知自动折叠；静音应用/分类仅记录日志，不弹窗。严重安全事件始终显示。弹窗窗口管控的隐藏事件也进入本通知中心（分类 popup_guard），同样遵循这里的静音应用、静默分类、免打扰与桌面通知设置。</div></div><span class="enh-pill" id="suite-notification-pill">0 条</span></div>
             <div class="enh-toolbar">
               <label class="enh-switch"><input type="checkbox" id="suite-notification-desktop" /><span class="enh-switch-track"></span><span class="enh-switch-text">显示托盘/系统消息提示</span></label>
               <label class="enh-switch"><input type="checkbox" id="suite-notification-critical-only" /><span class="enh-switch-track"></span><span class="enh-switch-text">仅高危及严重事件弹出系统通知</span></label>
@@ -1217,7 +1217,7 @@
           </div>
 
           <div class="panel-card" id="suite-sysrepair-card">
-            <div class="enh-card-head"><div><div class="enh-card-title">系统修复与补丁巡检</div><div class="enh-card-sub">只读检查挂起重启标记、Windows Update / Modules Installer 服务配置、系统版本、已安装补丁日期与核心系统文件签名；SFC / DISM 修复须管理员权限并经二次确认，不自动重启。</div></div><span class="enh-pill" id="suite-sysrepair-pill">未体检</span></div>
+            <div class="enh-card-head"><div><div class="enh-card-title">系统修复与补丁巡检</div><div class="enh-card-sub">只读检查挂起重启标记、Windows Update / Modules Installer 服务配置、系统版本、已安装补丁日期与核心系统文件签名；按当前系统版本/架构从 Windows Update 官方服务匹配并下载安装更新（需确认、不自动重启）；SFC / DISM 修复须管理员权限并经二次确认。</div></div><span class="enh-pill" id="suite-sysrepair-pill">未体检</span></div>
             <div class="enh-toolbar">
               <button class="btn btn-sm btn-primary" type="button" id="suite-sysrepair-run">开始巡检</button>
               <label class="enh-check"><input type="checkbox" id="suite-sysrepair-integrity" checked /><span>校验核心系统文件签名</span></label>
@@ -1228,11 +1228,17 @@
             </div>
             <div class="enh-muted" id="suite-sysrepair-summary">巡检只读；不会自动安装补丁、改动服务或重启系统。</div>
             <div class="enh-list enh-compact" id="suite-sysrepair-list"><div class="enh-empty">点击「开始巡检」查看系统与补丁状态</div></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-secondary" type="button" id="suite-sysrepair-update-scan">检查官方更新</button>
+              <button class="btn btn-sm btn-primary" type="button" id="suite-sysrepair-update-install" disabled>下载并安装所选更新</button>
+              <span class="enh-muted" id="suite-sysrepair-update-info">官方更新仅使用 Windows Update（Microsoft）服务，自动匹配当前系统版本与架构</span>
+            </div>
+            <div class="enh-list enh-compact" id="suite-sysrepair-updates"><div class="enh-empty">点击「检查官方更新」匹配当前系统版本并查询待安装更新</div></div>
             <div class="enh-muted" id="suite-sysrepair-action-info">SFC / DISM 耗时较长，执行前会先请求确认。</div>
           </div>
 
           <div class="panel-card" id="suite-popup-card">
-            <div class="enh-card-head"><div><div class="enh-card-title">弹窗窗口管控</div><div class="enh-card-sub">枚举可见顶层窗口并按自定义规则（进程名 / 标题关键字 / 窗口类名，须全部匹配）隐藏弹窗；只调用 ShowWindow 隐藏，不结束进程，默认无规则。</div></div><span class="enh-pill" id="suite-popup-pill">未扫描</span></div>
+            <div class="enh-card-head"><div><div class="enh-card-title">弹窗窗口管控</div><div class="enh-card-sub">枚举可见顶层窗口并按自定义规则（进程名 / 标题关键字 / 窗口类名，须全部匹配）隐藏弹窗；只调用 ShowWindow 隐藏，不结束进程，默认无规则。隐藏事件会进入上方「通知中心与弹窗管理」（分类 popup_guard），并遵循其静音应用/静默分类/免打扰/桌面通知设置。</div></div><span class="enh-pill" id="suite-popup-pill">未扫描</span></div>
             <div class="enh-toolbar">
               <input class="enh-input" id="suite-popup-process" placeholder="进程名（可选，如 NotifyApp.exe）" style="max-width:190px" />
               <input class="enh-input" id="suite-popup-title" placeholder="标题关键字（可选，如 广告）" style="max-width:190px" />
@@ -1240,6 +1246,7 @@
               <button class="btn btn-sm btn-primary" type="button" id="suite-popup-add">添加规则</button>
             </div>
             <div class="enh-toolbar">
+              <label class="enh-check"><input type="checkbox" id="suite-popup-notify" checked /><span>隐藏后记录到通知中心</span></label>
               <button class="btn btn-sm btn-secondary" type="button" id="suite-popup-scan">扫描窗口</button>
               <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-popup-apply" disabled>隐藏匹配窗口</button>
               <button class="btn btn-sm btn-secondary" type="button" id="suite-popup-clear">清空规则</button>
@@ -1247,6 +1254,16 @@
             <div class="enh-muted" id="suite-popup-summary">默认无规则；扫描只读，隐藏前会二次确认，且不会结束任何进程。</div>
             <div class="enh-list enh-compact" id="suite-popup-rules"><div class="enh-empty">暂无弹窗拦截规则</div></div>
             <div class="enh-list enh-compact" id="suite-popup-windows"><div class="enh-empty">点击「扫描窗口」查看当前可见窗口与规则命中情况</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-leftover-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">软件卸载残留清理</div><div class="enh-card-sub">只读扫描「添加或删除程序」登记项，找出安装目录或卸载程序已不存在的失效登记；清理前先备份 JSON，确认后只删除对应 Uninstall 注册表键，绝不删除任何磁盘文件；无法判定的登记项不会提供清理。</div></div><span class="enh-pill" id="suite-leftover-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-leftover-scan">扫描卸载残留</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-leftover-clean" disabled>清理所选残留登记</button>
+            </div>
+            <div class="enh-muted" id="suite-leftover-summary">只读扫描；清理只删除残留的卸载登记项并先备份，不会删除文件或文件夹。</div>
+            <div class="enh-list enh-compact" id="suite-leftover-list"><div class="enh-empty">点击「扫描卸载残留」查找失效的卸载登记项</div></div>
           </div>
         </section>
 

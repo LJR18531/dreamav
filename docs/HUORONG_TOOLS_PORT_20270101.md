@@ -80,3 +80,40 @@
 
 - 新增 `tests/test_r0_shred_095.py`（R0 结构体/IOCTL 布局、请求编码、删除复核、NTSTATUS 中文提示、参数/只读拒绝、R0 优先、目录 R0、旧驱动回退 R3、R0 真实失败不回退、r0_status）与 `tests/test_system_tools_096.py`（系统巡检正常/警告/错误、补丁解析与陈旧提示、修复命令确认门控与白名单、命令结果/超时/异常、弹窗规则 CRUD/持久化/校验、匹配与只读扫描、确认门控/只隐藏命中/失败计数、UI 与 server 静态接线），两文件 **20 passed in 1.77s**；`node --check` 通过。
 - 驱动 `driver/build.ps1 -Configuration Release` 通过（修复 `ZwWriteFile` 偏移指针 C4133 警告后构建），产物仅签名/校验，未加载。
+
+## 7. 后续增强：弹窗管控融合、官方更新与卸载残留清理（2027-01-01）
+
+### 7.1 弹窗窗口管控 × 通知中心融合（`dreamav/guard/popup_guard.py`、`security_suite.py`、`security_suite.js`）
+
+- 每条弹窗规则新增 `notify` 字段（默认 `True`，非布尔值按默认 `True` 处理，避免字符串 `"false"` 误关）；WebUI 规则表单新增「隐藏后记录到通知中心」开关，规则列表显示「记录通知 / 不记录通知」。
+- `PopupGuard` 新增 `notification_sink` 回调与 `set_notification_sink()`；`apply_once()` 仅对**成功隐藏且规则开启 notify** 的窗口发出事件：`type=popup_guard.hidden`、`category=popup_guard`、`app=窗口进程名`、`severity=info`、`group_key=popup_guard:{rule_id}:{process}`、标题「已隐藏弹窗：进程名」、正文含窗口标题与规则 ID；不信任外部句柄、不结束进程。
+- `SecuritySuite` 把 `PopupGuard` 的 sink 接到现有 `ExperienceCenter.push_notification()`：弹窗隐藏事件直接进入现有「通知中心与弹窗管理」列表并参与同类通知折叠（同一规则+进程在折叠窗口内合并计数）；**静音应用（`muted_apps`）、静默分类（`suppressed_categories` 含 `popup_guard`）、场景免打扰、仅高危桌面通知**等既有策略自动生效（被静音时仍记录/折叠但不弹出）；通知 sink 抛错不会影响窗口隐藏结果。`popup_apply()` 结果附带 `notification_center.delivered` 计数，UI 隐藏后即时 `refreshNotifications()` 刷新通知列表。
+
+### 7.2 系统修复 → Windows 官方更新匹配、下载与安装（`dreamav/scan/windows_update.py`）
+
+- **版本匹配**：`version_match_info()` 读取注册表 `CurrentVersion`（`ProductName` / `DisplayVersion` / `CurrentBuildNumber` / `UBR`）与当前进程架构（`PROCESSOR_ARCHITEW6432` / `PROCESSOR_ARCHITECTURE`，统一为 `x64/x86/ARM64/IA64`），输出 `match_key`、`match_text` 与 `os_supported`；`system_repair.read_os_info()` 同步附带 `architecture`，巡检「系统版本」检查显示架构。
+- **官方源只走 Microsoft**：固定 PowerShell/COM 脚本调用 `Microsoft.Update.Session` → `IUpdateSearcher`，强制 `ServerSelection = 2`（Windows Update 官方服务）、`Online = $true`，固定查询 `IsInstalled=0 and IsHidden=0 and Type='Software'`；不访问第三方下载站、不接受用户 URL，`http/https` 不进入安装脚本。输出固定 `[Console]::OutputEncoding = UTF8` 以避免中文系统编码问题。
+- **只读扫描** `scan_official_updates(runner=None, timeout=90)`：返回规范化的官方更新列表（`update_id` 小写 GUID、标题、KB、分类、严重级别、大小/大小文本、是否需重启、是否已下载/EULA、描述截断 500 字、`source`），去重、忽略非法 GUID，最多 100 条；返回 `downloaded=False`、`official_service_only=True` 与官方目录链接（仅信息展示）。失败场景（超时/非零/非法 JSON/官方 `ok=false`/执行器异常）都返回 `ok=False` + `stage` + 中文错误，不抛异常。
+- **安装** `install_official_updates(update_ids, confirm=False, runner=None, timeout=3600)`：
+  - `update_ids` 可为 GUID 列表或逗号分隔字符串，严格 GUID 校验、去重、1–50 个；非法输入在确认前直接拒绝；
+  - 必须 `confirm is True`（`"true"`/`1`/`None` 均拒绝）并返回 `confirmation_required=True`，不触发任何下载；
+  - 固定脚本只安装**本次官方搜索仍匹配**的所选更新：必要时接受该更新自带 Microsoft EULA → `IUpdateDownloader.Download()` → 仅把 `IsDownloaded` 的更新交给 `IUpdateInstaller.Install()`；不自动重启；
+  - 结果解析 `OperationResultCode`（2 成功、3 部分成功、4 失败、5 中止），只有整体 2 才 `ok=True`；部分成功/失败/匹配不到/下载失败/超时/非法输出均如实返回 `ok=False`、阶段、退出码、结果明细与输出末尾，不宣称修复完成；`note` 提示保存工作后手动重启并再次巡检。
+- API：`system_update_scan`（只读）、`system_update_install(update_ids, confirm)`（写，本地会话保护，严格布尔确认）；WebUI 系统修复卡片新增「检查官方更新」与「下载并安装所选更新」按钮及更新列表（逐项勾选、显示 KB/大小/严重级别/是否需重启，安装前二次确认并列出所选更新）。
+
+### 7.3 新增「软件卸载残留清理」小工具（`dreamav/scan/uninstall_leftover.py`）
+
+- **只读扫描**：读取 HKLM/HKCU 的 Uninstall 登记项（含 `WOW6432Node`，最多 4000 项）；跳过 `SystemComponent=1`、`ReleaseType` 为 Update/Hotfix/Security Update 等、带 `ParentKeyName`、无 `DisplayName` 或键名非法的项。
+- **严格残留判据（宁漏不误删）**：仅当 `InstallLocation` 非空且路径不存在，或卸载程序为绝对路径且文件不存在时标为 `stale=True`、`removable=True` 并列出原因；未加引号但含空格的卸载路径按 `.exe/.com/.bat/.cmd` 完整截取，避免把 `C:\Program Files\...` 误切成 `C:\Program` 造成误报；`msiexec` / `.msi` 不校验路径；安装目录与卸载命令均为空的项标记 `incomplete`（无法判定），不提供清理。
+- **清理边界** `clean_uninstall_leftovers(keys, confirm=False, backup_dir=...)`：
+  - `keys` 必须为 `HIVE:子键`（`HKLM64/HKLM32/HKCU64/HKCU32`）且子键不含 `\ / :`、`..`、控制字符；最多 100 项，去重；
+  - 必须 `confirm is True`（字符串/数字无效）；缺少备份目录直接中止；
+  - 逐个键重新读取并复核仍为 `stale` 才处理，已恢复/无法判定/系统组件项进入 `rejected` 不删除；
+  - 先原子写入 JSON 备份（含原始注册表值、分析结果、时间、唯一文件名 `uninstall_backup_YYYYmmdd_HHMMSS_<uuid8>.json`），写入失败则中止且不删除任何键；
+  - 通过 `OpenKey(parent, DELETE | KEY_WOW64_64KEY)` + `winreg.DeleteKey(parent, subkey)` 只删除对应 Uninstall 注册表键；单键失败记录到 `failed` 不中断其他项；**绝不删除任何磁盘文件或文件夹**。
+- API：`uninstall_leftover_scan`（只读）、`uninstall_leftover_clean(keys, confirm)`（写，本地会话保护）；WebUI 新增「软件卸载残留清理」卡片（扫描、逐项勾选、确认清理、显示备份路径与拒绝/失败明细）；`clarity.js` 归入「效率」分组，`SecuritySuite.status()["checklist"]` 增加 `uninstall_leftover`。
+
+### 7.4 既有小工具回归与验证
+
+- 新增 `tests/test_suite_tools_097.py`（11 项）：弹窗规则 notify 字段与持久化、sink 事件字段/关闭记录/异常隔离、SecuritySuite 与通知中心融合（默认可见 → 静音应用 `muted_app` 抑制 → 静默分类 `suppressed_category` 抑制）、官方更新版本匹配、扫描脚本固定参数与 JSON 规范化/容错、安装 GUID 校验与确认门控/固定脚本/成功/部分成功/失败/超时/非法输出、卸载残留分析（引号/空格路径、msiexec、无信息、系统组件、非法键）、扫描/清理门控/备份/拒绝/删除失败/reader 注入。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_r0_client.py`，最终结果 **93 passed in 11.73s**（2027-01-01，含 UTF-8 输出/唯一备份文件名/版本架构显示与 WebUI 交互修正后的复跑）；`node --check security_suite.js clarity.js` 通过。未在本机真实执行 Windows Update 下载/安装或真实注册表删除（均通过注入 runner/deleter 单测），未加载任何驱动。
