@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Any
 
+from .. import rust_core as _rust_core
+
 __all__ = ["BehaviorGraph"]
 
 MAX_NODES = 2048
@@ -78,7 +80,8 @@ class BehaviorGraph:
     """Bounded causal graph with relation edges and explanation queries."""
 
     def __init__(self, *, max_nodes: int = MAX_NODES, max_edges: int = MAX_EDGES,
-                 ttl_s: float = TTL_S, clock=time.monotonic) -> None:
+                 ttl_s: float = TTL_S, clock=time.monotonic,
+                 use_rust: bool = True) -> None:
         self.max_nodes = max(64, int(max_nodes))
         self.max_edges = max(128, int(max_edges))
         self.ttl_s = max(60.0, float(ttl_s))
@@ -91,6 +94,46 @@ class BehaviorGraph:
         self.edges_added = 0
         self.nodes_added = 0
         self.pruned = 0
+        self._rust_handle: int | None = None
+        if use_rust:
+            self._init_rust_backend()
+
+    def _init_rust_backend(self) -> None:
+        """优先使用 Rust 行为图引擎；DLL 缺失/旧版/异常时保留 Python 实现。"""
+        try:
+            if not _rust_core.available() or not _rust_core.behaviorgraph_available():
+                return
+            created = _rust_core.call(
+                "behaviorgraph.create",
+                max_nodes=self.max_nodes, max_edges=self.max_edges, ttl_s=self.ttl_s,
+            )
+            handle = int((created or {}).get("handle") or 0)
+            if handle > 0:
+                self._rust_handle = handle
+        except Exception:  # noqa: BLE001 - Rust 行为图不可用时静默回退
+            self._rust_handle = None
+
+    def _rust_disable(self) -> None:
+        self._rust_handle = None
+
+    def close(self) -> None:
+        handle = getattr(self, "_rust_handle", None)
+        self._rust_handle = None
+        if handle:
+            try:
+                _rust_core.call("behaviorgraph.destroy", handle=int(handle))
+            except Exception:  # noqa: BLE001 - 释放失败不影响对象回收
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except BaseException:
+            pass
+
+    @property
+    def backend(self) -> str:
+        return "rust" if self._rust_handle is not None else "python"
 
     def _touch_node_locked(self, node_id: str, *, label: str = "", kind: str = "",
                            now: float = 0.0) -> None:
@@ -121,6 +164,14 @@ class BehaviorGraph:
         if not isinstance(event, dict):
             return {"ok": False, "nodes": 0, "edge": None}
         current = float(self._clock() if now is None else now)
+        if self._rust_handle is not None:
+            try:
+                return _rust_core.call(
+                    "behaviorgraph.ingest", handle=self._rust_handle,
+                    event=event, now=current,
+                )
+            except Exception:  # noqa: BLE001 - 运行期异常降级到 Python 图
+                self._rust_disable()
         actor = _proc_id(event)
         target, target_kind = _target_id(event)
         action = _clip(event.get("action") or "observed", 48)
@@ -195,6 +246,14 @@ class BehaviorGraph:
             self.pruned += 1
 
     def explain(self, query: str | int, *, depth: int = 2, limit: int = 40) -> dict[str, Any]:
+        if self._rust_handle is not None:
+            try:
+                return _rust_core.call(
+                    "behaviorgraph.explain", handle=self._rust_handle,
+                    query=str(query or ""), depth=int(depth or 2), limit=int(limit),
+                )
+            except Exception:  # noqa: BLE001
+                self._rust_disable()
         needle = _clip(query, 300).lower()
         if not needle:
             return {"nodes": [], "edges": [], "summary": "查询为空"}
@@ -243,6 +302,18 @@ class BehaviorGraph:
             }
 
     def status(self, *, limit: int = 12) -> dict[str, Any]:
+        if self._rust_handle is not None:
+            try:
+                result = _rust_core.call(
+                    "behaviorgraph.status", handle=self._rust_handle, limit=int(limit)
+                )
+                self.events = int(result.get("events") or 0)
+                self.edges_added = int(result.get("edges_added") or 0)
+                self.nodes_added = int(result.get("nodes_added") or 0)
+                self.pruned = int(result.get("pruned") or 0)
+                return result
+            except Exception:  # noqa: BLE001
+                self._rust_disable()
         with self._lock:
             nodes = sorted(self._nodes.values(), key=lambda n: (n.get("risk", 0), n["last"]), reverse=True)
             edges = sorted(self._edges.values(), key=lambda e: e["last"], reverse=True)
@@ -267,6 +338,11 @@ class BehaviorGraph:
             }
 
     def reset(self) -> None:
+        if self._rust_handle is not None:
+            try:
+                _rust_core.call("behaviorgraph.reset", handle=self._rust_handle)
+            except Exception:  # noqa: BLE001
+                self._rust_disable()
         with self._lock:
             self._nodes.clear()
             self._edges.clear()

@@ -24,6 +24,7 @@ from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 from typing import AbstractSet, Any, NamedTuple
 
+from .. import rust_core as _rust_core
 from ..policy_reload import MAX_POLICY_RULES, ReloadablePolicy
 from .smart import ENCODED_SWITCH_PATTERN, HIDDEN_POWERSHELL_PATTERN
 
@@ -623,9 +624,131 @@ SENSITIVE_ACTION_RULES: frozenset[str] = frozenset({
     "cmd.bitlocker_protector_delete", "cmd.bitlocker_disable",
     "cmd.fsutil_setzerodata", "cmd.eventlog_disable",
 })
-_COMMAND_RE = tuple(
-    (rule, re.compile(rule.pattern, re.IGNORECASE | re.DOTALL)) for rule in COMMAND_RULES
-)
+# Python 回退正则延迟编译：Rust 引擎可用时只编译 3 条含前瞻/后顾的
+# 不兼容规则，不再在 import 时常驻 135 个 Python 正则对象。
+_PY_COMMAND_RE: tuple[tuple[CommandRule, re.Pattern[str]], ...] | None = None
+_PY_SENSITIVE_RE: tuple[tuple[CommandRule, re.Pattern[str]], ...] | None = None
+
+
+def _python_command_re() -> tuple[tuple[CommandRule, re.Pattern[str]], ...]:
+    global _PY_COMMAND_RE
+    with _GUARDCMD_LOCK:
+        if _PY_COMMAND_RE is None:
+            _PY_COMMAND_RE = tuple(
+                (rule, re.compile(rule.pattern, re.IGNORECASE | re.DOTALL))
+                for rule in COMMAND_RULES
+            )
+        return _PY_COMMAND_RE
+
+
+def _python_sensitive_re() -> tuple[tuple[CommandRule, re.Pattern[str]], ...]:
+    global _PY_SENSITIVE_RE
+    with _GUARDCMD_LOCK:
+        if _PY_SENSITIVE_RE is None:
+            _PY_SENSITIVE_RE = tuple(
+                (rule, pattern)
+                for rule, pattern in _python_command_re()
+                if rule.id in SENSITIVE_ACTION_RULES
+            )
+        return _PY_SENSITIVE_RE
+
+
+# Rust 命令行规则引擎状态：只编译一次；不支持的前瞻/后顾等少规则由 Python
+# 按原始顺序补评，119+ 条兼容规则全部由 Rust regex 线性时间执行。
+_GUARDCMD_LOCK = threading.RLock()
+_GUARDCMD_STATE = "unloaded"  # unloaded | ready | disabled
+_GUARDCMD_UNSUPPORTED: tuple[tuple[int, CommandRule, re.Pattern[str]], ...] = ()
+_GUARDCMD_LOAD_INFO: dict[str, Any] = {}
+
+
+def _guardcmd_disable() -> None:
+    global _GUARDCMD_STATE, _GUARDCMD_UNSUPPORTED
+    with _GUARDCMD_LOCK:
+        _GUARDCMD_STATE = "disabled"
+        _GUARDCMD_UNSUPPORTED = ()
+
+
+def _guardcmd_ensure() -> bool:
+    global _GUARDCMD_STATE, _GUARDCMD_UNSUPPORTED, _GUARDCMD_LOAD_INFO
+    state = _GUARDCMD_STATE
+    if state == "ready":
+        return True
+    if state == "disabled":
+        return False
+    with _GUARDCMD_LOCK:
+        if _GUARDCMD_STATE == "ready":
+            return True
+        if _GUARDCMD_STATE == "disabled":
+            return False
+        try:
+            if not _rust_core.available() or not _rust_core.guardcmd_available():
+                _GUARDCMD_STATE = "disabled"
+                return False
+            payload = [
+                {
+                    "index": index,
+                    "id": rule.id,
+                    "pattern": rule.pattern,
+                    "sensitive": rule.id in SENSITIVE_ACTION_RULES,
+                }
+                for index, rule in enumerate(COMMAND_RULES)
+            ]
+            result = _rust_core.call("guardcmd.load", rules=payload)
+            if not isinstance(result, dict) or not result.get("engine"):
+                _GUARDCMD_STATE = "disabled"
+                return False
+            unsupported: list[tuple[int, CommandRule, re.Pattern[str]]] = []
+            for item in result.get("unsupported") or []:
+                try:
+                    index = int(item.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= index < len(COMMAND_RULES):
+                    rule = COMMAND_RULES[index]
+                    pattern = re.compile(rule.pattern, re.IGNORECASE | re.DOTALL)
+                    unsupported.append((index, rule, pattern))
+            unsupported.sort(key=lambda entry: entry[0])
+            _GUARDCMD_UNSUPPORTED = tuple(unsupported)
+            _GUARDCMD_LOAD_INFO = dict(result)
+            _GUARDCMD_STATE = "ready"
+            return True
+        except Exception:  # noqa: BLE001 - Rust 引擎不可用时静默回退 Python
+            _GUARDCMD_STATE = "disabled"
+            _GUARDCMD_UNSUPPORTED = ()
+            return False
+
+
+def command_engine_status() -> dict[str, Any]:
+    """当前命令行规则引擎状态（rust/python 回退与不兼容规则数量）。"""
+    ready = _guardcmd_ensure()
+    return {
+        "backend": "rust" if ready else "python",
+        "state": _GUARDCMD_STATE,
+        "rule_count": len(COMMAND_RULES),
+        "supported": int(_GUARDCMD_LOAD_INFO.get("supported") or 0) if ready else 0,
+        "unsupported": [rule.id for _, rule, _ in _GUARDCMD_UNSUPPORTED] if ready else [],
+    }
+
+
+def _guardcmd_run(
+    mode: str, text: str, disabled: AbstractSet[str]
+) -> list[tuple[int, CommandRule]] | None:
+    """调用 Rust 引擎；返回 [(index, rule)]；Rust 不可用/失败时返回 None 触发回退。"""
+    if not _guardcmd_ensure():
+        return None
+    try:
+        result = _rust_core.call(
+            "guardcmd.match", command=text, disabled=list(disabled), mode=mode
+        )
+        matches: list[tuple[int, CommandRule]] = []
+        for item in (result or {}).get("matches") or []:
+            index = int(item.get("index"))
+            if 0 <= index < len(COMMAND_RULES):
+                matches.append((index, COMMAND_RULES[index]))
+        return matches
+    except Exception:  # noqa: BLE001 - 运行期失败降级到 Python 全量匹配
+        _guardcmd_disable()
+        return None
 
 
 def match_command_rule(command: str, disabled: AbstractSet[str] = frozenset()) -> CommandRule | None:
@@ -633,15 +756,19 @@ def match_command_rule(command: str, disabled: AbstractSet[str] = frozenset()) -
     text = str(command or "")
     if not text:
         return None
-    for rule, pattern in _COMMAND_RE:
+    rust_matches = _guardcmd_run("first", text, disabled)
+    if rust_matches is None:
+        for rule, pattern in _python_command_re():
+            if rule.id not in disabled and pattern.search(text):
+                return rule
+        return None
+    rust_index = rust_matches[0][0] if rust_matches else len(COMMAND_RULES) + 1
+    for index, rule, pattern in _GUARDCMD_UNSUPPORTED:
+        if index >= rust_index:
+            break
         if rule.id not in disabled and pattern.search(text):
             return rule
-    return None
-
-
-_SENSITIVE_RE = tuple(
-    (rule, pattern) for rule, pattern in _COMMAND_RE if rule.id in SENSITIVE_ACTION_RULES
-)
+    return rust_matches[0][1] if rust_matches else None
 
 
 def match_sensitive_command_rule(
@@ -651,10 +778,20 @@ def match_sensitive_command_rule(
     text = str(command or "")
     if not text:
         return None
-    for rule, pattern in _SENSITIVE_RE:
-        if rule.id not in disabled and pattern.search(text):
+    rust_matches = _guardcmd_run("sensitive_first", text, disabled)
+    if rust_matches is None:
+        for rule, pattern in _python_sensitive_re():
+            if rule.id not in disabled and pattern.search(text):
+                return rule
+        return None
+    rust_index = rust_matches[0][0] if rust_matches else len(COMMAND_RULES) + 1
+    for index, rule, pattern in _GUARDCMD_UNSUPPORTED:
+        if index >= rust_index:
+            break
+        if (rule.id in SENSITIVE_ACTION_RULES and rule.id not in disabled
+                and pattern.search(text)):
             return rule
-    return None
+    return rust_matches[0][1] if rust_matches else None
 
 
 def match_command_rules(
@@ -669,8 +806,15 @@ def match_command_rules(
     text = str(command or "")
     if not text:
         return ()
-    return tuple(rule for rule, pattern in _COMMAND_RE
-                 if rule.id not in disabled and pattern.search(text))
+    rust_matches = _guardcmd_run("all", text, disabled)
+    if rust_matches is None:
+        return tuple(rule for rule, pattern in _python_command_re()
+                     if rule.id not in disabled and pattern.search(text))
+    matched: dict[int, CommandRule] = {index: rule for index, rule in rust_matches}
+    for index, rule, pattern in _GUARDCMD_UNSUPPORTED:
+        if rule.id not in disabled and pattern.search(text):
+            matched[index] = rule
+    return tuple(matched[index] for index in sorted(matched))
 
 
 REG_TARGETS = (

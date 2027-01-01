@@ -1325,6 +1325,26 @@ def boot_available() -> bool:
     return isinstance(boot, dict) and "boot.analyze" in (boot.get("ops") or [])
 
 
+def guardcmd_available() -> bool:
+    """Whether the loaded Rust core advertises the guardcmd.match engine."""
+    try:
+        data = info()
+    except Exception:  # noqa: BLE001
+        return False
+    section = data.get("guardcmd") if isinstance(data, dict) else None
+    return isinstance(section, dict) and "guardcmd.match" in (section.get("ops") or [])
+
+
+def behaviorgraph_available() -> bool:
+    """Whether the loaded Rust core advertises the behaviorgraph engine."""
+    try:
+        data = info()
+    except Exception:  # noqa: BLE001
+        return False
+    section = data.get("behaviorgraph") if isinstance(data, dict) else None
+    return isinstance(section, dict) and "behaviorgraph.create" in (section.get("ops") or [])
+
+
 def query_jsonl_log(
     path: str | os.PathLike[str],
     fmt: str,

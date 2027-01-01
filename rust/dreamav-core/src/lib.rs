@@ -11,9 +11,11 @@
 
 pub mod apiguard;
 pub mod apirules;
+pub mod behaviorgraph;
 pub mod bootguard;
 pub mod cert;
 pub mod exploit;
+pub mod guardcmd;
 mod hash;
 pub mod logs;
 pub mod oem;
@@ -164,6 +166,8 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
                 "areas": ["mbr", "gpt", "vbr"],
                 "read_only": true,
             },
+            "guardcmd": guardcmd::info_json(),
+            "behaviorgraph": behaviorgraph::info_json(),
         })),
 
         // ------------------------------------------------------------- PQ crypto
@@ -396,6 +400,8 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         // ------------------------------------------------------------- API-level active defense
         other if other.starts_with("apiguard.") => apiguard::dispatch(other, req),
         other if other.starts_with("apirules.") => apirules::dispatch(other, req),
+        other if other.starts_with("guardcmd.") => guardcmd::dispatch(other, req),
+        other if other.starts_with("behaviorgraph.") => behaviorgraph::dispatch(other, req),
 
         other => Err(format!("未知操作：{other}")),
     }

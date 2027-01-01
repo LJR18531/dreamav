@@ -7489,7 +7489,10 @@ class Guard:
         matched = self.rules.match_commands(str(cmdline or ""))
         hidden_rule = next((item for item in matched if item.id == "cmd.ps_hidden"), None)
         other_rule = next((item for item in matched if item.id != "cmd.ps_hidden"), None)
-        sensitive_rule = self.rules.match_sensitive_command(str(cmdline or ""))
+        # 全部命中已按规则定义顺序返回；直接取第一条敏感动作规则，避免对同一
+        # 命令行再跑一遍 33 条敏感规则的独立匹配。
+        sensitive_rule = next(
+            (item for item in matched if item.id in SENSITIVE_ACTION_RULES), None)
         command_rule = sensitive_rule or other_rule or hidden_rule
         return command_rule, hidden_rule, other_rule, sensitive_rule
 
