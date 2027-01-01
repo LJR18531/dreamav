@@ -1276,6 +1276,55 @@ def oem_scan(path: str | os.PathLike[str]) -> dict[str, Any] | None:
     return call("oem.scan", path=os.fspath(path))
 
 
+def boot_analyze(
+    *,
+    mbr: bytes = b"",
+    gpt_primary: bytes | None = None,
+    gpt_backup: bytes | None = None,
+    vbrs: list[dict[str, Any]] | None = None,
+    sector_size: int = 512,
+    disk_size: int | None = None,
+) -> dict[str, Any] | None:
+    """Run Rust read-only MBR/GPT/VBR analysis; None if core/op unavailable."""
+    if not _ensure_loaded():
+        return None
+    fields: dict[str, Any] = {
+        "mbr": base64.b64encode(bytes(mbr or b"")).decode("ascii"),
+        "sector_size": int(sector_size),
+    }
+    if gpt_primary:
+        fields["gpt_primary"] = base64.b64encode(bytes(gpt_primary)).decode("ascii")
+    if gpt_backup:
+        fields["gpt_backup"] = base64.b64encode(bytes(gpt_backup)).decode("ascii")
+    if disk_size:
+        fields["disk_size"] = int(disk_size)
+    if vbrs:
+        encoded = []
+        for item in vbrs:
+            encoded.append({
+                "name": str(item.get("name") or ""),
+                "data": base64.b64encode(bytes(item.get("data") or b"")).decode("ascii"),
+            })
+        fields["vbrs"] = encoded
+    try:
+        result = call("boot.analyze", **fields)
+    except (RustCoreError, TypeError, ValueError):
+        return None
+    if isinstance(result, dict) and result.get("schema") == 1:
+        return result
+    return None
+
+
+def boot_available() -> bool:
+    """Whether the loaded Rust core advertises the boot.analyze operation."""
+    try:
+        data = info()
+    except Exception:  # noqa: BLE001
+        return False
+    boot = data.get("boot") if isinstance(data, dict) else None
+    return isinstance(boot, dict) and "boot.analyze" in (boot.get("ops") or [])
+
+
 def query_jsonl_log(
     path: str | os.PathLike[str],
     fmt: str,

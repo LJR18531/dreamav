@@ -1,7 +1,7 @@
 """系统扫描范围（启动项/服务/驱动/进程映像/系统目录）解析测试。
 
 只验证「解析出来的路径真实存在、去重、说明齐全」，不启动扫描、不修改系统。
-引导区在当前版本明确不可用，测试断言它不会拿路径冒充结果。
+引导区已是只读巡检项目（由 BootGuard 直接分析 MBR/GPT/VBR 与启动链），不展开为文件路径。
 """
 from __future__ import annotations
 
@@ -15,24 +15,26 @@ from dreamav.scan import categories as cats
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="系统范围按 Windows 实现")
 
 
-def test_category_meta_has_six_entries_and_boot_unavailable() -> None:
+def test_category_meta_has_six_entries_and_boot_audit_only() -> None:
     meta = cats.category_meta()
     assert [item["id"] for item in meta] == [
         "boot", "processes", "autostart", "services", "components", "critical",
     ]
     boot = meta[0]
     assert boot["label"] == "引导区"
-    assert boot["available"] is False
-    assert boot["reason"]
+    assert boot["available"] is True
+    assert boot["audit_only"] is True
     assert all(item["label"] for item in meta)
 
 
-def test_resolve_boot_is_explicitly_unavailable() -> None:
+def test_resolve_boot_is_audit_only_without_paths() -> None:
     result = cats.resolve("boot")
     assert result["ok"] is True
-    assert result["available"] is False
+    assert result["available"] is True
+    assert result["audit_only"] is True
     assert result["paths"] == []
-    assert result["note"]
+    assert result["count"] == 0
+    assert "BootGuard" in result["note"]
 
 
 def test_resolve_unknown_category() -> None:

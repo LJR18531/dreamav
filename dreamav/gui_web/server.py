@@ -46,9 +46,12 @@ _MIME = {
 
 _R0_WRITES = {"r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root", "r0_file_stop",
               "wfp_block", "wfp_unblock", "wfp_clear", "r0_protect_self",
-              "r0_protect_system_processes", "r0_self_protection_set"}
+              "r0_protect_system_processes", "r0_self_protection_set",
+              "r0_set_boot_guard", "r0_clear_boot_guard", "r0_boot_guard_events",
+              "r0_clear_boot_guard_events"}
 _R0_READS = {"r0_file_status", "r0_file_events", "wfp_status",
-             "r0_system_protection_status", "r0_self_protection_status"}
+             "r0_system_protection_status", "r0_self_protection_status",
+             "r0_boot_guard_status"}
 _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "api_defense_configure",
                  "guard_containment_rollback", "guard_policy_snapshot_rollback",
@@ -147,6 +150,8 @@ _ACCESS_PROTECTED = {
     "wesp_set_file_events", "wesp_set_scan_strength", "backend_set", "etw_start", "etw_stop",
     "r0_file_start", "r0_file_set_gate", "r0_file_set_protected_root", "r0_file_stop",
     "r0_protect_self", "r0_protect_system_processes", "r0_self_protection_set",
+    "r0_set_boot_guard", "r0_clear_boot_guard", "r0_boot_guard_events",
+    "r0_clear_boot_guard_events",
     "wfp_block", "wfp_unblock", "wfp_clear",
     "network_control_apply", "network_control_disable", "network_control_restore",
     "file_protect_enable", "file_protect_disable", "file_protect_add",
@@ -226,6 +231,7 @@ _ALLOWED = {
     "task_audit", "startup_hijack_audit",
     "assoc_audit", "network_config_audit", "network_change_history",
     "persistence_audit", "baseline_audit", "wmi_audit", "bits_audit", "path_audit",
+    "boot_audit", "boot_history",
     "dns_audit", "route_audit", "browser_audit", "startup_risk_audit",
     "com_hijack_audit", "firewall_audit", "native_messaging_audit", "remote_access_audit",
     "credential_audit", "ps_audit", "logon_autostart_audit", "appcompat_audit", "svchost_audit",

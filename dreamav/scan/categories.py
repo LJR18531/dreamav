@@ -34,8 +34,9 @@ _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 CATEGORIES: tuple[dict[str, Any], ...] = (
     {
-        "id": "boot", "label": "引导区", "desc": "MBR / VBR 引导扇区", "available": False,
-        "reason": "暂不支持：缺少经过验证的引导区扫描器（不伪造结果）",
+        "id": "boot", "label": "引导区",
+        "desc": "MBR / GPT / VBR 引导扇区 + BIOS/UEFI 启动链（只读）",
+        "available": True, "audit_only": True,
     },
     {
         "id": "processes", "label": "系统进程",
@@ -706,7 +707,8 @@ def category_meta() -> list[dict[str, Any]]:
     """给界面渲染用：不含实际路径，只有 id/名称/是否可用。"""
     return [
         {"id": item["id"], "label": item["label"], "desc": item["desc"],
-         "available": item["available"], "reason": item.get("reason", "")}
+         "available": item["available"], "reason": item.get("reason", ""),
+         "audit_only": bool(item.get("audit_only", False))}
         for item in CATEGORIES
     ]
 
@@ -720,6 +722,13 @@ def _resolve_uncached(category_id: str) -> dict[str, Any]:
         return {"ok": True, "id": category_id, "label": meta["label"],
                 "available": False, "paths": [], "count": 0,
                 "note": meta.get("reason", "暂不可用")}
+    if meta.get("audit_only"):
+        return {
+            "ok": True, "id": category_id, "label": meta["label"],
+            "available": True, "audit_only": True, "paths": [], "count": 0,
+            "note": ("引导区由 BootGuard 只读扫描器直接分析 MBR/GPT/VBR 与 BIOS/UEFI 启动链，"
+                     "不展开为文件路径（物理磁盘读取需要管理员权限）"),
+        }
 
     if category_id == "processes":
         raw = _process_image_paths() + _process_module_paths()
@@ -773,6 +782,8 @@ def _resolve_uncached(category_id: str) -> dict[str, Any]:
 
 def resolve(category_id: str, *, force: bool = False) -> dict[str, Any]:
     """解析一个扫描范围，返回可加入扫描目标的路径列表（带 45 秒缓存）。"""
+    if category_id == "boot":
+        return _resolve_uncached(category_id)
     if not force:
         cached = _cache.get(category_id)
         if cached is not None and time.time() - cached[0] < _CACHE_TTL:

@@ -11,6 +11,7 @@
 
 pub mod apiguard;
 pub mod apirules;
+pub mod bootguard;
 pub mod cert;
 pub mod exploit;
 mod hash;
@@ -156,6 +157,13 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
                 "ops": ["log.query_jsonl"],
                 "tail_read_bytes": logs::MAX_READ_BYTES,
             },
+            "boot": {
+                "schema": bootguard::BOOT_SCHEMA,
+                "engine": "rust",
+                "ops": ["boot.analyze"],
+                "areas": ["mbr", "gpt", "vbr"],
+                "read_only": true,
+            },
         })),
 
         // ------------------------------------------------------------- PQ crypto
@@ -272,6 +280,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         "realtime.scan" => realtime::handle_scan(req),
         "realtime.scan_handle" => realtime::handle_scan_handle(req),
         "realtime.info" => Ok(realtime::info()),
+        "boot.analyze" => bootguard::analyze_request(req),
 
         // ------------------------------------------------------------- script rule engine
         "script.scan" => {

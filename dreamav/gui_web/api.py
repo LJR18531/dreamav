@@ -637,6 +637,7 @@ class WebApi:
         last_emit = 0.0
         try:
             pending_categories = list(self._pending_categories)
+            boot_requested = False
             if pending_categories:
                 from ..scan.categories import resolve as resolve_category
 
@@ -653,6 +654,15 @@ class WebApi:
                         log.warning("系统项目 %s 解析失败: %s", category_id, exc)
                         continue
                     if not info.get("ok") or not info.get("available"):
+                        continue
+                    if info.get("audit_only"):
+                        if info.get("id") == "boot":
+                            boot_requested = True
+                        self._scan_categories.append({
+                            "id": info.get("id"), "label": info.get("label"),
+                            "count": 0, "note": info.get("note", ""),
+                            "audit_only": True,
+                        })
                         continue
                     paths = [Path(item) for item in (info.get("paths") or [])
                              if Path(item).exists()]
@@ -736,7 +746,7 @@ class WebApi:
                     with self._lock:
                         self._results.append(result)
                     self._emit({"type": "result", "payload": _result_payload(result)})
-                if verdict in THREAT_VERDICTS:
+                if verdict in THREAT_VERDICTS and not str(result.path).startswith("boot://"):
                     self._auto_submit_path(
                         result.path, source=self._scan_source or "scan",
                         verdict=verdict, score=float(getattr(result, "score", 0.0) or 0.0),
@@ -839,6 +849,60 @@ class WebApi:
                 )
             drain_cached()
             emit_progress(force=True)
+            if boot_requested and not self._stop.is_set():
+                try:
+                    from ..scan import boot_guard
+
+                    self._emit({"type": "phase", "phase": "正在检查 BIOS / 引导区 / MBR…"})
+                    with self._lock:
+                        self._progress["phase"] = "正在检查 BIOS / 引导区 / MBR…"
+                    audit = boot_guard.audit_boot(record=True, limit=500, include_clean=False)
+                    boot_rows = list(audit.get("items") or [])
+                    for boot_index, row in enumerate(boot_rows):
+                        severity = str(row.get("severity") or "none")
+                        if severity == "critical":
+                            verdict, score = Verdict.MALICIOUS, 0.95
+                        elif severity == "high":
+                            verdict, score = Verdict.SUSPICIOUS, 0.82
+                        elif severity == "medium":
+                            verdict, score = Verdict.SUSPICIOUS, 0.62
+                        else:
+                            verdict, score = Verdict.CLEAN, 0.2
+                        issues = list(row.get("issues") or [])
+                        reasons = list(row.get("reasons") or [])
+                        if row.get("advice"):
+                            reasons.append(f"处理建议：{row['advice']}")
+                        result = ScanResult(
+                            path=str(row.get("uri") or f"boot://finding/{boot_index}"),
+                            sha256=str(row.get("sha256") or ""),
+                            size=0,
+                            verdict=verdict,
+                            score=score,
+                            reasons=reasons[:6],
+                            detection=(f"BootGuard!{issues[0]}" if issues else "BootGuard"),
+                            factors={"boot_audit": row},
+                        )
+                        record(result)
+                    for category in self._scan_categories:
+                        if category.get("id") == "boot":
+                            category["count"] = len(boot_rows)
+                            category["note"] = (
+                                f"只读巡检 {audit.get('total', 0)} 项，风险 {audit.get('risky_count', 0)} 项，"
+                                f"引擎 {audit.get('engine', '')}；基线 {audit.get('baseline', {}).get('status', '')}"
+                            )
+                    emit_progress(force=True)
+                    self._emit({
+                        "type": "boot_audit",
+                        "payload": {
+                            key: audit.get(key) for key in (
+                                "ok", "engine", "total", "risky_count", "clean_count",
+                                "by_severity", "baseline", "notes", "limitations")
+                        },
+                    })
+                except Exception as exc:  # noqa: BLE001 - 引导区巡检失败不影响文件扫描结论
+                    log.warning("引导区巡检失败: %s", exc)
+                    self._emit({"type": "boot_audit", "payload": {
+                        "ok": False, "error": f"{type(exc).__name__}: {exc}"}})
             history_item = self._record_scan_history(stats, targets)
             self._emit({
                 "type": "done",
@@ -2078,6 +2142,30 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "items": [], "total": 0, "risky_count": 0, "invalid_count": 0,
                     "clean_count": 0, "by_severity": {}, "notes": []}
+
+    def boot_audit(self, limit: int = 200, include_clean: bool = False,
+                   record: bool = False, verify_files: bool = True) -> dict[str, Any]:
+        """只读巡检查询 BIOS/UEFI 启动链 + MBR/GPT/VBR 引导区（可选记录基线）。"""
+        try:
+            from ..scan import boot_guard
+
+            return boot_guard.audit_boot(
+                limit=limit, include_clean=bool(include_clean),
+                record=bool(record), verify_files=bool(verify_files))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "total": 0, "risky_count": 0, "invalid_count": 0,
+                    "clean_count": 0, "by_severity": {}, "notes": []}
+
+    def boot_history(self, limit: int = 50) -> dict[str, Any]:
+        """查看引导区/固件基线变更历史。"""
+        try:
+            from ..scan import boot_guard
+
+            return boot_guard.boot_history(limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "total": 0}
 
     def path_audit(self, limit: int = 200, include_clean: bool = False) -> dict[str, Any]:
         """只读巡检 PATH/环境变量/App Paths 劫持线索（不修改注册表或环境变量）。"""
@@ -4885,6 +4973,65 @@ class WebApi:
             with open_control() as client:
                 return {"ok": True, **client.protection_status(),
                         "read_only": client.read_only}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def r0_boot_guard_status(self) -> dict[str, Any]:
+        """R0 启动引导保护（MBR/GPT/启动扇区写拦截）状态。"""
+        try:
+            from ..r0.client import open_control
+
+            with open_control() as client:
+                return {"ok": True, **client.boot_guard_status(),
+                        "read_only": client.read_only}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "available": False}
+
+    def r0_set_boot_guard(self, mode: str = "monitor", protected_bytes: int = 0,
+                          allow_pids: list[int] | None = None) -> dict[str, Any]:
+        """开启/切换 R0 启动引导保护；block 模式会阻断非授权写入。"""
+        try:
+            from ..r0.client import R0Client
+
+            with R0Client() as client:
+                return {"ok": True, **client.set_boot_guard(
+                    mode, protected_bytes=int(protected_bytes or 0),
+                    allow_pids=allow_pids or ())}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "available": False}
+
+    def r0_clear_boot_guard(self) -> dict[str, Any]:
+        """关闭 R0 启动引导保护（恢复非授权写入放行）。"""
+        try:
+            from ..r0.client import R0Client
+
+            with R0Client() as client:
+                return {"ok": True, **client.clear_boot_guard()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "available": False}
+
+    def r0_boot_guard_events(self, limit: int = 64) -> dict[str, Any]:
+        """读取并移除 R0 启动引导保护事件（需要写权限句柄）。"""
+        try:
+            from ..r0.client import R0Client
+
+            with R0Client() as client:
+                items = client.drain_boot_events(max(0, min(int(limit), 256)))
+            return {"ok": True, "items": items, "count": len(items)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "count": 0}
+
+    def r0_clear_boot_guard_events(self) -> dict[str, Any]:
+        try:
+            from ..r0.client import R0Client
+
+            with R0Client() as client:
+                client.clear_boot_events()
+            return {"ok": True}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

@@ -416,6 +416,25 @@ def cmd_r0(args: argparse.Namespace) -> int:
         elif action == "thread-guard":
             with R0Client() as client:
                 result = client.set_thread_guard(args.mode == "enabled")
+        elif action == "boot-guard-status":
+            with open_control() as client:
+                result = {**client.boot_guard_status(), "read_only": client.read_only}
+        elif action == "boot-guard-set":
+            with R0Client() as client:
+                result = client.set_boot_guard(
+                    args.mode, protected_bytes=args.protected_bytes,
+                    allow_pids=args.allow_pids or ())
+        elif action == "boot-guard-clear":
+            with R0Client() as client:
+                result = client.clear_boot_guard()
+        elif action == "boot-guard-events":
+            with R0Client() as client:
+                items = client.drain_boot_events(args.limit)
+            result = {"ok": True, "items": items, "count": len(items)}
+        elif action == "boot-guard-clear-events":
+            with R0Client() as client:
+                client.clear_boot_events()
+            result = {"ok": True}
         elif action == "sync":
             rules = RuleSet(DATA_DIR / "guard" / "rules.json", PROJECT_ROOT, DATA_DIR)
             result = bridge.sync_registry(rules, replace=bool(args.replace),
@@ -1242,6 +1261,17 @@ def build_parser() -> argparse.ArgumentParser:
     rsub.add_parser("thread-guard-status", help="读取远程线程防护状态")
     r = rsub.add_parser("thread-guard", help="显式启停远程线程防护")
     r.add_argument("mode", choices=("disabled", "enabled"))
+    rsub.add_parser("boot-guard-status", help="读取 MBR/GPT/启动扇区写保护状态")
+    r = rsub.add_parser("boot-guard-set", help="开启或切换启动引导保护")
+    r.add_argument("mode", choices=("monitor", "block"))
+    r.add_argument("--protected-bytes", type=int, default=0,
+                   help="保护磁盘头部字节数（0=默认 1MiB，范围 512..16MiB）")
+    r.add_argument("--allow-pid", dest="allow_pids", type=int, action="append", default=[],
+                   help="允许写入引导区的进程 PID（可重复，最多 8 个）")
+    rsub.add_parser("boot-guard-clear", help="关闭启动引导保护")
+    r = rsub.add_parser("boot-guard-events", help="读取并移除启动引导保护事件")
+    r.add_argument("--limit", type=int, default=64)
+    rsub.add_parser("boot-guard-clear-events", help="清空启动引导保护事件环")
     r = rsub.add_parser("sync", help="把 R3 的保守规则子集同步到驱动")
     r.add_argument("--mode", choices=["monitor", "block"], default=None,
                    help="同步后切换模式；不填则保持驱动当前模式")
@@ -1573,6 +1603,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="包含未发现问题的正常 BITS 任务")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_bits_audit)
+
+    # boot-audit（只读巡检 BIOS/UEFI 启动链与 MBR/GPT/VBR 引导区）
+    p = sub.add_parser("boot-audit", help="只读巡检 BIOS/UEFI 启动链、Secure Boot、MBR/GPT/VBR 引导区与基线变化")
+    p.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    p.add_argument("--all", action="store_true", help="包含未发现问题的正常启动链文件/固件项")
+    p.add_argument("--record", action="store_true", help="把本次快照写入基线并对比历史变化")
+    p.add_argument("--no-verify", action="store_true", help="跳过启动链文件 Authenticode 验签")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_boot_audit)
+
+    # boot-history（引导区/固件基线变更历史）
+    p = sub.add_parser("boot-history", help="查看 BIOS/引导区基线变更历史")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_boot_history)
 
     # path-audit（只读巡检 PATH/环境变量/App Paths 劫持）
     p = sub.add_parser("path-audit", help="只读巡检 PATH、ComSpec/PSModulePath 环境变量与 App Paths 劫持")
@@ -2201,6 +2246,72 @@ def cmd_bits_audit(args: argparse.Namespace) -> int:
         print(f"  提示：{note}")
     if data.get("note"):
         print(data["note"])
+    return 0
+
+
+def cmd_boot_audit(args: argparse.Namespace) -> int:
+    """只读巡检 BIOS/UEFI 启动链与 MBR/GPT/VBR 引导区（可选记录基线）。"""
+    import json as _json
+    from ..scan import boot_guard
+
+    data = boot_guard.audit_boot(
+        limit=getattr(args, "limit", 200),
+        include_clean=bool(getattr(args, "all", False)),
+        record=bool(getattr(args, "record", False)),
+        verify_files=not bool(getattr(args, "no_verify", False)))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"巡检失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"BIOS/引导区巡检：共检查 {data.get('total', 0)} 项"
+          f"（风险 {data.get('risky_count', 0)} / 失效 {data.get('invalid_count', 0)} / "
+          f"正常 {data.get('clean_count', 0)}），引擎 {data.get('engine', '')}")
+    fw = data.get("firmware") or {}
+    if fw:
+        print(f"  固件模式：{fw.get('firmware_type', 'unknown')}；Secure Boot：{fw.get('secure_boot')}；"
+              f"TestSigning：{fw.get('testsigning')}；DEBUG：{fw.get('debug_boot')}；"
+              f"HVCI：{fw.get('hvci_enabled')}；RunAsPPL：{fw.get('run_as_ppl')}")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("items") or []:
+        print(f"  [{labels.get(item.get('severity'), '提示')}] "
+              f"{item.get('kind_label', item.get('kind', ''))}  {item.get('name', '')}")
+        if item.get("risk_reason"):
+            print(f"      {item['risk_reason']}")
+        if item.get("advice"):
+            print(f"      建议：{item['advice']}")
+    baseline = data.get("baseline") or {}
+    if baseline.get("status"):
+        print(f"  基线：{baseline.get('status')}（变更 {len(baseline.get('changes') or [])} 项）")
+    for note in data.get("notes") or []:
+        print(f"  提示：{note}")
+    if data.get("note"):
+        print(data["note"])
+    return 0
+
+
+def cmd_boot_history(args: argparse.Namespace) -> int:
+    """查看 BIOS/引导区基线变更历史。"""
+    import json as _json
+    from ..scan import boot_guard
+
+    data = boot_guard.boot_history(limit=getattr(args, "limit", 50))
+    if getattr(args, "json", False):
+        print(_json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print(f"读取失败：{data.get('error', '未知错误')}")
+        return 1
+    print(f"引导区基线历史：{data.get('total', 0)} 条（基线时间 {data.get('baseline_at') or '未建立'}）")
+    for item in data.get("items") or []:
+        print(f"  [{item.get('time', '')}] {item.get('event', '')} "
+              f"(+{len(item.get('added') or [])} / -{len(item.get('removed') or [])} / "
+              f"~{len(item.get('changed') or [])})")
+        for change in (item.get("changes") or [])[:12]:
+            print(f"      {change.get('severity', '')} {change.get('code', '')}: "
+                  f"{change.get('target', '')} {change.get('old', '')} -> {change.get('new', '')}")
     return 0
 
 
