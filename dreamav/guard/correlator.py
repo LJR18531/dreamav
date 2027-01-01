@@ -18,6 +18,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .. import rust_core as _rust_core
+
 # TI operation -> 归一化阶段
 _STAGE = {
     "remote_alloc": "alloc",
@@ -412,6 +414,31 @@ class CorrelationHit:
         }
 
 
+_RUST_RULES_CACHE: list[dict[str, Any]] | None = None
+
+
+def _rust_rules_payload() -> list[dict[str, Any]]:
+    """把 Python 侧规则定义序列化给 Rust，保持单一规则来源。"""
+    global _RUST_RULES_CACHE
+    if _RUST_RULES_CACHE is None:
+        _RUST_RULES_CACHE = [
+            {
+                "rule_id": rule.rule_id,
+                "label": rule.label,
+                "severity": rule.severity,
+                "score": float(rule.score),
+                "technique": rule.technique,
+                "stages": [sorted(stage) for stage in rule.stages],
+                "window": float(rule.window),
+                "scope": rule.scope,
+                "distinct": bool(rule.distinct),
+                "description": rule.description,
+            }
+            for rule in SCENARIO_RULES
+        ]
+    return _RUST_RULES_CACHE
+
+
 class BehaviorCorrelator:
     """维护短窗口证据并输出复合判定。
 
@@ -436,6 +463,7 @@ class BehaviorCorrelator:
         dedupe_window: float = 120.0,
         scenario_dedupe_window: float = 180.0,
         clock: Callable[[], float] = time.monotonic,
+        use_rust: bool = True,
     ) -> None:
         self._on_detection = on_detection
         self._name_resolver = name_resolver
@@ -457,14 +485,158 @@ class BehaviorCorrelator:
         self.scenario_detections = 0
         self.scenario_suppressed = 0
         self._lock = threading.RLock()
+        self._rust_handle: int | None = None
+        if use_rust:
+            self._init_rust_backend()
+
+    @property
+    def backend(self) -> str:
+        return "rust" if self._rust_handle is not None else "python"
+
+    def _init_rust_backend(self) -> None:
+        try:
+            if not (_rust_core.available() and _rust_core.correlator_available()):
+                return
+            created = _rust_core.call(
+                "correlator.create",
+                rules=_rust_rules_payload(),
+                ti_window=self._ti_window,
+                process_window=self._process_window,
+                lineage_window=self._lineage_window,
+                dedupe_window=self._dedupe_window,
+                scenario_dedupe_window=self._scenario_dedupe_window,
+                max_ti_sessions=self.MAX_TI_SESSIONS,
+                max_processes=self.MAX_PROCESSES,
+                max_dedupe=self.MAX_DEDUPE,
+                max_scenario_states=self.MAX_SCENARIO_STATES,
+                self_jit_images=sorted(_SELF_JIT_IMAGES),
+                exec_stages=sorted(_EXEC_STAGES),
+                staging_stages=sorted(_STAGING_STAGES),
+            )
+            handle = int((created or {}).get("handle") or 0)
+        except Exception:  # noqa: BLE001 - 旧 DLL/接口异常时自动回退 Python
+            self._rust_handle = None
+            return
+        self._rust_handle = handle if handle > 0 else None
+
+    def _rust_disable(self) -> None:
+        self._rust_handle = None
+
+    def close(self) -> None:
+        handle = self._rust_handle
+        self._rust_handle = None
+        if handle is None:
+            return
+        try:
+            _rust_core.call("correlator.destroy", handle=int(handle))
+        except BaseException:  # noqa: BLE001 - 退出阶段可能已卸载核心库
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except BaseException:  # noqa: BLE001
+            pass
+
+    def _sync_rust_counters(self, response: dict[str, Any]) -> None:
+        counters = response.get("counters")
+        source = counters if isinstance(counters, dict) else response
+        for key in ("detections", "suppressed", "scenario_detections",
+                    "scenario_suppressed"):
+            if key in source:
+                try:
+                    setattr(self, key, int(source[key] or 0))
+                except (TypeError, ValueError):
+                    pass
+
+    @staticmethod
+    def _hit_from_rust(payload: dict[str, Any]) -> CorrelationHit:
+        steps = payload.get("steps") or []
+        if not isinstance(steps, (list, tuple)):
+            steps = [steps]
+        try:
+            score = float(payload.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        return CorrelationHit(
+            rule_id=str(payload.get("rule_id") or ""),
+            label=str(payload.get("label") or ""),
+            severity=str(payload.get("severity") or ""),
+            score=score,
+            technique=str(payload.get("technique") or ""),
+            detail=str(payload.get("detail") or ""),
+            caller_pid=int(payload.get("caller_pid") or 0),
+            target_pid=int(payload.get("target_pid") or 0),
+            caller_name=str(payload.get("caller_name") or ""),
+            target_name=str(payload.get("target_name") or ""),
+            steps=tuple(str(item) for item in steps),
+            caller_create_time=str(payload.get("caller_create_time") or ""),
+            target_create_time=str(payload.get("target_create_time") or ""),
+            caller_path=str(payload.get("caller_path") or ""),
+            source=str(payload.get("source") or "correlator"),
+        )
+
+    def _dispatch_rust_hits(self, response: dict[str, Any]) -> None:
+        for payload in response.get("hits") or []:
+            if isinstance(payload, dict):
+                self._on_detection(self._hit_from_rust(payload))
+
+    def _rust_ti_payload(self, hit: dict[str, Any]) -> dict[str, Any]:
+        data = dict(hit)
+        try:
+            calling_pid = int(hit.get("calling_pid") or 0)
+            target_pid = int(hit.get("target_pid") or 0)
+        except (TypeError, ValueError):
+            calling_pid = target_pid = 0
+        if calling_pid and target_pid and calling_pid != target_pid:
+            caller_time = str(hit.get("calling_create_time") or "")
+            target_time = str(hit.get("target_create_time") or "")
+            caller_name = str(hit.get("calling_process") or "")
+            if not caller_name:
+                caller_name = self._name(calling_pid, caller_time)
+            target_name = str(hit.get("target_process") or "")
+            if not target_name:
+                target_name = self._name(target_pid, target_time)
+            data["calling_process"] = caller_name
+            data["target_process"] = target_name
+        return data
 
     def observe_ti(self, hit: dict[str, Any]) -> bool:
         with self._lock:
+            if self._rust_handle is not None:
+                handle = self._rust_handle
+                try:
+                    payload = self._rust_ti_payload(hit)
+                    response = _rust_core.call(
+                        "correlator.observe_ti", handle=handle, hit=payload,
+                        now=self._clock())
+                except Exception:  # noqa: BLE001 - 运行期异常回退 Python
+                    self._rust_disable()
+                else:
+                    self._sync_rust_counters(response)
+                    self._dispatch_rust_hits(response)
+                    return bool(response.get("triggered"))
             return self._observe_ti(hit)
 
     def observe_lineage(self, child_pid: int, parent_name: str, child_name: str,
                         rule_id: str, label: str, severity: str) -> None:
         with self._lock:
+            if self._rust_handle is not None:
+                if not child_pid:
+                    return
+                handle = self._rust_handle
+                try:
+                    response = _rust_core.call(
+                        "correlator.observe_lineage", handle=handle,
+                        child_pid=int(child_pid), parent_name=str(parent_name or ""),
+                        child_name=str(child_name or ""), rule_id=str(rule_id or ""),
+                        label=str(label or ""), severity=str(severity or ""),
+                        now=self._clock())
+                except Exception:  # noqa: BLE001
+                    self._rust_disable()
+                else:
+                    self._sync_rust_counters(response)
+                    return
             self._observe_lineage(child_pid, parent_name, child_name,
                                   rule_id, label, severity)
 
@@ -472,6 +644,25 @@ class BehaviorCorrelator:
                         command_rule_id: str = "", command_label: str = "",
                         command_severity: str = "") -> None:
         with self._lock:
+            if self._rust_handle is not None:
+                if not pid:
+                    return
+                handle = self._rust_handle
+                try:
+                    response = _rust_core.call(
+                        "correlator.observe_process", handle=handle, pid=int(pid),
+                        name=str(name or ""), exe=str(exe or ""),
+                        cmdline=str(cmdline or ""),
+                        command_rule_id=str(command_rule_id or ""),
+                        command_label=str(command_label or ""),
+                        command_severity=str(command_severity or ""),
+                        now=self._clock())
+                except Exception:  # noqa: BLE001
+                    self._rust_disable()
+                else:
+                    self._sync_rust_counters(response)
+                    self._dispatch_rust_hits(response)
+                    return
             self._observe_process(pid, name, exe, cmdline, command_rule_id,
                                   command_label, command_severity)
 
@@ -482,17 +673,44 @@ class BehaviorCorrelator:
                        **_extra: Any) -> bool:
         """喂入一条任意来源的归一化安全信号；返回是否产生了场景复合判定。"""
         with self._lock:
-            return self._observe_signal(channel, signal, {
+            payload = {
                 "pid": int(pid or 0), "exe": str(exe or "")[:520],
                 "name": str(name or "")[:120], "path": str(path or "")[:520],
                 "remote": str(remote or "").strip()[:120],
                 "detail": str(detail or "")[:420],
                 "severity": str(severity or "").lower()[:20],
                 "create_time": str(create_time or "")[:80],
-            })
+            }
+            channel_norm = str(channel or "").strip().lower()
+            signal_norm = str(signal or "").strip()
+            if self._rust_handle is not None and channel_norm and signal_norm:
+                handle = self._rust_handle
+                try:
+                    response = _rust_core.call(
+                        "correlator.observe_signal", handle=handle,
+                        channel=channel_norm, signal=signal_norm, payload=payload,
+                        now=self._clock())
+                except Exception:  # noqa: BLE001
+                    self._rust_disable()
+                else:
+                    self._sync_rust_counters(response)
+                    self._dispatch_rust_hits(response)
+                    return bool(response.get("emitted"))
+            return self._observe_signal(channel, signal, payload)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            if self._rust_handle is not None:
+                handle = self._rust_handle
+                try:
+                    response = _rust_core.call(
+                        "correlator.status", handle=handle, now=self._clock())
+                except Exception:  # noqa: BLE001
+                    self._rust_disable()
+                else:
+                    if isinstance(response, dict):
+                        self._sync_rust_counters(response)
+                        return response
             return self._status()
 
     # ------------------------------------------------------------ 内部

@@ -16,5 +16,5 @@
     dreamav.gui             PyQt5 鍥惧舰鐣岄潰
 """
 
-__version__ = "0.0.0.105"
+__version__ = "0.0.0.106"
 __all__ = ["__version__"]

@@ -1345,6 +1345,16 @@ def behaviorgraph_available() -> bool:
     return isinstance(section, dict) and "behaviorgraph.create" in (section.get("ops") or [])
 
 
+def correlator_available() -> bool:
+    """Whether the loaded Rust core advertises the behavior correlator engine."""
+    try:
+        data = info()
+    except Exception:  # noqa: BLE001
+        return False
+    section = data.get("correlator") if isinstance(data, dict) else None
+    return isinstance(section, dict) and "correlator.create" in (section.get("ops") or [])
+
+
 def query_jsonl_log(
     path: str | os.PathLike[str],
     fmt: str,

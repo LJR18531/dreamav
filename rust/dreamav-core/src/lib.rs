@@ -14,6 +14,7 @@ pub mod apirules;
 pub mod behaviorgraph;
 pub mod bootguard;
 pub mod cert;
+pub mod correlator;
 pub mod exploit;
 pub mod guardcmd;
 mod hash;
@@ -168,6 +169,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             },
             "guardcmd": guardcmd::info_json(),
             "behaviorgraph": behaviorgraph::info_json(),
+            "correlator": correlator::info_json(),
         })),
 
         // ------------------------------------------------------------- PQ crypto
@@ -402,6 +404,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         other if other.starts_with("apirules.") => apirules::dispatch(other, req),
         other if other.starts_with("guardcmd.") => guardcmd::dispatch(other, req),
         other if other.starts_with("behaviorgraph.") => behaviorgraph::dispatch(other, req),
+        other if other.starts_with("correlator.") => correlator::dispatch(other, req),
 
         other => Err(format!("未知操作：{other}")),
     }
