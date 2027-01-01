@@ -229,9 +229,8 @@
             </div>
           </div>
           <div class="target-actions">
-            <label class="check safe-toggle" title="立即显示或隐藏本次扫描的安全文件；不再需要重新扫描">
-              <input type="checkbox" id="opt-show-clean" /><span>安全文件</span>
-            </label>
+            <!-- 「安全文件」开关已移到 设置与关于 → 基础设置 → 查杀设置；这里保留隐藏 input 承载状态（过滤与偏好逻辑仍读取它） -->
+            <input type="checkbox" id="opt-show-clean" hidden />
             <button class="btn btn-ghost btn-sm" type="button" id="toggle-options" aria-expanded="true" aria-controls="options" title="引擎选择 / 拆解深度">
               <svg class="icon"><use href="#i-sliders"/></svg><span>引擎/深度</span>
             </button>
@@ -294,6 +293,25 @@
         </div>
 
         <div class="target-chips" id="target-chips" aria-label="已选扫描位置"></div>
+
+        <div class="path-add" id="path-add" hidden>
+          <svg class="icon path-add-icon"><use href="#i-file"/></svg>
+          <input class="path-input" id="path-input" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="粘贴文件或文件夹路径，例如 C:\Windows\System32\notepad.exe，也支持 %TEMP% 等环境变量" aria-label="添加扫描路径" />
+          <button class="btn btn-secondary btn-sm" type="button" id="add-path">添加</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="pick-folders" title="打开目录树，一次勾选多个目录">选择目录…</button>
+        </div>
+
+        <button class="dropzone" id="dropzone" type="button">
+          <span class="dz-icon"><svg class="icon"><use href="#i-upload"/></svg></span>
+          <span class="dz-copy">
+            <span class="dz-title">拖入文件或文件夹</span>
+            <span class="dz-hint" id="dz-hint">或点击这里粘贴路径 · 自定义扫描</span>
+          </span>
+          <svg class="icon dz-arrow"><use href="#i-chevron-right"/></svg>
+        </button>
+        <div class="drop-note" id="drop-note" hidden></div>
+
         <div class="ux-plan-bar" id="scan-plans" role="group" aria-label="我的扫描方案">
           <span class="ux-plan-label"><svg class="icon"><use href="#i-sliders"/></svg>扫描方案</span>
           <div class="ux-plan-chips" id="scan-plan-chips"></div>
@@ -308,24 +326,6 @@
           </form>
         </div>
         <div class="ux-recent-paths" id="recent-paths" aria-label="最近使用的扫描路径" hidden></div>
-
-        <div class="path-add" id="path-add" hidden>
-          <svg class="icon path-add-icon"><use href="#i-file"/></svg>
-          <input class="path-input" id="path-input" type="text" spellcheck="false" autocomplete="off"
-                 placeholder="粘贴文件或文件夹路径，例如 C:\Windows\System32\notepad.exe" aria-label="添加扫描路径" />
-          <button class="btn btn-secondary btn-sm" type="button" id="add-path">添加</button>
-          <button class="btn btn-ghost btn-sm" type="button" id="pick-folders" title="打开目录树，一次勾选多个目录">选择目录…</button>
-        </div>
-
-        <button class="dropzone" id="dropzone" type="button">
-          <span class="dz-icon"><svg class="icon"><use href="#i-upload"/></svg></span>
-          <span class="dz-copy">
-            <span class="dz-title">拖入文件或文件夹</span>
-            <span class="dz-hint" id="dz-hint">或点击这里粘贴路径 · 自定义扫描</span>
-          </span>
-          <svg class="icon dz-arrow"><use href="#i-chevron-right"/></svg>
-        </button>
-        <div class="drop-note" id="drop-note" hidden></div>
 
         <div class="progress-block" id="progress-block" hidden>
           <div class="progress-head">
@@ -368,11 +368,19 @@
             <button class="btn btn-sm btn-ghost" type="button" id="btn-trust">加入信任</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-quarantine">隔离选中</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-quarantine-all" disabled>隔离全部恶意</button>
-            <button class="btn btn-sm btn-ghost" type="button" id="btn-export-results-csv">导出 CSV</button>
             <button class="btn btn-sm btn-ghost" type="button" id="enh-result-summary-btn" title="复制本次扫描统计与重点威胁明细（最多 20 条），便于粘贴到工单或聊天记录">复制摘要</button>
-            <button class="btn btn-sm btn-ghost" type="button" id="btn-report">
-              <svg class="icon"><use href="#i-download"/></svg>导出报告
-            </button>
+            <div class="trace-export" id="export-dropdown">
+              <button class="btn btn-sm btn-ghost" type="button" id="btn-export-results" aria-haspopup="menu" aria-expanded="false"
+                      title="把本次扫描结果导出到所选目录">
+                <svg class="icon"><use href="#i-download"/></svg>导出报告
+              </button>
+              <div class="trace-export-menu" id="export-results-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-export-scan="csv"><b>CSV</b><span>表格 · Excel 可直接打开</span></button>
+                <button type="button" role="menuitem" data-export-scan="txt"><b>TXT</b><span>纯文本清单 · 含判定与 SHA-256</span></button>
+                <button type="button" role="menuitem" data-export-scan="html"><b>HTML</b><span>自包含可视化报告</span></button>
+                <button type="button" role="menuitem" data-export-scan="json"><b>JSON</b><span>结构化原始数据</span></button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -704,7 +712,15 @@
                 <label class="log-switch" title="长文本自动换行"><input type="checkbox" id="log-wrap" checked /><span>换行</span></label>
                 <span class="log-action-divider" aria-hidden="true"></span>
                 <button class="log-action-btn" type="button" id="btn-log-copy" title="复制当前筛选出的日志文本"><svg class="icon"><use href="#i-copy"/></svg><span>复制</span></button>
-                <button class="log-action-btn" type="button" id="btn-log-export" title="导出当前筛选结果为 TXT 文件"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                <div class="trace-export" id="log-export-dropdown">
+                  <button class="log-action-btn" type="button" id="btn-log-export" aria-haspopup="menu" aria-expanded="false" title="导出当前筛选结果到所选目录"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                  <div class="trace-export-menu" id="log-export-menu" role="menu" hidden>
+                    <button type="button" role="menuitem" data-export-log="csv"><b>CSV</b><span>表格 · Excel 可直接打开</span></button>
+                    <button type="button" role="menuitem" data-export-log="txt"><b>TXT</b><span>纯文本清单</span></button>
+                    <button type="button" role="menuitem" data-export-log="html"><b>HTML</b><span>自包含可视化报告</span></button>
+                    <button type="button" role="menuitem" data-export-log="json"><b>JSON</b><span>结构化原始数据</span></button>
+                  </div>
+                </div>
                 <button class="log-action-btn" type="button" id="btn-log-settings" title="设置日志大小上限、查看占用与清空全部日志"><svg class="icon"><use href="#i-sliders"/></svg><span id="btn-log-settings-label">日志大小</span></button>
                 <button class="log-action-btn log-action-danger" type="button" id="btn-log-clear" title="清空当前来源的日志"><svg class="icon"><use href="#i-trash"/></svg><span>清空</span></button>
               </div>
@@ -779,7 +795,18 @@
               <option value="info">信息</option>
             </select>
             <label class="enh-check enh-timeline-check" title="只显示已标记的关键事件"><input type="checkbox" id="timeline-marked-only" /><span>仅看关键标记</span></label>
-            <button class="btn btn-sm btn-ghost" type="button" id="timeline-export-csv" disabled title="导出当前筛选已加载的时间线事件（最多 1000 条），包含关键标记与备注">导出 CSV</button>
+            <div class="trace-export" id="timeline-export-dropdown">
+              <button class="btn btn-sm btn-ghost" type="button" id="timeline-export-btn" aria-haspopup="menu" aria-expanded="false" disabled
+                      title="导出当前筛选的时间线事件（最多 1000 条）到所选目录，包含关键标记与备注">
+                <svg class="icon"><use href="#i-download"/></svg>导出
+              </button>
+              <div class="trace-export-menu" id="timeline-export-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-export-timeline="csv"><b>CSV</b><span>表格 · Excel 可直接打开</span></button>
+                <button type="button" role="menuitem" data-export-timeline="txt"><b>TXT</b><span>纯文本清单 · 含祖先链与备注</span></button>
+                <button type="button" role="menuitem" data-export-timeline="html"><b>HTML</b><span>自包含可视化报告</span></button>
+                <button type="button" role="menuitem" data-export-timeline="json"><b>JSON</b><span>结构化原始数据</span></button>
+              </div>
+            </div>
             <button class="btn btn-sm btn-icon" type="button" id="timeline-refresh" title="刷新时间线">
               <svg class="icon"><use href="#i-refresh"/></svg>
             </button>
@@ -1914,18 +1941,11 @@
           </div>
         </section>
 
-        <!-- 主动防御（R3 用户态） -->
+        <!-- 主动防御（R3 用户态）：只保留防护状态与防护体检，其余配置在设置页 -->
         <section class="panel-view" data-view="guard" hidden>
           <p class="panel-desc">
-            R3 用户态主动防御监控文件落地、注册表、自启动、进程、服务/驱动、计划任务、浏览器设置与自我保护。首选后端可选微软 WESP 事件监控或自研 DreamAVKernel R0（进程阻止、注册表写前阻断、关键进程句柄保护与 self-PPL）；规则中心的命令行 / 注册表 / 文件规则在两种后端下统一生效。内存防护默认由 DreamAVKernel 内核扫描/结束（驱动未加载时显式回退 R3）；R0 文件防护独立运行，默认关闭。
+            这里是主动防御的运行状态与防护体检：启动/停止、规则、驱动后端与全部防护配置已移到「设置与关于 → 主动防御配置」。
           </p>
-          <div class="subtabs" role="tablist" aria-label="主动防御分区">
-            <button class="subtab is-active" type="button" data-guard-tab="overview">概览</button>
-            <button class="subtab" type="button" data-guard-tab="defense">病毒防御</button>
-            <button class="subtab" type="button" data-guard-tab="driver">驱动后端</button>
-            <button class="subtab" type="button" data-guard-tab="network">网络 / ETW</button>
-            <button class="subtab" type="button" data-guard-tab="rules">规则中心</button>
-          </div>
 
           <div class="panel-card" id="wesp-card">
             <div class="card-title">驱动后端
@@ -2617,6 +2637,7 @@
 
           <div class="panel-card" id="guard-status-card">
             <div class="card-title">防护状态</div>
+            <p class="panel-note" id="guard-status-verdict" style="margin:2px 0 8px;">正在读取防护状态…</p>
             <div class="kv"><span>运行</span><b id="guard-running">—</b></div>
             <div class="kv"><span>R0 内核</span><b id="guard-r0">—</b></div>
             <div class="kv"><span>管理员</span><b id="guard-admin">—</b></div>
@@ -2991,10 +3012,12 @@
         <section class="panel-view" data-view="settings" hidden>
           <div class="ws-hero">
             <div class="ws-hero-copy">
-              <h2>常用设置</h2>
-              <p>这里只放真正需要改的选项；其余细节留在对应防护页面中。</p>
+              <h2>基础设置</h2>
+              <p>这里只放日常会改的选项；防护配置在下方分区，风险较高的开发人员配置在「高级设置」。</p>
             </div>
           </div>
+          <details class="settings-group">
+            <summary class="settings-group-title"><span class="settings-group-title-text">软件设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
           <div class="panel-card ws-card" id="settings-ui-mode-card">
             <div class="enh-card-head">
               <div>
@@ -3038,6 +3061,79 @@
               <button class="ws-link" type="button" id="settings-open-driver"><b>驱动与组件</b><span>检查、安装并加载内核驱动、网络与文件过滤组件</span></button>
             </div>
           </div>
+          </details>
+
+          <details class="settings-group">
+            <summary class="settings-group-title"><span class="settings-group-title-text">查杀设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card ws-card" id="settings-scan-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">扫描结果</div>
+                <div class="enh-card-sub">控制扫描结果列表里安全项目的展示方式。</div>
+              </div>
+            </div>
+            <label class="check"><input type="checkbox" id="settings-show-clean" /><span>显示安全项目：把判定为安全的文件也列在结果里（默认只显示恶意、可疑和错误）</span></label>
+          </div>
+          </details>
+
+          <details class="settings-group">
+            <summary class="settings-group-title"><span class="settings-group-title-text">隔离设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card ws-card" id="settings-quarantine-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">隔离区自动清理</div>
+                <div class="enh-card-sub">默认关闭 · 修改设置不会删除任何文件 · 只清理开启后新隔离且超过保留天数的条目</div>
+              </div>
+              <span class="enh-pill" id="settings-q-auto-state">未开启</span>
+            </div>
+            <div class="enh-auto-controls">
+              <label class="enh-switch"><input type="checkbox" id="settings-q-auto-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">开启自动清理</span></label>
+              <label class="enh-inline-field"><span>保留天数</span><input class="enh-input enh-input-num" id="settings-q-auto-days" type="number" min="1" max="3650" step="1" value="30" /><span>天</span></label>
+              <button class="btn btn-sm btn-primary" type="button" id="settings-q-auto-save">保存设置</button>
+            </div>
+            <p class="panel-note" id="settings-q-auto-note">开启前已隔离的旧条目始终保留，不会自动删除；预览与手动清理在「工具箱 → 隔离区」。</p>
+          </div>
+          </details>
+
+          <div class="ws-hero">
+            <div class="ws-hero-copy">
+              <h2>高级设置</h2>
+              <p>主动防御与实时防护的开发人员配置。配置有风险，请在开发人员指导下配置；改错可能导致防护失效或系统行为异常。</p>
+            </div>
+          </div>
+
+          <details class="settings-group">
+            <summary class="settings-group-title"><span class="settings-group-title-text">主动防御</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card ws-card" id="settings-advanced-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">实时防护</div>
+                <div class="enh-card-sub">文件落地自动查杀的底层开关，属主动防御体系，日常使用不需要改动。</div>
+              </div>
+              <span class="enh-pill" style="color:#b54708;">有风险</span>
+            </div>
+            <label class="check"><input type="checkbox" id="adv-realtime" checked /><span>实时文件扫描：文件落地立即查杀（烛龙感染快速通道 + 完整引擎 + HVM 虚拟脱壳）</span></label>
+            <label class="check"><input type="checkbox" id="adv-realtime-hvm" checked /><span>实时扫描启用 HVM 指令沙盘（对强壳 / VM 壳 PE 虚拟脱壳并复核内存候选）</span></label>
+            <label class="check"><input type="checkbox" id="adv-realtime-repair" checked /><span>感染型 PE 自动清毒：先备份原件到隔离区，再清除病毒代码并写回原位（仅 protect 模式）</span></label>
+            <p class="panel-note" id="adv-realtime-status">正在读取实时防护状态…</p>
+            <p class="panel-note">改动会同步到「防护策略」；防护运行中时，停止防护后重新启动才会生效。</p>
+          </div>
+
+          <p class="panel-desc" style="margin-top:18px;">主动防御配置：启动/停止、规则、驱动后端与全部防护开关都在这里；防护状态与防护体检留在主动防御页。</p>
+          <div class="subtabs settings-guard-tabs" id="settings-guard-tabs" role="tablist" aria-label="主动防御配置分区">
+            <button class="subtab is-active" type="button" data-settings-guard-tab="policy" aria-selected="true">防护配置</button>
+            <button class="subtab" type="button" data-settings-guard-tab="defense" aria-selected="false">病毒防御</button>
+            <button class="subtab" type="button" data-settings-guard-tab="driver" aria-selected="false">驱动后端</button>
+            <button class="subtab" type="button" data-settings-guard-tab="network" aria-selected="false">网络 / ETW</button>
+            <button class="subtab" type="button" data-settings-guard-tab="rules" aria-selected="false">规则中心</button>
+          </div>
+          <div class="settings-guard-group" id="settings-guard-group-policy"></div>
+          <div class="settings-guard-group" id="settings-guard-group-defense" hidden></div>
+          <div class="settings-guard-group" id="settings-guard-group-driver" hidden></div>
+          <div class="settings-guard-group" id="settings-guard-group-network" hidden></div>
+          <div class="settings-guard-group" id="settings-guard-group-rules" hidden></div>
+          </details>
+
           <details class="panel-card ws-card ux-shortcuts" id="settings-shortcuts">
             <summary>
               <span class="ux-shortcuts-title">键盘快捷键</span>

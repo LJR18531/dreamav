@@ -1331,7 +1331,7 @@
     return copyString(text, `已复制 ${ordered.length} 条日志`);
   }
 
-  async function exportCurrent() {
+  async function exportCurrent(fmt = 'txt') {
     if (state.exporting) return;
     if (!state.records || !state.records.length) {
       notify('当前筛选条件下没有可导出的日志', 'warn');
@@ -1343,13 +1343,28 @@
     if (btn) { btn.disabled = true; btn.classList.add('is-loading'); }
     if (label) label.textContent = '导出中…';
     try {
+      let directory = '';
+      const hasHost = Boolean(window.chrome && window.chrome.webview);
+      if (hasHost) {
+        // 桌面宿主有目录选择框：用户取消（返回空）就直接中止
+        let picked = [];
+        try {
+          picked = await invokeApi('pick_folders');
+        } catch { picked = []; }
+        if (!Array.isArray(picked) || !picked.length) return;
+        directory = picked[0];
+      }
       const timeFilter = currentTimeFilter();
       const scanArg = state.source === 'scan' ? state.scanFile : '';
-      const result = await invokeApi('log_export', state.source, state.lines, state.query,
-        state.level, state.category, timeFilter.since, timeFilter.before, scanArg, 'txt');
+      const args = directory
+        ? [state.source, state.lines, state.query, state.level, state.category,
+           timeFilter.since, timeFilter.before, scanArg, fmt, directory]
+        : [state.source, state.lines, state.query, state.level, state.category,
+           timeFilter.since, timeFilter.before, scanArg, fmt];
+      const result = await invokeApi('log_export', ...args);
       if (!result || result.ok === false) throw new Error((result && result.error) || '导出失败');
       showExportResult(true, result);
-      notify(`日志已导出（${Number(result.count) || 0} 条）`);
+      notify(`日志已导出（${String(fmt).toUpperCase()}，${Number(result.count) || 0} 条）`);
     } catch (error) {
       const message = (error && error.message) || String(error) || '导出失败';
       showExportResult(false, null, message);
@@ -1806,7 +1821,32 @@
       refresh({ force: true, manual: true, resetScroll: false, preserveScroll: true });
     });
     byId('btn-log-copy')?.addEventListener('click', () => { copyVisible(); });
-    byId('btn-log-export')?.addEventListener('click', () => { exportCurrent(); });
+    byId('btn-log-export')?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const menu = byId('log-export-menu');
+      const btn = byId('btn-log-export');
+      if (!menu || !btn) return;
+      const open = menu.hidden;
+      menu.hidden = !open;
+      btn.setAttribute('aria-expanded', String(open));
+    });
+    byId('log-export-menu')?.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-export-log]');
+      if (!item) return;
+      const menu = byId('log-export-menu');
+      const btn = byId('btn-log-export');
+      if (menu) menu.hidden = true;
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+      exportCurrent(item.dataset.exportLog);
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('#log-export-dropdown')) {
+        const menu = byId('log-export-menu');
+        const btn = byId('btn-log-export');
+        if (menu && !menu.hidden) menu.hidden = true;
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+      }
+    });
     byId('btn-log-clear')?.addEventListener('click', () => { clearCurrent(); });
 
     const timePanel = byId('log-time-panel');

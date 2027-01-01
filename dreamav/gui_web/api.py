@@ -329,6 +329,31 @@ class WebApi:
                 out.append(expanded)
         return out
 
+    # ------------------------------------------------------------ 路径展开
+    def expand_paths(self, paths: list[str]) -> dict[str, Any]:
+        """展开 %VAR% 环境变量与 ~，并标注展开后的存在性（给粘贴路径添加目标用）。"""
+        if isinstance(paths, str):
+            paths = [paths]
+        out: list[dict[str, Any]] = []
+        for raw in paths or []:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            expanded = self._expand_env(text)
+            if expanded.startswith("~"):
+                try:
+                    expanded = str(Path(expanded).expanduser())
+                except RuntimeError:
+                    pass
+            path = Path(expanded)
+            out.append({
+                "input": text,
+                "expanded": str(path),
+                "exists": path.exists(),
+                "is_dir": path.is_dir(),
+            })
+        return {"ok": True, "paths": out}
+
     # ------------------------------------------------------------ 目录树选择
     @staticmethod
     def _expand_env(text: str) -> str:
@@ -6233,6 +6258,159 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    def timeline_export(self, fmt: str = "csv", directory: str = "", limit: int = 1000,
+                        query: str = "", kind: str = "", severity: str = "",
+                        marked_only: bool = False) -> dict[str, Any]:
+        """把时间线事件（按当前筛选）导出为 csv/txt/html/json，写入用户选择的目录。"""
+        import csv as _csv
+        import html as _html_mod
+        import json as _json
+
+        fmt = str(fmt or "csv").strip().lower()
+        if fmt not in ("csv", "txt", "html", "json"):
+            return {"ok": False, "error": f"不支持的导出格式: {fmt}"}
+        payload = self.timeline_events(limit=limit, query=query, kind=kind,
+                                       severity=severity, marked_only=marked_only)
+        if not payload.get("ok"):
+            return payload
+        events = payload.get("events") or []
+        if not events:
+            return {"ok": False, "error": "当前筛选条件下没有可导出的时间线事件"}
+
+        out_dir = REPORTS_DIR
+        raw_dir = str(directory or "").strip()
+        if raw_dir:
+            candidate = Path(self._expand_env(raw_dir))
+            if not candidate.is_dir():
+                return {"ok": False, "error": "目标目录不存在，请重新选择"}
+            out_dir = candidate
+        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+
+        kind_labels = {"process": "进程", "file": "文件", "registry": "注册表",
+                       "autostart": "自启动", "network": "网络", "scan": "扫描"}
+        severity_labels = {"critical": "严重", "high": "高危", "medium": "中危", "info": "信息"}
+
+        def _time_text(event: dict[str, Any]) -> str:
+            ts = event.get("ts")
+            try:
+                return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+            except (TypeError, ValueError, OSError):
+                return str(event.get("time") or "")
+
+        def _ancestry_text(event: dict[str, Any]) -> str:
+            chain = event.get("ancestry")
+            if not isinstance(chain, list) or not chain:
+                return ""
+            parts = [str((item or {}).get("name") or (item or {}).get("path") or "")
+                     for item in chain[:5]]
+            return " > ".join(part for part in reversed(parts) if part)
+
+        rows = []
+        for event in events:
+            rows.append({
+                "time": _time_text(event),
+                "event_id": str(event.get("event_id") or ""),
+                "kind": kind_labels.get(str(event.get("kind") or ""), str(event.get("kind") or "")),
+                "severity": severity_labels.get(str(event.get("severity") or ""),
+                                                str(event.get("severity") or "")),
+                "marked": "是" if event.get("marked") else "",
+                "mark_note": str(event.get("mark_note") or ""),
+                "process": str(event.get("process") or event.get("proc") or ""),
+                "pid": int(event.get("pid") or 0),
+                "path": str(event.get("path") or ""),
+                "rule": str(event.get("rule") or event.get("rule_id") or ""),
+                "detail": str(event.get("detail") or event.get("desc") or ""),
+                "command_line": str(event.get("command_line") or event.get("cmdline") or ""),
+                "ancestry": _ancestry_text(event),
+            })
+
+        title = "DreamAV 安全时间线"
+        generated = time.strftime("%Y-%m-%d %H:%M:%S")
+        header = list(rows[0].keys())
+        try:
+            if fmt == "csv":
+                path = out_dir / f"timeline_{stamp}.csv"
+                with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                    writer = _csv.writer(handle)
+                    writer.writerow(header)
+                    for row in rows:
+                        writer.writerow(list(row.values()))
+            elif fmt == "txt":
+                path = out_dir / f"timeline_{stamp}.txt"
+                severity_counts: dict[str, int] = {}
+                for row in rows:
+                    severity_counts[row["severity"]] = severity_counts.get(row["severity"], 0) + 1
+                with path.open("w", encoding="utf-8", newline="") as handle:
+                    handle.write(f"{title}\n")
+                    handle.write(f"导出时间: {generated} · 共 {len(rows)} 条\n")
+                    if marked_only:
+                        handle.write("筛选: 仅关键标记\n")
+                    handle.write("  ".join(f"{key} {count}" for key, count in severity_counts.items()))
+                    handle.write("\n" + "-" * 72 + "\n")
+                    for row in rows:
+                        handle.write(
+                            f"[{row['time']}] [{row['severity']}] {row['kind']} "
+                            f"{row['process'] or '-'}（PID {row['pid']}）\n"
+                        )
+                        if row["path"]:
+                            handle.write(f"  路径: {row['path']}\n")
+                        if row["rule"]:
+                            handle.write(f"  规则: {row['rule']}\n")
+                        if row["command_line"]:
+                            handle.write(f"  命令行: {row['command_line']}\n")
+                        if row["detail"]:
+                            handle.write(f"  详情: {row['detail']}\n")
+                        if row["marked"]:
+                            handle.write(f"  关键标记: {row['mark_note'] or '（无备注）'}\n")
+                        if row["ancestry"]:
+                            handle.write(f"  祖先链: {row['ancestry']}\n")
+                        handle.write("\n")
+            elif fmt == "html":
+                cells = "".join(f"<th>{_html_mod.escape(col)}</th>" for col in header)
+                body_rows = []
+                for row in rows:
+                    tds = []
+                    for col in header:
+                        value = str(row.get(col) or "")
+                        css = " class=\"lv-error\"" if col == "severity" and value in ("严重", "高危") else ""
+                        tds.append(f"<td{css}>{_html_mod.escape(value)}</td>")
+                    body_rows.append("<tr>" + "".join(tds) + "</tr>")
+                doc = [
+                    "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+                    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+                    f"<title>{title}导出</title><style>",
+                    "body{font-family:'Segoe UI',system-ui,sans-serif;margin:24px;color:#1f2937;background:#f8fafc}",
+                    "h1{font-size:20px;margin:0 0 4px}p{color:#64748b;font-size:13px;margin:2px 0}",
+                    "table{border-collapse:collapse;width:100%;margin-top:14px;font-size:12.5px;background:#fff}",
+                    "th,td{border:1px solid #e2e8f0;padding:6px 8px;text-align:left;vertical-align:top}",
+                    "th{background:#f1f5f9;position:sticky;top:0}tr:hover td{background:#f8fafc}",
+                    ".lv-error{color:#b91c1c;font-weight:600}",
+                    "</style></head><body>",
+                    f"<h1>{title}导出</h1>",
+                    f"<p>导出时间：{generated} · 共 {len(rows)} 条"
+                    + (" · 仅关键标记" if marked_only else "") + "</p>",
+                    f"<table><thead><tr>{cells}</tr></thead><tbody>",
+                    *body_rows,
+                    "</tbody></table></body></html>",
+                ]
+                path = out_dir / f"timeline_{stamp}.html"
+                path.write_text("\n".join(doc), encoding="utf-8")
+            else:  # json
+                path = out_dir / f"timeline_{stamp}.json"
+                doc = {
+                    "generated_at": generated,
+                    "filter": {"limit": limit, "query": query, "kind": kind,
+                               "severity": severity, "marked_only": bool(marked_only)},
+                    "stats": payload.get("stats") or {},
+                    "summary": payload.get("summary") or {},
+                    "events": events,
+                }
+                path.write_text(_json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": f"写入导出文件失败：{exc}"}
+        return {"ok": True, "path": str(path), "count": len(rows), "format": fmt,
+                "bytes": int(path.stat().st_size)}
+
     def timeline_sessions(self, limit: int = 20, window: float = 90.0,
                           root_pid: Any = None) -> dict[str, Any]:
         """只读：按「根进程 + 时间窗」返回最近的安装会话摘要。"""
@@ -6388,11 +6566,11 @@ class WebApi:
 
     def log_export(self, source: str = "security", lines: int = 500, query: str = "",
                    level: str = "", category: str = "", since: float = 0.0, before: float = 0.0,
-                   scan_file: str = "", fmt: str = "txt") -> dict[str, Any]:
+                   scan_file: str = "", fmt: str = "txt", directory: str = "") -> dict[str, Any]:
         try:
             return self._log_center_obj().export(
                 source=source, lines=lines, query=query, level=level, category=category,
-                since=since, before=before, scan_file=scan_file, fmt=fmt)
+                since=since, before=before, scan_file=scan_file, fmt=fmt, directory=directory)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"导出日志失败：{type(exc).__name__}: {exc}"}
 
@@ -6670,6 +6848,102 @@ class WebApi:
         except Exception as exc:  # 报告失败不能影响已有判定结果
             return {"ok": False, "error": f"生成报告失败: {type(exc).__name__}: {exc}"}
         return {"ok": True, "html": str(html_path), "json": str(json_path)}
+
+    def export_scan_data(self, fmt: str = "csv", directory: str = "") -> dict[str, Any]:
+        """把当前扫描结果导出为 csv/txt/html/json，写入用户选择的目录。
+
+        ``directory`` 为空（或浏览器模式拿不到目录选择框）时退回默认报告目录。
+        HTML 复用 ``build_scan_report``（同一目录会同时落一份 JSON 数据）。
+        """
+        import csv
+
+        fmt = str(fmt or "csv").strip().lower()
+        if fmt not in ("csv", "txt", "html", "json"):
+            return {"ok": False, "error": f"不支持的导出格式: {fmt}"}
+        results = list(self._results)
+        if not results:
+            return {"ok": False, "error": "当前没有扫描结果"}
+
+        out_dir = REPORTS_DIR
+        raw_dir = str(directory or "").strip()
+        if raw_dir:
+            candidate = Path(self._expand_env(raw_dir))
+            if not candidate.is_dir():
+                return {"ok": False, "error": "目标目录不存在，请重新选择"}
+            out_dir = candidate
+
+        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+        rows = []
+        for result in results:
+            verdict = getattr(getattr(result, "verdict", None), "value", "error")
+            rows.append({
+                "path": str(getattr(result, "path", "")),
+                "verdict": verdict,
+                "verdict_label": str(getattr(result, "verdict_label", "") or ""),
+                "score": round(float(getattr(result, "score", 0.0) or 0.0), 6),
+                "detection": str(getattr(result, "detection", "") or ""),
+                "sha256": str(getattr(result, "sha256", "") or ""),
+                "size": int(getattr(result, "size", 0) or 0),
+                "elapsed_ms": round(float(getattr(result, "elapsed_ms", 0.0) or 0.0), 3),
+                "cached": bool(getattr(result, "cached", False)),
+            })
+
+        try:
+            if fmt == "csv":
+                path = out_dir / f"scan_{stamp}.csv"
+                with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(list(rows[0].keys()))
+                    for row in rows:
+                        writer.writerow(list(row.values()))
+            elif fmt == "txt":
+                path = out_dir / f"scan_{stamp}.txt"
+                counts: dict[str, int] = {}
+                for row in rows:
+                    counts[row["verdict"]] = counts.get(row["verdict"], 0) + 1
+                with path.open("w", encoding="utf-8", newline="") as handle:
+                    handle.write("DreamAV 扫描结果\n")
+                    handle.write(f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                    handle.write(
+                        f"总计 {len(rows)} 项"
+                        f"（恶意 {counts.get('malicious', 0)} · 可疑 {counts.get('suspicious', 0)}"
+                        f" · 安全 {counts.get('clean', 0)} · 错误 {counts.get('error', 0)}）\n"
+                    )
+                    handle.write("-" * 72 + "\n")
+                    for row in rows:
+                        label = row["verdict_label"] or row["verdict"]
+                        handle.write(
+                            f"[{label}] score={row['score']:.2f} {row['detection'] or '-'}\n"
+                        )
+                        handle.write(f"  {row['path']}\n")
+                        if row["sha256"]:
+                            handle.write(f"  SHA-256: {row['sha256']}\n")
+                        handle.write("\n")
+            elif fmt == "html":
+                from ..report.builder import build_scan_report
+
+                html_path, _json_path = build_scan_report(
+                    results,
+                    self.engine.describe() if self.engine else None,
+                    out_dir=out_dir,
+                )
+                path = html_path
+            else:  # json
+                import json as _json
+
+                path = out_dir / f"scan_{stamp}.json"
+                payload = {
+                    "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "engine": self.engine.describe() if self.engine else {},
+                    "count": len(results),
+                    "results": [r.to_dict() for r in results],
+                }
+                path.write_text(
+                    _json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"导出失败: {type(exc).__name__}: {exc}"}
+        return {"ok": True, "format": fmt, "path": str(path), "count": len(results)}
 
     def open_path(self, target: str) -> dict[str, Any]:
         """用普通权限资源管理器打开/定位路径；绝不在提权核心进程里执行目标文件。"""

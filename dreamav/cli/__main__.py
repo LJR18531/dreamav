@@ -1088,7 +1088,37 @@ def cmd_oneclick(args: argparse.Namespace) -> int:
 
 
 # ------------------------------------------------------------------ gui
+def _acquire_gui_mutex() -> object | None:
+    """启动互斥：Windows 命名互斥体防止同时开多个 DreamAV 图形界面。
+
+    成功拿到互斥体时返回内核句柄（保持引用，进程退出自动释放）；
+    已有实例在运行时弹窗提示并返回 None；非 Windows 平台不做互斥。
+    """
+    if sys.platform != "win32":
+        return object()  # 占位：非 Windows 平台不做单实例限制
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.CreateMutexW(None, False, "Local\\DreamAV.GUI.Instance")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if handle:
+            kernel32.CloseHandle(handle)
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "DreamAV 图形界面已经在运行了。\n\n请使用已打开的窗口；"
+                "如果找不到窗口，可在任务管理器里结束 DreamAV 进程后再启动。",
+                "DreamAV", 0x40)  # MB_ICONINFORMATION
+        except Exception:  # noqa: BLE001 - 无 GUI 环境退回控制台提示
+            print("DreamAV 图形界面已经在运行了。")
+        return None
+    return handle
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
+    mutex = _acquire_gui_mutex()
+    if mutex is None:
+        return 0
     if getattr(args, "backend", "webview") == "qt":
         from ..gui.app import run
     else:

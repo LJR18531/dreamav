@@ -212,12 +212,19 @@
       bindFingerprintEvents();
       return true;
     }
+    if (name === 'settings') {
+      // 主动防御配置卡片在设置页：联网/规则增强数据在这里预取
+      setupGuardEnh();
+      void loadNetworkEnh();
+      void loadRuleStatsEnh(7);
+      return false;
+    }
     return false;
   }
 
   function onPanelShown(name) {
     enh.panel = name;
-    if (name === 'guard') {
+    if (name === 'guard' || name === 'settings') {
       setupGuardEnh();
       syncNetAutoTimer();
       void loadNetworkEnh();
@@ -1941,13 +1948,14 @@
     const auto = $('#enh-net-auto');
     if (auto && auto.checked) {
       enh.net.timer = setInterval(() => {
-        if (enh.panel === 'guard' && !document.hidden && !enh.net.loading) void loadNetworkEnh({ silent: true });
+        if (enh.panel === 'guard' || enh.panel === 'settings') {
+          if (!document.hidden && !enh.net.loading) void loadNetworkEnh({ silent: true });
+        }
       }, 5000);
     }
   }
 
   async function gotoGuardRule(ruleId, { clear = false } = {}) {
-    if (state.panel !== 'guard') Bridge.openPanel('guard');
     Bridge.setGuardTab('rules');
     const input = $('#guard-rule-filter');
     if (input && (ruleId || clear)) {
@@ -1959,7 +1967,6 @@
   }
 
   async function gotoGuardNetwork() {
-    if (state.panel !== 'guard') Bridge.openPanel('guard');
     Bridge.setGuardTab('network');
     await waitFor(() => Boolean($('#network-enh-card') && !$('#network-enh-card').hidden), 1200);
     void loadNetworkEnh();
@@ -1976,10 +1983,10 @@
     });
     const search = $('#enh-net-search');
     if (search) {
-      search.addEventListener('input', debounce(() => { if (enh.panel === 'guard') void loadNetworkEnh({ silent: true }); }, 260));
+      search.addEventListener('input', debounce(() => { if (enh.panel === 'guard' || enh.panel === 'settings') void loadNetworkEnh({ silent: true }); }, 260));
     }
     ['#enh-net-risk', '#enh-net-sort'].forEach((selector) => {
-      $(selector)?.addEventListener('change', () => { if (enh.panel === 'guard') void loadNetworkEnh({ silent: true }); });
+      $(selector)?.addEventListener('change', () => { if (enh.panel === 'guard' || enh.panel === 'settings') void loadNetworkEnh({ silent: true }); });
     });
     const auto = $('#enh-net-auto');
     if (auto) {
@@ -2038,12 +2045,12 @@
         }
       });
     }
-    // 切换子标签到网络时确保有数据
+    // 切换设置页的主动防御子标签到网络/规则时确保有数据
     document.addEventListener('click', (event) => {
-      const tab = event.target.closest('[data-guard-tab]');
+      const tab = event.target.closest('[data-settings-guard-tab]');
       if (!tab) return;
-      if (tab.dataset.guardTab === 'network' && enh.panel === 'guard' && !enh.net.loaded) void loadNetworkEnh();
-      if (tab.dataset.guardTab === 'rules' && enh.panel === 'guard' && !enh.rules.loaded) void loadRuleStatsEnh(7);
+      if (tab.dataset.settingsGuardTab === 'network' && !enh.net.loaded) void loadNetworkEnh();
+      if (tab.dataset.settingsGuardTab === 'rules' && !enh.rules.loaded) void loadRuleStatsEnh(7);
     });
   }
 

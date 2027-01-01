@@ -109,7 +109,8 @@
   }
 
   /* 扫描强度预设：与后端 dreamav/gui_web/api.py 的 SCAN_PROFILES 对齐。
-     自定义扫描默认「极深」；快速/全盘默认「快速」，手动选深度/极深会提示很慢。 */
+     自定义扫描默认「深度」并按目标规模自动配速（目标很大自动降为快速）；
+     快速/全盘默认「快速」，手动选深度/极深会提示很慢。 */
   const INTENSITY = {
     fast: {
       label: '快速',
@@ -132,7 +133,7 @@
   };
 
   function intensityForMode(mode) {
-    return mode === 'custom' ? 'ultra' : 'fast';
+    return mode === 'custom' ? 'deep' : 'fast';
   }
 
   function applyIntensity(level, { announce = false } = {}) {
@@ -1135,15 +1136,19 @@
     const form = $('#scan-plan-form');
     if (form && !state.planFormOpen) form.hidden = true;
     if (state.scanPlansError) {
+      chips.hidden = false;
       chips.innerHTML = `<span class="ux-plan-empty">读取扫描方案失败：${escapeHtml(state.scanPlansError)}</span>`
         + '<button class="ux-recent-clear" type="button" data-plan-retry="1">重试</button>';
       return;
     }
     const plans = Array.isArray(state.scanPlans) ? state.scanPlans : [];
     if (!plans.length) {
-      chips.innerHTML = '<span class="ux-plan-empty">保存常用配置，下次一键套用；悬停方案可查看完整参数。</span>';
+      // 还没有方案时隐藏 chips 区，方案栏只保留「＋ 保存当前」入口
+      chips.hidden = true;
+      chips.innerHTML = '';
       return;
     }
+    chips.hidden = false;
     const disabled = state.scanning ? ' disabled' : '';
     chips.innerHTML = plans.map((plan) => {
       const id = escapeHtml(plan.id);
@@ -1430,7 +1435,13 @@
   function splitPaths(raw) {
     return String(raw || '')
       .split(/[\r\n]+/)
-      .map((line) => normalizeTarget(line))
+      .map((line) => {
+        const normalized = normalizeTarget(line);
+        if (normalized) return normalized;
+        // 含环境变量 / ~ 的写法（%TEMP%、~/Downloads）先放行，交给后端展开
+        const trimmed = String(line || '').trim().replace(/^["']|["']$/g, '');
+        return /[%~]/.test(trimmed) ? trimmed : '';
+      })
       .filter(Boolean);
   }
 
@@ -1456,18 +1467,40 @@
     return added;
   }
 
-  function commitPathInput() {
+  /* 展开 %VAR% / ~ 等写法；全是绝对路径时直接返回，不请求后端 */
+  async function resolvePaths(paths) {
+    const list = Array.isArray(paths) ? paths : [paths];
+    if (!list.some((item) => /[%~]/.test(item))) return list;
+    try {
+      const data = await callApi('expand_paths', list);
+      if (data && data.ok !== false && Array.isArray(data.paths)) {
+        const out = [];
+        let missing = 0;
+        for (const item of data.paths) {
+          if (item && item.exists) out.push(item.expanded);
+          else missing += 1;
+        }
+        if (missing) toast(`${missing} 个路径不存在（环境变量未定义或路径无效），已跳过`);
+        return out;
+      }
+    } catch { /* 展开失败退回原样，由后端扫描时报错 */ }
+    return list;
+  }
+
+  async function commitPathInput() {
     if (state.scanning) { toast('扫描进行中，无法修改扫描目标'); return; }
     const input = $('#path-input');
     const raw = input.value.trim();
     if (!raw) return;
     const paths = splitPaths(raw);
     if (!paths.length) {
-      toast('请输入绝对路径，例如 C:\\Windows\\System32\\notepad.exe');
+      toast('请输入绝对路径，例如 C:\\Windows\\System32\\notepad.exe（也支持 %TEMP% 这类环境变量）');
       input.focus();
       return;
     }
-    const added = addCustomTargets(paths);
+    const resolved = await resolvePaths(paths);
+    if (!resolved.length) { input.focus(); return; }
+    const added = addCustomTargets(resolved);
     input.value = '';
     input.focus();
     if (added) toast(`已添加 ${added} 个扫描位置`);
@@ -2139,7 +2172,7 @@
       options: {
         engines,
         depth: Number($('#opt-depth').value),
-        profile: state.profileOverride || state.intensity || (state.mode === 'custom' ? 'ultra' : 'fast'),
+        profile: state.profileOverride || state.intensity || (state.mode === 'custom' ? 'deep' : 'fast'),
         show_all: Boolean(
           ($('#opt-show-clean') && $('#opt-show-clean').checked) ||
           ($('#opt-show-all') && $('#opt-show-all').checked)
@@ -2831,13 +2864,39 @@
     }
   }
 
-  async function exportResultsCsv() {
+  /* 扫描页「导出报告」下拉栏：CSV / TXT / HTML / JSON 到用户选择的目录 */
+  function setExportMenuOpen(open) {
+    const menu = $('#export-results-menu');
+    const button = $('#btn-export-results');
+    if (!menu || !button) return;
+    menu.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+  }
+
+  async function exportScanData(fmt) {
+    setExportMenuOpen(false);
+    if (!state.results.length) { toast('当前没有扫描结果'); return; }
+    let directory = '';
+    const hasHost = Boolean(window.chrome && window.chrome.webview);
+    if (hasHost) {
+      // 桌面宿主有目录选择框：用户取消（返回空）就直接中止
+      let picked = [];
+      try {
+        picked = await callApi('pick_folders');
+      } catch { picked = []; }
+      if (!Array.isArray(picked) || !picked.length) return;
+      directory = picked[0];
+    }
+    // 浏览器/HTTP 模式拿不到原生选择框：退回默认报告目录
     try {
-      const response = await callApi('export_results_csv');
-      if (!response || response.ok === false) throw new Error((response && response.error) || '导出失败');
-      toast(`已导出 ${response.count || 0} 条扫描结果：${response.path || ''}`);
+      const args = directory ? [fmt, directory] : [fmt];
+      const response = await callApi('export_scan_data', ...args);
+      if (!response || response.ok === false) {
+        throw new Error((response && response.error) || '导出失败');
+      }
+      toast(`已导出 ${response.count || 0} 条结果（${String(fmt).toUpperCase()}）：${response.path || ''}`);
     } catch (error) {
-      toast(`导出 CSV 失败：${error.message}`);
+      toast(`导出失败：${error.message}`);
     }
   }
 
@@ -3578,10 +3637,8 @@
 
   async function loadPanel(name) {
     if (name === 'guard') {
-      // 先按上次停留的标签隐藏非当前分区，避免并行加载期间长页面全部铺开。
-      try { setGuardTab(localStorage.getItem('dreamav.guardTab.v1') || 'overview'); } catch { setGuardTab('overview'); }
+      // 防护页只保留防护状态与防护体检卡片；其余卡片由 clarity.js 搬到设置页。
       await Promise.all([loadGuard(), loadOnboarding(false), loadAccess(), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
-      try { setGuardTab(localStorage.getItem('dreamav.guardTab.v1') || 'overview'); } catch { setGuardTab('overview'); }
       startGuardPolling();
       startR0FilePolling();
     } else if (name === 'suite') {
@@ -3611,6 +3668,14 @@
     } else if (name === 'engines') await loadEngines();
     else if (name === 'sandbox') { await loadSandbox(); window.__dreamavLoadCloudmirrorCenter?.(); }
     else if (name === 'settings-ai') { try { await loadAiAssistant(); } catch { /* AI 助手不可用时保留卡片错误提示 */ } }
+    else if (name === 'settings') {
+      // 主动防御配置卡片已并入设置页：进入时拉一次配置与状态数据
+      await Promise.all([loadGuard(), loadOnboarding(false), loadAccess(), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
+      void loadSettingsQuarantineAuto();
+      const settingsShowClean = $('#settings-show-clean');
+      const scanShowClean = $('#opt-show-clean');
+      if (settingsShowClean && scanShowClean) settingsShowClean.checked = scanShowClean.checked;
+    }
     else if (name === 'about') loadAbout();
   }
 
@@ -7271,7 +7336,38 @@
       ? `主动防御运行中（${status.mode === 'protect' ? '防护模式' : '监控模式'}）`
       : failure ? `主动防御清理未确认：${failure}` : `主动防御${phase}`;
     $('#guard-running').textContent = running && !failure
-      ? `是（${status.mode === 'protect' ? '防护' : '监控'}）` : phase;
+      ? `受保护（${status.mode === 'protect' ? '防护' : '监控'}）` : phase;
+    const verdict = $('#guard-status-verdict');
+    if (verdict) {
+      if (failure) {
+        verdict.textContent = `防护退出异常（${failure}），当前无法确认电脑是否受保护。建议点「重试停止」确认清理后再重新启动。`;
+        verdict.style.color = '#b54708';
+      } else if (stopping) {
+        verdict.textContent = '防护正在停止，这段时间电脑可能处于无防护状态。';
+        verdict.style.color = '#b54708';
+      } else if (starting) {
+        verdict.textContent = '防护正在启动，请稍候。';
+        verdict.style.color = '';
+      } else if (unknown) {
+        verdict.textContent = '正在确认防护状态，请稍候。';
+        verdict.style.color = '';
+      } else if (running) {
+        const moduleNames = [
+          ['file', '文件监控'], ['autostart', '自启动'], ['process', '进程'],
+          ['registry', '注册表'], ['services', '服务'], ['tasks', '计划任务'],
+          ['browser', '浏览器设置'], ['self', '自我保护'],
+        ];
+        const off = moduleNames.filter(([key]) => (status.modules || {})[key] === false)
+          .map(([, name]) => name);
+        verdict.textContent = off.length
+          ? `电脑正在受保护，但「${off.join('、')}」监控没有开启，覆盖有缺口。建议到「设置与关于 → 主动防御配置」补齐后再确认。`
+          : '电脑正在受保护：文件落地、注册表修改、进程启动、自启动项等行为都在监控中，发现威胁会按当前策略自动处理。';
+        verdict.style.color = off.length ? '#b54708' : '';
+      } else {
+        verdict.textContent = '当前没有开启主动防护，电脑处于不设防状态。建议点「启动防护」开启，protect 模式会真实隔离文件。';
+        verdict.style.color = '#b54708';
+      }
+    }
     $('#guard-start').disabled = Boolean(unknown || running || starting || stopping || failure);
     $('#guard-stop').disabled = guardStopping || !(unknown || running || starting || stopping || failure);
     $('#guard-stop').textContent = !guardStopping && (stopping || failure) ? '重试停止' : '停止';
@@ -7462,7 +7558,119 @@
     check('#memory-hvm-recheck', (memory.hvm_recheck && typeof memory.hvm_recheck === 'object' && memory.hvm_recheck.enabled !== undefined
       ? memory.hvm_recheck.enabled : memory.hvm_recheck_enabled) !== false);
     set('#memory-guard-mode', memory.guard_mode || 'disabled');
+    syncAdvRealtime(status);
     guardControlsSynced = true;
+  }
+
+  /* 高级设置卡（设置页）的实时防护开关：与防护策略卡双向镜像。 */
+  const ADV_REALTIME_PAIRS = [
+    ['adv-realtime', 'guard-realtime'],
+    ['adv-realtime-hvm', 'guard-realtime-hvm'],
+    ['adv-realtime-repair', 'guard-realtime-repair'],
+  ];
+
+  function syncAdvRealtime(status) {
+    const realtime = (status && status.realtime_scan) || {};
+    const pairs = {
+      'adv-realtime': [realtime.enabled, '#guard-realtime'],
+      'adv-realtime-hvm': [realtime.hvm_enabled, '#guard-realtime-hvm'],
+      'adv-realtime-repair': [realtime.auto_repair, '#guard-realtime-repair'],
+    };
+    for (const [advId, [value, guardSel]] of Object.entries(pairs)) {
+      const adv = document.getElementById(advId);
+      if (!adv) continue;
+      const guard = $(guardSel);
+      if (value !== undefined) adv.checked = Boolean(value);
+      else if (guard) adv.checked = guard.checked; // 状态还没来，跟随策略卡当前值
+    }
+    const line = $('#adv-realtime-status');
+    if (line) {
+      const running = status && status.running;
+      if (typeof running !== 'boolean') line.textContent = '正在读取实时防护状态…';
+      else if (!realtime.enabled) line.textContent = '实时防护当前未启用：文件落地不会自动查杀。';
+      else line.textContent = `实时防护运行中：${realtime.hvm_enabled ? 'HVM 沙盘开' : 'HVM 沙盘关'} · ${realtime.auto_repair ? '检出后自动清毒' : '只查不修'} · 已扫描 ${Number((realtime.engine || {}).scans) || 0} 个文件。`;
+    }
+  }
+
+  function bindAdvRealtime() {
+    for (const [advId, guardSel] of ADV_REALTIME_PAIRS) {
+      const adv = document.getElementById(advId);
+      if (!adv || adv.dataset.bound) continue;
+      adv.dataset.bound = '1';
+      adv.addEventListener('change', () => {
+        const guard = $(guardSel);
+        if (guard) guard.checked = adv.checked; // startGuard 启动时读取策略卡的值
+        const line = $('#adv-realtime-status');
+        if (line) line.textContent = '已记录改动：防护运行中时，停止防护后重新启动才会生效。';
+      });
+    }
+  }
+
+  /* 基础设置 → 隔离设置：隔离区自动清理（与隔离区页的自动清理卡共用同一份配置）。 */
+  async function loadSettingsQuarantineAuto() {
+    const toggle = $('#settings-q-auto-enabled');
+    const daysInput = $('#settings-q-auto-days');
+    const pill = $('#settings-q-auto-state');
+    const note = $('#settings-q-auto-note');
+    if (!toggle) return;
+    let cfg = null;
+    try {
+      const data = await callApi('quarantine_auto_clean_get');
+      if (data && data.ok !== false) cfg = data;
+    } catch { /* 读取失败保持当前显示 */ }
+    if (!cfg) return;
+    toggle.checked = Boolean(cfg.enabled);
+    if (daysInput) daysInput.value = Number(cfg.days) || 30;
+    if (pill) {
+      pill.textContent = cfg.enabled ? `已开启 · 保留 ${cfg.days} 天` : '未开启';
+    }
+    if (note) {
+      note.textContent = cfg.enabled
+        ? (cfg.enabled_at_text
+          ? `已于 ${cfg.enabled_at_text} 开启；后台每小时最多检查一次，只处理开启后新隔离且超过 ${cfg.days} 天的条目。开启前的旧条目始终保留。`
+          : `自动清理已开启：只处理开启后新隔离且超过 ${cfg.days} 天的条目，开启前的旧条目始终保留。`)
+        : '自动清理未开启。开启前已隔离的旧条目始终保留；预览与手动清理在「工具箱 → 隔离区」。';
+    }
+    // 同步隔离区页的自动清理卡输入框（该卡打开时会自己刷新，这里先保持一致）
+    const qToggle = $('#enh-q-auto-enabled');
+    const qDays = $('#enh-q-auto-days');
+    if (qToggle) qToggle.checked = toggle.checked;
+    if (qDays && daysInput) qDays.value = daysInput.value;
+  }
+
+  function bindSettingsQuarantineAuto() {
+    const save = $('#settings-q-auto-save');
+    if (!save || save.dataset.bound) return;
+    save.dataset.bound = '1';
+    save.addEventListener('click', async () => {
+      const enabled = Boolean($('#settings-q-auto-enabled')?.checked);
+      const days = Number($('#settings-q-auto-days')?.value) || 30;
+      try {
+        const res = await callApi('quarantine_auto_clean_set', enabled, days);
+        if (!res || res.ok === false) throw new Error(res?.error || '保存失败');
+        toast(enabled ? `隔离区自动清理已开启：保留 ${days} 天（不会立即删除任何文件）` : '隔离区自动清理已关闭');
+        await loadSettingsQuarantineAuto();
+        // 隔离区页的自动清理状态已过期，通知其刷新
+        if (window.DreamAVEnh?.refreshQuarantineAuto) window.DreamAVEnh.refreshQuarantineAuto();
+      } catch (error) {
+        toast(`隔离区自动清理保存失败：${error.message}`);
+      }
+    });
+  }
+
+  /* 基础设置 → 查杀设置：扫描结果显示安全项目（镜像扫描页 #opt-show-clean）。 */
+  function bindSettingsScan() {
+    const settingsBox = $('#settings-show-clean');
+    if (!settingsBox || settingsBox.dataset.bound) return;
+    settingsBox.dataset.bound = '1';
+    settingsBox.addEventListener('change', () => {
+      const scanBox = $('#opt-show-clean');
+      if (!scanBox) return;
+      if (scanBox.checked !== settingsBox.checked) {
+        scanBox.checked = settingsBox.checked;
+        scanBox.dispatchEvent(new Event('change', { bubbles: true })); // 复用扫描页现有处理（API + 偏好保存）
+      }
+    });
   }
 
   function renderEnhancedDefense(status) {
@@ -9074,33 +9282,21 @@
     }
   }
 
-  const GUARD_SECTIONS = {
-    overview: ["#onboarding-card", "#access-card", "#guard-health-card", "#defense-posture-card", "#guard-policy-card", "#guard-pending-card", "#guard-status-card", "#guard-events-card"],
-    defense: ["#amsi-card", "#memory-card", "#enhanced-defense-card"],
-    driver: ["#wesp-card", "#r0-file-panel", "#self-ppl-card", "#guard-decoy-card"],
-    network: ["#network-enh-card", "#etw-card", "#wfp-card"],
-    rules: ["#guard-protected-card", "#guard-rules-card", "#rule-studio-card"],
+  /* 主动防御页只保留「防护体检 + 防护状态」；其余卡片由 clarity.js 搬进
+     设置页的「主动防御配置」分区。旧的子标签调用统一深链到对应分区。 */
+  const GUARD_TAB_TO_SETTINGS = {
+    overview: "policy",
+    defense: "defense",
+    driver: "driver",
+    network: "network",
+    rules: "rules",
   };
 
   function setGuardTab(name) {
-    const selected = GUARD_SECTIONS[name] ? name : "overview";
-    try { localStorage.setItem("dreamav.guardTab.v1", selected); } catch { /* ignore */ }
-    document.querySelectorAll("[data-guard-tab]").forEach((button) => {
-      button.classList.toggle("is-active", button.dataset.guardTab === selected);
-      button.setAttribute("aria-selected", String(button.dataset.guardTab === selected));
-    });
-    const cards = new Set(Object.values(GUARD_SECTIONS).flat());
-    cards.forEach((selector) => {
-      const card = document.querySelector(selector);
-      if (card) card.hidden = !GUARD_SECTIONS[selected].includes(selector);
-    });
-    // clarity.js 监听该事件来显示/隐藏“更多状态与访问保护”折叠区。
-    document.dispatchEvent(new CustomEvent("dreamav:guard-tab", { detail: { tab: selected } }));
-    if (state.panel === "guard") {
-      const guardBody = document.querySelector("#side-panel .panel-body");
-      if (guardBody) guardBody.scrollTop = 0;
-    }
-    if (selected === "driver") void refreshSelfProtection();
+    const tab = GUARD_TAB_TO_SETTINGS[name] || "policy";
+    document.dispatchEvent(new CustomEvent("dreamav:guard-tab", { detail: { tab } }));
+    if (tab === "driver") void refreshSelfProtection();
+    openWorkspace("settings");
   }
 
   async function refreshSelfProtection() {
@@ -10354,74 +10550,54 @@
   }
 
   function syncTimelineExportBtn() {
-    const btn = $('#timeline-export-csv');
+    const btn = $('#timeline-export-btn');
     if (!btn) return;
     const count = Array.isArray(state.timelineEvents) ? state.timelineEvents.length : 0;
     btn.disabled = count <= 0;
-    btn.textContent = count > 0 ? `导出 CSV（${count}）` : '导出 CSV';
+    btn.title = count > 0
+      ? `导出当前筛选的时间线事件（${count} 条）到所选目录`
+      : '当前没有可导出的时间线事件';
   }
 
-  function timelineCsvTime(event) {
-    const ts = Number(event && event.ts);
-    if (!Number.isFinite(ts) || ts <= 0) return String((event && event.time) || '');
-    const date = new Date(ts * 1000);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
-      + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  function setTimelineExportMenuOpen(open) {
+    const menu = $('#timeline-export-menu');
+    const button = $('#timeline-export-btn');
+    if (!menu || !button) return;
+    menu.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
   }
 
-  function csvField(value) {
-    let text = value == null ? '' : String(value);
-    if (text && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-    return `"${text.replace(/"/g, '""')}"`;
-  }
-
-  function exportTimelineCsv() {
+  async function exportTimelineData(fmt) {
+    setTimelineExportMenuOpen(false);
     const events = Array.isArray(state.timelineEvents) ? state.timelineEvents : [];
     if (!events.length) { toast('当前没有可导出的时间线事件'); return; }
-    const kindLabels = { process: '进程', file: '文件', registry: '注册表', autostart: '自启动', network: '网络', scan: '扫描' };
-    const severityLabels = { critical: '严重', high: '高危', medium: '中危', info: '信息' };
-    const header = ['时间', '事件ID', '类型', '严重度', '关键标记', '标记备注', '进程', '进程ID', '路径', '规则ID', '详情', '命令行', '祖先链'];
-    const rows = [header];
-    events.forEach((event) => {
-      const chain = Array.isArray(event.ancestry) && event.ancestry.length
-        ? event.ancestry.slice(0, 5).reverse().map((item) => (item && (item.name || item.path)) || '').filter(Boolean).join(' > ')
-        : '';
-      rows.push([
-        timelineCsvTime(event),
-        event.id || '',
-        kindLabels[event.kind] || event.kind || '',
-        severityLabels[event.severity] || event.severity || '',
-        event.marked ? '是' : '否',
-        event.marked ? (event.mark_note || '') : '',
-        event.process || '',
-        event.pid == null ? '' : String(event.pid),
-        event.path || '',
-        event.rule_id || '',
-        event.detail || '',
-        event.command || '',
-        chain,
-      ]);
-    });
-    const csv = '\ufeff' + rows.map((row) => row.map(csvField).join(',')).join('\r\n') + '\r\n';
-    const now = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    const filename = `dreamav-timeline-${stamp}.csv`;
+    let directory = '';
+    const hasHost = Boolean(window.chrome && window.chrome.webview);
+    if (hasHost) {
+      // 桌面宿主有目录选择框：用户取消（返回空）就直接中止
+      let picked = [];
+      try {
+        picked = await callApi('pick_folders');
+      } catch { picked = []; }
+      if (!Array.isArray(picked) || !picked.length) return;
+      directory = picked[0];
+    }
+    // 浏览器/HTTP 模式拿不到原生选择框：退回默认报告目录
     try {
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-      toast(`已导出 ${events.length} 条时间线事件：${filename}`);
+      const query = ($('#timeline-filter') && $('#timeline-filter').value.trim()) || '';
+      const kind = ($('#timeline-kind') && $('#timeline-kind').value) || '';
+      const severity = ($('#timeline-severity') && $('#timeline-severity').value) || '';
+      const markedOnly = Boolean($('#timeline-marked-only') && $('#timeline-marked-only').checked);
+      const args = directory
+        ? [fmt, directory, state.timelineLimit || 300, query, kind, severity, markedOnly]
+        : [fmt, '', state.timelineLimit || 300, query, kind, severity, markedOnly];
+      const response = await callApi('timeline_export', ...args);
+      if (!response || response.ok === false) {
+        throw new Error((response && response.error) || '导出失败');
+      }
+      toast(`已导出 ${response.count || 0} 条时间线事件（${String(fmt).toUpperCase()}）：${response.path || ''}`);
     } catch (error) {
-      toast(`导出时间线 CSV 失败：${error.message || error}`);
+      toast(`导出失败：${error.message}`);
     }
   }
 
@@ -11849,9 +12025,8 @@
     }
     stopTracePolling();
     stopTracePlayback();
+    // 规则中心在设置页的「主动防御配置」分区；setGuardTab 会打开设置并切到对应分区
     setGuardTab('rules');
-    if (state.panel !== 'guard') openPanel('guard');
-    else setGuardTab('rules');
     const applyFilter = () => {
       const input = $('#guard-rule-filter');
       if (!input) return;
@@ -13016,12 +13191,19 @@
     });
     $('#btn-quarantine').addEventListener('click', quarantineSelected);
     $('#btn-quarantine-all')?.addEventListener('click', quarantineAllMalicious);
-    $('#btn-export-results-csv')?.addEventListener('click', exportResultsCsv);
-    $('#btn-trust').addEventListener('click', trustSelected);
-    $('#btn-report').addEventListener('click', async () => {
-      const ok = await exportReport();
-      if (ok) openPanel('reports');
+    $('#btn-export-results')?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const menu = $('#export-results-menu');
+      setExportMenuOpen(menu ? menu.hidden : true);
     });
+    $('#export-results-menu')?.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-export-scan]');
+      if (item) exportScanData(item.dataset.exportScan);
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('#export-dropdown')) setExportMenuOpen(false);
+    });
+    $('#btn-trust').addEventListener('click', trustSelected);
 
     $('#detail-close').addEventListener('click', closeDetail);
     $('#detail-scrim').addEventListener('click', closeDetail);
@@ -13162,6 +13344,8 @@
     });
     $('#schedule-mode')?.addEventListener('change', updateScheduleModeFields);
     $('#opt-show-clean')?.addEventListener('change', async (event) => {
+      const settingsMirror = $('#settings-show-clean');
+      if (settingsMirror && settingsMirror.checked !== event.target.checked) settingsMirror.checked = event.target.checked;
       savePrefs();
       applyResultFilter();
       try {
@@ -13180,6 +13364,9 @@
     });
     $('#guard-start').addEventListener('click', startGuard);
     $('#guard-stop').addEventListener('click', stopGuard);
+    bindAdvRealtime();
+    bindSettingsQuarantineAuto();
+    bindSettingsScan();
     bindFileProtectEvents();
     $('#r0-file-start').addEventListener('click', () => changeR0FilePolicy('r0_file_start', '启动失败'));
     $('#r0-file-stop').addEventListener('click', () => changeR0FilePolicy('r0_file_stop', '停止失败'));
@@ -13511,7 +13698,24 @@
     $('#url-clear')?.addEventListener('click', clearUrlLibrary);
 
     $('#timeline-refresh')?.addEventListener('click', () => loadTimeline());
-    $('#timeline-export-csv')?.addEventListener('click', exportTimelineCsv);
+    $('#timeline-export-btn')?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const menu = $('#timeline-export-menu');
+      const button = $('#timeline-export-btn');
+      if (!menu || !button) return;
+      const open = menu.hidden;
+      menu.hidden = !open;
+      button.setAttribute('aria-expanded', String(open));
+    });
+    $('#timeline-export-menu')?.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-export-timeline]');
+      if (!item) return;
+      setTimelineExportMenuOpen(false);
+      exportTimelineData(item.dataset.exportTimeline);
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('#timeline-export-dropdown')) setTimelineExportMenuOpen(false);
+    });
     $('#timeline-filter')?.addEventListener('input', () => scheduleTimelineLoad(false));
     $('#timeline-filter')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') { event.preventDefault(); scheduleTimelineLoad(true); }
@@ -16930,7 +17134,7 @@
     state, callApi, toast, uiConfirm, secureConfirm, escapeHtml, copyText, hostDropPaths, basename, dirname, humanSize, humanMs, ICON,
     openPanel, closePanel, openWorkspace, openDetail, closeDetail, openTraceDetail, showTraceList, loadTraceList,
     setGuardTab, refreshGuardRules, loadTimeline, loadQuarantine, loadTrust, loadStartup, loadNetwork,
-    exportQuarantineCsv, exportTrustCsv, exportNetwork, exportResultsCsv, scanAllStartup,
+    exportQuarantineCsv, exportTrustCsv, exportNetwork, exportScanData, scanAllStartup,
     addCustomTargets, selectedHashes, updateSelectionUI, updateSummary, applyResultFilter,
     renderReportOutput,
     loadScanPlans, applyScanSpec, applyPlanById, saveCurrentScanPlan, loadSchedule,

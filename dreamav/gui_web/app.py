@@ -29,7 +29,9 @@ _HOST_CANDIDATES = (
     # 发布包：exe 旁边放一个 webhost/ 目录（build.ps1 从 csharp/dist/webhost-fd 复制）
     PROJECT_ROOT / "webhost" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Release" / "net11.0-windows10.0.19041.0" / "DreamAV.WebHost.exe",
+    PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Release" / "net10.0-windows10.0.19041.0" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Debug" / "net11.0-windows10.0.19041.0" / "DreamAV.WebHost.exe",
+    PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Debug" / "net10.0-windows10.0.19041.0" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Debug" / "net11.0-windows" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "src" / "DreamAV.WebHost" / "bin" / "Release" / "net11.0-windows" / "DreamAV.WebHost.exe",
     PROJECT_ROOT / "csharp" / "dist" / "webhost" / "DreamAV.WebHost.exe",

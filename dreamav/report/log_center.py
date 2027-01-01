@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html as _html_mod
 import json
 import logging
 import logging.handlers
@@ -38,8 +39,13 @@ MAX_TITLE_CHARS = 280
 MAX_DETAIL_CHARS = 4000
 MAX_RAW_CHARS = 12000
 LEVELS = ("critical", "error", "warn", "info")
-EXPORT_FORMATS = ("txt", "json", "csv")
+EXPORT_FORMATS = ("txt", "json", "csv", "html")
 LEVEL_LABELS = {"critical": "严重", "error": "错误", "warn": "警告", "info": "信息"}
+
+
+def _html_escape(text: str) -> str:
+    """HTML 导出用的转义（防注入，日志内容当纯文本展示）。"""
+    return _html_mod.escape(str(text or ""), quote=True)
 
 # key, 标签, 说明, 解析格式, 读取预算（每行字节）
 SOURCE_SPECS: tuple[tuple[str, str, str, str, int], ...] = (
@@ -1038,7 +1044,7 @@ class LogCenter:
 
     def export(self, source: str = "security", lines: int = 500, query: str = "", level: str = "",
                category: str = "", since: float = 0.0, before: float = 0.0, scan_file: str = "",
-               fmt: str = "txt") -> dict[str, Any]:
+               fmt: str = "txt", directory: str = "") -> dict[str, Any]:
         key = self.validate_source(source)
         if not key: return {"ok": False, "error": "未知的日志来源"}
         fmt_value = str(fmt or "txt").strip().lower()
@@ -1051,7 +1057,12 @@ class LogCenter:
         label = str(payload.get("label") or key)
         selected = str(payload.get("scan_file") or "")
         stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1) * 1000):03d}"
-        folder = self.reports_dir / "log_exports"
+        raw_dir = str(directory or "").strip()
+        if raw_dir:
+            folder = Path(raw_dir)
+            if not folder.is_dir(): return {"ok": False, "error": "目标目录不存在，请重新选择"}
+        else:
+            folder = self.reports_dir / "log_exports"
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f"log_{key}_{stamp}.{fmt_value}"
         counter = 1
@@ -1078,6 +1089,45 @@ class LogCenter:
                    "path": payload.get("path") or "", "filter": filter_info,
                    "stats": payload.get("stats") or {}, "records": records}
             target.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif fmt_value == "html":
+            html_doc = [
+                "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+                f"<title>DreamAV {label} 日志导出</title><style>",
+                "body{font-family:'Segoe UI',system-ui,sans-serif;margin:24px;color:#1f2937;background:#f8fafc}",
+                "h1{font-size:20px;margin:0 0 4px}p{color:#64748b;font-size:13px;margin:2px 0}",
+                "table{border-collapse:collapse;width:100%;margin-top:14px;font-size:12.5px;background:#fff}",
+                "th,td{border:1px solid #e2e8f0;padding:6px 8px;text-align:left;vertical-align:top}",
+                "th{background:#f1f5f9;position:sticky;top:0}",
+                "tr:hover td{background:#f8fafc}",
+                ".lv-error{color:#b91c1c;font-weight:600}.lv-warning{color:#b54708;font-weight:600}",
+                ".lv-info{color:#2563eb}.lv-debug{color:#64748b}",
+                "</style></head><body>",
+                f"<h1>DreamAV {label} 日志导出</h1>",
+                f"<p>导出时间：{generated}</p>",
+                f"<p>筛选：{summary} · 共 {len(records)} 条</p>",
+                "<table><thead><tr><th>时间</th><th>级别</th><th>分类</th><th>事件</th><th>详情</th></tr></thead><tbody>",
+            ]
+            level_css_map = {"critical": "lv-error", "error": "lv-error",
+                             "warn": "lv-warning", "warning": "lv-warning",
+                             "info": "lv-info", "debug": "lv-debug"}
+            for rec in records:
+                level_text = str(rec.get("level") or "").lower()
+                css = level_css_map.get(level_text, "")
+                detail = str(rec.get("detail") or "")
+                if len(detail) > 400:
+                    detail = detail[:400] + "…"
+                html_doc.append(
+                    "<tr>"
+                    f"<td>{_html_escape(str(rec.get('time') or ''))}</td>"
+                    f"<td class=\"{css}\">{_html_escape(str(rec.get('level') or ''))}</td>"
+                    f"<td>{_html_escape(str(rec.get('category') or ''))}</td>"
+                    f"<td>{_html_escape(str(rec.get('title') or ''))}</td>"
+                    f"<td style=\"max-width:520px;white-space:pre-wrap;word-break:break-all\">{_html_escape(detail)}</td>"
+                    "</tr>"
+                )
+            html_doc.append("</tbody></table></body></html>")
+            target.write_text("\n".join(html_doc), encoding="utf-8")
         else:
             with target.open("w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.writer(handle)

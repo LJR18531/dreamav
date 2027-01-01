@@ -28,39 +28,27 @@
   let applyAdvTab = () => {};
   let applyToolboxFilter = () => {};
   let syncSettingsUI = () => {};
-  let syncGuardMore = () => {};
   let syncAdvOverview = () => {};
 
-  /* ------------------------------------------------------------ 被动防御：低频卡片折叠 */
-  function setupGuardClarity() {
-    const view = $('.panel-view[data-view="guard"]');
-    if (!view) return;
+  /* ------------------------------------------------------------ 被动防御：卡片迁移与高级选项折叠 */
+  /* 主动防御页只保留「防护体检 + 防护状态」；其余卡片搬到设置页「主动防御配置」分区。 */
+  const SETTINGS_GUARD_GROUPS = {
+    policy: { label: '防护配置', cards: ['guard-policy-card', 'access-card', 'onboarding-card', 'settings-guide-card', 'defense-posture-card', 'guard-pending-card', 'guard-events-card'] },
+    defense: { label: '病毒防御', cards: ['memory-card', 'api-defense-card', 'amsi-card', 'enhanced-defense-card', 'guard-decoy-card'] },
+    driver: { label: '驱动后端', cards: ['wesp-card', 'r0-file-panel', 'self-ppl-card'] },
+    network: { label: '网络 / ETW', cards: ['network-enh-card', 'guard-network-card', 'etw-card', 'wfp-card'] },
+    rules: { label: '规则中心', cards: ['guard-protected-card', 'guard-rules-card', 'rule-studio-card'] },
+  };
+  let applySettingsGuardTab = () => {};
 
-    // 1) 概览把低频状态收进“更多状态与访问保护”，默认收起；专家模式自动展开。
-    if (!$('#guard-more')) {
-      const cards = ['access-card', 'defense-posture-card', 'guard-status-card']
-        .map((id) => document.getElementById(id))
-        .filter(Boolean);
-      if (cards.length) {
-        const more = document.createElement('div');
-        more.className = 'clarity-more';
-        more.id = 'guard-more';
-        const toggle = document.createElement('button');
-        toggle.type = 'button';
-        toggle.className = 'clarity-more-toggle';
-        toggle.id = 'guard-more-toggle';
-        toggle.setAttribute('aria-expanded', 'false');
-        toggle.innerHTML = '<span class="clarity-more-main"><b>更多状态与访问保护</b><small>主动防御态势、运行详情与访问密码</small></span><span class="clarity-more-chevron" aria-hidden="true">⌄</span>';
-        const body = document.createElement('div');
-        body.className = 'clarity-more-body';
-        body.id = 'guard-more-body';
-        cards.forEach((card) => body.appendChild(card));
-        more.append(toggle, body);
-        view.appendChild(more);
-        toggle.addEventListener('click', () => {
-          const open = more.classList.toggle('is-open');
-          toggle.setAttribute('aria-expanded', String(open));
-        });
+  function setupGuardClarity() {
+    // 1) 把主动防御卡片搬进设置页对应分组（保留全部 DOM ID 与事件绑定）
+    for (const [key, group] of Object.entries(SETTINGS_GUARD_GROUPS)) {
+      const body = document.getElementById(`settings-guard-group-${key}`);
+      if (!body) continue;
+      for (const id of group.cards) {
+        const card = document.getElementById(id);
+        if (card && card.parentElement !== body) body.appendChild(card);
       }
     }
 
@@ -94,26 +82,50 @@
         });
       }
     }
+  }
 
-    syncGuardMore = (tab) => {
-      const more = document.getElementById('guard-more');
-      if (more) more.hidden = tab !== 'overview';
-      if (tab !== 'overview') {
-        const extra = document.getElementById('guard-advanced-options');
-        const reveal = document.getElementById('guard-advanced-toggle');
-        if (extra) extra.classList.remove('is-open');
-        if (reveal) {
-          reveal.setAttribute('aria-expanded', 'false');
-          const label = reveal.querySelector('.clarity-reveal-main');
-          if (label) label.textContent = '显示高级选项';
-        }
-      }
+  /* ------------------------------------------------------------ 设置页：主动防御配置分区 */
+  function setupSettingsGuardClarity() {
+    const tabs = $('#settings-guard-tabs');
+    if (!tabs) return;
+
+    let active = readStore('dreamav.settingsGuardTab.v1', 'policy');
+    applySettingsGuardTab = () => {
+      if (!SETTINGS_GUARD_GROUPS[active]) active = 'policy';
+      $$('#settings-guard-tabs [data-settings-guard-tab]').forEach((button) => {
+        const on = button.dataset.settingsGuardTab === active;
+        button.classList.toggle('is-active', on);
+        button.setAttribute('aria-selected', String(on));
+      });
+      $$('.settings-guard-group').forEach((group) => {
+        group.hidden = group.id !== `settings-guard-group-${active}`;
+      });
     };
-    document.addEventListener('dreamav:guard-tab', (event) => {
-      syncGuardMore((event.detail && event.detail.tab) || 'overview');
+    tabs.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-settings-guard-tab]');
+      if (!button) return;
+      active = button.dataset.settingsGuardTab;
+      writeStore('dreamav.settingsGuardTab.v1', active);
+      applySettingsGuardTab();
     });
-    const activeTab = $('[data-guard-tab].is-active');
-    syncGuardMore(activeTab ? activeTab.dataset.guardTab : 'overview');
+    applySettingsGuardTab();
+
+    // 旧主动防御子标签的深链（工具箱/威胁溯源等入口）统一落到对应分区
+    document.addEventListener('dreamav:guard-tab', (event) => {
+      const tab = event.detail && event.detail.tab;
+      if (tab && SETTINGS_GUARD_GROUPS[tab]) {
+        active = tab;
+        writeStore('dreamav.settingsGuardTab.v1', active);
+        applySettingsGuardTab();
+      }
+    });
+    window.__dreamavOpenSettingsGuard = (tab) => {
+      if (tab && SETTINGS_GUARD_GROUPS[tab]) {
+        active = tab;
+        writeStore('dreamav.settingsGuardTab.v1', active);
+      }
+      applySettingsGuardTab();
+    };
   }
 
   /* ------------------------------------------------------------ 安全体验中心：两个二级标签 */
@@ -367,7 +379,6 @@
     $('#settings-open-driver')?.addEventListener('click', () => {
       const bridge = window.DreamAVBridge;
       if (!bridge) return;
-      bridge.openPanel('guard');
       bridge.setGuardTab('driver');
     });
     // 顶栏主题按钮也同步设置页高亮。
@@ -385,10 +396,6 @@
       button.setAttribute('aria-pressed', String(on));
     });
     if (uiMode === 'standard') {
-      const more = document.getElementById('guard-more');
-      const moreToggle = document.getElementById('guard-more-toggle');
-      if (more) more.classList.remove('is-open');
-      if (moreToggle) moreToggle.setAttribute('aria-expanded', 'false');
       const extra = document.getElementById('guard-advanced-options');
       const reveal = document.getElementById('guard-advanced-toggle');
       if (extra) extra.classList.remove('is-open');
@@ -445,6 +452,7 @@
 
   function init() {
     setupGuardClarity();
+    setupSettingsGuardClarity();
     setupSuiteClarity();
     setupAdvancedClarity();
     setupToolboxClarity();
@@ -462,10 +470,7 @@
       if (name === 'advanced') applyAdvTab(readStore(ADV_KEY, 'common'));
       if (name === 'suite') applySuiteTab(readStore(SUITE_KEY, 'efficiency'));
       if (name === 'toolbox') applyToolboxFilter();
-      if (name === 'guard') {
-        const active = $('[data-guard-tab].is-active');
-        syncGuardMore(active ? active.dataset.guardTab : 'overview');
-      }
+      if (name === 'settings') applySettingsGuardTab();
     },
   };
 

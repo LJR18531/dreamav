@@ -3054,6 +3054,8 @@ class ScanEngine:
         # 组合判定：≥2 类相互独立的严重破坏原语（或两类严重破坏 + 后门/下载
         # 执行主证据）→ malicious；单个不可逆破坏原语 → 可疑。
         intent_info: dict[str, Any] | None = None
+        # 意图链检测名（品牌 token Intent@muyuer，格式对齐 Zhulong:Trojan.Generic）
+        intent_detection = ""
         if not _other_engines_detected and self._layer_enabled("scripts", "scripts.enabled"):
             try:
                 from .script_intent import analyze_bytes as _intent_analyze
@@ -3084,6 +3086,8 @@ class ScanEngine:
                     else:
                         script_info["intent"] = intent_info
                     detail = "；".join(f.reason for f in ires.findings[:3])
+                    _fams = [f for f in ires.families[:3] if f] or ["Generic"]
+                    intent_detection = "Intent@muyuer:Trojan." + ".".join(_fams)
                     if ires.verdict == "malicious":
                         # 与宏链同级：意图链只在多类独立严重破坏同时成立时判恶意
                         verdict = Verdict.MALICIOUS
@@ -3504,6 +3508,9 @@ class ScanEngine:
                 # 让报告能看出「这一条是行为链证据判的」而不是静态模型判的。
                 if hvm_detection:
                     detection = hvm_detection
+                # 意图链判定：用 Intent@muyuer 品牌检测名，标注「语义行为链证据判的」
+                if intent_detection:
+                    detection = intent_detection
             except Exception:
                 detection = ""
 

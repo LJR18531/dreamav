@@ -320,6 +320,44 @@ html[data-theme] .ux-plan-chips {
   flex: 1 1 auto;
   min-width: 0;
 }
+html[data-theme] .ux-plan-chips[hidden] { display: none; }
+
+/* ------------------------------------------------------------ 设置页可折叠分组 */
+html[data-theme] details.settings-group { margin: 4px 0 2px; }
+html[data-theme] details.settings-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 2px 10px;
+  padding: 2px 0;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+html[data-theme] details.settings-group > summary::-webkit-details-marker { display: none; }
+html[data-theme] .settings-group-title-text {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2, inherit);
+  letter-spacing: 0.02em;
+  flex: 0 0 auto;
+}
+html[data-theme] .settings-group-title-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--line-1, currentColor);
+  opacity: 0.18;
+}
+html[data-theme] .settings-group-chevron {
+  flex: 0 0 auto;
+  color: var(--c-faint, var(--ink-4));
+  transition: transform 0.16s ease;
+}
+html[data-theme] details.settings-group[open] .settings-group-chevron { transform: rotate(90deg); }
+
+/* ------------------------------------------------------------ 设置页 · 主动防御配置分区 */
+html[data-theme] #settings-guard-tabs { margin: 4px 2px 10px; }
+html[data-theme] .settings-guard-group[hidden] { display: none; }
 html[data-theme] .ux-plan-empty {
   color: var(--c-faint, var(--ink-4));
   font-size: 11.5px;
