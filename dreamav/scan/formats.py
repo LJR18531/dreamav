@@ -390,6 +390,61 @@ def _decode_html_obfuscation(text: str, depth: int = 0) -> str:
     return out
 
 
+_HTML_SCRIPT_BLOCK_RE = re.compile(r"<script([^>]*)>(.*?)</script>", re.I | re.S)
+
+
+def _scan_html_embedded_script(text: str) -> FormatFinding | None:
+    """把 HTML/HTA 内嵌 JS/VBScript 交给脚本意图引擎做去混淆与行为判定。"""
+    try:
+        from .script_intent import analyze_text as _script_intent_analyze
+    except Exception:
+        return None
+    try:
+        blocks = list(_HTML_SCRIPT_BLOCK_RE.finditer(text))
+    except Exception:
+        return None
+    for match in blocks[:8]:
+        attrs = (match.group(1) or "").lower()
+        body = match.group(2) or ""
+        if len(body.strip()) < 20:
+            continue
+        # 跳过外链脚本与 JSON/模板数据块，只分析可执行内联脚本
+        if re.search(r"\bsrc\s*=", attrs):
+            continue
+        if re.search(r"type\s*=\s*[\"']?(?:application/(?:ld\+)?json|text/template|text/x-template)", attrs):
+            continue
+        is_vbs = "vbscript" in attrs or (
+            "language=\"vbs" in attrs or "language='vbs" in attrs
+        )
+        kind = "vbs" if is_vbs else "js"
+        try:
+            result = _script_intent_analyze(
+                body, filename=f"embedded.{kind}", kind=kind
+            )
+        except Exception:
+            continue
+        if result.verdict not in ("suspicious", "malicious"):
+            continue
+        score = float(getattr(result, "score", 0.0) or 0.0)
+        if score < 0.35:
+            continue
+        verdict = "malicious" if result.verdict == "malicious" else "suspicious"
+        mapped = 0.86 if verdict == "malicious" else max(0.45, min(0.8, score))
+        reasons = list(getattr(result, "reasons", []) or [])
+        detail = reasons[0] if reasons else "内嵌脚本行为链可疑"
+        signals = ["html_embedded_script_intent"]
+        signals.extend(
+            s for s in list(getattr(result, "signals", []) or [])[:4]
+            if s not in signals
+        )
+        return FormatFinding(
+            "html", verdict, round(mapped, 4),
+            [f"HTML/HTA 内嵌脚本命中脚本意图检测：{detail}"],
+            signals,
+        )
+    return None
+
+
 def _scan_html(data: bytes, label: str) -> FormatFinding | None:
     if not looks_like_html(data):
         return None
@@ -462,6 +517,10 @@ def _scan_html(data: bytes, label: str) -> FormatFinding | None:
             ["HTML 脚本 eval + ActiveX/Shell + 远程 URL（动态加载执行）"],
             ["html_eval_activex"],
         )
+    # 兜底：常规规则未命中时，把内联 JS/VBScript 交给脚本意图引擎做重度混淆还原
+    embedded = _scan_html_embedded_script(decoded)
+    if embedded is not None:
+        return embedded
     return None
 
 
