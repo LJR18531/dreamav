@@ -188,3 +188,107 @@ def test_guard_memory_clear_terminates_and_backs_up(tmp_path: Path, monkeypatch:
     assert guard.memory_status()["counts"]["cleared"] == 1
     assert guard.memory_status()["counts"]["quarantined"] == 1
 
+
+def test_memory_policy_guard_mode_normalizes_and_roundtrips(tmp_path: Path) -> None:
+    policy = memory_protect.MemoryPolicy.from_settings({
+        "memory_protection": True,
+        "memory_guard_mode": "BLOCK",
+    })
+    assert policy.guard_mode == "block"
+    assert policy.to_dict()["guard_mode"] == "block"
+    off = memory_protect.MemoryPolicy.from_settings({"guard_mode": "off"})
+    assert off.guard_mode == "disabled"
+    bad = memory_protect.MemoryPolicy.from_settings({"memory_guard_mode": "yolo"})
+    assert bad.guard_mode == "disabled"
+
+    guard = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+    }, data_dir=tmp_path / "data")
+    result = guard.configure_memory({"enabled": True, "guard_mode": "monitor"})
+    assert result["ok"] is True
+    reloaded = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+    }, data_dir=tmp_path / "data")
+    assert reloaded.memory_policy.guard_mode == "monitor"
+
+
+def test_memory_guard_ui_controls_are_wired() -> None:
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "dreamav" / "gui_web" / "webui" / "index.html").read_text(encoding="utf-8")
+    assert 'id="memory-guard-mode"' in html
+    assert 'id="memory-guard-status"' in html
+    assert "内核内存写入守卫" in html
+    js = (root / "dreamav" / "gui_web" / "webui" / "app.js").read_text(encoding="utf-8")
+    assert "guard_mode" in js
+    assert "memory_guard_mode" in js
+    assert "memory-guard-status" in js
+
+
+def test_memory_monitor_dedupe_includes_create_time() -> None:
+    findings: list[dict[str, Any]] = []
+    pid = 4242
+    signature = "MZ/PE in private executable memory"
+    address = 0x10000000
+    payload: dict[str, Any] = {}
+
+    def scan_fn(**_kwargs: Any) -> dict[str, Any]:
+        item = _finding(pid=pid, address=address, signature=signature)
+        item.update(payload)
+        return {"ok": True, "findings": [item], "scanned_processes": 1}
+
+    monitor = memory_protect.MemoryProtectionMonitor(
+        memory_protect.MemoryPolicy(enabled=True, sensitivity="low", action="record"),
+        lambda item, _result: findings.append(item),
+        threading.Event(),
+        scan_fn=scan_fn,
+    )
+    payload["create_time"] = 100
+    assert len(monitor.scan_once()["findings"]) == 1
+    # Same PID/address/signature and create_time is deduplicated.
+    assert monitor.scan_once()["findings"] == []
+    # PID reuse changes create_time, so a new process finding must surface.
+    payload["create_time"] = 200
+    assert len(monitor.scan_once()["findings"]) == 1
+    assert len(findings) == 2
+
+
+def test_guard_configure_memory_applies_kernel_memory_guard(tmp_path: Path, monkeypatch: Any) -> None:
+    from dreamav.guard import core
+
+    guard = Guard({
+        "file": False, "autostart": False, "process": False, "registry": False,
+        "services": False, "tasks": False, "browser": False,
+        "hardening": "off", "self_protection": False, "baseline_scan": False,
+    }, data_dir=tmp_path / "data")
+    monkeypatch.setattr(type(guard), "running", property(lambda _self: True))
+    monkeypatch.setattr(guard, "_start_memory_monitor", lambda: None)
+    calls: list[str] = []
+
+    def fake_set(mode: str) -> dict[str, Any]:
+        calls.append(mode)
+        return {
+            "ok": True, "available": True, "supported": True,
+            "mode": mode, "mode_id": 0, "enabled": mode != "disabled",
+            "active": mode != "disabled", "observed": 0, "reduced": 0,
+            "enable_pid": 1 if mode != "disabled" else 0, "error": "",
+        }
+
+    monkeypatch.setattr(core, "set_memory_guard", fake_set)
+    result = guard.configure_memory({"enabled": True, "guard_mode": "monitor"})
+    assert result["ok"] is True
+    assert calls == ["monitor"]
+    assert result["memory"]["memory_guard"]["mode"] == "monitor"
+    result = guard.configure_memory({"enabled": True, "guard_mode": "block"})
+    assert result["ok"] is True
+    assert calls[-1] == "block"
+    result = guard.configure_memory({"enabled": False, "guard_mode": "block"})
+    assert result["ok"] is True
+    assert calls[-1] == "disabled"
+    assert guard.memory_status()["memory_guard"]["mode"] == "disabled"
+    bad = guard.configure_memory({"enabled": True, "guard_mode": "yolo"})
+    assert bad["ok"] is False and "guard" in bad["error"] or "模式" in bad["error"]
+

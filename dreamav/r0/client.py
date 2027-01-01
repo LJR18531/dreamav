@@ -18,7 +18,7 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00001000  # 0.16.0
+DRIVER_VERSION = 0x00001200  # 0.18.0
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -29,6 +29,10 @@ MAX_PROTECTED_PROCESSES = 64
 MAX_EVENTS = 256
 MAX_IMAGE_EVENTS = 64
 MAX_THREAD_EVENTS = 64
+MAX_PROCESS_EVENTS = 128
+PROCESS_FLAG_EXIT = 0x00000001
+PROCESS_FLAG_COMMAND_TRUNCATED = 0x00000002
+PROCESS_FLAG_PATH_TRUNCATED = 0x00000004
 MAX_HANDLE_EVENTS = 64
 MAX_BOOT_EVENTS = 128
 MAX_BOOT_GUARD_ALLOW_PIDS = 8
@@ -63,6 +67,22 @@ MEMORY_SIG_PE = 0x00000002
 MEMORY_SIG_SHELLCODE = 0x00000004
 MEMORY_SIG_SLED = 0x00000008
 MEMORY_SIG_HIGH_DIVERSITY = 0x00000010
+MEMORY_SIG_PEB_WALK = 0x00000020
+MEMORY_FINDING_FLAG_DEEP_CHUNK = 0x00000001
+MEMORY_GUARD_DISABLED = 0
+MEMORY_GUARD_MONITOR = 1
+MEMORY_GUARD_BLOCK = 2
+MEMORY_GUARD_MODES = {
+    "disabled": MEMORY_GUARD_DISABLED,
+    "off": MEMORY_GUARD_DISABLED,
+    "monitor": MEMORY_GUARD_MONITOR,
+    "block": MEMORY_GUARD_BLOCK,
+}
+MEMORY_GUARD_MODE_NAMES = {
+    MEMORY_GUARD_DISABLED: "disabled",
+    MEMORY_GUARD_MONITOR: "monitor",
+    MEMORY_GUARD_BLOCK: "block",
+}
 
 MODE_MONITOR = 0
 MODE_BLOCK = 1
@@ -83,6 +103,8 @@ HANDLE_FLAG_SELF_PROTECTED = 0x00000001
 HANDLE_FLAG_PROTECTED_LIST = 0x00000002
 HANDLE_FLAG_REMOTE_THREAD_GUARD = 0x00000004
 HANDLE_FLAG_THREAD_HANDLE_GUARD = 0x00000008
+HANDLE_FLAG_MEMORY_GUARD = 0x00000010
+HANDLE_FLAG_MEMORY_GUARD_BLOCKED = 0x00000020
 THREAD_FLAG_REMOTE_CREATE = 0x00000001
 THREAD_FLAG_SYSTEM_CREATOR = 0x00000002
 THREAD_GUARD_DISABLED = 0
@@ -152,6 +174,11 @@ IOCTL_GET_BOOT_GUARD = _ctl_code(0x82C, FILE_READ_DATA)
 IOCTL_CLEAR_BOOT_GUARD = _ctl_code(0x82D, FILE_WRITE_DATA)
 IOCTL_GET_BOOT_EVENT = _ctl_code(0x82E)
 IOCTL_CLEAR_BOOT_EVENTS = _ctl_code(0x82F, FILE_WRITE_DATA)
+IOCTL_GET_PROCESS_AUDIT_STATUS = _ctl_code(0x830, FILE_READ_DATA)
+IOCTL_GET_PROCESS_EVENT = _ctl_code(0x831)
+IOCTL_CLEAR_PROCESS_EVENTS = _ctl_code(0x832, FILE_WRITE_DATA)
+IOCTL_SET_MEMORY_GUARD = _ctl_code(0x833, FILE_WRITE_DATA)
+IOCTL_GET_MEMORY_GUARD = _ctl_code(0x834, FILE_READ_DATA)
 SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 KERNEL_SELF_PROTECTION_FLAG_CONFIRMED = 0x00000001
 PROCESS_PPL_FLAG_CONFIRMED = 0x00000001
@@ -306,6 +333,35 @@ class _ImageEvent(ctypes.Structure):
     ]
 
 
+class _ProcessAuditStatus(ctypes.Structure):
+    _fields_ = [
+        ("callback_registered", wintypes.ULONG),
+        ("callback_status", wintypes.ULONG),
+        ("queued_events", wintypes.ULONG),
+        ("dropped_events", wintypes.ULONG),
+        ("max_events", wintypes.ULONG),
+        ("total_observed", wintypes.ULONG),
+        ("total_blocked", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+    ]
+
+
+class _ProcessEvent(ctypes.Structure):
+    _fields_ = [
+        ("time", ctypes.c_longlong),
+        ("size", wintypes.ULONG),
+        ("action", wintypes.ULONG),
+        ("process_id", wintypes.ULONG),
+        ("parent_process_id", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+        ("image_chars", wintypes.ULONG),
+        ("command_chars", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("process_path", ctypes.c_ubyte * (MAX_PROCESS_CHARS * 2)),
+        ("command_line", ctypes.c_ubyte * (MAX_PROCESS_CHARS * 2)),
+    ]
+
+
 class _ThreadAuditStatus(ctypes.Structure):
     _fields_ = [
         ("callback_registered", wintypes.ULONG),
@@ -396,6 +452,24 @@ class _MemoryStatus(ctypes.Structure):
         ("last_scan_regions", wintypes.ULONG),
         ("last_scan_findings", wintypes.ULONG),
         ("last_scan_elapsed_ms", wintypes.ULONG),
+    ]
+
+
+class _MemoryGuardInput(ctypes.Structure):
+    _fields_ = [
+        ("mode", wintypes.ULONG),
+        ("flags", wintypes.ULONG),
+    ]
+
+
+class _MemoryGuardStatus(ctypes.Structure):
+    _fields_ = [
+        ("mode", wintypes.ULONG),
+        ("active", wintypes.ULONG),
+        ("observed", wintypes.ULONG),
+        ("reduced", wintypes.ULONG),
+        ("enable_pid", wintypes.ULONG),
+        ("reserved", wintypes.ULONG * 3),
     ]
 
 
@@ -831,6 +905,8 @@ def memory_signature_text(signature: int) -> str:
                 else "MZ in private executable memory")
     if bits & MEMORY_SIG_SHELLCODE:
         return "shellcode marker strings"
+    if bits & MEMORY_SIG_PEB_WALK:
+        return "PEB walk in private executable memory"
     if bits & MEMORY_SIG_SLED:
         return "executable sled in private memory"
     if bits & MEMORY_SIG_HIGH_DIVERSITY:
@@ -853,10 +929,13 @@ def memory_signature_note(signature: int) -> str:
         if bits & MEMORY_SIG_PE:
             return ("内核扫描：私有可执行内存区起始为 MZ 且含 PE 头；"
                     "可能是反射式 DLL/手工映射 PE，需人工复核")
-        return "内核扫描：私有可执行内存区起始为 MZ；可能是反射式载荷，需人工复核"
+        return "内核扫描：私有可执行内存区起始为 MZ；缺少完整有效的 PE 头，仅中等置信线索"
     if bits & MEMORY_SIG_SHELLCODE:
-        return ("内核扫描：私有可执行区含多个 shellcode 标记串；"
+        return ("内核扫描：私有可执行区含多个 shellcode/注入 API 标记串；"
                 "只作低置信线索，需结合行为取证")
+    if bits & MEMORY_SIG_PEB_WALK:
+        return ("内核扫描：私有可执行区含 PEB/FS/GS 遍历指令特征；"
+                "可能是定位模块或 API 的 shellcode，仅低置信线索")
     if bits & MEMORY_SIG_SLED:
         return "内核扫描：私有可执行区有长 NOP/INT3 填充；JIT 也可能如此，仅线索"
     if bits & MEMORY_SIG_HIGH_DIVERSITY:
@@ -929,7 +1008,7 @@ class R0Client:
             if err == ERROR_NO_MORE_ITEMS and code in (
                 IOCTL_GET_EVENT, IOCTL_GET_IMAGE_EVENT, IOCTL_GET_THREAD_EVENT,
                 IOCTL_GET_THREAD_EVENT_V2, IOCTL_GET_HANDLE_EVENT,
-                IOCTL_GET_BOOT_EVENT,
+                IOCTL_GET_BOOT_EVENT, IOCTL_GET_PROCESS_EVENT,
             ):
                 return b""
             raise R0Error(f"DeviceIoControl 0x{code:08X} 失败: {ctypes.FormatError(err)}", err)
@@ -970,6 +1049,8 @@ class R0Client:
             "driver_hash_chunked": bool(value.driver_version >= 0x00000D0D),
             "driver_hash_unlimited": bool(value.driver_version >= 0x00000D0E),
             "boot_guard": bool(value.driver_version >= 0x00001000),
+            "process_command_line": bool(value.driver_version >= 0x00001100),
+            "memory_guard": bool(value.driver_version >= 0x00001200),
         }
 
     def status(self) -> dict[str, Any]:
@@ -1058,6 +1139,56 @@ class R0Client:
                 "time_iso": _filetime_iso(int(value.time)),
             })
         return items
+
+    def process_audit_status(self) -> dict[str, Any]:
+        raw = self._ioctl(IOCTL_GET_PROCESS_AUDIT_STATUS,
+                          output_size=ctypes.sizeof(_ProcessAuditStatus))
+        value = _ProcessAuditStatus.from_buffer_copy(raw)
+        return {
+            "callback_registered": bool(value.callback_registered),
+            "callback_status": int(value.callback_status),
+            "queued_events": int(value.queued_events),
+            "dropped_events": int(value.dropped_events),
+            "max_events": int(value.max_events),
+            "total_observed": int(value.total_observed),
+            "total_blocked": int(value.total_blocked),
+        }
+
+    def drain_process_events(self, limit: int = MAX_PROCESS_EVENTS) -> list[dict[str, Any]]:
+        """Pop process create/exit callback records, including real command lines."""
+        self._require_write("读取并移除进程命令遥测事件")
+        items: list[dict[str, Any]] = []
+        for _ in range(max(0, min(int(limit), MAX_PROCESS_EVENTS))):
+            raw = self._ioctl(IOCTL_GET_PROCESS_EVENT, output_size=ctypes.sizeof(_ProcessEvent))
+            if not raw:
+                break
+            value = _ProcessEvent.from_buffer_copy(raw)
+            if value.image_chars >= MAX_PROCESS_CHARS or value.command_chars >= MAX_PROCESS_CHARS:
+                raise R0Error("内核进程事件字符串长度无效")
+            flags = int(value.flags)
+            action_code = int(value.action)
+            items.append({
+                "process_id": int(value.process_id),
+                "parent_process_id": int(value.parent_process_id),
+                "action": "blocked" if action_code == ACTION_BLOCKED else "observed",
+                "action_code": action_code,
+                "exited": bool(flags & PROCESS_FLAG_EXIT),
+                "flags": flags,
+                "process_path": bytes(value.process_path[:value.image_chars * 2]).decode(
+                    "utf-16-le", errors="replace"),
+                "command_line": bytes(value.command_line[:value.command_chars * 2]).decode(
+                    "utf-16-le", errors="replace"),
+                "path_truncated": bool(flags & PROCESS_FLAG_PATH_TRUNCATED),
+                "command_truncated": bool(flags & PROCESS_FLAG_COMMAND_TRUNCATED),
+                "time": int(value.time),
+                "time_iso": _filetime_iso(int(value.time)),
+                "event_version": 3,
+            })
+        return items
+
+    def clear_process_events(self) -> None:
+        self._require_write("清空进程命令遥测事件队列")
+        self._ioctl(IOCTL_CLEAR_PROCESS_EVENTS, None, 0)
 
     def thread_audit_status(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_GET_THREAD_AUDIT_STATUS,
@@ -1199,6 +1330,8 @@ class R0Client:
                 "protected_list": bool(flags & HANDLE_FLAG_PROTECTED_LIST),
                 "remote_thread_guard": bool(flags & HANDLE_FLAG_REMOTE_THREAD_GUARD),
                 "thread_handle_guard": bool(flags & HANDLE_FLAG_THREAD_HANDLE_GUARD),
+                "memory_guard": bool(flags & HANDLE_FLAG_MEMORY_GUARD),
+                "memory_guard_blocked": bool(flags & HANDLE_FLAG_MEMORY_GUARD_BLOCKED),
             })
         return items
 
@@ -1271,16 +1404,67 @@ class R0Client:
             "last_scan_elapsed_ms": int(value.last_scan_elapsed_ms),
         }
 
+    def memory_guard_status(self) -> dict[str, Any]:
+        """Read the opt-in kernel cross-process memory-write guard state."""
+        raw = self._ioctl(
+            IOCTL_GET_MEMORY_GUARD,
+            output_size=ctypes.sizeof(_MemoryGuardStatus),
+        )
+        if len(raw) < ctypes.sizeof(_MemoryGuardStatus):
+            raise R0Error("内核内存写入防护状态返回长度无效")
+        value = _MemoryGuardStatus.from_buffer_copy(raw)
+        mode_id = int(value.mode)
+        mode = MEMORY_GUARD_MODE_NAMES.get(mode_id, "disabled")
+        return {
+            "ok": True,
+            "mode": mode,
+            "mode_id": mode_id,
+            "enabled": mode_id != MEMORY_GUARD_DISABLED,
+            "active": bool(value.active),
+            "observed": int(value.observed),
+            "reduced": int(value.reduced),
+            "enable_pid": int(value.enable_pid),
+        }
+
+    def set_memory_guard(self, mode: str = "monitor") -> dict[str, Any]:
+        """Enable/disable cross-process VM_OPERATION/VM_WRITE handle stripping.
+
+        ``monitor`` counts and audits cross-process process handles requesting
+        ``PROCESS_VM_OPERATION`` (0x0008) or ``PROCESS_VM_WRITE`` (0x0020);
+        ``block`` also strips those bits before the handle is created or
+        duplicated. Disabled by default; requires driver 0.18.0+. Already open
+        handles, self-opens and kernel handles are not affected.
+        """
+        self._require_write("设置内核内存写入防护策略")
+        normalized = str(mode).strip().lower()
+        if normalized not in MEMORY_GUARD_MODES:
+            raise ValueError("内存写入防护模式必须是 disabled / monitor / block")
+        requested = MEMORY_GUARD_MODES[normalized]
+        expected = MEMORY_GUARD_MODE_NAMES[requested]
+        request = _MemoryGuardInput(requested, 0)
+        self._ioctl(IOCTL_SET_MEMORY_GUARD, request, 0)
+        result = self.memory_guard_status()
+        if result.get("mode") != expected:
+            result["ok"] = False
+            result["error"] = (
+                "内核内存写入防护状态校验失败: "
+                f"mode={result.get('mode')} expected={expected}")
+        else:
+            result["error"] = ""
+        return result
+
     def scan_process_memory(self, process_id: int, *, deep: bool = False,
                             include_mapped: bool = False,
                             max_regions: int = MEMORY_MAX_REGIONS,
                             max_findings: int = MAX_MEMORY_FINDINGS) -> dict[str, Any]:
         """Run the kernel scanner against one process.
 
-        The driver enumerates private executable regions and copies their
-        first 64 KiB. It returns findings, counters and a denial status instead
-        of raising for a single inaccessible process. The handle must have
-        write access because ``DREAMAV_IOCTL_SCAN_MEMORY`` is read/write.
+        The driver enumerates private executable regions and copies the first
+        64 KiB; in deep mode large regions are sampled in up to four 64 KiB
+        chunks (256 KiB total per region, bounded by the global read budget).
+        It returns findings, counters and a denial status instead of raising
+        for a single inaccessible process. The handle must have write access
+        because ``DREAMAV_IOCTL_SCAN_MEMORY`` is read/write.
         """
         pid = int(process_id)
         if pid <= 0 or pid > 0xFFFFFFFF:
@@ -1318,6 +1502,7 @@ class R0Client:
                 "backend": "kernel",
                 "create_time": int(value.create_time),
                 "flags": int(finding.flags),
+                "deep_chunk": bool(int(finding.flags) & MEMORY_FINDING_FLAG_DEEP_CHUNK),
             })
         ntstatus = int(value.ntstatus)
         denied = bool(value.flags & MEMORY_FLAG_DENIED)

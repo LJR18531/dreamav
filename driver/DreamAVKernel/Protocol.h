@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00001000u /* 0.16.0: MBR/GPT boot-sector guard */
+#define DREAMAV_DRIVER_VERSION 0x00001200u /* 0.18.0: memory write guard + memory scanner v2 */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -163,6 +163,22 @@
 #define DREAMAV_IOCTL_CLEAR_BOOT_EVENTS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82F, METHOD_BUFFERED, FILE_WRITE_DATA)
 
+/* 0.17.0: process creation/exit callback telemetry including the real command
+ * line from PS_CREATE_NOTIFY_INFO. Bounded ring; polled by the R3 bridge. */
+#define DREAMAV_IOCTL_GET_PROCESS_AUDIT_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x830, METHOD_BUFFERED, FILE_READ_DATA)
+#define DREAMAV_IOCTL_GET_PROCESS_EVENT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x831, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_CLEAR_PROCESS_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x832, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+/* 0.18.0: kernel memory write guard (cross-process VM_OPERATION/VM_WRITE
+ * handle stripping) and scanner v2 status/control. 0x833 set, 0x834 get. */
+#define DREAMAV_IOCTL_SET_MEMORY_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x833, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DREAMAV_IOCTL_GET_MEMORY_GUARD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x834, METHOD_BUFFERED, FILE_READ_DATA)
+
 #define DREAMAV_BOOT_MODE_OFF 0u
 #define DREAMAV_BOOT_MODE_MONITOR 1u
 #define DREAMAV_BOOT_MODE_BLOCK 2u
@@ -185,6 +201,12 @@
 #define DREAMAV_HANDLE_FLAG_PROTECTED_LIST 0x00000002u
 #define DREAMAV_HANDLE_FLAG_REMOTE_THREAD_GUARD 0x00000004u
 #define DREAMAV_HANDLE_FLAG_THREAD_HANDLE_GUARD 0x00000008u
+#define DREAMAV_HANDLE_FLAG_MEMORY_GUARD 0x00000010u
+#define DREAMAV_HANDLE_FLAG_MEMORY_GUARD_BLOCKED 0x00000020u
+#define DREAMAV_MEMORY_GUARD_DISABLED 0u
+#define DREAMAV_MEMORY_GUARD_MONITOR 1u
+#define DREAMAV_MEMORY_GUARD_BLOCK 2u
+#define DREAMAV_MEMORY_GUARD_ACCESS_MASK ((ACCESS_MASK)(0x0008u | 0x0020u))
 #define DREAMAV_THREAD_FLAG_REMOTE_CREATE 0x00000001u
 #define DREAMAV_THREAD_FLAG_SYSTEM_CREATOR 0x00000002u
 #define DREAMAV_THREAD_GUARD_DISABLED 0u
@@ -193,6 +215,10 @@
 #define DREAMAV_MAX_IMAGE_EVENTS 512u
 #define DREAMAV_MAX_THREAD_EVENTS 512u
 #define DREAMAV_IMAGE_PATH_TRUNCATED 0x00000001u
+#define DREAMAV_MAX_PROCESS_EVENTS 128u
+#define DREAMAV_PROCESS_FLAG_EXIT 0x00000001u
+#define DREAMAV_PROCESS_FLAG_COMMAND_TRUNCATED 0x00000002u
+#define DREAMAV_PROCESS_FLAG_PATH_TRUNCATED 0x00000004u
 
 /* Kernel memory scanner. All process memory enumeration and reads happen in
  * the driver; user mode only supplies the PID/policy and renders the result. */
@@ -213,6 +239,8 @@
 #define DREAMAV_MEMORY_SIG_SHELLCODE 0x00000004u
 #define DREAMAV_MEMORY_SIG_SLED 0x00000008u
 #define DREAMAV_MEMORY_SIG_HIGH_DIVERSITY 0x00000010u
+#define DREAMAV_MEMORY_SIG_PEB_WALK 0x00000020u
+#define DREAMAV_MEMORY_FINDING_FLAG_DEEP_CHUNK 0x00000001u
 
 /* Custom process exit code used when the kernel scanner terminates a process.
  * Kept outside the public STATUS_* range; it is evidence of our own action. */
@@ -283,6 +311,24 @@ typedef struct _DREAMAV_MEMORY_TERMINATE_OUTPUT {
     ULONG Terminated;
     ULONG Reserved;
 } DREAMAV_MEMORY_TERMINATE_OUTPUT, *PDREAMAV_MEMORY_TERMINATE_OUTPUT;
+
+/* 0.18.0 memory write guard. It is opt-in and shares the existing process
+ * object callback: monitor mode counts cross-process handles with
+ * PROCESS_VM_OPERATION/PROCESS_VM_WRITE, block mode also strips those bits
+ * before the handle is created or duplicated. */
+typedef struct _DREAMAV_MEMORY_GUARD_INPUT {
+    ULONG Mode;  /* DREAMAV_MEMORY_GUARD_DISABLED / MONITOR / BLOCK */
+    ULONG Flags; /* must be zero */
+} DREAMAV_MEMORY_GUARD_INPUT, *PDREAMAV_MEMORY_GUARD_INPUT;
+
+typedef struct _DREAMAV_MEMORY_GUARD_STATUS {
+    ULONG Mode;
+    ULONG Active;
+    ULONG Observed;
+    ULONG Reduced;
+    ULONG EnablePid;
+    ULONG Reserved[3];
+} DREAMAV_MEMORY_GUARD_STATUS, *PDREAMAV_MEMORY_GUARD_STATUS;
 
 typedef struct _DREAMAV_THREAD_TERMINATE_INPUT {
     ULONG ProcessId;
@@ -405,6 +451,34 @@ typedef struct _DREAMAV_IMAGE_EVENT {
     ULONG Flags;
     WCHAR ImagePath[DREAMAV_MAX_PATH_CHARS];
 } DREAMAV_IMAGE_EVENT, *PDREAMAV_IMAGE_EVENT;
+
+typedef struct _DREAMAV_PROCESS_AUDIT_STATUS {
+    ULONG CallbackRegistered;
+    ULONG CallbackStatus;
+    ULONG QueuedEvents;
+    ULONG DroppedEvents;
+    ULONG MaxEvents;
+    ULONG TotalObserved;
+    ULONG TotalBlocked;
+    ULONG Reserved;
+} DREAMAV_PROCESS_AUDIT_STATUS, *PDREAMAV_PROCESS_AUDIT_STATUS;
+
+/* Real process creation/exit callback record, including the command line
+ * pointer supplied by the kernel's PS_CREATE_NOTIFY_INFO. Fixed-size, copied
+ * under a spin lock without touching user memory. */
+typedef struct _DREAMAV_PROCESS_EVENT {
+    LARGE_INTEGER Time;
+    ULONG Size;
+    ULONG Action;
+    ULONG ProcessId;
+    ULONG ParentProcessId;
+    ULONG Flags;
+    ULONG ImageChars;
+    ULONG CommandChars;
+    ULONG Reserved;
+    WCHAR ProcessPath[DREAMAV_MAX_PROCESS_CHARS];
+    WCHAR CommandLine[DREAMAV_MAX_PROCESS_CHARS];
+} DREAMAV_PROCESS_EVENT, *PDREAMAV_PROCESS_EVENT;
 
 typedef struct _DREAMAV_THREAD_AUDIT_STATUS {
     ULONG CallbackRegistered;

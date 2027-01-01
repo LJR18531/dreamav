@@ -23,7 +23,9 @@
  * undocumented MmCopyVirtualMemory export and lets SEH handle a racing unmap.
  */
 
-#define DREAMAV_MEMORY_SCANNER_VERSION 1u
+#define DREAMAV_MEMORY_SCANNER_VERSION 2u
+#define DREAMAV_MEMORY_DEEP_CHUNKS 4u
+#define DREAMAV_MEMORY_PEB_PATTERN_BYTES 8192u
 #define DREAMAV_PROCESS_TERMINATE 0x0001u
 #define DREAMAV_PROCESS_VM_READ 0x0010u
 #define DREAMAV_PROCESS_QUERY_INFORMATION 0x0400u
@@ -51,7 +53,20 @@ static const DREAMAV_ASCII_MARKER g_MemoryMarkers[] = {
     DREAMAV_MARKER("winexec"),
     DREAMAV_MARKER("cmd.exe"),
     DREAMAV_MARKER("powershell"),
+    DREAMAV_MARKER("writeprocessmemory"),
+    DREAMAV_MARKER("createremotethread"),
+    DREAMAV_MARKER("queueuserapc"),
+    DREAMAV_MARKER("setthreadcontext"),
+    DREAMAV_MARKER("resumethread"),
+    DREAMAV_MARKER("rtlcreateuserthread"),
+    DREAMAV_MARKER("unmapviewofsection"),
+    DREAMAV_MARKER("ntwritevirtualmemory"),
+    DREAMAV_MARKER("ntprotectvirtualmemory"),
 };
+/* Note: virtualalloc/virtualprotect/createthread are intentionally listed only
+ * once each because they already match their Ex/Nt variants as substrings.
+ * Keeping one entry per distinct family avoids one API string counting twice
+ * and pushing markerHits over the >=2 threshold by itself. */
 
 static LONG g_MemoryScannedProcesses = 0;
 static LONG g_MemoryTotalFindings = 0;
@@ -61,6 +76,21 @@ static LONG g_MemoryLastScanProcessId = 0;
 static LONG g_MemoryLastScanRegions = 0;
 static LONG g_MemoryLastScanFindings = 0;
 static LONG g_MemoryLastScanElapsedMs = 0;
+static volatile LONG g_MemoryGuardMode = DREAMAV_MEMORY_GUARD_DISABLED;
+static volatile LONG g_MemoryGuardObserved = 0;
+static volatile LONG g_MemoryGuardReduced = 0;
+static volatile LONG g_MemoryGuardEnablePid = 0;
+
+static USHORT DreamAVReadU16(_In_reads_bytes_(2) const UCHAR *Data)
+{
+    return (USHORT)((USHORT)Data[0] | ((USHORT)Data[1] << 8));
+}
+
+static ULONG DreamAVReadU32(_In_reads_bytes_(4) const UCHAR *Data)
+{
+    return (ULONG)Data[0] | ((ULONG)Data[1] << 8) |
+           ((ULONG)Data[2] << 16) | ((ULONG)Data[3] << 24);
+}
 
 static BOOLEAN DreamAVIsExecutableProtect(_In_ ULONG Protect)
 {
@@ -72,17 +102,88 @@ static BOOLEAN DreamAVIsExecutableProtect(_In_ ULONG Protect)
 static BOOLEAN DreamAVLooksLikePe(_In_reads_bytes_(Length) const UCHAR *Data,
                                   _In_ ULONG Length)
 {
-    ULONG e_lfanew = 0;
+    ULONG e_lfanew;
+    ULONG optionalOffset;
+    ULONG sectionTableOffset;
+    ULONG index;
+    USHORT machine;
+    USHORT sectionCount;
+    USHORT optionalSize;
+    USHORT magic;
+    ULONG sizeOfImage;
+    ULONG numberOfRvaAndSizes;
 
     if (Data == NULL || Length < 0x40u) {
         return FALSE;
     }
-    RtlCopyMemory(&e_lfanew, Data + 0x3Cu, sizeof(e_lfanew));
+    if (Data[0] != 'M' || Data[1] != 'Z') {
+        return FALSE;
+    }
+    e_lfanew = DreamAVReadU32(Data + 0x3Cu);
     if (e_lfanew < 0x40u || e_lfanew > Length - 4u) {
         return FALSE;
     }
-    return Data[e_lfanew] == 'P' && Data[e_lfanew + 1] == 'E' &&
-           Data[e_lfanew + 2] == 0 && Data[e_lfanew + 3] == 0;
+    if (Length - e_lfanew < 4u + 20u) {
+        return FALSE;
+    }
+    if (Data[e_lfanew] != 'P' || Data[e_lfanew + 1] != 'E' ||
+        Data[e_lfanew + 2] != 0 || Data[e_lfanew + 3] != 0) {
+        return FALSE;
+    }
+    machine = DreamAVReadU16(Data + e_lfanew + 4u);
+    if (machine != 0x014Cu && machine != 0x8664u &&
+        machine != 0xAA64u && machine != 0x01C0u && machine != 0x01C4u) {
+        return FALSE;
+    }
+    sectionCount = DreamAVReadU16(Data + e_lfanew + 6u);
+    if (sectionCount == 0 || sectionCount > 96u) {
+        return FALSE;
+    }
+    optionalSize = DreamAVReadU16(Data + e_lfanew + 20u);
+    if (optionalSize < 0x60u) {
+        return FALSE;
+    }
+    optionalOffset = e_lfanew + 24u;
+    if (optionalOffset > Length || optionalSize > Length - optionalOffset) {
+        return FALSE;
+    }
+    magic = DreamAVReadU16(Data + optionalOffset);
+    if (magic == 0x010Bu) {
+        if (optionalSize < 96u) {
+            return FALSE;
+        }
+    } else if (magic == 0x020Bu) {
+        if (optionalSize < 112u) {
+            return FALSE;
+        }
+    } else {
+        return FALSE;
+    }
+    sizeOfImage = DreamAVReadU32(Data + optionalOffset + 56u);
+    if (sizeOfImage < 0x1000u || sizeOfImage > 0x40000000u) {
+        return FALSE;
+    }
+    numberOfRvaAndSizes = DreamAVReadU32(
+        Data + optionalOffset + (magic == 0x020Bu ? 108u : 92u));
+    if (numberOfRvaAndSizes > 16u) {
+        return FALSE;
+    }
+    sectionTableOffset = optionalOffset + optionalSize;
+    if (sectionTableOffset > Length ||
+        (ULONG)sectionCount * 40u > Length - sectionTableOffset) {
+        return FALSE;
+    }
+    /* A valid PE header has a bounded section table with plausible RVAs.
+     * Packed images still satisfy these checks; random MZ/PE lookalikes do not. */
+    for (index = 0; index < sectionCount; index++) {
+        const UCHAR *section = Data + sectionTableOffset + index * 40u;
+        ULONG virtualSize = DreamAVReadU32(section + 8u);
+        ULONG virtualAddress = DreamAVReadU32(section + 12u);
+        if (virtualAddress > sizeOfImage || virtualSize > 0x40000000u) {
+            return FALSE;
+        }
+    }
+    return TRUE;
 }
 
 static BOOLEAN DreamAVAsciiEqualsIgnoreCase(_In_ UCHAR Left, _In_ UCHAR Right)
@@ -101,13 +202,22 @@ static BOOLEAN DreamAVContainsMarker(_In_reads_bytes_(Length) const UCHAR *Data,
                                      _In_ const DREAMAV_ASCII_MARKER *Marker)
 {
     ULONG offset;
+    UCHAR first;
 
-    if (Data == NULL || Marker == NULL || Length < Marker->Length) {
+    if (Data == NULL || Marker == NULL || Length < Marker->Length ||
+        Marker->Length == 0) {
         return FALSE;
+    }
+    first = (UCHAR)Marker->Text[0];
+    if (first >= 'A' && first <= 'Z') {
+        first = (UCHAR)(first + ('a' - 'A'));
     }
     for (offset = 0; offset + Marker->Length <= Length; offset++) {
         ULONG index;
-        for (index = 0; index < Marker->Length; index++) {
+        if (!DreamAVAsciiEqualsIgnoreCase(Data[offset], first)) {
+            continue;
+        }
+        for (index = 1; index < Marker->Length; index++) {
             if (!DreamAVAsciiEqualsIgnoreCase(Data[offset + index],
                                               (UCHAR)Marker->Text[index])) {
                 break;
@@ -129,6 +239,9 @@ static ULONG DreamAVCountMarkers(_In_reads_bytes_(Length) const UCHAR *Data,
     for (index = 0; index < RTL_NUMBER_OF(g_MemoryMarkers); index++) {
         if (DreamAVContainsMarker(Data, Length, &g_MemoryMarkers[index])) {
             count++;
+            if (count >= 2u) {
+                return count;
+            }
         }
     }
     return count;
@@ -202,13 +315,61 @@ static NTSTATUS DreamAVReadProcessMemory(_In_ PEPROCESS Process,
     return status;
 }
 
+static BOOLEAN DreamAVLooksLikePebWalk(_In_reads_bytes_(Length) const UCHAR *Data,
+                                       _In_ ULONG Length)
+{
+    ULONG limit;
+    ULONG index;
+
+    if (Data == NULL || Length < 6u) {
+        return FALSE;
+    }
+    limit = min(Length, DREAMAV_MEMORY_PEB_PATTERN_BYTES);
+    /* x64: mov r64, gs:[0x60] -> 65 48 8B <modrm rm=100> 25 60 00 00 00 */
+    for (index = 0; index + 9u <= limit; index++) {
+        if (Data[index] == 0x65u && Data[index + 1] == 0x48u &&
+            Data[index + 2] == 0x8Bu &&
+            (Data[index + 3] & 0xC7u) == 0x04u &&
+            Data[index + 4] == 0x25u &&
+            Data[index + 5] == 0x60u && Data[index + 6] == 0u &&
+            Data[index + 7] == 0u && Data[index + 8] == 0u) {
+            return TRUE;
+        }
+    }
+    /* x86: mov eax, fs:[0x30] -> 64 A1 30 00 00 00
+     * or mov r32, fs:[0x30] -> 64 8B <modrm rm=101> 30 00 00 00 */
+    for (index = 0; index + 6u <= limit; index++) {
+        if (Data[index] != 0x64u) {
+            continue;
+        }
+        if (Data[index + 1] == 0xA1u &&
+            Data[index + 2] == 0x30u && Data[index + 3] == 0u &&
+            Data[index + 4] == 0u && Data[index + 5] == 0u) {
+            return TRUE;
+        }
+        if (index + 7u <= limit && Data[index + 1] == 0x8Bu &&
+            (Data[index + 2] & 0xC7u) == 0x05u &&
+            Data[index + 3] == 0x30u && Data[index + 4] == 0u &&
+            Data[index + 5] == 0u && Data[index + 6] == 0u) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static ULONG DreamAVComputeConfidence(_In_ ULONG Signature, _In_ BOOLEAN HasPe)
 {
     if ((Signature & DREAMAV_MEMORY_SIG_MZ) != 0) {
-        return HasPe ? 95u : 90u;
+        /* MZ without a structurally valid PE header is only a medium-confidence
+         * clue so random executable data or truncated headers never trigger
+         * automatic process termination. */
+        return HasPe ? 95u : 60u;
     }
     if ((Signature & DREAMAV_MEMORY_SIG_SHELLCODE) != 0) {
         return 40u;
+    }
+    if ((Signature & DREAMAV_MEMORY_SIG_PEB_WALK) != 0) {
+        return 35u;
     }
     if ((Signature & DREAMAV_MEMORY_SIG_SLED) != 0) {
         return 25u;
@@ -260,6 +421,10 @@ static ULONG DreamAVClassifyRegion(_In_reads_bytes_(Length) const UCHAR *Data,
         }
     }
 
+    if (DreamAVLooksLikePebWalk(Data, Length)) {
+        signature |= DREAMAV_MEMORY_SIG_PEB_WALK;
+    }
+
     if (DreamAVLongestSled(Data, Length) >= DREAMAV_MEMORY_SLED_MIN) {
         signature |= DREAMAV_MEMORY_SIG_SLED;
     }
@@ -281,7 +446,8 @@ static VOID DreamAVRecordFinding(_Inout_ PDREAMAV_MEMORY_SCAN_OUTPUT Output,
                                  _In_ ULONG Protect,
                                  _In_ ULONG Type,
                                  _In_ ULONG Signature,
-                                 _In_ BOOLEAN HasPe)
+                                 _In_ BOOLEAN HasPe,
+                                 _In_ ULONG FindingFlags)
 {
     ULONG index = Output->Count;
 
@@ -296,7 +462,7 @@ static VOID DreamAVRecordFinding(_Inout_ PDREAMAV_MEMORY_SCAN_OUTPUT Output,
     Output->Findings[index].Type = Type;
     Output->Findings[index].Signature = Signature;
     Output->Findings[index].Confidence = DreamAVComputeConfidence(Signature, HasPe);
-    Output->Findings[index].Flags = 0;
+    Output->Findings[index].Flags = FindingFlags;
     Output->Findings[index].Reserved = 0;
     Output->Count = index + 1;
 }
@@ -347,6 +513,8 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
     LARGE_INTEGER started;
     LARGE_INTEGER finished;
     ULONG elapsedMs = 0;
+    BOOLEAN processReady = FALSE;
+    BOOLEAN stopScan = FALSE;
 
     if (Input == NULL || Output == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -393,6 +561,7 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
         goto Finish;
     }
 
+    processReady = TRUE;
     Output->CreateTime = (ULONG64)PsGetProcessCreateTimeQuadPart(process);
     buffer = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx,
                                            DREAMAV_MEMORY_MAX_READ, DREAMAV_TAG);
@@ -409,7 +578,6 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
             SIZE_T returnLength = 0;
             ULONG_PTR baseAddress;
             SIZE_T regionSize;
-            SIZE_T readSize;
             SIZE_T read = 0;
             ULONG signature;
             BOOLEAN hasPe = FALSE;
@@ -454,23 +622,56 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
                   (info.Protect & 0xFFu) == PAGE_EXECUTE_READWRITE)) &&
                 DreamAVIsExecutableProtect(info.Protect) &&
                 (info.Protect & PAGE_GUARD) == 0) {
-                readSize = min(regionSize, (SIZE_T)DREAMAV_MEMORY_MAX_READ);
+                ULONG chunkCount = 1;
+                ULONG chunkIndex;
+
                 Output->PrivateExecutableRegions++;
-                if (readSize >= 2 &&
-                    totalRead + readSize <= DREAMAV_MEMORY_MAX_TOTAL_READ) {
-                    status = DreamAVReadProcessMemory(process,
-                                                      (PVOID)baseAddress,
-                                                      buffer, readSize, &read);
+                if ((Input->Flags & DREAMAV_MEMORY_SCAN_DEEP) != 0 &&
+                    regionSize > DREAMAV_MEMORY_MAX_READ) {
+                    ULONG64 totalChunks =
+                        ((ULONG64)regionSize + DREAMAV_MEMORY_MAX_READ - 1u) /
+                        DREAMAV_MEMORY_MAX_READ;
+                    if (totalChunks > DREAMAV_MEMORY_DEEP_CHUNKS) {
+                        totalChunks = DREAMAV_MEMORY_DEEP_CHUNKS;
+                    }
+                    chunkCount = (ULONG)totalChunks;
+                }
+                for (chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+                    ULONG64 chunkOffset =
+                        (ULONG64)chunkIndex * DREAMAV_MEMORY_MAX_READ;
+                    ULONG64 chunkAddress;
+                    SIZE_T chunkSize;
+
+                    if (chunkOffset >= (ULONG64)regionSize) {
+                        break;
+                    }
+                    chunkSize = (SIZE_T)min(
+                        (ULONG64)regionSize - chunkOffset,
+                        (ULONG64)DREAMAV_MEMORY_MAX_READ);
+                    if (chunkSize < 2) {
+                        break;
+                    }
+                    if (totalRead + chunkSize > DREAMAV_MEMORY_MAX_TOTAL_READ) {
+                        Output->Flags |= DREAMAV_MEMORY_FLAG_TRUNCATED;
+                        stopScan = TRUE;
+                        break;
+                    }
+                    chunkAddress = (ULONG64)baseAddress + chunkOffset;
+                    read = 0;
+                    status = DreamAVReadProcessMemory(
+                        process, (PVOID)(ULONG_PTR)chunkAddress,
+                        buffer, chunkSize, &read);
                     if (NT_SUCCESS(status) && read >= 2) {
                         signature = DreamAVClassifyRegion(
                             buffer, (ULONG)read, info.Protect,
                             Input->Flags, &hasPe);
                         if (signature != 0) {
-                            DreamAVRecordFinding(Output, maxFindings,
-                                                 (ULONG64)baseAddress,
-                                                 (ULONG64)regionSize,
-                                                 info.Protect, info.Type,
-                                                 signature, hasPe);
+                            DreamAVRecordFinding(
+                                Output, maxFindings, chunkAddress,
+                                (ULONG64)chunkSize, info.Protect, info.Type,
+                                signature, hasPe,
+                                chunkIndex == 0 ? 0u :
+                                    DREAMAV_MEMORY_FINDING_FLAG_DEEP_CHUNK);
                         }
                         totalRead += read;
                     } else {
@@ -479,9 +680,10 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
                         if (!NT_SUCCESS(status)) {
                             Output->NtStatus = (ULONG)status;
                         }
+                        break;
                     }
-                } else if (readSize >= 2) {
-                    Output->Flags |= DREAMAV_MEMORY_FLAG_TRUNCATED;
+                }
+                if (stopScan) {
                     break;
                 }
             }
@@ -510,7 +712,7 @@ Finish:
     if (processHandle != NULL) {
         ZwClose(processHandle);
     }
-    if (NT_SUCCESS(openStatus)) {
+    if (processReady) {
         InterlockedIncrement(&g_MemoryScannedProcesses);
     }
     if (Output->SuspiciousRegions != 0) {
@@ -577,4 +779,55 @@ NTSTATUS DreamAVMemoryTerminate(_In_ const DREAMAV_MEMORY_TERMINATE_INPUT *Input
     ZwClose(processHandle);
     ObDereferenceObject(process);
     return STATUS_SUCCESS;
+}
+
+BOOLEAN DreamAVMemoryGuardActive(VOID)
+{
+    /* Single aligned volatile read on the object-callback hot path. */
+    return *(volatile LONG *)&g_MemoryGuardMode != DREAMAV_MEMORY_GUARD_DISABLED;
+}
+
+ULONG DreamAVMemoryGuardMode(VOID)
+{
+    return (ULONG)InterlockedCompareExchange(&g_MemoryGuardMode, 0, 0);
+}
+
+VOID DreamAVMemoryGuardNoteObserved(VOID)
+{
+    InterlockedIncrement(&g_MemoryGuardObserved);
+}
+
+VOID DreamAVMemoryGuardNoteReduced(VOID)
+{
+    InterlockedIncrement(&g_MemoryGuardReduced);
+}
+
+NTSTATUS DreamAVSetMemoryGuard(_In_ const DREAMAV_MEMORY_GUARD_INPUT *Input)
+{
+    if (Input == NULL || Input->Flags != 0 ||
+        (Input->Mode != DREAMAV_MEMORY_GUARD_DISABLED &&
+         Input->Mode != DREAMAV_MEMORY_GUARD_MONITOR &&
+         Input->Mode != DREAMAV_MEMORY_GUARD_BLOCK)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    InterlockedExchange(&g_MemoryGuardMode, (LONG)Input->Mode);
+    InterlockedExchange(&g_MemoryGuardEnablePid,
+                        (LONG)(ULONG_PTR)PsGetCurrentProcessId());
+    return STATUS_SUCCESS;
+}
+
+VOID DreamAVGetMemoryGuardStatus(_Out_ PDREAMAV_MEMORY_GUARD_STATUS Status)
+{
+    if (Status == NULL) {
+        return;
+    }
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->Mode = (ULONG)InterlockedCompareExchange(&g_MemoryGuardMode, 0, 0);
+    Status->Active = Status->Mode != DREAMAV_MEMORY_GUARD_DISABLED ? 1u : 0u;
+    Status->Observed = (ULONG)InterlockedCompareExchange(
+        &g_MemoryGuardObserved, 0, 0);
+    Status->Reduced = (ULONG)InterlockedCompareExchange(
+        &g_MemoryGuardReduced, 0, 0);
+    Status->EnablePid = (ULONG)InterlockedCompareExchange(
+        &g_MemoryGuardEnablePid, 0, 0);
 }

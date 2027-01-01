@@ -3611,6 +3611,22 @@
       save.disabled = !running;
       save.title = running ? '保存并应用内存防护策略' : '启动主动防御后保存；当前设置会在下次启动时提交';
     }
+    const guardEl = $('#memory-guard-status');
+    if (guardEl) {
+      const guard = (mem.memory_guard && typeof mem.memory_guard === 'object') ? mem.memory_guard : {};
+      const modeLabel = { disabled: '已关闭', monitor: '监控中', block: '阻止中' }[guard.mode] || '已关闭';
+      if (guard.error) {
+        guardEl.textContent = `${modeLabel} · ${guard.error}`;
+        guardEl.style.color = '#b54708';
+      } else if (guard.mode && guard.mode !== 'disabled') {
+        guardEl.textContent = `${modeLabel} · 观测 ${Number(guard.observed || 0)} / 已阻止 ${Number(guard.reduced || 0)}`;
+        guardEl.style.color = '';
+      } else {
+        guardEl.textContent = guard.supported === false ? '驱动不支持（需 0.18.0+）' : modeLabel;
+        guardEl.style.color = '';
+      }
+      guardEl.title = '监控/阻止其他进程获取目标进程的 PROCESS_VM_WRITE / PROCESS_VM_OPERATION 句柄；已在扫描命中后按策略处置。';
+    }
   }
 
   function renderMemoryEvents(items) {
@@ -3648,7 +3664,14 @@
       sensitivity: ($('#memory-sensitivity') && $('#memory-sensitivity').value) || 'medium',
       action,
       quarantine_backup: Boolean($('#memory-quarantine') && $('#memory-quarantine').checked),
+      guard_mode: ($('#memory-guard-mode') && $('#memory-guard-mode').value) || 'disabled',
     };
+    if (enabled && options.guard_mode === 'block') {
+      const ok = await secureConfirm('开启内核内存写入阻止',
+        '将剥离其他进程对目标进程的 PROCESS_VM_WRITE / PROCESS_VM_OPERATION 句柄权限，可能影响调试器、远程注入类运维/自动化工具。确认开启？',
+        '开启写入阻止', true);
+      if (!ok) return;
+    }
     if (enabled && action === 'auto') {
       const ok = await secureConfirm('开启内存自动清除',
         '命中高置信内存注入线索时会结束对应进程，并可按勾选备份进程映像。JIT/无文件业务程序可能被误伤；确认开启？',
@@ -3990,6 +4013,7 @@
     set('#memory-sensitivity', memory.sensitivity || 'medium');
     set('#memory-action', memory.action || 'auto');
     check('#memory-quarantine', memory.quarantine_backup !== false);
+    set('#memory-guard-mode', memory.guard_mode || 'disabled');
     guardControlsSynced = true;
   }
 
@@ -4726,6 +4750,7 @@
       memory_sensitivity: ($('#memory-sensitivity') && $('#memory-sensitivity').value) || 'medium',
       memory_action: ($('#memory-action') && $('#memory-action').value) || 'auto',
       memory_quarantine: Boolean($('#memory-quarantine') && $('#memory-quarantine').checked),
+      memory_guard_mode: ($('#memory-guard-mode') && $('#memory-guard-mode').value) || 'disabled',
       dirs,
     };
     if (!await secureConfirm('启动主动防御', '启动会改变本机文件、进程和持久化防护状态。确认启动？', '启动', false)) return;
@@ -4742,6 +4767,10 @@
         && !await secureConfirm('启用内存自动清除',
           '内存防护命中高置信无文件攻击线索时会结束对应进程，并可按设置备份进程映像。JIT/业务程序可能被误伤；确认启用？',
           '启用自动处理', true)) return;
+    if (options.memory_protection && options.memory_guard_mode === 'block'
+        && !await secureConfirm('启用内核内存写入阻止',
+          '会剥离跨进程 PROCESS_VM_WRITE / PROCESS_VM_OPERATION 句柄权限（调试器、远程注入类运维工具可能受影响）。确认启用？',
+          '启用写入阻止', true)) return;
     if (options.r0_block && !await secureConfirm('启用 R0 精确阻止',
           '高置信判定会把不可信调用方加入内核进程阻止名单，并启用驱动的 block 模式；名单内程序后续启动会被拒绝。确认启用？',
           '启用 R0 阻止', true)) return;

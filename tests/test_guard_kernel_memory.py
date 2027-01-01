@@ -112,3 +112,123 @@ def test_self_ppl_ui_and_api_are_wired() -> None:
     assert "PPL" in html and "EPROCESS" in html
     assert "r0_self_protection_set" in js
     assert "r0_self_protection_status" in js
+
+
+def test_kernel_process_rows_include_critical_system_processes(monkeypatch: Any) -> None:
+    class FakeProcess:
+        def __init__(self, pid: int, name: str) -> None:
+            self.info = {"pid": pid, "name": name}
+
+    import os
+    self_pid = os.getpid()
+    rows = [
+        FakeProcess(4, "System"),
+        FakeProcess(600, "lsass.exe"),
+        FakeProcess(700, "winlogon.exe"),
+        FakeProcess(800, "chrome.exe"),
+        FakeProcess(self_pid, "python.exe"),
+        FakeProcess(100, "Registry"),
+    ]
+
+    class FakePsutil:
+        @staticmethod
+        def process_iter(_fields: Any) -> list[FakeProcess]:
+            return rows
+
+    monkeypatch.setattr(kernel_memory, "psutil", FakePsutil)
+    selected, skipped = kernel_memory._process_rows(False, 0)
+    names = [item.info["name"] for item in selected]
+    assert names == ["lsass.exe", "winlogon.exe"]
+    # Registry pseudo process and dynamic JIT host (System pid 4 is filtered by pid).
+    assert skipped == 2
+    all_rows, all_skipped = kernel_memory._process_rows(True, 0)
+    assert all_skipped == 0
+    assert len(all_rows) == 4
+
+
+def test_memory_guard_status_and_set_use_driver_capability(monkeypatch: Any) -> None:
+    kernel_memory._status_cache.clear()
+    kernel_memory._guard_cache.clear()
+    monkeypatch.setattr(
+        kernel_memory, "kernel_status",
+        lambda **_kwargs: {"available": True, "memory_guard": False})
+    old = kernel_memory.memory_guard_status(refresh=True)
+    assert old["ok"] is False and old["supported"] is False
+    assert "版本过旧" in old["error"]
+    old_set = kernel_memory.set_memory_guard("block")
+    assert old_set["ok"] is False and old_set["supported"] is False
+
+    monkeypatch.setattr(
+        kernel_memory, "kernel_status",
+        lambda **_kwargs: {"available": True, "memory_guard": True})
+
+    class FakeClient:
+        state = {"mode": "disabled"}
+
+        def __enter__(self) -> "FakeClient":
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+        def memory_guard_status(self) -> dict[str, Any]:
+            mode = self.state["mode"]
+            return {
+                "ok": True, "mode": mode,
+                "mode_id": {"disabled": 0, "monitor": 1, "block": 2}[mode],
+                "enabled": mode != "disabled", "active": mode != "disabled",
+                "observed": 3 if mode != "disabled" else 0,
+                "reduced": 2 if mode == "block" else 0,
+                "enable_pid": 1 if mode != "disabled" else 0,
+            }
+
+        def set_memory_guard(self, mode: str) -> dict[str, Any]:
+            self.state["mode"] = mode
+            return {**self.memory_guard_status(), "error": ""}
+
+    monkeypatch.setattr(kernel_memory, "R0Client", FakeClient)
+    live = kernel_memory.memory_guard_status(refresh=True)
+    assert live["ok"] is True and live["mode"] == "disabled"
+    applied = kernel_memory.set_memory_guard("block")
+    assert applied["ok"] is True and applied["mode"] == "block"
+    assert applied["reduced"] == 2
+    invalid = kernel_memory.set_memory_guard("nope")
+    assert invalid["ok"] is False
+    kernel_memory._guard_cache.clear()
+
+
+def test_kernel_scan_passes_include_mapped_to_driver(monkeypatch: Any) -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, bool, bool]] = []
+
+        def __enter__(self) -> "FakeClient":
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+        def scan_process_memory(self, pid: int, *, deep: bool,
+                                include_mapped: bool, **_kwargs: Any) -> dict[str, Any]:
+            self.calls.append((pid, deep, include_mapped))
+            return {
+                "ok": True, "findings": [], "denied": False, "create_time": 7,
+                "scanned_regions": 1, "read_bytes": 128, "flags": 0,
+                "ntstatus": 0,
+            }
+
+    class FakeProcess:
+        info = {"pid": 600, "name": "lsass.exe"}
+
+    fake = FakeClient()
+    monkeypatch.setattr(kernel_memory, "kernel_status",
+                        lambda **_kwargs: {"available": True, "memory_scanner": True})
+    monkeypatch.setattr(kernel_memory, "R0Client", lambda *_a, **_k: fake)
+    monkeypatch.setattr(kernel_memory, "_process_rows",
+                        lambda include_system, max_processes: ([FakeProcess()], 0))
+    monkeypatch.setattr(kernel_memory, "_meta_fallback",
+                        lambda pid: ("lsass.exe", r"C:\Windows\System32\lsass.exe", 7))
+    result = kernel_memory.kernel_scan(deep=True, include_mapped=True)
+    assert result["ok"] is True
+    assert fake.calls and fake.calls[0][0] == 600
+    assert fake.calls[0][1] is True and fake.calls[0][2] is True

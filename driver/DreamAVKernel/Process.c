@@ -54,10 +54,14 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     BOOLEAN selfProtected;
     BOOLEAN listedProtected = FALSE;
     BOOLEAN threadGuardActive;
+    BOOLEAN memoryGuardActive;
     BOOLEAN processGuardEligible;
     BOOLEAN threadHandleGuardEligible;
+    BOOLEAN memoryGuardEligible;
     BOOLEAN remoteThreadStripped = FALSE;
     BOOLEAN threadHandleStripped = FALSE;
+    BOOLEAN memoryGuardObserved = FALSE;
+    BOOLEAN memoryGuardStripped = FALSE;
     ULONG targetType;
     ULONG operation;
     ULONG targetPid;
@@ -80,9 +84,12 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
     }
     selfProtected = DreamAVIsKernelSelfProtectedProcess(targetProcess);
     threadGuardActive = DreamAVThreadGuardActive();
+    memoryGuardActive = DreamAVMemoryGuardActive();
     processGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_PROCESS) && threadGuardActive;
     threadHandleGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_THREAD) && threadGuardActive;
+    memoryGuardEligible = (targetType == DREAMAV_HANDLE_TARGET_PROCESS) && memoryGuardActive;
     if (!selfProtected && !processGuardEligible && !threadHandleGuardEligible &&
+        !memoryGuardEligible &&
         InterlockedCompareExchange((volatile LONG *)&g_ProtectionMode, 0, 0) !=
             DREAMAV_PROTECTION_ENABLED) {
         return OB_PREOP_SUCCESS;
@@ -138,14 +145,34 @@ static OB_PREOP_CALLBACK_STATUS DreamAVObjectPreOperation(
             DreamAVThreadGuardNoteThreadReduced();
         }
     }
-    if (appliedMask != 0) {
+    /* Opt-in kernel memory write guard (0.18.0): cross-process process
+     * handles with PROCESS_VM_OPERATION (0x0008) or PROCESS_VM_WRITE (0x0020)
+     * are audited in monitor mode and stripped before handle creation in
+     * block mode. Self-target opens are already exempt above; kernel handles
+     * and already-open handles are outside this callback. */
+    if (memoryGuardEligible) {
+        ACCESS_MASK memoryBits = *desiredAccess & DREAMAV_MEMORY_GUARD_ACCESS_MASK;
+        if (memoryBits != 0) {
+            memoryGuardObserved = TRUE;
+            DreamAVMemoryGuardNoteObserved();
+            if (DreamAVMemoryGuardMode() == DREAMAV_MEMORY_GUARD_BLOCK) {
+                appliedMask |= memoryBits;
+                *desiredAccess &= ~memoryBits;
+                memoryGuardStripped = TRUE;
+                DreamAVMemoryGuardNoteReduced();
+            }
+        }
+    }
+    if (appliedMask != 0 || memoryGuardObserved) {
         targetPid = (ULONG)(ULONG_PTR)PsGetProcessId(targetProcess);
         DreamAVHandleAuditPush(
             targetType, operation, targetPid, originalAccess, *desiredAccess,
             (selfProtected ? DREAMAV_HANDLE_FLAG_SELF_PROTECTED : 0u) |
             (listedProtected ? DREAMAV_HANDLE_FLAG_PROTECTED_LIST : 0u) |
             (remoteThreadStripped ? DREAMAV_HANDLE_FLAG_REMOTE_THREAD_GUARD : 0u) |
-            (threadHandleStripped ? DREAMAV_HANDLE_FLAG_THREAD_HANDLE_GUARD : 0u));
+            (threadHandleStripped ? DREAMAV_HANDLE_FLAG_THREAD_HANDLE_GUARD : 0u) |
+            (memoryGuardObserved ? DREAMAV_HANDLE_FLAG_MEMORY_GUARD : 0u) |
+            (memoryGuardStripped ? DREAMAV_HANDLE_FLAG_MEMORY_GUARD_BLOCKED : 0u));
     }
     return OB_PREOP_SUCCESS;
 }
@@ -251,6 +278,8 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
     if (CreateInfo == NULL) {
         DreamAVQueueEvent(DREAMAV_EVENT_PROCESS_EXIT, DREAMAV_ACTION_OBSERVED,
                           (ULONG)(ULONG_PTR)ProcessId, 0, NULL, NULL, NULL);
+        DreamAVProcessQueuePush(DREAMAV_ACTION_OBSERVED, (ULONG)(ULONG_PTR)ProcessId, 0,
+                                NULL, NULL, DREAMAV_PROCESS_FLAG_EXIT);
         DreamAVRemoveProtectedProcess(Process);
         DreamAVKernelSelfProtectionProcessExit(Process);
         DreamAVProcessPplProcessExit(Process);
@@ -271,6 +300,11 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
                       (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId,
                       knownPath ? &imagePath : CreateInfo->ImageFileName,
                       NULL, NULL);
+    /* Preserve the real command line for the R3 system-callback bridge. */
+    DreamAVProcessQueuePush(action, (ULONG)(ULONG_PTR)ProcessId,
+                            (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId,
+                            knownPath ? &imagePath : CreateInfo->ImageFileName,
+                            CreateInfo->CommandLine, 0);
 }
 
 NTSTATUS DreamAVProcessInitialize(VOID)

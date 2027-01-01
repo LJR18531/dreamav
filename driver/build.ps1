@@ -131,7 +131,7 @@ $info = [ordered]@{
     wdk = '10.0.26100.0'
     vs_build_tasks = $vsBuildVersion
     sys = $sys
-    driver_version = '0.13.16'
+    driver_version = '0.18.0'
     package = $packageDir
     catalog = $cat
     size = (Get-Item $sys).Length
@@ -140,7 +140,7 @@ $info = [ordered]@{
     signed = (Get-AuthenticodeSignature $sys).Status.ToString()
     signing = @{ sys = $sysSigning; catalog = $catSigning }
 }
-$info | ConvertTo-Json | Set-Content -Path (Join-Path $outDir 'build-info.json') -Encoding utf8
+$info | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $outDir 'build-info.json') -Encoding utf8
 
 Write-Host "OK $sys" -ForegroundColor Green
 Write-Host "SHA256 $hash"

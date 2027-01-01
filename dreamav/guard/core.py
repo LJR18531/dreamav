@@ -64,8 +64,14 @@ from .vulnerable_driver import (
 from .context import assess as assess_target
 from .decoys import DecoyManager
 from .expectations import assess_registry_change
-from .memory_protect import ACTIONS, SENSITIVITIES, MemoryPolicy, MemoryProtectionMonitor
-from .kernel_memory import kernel_status, kernel_terminate, scan_with_fallback
+from .memory_protect import ACTIONS, GUARD_MODES, SENSITIVITIES, MemoryPolicy, MemoryProtectionMonitor
+from .kernel_memory import (
+    kernel_status,
+    kernel_terminate,
+    memory_guard_status,
+    scan_with_fallback,
+    set_memory_guard,
+)
 from .prompts import PromptManager
 from .protect import (
     FileProtectionManager,
@@ -212,6 +218,7 @@ class Guard:
         self.memory_policy = MemoryPolicy.from_settings(self._memory_settings(cfg))
         self._memory_monitor: MemoryProtectionMonitor | None = None
         self._memory_lock = threading.RLock()
+        self._memory_guard_state: dict[str, Any] = {}
         etw_mode = str(cfg.get("etw_process", "auto")).lower()
         self.etw_process = etw_mode if etw_mode in ("auto", "on", "off") else "auto"
         self.etw_sidecar_path = str(cfg.get("etw_sidecar_path") or "").strip() or None
@@ -567,6 +574,12 @@ class Guard:
             )
             if self.memory_policy.enabled:
                 self._start_memory_monitor()
+                if self.memory_policy.guard_mode != "disabled":
+                    guard_result = self._sync_memory_guard(self.memory_policy.guard_mode)
+                    if not guard_result.get("ok"):
+                        self._note_error(
+                            "内存写入防护",
+                            str(guard_result.get("error") or "内核内存写入防护设置失败"))
             with self._reconfig_lock:
                 if self._stop.is_set():
                     raise InterruptedError("启动已取消")
@@ -783,6 +796,11 @@ class Guard:
             self._memory_monitor.stop(5.0)
             if self._memory_monitor.alive():
                 pending.append("内存防护")
+        if (self._memory_guard_state.get("enabled")
+                or self.memory_policy.guard_mode != "disabled"):
+            stopped_guard = self._sync_memory_guard("disabled")
+            if not stopped_guard.get("ok") and stopped_guard.get("supported"):
+                self._note_error("内存写入防护", str(stopped_guard.get("error") or "停止内核内存写入防护失败"))
         deadline = time.monotonic() + 2.0
         for thread in self._threads:
             if thread.ident is not None and thread is not threading.current_thread():
@@ -2088,7 +2106,7 @@ class Guard:
             saved = {}
         merged = dict(saved)
         for key in ("memory_protection", "memory_sensitivity", "memory_action",
-                    "memory_quarantine"):
+                    "memory_quarantine", "memory_guard_mode"):
             if key in cfg:
                 merged[key] = cfg[key]
         return merged
@@ -2100,6 +2118,7 @@ class Guard:
             "memory_sensitivity": self.memory_policy.sensitivity,
             "memory_action": self.memory_policy.action,
             "memory_quarantine": self.memory_policy.quarantine_backup,
+            "memory_guard_mode": self.memory_policy.guard_mode,
             "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         temp_path = path.with_suffix(".tmp")
@@ -2133,6 +2152,50 @@ class Guard:
             self._memory_monitor = monitor
             monitor.start()
 
+    def _sync_memory_guard(self, mode: str | None = None, *,
+                           force: bool = False) -> dict[str, Any]:
+        """Apply the opt-in kernel memory-write guard and remember its state."""
+        target = str(self.memory_policy.guard_mode if mode is None else mode
+                     ).strip().lower()
+        if target == "off":
+            target = "disabled"
+        if target not in GUARD_MODES:
+            target = "disabled"
+        previous_active = bool(self._memory_guard_state.get("enabled"))
+        if target == "disabled" and not previous_active and not force:
+            info = kernel_status()
+            self._memory_guard_state = {
+                "ok": True, "available": bool(info.get("available")),
+                "supported": bool(info.get("memory_guard")),
+                "mode": "disabled", "mode_id": 0, "enabled": False,
+                "active": False, "observed": 0, "reduced": 0,
+                "enable_pid": 0, "error": "",
+            }
+            return dict(self._memory_guard_state)
+        result = set_memory_guard(target)
+        self._memory_guard_state = dict(result)
+        return dict(result)
+
+    def memory_guard_snapshot(self, kernel: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return last applied guard state without IOCTL churn on each UI poll."""
+        if self._memory_guard_state:
+            return dict(self._memory_guard_state)
+        info = dict(kernel or {})
+        configured = self.memory_policy.guard_mode
+        if configured == "disabled":
+            return {
+                "ok": True, "available": bool(info.get("available")),
+                "supported": bool(info.get("memory_guard")),
+                "mode": "disabled", "mode_id": 0, "enabled": False,
+                "active": False, "observed": 0, "reduced": 0,
+                "enable_pid": 0, "error": "",
+            }
+        live = memory_guard_status()
+        if info:
+            live.setdefault("available", bool(info.get("available")))
+            live.setdefault("supported", bool(info.get("memory_guard")))
+        return live
+
     def _memory_monitor_error(self, message: str) -> None:
         text = str(message or "").strip()
         if not text or text == self._last_memory_error:
@@ -2149,6 +2212,7 @@ class Guard:
             "last_scan_at": 0.0, "last_elapsed_ms": 0.0, "error": "",
             "backend": "kernel" if kernel.get("available") else "user",
             "kernel": kernel, "fallback_reason": "",
+            "memory_guard": self.memory_guard_snapshot(kernel),
         }
         if monitor is not None:
             status.update(monitor.status())
@@ -2196,23 +2260,41 @@ class Guard:
         quarantine = as_bool(pick("quarantine_backup", "memory_quarantine",
                                   default=self.memory_policy.quarantine_backup),
                              self.memory_policy.quarantine_backup)
+        guard_mode = str(pick("guard_mode", "memory_guard_mode",
+                              default=self.memory_policy.guard_mode)).strip().lower()
+        if guard_mode == "off":
+            guard_mode = "disabled"
+        if guard_mode not in GUARD_MODES:
+            return {"ok": False, "error": f"不支持的内存写入防护模式: {guard_mode}"}
         with self._memory_lock:
             old = self._memory_monitor
             if old is not None:
                 old.stop(5.0)
             self.memory_policy = MemoryPolicy(
                 enabled=enabled, sensitivity=sensitivity, action=action,
-                quarantine_backup=quarantine)
+                quarantine_backup=quarantine, guard_mode=guard_mode)
             persist_error = self._save_memory_policy()
+            guard_result: dict[str, Any] = {}
+            if self.running:
+                target_guard = guard_mode if enabled else "disabled"
+                guard_result = self._sync_memory_guard(target_guard)
+                if target_guard != "disabled" and not guard_result.get("ok"):
+                    self._note_error(
+                        "内存写入防护",
+                        str(guard_result.get("error") or "内核内存写入防护设置失败"))
             if self.running and self.memory_policy.enabled:
                 self._start_memory_monitor()
             self._emit("system", "memory_policy", "", "info",
                        detail=(f"内存防护策略已更新：{'开启' if enabled else '关闭'}，"
                                f"灵敏度 {sensitivity}，动作 {action}，"
-                               f"隔离备份 {'开' if quarantine else '关'}"
+                               f"隔离备份 {'开' if quarantine else '关'}，"
+                               f"写入守卫 {guard_mode}"
                                + (f"；保存失败：{persist_error}" if persist_error else "")))
-            return {"ok": True, "memory": self.memory_status(),
-                    "persist_error": persist_error}
+            result = {"ok": True, "memory": self.memory_status(),
+                      "persist_error": persist_error}
+            if guard_result:
+                result["memory_guard"] = guard_result
+            return result
 
     def _on_memory_finding(self, finding: dict[str, Any],
                            _scan_result: dict[str, Any] | None = None) -> None:

@@ -43,7 +43,9 @@ VOID DreamAVHandleAuditPush(_In_ ULONG TargetType, _In_ ULONG Operation,
     event.OriginalAccess = (ULONG)OriginalAccess;
     event.ResultAccess = (ULONG)ResultAccess;
     event.Flags = Flags;
-    InterlockedIncrement(&g_HandleTotalReduced);
+    if (ResultAccess != OriginalAccess) {
+        InterlockedIncrement(&g_HandleTotalReduced);
+    }
 
     KeAcquireSpinLock(&g_HandleLock, &oldIrql);
     if (g_HandleCount == DREAMAV_MAX_HANDLE_EVENTS) {

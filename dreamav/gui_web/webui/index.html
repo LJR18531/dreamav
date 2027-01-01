@@ -1048,9 +1048,10 @@
               <span class="startup-badge" id="memory-summary">未开启</span>
             </div>
             <p class="panel-note">
-              由 DreamAVKernel 内核驱动枚举并读取进程私有可执行内存，检测 MZ/PE 头、
-              shellcode 标记串与可执行 sled。命中后按策略记录、弹窗询问或由内核结束进程；
-              可选把进程映像备份到隔离区。自动处理只针对高置信 MZ/PE 私有可执行映射。
+              由 DreamAVKernel 内核驱动枚举并读取进程私有可执行内存，检测严格校验的 MZ/PE 头、
+              shellcode/注入 API 标记串、PEB 遍历指令与可执行 sled。命中后按策略记录、弹窗询问或由内核结束进程；
+              可选把进程映像备份到隔离区，仅有效 PE 头等高置信线索会触发自动处理；仅 MZ 无有效 PE 时降为中等置信。
+              可选内核内存写入守卫：监控或剥离跨进程 VM_WRITE / VM_OPERATION 句柄，默认关闭，阻止模式可能影响调试器与远程运维工具。
               驱动不可用或版本过旧时会明确回退到 R3 只读扫描，并在下方标注“用户态回退”；
               这不是 PPL 反恶意软件组件，不拦截第一次执行，也不能打开 PPL/受保护进程。
             </p>
@@ -1072,6 +1073,15 @@
               </label>
             </div>
             <label class="check"><input type="checkbox" id="memory-quarantine" checked /><span>清除病毒时，将病毒文件备份至隔离区</span></label>
+            <div class="guard-grid">
+              <label class="field"><span>内核内存写入守卫</span>
+                <select class="select" id="memory-guard-mode">
+                  <option value="disabled" selected>关闭（仅周期扫描）</option>
+                  <option value="monitor">监控（记录跨进程写入句柄）</option>
+                  <option value="block">阻止（剥离跨进程 VM_WRITE / VM_OPERATION）</option>
+                </select>
+              </label>
+            </div>
             <div class="sandbox-actions">
               <button class="btn btn-primary btn-sm" type="button" id="memory-save">保存并应用</button>
               <button class="btn btn-secondary btn-sm" type="button" id="memory-scan">立即检查</button>
@@ -1079,6 +1089,7 @@
             </div>
             <div class="kv"><span>扫描后端</span><b id="memory-backend">正在检测…</b></div>
             <div class="kv"><span>最近扫描</span><b id="memory-last">—</b></div>
+            <div class="kv"><span>内核写入守卫</span><b id="memory-guard-status">—</b></div>
             <div class="guard-events" id="memory-results"><p class="panel-note">还没有检查。</p></div>
           </div>
 

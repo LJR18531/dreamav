@@ -134,6 +134,14 @@ VOID DreamAVQueueEvent(_In_ ULONG Type, _In_ ULONG Action, _In_ ULONG ProcessId,
                        _In_opt_ PCUNICODE_STRING KeyPath,
                        _In_opt_ PCUNICODE_STRING ValueName);
 NTSTATUS DreamAVQueuePop(_Out_ PDREAMAV_EVENT Event);
+VOID DreamAVProcessQueuePush(_In_ ULONG Action, _In_ ULONG ProcessId,
+                             _In_ ULONG ParentProcessId,
+                             _In_opt_ PCUNICODE_STRING ProcessPath,
+                             _In_opt_ PCUNICODE_STRING CommandLine,
+                             _In_ ULONG ExtraFlags);
+VOID DreamAVGetProcessAuditStatus(_Out_ PDREAMAV_PROCESS_AUDIT_STATUS Status);
+NTSTATUS DreamAVProcessQueuePop(_Out_ PDREAMAV_PROCESS_EVENT Event);
+VOID DreamAVProcessQueueClear(VOID);
 VOID DreamAVImageAuditInitialize(VOID);
 VOID DreamAVImageAuditShutdown(VOID);
 VOID DreamAVGetImageAuditStatus(_Out_ PDREAMAV_IMAGE_AUDIT_STATUS Status);
@@ -176,6 +184,12 @@ NTSTATUS DreamAVMemoryScan(_In_ const DREAMAV_MEMORY_SCAN_INPUT *Input,
                            _Out_ PDREAMAV_MEMORY_SCAN_OUTPUT Output);
 NTSTATUS DreamAVMemoryTerminate(_In_ const DREAMAV_MEMORY_TERMINATE_INPUT *Input,
                                 _Out_ PDREAMAV_MEMORY_TERMINATE_OUTPUT Output);
+BOOLEAN DreamAVMemoryGuardActive(VOID);
+ULONG DreamAVMemoryGuardMode(VOID);
+VOID DreamAVMemoryGuardNoteObserved(VOID);
+VOID DreamAVMemoryGuardNoteReduced(VOID);
+NTSTATUS DreamAVSetMemoryGuard(_In_ const DREAMAV_MEMORY_GUARD_INPUT *Input);
+VOID DreamAVGetMemoryGuardStatus(_Out_ PDREAMAV_MEMORY_GUARD_STATUS Status);
 
 /* Thread.c */
 NTSTATUS DreamAVTerminateThread(_In_ const DREAMAV_THREAD_TERMINATE_INPUT *Input,

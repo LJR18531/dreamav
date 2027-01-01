@@ -23,11 +23,22 @@ except Exception:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 from ..r0.client import R0Client, R0Error, probe as r0_probe
-from ..scan.memory import SKIP_CRITICAL_PROCESSES, SKIP_DYNAMIC_PROCESSES
+from ..scan.memory import SKIP_DYNAMIC_PROCESSES
 
 _CACHE_SECONDS = 3.0
 _status_lock = threading.Lock()
 _status_cache: dict[str, Any] = {}
+_guard_lock = threading.Lock()
+_guard_cache: dict[str, Any] = {}
+_guard_checked_at = 0.0
+# Pure kernel pseudo-processes have no user address space worth attaching to.
+# Critical user-mode system processes (lsass/winlogon/services/svchost) are
+# deliberately NOT skipped by the kernel backend: access is attempted in R0
+# and PPL/protected processes simply count as denied.
+_SKIP_KERNEL_PSEUDO_PROCESSES = frozenset({
+    "system", "registry", "secure system", "memory compression", "idle",
+    "system idle process",
+})
 
 
 def _driver_unavailable(error: str, **extra: Any) -> dict[str, Any]:
@@ -36,6 +47,7 @@ def _driver_unavailable(error: str, **extra: Any) -> dict[str, Any]:
         "driver_present": False,
         "read_only": False,
         "memory_scanner": False,
+        "memory_guard": False,
         "error": error,
         **extra,
     }
@@ -128,10 +140,7 @@ def _process_rows(include_system: bool, max_processes: int
             continue
         name_l = name.lower()
         if not include_system:
-            if name_l in SKIP_CRITICAL_PROCESSES or name_l in SKIP_DYNAMIC_PROCESSES:
-                skipped += 1
-                continue
-            if "system" in name_l:
+            if name_l in _SKIP_KERNEL_PSEUDO_PROCESSES or name_l in SKIP_DYNAMIC_PROCESSES:
                 skipped += 1
                 continue
         result.append(process)
@@ -178,8 +187,8 @@ def _meta_fallback(pid: int) -> tuple[str, str, int]:
 
 
 def kernel_scan(*, deep: bool = False, max_processes: int = 0,
-                include_system: bool = False, model: bool = True,
-                **_unused: Any) -> dict[str, Any]:
+                include_system: bool = False, include_mapped: bool = False,
+                model: bool = True, **_unused: Any) -> dict[str, Any]:
     """Scan processes through the kernel driver. Never raises for one target."""
     started = time.perf_counter()
     status = kernel_status()
@@ -233,7 +242,7 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
                     continue
                 try:
                     result = client.scan_process_memory(
-                        pid, deep=bool(deep), include_mapped=False,
+                        pid, deep=bool(deep), include_mapped=bool(include_mapped),
                         max_regions=4096, max_findings=16,
                     )
                 except R0Error as exc:
@@ -313,11 +322,13 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
         "deep": bool(deep),
         "model": False,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        "note": "内核驱动扫描：枚举私有可执行内存区，读取首部 64KiB，"
-                "检测 MZ/PE、shellcode 标记串、NOP/INT3 sled 与高多样性 RWX；"
-                "内存读取和进程结束由 DreamAVKernel 执行，不是 R3 ReadProcessMemory。"
-                "无 PE 头的加密载荷仍可能漏报，PPL/受保护进程会被拒绝；"
-                "内核扫描不运行 CNN。",
+        "note": "内核驱动扫描（扫描器 v2）：枚举私有可执行内存区，读取首部 64KiB，"
+                "深度模式对大区域最多按 4×64KiB 分块采样；严格校验 PE 头结构，"
+                "检测 MZ/有效 PE、shellcode/注入 API 标记串、PEB/FS/GS 遍历指令、"
+                "NOP/INT3 sled 与高多样性 RWX；仅 MZ 无有效 PE 时降为中等置信，"
+                "不会触发自动结束。内存读取和进程结束由 DreamAVKernel 执行，"
+                "不是 R3 ReadProcessMemory。无 PE 头的加密载荷仍可能漏报，"
+                "PPL/受保护进程会被拒绝；内核扫描不运行 CNN。",
     }
 
 
@@ -346,6 +357,108 @@ def kernel_terminate(pid: int, *, create_time: int = 0) -> dict[str, Any]:
     result["backend"] = "kernel"
     result["available"] = True
     result["kernel"] = status
+    return result
+
+
+def memory_guard_status(*, refresh: bool = False) -> dict[str, Any]:
+    """Read the kernel memory write guard; cached briefly to avoid IOCTL churn."""
+    global _guard_checked_at
+    now = time.monotonic()
+    with _guard_lock:
+        cached = dict(_guard_cache)
+        if (not refresh and cached and
+                now - _guard_checked_at < _CACHE_SECONDS):
+            cached.pop("_checked_at", None)
+            return cached
+    status = kernel_status()
+    base: dict[str, Any] = {
+        "ok": False,
+        "available": bool(status.get("available")),
+        "supported": bool(status.get("memory_guard")),
+        "mode": "disabled",
+        "mode_id": 0,
+        "enabled": False,
+        "active": False,
+        "observed": 0,
+        "reduced": 0,
+        "enable_pid": 0,
+        "error": "",
+    }
+    if not status.get("available"):
+        base["error"] = str(status.get("error") or "DreamAVKernel 控制设备不可用")
+    elif not status.get("memory_guard"):
+        base["error"] = (
+            "DreamAVKernel 版本过旧，不支持内核内存写入防护 IOCTL；请更新驱动")
+    else:
+        try:
+            with R0Client() as client:
+                data = client.memory_guard_status()
+        except Exception as exc:  # noqa: BLE001 - status must never break Guard
+            base["error"] = f"内核内存写入防护状态 IOCTL 失败: {type(exc).__name__}: {exc}"
+        else:
+            base.update(data)
+            base["ok"] = True
+            base["available"] = True
+            base["supported"] = True
+    with _guard_lock:
+        _guard_cache.clear()
+        _guard_cache.update(base)
+        _guard_checked_at = time.monotonic()
+    with _guard_lock:
+        result = dict(_guard_cache)
+    result.pop("_checked_at", None)
+    return result
+
+
+def set_memory_guard(mode: str = "monitor") -> dict[str, Any]:
+    """Apply the kernel memory-write guard mode and return verified state."""
+    global _guard_checked_at
+    normalized = str(mode).strip().lower()
+    if normalized == "off":
+        normalized = "disabled"
+    if normalized not in ("disabled", "monitor", "block"):
+        return {
+            "ok": False, "available": False, "supported": False,
+            "mode": "disabled", "enabled": False, "active": False,
+            "observed": 0, "reduced": 0, "enable_pid": 0,
+            "error": f"不支持的内存写入防护模式: {mode}",
+        }
+    status = kernel_status()
+    if not status.get("available"):
+        return {
+            "ok": False, "available": False, "supported": False,
+            "mode": "disabled", "enabled": False, "active": False,
+            "observed": 0, "reduced": 0, "enable_pid": 0,
+            "error": str(status.get("error") or "DreamAVKernel 控制设备不可用"),
+        }
+    if not status.get("memory_guard"):
+        return {
+            "ok": False, "available": True, "supported": False,
+            "mode": "disabled", "enabled": False, "active": False,
+            "observed": 0, "reduced": 0, "enable_pid": 0,
+            "error": "DreamAVKernel 版本过旧，不支持内核内存写入防护 IOCTL；请更新驱动",
+        }
+    try:
+        with R0Client() as client:
+            result = client.set_memory_guard(normalized)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False, "available": True, "supported": True,
+            "mode": "disabled", "enabled": False, "active": False,
+            "observed": 0, "reduced": 0, "enable_pid": 0,
+            "error": f"设置内核内存写入防护失败: {type(exc).__name__}: {exc}",
+        }
+    result = dict(result)
+    result.setdefault("available", True)
+    result["supported"] = True
+    if not result.get("ok"):
+        result.setdefault("error", "内核内存写入防护状态校验失败")
+        return result
+    result["error"] = ""
+    with _guard_lock:
+        _guard_cache.clear()
+        _guard_cache.update(result)
+        _guard_checked_at = time.monotonic()
     return result
 
 

@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 SENSITIVITIES = ("low", "medium", "high")
 ACTIONS = ("record", "prompt", "auto")
+GUARD_MODES = ("disabled", "monitor", "block")
 
 # 灵敏度只调整扫描深度/进程数/周期，不改变“命中 MZ/PE 头才算 high confidence”的
 # 判定口径，避免高灵敏度把 JIT 噪声直接当成病毒自动结束。
@@ -53,6 +54,7 @@ class MemoryPolicy:
     sensitivity: str = "medium"
     action: str = "record"
     quarantine_backup: bool = True
+    guard_mode: str = "disabled"
 
     @classmethod
     def from_settings(cls, settings: dict[str, Any] | None) -> "MemoryPolicy":
@@ -63,11 +65,18 @@ class MemoryPolicy:
         action = str(cfg.get("memory_action") or "record").lower()
         if action not in ACTIONS:
             action = "record"
+        guard_mode = str(cfg.get("memory_guard_mode", cfg.get("guard_mode"))
+                         or "disabled").strip().lower()
+        if guard_mode == "off":
+            guard_mode = "disabled"
+        if guard_mode not in GUARD_MODES:
+            guard_mode = "disabled"
         return cls(
             enabled=_as_bool(cfg.get("memory_protection"), False),
             sensitivity=sensitivity,
             action=action,
             quarantine_backup=_as_bool(cfg.get("memory_quarantine"), True),
+            guard_mode=guard_mode,
         )
 
     @property
@@ -102,6 +111,7 @@ class MemoryPolicy:
             "sensitivity": self.sensitivity,
             "action": self.action,
             "quarantine_backup": self.quarantine_backup,
+            "guard_mode": self.guard_mode,
             "interval_s": self.interval,
             "deep": self.deep,
         }
@@ -133,7 +143,7 @@ class MemoryProtectionMonitor:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._seen: dict[tuple[int, int, str], float] = {}
+        self._seen: dict[tuple[int, int, str, int], float] = {}
         self._max_seen = max(64, int(max_seen))
         self._scans = 0
         self._findings = 0
@@ -213,9 +223,12 @@ class MemoryProtectionMonitor:
                 try:
                     pid = int(item.get("pid") or 0)
                     address = int(item.get("address") or 0)
+                    create_time = int(item.get("create_time") or 0)
                 except (TypeError, ValueError):
                     continue
-                key = (pid, address, str(item.get("signature") or ""))
+                # Include process create_time so PID reuse cannot suppress a new
+                # process's finding at the same virtual address.
+                key = (pid, address, str(item.get("signature") or ""), create_time)
                 if key in self._seen:
                     continue
                 self._seen[key] = now

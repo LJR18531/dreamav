@@ -25,6 +25,7 @@ from dreamav.r0.client import (
     IOCTL_GET_KERNEL_SELF_PROTECTION,
     IOCTL_GET_MEMORY_STATUS,
     IOCTL_GET_PROCESS_PPL,
+    IOCTL_GET_PROCESS_EVENT,
     IOCTL_GET_SELF_PROTECTION,
     IOCTL_GET_STATUS,
     IOCTL_SET_DRIVER_HASHES,
@@ -920,3 +921,130 @@ def test_handle_audit_events_clear_and_thread_guard(monkeypatch: pytest.MonkeyPa
     assert isinstance(seen[1][1], _ThreadGuardInput) and seen[1][1].enabled == 1
     disabled = client.set_thread_guard(False)
     assert disabled["ok"] is True and disabled["enabled"] is False
+
+
+def test_process_event_empty_queue_is_no_more_items_not_error(monkeypatch) -> None:
+    """真实驱动 0.17.0 实测缺陷回归：进程事件队列空时 ERROR_NO_MORE_ITEMS 必须结束排空。"""
+    import dreamav.r0.client as client_mod
+
+    class _EmptyKernel32:
+        @staticmethod
+        def DeviceIoControl(*args, **kwargs):
+            return 0
+
+    monkeypatch.setattr(client_mod, "_kernel32", _EmptyKernel32())
+    monkeypatch.setattr(client_mod.ctypes, "get_last_error", lambda: 259)
+    client = R0Client()
+    client._handle = 12345
+    try:
+        assert client._ioctl(IOCTL_GET_PROCESS_EVENT, output_size=8) == b""
+        assert client.drain_process_events(8) == []
+        with pytest.raises(R0Error):
+            client._ioctl(IOCTL_GET_STATUS, output_size=8)
+    finally:
+        client._handle = None
+
+
+def test_memory_guard_protocol_and_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dreamav.r0.client as client_mod
+
+    assert client_mod.DRIVER_VERSION == 0x00001200
+    assert ctypes.sizeof(client_mod._MemoryGuardInput) == 8
+    assert ctypes.sizeof(client_mod._MemoryGuardStatus) == 32
+    assert client_mod.IOCTL_SET_MEMORY_GUARD == client_mod._ctl_code(0x833, 2)
+    assert client_mod.IOCTL_GET_MEMORY_GUARD == client_mod._ctl_code(0x834, 1)
+
+    def _version_bytes(value: int) -> bytes:
+        raw = client_mod._Version()
+        raw.protocol_version = 1
+        raw.driver_version = value
+        raw.max_keys = 128
+        raw.max_process_rules = 64
+        raw.max_events = 512
+        return bytes(raw)
+
+    client = R0Client()
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version_bytes(0x00001100))
+    old = client.version()
+    assert old["memory_guard"] is False
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version_bytes(0x00001200))
+    new = client.version()
+    assert new["driver_version_text"] == "0.18.0"
+    assert new["memory_guard"] is True
+
+
+def test_memory_guard_client_decode_set_and_readonly(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dreamav.r0.client as client_mod
+
+    client = R0Client()
+    client._handle = 123
+    state = {"mode": 0}
+    seen: list[tuple[int, object]] = []
+
+    def fake_ioctl(code: int, input_obj=None, output_size: int = 0) -> bytes:
+        seen.append((code, input_obj))
+        if code == client_mod.IOCTL_SET_MEMORY_GUARD:
+            assert isinstance(input_obj, client_mod._MemoryGuardInput)
+            state["mode"] = int(input_obj.mode)
+            return b""
+        if code == client_mod.IOCTL_GET_MEMORY_GUARD:
+            raw = client_mod._MemoryGuardStatus()
+            raw.mode = state["mode"]
+            raw.active = 1 if state["mode"] else 0
+            raw.observed = 4 if state["mode"] else 0
+            raw.reduced = 2 if state["mode"] == 2 else 0
+            raw.enable_pid = 77 if state["mode"] else 0
+            return bytes(raw)
+        raise AssertionError(code)
+
+    monkeypatch.setattr(client, "_ioctl", fake_ioctl)
+    initial = client.memory_guard_status()
+    assert initial["ok"] is True and initial["mode"] == "disabled"
+    blocked = client.set_memory_guard("block")
+    assert blocked["ok"] is True and blocked["mode"] == "block"
+    assert blocked["observed"] == 4 and blocked["reduced"] == 2
+    assert isinstance(seen[1][1], client_mod._MemoryGuardInput)
+    assert seen[1][1].mode == client_mod.MEMORY_GUARD_BLOCK
+    assert client.set_memory_guard("off")["mode"] == "disabled"
+    with pytest.raises(ValueError):
+        client.set_memory_guard("yolo")
+
+    ro = R0Client(read_only=True)
+    ro._handle = 456
+    with pytest.raises(R0Error, match="只读"):
+        ro.set_memory_guard("monitor")
+
+
+def test_memory_finding_decode_and_guard_handle_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dreamav.r0.client as client_mod
+
+    assert client_mod.MEMORY_SIG_PEB_WALK == 0x20
+    assert client_mod.MEMORY_FINDING_FLAG_DEEP_CHUNK == 1
+    assert client_mod.MEMORY_GUARD_MODES["block"] == client_mod.MEMORY_GUARD_BLOCK
+    assert "PEB" in client_mod.memory_signature_text(client_mod.MEMORY_SIG_PEB_WALK)
+    assert "低置信" in client_mod.memory_signature_note(client_mod.MEMORY_SIG_PEB_WALK)
+
+    client = R0Client()
+    client._handle = 123
+    finding = client_mod._MemoryFinding()
+    finding.base_address = 0x1000
+    finding.region_size = 65536
+    finding.signature = client_mod.MEMORY_SIG_SHELLCODE
+    finding.confidence = 40
+    finding.flags = client_mod.MEMORY_FINDING_FLAG_DEEP_CHUNK
+    output = client_mod._MemoryScanOutput()
+    output.count = 1
+    output.findings[0] = finding
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: bytes(output))
+    scan = client.scan_process_memory(4321, deep=True)
+    assert scan["ok"] is True
+    assert scan["findings"][0]["deep_chunk"] is True
+    assert scan["findings"][0]["flags"] == 1
+
+    event = client_mod._HandleEvent()
+    event.flags = (client_mod.HANDLE_FLAG_MEMORY_GUARD |
+                   client_mod.HANDLE_FLAG_MEMORY_GUARD_BLOCKED)
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: bytes(event))
+    items = client.drain_handle_events(1)
+    assert items and items[0]["memory_guard"] is True
+    assert items[0]["memory_guard_blocked"] is True

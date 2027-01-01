@@ -84,6 +84,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("thread-guard-status", help="读取远程线程防护状态")
     thread_guard = sub.add_parser("thread-guard", help="显式启停远程线程防护（剥离跨进程 CREATE_THREAD）")
     thread_guard.add_argument("mode", choices=("disabled", "enabled"))
+    sub.add_parser("memory-guard-status", help="读取内核内存写入防护状态")
+    memory_guard = sub.add_parser("memory-guard",
+                                  help="显式启停内核内存写入防护（监控/阻止跨进程 VM_WRITE+VM_OPERATION）")
+    memory_guard.add_argument("mode", choices=("disabled", "monitor", "block"))
 
     sync = sub.add_parser("sync", help="同步 R3 规则到驱动（监测/阻止由 mode 决定）")
     sync.add_argument("--mode", choices=("monitor", "block"), default=None)
@@ -203,6 +207,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "thread-guard":
             with R0Client() as client:
                 result = client.set_thread_guard(args.mode == "enabled")
+            _print(result)
+            return 0 if result.get("ok") else 1
+        if args.command == "memory-guard-status":
+            with open_control() as client:
+                _print({**client.memory_guard_status(), "read_only": client.read_only})
+            return 0
+        if args.command == "memory-guard":
+            with R0Client() as client:
+                result = client.set_memory_guard(args.mode)
             _print(result)
             return 0 if result.get("ok") else 1
         if args.command == "sync":

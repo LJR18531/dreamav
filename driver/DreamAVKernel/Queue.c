@@ -5,6 +5,8 @@
 #pragma warning(disable: 4996)
 
 
+static KSPIN_LOCK g_ProcessEventLock;
+
 typedef struct _DREAMAV_EVENT_ENTRY {
     LIST_ENTRY List;
     DREAMAV_EVENT Event;
@@ -32,6 +34,7 @@ static ULONG DreamAVCopyUnicode(_Out_writes_(Cch) PWCHAR Destination, _In_ ULONG
 
 NTSTATUS DreamAVQueueInitialize(VOID)
 {
+    KeInitializeSpinLock(&g_ProcessEventLock);
     return STATUS_SUCCESS;
 }
 
@@ -136,6 +139,143 @@ static ULONG g_ImageCount;
 static ULONG g_ImageDropped;
 static NTSTATUS g_ImageCallbackStatus = STATUS_DEVICE_NOT_READY;
 static BOOLEAN g_ImageCallbackRegistered;
+
+/* -------------------------------------------------------------------------
+ * 0.17.0 process command-line callback telemetry.
+ *
+ * Unlike the general registry/process event list (which allocates an entry
+ * per event), this ring is statically allocated and written in place under a
+ * spin lock, so it is safe in the process notify callback without pool
+ * allocation and preserves PS_CREATE_NOTIFY_INFO.CommandLine for R3.
+ * ------------------------------------------------------------------------- */
+static DREAMAV_PROCESS_EVENT g_ProcessEvents[DREAMAV_MAX_PROCESS_EVENTS];
+static ULONG g_ProcessEventHead;
+static ULONG g_ProcessEventCount;
+static ULONG g_ProcessEventDropped;
+static volatile LONG g_ProcessAuditObserved;
+static volatile LONG g_ProcessAuditBlocked;
+
+static ULONG DreamAVCopyFixedUnicode(_Out_writes_(Cch) PWCHAR Destination,
+                                     _In_ ULONG Cch,
+                                     _In_opt_ PCUNICODE_STRING Source,
+                                     _Out_ PBOOLEAN Truncated)
+{
+    ULONG chars = 0;
+    *Truncated = FALSE;
+    if (Cch == 0) {
+        return 0;
+    }
+    Destination[0] = L'\0';
+    if (Source == NULL || Source->Buffer == NULL || Source->Length == 0) {
+        return 0;
+    }
+    chars = Source->Length / sizeof(WCHAR);
+    if (chars >= Cch) {
+        chars = Cch - 1;
+        *Truncated = TRUE;
+    }
+    if (chars != 0) {
+        RtlCopyMemory(Destination, Source->Buffer, chars * sizeof(WCHAR));
+    }
+    Destination[chars] = L'\0';
+    return chars;
+}
+
+VOID DreamAVProcessQueuePush(_In_ ULONG Action, _In_ ULONG ProcessId,
+                             _In_ ULONG ParentProcessId,
+                             _In_opt_ PCUNICODE_STRING ProcessPath,
+                             _In_opt_ PCUNICODE_STRING CommandLine,
+                             _In_ ULONG ExtraFlags)
+{
+    KIRQL oldIrql;
+    BOOLEAN truncated;
+    DREAMAV_PROCESS_EVENT event;
+    ULONG tail;
+
+    /* 进程回调运行在 PASSIVE_LEVEL；先在锁外完成可能访问分页内存的字符串
+     * 拷贝与时间查询，避免自旋锁抬高 IRQL 后读取可分页缓冲区导致蓝屏。 */
+    RtlZeroMemory(&event, sizeof(event));
+    event.Size = sizeof(event);
+    event.Action = Action;
+    event.ProcessId = ProcessId;
+    event.ParentProcessId = ParentProcessId;
+    event.Flags = ExtraFlags;
+    KeQuerySystemTimePrecise(&event.Time);
+    event.ImageChars = DreamAVCopyFixedUnicode(
+        event.ProcessPath, RTL_NUMBER_OF(event.ProcessPath), ProcessPath, &truncated);
+    if (truncated) {
+        event.Flags |= DREAMAV_PROCESS_FLAG_PATH_TRUNCATED;
+    }
+    event.CommandChars = DreamAVCopyFixedUnicode(
+        event.CommandLine, RTL_NUMBER_OF(event.CommandLine), CommandLine, &truncated);
+    if (truncated) {
+        event.Flags |= DREAMAV_PROCESS_FLAG_COMMAND_TRUNCATED;
+    }
+
+    KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
+    /* 队列满时覆盖最旧事件而不是丢弃新事件：恶意进程爆发创建时保留最新
+     * 遥测，避免攻击者用空进程刷满队列把后续真实行为挤出窗口。 */
+    if (g_ProcessEventCount >= DREAMAV_MAX_PROCESS_EVENTS) {
+        g_ProcessEventHead = (g_ProcessEventHead + 1) % DREAMAV_MAX_PROCESS_EVENTS;
+        g_ProcessEventCount--;
+        g_ProcessEventDropped++;
+    }
+    tail = (g_ProcessEventHead + g_ProcessEventCount) % DREAMAV_MAX_PROCESS_EVENTS;
+    RtlCopyMemory(&g_ProcessEvents[tail], &event, sizeof(event));
+    g_ProcessEventCount++;
+    KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+
+    if ((ExtraFlags & DREAMAV_PROCESS_FLAG_EXIT) == 0) {
+        InterlockedIncrement(&g_ProcessAuditObserved);
+        if (Action == DREAMAV_ACTION_BLOCKED) {
+            InterlockedIncrement(&g_ProcessAuditBlocked);
+        }
+    }
+}
+
+VOID DreamAVGetProcessAuditStatus(_Out_ PDREAMAV_PROCESS_AUDIT_STATUS Status)
+{
+    KIRQL oldIrql;
+    RtlZeroMemory(Status, sizeof(*Status));
+    Status->CallbackRegistered = g_ProcessRegistered ? 1u : 0u;
+    Status->CallbackStatus = g_ProcessRegistered ? (ULONG)STATUS_SUCCESS
+                                                 : (ULONG)STATUS_DEVICE_NOT_READY;
+    Status->MaxEvents = DREAMAV_MAX_PROCESS_EVENTS;
+    Status->TotalObserved = (ULONG)InterlockedCompareExchange(&g_ProcessAuditObserved, 0, 0);
+    Status->TotalBlocked = (ULONG)InterlockedCompareExchange(&g_ProcessAuditBlocked, 0, 0);
+    KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
+    Status->QueuedEvents = g_ProcessEventCount;
+    Status->DroppedEvents = g_ProcessEventDropped;
+    KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+}
+
+NTSTATUS DreamAVProcessQueuePop(_Out_ PDREAMAV_PROCESS_EVENT Event)
+{
+    KIRQL oldIrql;
+    RtlZeroMemory(Event, sizeof(*Event));
+    if (!g_ProcessRegistered) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
+    if (g_ProcessEventCount == 0) {
+        KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+        return STATUS_NO_MORE_ENTRIES;
+    }
+    RtlCopyMemory(Event, &g_ProcessEvents[g_ProcessEventHead], sizeof(*Event));
+    g_ProcessEventHead = (g_ProcessEventHead + 1) % DREAMAV_MAX_PROCESS_EVENTS;
+    g_ProcessEventCount--;
+    KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+VOID DreamAVProcessQueueClear(VOID)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
+    g_ProcessEventHead = 0;
+    g_ProcessEventCount = 0;
+    KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+}
 
 static VOID DreamAVImageNotify(_In_opt_ PUNICODE_STRING FullImageName,
                                _In_ HANDLE ProcessId, _In_ PIMAGE_INFO ImageInfo)
