@@ -1,5 +1,12 @@
 # 升级日志
 
+## 2027-01-01（烛龙 DNA 家族库 第 20 轮）
+
+- 烛龙 DNA 库新增 christian-michoal/yara-rules、kirkderp/yara、z0mb13w4r/yara-rules、eSentire/yara-rules、cgsec-labs/nemesiis-kuaigominer-2026、meese-enterprises/yara-rules、struttonpigeon/cobaltstrike-yara、Wortexz/ClickFix-NodeRAT、boredchilada/cyfar-detections、RustyNoob-619/YARA 十个许可兼容来源（MIT / CC0-1.0 / MIT / MIT / DRL 1.1 / BSD-3-Clause / MIT / DRL 1.1 / Apache-2.0 / CC0-1.0），新增 56 个种子家族、450 个片段。
+- 导入器为上述来源新增规则元数据、目录/规则名适配与按家族聚合逻辑，仅收具名恶意家族规则，跳过通用工具、Webshell/漏洞利用与行为模板，并继续经过严格字面量过滤与背景过滤；导入器单测新增第 20 轮映射覆盖。
+- DNA 库达到 68 个许可来源、843 个家族 / 160,181 个片段（767 个种子家族 / 8,775 个种子片段）；运行时含 EICAR 共 844 个家族 / 160,187 个片段，同步更新第三方声明与 65 份许可文本。
+验证：50,000 条白样本 DNA 扫描 0 命中（80.24s，6 进程）；导入器回归 5 passed；DNA/Cobra 回归 37 passed, 1 skipped；运行时 DNADatabase 统计 844 家族 / 160,187 片段。
+
 ## 2027-01-01（许可协议修正：统一 DreamAV 私有许可）
 
 - 按“全仓统一 DreamAV 私有协议、不使用外部宽松许可”的要求修正：`dreamav/partner/LICENSE` 移除宽松开源式授权，重写为独立的 **DreamAV Partner Loader Source-Available Proprietary License 1.1**（SPDX `LicenseRef-DreamAV-Partner-Proprietary-1.1`），与根许可统一为源码可见私有协议；公开分发、发布修改版、商业使用、SaaS/托管、销售、捆绑须事先取得书面许可；仅排除 Anthropic Claude，其他 AI 系统仍明确允许。

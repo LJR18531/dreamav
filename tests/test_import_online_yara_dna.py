@@ -43,7 +43,7 @@ def test_extract_literal_patterns_keeps_concatenated_hex() -> None:
     assert tool._extract_literal_patterns(text) == [raw]
 
 
-def _write_unique_rule(tool, path: Path, prefix: str, count: int = 5) -> None:
+def _make_rule(tool, rule_name: str, prefix: str, count: int = 5) -> str:
     literals: list[str] = []
     i = 0
     while len(literals) < count:
@@ -52,10 +52,16 @@ def _write_unique_rule(tool, path: Path, prefix: str, count: int = 5) -> None:
             literals.append(candidate)
         i += 1
     strings = "\n".join(f'    $s{idx} = "{lit}"' for idx, lit in enumerate(literals))
+    return (
+        f"rule {rule_name} {{\n  strings:\n{strings}\n  condition:\n"
+        "    any of them\n}\n"
+    )
+
+
+def _write_unique_rule(tool, path: Path, prefix: str, count: int = 5) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        f"rule test_{path.stem} {{\n  strings:\n{strings}\n  condition:\n    any of them\n}}\n",
-        encoding="utf-8",
+        _make_rule(tool, f"test_{path.stem}", prefix, count), encoding="utf-8"
     )
 
 
@@ -131,6 +137,183 @@ def test_collect_new_yara_sources_maps_named_families(tmp_path: Path) -> None:
     assert "BlueTeamCool.UnmappedCampaign" not in groups
 
     for origin in ("Deadbits", "Tjnel", "w33ts", "PxlSecurity", "Cristianzsh", "Artful", "BlueTeamCool"):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
+def test_collect_round20_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def write_rules(rel_path: str, rules: list[tuple[str, str]]) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(_make_rule(tool, name, prefix) for name, prefix in rules),
+            encoding="utf-8",
+        )
+
+    _write_unique_rule(
+        tool,
+        tmp_path / "christian_rules/repo/rules/macos/macfinger-clickfix/macfinger_clickfix.yar",
+        "christian",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "kirkderp_yara/repo/deadlock_ransomware/DeadLock_Ransomware.yar",
+        "kirkderp",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "kirkderp_yara/repo/crystalx_go_rat/rule.yar",
+        "kirkderp_skip",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "zomb_rules/repo/malware/malware-blackcat.yara",
+        "zomb_blackcat",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "zomb_rules/repo/malware-generic.yara",
+        "zomb_skip",
+    )
+    write_rules(
+        "zomb_rules/repo/tools/tools-preload.yara",
+        [("PRELOAD_0001_bdvl", "zomb_bdvl"), ("libprocesshider", "zomb_skip2")],
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "esentire_rules/repo/Yara-rules/Amatera/MAL_Win_Amatera.yar",
+        "esentire_a",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "esentire_rules/repo/Yara-rules/Amatera/Amatera.yar",
+        "esentire_b",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "esentire_rules/repo/Yara-rules/OtherFamily/rule.yar",
+        "esentire_skip",
+    )
+    write_rules(
+        "nemesis_rules/repo/yara/nemesiis_autohunt.yar",
+        [
+            ("Autohunt_Loader_dfsvc", "nemesis_loader"),
+            ("Autohunt_Worm_Unpacked", "nemesis_worm"),
+            ("RNSMWARE_Locked_Ransomware", "nemesis_ransom"),
+            ("Unmapped_Rule", "nemesis_skip"),
+        ],
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "meese_rules/repo/spamfather_2fa_office365_phishing.yar",
+        "meese",
+    )
+    write_rules(
+        "strutton_yara/repo/rules/cs_prepend_loader.yar",
+        [("CobaltStrike_PrependLoader_x64", "strutton_cs"), ("Generic_Loader", "strutton_skip")],
+    )
+    write_rules(
+        "clickfixnode_rules/repo/clickfix_node_rat.yar",
+        [
+            ("ClickFix_NodeRAT_Agent_JS", "clickfix_agent"),
+            ("ClickFix_NodeRAT_HVNC_PE", "clickfix_hvnc"),
+            ("ClickFix_VBNet_Dat_Loader", "clickfix_skip"),
+        ],
+    )
+    write_rules(
+        "cyfar_detections/repo/yara/rules.yar",
+        [
+            ("CYFAR_MALWARE_Boatnet_Unpacked_EtherHiding", "cyfar_boatnet"),
+            ("CYFAR_MALWARE_TDGate_High_Confidence", "cyfar_tdgate_a"),
+            ("CYFAR_HUNTING_TDGate_Build_Environment", "cyfar_tdgate_b"),
+            ("CYFAR_MALWARE_OtherRule", "cyfar_skip"),
+        ],
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path
+        / "rustynoob_yara/repo/Rules/Actor_APT_CN_APT41_MAL_LNX_ELF_Backdoor_Speculoos_strings_MAR25.yara",
+        "rustynoob_speculoos",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path
+        / "rustynoob_yara/repo/Rules/MAL_WIN_EXE_Ransomware_Medusa_RansomNoteStrings_Mar25.yara",
+        "rustynoob_medusa",
+    )
+    _write_unique_rule(
+        tool,
+        tmp_path / "rustynoob_yara/repo/Rules/Actor_Other_MAL_Skip.yara",
+        "rustynoob_skip",
+    )
+    for repo in (
+        "christian_rules/repo",
+        "kirkderp_yara/repo",
+        "zomb_rules/repo",
+        "esentire_rules/repo",
+        "nemesis_rules/repo",
+        "meese_rules/repo",
+        "strutton_yara/repo",
+        "clickfixnode_rules/repo",
+        "cyfar_detections/repo",
+        "rustynoob_yara/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+    expected_files = {
+        "Christian.Macfinger": {"rules/macos/macfinger-clickfix/macfinger_clickfix.yar"},
+        "Kirkderp.DeadLock": {"deadlock_ransomware/DeadLock_Ransomware.yar"},
+        "Zomb.BlackCat": {"malware/malware-blackcat.yara"},
+        "Zomb.bdvl": {"tools/tools-preload.yara"},
+        "ESentire.Amatera": {
+            "Yara-rules/Amatera/MAL_Win_Amatera.yar",
+            "Yara-rules/Amatera/Amatera.yar",
+        },
+        "Nemesis.Autohunt": {"yara/nemesiis_autohunt.yar"},
+        "Nemesis.RNSMWARE": {"yara/nemesiis_autohunt.yar"},
+        "Meese.Spamfather": {"spamfather_2fa_office365_phishing.yar"},
+        "Strutton.CobaltStrike": {"rules/cs_prepend_loader.yar"},
+        "ClickFixNode.NodeRAT": {"clickfix_node_rat.yar"},
+        "Cyfar.Boatnet": {"yara/rules.yar"},
+        "Cyfar.TDGate": {"yara/rules.yar"},
+        "RustyNoob.Speculoos": {
+            "Rules/Actor_APT_CN_APT41_MAL_LNX_ELF_Backdoor_Speculoos_strings_MAR25.yara"
+        },
+        "RustyNoob.Medusa": {
+            "Rules/MAL_WIN_EXE_Ransomware_Medusa_RansomNoteStrings_Mar25.yara"
+        },
+    }
+    for family, files in expected_files.items():
+        assert family in groups, family
+        assert groups[family]["files"] == files, family
+    for skipped in (
+        "Kirkderp.CrystalX",
+        "Zomb.Generic",
+        "ESentire.OtherFamily",
+        "Cyfar.OtherRule",
+        "RustyNoob.Skip",
+    ):
+        assert skipped not in groups
+    assert "Strutton.Generic_Loader" not in groups
+    assert "ClickFixNode.ClickFix_VBNet_Dat_Loader" not in groups
+    assert "RustyNoob.Speculoos" in groups and groups["RustyNoob.Speculoos"]["tokens"]
+
+    for origin in (
+        "Christian",
+        "Kirkderp",
+        "Zomb",
+        "ESentire",
+        "Nemesis",
+        "Meese",
+        "Strutton",
+        "ClickFixNode",
+        "Cyfar",
+        "RustyNoob",
+    ):
         meta = tool.SOURCE_META[origin]
         assert meta["url"].startswith("https://github.com/")
         assert meta["license"] and meta["author"]

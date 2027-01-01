@@ -391,6 +391,66 @@ SOURCE_META = {
         "license_url": "https://opensource.org/licenses/MIT",
         "author": "Luke Wilkinson (blueteam.cool)",
     },
+    "Christian": {
+        "url": "https://github.com/christian-michoal/yara-rules",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Christian Young (christian-michoal)",
+    },
+    "Kirkderp": {
+        "url": "https://github.com/kirkderp/yara",
+        "license": "CC0-1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "author": "kirkderp (derp.ca)",
+    },
+    "Zomb": {
+        "url": "https://github.com/z0mb13w4r/yara-rules",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "Kyle Wickens (z0mb13w4r)",
+    },
+    "ESentire": {
+        "url": "https://github.com/eSentire/yara-rules",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "eSentire, Inc.",
+    },
+    "Nemesis": {
+        "url": "https://github.com/cgsec-labs/nemesiis-kuaigominer-2026",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/SigmaHQ/Detection-Rule-License",
+        "author": "CGSEC",
+    },
+    "Meese": {
+        "url": "https://github.com/meese-enterprises/yara-rules",
+        "license": "BSD-3-Clause",
+        "license_url": "https://opensource.org/licenses/BSD-3-Clause",
+        "author": "Meese Enterprises",
+    },
+    "Strutton": {
+        "url": "https://github.com/struttonpigeon/cobaltstrike-yara",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "struttonpigeon",
+    },
+    "ClickFixNode": {
+        "url": "https://github.com/Wortexz/ClickFix-NodeRAT",
+        "license": "Detection Rule License 1.1",
+        "license_url": "https://github.com/SigmaHQ/Detection-Rule-License",
+        "author": "Lukas Apynis (Wortexz)",
+    },
+    "Cyfar": {
+        "url": "https://github.com/boredchilada/cyfar-detections",
+        "license": "Apache-2.0",
+        "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+        "author": "CYFAR (cyfar.ca / boredchilada)",
+    },
+    "RustyNoob": {
+        "url": "https://github.com/RustyNoob-619/YARA",
+        "license": "CC0-1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "author": "RustyNoob-619",
+    },
 }
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
@@ -541,6 +601,90 @@ BLUETEAMCOOL_FAMILIES = {
     "star-rmm-turf-war": "StarRMMTurfWar",
     "superlork-ton-rat": "SuperlorkTonRAT",
     "wmail-service-stego-beacon": "WMailServiceStegoBeacon",
+}
+
+# kirkderp/yara（CC0-1.0）：按家族目录聚合；CrystalX/Eimeria 等不足 4 片段不纳入。
+KIRKDERP_FAMILIES = {
+    "deadlock_ransomware": "DeadLock",
+    "enmity_stealer_260507": "EnmityStealer",
+    "poisonx_windowstelemetry": "PoisonX",
+    "silverfox_panasonic_sauron_loader": "SilverFox",
+    "vidar_v1_5_go": "Vidar",
+}
+
+# z0mb13w4r/yara-rules（MIT）：仅取高专有度具名家族规则；PEiD/packer、通用工具、
+# 多家族混装 generic 与短代码指令串不纳入。
+ZOMB_FAMILIES = {
+    "malware/linux-trojan-gafgyt.yara": "Gafgyt",
+    "malware/linux-trojan-mirai.yara": "Mirai",
+    "malware/malware-blackcat.yara": "BlackCat",
+}
+
+# cgsec-labs/nemesiis-kuaigominer-2026（规则 DRL 1.1）：按规则名聚合相关组件。
+NEMESIS_RULE_FAMILIES = {
+    "Autohunt_Loader_dfsvc": "Autohunt",
+    "Autohunt_Worm_Unpacked": "Autohunt",
+    "Autohunt_Worm_Memory": "Autohunt",
+    "RNSMWARE_Locked_Ransomware": "RNSMWARE",
+}
+
+# Wortez/ClickFix-NodeRAT（YARA 规则 DRL 1.1）：NodeRAT Agent 与 HVNC 组件聚合。
+CLICKFIXNODE_RULE_FAMILIES = {
+    "ClickFix_NodeRAT_Agent_JS": "NodeRAT",
+    "ClickFix_NodeRAT_HVNC_PE": "NodeRAT",
+}
+
+# boredchilada/cyfar-detections（Apache-2.0）：按策略/家族规则名前缀聚合；
+# 通用 PHP 后门片段、单条通用 Webshell/漏洞规则与工具类规则不纳入。
+CYFAR_FAMILY_MARKERS = {
+    "Boatnet": ("Boatnet",),
+    "CogniCleaner": ("CogniCleaner",),
+    "AdaptixC2": ("AdaptixC2",),
+    "Hcons": ("Hcons",),
+    "WordPressWT": ("WordPress_WT_Backdoor",),
+    "WordPressFakeSucuri": ("WordPress_Fake_Sucuri",),
+    "WordPressEasypost": ("WordPress_Easypost",),
+    "n4d": ("n4d",),
+    "NebulaImplant": ("NebulaImplant",),
+    "PaladinLoader": ("Paladin_Loader",),
+    "ProtokolClient": ("ProtokolClient",),
+    "SnowlightVShell": ("SNOWLIGHT", "VShell"),
+    "TDGate": ("TDGate",),
+    "VoidLink": ("VoidLink",),
+    "DockerPwn": ("DockerPwn",),
+    "Silasloit": ("Silasloit",),
+}
+
+# RustyNoob-619/YARA（CC0-1.0）：仅取经严格字面量与误报评估的具名 APT/恶意家族；
+# 通用工具（SoCat/Chisel）、行为/TTP 模板、Android 权限清单与通用脚本/API 规则跳过。
+RUSTYNOOB_FAMILIES = {
+    "actor_apt_cn_amaranthdragon_mal_script_bat_loader_unknown_feb26.yara": "AmaranthDragon",
+    "actor_apt_cn_apt41_mal_lnx_elf_backdoor_speculoos_strings_mar25.yara": "Speculoos",
+    "actor_apt_cn_multiple_mal_lnx_elf_backdoor_voidlink_strings_jan26.yara": "VoidLink",
+    "actor_apt_cn_rudepanda_mal_win_dll_rat_tollbooth_multiple_feb26.yara": "Tollbooth",
+    "actor_apt_cn_unc2814_mal_lnx_elf_rat_gridtide_multiple_mar26.yara": "GridTide",
+    "actor_apt_dprk_lazarus_mal_javascript_strings_mar25.yara": "Lazarus",
+    "actor_apt_dprk_unknown_mal_indicators_strings_feb26.yara": "DPRKUnknown",
+    "actor_apt_earthestries_mal_win_exe_loader_draculoader_strings_mar25.yara": "Draculoader",
+    "actor_apt_ir_apt35_mal_artifacts_02_feb26.yara": "APT35",
+    "actor_apt_ru_uac0099_mal_hta__loader_strings_jan25.yara": "UAC0099",
+    "actor_apt_ru_turla_mal_win_dll_implant_tinyturla_strings_feb24.yara": "TinyTurla",
+    "actor_crime_tag124_mal_win_exe_loader_cleanuploader_strings_feb25.yara": "CleanUpLoader",
+    "actor_unk_craftycamel_mal_loader_sosano_strings_mar25.yara": "Sosano",
+    "mal_lnx_elf_backdoor_zipline_feb24.yara": "ZipLine",
+    "mal_lnx_elf_go_ransomware_blacklock_strings_mar25.yara": "BlackLock",
+    "mal_elf_backdoor_ghostpenguin_strings_jan26.yara": "GhostPenguin",
+    "mal_lnx_elf_rat_bifrost_strings_mar24.yara": "Bifrost",
+    "mal_lnx_elf_rat_dinodas_strings_apr24.yara": "Dinodas",
+    "mal_lnx_elf_rootkit_symbiote_strings_feb25.yara": "Symbiote",
+    "mal_win_exe_ransomware_j_mar25.yara": "JRansomware",
+    "mal_win_exe_ransomware_medusa_ransomnotestrings_mar25.yara": "Medusa",
+    "mal_win_exe_ransomware_nevada_strings_feb24.yara": "Nevada",
+    "mal_win_exe_ransomware_pe32s_feb25.yara": "PE32s",
+    "mal_win_exe_ransomware_vgod_strings_feb25.yara": "VGod",
+    "mal_win_exe_ransomware_ymir_strings_feb25.yara": "Ymir",
+    "mal_win_exe_stealer_rustystealer_feb24.yara": "RustyStealer",
+    "mal_win_pe_ransomware_slug_ransomwarenotestrings_jan24.yara": "Slug",
 }
 
 # JPCERT/CC jpcert-yara（BSD-3-Clause）：APT 目录按组织聚合；other/ 只取
@@ -1742,6 +1886,125 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
                     continue
                 _add_rule(groups, f"BlueTeamCool.{fam_name}", "BlueTeamCool", p,
                           f"campaigns/{rel.as_posix()}")
+    # christian-michoal/yara-rules（MIT）：Macfinger ClickFix 窃密活动规则族。
+    ch_parent = rules_root / "christian_rules"
+    ch_base = _repo_base(ch_parent)
+    if ch_base is not None:
+        p = ch_base / "rules" / "macos" / "macfinger-clickfix" / "macfinger_clickfix.yar"
+        if p.is_file():
+            _add_rule(groups, "Christian.Macfinger", "Christian", p,
+                      p.relative_to(ch_base).as_posix())
+    # kirkderp/yara（CC0-1.0）：仅取映射表中的具名家族目录。
+    kd_parent = rules_root / "kirkderp_yara"
+    kd_base = _repo_base(kd_parent)
+    if kd_base is not None:
+        for p in _rule_files(kd_base):
+            rel = p.relative_to(kd_base)
+            if len(rel.parts) < 2:
+                continue
+            fam_name = KIRKDERP_FAMILIES.get(rel.parts[0].lower())
+            if not fam_name:
+                continue
+            _add_rule(groups, f"Kirkderp.{fam_name}", "Kirkderp", p, rel.as_posix())
+    # z0mb13w4r/yara-rules（MIT）：仅取高专有度具名家族；bdvl 只取 rootkit 规则。
+    zb_parent = rules_root / "zomb_rules"
+    zb_base = _repo_base(zb_parent)
+    if zb_base is not None:
+        for rel, fam_name in ZOMB_FAMILIES.items():
+            p = zb_base / rel
+            if p.is_file():
+                _add_rule(groups, f"Zomb.{fam_name}", "Zomb", p, rel)
+        preload = zb_base / "tools" / "tools-preload.yara"
+        if preload.is_file():
+            text = preload.read_text(encoding="utf-8", errors="ignore")
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name == "PRELOAD_0001_bdvl":
+                    _add_rule_text(groups, "Zomb.bdvl", "Zomb", block,
+                                   "tools/tools-preload.yara")
+    # eSentire/yara-rules（MIT）：Amatera 家族目录下多规则/多文件聚合。
+    es_parent = rules_root / "esentire_rules"
+    es_base = _repo_base(es_parent)
+    if es_base is not None:
+        am = es_base / "Yara-rules" / "Amatera"
+        if am.is_dir():
+            for p in _rule_files(am):
+                _add_rule(groups, "ESentire.Amatera", "ESentire", p,
+                          p.relative_to(es_base).as_posix())
+    # cgsec-labs/nemesiis-kuaigominer-2026（规则 DRL 1.1）：按规则名归入两家族。
+    nm_parent = rules_root / "nemesis_rules"
+    nm_base = _repo_base(nm_parent)
+    if nm_base is not None:
+        p = nm_base / "yara" / "nemesiis_autohunt.yar"
+        if p.is_file():
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            for rule_name, block in _iter_rule_blocks(text):
+                fam_name = NEMESIS_RULE_FAMILIES.get(rule_name)
+                if fam_name:
+                    _add_rule_text(groups, f"Nemesis.{fam_name}", "Nemesis", block,
+                                   "yara/nemesiis_autohunt.yar")
+    # meese-enterprises/yara-rules（BSD-3-Clause）：Spamfather 2FA 钓鱼套件。
+    ms_parent = rules_root / "meese_rules"
+    ms_base = _repo_base(ms_parent)
+    if ms_base is not None:
+        p = ms_base / "spamfather_2fa_office365_phishing.yar"
+        if p.is_file():
+            _add_rule(groups, "Meese.Spamfather", "Meese", p,
+                      "spamfather_2fa_office365_phishing.yar")
+    # struttonpigeon/cobaltstrike-yara（MIT）：仅聚合具名 CobaltStrike_* 规则，
+    # 跳过通用 PowerShell/Shellcode/PE 模板与 index 辅助文件。
+    st_parent = rules_root / "strutton_yara"
+    st_base = _repo_base(st_parent)
+    if st_base is not None:
+        for p in _rule_files(st_base):
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            rel_name = p.relative_to(st_base).as_posix()
+            for rule_name, block in _iter_rule_blocks(text):
+                if rule_name.startswith("CobaltStrike_"):
+                    _add_rule_text(groups, "Strutton.CobaltStrike", "Strutton",
+                                   block, rel_name)
+    # Wortez/ClickFix-NodeRAT（规则 DRL 1.1）：NodeRAT 组件规则聚合。
+    cf_parent = rules_root / "clickfixnode_rules"
+    cf_base = _repo_base(cf_parent)
+    if cf_base is not None:
+        p = cf_base / "clickfix_node_rat.yar"
+        if p.is_file():
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            for rule_name, block in _iter_rule_blocks(text):
+                fam_name = CLICKFIXNODE_RULE_FAMILIES.get(rule_name)
+                if fam_name:
+                    _add_rule_text(groups, f"ClickFixNode.{fam_name}", "ClickFixNode",
+                                   block, "clickfix_node_rat.yar")
+    # boredchilada/cyfar-detections（Apache-2.0）：按规则名前缀归入具名家族，
+    # 未命中的通用 Web/PHP/漏洞利用规则跳过。
+    cy_parent = rules_root / "cyfar_detections"
+    cy_base = _repo_base(cy_parent)
+    if cy_base is not None:
+        yara_dir = cy_base / "yara"
+        if yara_dir.is_dir():
+            for p in _rule_files(yara_dir):
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                rel_name = p.relative_to(cy_base).as_posix()
+                for rule_name, block in _iter_rule_blocks(text):
+                    fam_name = next(
+                        (name for name, markers in CYFAR_FAMILY_MARKERS.items()
+                         if any(marker in rule_name for marker in markers)),
+                        None,
+                    )
+                    if fam_name:
+                        _add_rule_text(groups, f"Cyfar.{fam_name}", "Cyfar", block,
+                                       rel_name)
+    # RustyNoob-619/YARA（CC0-1.0）：仅取映射表中的具名 APT/恶意家族规则。
+    rn_parent = rules_root / "rustynoob_yara"
+    rn_base = _repo_base(rn_parent)
+    if rn_base is not None:
+        rules_dir = rn_base / "Rules"
+        if rules_dir.is_dir():
+            for p in _rule_files(rules_dir):
+                fam_name = RUSTYNOOB_FAMILIES.get(p.name.lower())
+                if not fam_name:
+                    continue
+                _add_rule(groups, f"RustyNoob.{fam_name}", "RustyNoob", p,
+                          p.relative_to(rn_base).as_posix())
     return groups
 
 
