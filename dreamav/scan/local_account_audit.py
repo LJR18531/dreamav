@@ -224,8 +224,9 @@ def _normalize_user(raw: dict[str, Any]) -> dict[str, Any] | None:
         "password_changeable": password_changeable,
         "description": _clean_text(raw.get("description", raw.get("Description")), 200),
         "last_logon": last_logon,
-        "builtin_administrator": sid.endswith("-500") or name.casefold() == "administrator",
-        "builtin_guest": sid.endswith("-501") or name.casefold() == "guest",
+        # 有 SID 时只信 SID，避免普通账户取名为 administrator/guest 被误当成内置账户。
+        "builtin_administrator": (sid.endswith("-500") if sid else name.casefold() == "administrator"),
+        "builtin_guest": (sid.endswith("-501") if sid else name.casefold() == "guest"),
         "system_account": name.casefold() in _SYSTEM_ACCOUNT_NAMES,
     }
 

@@ -20,7 +20,9 @@ from ..scan import (
     crash_doctor,
     disk_health,
     eventlog_audit,
+    exploit_mitigation_audit,
     firewall_guard,
+    installer_update_audit,
     junk_cleaner,
     local_account_audit,
     path_env_audit,
@@ -32,6 +34,7 @@ from ..scan import (
     tls_security_audit,
     uninstall_leftover,
     usb_storage_audit,
+    wifi_security_audit,
     windows_update,
 )
 from .experience import ExperienceCenter
@@ -125,6 +128,9 @@ class SecuritySuite:
                 {"id": "tls_security", "label": "TLS 与 .NET 强加密配置体检", "ready": os.name == "nt"},
                 {"id": "print_security", "label": "打印服务与 Point-and-Print 策略体检", "ready": os.name == "nt"},
                 {"id": "recovery_readiness", "label": "系统还原与卷影副本恢复能力体检", "ready": os.name == "nt"},
+                {"id": "wifi_security", "label": "Wi-Fi 与 WLAN 配置安全体检", "ready": os.name == "nt"},
+                {"id": "installer_update", "label": "Windows Installer 提权与更新源策略体检", "ready": os.name == "nt"},
+                {"id": "exploit_mitigation", "label": "系统漏洞利用缓解配置体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -362,6 +368,18 @@ class SecuritySuite:
     # ------------------------------------------------------------ 系统还原与卷影副本恢复能力体检
     def recovery_readiness_scan(self) -> dict[str, Any]:
         return recovery_readiness_audit.scan_recovery_readiness()
+
+    # ------------------------------------------------------------ Wi-Fi 与 WLAN 配置安全体检
+    def wifi_security_scan(self) -> dict[str, Any]:
+        return wifi_security_audit.scan_wifi_security()
+
+    # ------------------------------------------------------------ Windows Installer 提权与更新源策略体检
+    def installer_update_scan(self) -> dict[str, Any]:
+        return installer_update_audit.scan_installer_update()
+
+    # ------------------------------------------------------------ 系统漏洞利用缓解配置体检
+    def exploit_mitigation_scan(self) -> dict[str, Any]:
+        return exploit_mitigation_audit.scan_exploit_mitigations()
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

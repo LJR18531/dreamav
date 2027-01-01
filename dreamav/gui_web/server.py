@@ -138,6 +138,7 @@ _SECURITY_READS = {
     "clock_sync_scan", "platform_security_scan", "usb_storage_scan",
     "local_account_scan", "connection_scan", "eventlog_scan",
     "tls_security_scan", "print_security_scan", "recovery_readiness_scan",
+    "wifi_security_scan", "installer_update_scan", "exploit_mitigation_scan",
 }
 # 高级防护中心：advanced_action 为写入口，advanced_query/status/i18n_bundle 只读
 _ADVANCED_WRITES = {"advanced_action"}

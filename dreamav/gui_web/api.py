@@ -4465,6 +4465,30 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "findings": []}
 
+    # ---- Wi-Fi 与 WLAN 配置安全体检（只读，不读取密钥）
+    def wifi_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().wifi_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "profiles": []}
+
+    # ---- Windows Installer 提权与更新源策略体检（只读）
+    def installer_update_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().installer_update_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": []}
+
+    # ---- 系统漏洞利用缓解配置体检（只读）
+    def exploit_mitigation_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().exploit_mitigation_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "protections": []}
+
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
         try:

@@ -376,13 +376,15 @@ def analyze_connections(raw_connections: list[dict[str, Any]], *,
     public_count = sum(1 for c in connections if c["remote_scope"] == "public")
     private_count = sum(1 for c in connections if c["remote_scope"] == "private")
     unknown_count = sum(1 for c in connections if c["remote_scope"] == "unknown")
-    total_established = len(seen) + invalid_count
+    # seen 仅包含协议/端口有效且去重后的已建立 TCP 记录；不能把无效行也算入已建立连接数。
+    total_established = len(seen)
     return {
         "ok": True,
         "status": "warn" if counts["high"] or counts["medium"] else "ok",
         "connections": connections[:_MAX_CONNECTIONS],
         "connection_count": len(connections),
         "total_established_count": total_established,
+        "invalid_row_count": invalid_count,
         "loopback_count": loopback_count,
         "public_count": public_count,
         "private_count": private_count,
@@ -404,7 +406,7 @@ def _base_result() -> dict[str, Any]:
     return {
         "ok": False, "error": "", "status": "ok",
         "connections": [], "connection_count": 0, "total_established_count": 0,
-        "loopback_count": 0, "public_count": 0, "private_count": 0, "unknown_count": 0,
+        "invalid_row_count": 0, "loopback_count": 0, "public_count": 0, "private_count": 0, "unknown_count": 0,
         "process_count": 0, "processes": [], "findings": [],
         "high_count": 0, "medium_count": 0, "low_count": 0, "info_count": 0,
         "finding_count": 0, "truncated": False, "note": "",

@@ -2412,6 +2412,177 @@
     $('#suite-recovery-scan')?.addEventListener('click', scanRecoveryReadiness);
   }
 
+  /* ------------------------------------------------------------ Wi-Fi 与 WLAN 配置安全体检 */
+  function renderWifiSecurity(res) {
+    const pill = $('#suite-wifi-pill');
+    const summary = $('#suite-wifi-summary');
+    const list = $('#suite-wifi-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 Wi-Fi 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 Wi-Fi 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const profiles = res.profiles || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (res.profiles_dir_present === false && !profiles.length) {
+      if (pill) pill.textContent = '未检测到 WLAN 配置';
+      if (summary) summary.textContent = '未检测到 WLAN 配置目录（可能没有无线网卡，或系统从未保存 Wi-Fi 配置）。';
+      list.innerHTML = '<div class="enh-empty">未检测到已保存的 WLAN 配置文件</div>';
+      return;
+    }
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : 'WLAN 配置正常');
+    if (summary) {
+      summary.textContent = `只读检查：去重后 WLAN 配置 ${res.profile_count || 0} 个（读取文件 ${res.file_count || 0} 个）· 自动连接 ${res.auto_connect_count || 0} 个 · 开放网络 ${res.open_count || 0} 个（自动连接 ${res.open_auto_count || 0}）· WEP ${res.wep_count || 0} 个；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 10).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    profiles.slice(0, 20).forEach((p) => {
+      const catLabel = p.category === 'open' ? '开放网络' : (p.category === 'wep' ? 'WEP 旧加密' : (p.category === 'wpa3' ? 'WPA3' : (p.category === 'unknown' ? '认证未知' : '加密网络')));
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(p.ssid || p.name || '未知网络')} <span class="enh-chip">${esc(p.authentication || '未知')} / ${esc(p.encryption || '未知')}</span></div>` +
+        `<div class="enh-row-sub">${esc(p.connection_mode_label || '连接模式未知')} · ${esc(catLabel)}${p.use_one_x ? ' · 802.1X' : ''}</div></div></div>`);
+    });
+    const hidden = Math.max(0, profiles.length - 20);
+    if (hidden) rows.push(`<div class="enh-empty">其余 ${hidden} 个 WLAN 配置未在列表中展示</div>`);
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未检测到已保存的 WLAN 配置文件</div>';
+  }
+
+  async function scanWifiSecurity() {
+    const pill = $('#suite-wifi-pill');
+    const scanBtn = $('#suite-wifi-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderWifiSecurity(await api('wifi_security_scan'));
+    } catch (error) {
+      renderWifiSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindWifiSecurity() {
+    $('#suite-wifi-scan')?.addEventListener('click', scanWifiSecurity);
+  }
+
+  /* ------------------------------------------------------------ Windows Installer 提权与更新源策略体检 */
+  function renderInstallerUpdate(res) {
+    const pill = $('#suite-installer-pill');
+    const summary = $('#suite-installer-summary');
+    const list = $('#suite-installer-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描安装与更新源策略失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描安装与更新源策略失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '未发现弱化策略');
+    const val = (v) => (v === null || v === undefined ? '未配置' : v);
+    if (summary) {
+      summary.textContent = `只读检查：AlwaysInstallElevated ${res.always_install_elevated_label || '未同时启用'}（HKLM=${val(res.always_install_elevated_hklm)} · HKCU=${val(res.always_install_elevated_hkcu)}）· 更新源：${res.wu_source_label || '使用 Windows Update 默认'}；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 12).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">Windows Installer 提权策略</div>` +
+      `<div class="enh-row-sub">HKLM AlwaysInstallElevated=${esc(val(res.always_install_elevated_hklm))} · HKCU AlwaysInstallElevated=${esc(val(res.always_install_elevated_hkcu))} · EnableUserControl=${esc(val(res.enable_user_control))}（${esc(res.enable_user_control_label || '未配置')}）</div></div></div>`);
+    rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">Windows Update 更新源策略</div>` +
+      `<div class="enh-row-sub">WUServer=${esc(res.wu_server || '未配置')} · WUStatusServer=${esc(res.wu_status_server || '未配置')} · UseWUServer=${esc(val(res.use_wu_server))}</div></div></div>`);
+    rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">Windows Update 访问与自动更新策略</div>` +
+      `<div class="enh-row-sub">DisableWindowsUpdateAccess=${esc(val(res.disable_wu_access))} · NoAutoUpdate=${esc(val(res.no_auto_update))} · DoNotConnectToWindowsUpdateInternetLocations=${esc(val(res.do_not_connect_internet_locations))} · AUOptions=${esc(val(res.au_options))}</div></div></div>`);
+    list.innerHTML = rows.join('');
+  }
+
+  async function scanInstallerUpdate() {
+    const pill = $('#suite-installer-pill');
+    const scanBtn = $('#suite-installer-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderInstallerUpdate(await api('installer_update_scan'));
+    } catch (error) {
+      renderInstallerUpdate({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindInstallerUpdate() {
+    $('#suite-installer-scan')?.addEventListener('click', scanInstallerUpdate);
+  }
+
+  /* ------------------------------------------------------------ 系统漏洞利用缓解配置体检 */
+  function renderExploitMitigation(res) {
+    const pill = $('#suite-mitigation-pill');
+    const summary = $('#suite-mitigation-summary');
+    const list = $('#suite-mitigation-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描漏洞利用缓解配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描漏洞利用缓解配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const protections = res.protections || [];
+    if (res.available === false) {
+      if (pill) pill.textContent = '组件不可用';
+      const msg = (res.warnings && res.warnings[0]) || '当前系统未提供 Get-ProcessMitigation';
+      if (summary) summary.textContent = msg;
+      list.innerHTML = `<div class="enh-empty">${esc(msg)}</div>`;
+      return;
+    }
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '系统缓解配置正常');
+    if (summary) {
+      summary.textContent = `只读检查：系统漏洞利用缓解 ${res.protection_count || 0} 项 · 显式关闭 ${res.explicitly_disabled_count || 0} 项（核心 ${res.core_disabled_count || 0} 项）· 显式启用 ${res.explicitly_enabled_count || 0} 项 · 未覆盖（系统默认）${res.unconfigured_count || 0} 项；需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 12).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    protections.slice(0, 20).forEach((p) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(p.label || p.key || '缓解项')} <span class="enh-chip">${esc(p.state_label || p.state || '')}</span></div>` +
+        `<div class="enh-row-sub">${p.core ? '核心默认防护' : '可选加固项'} · 状态：${esc(p.state || '')}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未读取到系统漏洞利用缓解配置</div>';
+  }
+
+  async function scanExploitMitigation() {
+    const pill = $('#suite-mitigation-pill');
+    const scanBtn = $('#suite-mitigation-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderExploitMitigation(await api('exploit_mitigation_scan'));
+    } catch (error) {
+      renderExploitMitigation({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindExploitMitigation() {
+    $('#suite-mitigation-scan')?.addEventListener('click', scanExploitMitigation);
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -2460,6 +2631,9 @@
     bindTlsSecurity();
     bindPrintSecurity();
     bindRecoveryReadiness();
+    bindWifiSecurity();
+    bindInstallerUpdate();
+    bindExploitMitigation();
   }
 
   window.DreamAVSecuritySuite = {

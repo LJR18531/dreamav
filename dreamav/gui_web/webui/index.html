@@ -1410,6 +1410,33 @@
             <div class="enh-muted" id="suite-recovery-summary">只读体检；发现项属于勒索事件后的恢复能力加固建议，不直接代表系统被入侵。</div>
             <div class="enh-list enh-compact" id="suite-recovery-list"><div class="enh-empty">点击「扫描恢复能力」检查 VSS/系统还原与恢复环境状态</div></div>
           </div>
+
+          <div class="panel-card" id="suite-wifi-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Wi-Fi 与 WLAN 配置安全体检</div><div class="enh-card-sub" title="只读解析 %ProgramData%\\Microsoft\\Wlansvc\\Profiles\\Interfaces 下的标准 WLAN 配置文件，仅读取 SSID、认证/加密方式、useOneX 与连接模式；不读取或输出 Wi-Fi 密码/密钥。开放网络自动连接与 WEP 给出需关注提示，开放网络手动保存、WPA1/TKIP 给出提示，WPA2/WPA3-AES 与未配置项不告警；不连接/断开网络、不调用 netsh、不修改 WLAN 配置。">只读检查已保存 Wi-Fi 是否使用开放/WEP/旧加密或自动连接开放网络。</div></div><span class="enh-pill" id="suite-wifi-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-wifi-scan">扫描 Wi-Fi 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-wifi-summary">只读体检；仅分析配置文件字段，不读取 Wi-Fi 密码或密钥。</div>
+            <div class="enh-list enh-compact" id="suite-wifi-list"><div class="enh-empty">点击「扫描 Wi-Fi 配置」检查已保存 WLAN 的认证、加密与自动连接设置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-installer-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Windows Installer 提权与更新源策略体检</div><div class="enh-card-sub" title="只读检查 HKLM/HKCU Software\\Policies\\Microsoft\\Windows\\Installer 的 AlwaysInstallElevated 与 EnableUserControl，以及 HKLM Software\\Policies\\Microsoft\\Windows\\WindowsUpdate 及 AU 子键的 WUServer、WUStatusServer、UseWUServer、DisableWindowsUpdateAccess、DoNotConnectToWindowsUpdateInternetLocations、NoAutoUpdate、AUOptions。仅当 HKLM 与 HKCU 同时 AlwaysInstallElevated=1 时判为高风险提权；未配置策略视为系统默认不告警，不因内网 WSUS 使用 HTTP 而告警；不运行 msiexec、不触发更新、不访问网络、不修改注册表或服务。">只读核对 MSI 提权配置与 Windows Update 更新源/访问策略。</div></div><span class="enh-pill" id="suite-installer-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-installer-scan">扫描安装与更新策略</button>
+            </div>
+            <div class="enh-muted" id="suite-installer-summary">只读体检；仅对显式启用提权/关闭更新访问或以 WSUS 为源却配置异常的策略给出提示。</div>
+            <div class="enh-list enh-compact" id="suite-installer-list"><div class="enh-empty">点击「扫描安装与更新策略」检查 AlwaysInstallElevated 与 Windows Update 源策略</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-mitigation-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">系统漏洞利用缓解配置体检</div><div class="enh-card-sub" title="只读调用系统自带 Windows PowerShell 的 Get-ProcessMitigation -System，检查系统级 DEP、ASLR 自底向上/高熵、SEHOP 是否被显式关闭，并展示 CFG、Strict CFG、强制重定位镜像、严格句柄、阻止远程镜像、阻止动态代码、禁止子进程、禁用扩展点、用户态影子栈等状态；未覆盖（NOTSET）表示使用系统默认，不当作关闭；组件不可用时如实提示；不修改任何进程缓解策略或注册表，不启动/终止进程。">只读检查系统级 DEP、ASLR、SEHOP 等漏洞利用缓解是否被显式关闭。</div></div><span class="enh-pill" id="suite-mitigation-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-mitigation-scan">扫描漏洞利用缓解</button>
+            </div>
+            <div class="enh-muted" id="suite-mitigation-summary">只读体检；未覆盖项表示使用 Windows 默认，仅对显式关闭核心防护给出关注提示。</div>
+            <div class="enh-list enh-compact" id="suite-mitigation-list"><div class="enh-empty">点击「扫描漏洞利用缓解」检查系统级 DEP/ASLR/SEHOP/CFG 等配置</div></div>
+          </div>
         </section>
 
         <!-- 高级防护中心 -->

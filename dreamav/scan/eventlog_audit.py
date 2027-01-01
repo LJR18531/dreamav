@@ -344,8 +344,6 @@ def analyze_eventlog_audit(snapshot: dict[str, Any]) -> dict[str, Any]:
             "mode": mode,
         }
         logs.append(row)
-        if len(logs) >= _MAX_LOGS:
-            break
         if enabled is False:
             _add_finding(
                 findings, "medium", "event_log_disabled",
@@ -360,6 +358,9 @@ def analyze_eventlog_audit(snapshot: dict[str, Any]) -> dict[str, Any]:
                 f"事件日志 {name} 最大容量仅 {row['max_size_text']}，较小容量会更快覆盖历史记录，影响审计追溯；Windows 默认通常为 20 MB 左右。",
                 f"在事件查看器属性或组策略中适当提高 {name} 日志最大大小（如 20 MB 或以上）。",
             )
+        # 上限用在前一条分析完成之后，避免第 _MAX_LOGS 条只展示不分析。
+        if len(logs) >= _MAX_LOGS:
+            break
 
     raw_cleared = snapshot.get("cleared_events")
     if isinstance(raw_cleared, dict):
@@ -376,9 +377,10 @@ def analyze_eventlog_audit(snapshot: dict[str, Any]) -> dict[str, Any]:
         when = _clean_text(raw.get("time") or raw.get("TimeCreated"), 60)
         row = {"log": log_name, "id": event_id, "time": when}
         cleared.append(row)
+        by_log.setdefault(log_name, []).append(row)
+        # 先归入 by_log 再判断上限，避免第 _MAX_CLEARED 条被截掉分组计数。
         if len(cleared) >= _MAX_CLEARED:
             break
-        by_log.setdefault(log_name, []).append(row)
     for log_name, items in sorted(by_log.items()):
         label = _LOG_LABELS.get(log_name, log_name)
         latest = max((item["time"] for item in items if item["time"]), default="")

@@ -343,3 +343,44 @@
 - 新增 `tests/test_suite_tools_102.py`（11 项）：TLS 正常/按需启用/未配置、旧 SSL 与旧 TLS 显式启用、TLS 1.2/1.3 禁用、配置值异常、.NET 强加密关闭与异常值、协议/运行时去重与排序、采集异常与 JSON 注入；打印策略正常与 Spooler 禁用/缺失/手动、全套弱化策略（1 高 + 3 需关注 + 1 提示）、异常值/启动类型、字符串 0/1 与采集异常；恢复能力正常、服务禁用/缺失、系统还原多来源禁用合并、配置禁用、恢复环境未检测到、异常值与采集异常；本地账户第 205 个风险用户仍检出且 `truncated=True`；伪 `winreg` 验证 USB 单类 50/51 条截断边界；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
 - 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_suite_tools_102.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **168 passed in 22.93s**；`node --check dreamav\gui_web\webui\security_suite.js clarity.js app.js` 通过；`compileall` 通过。
 - 真实只读冒烟（2027-01-01，本机，经 `WebApi`）：TLS `ok`（1 项协议配置/8 个 .NET 运行时/0 发现）；打印 `ok`（Spooler 自动/策略未配置/0 发现）；恢复能力 `ok`（VSS 与 swprv 手动/系统还原未配置禁用/检测到 ReAgent.xml/0 发现）。均为只读查询，未修改注册表/服务/策略/协议或还原配置，未发起网络请求、未安装或修改打印驱动，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。
+
+## 13. 新增只读体检小工具（Wi-Fi 配置/安装提权与更新源/漏洞利用缓解）与既有缺陷修复（2027-01-01）
+
+### 13.1 Wi-Fi 与 WLAN 配置安全体检（`dreamav/scan/wifi_security_audit.py`）
+
+- **只读来源**：只读扫描 `%ProgramData%\Microsoft\Wlansvc\Profiles\Interfaces\*\*.xml`，仅解析根节点为 `WLANProfile` 的标准配置（忽略 Wi-Fi Direct 托管热点等 `WLANAPProfile`），仅提取配置名/SSID、`authentication`、`encryption`、`useOneX` 与 `connectionMode`；**不读取或输出 `sharedKey`/`keyMaterial` 等密钥字段**。单文件上限 512 KiB、最多 400 个文件，异常 XML 计入 `parse_error_count`；不调用 netsh、不连接/断开网络、不修改 WLAN 配置或注册表；`snapshot`、`collector`、`profiles_dir` 可注入。
+- **判定规则（低误报）**：
+  - 去重键为（SSID、认证、加密、useOneX、连接模式），避免多网卡重复配置刷屏；
+  - 开放网络 + 自动连接：需关注（可能被伪造热点/中间人利用）；开放网络 + 手动连接：提示；WEP：需关注；WPA2-TKIP、WPA1：提示；
+  - WPA2/WPA3 + AES、未知认证字段不猜测、不告警；未知认证仅作为读取提示；同一类风险聚合为一条发现项，列出最多 8 个 SSID。
+- API `wifi_security_scan`（只读）；WebUI 新增「Wi-Fi 与 WLAN 配置安全体检」卡片（`suite-wifi-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：读取 27 个 XML，忽略 1 个软 AP 配置，去重后 15 个 WLAN 配置（自动连接 10 个、开放网络 4 个且其中 3 个自动连接、WEP 0 个、WPA3 8 个）；发现 2 项：3 个开放网络自动连接（需关注）、1 个开放网络手动保存（提示）。
+
+### 13.2 Windows Installer 提权与更新源策略体检（`dreamav/scan/installer_update_audit.py`）
+
+- **只读来源**：`winreg` 只读读取 HKLM/HKCU `Software\Policies\Microsoft\Windows\Installer` 的 `AlwaysInstallElevated`、`EnableUserControl`；HKLM `Software\Policies\Microsoft\Windows\WindowsUpdate` 的 `WUServer`、`WUStatusServer`、`DoNotConnectToWindowsUpdateInternetLocations`、`DisableWindowsUpdateAccess`，以及 `...\WindowsUpdate\AU` 的 `NoAutoUpdate`、`UseWUServer`、`AUOptions`。不运行 `msiexec`、不触发更新、不访问网络、不修改注册表或服务；不重复检查更新服务启动类型；`snapshot` 与 `collector` 可注入。
+- **判定规则（低误报）**：
+  - `AlwaysInstallElevated` 仅在 HKLM 与 HKCU 同时为 1 时判为高关注提权；仅单侧为 1 只给提示；值异常聚合提示；`EnableUserControl=1` 提示；
+  - 更新策略未配置视为 Windows Update 默认不告警；`DisableWindowsUpdateAccess=1` 需关注；`NoAutoUpdate=1` 提示；`DoNotConnectToWindowsUpdateInternetLocations=1` 且无有效 WUServer、或 `UseWUServer=1` 但无有效 WUServer 需关注；WUServer/WUStatusServer 非 http/https 完整 URL 提示；`AUOptions` 不在 2-5 提示；
+  - 企业内网 WSUS 使用 http:// 不告警，仅做 URL 基本格式校验；展示更新源时只显示 `scheme://host[:port]`，不输出 URL 中的用户名/口令/路径。
+- API `installer_update_scan`（只读）；WebUI 新增「Windows Installer 提权与更新源策略体检」卡片（`suite-installer-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：AlwaysInstallElevated 两侧均未配置（未同时启用）、EnableUserControl 未配置、更新源为 Windows Update 默认，0 发现、无读取提示。
+
+### 13.3 系统漏洞利用缓解配置体检（`dreamav/scan/exploit_mitigation_audit.py`）
+
+- **只读来源**：固定 Windows PowerShell 脚本调用系统自带 `Get-ProcessMitigation -System` 读取系统默认进程缓解策略，仅提取 DEP、ASLR 自底向上/高熵/强制重定位、SEHOP、CFG、Strict CFG、严格句柄、阻止远程镜像、阻止动态代码、禁止子进程创建、禁用扩展点、用户态影子栈（CET）等 13 项状态；不修改注册表或任何进程缓解策略、不启动/终止进程、不访问网络；`snapshot` 与 `collector` 可注入。
+- **判定规则（低误报）**：
+  - `NOTSET`（未覆盖）表示使用 Windows 默认，不当作关闭；只有核心默认防护被显式 OFF 才告警：DEP 高关注，ASLR 自底向上/高熵、SEHOP 需关注；
+  - 其他 CFG、严格句柄、阻止远程镜像等仅展示“已显式启用/已显式关闭/系统默认”事实，不因可选加固未启用告警；值异常聚合为提示；
+  - 系统不提供 `Get-ProcessMitigation` 组件时如实返回 `available=false` 与读取提示，不猜测配置。
+- API `exploit_mitigation_scan`（只读）；WebUI 新增「系统漏洞利用缓解配置体检」卡片（`suite-mitigation-card`）。本机真实只读扫描（2027-01-01，经 WebApi）：组件可用，13 项均为未覆盖（Windows 默认），核心显式禁用 0 项，0 发现、无读取提示。
+
+### 13.4 既有缺陷修复
+
+- **本地账户内置身份判定误报修复**：`local_account_audit` 原先只要账户名为 `administrator` 或 `guest` 就视为内置账户，普通账户取同名时会被误判；现存在 SID 时只按 SID 后缀 `-500`/`-501` 判定，仅 SID 缺失时才回退名称匹配。
+- **连接体检无效行计入已建立连接数修复**：`connection_audit` 原先 `total_established_count = len(seen) + invalid_count`，把 UDP/端口非法等无效行算入已建立连接数；现改为仅统计去重后的有效已建立 TCP 记录，并新增 `invalid_row_count` 单独展示无效行数。
+- **事件日志边界漏分析修复**：`eventlog_audit` 原先达到 20 条日志上限时在分析前 `break`，第 20 条日志不会被检查禁用/小容量；达到 50 条清空事件上限时在归入 `by_log` 前 `break`，第 50 条不计入清空发现聚合。现两处均改为先完成分析/分组再判断上限。
+
+### 13.5 验证（2027-01-01）
+
+- 新增 `tests/test_suite_tools_103.py`（14 项）：Wi-Fi 正常与风险聚合/多网卡去重/截断、真实临时目录 XML 解析（含 `keyMaterial` 哨兵值确认不读取不泄露、忽略 `WLANAPProfile`、hex SSID、损坏 XML 计数、缺少目录与异常注入）；安装提权/更新源正常、有效 WSUS 源不告警、高风险提权+更新策略组合、单侧残留、URL/AUOptions 异常、策略值异常与异常注入；漏洞利用缓解默认未覆盖不告警、核心显式关闭与可选 OFF 区分、值异常/组件不可用/异常注入；本地账户同名普通账户不误判内置账户、SID 缺失回退；连接体检无效行不计数；事件日志第 20 条日志与第 50 条清空事件边界；静态接线（API/server/HTML/JS/clarity/SecuritySuite）。
+- 回归命令：`pytest -q tests\test_security_suite.py tests\test_network_tools_094.py tests\test_file_shredder_094.py tests\test_r0_shred_095.py tests\test_system_tools_096.py tests\test_suite_tools_097.py tests\test_suite_tools_098.py tests\test_suite_tools_099.py tests\test_suite_tools_100.py tests\test_suite_tools_101.py tests\test_suite_tools_102.py tests\test_suite_tools_103.py tests\test_r0_client.py tests\test_service_hosts_070.py tests\test_shellex_smb_nsp_078.py tests\test_remote_access_guard_081.py`，结果 **182 passed in 19.99s**；`node --check dreamav\gui_web\webui\security_suite.js clarity.js app.js` 通过；`compileall` 通过。
+- 真实只读冒烟（2027-01-01，本机，经 `WebApi`）：Wi-Fi `warn`（15 个去重配置/自动连接 10/开放网络 4 且自动连接 3/WEP 0，2 项发现）；安装与更新源 `ok`（0 发现）；漏洞利用缓解 `ok`（13 项未覆盖/0 发现）。全程只读，未修改注册表/服务/策略/WLAN/更新设置，未读取 Wi-Fi 密钥，未发起网络请求，未运行 msiexec 或触发更新，未加载或构建任何内核驱动；新卡片未在浏览器中实际点击验证。
