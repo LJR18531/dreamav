@@ -19,6 +19,53 @@ def test_protocol_constants_expose_backup_port():
     assert fc.BACKUP_PORT == r"\DreamAVFilterBackupPort"
     assert fc.MESSAGE_BACKUP_REQUEST == 3
     assert fc.OP_WRITE == 3
+    assert fc.OP_DELETE == 4
+    assert fc.OP_RENAME == 5
+    assert fc.OP_TRUNCATE == 6
+
+
+def test_backup_message_decodes_all_destructive_operations():
+    expected = {
+        fc.OP_WRITE: "write",
+        fc.OP_DELETE: "delete",
+        fc.OP_RENAME: "rename",
+        fc.OP_TRUNCATE: "truncate",
+    }
+    for raw_operation, name in expected.items():
+        raw = fc._FileMessage()
+        raw.message_type = fc.MESSAGE_BACKUP_REQUEST
+        raw.operation = raw_operation
+        raw.request_id = 9
+        raw.path = r"\Device\HarddiskVolume1\tmp\x.txt"
+        item = fc._message_dict(raw)
+        assert item["message_type"] == "backup"
+        assert item["operation"] == name
+        assert item["request_id"] == 9
+
+
+def test_backup_runs_before_rename_delete_and_truncate(tmp_path):
+    broker = rb.PreWriteBackupBroker(tmp_path / "backup")
+    for index, operation in enumerate(("rename", "delete", "truncate")):
+        source = tmp_path / f"{operation}.txt"
+        source.write_text(f"original {operation}", encoding="utf-8")
+        assert broker.handle_message(
+            _event(str(source), operation=operation, request_id=100 + index)
+        ) == fc.DECISION_ALLOW
+    records = [
+        json.loads(line) for line in
+        (tmp_path / "backup" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [record["operation"] for record in records] == ["rename", "delete", "truncate"]
+    for record in records:
+        with open(record["backup"], "rb") as handle:
+            assert handle.read() == f"original {record['operation']}".encode("utf-8")
+    # Unknown operations must still be ignored without copying.
+    bad = tmp_path / "unknown.txt"
+    bad.write_text("should not back up", encoding="utf-8")
+    assert broker.handle_message(
+        _event(str(bad), operation="lock")
+    ) == fc.DECISION_ALLOW
+    assert broker.stats["backed_up"] == 3
 
 
 def test_backup_original_before_write_and_reply_allow(tmp_path):

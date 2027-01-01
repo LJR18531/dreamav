@@ -967,9 +967,11 @@ static PDREAMAV_CONNECTION DreamAVReferenceBackup(VOID)
 }
 
 /* 写前同步询问用户态勒索备份 broker；仅当 broker 明确返回 BLOCK 才阻断写入，
- * 超时/端口断开/非法响应一律快速放行，避免驱动拖死系统 I/O。 */
+ * 超时/端口断开/非法响应一律快速放行，避免驱动拖死系统 I/O。
+ * 除普通写入外，重命名/删除/截断等破坏性元数据操作也在落地前请求备份原文件。 */
 static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
-                                        _In_ PCFLT_RELATED_OBJECTS FltObjects)
+                                        _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                        _In_ ULONG Operation)
 {
     PDREAMAV_CONNECTION connection;
     PDREAMAV_FILE_MESSAGE request;
@@ -984,12 +986,15 @@ static BOOLEAN DreamAVSendBackupRequest(_In_ PFLT_CALLBACK_DATA Data,
         Data->RequestorMode != UserMode) {
         return FALSE;
     }
-    if (Data->Iopb->Parameters.Write.Length == 0) return FALSE;
+    if (Operation == DREAMAV_FILE_OP_WRITE &&
+        Data->Iopb->Parameters.Write.Length == 0) {
+        return FALSE;
+    }
     connection = DreamAVReferenceBackup();
     if (connection == NULL) return FALSE;
     requestId = (ULONG)InterlockedIncrement(&g_RequestId);
     request = DreamAVBuildMessage(Data, DREAMAV_MESSAGE_BACKUP_REQUEST,
-                                  DREAMAV_FILE_OP_WRITE, requestId, &status);
+                                  Operation, requestId, &status);
     if (request != NULL) {
         if (!DreamAVBackupThrottled(request->Path, request->PathChars)) {
             RtlZeroMemory(&reply, sizeof(reply));
@@ -1024,7 +1029,7 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreWrite(
     if (DreamAVAccessBlockWrite(Data, FltObjects)) {
         return FLT_IS_FASTIO_OPERATION(Data) ? FLT_PREOP_DISALLOW_FASTIO : FLT_PREOP_COMPLETE;
     }
-    if (DreamAVSendBackupRequest(Data, FltObjects)) {
+    if (DreamAVSendBackupRequest(Data, FltObjects, DREAMAV_FILE_OP_WRITE)) {
         Data->IoStatus.Status = STATUS_ACCESS_DENIED;
         Data->IoStatus.Information = 0;
         return FLT_PREOP_COMPLETE;
@@ -1065,6 +1070,7 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreSetInformation(
     BOOLEAN hasRoot;
     ULONG generation = 0;
     ULONG need;
+    ULONG backupOp = 0;
 
     *CompletionContext = NULL;
     if (!FLT_IS_IRP_OPERATION(Data) || buffer == NULL) {
@@ -1078,6 +1084,7 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreSetInformation(
         }
         ancestors = TRUE;
         need = DREAMAV_ACCESS_PERM_DELETE;
+        backupOp = DREAMAV_FILE_OP_DELETE;
         break;
     case FileDispositionInformationEx:
         if (length < sizeof(FILE_DISPOSITION_INFORMATION_EX) ||
@@ -1086,6 +1093,7 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreSetInformation(
         }
         ancestors = TRUE;
         need = DREAMAV_ACCESS_PERM_DELETE;
+        backupOp = DREAMAV_FILE_OP_DELETE;
         break;
     case FileRenameInformation:
     case FileRenameInformationEx:
@@ -1100,10 +1108,16 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreSetInformation(
             target->FileNameLength > length - nameOffset) {
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
+        if (ancestors) {
+            backupOp = DREAMAV_FILE_OP_RENAME;
+        }
         break;
     case FileAllocationInformation:
     case FileEndOfFileInformation:
     case FileValidDataLengthInformation:
+        need = DREAMAV_ACCESS_PERM_WRITE;
+        backupOp = DREAMAV_FILE_OP_TRUNCATE;
+        break;
     case FileBasicInformation:
         need = DREAMAV_ACCESS_PERM_WRITE;
         break;
@@ -1116,6 +1130,11 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI DreamAVPreSetInformation(
     }
     if (ReadULongAcquire(&g_AccessEnabled) != 0 &&
         DreamAVAccessBlockSetInfo(Data, FltObjects, target, ancestors, need)) {
+        return FLT_PREOP_COMPLETE;
+    }
+    if (backupOp != 0 && DreamAVSendBackupRequest(Data, FltObjects, backupOp)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
         return FLT_PREOP_COMPLETE;
     }
     return FLT_PREOP_SUCCESS_NO_CALLBACK;

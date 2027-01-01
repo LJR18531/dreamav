@@ -11,7 +11,8 @@
   `by_severity`、`by_source`、`max_score`、`severity`、`truncated`、`errors`。
 - 离线且无输入记录时标记为 `skipped`；开启 `live=True` 或显式传入记录才实际调用各审计器；
   单个来源异常写入 `errors`，不影响其他来源继续执行。
-- 测试：`tests/test_persistence_audit.py`（5 passed）。
+- CLI：`python -m dreamav.scan.persistence_audit [--sources tasks,wmi,services,path_env] [--all] [--limit 200] [--json]`。
+- 测试：`tests/test_persistence_audit.py`（6 passed，含 CLI JSON 与未知来源校验）。
 
 ## 2. 独立 AI 推理 worker（`dreamav/models/inference_worker.py`）
 

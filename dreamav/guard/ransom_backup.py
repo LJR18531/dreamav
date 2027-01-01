@@ -1,12 +1,13 @@
 """勒索写前备份用户态 broker（对接 DreamAVFilter 写前同步询问）。
 
-驱动在 ``IRP_MJ_WRITE`` 的 pre-op 中，对普通用户态写入向 ``\\DreamAVFilterBackupPort``
-发送 ``DREAMAV_MESSAGE_BACKUP_REQUEST`` 并短暂等待（默认 3 秒）。broker 收到后在
-写入落地前复制原文件到备份目录并记录 SHA-256 清单，然后回复 ALLOW；备份失败时按
-配置回复 BLOCK（默认 fail-open，避免磁盘满/备份目录异常拖死系统 I/O）。
+驱动在 ``IRP_MJ_WRITE`` 及重命名/删除/截断等破坏性 SetInformation 的 pre-op 中，
+向 ``\\DreamAVFilterBackupPort`` 发送 ``DREAMAV_MESSAGE_BACKUP_REQUEST`` 并短暂等待
+（默认 3 秒）。broker 收到后在变更落地前复制原文件到备份目录并记录 SHA-256 清单，
+然后回复 ALLOW；备份失败时按配置回复 BLOCK（默认 fail-open，避免磁盘满/备份目录
+异常拖死系统 I/O）。
 
 驱动仅对 broker 进程自身的写入跳过备份，防止递归；同一路径 2 秒内核态节流 +
-用户态 300 秒去重，避免大文件多块写入时重复复制。
+用户态 300 秒去重，避免大文件多块写入或连续重命名/删除时重复复制。
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from ..r0.filter_client import (
 
 DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024
 DEFAULT_DEDUPE_TTL = 300.0
+_BACKUP_OPERATIONS = frozenset({"write", "rename", "delete", "truncate"})
 
 
 class PreWriteBackupBroker:
@@ -95,10 +97,11 @@ class PreWriteBackupBroker:
         return True, str(destination), size, digest.hexdigest()
 
     def handle_message(self, event: dict[str, Any]) -> int:
-        """执行写前备份并返回 DREAMAV_DECISION_ALLOW / BLOCK。"""
+        """执行写前/变更前备份并返回 DREAMAV_DECISION_ALLOW / BLOCK。"""
         with self._lock:
             self.stats["received"] += 1
-        if event.get("message_type") != "backup" or event.get("operation") != "write":
+        operation = str(event.get("operation") or "").lower()
+        if event.get("message_type") != "backup" or operation not in _BACKUP_OPERATIONS:
             with self._lock:
                 self.stats["skipped"] += 1
                 self.stats["allowed"] += 1
@@ -146,7 +149,7 @@ class PreWriteBackupBroker:
                 return DECISION_ALLOW
             record = {
                 "time": time.time(), "path": path, "backup": backup_path,
-                "size": size, "sha256": digest,
+                "operation": operation, "size": size, "sha256": digest,
                 "process_id": int(event.get("process_id") or 0),
             }
             with self._lock:

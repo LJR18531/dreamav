@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 from typing import Any
 
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1,
@@ -142,3 +144,58 @@ def audit_persistence(
         "truncated": len(findings) > limit,
         "errors": errors,
     }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m dreamav.scan.persistence_audit",
+        description="统一只读巡检计划任务、WMI 订阅、服务/驱动与 PATH 环境变量",
+    )
+    parser.add_argument("--limit", type=int, default=200, help="最多显示多少条")
+    parser.add_argument("--all", action="store_true", help="包含未发现问题的项目")
+    parser.add_argument("--sources", default="",
+                        help="逗号分隔来源：tasks,wmi,services,path_env（默认全部）")
+    parser.add_argument("--json", action="store_true", help="输出完整 JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    raw_sources = str(args.sources or "").strip()
+    sources = tuple(s.strip() for s in raw_sources.split(",") if s.strip()) if raw_sources else None
+    if sources is not None:
+        unknown = [s for s in sources if s not in _SOURCE_LABELS]
+        if unknown or not sources:
+            print(f"未知来源：{', '.join(unknown) or '(空)'}；可选 tasks,wmi,services,path_env")
+            return 2
+    data = audit_persistence(
+        live=True, limit=args.limit, include_clean=bool(args.all), sources=sources)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        return 0 if data.get("ok") else 1
+    if not data.get("ok"):
+        print("持久化巡检存在来源错误：")
+        for err in data.get("errors") or []:
+            print(f"  - {err.get('source')}: {err.get('error')}")
+    counts = "，".join(
+        f"{_SOURCE_LABELS.get(k, k)} {v.get('total', 0)} 项（风险 {v.get('risky_count', 0)}）"
+        for k, v in (data.get("sources") or {}).items()
+        if isinstance(v, dict) and not v.get("skipped")
+    )
+    print(f"持久化巡检：运行 {data.get('sources_run', 0)} 类来源，发现 {data.get('finding_count', 0)} 项，"
+          f"最高级别 {data.get('severity', 'none')}，最高分 {data.get('max_score', 0)}")
+    if counts:
+        print(f"  来源：{counts}")
+    labels = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危",
+              "invalid": "失效/损坏", "none": "正常"}
+    for item in data.get("findings") or []:
+        reasons = "；".join(str(x) for x in (item.get("reasons") or [])[:3])
+        print(f"  [{labels.get(item.get('severity'), '提示')}] {item.get('source_label', '')} "
+              f"{item.get('name', '')}（{item.get('score', 0)}）{('：' + reasons) if reasons else ''}")
+    if data.get("truncated"):
+        print(f"  结果已截断，仅显示前 {len(data.get('findings') or [])} 项。")
+    return 0 if data.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

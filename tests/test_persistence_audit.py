@@ -99,3 +99,28 @@ def test_audit_persistence_truncates_findings(monkeypatch):
     assert result["finding_count"] == 5
     assert len(result["findings"]) == 2
     assert result["truncated"] is True
+
+
+def test_cli_persistence_audit_json_and_unknown_source(monkeypatch, capsys):
+    import json
+
+    monkeypatch.setattr(task_audit, "audit_tasks", lambda **kw: {
+        "ok": True, "items": [{"name": "Updater", "severity": "high", "score": 80,
+                               "reasons": ["writable path"]}],
+        "total": 1, "findings_count": 1, "by_severity": {"high": 1},
+    })
+    for module, attr in ((wmi_guard, "audit_wmi_subscriptions"),
+                         (service_audit, "audit_services"),
+                         (path_guard, "audit_path_environment")):
+        monkeypatch.setattr(module, attr, lambda **kw: {
+            "ok": True, "items": [], "total": 0, "by_severity": {},
+        })
+    assert persistence_audit.main(["--sources", "tasks", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sources_run"] == 1
+    assert payload["finding_count"] == 1
+    assert payload["by_source"] == {"tasks": 1}
+    assert payload["findings"][0]["name"] == "Updater"
+
+    assert persistence_audit.main(["--sources", "bogus"]) == 2
+    assert "未知来源" in capsys.readouterr().out

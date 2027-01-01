@@ -23,6 +23,9 @@ PROTOCOL_VERSION = 11
 OP_OPEN = 1
 OP_CLOSE = 2
 OP_WRITE = 3
+OP_DELETE = 4
+OP_RENAME = 5
+OP_TRUNCATE = 6
 MESSAGE_EVENT = 1
 MESSAGE_SCAN_REQUEST = 2
 MESSAGE_BACKUP_REQUEST = 3
@@ -351,15 +354,21 @@ def _message_dict(raw: _FileMessage) -> dict[str, Any]:
     except FilterError as exc:
         path = ""
         path_error = str(exc)
+    if raw.message_type == MESSAGE_SCAN_REQUEST:
+        message_type, operation = "scan", "scan"
+    elif raw.message_type == MESSAGE_BACKUP_REQUEST:
+        message_type = "backup"
+        operation = {
+            OP_WRITE: "write", OP_DELETE: "delete",
+            OP_RENAME: "rename", OP_TRUNCATE: "truncate",
+        }.get(int(raw.operation), "write")
+    else:
+        message_type = "event"
+        operation = "open" if raw.operation == OP_OPEN else "close"
     return {
-        "message_type": ("scan" if raw.message_type == MESSAGE_SCAN_REQUEST
-                         else ("backup" if raw.message_type == MESSAGE_BACKUP_REQUEST
-                               else "event")),
+        "message_type": message_type,
         "request_id": int(raw.request_id),
-        "operation": ("scan" if raw.message_type == MESSAGE_SCAN_REQUEST
-                      else ("write" if raw.message_type == MESSAGE_BACKUP_REQUEST or
-                            raw.operation == OP_WRITE
-                            else ("open" if raw.operation == OP_OPEN else "close"))),
+        "operation": operation,
         "process_id": int(raw.process_id),
         "desired_access": int(raw.desired_access),
         "create_options": int(raw.create_options),
