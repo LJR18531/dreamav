@@ -3005,7 +3005,13 @@ class ScanEngine:
         # 100% 漏检（实测 40 条 BAT 服务看门狗 0/40）。这一层用证据组合规则补位，
         # 分数上限 0.74：**只能把安全抬到可疑，绝不判恶意**。
         script_info: dict[str, Any] | None = None
-        if not factors.get("valid_pe") and self._layer_enabled("scripts", "scripts.enabled"):
+        # 其他引擎（哈希/树/YARA/启发式等）已有检出时，整段脚本链（6.9/6.9a）跳过
+        _other_engines_detected = bool(engines) or verdict is not Verdict.CLEAN
+        if (
+            not _other_engines_detected
+            and not factors.get("valid_pe")
+            and self._layer_enabled("scripts", "scripts.enabled")
+        ):
             try:
                 from .scripts import SCRIPT_EXTENSIONS as _SCRIPT_EXTENSIONS
                 from .scripts import SUSPICIOUS_THRESHOLD as _SCRIPT_SUSPICIOUS
@@ -3040,6 +3046,62 @@ class ScanEngine:
                             reasons.append(f"脚本证据: {extra}")
             except Exception as exc:
                 reasons.append(f"脚本检测链失败（已跳过）: {exc}")
+
+        # ---- 6.9a 脚本意图链（语义解析：破坏性意图定性，可判恶意）----
+        # 与平面信号链（6.9）不同：内容优先、**不按后缀闸门，扫描全部文件**
+        # （.txt/.infected/无后缀照样解析；PE/二进制由魔数识别直接放行）。
+        # 其他引擎已有检出（_other_engines_detected）时不再调用脚本链。
+        # 组合判定：≥2 类相互独立的严重破坏原语（或两类严重破坏 + 后门/下载
+        # 执行主证据）→ malicious；单个不可逆破坏原语 → 可疑。
+        intent_info: dict[str, Any] | None = None
+        if not _other_engines_detected and self._layer_enabled("scripts", "scripts.enabled"):
+            try:
+                from .script_intent import analyze_bytes as _intent_analyze
+
+                ires = _intent_analyze(data, str(label))
+                if ires is not None and ires.verdict != "clean" and ires.findings:
+                    intent_info = {
+                        "verdict": ires.verdict,
+                        "score": round(float(ires.score), 4),
+                        "families": list(ires.families[:6]),
+                        "findings": [
+                            {
+                                "family": f.family,
+                                "category": f.category,
+                                "weight": round(float(f.weight), 3),
+                                "reason": f.reason,
+                            }
+                            for f in ires.findings[:6]
+                        ],
+                    }
+                    if script_info is None:
+                        script_info = {
+                            "score": intent_info["score"],
+                            "signals": [],
+                            "kind": ires.kind,
+                            "intent": intent_info,
+                        }
+                    else:
+                        script_info["intent"] = intent_info
+                    detail = "；".join(f.reason for f in ires.findings[:3])
+                    if ires.verdict == "malicious":
+                        # 与宏链同级：意图链只在多类独立严重破坏同时成立时判恶意
+                        verdict = Verdict.MALICIOUS
+                        score = max(score, 0.9)
+                        reasons.append(
+                            f"脚本意图链: {detail}（组合评分 {ires.score:.2f}，家族 "
+                            + "/".join(ires.families[:4]) + "）→ 判定恶意"
+                        )
+                    elif verdict is Verdict.CLEAN:
+                        score = max(score, min(float(ires.score), 0.74))
+                        verdict = Verdict.SUSPICIOUS
+                        reasons.append(
+                            f"脚本意图链: {detail}（组合评分 {ires.score:.2f}）→ 抬到可疑"
+                        )
+                    else:
+                        reasons.append(f"脚本意图链补充证据: {detail}（评分 {ires.score:.2f}）")
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"脚本意图链失败（已跳过）: {exc}")
 
         # ---- 6.9b 宏病毒检测链（OLE/OOXML/RTF 宏，静态解码 VBA，不运行 Office）----
         macro_info: dict[str, Any] | None = None
