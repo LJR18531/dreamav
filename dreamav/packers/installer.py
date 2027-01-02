@@ -749,6 +749,20 @@ def _version_of(cmd: list[str], timeout: float = 30.0, encoding: str = "utf-8") 
         return ""
 
 
+def _msiexec_path() -> Path | None:
+    """定位 msiexec：Windows 固定位于 System32，避免每次扫完整条 PATH。"""
+    if os.name == "nt":
+        root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        candidate = Path(root) / "System32" / "msiexec.exe"
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            pass
+    found = shutil.which("msiexec.exe") or shutil.which("msiexec")
+    return Path(found) if found else None
+
+
 @lru_cache(maxsize=8)
 def _resolve_tools_cached(base: str) -> Toolset:
     tools_dir = Path(base)
@@ -769,12 +783,7 @@ def _resolve_tools_cached(base: str) -> Toolset:
         if candidate and candidate.is_file():
             inno = candidate
             break
-    msiexec = None
-    for name in ("msiexec.exe", "msiexec"):
-        found = shutil.which(name)
-        if found:
-            msiexec = Path(found)
-            break
+    msiexec = _msiexec_path()
     return Toolset(
         seven=seven,
         seven_version=_version_of([str(seven), "i"]) if seven else "",
@@ -824,7 +833,7 @@ def tools_available(tools_dir: str | Path | None = None) -> dict:
         "dir": str(base),
         "7z": {"available": seven is not None, "path": str(seven) if seven else ""},
         "innoextract": {"available": inno is not None, "path": str(inno) if inno else ""},
-        "msiexec": {"available": shutil.which("msiexec.exe") is not None},
+        "msiexec": {"available": _msiexec_path() is not None},
     }
 
 

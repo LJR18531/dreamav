@@ -150,6 +150,7 @@ def _iter_target_entries(
     targets: Iterable[Path],
     *,
     quick_shallow: bool = False,
+    walk_stats: dict[str, int] | None = None,
 ) -> Iterator[Any]:
     """流式产出待扫描条目（含枚举时已取得的 size/mtime_ns，避免重复 stat）。"""
     from ..scan.exclusions import compile_matcher, list_items
@@ -161,8 +162,17 @@ def _iter_target_entries(
         recursive = not (quick_shallow and _is_quick_shallow(target))
         walk_entries = getattr(engine, "walk_entries", None)
         if callable(walk_entries):
-            for entry in walk_entries(target, recursive=recursive):
-                if matcher is not None and matcher.matches(entry.path):
+            walker_filtered = False
+            try:
+                source = walk_entries(
+                    target, recursive=recursive, stats=walk_stats, matcher=matcher
+                )
+                walker_filtered = matcher is not None
+            except TypeError:
+                # 兼容不接受 stats/matcher 的测试替身或旧引擎。
+                source = walk_entries(target, recursive=recursive)
+            for entry in source:
+                if not walker_filtered and matcher is not None and matcher.matches(entry.path):
                     continue
                 yield entry
             continue
@@ -752,6 +762,9 @@ class WebApi:
             seen: set[str] = set()
             cached_pending: deque[ScanResult] = deque()
             discovered = 0
+            walk_stats: dict[str, int] = {
+                "reparse_skipped": 0, "reparse_dirs": 0, "reparse_files": 0,
+            }
             phase = f"正在扫描（{profile['label']}）…"
             with self._lock:
                 self._progress.update({"phase": phase, "total": 0, "done": 0,
@@ -828,8 +841,10 @@ class WebApi:
                 nonlocal discovered
                 use_index = (index is not None
                              and not getattr(self, "_scan_heuristic_source", ""))
-                source_entries = _iter_target_entries(self.engine, targets,
-                                                       quick_shallow=quick_shallow)
+                source_entries = _iter_target_entries(
+                    self.engine, targets, quick_shallow=quick_shallow,
+                    walk_stats=walk_stats,
+                )
                 while True:
                     batch: list[Any] = []
                     for _ in range(512):
@@ -901,6 +916,22 @@ class WebApi:
                     emit_progress()
 
                 workers = min(6, max(1, (os.cpu_count() or 4) // 2))
+                yara_preload = None
+                peid_preload = None
+                try:
+                    yara_engine = getattr(self.engine, "yara", None)
+                    exporter = getattr(yara_engine, "export_discovery", None)
+                    if callable(exporter):
+                        yara_preload = exporter()
+                except Exception:  # noqa: BLE001 - 预载失败只是 worker 自己重扫规则树
+                    yara_preload = None
+                try:
+                    peid_engine = getattr(self.engine, "peid", None)
+                    exporter = getattr(peid_engine, "export_preload", None)
+                    if callable(exporter):
+                        peid_preload = exporter()
+                except Exception:  # noqa: BLE001 - 预载失败只是 worker 自己解析 userdb
+                    peid_preload = None
                 scan_stream(
                     chained(),
                     project_root=str(PROJECT_ROOT),
@@ -914,6 +945,8 @@ class WebApi:
                         "depth": self._scan_depth,
                         "vision": "vision" in (self._scan_engines or []),
                         "cache": bool(profile["cache"]),
+                        "yara_preload": yara_preload,
+                        "peid_preload": peid_preload,
                     },
                     on_chunk=on_chunk,
                     stop=self._stop.is_set,
@@ -985,6 +1018,7 @@ class WebApi:
                 "index": index.describe() if index is not None else {"enabled": False},
                 "log": str(self._scan_log_path or ""),
                 "history_id": (history_item or {}).get("id", ""),
+                "walk_stats": dict(walk_stats),
             })
             log.info("Web 扫描结束: %d 个文件（%s），威胁 %d 个，日志 %s",
                      stats["scanned"], profile["label"],

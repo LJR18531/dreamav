@@ -277,7 +277,33 @@ def _parse_tokens(text: str) -> tuple[bytes, bytes] | None:
     return pattern, mask
 
 
-def load_signatures(db_path: Path | str = DEFAULT_DB) -> list[PackerSignature]:
+_PACKER_NAME_TOKENS = tuple(
+    sorted({part.lower() for part in PACKER_NAME_PATTERN.pattern.split("|") if part})
+)
+# 低大小写正则匹配比逐 token 子串循环更适合扫描数千条签名名；仅用于纯 ASCII
+# 名称（非 ASCII 仍回退原 IGNORECASE 正则，保持与原筛选完全一致）。
+_PACKER_NAME_LOWER_RE = re.compile("|".join(re.escape(tok) for tok in _PACKER_NAME_TOKENS))
+
+
+def _signature_name_selected(name_filter: re.Pattern[str] | None, name: str) -> bool:
+    if name_filter is None:
+        return True
+    if name_filter is PACKER_NAME_PATTERN and name.isascii():
+        return _PACKER_NAME_LOWER_RE.search(name.lower()) is not None
+    return bool(name_filter.search(name))
+
+
+def load_signatures(
+    db_path: Path | str = DEFAULT_DB,
+    *,
+    name_filter: re.Pattern[str] | None = None,
+) -> list[PackerSignature]:
+    """解析 PEiD userdb。
+
+    ``name_filter`` 可选：在解析 token 前先按签名名过滤，避免为最终不会
+    使用的签名做 hex/掩码解码（完整库 5591 条中约一半与壳识别无关）；
+    过滤结果与先全量解析再筛选逐项一致。
+    """
     path = Path(db_path)
     if not path.exists():
         return []
@@ -289,7 +315,7 @@ def load_signatures(db_path: Path | str = DEFAULT_DB) -> list[PackerSignature]:
 
     def flush() -> None:
         nonlocal name, signature_text, ep_only
-        if name and signature_text:
+        if name and signature_text and _signature_name_selected(name_filter, name):
             parsed = _parse_tokens(signature_text)
             if parsed:
                 pattern, mask = parsed
@@ -484,9 +510,13 @@ def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _
     """db 文件 (mtime, size) + SAMS 后端代数的进程内缓存：切换 DLL 后缓存失效。"""
     path = Path(db_path)
     identity = _db_identity(path)
+    filter_key = (
+        (name_filter.pattern, int(name_filter.flags))
+        if name_filter is not None else None
+    )
     key = (
         identity,
-        name_filter.pattern if name_filter is not None else None,
+        filter_key,
         _sams_backend_generation(),
     )
     with _CACHE_LOCK:
@@ -494,19 +524,16 @@ def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _
     if cached is not None:
         return cached
 
+    sig_key = (identity, filter_key)
     with _CACHE_LOCK:
-        all_sigs = _SIG_CACHE.get(identity)
-    if all_sigs is None:
-        all_sigs = tuple(load_signatures(path))
+        selected = _SIG_CACHE.get(sig_key)
+    if selected is None:
+        parsed = tuple(load_signatures(path, name_filter=name_filter))
+        selected = parsed
         with _CACHE_LOCK:
-            if len(_SIG_CACHE) >= _INDEX_CACHE_MAX:
+            if len(_SIG_CACHE) >= _INDEX_CACHE_MAX and sig_key not in _SIG_CACHE:
                 _SIG_CACHE.pop(next(iter(_SIG_CACHE)), None)
-            _SIG_CACHE[identity] = all_sigs
-    selected = (
-        tuple(s for s in all_sigs if name_filter.search(s.name))
-        if name_filter is not None
-        else all_sigs
-    )
+            _SIG_CACHE[sig_key] = selected
     index = _build_index(selected)
     with _CACHE_LOCK:
         # 并发构建时后写覆盖前者，内容等价；顺手做容量裁剪
@@ -536,8 +563,19 @@ class PeidMatcher:
         signatures: list[PackerSignature] | None = None,
         db_path: Path | str = DEFAULT_DB,
         name_filter: re.Pattern[str] | None = None,
+        *,
+        preload: Sequence[tuple[str, bytes, bytes, bool]] | None = None,
     ) -> None:
-        if signatures is None:
+        if signatures is None and preload is not None:
+            # 父进程已经解析过 userdb；worker 直接重建不可变索引，省掉
+            # 重复读盘/分词/名称筛选（多进程全盘扫描每个 worker 启动都要付）。
+            loaded = tuple(
+                PackerSignature(str(name), bytes(pattern), bytes(mask),
+                                bool(ep_only), len(pattern))
+                for name, pattern, mask, ep_only in preload
+            )
+            index = _build_index(loaded)
+        elif signatures is None:
             # 绝大多数场景（engine / vmunpack / 测试）都从 db 构造：走进程内缓存
             index = _cached_index(db_path, name_filter)
         else:
@@ -559,6 +597,13 @@ class PeidMatcher:
     @property
     def count(self) -> int:
         return len(self.signatures)
+
+    def export_preload(self) -> list[tuple[str, bytes, bytes, bool]]:
+        """导出签名表供扫描 worker 直接建索引，避免子进程重读 userdb。"""
+        return [
+            (sig.name, sig.pattern, sig.mask, bool(sig.ep_only))
+            for sig in self._index.signatures
+        ]
 
     # ------------------------------------------------------------------ 验证
     @staticmethod

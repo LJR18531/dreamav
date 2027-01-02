@@ -283,3 +283,175 @@ def test_rust_lgbm_booster_matches_lightgbm_reference() -> None:
     # SHAP 解释按需回退到原生 LightGBM，接口保持可用。
     contrib = booster.predict(X[:1], pred_contrib=True)
     assert np.asarray(contrib).shape == (1, 1654)
+
+
+def _make_junction(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            pytest.skip(f"无法创建 junction: {proc.stderr or proc.stdout}")
+    else:
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"无法创建 symlink: {exc}")
+
+
+def test_walker_prunes_excluded_subtree_and_counts_reparse(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    target = tmp_path / "target"
+    (root / "skip" / "deep").mkdir(parents=True)
+    target.mkdir()
+    (root / "keep.txt").write_bytes(b"k")
+    (root / "skip" / "deep" / "hidden.txt").write_bytes(b"h")
+    (target / "linked.txt").write_bytes(b"l")
+    _make_junction(root / "junction", target)
+    matcher = exclusions.compile_matcher([{"path": str(root / "skip")}])
+    stats: dict[str, int] = {}
+    found = {Path(item.path).name for item in iter_files(root, matcher=matcher, stats=stats)}
+    assert found == {"keep.txt"}
+    assert stats["reparse_skipped"] == 1
+    assert stats["reparse_dirs"] == 1
+    assert stats["reparse_files"] == 0
+
+
+def test_parallel_preload_materializes_temp_file_without_mutating_options(tmp_path: Path) -> None:
+    from dreamav.scan import parallel
+
+    raw = {
+        "engines": ["tree"],
+        "yara_preload": {"files": {"a.yar": [1, 2]}, "manifests": [], "digests": {}},
+        "peid_preload": [("UPX", b"\x60\xe8", b"\xff\xff", True)],
+    }
+    opts, path = parallel._prepare_worker_options(raw)
+    assert path and Path(path).is_file()
+    try:
+        assert "yara_preload" not in opts and "peid_preload" not in opts
+        assert opts["preload_file"] == path
+        loaded = parallel._load_preload_file(path)
+        assert loaded["yara_preload"] == raw["yara_preload"]
+        assert loaded["peid_preload"] == raw["peid_preload"]
+        assert "yara_preload" in raw and "peid_preload" in raw
+    finally:
+        parallel._remove_preload_file(path)
+    assert not Path(path).exists()
+    # 没有预载数据时不创建临时文件。
+    plain, none_path = parallel._prepare_worker_options({"engines": ["tree"]})
+    assert none_path is None and plain == {"engines": ["tree"]}
+
+
+def test_yara_preload_skips_rule_tree_scan_and_matches_normal_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dreamav.rules import yara_engine as ye_mod
+    from dreamav.rules.yara_engine import YaraEngine
+
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "demo_rule.yar").write_text(
+        'rule demo_rule { strings: $a = "DREAMAV_PRELOAD_MARKER" condition: $a }',
+        encoding="utf-8",
+    )
+    (rules / "dreamav_pack.json").write_text(
+        '{"schema": 1, "name": "demo_pack", "default_severity": "low",'
+        ' "rule_severity": {"demo_rule": "high"}}',
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / "cache"
+    normal = YaraEngine([rules], cache_dir=cache_dir)
+    normal.load()
+    preload = normal.export_discovery()
+    assert preload and preload["files"]
+
+    monkeypatch.setattr(ye_mod, "scan_rule_tree", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("预载路径不应再次扫描规则树")
+    ))
+    worker = YaraEngine([rules], cache_dir=cache_dir, preload=preload)
+    worker.load()
+    assert worker.rule_files == normal.rule_files
+    assert worker.cache_key == normal.cache_key
+    assert worker.rule_count == normal.rule_count
+    assert worker.pack_policies == normal.pack_policies
+    assert worker.namespace_severity == normal.namespace_severity
+    assert worker.namespace_rule_severity == normal.namespace_rule_severity
+    assert worker.rule_digests_by_dir == normal.rule_digests_by_dir
+    hits = worker.scan_bytes(b"xx DREAMAV_PRELOAD_MARKER yy")
+    assert hits and hits[0].rule == "demo_rule"
+    assert hits[0].severity == "high"
+
+
+def test_peid_name_filter_parse_and_preload_equivalence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dreamav.packers import peid
+    from dreamav.packers.peid import PACKER_NAME_PATTERN, PeidMatcher, load_signatures
+
+    db = tmp_path / "userdb.txt"
+    db.write_text(
+        "[UPX v3]\nsignature = 60 E8 ?? 00\nep_only = true\n\n"
+        "[PlainCompiler]\nsignature = 90 90\nep_only = true\n\n"
+        "[VMProtect x]\nsignature = 68 00 00 00 00 C3\nep_only = false\n",
+        encoding="utf-8",
+    )
+    every = load_signatures(db)
+    filtered = load_signatures(db, name_filter=PACKER_NAME_PATTERN)
+    assert [s.name for s in filtered] == [s.name for s in every if PACKER_NAME_PATTERN.search(s.name)]
+    assert {s.name for s in filtered} == {"UPX v3", "VMProtect x"}
+
+    direct = PeidMatcher(db_path=db, name_filter=PACKER_NAME_PATTERN)
+    preload = direct.export_preload()
+    monkeypatch.setattr(peid, "_cached_index", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("预载路径不应重新解析 userdb")
+    ))
+    worker = PeidMatcher(preload=preload)
+    assert [s.name for s in worker.signatures] == [s.name for s in direct.signatures]
+    sample = bytes.fromhex("60 E8 12 00 00 00 00") + b"XX" + b"\x68\x00\x00\x00\x00\xc3"
+    assert worker.match_at(sample, 0) == direct.match_at(sample, 0)
+    assert worker.match_at(sample, 0)[0].name == "UPX v3"
+    assert [h.name for h in worker.scan(sample + b"\x00" * 5000)] == [
+        h.name for h in direct.scan(sample + b"\x00" * 5000)
+    ]
+
+
+def test_security_log_tail_index_matches_max_across_rotation(tmp_path: Path) -> None:
+    from dreamav.report.security_log import SecurityEvent, SecurityLog, _tail_event_index
+
+    path = tmp_path / "security.log"
+    log = SecurityLog(path, max_bytes=1)
+    for i in range(3):
+        log.append(SecurityEvent(subject=f"event-\u4e2d{i}"))
+    log.flush()
+    # 触发轮转：当前文件只剩第 3 条，备份里是前两条；load 必须从两份文件取最大序号。
+    log.append(SecurityEvent(subject="event-4"))
+    log.flush()
+    assert path.exists() and path.with_suffix(".log.1").exists()
+    assert _tail_event_index(path) == 4
+    assert _tail_event_index(path.with_suffix(".log.1")) == 3
+    assert SecurityLog(path).load()._index == 4
+    # 空文件/只有坏内容时退回 0。
+    broken = tmp_path / "broken.log"
+    broken.write_text("not an event\n【abc】broken\n", encoding="utf-8")
+    assert _tail_event_index(broken) == 0
+    assert _tail_event_index(tmp_path / "missing.log") == 0
+
+
+def test_openset_load_defers_onnx_session_until_embed() -> None:
+    np = pytest.importorskip("numpy")
+    model_dir = Path(PROJECT_ROOT) / "data/models/openset/prod"
+    if not (model_dir / "encoder.onnx").exists():
+        pytest.skip("缺少 openset 模型产物")
+    try:
+        import onnxruntime  # noqa: F401
+    except Exception:
+        pytest.skip("当前环境未安装 onnxruntime")
+    from dreamav.scan import openset
+
+    gate = openset.load(model_dir)
+    assert gate._onnx is None
+    assert "按需" in gate.backend_label
+    z = gate.embed(np.zeros((1, gate.feature_dim), dtype=np.float32))
+    assert z.shape[0] == 1 and z.shape[1] > 0
+    assert gate._onnx is not None

@@ -337,8 +337,12 @@ class ScanEngine:
         use_cobra: bool | None = None,
         cache_size: int = 4096,
         heuristic_scope: Any = None,
+        yara_preload: dict[str, Any] | None = None,
+        peid_preload: Sequence[tuple[str, bytes, bytes, bool]] | None = None,
     ) -> None:
         self.config = config or load_config()
+        self._yara_preload = yara_preload
+        self._peid_preload = peid_preload
         # 高启发范围策略（HighHeuristicPolicy，可选）：仅当调用方提供 source 时生效。
         self.heuristic_scope: Any = heuristic_scope
         self._heuristic_scope_lock = threading.Lock()
@@ -742,10 +746,19 @@ class ScanEngine:
                             model_paths.append(cfg.models_dir / str(rel))
                 except Exception:
                     pass
+            rule_entries = None
+            yara_engine = getattr(self, "yara", None)
+            digests = getattr(yara_engine, "rule_digests_by_dir", None) if yara_engine else None
+            if digests:
+                rule_entries = {
+                    os.path.normcase(os.path.abspath(os.fspath(root))): entries
+                    for root, entries in digests.items()
+                }
             ns = namespace_for(
                 cfg,
                 models=model_paths,
                 rules_dirs=rules_dirs,
+                rule_entries=rule_entries,
             )
             # 引擎开关也是一等公民：tree/cnn/enzyme/... 的开关组合必须进命名空间。
             if self.enabled_engines:
@@ -828,7 +841,11 @@ class ScanEngine:
                 model_dir = PROJECT_ROOT / model_dir
             self.openset = load_openset(model_dir)
             info = self.openset.info()
-            backend = "ONNX" if getattr(self.openset, "_onnx", None) is not None else "torch"
+            backend = getattr(self.openset, "backend_label", None)
+            if not backend:
+                backend = "ONNX（按需加载）" if getattr(self.openset, "_onnx_path", None) else (
+                    "ONNX" if getattr(self.openset, "_onnx", None) is not None else "torch"
+                )
             self.load_notes.append(
                 f"开集门控已加载（{info['model_role']}，{info['n_prototypes']} 个原型 / "
                 f"{info['n_classes']} 类，阈值 {info['threshold']:.4f}，{backend} 推理，"
@@ -1161,6 +1178,7 @@ class ScanEngine:
             dirs,
             enabled=True,
             cache_dir=(CACHE_DIR / "yara") if self._cache_enabled else None,
+            preload=self._yara_preload,
         )
         count = engine.load()
         if engine.available:
@@ -1204,7 +1222,13 @@ class ScanEngine:
                 from ..packers.peid import PACKER_NAME_PATTERN, PeidMatcher
 
                 db = PROJECT_ROOT / str(self.config.get("packers.peid_db", "data/rules/peid/userdb.txt"))
-                self.peid = PeidMatcher(db_path=db, name_filter=PACKER_NAME_PATTERN)
+                if self._peid_preload:
+                    self.peid = PeidMatcher(
+                        db_path=db, name_filter=PACKER_NAME_PATTERN,
+                        preload=self._peid_preload,
+                    )
+                else:
+                    self.peid = PeidMatcher(db_path=db, name_filter=PACKER_NAME_PATTERN)
                 self.packer_catalog = PackerCatalog().build_from_matcher(self.peid)
                 if self.peid.count:
                     self.load_notes.append(
@@ -4252,6 +4276,8 @@ class ScanEngine:
         root: str | Path,
         recursive: bool | None = None,
         skip_over_bytes: int | None = None,
+        stats: dict[str, int] | None = None,
+        matcher: object | None = None,
     ) -> Iterator[Any]:
         """快速枚举待扫描文件，返回 ``WalkEntry(path, size, mtime_ns)``。
 
@@ -4263,7 +4289,13 @@ class ScanEngine:
         # 延迟导入，保持引擎模块本身的导入热路径轻量。
         from .walker import iter_files
 
-        return iter_files(os.fspath(root), recursive=recursive, skip_over_bytes=skip)
+        return iter_files(
+            os.fspath(root),
+            recursive=recursive,
+            skip_over_bytes=skip,
+            stats=stats,
+            matcher=matcher,
+        )
 
     def walk(
         self,

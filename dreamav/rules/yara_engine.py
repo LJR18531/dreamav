@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from .tree_scan import PACK_MANIFEST_NAME, scan_rule_tree
+
 try:  # yara-python 在部分环境可能缺失，缺失时整个规则层优雅降级
     import yara  # type: ignore
 
@@ -48,7 +50,7 @@ except Exception as exc:  # pragma: no cover
 RULE_SUFFIXES = {".yar", ".yara"}
 # 第三方规则包元数据文件（放在规则包根目录）：只描述来源/许可证/缺省严重度，
 # 不修改第三方规则正文。YaraEngine 读取 default_severity 与 rule_severity 策略。
-PACK_MANIFEST_NAME = "dreamav_pack.json"
+# (imported from tree_scan; kept as module attribute for existing importers)
 # 编译缓存格式版本：规则正文/引擎分型逻辑语义变化时递增会让旧缓存自然失效。
 _COMPILE_CACHE_SCHEMA = 1
 
@@ -145,9 +147,12 @@ class YaraEngine:
         rule_dirs: Sequence[Path | str] | None = None,
         enabled: bool = True,
         cache_dir: Path | str | None = None,
+        *,
+        preload: dict[str, Any] | None = None,
     ) -> None:
         self.rule_dirs = [Path(d) for d in (rule_dirs or [])]
         self.enabled = enabled and YARA_AVAILABLE
+        self._preload = preload if isinstance(preload, dict) else None
         self.rules: Any = None
         # 非 MZ 输入用的规则集：去掉了「所有规则都以 uint16(0)==0x5A4D 为前提」
         # 的规则文件。None 表示「没有可跳过的东西」→ 直接用 self.rules。
@@ -169,27 +174,96 @@ class YaraEngine:
         self.namespace_severity: dict[str, str] = {}
         self.namespace_rule_severity: dict[tuple[str, str], str] = {}
         self.pack_policies: dict[str, dict[str, Any]] = {}
+        # 单次规则树扫描产物：discover 填充，后续策略/缓存键/命名空间共用。
+        self.rule_digests_by_dir: dict[Path, list[tuple[str, str]]] = {}
+        self._file_meta: dict[str, tuple[int, int]] = {}
+        self._scanned_manifests: set[str] | None = None
         # 运行期统计（只用于报告/基准，不影响判定）
         self.stats: dict[str, int] = {"scan_full": 0, "scan_non_mz": 0, "skipped_non_mz": 0}
 
 
     # ------------------------------------------------------------ 加载
+    def export_discovery(self) -> dict[str, Any] | None:
+        """导出一次规则树扫描结果，供子进程 worker 跳过重复目录遍历。"""
+        if not self._file_meta or self._scanned_manifests is None:
+            return None
+        return {
+            "files": {path: [meta[0], meta[1]] for path, meta in self._file_meta.items()},
+            "manifests": sorted(self._scanned_manifests),
+            "digests": {
+                str(root): [[name, size] for name, size in entries]
+                for root, entries in self.rule_digests_by_dir.items()
+            },
+        }
+
+    def _load_preload(self, data: dict[str, Any]) -> bool:
+        try:
+            raw_files = data.get("files")
+            if not isinstance(raw_files, dict) or not raw_files:
+                return False
+            file_meta = {
+                str(path): (int(meta[0]), int(meta[1]))
+                for path, meta in raw_files.items()
+            }
+            manifests = {str(item) for item in (data.get("manifests") or [])}
+            digests: dict[Path, list[tuple[str, str]]] = {}
+            raw_digests = data.get("digests") or {}
+            if isinstance(raw_digests, dict):
+                for root, entries in raw_digests.items():
+                    digests[Path(str(root))] = [
+                        (str(name), str(size)) for name, size in (entries or [])
+                    ]
+        except Exception:  # noqa: BLE001 - 预载损坏就正常扫描
+            return False
+        self._file_meta = file_meta
+        self._scanned_manifests = manifests
+        self.rule_digests_by_dir = digests
+        self.rule_files = sorted(Path(path) for path in file_meta)
+        return True
+
     def discover(self) -> list[Path]:
-        found: set[Path] = set()
+        if self._preload is not None:
+            preload = self._preload
+            self._preload = None
+            if self._load_preload(preload):
+                return self.rule_files
+        found: dict[str, tuple[int, int]] = {}
+        manifests: set[str] = set()
+        digests: dict[Path, list[tuple[str, str]]] = {}
         for d in self.rule_dirs:
             if not d.exists():
                 continue
             if d.is_file():
                 if d.suffix.lower() in RULE_SUFFIXES:
-                    found.add(d)
+                    try:
+                        st = d.stat()
+                        found[str(d)] = (int(st.st_size), int(st.st_mtime_ns))
+                    except OSError:
+                        pass
+                digests[d] = []
                 continue
-            # os.walk 比 Path.rglob 少大量 Path 对象构造；644 个规则文件时实测
-            # 加载快约 0.8s（每次启动都会执行，且规则文件数量还在增长）。
-            for root, _dirs, names in os.walk(d):
-                for name in names:
-                    if os.path.splitext(name)[1].lower() in RULE_SUFFIXES:
-                        found.add(Path(root) / name)
-        self.rule_files = sorted(found)
+            if not d.is_dir():
+                continue
+            scan = scan_rule_tree(d)
+            found.update(scan.files)
+            manifests.update(scan.manifests)
+            # 兼容规则目录本身位于某个规则包内部、清单在其上级的情况
+            for parent in d.parents:
+                if (parent / PACK_MANIFEST_NAME).is_file():
+                    manifests.add(str(parent))
+                    break
+            digests[d] = scan.digest_entries
+        # 只保留真正覆盖到规则文件的清单，与旧实现候选目录语义保持一致，
+        # 避免无关目录里的坏清单污染 load_errors / pack_policies。
+        file_paths = list(found)
+        valid_manifests = {
+            directory for directory in manifests
+            if any(path.startswith(directory.rstrip("\\/") + os.sep) for path in file_paths)
+        }
+        self._file_meta = found
+        self._scanned_manifests = valid_manifests
+        self.rule_digests_by_dir = digests
+        self.rule_files = sorted(Path(path) for path in found)
         return self.rule_files
 
     # ------------------------------------------------------------ 编译缓存
@@ -199,14 +273,20 @@ class YaraEngine:
         h.update(f"dreamav-yara-cache-v{_COMPILE_CACHE_SCHEMA}\0".encode("ascii"))
         h.update(str(getattr(yara, "__version__", "")).encode("utf-8", "replace"))
         h.update(b"\0")
+        meta = self._file_meta
         for path in sorted(files):
-            h.update(str(path).encode("utf-8", "surrogatepass"))
+            text = str(path)
+            h.update(text.encode("utf-8", "surrogatepass"))
             h.update(b"\0")
-            try:
-                st = path.stat()
-                h.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
-            except OSError:
-                h.update(b"stat-error")
+            info = meta.get(text) if meta else None
+            if info is not None:
+                h.update(f"{info[0]}:{info[1]}".encode("ascii"))
+            else:
+                try:
+                    st = path.stat()
+                    h.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+                except OSError:
+                    h.update(b"stat-error")
             h.update(b"\0")
         return h.hexdigest()[:32]
 
@@ -391,28 +471,36 @@ class YaraEngine:
         self.namespace_rule_severity = {}
         self.pack_policies = {}
         manifest_files: dict[Path, Path] = {}
-        # 只为「实际规则文件所在的目录及其祖先」检查清单，避免对每个规则目录
-        # 再整树 rglob 一次（实测 600+ 文件时这一遍扫描约 1s）。
-        candidate_dirs: set[Path] = set()
-        for path in files:
-            parent = path.parent
-            candidate_dirs.add(parent)
-            for ancestor in parent.parents:
-                candidate_dirs.add(ancestor)
-        for rule_dir in self.rule_dirs:
-            if rule_dir.is_dir():
-                # 兼容规则目录本身位于某个规则包内部、清单在其上级的情况
-                for parent in rule_dir.parents:
-                    if (parent / PACK_MANIFEST_NAME).is_file():
-                        candidate_dirs.add(parent)
-                        break
-        for directory in candidate_dirs:
-            mf = directory / PACK_MANIFEST_NAME
-            try:
-                if mf.is_file():
-                    manifest_files[directory] = mf
-            except OSError:
-                pass
+        if self._scanned_manifests is not None:
+            # 单次规则树扫描已经找到了所有包含规则文件的清单目录。
+            for directory in self._scanned_manifests:
+                mf = Path(directory) / PACK_MANIFEST_NAME
+                try:
+                    if mf.is_file():
+                        manifest_files[Path(directory)] = mf
+                except OSError:
+                    pass
+        else:
+            # 兼容外部直接调用：只为「实际规则文件所在的目录及其祖先」检查清单。
+            candidate_dirs: set[Path] = set()
+            for path in files:
+                parent = path.parent
+                candidate_dirs.add(parent)
+                for ancestor in parent.parents:
+                    candidate_dirs.add(ancestor)
+            for rule_dir in self.rule_dirs:
+                if rule_dir.is_dir():
+                    for parent in rule_dir.parents:
+                        if (parent / PACK_MANIFEST_NAME).is_file():
+                            candidate_dirs.add(parent)
+                            break
+            for directory in candidate_dirs:
+                mf = directory / PACK_MANIFEST_NAME
+                try:
+                    if mf.is_file():
+                        manifest_files[directory] = mf
+                except OSError:
+                    pass
         if not manifest_files:
             return
         parsed: dict[Path, dict[str, Any] | None] = {}
@@ -425,15 +513,10 @@ class YaraEngine:
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 self.load_errors.append(f"{manifest_path}: 规则包清单读取失败 {exc}")
                 parsed[manifest_dir] = None
-        for path in files:
-            manifest_dir: Path | None = None
-            for parent in path.parents:
-                if parent in parsed:
-                    manifest_dir = parent
-                    break
-            if manifest_dir is None:
-                continue
-            data = parsed[manifest_dir]
+        # 清单只解析/归一化一次；规则文件到所属清单的查找用目录字符串逐级
+        # 上溯，避免对 600+ 文件构造 path.parents 元组与重复建策略 dict。
+        prepared: dict[str, tuple[Path, str, str, dict[str, str]]] = {}
+        for manifest_dir, data in parsed.items():
             if not data:
                 continue
             pack_name = str(data.get("name") or manifest_dir.name)
@@ -447,11 +530,33 @@ class YaraEngine:
                     sev = str(severity).strip().lower()
                     if sev in SEVERITY_ORDER:
                         rule_overrides[str(rule_name)] = sev
-            entry = self.pack_policies.setdefault(pack_name, {
-                "default_severity": default_severity or None,
-                "rule_severity": rule_overrides,
-                "files": 0,
-            })
+            prepared[os.path.normcase(str(manifest_dir))] = (
+                manifest_dir, pack_name, default_severity, rule_overrides,
+            )
+        if not prepared:
+            return
+        for path in files:
+            current = str(path.parent)
+            found: tuple[Path, str, str, dict[str, str]] | None = None
+            while current:
+                found = prepared.get(os.path.normcase(current))
+                if found is not None:
+                    break
+                parent_dir = os.path.dirname(current)
+                if parent_dir == current:
+                    break
+                current = parent_dir
+            if found is None:
+                continue
+            manifest_dir, pack_name, default_severity, rule_overrides = found
+            entry = self.pack_policies.get(pack_name)
+            if entry is None:
+                entry = {
+                    "default_severity": default_severity or None,
+                    "rule_severity": rule_overrides,
+                    "files": 0,
+                }
+                self.pack_policies[pack_name] = entry
             entry["files"] += 1
             namespace = path.stem
             if default_severity:

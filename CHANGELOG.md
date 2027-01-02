@@ -1,5 +1,12 @@
 # 升级日志
 
+## 2027-01-02（全盘扫描准备再提速：规则树单次扫描与 worker 预载）
+
+- YARA 规则发现、包策略与缓存指纹合并为单次规则树扫描；worker 复用主引擎的规则发现与 PEiD 签名预载，预载数据经临时文件传递，避免 Windows 进程池因大参数串行启动。
+- OpenSet 的 ONNX 会话改为首次推理时按需创建；安全日志启动时从尾部回读序号，worker 不再整读历史日志；PEiD 按名称先过滤再解析；安装包工具路径优先查 System32。
+- 目录枚举支持排除项即时剪枝，并把跳过的符号链接/NTFS junction 计入扫描完成事件的 walk_stats（reparse_skipped/reparse_dirs/reparse_files）。
+验证：tests/test_scan_prepare_speed.py 17 passed；隔离特性树回归 142 passed、15 skipped；cargo test --offline --lib 152 passed；worker 预载扫描流端到端通过且无临时文件残留。
+
 ## 2027-01-02（全盘扫描准备阶段提速：快速枚举、Rust 原生树推理与命名空间优化）
 
 - `dreamav/scan/walker.py`、`dreamav/scan/engine.py`：新增 `walk_entries()`/`iter_files()`，用 `os.scandir` 复用目录项元数据一次取得大小与 mtime_ns，按 reparse point 剪枝符号链接/NTFS junction；`walk()` 保留 Path 返回兼容。合成 1 万文件实测枚举阶段由约 1.4–1.7s 降至 0.11s（约 13–16 倍），且流式扫描不再对每个文件二次 `stat()`。

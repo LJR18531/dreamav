@@ -21,6 +21,9 @@ V8 性能：worker 启动时**不再无条件加载视觉模型**。``ScanEngine
 from __future__ import annotations
 
 import os
+import pickle
+import tempfile
+import uuid
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -28,6 +31,65 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 # 每个子进程里的引擎实例
 _ENGINE: Any = None
+
+
+def _prepare_worker_options(options: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """把大体积的预载数据落到一次性的临时文件，只把路径传给子进程。
+
+    Windows 的 spawn 通过匿名管道传递 initializer 参数；参数较大时父进程写入
+    管道会被阻塞到子进程启动并读走，导致多个 worker 几乎串行启动（实测
+    100KB 预载会让每个 worker 晚约 0.3s 启动，抵消掉预载省下的初始化）。
+    改成文件后 initargs 只多一个路径字符串，worker 启动仍可并行。
+    """
+    if not options:
+        return options, None
+    if "yara_preload" not in options and "peid_preload" not in options:
+        return options, None
+    payload: dict[str, Any] = {}
+    cleaned = dict(options)
+    for key in ("yara_preload", "peid_preload"):
+        value = cleaned.pop(key, None)
+        if value is not None:
+            payload[key] = value
+    if not payload:
+        return cleaned, None
+    path = ""
+    try:
+        fd, path = tempfile.mkstemp(
+            prefix=f"dreamav_preload_{os.getpid()}_{uuid.uuid4().hex[:8]}_",
+            suffix=".pkl",
+        )
+        with os.fdopen(fd, "wb") as fh:
+            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:  # noqa: BLE001 - 临时文件写失败就退回 worker 自行重扫/解析
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return cleaned, None
+    cleaned["preload_file"] = path
+    return cleaned, path
+
+
+def _remove_preload_file(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _load_preload_file(path: Any) -> dict[str, Any]:
+    if not path:
+        return {}
+    try:
+        with open(str(path), "rb") as fh:
+            data = pickle.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - 预载文件缺失/损坏时 worker 正常冷启动
+        return {}
 
 
 def _init_worker(project_root: str, options: dict[str, Any]) -> None:
@@ -39,6 +101,14 @@ def _init_worker(project_root: str, options: dict[str, Any]) -> None:
     from dreamav.config import load_config
     from dreamav.scan.engine import ScanEngine
 
+    yara_preload = options.get("yara_preload")
+    peid_preload = options.get("peid_preload")
+    if options.get("preload_file"):
+        data = _load_preload_file(options.get("preload_file"))
+        if yara_preload is None:
+            yara_preload = data.get("yara_preload")
+        if peid_preload is None:
+            peid_preload = data.get("peid_preload")
     cfg = load_config()
     # 模型 A/B：允许调用方指定树模型文件名（data/models/ 下的文件），
     # 并把 verdcit 缓存关掉，避免候选模型命中旧模型的缓存结果。
@@ -81,6 +151,8 @@ def _init_worker(project_root: str, options: dict[str, Any]) -> None:
         # 哈希名单，与单进程结果不一致（2026-11-21 修）。
         use_hashes=bool(options.get("hashes", True)),
         use_vision=(None if vision_flag is None else bool(vision_flag)),
+        yara_preload=yara_preload,
+        peid_preload=peid_preload,
     )
     depth = options.get("depth")
     if depth is not None and getattr(_ENGINE, "enzyme", None) is not None:
@@ -131,57 +203,60 @@ def scan_files_parallel(
     if not paths:
         return []
     workers = max(1, int(processes or default_processes()))
-    opts = options or {}
+    opts, preload_file = _prepare_worker_options(options or {})
     size = chunk_size or max(8, workers * 4)
     chunks = [paths[i : i + size] for i in range(0, len(paths), size)]
 
-    if workers == 1 or len(paths) < 16:
-        # 小批量没必要付出进程启动成本（这里在父进程里跑，允许写缓存）
-        _init_worker(project_root, {**opts, "parent": True})
-        results = _scan_chunk(paths)
-        if on_chunk:
-            on_chunk(results)
-        return results
-
-    results: list[Any] = []
-    delivered: set[str] = set()
-
-    def _deliver(part: list[Any]) -> None:
-        fresh = [item for item in part if getattr(item, "path", None) not in delivered]
-        for item in fresh:
-            delivered.add(getattr(item, "path", ""))
-        results.extend(fresh)
-        if fresh and on_chunk:
-            on_chunk(fresh)
-
-    def _make_pool(worker_count: int) -> ProcessPoolExecutor:
-        try:
-            # 3.12：worker 定期回收，避免长时间扫描内存只涨不降
-            # 每个 worker 重建会重新加载树/YARA/PEiD（约 1~3s）。200 个任务就回收
-            # 在万级扫描上会造成明显锯齿；模型加载后状态基本稳定，默认改为 2000。
-            # 仍保留回收，避免极端长扫内存缓慢增长。
-            return ProcessPoolExecutor(max_workers=worker_count, initializer=_init_worker,
-                                       initargs=(project_root, opts),
-                                       max_tasks_per_child=max_tasks_per_child)
-        except TypeError:  # 老 Python 没有 max_tasks_per_child
-            return ProcessPoolExecutor(max_workers=worker_count, initializer=_init_worker,
-                                       initargs=(project_root, opts))
-
     try:
-        with _make_pool(workers) as pool:
-            futures = [pool.submit(_scan_chunk, chunk) for chunk in chunks]
-            for future in as_completed(futures):
-                _deliver(future.result())
-    except BrokenProcessPool as exc:
-        # 并行 worker 被 OOM 或原生崩溃终止时，整次扫描不应直接变成
-        # BrokenProcessPool 错误页。退回父进程内扫描（不重复已交付的结果），
-        # 慢但可用；GUI 会把这条说明写进安全日志。
-        import sys
-        print(f"[扫描] 并行进程池异常（{type(exc).__name__}），回退为单进程续扫", file=sys.stderr, flush=True)
-        _init_worker(project_root, {**opts, "parent": True})
-        for chunk in chunks:
-            _deliver(_scan_chunk(chunk))
-    return results
+        if workers == 1 or len(paths) < 16:
+            # 小批量没必要付出进程启动成本（这里在父进程里跑，允许写缓存）
+            _init_worker(project_root, {**opts, "parent": True})
+            results = _scan_chunk(paths)
+            if on_chunk:
+                on_chunk(results)
+            return results
+
+        results: list[Any] = []
+        delivered: set[str] = set()
+
+        def _deliver(part: list[Any]) -> None:
+            fresh = [item for item in part if getattr(item, "path", None) not in delivered]
+            for item in fresh:
+                delivered.add(getattr(item, "path", ""))
+            results.extend(fresh)
+            if fresh and on_chunk:
+                on_chunk(fresh)
+
+        def _make_pool(worker_count: int) -> ProcessPoolExecutor:
+            try:
+                # 3.12：worker 定期回收，避免长时间扫描内存只涨不降
+                # 每个 worker 重建会重新加载树/YARA/PEiD（约 1~3s）。200 个任务就回收
+                # 在万级扫描上会造成明显锯齿；模型加载后状态基本稳定，默认改为 2000。
+                # 仍保留回收，避免极端长扫内存缓慢增长。
+                return ProcessPoolExecutor(max_workers=worker_count, initializer=_init_worker,
+                                           initargs=(project_root, opts),
+                                           max_tasks_per_child=max_tasks_per_child)
+            except TypeError:  # 老 Python 没有 max_tasks_per_child
+                return ProcessPoolExecutor(max_workers=worker_count, initializer=_init_worker,
+                                           initargs=(project_root, opts))
+
+        try:
+            with _make_pool(workers) as pool:
+                futures = [pool.submit(_scan_chunk, chunk) for chunk in chunks]
+                for future in as_completed(futures):
+                    _deliver(future.result())
+        except BrokenProcessPool as exc:
+            # 并行 worker 被 OOM 或原生崩溃终止时，整次扫描不应直接变成
+            # BrokenProcessPool 错误页。退回父进程内扫描（不重复已交付的结果），
+            # 慢但可用；GUI 会把这条说明写进安全日志。
+            import sys
+            print(f"[扫描] 并行进程池异常（{type(exc).__name__}），回退为单进程续扫", file=sys.stderr, flush=True)
+            _init_worker(project_root, {**opts, "parent": True})
+            for chunk in chunks:
+                _deliver(_scan_chunk(chunk))
+        return results
+    finally:
+        _remove_preload_file(preload_file)
 
 
 def _error_results(paths: Sequence[str], exc: BaseException) -> list[Any]:
@@ -228,7 +303,7 @@ def scan_stream(
 
     进程池崩溃时退回父进程续扫，行为与 :func:`scan_files_parallel` 一致。
     """
-    opts = options or {}
+    opts, preload_file = _prepare_worker_options(options or {})
     workers = max(1, int(processes or default_processes()))
     size = chunk_size or max(16, workers * 8)
     delivered = 0
@@ -252,6 +327,7 @@ def scan_stream(
                 _emit(_scan_chunk(chunk))
         finally:
             _close_iter(source)
+            _remove_preload_file(preload_file)
         return delivered
 
     pool: ProcessPoolExecutor | None = None
@@ -311,6 +387,7 @@ def scan_stream(
                 future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
         _close_iter(source)
+        _remove_preload_file(preload_file)
     return delivered
 
 

@@ -40,6 +40,8 @@ def iter_files(
     *,
     recursive: bool = True,
     skip_over_bytes: int | None = None,
+    stats: dict[str, int] | None = None,
+    matcher: object | None = None,
 ) -> Iterator[WalkEntry]:
     """Yield regular files below ``root`` without following links/reparse points.
 
@@ -48,6 +50,18 @@ def iter_files(
     permission errors are skipped; ``recursive=False`` visits only the first
     level.  Directory entries that are symlinks or NTFS junctions/reparse
     points are never descended into.
+
+    Security note: skipping reparse points prevents junction loops and keeps a
+    directory scan inside its requested root.  Malware cannot hide a payload
+    from a full-volume scan this way because the real target directory is still
+    enumerated at its own path; skipped entries are counted in ``stats`` so a
+    scan report can surface them instead of silently ignoring them.  An
+    explicitly targeted root (including an explicit junction/symlink path) is
+    still followed via ``os.stat(root)``.
+
+    ``matcher`` (optional compiled exclusion matcher) is applied during
+    traversal so excluded directory subtrees are pruned before I/O.  ``stats``
+    receives ``reparse_skipped`` / ``reparse_dirs`` / ``reparse_files``.
     """
     raw_root = os.fspath(root)
     try:
@@ -60,6 +74,10 @@ def iter_files(
     if not stat_mod.S_ISDIR(root_stat.st_mode):
         return
     limit = None if skip_over_bytes is None else int(skip_over_bytes)
+    if stats is not None:
+        stats.setdefault("reparse_skipped", 0)
+        stats.setdefault("reparse_dirs", 0)
+        stats.setdefault("reparse_files", 0)
     stack = [raw_root]
     while stack:
         directory = stack.pop()
@@ -70,6 +88,8 @@ def iter_files(
             continue
         with iterator:
             for entry in iterator:
+                if matcher is not None and matcher.matches(entry.path):
+                    continue
                 try:
                     # follow_symlinks=False uses metadata returned by FindFirstFile
                     # on Windows (no second CreateFile/GetFileAttributes call).
@@ -77,6 +97,14 @@ def iter_files(
                 except OSError:
                     continue
                 if _stat_is_link(st):
+                    if stats is not None:
+                        attrs = getattr(st, "st_file_attributes", 0)
+                        is_dir = bool(attrs & 0x10) or stat_mod.S_ISDIR(st.st_mode)
+                        stats["reparse_skipped"] += 1
+                        if is_dir:
+                            stats["reparse_dirs"] += 1
+                        else:
+                            stats["reparse_files"] += 1
                     continue
                 if stat_mod.S_ISDIR(st.st_mode):
                     if recursive:
@@ -97,7 +125,15 @@ def iter_file_paths(
     *,
     recursive: bool = True,
     skip_over_bytes: int | None = None,
+    stats: dict[str, int] | None = None,
+    matcher: object | None = None,
 ) -> Iterator[str]:
     """Convenience wrapper yielding only paths (ordering matches :func:`iter_files`)."""
-    for item in iter_files(root, recursive=recursive, skip_over_bytes=skip_over_bytes):
+    for item in iter_files(
+        root,
+        recursive=recursive,
+        skip_over_bytes=skip_over_bytes,
+        stats=stats,
+        matcher=matcher,
+    ):
         yield item.path

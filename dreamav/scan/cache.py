@@ -37,7 +37,6 @@ import hashlib
 import hmac
 import json
 import os
-import stat as stat_mod
 import threading
 import time
 from collections import OrderedDict
@@ -473,40 +472,22 @@ def _rule_digest_entries(root: Path) -> list[tuple[str, str]]:
     文件），每次引擎初始化约 1 秒；纯 scandir 遍历只读取目录项元数据，结果与
     ``sorted(rglob("*.yar")) + sorted(rglob("*.yara"))`` 一致。
     """
-    yar: list[tuple[str, str, str]] = []
-    yara: list[tuple[str, str, str]] = []
-    stack = [str(root)]
-    while stack:
-        directory = stack.pop()
-        try:
-            iterator = os.scandir(directory)
-        except OSError:
-            continue
-        with iterator:
-            for entry in iterator:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                attrs = getattr(st, "st_file_attributes", 0)
-                if attrs & 0x400 or stat_mod.S_ISLNK(st.st_mode):
-                    continue
-                if stat_mod.S_ISDIR(st.st_mode):
-                    stack.append(entry.path)
-                    continue
-                if not stat_mod.S_ISREG(st.st_mode):
-                    continue
-                low = entry.name.lower()
-                if low.endswith(".yar"):
-                    yar.append((entry.path, entry.name, str(int(st.st_size))))
-                elif low.endswith(".yara"):
-                    yara.append((entry.path, entry.name, str(int(st.st_size))))
-    yar.sort(key=lambda item: tuple(part.lower() for part in Path(item[0]).parts))
-    yara.sort(key=lambda item: tuple(part.lower() for part in Path(item[0]).parts))
-    return [(name, size) for _, name, size in yar + yara]
+    from ..rules.tree_scan import scan_rule_tree
+
+    return scan_rule_tree(root).digest_entries
 
 
-def namespace_for(config: Any, models: Iterable[Path] = (), rules_dirs: Iterable[Path] = ()) -> str:
+def _rule_digest_key(root: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(root)))
+
+
+def namespace_for(
+    config: Any,
+    models: Iterable[Path] = (),
+    rules_dirs: Iterable[Path] = (),
+    *,
+    rule_entries: dict[str, list[tuple[str, str]]] | None = None,
+) -> str:
     """计算缓存命名空间：任何模型/规则/阈值变化都会让它变。
 
     这样升级模型后旧缓存自动失效，不会出现「换了模型还在用旧白名单」。
@@ -579,7 +560,12 @@ def namespace_for(config: Any, models: Iterable[Path] = (), rules_dirs: Iterable
         if not dd.exists():
             continue
         try:
-            for name, size in _rule_digest_entries(dd):
+            entries = None
+            if rule_entries is not None:
+                entries = rule_entries.get(_rule_digest_key(dd))
+            if entries is None:
+                entries = _rule_digest_entries(dd)
+            for name, size in entries:
                 h.update(name.encode())
                 h.update(size.encode())
         except OSError:

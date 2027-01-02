@@ -192,6 +192,58 @@ def _current_exe() -> str:
     return str(getattr(sys, "executable", "") or "")
 
 
+def _parse_event_index(line: str) -> int | None:
+    if not line.startswith("【"):
+        return None
+    close = line.find("】")
+    if close <= 1:
+        return None
+    try:
+        return int(line[1:close])
+    except ValueError:
+        return None
+
+
+def _tail_event_index(path: Path, *, chunk_size: int = 64 * 1024) -> int:
+    """从日志尾部向前找最近的有效事件序号。
+
+    日志序号按追加顺序单调递增，尾部第一条有效事件就是当前最大序号；遇到
+    损坏/截断行继续向前找，找不到任何有效事件时返回 0（与旧实现一致）。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    if size <= 0:
+        return 0
+    with path.open("rb") as fh:
+        position = size
+        carry = b""
+        window = chunk_size
+        while position > 0:
+            read_size = min(window, position)
+            position -= read_size
+            fh.seek(position)
+            data = fh.read(read_size) + carry
+            # 读取块开头可能是半行；保留下来等读取更早数据时拼回去。
+            lines = data.splitlines()
+            if position > 0 and lines:
+                carry = lines[0]
+                lines = lines[1:]
+            else:
+                carry = b""
+            for raw_line in reversed(lines):
+                try:
+                    text = raw_line.decode("utf-8", "ignore")
+                except Exception:  # pragma: no cover
+                    continue
+                index = _parse_event_index(text)
+                if index is not None:
+                    return index
+            window = min(window * 2, 4 * 1024 * 1024)
+    return 0
+
+
 class SecurityLog:
     """线程安全的安全事件日志写入器（文本格式 = 火绒格式）。"""
 
@@ -217,23 +269,17 @@ class SecurityLog:
         self._loaded = True
         # 当前文件可能刚轮转过而为空/不存在，序号必须同时参考 .1 备份，
         # 否则重启后会从 1 重新编号，导致导出和审计序号重复。
+        # 日志按追加顺序递增编号，只需从文件尾部回读最近一条有效事件，
+        # 避免每次引擎/worker 启动都把数 MB 安全日志整份读入内存。
         for candidate in (self.path, self._backup_path()):
             if not candidate.exists():
                 continue
             try:
-                text = candidate.read_text(encoding="utf-8")
+                index = _tail_event_index(candidate)
             except OSError:
                 continue
-            if candidate == self.path:
-                self._existing_text = text
-            for line in text.splitlines():
-                if line.startswith("【"):
-                    close = line.find("】")
-                    if close > 1:
-                        try:
-                            self._index = max(self._index, int(line[1:close]))
-                        except ValueError:
-                            pass
+            if index > self._index:
+                self._index = index
         return self
 
     def append(self, event: SecurityEvent) -> int:

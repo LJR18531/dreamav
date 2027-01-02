@@ -90,10 +90,17 @@ class OpenSetGate:
         meta: dict[str, Any],
         model_dir: Path,
         onnx_session: Any = None,
+        onnx_path: Path | None = None,
+        encoder_path: Path | None = None,
+        onnx_cfg: dict[str, Any] | None = None,
     ) -> None:
         self._encoder = encoder
         self._torch = torch_module
         self._onnx = onnx_session
+        self._onnx_path = Path(onnx_path) if onnx_path is not None else None
+        self._encoder_path = Path(encoder_path) if encoder_path is not None else None
+        self._onnx_cfg = dict(onnx_cfg or {})
+        self._backend_lock = threading.Lock()
         if onnx_session is not None:
             self._onnx_input = onnx_session.get_inputs()[0].name
             self._onnx_output = onnx_session.get_outputs()[0].name
@@ -139,6 +146,82 @@ class OpenSetGate:
         return self._target_fpr
 
     @property
+    def backend_label(self) -> str:
+        if self._onnx is not None:
+            return "ONNX"
+        if self._onnx_path is not None:
+            return "ONNX（按需加载）"
+        return "torch"
+
+    def _ensure_backend(self) -> None:
+        """按需创建推理会话/加载编码器。
+
+        默认配置下绝大多数样本树分在灰区之外，``shadow()`` 不会调用
+        ``embed()``；以前引擎初始化和每个扫描 worker 启动都要导入
+        onnxruntime 并创建 session（约 0.3s+ 与可观常驻内存），却没真正用过。
+        """
+        if self._onnx is not None or self._encoder is not None:
+            return
+        with self._backend_lock:
+            if self._onnx is not None or self._encoder is not None:
+                return
+            errors: list[str] = []
+            if self._onnx_path is not None:
+                try:
+                    import onnxruntime as ort
+
+                    opts = ort.SessionOptions()
+                    opts.intra_op_num_threads = 1
+                    opts.inter_op_num_threads = 1
+                    opts.log_severity_level = 3
+                    opts.enable_cpu_mem_arena = False
+                    opts.enable_mem_pattern = False
+                    from ..models.acceleration import create_session
+
+                    session, _providers = create_session(
+                        ort, str(self._onnx_path), opts, preference="cpu"
+                    )
+                    self._onnx_input = session.get_inputs()[0].name
+                    self._onnx_output = session.get_outputs()[0].name
+                    self._onnx = session
+                    return
+                except Exception as exc:  # noqa: BLE001 - 尝试 torch 回退
+                    errors.append(f"ONNX: {type(exc).__name__}: {exc}")
+            if self._encoder_path is not None:
+                try:
+                    import torch
+
+                    from dreamav.scan.fingerprint import FingerprintEncoder
+
+                    ckpt = torch.load(
+                        self._encoder_path, map_location="cpu", weights_only=True
+                    )
+                    cfg = dict(ckpt.get("config", {}))
+                    if int(cfg.get("in_dim", -1)) != int(self.feature_dim):
+                        raise OpenSetModelError("encoder.pt 的输入维度与 meta 不一致")
+                    net = FingerprintEncoder(
+                        in_dim=int(cfg["in_dim"]),
+                        hidden=int(cfg.get("hidden", 256)),
+                        dim=int(cfg.get("dim", 128)),
+                        residual=bool(cfg.get("residual", False)),
+                    )
+                    net.load_state_dict(ckpt["state_dict"])
+                    net.eval()
+                    for parameter in net.parameters():
+                        parameter.requires_grad_(False)
+                    if int(cfg.get("dim", 128)) != int(self.dim):
+                        raise OpenSetModelError("encoder.pt 的输出维度与原型不一致")
+                    self._torch = torch
+                    self._encoder = net
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"torch: {type(exc).__name__}: {exc}")
+            raise OpenSetModelError(
+                "推理依赖不可用（ONNX 与 torch 都不可用）"
+                + (": " + "; ".join(errors) if errors else "")
+            )
+
+    @property
     def n_prototypes(self) -> int:
         return int(len(self.centroids))
 
@@ -174,6 +257,8 @@ class OpenSetGate:
             raise OpenSetModelError(
                 f"特征维度不匹配：期望 (*,{self.feature_dim})，实际 {tuple(np.shape(feature_row))}"
             )
+        if self._onnx is None and self._encoder is None:
+            self._ensure_backend()
         if self._onnx is not None:
             out = self._onnx.run([self._onnx_output], {self._onnx_input: np.ascontiguousarray(x)})[0]
             return np.asarray(out, dtype=np.float32)
@@ -363,9 +448,13 @@ def load(model_dir: Path | str = DEFAULT_MODEL_DIR) -> OpenSetGate:
             )
 
     # ---- 2) 编码器：优先 ONNX（发布包没有 torch），失败再回退 torch
+    # ONNX session 延迟到第一次真正需要 embed() 时再创建：默认扫描绝大多数
+    # 样本树分在灰区之外，从不进入 shadow 推理；引擎初始化/多进程 worker
+    # 启动无需导入 onnxruntime 或常驻一个推理会话。
     session = None
     encoder_net = None
     torch_module = None
+    lazy_onnx_path: Path | None = None
     cfg: dict[str, Any] = {}
     if onnx_path.exists() and artifacts.get("encoder_onnx_sha256"):
         expected_onnx = str(artifacts["encoder_onnx_sha256"])
@@ -374,31 +463,20 @@ def load(model_dir: Path | str = DEFAULT_MODEL_DIR) -> OpenSetGate:
             raise OpenSetModelError(
                 f"encoder.onnx 哈希不匹配：{actual_onnx[:12]} != {expected_onnx[:12]}"
             )
+        cfg = {
+            "in_dim": int(meta["feature_dim"]),
+            "hidden": int(meta.get("hidden", 256)),
+            "dim": int(artifacts.get("encoder_onnx_dim", meta.get("embedding_dim", 128))),
+        }
         try:
-            import onnxruntime as ort
+            import importlib.util
 
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 1
-            opts.inter_op_num_threads = 1
-            opts.log_severity_level = 3
-            # 单样本推理，关闭 arena 预留和内存复用模式，降低常驻 RSS。
-            opts.enable_cpu_mem_arena = False
-            opts.enable_mem_pattern = False
-            # 开集编码器在当前 OpenVINO 2025.4.1 NPU 插件上会输出 NaN（已实测复现），
-            # 因此固定 CPU，待驱动/运行时修复或完成数值自检后再开放 NPU。
-            from ..models.acceleration import create_session
-
-            session, _providers = create_session(
-                ort, str(onnx_path), opts, preference="cpu"
-            )
-            cfg = {
-                "in_dim": int(meta["feature_dim"]),
-                "hidden": int(meta.get("hidden", 256)),
-                "dim": int(artifacts.get("encoder_onnx_dim", meta.get("embedding_dim", 128))),
-            }
+            onnx_spec = importlib.util.find_spec("onnxruntime")
         except Exception:
-            session = None
-    if session is None:
+            onnx_spec = None
+        if onnx_spec is not None:
+            lazy_onnx_path = onnx_path
+    if lazy_onnx_path is None and session is None:
         try:
             import torch
 
@@ -480,6 +558,9 @@ def load(model_dir: Path | str = DEFAULT_MODEL_DIR) -> OpenSetGate:
         meta=meta,
         model_dir=out,
         onnx_session=session,
+        onnx_path=lazy_onnx_path,
+        encoder_path=enc_path if lazy_onnx_path is not None else None,
+        onnx_cfg=cfg if lazy_onnx_path is not None else None,
     )
 
 
