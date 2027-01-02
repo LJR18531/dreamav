@@ -4247,6 +4247,24 @@ class ScanEngine:
                     on_result(res)
                 yield res
 
+    def walk_entries(
+        self,
+        root: str | Path,
+        recursive: bool | None = None,
+        skip_over_bytes: int | None = None,
+    ) -> Iterator[Any]:
+        """快速枚举待扫描文件，返回 ``WalkEntry(path, size, mtime_ns)``。
+
+        使用 ``os.scandir`` 复用目录项自带的元数据，避免每文件多次 stat 和
+        Path 分配；同时跳过符号链接与 Windows 目录联接（reparse point）。
+        """
+        recursive = bool(self.config.get("scan.recursive", True)) if recursive is None else bool(recursive)
+        skip = self.config.get("scan.skip_over_bytes") if skip_over_bytes is None else skip_over_bytes
+        # 延迟导入，保持引擎模块本身的导入热路径轻量。
+        from .walker import iter_files
+
+        return iter_files(os.fspath(root), recursive=recursive, skip_over_bytes=skip)
+
     def walk(
         self,
         root: str | Path,
@@ -4261,28 +4279,8 @@ class ScanEngine:
         把同一批文件重复枚举几十遍（实测"快速扫描"卡在「正在枚举文件」）。
         这里统一按 reparse point 属性剪枝。
         """
-        root = Path(root)
-        recursive = bool(self.config.get("scan.recursive", True)) if recursive is None else recursive
-        skip = self.config.get("scan.skip_over_bytes") if skip_over_bytes is None else skip_over_bytes
-        if root.is_file():
-            yield root
-            return
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d for d in dirnames if not _is_link_or_reparse(os.path.join(dirpath, d))
-            ]
-            for name in filenames:
-                p = Path(dirpath) / name
-                try:
-                    if _is_link_or_reparse(p):
-                        continue
-                    if skip is not None and p.stat().st_size > int(skip):
-                        continue
-                except OSError:
-                    continue
-                yield p
-            if not recursive:
-                break
+        for entry in self.walk_entries(root, recursive=recursive, skip_over_bytes=skip_over_bytes):
+            yield Path(entry.path)
 
     # ------------------------------------------------------------ 状态
     def _unpack_worker_status(self) -> dict[str, Any]:

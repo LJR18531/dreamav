@@ -15,10 +15,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
-import lightgbm as lgb
 import numpy as np
+
+if TYPE_CHECKING:
+    import lightgbm as lgb
 
 from ..config import MODELS_DIR
 from ..features.pe_features import FEATURE_DIM, FEATURE_SET_NAME, PEFeatureExtractor, feature_names
@@ -215,6 +217,8 @@ def train_tree(
     verbose_eval: int = 100,
 ) -> tuple[TreeModel, dict[str, Any]]:
     """训练树模型，返回 (模型, 训练信息)。"""
+    import lightgbm as lgb
+
     X_train = np.asarray(X_train, dtype=np.float32)
     y_train = np.asarray(y_train).astype(int)
     merged = dict(DEFAULT_PARAMS)

@@ -37,6 +37,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat as stat_mod
 import threading
 import time
 from collections import OrderedDict
@@ -465,6 +466,46 @@ class VerdictCache:
             self.save()
 
 
+def _rule_digest_entries(root: Path) -> list[tuple[str, str]]:
+    """列出规则目录下的 .yar/.yara 文件（name, size）并保持旧版排序。
+
+    原先用 ``Path.rglob`` 两次遍历整棵规则树（完整版规则库 200+ 目录、650+
+    文件），每次引擎初始化约 1 秒；纯 scandir 遍历只读取目录项元数据，结果与
+    ``sorted(rglob("*.yar")) + sorted(rglob("*.yara"))`` 一致。
+    """
+    yar: list[tuple[str, str, str]] = []
+    yara: list[tuple[str, str, str]] = []
+    stack = [str(root)]
+    while stack:
+        directory = stack.pop()
+        try:
+            iterator = os.scandir(directory)
+        except OSError:
+            continue
+        with iterator:
+            for entry in iterator:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                attrs = getattr(st, "st_file_attributes", 0)
+                if attrs & 0x400 or stat_mod.S_ISLNK(st.st_mode):
+                    continue
+                if stat_mod.S_ISDIR(st.st_mode):
+                    stack.append(entry.path)
+                    continue
+                if not stat_mod.S_ISREG(st.st_mode):
+                    continue
+                low = entry.name.lower()
+                if low.endswith(".yar"):
+                    yar.append((entry.path, entry.name, str(int(st.st_size))))
+                elif low.endswith(".yara"):
+                    yara.append((entry.path, entry.name, str(int(st.st_size))))
+    yar.sort(key=lambda item: tuple(part.lower() for part in Path(item[0]).parts))
+    yara.sort(key=lambda item: tuple(part.lower() for part in Path(item[0]).parts))
+    return [(name, size) for _, name, size in yar + yara]
+
+
 def namespace_for(config: Any, models: Iterable[Path] = (), rules_dirs: Iterable[Path] = ()) -> str:
     """计算缓存命名空间：任何模型/规则/阈值变化都会让它变。
 
@@ -538,9 +579,9 @@ def namespace_for(config: Any, models: Iterable[Path] = (), rules_dirs: Iterable
         if not dd.exists():
             continue
         try:
-            for f in sorted(dd.rglob("*.yar")) + sorted(dd.rglob("*.yara")):
-                h.update(f.name.encode())
-                h.update(str(f.stat().st_size).encode())
+            for name, size in _rule_digest_entries(dd):
+                h.update(name.encode())
+                h.update(size.encode())
         except OSError:
             pass
     return h.hexdigest()[:32]

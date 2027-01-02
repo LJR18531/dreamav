@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 INDEX_FORMAT = 1
-_QUEUE_LIMIT = 256
+_QUEUE_LIMIT = 1024
 
 
 class ScanIndex:
@@ -64,6 +64,8 @@ class ScanIndex:
             conn = sqlite3.connect(str(self.path), timeout=5.0)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-16384")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"
             )
@@ -110,18 +112,24 @@ class ScanIndex:
     # ------------------------------------------------------------ 查询 / 写入
     @staticmethod
     def key(path: str | Path) -> str:
-        return os.path.normcase(os.path.abspath(str(path)))
+        text = os.fspath(path)
+        if not os.path.isabs(text):
+            text = os.path.abspath(text)
+        elif ".." in text:
+            text = os.path.normpath(text)
+        return os.path.normcase(text)
 
     def lookup(self, path: str | Path, size: int, mtime_ns: int) -> dict[str, Any] | None:
         """命中返回上次的判定（只会有 clean），否则 None。"""
         if not self.available:
             return None
         try:
-            row = self._conn.execute(  # type: ignore[union-attr]
+            conn = self._conn
+            row = conn.execute(  # type: ignore[union-attr]
                 "SELECT verdict, score, sha FROM files"
                 " WHERE path = ? AND size = ? AND mtime = ?",
                 (self.key(path), int(size), int(mtime_ns)),
-            ).fetchone()
+            ).fetchone() if conn is not None else None
         except Exception:  # noqa: BLE001
             self._broken = True
             self._conn = None
@@ -131,6 +139,48 @@ class ScanIndex:
             return None
         self.hits += 1
         return {"verdict": str(row[0]), "score": float(row[1] or 0.0), "sha256": str(row[2] or "")}
+
+    def lookup_batch(
+        self, entries: list[tuple[str | Path, int, int]],
+    ) -> list[dict[str, Any] | None]:
+        """批量查询增量索引，减少全盘缓存命中时的逐条 SQL 往返。"""
+        if not entries:
+            return []
+        if not self.available:
+            return [None] * len(entries)
+        keys = [self.key(path) for path, _, _ in entries]
+        rows: dict[str, tuple[Any, ...]] = {}
+        try:
+            conn = self._conn
+            if conn is None:
+                return [None] * len(entries)
+            unique_keys = list(dict.fromkeys(keys))
+            for offset in range(0, len(unique_keys), 400):
+                chunk = unique_keys[offset:offset + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                found = conn.execute(
+                    "SELECT path, size, mtime, verdict, score, sha FROM files"
+                    f" WHERE path IN ({placeholders}) AND verdict = 'clean'",
+                    chunk,
+                ).fetchall()
+                for row in found:
+                    rows[str(row[0])] = row
+        except Exception:  # noqa: BLE001
+            self._broken = True
+            self._conn = None
+            return [None] * len(entries)
+        out: list[dict[str, Any] | None] = []
+        for (path, size, mtime_ns), key in zip(entries, keys):
+            row = rows.get(key)
+            if (row is not None and int(row[1]) == int(size)
+                    and int(row[2]) == int(mtime_ns)):
+                self.hits += 1
+                out.append({"verdict": "clean", "score": float(row[4] or 0.0),
+                            "sha256": str(row[5] or "")})
+            else:
+                self.misses += 1
+                out.append(None)
+        return out
 
     def remember(
         self,

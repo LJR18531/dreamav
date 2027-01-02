@@ -236,6 +236,27 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
     if pe_info is not None:
         pe_info.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         pe_info.restype = ctypes.c_void_p
+    lgbm_load_file = getattr(lib, "dreamav_lgbm_load_file", None)
+    if lgbm_load_file is not None:
+        lgbm_load_file.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        lgbm_load_file.restype = ctypes.c_uint64
+    lgbm_info = getattr(lib, "dreamav_lgbm_info", None)
+    if lgbm_info is not None:
+        lgbm_info.argtypes = [
+            ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lgbm_info.restype = ctypes.c_int32
+    lgbm_predict = getattr(lib, "dreamav_lgbm_predict", None)
+    if lgbm_predict is not None:
+        lgbm_predict.argtypes = [
+            ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_void_p,
+        ]
+        lgbm_predict.restype = ctypes.c_int32
+    lgbm_free = getattr(lib, "dreamav_lgbm_free", None)
+    if lgbm_free is not None:
+        lgbm_free.argtypes = [ctypes.c_uint64]
+        lgbm_free.restype = None
     return {
         "call": call,
         "free": free,
@@ -261,6 +282,10 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
         "pe_tables_summary": pe_tables_summary,
         "pe_feature_tables": pe_feature_tables,
         "pe_info": pe_info,
+        "lgbm_load_file": lgbm_load_file,
+        "lgbm_info": lgbm_info,
+        "lgbm_predict": lgbm_predict,
+        "lgbm_free": lgbm_free,
     }
 
 
@@ -1435,6 +1460,92 @@ def query_jsonl_log(
         before=float(before or 0.0),
         tz_offset=int(tz_offset),
     )
+
+
+def lgbm_available() -> bool:
+    """当前加载的 Rust 核心是否提供原生 LightGBM 推理 C ABI。"""
+    if not _ensure_loaded():
+        return False
+    return (
+        _functions.get("lgbm_load_file") is not None
+        and _functions.get("lgbm_info") is not None
+        and _functions.get("lgbm_predict") is not None
+    )
+
+
+def lgbm_load_file(path: str | os.PathLike[str]) -> int:
+    """加载一个数值型 LightGBM 文本模型，返回句柄；失败返回 0。"""
+    if not _ensure_loaded():
+        return 0
+    fn = _functions.get("lgbm_load_file")
+    if fn is None:
+        return 0
+    raw = os.fspath(path).encode("utf-8")
+    try:
+        return int(fn(raw, len(raw)) or 0)
+    except Exception:  # noqa: BLE001 - 调用方回退 Python LightGBM
+        return 0
+
+
+def lgbm_model_info(handle: int) -> tuple[int, int] | None:
+    """返回 (num_features, num_trees)；句柄失效时返回 None。"""
+    if not _ensure_loaded():
+        return None
+    fn = _functions.get("lgbm_info")
+    if fn is None or not handle:
+        return None
+    n_features = ctypes.c_uint32()
+    n_trees = ctypes.c_uint32()
+    try:
+        code = fn(int(handle), ctypes.byref(n_features), ctypes.byref(n_trees))
+    except Exception:  # noqa: BLE001
+        return None
+    if code != 0:
+        return None
+    return int(n_features.value), int(n_trees.value)
+
+
+def lgbm_predict(handle: int, features: Any) -> Any:
+    """对 numpy float32 特征矩阵执行原生树推理，失败返回 None。"""
+    if not _ensure_loaded():
+        return None
+    fn = _functions.get("lgbm_predict")
+    if fn is None or not handle:
+        return None
+    import numpy as np
+
+    try:
+        arr = np.ascontiguousarray(features, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2:
+            return None
+        n_rows, n_features = int(arr.shape[0]), int(arr.shape[1])
+        out = np.empty(n_rows, dtype=np.float64)
+        code = fn(
+            int(handle),
+            ctypes.cast(arr.ctypes.data, ctypes.c_void_p),
+            n_rows,
+            n_features,
+            ctypes.cast(out.ctypes.data, ctypes.c_void_p),
+        )
+        if code != 0:
+            return None
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def lgbm_free(handle: int) -> None:
+    if not handle or not _ensure_loaded():
+        return
+    fn = _functions.get("lgbm_free")
+    if fn is None:
+        return
+    try:
+        fn(int(handle))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def reset_for_tests() -> None:

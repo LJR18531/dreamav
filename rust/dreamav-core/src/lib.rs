@@ -19,6 +19,7 @@ pub mod correlator;
 pub mod exploit;
 pub mod guardcmd;
 mod hash;
+pub mod lgbm;
 pub mod logs;
 pub mod oem;
 pub mod pefeatures;
@@ -296,6 +297,11 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
         "realtime.scan" => realtime::handle_scan(req),
         "realtime.scan_handle" => realtime::handle_scan_handle(req),
         "realtime.info" => Ok(realtime::info()),
+        "lgbm.info" => Ok(json!({
+            "models": lgbm::model_count(),
+            "last_error": lgbm::last_error(),
+            "c_abi": ["dreamav_lgbm_load_file", "dreamav_lgbm_info", "dreamav_lgbm_predict", "dreamav_lgbm_free"],
+        })),
         "boot.analyze" => bootguard::analyze_request(req),
 
         // ------------------------------------------------------------- script rule engine

@@ -145,6 +145,51 @@ def _iter_target_files(
             yield path
 
 
+def _iter_target_entries(
+    engine: Any,
+    targets: Iterable[Path],
+    *,
+    quick_shallow: bool = False,
+) -> Iterator[Any]:
+    """流式产出待扫描条目（含枚举时已取得的 size/mtime_ns，避免重复 stat）。"""
+    from ..scan.exclusions import compile_matcher, list_items
+    from ..scan.walker import WalkEntry
+
+    exclusions = list_items()
+    matcher = compile_matcher(exclusions) if exclusions else None
+    for target in targets:
+        recursive = not (quick_shallow and _is_quick_shallow(target))
+        walk_entries = getattr(engine, "walk_entries", None)
+        if callable(walk_entries):
+            for entry in walk_entries(target, recursive=recursive):
+                if matcher is not None and matcher.matches(entry.path):
+                    continue
+                yield entry
+            continue
+        # 兼容只有 walk() 的引擎/测试替身：这里补一次 stat 供索引使用。
+        for path in engine.walk(target, recursive=recursive):
+            if matcher is not None and matcher.matches(path):
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            yield WalkEntry(os.fspath(path), int(info.st_size), int(info.st_mtime_ns))
+
+
+def _scan_engine_cache_key(config: Any, engines: Iterable[str], depth: int, heuristic_source: str) -> str:
+    """签名：配置、引擎选择、拆解深度任一变化都不复用旧引擎。"""
+    import hashlib
+
+    try:
+        payload = json.dumps(getattr(config, "data", None), sort_keys=True,
+                             ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001 - 极端配置不可序列化时不复用
+        return ""
+    digest = hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:24]
+    return f"{digest}|{','.join(sorted(map(str, engines)))}|{int(depth)}|{heuristic_source}"
+
+
 def _cached_result(path: Path, size: int, hit: dict[str, Any]) -> ScanResult:
     return ScanResult(
         path=str(path),
@@ -543,13 +588,23 @@ class WebApi:
                 config.get("scan.use_index", True)) and not heuristic_source
             self._scan_log, self._scan_log_path = self._open_scan_log()
             self._last_scan_log = str(self._scan_log_path or "")
-            self.engine = ScanEngine(
-                config,
-                engines=engines,
-                use_cnn="cnn" in engines,
-                use_yara="yara" in engines,
-                use_enzyme="enzyme" in engines,
-            )
+            engine_key = _scan_engine_cache_key(config, engines, depth, heuristic_source)
+            if engine_key and self.engine is not None and \
+                    getattr(self.engine, "_dreamav_scan_key", None) == engine_key:
+                # 同一套配置/引擎选择/深度复用上次扫描引擎，避免重复加载模型和规则。
+                pass
+            else:
+                self.engine = ScanEngine(
+                    config,
+                    engines=engines,
+                    use_cnn="cnn" in engines,
+                    use_yara="yara" in engines,
+                    use_enzyme="enzyme" in engines,
+                )
+                try:
+                    setattr(self.engine, "_dreamav_scan_key", engine_key)
+                except Exception:  # noqa: BLE001
+                    pass
             if self.engine.enzyme is not None:
                 self.engine.enzyme.max_depth = depth
             if heuristic_source:
@@ -719,7 +774,9 @@ class WebApi:
                 self._emit({"type": "progress", **counts})
 
             def record(result: ScanResult, *, cached: bool = False) -> None:
-                key = os.path.normcase(os.path.abspath(str(result.path)))
+                path_text = os.fspath(result.path)
+                key = os.path.normcase(path_text if os.path.isabs(path_text)
+                                        else os.path.abspath(path_text))
                 if key in seen:
                     return
                 seen.add(key)
@@ -769,23 +826,37 @@ class WebApi:
 
             def feed() -> Iterator[str]:
                 nonlocal discovered
-                for path in _iter_target_files(self.engine, targets,
-                                               quick_shallow=quick_shallow):
+                use_index = (index is not None
+                             and not getattr(self, "_scan_heuristic_source", ""))
+                source_entries = _iter_target_entries(self.engine, targets,
+                                                       quick_shallow=quick_shallow)
+                while True:
+                    batch: list[Any] = []
+                    for _ in range(512):
+                        try:
+                            batch.append(next(source_entries))
+                        except StopIteration:
+                            break
+                    if not batch:
+                        break
                     if self._stop.is_set():
                         return
-                    try:
-                        stat = path.stat()
-                    except OSError:
-                        continue
-                    discovered += 1
-                    hit = (index.lookup(path, stat.st_size, stat.st_mtime_ns)
-                           if index is not None and not getattr(self, "_scan_heuristic_source", "") else None)
-                    if hit is not None:
-                        cached_pending.append(_cached_result(path, stat.st_size, hit))
-                        if len(cached_pending) >= 64:
-                            drain_cached()
-                        continue
-                    yield str(path)
+                    if use_index:
+                        hits = index.lookup_batch([
+                            (entry.path, entry.size, entry.mtime_ns) for entry in batch
+                        ])
+                    else:
+                        hits = [None] * len(batch)
+                    for entry, hit in zip(batch, hits):
+                        if self._stop.is_set():
+                            return
+                        discovered += 1
+                        if hit is not None:
+                            cached_pending.append(_cached_result(Path(entry.path), entry.size, hit))
+                            if len(cached_pending) >= 64:
+                                drain_cached()
+                            continue
+                        yield entry.path
 
             source = feed()
             prefetch: list[str] = []

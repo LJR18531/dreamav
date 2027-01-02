@@ -177,6 +177,12 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 
 - `src/logs.rs` 提供 `log.query_jsonl`：按 `app/security/guard/scan/ops/network` 六类日志格式读取并解析，支持文本、级别、类别与时间范围过滤，供主程序日志中心查询。
 
+### 原生 LightGBM 树推理
+
+- `src/lgbm.rs` 解析 LightGBM v3/v4 数值型文本模型（`num_class=1`、无类别/线性树、`binary`/回归目标）并直接在 Rust 中遍历树求和，概率与 LightGBM 原生 `Booster.predict` 误差在 1e-15 量级。
+- C ABI：`dreamav_lgbm_load_file` / `dreamav_lgbm_info` / `dreamav_lgbm_predict` / `dreamav_lgbm_free`；CLI 与 JSON 诊断可用 `lgbm.info`。
+- Python `dreamav/models/booster_io.py` 的 `RustBooster` 优先走该实现，SHAP 贡献与特征重要性仍按需懒加载原生 LightGBM；扫描 worker 不再导入 scikit-learn/SciPy/pandas，导入 `dreamav.scan.engine` 从约 6 秒降到约 0.5 秒，单 worker 常驻内存显著下降。不支持的目标/树类型自动回退原生 LightGBM。
+
 ## 构建
 
 需要 Rust 1.100+（x64 Windows MSVC 工具链）。
@@ -220,6 +226,7 @@ dreamav-core-cli self-sign <subject> [days] [--no-mlkem]
 | `scan.features` / `scan.batch_features` / `scan.hash` | 文件特征 / 并行批处理 / 哈希 |
 | `script.scan` | 脚本/AMSI 规则扫描（Rust 规则引擎，返回信号 ID 列表） |
 | `log.query_jsonl` | 全来源日志查询（app/security/guard/scan/ops/network） |
+| `lgbm.info` | 原生 LightGBM 推理诊断（已加载模型数、最近错误、C ABI 列表） |
 | `apiguard.*` | API 级主动防御：`info/normalize/create/configure/ingest/status/reset/destroy` |
 
 `dreamav_read_file_capped` 返回写入字节数，错误码：`-1` 打开失败、`-2` 读失败、

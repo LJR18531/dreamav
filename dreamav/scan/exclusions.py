@@ -150,6 +150,53 @@ def clear(file_path: Path | str | None = None) -> int:
     return len(items)
 
 
+def _fast_norm(value: str | Path) -> str:
+    """Normalize an already-resolved scan candidate without re-expanding env/quotes."""
+    text = os.fspath(value)
+    if not os.path.isabs(text):
+        text = os.path.abspath(text)
+    else:
+        text = os.path.normpath(text)
+    return os.path.normcase(text).rstrip("\\/") or "\\"
+
+
+class ExclusionMatcher:
+    """Precompiled exclusion prefixes for hot per-file matching loops."""
+
+    __slots__ = ("_prefixes",)
+
+    def __init__(self, items: Iterable[dict[str, Any] | str]) -> None:
+        prefixes: list[str] = []
+        for item in items:
+            raw = item.get("path") if isinstance(item, dict) else item
+            base = _norm(raw or "")
+            if not base:
+                continue
+            # 防止被手工改坏的排除文件把磁盘根目录或系统关键目录当作排除项。
+            if _forbidden(base):
+                continue
+            prefixes.append(base)
+        # Longest prefix first keeps nested exclusions a little cheaper.
+        prefixes.sort(key=len, reverse=True)
+        self._prefixes = tuple(prefixes)
+
+    def __bool__(self) -> bool:
+        return bool(self._prefixes)
+
+    def matches(self, path: str | Path) -> bool:
+        if not self._prefixes:
+            return False
+        target = _fast_norm(path)
+        for base in self._prefixes:
+            if target == base or target.startswith(base + "\\"):
+                return True
+        return False
+
+
+def compile_matcher(items: Iterable[dict[str, Any] | str]) -> ExclusionMatcher:
+    return ExclusionMatcher(items)
+
+
 def is_excluded(path: str | Path, items: Iterable[dict[str, Any]] | None = None) -> bool:
     target = _norm(path)
     for item in (items if items is not None else list_items()):

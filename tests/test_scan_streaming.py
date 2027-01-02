@@ -150,7 +150,13 @@ def test_api_merges_categories_into_targets(api: api_mod.WebApi, tmp_path: Path,
     assert api._scan_categories[0]["count"] == 1
 
 
-def test_api_rejects_when_only_category_is_unavailable(api: api_mod.WebApi) -> None:
+def test_api_rejects_when_only_category_is_unavailable(api: api_mod.WebApi,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    import dreamav.scan.categories as cats
+
+    monkeypatch.setattr(cats, "category_meta", lambda: [
+        {"id": "boot", "label": "引导区", "available": False},
+    ])
     started = api.start_scan({
         "mode": "custom", "targets": [], "categories": ["boot"],
         "options": {"profile": "ultra", "engines": ["tree"]},

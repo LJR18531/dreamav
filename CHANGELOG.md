@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（全盘扫描准备阶段提速：快速枚举、Rust 原生树推理与命名空间优化）
+
+- `dreamav/scan/walker.py`、`dreamav/scan/engine.py`：新增 `walk_entries()`/`iter_files()`，用 `os.scandir` 复用目录项元数据一次取得大小与 mtime_ns，按 reparse point 剪枝符号链接/NTFS junction；`walk()` 保留 Path 返回兼容。合成 1 万文件实测枚举阶段由约 1.4–1.7s 降至 0.11s（约 13–16 倍），且流式扫描不再对每个文件二次 `stat()`。
+- `dreamav/gui_web/api.py`：扫描改用 `_iter_target_entries` 与编译后的 `ExclusionMatcher` 前缀匹配；增量索引每 512 条批量查询（`ScanIndex.lookup_batch`），写入批增至 1024 并启用内存临时表/缓存；相同配置、引擎选择与深度的连续扫描复用已加载引擎，实测第二次 `start_scan` 返回由秒级降至 0.004s。
+- `dreamav/scan/cache.py`：`namespace_for` 规则目录改用 scandir 遍历替代两次 `Path.rglob`，完整规则库命名空间计算约 1.2s 降至 0.17s，哈希输入与旧顺序逐项一致。
+- Rust `rust/dreamav-core/src/lgbm.rs` + `dreamav/models/booster_io.py`：原生解析并推理数值型 LightGBM v3/v4 文本模型（binary/回归、无类别/线性树），与 LightGBM 原生预测最大误差约 1e-16；SHAP 贡献与特征重要性按需懒加载，不支持模型自动回退；`dreamav/models/tree.py` 延迟导入 lightgbm。导入 `dreamav.scan.engine` 由约 6.3s 降到约 0.5s，扫描 worker 不再加载 lightgbm/scikit-learn/SciPy/pandas 依赖栈，单引擎初始化约 0.84–1.38s。
+验证：`cargo test --offline --lib` 152 passed；隔离提交树 `pytest` 覆盖扫描准备/流式/排除项/模型品质/引擎/扫描面板/并发选项共 115 passed、1 skipped（anvil-sams DLL 为本地忽略文件）、1 warning；工作区对应四文件 48 passed。
+
 ## 2027-01-02（烛龙 DNA 家族库 第 26 轮）
 
 - `tools/import_online_yara_dna.py`：新增 5 个近期 MIT 许可来源并仅收录逐规则审计后达 4 片段门槛的具名工具/恶意家族：NightAsylum（NightAsylum/Malware-Analysis-Workbench，Mimikatz 剔除通用报错文案、通用异常句与 .NET 常见 base64 PE 头，Rubeus 保留 4 片段）；NotAlexei（NotAlexei/malware-analysis，PoseidonDaemon 剔除通用 systemd 描述与 cron 重启模板，AkumaStealer 保留 4 片段）；Israeledeaghe（israeledeaghe/malware-analysis-lab，仅 Akira 与 WannaCry 两家族）；Bxzong（bxzong789-dot/detection-rules，仅 AtomStealer）；H4dh3s（h4dh3s/case-xloader-invoice-campaign，XLoader 发票活动）；同时排除 pratik0x/yara-rules（与已收录 k3rnelcallz/yara-rules 的 TokyoCore/PhantomStealer 规则重复）、IronWort/signatures 与 COR-ET/Smart-Yar-Center（社区规则聚合且原始许可/署名混叠）、javier-at-torq/yara-rules（与 signature-base 重复）、通用脚本/文档/行为类与不足 4 片段来源。
