@@ -631,38 +631,55 @@ def organization_match(value: str, extra: Iterable[str] = ()) -> str:
 _CATALOG_CACHE: dict[tuple[str, int, int], bool] = {}
 _CATALOG_LOCK = threading.Lock()
 
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
+# kernel32/wintrust 的 DLL 加载与符号签名声明放到首次真正校验 catalog 签名时再做：
+# 仅导入本模块（例如 worker 初始化、引擎加载）不应付 WinDLL 加载的 ~80ms。
+_kernel32: Any = None
+_wintrust: Any = None
+_WIN_API_LOCK = threading.Lock()
 
-_kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                  ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
-                                  wintypes.HANDLE]
-_kernel32.CreateFileW.restype = wintypes.HANDLE
-_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-_kernel32.CloseHandle.restype = wintypes.BOOL
 
-_wintrust.CryptCATAdminAcquireContext.argtypes = [ctypes.POINTER(wintypes.HANDLE),
-                                                 ctypes.c_void_p, wintypes.DWORD]
-_wintrust.CryptCATAdminAcquireContext.restype = wintypes.BOOL
-_wintrust.CryptCATAdminCalcHashFromFileHandle.argtypes = [
-    wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
-    ctypes.POINTER(ctypes.c_ubyte), wintypes.DWORD,
-]
-_wintrust.CryptCATAdminCalcHashFromFileHandle.restype = wintypes.BOOL
-_wintrust.CryptCATAdminEnumCatalogFromHash.argtypes = [
-    wintypes.HANDLE, ctypes.POINTER(ctypes.c_ubyte), wintypes.DWORD,
-    wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
-]
-_wintrust.CryptCATAdminEnumCatalogFromHash.restype = wintypes.HANDLE
-_wintrust.CryptCATAdminReleaseCatalogContext.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
-                                                       wintypes.DWORD]
-_wintrust.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-_wintrust.CryptCATCatalogInfoFromContext.argtypes = [
-    wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
-]
-_wintrust.CryptCATCatalogInfoFromContext.restype = wintypes.BOOL
-_wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p]
-_wintrust.WinVerifyTrust.restype = ctypes.c_long
+def _win_apis() -> tuple[Any, Any]:
+    """懒加载 kernel32 / wintrust 并声明用到的 Win32 API 原型（只初始化一次）。"""
+    global _kernel32, _wintrust
+    if _wintrust is not None and _kernel32 is not None:
+        return _kernel32, _wintrust
+    with _WIN_API_LOCK:
+        if _wintrust is None or _kernel32 is None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
+
+            kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                             ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                             wintypes.HANDLE]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            wintrust.CryptCATAdminAcquireContext.argtypes = [ctypes.POINTER(wintypes.HANDLE),
+                                                             ctypes.c_void_p, wintypes.DWORD]
+            wintrust.CryptCATAdminAcquireContext.restype = wintypes.BOOL
+            wintrust.CryptCATAdminCalcHashFromFileHandle.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(ctypes.c_ubyte), wintypes.DWORD,
+            ]
+            wintrust.CryptCATAdminCalcHashFromFileHandle.restype = wintypes.BOOL
+            wintrust.CryptCATAdminEnumCatalogFromHash.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(ctypes.c_ubyte), wintypes.DWORD,
+                wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+            ]
+            wintrust.CryptCATAdminEnumCatalogFromHash.restype = wintypes.HANDLE
+            wintrust.CryptCATAdminReleaseCatalogContext.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
+                                                                    wintypes.DWORD]
+            wintrust.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            wintrust.CryptCATCatalogInfoFromContext.argtypes = [
+                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            wintrust.CryptCATCatalogInfoFromContext.restype = wintypes.BOOL
+            wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p]
+            wintrust.WinVerifyTrust.restype = ctypes.c_long
+            _kernel32 = kernel32
+            _wintrust = wintrust
+    return _kernel32, _wintrust
 
 
 class _WinTrustData(ctypes.Structure):
@@ -892,27 +909,31 @@ def _catalog_ok(path: str) -> bool:
     handle = None
     data = None
     try:
-        if not _wintrust.CryptCATAdminAcquireContext(ctypes.byref(admin), None, 0):
+        kernel32, wintrust = _win_apis()
+    except Exception:  # noqa: BLE001 - 无 wintrust/kernel32 环境按不可信处理
+        return False
+    try:
+        if not wintrust.CryptCATAdminAcquireContext(ctypes.byref(admin), None, 0):
             return False
-        handle = _kernel32.CreateFileW(
+        handle = kernel32.CreateFileW(
             path, 0x80000000, 0x00000007, None, 3, 0x00000080, None)
         if handle in (None, wintypes.HANDLE(-1).value):
             return False
         size = wintypes.DWORD(0)
-        _wintrust.CryptCATAdminCalcHashFromFileHandle(handle, ctypes.byref(size), None, 0)
+        wintrust.CryptCATAdminCalcHashFromFileHandle(handle, ctypes.byref(size), None, 0)
         if not size.value:
             return False
         digest = (ctypes.c_ubyte * size.value)()
-        if not _wintrust.CryptCATAdminCalcHashFromFileHandle(
+        if not wintrust.CryptCATAdminCalcHashFromFileHandle(
                 handle, ctypes.byref(size), digest, 0):
             return False
-        catalog = _wintrust.CryptCATAdminEnumCatalogFromHash(
+        catalog = wintrust.CryptCATAdminEnumCatalogFromHash(
             admin, digest, size.value, 0, None)
         if not catalog:
             return False
         info = _CatalogInfo()
         info.cbStruct = ctypes.sizeof(_CatalogInfo)
-        if not _wintrust.CryptCATCatalogInfoFromContext(catalog, ctypes.byref(info), 0):
+        if not wintrust.CryptCATCatalogInfoFromContext(catalog, ctypes.byref(info), 0):
             return False
 
         catalog_info = _WinTrustCatalogInfo()
@@ -937,7 +958,7 @@ def _catalog_ok(path: str) -> bool:
         data.dwProvFlags = _WTD_CACHE_ONLY_URL_RETRIEVAL
 
         guid = (ctypes.c_byte * 16).from_buffer_copy(_GENERIC_VERIFY_V2_BYTES)
-        rc = int(_wintrust.WinVerifyTrust(None, ctypes.byref(guid), ctypes.byref(data)))
+        rc = int(wintrust.WinVerifyTrust(None, ctypes.byref(guid), ctypes.byref(data)))
         ok = rc == 0
     except Exception:  # noqa: BLE001 - catalog 校验失败视为不可信
         ok = False
@@ -946,21 +967,21 @@ def _catalog_ok(path: str) -> bool:
             try:
                 data.dwStateAction = _WTD_STATEACTION_CLOSE
                 guid = (ctypes.c_byte * 16).from_buffer_copy(_GENERIC_VERIFY_V2_BYTES)
-                _wintrust.WinVerifyTrust(None, ctypes.byref(guid), ctypes.byref(data))
+                wintrust.WinVerifyTrust(None, ctypes.byref(guid), ctypes.byref(data))
             except Exception:  # noqa: BLE001
                 pass
         if catalog:
             try:
-                _wintrust.CryptCATAdminReleaseCatalogContext(admin, catalog, 0)
+                wintrust.CryptCATAdminReleaseCatalogContext(admin, catalog, 0)
             except Exception:  # noqa: BLE001
                 pass
         if admin:
             try:
-                _wintrust.CryptCATAdminReleaseContext(admin, 0)
+                wintrust.CryptCATAdminReleaseContext(admin, 0)
             except Exception:  # noqa: BLE001
                 pass
         if handle not in (None, 0, wintypes.HANDLE(-1).value):
-            _kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
     _disk_put(path, "catalog", ok)
     with _CATALOG_LOCK:
         _CATALOG_CACHE[key] = ok

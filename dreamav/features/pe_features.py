@@ -39,9 +39,20 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pefile
 
 import re
+
+# pefile 只在 Rust 原生 PE 视图不可用、需要 Python 回退解析时才用到；模块级 import
+# 会让每个 worker 在还没遇到任何 PE 前就白付约 30ms 的导入开销。改为按需加载缓存。
+_pefile_module: Any = None
+
+
+def _get_pefile() -> Any:
+    global _pefile_module
+    if _pefile_module is None:
+        import pefile as _pefile
+        _pefile_module = _pefile
+    return _pefile_module
 
 from .utils import (
     count_strings,
@@ -1232,7 +1243,7 @@ class PEFeatureExtractor:
             pe = _pe_info_view_rust(data)
             if pe is None:
                 try:
-                    pe = pefile.PE(data=data, fast_load=True)
+                    pe = _get_pefile().PE(data=data, fast_load=True)
                     self._parse_directories(pe)
                 except Exception as exc:
                     factors["error"] = f"pefile: {exc}"
@@ -1283,7 +1294,8 @@ class PEFeatureExtractor:
         # 实测 pefile 解析 IMPORT 目录要 ~2ms/文件（4MB 样本上 ~3.7ms），
         # 且它解析出来的结构我们完全不用 —— V8 起只解析 DEBUG。
         wanted = ["IMAGE_DIRECTORY_ENTRY_DEBUG"]
-        dirs = [pefile.DIRECTORY_ENTRY[n] for n in wanted if n in pefile.DIRECTORY_ENTRY]
+        pefile_mod = _get_pefile()
+        dirs = [pefile_mod.DIRECTORY_ENTRY[n] for n in wanted if n in pefile_mod.DIRECTORY_ENTRY]
         try:
             pe.parse_data_directories(directories=dirs)
         except Exception:

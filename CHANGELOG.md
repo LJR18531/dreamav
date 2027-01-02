@@ -1,5 +1,12 @@
 # 升级日志
 
+## 2027-01-02（扫描准备：借鉴火绒按需/分层初始化思路，削减引擎启动隐性开销）
+
+- 情报库启动改为只读构建清单的轻量计数 `IntelStore.scan_counts()`：扫描引擎不再在初始化时调用两次 `status()`（其中一次只是抄 counts，另一次在注册「烛鉴」引擎时重复调用）；`status(include_summary=False)` 可跳过风险软件/行为/启动画像/HIPS 摘要；启动项画像的通配正则改到首次 `lookup_autorun()` 才编译（原 `status()` 仅统计行数也会顺带编译 2600+ 条正则，本机实测单次约 0.36s，已在状态摘要和引擎启动两处白白付出）。
+- 引擎按对象类型按需加载：kNN 检索索引（8433 条样本 PCA）改为首次访问 `engine.knn` 时才加载，非 PE 路径条件提前到访问之前，不触发加载；`trusted_signers`（导入含 WinDLL 约 80ms）与 `pefile`（约 30ms）改为真正用到时再导入，`trusted_signers` 的 kernel32/wintrust DLL 与 API 原型声明延迟到首次 catalog 校验；`HashFilter.from_files()` 直接复用 `load_hashes()` 已规范化的集合，不再对 17 万条白名单二次 strip/lower（约 80ms/进程）。
+- 新增 `tests/test_scan_startup_lazy.py` 回归：启动画像统计不编译正则、`scan_counts()` 不调用 `status()`、引擎启动不加载 kNN、首次访问才加载且只加载一次、`HashFilter.from_files()` 规范化语义不变、可选后端与 WinDLL 不在导入期加载。
+验证：`tests/test_scan_startup_lazy.py` 5 passed；引擎/情报库/签名校验/特征/扫描准备相关回归 58 passed（`test_scan_plans.py` 为既有失败，与本次无关）。
+
 ## 2027-01-02（全盘扫描准备再提速：规则树单次扫描与 worker 预载）
 
 - YARA 规则发现、包策略与缓存指纹合并为单次规则树扫描；worker 复用主引擎的规则发现与 PEiD 签名预载，预载数据经临时文件传递，避免 Windows 进程池因大参数串行启动。

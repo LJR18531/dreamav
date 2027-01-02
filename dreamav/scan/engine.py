@@ -50,10 +50,25 @@ from ..rules.hashes import HashFilter
 from ..rules.yara_engine import SEVERITY_ORDER, YaraEngine
 from .explain import explain_shap
 from .downloader import evaluate_downloader
-from .trusted_signers import cache_stats as signature_cache_stats
-from .trusted_signers import is_trusted_publisher as _name_trusted
-from .trusted_signers import signature_trusted
 from .verdict import ScanResult, Verdict, decide, now_ms
+
+# 可信发布者/签名链校验依赖 wintrust 的 WinDLL 和 200+ 组织名表，模块导入本身约
+# 80ms。多数未签名文件/非 PE 的扫描路径根本用不到它，改成真正需要时再导入（进程内
+# 只加载一次）；函数名保持与原来的导入别名一致，调用方无需改动。
+def _name_trusted(subject: str) -> bool:
+    from .trusted_signers import is_trusted_publisher
+    return bool(is_trusted_publisher(subject))
+
+
+def signature_trusted(path: str, subject: str, extra: Iterable[str] = ()) -> bool:
+    from .trusted_signers import signature_trusted as _impl
+    return _impl(path, subject, extra)
+
+
+def signature_cache_stats() -> dict[str, Any]:
+    from .trusted_signers import cache_stats
+    return cache_stats()
+
 
 _log = __import__("logging").getLogger("dreamav.engine")
 
@@ -382,11 +397,14 @@ class ScanEngine:
         self.cnn: Any = None  # MalConvModel，延迟导入避免强制依赖 torch
         self.vision: Any = None  # VisionDetector（Bitremal 多模态），同样延迟导入
         self._vision_bias: float = 0.0
-        self.knn: Any = None  # 检索增强索引（NeighborIndex），只读
+        self._knn: Any = None  # 检索增强索引（NeighborIndex），首次访问时才加载
+        self._knn_loaded = False
+        self._knn_lock = threading.Lock()
         self.openset: Any = None  # 开集门控（OpenSetGate），只读
         self.yara: YaraEngine | None = None
         self.hashes: HashFilter | None = None
         self.intel: Any = None  # DreamAV 本地情报库（火绒只读转换：指纹/域名/IP/驱动等）
+        self._intel_counts: dict[str, Any] = {}
         self.peid: Any = None          # PeidMatcher
         self.enzyme: Any = None        # EnzymeEngine
         self.cobra: Any = None         # CobraEngine
@@ -412,7 +430,8 @@ class ScanEngine:
         self.verdict_cache: Any = None  # 磁盘缓存（内容寻址 + 命名空间 + HMAC 链）
         self._cache_write = True
         self._security_events = 0
-        self._init_knn()
+        # 检索增强索引（kNN）只在有效 PE 才会用到，整盘扫描的 worker 不必在启动时
+        # 全部加载 8433 条样本的 PCA 索引；改成首次访问 self.knn 时按需加载。
         self._cleanup_stale_receptor_temp()
         if use_tree:
             self._load_tree()
@@ -578,10 +597,7 @@ class ScanEngine:
         if self.hashes is not None:
             intel_counts: dict[str, Any] = {}
             if self.intel is not None:
-                try:
-                    intel_counts = dict(self.intel.status().get("counts") or {})
-                except Exception:  # noqa: BLE001
-                    intel_counts = {}
+                intel_counts = dict(getattr(self, "_intel_counts", None) or {})
             self.engines_registry.mark(
                 "hashes", True,
                 {
@@ -809,24 +825,43 @@ class ScanEngine:
             self.security_log = None
             self.load_notes.append(f"安全日志不可用: {type(exc).__name__}: {exc}")
 
+    @property
+    def knn(self) -> Any:
+        """检索增强索引：首次真正访问时再加载（没有 PE 需要 kNN 时零成本）。"""
+        if not self._knn_loaded:
+            with self._knn_lock:
+                if not self._knn_loaded:
+                    self._init_knn()
+        return self._knn
+
+    @knn.setter
+    def knn(self, value: Any) -> None:
+        # 兼容测试/调用方直接注入替身索引
+        self._knn = value
+        self._knn_loaded = True
+
     def _init_knn(self) -> None:
         """加载检索增强索引（kNN 证据）。只读语料派生物，缺失时静默降级。"""
-        if not self._layer_enabled("knn", "knn.enabled"):
-            return
         try:
+            if not self._layer_enabled("knn", "knn.enabled"):
+                self._knn = None
+                return
             from .neighbors import load_index
 
-            self.knn = load_index()
-            info = self.knn.describe()
+            self._knn = load_index()
+            info = self._knn.describe()
             self.load_notes.append(
                 f"检索增强：{info['count']} 个已知样本 / PCA {info['pca_dim']} 维"
                 f"（解释方差 {info['explained_variance']}）"
             )
         except FileNotFoundError:
+            self._knn = None
             self.load_notes.append("检索增强未加载: 索引不存在（运行 tools/build_knn_index.py）")
         except Exception as exc:
-            self.knn = None
+            self._knn = None
             self.load_notes.append(f"检索增强未加载: {type(exc).__name__}: {exc}")
+        finally:
+            self._knn_loaded = True
 
     def _init_openset(self) -> None:
         """加载开集门控（两阶段的第二级）。fail-closed：产物不匹配就拒绝加载。"""
@@ -1122,13 +1157,16 @@ class ScanEngine:
 
     def _load_intel(self) -> None:
         """加载 DreamAV 自有情报库（存在才启用；异常不影响主扫描链路）。"""
+        self._intel_counts: dict[str, Any] = {}
         try:
             from ..intel.store import get_intel_store
             store = get_intel_store(refresh=True)
             if store.available():
                 self.intel = store
-                summary = store.status()
-                counts = summary.get("counts") or {}
+                # 只取轻量计数做引擎注册/加载说明；不要在这里算行为/启动项/HIPS 摘要
+                # （摘要会全量扫表并编译启动项通配正则，每个 worker 白付数百毫秒）。
+                counts = store.scan_counts()
+                self._intel_counts = dict(counts)
                 self.load_notes.append(
                     "情报库: 白指纹 {0} / 黑指纹 {1} / 恶意域名 {2}".format(
                         counts.get("fingerprint_white", 0),
@@ -1154,7 +1192,7 @@ class ScanEngine:
                            and not note.startswith("情报库")]
         self.load_notes.append(f"哈希名单: 黑 {after[0]} / 白 {after[1]}")
         if self.intel is not None:
-            counts = (self.intel.status().get("counts") or {})
+            counts = dict(getattr(self, "_intel_counts", None) or {})
             self.load_notes.append(
                 "情报库: 白指纹 {0} / 黑指纹 {1} / 恶意域名 {2}".format(
                     counts.get("fingerprint_white", 0),
@@ -1741,8 +1779,8 @@ class ScanEngine:
         # 所以恶意软件没法把它当白名单用。实测留出家族检出 93.46% → 94.55%，误报不增。
         knn_lifted = False
         knn_evidence: dict[str, Any] | None = None
-        if self._layer_enabled("knn") and self.knn is not None and factors.get("valid_pe") \
-                and not truncated and _pe_has_executable_section(factors):
+        if (factors.get("valid_pe") and not truncated and _pe_has_executable_section(factors)
+                and self._layer_enabled("knn") and self.knn is not None):
             try:
                 ev = self.knn.query(feature_vec)
                 knn_evidence = ev.to_dict()

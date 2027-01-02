@@ -117,6 +117,8 @@ class IntelStore:
         self._autorun_loaded = False
         self._autorun_rows: list[dict[str, Any]] = []
         self._autorun_compiled: list[tuple[re.Pattern[str] | None, re.Pattern[str] | None, dict[str, Any]]] = []
+        self._autorun_compiled_ready = False
+        self._autorun_lock = threading.Lock()
         self._hips_loaded = False
         self._hips_rules: list[dict[str, Any]] = []
         self._hips_user: list[dict[str, Any]] = []
@@ -600,33 +602,51 @@ class IntelStore:
             return None
 
     def _ensure_autorun(self) -> None:
+        """只读取启动项画像行；通配正则按需编译（见 _ensure_autorun_compiled）。
+
+        status()/autorun_summary()` 只需要行数统计，不应为了计数把 2000+ 条
+        name/path 通配模式编译成正则（实测单次约 0.4s，且每个引擎实例都要付）。
+        """
         if self._autorun_loaded:
             return
-        rows = self._query(
-            "SELECT kind, name_pattern, path_pattern, suggest, description, image "
-            "FROM autorun_profiles ORDER BY kind, name_pattern"
-        )
-        items: list[dict[str, Any]] = []
-        compiled: list[tuple[re.Pattern[str] | None, re.Pattern[str] | None, dict[str, Any]]] = []
-        for row in rows:
-            item = {
-                "kind": str(row["kind"] or ""),
-                "name_pattern": str(row["name_pattern"] or ""),
-                "path_pattern": str(row["path_pattern"] or ""),
-                "suggest": int(row["suggest"] or 0),
-                "description": str(row["description"] or ""),
-                "image": str(row["image"] or ""),
-            }
-            items.append(item)
-            compiled.append((self._wildcard_regex(item["name_pattern"]),
-                             self._wildcard_regex(item["path_pattern"]), item))
-        self._autorun_rows = items
-        self._autorun_compiled = compiled
-        self._autorun_loaded = True
+        with self._autorun_lock:
+            if self._autorun_loaded:
+                return
+            rows = self._query(
+                "SELECT kind, name_pattern, path_pattern, suggest, description, image "
+                "FROM autorun_profiles ORDER BY kind, name_pattern"
+            )
+            items: list[dict[str, Any]] = []
+            for row in rows:
+                items.append({
+                    "kind": str(row["kind"] or ""),
+                    "name_pattern": str(row["name_pattern"] or ""),
+                    "path_pattern": str(row["path_pattern"] or ""),
+                    "suggest": int(row["suggest"] or 0),
+                    "description": str(row["description"] or ""),
+                    "image": str(row["image"] or ""),
+                })
+            self._autorun_rows = items
+            self._autorun_loaded = True
+
+    def _ensure_autorun_compiled(self) -> None:
+        """首次真正匹配启动项时才编译通配正则，线程安全且只做一次。"""
+        self._ensure_autorun()
+        if self._autorun_compiled_ready:
+            return
+        with self._autorun_lock:
+            if self._autorun_compiled_ready:
+                return
+            self._autorun_compiled = [
+                (self._wildcard_regex(item["name_pattern"]),
+                 self._wildcard_regex(item["path_pattern"]), item)
+                for item in self._autorun_rows
+            ]
+            self._autorun_compiled_ready = True
 
     def lookup_autorun(self, name: str = "", command: str = "", path: str = "") -> dict[str, Any] | None:
         """按启动项名称/命令行/可执行路径匹配已知画像；返回最可信的一条。"""
-        self._ensure_autorun()
+        self._ensure_autorun_compiled()
         if not self._autorun_compiled:
             return None
         name_s = str(name or "").replace("/", "\\").strip()
@@ -773,7 +793,45 @@ class IntelStore:
         return out
 
     # ---- 状态 ----
-    def status(self) -> dict[str, Any]:
+    def scan_counts(self) -> dict[str, int]:
+        """扫描引擎启动使用的轻量计数（不打开 SQLite、不算摘要）。
+
+        构建清单 ``counts`` 已包含指纹/规则/启动项画像等规模，正常直接读取；
+        清单缺失或字段不全时才回退到 ``status(include_summary=False)`` 做 SQL 统计。
+        """
+        keys = ("fingerprint_white", "fingerprint_black", "domains",
+                "risk_software", "behavior_rules", "autorun_profiles")
+        try:
+            manifest = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
+            mc = manifest.get("counts") if isinstance(manifest, dict) else None
+        except (OSError, ValueError):
+            mc = None
+        if isinstance(mc, dict):
+            required = ("white_fingerprints", "black_fingerprints", "malicious_domain_rows",
+                        "risk_software", "behavior_rules", "autorun_profiles")
+            if all(key in mc for key in required):
+                try:
+                    return {
+                        "fingerprint_white": int(mc["white_fingerprints"]),
+                        "fingerprint_black": int(mc["black_fingerprints"]),
+                        "domains": int(mc["malicious_domain_rows"]),
+                        "risk_software": int(mc["risk_software"]),
+                        "behavior_rules": int(mc["behavior_rules"]),
+                        "autorun_profiles": int(mc["autorun_profiles"]),
+                    }
+                except (TypeError, ValueError):
+                    pass
+        if not self.available():
+            return {key: 0 for key in keys}
+        sql_counts = self.status(include_summary=False).get("counts") or {}
+        return {key: int(sql_counts.get(key, 0) or 0) for key in keys}
+
+    def status(self, *, include_summary: bool = True) -> dict[str, Any]:
+        """情报库状态。``include_summary=False`` 只统计行数，供扫描引擎初始化用。
+
+        扫描引擎启动只需要 counts 做引擎注册表描述；不必为此加载风险软件、行为、
+        启动画像、HIPS 全部摘要（其中启动项画像的摘要过去还会顺带编译全部通配正则）。
+        """
         if not self.available():
             return {"ok": False, "available": False, "path": str(self.db_path), "note": "尚未生成 DreamAV 情报库"}
         summary: dict[str, Any] = {}
@@ -811,14 +869,16 @@ class IntelStore:
             "generated_at": summary.get("generated_at", ""),
             "source": summary.get("source", ""),
             "counts": counts,
-            "summary": {
+            "summary": {},
+            "note": "DreamAV 自有格式情报库（火绒库只读转换；原始私有库未复制进项目）",
+        }
+        if include_summary:
+            out["summary"] = {
                 "risk_software": self.risk_software_summary(),
                 "behavior": self.behavior_summary(),
                 "autorun": self.autorun_summary(),
                 "hips": self.hips_summary(),
-            },
-            "note": "DreamAV 自有格式情报库（火绒库只读转换；原始私有库未复制进项目）",
-        }
+            }
         if isinstance(summary, dict):
             out["schema_version"] = summary.get("schema_version", 1)
             out["inventory"] = summary.get("inventory", {})
