@@ -2,16 +2,13 @@
 
 ## 未发布（2027-01-02：设置页与界面交互重构、脚本意图规则补全、主动防御 / 信任区 / 引擎设置增强）
 
-- **脚本意图规则补全与检测名恢复（`dreamav/scan/script_intent.py`、`dreamav/scan/engine.py`）**：融合版意图引擎（6801 行，PowerShell 静态求值 + JS/HTA/VBS 宿主模拟）补回被删的本地规则——`assoc/ftype` 文件关联劫持（0.45，KillWin）、`reg delete HKCR` 关联类删除（0.40）、`mountvol /d|/p` 卷卸载（0.40）、IFEO `Debugger` 劫持（0.45 主证据，替换原 0.20 辅证）、`MpCmdRun -RemoveDefinitions` 删定义（0.38，AVKiller）、`attrib +h +s`（0.10 辅助）、`icacls /deny Everyone` 非关键路径（0.16 辅助）、`schtasks /sc onlogon|onstart|onidle`（0.30/0.20）、PowerShell 变量 Base64 解出 MZ 的 `intent_b64_pe_payload`（0.36）；补回 4 个类别映射（association_hijack / ifeo_hijack / volume_unmount → KillWin、ransom_behavior → Ransom）、3 个关键类别与 7 个预筛词。修复合并残留的 `if intent_detection:` NameError（原先被 `except Exception` 吞掉导致检测名为空），并恢复 `Intent@muyuer:Trojan.<families>` 检测名（仅 `primary == "motif"` 时生效，不覆盖 YARA / 模型 / HVM）。实测 assoc / mountvol / IFEO / b64 PE / mpcmdrun / schtasks 均按预期命中，17 例旧对照零新增误报。
-- **扫描页按新版视觉重排并保留本地功能（`gui_web/webui/index.html`、`beauty.css`）**：追加新版扫描页样式（Aesthetic 10.0 §39.1–39.7 与 10.6 §45.1–45.12），块顺序调整为 位置标签 → 扫描方案 → 最近路径 → 路径添加 → 拖放条 → 续扫条 → 进度块；保留暂停 / 继续、断点续扫条、当前文件、四种格式导出、误报反馈包等本地能力。移除扫描页「安全文件」复选框，统一由设置页「显示安全文件」经 `state.showClean` 控制（`currentShowAll` / `show_all` / `wantsCleanResults` 同步改造）。
-- **设置页分组重构**：「报告」与「计划与历史」迁入设置与关于工作区；查杀设置新增「可移动盘 · 插入后自动快速扫描」卡片并与原控件双向同步；「新建计划」「我的计划」两张卡合并为单张「定时查杀」卡片（说明 + 表单 + 计划列表）。随后删除整个「计划与历史」页面与标签页：其加固巡检迁入工具箱新增的「安全加固」页（`data-view="hardening"`，复用原 125 条样式），可移动盘与定时查杀留在设置页查杀设置，概览卡改指向报告。
-- **信任区统一支持单文件与目录豁免（`gui_web/api.py`、`ops.py`、`server.py`、`scan/exclusions.py`、`enhancements.js`）**：新增 `trust_add_path(path, ttl_hours, note)`（目录写入路径豁免、单文件走 SHA256 信任）与 `trust_remove_paths(ids)`；`trust_enhanced` 将路径豁免并入信任列表统一展示（`key` / `is_path` / `exclusion_id`），新增「目录豁免」筛选与统计卡，失效目录纳入清理预览，CSV 导出包含路径条目；原独立「扫描排除」卡片与前端 `renderExclusions` / `loadExclusions` 逻辑全部移除。`exclusions.py` 文案统一为「信任 / 路径豁免」语义。
-- **设置页新增「引擎设置」并可配置默认引擎（`api.py`、`server.py`、`app.js`）**：高级设置首位新增「引擎设置」分组，卡片列出 15 个引擎复选框，支持「保存并应用」「恢复内置默认」；后端新增 `engine_settings` / `engine_settings_save`，读写 `config.json` 的 `engines.enabled`（`explicit` 判定、`normalize_engine_selection` 校验，空/未知引擎拒绝），非扫描时重建 `ScanEngine`，扫描中只保存并提示。原「引擎与性能」分组中的「高启发扫描范围」「可选外部引擎」迁入该分组；「0 日与自动化攻击防护」迁入「主动防御」分组（`#settings-adv-guard` + `#adv-group-guard`）；原分组更名为「性能优化」，仅保留「NPU / 推理加速」「内存自适应优化」。
-- **命令面板「设置」条目改为按设置页 DOM 动态生成（`enhancements.js`、`advanced_suite.js`）**：移除 `LOCAL_COMMANDS` 中手写的 8 条「高级防护 · xxx」与「界面语言」静态条目，新增 `collectSettingsGroupCommands()`，按设置页真实 `details.settings-group` 的标题与卡片生成条目（副标题「包含：…」，搜索词含卡片标题、卡片说明、文案关键词与 domain 关键词），分组/卡片调整后自动跟随；`advanced_suite.js` 导出 `build()` 保证生成前卡片骨架已注入；收集时跳过 `.settings-guard-group` 内动态注入的防护配置，避免主动防御分组混入子标签卡片。
-- **主动防御与日志体验**：主动防御页顶部新增「主动防御开关」总开关卡片（状态标签 + 确认启停，复用原启动/停止流程）；程序启动 / 退出改记 `dreamav.lifecycle` 运行日志，不再写入 `guard.jsonl`；高级防护中心整体迁入「设置 → 高级设置」折叠组（原页面与工具箱入口移除）。
-- **稳定性与体验补强**：开机自启动（HKCU Run + `data/ops/dreamav_autostart.pyw`）、扫描暂停 / 继续与耗时扣除、断点续扫（`data/scan_checkpoint.json`，重放上次威胁）、定时 / 可移动盘扫描威胁与报告通知、误报反馈 JSON 导出、GitHub Releases 版本检查、日志按单条 / 所选 / 全部三种范围统一导出。
-- **功能合并**：合并 Downloads 副本的 36 个新文件（34 个只读安全体检模块 `scan/*_audit.py` 及 `cert_health`、`crash_doctor`、`disk_health`、`uninstall_leftover`、`windows_update` 等 + `gui_web/instance.py` 单实例 + `models/booster_io.py`）与 90 个文件改动；安全体验中心新增 34 张体检卡片。
-- **验证**：`python -m compileall` 全量通过、全部前端 JS `node --check` 通过、`index.html` 标签配对与 id 唯一性 0 错；无头浏览器探针与截图确认扫描页、设置页（含引擎设置 / 性能优化 / 定时查杀 / 可移动盘）、信任区路径豁免、安全加固页、命令面板动态条目渲染及交互正常，无未捕获脚本错误。
+- 补全脚本查杀规则，增强静态查杀能力。（由muyuer提供）
+- 修复合并残留的 `if intent_detection:NameError` （原先被 `except Exception` 吞掉导致检测名为空）。
+
+- 追加新版扫描页样式，新增：暂停（继续）、断点续扫、当前文件、四种格式导出报告、误报反馈包等本地能力。
+- 设置页分组分类、重构，优化操作动线。
+- 信任区优化，支持统一管理单文件或目录。
+- 搜索面板项目按设置页 DOM 动态生成。
 
 ## 未发布（2027-01-01：烛龙 DNA 第十四轮——Google Threat / Zscaler ThreatLabz 来源与连续 hex 字面量解析）
 
