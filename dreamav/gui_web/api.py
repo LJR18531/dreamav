@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+from json.encoder import encode_basestring as _json_escape
 import os
 import sys
 import threading
@@ -200,14 +202,23 @@ def _scan_engine_cache_key(config: Any, engines: Iterable[str], depth: int, heur
     return f"{digest}|{','.join(sorted(map(str, engines)))}|{int(depth)}|{heuristic_source}"
 
 
-def _cached_result(path: Path, size: int, hit: dict[str, Any]) -> ScanResult:
+_CACHED_INDEX_REASON = "增量索引命中：文件未变化，快速扫描跳过重扫（深度/极深会重扫）"
+_CACHED_INDEX_REASONS_JSON = json.dumps([_CACHED_INDEX_REASON], ensure_ascii=False)
+_SCAN_LOG_LIMIT_BYTES = 256 * 1024 * 1024
+_SCAN_LOG_BATCH_LINES = 64
+_SCAN_LOG_BATCH_CHARS = 64 * 1024
+_JSON_STR = json.dumps
+
+
+def _cached_result(path: str | Path, size: int, hit: dict[str, Any]) -> ScanResult:
+    # 热路径直接传 str（walker 的 entry.path），避免每个缓存命中都构造 Path 再 str()。
     return ScanResult(
-        path=str(path),
+        path=path if isinstance(path, str) else os.fspath(path),
         sha256=str(hit.get("sha256") or ""),
         size=int(size),
         verdict=Verdict.CLEAN,
         score=float(hit.get("score") or 0.0),
-        reasons=["增量索引命中：文件未变化，快速扫描跳过重扫（深度/极深会重扫）"],
+        reasons=[_CACHED_INDEX_REASON],
         cached=True,
     )
 
@@ -262,6 +273,9 @@ class WebApi:
         self._url_auto_last: dict[str, Any] = {}
         self._scan_log: Any = None
         self._scan_log_path: Path | None = None
+        self._scan_log_buf: list[str] = []
+        self._scan_log_chars = 0
+        self._scan_log_bytes = 0
         self._last_scan_log = ""
         # 结构化日志中心（惰性创建，测试可替换 project_root 指向临时目录）
         self._log_center: Any = None
@@ -597,6 +611,9 @@ class WebApi:
             self._scan_use_index = bool(profile["use_index"]) and bool(
                 config.get("scan.use_index", True)) and not heuristic_source
             self._scan_log, self._scan_log_path = self._open_scan_log()
+            self._scan_log_buf = []
+            self._scan_log_chars = 0
+            self._scan_log_bytes = 0
             self._last_scan_log = str(self._scan_log_path or "")
             engine_key = _scan_engine_cache_key(config, engines, depth, heuristic_source)
             if engine_key and self.engine is not None and \
@@ -669,24 +686,64 @@ class WebApi:
         if handle is None:
             return
         try:
-            if handle.tell() > 256 * 1024 * 1024:
+            path_value = result.path
+            path_text = path_value if isinstance(path_value, str) else os.fspath(path_value)
+            verdict = getattr(getattr(result, "verdict", None), "value", "error")
+            reasons = getattr(result, "reasons", None) or []
+            if cached and len(reasons) == 1 and reasons[0] == _CACHED_INDEX_REASON:
+                reasons_json = _CACHED_INDEX_REASONS_JSON
+            else:
+                reasons_json = _JSON_STR(list(reasons)[:4], ensure_ascii=False)
+            score = float(getattr(result, "score", 0.0) or 0.0)
+            score_json = repr(score) if math.isfinite(score) else _JSON_STR(score)
+            # 手工拼接固定字段 JSON：键与类型保持一致，省去逐条构造 dict 与
+            # JSONEncoder 的通用分派；日志仍是每行一个 JSON 对象。
+            line = (
+                '{"ts":' + repr(round(time.time(), 3))
+                + ',"path":' + _json_escape(path_text)
+                + ',"verdict":' + ('"clean"' if verdict == "clean" else _json_escape(str(verdict)))
+                + ',"score":' + score_json
+                + ',"sha256":' + _json_escape(str(getattr(result, "sha256", "") or ""))
+                + ',"size":' + str(int(getattr(result, "size", 0) or 0))
+                + ',"cached":' + ("true" if cached else "false")
+                + ',"reasons":' + reasons_json + "}\n"
+            )
+            self._scan_log_buf.append(line)
+            self._scan_log_chars += len(line)
+            if (len(self._scan_log_buf) >= _SCAN_LOG_BATCH_LINES
+                    or self._scan_log_chars >= _SCAN_LOG_BATCH_CHARS):
+                self._scan_log_flush()
+        except Exception:  # noqa: BLE001 - 磁盘满/句柄失效时静默停写
+            self._scan_log_buf.clear()
+            self._scan_log_chars = 0
+            self._close_scan_log()
+
+    def _scan_log_flush(self) -> None:
+        """把缓冲的扫描明细一次写入；失败只停写日志，不影响扫描。"""
+        handle = self._scan_log
+        buf = self._scan_log_buf
+        if not buf:
+            return
+        chunk = "".join(buf)
+        buf.clear()
+        self._scan_log_chars = 0
+        if handle is None:
+            return
+        try:
+            chunk_bytes = len(chunk.encode("utf-8"))
+            if self._scan_log_bytes + chunk_bytes > _SCAN_LOG_LIMIT_BYTES:
                 self._close_scan_log()
                 return
-            handle.write(json.dumps({
-                "ts": round(time.time(), 3),
-                "path": str(result.path),
-                "verdict": getattr(getattr(result, "verdict", None), "value", "error"),
-                "score": float(getattr(result, "score", 0.0) or 0.0),
-                "sha256": str(getattr(result, "sha256", "") or ""),
-                "size": int(getattr(result, "size", 0) or 0),
-                "cached": bool(cached),
-                "reasons": list(getattr(result, "reasons", []) or [])[:4],
-            }, ensure_ascii=False) + "\n")
+            handle.write(chunk)
+            self._scan_log_bytes += chunk_bytes
         except Exception:  # noqa: BLE001 - 磁盘满/句柄失效时静默停写
             self._close_scan_log()
 
     def _close_scan_log(self) -> None:
+        self._scan_log_flush()
         handle, self._scan_log = self._scan_log, None
+        self._scan_log_buf.clear()
+        self._scan_log_chars = 0
         if handle is not None:
             try:
                 handle.close()
@@ -809,9 +866,10 @@ class WebApi:
                 # 安全文件先缓存，界面打开“安全文件”时可立即取回；
                 # 默认事件流仍只发威胁，保持既有 API 语义。
                 if verdict not in THREAT_VERDICTS and verdict != "error":
-                    with self._lock:
-                        if len(self._clean_results) < MAX_SAFE_RESULTS:
-                            self._clean_results.append(result)
+                    if len(self._clean_results) < MAX_SAFE_RESULTS:
+                        with self._lock:
+                            if len(self._clean_results) < MAX_SAFE_RESULTS:
+                                self._clean_results.append(result)
                 if verdict in THREAT_VERDICTS or verdict == "error" or self._scan_show_all:
                     with self._lock:
                         self._results.append(result)
@@ -867,7 +925,7 @@ class WebApi:
                             return
                         discovered += 1
                         if hit is not None:
-                            cached_pending.append(_cached_result(Path(entry.path), entry.size, hit))
+                            cached_pending.append(_cached_result(entry.path, entry.size, hit))
                             if len(cached_pending) >= 64:
                                 drain_cached()
                             continue
