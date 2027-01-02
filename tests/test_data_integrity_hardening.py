@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
-import threading
 import zipfile
 from pathlib import Path
 
@@ -205,7 +204,7 @@ def test_url_guard_custom_domains_do_not_suppress_library_resync(monkeypatch) ->
     monkeypatch.setattr(url_guard, "_library_stamp", lambda: ("same", 1))
     fake = _FakeUrlClient()
     guard = url_guard.UrlDriverGuard()
-    factory = lambda write=True: fake  # noqa: E731
+    factory = lambda write=True: fake
 
     first = guard.sync_once(client_factory=factory)
     assert first["ok"] and first["changed"] and fake.domains == ["library.example"]

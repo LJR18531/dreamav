@@ -369,8 +369,7 @@ _OTHER_SCENARIO_SIGNALS = frozenset(sid for rule in SCENARIO_RULES if rule.scope
 
 def _stage(operation: str) -> str:
     text = str(operation or "")
-    if text.endswith("_kernel_caller"):
-        text = text[: -len("_kernel_caller")]
+    text = text.removesuffix("_kernel_caller")
     return _STAGE.get(text, text)
 
 

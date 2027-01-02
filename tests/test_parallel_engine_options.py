@@ -13,7 +13,7 @@ from dreamav.scan import parallel
 class _StubEngine:
     last_kwargs: dict = {}
 
-    def __init__(self, cfg, **kwargs):  # noqa: ANN001 - 测试桩
+    def __init__(self, cfg, **kwargs):
         type(self).last_kwargs = dict(kwargs)
         self.enzyme = None
         self._cache_write = True

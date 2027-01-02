@@ -13,15 +13,16 @@ import threading
 import time
 import uuid
 import winreg
+from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from typing import Callable
 from unittest.mock import Mock
 
 import pytest
 
 from dreamav.guard import Guard, winapi
+from dreamav.guard.prompts import PromptManager
 from dreamav.guard.protect import (
     FileProtectionManager,
     FileTarget,
@@ -29,7 +30,6 @@ from dreamav.guard.protect import (
     parse_task_xml,
     quarantine_file,
 )
-from dreamav.guard.prompts import PromptManager
 from dreamav.guard.rules import RuleSet, match_file_pattern, match_registry_pattern
 from dreamav.guard.scanner import ScanService, ScanTask
 from dreamav.scan.quarantine import Quarantine

@@ -31,9 +31,10 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 from .tree_scan import PACK_MANIFEST_NAME, scan_rule_tree
 

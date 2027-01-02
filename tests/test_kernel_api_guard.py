@@ -587,7 +587,7 @@ def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkey
 
 def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     from dreamav import onboarding
-    from dreamav.network import wfp_client, arp_client
+    from dreamav.network import arp_client, wfp_client
     from dreamav.r0 import client as r0_client
     from dreamav.r0 import filter_client
 
@@ -933,7 +933,7 @@ def test_driver_sources_use_documented_callbacks_only():
     for token in ("ObRegisterCallbacks", "CmRegisterCallbackEx",
                   "PsSetCreateProcessNotifyRoutineEx"):
         assert token in source
-    code = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    code = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
     code = re.sub(r"//[^\n]*", "", code)
     for forbidden in ("KeServiceDescriptorTable", "KiServiceTable",
                       "SSDT", "MmCopyVirtualMemory"):

@@ -15,7 +15,8 @@ import json
 import os
 import subprocess
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .. import rust_core
 
@@ -478,7 +479,7 @@ def _collect_disk_info(timeout: float = 25.0) -> dict[str, Any]:
     kwargs: dict[str, Any] = dict(capture_output=True, timeout=float(timeout), check=False,
                                   stdin=subprocess.DEVNULL)
     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(cmd, **kwargs)  # noqa: S603 - fixed read-only system query
+    proc = subprocess.run(cmd, **kwargs)
     stdout = _decode_output(proc.stdout).strip()
     stderr = _decode_output(proc.stderr).strip()
     if int(proc.returncode) != 0:

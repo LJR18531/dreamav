@@ -26,15 +26,16 @@ import os
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from .. import rust_core as _rust_core
 
 __all__ = [
+    "TIER_RANK",
     "AdaptiveDefenseEngine",
     "AdaptivePolicy",
-    "TIER_RANK",
     "tier_severity",
 ]
 
@@ -90,7 +91,7 @@ class AdaptivePolicy:
     signal_retention_s: float = 300.0
     actor_ttl_s: float = 1800.0
 
-    def normalized(self) -> "AdaptivePolicy":
+    def normalized(self) -> AdaptivePolicy:
         threshold = max(40.0, min(120.0, float(self.threshold)))
         half_life = max(15.0, min(3600.0, float(self.half_life_s)))
         quiet = max(5.0, min(600.0, float(self.recovery_quiet_s)))

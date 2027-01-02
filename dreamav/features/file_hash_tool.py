@@ -24,7 +24,7 @@ _ALGORITHM_LABEL = {
     "sha256": "SHA-256",
     "sha512": "SHA-512",
 }
-_PREFIX_RE = re.compile(r"^\s*(?:md5|sha[-\s]?1|sha[-\s]?256|sha[-\s]?512)\s*[:=]\s*", re.I)
+_PREFIX_RE = re.compile(r"^\s*(?:md5|sha[-\s]?1|sha[-\s]?256|sha[-\s]?512)\s*[:=]\s*", re.IGNORECASE)
 _CHUNK_SIZE = 1024 * 1024
 
 

@@ -1,1 +1,1 @@
-﻿"""Network filtering backends."""
+"""Network filtering backends."""

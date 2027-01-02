@@ -22,9 +22,10 @@ import shutil
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any
 
 from ..config import DATA_DIR, load_config
 from .discovery import DiscoveryError, discover_agents
@@ -271,7 +272,7 @@ class CloudMirrorClient:
 
     # ------------------------------------------------------------------ setup
     @classmethod
-    def from_config(cls, config: Any | None = None) -> "CloudMirrorClient":
+    def from_config(cls, config: Any | None = None) -> CloudMirrorClient:
         cfg = config or load_config()
         raw_engines = cfg.get("cloudmirror.derivative_engines") or ()
         if isinstance(raw_engines, str):

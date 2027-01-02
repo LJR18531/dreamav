@@ -4820,13 +4820,13 @@ std::wstring ResolveModuleLoadReportPath(const std::wstring& path) {
             }
         }
     }
-    // 系统目录和 Windows 目录优先于当前目录/PATH，若系统侧存在同名模块则不会走
+    // Windows 根目录及系统目录优先于当前目录/PATH，若系统侧存在同名模块则不会走
     // 后续搜索路径，不应把 CWD/PATH 中的同名文件误报为劫持。
     wchar_t windows_dir[600]{};
     const UINT win_len = GetWindowsDirectoryW(windows_dir, 600);
     if (win_len > 0 && win_len < 600) {
         const std::wstring win_base(windows_dir, win_len);
-        for (const wchar_t* subdir : {L"\\System32\\", L"\\SysWOW64\\", L"\\System\\"}) {
+        for (const wchar_t* subdir : {L"\\", L"\\System32\\", L"\\SysWOW64\\", L"\\System\\"}) {
             const std::wstring system_candidate = win_base + subdir + path;
             const DWORD attrs = GetFileAttributesW(system_candidate.c_str());
             if (attrs != INVALID_FILE_ATTRIBUTES

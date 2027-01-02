@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import warnings
 from dataclasses import asdict, dataclass
@@ -31,8 +30,8 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from dreamav.features.seq_tokenizer_v2 import (
     FEATURE_DIM,
@@ -44,14 +43,14 @@ from dreamav.features.seq_tokenizer_v2 import (
 )
 
 __all__ = [
-    "SeqAttnV2Config",
-    "SeqAttnV2Classifier",
-    "SegmentBlock",
     "CrossAttentionPool",
+    "SegmentBlock",
+    "SeqAttnV2Classifier",
+    "SeqAttnV2Config",
+    "export_onnx",
+    "load_model",
     "parameter_count",
     "save_model",
-    "load_model",
-    "export_onnx",
     "self_test",
 ]
 
@@ -77,7 +76,7 @@ class SeqAttnV2Config:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "SeqAttnV2Config":
+    def from_dict(cls, payload: dict[str, Any]) -> SeqAttnV2Config:
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         return cls(**{k: v for k, v in payload.items() if k in known})
 

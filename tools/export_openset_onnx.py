@@ -63,7 +63,7 @@ def export_one(model_dir: Path, verify_n: int = 200) -> dict:
             super().__init__()
             self.inner = inner
 
-        def forward(self, x):  # noqa: ANN001
+        def forward(self, x):
             return self.inner.forward(x)  # 直接走 torch forward，返回 Tensor 才能被 trace
 
     wrapper = Wrapper(net).eval()
@@ -105,7 +105,7 @@ def export_one(model_dir: Path, verify_n: int = 200) -> dict:
         "onnx": str(onnx_path),
         "onnx_sha256": sha256_file(onnx_path),
         "onnx_bytes": onnx_path.stat().st_size,
-        "n_verify": int(len(X)),
+        "n_verify": len(X),
         "max_abs_diff": max_abs,
         "min_cosine": float(cos.min()),
         "mean_cosine": float(cos.mean()),

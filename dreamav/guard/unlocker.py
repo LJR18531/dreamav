@@ -17,9 +17,10 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 TEMP_RULE_TTL_S = 30.0
 MAX_TEMP_RULES = 128

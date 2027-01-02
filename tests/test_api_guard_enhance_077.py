@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from dreamav.api_guard import ApiBehaviorGuard, DETECTORS
+from dreamav.api_guard import DETECTORS, ApiBehaviorGuard
 from dreamav.guard.api_defense import ApiDefenseManager
 
 NEW_DETECTORS = (

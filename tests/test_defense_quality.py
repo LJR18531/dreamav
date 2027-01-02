@@ -2,15 +2,12 @@
 import ast
 import ctypes
 import importlib
-import os
-from pathlib import Path
-import re
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,7 +38,7 @@ class Offline:
         with patch.object(ctypes, 'WinDLL', return_value=MagicMock(), create=True):
             self.ag = self.load('r0.api_guard_client')
         self.ag._drive_native_prefix = lambda drive: r'\Device\VolumeMock'
-        self.ag._reverse_drive_map = lambda: {}
+        self.ag._reverse_drive_map = dict
         self.ag.current_user_sid = lambda: 'S-1-5-21-100-200-300-1000'
         self.kernel = self.load('guard.kernel_api_guard')
 

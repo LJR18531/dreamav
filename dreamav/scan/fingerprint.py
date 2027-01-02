@@ -45,17 +45,18 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 # 训练脚本可能从 tools/ 里直接 import 本模块；torch 仅在需要时导入（推理也要用）
 try:  # pragma: no cover - torch 是硬依赖，这里只是让静态检查友好
     import torch
-    import torch.nn as nn
     import torch.nn.functional as F
+    from torch import nn
 except Exception as exc:  # pragma: no cover
     raise RuntimeError("神经指纹需要 PyTorch（CPU 版即可）") from exc
 
@@ -92,7 +93,7 @@ class FamilySplit:
     # ---------------------------------------------------------------- 概览
     def summary(self) -> dict[str, Any]:
         def _n(idx: np.ndarray) -> dict[str, int]:
-            return {"n": int(len(idx))}
+            return {"n": len(idx)}
 
         return {
             "seed": self.seed,
@@ -132,7 +133,7 @@ class FamilySplit:
         return path
 
     @classmethod
-    def load(cls, path: Path | str) -> "FamilySplit":
+    def load(cls, path: Path | str) -> FamilySplit:
         arr = np.load(str(path), allow_pickle=True)
         return cls(
             fit=arr["fit"].astype(np.int64),
@@ -269,11 +270,11 @@ def build_family_split(
         "select_family_counts": {f: counts[f] for f in select_families},
         "known_family_counts": {f: counts[f] for f in known_families},
         "malicious_total": total,
-        "malicious_known_train": int(len(fit_m)),
-        "malicious_known_val": int(len(fit_val_m)),
-        "malicious_known_eval": int(len(known_eval_m)),
-        "malicious_select": int(len(select_idx)),
-        "malicious_test": int(len(test_idx)),
+        "malicious_known_train": len(fit_m),
+        "malicious_known_val": len(fit_val_m),
+        "malicious_known_eval": len(known_eval_m),
+        "malicious_select": len(select_idx),
+        "malicious_test": len(test_idx),
     }
     return FamilySplit(
         fit=fit,
@@ -500,7 +501,7 @@ class FingerprintEncoder(nn.Module):
         return out
 
     @classmethod
-    def load(cls, model_dir: Path | str) -> "FingerprintEncoder":
+    def load(cls, model_dir: Path | str) -> FingerprintEncoder:
         """从 ``encoder.pt / proxies.npz / gallery.npz / meta.json`` 恢复完整推理对象。"""
         out = Path(model_dir)
         ckpt = torch.load(out / "encoder.pt", map_location="cpu", weights_only=True)
@@ -748,7 +749,7 @@ def auroc_with_ci(
     unknown = np.asarray(unknown_scores, dtype=np.float64)
     if len(known) == 0 or len(unknown) == 0:
         return {"auroc": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"),
-                "n_known": int(len(known)), "n_unknown": int(len(unknown))}
+                "n_known": len(known), "n_unknown": len(unknown)}
     y = np.r_[np.ones(len(unknown)), np.zeros(len(known))]
     s = np.r_[unknown, known]
     auc = float(roc_auc_score(y, s))
@@ -762,8 +763,8 @@ def auroc_with_ci(
         "auroc": auc,
         "ci_low": float(np.quantile(boots, 0.025)),
         "ci_high": float(np.quantile(boots, 0.975)),
-        "n_known": int(len(known)),
-        "n_unknown": int(len(unknown)),
+        "n_known": len(known),
+        "n_unknown": len(unknown),
     }
 
 
@@ -821,7 +822,7 @@ def few_shot_episodes(
         sims = vectors[qz] @ protos.T
         pred = sims.argmax(axis=1)
         accs.append(float((pred == qy).mean()))
-        q_counts.append(int(len(qz)))
+        q_counts.append(len(qz))
     out = {
         "mean": float(np.mean(accs)),
         "std": float(np.std(accs)),
@@ -939,18 +940,18 @@ def proxy_open_scores_from_vectors(
     )
 
 
-def proxy_open_scores(net: "FingerprintEncoder", X: np.ndarray) -> np.ndarray:
+def proxy_open_scores(net: FingerprintEncoder, X: np.ndarray) -> np.ndarray:
     """主开放集分数：到最近已知类原型的类条件距离（越大越未知）。"""
     cd = net.class_distances(X)
     return np.asarray(cd.min(axis=1), dtype=np.float32)
 
 
 def novel_selection_metrics(
-    net: "FingerprintEncoder",
+    net: FingerprintEncoder,
     X: np.ndarray,
     y: np.ndarray,
     families: np.ndarray,
-    split: "FamilySplit",
+    split: FamilySplit,
     seed: int = 0,
     proxies: np.ndarray | None = None,
     proxy_classes: np.ndarray | None = None,
@@ -999,7 +1000,7 @@ def novel_selection_metrics(
     }
 
 
-def gallery_top1_similarity(net: "FingerprintEncoder", X: np.ndarray) -> np.ndarray:
+def gallery_top1_similarity(net: FingerprintEncoder, X: np.ndarray) -> np.ndarray:
     """到训练 gallery 的最近邻余弦相似度（PCA-kNN 基线的同构分数）。"""
     if net.gallery_emb is None:
         raise RuntimeError("gallery 未加载")
@@ -1079,7 +1080,7 @@ def _prototypes_from_members(
             cents.append(c)
             cls.append(int(ci))
             radii.append(float(np.quantile(d, 0.95)) if len(members) > 1 else 0.0)
-            counts.append(int(len(members)))
+            counts.append(len(members))
     return (
         np.asarray(cents, dtype=np.float32),
         np.asarray(cls, dtype=np.int32),
@@ -1157,7 +1158,7 @@ def adaptive_family_prototypes(
                     assign = np.argmax(l2(Zc[rest]) @ centers.T, axis=1)
                     groups = [np.concatenate([g, rest[assign == k]]) for k, g in enumerate(groups)]
             notes = {"n": n, "n_prototypes": len(groups), "method": "hierarchical",
-                     "distance_threshold": float(distance_threshold), "n_clustered": int(len(sub))}
+                     "distance_threshold": float(distance_threshold), "n_clustered": len(sub)}
         else:
             sub = np.arange(n) if n <= max_dbscan_samples else np.sort(
                 rng.choice(n, size=max_dbscan_samples, replace=False))
@@ -1173,7 +1174,7 @@ def adaptive_family_prototypes(
                     groups = [np.concatenate([g, rest[assign == k]]) for k, g in enumerate(groups)]
             notes = {"n": n, "n_prototypes": len(groups), "method": "dbscan",
                      "eps": float(eps), "min_samples": int(dbscan_min_samples),
-                     "n_clustered": int(len(sub))}
+                     "n_clustered": len(sub)}
         for g in groups:
             if len(g) == 0:
                 continue
@@ -1183,7 +1184,7 @@ def adaptive_family_prototypes(
             cents.append(c)
             cls.append(int(ci))
             radii.append(float(np.quantile(d, 0.95)) if len(members) > 1 else 0.0)
-            counts.append(int(len(members)))
+            counts.append(len(members))
         notes["radius_mean"] = float(
             np.mean([radii[-k] for k in range(1, len(groups) + 1)])
         ) if groups else 0.0
@@ -1203,7 +1204,7 @@ def adaptive_family_prototypes(
             "seed": int(seed),
         },
         "per_class": per_class,
-        "n_prototypes": int(len(cents)),
+        "n_prototypes": len(cents),
     }
 
 
@@ -1241,8 +1242,8 @@ def fixed_family_prototypes(
             cents.append(c)
             cls.append(int(ci))
             radii.append(float(np.quantile(d, 0.95)) if len(members) > 1 else 0.0)
-            counts.append(int(len(members)))
-        per_class[name] = {"n": int(len(idx)), "n_prototypes": int(kk), "method": f"kmeans_k{k}"}
+            counts.append(len(members))
+        per_class[name] = {"n": len(idx), "n_prototypes": int(kk), "method": f"kmeans_k{k}"}
     return {
         "centroids": np.asarray(cents, dtype=np.float32),
         "classes": np.asarray(cls, dtype=np.int32),
@@ -1251,7 +1252,7 @@ def fixed_family_prototypes(
         "class_names": names,
         "params": {"method": "fixed-k", "k": int(k), "seed": int(seed)},
         "per_class": per_class,
-        "n_prototypes": int(len(cents)),
+        "n_prototypes": len(cents),
     }
 
 
@@ -1428,7 +1429,7 @@ def attribution_metrics(
     return {
         "attribution@1": float(np.mean(hits1)) if hits1 else float("nan"),
         "attribution@5": float(np.mean(hits5)) if hits5 else float("nan"),
-        "n": int(len(idx)),
+        "n": len(idx),
         "predictions_sample": preds[:10],
     }
 

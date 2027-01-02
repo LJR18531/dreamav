@@ -38,9 +38,10 @@ import json
 import os
 import re
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 if __package__:
     from ..command_context import ps_display_or_preview
@@ -271,7 +272,7 @@ _DOWNLOAD_ALIAS_RE = re.compile(
 _PS_VAR_ASSIGN_RE = re.compile(
     r"^\s*(?:\[[A-Za-z0-9_.\[\],\s]+\]\s*)?"
     r"\$(?:\{([A-Za-z_][\w:]*)\}|([A-Za-z_][\w:]*))\s*(\+=|=)\s*(.+)$",
-    re.S,
+    re.DOTALL,
 )
 _PS_HEREDOC_RE = re.compile(r"@(['\"])\s*$")
 
@@ -643,7 +644,7 @@ _ENV_PATH_MAP = {
 
 _ENV_PATH_RE = re.compile(
     r"\$\{env:([a-z0-9_()]+)\}|\$env:([a-z0-9_()]+)|%([a-z0-9_()]+)%",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -2297,7 +2298,7 @@ def _expand_batch_vars(text: str, state: _State) -> str:
             except Exception:
                 return m.group(0)
         # %var:old=new%
-        sub2 = re.match(r"^([^:]+):([^=]+)=(.*)$", inner, flags=re.S)
+        sub2 = re.match(r"^([^:]+):([^=]+)=(.*)$", inner, flags=re.DOTALL)
         if sub2:
             name, old, new = sub2.group(1).lower(), sub2.group(2), sub2.group(3)
             val = state.vars.get(name)
@@ -2383,7 +2384,7 @@ def _substitute_for_literal(
         re.escape("%%" + m_var.group(1)),
         lambda _m: lit,
         inner_cmd,
-        flags=re.I,
+        flags=re.IGNORECASE,
     )
 
 
@@ -2510,7 +2511,6 @@ def _process_batch_segment(
             loop_expr = m_for.group(1)
             loop_targets = _split_args(loop_expr)
             inner_cmd = m_for.group(2).strip()
-            orig_inner_cmd = inner_cmd
             inner_cmd = _substitute_for_literal(loop_expr, loop_targets, inner_cmd)
             _scan_for_command_substitutions(loop_expr, state, line, depth, decoded=decoded)
             if re.search(r"(?i)\b(?:rd|rmdir|del|erase|remove-item|format|diskpart)\b", inner_cmd):
@@ -2627,7 +2627,7 @@ def _scan_mshta_inline(
     decoded: bool,
 ) -> None:
     """解析 mshta vbscript:/javascript: 内联脚本并送入宿主脚本意图分析。"""
-    m = re.search(r"(?i)\b(vbscript|javascript|jscript)\s*:\s*(.*)$", body, re.S)
+    m = re.search(r"(?i)\b(vbscript|javascript|jscript)\s*:\s*(.*)$", body, re.DOTALL)
     if not m:
         return
     if state.depth >= _MAX_DEPTH:
@@ -2778,7 +2778,7 @@ def _scan_batch(
             state.obfuscation_tactics.add("caret_escape")
         text = text.replace("^", "")
     if "<#" in text and "#>" in text:
-        text = re.sub(r"<#.*?#>", "", text, flags=re.S)
+        text = re.sub(r"<#.*?#>", "", text, flags=re.DOTALL)
     for idx, line in enumerate(text.splitlines()):
         if not line.strip():
             continue
@@ -3592,8 +3592,7 @@ def _eval_ps_char_stream(s: str, state: _State, depth: int) -> str | None:
         key_val = _eval_ps_int_expr(key_expr)
     if key_val is None:
         return None
-    if base_val.startswith(_B64_DECODED_MARK):
-        base_val = base_val[len(_B64_DECODED_MARK):]
+    base_val = base_val.removeprefix(_B64_DECODED_MARK)
     if base_val.startswith(_PS_ARRAY_MARK):
         payload = base_val[len(_PS_ARRAY_MARK):]
         chars = payload.split(_PS_ARRAY_SEP) if payload else []
@@ -3788,7 +3787,7 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
                 i_r += len(" -creplace ")
                 continue
             if low_r.startswith(" -replace ", i_r):
-                replace_positions.append((i_r, len(" -replace "), re.I))
+                replace_positions.append((i_r, len(" -replace "), re.IGNORECASE))
                 i_r += len(" -replace ")
                 continue
         i_r += 1
@@ -3820,7 +3819,7 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
             if chain_ok:
                 return base_text
     # 正则拆分运算符：'v s s' -split ' ' -> 数组标记
-    for op_txt, re_flags in ((" -split ", re.I), (" -csplit ", 0)):
+    for op_txt, re_flags in ((" -split ", re.IGNORECASE), (" -csplit ", 0)):
         idx_s = _find_top_level_token(s, op_txt)
         if idx_s < 0:
             continue
@@ -3954,8 +3953,7 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
         if inner is None:
             inner = _ps_string_literal(m_scb.group(1), state)
         if inner is not None:
-            if inner.startswith(_B64_DECODED_MARK):
-                inner = inner[len(_B64_DECODED_MARK):]
+            inner = inner.removeprefix(_B64_DECODED_MARK)
             return _PS_SCRIPTBLOCK_MARK + inner
         return None
     # [Convert]::FromBase64String(...) 返回带标记的解码文本，供 GetString($bytes) 继续消费
@@ -4114,7 +4112,7 @@ def _eval_ps_expr(expr: str, state: _State, depth: int = 0) -> str | None:
                 if len(rparts) >= 4:
                     ropt = (_eval_ps_expr(rparts[3], state, depth + 1) or "").lower()
                     if "ignorecase" in ropt:
-                        rflags |= re.I
+                        rflags |= re.IGNORECASE
                 try:
                     return re.sub(rpat, rrep, rtxt, flags=rflags)
                 except re.error:
@@ -4253,7 +4251,7 @@ def _scan_ps_tamper_patterns(text: str, state: _State, base_line: int) -> None:
         "amsi", "etweventwrite", "reflection.assembly", "assembly]::load",
     )):
         return
-    line_no = base_line + 1
+    base_line + 1
     if "amsi" in low:
         if re.search(r"(?is)\bamsiinitfailed\b", text):
             state.add(
@@ -4407,7 +4405,7 @@ def _scan_powershell(
     if depth > _MAX_DEPTH:
         return
     if "<#" in text and "#>" in text:
-        text = re.sub(r"<#.*?#>", "", text, flags=re.S)
+        text = re.sub(r"<#.*?#>", "", text, flags=re.DOTALL)
     text = text.replace("`", "")  # PowerShell 反引号转义归一化
     # 先对去注释后的全文做跨行伪装检测（AMSI/ETW 绕过常拆成多行反射调用）
     cleaned_for_patterns = "\n".join(
@@ -5367,8 +5365,7 @@ def _handle_powershell_invocation(
             "-version", "-v", "-psconsolefile", "-settingsfile", "-custompipename",
         }
         bool_flags = {
-            "-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nologo",
-            "-noexit", "-noe", "-sta", "-mta", "-login", "-l", "-noloadprofile",
+            "-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-noexit", "-noe", "-sta", "-mta", "-login", "-l", "-noloadprofile",
         }
         positional: list[str] = []
         ci = 0
@@ -5882,11 +5879,11 @@ def _eval_host_expr(
                     new_val = _eval_host_expr(new_expr, variables, is_js=is_js, depth=depth + 1)
                     old_val: str | None = None
                     flags = 0
-                    m_regex = re.match(r"^/(.*)/([a-z]*)$", old_expr, re.S)
+                    m_regex = re.match(r"^/(.*)/([a-z]*)$", old_expr, re.DOTALL)
                     if m_regex:
                         old_val = m_regex.group(1)
                         if "i" in m_regex.group(2):
-                            flags |= re.I
+                            flags |= re.IGNORECASE
                     else:
                         old_val = _eval_host_expr(old_expr, variables, is_js=is_js, depth=depth + 1)
                     if old_val is not None and new_val is not None:
@@ -6581,7 +6578,7 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
                     tactic = "host_array_join"
                 elif not is_js and "replace(" in expr_low:
                     tactic = "vbs_replace"
-                before_eval = set(state.findings)
+                set(state.findings)
                 if _dispatch_reconstructed_payload(
                     payload, state, line_no, depth, decoded=False
                 ):
@@ -6675,7 +6672,7 @@ def _scan_vbs(text: str, state: _State, base_line: int = 0, depth: int = 0) -> N
                         cmd_val = m_lit.group(1) if m_lit else None
                     if cmd_val and len(call_args) > 1:
                         extra_expr = call_args[1].strip()
-                        m_arr = re.match(r"^\[(.*)\]$", extra_expr, re.S)
+                        m_arr = re.match(r"^\[(.*)\]$", extra_expr, re.DOTALL)
                         if m_arr:
                             extra_vals: list[str] = []
                             for part in _split_host_args(m_arr.group(1)):

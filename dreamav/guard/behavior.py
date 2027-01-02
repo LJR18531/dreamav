@@ -8,8 +8,8 @@
 from __future__ import annotations
 
 import ntpath
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 
 def _base(name: str) -> str:

@@ -13,9 +13,10 @@ import json
 import re
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -23,7 +24,12 @@ if TYPE_CHECKING:
     import lightgbm as lgb
 
 from ..config import MODELS_DIR
-from ..features.pe_features import FEATURE_DIM, FEATURE_SET_NAME, PEFeatureExtractor, feature_names
+from ..features.pe_features import (
+    FEATURE_DIM,
+    FEATURE_SET_NAME,
+    PEFeatureExtractor,
+    feature_names,
+)
 from .booster_io import load_booster
 
 # LightGBM 禁止特征名里出现 JSON 特殊字符。我们的特征名含
@@ -90,7 +96,7 @@ class TreeModel:
 
     # ------------------------------------------------------------ 生命周期
     @classmethod
-    def load(cls, model_path: Path | None = None, meta_path: Path | None = None) -> "TreeModel":
+    def load(cls, model_path: Path | None = None, meta_path: Path | None = None) -> TreeModel:
         model_path = Path(model_path) if model_path else MODELS_DIR / "tree_lgbm.txt"
         meta_path = Path(meta_path) if meta_path else MODELS_DIR / "tree_lgbm.meta.json"
         if not model_path.exists():
@@ -252,8 +258,8 @@ def train_tree(
 
     meta = TreeMeta(
         created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-        n_train=int(len(y_train)),
-        n_valid=int(len(y_valid)) if y_valid is not None else 0,
+        n_train=len(y_train),
+        n_valid=len(y_valid) if y_valid is not None else 0,
         best_iteration=history["best_iteration"],
         num_trees=history["num_trees"],
         params={k: (v if isinstance(v, (int, float, str, bool, list)) else str(v)) for k, v in merged.items()},
@@ -270,8 +276,8 @@ def cross_validate(
     seed: int = 20261114,
 ) -> dict[str, Any]:
     """分层 K 折交叉验证，返回每折 AUC 与均值方差（比单次切分更可信）。"""
-    from sklearn.model_selection import StratifiedKFold
     from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
 
     X = np.asarray(X, dtype=np.float32)
     y = np.asarray(y).astype(int)

@@ -10,11 +10,11 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wintypes
 import os
 import struct
 import threading
 from collections import OrderedDict
+from ctypes import wintypes
 
 _MAX_CACHE = 8192
 _cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()

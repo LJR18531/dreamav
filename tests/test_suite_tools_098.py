@@ -3,13 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 
-import pytest
-
 from dreamav.scan import crash_doctor, junk_cleaner, port_exposure
-
 
 # ------------------------------------------------------------------ 监听端口与暴露面
 
@@ -192,7 +188,7 @@ def test_scan_crash_diagnostics_dumps_events_and_partial_errors(tmp_path: Path) 
     assert bad["ok"] is False and bad["dumps"] == []
     # 空目录正常返回 ok，不把不存在目录当作错误
     clean = crash_doctor.scan_crash_diagnostics(dump_dirs=[str(tmp_path / "missing")],
-                                                 event_runner=lambda: [])
+                                                 event_runner=list)
     assert clean["ok"] is True and clean["status"] == "ok" and clean["dump_count"] == 0
 
 
@@ -208,11 +204,11 @@ def _make_file(path: Path, size: int, mtime: float) -> Path:
 def test_scan_junk_allowlist_age_dedupe_and_truncation(tmp_path: Path, monkeypatch) -> None:
     now = 2_000_000_000.0
     root = tmp_path / "user_temp"
-    old_file = _make_file(root / "old.log", 100, now - 48 * 3600)
-    old_nested = _make_file(root / "sub" / "nested.tmp", 300, now - 30 * 3600)
+    _make_file(root / "old.log", 100, now - 48 * 3600)
+    _make_file(root / "sub" / "nested.tmp", 300, now - 30 * 3600)
     fresh = _make_file(root / "fresh.tmp", 50, now - 3600)
     crash_root = tmp_path / "crash"
-    old_dmp = _make_file(crash_root / "old.dmp", 200, now - 30 * 3600)
+    _make_file(crash_root / "old.dmp", 200, now - 30 * 3600)
     old_txt = _make_file(crash_root / "old.txt", 10, now - 30 * 3600)
     fresh_dmp = _make_file(crash_root / "fresh.dmp", 40, now - 60)
     roots = [

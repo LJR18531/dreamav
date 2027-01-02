@@ -12,8 +12,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.data.corpus import load_manifest, read_sample  # noqa: E402
-from dreamav.features.pe_features import PEFeatureExtractor  # noqa: E402
+from dreamav.data.corpus import load_manifest, read_sample
+from dreamav.features.pe_features import PEFeatureExtractor
 
 N = 120
 cache = ROOT / "data" / "cache" / "features.npz"
@@ -45,7 +45,7 @@ for i in idx:
         bad += 1
         diff = np.abs(vec.astype(np.float64) - X[i].astype(np.float64))
         nz = np.nonzero(diff)[0]
-        bad_rows.append((sha[:12], int(len(nz)), float(diff.max()),
+        bad_rows.append((sha[:12], len(nz), float(diff.max()),
                          [ext.dim and None] or []))
         if len(bad_rows) <= 5:
             names = []

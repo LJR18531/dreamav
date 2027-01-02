@@ -27,7 +27,7 @@ def _clean_runtime(monkeypatch, request):
 
 
 def test_preference_persists_and_can_be_read_by_new_process(tmp_path, monkeypatch):
-    import dreamav.config as config
+    from dreamav import config
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     manager = acc.AccelerationManager(tmp_path / "guard" / "acceleration.json")

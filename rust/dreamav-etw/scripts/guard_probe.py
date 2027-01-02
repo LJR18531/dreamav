@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-from dreamav.guard.watchers import ProcessWatcher  # noqa: E402
+from dreamav.guard.watchers import ProcessWatcher
 
 
 def main() -> int:

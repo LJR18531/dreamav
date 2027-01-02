@@ -32,12 +32,19 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from typing import Any, Iterable
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
 
 __all__ = [
-    "HVM_PREFIX", "HvmRule", "Stage", "HVM_RULES",
-    "tokenize", "match_rule", "analyze", "rule_by_id",
+    "HVM_PREFIX",
+    "HVM_RULES",
+    "HvmRule",
+    "Stage",
+    "analyze",
+    "match_rule",
+    "rule_by_id",
+    "tokenize",
 ]
 
 HVM_PREFIX = "HVM:"

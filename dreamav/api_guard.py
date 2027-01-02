@@ -24,7 +24,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from .command_context import command_evidence
@@ -970,10 +970,10 @@ def _create_time(value: Any) -> int:
         offset_seconds = (off_hour * 3600 + off_minute * 60) * (
             -1 if match.group(9) == "-" else 1)
     try:
-        local = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+        local = datetime(year, month, day, hour, minute, second, tzinfo=UTC)
     except ValueError:
         return 0
-    epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
+    epoch = datetime(1601, 1, 1, tzinfo=UTC)
     delta_days = (local - epoch).days
     total_seconds = delta_days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds
     if total_seconds < 0:
@@ -1006,8 +1006,8 @@ def _destructive_shadow_command(command_line: str) -> bool:
     tokens = [token.strip("\"'") for token in lower.split()]
     if not tokens:
         return False
-    has_token = lambda needle: any(token == needle for token in tokens)  # noqa: E731
-    has_contains = lambda needle: any(needle in token for token in tokens)  # noqa: E731
+    has_token = lambda needle: any(token == needle for token in tokens)
+    has_contains = lambda needle: any(needle in token for token in tokens)
     has_delete = has_token("delete")
     if has_contains("vssadmin") and has_delete and has_contains("shadow"):
         return True
@@ -1145,8 +1145,8 @@ def _destructive_security_command(command_line: str) -> bool:
     if not lower:
         return False
     tokens = [token.strip("\"'") for token in lower.split()]
-    has_token = lambda needle: any(token == needle for token in tokens)  # noqa: E731
-    has_contains = lambda needle: any(needle in token for token in tokens)  # noqa: E731
+    has_token = lambda needle: any(token == needle for token in tokens)
+    has_contains = lambda needle: any(needle in token for token in tokens)
     security_hit = any(
         _normalize_path_text(token).removesuffix(".exe") in _SECURITY_SERVICES
         or token.removesuffix(".exe") in _SECURITY_SERVICES
@@ -1381,7 +1381,7 @@ def _scheduled_task_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
     if not lower:
         return None
     tokens = [token.strip("\"'") for token in lower.split()]
-    has_token = lambda needle: any(token == needle for token in tokens)  # noqa: E731
+    has_token = lambda needle: any(token == needle for token in tokens)
     is_schtasks = any(
         token in ("schtasks", "schtasks.exe")
         or token.endswith("\\schtasks") or token.endswith("\\schtasks.exe")
@@ -1542,8 +1542,7 @@ def _driver_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
     caller = _normalize_path_text(context["subject"].get("image"))
     driver_path = _normalize_path_text(raw_path)
     for prefix in ("\\??\\", "\\\\?\\"):
-        if driver_path.startswith(prefix):
-            driver_path = driver_path[len(prefix):]
+        driver_path = driver_path.removeprefix(prefix)
     api_name = str(api.get("name") or "NtLoadDriver")
     if driver_path and any(part in driver_path for part in _DRIVER_SUSPICIOUS_PATH_PARTS):
         return (
@@ -1827,8 +1826,7 @@ def _dll_side_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | No
     if not module:
         return None
     for prefix in ("\\\\?\\", "\\??\\"):
-        if module.startswith(prefix):
-            module = module[len(prefix):]
+        module = module.removeprefix(prefix)
     if not module:
         return None
     if api_name in _DLL_SEARCH_PATH_APIS:
@@ -2985,11 +2983,7 @@ def _security_service_command_finding(context: dict[str, Any]) -> tuple[str, str
         for service in _SECURITY_GUARD_SERVICES:
             if f"\\services\\{service}" in text:
                 targets.add(service)
-    if sc and token_set & {"stop", "delete"}:
-        for service in _SECURITY_EXTRA_SERVICES:
-            if _service_mentioned(text, service):
-                targets.add(service)
-    elif sc and "config" in token_set and token_set & {"disabled", "4", "0x4"}:
+    if sc and token_set & {"stop", "delete"} or sc and "config" in token_set and token_set & {"disabled", "4", "0x4"}:
         for service in _SECURITY_EXTRA_SERVICES:
             if _service_mentioned(text, service):
                 targets.add(service)
@@ -3063,9 +3057,7 @@ def _remote_access_enable_finding(context: dict[str, Any]) -> tuple[str, str, st
     if (basenames & {"netsh", "netsh.exe"} or exe_base in ("netsh", "netsh.exe")):
         if "advfirewall" in token_set and "add" in token_set and "rule" in token_set \
                 and any(token == "allow" or token.endswith("=allow") for token in tokens) and (
-                    "3389" in text or "remotedesktop" in text or "remote desktop" in text):
-            matched = True
-        elif "firewall" in token_set and "remotedesktop" in text and "enable" in token_set:
+                    "3389" in text or "remotedesktop" in text or "remote desktop" in text) or "firewall" in token_set and "remotedesktop" in text and "enable" in token_set:
             matched = True
     if not matched:
         return None
@@ -3264,9 +3256,7 @@ def _safeboot_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | 
                 f"主体 {caller or '(未知映像)'} 通过 {api.get('name')} 删除安全模式启动配置 {target}，"
                 "疑似阻止系统进入安全模式以便对抗安全排查。")
     data = str(obj.get("value_data") or "").strip()
-    if "\\option" in tail or value in _SAFEBOOT_CRITICAL_VALUES:
-        severity = "critical"
-    elif suspicious_caller:
+    if "\\option" in tail or value in _SAFEBOOT_CRITICAL_VALUES or suspicious_caller:
         severity = "critical"
     else:
         severity = "high"
@@ -4934,7 +4924,7 @@ def _event_for(assessment: dict[str, Any],
         if not rows:
             return None
         row = rows[0]
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     obj = dict(context.get("object") or {})
     api = context.get("api") or {}
     obj.update({
@@ -5163,10 +5153,10 @@ class ApiBehaviorGuard:
         self._rust_handle = 0
         self._rust_core = None
 
-    def __enter__(self) -> "ApiBehaviorGuard":
+    def __enter__(self) -> ApiBehaviorGuard:
         return self
 
-    def __exit__(self, *exc_info: Any) -> None:
+    def __exit__(self, *exc_info: object) -> None:
         self.close()
 
 
@@ -5175,11 +5165,11 @@ __all__ = [
     "API_CALL_EVENT",
     "API_CALL_SCHEMA",
     "API_OPERATIONS",
-    "ApiBehaviorGuard",
-    "ApiEventError",
     "CREDENTIAL_ACCESS_MASK",
     "DETECTORS",
     "PROVIDER_THREAT_INTEL",
     "SUPPORTED_API_NAMES",
+    "ApiBehaviorGuard",
+    "ApiEventError",
     "normalize_api_call",
 ]

@@ -6,9 +6,12 @@ import os
 import subprocess
 from pathlib import Path
 
-from dreamav.gui_web.api import WebApi
-from dreamav.gui_web.sensitive_confirm import InteractiveConfirmer, confirmation_required
 from dreamav import win_isolation
+from dreamav.gui_web.api import WebApi
+from dreamav.gui_web.sensitive_confirm import (
+    InteractiveConfirmer,
+    confirmation_required,
+)
 
 
 def test_confirmation_required_policy() -> None:
@@ -72,7 +75,7 @@ def test_open_path_never_executes_targets(tmp_path, monkeypatch) -> None:
 
 def test_core_picker_never_creates_dialogs(tmp_path, monkeypatch) -> None:
     api = WebApi()
-    import dreamav.gui_web.folder_picker as folder_picker
+    from dreamav.gui_web import folder_picker
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("核心进程不能再调用原生选择框")
@@ -196,7 +199,7 @@ def test_interactive_confirmer_requires_secure_desktop_and_rechecks_password() -
 def test_spawn_unprivileged_non_admin_uses_normal_process(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(win_isolation, "is_admin", lambda: False, raising=False)
     # spawn_unprivileged 内部从 elevation 导入 is_admin；同时覆盖该函数来源。
-    import dreamav.elevation as elevation
+    from dreamav import elevation
 
     monkeypatch.setattr(elevation, "is_admin", lambda: False)
     captured: list[tuple] = []

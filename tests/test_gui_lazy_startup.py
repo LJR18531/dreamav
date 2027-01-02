@@ -5,16 +5,13 @@ import gzip
 import http.client
 import json
 import os
-from contextlib import closing
-from pathlib import Path
 import subprocess
 import sys
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from dreamav.gui_web import server
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -96,6 +93,6 @@ def test_missing_webui_assets_show_readable_error_instead_of_blank(tmp_path, mon
             response = con.getresponse()
             body = response.read()
             assert response.status == 503
-            assert b"DreamAV" in body and "界面资源缺失".encode("utf-8") in body
+            assert b"DreamAV" in body and "界面资源缺失".encode() in body
     finally:
         service.stop()

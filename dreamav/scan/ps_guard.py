@@ -212,9 +212,7 @@ def scan_profile_text(text: str) -> dict[str, Any]:
         elif _STRONG_DOWNLOAD_RE.search(line) and ("http://" in low_line or "https://" in low_line):
             hit("high", "ps_profile_download_activity", index)
         if _ENCODED_RE.search(line):
-            if re.search(r"(?i)(?:^|\s)-(?:encodedcommand|enc)\b", line):
-                hit("high", "ps_encoded_command_indicator", index)
-            elif any(token in low_line for token in _INVOKE_TOKENS) or "convert::frombase64string" in low_line:
+            if re.search(r"(?i)(?:^|\s)-(?:encodedcommand|enc)\b", line) or any(token in low_line for token in _INVOKE_TOKENS) or "convert::frombase64string" in low_line:
                 hit("high", "ps_encoded_command_indicator", index)
         if _REFLECTIVE_RE.search(line):
             hit("high", "ps_reflective_assembly_load", index)

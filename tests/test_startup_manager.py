@@ -1,4 +1,4 @@
-﻿"""启动项管理：枚举、可逆禁用/恢复（在 HKCU 测试键内真实读写）。"""
+"""启动项管理：枚举、可逆禁用/恢复（在 HKCU 测试键内真实读写）。"""
 from __future__ import annotations
 
 import winreg

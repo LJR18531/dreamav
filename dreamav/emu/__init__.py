@@ -5,6 +5,13 @@
 所有 Win32 API 都由 Python 桩模拟，参数与返回值语义按真实 API 尽量对齐。
 """
 
-from .core import Budget, Dump, EmulationResult, Emulator, rebuild_file_image, valid_pe_blob
+from .core import (
+    Budget,
+    Dump,
+    EmulationResult,
+    Emulator,
+    rebuild_file_image,
+    valid_pe_blob,
+)
 
 __all__ = ["Budget", "Dump", "EmulationResult", "Emulator", "rebuild_file_image", "valid_pe_blob"]

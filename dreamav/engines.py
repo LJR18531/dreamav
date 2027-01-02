@@ -198,7 +198,7 @@ def normalize_engine_selection(names: Any) -> list[str]:
     for item in raw:
         low = item.lower()
         target = dels if low.startswith("-") else adds
-        key = low[1:] if low.startswith("-") else low
+        key = low.removeprefix("-")
         keys = ENGINE_ALIASES.get(key, (key,))
         bad = [k for k in keys if k not in valid]
         if bad:

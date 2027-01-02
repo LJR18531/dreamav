@@ -1,7 +1,6 @@
 """0.85.0：API 主动防御交互处置（弹窗拦截/放行）与真实执行回归。"""
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import threading

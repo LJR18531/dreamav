@@ -24,8 +24,9 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from .config import DATA_DIR, PROJECT_ROOT
 from .elevation import is_admin

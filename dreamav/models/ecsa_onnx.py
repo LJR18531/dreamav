@@ -44,7 +44,7 @@ class ECSAOnnx:
         }
 
     @classmethod
-    def load(cls, models_dir: Path, mapping: dict[str, str]) -> "ECSAOnnx":
+    def load(cls, models_dir: Path, mapping: dict[str, str]) -> ECSAOnnx:
         if ort is None:
             raise RuntimeError("onnxruntime 不可用")
         if not mapping:
@@ -90,7 +90,9 @@ class ECSAOnnx:
     # ------------------------------------------------------------------ tokens
     def _tokenize(self, data: bytes) -> np.ndarray:
         from ..features.tripleprism_features import (
-            TriplePrism, available, extract_tokens_bytes,
+            TriplePrism,
+            available,
+            extract_tokens_bytes,
         )
 
         if not available():

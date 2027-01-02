@@ -6,7 +6,6 @@ from pathlib import Path
 from dreamav.r0.file_broker import FileScanBroker
 from dreamav.r0.filter_client import DECISION_ALLOW, DECISION_ERROR
 from dreamav.trust.store import TrustStore
-
 from tests.test_r0_file_broker import FakeEngine, FakeFilterClient
 
 

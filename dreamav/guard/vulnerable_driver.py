@@ -29,8 +29,9 @@ DreamAVKernel 0.13.11 在 `RegNtPreSetValueKey` 的 `ImagePath` 写入处直接
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 __all__ = [
     "BUILTIN_BLOCKED_DRIVERS",

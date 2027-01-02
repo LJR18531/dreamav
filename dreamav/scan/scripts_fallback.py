@@ -13,17 +13,16 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .scripts import (
-    ScriptResult,
     _EXT_KIND,
     _MAX_BASE64_BLOBS,
     _MAX_BASE64_DECODE_BYTES,
+    ScriptResult,
     _intent_for_text,
     _looks_like_binary_magic,
     _merge_script_intent,
     _script_result_from_evidence,
     _signal,
 )
-
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NON_PRINTABLE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
@@ -710,9 +709,7 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
     if "reflection.assembly" in low and re.search(r"\[reflection\.assembly\]::(?:load|loadfrom|loadwithpartialname)", low):
         hits.append(_signal("ps_assembly_load"))
     if "amsi" in low:
-        if "amsiinitfailed" in low or "amsiutils" in low:
-            hits.append(_signal("ps_amsi_bypass"))
-        elif re.search(
+        if "amsiinitfailed" in low or "amsiutils" in low or re.search(
             r"amsi(?:context|session|scanbuffer|opensession|initialize|uninitialize|notify|\.dll)",
             low,
         ) and re.search(
@@ -1629,9 +1626,7 @@ def _collect_defense_evasion(ctx: _Ctx) -> list[dict[str, Any]]:
         rf"\bstop-process\b[^\n]{{0,100}}\b(?:msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|"
         rf"qqpcmgr|zhudongfangyu|avastsvc|avgsvc|mcshield)\b",
         low,
-    ):
-        hits.append(_signal("defense_av_disable"))
-    elif "taskkill" in low and re.search(
+    ) or "taskkill" in low and re.search(
         r"\b(?:msmpeng|msascui|avp|ekrn|ccsvchst|avguard|360tray|qqpcmgr|zhudongfangyu|"
         r"avastsvc|avgsvc|mcshield)\.exe\b",
         low,

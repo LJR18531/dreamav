@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from dreamav import __version__ as DREAMAV_VERSION
+
 EXPECTED_VERSION = os.environ.get("DREAMAV_EXPECTED_VERSION") or DREAMAV_VERSION
 
 

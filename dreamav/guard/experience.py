@@ -19,10 +19,11 @@ import threading
 import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from email import policy as email_policy
 from email.parser import BytesParser
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 # ---------------------------------------------------------------- 场景识别

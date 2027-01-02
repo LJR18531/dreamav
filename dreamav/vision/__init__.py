@@ -39,9 +39,9 @@ __all__ = [
     "VisionFeatures",
     "extract_features",
     "feature_spec",
-    "score_vision",
     "load_detector",
     "load_onnx_detector",
+    "score_vision",
 ]
 
 

@@ -23,13 +23,13 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dreamav.features.seq_tokenizer import (  # noqa: E402
+from dreamav.features.seq_tokenizer import (
     SEQ_LEN,
     TOKEN_DIM,
     layout,
     tokenize_pe,
 )
-from dreamav.models.seq_attn import (  # noqa: E402
+from dreamav.models.seq_attn import (
     TIERS,
     SeqAttnClassifier,
     SeqAttnConfig,

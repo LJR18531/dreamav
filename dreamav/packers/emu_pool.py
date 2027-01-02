@@ -15,12 +15,13 @@ import atexit
 import multiprocessing as mp
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .emu_worker import run_worker_loop
 
 _WARM_LOCK = threading.RLock()
-_WARM: "WarmEmuWorker | None" = None
+_WARM: WarmEmuWorker | None = None
 
 
 class WarmEmuWorker:

@@ -12,7 +12,11 @@ from functools import lru_cache
 from typing import Any
 
 from .client import (
-    INVALID_HANDLE_VALUE, OPEN_EXISTING, R0Error, _write_wide_array, dos_to_native_path,
+    INVALID_HANDLE_VALUE,
+    OPEN_EXISTING,
+    R0Error,
+    _write_wide_array,
+    dos_to_native_path,
 )
 
 FILTER_PORT = r"\DreamAVFilterPort"
@@ -395,21 +399,20 @@ class FilterClient:
         with self._handle_lock:
             return self._handle is not None
 
-    def open(self) -> "FilterClient":
-        with self._read_lock:
-            with self._handle_lock:
-                if self._handle is not None:
-                    return self
-                handle = wintypes.HANDLE()
-                hr = _fltlib.FilterConnectCommunicationPort(
-                    self.port_name, 1, None, 0, None, ctypes.byref(handle),
-                )
-                if hr < 0:
-                    raise FilterError(f"连接 {self.port_name} 失败: {_hresult(hr)}", hr)
-                self._handle = handle
-                self._closing.clear()
-                self._reader_thread_id = None
+    def open(self) -> FilterClient:
+        with self._read_lock, self._handle_lock:
+            if self._handle is not None:
                 return self
+            handle = wintypes.HANDLE()
+            hr = _fltlib.FilterConnectCommunicationPort(
+                self.port_name, 1, None, 0, None, ctypes.byref(handle),
+            )
+            if hr < 0:
+                raise FilterError(f"连接 {self.port_name} 失败: {_hresult(hr)}", hr)
+            self._handle = handle
+            self._closing.clear()
+            self._reader_thread_id = None
+            return self
 
     def request_stop(self) -> None:
         self._closing.set()
@@ -429,17 +432,16 @@ class FilterClient:
     def close(self) -> None:
         self.request_stop()
         self.cancel_read()
-        with self._read_lock:
-            with self._handle_lock:
-                if self._handle is not None:
-                    if not _kernel32.CloseHandle(self._handle):
-                        raise FilterError(
-                            f"关闭过滤器端口失败: {_hresult(ctypes.get_last_error())}"
-                        )
-                    self._handle = None
-                self._reader_thread_id = None
+        with self._read_lock, self._handle_lock:
+            if self._handle is not None:
+                if not _kernel32.CloseHandle(self._handle):
+                    raise FilterError(
+                        f"关闭过滤器端口失败: {_hresult(ctypes.get_last_error())}"
+                    )
+                self._handle = None
+            self._reader_thread_id = None
 
-    def __enter__(self) -> "FilterClient":
+    def __enter__(self) -> FilterClient:
         return self.open()
 
     def __exit__(self, exc_type, exc, tb) -> None:

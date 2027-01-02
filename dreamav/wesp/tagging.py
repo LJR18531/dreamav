@@ -9,7 +9,6 @@ This module only inspects state; it never writes IFEO, BCD or token claims.
 from __future__ import annotations
 
 import ctypes
-import os
 import struct
 import sys
 from ctypes import wintypes

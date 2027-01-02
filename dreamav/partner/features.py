@@ -153,7 +153,7 @@ def _native_path(path: str) -> str:
     from ..r0.client import dos_to_native_path
     try:
         return dos_to_native_path(path)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ValueError(f"cannot map local path to native device path: {exc}") from exc
 
 
@@ -1343,10 +1343,21 @@ class NetworkPolicyManager:
 
 
 __all__ = [
-    "BUILTIN_POLICY_SCHEMA", "FILE_LAYER_SCHEMA", "NETWORK_LAYER_SCHEMA",
-    "ACCESS_PERM_BITS", "default_builtin_policy", "load_builtin_policy",
-    "validate_protected_path", "validate_process_path", "normalize_permissions",
-    "permission_bits", "MockFileProtectAdapter", "RealFileProtectAdapter",
-    "FileProtectManager", "NetworkConflictError", "MockNetworkAdapter",
-    "RealNetworkAdapter", "NetworkPolicyManager",
+    "ACCESS_PERM_BITS",
+    "BUILTIN_POLICY_SCHEMA",
+    "FILE_LAYER_SCHEMA",
+    "NETWORK_LAYER_SCHEMA",
+    "FileProtectManager",
+    "MockFileProtectAdapter",
+    "MockNetworkAdapter",
+    "NetworkConflictError",
+    "NetworkPolicyManager",
+    "RealFileProtectAdapter",
+    "RealNetworkAdapter",
+    "default_builtin_policy",
+    "load_builtin_policy",
+    "normalize_permissions",
+    "permission_bits",
+    "validate_process_path",
+    "validate_protected_path",
 ]

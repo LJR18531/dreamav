@@ -26,7 +26,7 @@ def test_win32_abi_struct_sizes_match_driver_headers():
         ("DreamAVArp/dreamav_arp_abi.h", "DREAMAV_ARP_DRIVER_VERSION", ac.DRIVER_VERSION),
     ):
         text = (root / header).read_text(encoding="utf-8")
-        match = re.search(rf"^#define {name}\s+(0x[0-9A-Fa-f]+)u", text, re.M)
+        match = re.search(rf"^#define {name}\s+(0x[0-9A-Fa-f]+)u", text, re.MULTILINE)
         assert match and int(match[1], 16) == expected
 
 

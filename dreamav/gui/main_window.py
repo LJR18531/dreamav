@@ -21,11 +21,10 @@ except Exception:
     pass
 
 import os
-import time
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
-from PyQt5.QtCore import QThread, QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QGuiApplication
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -33,7 +32,6 @@ from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -132,7 +130,7 @@ class ScanWorker(QThread):
     def stop(self) -> None:
         self._stop = True
 
-    def run(self) -> None:  # noqa: D401 - Qt 入口
+    def run(self) -> None:
         try:
             self.phase.emit("正在枚举文件…")
             files: list[Path] = []
@@ -168,13 +166,13 @@ class BasePage(QWidget):
 class ScanPage(BasePage):
     title = "扫描"
 
-    MODES = [
+    MODES: ClassVar[list[tuple[str, str, str]]] = [
         ("full", "全盘扫描", "扫描所有本地磁盘（耗时长）"),
         ("quick", "快速扫描", "常见落毒位置：临时目录、启动项、下载、桌面"),
         ("custom", "自定义扫描", "自己选择目录，可一次添加多个"),
     ]
 
-    def __init__(self, window: "MainWindow") -> None:
+    def __init__(self, window: MainWindow) -> None:
         super().__init__()
         self.window = window
         self.engine: ScanEngine | None = None
@@ -614,7 +612,7 @@ class ScanPage(BasePage):
 class QuarantinePage(BasePage):
     title = "隔离区"
 
-    def __init__(self, window: "MainWindow") -> None:
+    def __init__(self, window: MainWindow) -> None:
         super().__init__()
         self.window = window
         self.entries: list[dict[str, Any]] = []
@@ -726,7 +724,7 @@ class QuarantinePage(BasePage):
 class TrustPage(BasePage):
     title = "信任区"
 
-    def __init__(self, window: "MainWindow") -> None:
+    def __init__(self, window: MainWindow) -> None:
         super().__init__()
         self.window = window
         self.hashes: list[str] = []
@@ -802,6 +800,7 @@ class TrustPage(BasePage):
         if not path:
             return
         from dreamav.data.corpus import sha256_file
+
         from ..rules.hashes import HashFilter
 
         digest = sha256_file(path)
@@ -831,7 +830,7 @@ class TrustPage(BasePage):
 class LogPage(BasePage):
     title = "日志"
 
-    def __init__(self, window: "MainWindow") -> None:
+    def __init__(self, window: MainWindow) -> None:
         super().__init__()
         self.window = window
         self._build()
@@ -896,7 +895,7 @@ class LogPage(BasePage):
 class AboutPage(BasePage):
     title = "关于"
 
-    def __init__(self, window: "MainWindow") -> None:
+    def __init__(self, window: MainWindow) -> None:
         super().__init__()
         self.window = window
         self._build()
@@ -1008,7 +1007,7 @@ class MainWindow(QMainWindow):
     def refresh_trust(self) -> None:
         self.trust_page.reload()
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+    def closeEvent(self, event) -> None:
         worker = self.scan_page.worker
         if worker is not None and worker.isRunning():
             worker.stop()

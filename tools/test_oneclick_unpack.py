@@ -27,7 +27,7 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, OSError):
         pass
 
-from dreamav.packers.oneclick import OneClickUnpacker  # noqa: E402
+from dreamav.packers.oneclick import OneClickUnpacker
 
 UPX = ROOT / "tools" / "upx" / "upx-5.3.0-win64" / "upx.exe"
 NOTEPAD = Path(r"C:\Windows\System32\notepad.exe")

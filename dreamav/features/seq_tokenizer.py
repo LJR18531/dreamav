@@ -193,7 +193,7 @@ def _popcount(value: int) -> int:
     return int(bin(int(value) & 0xFFFFFFFF).count("1"))
 
 
-def _checksum_valid(data: bytes, pe: "pefile.PE") -> tuple[bool, str]:
+def _checksum_valid(data: bytes, pe: pefile.PE) -> tuple[bool, str]:
     """用 numpy 快速复算 PE 校验和（零化 CheckSum 字段后按 16 位字求和）。
 
     与 ``pefile.PE.verify_checksum`` 的算法一致：32 位累加 + 两次进位折叠 +
@@ -228,7 +228,7 @@ def _checksum_valid(data: bytes, pe: "pefile.PE") -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------- 各段填充
-def _fill_sections(tokens: np.ndarray, pe: "pefile.PE", data: bytes, file_size: int) -> tuple[int, int]:
+def _fill_sections(tokens: np.ndarray, pe: pefile.PE, data: bytes, file_size: int) -> tuple[int, int]:
     sections = list(getattr(pe, "sections", []) or [])
     n = 0
     for i, sec in enumerate(sections[:N_SECTION_TOKENS]):
@@ -260,7 +260,7 @@ def _fill_sections(tokens: np.ndarray, pe: "pefile.PE", data: bytes, file_size: 
 
 
 def _fill_imports(
-    tokens: np.ndarray, pe: "pefile.PE"
+    tokens: np.ndarray, pe: pefile.PE
 ) -> tuple[int, int, int]:
     """填充 DLL / 函数 token，返回 (dll 数, 函数数, 目录声明数)。"""
     try:
@@ -359,7 +359,7 @@ def _fill_windows(tokens: np.ndarray, data: bytes, file_size: int) -> int:
     return min(len(starts), N_WINDOW_TOKENS)
 
 
-def _fill_header(tokens: np.ndarray, pe: "pefile.PE", data: bytes, file_size: int) -> dict[str, Any]:
+def _fill_header(tokens: np.ndarray, pe: pefile.PE, data: bytes, file_size: int) -> dict[str, Any]:
     opt = pe.OPTIONAL_HEADER
     fh = pe.FILE_HEADER
     is64 = int(getattr(opt, "Magic", 0) or 0) == 0x20B
@@ -401,7 +401,7 @@ def _fill_header(tokens: np.ndarray, pe: "pefile.PE", data: bytes, file_size: in
     }
 
 
-def _fill_directories(tokens: np.ndarray, pe: "pefile.PE", file_size: int) -> list[dict[str, Any]]:
+def _fill_directories(tokens: np.ndarray, pe: pefile.PE, file_size: int) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     opt = pe.OPTIONAL_HEADER
     for i in range(N_DIR_TOKENS):

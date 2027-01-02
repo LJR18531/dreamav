@@ -68,7 +68,7 @@ def test_system_pe_vectors_match_python_reference():
         data = path.read_bytes()
         rust_result = extractor.extract(data)
         py_result = extractor._extract_python(data)
-        assert rust_result.ok == py_result.ok is True  # noqa: E712
+        assert rust_result.ok == py_result.ok is True
         assert rust_result.factors == py_result.factors, path.name
         assert np.array_equal(rust_result.vector, py_result.vector), path.name
         tested += 1

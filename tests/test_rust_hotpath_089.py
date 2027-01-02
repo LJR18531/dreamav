@@ -14,7 +14,7 @@ import pytest
 
 from dreamav import rust_core
 from dreamav.api_guard import ApiBehaviorGuard
-from dreamav.features.pe_features import PEFeatureExtractor, FEATURE_DIM
+from dreamav.features.pe_features import FEATURE_DIM, PEFeatureExtractor
 from dreamav.guard import api_rulepack as rp
 from dreamav.guard.api_defense import ApiDefenseManager, run_api_defense_self_test
 

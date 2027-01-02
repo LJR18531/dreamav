@@ -9,7 +9,7 @@ from tests.test_guard_ppl_retired import READY, isolated_r0  # noqa: F401 - auto
 
 
 class FakeR0:
-    instances: list["FakeR0"] = []
+    instances: list[FakeR0] = []
 
     def __init__(self) -> None:
         self.opened = False
@@ -21,7 +21,7 @@ class FakeR0:
         self.legacy_calls = []
         FakeR0.instances.append(self)
 
-    def open(self) -> "FakeR0":
+    def open(self) -> FakeR0:
         self.opened = True
         return self
 

@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 
 import pytest
 
-from tests._msg_fixture import build_msg
 from dreamav.guard.experience import ExperienceCenter
 from dreamav.guard.outlook_live import OutlookLiveMonitor
 from dreamav.guard.outlook_msg import MsgParseError, parse_msg_bytes
 from dreamav.guard.vault import RansomVault, VaultError
 from dreamav.gui_web import server as server_module
+from tests._msg_fixture import build_msg
 
 
 def _sample_msg(*, link: str = "https://steamcomunnity-login.example/login") -> bytes:
@@ -176,7 +175,7 @@ def test_outlook_live_monitor_unavailable_and_fake_item(monkeypatch, tmp_path: P
 def test_mail_watch_outlook_live_config_and_unavailable(monkeypatch, tmp_path: Path) -> None:
     import dreamav.guard.outlook_live as live_mod
     monkeypatch.setattr(live_mod, "outlook_com_available", lambda: (False, "未检测到测试 Outlook"))
-    monkeypatch.setattr(ExperienceCenter, "_auto_mail_watch_dirs", staticmethod(lambda: []))
+    monkeypatch.setattr(ExperienceCenter, "_auto_mail_watch_dirs", staticmethod(list))
     exp = ExperienceCenter(tmp_path / "exp.json")
     # 无目录且 Outlook 不可用：拒绝开启
     failed = exp.configure_mail_watch({"enabled": True, "dirs": [], "outlook_live": True})

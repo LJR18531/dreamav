@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """P0 内层联合聚合 / 安装器校准 / modern 强证据豁免 回归测试。"""
 from __future__ import annotations
 

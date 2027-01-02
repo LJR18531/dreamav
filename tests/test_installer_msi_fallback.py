@@ -15,8 +15,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from dreamav.config import load_config
 from dreamav.packers import installer as installer_mod
 from dreamav.packers.installer import detect_installer, unpack_installer_report

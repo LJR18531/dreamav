@@ -8,8 +8,8 @@ custom stateful matchers stay in the user-mode/Rust engine and remain the full
 """
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:

@@ -39,8 +39,9 @@ import json
 import random
 import statistics
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -359,7 +360,7 @@ def measure_pair(
     for i in range(n):
         order = list(range(len(specs))) if i % 2 == 0 else list(reversed(range(len(specs))))
         for k in order:
-            spec, det, tag = specs[k], detectors[k], tags[k]
+            _spec, det, tag = specs[k], detectors[k], tags[k]
             # 1) 特征提取
             a = time.perf_counter()
             feats = extract_features(data[i], legacy=bool(det.legacy_features))

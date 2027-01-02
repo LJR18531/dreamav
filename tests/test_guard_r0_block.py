@@ -5,8 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from dreamav.guard import core as core_mod
-from dreamav.guard.correlator import CorrelationHit
 from dreamav.guard.core import Guard
+from dreamav.guard.correlator import CorrelationHit
 from dreamav.guard.trust import LEVEL_SYSTEM, LEVEL_UNTRUSTED, CallerTrust
 
 

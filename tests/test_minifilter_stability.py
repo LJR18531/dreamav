@@ -4,14 +4,13 @@ import re
 import unittest
 from pathlib import Path
 
-
 DRIVER = Path(__file__).resolve().parents[1] / "driver"
 FILTER = (DRIVER / "DreamAVFilter" / "Filter.c").read_text(encoding="utf-8")
 POLICY = (DRIVER / "DreamAVGuard" / "GuardPolicy.c").read_text(encoding="utf-8")
 
 
 def body(name: str, source: str = FILTER) -> str:
-    match = re.search(rf"\b{name}\s*\([^;{{}}]*\)\s*{{(.*?)\n}}", source, re.S)
+    match = re.search(rf"\b{name}\s*\([^;{{}}]*\)\s*{{(.*?)\n}}", source, re.DOTALL)
     if not match:
         raise AssertionError(f"Missing definition of {name}")
     return match[1]

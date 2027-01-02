@@ -24,9 +24,11 @@ import struct
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from ctypes import wintypes as win
-from typing import Any, Callable
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -435,7 +437,7 @@ class AmsiBroker:
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self) -> "AmsiBroker":
+    def start(self) -> AmsiBroker:
         with self._lock:
             if self.running:
                 return self
@@ -508,7 +510,7 @@ class AmsiBroker:
             return
         try:
             self._on_event({"kind": "amsi", "action": action, **extra})
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.debug("AMSI 事件回调失败", exc_info=True)
 
     def _loop(self) -> None:
@@ -852,7 +854,8 @@ def engine_scanner(engine_factory: Callable[[], Any], *,
             # 先按原始名字（未知后缀走内容闸门）分析，无法适用时再按 .ps1 兜底，
             # 避免把无扩展名的 VBS/JS 脚本强行当成 PowerShell。
             try:
-                from .scan.scripts import SCRIPT_EXTENSIONS, analyze as script_analyze
+                from .scan.scripts import SCRIPT_EXTENSIONS
+                from .scan.scripts import analyze as script_analyze
                 label = name or "amsi"
                 candidates = [label]
                 stem = os.path.splitext(label)[0]

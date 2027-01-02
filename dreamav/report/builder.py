@@ -13,8 +13,9 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -45,8 +46,8 @@ def _pyplot() -> Any:
 
             matplotlib.use("Agg")  # 无界面环境
             # 中文字体：matplotlib 默认 DejaVu Sans 没有 CJK 字形，会渲染成方框
-            from matplotlib import font_manager as _font_manager
             import matplotlib.pyplot as plt
+            from matplotlib import font_manager as _font_manager
 
             for candidate in ("Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "Source Han Sans SC", "SimSun"):
                 try:
@@ -248,7 +249,7 @@ def build_html(
 ) -> str:
     """生成自包含 HTML 报告。"""
     parts: list[str] = []
-    parts.append(f"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>")
+    parts.append("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>")
     parts.append(f"<title>{html.escape(title)}</title><style>{_CSS}</style></head><body><div class='wrap'>")
     parts.append(f"<h1>{html.escape(title)}</h1>")
     parts.append(f"<div class='sub'>生成时间 {time.strftime('%Y-%m-%d %H:%M:%S')} · DreamAV</div>")

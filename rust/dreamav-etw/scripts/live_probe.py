@@ -10,7 +10,6 @@ checks that no DreamAV-ETW session remains.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import time
@@ -19,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-from dreamav import etw_sidecar  # noqa: E402
+from dreamav import etw_sidecar
 
 
 def main() -> int:

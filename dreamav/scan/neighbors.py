@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -68,7 +69,7 @@ class NeighborIndex:
 
     # ------------------------------------------------------------ 构建
     @classmethod
-    def build(cls, feature_npz: Path | str, out_dir: Path | str, pca_dim: int = 128) -> "NeighborIndex":
+    def build(cls, feature_npz: Path | str, out_dir: Path | str, pca_dim: int = 128) -> NeighborIndex:
         from sklearn.decomposition import PCA
 
         arr = np.load(str(feature_npz), allow_pickle=False)
@@ -105,7 +106,7 @@ class NeighborIndex:
             "feature_dim": int(X.shape[1]),
             "pca_dim": int(Z.shape[1]),
             "explained_variance": round(float(pca.explained_variance_ratio_.sum()), 4),
-            "count": int(len(sha)),
+            "count": len(sha),
             "malicious": int(y.sum()),
             "benign": int(len(y) - y.sum()),
             "family_count": len({f for f, lab in zip(families, y) if lab == 1}),
@@ -119,7 +120,7 @@ class NeighborIndex:
 
     # ------------------------------------------------------------ 加载
     @classmethod
-    def load(cls, index_path: Path | str, meta_path: Path | str | None = None) -> "NeighborIndex":
+    def load(cls, index_path: Path | str, meta_path: Path | str | None = None) -> NeighborIndex:
         index_path = Path(index_path)
         if not index_path.exists():
             raise FileNotFoundError(f"近邻索引不存在: {index_path}")
@@ -143,7 +144,7 @@ class NeighborIndex:
 
     def describe(self) -> dict[str, Any]:
         return {
-            "count": int(len(self.labels)),
+            "count": len(self.labels),
             "pca_dim": int(self.vectors.shape[1]),
             "malicious": int(self.labels.sum()),
             "explained_variance": self.meta.get("explained_variance"),
@@ -205,4 +206,4 @@ def load_index(index_path: Path | str | None = None, meta_path: Path | str | Non
     return _DETECTOR[key]
 
 
-__all__ = ["NeighborEvidence", "NeighborIndex", "load_index", "INDEX_FORMAT", "DEFAULT_INDEX", "DEFAULT_META"]
+__all__ = ["DEFAULT_INDEX", "DEFAULT_META", "INDEX_FORMAT", "NeighborEvidence", "NeighborIndex", "load_index"]

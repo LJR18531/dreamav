@@ -3,12 +3,11 @@
 No WDK entry points, service control, hardware, file operations by the C code,
 communication ports or kernel binaries. The compiler only sees these fragments.
 """
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
 
 from tests._driver_c import _compile
-
 
 DRIVERS = Path(__file__).resolve().parents[1] / 'driver'
 
@@ -19,7 +18,7 @@ def _part(source, start, end):
 
 
 def _defines(header, names):
-    lines = dict(re.findall(r'^#define (\w+) (\w+)\b', header, re.M))
+    lines = dict(re.findall(r'^#define (\w+) (\w+)\b', header, re.MULTILINE))
     return '\n'.join(f'#define {name} {lines[name]}' for name in names.split())
 
 

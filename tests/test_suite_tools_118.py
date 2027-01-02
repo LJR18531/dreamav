@@ -171,7 +171,7 @@ def test_crash_doctor_collector_and_partial_failure(tmp_path, monkeypatch):
     bad = crash_doctor.scan_crash_diagnostics(dump_dirs="not-a-list")
     assert bad["ok"] is False and bad["dumps"] == []
     clean = crash_doctor.scan_crash_diagnostics(dump_dirs=[str(tmp_path / "missing")],
-                                                 event_runner=lambda: [])
+                                                 event_runner=list)
     assert clean["ok"] is True and clean["status"] == "ok" and clean["dump_count"] == 0
 
 
@@ -243,7 +243,7 @@ def test_smartscreen_errors_collector_and_non_windows(monkeypatch):
 
     failed = smartscreen_audit.scan_smartscreen(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = smartscreen_audit.scan_smartscreen(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = smartscreen_audit.scan_smartscreen(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

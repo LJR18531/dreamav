@@ -4,15 +4,14 @@ import re
 import unittest
 from pathlib import Path
 
-
 SOURCE = (Path(__file__).resolve().parents[1] / "driver/DreamAVFilter/Filter.c").read_text(encoding="utf-8")
 
 
 def body(name: str) -> str:
-    match = re.search(rf"\b{name}\s*\([^;{{}}]*\)\s*{{(.*?)\n}}", SOURCE, re.S)
+    match = re.search(rf"\b{name}\s*\([^;{{}}]*\)\s*{{(.*?)\n}}", SOURCE, re.DOTALL)
     if not match:
         raise AssertionError(f"Missing definition: {name}")
-    return " ".join(re.sub(r"/\*.*?\*/|//[^\n]*", "", match[1], flags=re.S).split())
+    return " ".join(re.sub(r"/\*.*?\*/|//[^\n]*", "", match[1], flags=re.DOTALL).split())
 
 
 class FilterLifecycleOffline(unittest.TestCase):

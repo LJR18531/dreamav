@@ -1,6 +1,6 @@
 /* DreamAV · 高级防护中心前端
  * 能力：软件安装拦截、驱动控制、程序执行控制、敏感数据防护、零信任勒索、
- * 智能日志（含取消自动拦截）、密码保护策略、爆破询问、流量内容抓取、三类抓包工具、
+ * 智能日志（含取消自动拦截）、爆破询问、流量内容抓取、三类抓包工具、
  * 加密流量/后量子证书、Web 排除项编辑与合并、高启发范围、0 日行为链、NPU 加速、
  * 可选外部引擎、密码管理器、身份泄漏监控、隐私清理、浏览器插件管理、多语言、内存自适应优化。
  * 只调用本地 API：advanced_status / advanced_query / advanced_action / i18n_bundle。
@@ -152,7 +152,7 @@
      界面语言卡在「设置 → 软件设置」里。 */
   const CARD_GROUPS = [
     ['adv-group-programs', ['install', 'exec', 'driver', 'zerotrust']],
-    ['adv-group-account', ['sensitive', 'pwdguard', 'brute', 'passwords', 'identity']],
+    ['adv-group-account', ['sensitive', 'brute', 'passwords', 'identity']],
     ['adv-group-network', ['traffic', 'capture', 'encrypted', 'web']],
     ['adv-group-guard', ['zeroday']],
     ['adv-group-engine', ['accel', 'memory']],
@@ -167,7 +167,6 @@
     ['sensitive', 'adv.card.sensitive', '敏感数据防护', 'Cookies、聊天缓存、截屏、内部录音、剪贴板、位置访问权限'],
     ['zerotrust', 'adv.card.zerotrust', '零信任勒索防护', '无签名程序改写受保护文档默认询问/阻止；隔离区外部访问拦截'],
     ['logs', 'adv.card.logs', '智能安全日志', '按应用/PID/地址检索、重复联网日志合并、一键取消自动拦截'],
-    ['pwdguard', 'adv.card.password', '密码保护策略', '退出/隔离区/设置/规则/信任/高风险操作密码保护；卸载必须密码'],
     ['brute', 'adv.card.brute', '爆破防护询问', '爆破处置“询问我”：待处理询问、永久黑名单/永久信任'],
     ['traffic', 'adv.card.traffic', '流量内容抓取', 'HTTP 内容解析、凭据外泄/Cookie 外传/DNS 隧道/明文认证风险标记'],
     ['capture', 'adv.card.capture', '极简抓包工具', '性能与冻结进程、隐私行为、网络通信三类傻瓜式抓包报告'],
@@ -266,11 +265,6 @@
           <button class="btn btn-sm btn-primary" type="button" id="lg-search">检索</button><button class="btn btn-sm btn-secondary" type="button" id="lg-compact">压缩重复联网日志</button></div>
         <div class="adv-muted" id="lg-stats">—</div>
         <div class="enh-list enh-compact" id="lg-list"><div class="enh-empty">点击检索查看安全日志</div></div>`,
-      pwdguard: `
-        <div class="adv-muted" id="pg-uninstall">卸载要求：读取中…</div>
-        <div class="adv-grid-2" id="pg-options"></div>
-        <div class="adv-row"><input class="enh-input" id="pg-password" type="password" placeholder="修改需验证 DreamAV 访问密码" /><button class="btn btn-sm btn-primary" type="button" id="pg-save">保存密码保护策略</button></div>
-        <pre class="adv-pre" id="pg-result">—</pre>`,
       brute: `
         <div class="adv-row"><label class="enh-inline-field"><span>爆破攻击处置</span><select class="select enh-mini-select" id="br-action"><option value="block">自动阻止</option><option value="ask">询问我</option></select></label>
           <button class="btn btn-sm btn-primary" type="button" id="br-save">保存爆破处置</button>
@@ -834,39 +828,6 @@
       if (!ok) return;
       const res = await action('logs', 'cancel_auto_block', { event_id: btn.dataset.lgCancel, address: btn.dataset.lgAddress, add_allow: true });
       if (showResult(res, '已取消自动拦截')) loadLogs();
-    });
-  }
-
-  /* ============================================================ 7. 密码保护策略 */
-  const PG_LABELS = {
-    enabled: '启用密码保护策略', protect_exit: '退出程序需要密码', protect_quarantine_exit: '离开隔离区需要密码',
-    protect_arp_exit: '退出主动防御需要密码', protect_settings: '修改设置需要密码', protect_rule_changes: '修改规则需要密码',
-    protect_trust: '修改信任区需要密码', protect_high_risk_actions: '高风险操作需要密码', gray_update_no_password: '灰度覆盖无需密码',
-    secure_desktop_for_password: '密码输入使用安全桌面', uninstall_requires_password: '卸载必须密码（强制）',
-  };
-  function renderPwdGuard(st) {
-    if (!st || st.ok === false) { setPre('pg-result', st); return; }
-    const cfg = st.config || {};
-    pill('pwdguard', cfg.enabled ? '已启用' : '未启用', cfg.enabled ? 'ok' : '');
-    const u = st.uninstall || {};
-    const un = $('#pg-uninstall');
-    if (un) un.textContent = u.requires_password ? `卸载要求：需要密码（${u.reason || ''}）` : '卸载要求：尚未启用任何密码保护项';
-    const wrap = $('#pg-options');
-    if (wrap) wrap.innerHTML = Object.keys(PG_LABELS).map((k) => `<label class="enh-switch"><input type="checkbox" id="pg-${k}" ${cfg[k] ? 'checked' : ''} ${k === 'uninstall_requires_password' ? 'disabled' : ''} /><span class="enh-switch-track"></span><span class="enh-switch-text">${esc(PG_LABELS[k])}</span></label>`).join('');
-  }
-  async function loadPwdGuard() {
-    const st = await query('password_guard', 'preview');
-    renderPwdGuard(st);
-  }
-  function bindPwdGuard() {
-    const card = $('#adv-card-pwdguard'); if (!card) return;
-    $('#pg-save', card)?.addEventListener('click', async () => {
-      const patch = {};
-      Object.keys(PG_LABELS).forEach((k) => { const el = document.getElementById(`pg-${k}`); if (el && !el.disabled) patch[k] = el.checked; });
-      const res = await action('password_guard', 'update', { patch, password: val('pg-password') });
-      setPre('pg-result', res);
-      if (res.ok) { toast('密码保护策略已保存'); $('#pg-password').value = ''; loadPwdGuard(); }
-      else toast(`保存失败：${res.error || '未知错误'}`);
     });
   }
 
@@ -1690,7 +1651,7 @@
     try {
       await loadOverview();
       await Promise.allSettled([
-        loadInstall(), loadDriver(), loadExec(), loadSensitive(), loadZeroTrust(), loadLogs(), loadPwdGuard(),
+        loadInstall(), loadDriver(), loadExec(), loadSensitive(), loadZeroTrust(), loadLogs(),
         loadBrute(), loadTraffic(), loadCapture(), loadEncrypted(), loadWeb(), loadHeuristic(), loadZeroDay(),
         loadAccel(), loadMemory(), loadOem(), loadPasswords(), loadIdentity(), loadCleaner(), loadExtensions(), loadI18n(false),
       ]);
@@ -1698,7 +1659,7 @@
   }
 
   function bindAll() {
-    bindInstall(); bindDriver(); bindExec(); bindSensitive(); bindZeroTrust(); bindLogs(); bindPwdGuard();
+    bindInstall(); bindDriver(); bindExec(); bindSensitive(); bindZeroTrust(); bindLogs();
     bindBrute(); bindTraffic(); bindCapture(); bindEncrypted(); bindWeb(); bindHeuristic(); bindZeroDay();
     bindAccel(); bindMemory(); bindOem(); bindPasswords(); bindIdentity(); bindCleaner(); bindExtensions(); bindI18n();
     $('#adv-refresh-all')?.addEventListener('click', () => { refreshAll(); toast('正在刷新高级防护中心'); });

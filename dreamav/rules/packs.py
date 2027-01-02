@@ -15,8 +15,9 @@ import base64
 import hashlib
 import json
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from ..crypto.pq import MLDSA_SCHEME, PQVault, mldsa_sign, mldsa_verify
 from .audit import discover_rule_files

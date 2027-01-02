@@ -6,10 +6,10 @@ import subprocess
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 
-from dreamav.ipc import protocol as p
 from dreamav.partner.backend import MockBackend
 from dreamav.partner.config import AuthLimiter, PeerRegistry
 from dreamav.partner.pipe_server import WindowsPipeServer
@@ -17,7 +17,6 @@ from dreamav.partner.rules import RuleStore
 from dreamav.partner.server import serve_stream
 from dreamav.partner.service import LoaderService
 from dreamav.partner.templates import instantiate_template
-from pathlib import Path
 
 SECRET_A = "aa" * 32
 PEER_A = "partner.alpha"

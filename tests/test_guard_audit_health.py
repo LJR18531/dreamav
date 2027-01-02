@@ -50,7 +50,7 @@ def test_new_command_rules_match_expected_attack_samples() -> None:
     }
     for rule_id, text in samples.items():
         assert rule_id in pattern_by_id, rule_id
-        assert re.search(pattern_by_id[rule_id], text, re.I), f"{rule_id} 未命中样例：{text}"
+        assert re.search(pattern_by_id[rule_id], text, re.IGNORECASE), f"{rule_id} 未命中样例：{text}"
 
 
 def test_audit_flags_broad_allow_disabled_critical_and_hits(tmp_path: Path) -> None:

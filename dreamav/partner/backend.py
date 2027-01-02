@@ -1008,7 +1008,7 @@ class R0Backend:
             self._client = client
             self._last_error = ""
             return client
-        except Exception as exc:  # noqa: BLE001 - backend unavailability is reported
+        except Exception as exc:
             self._last_error = f"{type(exc).__name__}: {exc}"
             raise BackendError(self._last_error) from exc
 
@@ -1030,7 +1030,7 @@ class R0Backend:
                 except BackendError:
                     if attempt == 2:
                         raise
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     self._last_error = f"{type(exc).__name__}: {exc}"
                     # A stopped/reloaded driver invalidates the old handle.
                     if self._client is not None:

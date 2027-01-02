@@ -11,10 +11,9 @@ import msvcrt
 import os
 import threading
 import time
+from collections.abc import Callable
 from ctypes import wintypes
-from typing import Any, Callable
-
-from ..ipc import protocol as p
+from typing import Any
 
 PIPE_SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 PIPE_ACCESS_DUPLEX = 0x00000003

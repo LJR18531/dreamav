@@ -18,8 +18,9 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 _GIB = 1024 ** 3
 _MIB = 1024 ** 2
@@ -368,7 +369,7 @@ class AdaptiveMemoryOptimizer:
             available = max(0.0, float(raw.get("available_bytes") or 0.0))
         except (TypeError, ValueError):
             available = 0.0
-        if available > total and total > 0:
+        if available > total > 0:
             available = total
         try:
             load = float(raw.get("load_percent"))

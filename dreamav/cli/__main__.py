@@ -18,8 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from ..config import DATA_DIR, MODELS_DIR, PROJECT_ROOT, REPORTS_DIR, ensure_dirs, load_config
-from ..data.corpus import MANIFEST_NAME, build_manifest, load_manifest, summarize
+from ..config import (
+    DATA_DIR,
+    MODELS_DIR,
+    PROJECT_ROOT,
+    REPORTS_DIR,
+    ensure_dirs,
+    load_config,
+)
+from ..data.corpus import build_manifest, load_manifest, summarize
 from ..scan.quarantine import Quarantine
 from ..scan.verdict import ScanResult, Verdict
 
@@ -158,7 +165,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 category_ids.append(cid)
     live_report: dict[str, Any] | None = None
     if category_ids:
-        from ..scan.categories import category_meta, resolve as resolve_category
+        from ..scan.categories import category_meta
+        from ..scan.categories import resolve as resolve_category
 
         known = {str(item.get("id")) for item in category_meta()}
         unknown = [cid for cid in category_ids if cid not in known]
@@ -424,11 +432,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def cmd_r0(args: argparse.Namespace) -> int:
     """R0 可选内核驱动的用户态控制入口；没有设备时如实返回未安装。"""
     from ..guard.rules import RuleSet
-    from ..trust.store import TrustStore
     from ..r0 import bridge
     from ..r0.client import R0Client, R0Error, open_control, probe
     from ..r0.file_broker import FileScanBroker, default_engine
     from ..r0.filter_client import FilterClient, FilterError, probe_filter
+    from ..trust.store import TrustStore
 
     action = str(getattr(args, "r0_action", "status") or "status")
     try:
@@ -683,9 +691,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
     except Exception:
         interactive = False
     if auto_prompt:
-        if os.environ.get("DREAMAV_SETUP_ACCEPTED") == "1":
-            accepted = True
-        elif bool(getattr(args, "yes", False)):
+        if os.environ.get("DREAMAV_SETUP_ACCEPTED") == "1" or bool(getattr(args, "yes", False)):
             accepted = True
         elif interactive:
             missing_labels = "、".join(state["status"]["missing"])
@@ -1217,8 +1223,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"], help="日志级别")
     sub = parser.add_subparsers(dest="command", required=True)
-    from ..guard.driver_cli import register as register_guard_driver
     from ..access_cli import register as register_access_control
+    from ..guard.driver_cli import register as register_guard_driver
     from ..network.app_monitor import register as register_capture_analysis
     from ..network.control_cli import register as register_network_control
     from ..network.wfp_cli import register as register_wfp_driver
@@ -1970,6 +1976,7 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_port_audit(args: argparse.Namespace) -> int:
     """只读巡检本机监听端口暴露风险；不发包、不改防火墙。"""
     import json as _json
+
     from ..scan import netmon
 
     data = netmon.audit_listening_ports(limit=getattr(args, "limit", 200))
@@ -1995,6 +2002,7 @@ def cmd_port_audit(args: argparse.Namespace) -> int:
 def cmd_autorun_audit(args: argparse.Namespace) -> int:
     """只读巡检可移动盘 autorun.inf；不执行盘内程序。"""
     import json as _json
+
     from ..scan import removable
 
     roots = list(getattr(args, "paths", []) or [])
@@ -2024,6 +2032,7 @@ def cmd_autorun_audit(args: argparse.Namespace) -> int:
 def cmd_service_audit(args: argparse.Namespace) -> int:
     """只读巡检服务/驱动配置；不修改注册表、不启停服务。"""
     import json as _json
+
     from ..scan import service_audit
 
     data = service_audit.audit_services(
@@ -2052,6 +2061,7 @@ def cmd_service_audit(args: argparse.Namespace) -> int:
 def cmd_hosts_audit(args: argparse.Namespace) -> int:
     """只读巡检 hosts 映射与路径劫持线索；不修改文件或注册表。"""
     import json as _json
+
     from ..scan import hosts_guard
 
     path = str(getattr(args, "file", "") or "").strip() or None
@@ -2080,6 +2090,7 @@ def cmd_hosts_audit(args: argparse.Namespace) -> int:
 def cmd_task_audit(args: argparse.Namespace) -> int:
     """只读巡检计划任务定义；不注册、不运行、不删除任务。"""
     import json as _json
+
     from ..scan import task_audit
 
     root = str(getattr(args, "root", "") or "").strip() or None
@@ -2110,6 +2121,7 @@ def cmd_task_audit(args: argparse.Namespace) -> int:
 def cmd_hijack_audit(args: argparse.Namespace) -> int:
     """只读巡检注册表启动劫持；不修改/删除任何键值。"""
     import json as _json
+
     from ..scan import startup_hijack
 
     data = startup_hijack.audit_hijacks(
@@ -2138,6 +2150,7 @@ def cmd_hijack_audit(args: argparse.Namespace) -> int:
 def cmd_assoc_audit(args: argparse.Namespace) -> int:
     """只读巡检文件关联劫持；不修改注册表、不执行命令。"""
     import json as _json
+
     from ..scan import assoc_guard
 
     data = assoc_guard.audit_associations(
@@ -2166,6 +2179,7 @@ def cmd_assoc_audit(args: argparse.Namespace) -> int:
 def cmd_net_config_audit(args: argparse.Namespace) -> int:
     """只读巡检代理/PAC、WinHTTP 代理与 Winsock LSP；不修改网络配置、不加载 DLL。"""
     import json as _json
+
     from ..scan import net_config_guard
 
     data = net_config_guard.audit_network_settings(
@@ -2218,6 +2232,7 @@ def cmd_net_config_audit(args: argparse.Namespace) -> int:
 def cmd_net_config_history(args: argparse.Namespace) -> int:
     """查看代理/PAC/Winsock LSP/WinHTTP/DNS/NRPT/默认路由/hosts 变更历史与变更者归因。"""
     import json as _json
+
     from ..scan import network_change_log
 
     data = network_change_log.network_change_history(limit=getattr(args, "limit", 50))
@@ -2247,6 +2262,7 @@ def cmd_net_config_history(args: argparse.Namespace) -> int:
 def cmd_persistence_audit(args: argparse.Namespace) -> int:
     """只读巡检 LSA 包、凭据提供程序与打印驱动持久化；不修改注册表、不加载 DLL。"""
     import json as _json
+
     from ..scan import persistence_guard
 
     data = persistence_guard.audit_persistence(
@@ -2275,6 +2291,7 @@ def cmd_persistence_audit(args: argparse.Namespace) -> int:
 def cmd_baseline_audit(args: argparse.Namespace) -> int:
     """只读巡检系统安全基线并输出可操作加固建议；不修改任何系统设置。"""
     import json as _json
+
     from ..scan import baseline_guard
 
     data = baseline_guard.audit_baseline(
@@ -2305,6 +2322,7 @@ def cmd_baseline_audit(args: argparse.Namespace) -> int:
 def cmd_wmi_audit(args: argparse.Namespace) -> int:
     """只读巡检 WMI 事件订阅持久化；不修改/删除订阅、不执行消费者命令或脚本。"""
     import json as _json
+
     from ..scan import wmi_guard
 
     data = wmi_guard.audit_wmi_subscriptions(
@@ -2335,6 +2353,7 @@ def cmd_wmi_audit(args: argparse.Namespace) -> int:
 def cmd_bits_audit(args: argparse.Namespace) -> int:
     """只读巡检 BITS 后台传输任务持久化；不修改/完成/取消任务、不执行通知命令。"""
     import json as _json
+
     from ..scan import bits_guard
 
     data = bits_guard.audit_bits_jobs(
@@ -2369,6 +2388,7 @@ def cmd_bits_audit(args: argparse.Namespace) -> int:
 def cmd_boot_audit(args: argparse.Namespace) -> int:
     """只读巡检 BIOS/UEFI 启动链与 MBR/GPT/VBR 引导区（可选记录基线）。"""
     import json as _json
+
     from ..scan import boot_guard
 
     data = boot_guard.audit_boot(
@@ -2412,6 +2432,7 @@ def cmd_boot_audit(args: argparse.Namespace) -> int:
 def cmd_boot_history(args: argparse.Namespace) -> int:
     """查看 BIOS/引导区基线变更历史。"""
     import json as _json
+
     from ..scan import boot_guard
 
     data = boot_guard.boot_history(limit=getattr(args, "limit", 50))
@@ -2435,6 +2456,7 @@ def cmd_boot_history(args: argparse.Namespace) -> int:
 def cmd_path_audit(args: argparse.Namespace) -> int:
     """只读巡检 PATH/环境变量/App Paths 劫持；不修改注册表或环境变量。"""
     import json as _json
+
     from ..scan import path_guard
 
     data = path_guard.audit_path_environment(
@@ -2463,6 +2485,7 @@ def cmd_path_audit(args: argparse.Namespace) -> int:
 def cmd_dns_audit(args: argparse.Namespace) -> int:
     """只读巡检网卡/全局/组策略 DNS、NRPT 与浏览器 DoH；不修改配置、不发起网络请求。"""
     import json as _json
+
     from ..scan import dns_guard
 
     data = dns_guard.audit_dns_settings(
@@ -2493,6 +2516,7 @@ def cmd_dns_audit(args: argparse.Namespace) -> int:
 def cmd_route_audit(args: argparse.Namespace) -> int:
     """只读巡检 IPv4 默认路由与 ARP 网关/邻居缓存；不修改路由表、不发送网络请求。"""
     import json as _json
+
     from ..scan import network_route_guard
 
     data = network_route_guard.audit_network_routes(
@@ -2523,6 +2547,7 @@ def cmd_route_audit(args: argparse.Namespace) -> int:
 def cmd_browser_audit(args: argparse.Namespace) -> int:
     """只读巡检浏览器策略与扩展；不修改策略/扩展，不联网、不执行扩展代码。"""
     import json as _json
+
     from ..scan import browser_guard
 
     data = browser_guard.audit_browser_settings(
@@ -2552,6 +2577,7 @@ def cmd_browser_audit(args: argparse.Namespace) -> int:
 def cmd_startup_risk_audit(args: argparse.Namespace) -> int:
     """只读巡检 Run/RunOnce 与启动目录项；不修改/禁用启动项、不执行命令。"""
     import json as _json
+
     from ..scan import startup_risk_guard
 
     data = startup_risk_guard.audit_startup_items(
@@ -2581,6 +2607,7 @@ def cmd_startup_risk_audit(args: argparse.Namespace) -> int:
 def cmd_shellex_audit(args: argparse.Namespace) -> int:
     """只读巡检 Shell 扩展/BHO/COM 劫持；不加载 DLL、不修改注册表。"""
     import json as _json
+
     from ..scan import shellex_guard
 
     data = shellex_guard.audit_shellex(
@@ -2612,6 +2639,7 @@ def cmd_shellex_audit(args: argparse.Namespace) -> int:
 def cmd_smb_audit(args: argparse.Namespace) -> int:
     """只读巡检 SMB 共享暴露与安全设置；不修改共享/ACL/注册表、不连接远端共享。"""
     import json as _json
+
     from ..scan import smb_guard
 
     data = smb_guard.audit_smb_settings(
@@ -2643,6 +2671,7 @@ def cmd_smb_audit(args: argparse.Namespace) -> int:
 def cmd_driver_audit(args: argparse.Namespace) -> int:
     """只读巡检内核/文件系统/识别器驱动服务；不加载/卸载驱动、不启停服务、不修改注册表。"""
     import json as _json
+
     from ..scan import driver_guard
 
     data = driver_guard.audit_driver_services(
@@ -2675,6 +2704,7 @@ def cmd_driver_audit(args: argparse.Namespace) -> int:
 def cmd_injection_audit(args: argparse.Namespace) -> int:
     """只读巡检注入/调试配置面；不修改注册表、不加载 DLL、不执行调试器、不触发转储。"""
     import json as _json
+
     from ..scan import injection_guard
 
     data = injection_guard.audit_injection_settings(
@@ -2705,6 +2735,7 @@ def cmd_injection_audit(args: argparse.Namespace) -> int:
 def cmd_uac_audit(args: argparse.Namespace) -> int:
     """只读巡检 UAC/Shell 命令覆盖与辅助功能系统程序；不修改注册表/文件、不执行命令。"""
     import json as _json
+
     from ..scan import uac_guard
 
     data = uac_guard.audit_uac_hijacks(
@@ -2736,6 +2767,7 @@ def cmd_uac_audit(args: argparse.Namespace) -> int:
 def cmd_network_stack_audit(args: argparse.Namespace) -> int:
     """只读巡检网络协议栈与提供程序；不修改注册表/网络、不加载 DLL、不调用 netsh。"""
     import json as _json
+
     from ..scan import network_stack_guard
 
     data = network_stack_guard.audit_network_stack(
@@ -2773,6 +2805,7 @@ def cmd_network_stack_audit(args: argparse.Namespace) -> int:
 def cmd_cert_audit(args: argparse.Namespace) -> int:
     """只读巡检受信任根证书信任库；不导入/导出/删除证书、不修改信任库、不发起网络请求。"""
     import json as _json
+
     from ..scan import cert_guard
 
     data = cert_guard.audit_root_certs(
@@ -2802,6 +2835,7 @@ def cmd_cert_audit(args: argparse.Namespace) -> int:
 def cmd_office_audit(args: argparse.Namespace) -> int:
     """只读巡检 Office 宏安全设置/受信任位置/加载项；不修改 Office 设置、不执行宏、不加载 DLL。"""
     import json as _json
+
     from ..scan import office_guard
 
     data = office_guard.audit_office_settings(
@@ -2832,6 +2866,7 @@ def cmd_office_audit(args: argparse.Namespace) -> int:
 def cmd_native_messaging_audit(args: argparse.Namespace) -> int:
     """只读巡检浏览器本机消息宿主；不修改注册表/清单、不执行宿主程序、不启动浏览器。"""
     import json as _json
+
     from ..scan import native_messaging_guard
 
     data = native_messaging_guard.audit_native_messaging_hosts(
@@ -2863,6 +2898,7 @@ def cmd_native_messaging_audit(args: argparse.Namespace) -> int:
 def cmd_remote_access_audit(args: argparse.Namespace) -> int:
     """只读巡检远程访问面与 OpenSSH；不修改配置、不启停服务、不连接远程主机。"""
     import json as _json
+
     from ..scan import remote_access_guard
 
     data = remote_access_guard.audit_remote_access(
@@ -2894,6 +2930,7 @@ def cmd_remote_access_audit(args: argparse.Namespace) -> int:
 def cmd_credential_audit(args: argparse.Namespace) -> int:
     """只读巡检凭据暴露面；不修改注册表/文件、不回显任何口令、不联网。"""
     import json as _json
+
     from ..scan import credential_guard
 
     data = credential_guard.audit_credential_exposure(
@@ -2925,6 +2962,7 @@ def cmd_credential_audit(args: argparse.Namespace) -> int:
 def cmd_ps_audit(args: argparse.Namespace) -> int:
     """只读巡检 PowerShell 配置文件与策略；不运行脚本、不修改配置、不联网。"""
     import json as _json
+
     from ..scan import ps_guard
 
     data = ps_guard.audit_ps_settings(
@@ -2956,6 +2994,7 @@ def cmd_ps_audit(args: argparse.Namespace) -> int:
 def cmd_logon_autostart_audit(args: argparse.Namespace) -> int:
     """只读巡检 Active Setup、屏幕保护程序与组策略登录/启动脚本；不执行任何命令。"""
     import json as _json
+
     from ..scan import logon_autostart_guard
 
     data = logon_autostart_guard.audit_logon_autostart(
@@ -2987,6 +3026,7 @@ def cmd_logon_autostart_audit(args: argparse.Namespace) -> int:
 def cmd_appcompat_audit(args: argparse.Namespace) -> int:
     """只读巡检应用兼容性垫片与兼容层；不加载 SDB、不修改注册表、不执行程序。"""
     import json as _json
+
     from ..scan import appcompat_guard
 
     data = appcompat_guard.audit_appcompat(
@@ -3018,6 +3058,7 @@ def cmd_appcompat_audit(args: argparse.Namespace) -> int:
 def cmd_svchost_audit(args: argparse.Namespace) -> int:
     """只读巡检 svchost 托管服务 ServiceDll 与服务组配置；不加载 DLL、不启停服务。"""
     import json as _json
+
     from ..scan import svchost_guard
 
     data = svchost_guard.audit_svchost(
@@ -3049,6 +3090,7 @@ def cmd_svchost_audit(args: argparse.Namespace) -> int:
 def cmd_pending_ops_audit(args: argparse.Namespace) -> int:
     """只读检查待重启文件操作队列；不修改/清空队列、不注册新操作、不重启系统。"""
     import json as _json
+
     from ..scan import pending_ops_guard
 
     data = pending_ops_guard.audit_pending_ops(
@@ -3079,6 +3121,7 @@ def cmd_pending_ops_audit(args: argparse.Namespace) -> int:
 def cmd_firefox_audit(args: argparse.Namespace) -> int:
     """只读巡检 Firefox 策略与配置文件劫持；不修改配置、不启动浏览器、不联网。"""
     import json as _json
+
     from ..scan import firefox_guard
 
     data = firefox_guard.audit_firefox(
@@ -3109,6 +3152,7 @@ def cmd_firefox_audit(args: argparse.Namespace) -> int:
 def cmd_browser_hijack_audit(args: argparse.Namespace) -> int:
     """只读巡检浏览器外部扩展与快捷方式参数；不修改系统、不启动浏览器。"""
     import json as _json
+
     from ..scan import browser_hijack_guard
 
     data = browser_hijack_guard.audit_browser_hijacks(
@@ -3139,6 +3183,7 @@ def cmd_browser_hijack_audit(args: argparse.Namespace) -> int:
 def cmd_com_audit(args: argparse.Namespace) -> int:
     """只读巡检 COM 劫持与 Shell 扩展；不修改注册表、不加载 DLL、不实例化 COM。"""
     import json as _json
+
     from ..scan import com_hijack_guard
 
     data = com_hijack_guard.audit_com_hijacks(
@@ -3168,6 +3213,7 @@ def cmd_com_audit(args: argparse.Namespace) -> int:
 def cmd_firewall_audit(args: argparse.Namespace) -> int:
     """只读巡检防火墙入站允许规则与 PortProxy 端口转发；不修改规则、不探测端口。"""
     import json as _json
+
     from ..scan import firewall_guard
 
     data = firewall_guard.audit_firewall_settings(
@@ -3224,8 +3270,8 @@ def cmd_rules(args: argparse.Namespace) -> int:
                 _log(f"……另有 {len(report['issues']) - 30} 条问题，用 --json 查看全部")
         return EXIT_OK if report["ok"] else EXIT_ERROR
     if action in ("sign", "verify"):
-        from ..rules import packs
         from ..config import PROJECT_ROOT
+        from ..rules import packs
 
         base = Path(getattr(args, "base", "") or PROJECT_ROOT)
         manifest = Path(getattr(args, "manifest", "") or (RULES_DIR / packs.MANIFEST_NAME))

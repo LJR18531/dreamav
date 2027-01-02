@@ -11,19 +11,20 @@ from __future__ import annotations
 import json
 import logging
 import math
-from json.encoder import encode_basestring as _json_escape
 import os
 import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Iterable, Iterator
+from json.encoder import encode_basestring as _json_escape
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any
 
-from ..config import DATA_DIR, PROJECT_ROOT, REPORTS_DIR, load_config
-from ..access_control import AccessControl, AccessError, METHOD_WINDOWS, METHOD_PASSWORD
-from ..elevation import elevation_status
 from .. import logging_setup
+from ..access_control import METHOD_WINDOWS, AccessControl, AccessError
+from ..config import DATA_DIR, PROJECT_ROOT, REPORTS_DIR, load_config
+from ..elevation import elevation_status
 from ..logging_setup import get_logger, tail
 from ..scan import history as scan_history
 from ..scan import plans as scan_plans
@@ -597,7 +598,7 @@ class WebApi:
         import os
         import re
 
-        def _replace(match: "re.Match[str]") -> str:
+        def _replace(match: re.Match[str]) -> str:
             # Windows 环境变量大小写不敏感（os.environ.get 也是），
             # 所以 %SystemRoot% 这种写法必须能命中 SYSTEMROOT。
             return os.environ.get(match.group(1), match.group(0))
@@ -1331,7 +1332,7 @@ class WebApi:
                     use_enzyme="enzyme" in engines,
                 )
                 try:
-                    setattr(self.engine, "_dreamav_scan_key", engine_key)
+                    self.engine._dreamav_scan_key = engine_key
                 except Exception:  # noqa: BLE001
                     pass
             if self.engine.enzyme is not None:
@@ -2853,10 +2854,7 @@ class WebApi:
         elif event_name in ("pipe_create", "mailslot_create"):
             action = "wesp_pipe"
             path = path or image
-        elif event_name.startswith("fs_"):
-            action = "wesp_file_rule"
-            path = path or image
-        elif event_name.startswith("file_"):
+        elif event_name.startswith("fs_") or event_name.startswith("file_"):
             action = "wesp_file_rule"
             path = path or image
         elif event_name == "process_terminate":
@@ -2900,7 +2898,7 @@ class WebApi:
                     detail=f"{label}：{command_line[:240]}" if command_line else label,
                     severity=severity,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.debug("WESP 信号接入主动防御场景失败", exc_info=True)
 
     def _on_wesp_event(self, guard: Any, event: dict[str, Any]) -> None:
@@ -3751,8 +3749,8 @@ class WebApi:
     # ------------------------------------------------------------ 恶意网址库
     def url_library_status(self) -> dict[str, Any]:
         try:
-            from ..scan import url_library
             from ..network import wfp_url_guard
+            from ..scan import url_library
 
             return {"ok": True, **url_library.status(),
                     "driver": wfp_url_guard.status(),
@@ -4039,7 +4037,11 @@ class WebApi:
 
     def removable_drives(self) -> dict[str, Any]:
         try:
-            from ..scan.removable import inspect_autorun, list_removable_drives, RemovableWatcher
+            from ..scan.removable import (
+                RemovableWatcher,
+                inspect_autorun,
+                list_removable_drives,
+            )
 
             if self._removable is None:
                 self._removable = RemovableWatcher(self._on_removable_event)
@@ -4270,6 +4272,28 @@ class WebApi:
         except Exception:
             return False
 
+    # ------------------------------------------------------------ 密码保护策略（与访问保护同源）
+    def access_protection_status(self) -> dict[str, Any]:
+        try:
+            return self._access.protection_status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def access_protection_update(self, patch: dict[str, Any] | None = None,
+                                 password: str = "") -> dict[str, Any]:
+        try:
+            return self._access.protection_update(patch if isinstance(patch, dict) else {},
+                                                  password=str(password or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def access_protection_authorize(self, action: str = "",
+                                    password: str = "") -> dict[str, Any]:
+        try:
+            return self._access.authorize(str(action or ""), password=str(password or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     # ------------------------------------------------------------ 网络控制
     def _get_network_control(self) -> Any:
         if self._network_control is None:
@@ -4433,7 +4457,7 @@ class WebApi:
         if mgr is not None:
             try:
                 mgr.shutdown()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.warning("高级文件保护关闭清理失败", exc_info=True)
 
     def guard_start(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4552,7 +4576,10 @@ class WebApi:
         try:
             from ..elevation import is_admin, request_elevation
             from ..onboarding import (
-                clear_declined, driver_payload_status, enable_runtime_protection, install_drivers,
+                clear_declined,
+                driver_payload_status,
+                enable_runtime_protection,
+                install_drivers,
             )
 
             payload = driver_payload_status(components=("kernel", "wfp", "filter"))
@@ -5517,14 +5544,6 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "disks": [], "volumes": [], "findings": []}
 
-    # ---- Windows 防火墙入站规则与端口转发只读巡检
-    def firewall_audit(self, include_clean: bool = False) -> dict[str, Any]:
-        try:
-            return self._enh_security_suite().firewall_audit(include_clean=include_clean is True)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
-                    "items": [], "total": 0, "risky_count": 0}
-
     # ---- 系统时钟与时间同步体检（只读）
     def clock_sync_scan(self) -> dict[str, Any]:
         try:
@@ -6102,8 +6121,8 @@ class WebApi:
     def record_app_start(self, reason: str = "图形界面启动", **extra: Any) -> dict[str, Any]:
         """把 DreamAV 本体启动及版本/原因写入运行日志（dreamav.log → 日志中心“运行日志”）。"""
         try:
-            from ..guard.lifecycle_monitor import record_app_start
             from .. import __version__
+            from ..guard.lifecycle_monitor import record_app_start
 
             extra.setdefault("version", __version__)
             extra.setdefault("process", str(sys.executable or "DreamAV"))
@@ -6115,8 +6134,8 @@ class WebApi:
                         **extra: Any) -> dict[str, Any]:
         """把 DreamAV 本体退出原因（含异常退出）写入运行日志。"""
         try:
-            from ..guard.lifecycle_monitor import record_app_exit
             from .. import __version__
+            from ..guard.lifecycle_monitor import record_app_exit
 
             extra.setdefault("version", __version__)
             extra.setdefault("process", str(sys.executable or "DreamAV"))
@@ -6179,7 +6198,7 @@ class WebApi:
         if cached and now - cached_at < 3.0:
             return dict(cached)
         try:
-            from ..r0.client import open_control, _probe_connection, readiness_error
+            from ..r0.client import _probe_connection, open_control, readiness_error
 
             # Probe on the same handle as the mode readback. Do not combine a
             # cached version with the status of a potentially different driver.
@@ -6688,7 +6707,7 @@ class WebApi:
                     "process", "amsi_error", name, "error", score,
                     f"AMSI 扫描失败（未阻断）{cached}：{reason}",
                     backend="amsi", severity="low", rule="amsi.scan_error")
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.debug("AMSI 事件写入 Guard 审计失败", exc_info=True)
 
     def amsi_status(self) -> dict[str, Any]:
@@ -7077,7 +7096,7 @@ class WebApi:
     def guard_rules_search(self, query: str = "", target: str = "", severity: str = "",
                            source: str = "", category: str = "", enabled: Any = None,
                            layer: str = "", limit: int = 200) -> dict[str, Any]:
-        guard = self._guard_for_rules()
+        self._guard_for_rules()
         try:
             enabled_filter: bool | None
             if enabled is None or enabled == "":
@@ -8064,6 +8083,7 @@ class WebApi:
                          resume: bool = False) -> dict[str, Any]:
         """Perform explicit, auditable incident actions; each action is reported separately."""
         import hashlib
+
         import psutil
 
         actions: list[dict[str, Any]] = []
@@ -9361,6 +9381,7 @@ class WebApi:
                                   program: str = "") -> dict[str, Any]:
         """Execute selected playbook actions sequentially, recording per-action results + audit."""
         import psutil
+
         from . import ops
 
         allowed = ("evidence", "suspend_process", "terminate_process", "quarantine_file",
@@ -9637,7 +9658,7 @@ class WebApi:
             runtime = self._cobra_runtime()
             result = runtime.analyze(data, src.name)
             return {
-                "ok": True, "path": str(src), "size": int(len(data)),
+                "ok": True, "path": str(src), "size": len(data),
                 "analysis": result,
                 "clean_available": bool((result.get("repair") or {}).get("available")),
                 "clean_hint": str((result.get("repair") or {}).get("label") or ""),
@@ -9687,8 +9708,8 @@ class WebApi:
 
     def cobra_clean(self, path: str = "") -> dict[str, Any]:
         """生成清理副本（宏文档剥离 VBA / PE 剥离可疑 overlay），绝不修改原文件。"""
-        from . import ops
         from ..cobra import clean_file
+        from . import ops
 
         src = Path(str(path or "").strip())
         if not str(src) or not src.is_file():

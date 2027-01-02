@@ -6,7 +6,6 @@ from pathlib import Path
 
 from tests._driver_c import _compile
 
-
 GUARD = Path(__file__).resolve().parents[1] / "driver" / "DreamAVGuard"
 FILTER = (GUARD / "GuardFilter.c").read_text(encoding="utf-8")
 POLICY = (GUARD / "GuardPolicy.c").read_text(encoding="utf-8")
@@ -14,7 +13,7 @@ POLICY = (GUARD / "GuardPolicy.c").read_text(encoding="utf-8")
 
 def test_set_information_dispatch(tmp_path):
     # Exercise the actual pre-op branch, stopping before any kernel name lookup.
-    branch = re.search(r"^    case IRP_MJ_SET_INFORMATION:.*?(?=^    default:)", FILTER, re.M | re.S)
+    branch = re.search(r"^    case IRP_MJ_SET_INFORMATION:.*?(?=^    default:)", FILTER, re.MULTILINE | re.DOTALL)
     assert branch
     program = r"""
 #include <assert.h>

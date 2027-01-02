@@ -14,8 +14,9 @@ import string
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 DRIVE_REMOVABLE = 2
 _DRIVE_LABELS = {2: "可移动盘", 3: "本地磁盘", 4: "网络驱动器", 5: "光驱", 6: "内存盘"}
@@ -144,7 +145,7 @@ class RemovableWatcher:
         while not self._stop.wait(self._interval):
             self.poll_once()
 
-    def start(self) -> "RemovableWatcher":
+    def start(self) -> RemovableWatcher:
         with self._lock:
             if self.running:
                 return self

@@ -42,11 +42,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.guard import Guard  # noqa: E402
-from dreamav.guard.rules import RuleSet  # noqa: E402
-from dreamav.gui_web.timeline import TimelineStore  # noqa: E402
-from dreamav.gui_web.trace import build_traces, export_trace  # noqa: E402
-from dreamav.scan.verdict import ScanResult, Verdict  # noqa: E402
+from dreamav.guard import Guard
+from dreamav.guard.rules import RuleSet
+from dreamav.gui_web.timeline import TimelineStore
+from dreamav.gui_web.trace import build_traces, export_trace
+from dreamav.scan.verdict import ScanResult, Verdict
 
 SAMPLE_DIR = ROOT / "samples" / "attack_chain"
 SAMPLE_SRC = SAMPLE_DIR / "veyra-worker.cs"

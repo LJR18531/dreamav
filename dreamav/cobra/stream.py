@@ -14,7 +14,8 @@ import binascii
 import hashlib
 import re
 import zlib
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 DEFAULT_MAX_BUFFER = 8 * 1024 * 1024
 DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024
@@ -146,7 +147,6 @@ def decode_candidates(
     }]
     errors: list[dict[str, Any]] = []
     seen: set[str] = {candidates[0]["sha256"]}
-    truncated_errors = 0
     frontier: list[dict[str, Any]] = [candidates[0]]
     for depth in range(1, max_depth + 1):
         next_frontier: list[dict[str, Any]] = []

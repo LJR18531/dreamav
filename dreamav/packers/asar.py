@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import struct
 
-__all__ = ["extract_asar", "looks_like_asar", "ASAR_MAX_ENTRY_BYTES"]
+__all__ = ["ASAR_MAX_ENTRY_BYTES", "extract_asar", "looks_like_asar"]
 
 ASAR_MAX_ENTRY_BYTES = 32 * 1024 * 1024
 ASAR_MAX_TOTAL_BYTES = 64 * 1024 * 1024

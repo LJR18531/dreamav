@@ -52,7 +52,7 @@ def _r0_available() -> bool:
     return True
 
 
-def pytest_ignore_collect(collection_path, config):  # noqa: ANN001
+def pytest_ignore_collect(collection_path, config):
     path = Path(str(collection_path))
     if path.name in R0_TESTS and not _r0_available():
         return True

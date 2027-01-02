@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["MacroScanResult", "scan_macro_bytes", "looks_like_macro_container"]
+__all__ = ["MacroScanResult", "looks_like_macro_container", "scan_macro_bytes"]
 
 _AUTO = (
     "autoopen", "document_open", "workbook_open", "autoexec", "auto_close",

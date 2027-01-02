@@ -1,5 +1,6 @@
 """云镜 Pro：接入 VM 内 SandboxCatch 的沙箱分析能力。"""
 
+from .autopilot import CloudMirrorAutopilot
 from .client import (
     CloudMirrorClient,
     CloudMirrorError,
@@ -7,7 +8,6 @@ from .client import (
     load_cloudmirror,
     save_cloudmirror_connection,
 )
-from .autopilot import CloudMirrorAutopilot
 from .discovery import discover_agents, verify_announcement
 from .jobs import JobStore
 from .netblock import NetworkBlocker

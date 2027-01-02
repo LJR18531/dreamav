@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["ArtifactHit", "CATEGORY_LABELS", "analyze", "CATEGORY_COUNT"]
+__all__ = ["CATEGORY_COUNT", "CATEGORY_LABELS", "ArtifactHit", "analyze"]
 
 # 大文件只扫头尾：命令通常写在 .rdata（靠前）或 overlay/资源（靠尾）。
 # 128KB+128KB 是成本与覆盖的折中：20 个锚点在 256KB 上约 2.4ms，而整文件

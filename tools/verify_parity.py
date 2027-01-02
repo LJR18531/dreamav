@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np
 
-from dreamav.features.pe_features import FEATURE_DIM, PEFeatureExtractor, feature_names
+from dreamav.features.pe_features import PEFeatureExtractor, feature_names
 
 CS_TOOL = ROOT / "csharp/src/DreamAV.FeatureExtractor/bin/Debug/net11.0/dreamav-features.exe"
 CACHE = ROOT / "data/cache"

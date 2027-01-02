@@ -25,9 +25,10 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 DEFAULT_SENSITIVE_MODES: dict[str, str] = {
     "cookies": "ask",
@@ -250,7 +251,7 @@ def detect_installer(path: str, cmdline: str = "") -> dict[str, Any]:
     ext = Path(name).suffix.casefold()
     cmd = str(cmdline or "")
     lower_cmd = f" {cmd.casefold()} "
-    silent_args = [flag for flag in _SILENT_FLAGS if f" {flag} " in lower_cmd or lower_cmd.rstrip().endswith(f" {flag}")]
+    [flag for flag in _SILENT_FLAGS if f" {flag} " in lower_cmd or lower_cmd.rstrip().endswith(f" {flag}")]
     # 保留原始大小写参数
     raw_args = []
     for token in re.findall(r"(?:^|\s)([/\-][A-Za-z][A-Za-z0-9:\-]*)", cmd):
@@ -1149,9 +1150,7 @@ class SensitiveDataGuard(_JsonState):
         }
         if is_system:
             result.update(action="allow", reason="system_process")
-        elif kind == "cookies" and self_access and pname in BROWSER_PROCESSES:
-            result.update(action="allow", reason="browser_self_access")
-        elif kind == "cookies" and signed and pname in BROWSER_PROCESSES and (
+        elif kind == "cookies" and self_access and pname in BROWSER_PROCESSES or kind == "cookies" and signed and pname in BROWSER_PROCESSES and (
                 not target_browser or target_browser.casefold() == pname):
             result.update(action="allow", reason="browser_self_access")
         else:
@@ -1569,137 +1568,6 @@ class LogIntelligence:
     def tail(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(r) for r in list(self._events)[-max(1, min(int(limit or 200), 1000)):]]
-
-
-# =========================================================================
-# 密码保护策略
-# =========================================================================
-
-class PasswordProtectionPolicy(_JsonState):
-    """与访问保护/访问密码联动：仅预览不需要密码，编辑/退出/卸载按策略校验。
-
-    重要语义：只要启用了任意一项保护（或密码保护总开关），卸载 DreamAV 始终必须输入密码，
-    防止通过“重装”绕过密码保护。
-    """
-
-    _PROTECTED_ACTIONS = {
-        "exit": "protect_exit",
-        "quarantine_exit": "protect_quarantine_exit",
-        "arp_exit": "protect_arp_exit",
-        "settings": "protect_settings",
-        "rule_change": "protect_rule_changes",
-        "trust": "protect_trust",
-        "risk_action": "protect_high_risk_actions",
-        "virus_ignore": "protect_high_risk_actions",
-        "memory_action": "protect_high_risk_actions",
-        "hardening_action": "protect_high_risk_actions",
-        "app_hardening_action": "protect_high_risk_actions",
-        "risk_software_action": "protect_high_risk_actions",
-    }
-
-    def __init__(self, path: Path | str, access_control: Any = None) -> None:
-        super().__init__(Path(path), {
-            "enabled": False,
-            "protect_exit": True,
-            "protect_quarantine_exit": True,
-            "protect_arp_exit": True,
-            "protect_settings": True,
-            "protect_rule_changes": True,
-            "protect_trust": True,
-            "protect_high_risk_actions": True,
-            "gray_update_no_password": True,
-            "secure_desktop_for_password": True,
-            "uninstall_requires_password": True,
-        })
-        self._access = access_control
-
-    def set_access_control(self, access_control: Any) -> None:
-        self._access = access_control
-
-    def preview(self) -> dict[str, Any]:
-        """只读预览，不需要密码；不含任何密码哈希。"""
-        data = self.snapshot()
-        return {
-            "ok": True,
-            "readonly": True,
-            "config": data,
-            "uninstall": self.uninstall_requirement(data),
-            "note": "预览不需要密码；修改该配置需要 DreamAV 访问密码。",
-        }
-
-    def uninstall_requirement(self, data: dict[str, Any] | None = None) -> dict[str, Any]:
-        data = data if data is not None else self.snapshot()
-        any_enabled = bool(data.get("enabled")) or any(
-            bool(v) for k, v in data.items() if k.startswith("protect_"))
-        return {
-            "requires_password": bool(any_enabled),
-            "password_always_required": True,
-            "reason": "只要设置任意一项密码保护，卸载 DreamAV 都必须验证密码，避免重装绕过。",
-            "gray_update_requires_password": not bool(data.get("gray_update_no_password", True)),
-        }
-
-    def _verify(self, password: str | None) -> tuple[bool, str]:
-        if self._access is None:
-            return False, "访问保护组件不可用"
-        if not self._access.is_enabled():
-            return False, "未设置 DreamAV 访问密码，请先在访问保护中设置密码"
-        result = self._access.verify_password(str(password or ""))
-        if not result.get("ok"):
-            return False, str(result.get("error") or "访问密码不正确")
-        return True, ""
-
-    def update(self, patch: dict[str, Any], *, password: str | None = None) -> dict[str, Any]:
-        """修改密码保护策略。未设置密码保护且从未配置密码时允许首次开启？仍需先有访问密码。"""
-        if not isinstance(patch, dict):
-            return {"ok": False, "error": "配置必须是对象"}
-        ok, err = self._verify(password)
-        if not ok:
-            return {"ok": False, "error": err, "confirmation_required": True}
-
-        def _apply(data: dict[str, Any]) -> dict[str, Any]:
-            for key, value in patch.items():
-                if key in data and isinstance(data[key], bool):
-                    data[key] = bool(value)
-            # 卸载永远需要密码，不允许关闭
-            data["uninstall_requires_password"] = True
-            return {"ok": True, "config": dict(data),
-                    "uninstall": self.uninstall_requirement(data)}
-        return self.mutate(_apply)
-
-    def requires_password_for(self, action: str) -> dict[str, Any]:
-        data = self.snapshot()
-        if action == "uninstall":
-            return self.uninstall_requirement(data)
-        if action in ("gray_update", "gray_rollback"):
-            return {"requires_password": not bool(data.get("gray_update_no_password", True)),
-                    "reason": "灰度覆盖默认无需密码（可配置）"}
-        flag = self._PROTECTED_ACTIONS.get(str(action))
-        if flag is None:
-            return {"requires_password": bool(data.get("enabled")),
-                    "reason": "未知操作按总开关判定"}
-        return {
-            "requires_password": bool(data.get("enabled")) and bool(data.get(flag)),
-            "reason": f"密码保护项 {flag}",
-            "secure_desktop": bool(data.get("secure_desktop_for_password", True)),
-        }
-
-    def authorize(self, action: str, *, password: str | None = None) -> dict[str, Any]:
-        need = self.requires_password_for(action)
-        if not need.get("requires_password"):
-            return {"ok": True, "required": False, "authorized": True}
-        if str(action) not in ("uninstall", "gray_update", "gray_rollback") \
-                and not bool(self.snapshot().get("enabled")):
-            return {"ok": True, "required": False, "authorized": True}
-        ok, err = self._verify(password)
-        if not ok:
-            return {"ok": False, "required": True, "authorized": False, "error": err,
-                    "confirmation_required": True}
-        return {"ok": True, "required": True, "authorized": True,
-                "secure_desktop": bool(self.snapshot().get("secure_desktop_for_password", True))}
-
-    def status(self) -> dict[str, Any]:
-        data = self.snapshot()
-        return {"ok": True, "config": data, "uninstall": self.uninstall_requirement(data)}
 
 
 # =========================================================================

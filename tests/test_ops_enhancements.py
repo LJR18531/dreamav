@@ -6,10 +6,8 @@ import time
 import zipfile
 from pathlib import Path
 
-import pytest
-
-from dreamav.gui_web import ops
 from dreamav.gui_web import api as api_module
+from dreamav.gui_web import ops
 from dreamav.gui_web.api import WebApi
 
 

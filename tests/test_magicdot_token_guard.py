@@ -7,7 +7,6 @@ import pytest
 from dreamav import magicdot
 from dreamav.guard import token_guard
 
-
 # ---------------------------------------------------------------------------
 # MagicDot path alias detection
 # ---------------------------------------------------------------------------

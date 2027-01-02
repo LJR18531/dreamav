@@ -10,7 +10,6 @@ import pytest
 import dreamav
 from dreamav.scan import script_intent, scripts
 
-
 # 复用已有脚本回归中的无副作用文本，不导入或执行外部样本测试。
 _HELLO = "@echo off\necho hello\n"
 _OK = "Write-Host 'ok'\r\n"

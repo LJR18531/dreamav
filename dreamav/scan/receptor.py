@@ -19,11 +19,8 @@ from __future__ import annotations
 import os
 import re
 import struct
-import threading
-import time
 from collections import Counter
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from ..emu.core import Budget, Emulator
@@ -995,8 +992,7 @@ def _score_crypto(counts: Counter, events: list[dict[str, Any]]) -> tuple[float,
     _other_crypto_ops = 0
     for _cname, _cn in counts.items():
         _cs = str(_cname)
-        if _cs.startswith("unmodeled:"):
-            _cs = _cs[len("unmodeled:"):]
+        _cs = _cs.removeprefix("unmodeled:")
         if not _cs.startswith(("Crypt", "BCrypt", "NCrypt")):
             continue
         if _cs in (
@@ -1564,8 +1560,7 @@ def _score_dropper(
             continue
         raw_data = str(e.get("data") or "").split("\x00", 1)[0]
         data_path = raw_data.replace("/", "\\").strip().strip('"').lower()
-        if data_path.startswith("\\??\\"):
-            data_path = data_path[4:]
+        data_path = data_path.removeprefix("\\??\\")
         if data_path:
             service_install_paths.add(data_path)
     service_writes = {
@@ -2908,7 +2903,7 @@ def _score_execution(
             # 可疑执行：只匹配与当前样本同名的 C:\dreamav\<name> 命令行，其他释放
             # 后执行（如 Temp\~nsu.tmp\Au_.exe）与改名副本仍正常计分。
             if event.get("type") == "process" and event.get("action") == "create" and own_name:
-                cmd = lower[1:] if lower.startswith('"') else lower
+                cmd = lower.removeprefix('"')
                 expected = f"c:\\dreamav\\{own_name}"
                 if cmd.startswith(expected) and (len(cmd) == len(expected) or cmd[len(expected)] in ' " \t'):
                     self_execs += 1

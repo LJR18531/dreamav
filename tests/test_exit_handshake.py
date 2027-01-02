@@ -6,12 +6,12 @@ import json
 import urllib.error
 import urllib.request
 
-from dreamav.access_control import AccessControl, METHOD_PASSWORD
 from dreamav import win_isolation
+from dreamav.access_control import METHOD_PASSWORD, AccessControl
 from dreamav.gui_web import app as gui_app
 from dreamav.gui_web.api import WebApi
-from dreamav.gui_web.server import ApiServer
 from dreamav.gui_web.sensitive_confirm import InteractiveConfirmer
+from dreamav.gui_web.server import ApiServer
 
 
 class FakeConfirmer:

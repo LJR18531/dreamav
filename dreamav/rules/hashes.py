@@ -9,8 +9,8 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from ..config import MODELS_DIR
 
@@ -67,7 +67,7 @@ class HashFilter:
         self.whitelist: set[str] = {_normalize(h) for h in whitelist}
 
     @classmethod
-    def from_files(cls, blacklist_path: Path | str | None = None, whitelist_path: Path | str | None = None) -> "HashFilter":
+    def from_files(cls, blacklist_path: Path | str | None = None, whitelist_path: Path | str | None = None) -> HashFilter:
         black = blacklist_path or (MODELS_DIR / "hash_blacklist.txt")
         white = whitelist_path or (MODELS_DIR / "hash_whitelist.txt")
         # load_hashes 已逐条 strip + lower；直接复用结果，避免对十几万条白名单再跑一遍

@@ -16,13 +16,13 @@ import os
 import subprocess
 import threading
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from . import winapi
 from .winapi import FileChange
 
-__all__ = ["RustRealtimeSidecar", "RustFileRootWatcher"]
+__all__ = ["RustFileRootWatcher", "RustRealtimeSidecar"]
 
 
 class RustRealtimeError(RuntimeError):

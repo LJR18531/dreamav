@@ -460,7 +460,7 @@ def _extract_7z(
                 return results
             except Exception:
                 # 老版本 py7zr 提供 readall()
-                payload = getattr(archive, "readall", lambda: {})()
+                payload = getattr(archive, "readall", dict)()
                 return [
                     _ContainerPayload(f"7z:{name}", handle.read())
                     for name, handle in list(payload.items())[:max_entries]
@@ -880,7 +880,10 @@ class EnzymeEngine:
                 and len(blob) <= EXTRA_MAX_INPUT_BYTES
             ):
                 try:
-                    from .packer_expand import extra_unpack_detailed, looks_like_extra_packer
+                    from .packer_expand import (
+                        extra_unpack_detailed,
+                        looks_like_extra_packer,
+                    )
 
                     if looks_like_extra_packer(blob, hint):
                         started_extra = time.perf_counter()

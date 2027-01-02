@@ -799,7 +799,7 @@ def test_html_hta_embedded_obfuscated_script_uses_intent_engine() -> None:
         'var sh = new ActiveXObject("WScript.Shell"); '
         f'var s = atob("{b64}"); sh.Run(s);'
         "</script></body></html>"
-    ).encode("utf-8")
+    ).encode()
     finding = formats.analyze(html, label="invoice.hta")
     assert finding is not None
     assert finding.verdict in ("suspicious", "malicious")

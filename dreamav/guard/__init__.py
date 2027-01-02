@@ -17,5 +17,12 @@ from .api_defense import DEFAULT_API_DEFENSE_POLICY, ApiDefenseManager
 from .core import STARTUP_DIRS, Guard, default_dirs
 from .protect import parse_autostart_command
 
-__all__ = ["Guard", "default_dirs", "parse_autostart_command", "STARTUP_DIRS", "DATA_DIR",
-           "ApiDefenseManager", "DEFAULT_API_DEFENSE_POLICY"]
+__all__ = [
+           "DATA_DIR",
+           "DEFAULT_API_DEFENSE_POLICY",
+           "STARTUP_DIRS",
+           "ApiDefenseManager",
+           "Guard",
+           "default_dirs",
+           "parse_autostart_command",
+]

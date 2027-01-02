@@ -66,9 +66,7 @@ def main() -> int:
         ref = single_by_path.get(item.path)
         if ref is None:
             continue
-        if ref.verdict.value != item.verdict.value:
-            mismatched += 1
-        elif abs(round(ref.score, 6) - round(item.score, 6)) > 1e-9:
+        if ref.verdict.value != item.verdict.value or abs(round(ref.score, 6) - round(item.score, 6)) > 1e-9:
             mismatched += 1
     print(f"[一致性] 结果 {len(multi)} 条，与单进程不一致 {mismatched} 条")
     return 0 if mismatched == 0 else 1

@@ -9,8 +9,6 @@ import struct
 import zlib
 from pathlib import Path
 
-import pytest
-
 from dreamav.packers.installer import (
     PYINSTALLER_MAGIC,
     detect_installer,

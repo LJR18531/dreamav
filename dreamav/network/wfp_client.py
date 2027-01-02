@@ -5,9 +5,9 @@ import ipaddress
 import ntpath
 import os
 import struct
-from datetime import datetime, timezone
+from collections.abc import Iterable
 from ctypes import wintypes as win
-from typing import Iterable
+from datetime import UTC, datetime
 
 ABI = 2
 MAX_RULES = 4096
@@ -306,8 +306,7 @@ def pack_rule(rule_id: int, *, direction: str = "outbound", protocol: str | int 
 def normalize_url_domain(value: object) -> str:
     """Normalize a malicious-site domain to the driver's lower-case ASCII form."""
     text = str(value or "").strip().lower().rstrip(".")
-    if text.startswith("*."):
-        text = text[2:]
+    text = text.removeprefix("*.")
     if not text or len(text) > URL_MAX_DOMAIN_LENGTH or not text.isascii():
         return ""
     if text.startswith(".") or ".." in text:
@@ -384,7 +383,7 @@ def _filetime_to_iso(value: int) -> tuple[float, str]:
         return 0.0, ""
     seconds = (value - FILETIME_EPOCH_DELTA) / 10_000_000
     try:
-        return seconds, datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+        return seconds, datetime.fromtimestamp(seconds, tz=UTC).isoformat()
     except (OverflowError, OSError, ValueError):
         return seconds, ""
 

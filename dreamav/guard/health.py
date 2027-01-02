@@ -164,7 +164,7 @@ def evaluate_guard_health(payload: dict[str, Any] | None,
         names = "、".join(item["title"] for item in attention[:3])
         summary = f"发现 {len(attention)} 项需要关注：{names}" + ("。" if len(attention) <= 3 else " 等。")
     else:
-        summary = f"防护配置完整，各项体检均正常。"
+        summary = "防护配置完整，各项体检均正常。"
     return {
         # score / grade 仅保留给既有 API 与 CLI 兼容，界面不再展示评分。
         "score": score,

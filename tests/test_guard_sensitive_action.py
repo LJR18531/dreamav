@@ -11,7 +11,6 @@ from dreamav.guard.rules import (
     match_sensitive_command_rule,
 )
 
-
 SENSITIVE_CASES = {
     "cmd.bootsect_write": r"bootsect.exe /nt60 SYS /mbr",
     "cmd.format_drive": r"format C: /q /y",

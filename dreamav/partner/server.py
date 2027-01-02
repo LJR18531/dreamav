@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import struct
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from ..ipc import protocol as p
@@ -21,7 +21,7 @@ SIDE_EFFECT_METHODS = {"rules.create", "rules.update", "rules.delete",
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _read_exact(stream: Any, size: int) -> bytes:

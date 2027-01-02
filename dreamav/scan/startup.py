@@ -170,7 +170,10 @@ def _publisher(path: str) -> dict[str, Any]:
     try:
         from .authstream import verify_authenticode_file
         from .trusted_signers import (
-            catalog_trusted, embedded_chain_valid, publisher_match, signature_trusted,
+            catalog_trusted,
+            embedded_chain_valid,
+            publisher_match,
+            signature_trusted,
         )
 
         info = verify_authenticode_file(path)

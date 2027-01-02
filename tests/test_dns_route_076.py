@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from dreamav.scan import dns_guard, net_config_guard, network_change_log, network_route_guard
+from dreamav.scan import (
+    dns_guard,
+    net_config_guard,
+    network_change_log,
+    network_route_guard,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -164,7 +169,7 @@ def test_winhttp_proxy_extraction_and_analysis() -> None:
     assert socks["severity"] == "high" and "winhttp_socks_proxy" in socks["issues"]
 
     local = net_config_guard.analyze_winhttp({
-        "kind": "winhttp", "raw": "http=127.0.0.1:8080".encode("utf-8"),
+        "kind": "winhttp", "raw": b"http=127.0.0.1:8080",
     })
     assert local["severity"] == "medium" and "winhttp_local_proxy" in local["issues"]
 

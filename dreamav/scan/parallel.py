@@ -20,17 +20,48 @@ V8 性能：worker 启动时**不再无条件加载视觉模型**。``ScanEngine
 
 from __future__ import annotations
 
+import base64
+import json
 import os
-import pickle
 import tempfile
 import uuid
 from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any
 
 # 每个子进程里的引擎实例
 _ENGINE: Any = None
+
+_BYTES_TAG = "__dreamav_bytes__"
+_TUPLE_TAG = "__dreamav_tuple__"
+
+
+def _encode_preload(value: Any) -> Any:
+    """把预载数据编码为纯 JSON（bytes/tuple 用带标签的对象保留类型）。"""
+    if isinstance(value, bytes):
+        return {_BYTES_TAG: base64.b64encode(value).decode("ascii")}
+    if isinstance(value, tuple):
+        return {_TUPLE_TAG: [_encode_preload(item) for item in value]}
+    if isinstance(value, list):
+        return [_encode_preload(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _encode_preload(item) for key, item in value.items()}
+    return value
+
+
+def _decode_preload(value: Any) -> Any:
+    """还原 _encode_preload 编码的预载数据；不使用 pickle，避免反序列化代码执行。"""
+    if isinstance(value, dict):
+        if len(value) == 1 and _BYTES_TAG in value:
+            return base64.b64decode(value[_BYTES_TAG])
+        if len(value) == 1 and _TUPLE_TAG in value:
+            return tuple(_decode_preload(item) for item in value[_TUPLE_TAG])
+        return {key: _decode_preload(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_preload(item) for item in value]
+    return value
 
 
 def _prepare_worker_options(options: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
@@ -57,10 +88,10 @@ def _prepare_worker_options(options: dict[str, Any]) -> tuple[dict[str, Any], st
     try:
         fd, path = tempfile.mkstemp(
             prefix=f"dreamav_preload_{os.getpid()}_{uuid.uuid4().hex[:8]}_",
-            suffix=".pkl",
+            suffix=".json",
         )
-        with os.fdopen(fd, "wb") as fh:
-            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(_encode_preload(payload), fh)
     except Exception:  # noqa: BLE001 - 临时文件写失败就退回 worker 自行重扫/解析
         if path:
             try:
@@ -85,8 +116,8 @@ def _load_preload_file(path: Any) -> dict[str, Any]:
     if not path:
         return {}
     try:
-        with open(str(path), "rb") as fh:
-            data = pickle.load(fh)
+        with open(str(path), "r", encoding="utf-8") as fh:
+            data = _decode_preload(json.load(fh))
         return data if isinstance(data, dict) else {}
     except Exception:  # noqa: BLE001 - 预载文件缺失/损坏时 worker 正常冷启动
         return {}

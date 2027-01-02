@@ -67,7 +67,7 @@ CATEGORIES: tuple[dict[str, Any], ...] = (
 
 
 def _expand_env(text: str) -> str:
-    def _replace(match: "re.Match[str]") -> str:
+    def _replace(match: re.Match[str]) -> str:
         return os.environ.get(match.group(1), match.group(0))
 
     return re.sub(r"%([^%]+)%", _replace, str(text))

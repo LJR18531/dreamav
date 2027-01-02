@@ -21,8 +21,9 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..scan.verdict import ScanResult, Verdict, now_ms
 
@@ -223,8 +224,7 @@ class RealtimeScanEngine:
         with self._stats_lock:
             self._rust_fast_scans += 1
             self._rust_fast_total_ms += elapsed_ms
-            if elapsed_ms > self._rust_fast_max_ms:
-                self._rust_fast_max_ms = elapsed_ms
+            self._rust_fast_max_ms = max(self._rust_fast_max_ms, elapsed_ms)
         if recommended == "malicious" and bool(infection.get("detected")):
             # 可修复的小于 64MB 的感染样本仍复用 Python 修复链生成可落地
             # 修复方案；仅对大文件跳过整文件读入，避免落地处置前卡住。
@@ -551,8 +551,7 @@ class RealtimeScanEngine:
         with self._stats_lock:
             self._fast_hits += 1
             self._fast_total_ms += elapsed
-            if elapsed > self._fast_max_ms:
-                self._fast_max_ms = elapsed
+            self._fast_max_ms = max(self._fast_max_ms, elapsed)
             self._repair_candidates += 1
         sha = hashlib.sha256(data).hexdigest()
         hook_label = str(info.get("hook_label") or "PE 感染型代码劫持")

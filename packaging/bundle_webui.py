@@ -6,7 +6,6 @@ import re
 import sys
 from pathlib import Path
 
-
 STYLE = re.compile(r'<link\s+rel="stylesheet"\s+href="([\w.-]+\.css)"\s*/?>')
 SCRIPT = re.compile(r'<script\s+src="([\w.-]+\.js)"></script>')
 
@@ -25,7 +24,7 @@ def build(directory: Path) -> bytes:
         return f'<{tag} data-asset="{name}">\n{source}\n</{tag}>'
 
     page = SCRIPT.sub(embed, STYLE.sub(embed, page))
-    if not {'style.css', 'app.js'} <= names or re.search(r'<(?:link\b[^>]*stylesheet|script\b[^>]*\bsrc=)', page, re.I):
+    if not {'style.css', 'app.js'} <= names or re.search(r'<(?:link\b[^>]*stylesheet|script\b[^>]*\bsrc=)', page, re.IGNORECASE):
         raise ValueError('WebUI must contain all local styles and scripts in document order')
     return page.encode('utf-8')
 

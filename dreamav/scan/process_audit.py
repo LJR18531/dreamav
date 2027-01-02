@@ -27,7 +27,8 @@ import binascii
 import os
 import re
 import time
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 from urllib.parse import quote
 
 try:  # pragma: no cover - 测试环境可能没有 psutil

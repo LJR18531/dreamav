@@ -74,7 +74,7 @@ def main() -> int:
             return reply
 
         def unblocker(ip: str):
-            for name in list(created):
+            for name in created:
                 if name:
                     return wfp.unblock(name)
             return {"ok": False, "error": "没有记录规则名"}

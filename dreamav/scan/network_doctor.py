@@ -24,8 +24,9 @@ import locale
 import os
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 SEVERITY_RANK = {"critical": 5, "high": 4, "medium": 3, "low": 2, "invalid": 1, "none": 0}
 STATUS_RANK = {"info": 0, "ok": 1, "warn": 2, "error": 3, "unknown": 1}
@@ -316,7 +317,14 @@ def diagnose_network(*, routes: dict[str, Any] | None = None,
                      limit: int = 20) -> dict[str, Any]:
     """聚合只读网络体检结果并返回检查项、安全线索与可确认修复建议。"""
     # 延迟导入避免循环依赖，也便于离线测试只传部分结果。
-    from . import dhcp_guard, dns_guard, hosts_guard, net_config_guard, network_route_guard, network_stack_guard
+    from . import (
+        dhcp_guard,
+        dns_guard,
+        hosts_guard,
+        net_config_guard,
+        network_route_guard,
+        network_stack_guard,
+    )
 
     if routes is None:
         routes = _safe_audit(network_route_guard.audit_network_routes, limit=1000, include_clean=True)

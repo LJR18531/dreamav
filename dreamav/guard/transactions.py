@@ -6,11 +6,18 @@ import re
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .driver_client import ALLOW, MANAGED, GuardClient, has_alternate_streams, move_file, private_directories
+from .driver_client import (
+    ALLOW,
+    MANAGED,
+    GuardClient,
+    has_alternate_streams,
+    move_file,
+    private_directories,
+)
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_DB_BYTES = 128 * 1024 * 1024
@@ -33,7 +40,7 @@ def _digest(data: bytes | None) -> str | None:
 
 
 def _timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _plain_file(path: Path):

@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,7 +25,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dreamav.config import PROJECT_ROOT, load_config
+from dreamav.config import load_config
 from dreamav.packers.enzyme import EnzymeEngine, find_embedded_pes
 from dreamav.packers.peid import PACKER_NAME_PATTERN, PeidMatcher, entry_point_offset
 from dreamav.scan.engine import ScanEngine
@@ -138,7 +137,7 @@ def main() -> int:
     if packed is not None:
         engine = ScanEngine(cfg, use_cnn=False)
         result = engine.scan_file(packed)
-        print(f"\n[4] 引擎扫描加壳样本")
+        print("\n[4] 引擎扫描加壳样本")
         print(f"    判定={result.verdict.value} 分数={result.score:.4f}")
         print(f"    packer={result.packer.get('name') if result.packer else None}")
         unpacked = result.unpacked or {}

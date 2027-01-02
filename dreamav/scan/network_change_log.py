@@ -23,7 +23,7 @@ import subprocess
 import threading
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -69,24 +69,24 @@ def default_store_path() -> Path:
     return Path(DATA_DIR) / "security" / "network_config_history.json"
 
 
-def _now_utc(now: datetime | float | int | None = None) -> datetime:
+def _now_utc(now: datetime | float | None = None) -> datetime:
     if now is None:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
     if isinstance(now, (int, float)):
-        return datetime.fromtimestamp(float(now), tz=timezone.utc)
+        return datetime.fromtimestamp(float(now), tz=UTC)
     if isinstance(now, datetime):
         if now.tzinfo is None:
-            return now.replace(tzinfo=timezone.utc)
-        return now.astimezone(timezone.utc)
-    return datetime.now(timezone.utc)
+            return now.replace(tzinfo=UTC)
+        return now.astimezone(UTC)
+    return datetime.now(UTC)
 
 
 def _iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return dt.astimezone(UTC).isoformat(timespec="seconds")
 
 
 def _winreg_time(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
 def _access_read() -> int:
@@ -1111,7 +1111,7 @@ def _max_severity(changes: list[dict[str, Any]]) -> str:
 
 def record_network_snapshot(store_path: str | Path | None = None,
                             records: list[dict[str, Any]] | None = None, *,
-                            now: datetime | float | int | None = None,
+                            now: datetime | float | None = None,
                             lookup_actor: bool = True,
                             extras: dict[str, Any] | None = None,
                             include_system_extras: bool = True) -> dict[str, Any]:
@@ -1139,7 +1139,7 @@ def record_network_snapshot(store_path: str | Path | None = None,
                 try:
                     previous_dt = datetime.fromisoformat(previous_at_raw.replace("Z", "+00:00"))
                     if previous_dt.tzinfo is None:
-                        previous_dt = previous_dt.replace(tzinfo=timezone.utc)
+                        previous_dt = previous_dt.replace(tzinfo=UTC)
                 except ValueError:
                     previous_dt = current_dt
                 events: list[dict[str, Any]] = []

@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from dreamav.scan import connection_audit, eventlog_audit, local_account_audit, usb_storage_audit
+from dreamav.scan import (
+    connection_audit,
+    eventlog_audit,
+    local_account_audit,
+    usb_storage_audit,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -283,7 +288,7 @@ def test_eventlog_errors_and_warnings():
     boom = eventlog_audit.scan_eventlog_audit(
         collector=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert boom["ok"] is False and "boom" in boom["error"]
-    bad = eventlog_audit.scan_eventlog_audit(collector=lambda: [])
+    bad = eventlog_audit.scan_eventlog_audit(collector=list)
     assert bad["ok"] is False and "格式无效" in bad["error"]
     warn = eventlog_audit.scan_eventlog_audit(snapshot=_eventlog_snapshot(
         warnings=["Security 日志需要管理员权限读取"]))

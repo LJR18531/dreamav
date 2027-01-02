@@ -593,7 +593,7 @@ class WespRuntime:
             from ..wesp.api import WespApi
             coverage = WespApi().export_coverage()
             return {"ok": True, "backend": "dreamav-wesp", **coverage}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _wesp_unavailable("exports", f"WESP API exports unavailable: {exc}") from exc
 
     def tagging_status(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -611,7 +611,7 @@ class WespRuntime:
             from ..wesp.tagging import debug_tagging_status
             result = debug_tagging_status(image_path)
             return {"ok": True, "backend": "dreamav-wesp", **dict(result)}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _wesp_unavailable("tagging_status",
                                     f"WESP debug tagging status failed: {exc}") from exc
 
@@ -652,7 +652,7 @@ class WespRuntime:
         try:
             from ..wesp.defense import evaluate_event
             matches = evaluate_event(copy.deepcopy(event))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _invalid(f"invalid WESP event: {type(exc).__name__}: {exc}") from exc
         return {"ok": True, "backend": "dreamav-wesp",
                 "event": name, "count": len(matches), "matches": matches,

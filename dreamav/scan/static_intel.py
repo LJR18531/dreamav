@@ -24,18 +24,19 @@ priv_esc / service_install 只能是弱标签（只解释、不升级），强�
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 __all__ = [
-    "ImportCombo",
+    "FRAMEWORK_LABELS",
     "IMPORT_COMBOS",
     "IMPORT_COMBO_SCHEMA",
-    "analyze_imports_pairs",
-    "analyze_import_names",
+    "ImportCombo",
     "analyze_import_combo_matches",
+    "analyze_import_names",
+    "analyze_imports_pairs",
     "framework_fingerprint",
-    "FRAMEWORK_LABELS",
 ]
 
 # 与 rust/dreamav-core/src/peimports.rs::IMPORT_COMBO_SCHEMA 保持一致；修改组合表
@@ -169,8 +170,7 @@ def _normalize_pairs(pairs: Iterable[tuple[str, str]]) -> tuple[frozenset[str], 
         if not name:
             continue
         # 只剥 stdcall 的前导下划线，保留 A/W 后缀（组合表里两种都列了）
-        if name.startswith("_"):
-            name = name[1:]
+        name = name.removeprefix("_")
         funcs.add(name)
     return frozenset(funcs), frozenset(dlls)
 
@@ -187,8 +187,7 @@ def analyze_imports_pairs(pairs: Iterable[tuple[str, str]]) -> dict[str, Any]:
 
 def _normalize_name(name: str) -> str:
     text = str(name or "").strip().lower()
-    if text.startswith("_"):
-        text = text[1:]
+    text = text.removeprefix("_")
     return text
 
 

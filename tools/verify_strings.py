@@ -23,11 +23,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from dreamav.data.corpus import load_manifest, read_sample  # noqa: E402
-from dreamav.features.pe_features import PEFeatureExtractor  # noqa: E402
-from dreamav.features.utils import _count_strings_regex, count_strings  # noqa: E402
+from dreamav.data.corpus import load_manifest, read_sample
+from dreamav.features.pe_features import PEFeatureExtractor
+from dreamav.features.utils import _count_strings_regex, count_strings
 
 
 def _cmp(a, b) -> bool:

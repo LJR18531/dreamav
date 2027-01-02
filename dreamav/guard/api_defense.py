@@ -1461,5 +1461,8 @@ def run_api_defense_self_test(policy: dict[str, Any] | None = None) -> dict[str,
     }
 
 
-__all__ = ["ApiDefenseManager", "DEFAULT_API_DEFENSE_POLICY",
-           "run_api_defense_self_test"]
+__all__ = [
+    "DEFAULT_API_DEFENSE_POLICY",
+    "ApiDefenseManager",
+    "run_api_defense_self_test",
+]

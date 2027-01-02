@@ -5,11 +5,11 @@ import gzip
 import http.client
 import json
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,7 +17,6 @@ import pytest
 
 from dreamav.gui_web import app, server
 from dreamav.gui_web.instance import DesktopInstance, single_desktop
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,7 +88,7 @@ def test_normal_user_start_does_not_restore_privileged_services(monkeypatch):
         service._server.server_close()
     stub = SimpleNamespace(user_desktop=True)
     assert app.WebApi._r0_status(stub)['probed'] is False
-    monkeypatch.setattr('dreamav.onboarding.load_marker', lambda: {})
+    monkeypatch.setattr('dreamav.onboarding.load_marker', dict)
     state = app.WebApi.onboarding_status(stub)
     assert state['ok'] and not state['needs_prompt'] and not state['status']['probed']
     payload = Mock(side_effect=AssertionError('must not check driver payload'))
@@ -164,8 +163,9 @@ def test_bad_optional_lookup_port_does_not_block_main_server(monkeypatch, value)
 
 
 def test_onnx_presence_does_not_claim_loaded_session(tmp_path, monkeypatch):
-    from dreamav.gui_web import api
     import threading
+
+    from dreamav.gui_web import api
 
     tree = tmp_path / 'tree.txt'
     tree.write_text('test')
@@ -181,10 +181,11 @@ def test_onnx_presence_does_not_claim_loaded_session(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('argv', [[], ['gui']])
 def test_normal_launcher_calls_same_mutex_without_elevation(monkeypatch, argv):
-    from contextlib import nullcontext
-    from dreamav.gui_web import instance
-    from dreamav import elevation
     import multiprocessing
+    from contextlib import nullcontext
+
+    from dreamav import elevation
+    from dreamav.gui_web import instance
 
     namespace = runpy.run_path(str(ROOT / 'packaging/dreamav_launcher.py'))
     desktop = DesktopInstance()

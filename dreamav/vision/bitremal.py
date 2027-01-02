@@ -31,8 +31,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -237,7 +238,7 @@ class VisionDetector:
         *,
         onnx_path: Path | str | None = None,
         use_onnx: bool = True,
-    ) -> "VisionDetector":
+    ) -> VisionDetector:
         blob = torch.load(str(path), map_location="cpu", weights_only=False)
         net = VisionModel(blob.get("cfg"))
         net.load_state_dict(blob["state_dict"])

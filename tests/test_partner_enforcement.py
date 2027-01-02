@@ -57,7 +57,7 @@ def test_failed_retry_invalidates_old_success_but_retains_cleanup(tmp_path, monk
         monkeypatch.setattr(mgr, "_merge_layers", lambda: {"active": False})
         assert mgr.reapply()["disabled"] and adapter.disable_calls == 1
     else:
-        monkeypatch.setattr(mgr, "compile_effective", lambda: [])
+        monkeypatch.setattr(mgr, "compile_effective", list)
         assert mgr.reapply()["cleared"] and adapter.clear_calls == 1
     assert not mgr._runtime()["cleanup_pending"]
 

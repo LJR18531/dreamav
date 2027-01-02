@@ -3,7 +3,8 @@ from __future__ import annotations
 import ipaddress
 import uuid
 
-from . import wfp, wfp_client as abi
+from . import wfp
+from . import wfp_client as abi
 from .wfp_policy import is_netctl_row, split_owned
 
 _DRIVER = "dreamav-wfp-callout"

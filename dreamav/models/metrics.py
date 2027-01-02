@@ -145,7 +145,7 @@ def evaluate(y_true: np.ndarray, scores: np.ndarray, threshold: float) -> EvalSu
         tpr_001, thr_001, tpr_01, auc = 0.0, 1.0, 0.0, 0.5
     average_precision = float(average_precision_score(y_true, scores)) if positives else 0.0
     return EvalSummary(
-        n=int(len(y_true)),
+        n=len(y_true),
         positives=int(positives),
         negatives=int(negatives),
         threshold=float(threshold),

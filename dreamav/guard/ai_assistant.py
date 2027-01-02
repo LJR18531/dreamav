@@ -26,8 +26,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from .rule_studio import (
     KNOWN_FIELDS,
@@ -2147,7 +2148,7 @@ class GuardAiAssistant:
     # ------------------------------------------------------------ 计划应用/拒绝/查询
     def _apply_plan_locked(self, plan: dict[str, Any], *,
                            confirmed: bool = False) -> dict[str, Any]:
-        pid = str(plan.get("id") or "")
+        str(plan.get("id") or "")
         if not confirmed:
             return {"ok": False, "confirmation_required": True,
                     "error": "所有 AI 规则/设置修改必须由用户手动确认后才能应用",

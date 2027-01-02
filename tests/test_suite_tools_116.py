@@ -158,7 +158,7 @@ def test_netlogon_ldap_errors_and_collector(monkeypatch):
 
     failed = netlogon_ldap_audit.scan_netlogon_ldap(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = netlogon_ldap_audit.scan_netlogon_ldap(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = netlogon_ldap_audit.scan_netlogon_ldap(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({
@@ -260,7 +260,7 @@ def test_powershell_policy_errors_and_collector(monkeypatch):
 
     failed = powershell_policy_audit.scan_powershell_policy(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = powershell_policy_audit.scan_powershell_policy(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = powershell_policy_audit.scan_powershell_policy(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     base = r"SOFTWARE\Policies\Microsoft\Windows\PowerShell"

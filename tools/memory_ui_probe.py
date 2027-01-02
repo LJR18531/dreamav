@@ -6,18 +6,17 @@ Uses the same local WebApi + CDP helpers as tools/ui_smoke.py.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from dreamav.gui_web.server import ApiServer  # noqa: E402
-from ui_smoke import _Page, _WS, _devtools_target, _find_edge  # noqa: E402
+from ui_smoke import _WS, _devtools_target, _find_edge, _Page
+
+from dreamav.gui_web.server import ApiServer
 
 
 def main() -> int:

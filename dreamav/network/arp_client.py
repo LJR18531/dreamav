@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import ctypes
 import socket
+from collections.abc import Iterable
 from ctypes import wintypes
-from typing import Any, Iterable
+from typing import Any
 
 DEFAULT_DEVICE = r"\\.\DreamAVArp"
 ABI_VERSION = 1
@@ -310,7 +311,7 @@ class ArpClient:
     def connected(self) -> bool:
         return self._handle is not None
 
-    def open(self) -> "ArpClient":
+    def open(self) -> ArpClient:
         if self._handle is not None:
             return self
         handle = _kernel32.CreateFileW(
@@ -328,7 +329,7 @@ class ArpClient:
             _kernel32.CloseHandle(self._handle)
             self._handle = None
 
-    def __enter__(self) -> "ArpClient":
+    def __enter__(self) -> ArpClient:
         return self.open()
 
     def __exit__(self, exc_type, exc, tb) -> None:

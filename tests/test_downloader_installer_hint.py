@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dreamav.scan.downloader import evaluate_downloader
 
-
 BAD = (
     b"URLDownloadToFileA http://45.13.22.77/payload.exe %APPDATA%\\svc.exe "
     b"powershell -enc AAAA cmd.exe /c start %TEMP%\\run.exe"

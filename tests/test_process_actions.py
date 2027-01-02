@@ -34,7 +34,7 @@ def test_terminate_runs_pre_termination_forensics(monkeypatch, tmp_path) -> None
                 "manifest": {"regions": [{}, {}], "total_bytes": 8192},
                 "peb_findings": [{"type": "peb.test"}], "errors": []}
 
-    import dreamav.forensics as forensics
+    from dreamav import forensics
     monkeypatch.setattr(forensics, "pre_termination_capture", fake_capture)
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:

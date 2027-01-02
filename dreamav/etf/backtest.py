@@ -23,7 +23,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from third_party.etf_dual_momentum_core.strategy_core import POOL, limit_hit, score_matrix
+from third_party.etf_dual_momentum_core.strategy_core import (
+    POOL,
+    limit_hit,
+    score_matrix,
+)
 
 from .signal import SignalConfig, evaluate_signal
 

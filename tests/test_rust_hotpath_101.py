@@ -9,13 +9,13 @@ import pytest
 from dreamav import rust_core
 from dreamav.features import pe_features
 from dreamav.features.pe_features import (
+    SECTION_FEATURES,
+    SECTIONS_MAX,
     PEFeatureExtractor,
     _Builder,
     _ExportSummary,
     _pe_info_view_rust,
     _pe_tables_summary_rust,
-    SECTIONS_MAX,
-    SECTION_FEATURES,
 )
 
 SYSTEM_PE_CANDIDATES = [

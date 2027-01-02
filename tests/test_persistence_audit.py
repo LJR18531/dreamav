@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-from dreamav.scan import persistence_audit
-from dreamav.scan import path_guard, service_audit, task_audit, wmi_guard
+from dreamav.scan import (
+    path_guard,
+    persistence_audit,
+    service_audit,
+    task_audit,
+    wmi_guard,
+)
 
 
 def test_audit_persistence_skips_when_offline_without_records():

@@ -40,9 +40,10 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from ..scan.verdict import ScanResult, Verdict
 
@@ -133,7 +134,7 @@ class _OrderAdapter:
 
     __slots__ = ("_entries",)
 
-    def __init__(self, entries: "OrderedDict[str, CacheEntry]") -> None:
+    def __init__(self, entries: OrderedDict[str, CacheEntry]) -> None:
         self._entries = entries
 
     def clear(self) -> None:
@@ -146,7 +147,7 @@ class _OrderAdapter:
     def remove(self, sha: str) -> None:
         self._entries.pop(sha, None)
 
-    def __iter__(self):  # noqa: ANN204 - 简单转发
+    def __iter__(self):
         return iter(self._entries)
 
     def __len__(self) -> int:
@@ -182,7 +183,7 @@ class VerdictCache:
         self.enabled = bool(enabled)
         self.stats = CacheStats()
         # 插入顺序 = LRU 顺序（旧 → 新）；命中/更新都 move_to_end，淘汰从头部弹
-        self._entries: "OrderedDict[str, CacheEntry]" = OrderedDict()
+        self._entries: OrderedDict[str, CacheEntry] = OrderedDict()
         self._order = _OrderAdapter(self._entries)  # 旧字段名的兼容视图
         self._lock = threading.RLock()
         self._chain_tail = "0" * 64
@@ -212,7 +213,7 @@ class VerdictCache:
         return hmac.new(key, f"{prev}|{body}".encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
 
     # ------------------------------------------------------------ 加载 / 保存
-    def load(self) -> "VerdictCache":
+    def load(self) -> VerdictCache:
         if not self.enabled or self._loaded:
             return self
         started = time.perf_counter()

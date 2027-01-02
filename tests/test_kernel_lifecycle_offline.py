@@ -4,14 +4,13 @@ import re
 import unittest
 from pathlib import Path
 
-
 KERNEL = Path(__file__).resolve().parents[1] / "driver" / "DreamAVKernel"
 
 
 def body(filename, name):
     source = (KERNEL / filename).read_text(encoding="utf-8")
-    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
-    match = re.search(rf"\b{name}\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.M | re.S)
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
+    match = re.search(rf"\b{name}\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.MULTILINE | re.DOTALL)
     if not match:
         raise AssertionError(f"Missing {name}")
     return " ".join(match[1].split())

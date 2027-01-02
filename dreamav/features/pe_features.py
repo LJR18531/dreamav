@@ -33,14 +33,16 @@ byte_entropy      256   16×16 字节-熵二维直方图（加壳检测）
 from __future__ import annotations
 
 import math
+import re
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-import re
+if TYPE_CHECKING:
+    import pefile
 
 # pefile 只在 Rust 原生 PE 视图不可用、需要 Python 回退解析时才用到；模块级 import
 # 会让每个 worker 在还没遇到任何 PE 前就白付约 30ms 的导入开销。改为按需加载缓存。
@@ -336,7 +338,7 @@ class _Builder:
     预分配列表，``size`` 记录真正写了多少维，用于维度自检。
     """
 
-    __slots__ = ("names", "values", "size")
+    __slots__ = ("names", "size", "values")
 
     def __init__(self, with_names: bool = True) -> None:
         self.names: list[str] | None = [] if with_names else None
@@ -536,7 +538,7 @@ def pe_checksum(data: bytes) -> int:
     return (total & 0xFFFF) + size
 
 
-def overlay_start(pe: "pefile.PE", total: int) -> int | None:
+def overlay_start(pe: pefile.PE, total: int) -> int | None:
     """覆盖层起点：所有节区原始数据结束处之后的部分。没有覆盖层返回 None。"""
     end = int(getattr(pe.OPTIONAL_HEADER, "SizeOfHeaders", 0) or 0)
     for section in getattr(pe, "sections", []) or []:
@@ -603,9 +605,18 @@ class _ExportSummary:
     """Compact Rust-preaggregated export statistics (no full name/ordinal lists)."""
 
     __slots__ = (
-        "num_functions", "num_names", "names_len", "names_preview",
-        "name_byte_counts", "name_len_max", "name_len_sum", "no_name",
-        "forwarders", "ordinals_unique", "ordinal_span", "dir_size",
+        "dir_size",
+        "forwarders",
+        "name_byte_counts",
+        "name_len_max",
+        "name_len_sum",
+        "names_len",
+        "names_preview",
+        "no_name",
+        "num_functions",
+        "num_names",
+        "ordinal_span",
+        "ordinals_unique",
     )
 
     def __init__(self, row: dict[str, Any]) -> None:
@@ -629,7 +640,7 @@ class _ExportSummary:
         self.dir_size = int(row["dir_size"])
 
 
-def _parse_import_table_python(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
+def _parse_import_table_python(data: bytes, pe: pefile.PE) -> list[ImportInfo]:
     """按 PE 规范解析导入表的纯 Python 参考实现（Rust 不可用时的回退）。"""
     out: list[ImportInfo] = []
     try:
@@ -694,7 +705,7 @@ def _parse_import_table_python(data: bytes, pe: "pefile.PE") -> list[ImportInfo]
     return out
 
 
-def _parse_export_table_python(data: bytes, pe: "pefile.PE") -> ExportInfo:
+def _parse_export_table_python(data: bytes, pe: pefile.PE) -> ExportInfo:
     """按 PE 规范解析导出表的纯 Python 参考实现（Rust 不可用时的回退）。"""
     info = ExportInfo()
     try:
@@ -777,7 +788,7 @@ def _parse_export_table_python(data: bytes, pe: "pefile.PE") -> ExportInfo:
     return info
 
 
-def _pe_table_inputs(pe: "pefile.PE") -> tuple[list[int], int, bool]:
+def _pe_table_inputs(pe: pefile.PE) -> tuple[list[int], int, bool]:
     oh = pe.OPTIONAL_HEADER
     is64 = int(getattr(oh, "Magic", 0)) == 0x20B
     size_of_headers = int(getattr(oh, "SizeOfHeaders", 0) or 0)
@@ -849,7 +860,7 @@ def _import_summary_from_dict(raw_summary: Any) -> dict[str, Any] | None:
 
 
 def _pe_tables_rust(
-    data: bytes, pe: "pefile.PE"
+    data: bytes, pe: pefile.PE
 ) -> tuple[list[ImportInfo], ExportInfo, dict[str, Any] | None] | None:
     """Rust 直通解析导入/导出表及导入特征摘要；不可用或失败时返回 None。"""
     try:
@@ -881,7 +892,7 @@ def _pe_tables_rust(
 
 
 def _pe_tables_summary_rust(
-    data: bytes, pe: "pefile.PE"
+    data: bytes, pe: pefile.PE
 ) -> tuple[ExportInfo | _ExportSummary, dict[str, Any]] | None:
     """热路径摘要：优先使用紧凑导出统计 + 预聚合导入特征。
 
@@ -913,7 +924,7 @@ def _pe_tables_summary_rust(
         return None
 
 
-def parse_import_table(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
+def parse_import_table(data: bytes, pe: pefile.PE) -> list[ImportInfo]:
     """按 PE 规范解析导入表，语义与 C# 端 <c>ParseImports</c> 完全一致。
 
     不用 pefile 的 DIRECTORY_ENTRY_IMPORT 的原因：它遇到解析不了的描述符会
@@ -928,7 +939,7 @@ def parse_import_table(data: bytes, pe: "pefile.PE") -> list[ImportInfo]:
     return _parse_import_table_python(data, pe)
 
 
-def parse_export_table(data: bytes, pe: "pefile.PE") -> ExportInfo:
+def parse_export_table(data: bytes, pe: pefile.PE) -> ExportInfo:
     """按 PE 规范解析导出表，语义与 C# 端一致（优先 Rust，回退 Python）。"""
     parsed = _pe_tables_rust(data, pe)
     if parsed is not None:
@@ -937,7 +948,7 @@ def parse_export_table(data: bytes, pe: "pefile.PE") -> ExportInfo:
 
 
 def _parse_pe_tables_full(
-    data: bytes, pe: "pefile.PE"
+    data: bytes, pe: pefile.PE
 ) -> tuple[list[ImportInfo], ExportInfo, dict[str, Any] | None]:
     parsed = _pe_tables_rust(data, pe)
     if parsed is not None:
@@ -945,7 +956,7 @@ def _parse_pe_tables_full(
     return _parse_import_table_python(data, pe), _parse_export_table_python(data, pe), None
 
 
-def parse_pe_tables(data: bytes, pe: "pefile.PE") -> tuple[list[ImportInfo], ExportInfo]:
+def parse_pe_tables(data: bytes, pe: pefile.PE) -> tuple[list[ImportInfo], ExportInfo]:
     """一次 Rust 直通解析同时取得导入表与导出表，避免两次跨边界调用。"""
     imports, export, _summary = _parse_pe_tables_full(data, pe)
     return imports, export
@@ -956,8 +967,14 @@ class _PEInfoSection:
     """Lightweight drop-in for the pefile SectionStructure fields we consume."""
 
     __slots__ = (
-        "Name", "Misc_VirtualSize", "VirtualAddress", "SizeOfRawData",
-        "PointerToRawData", "Characteristics", "_data", "_section_alignment",
+        "Characteristics",
+        "Misc_VirtualSize",
+        "Name",
+        "PointerToRawData",
+        "SizeOfRawData",
+        "VirtualAddress",
+        "_data",
+        "_section_alignment",
     )
 
     def __init__(self, row: dict[str, Any], data: bytes, section_alignment: int) -> None:
@@ -986,8 +1003,7 @@ class _PEInfoSection:
         ptr = self.PointerToRawData
         size = self.SizeOfRawData
         end = ptr + size
-        if end > ptr + size:
-            end = ptr + size
+        end = min(end, ptr + size)
         return self._data[ptr:end]
 
 
@@ -1000,9 +1016,12 @@ class _PEInfoView:
     """
 
     __slots__ = (
-        "FILE_HEADER", "OPTIONAL_HEADER", "sections",
-        "DIRECTORY_ENTRY_DEBUG", "_computed_checksum",
+        "DIRECTORY_ENTRY_DEBUG",
+        "FILE_HEADER",
+        "OPTIONAL_HEADER",
+        "_computed_checksum",
         "_section_features",
+        "sections",
     )
 
     def __init__(self, info: dict[str, Any], data: bytes) -> None:
@@ -1276,7 +1295,7 @@ class PEFeatureExtractor:
         finally:
             # 不调用 pe.close()：pefile 的 close() 内部会 gc.collect()，
             # 单次约 40ms，全盘扫描时是致命的。这里直接断开引用让 GC 自己回收。
-            pe = None  # noqa: F841
+            pe = None
         self._fill_strings(b, data, factors, shared=shared)
         if shared is not None:
             vec = shared["vector"]

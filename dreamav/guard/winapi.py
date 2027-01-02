@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wintypes
 import hashlib
 import msvcrt
 import os
@@ -22,10 +21,12 @@ import subprocess
 import time
 import uuid
 import winreg
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -927,7 +928,7 @@ class DirChangeWatcher:
         self.ready = __import__("threading").Event()
         self._closing = __import__("threading").Event()
 
-    def start(self) -> "DirChangeWatcher":
+    def start(self) -> DirChangeWatcher:
         import threading
 
         self._thread = threading.Thread(target=self._run, name=f"guard-file-{self.root[-24:]}",
@@ -1075,8 +1076,8 @@ class DirChangeWatcher:
 class RegistryNotifyWatcher:
     """一组注册表键的变更通知线程（最多 60 个键/线程）。"""
 
-    def __init__(self, watches: dict[str, "RegistryWatchSpec"],
-                 on_change: Callable[["RegistryWatchSpec"], None],
+    def __init__(self, watches: dict[str, RegistryWatchSpec],
+                 on_change: Callable[[RegistryWatchSpec], None],
                  stop_event: Any, on_error: Callable[[str, str], None] | None = None) -> None:
         self.watches = dict(watches)
         self.coverage: dict[str, tuple[RegistryWatchSpec, str, str]] = {}
@@ -1088,7 +1089,7 @@ class RegistryNotifyWatcher:
         self._thread: Any = None
         self._entries: dict[str, tuple[RegistryWatchSpec, int, int]] = {}
 
-    def start(self) -> "RegistryNotifyWatcher":
+    def start(self) -> RegistryNotifyWatcher:
         import threading
 
         self._thread = threading.Thread(target=self._run, name="guard-registry-notify", daemon=True)

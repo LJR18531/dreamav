@@ -52,7 +52,7 @@ def th_at(neg, fpr):
 
 def met(y, p, th):
     y = np.asarray(y)
-    d = {"n": int(len(y)), "positives": int((y == 1).sum()),
+    d = {"n": len(y), "positives": int((y == 1).sum()),
          "negatives": int((y == 0).sum()), "threshold": round(float(th), 6)}
     if len(set(y.tolist())) > 1:
         d["auc"] = round(float(roc_auc_score(y, p)), 6)

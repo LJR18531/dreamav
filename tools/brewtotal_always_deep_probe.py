@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """验证 BrewTotal 打包 exe：平台下发 enable_heuristics=false 也不降档（始终极深最强）。
 
 Usage: python tools/brewtotal_always_deep_probe.py <exe> [report.json]
@@ -12,7 +11,6 @@ Usage: python tools/brewtotal_always_deep_probe.py <exe> [report.json]
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import time

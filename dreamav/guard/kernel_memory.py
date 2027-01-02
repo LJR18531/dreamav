@@ -24,7 +24,8 @@ try:
 except Exception:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
-from ..r0.client import R0Client, R0Error, probe as r0_probe
+from ..r0.client import R0Client, R0Error
+from ..r0.client import probe as r0_probe
 from ..scan.memory import SKIP_DYNAMIC_PROCESSES
 from .unbacked_threads import collect_unbacked_thread_findings, filter_candidate_rows
 
@@ -325,7 +326,7 @@ def kernel_scan(*, deep: bool = False, max_processes: int = 0,
                         pid, deep=bool(deep), include_mapped=bool(include_mapped),
                         max_regions=4096, max_findings=16,
                     )
-                except R0Error as exc:
+                except R0Error:
                     denied += 1
                     continue
                 except Exception:  # noqa: BLE001 - one target must not stop all

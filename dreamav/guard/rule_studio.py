@@ -30,9 +30,11 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
+
 from .hips_rules import HIPS_RULE_PACKS
 
 SCHEMA = "dreamav.rule_studio/v1"
@@ -384,9 +386,7 @@ class Condition:
             if op in ("regex", "not_regex", "regex_cs", "not_regex_cs"):
                 cs = op.endswith("_cs") or self.case_sensitive
                 pattern = _text(expected)
-                if self.compiled_regex is not None and not self.case_sensitive:
-                    regex = self.compiled_regex
-                elif self.compiled_regex is not None and cs:
+                if self.compiled_regex is not None and not self.case_sensitive or self.compiled_regex is not None and cs:
                     regex = self.compiled_regex
                 else:
                     regex = re.compile(pattern, re.DOTALL if cs else re.IGNORECASE | re.DOTALL)
@@ -441,7 +441,7 @@ class Condition:
 class ExprNode:
     kind: str  # condition | all | any | not
     condition: Condition | None = None
-    children: list["ExprNode"] = field(default_factory=list)
+    children: list[ExprNode] = field(default_factory=list)
 
     def evaluate(self, event: dict[str, Any], *, trace: bool = False,
                  cache: dict[str, Any] | None = None) -> tuple[bool, Any]:
@@ -1054,7 +1054,7 @@ def _expression_specificity(expr: ExprNode) -> int:
 
 
 class CompiledRule:
-    __slots__ = ("rule_id", "expression", "trust_conditions", "specificity", "kind_scope")
+    __slots__ = ("expression", "kind_scope", "rule_id", "specificity", "trust_conditions")
 
     def __init__(self, rule_id: str, expression: ExprNode,
                  trust_conditions: list[tuple[dict[str, Any], Condition]], *,

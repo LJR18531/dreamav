@@ -8,7 +8,9 @@ import pytest
 
 yara = pytest.importorskip("yara")
 
-RULE_FILE = Path("data/rules/dreamav_modern.yar")
+RULE_FILE = Path(__file__).resolve().parents[1] / "data" / "rules" / "dreamav_modern.yar"
+if not RULE_FILE.exists():
+    pytest.skip("本地规则文件 data/rules/dreamav_modern.yar 未生成", allow_module_level=True)
 RULES = yara.compile(source=RULE_FILE.read_text(encoding="utf-8"))
 
 

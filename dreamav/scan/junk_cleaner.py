@@ -18,8 +18,9 @@ import re
 import stat
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 _DEFAULT_AGE_HOURS = 168.0
 _CRASH_AGE_HOURS = 24.0

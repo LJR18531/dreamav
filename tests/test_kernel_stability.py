@@ -6,14 +6,13 @@ from pathlib import Path
 
 from tests._driver_c import run_harness
 
-
 KERNEL = Path(__file__).resolve().parents[1] / "driver" / "DreamAVKernel"
 
 
 def _function(filename: str, name: str) -> str:
     source = (KERNEL / filename).read_text(encoding="utf-8")
-    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
-    match = re.search(rf"\b{name}\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.M | re.S)
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
+    match = re.search(rf"\b{name}\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.MULTILINE | re.DOTALL)
     assert match, f"missing definition: {name}"
     return " ".join(match[1].split())
 

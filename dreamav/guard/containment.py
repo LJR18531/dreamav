@@ -15,7 +15,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 __all__ = ["ContainmentLedger"]
 
@@ -27,7 +28,7 @@ class ContainmentLedger:
         self.max_entries = max(32, int(max_entries))
         self._clock = clock
         self._lock = threading.RLock()
-        self._entries: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._entries: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._callbacks: dict[str, Callable[..., Any]] = {}
         self.recorded = 0
         self.released = 0

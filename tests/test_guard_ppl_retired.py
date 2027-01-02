@@ -8,7 +8,8 @@ from unittest.mock import Mock, call
 import pytest
 
 from dreamav.guard import core
-from dreamav.r0 import bridge, client as r0_client, system_protection
+from dreamav.r0 import bridge, system_protection
+from dreamav.r0 import client as r0_client
 
 
 @pytest.fixture(autouse=True)
@@ -18,7 +19,7 @@ def isolated_r0(monkeypatch):
                  "SelfProtectionMonitor", "RegistryWatchManager", "BehaviorRuleStudio",
                  "GuardAiAssistant"):
         monkeypatch.setattr(core, name, Mock())
-    monkeypatch.setattr(core, "default_dirs", lambda: [])
+    monkeypatch.setattr(core, "default_dirs", list)
     monkeypatch.setattr(core, "load_self_protection_config", Mock(
         return_value=SimpleNamespace(enabled=False, interval=1, warnings=[])))
     for name in ("_advanced_init", "_refresh_policy_snapshot", "_start_r0_telemetry",

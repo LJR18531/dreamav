@@ -192,7 +192,7 @@ def verify_proof(expected: str, provided: str) -> bool:
 def derive_keys(secret: bytes | str, session_id: str) -> dict[str, bytes]:
     """Derive v1.0 directional keys; keep byte-identical for compatibility."""
     secret_raw = _secret_bytes(secret)
-    return {direction: _mac(secret_raw, f"{context}\n{session_id}".encode("utf-8"))
+    return {direction: _mac(secret_raw, f"{context}\n{session_id}".encode())
             for direction, context in SESSION_KEY_CONTEXTS.items()}
 
 
@@ -214,7 +214,7 @@ def derive_session_keys(secret: bytes | str, session_id: str, nonce_c: str = "",
     root = _mac(_secret_bytes(secret),
                 "\n".join((V11_KDF_CONTEXT, str(session_id), str(nonce_c),
                            str(nonce_s))).encode("utf-8"))
-    return {direction: _mac(root, f"{context}-v11\n{session_id}".encode("utf-8"))
+    return {direction: _mac(root, f"{context}-v11\n{session_id}".encode())
             for direction, context in SESSION_KEY_CONTEXTS.items()}
 
 
@@ -742,7 +742,7 @@ RULE_FIELD_PATHS = {
     "object.target_mac", "object.target_ip", "object.gateway_mismatch",
     "object.static_mismatch", "object.duplicate_claim", "object.invalid_sender",
     # DreamAVApiGuard kernel interception event fields.
-    "object.operation_name", "object.operation_names", "object.rule_index",
+    "object.operation_names", "object.rule_index",
     "object.rule_action", "object.original_access", "object.applied_access",
     "object.result_status", "object.result_status_hex", "object.would_block",
     "object.thread_target", "object.duplicate", "object.flag_names",
@@ -750,8 +750,8 @@ RULE_FIELD_PATHS = {
     # DreamAV API-level active defense normalized ``api_call`` event fields.
     "subject.create_time", "subject.kernel_caller", "object.target_create_time",
     "object.protection", "object.size", "object.address", "object.synchronous",
-    "object.command_line", "object.hook_id", "object.thread_id", "object.module",
-    "object.registry_path", "object.value_data", "object.service_binary",
+    "object.command_line", "object.hook_id", "object.module",
+    "object.value_data", "object.service_binary",
     "object.creation_flags", "object.section_handle", "object.parent_pid",
     "object.privilege_mask", "object.privilege_count", "object.disable_all",
     "object.token_information_class", "object.driver_path", "object.driver_service",

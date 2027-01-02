@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-import ctypes.wintypes as wintypes
 import json
 import os
 import re
@@ -27,8 +26,10 @@ import sys
 import threading
 import time
 import unicodedata
+from collections.abc import Iterable
+from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 # 完整组织名（证书 O= / CN= 的值）。规范化后做等值比较，大小写/空格/标点不敏感。
 # 只列「有明确公司主体」的厂商名；不要写 “microsoft” 这种会在任意字符串里出现的子串。

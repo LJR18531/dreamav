@@ -22,19 +22,29 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from types import SimpleNamespace
 import os
 import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 
-from ..config import CACHE_DIR, EXTERNAL_RULE_DIRS, MODELS_DIR, PROJECT_ROOT, RULES_DIR, Config, load_config, resolve_scan_temp_dir
+from ..config import (
+    CACHE_DIR,
+    EXTERNAL_RULE_DIRS,
+    MODELS_DIR,
+    PROJECT_ROOT,
+    RULES_DIR,
+    Config,
+    load_config,
+    resolve_scan_temp_dir,
+)
 from ..engines import (
     EngineRegistry,
     available_engine_keys,
@@ -48,9 +58,10 @@ from ..models.fusion import fuse
 from ..models.tree import TreeModel
 from ..rules.hashes import HashFilter
 from ..rules.yara_engine import SEVERITY_ORDER, YaraEngine
-from .explain import explain_shap
 from .downloader import evaluate_downloader
+from .explain import explain_shap
 from .verdict import ScanResult, Verdict, decide, now_ms
+
 
 # 可信发布者/签名链校验依赖 wintrust 的 WinDLL 和 200+ 组织名表，模块导入本身约
 # 80ms。多数未签名文件/非 PE 的扫描路径根本用不到它，改成真正需要时再导入（进程内
@@ -2406,7 +2417,6 @@ class ScanEngine:
                         raise RuntimeError(f"拆解子进程: {payload['error']}")
                     report_candidates = payload.get("_candidates", [])
                     best: ScanResult | None = None
-                    best_kind = ""
                     cand_results: list[dict[str, Any]] = []
                     for candidate in report_candidates:
                         if cancel_check is not None and cancel_check():
@@ -2431,7 +2441,7 @@ class ScanEngine:
                             "signed": bool(inner.factors.get("is_signed")),
                         })
                         if best is None or inner.score > best.score:
-                            best, best_kind = inner, candidate.kind
+                            best, _best_kind = inner, candidate.kind
                     inner_scan = payload.get("inner_scan") or []
                     inner_best = best
                     unpacked_info = payload.get("report") or {}
@@ -2594,7 +2604,7 @@ class ScanEngine:
                                     "signed": bool(vm_inner.factors.get("is_signed")),
                                 })
                                 if best is None or vm_inner.score > best.score:
-                                    best, best_kind = vm_inner, "vm-memory"
+                                    best, _best_kind = vm_inner, "vm-memory"
                             unpacked_info["vm_unpack"] = {
                                 "attempted": True,
                                 "candidates": vm_info,
@@ -3135,9 +3145,7 @@ class ScanEngine:
                     if _horiz_ok and signature_trusted(
                         label, str(_sig_h.get("signer_subject") or ""),
                         self._extra_trusted_publishers,
-                    ):
-                        _trusted_h = True
-                    elif signature_trusted(label, "", self._extra_trusted_publishers):
+                    ) or signature_trusted(label, "", self._extra_trusted_publishers):
                         _trusted_h = True
                 except Exception:
                     _trusted_h = False
@@ -3180,10 +3188,10 @@ class ScanEngine:
         script_info: dict[str, Any] | None = None
         if not factors.get("valid_pe") and self._layer_enabled("scripts", "scripts.enabled"):
             try:
+                from .formats import KNOWN_NON_SCRIPT_SUFFIXES as _KNOWN_NON_SCRIPT
                 from .scripts import SCRIPT_EXTENSIONS as _SCRIPT_EXTENSIONS
                 from .scripts import SUSPICIOUS_THRESHOLD as _SCRIPT_SUSPICIOUS
                 from .scripts import analyze as script_analyze
-                from .formats import KNOWN_NON_SCRIPT_SUFFIXES as _KNOWN_NON_SCRIPT
 
                 # 双保险：协议层可能只传 file_name（无扩展名）或内部标签，脚本链
                 # 自己也会按内容闸门拒识。这里只挡**已知**文本/容器后缀，
@@ -3528,9 +3536,7 @@ class ScanEngine:
             try:
                 if _sig_e_status == "ok" and signature_trusted(
                     label, _sig_e_subject, self._extra_trusted_publishers
-                ):
-                    _trusted_e = True
-                elif signature_trusted(label, "", self._extra_trusted_publishers):
+                ) or signature_trusted(label, "", self._extra_trusted_publishers):
                     _trusted_e = True
             except Exception:
                 _trusted_e = False

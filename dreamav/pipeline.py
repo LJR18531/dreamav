@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
-from .config import CORPUS_DIR, MODELS_DIR, REPORTS_DIR, load_config
+from .config import MODELS_DIR, REPORTS_DIR, load_config
 from .data.corpus import Sample, load_manifest, read_sample, summarize
 from .data.featureset import extract_feature_matrix
 from .models.metrics import best_threshold, evaluate
@@ -257,8 +258,8 @@ def train_tree_pipeline(
         "test": summary.to_dict(),
         "train": summary_train.to_dict(),
         "samples": {
-            "train": int(len(train_idx)),
-            "test": int(len(test_idx)),
+            "train": len(train_idx),
+            "test": len(test_idx),
             "train_malicious": int(y_train.sum()),
             "test_malicious": int(y_test.sum()),
             "families_in_train": sorted(set(families[train_idx])),
@@ -315,8 +316,8 @@ def train_tree_pipeline(
     # 保存
     model.meta.threshold = thr
     model.meta.metrics = {"test": summary.to_dict(), "train": summary_train.to_dict()}
-    model.meta.n_train = int(len(train_idx))
-    model.meta.n_valid = int(len(test_idx))
+    model.meta.n_train = len(train_idx)
+    model.meta.n_valid = len(test_idx)
     cfg = load_config()
     model_path, meta_path = model.save(cfg.tree_model_path, cfg.tree_meta_path)
     result["model_path"] = str(model_path)
@@ -403,9 +404,9 @@ def train_cnn_pipeline(
         "test": summary.to_dict(),
         "history": history,
         "samples": {
-            "train": int(len(f)),
-            "valid": int(len(v)),
-            "test": int(len(X_test)),
+            "train": len(f),
+            "valid": len(v),
+            "test": len(X_test),
             "test_malicious": int(y_test.sum()),
         },
         "config": cfg,

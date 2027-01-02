@@ -12,10 +12,9 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wintypes
 import os
 import threading
-import time
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -143,8 +142,7 @@ _PROGRAM_FILES = [
 
 def is_user_writable(path: str | Path) -> bool:
     norm = _norm(path)
-    if norm.startswith("\\\\?\\"):
-        norm = norm[4:]
+    norm = norm.removeprefix("\\\\?\\")
     return any(norm == prefix or norm.startswith(prefix + "\\") for prefix in _USER_PREFIXES)
 
 

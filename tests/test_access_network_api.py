@@ -5,7 +5,7 @@ import json
 import urllib.error
 import urllib.request
 
-from dreamav.access_control import AccessControl, METHOD_PASSWORD
+from dreamav.access_control import METHOD_PASSWORD, AccessControl
 from dreamav.gui_web.api import WebApi
 from dreamav.gui_web.server import ApiServer
 
@@ -170,7 +170,7 @@ def test_secure_desktop_method_uses_dreamav_password_not_windows_credentials(tmp
 def test_network_control_pick_program_does_not_create_core_dialog(tmp_path, monkeypatch) -> None:
     api, fake_net, server, http = _make(tmp_path)
     try:
-        import dreamav.gui_web.folder_picker as folder_picker
+        from dreamav.gui_web import folder_picker
 
         def forbidden(*_args, **_kwargs):
             raise AssertionError("核心进程不能再打开原生选择框")

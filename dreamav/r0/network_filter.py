@@ -5,9 +5,8 @@ import ctypes
 import ipaddress
 import os
 import uuid
+from collections.abc import Iterable
 from ctypes import wintypes
-from typing import Iterable
-
 
 _MAX_NETWORKS = 128
 _FWP_UINT8 = 1
@@ -19,7 +18,7 @@ _FWPM_SESSION_FLAG_DYNAMIC = 1
 _RPC_C_AUTHN_WINNT = 10
 
 
-def _guid(value: str) -> "_GUID":
+def _guid(value: str) -> _GUID:
     return _GUID.from_buffer_copy(uuid.UUID(value).bytes_le)
 
 

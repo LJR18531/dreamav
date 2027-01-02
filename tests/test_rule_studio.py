@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 from dreamav.guard.rule_studio import (
-    BehaviorRuleStudio,
     MAX_CANDIDATE_KINDS,
     MAX_EXPR_NODES,
+    BehaviorRuleStudio,
     compile_expression,
     resolve_field,
 )
@@ -595,9 +595,9 @@ def test_history_rollback_and_persistence(tmp_path: Path) -> None:
     rev_toggle = studio.history()["entries"][0]["rev"]
     learned = studio.remember_trust("rs_cmd", event, ttl_s=120, note="历史测试")
     assert learned["ok"]
-    rev_trust = studio.history()["entries"][0]["rev"]
+    studio.history()["entries"][0]["rev"]
     assert studio.remove_trust("rs_cmd", learned["entry"]["id"])["ok"]
-    rev_remove_trust = studio.history()["entries"][0]["rev"]
+    studio.history()["entries"][0]["rev"]
     hash_before_delete = studio.policy_hash()
     assert studio.delete_rule("rs_cmd")["ok"]
     rev_delete = studio.history()["entries"][0]["rev"]

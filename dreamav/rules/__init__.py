@@ -2,4 +2,4 @@
 
 from __future__ import annotations
 
-__all__ = ["yara_engine", "hashes"]
+__all__ = ["hashes", "yara_engine"]

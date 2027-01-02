@@ -49,9 +49,9 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from dreamav.scan.fingerprint import (  # noqa: E402
+from dreamav.scan.fingerprint import (
     DEFAULT_CACHE,
     DEFAULT_MODEL_DIR,
     FingerprintEncoder,

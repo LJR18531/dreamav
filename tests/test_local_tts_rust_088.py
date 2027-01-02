@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from dreamav.gui_web import server as srv
 from dreamav.guard import ai_assistant as ai
 from dreamav.guard import api_rulepack as rp
 from dreamav.guard.api_defense import ApiDefenseManager, run_api_defense_self_test
+from dreamav.gui_web import server as srv
 
 ROOT = Path(__file__).resolve().parents[1]
 WEBUI = ROOT / "dreamav" / "gui_web" / "webui"

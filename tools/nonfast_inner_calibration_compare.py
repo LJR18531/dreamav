@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """对比「非 fast 内层样本重拟合 Platt」vs「复用 fast Platt」的校准漂移与 test 影响。
 
 训练/拟合数据：val 安装器固定子集（同 fast 拟合的 421 条候选，不碰 test）：
@@ -91,8 +90,8 @@ def main() -> int:
     a_f, b_f, pos_f, neg_f = fit_platt(fast_rows)
     a_n, b_n, pos_n, neg_n = fit_platt(nf_rows)
 
-    tf = np.asarray([r["tree"] for r in fast_rows])
-    tn = np.asarray([r["tree"] for r in nf_rows])
+    np.asarray([r["tree"] for r in fast_rows])
+    np.asarray([r["tree"] for r in nf_rows])
     ln = np.asarray([r["tree"] for r in nf_rows if r["label"] == 0])
     lm = np.asarray([r["tree"] for r in nf_rows if r["label"] == 1])
     lf = np.asarray([r["tree"] for r in fast_rows if r["label"] == 0])
@@ -125,7 +124,7 @@ def main() -> int:
     x["diff"] = x["cal_nf"] - x["cal_fast"]
     x["treef"] = pd.to_numeric(x["tree"], errors="coerce")
     out["nonfast_test_inner_rows"] = {
-        "rows_with_cal": int(len(x)),
+        "rows_with_cal": len(x),
         "by_label": {str(k): int(v) for k, v in x["label"].value_counts().items()},
         "by_action": {str(k): int(v) for k, v in x["inner_action"].value_counts(dropna=False).items()},
         "abs_diff_gt_0.05": int((x["diff"].abs() > 0.05).sum()),

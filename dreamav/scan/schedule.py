@@ -95,7 +95,7 @@ def compute_next(item: dict[str, Any], now: datetime | None = None) -> datetime 
         return None
     kind = str(item.get("kind") or "daily")
     weekdays = _normalize_weekdays(item.get("weekdays"))
-    for delta in range(0, 9):
+    for delta in range(9):
         day = (now + timedelta(days=delta)).date()
         if kind == "weekly" and day.weekday() not in weekdays:
             continue

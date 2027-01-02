@@ -31,7 +31,7 @@ if os.environ.get("DREAMAV_LIVE_API_GUARD") != "1":
     pytest.skip("set DREAMAV_LIVE_API_GUARD=1 to run live DreamAVApiGuard tests",
                 allow_module_level=True)
 
-from dreamav.r0 import api_guard_client as ag  # noqa: E402
+from dreamav.r0 import api_guard_client as ag
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROCESS_TERMINATE = 0x0001

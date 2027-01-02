@@ -5,9 +5,9 @@ from typing import Any
 import pytest
 
 from dreamav.api_guard import (
-    ApiBehaviorGuard,
     CONTEXT_MAX_ENTRIES,
     DETECTORS,
+    ApiBehaviorGuard,
     normalize_api_call,
 )
 

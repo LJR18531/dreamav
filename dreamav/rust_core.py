@@ -14,8 +14,9 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _LIB_NAMES = (
@@ -1329,9 +1330,7 @@ def inspect_http_exploit(
         return None
     pairs: list[list[str]] = []
     try:
-        if isinstance(headers, dict):
-            items = list(headers.items())
-        elif headers is not None and hasattr(headers, "items"):
+        if isinstance(headers, dict) or headers is not None and hasattr(headers, "items"):
             items = list(headers.items())
         elif isinstance(headers, (list, tuple)):
             items = list(headers)

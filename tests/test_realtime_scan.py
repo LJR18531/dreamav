@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,8 +12,8 @@ import pytest
 
 from dreamav.cobra.pe_infection import inspect_pe_infection
 from dreamav.guard import Guard
-from dreamav.guard.realtime_engine import RealtimeScanEngine
 from dreamav.guard.protect import repair_infected_file
+from dreamav.guard.realtime_engine import RealtimeScanEngine
 from dreamav.scan.verdict import ScanResult, Verdict
 
 ISOLATION_SAMPLES = Path(r"D:\360安全浏览器下载\隔离_20261204_224707\隔离")

@@ -144,7 +144,7 @@ def test_firewall_profile_errors_and_collector(monkeypatch):
 
     failed = firewall_profile_audit.scan_firewall_profile(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = firewall_profile_audit.scan_firewall_profile(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = firewall_profile_audit.scan_firewall_profile(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({
@@ -232,7 +232,7 @@ def test_remote_access_errors_and_collector(monkeypatch):
 
     failed = remote_access_audit.scan_remote_access(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = remote_access_audit.scan_remote_access(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = remote_access_audit.scan_remote_access(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

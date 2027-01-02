@@ -1,15 +1,18 @@
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import pytest
 
+from dreamav import guard as guard_pkg
 from dreamav.guard.presets import (
-    DEFAULT_PRESET, DEFENSE_PRESETS, get_preset, preset_ids, public_presets,
+    DEFAULT_PRESET,
+    DEFENSE_PRESETS,
+    get_preset,
+    preset_ids,
+    public_presets,
     resolve_guard_options,
 )
-from dreamav import guard as guard_pkg
 from dreamav.guard.rules import RuleSet
 from dreamav.gui_web import api as api_mod
 from dreamav.gui_web.api import WebApi

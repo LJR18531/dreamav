@@ -245,7 +245,7 @@ def test_installer_update_errors_and_warnings():
     boom = installer_update_audit.scan_installer_update(
         collector=lambda: (_ for _ in ()).throw(OSError("boom")))
     assert boom["ok"] is False and "boom" in boom["error"]
-    bad = installer_update_audit.scan_installer_update(collector=lambda: [])
+    bad = installer_update_audit.scan_installer_update(collector=list)
     assert bad["ok"] is False and "格式无效" in bad["error"]
     assert "不运行 msiexec" in installer_update_audit.scan_installer_update(
         snapshot=_installer_snapshot())["note"]
@@ -323,7 +323,7 @@ def test_exploit_mitigation_invalid_unavailable_and_errors():
     boom = exploit_mitigation_audit.scan_exploit_mitigations(
         collector=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert boom["ok"] is False and "boom" in boom["error"]
-    bad = exploit_mitigation_audit.scan_exploit_mitigations(collector=lambda: [])
+    bad = exploit_mitigation_audit.scan_exploit_mitigations(collector=list)
     assert bad["ok"] is False and "格式无效" in bad["error"]
     assert "不修改任何进程缓解策略" in exploit_mitigation_audit.scan_exploit_mitigations(
         snapshot=_mitigation_snapshot())["note"]

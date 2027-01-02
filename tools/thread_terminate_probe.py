@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import time
@@ -18,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.r0.client import R0Client  # noqa: E402
+from dreamav.r0.client import R0Client
 
 try:
     import psutil  # type: ignore[import-untyped]

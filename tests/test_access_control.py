@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
 from dreamav.access_control import (
-    AccessControl,
-    AccessError,
     METHOD_PASSWORD,
     METHOD_WINDOWS,
     MIN_PASSWORD_LEN,
     TOKEN_TTL,
+    AccessControl,
+    AccessError,
 )
 
 
@@ -148,3 +149,44 @@ def test_invalid_method_rejected(tmp_path) -> None:
     with pytest.raises(AccessError):
         control.configure(method="windows_password", password="correct-horse", enabled=True)
     assert control.is_enabled() is False
+
+
+def test_protection_policy_shares_single_config(tmp_path: Path) -> None:
+    path = tmp_path / "access.json"
+    control = AccessControl(path)
+    control.configure(method=METHOD_PASSWORD, password="correct-horse")
+    assert control.protection_update({"enabled": True, "protect_trust": False},
+                                     password="correct-horse")["ok"] is True
+    assert control.requires_password_for("exit")["requires_password"] is True
+    assert control.requires_password_for("trust")["requires_password"] is False
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["protection"]["enabled"] is True
+    assert document["protection"]["protect_trust"] is False
+    assert json.loads(path.read_text(encoding="utf-8"))["protection"]["uninstall_requires_password"] is True
+    reopened = AccessControl(path)
+    assert reopened.protection_status()["config"]["enabled"] is True
+    assert reopened.requires_password_for("exit")["requires_password"] is True
+    assert reopened.authorize("uninstall", password="correct-horse")["required"] is True
+    assert reopened.reset()["protection"]["enabled"] is False
+    assert not path.exists()
+
+
+def test_protection_disabled_when_access_not_enabled(tmp_path: Path) -> None:
+    control = AccessControl(tmp_path / "access.json")
+    assert control.requires_password_for("exit")["requires_password"] is False
+    assert control.authorize("exit", password="anything")["required"] is False
+    assert control.authorize("uninstall")["required"] is False
+    assert control.protection_update({"enabled": True}, password="anything")["ok"] is False
+
+
+def test_legacy_password_guard_json_migrates(tmp_path: Path, monkeypatch) -> None:
+    legacy = tmp_path / "password_guard.json"
+    legacy.write_text(json.dumps({"enabled": True, "protect_trust": False,
+                                  "uninstall_requires_password": False}), encoding="utf-8")
+    monkeypatch.setattr("dreamav.access_control.DATA_DIR", tmp_path)
+    control = AccessControl()
+    config = control.protection_status()["config"]
+    assert config["enabled"] is True
+    assert config["protect_trust"] is False
+    assert config["uninstall_requires_password"] is True
+    assert legacy.exists()  # 旧文件保留不删，避免误删用户数据

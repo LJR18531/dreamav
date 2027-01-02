@@ -32,19 +32,20 @@ import json
 import os
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from dreamav.config import CACHE_DIR, REPORTS_DIR, load_config  # noqa: E402
-from dreamav.data.corpus import Sample, load_manifest  # noqa: E402
-from dreamav.models.metrics import evaluate  # noqa: E402
-from dreamav.pipeline import split_indices_grouped  # noqa: E402
+from dreamav.config import CACHE_DIR, REPORTS_DIR
+from dreamav.data.corpus import load_manifest
+from dreamav.models.metrics import evaluate
+from dreamav.pipeline import split_indices_grouped
 
 TEST_SEED = 20261114
 VAL_SEED = 20261115
@@ -163,11 +164,11 @@ def make_splits(
         "held_out_families": list(held_out),
         "val_families": list(val_families),
         "counts": {
-            "total": int(len(y)),
-            "fit": int(len(fit_idx)),
-            "val": int(len(val_idx)),
-            "test": int(len(test_idx)),
-            "seen": int(len(seen_idx)),
+            "total": len(y),
+            "fit": len(fit_idx),
+            "val": len(val_idx),
+            "test": len(test_idx),
+            "seen": len(seen_idx),
             "fit_malicious": int(y[fit_idx].sum()),
             "val_malicious": int(y[val_idx].sum()),
             "test_malicious": int(y[test_idx].sum()),
@@ -392,9 +393,7 @@ def main() -> int:
         CONTENT_FEATURE_NAMES,
         PE_SUBSET_NAMES,
         STAGE2_DIM,
-        assemble_features,
         base_features,
-        content_features,
         data_fingerprint,
         extract_content_matrix,
         feature_groups,
@@ -573,7 +572,11 @@ def main() -> int:
             print(f"  {name} @F1-thr " + _brief(summary_a))
 
     # ---- 8. 保存 meta ----
-    from dreamav.models.stage2 import Stage2Corrector, STAGE2_VERSION, CONTENT_FEATURE_VERSION
+    from dreamav.models.stage2 import (
+        CONTENT_FEATURE_VERSION,
+        STAGE2_VERSION,
+        Stage2Corrector,
+    )
 
     feature_importance: list[dict[str, Any]] = []
     gains = boosters[0].feature_importance(importance_type="gain")

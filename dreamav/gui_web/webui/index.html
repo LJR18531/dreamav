@@ -2208,10 +2208,10 @@
           </div>
 
           <div class="panel-card" id="access-card">
-            <div class="card-title">访问保护
+            <div class="card-title">访问与密码保护
               <span class="startup-badge" id="access-badge">未检查</span>
             </div>
-            <p class="panel-note" id="access-text">启用后，停止防护、改网络策略、安装驱动、删除隔离/信任项和退出程序时，都会先要求验证 DreamAV 访问密码。DreamAV 只使用自己的密码（本机保存加盐哈希），不要求输入 Windows 账户密码。</p>
+            <p class="panel-note" id="access-text">启用后，停止防护、改网络策略、安装驱动、删除隔离/信任项和退出程序时，都会先要求验证 DreamAV 访问密码。DreamAV 只使用自己的密码（本机保存加盐哈希），不要求输入 Windows 账户密码；下方可进一步指定哪些操作需要密码，卸载始终强制要求密码。</p>
             <div class="guard-form">
               <select class="select" id="access-method">
                 <option value="windows_secure">安全桌面验证（推荐）</option>
@@ -2224,6 +2224,20 @@
               <button class="btn btn-danger-ghost btn-sm" type="button" id="access-disable">关闭访问保护</button>
             </div>
             <p class="panel-note" id="access-note" role="status"></p>
+            <div class="card-head-row" id="access-policy-section">
+              <div class="card-title">密码保护策略
+                <span class="startup-badge" id="access-policy-badge">未启用</span>
+              </div>
+            </div>
+            <p class="panel-note" id="access-uninstall">卸载要求：读取中…</p>
+            <div class="adv-grid-2" id="access-policy-options"></div>
+            <div class="guard-form">
+              <input class="path-input" id="access-policy-password" type="password" autocomplete="current-password" placeholder="修改策略需验证 DreamAV 访问密码" />
+            </div>
+            <div class="sandbox-actions">
+              <button class="btn btn-primary btn-sm" type="button" id="access-policy-save">保存密码保护策略</button>
+            </div>
+            <p class="panel-note" id="access-policy-note" role="status"></p>
           </div>
 
           <div class="panel-card" id="self-ppl-card">
@@ -3093,6 +3107,11 @@
                 <span class="tool-link-copy"><b>恶意网址库</b><small>维护本地恶意网址规则与白名单</small></span>
                 <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
               </button>
+              <button class="tool-link" type="button" data-toolbox-target="hardening" data-tool-search="安全加固 hardening 加固 服务 hosts 计划任务 启动项 安全基线 巡检">
+                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span>
+                <span class="tool-link-copy"><b>安全加固</b><small>只读巡检服务、Hosts、启动项与安全基线等加固面</small></span>
+                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              </button>
             </div>
           </details>
           <details class="tool-group tool-group-fold" data-tool-group="deep" id="tool-group-deep">
@@ -3118,7 +3137,6 @@
                 <span class="tool-link-copy"><b>SandboxCatch</b><small>沙箱联动与云镜动态分析</small></span>
                 <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
               </button>
-              <button class="tool-link" type="button" id="tool-link-hardening-legacy" hidden disabled aria-hidden="true">安全加固（已迁入设置页）</button>
             </div>
           </details>
           <p class="ws-empty" id="toolbox-empty" hidden>没有匹配的工具，换一个关键词试试。</p>

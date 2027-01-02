@@ -9,9 +9,15 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from ..access_control import PROTECTION_DEFAULTS
+from ..models.acceleration import AccelerationManager
+from ..network.tls_proxy import TlsInspectionProxy
+from .kernel_bridge import KernelTelemetryBridge
+from .memory_tuner import AdaptiveMemoryOptimizer
 from .network_privacy import (
     EncryptedTrafficGuard,
     HighHeuristicPolicy,
@@ -32,16 +38,11 @@ from .protection_policies import (
     DriverControl,
     ExecutionControl,
     LogIntelligence,
-    PasswordProtectionPolicy,
     SensitiveDataGuard,
     SoftwareInstallGuard,
     ZeroTrustRansomGuard,
 )
-from .kernel_bridge import KernelTelemetryBridge
-from .memory_tuner import AdaptiveMemoryOptimizer
 from .unlocker import FileUnlockService
-from ..models.acceleration import AccelerationManager
-from ..network.tls_proxy import TlsInspectionProxy
 
 
 def _p(value: Any) -> dict[str, Any]:
@@ -79,7 +80,8 @@ class AdvancedDefenseCenter:
         self.sensitive = SensitiveDataGuard(self.root / "sensitive_data.json")
         self.zerotrust = ZeroTrustRansomGuard(self.root / "zero_trust.json")
         self.logs = LogIntelligence(self.root / "log_intelligence.json")
-        self.password_policy = PasswordProtectionPolicy(self.root / "password_guard.json", access_control)
+        # 密码保护策略已并入 AccessControl，与访问密码共用 data/security/access.json。
+        self._access = access_control
         self.brute = BruteForceDecisionPolicy(self.root / "brute_guard.json", clock=self.clock)
         self.traffic = TrafficContentInspector()
         self.encrypted = EncryptedTrafficGuard(self.root / "encrypted_traffic.json", clock=self.clock)
@@ -103,7 +105,24 @@ class AdvancedDefenseCenter:
 
     # ------------------------------------------------------------ 外部接线
     def set_access_control(self, access_control: Any) -> None:
-        self.password_policy.set_access_control(access_control)
+        self._access = access_control
+
+    @staticmethod
+    def _fallback_protection() -> dict[str, Any]:
+        """未接线 AccessControl 时的只读默认视图（写操作仍拒绝）。"""
+        config = dict(PROTECTION_DEFAULTS)
+        return {
+            "ok": True,
+            "readonly": True,
+            "config": config,
+            "uninstall": {
+                "requires_password": any(bool(v) for k, v in config.items() if k.startswith("protect_")),
+                "password_always_required": True,
+                "reason": "只要设置任意一项密码保护，卸载 DreamAV 都必须验证密码，避免重装绕过。",
+                "gray_update_requires_password": False,
+            },
+            "note": "预览不需要密码；修改该配置需要 DreamAV 访问密码。",
+        }
 
     def set_block_callback(self, callback: Callable[[str, bool], Any] | None) -> None:
         self.logs.set_block_callback(callback)
@@ -147,7 +166,7 @@ class AdvancedDefenseCenter:
         if not isinstance(event, dict):
             return out
         kind = str(event.get("kind") or "")
-        action = str(event.get("action") or "")
+        str(event.get("action") or "")
         if kind in ("prompt", "notification", "adaptive", "rule_match"):
             return out
         try:
@@ -172,7 +191,8 @@ class AdvancedDefenseCenter:
             sensitive = self.sensitive.status()
             zero = self.zerotrust.status()
             logs = self.logs.stats()
-            pw = self.password_policy.status()
+            pw = (self._access.protection_status() if self._access is not None
+                  else self._fallback_protection())
             brute = self.brute.status()
             traffic = self.traffic.status()
             encrypted = self.encrypted.status()
@@ -353,12 +373,21 @@ class AdvancedDefenseCenter:
                 if act in ("status", "stats"):
                     return {"ok": True, "stats": self.logs.stats()}
             elif dom == "password_guard":
+                if self._access is None:
+                    if act in ("status", "preview"):
+                        return self._fallback_protection()
+                    if act == "uninstall_requirement":
+                        return {"ok": True, **self._fallback_protection()["uninstall"]}
+                    if act == "requires":
+                        return {"ok": True, "requires_password": False,
+                                "reason": "访问保护组件不可用"}
+                    return {"ok": False, "error": "访问保护组件不可用"}
                 if act in ("status", "preview"):
-                    return self.password_policy.preview()
+                    return self._access.protection_preview()
                 if act == "uninstall_requirement":
-                    return {"ok": True, **self.password_policy.uninstall_requirement()}
+                    return {"ok": True, **self._access.uninstall_requirement()}
                 if act == "requires":
-                    return {"ok": True, **self.password_policy.requires_password_for(str(p.get("action") or ""))}
+                    return {"ok": True, **self._access.requires_password_for(str(p.get("action") or ""))}
             elif dom == "brute":
                 if act == "status":
                     return self.brute.status()
@@ -629,11 +658,14 @@ class AdvancedDefenseCenter:
                 if act == "compact":
                     return self.logs.compact_repeated()
             elif dom == "password_guard":
+                if self._access is None:
+                    return {"ok": False, "error": "访问保护组件不可用"}
                 if act == "update":
-                    return self.password_policy.update(p.get("patch") or p, password=p.get("password"))
-                if act == "authorize":
-                    return self.password_policy.authorize(str(p.get("action") or ""),
+                    return self._access.protection_update(p.get("patch") or p,
                                                           password=p.get("password"))
+                if act == "authorize":
+                    return self._access.authorize(str(p.get("action") or ""),
+                                                  password=p.get("password"))
             elif dom == "brute":
                 if act == "configure":
                     return self.brute.configure(p)

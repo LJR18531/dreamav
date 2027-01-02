@@ -169,7 +169,7 @@ def _trigram_sketch(data: bytes, bins: int = 16) -> np.ndarray:
     return out
 
 
-def _checksum_valid(data: bytes, pe: "pefile.PE") -> tuple[bool, str]:
+def _checksum_valid(data: bytes, pe: pefile.PE) -> tuple[bool, str]:
     opt = pe.OPTIONAL_HEADER
     stored = int(getattr(opt, "CheckSum", 0) or 0)
     if stored == 0:

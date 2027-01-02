@@ -210,7 +210,7 @@ def test_manager_combined_ingest_matches_legacy_path():
 def test_manager_falls_back_when_combined_symbol_missing(monkeypatch: pytest.MonkeyPatch):
     rp.warmup(wait=True)
     manager = ApiDefenseManager()
-    import dreamav.api_guard as api_guard
+    from dreamav import api_guard
 
     monkeypatch.setattr(api_guard.ApiBehaviorGuard, "ingest_with_rules",
                         lambda self, *args, **kwargs: None)

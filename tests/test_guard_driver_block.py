@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import pytest
-
 from dreamav.guard import core as core_mod
 from dreamav.guard.core import Guard
 
 
 class FakeDriverGuard:
-    instances: list["FakeDriverGuard"] = []
+    instances: list[FakeDriverGuard] = []
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs

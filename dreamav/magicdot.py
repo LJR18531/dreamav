@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 _NT_PREFIXES = ("\\\\??\\", "\\??\\", "\\\\.\\", "\\\\?\\")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:$")

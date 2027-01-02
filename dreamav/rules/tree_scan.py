@@ -28,7 +28,7 @@ _REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 class RuleTreeScan:
     """Result of one rule-directory traversal."""
 
-    __slots__ = ("root", "files", "manifests", "digest_entries")
+    __slots__ = ("digest_entries", "files", "manifests", "root")
 
     def __init__(
         self,

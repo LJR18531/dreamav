@@ -9,8 +9,8 @@ import pytest
 
 from dreamav.guard import core as core_mod
 from dreamav.guard import trust as trust_mod
-from dreamav.guard.correlator import CorrelationHit
 from dreamav.guard.core import Guard
+from dreamav.guard.correlator import CorrelationHit
 from dreamav.guard.trust import (
     LEVEL_PUBLISHER,
     LEVEL_SYSTEM,

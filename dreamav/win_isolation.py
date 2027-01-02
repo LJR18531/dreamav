@@ -15,11 +15,9 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
-import sys
 import time
 import webbrowser
 from ctypes import wintypes
-from pathlib import Path
 
 from .logging_setup import get_logger
 
@@ -72,7 +70,6 @@ class ShellTokenUnavailable(OSError):
 
 
 if os.name == "nt":
-    from ctypes.wintypes import HANDLE, DWORD, WORD, LPWSTR
 
     class _PROCESS_INFORMATION(ctypes.Structure):
         _fields_ = [

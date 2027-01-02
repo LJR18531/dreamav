@@ -4,9 +4,9 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Generic, TypeVar
-
+from typing import Generic, TypeVar
 
 T = TypeVar("T")
 MAX_POLICY_BYTES = 4 * 1024 * 1024

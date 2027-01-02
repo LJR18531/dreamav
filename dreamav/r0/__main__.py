@@ -316,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "backup-broker":
             import os
             import threading
+
             from ..guard.ransom_backup import PreWriteBackupBroker
             from .filter_client import BACKUP_PORT
             backup_dir = args.backup_dir or os.path.join(

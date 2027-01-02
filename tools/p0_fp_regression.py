@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """P0 硬误报回归：复扫已知误报样本（YARA 硬阻断 / modern 叠分 / container 0.90）。
 
 全量 leakfree test（fast）暴露的 3 类硬误报：

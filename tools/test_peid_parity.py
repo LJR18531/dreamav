@@ -38,24 +38,23 @@ import random
 import re
 import sys
 import time
-import zipfile
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.packers.peid import (  # noqa: E402
+from dreamav.data.corpus import Sample, read_sample
+from dreamav.packers.peid import (
     PACKER_NAME_PATTERN,
-    PeidMatcher,
     PackerHit,
     PackerSignature,
+    PeidMatcher,
     _parse_tokens,
     entry_point_offset,
     load_signatures,
 )
-from dreamav.data.corpus import Sample, read_sample  # noqa: E402
 
 MANIFEST = ROOT / "data" / "corpus" / "manifest.csv"
 SEED = 20261115
@@ -466,7 +465,7 @@ def run_synthetic(legacy: LegacyPeidMatcher, report: Report) -> None:
                 report.record(f"synthetic:{name}", f"{name} seed={seed} limit={limit}",
                               expected, got, old_s=0.0, new_s=0.0)
             for off in (0, 1, 300, min(len(data) - 1, 4096)):
-                report.check(f"synthetic:match_at", f"{name} seed={seed} off={off}",
+                report.check("synthetic:match_at", f"{name} seed={seed} off={off}",
                              _hits(legacy_m.match_at(data, off)), _hits(new_m.match_at(data, off)))
 
 
@@ -486,7 +485,7 @@ def run_contract_checks(new: PeidMatcher, report: Report) -> None:
 
 
 def check_cache(report: Report) -> tuple[float, float, int]:
-    from dreamav.packers.peid import clear_index_cache  # noqa: PLC0415
+    from dreamav.packers.peid import clear_index_cache
 
     clear_index_cache()
     t0 = time.perf_counter()

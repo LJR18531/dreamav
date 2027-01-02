@@ -20,7 +20,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import AbstractSet, Any, NamedTuple
 
@@ -32,7 +32,7 @@ from .smart import ENCODED_SWITCH_PATTERN, HIDDEN_POWERSHELL_PATTERN
 # ---------------------------------------------------------------- 内置注册表目标
 # values=() 表示该键下所有值；subkeys=True 表示还要快照子键名。
 # fields 表示对每个子键读取哪些值（服务/IFEO/计划任务用）。
-REG_TARGETS: tuple["RegTarget", ...] = ()
+REG_TARGETS: tuple[RegTarget, ...] = ()
 
 
 @dataclass(frozen=True)

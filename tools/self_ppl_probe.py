@@ -8,7 +8,6 @@ process. If the clear fails, the process exits, which also removes the patch.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
 import subprocess
@@ -19,8 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.r0.client import R0Client  # noqa: E402
-from ctypes import wintypes  # noqa: E402
+
+from dreamav.r0.client import R0Client
 
 HELPER_CODE = r"""
 import ctypes, json, os, sys, time

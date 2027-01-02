@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pandas as pd
-
 from strategy_core import select_target
 
 

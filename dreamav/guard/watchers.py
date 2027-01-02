@@ -16,8 +16,9 @@ import os
 import stat
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -49,7 +50,7 @@ class PollingDirWatcher:
         self.ready = threading.Event()
         self._closing = threading.Event()
 
-    def start(self) -> "PollingDirWatcher":
+    def start(self) -> PollingDirWatcher:
         self._thread = threading.Thread(target=self._run, name=f"guard-poll-{self.root[-20:]}",
                                         daemon=True)
         self._thread.start()
@@ -588,7 +589,7 @@ class ProcessWatcher:
         self._note_etw_error(self.etw_error)
         return False
 
-    def start(self) -> "ProcessWatcher":
+    def start(self) -> ProcessWatcher:
         if self._try_start_etw():
             self._thread = threading.Thread(target=self._watch_etw, name="guard-process-etw", daemon=True)
         else:

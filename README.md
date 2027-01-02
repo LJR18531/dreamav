@@ -4,7 +4,7 @@
 
 **面向 Windows 的本地优先终端安全与恶意软件检测系统**
 
-![Version](https://img.shields.io/badge/version-0.0.0.108-3164dc?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.0.0.121-3164dc?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-555555?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.12-555555?style=flat-square)
 ![Rust Core](https://img.shields.io/badge/rust-core-555555?style=flat-square)
@@ -15,7 +15,7 @@
 
 </div>
 
-DreamAV 是一个面向 Windows 的**本地优先**终端安全与恶意软件检测系统（研究 / 工程原型），当前版本 **0.0.0.108**。它将多引擎扫描、机器学习静态检测、Rust 原生加速、R3/R0 主动防御、文件与网络保护、只读安全巡检整合到一套可本地运行的引擎、命令行与 WebUI 中。检测在本机完成，样本、模型、规则库、运行数据与证书不进入仓库。
+DreamAV 是一个面向 Windows 的**本地优先**终端安全与恶意软件检测系统（研究 / 工程原型），当前版本 **0.0.0.121**。它将多引擎扫描、机器学习静态检测、Rust 原生加速、R3/R0 主动防御、文件与网络保护、只读安全巡检整合到一套可本地运行的引擎、命令行与 WebUI 中。检测在本机完成，样本、模型、规则库、运行数据与证书不进入仓库。
 
 > **项目状态**：这是一个快速迭代中的安全研究工程，不是可直接用于生产环境的商业杀软。驱动为测试签名版本，仅应在隔离测试机或已开启 test signing 的环境加载；详见 [安全边界](#安全边界)。
 >

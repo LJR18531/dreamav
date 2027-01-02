@@ -40,8 +40,9 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -223,7 +224,7 @@ class OpenSetGate:
 
     @property
     def n_prototypes(self) -> int:
-        return int(len(self.centroids))
+        return len(self.centroids)
 
     def info(self) -> dict[str, Any]:
         return {
@@ -262,9 +263,8 @@ class OpenSetGate:
         if self._onnx is not None:
             out = self._onnx.run([self._onnx_output], {self._onnx_input: np.ascontiguousarray(x)})[0]
             return np.asarray(out, dtype=np.float32)
-        with self._lock:
-            with self._torch.no_grad():
-                out = self._encoder.embed_batch(x)
+        with self._lock, self._torch.no_grad():
+            out = self._encoder.embed_batch(x)
         return np.asarray(out, dtype=np.float32)
 
     # ------------------------------------------------------------ 打分

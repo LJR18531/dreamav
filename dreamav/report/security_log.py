@@ -38,7 +38,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 SEPARATOR = ">" * 80
 
@@ -49,9 +49,7 @@ def _single_line(value: Any) -> str:
     out: list[str] = []
     for ch in text:
         code = ord(ch)
-        if ch in "\r\n\t":
-            out.append(" ")
-        elif code < 32 or code == 127:
+        if ch in "\r\n\t" or code < 32 or code == 127:
             out.append(" ")
         else:
             out.append(ch)
@@ -263,7 +261,7 @@ class SecurityLog:
     def _backup_path(self) -> Path:
         return self.path.with_suffix(self.path.suffix + ".1")
 
-    def load(self) -> "SecurityLog":
+    def load(self) -> SecurityLog:
         if self._loaded:
             return self
         self._loaded = True
@@ -278,8 +276,7 @@ class SecurityLog:
                 index = _tail_event_index(candidate)
             except OSError:
                 continue
-            if index > self._index:
-                self._index = index
+            self._index = max(self._index, index)
         return self
 
     def append(self, event: SecurityEvent) -> int:

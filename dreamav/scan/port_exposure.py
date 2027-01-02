@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .. import rust_core
 
@@ -147,7 +148,7 @@ def _collect_netstat(timeout: float = 15.0) -> list[dict[str, Any]]:
     kwargs: dict[str, Any] = dict(capture_output=True, timeout=float(timeout), check=False,
                                   stdin=subprocess.DEVNULL)
     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run([_netstat_exe(), "-ano"], **kwargs)  # noqa: S603 - fixed system command
+    proc = subprocess.run([_netstat_exe(), "-ano"], **kwargs)
     stdout = _decode_output(proc.stdout)
     stderr = _decode_output(proc.stderr)
     if int(proc.returncode) != 0:
@@ -188,8 +189,7 @@ def _normalize_scope(address: str) -> str:
     addr = str(address or "").strip().lower()
     if addr.startswith("[") and addr.endswith("]"):
         addr = addr[1:-1]
-    if addr.startswith("::ffff:"):
-        addr = addr[7:]
+    addr = addr.removeprefix("::ffff:")
     if addr in ("", "*", "0.0.0.0", "::"):
         return "all"
     if addr == "localhost" or addr == "::1" or addr.startswith("127."):

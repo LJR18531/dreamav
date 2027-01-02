@@ -2542,7 +2542,7 @@
     heuristic: '高启发 扫描范围', zeroday: '0日 自动化 攻击链', accel: 'NPU 推理加速',
     memory: '内存 自适应 优化', oem: 'OEM 外部引擎', install: '软件安装 拦截',
     driver: '驱动控制 驱动例外', exec: '程序执行控制', sensitive: '敏感数据 权限',
-    zerotrust: '零信任 勒索防护', logs: '智能安全日志 系统事件', pwdguard: '密码保护',
+    zerotrust: '零信任 勒索防护', logs: '智能安全日志 系统事件',
     brute: '爆破防护', traffic: '流量内容 抓取', capture: '抓包工具', encrypted: '加密流量 后量子 证书',
     web: 'Web 扫描 排除项', passwords: '密码管理器', identity: '身份泄漏监控',
     cleaner: '隐私清理', extensions: '浏览器插件', i18n: '界面语言 多语言 language locale',

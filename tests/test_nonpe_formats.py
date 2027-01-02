@@ -294,7 +294,8 @@ def test_pie_executable_with_interp_and_ransom_note_is_malicious():
 
 
 def test_shell_masscan_bruteforce_script_is_detected():
-    from dreamav.scan.scripts import SUSPICIOUS_THRESHOLD, analyze as script_analyze
+    from dreamav.scan.scripts import SUSPICIOUS_THRESHOLD
+    from dreamav.scan.scripts import analyze as script_analyze
 
     script = (
         b"#!/bin/bash\n"

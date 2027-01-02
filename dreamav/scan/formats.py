@@ -36,9 +36,9 @@ __all__ = [
     "FormatFinding",
     "analyze",
     "find_embedded_pe",
+    "looks_like_html",
     "looks_like_lnk",
     "looks_like_rtf",
-    "looks_like_html",
 ]
 
 # 这些后缀明确是“文本/源码/文档/容器”，不属于“改后缀的脚本”场景。
@@ -283,10 +283,10 @@ def _scan_lnk(data: bytes, label: str) -> FormatFinding | None:
 # ---------------------------------------------------------------------------
 
 _RTF_OBJ_RE = re.compile(
-    r"\\(?:objdata|objupdate|objautolink|objclass|objemb|objlink|object)\b", re.I
+    r"\\(?:objdata|objupdate|objautolink|objclass|objemb|objlink|object)\b", re.IGNORECASE
 )
 _RTF_EQ_RE = re.compile(r"(?:equation\.3|equation\s+native|mathtype|word\.document|"
-                        r"package|ole\s+object)", re.I)
+                        r"package|ole\s+object)", re.IGNORECASE)
 _HEX_BLOB_RE = re.compile(rb"\\'?([0-9a-fA-F]{40,})")
 
 
@@ -353,11 +353,11 @@ def _scan_rtf(data: bytes, label: str) -> FormatFinding | None:
 # HTML / HTA
 # ---------------------------------------------------------------------------
 
-_HTML_MAGIC_RE = re.compile(rb"^\s*(?:<!doctype\s+html|<html|<head|<body|<script|<meta|<iframe)", re.I)
-_HTML_SCRIPT_RE = re.compile(rb"<script[^>]*>(.*?)</script>", re.I | re.S)
+_HTML_MAGIC_RE = re.compile(rb"^\s*(?:<!doctype\s+html|<html|<head|<body|<script|<meta|<iframe)", re.IGNORECASE)
+_HTML_SCRIPT_RE = re.compile(rb"<script[^>]*>(.*?)</script>", re.IGNORECASE | re.DOTALL)
 _HTML_UNESCAPE_RE = re.compile(
     rb"(?:document\.write\s*\(\s*unescape|unescape\s*\(\s*%3[cC]|<script[^>]*>[^<]{0,200}unescape)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -375,7 +375,7 @@ def _decode_html_obfuscation(text: str, depth: int = 0) -> str:
     for match in re.finditer(
         r"(?:document\.write|eval)\s*\(\s*unescape\s*\(\s*[\"']([^\"']{20,200000})[\"']\s*\)",
         text,
-        re.I,
+        re.IGNORECASE,
     ):
         payload = match.group(1)
         try:
@@ -390,7 +390,7 @@ def _decode_html_obfuscation(text: str, depth: int = 0) -> str:
     return out
 
 
-_HTML_SCRIPT_BLOCK_RE = re.compile(r"<script([^>]*)>(.*?)</script>", re.I | re.S)
+_HTML_SCRIPT_BLOCK_RE = re.compile(r"<script([^>]*)>(.*?)</script>", re.IGNORECASE | re.DOTALL)
 _HTML_EVENT_ATTR_RE = re.compile(
     r"""(?is)\bon[a-z]{3,20}\s*=\s*(?:"([^"]{12,})"|'([^']{12,})'|([^\s>]{15,}))"""
 )
@@ -792,7 +792,7 @@ def _scan_ooxml_structure(data: bytes, label: str = "") -> FormatFinding | None:
 
         def resolve_target(owner: str, target: str) -> str:
             text = str(target or "").replace("\\", "/").strip()
-            if not text or text.startswith("/") or re.match(r"^[a-z][a-z0-9+.-]*:", text, re.I):
+            if not text or text.startswith("/") or re.match(r"^[a-z][a-z0-9+.-]*:", text, re.IGNORECASE):
                 return ""
             joined = posixpath.normpath(posixpath.join(owner, text))
             if joined.startswith("../") or joined == "..":
@@ -826,7 +826,7 @@ def _scan_ooxml_structure(data: bytes, label: str = "") -> FormatFinding | None:
                 target = str(element.attrib.get("Target") or "").strip()
                 mode = str(element.attrib.get("TargetMode") or "").strip().lower()
                 external = mode == "external" or bool(
-                    re.match(r"^(?:https?:|file:|\\\\|//)", target, re.I))
+                    re.match(r"^(?:https?:|file:|\\\\|//)", target, re.IGNORECASE))
                 if tail == "vbaproject":
                     if external:
                         findings.append(FormatFinding(
@@ -865,7 +865,7 @@ def _scan_ooxml_structure(data: bytes, label: str = "") -> FormatFinding | None:
                             ["ooxml_vba_project", "ooxml_vba_project_unparsed"],
                         ))
                 elif external and tail in _OOXML_ACTIVE_REL_TYPES and re.match(
-                        r"^(?:https?://|\\\\|//)", target, re.I):
+                        r"^(?:https?://|\\\\|//)", target, re.IGNORECASE):
                     findings.append(FormatFinding(
                         "ooxml", "suspicious", 0.78,
                         [f"OOXML 主动关系 {tail} 指向远程地址：{target[:180]}"],

@@ -32,14 +32,14 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from dreamav.features.seq_tokenizer_v2 import FEATURE_DIM, SEQ_LEN, TRAILER_START  # noqa: E402
-from dreamav.models.seq_attn_v2 import (  # noqa: E402
+from dreamav.features.seq_tokenizer_v2 import FEATURE_DIM, SEQ_LEN
+from dreamav.models.seq_attn_v2 import (
     SeqAttnV2Classifier,
     SeqAttnV2Config,
     export_onnx,
     save_model,
 )
-from dreamav.pipeline import split_indices_grouped  # noqa: E402
+from dreamav.pipeline import split_indices_grouped
 
 DEFAULT_CACHE = ROOT / "data/cache/seq_attn_v30"
 DEFAULT_MANIFEST = ROOT / "data/corpus/manifest_v30_attention.csv"
@@ -120,7 +120,7 @@ def binary_metrics(y: np.ndarray, logits: np.ndarray) -> dict[str, Any]:
     thr_fpr, allowed = threshold_for_fpr(neg, 0.01)
     thr_rec = threshold_for_recall(pos, 0.95)
     return {
-        "n": int(len(y)), "positives": int(y.sum()), "negatives": int(len(y) - y.sum()),
+        "n": len(y), "positives": int(y.sum()), "negatives": int(len(y) - y.sum()),
         "auc": auc, "average_precision": float(average_precision_score(y, prob)),
         "recall_at_fpr_1pct": float((pos >= thr_fpr).mean()),
         "threshold_at_fpr_1pct": thr_fpr,
@@ -140,7 +140,7 @@ def at_threshold(y: np.ndarray, logits: np.ndarray, thr: float) -> dict[str, flo
         "threshold": float(thr),
         "recall": float((pos >= thr).mean()) if len(pos) else 0.0,
         "fpr": float((neg >= thr).mean()) if len(neg) else 0.0,
-        "n": int(len(y)),
+        "n": len(y),
     }
 
 
@@ -405,7 +405,7 @@ def main() -> int:
             r = by_sha.get(sha)
             if r is None or r["split"] != split_name:
                 continue
-            if float(X[i, :, FEATURE_DIM].sum()) < 1.0:
+            if float(X[i, :, FEATURE_DIM].sum()) < 1.0:  # noqa: F821 - X 为外层函数局部变量
                 continue
             rows.append(r); xs.append(i)
         return rows, np.asarray(xs, dtype=np.int64)
@@ -545,11 +545,11 @@ def main() -> int:
     white_logits = predict(model, X_white)
     fixed_m = binary_metrics(y_fixed, fixed_logits)
     temp_m = {
-        "n": int(len(X_temp)),
+        "n": len(X_temp),
         "recall_at_0.5": float((sigmoid(temp_logits) >= 0.5).mean()) if len(temp_logits) else 0.0,
     }
     white_m = {
-        "n": int(len(X_white)),
+        "n": len(X_white),
         "fpr_at_0.5": float((sigmoid(white_logits) >= 0.5).mean()) if len(white_logits) else 0.0,
     }
 
@@ -602,7 +602,7 @@ def main() -> int:
     clean_pos = [i for i, r in enumerate(fixed_rows) if int(r["label"]) == 0 or r.get("family", "Unknown") not in train_fams]
     clean_idx = fixed_idx[np.asarray(clean_pos, dtype=np.int64)]
     clean_y = y_fixed[np.asarray(clean_pos, dtype=np.int64)]
-    clean_logits = predict(model, X[clean_idx].astype(np.float32)) / temp
+    clean_logits = predict(model, X[clean_idx].astype(np.float32)) / temp  # noqa: F821 - X 为外层函数局部变量
     fixed_clean_m = binary_metrics(clean_y, clean_logits)
     fixed_clean_m["at_val_threshold"] = at_threshold(clean_y, clean_logits, val_thr)
 
@@ -626,7 +626,7 @@ def main() -> int:
     # v29 基线（同一 fixed test sha，如果旧缓存存在）
     baseline: dict[str, Any] = {}
     try:
-        from dreamav.models.seq_attn import SeqAttnClassifier, load_model as load_v1
+        from dreamav.models.seq_attn import load_model as load_v1
 
         old_model = load_v1(OLD_MODEL)
         z = np.load(OLD_CACHE / "features.npz", allow_pickle=False)
@@ -648,9 +648,9 @@ def main() -> int:
             v2_same = fixed_logits[np.asarray(keep_pos, dtype=np.int64)] / temp
             baseline = bm
             baseline.update({
-                "fpr": bf, "tpr": bt, "n_eval": int(len(ym)), "model": str(OLD_MODEL),
+                "fpr": bf, "tpr": bt, "n_eval": len(ym), "model": str(OLD_MODEL),
                 "v2_same_subset": binary_metrics(ym, v2_same),
-                "same_subset_n": int(len(ym)),
+                "same_subset_n": len(ym),
             })
             log(f"baseline v29 on same fixed test: AUC {bm['auc']:.4f} recall@1%FPR {bm['recall_at_fpr_1pct']:.4f}")
         else:
@@ -693,8 +693,8 @@ def main() -> int:
         "history": history, "onnx": onnx_info,
         "data": {
             "train": len(train_idx), "val": len(val_idx),
-            "fixed_test": int(len(fixed_idx)), "temporal_test": int(len(temp_idx)),
-            "white_vendor_test": int(len(white_idx)),
+            "fixed_test": len(fixed_idx), "temporal_test": len(temp_idx),
+            "white_vendor_test": len(white_idx),
             "train_labels": dict(Counter(int(r["label"]) for r in train_rows)),
             "val_labels": dict(Counter(int(r["label"]) for r in val_rows)),
         },

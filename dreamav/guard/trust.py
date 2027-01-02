@@ -39,11 +39,11 @@ from .context import (
 )
 
 __all__ = [
-    "CallerTrust",
-    "LEVEL_SYSTEM",
     "LEVEL_PUBLISHER",
-    "LEVEL_UNTRUSTED",
+    "LEVEL_SYSTEM",
     "LEVEL_UNKNOWN",
+    "LEVEL_UNTRUSTED",
+    "CallerTrust",
     "evaluate",
     "is_under_windows",
     "peek",
@@ -76,7 +76,7 @@ _WINDOWS_WRITABLE = (
 MAX_CACHE = 4096
 MAX_VERSION_BYTES = 32 * 1024 * 1024
 
-_CACHE: "OrderedDict[tuple[str, int, int], CallerTrust]" = OrderedDict()
+_CACHE: OrderedDict[tuple[str, int, int], CallerTrust] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
@@ -88,8 +88,7 @@ def system_root() -> str:
 
 def _norm(path: str | os.PathLike[str]) -> str:
     text = os.path.normcase(os.path.abspath(os.path.expandvars(str(path or ""))))
-    if text.startswith("\\\\?\\"):
-        text = text[4:]
+    text = text.removeprefix("\\\\?\\")
     return text
 
 

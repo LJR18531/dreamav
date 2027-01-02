@@ -14,9 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from ..elevation import is_admin
-from .tagging import (debug_tagging_status, ifeo_wesp_permissions,
-                      pe_has_integrity_check, preview_build_supported,
-                      token_wesp_claim, windows_build_info)
+from .tagging import (
+    debug_tagging_status,
+    ifeo_wesp_permissions,
+    pe_has_integrity_check,
+    preview_build_supported,
+    token_wesp_claim,
+    windows_build_info,
+)
 
 WINDOWS_11_MIN_BUILD = 22000
 WESP_REQUIREMENT_TEXT = (

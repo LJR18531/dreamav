@@ -34,7 +34,8 @@ Base64 的 374KB JS 也在几毫秒内（Base64 解码有数量/长度上限）�
 from __future__ import annotations
 
 import os
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 # 与 dreamav/config.py 的 verdict 阈值保持一致。脚本链只负责把 clean 抬到
 # suspicious，因此最终分数被硬性截断在恶意阈值之下（留 0.01 余量）。
@@ -101,7 +102,7 @@ class ScriptResult:
                  报告使用；与 signals 一一对应。
     """
 
-    __slots__ = ("score", "signals", "reasons", "kind", "applicable", "evidence", "intent")
+    __slots__ = ("applicable", "evidence", "intent", "kind", "reasons", "score", "signals")
 
     def __init__(
         self,
@@ -553,13 +554,13 @@ def analyze_file(path: str | os.PathLike[str]) -> ScriptResult:
 
 
 __all__ = [
-    "SCRIPT_EXTENSIONS",
-    "SUSPICIOUS_THRESHOLD",
     "MALICIOUS_THRESHOLD",
     "SCORE_CAP",
-    "SIGNAL_WEIGHTS",
+    "SCRIPT_EXTENSIONS",
     "SIGNAL_FAMILIES",
     "SIGNAL_ROLES",
+    "SIGNAL_WEIGHTS",
+    "SUSPICIOUS_THRESHOLD",
     "ScriptResult",
     "analyze",
     "analyze_file",

@@ -241,7 +241,7 @@ def test_office_macro_errors_and_collector():
 
     failed = office_macro_audit.scan_office_macro_audit(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = office_macro_audit.scan_office_macro_audit(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = office_macro_audit.scan_office_macro_audit(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
 

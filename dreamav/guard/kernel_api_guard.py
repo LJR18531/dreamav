@@ -272,7 +272,7 @@ def kernel_event_audit(event: dict[str, Any]) -> dict[str, Any]:
         action = "kernel_api_guard_observed"
         severity = "info"
         verdict = "info"
-    ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     owner = str(event.get("owner") or "system")
     owner_id = int(event.get("owner_id") or 0)
     etype = str(event.get("type") or "")

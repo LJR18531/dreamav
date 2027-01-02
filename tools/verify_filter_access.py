@@ -179,9 +179,15 @@ def _main() -> int:
         sys.path.insert(0, str(ROOT))
     from dreamav.r0.client import dos_to_native_path
     from dreamav.r0.filter_client import (
-        ACCESS_PERM_ALL, ACCESS_PERM_DELETE,
-        ACCESS_PERM_READ, ACCESS_PERM_RENAME, ACCESS_PERM_WRITE, PROTECT_PORT,
-        FilterClient, FilterError, filter_status, probe_filter,
+        ACCESS_PERM_ALL,
+        ACCESS_PERM_DELETE,
+        ACCESS_PERM_READ,
+        ACCESS_PERM_RENAME,
+        ACCESS_PERM_WRITE,
+        PROTECT_PORT,
+        FilterClient,
+        filter_status,
+        probe_filter,
     )
 
     report = Report()
@@ -368,7 +374,8 @@ def _main() -> int:
         print(f"[FAIL] 实机测试异常: {type(exc).__name__}: {exc}")
     finally:
         try:
-            from dreamav.r0.filter_client import FilterClient as _FC, PROTECT_PORT as _PP
+            from dreamav.r0.filter_client import PROTECT_PORT as _PP
+            from dreamav.r0.filter_client import FilterClient as _FC
             with _FC(_PP) as _c:
                 _c.access_clear()
         except Exception:  # noqa: BLE001

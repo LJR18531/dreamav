@@ -2,20 +2,19 @@
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
 
 import pytest
 
 from dreamav.r0.client import dos_to_native_path
 from dreamav.r0.filter_client import (
+    FilterClient,
+    FilterError,
     _Control,
     _FileMessage,
     _FilterMessageHeader,
     _FilterStatus,
-    _ReplyPacket,
-    FilterClient,
-    FilterError,
     _message_dict,
+    _ReplyPacket,
     native_to_dos_path,
     probe_filter,
 )

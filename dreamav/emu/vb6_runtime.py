@@ -647,8 +647,7 @@ VB_ORDINAL_NAMES = {
 
 
 def _strip_prefix(name: str) -> str:
-    if name.startswith("unmodeled:"):
-        name = name[len("unmodeled:"):]
+    name = name.removeprefix("unmodeled:")
     return name
 
 
@@ -734,7 +733,6 @@ VB_HELPER_STACK_ARGS = {
     "__vbaStrCopy": 0,
     "__vbaStrVarMove": 0,
     "__vbaStrErrVarCopy": 0,
-    "__vbaVarMove": 0,
     "__vbaStrCat": 2,
     "__vbaVarCat": 2,
     "__vbaStrCmp": 2,
@@ -776,7 +774,6 @@ VB_HELPER_STACK_ARGS = {
     "__vbaExitProc": 0,
     "__vbaSetSystemError": 0,
     "__vbaStrToAnsi": 2,
-    "__vbaStrToUnicode": 2,
     "rtcDoEvents": 0,
     "rtcRandomize": 1,
     "rtcMakeDir": 1,

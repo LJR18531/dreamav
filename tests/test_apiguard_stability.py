@@ -3,14 +3,13 @@ import re
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1] / "driver" / "DreamAVApiGuard"
 
 
 def _function(source, name):
     # A top-level closing brace ends a function in these two translation units.
     text = (ROOT / source).read_text(encoding="utf-8")
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     return text.split(name + "(", 1)[1].split("\n}", 1)[0]
 
 

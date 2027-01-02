@@ -189,10 +189,7 @@ def analyze_browser_policy(record: dict[str, Any]) -> dict[str, Any]:
     proxy_server = values.get("proxyserver", "")
     proxy_pac = values.get("proxypacurl", "")
     # direct/system 模式会忽略遗留的 ProxyServer/PAC 值，不应据此误报
-    if proxy_mode == "direct":
-        proxy_server = ""
-        proxy_pac = ""
-    elif proxy_mode == "system":
+    if proxy_mode == "direct" or proxy_mode == "system":
         proxy_server = ""
         proxy_pac = ""
     if proxy_mode not in ("", "system", "direct") or proxy_server or proxy_pac:
@@ -243,9 +240,7 @@ def analyze_browser_extension(record: dict[str, Any]) -> dict[str, Any]:
         return _finish(row)
     disabled = str(state_raw).strip() == "0" or str(record.get("enabled") or "").strip().lower() in ("0", "false")
     disable_reasons = record.get("disable_reasons")
-    if isinstance(disable_reasons, (list, tuple, set, dict)) and len(disable_reasons) > 0:
-        disabled = True
-    elif isinstance(disable_reasons, int) and not isinstance(disable_reasons, bool) and disable_reasons != 0:
+    if isinstance(disable_reasons, (list, tuple, set, dict)) and len(disable_reasons) > 0 or isinstance(disable_reasons, int) and not isinstance(disable_reasons, bool) and disable_reasons != 0:
         disabled = True
     if disabled:
         row["severity"] = "none"

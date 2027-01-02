@@ -36,7 +36,7 @@
 
 DLL 可选。本机复现编译（Visual Studio 自带 MSVC；CMakeLists 里的 clang 参数不适用）：
 
-    call "%DREAMAV_VS_ROOT%\VC\Auxiliary\Build\vcvars64.bat" && ^
+    call "%DREAMAV_VS_ROOT%\\VC\\Auxiliary\\Build\\vcvars64.bat" && ^
         cl /nologo /LD /MT /O2 /std:c++20 /EHsc /DSAMS_EXPORTS /arch:AVX2 ^
         /I artifacts\\anvil\\include /Fo:artifacts\\anvil\\build\\ ^
         /Fe:artifacts\\anvil\\build\\anvil-sams.dll artifacts\\anvil\\src_sams.cpp
@@ -54,8 +54,8 @@ import platform
 import statistics
 import sys
 import time
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -502,8 +502,7 @@ class MaskedSamsEngine:
                 mask = sig.mask[k]
                 if mask == 0xFF:
                     run += 1
-                    if run > best:
-                        best = run
+                    best = max(best, run)
                 else:
                     run = 0
                 words = lookup[(mask, sig.pattern[k])]
@@ -792,7 +791,11 @@ def scan_with_locator(matcher, data: bytes, limit: int, locator: AnchorLocator) 
     返回 dict：hits / n_candidates / n_verify / n_b_class_hits / fallback。
     语义与产品逐行对应（偏移升序、同偏移精确桶在前、8 条上限、B 类与全通配）。
     """
-    from dreamav.packers.peid import _SCAN_CANDIDATE_CAP, _SCAN_HIT_LIMIT, MIN_SCAN_BYTES
+    from dreamav.packers.peid import (
+        _SCAN_CANDIDATE_CAP,
+        _SCAN_HIT_LIMIT,
+        MIN_SCAN_BYTES,
+    )
 
     index = matcher._index
     result = {"hits": [], "n_candidates": 0, "n_verify": 0, "n_b_hits": 0, "fallback": False}
@@ -1014,7 +1017,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     # ---- 导入产品代码（失败时给出清晰提示）
     try:
         from dreamav.features.pe_features import PEFeatureExtractor, keyword_hits
-        from dreamav.packers.peid import PeidMatcher, clear_index_cache, entry_point_offset
+        from dreamav.packers.peid import (
+            PeidMatcher,
+            clear_index_cache,
+            entry_point_offset,
+        )
         from dreamav.rules.yara_engine import YaraEngine
     except Exception as exc:  # pragma: no cover
         print(f"[FATAL] 无法导入 dreamav: {type(exc).__name__}: {exc}")

@@ -52,6 +52,8 @@ def test_non_mz_input_uses_gated_ruleset(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not YARA_AVAILABLE, reason="yara-python 未安装")
 def test_external_rules_compile_cleanly():
+    if not any(any(Path(d).glob("*.yar*")) for d in EXTERNAL_RULE_DIRS):
+        pytest.skip("外部 YARA 规则目录未配置")
     engine = YaraEngine(EXTERNAL_RULE_DIRS, enabled=True)
     count = engine.load(force=True)
     assert count > 0

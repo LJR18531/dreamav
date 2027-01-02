@@ -639,7 +639,7 @@ def test_antianalysis_nt_events() -> None:
 class _KeepEmulator(core.Emulator):
     """跑完后保留 unicorn 实例，便于断言内存状态。"""
 
-    def _close_uc(self) -> None:  # noqa: D102
+    def _close_uc(self) -> None:
         pass
 
 

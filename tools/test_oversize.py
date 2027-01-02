@@ -37,9 +37,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from dreamav.config import ANALYSIS_MAX_BYTES, load_config  # noqa: E402
-from dreamav.scan.engine import ScanEngine  # noqa: E402
-from dreamav.scan.verdict import ScanResult, Verdict  # noqa: E402
+from dreamav.config import ANALYSIS_MAX_BYTES, load_config
+from dreamav.scan.engine import ScanEngine
+from dreamav.scan.verdict import ScanResult, Verdict
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -295,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
             ms = (time.perf_counter() - t0) * 1000.0
             big_results[path.name] = result
             name = path.name
-            reasons = " | ".join(result.reasons)
+            " | ".join(result.reasons)
             check(f"T2 {name[:44]} sha256 与 manifest 一致",
                   result.sha256 == row["sha256"], f"{result.sha256[:16]} vs {row['sha256'][:16]}")
             check(f"T2 {name[:44]} 未截断（{int(row['real_size']) / 1048576:.0f}MB < cap）",

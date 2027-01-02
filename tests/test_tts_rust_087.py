@@ -11,8 +11,8 @@ from dreamav.guard import api_rulepack as rp
 from dreamav.guard.ai_assistant import (
     AI_SCHEMA,
     DEFAULT_TTS_ASSET_BASE_URL,
-    GuardAiAssistant,
     TTS_ENGINES,
+    GuardAiAssistant,
     _clamp_loaded_config,
 )
 from dreamav.guard.api_defense import (

@@ -66,12 +66,10 @@ def _ensure_python_deps() -> bool:
     except Exception:  # pragma: no cover - 运行环境缺依赖
         _pefile = None
     try:
-        from capstone import (  # type: ignore
-            CS_ARCH_X86 as _cs_arch_x86,
-            CS_MODE_32 as _cs_mode_32,
-            CS_MODE_64 as _cs_mode_64,
-            Cs as _Cs,
-        )
+        from capstone import CS_ARCH_X86 as _cs_arch_x86  # type: ignore
+        from capstone import CS_MODE_32 as _cs_mode_32
+        from capstone import CS_MODE_64 as _cs_mode_64
+        from capstone import Cs as _Cs
     except Exception:  # pragma: no cover
         _Cs = None
         _cs_arch_x86 = _cs_mode_32 = _cs_mode_64 = 0
@@ -84,19 +82,19 @@ def _ensure_python_deps() -> bool:
     return _PY_DEPS_STATE
 
 __all__ = [
-    "inspect_pe_infection",
     "clean_pe_infection_copy",
+    "inspect_pe_infection",
     "repair_pe_infection_bytes",
 ]
 
 _MAGIC_COOKIE_X86 = b"\xbf\x4e\xe6\x40\xbb"
 _MAGIC_COOKIE_X64 = b"\x32\xa2\xdf\x2d\x99\x2b\x00\x00"
 _HEAP_INIT_RE = re.compile(
-    rb"\x33\xc0\x6a\x00\x39\x44\x24\x08\x68....\x0f\x94\xc0\x50\xff\x15....", re.S
+    rb"\x33\xc0\x6a\x00\x39\x44\x24\x08\x68....\x0f\x94\xc0\x50\xff\x15....", re.DOTALL
 )
-_HEAP_CALL_RE = re.compile(rb"\x6a\x01\xe8....\x59\x85\xc0\x75.", re.S)
-_SEH_CALL_RE = re.compile(rb"\x6a.\x68....\xe8....", re.S)
-_TLS_CALLBACK_RE = re.compile(rb"\x55(?:\x8b\xec|\x89\xe5)\x8b\x45\x0c\x83\xf8\x03", re.S)
+_HEAP_CALL_RE = re.compile(rb"\x6a\x01\xe8....\x59\x85\xc0\x75.", re.DOTALL)
+_SEH_CALL_RE = re.compile(rb"\x6a.\x68....\xe8....", re.DOTALL)
+_TLS_CALLBACK_RE = re.compile(rb"\x55(?:\x8b\xec|\x89\xe5)\x8b\x45\x0c\x83\xf8\x03", re.DOTALL)
 
 _HOOK_LABELS = {
     "msvc_cookie_hook": "MSVC 安全 Cookie 入口调用劫持",
@@ -498,11 +496,7 @@ def _walk_stubs(pe: _PE, start: int, protected: set[int], max_insns: int = 4000)
                 if op.startswith("0x"):
                     todo.append(int(op, 16) - pe.base)
                 break
-            if m.startswith("j") and m != "jmp":
-                if op.startswith("0x"):
-                    todo.append(int(op, 16) - pe.base)
-                a = ni
-            elif m == "call":
+            if m.startswith("j") and m != "jmp" or m == "call":
                 if op.startswith("0x"):
                     todo.append(int(op, 16) - pe.base)
                 a = ni
@@ -530,7 +524,7 @@ def _section_repair_plan(pe: _PE) -> dict[str, Any] | None:
     if last_raw <= 0 or int(last.PointerToRawData) <= 0:
         return None
     fa = int(pe.pe.OPTIONAL_HEADER.FileAlignment) or 0x200
-    sa = int(pe.pe.OPTIONAL_HEADER.SectionAlignment) or 0x1000
+    int(pe.pe.OPTIONAL_HEADER.SectionAlignment) or 0x1000
     hits: list[tuple[int, int, int]] = []  # (index, end_offset_in_section, dir_size)
     for idx, dd in enumerate(pe.pe.OPTIONAL_HEADER.DATA_DIRECTORY):
         if idx == 4:  # security 目录保存的是文件偏移，不是 RVA
@@ -861,7 +855,7 @@ def _rsrc_tree_metrics(pe: _PE, sec) -> dict[str, Any] | None:
     if max_end <= 0 or max_end > raw_size:
         return None
     return {
-        "leaf_count": int(len(leaves)),
+        "leaf_count": len(leaves),
         "max_end": int(max_end),
         "leaves": tuple(sorted(leaves)),
         "dd2_rva": int(dd2_rva),
@@ -1109,7 +1103,7 @@ def _appended_rsrc_section_plan(
         "removed_file_bytes": int(raw_size),
         "inferred_file_end": int(ptr),
         "remaining_sections": int(num_sections - 1),
-        "duplicate_rsrc_count": int(len(rsrc_indices)),
+        "duplicate_rsrc_count": len(rsrc_indices),
         "rsrc_entropy": round(float(entropy), 4),
         "characteristics_before": hex(chars),
         "characteristics_after": "",
@@ -1190,7 +1184,7 @@ def _inspect_duplicate_rsrc_section_variant(pe: _PE) -> dict[str, Any] | None:
         "architecture": "x64" if pe.is64 else "x86",
         "repairs": [],
         "section_repair": plan,
-        "duplicate_rsrc_count": int(len(rsrc_indices)),
+        "duplicate_rsrc_count": len(rsrc_indices),
         "resource_leaves": int(leaf_count),
         "rsrc_raw_size": int(raw_size),
         "rsrc_entropy": round(entropy, 4),
@@ -1268,7 +1262,7 @@ def _detect_hook(pe: _PE) -> dict[str, Any] | None:
                 if s is pe.last:
                     continue
                 raw = pe.data[s.PointerToRawData:s.PointerToRawData + s.SizeOfRawData]
-                for m in re.finditer(rb"\xe9....\x00", raw, re.S):
+                for m in re.finditer(rb"\xe9....\x00", raw, re.DOTALL):
                     rva = s.VirtualAddress + m.start()
                     tgt = rva + 5 + struct.unpack("<i", raw[m.start() + 1:m.start() + 5])[0]
                     if pe.code_sec_of(tgt) is None:
@@ -1684,7 +1678,7 @@ def _repair_reloc_payload_bytes(
     old_ptr = int(last.PointerToRawData)
     old_raw = int(last.SizeOfRawData)
     old_end = old_ptr + old_raw
-    old_vsize = int(last.Misc_VirtualSize)
+    int(last.Misc_VirtualSize)
     orig_raw = int(plan.get("orig_raw_size") or 0)
     orig_vsize = int(plan.get("orig_virtual_size") or 0)
     fa = int(pe.pe.OPTIONAL_HEADER.FileAlignment) or 0x200
@@ -2494,7 +2488,7 @@ def repair_pe_infection_bytes(data: bytes) -> tuple[bytes | None, dict[str, Any]
                         all_restored = False
                         break
             elif typ == "tls_callback":
-                size = int(r.get("size") or (8 if out_pe_view.is64 else 4))
+                int(r.get("size") or (8 if out_pe_view.is64 else 4))
                 if int.from_bytes(raw_now, "little") != out_pe_view.base + restored:
                     all_restored = False
                     break

@@ -27,8 +27,9 @@ import socket
 import struct
 import subprocess
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 KIND_LABELS = {
     "interface_lease": "DHCP 租约",
@@ -219,7 +220,7 @@ def _parse_time(value: Any) -> float | None:
         try:
             import datetime as _dt
             base = _dt.datetime.strptime(text[:14], "%Y%m%d%H%M%S")
-            return base.replace(tzinfo=_dt.timezone.utc).timestamp()
+            return base.replace(tzinfo=_dt.UTC).timestamp()
         except ValueError:
             return None
     try:
@@ -563,7 +564,7 @@ def _udp_discover(packet: bytes, xid: int, timeout: float = 3.0, *,
             sock.settimeout(remaining)
             try:
                 data, addr = sock.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 break
             except OSError:
                 break
