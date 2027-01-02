@@ -41,7 +41,7 @@ import struct
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import pefile
 
@@ -54,14 +54,11 @@ _HOST_SYSTEM_DLL_CACHE: dict[str, bytes] = {}
 # 有机会完成；纯计算空转、已有可执行内存载荷和强行为样本不会触发，避免拖慢普通样本。
 DEEP_STALL_EXTEND_INSNS = 200_000_000
 
-from .vb6_runtime import (
-    VB_ORDINAL_NAMES as _VB_ORDINAL_NAMES,
-    VB_HELPER_STACK_ARGS as _VB_HELPER_STACK_ARGS,
-    is_vb_runtime_helper as _is_vb_runtime_helper,
-    is_vb_thun_rtmain as _is_vb_thun_rtmain,
-    normalize_vb_name as _normalize_vb_name,
-)
 from .locale_data import LOCALE_INFO_EN_US
+from .vb6_runtime import VB_HELPER_STACK_ARGS as _VB_HELPER_STACK_ARGS
+from .vb6_runtime import is_vb_runtime_helper as _is_vb_runtime_helper
+from .vb6_runtime import is_vb_thun_rtmain as _is_vb_thun_rtmain
+from .vb6_runtime import normalize_vb_name as _normalize_vb_name
 from .vb6_rva_layout import _VB6_RVA_LAYOUTS
 
 try:  # capstone 只用于「未建模 API 的栈清理字节数」估计，缺失也能跑
@@ -87,9 +84,6 @@ from unicorn import (
     UC_HOOK_MEM_READ,
     UC_HOOK_MEM_UNMAPPED,
     UC_HOOK_MEM_WRITE,
-    UC_MEM_READ,
-    UC_MEM_READ_PROT,
-    UC_MEM_READ_UNMAPPED,
     UC_MEM_WRITE,
     UC_MEM_WRITE_PROT,
     UC_MEM_WRITE_UNMAPPED,
@@ -103,8 +97,6 @@ from unicorn import (
 from unicorn.unicorn_py3.unicorn import uclib as _uclib
 from unicorn.x86_const import (
     UC_X86_INS_CPUID,
-    UC_X86_INS_RDTSC,
-    UC_X86_INS_RDTSCP,
     UC_X86_REG_CS,
     UC_X86_REG_DS,
     UC_X86_REG_EAX,
@@ -115,22 +107,21 @@ from unicorn.x86_const import (
     UC_X86_REG_EDX,
     UC_X86_REG_EFLAGS,
     UC_X86_REG_EIP,
+    UC_X86_REG_ES,
     UC_X86_REG_ESI,
     UC_X86_REG_ESP,
-    UC_X86_REG_ES,
     UC_X86_REG_FS,
     UC_X86_REG_GDTR,
     UC_X86_REG_GS,
-    UC_X86_REG_SS,
     UC_X86_REG_GS_BASE,
+    UC_X86_REG_R8,
+    UC_X86_REG_R9,
     UC_X86_REG_R10,
     UC_X86_REG_R11,
     UC_X86_REG_R12,
     UC_X86_REG_R13,
     UC_X86_REG_R14,
     UC_X86_REG_R15,
-    UC_X86_REG_R8,
-    UC_X86_REG_R9,
     UC_X86_REG_RAX,
     UC_X86_REG_RBP,
     UC_X86_REG_RBX,
@@ -140,6 +131,7 @@ from unicorn.x86_const import (
     UC_X86_REG_RIP,
     UC_X86_REG_RSI,
     UC_X86_REG_RSP,
+    UC_X86_REG_SS,
 )
 
 PAGE = 0x1000
@@ -205,7 +197,7 @@ class Budget:
     max_dumps: int = 4
 
     @classmethod
-    def from_value(cls, value: "Budget | dict[str, Any] | None") -> "Budget":
+    def from_value(cls, value: Budget | dict[str, Any] | None) -> Budget:
         if value is None:
             return cls()
         if isinstance(value, cls):
@@ -737,7 +729,7 @@ def _parse_pe_imports_fast(data: bytes, layout: dict[str, Any]) -> list[tuple[st
     旧实现（pefile DIRECTORY_ENTRY_IMPORT/DELAY_IMPORT）一致：ordinal 导入名
     记为 ``dll!ordinal_N``，IAT 槽按 RVA 返回。
     """
-    sections = layout["sections"]
+    layout["sections"]
     size_headers = int(layout.get("size_of_headers") or 0)
     orig_base = int(layout.get("orig_image_base") or 0)
     dirs = layout.get("dirs") or []
@@ -880,7 +872,7 @@ def _parse_export_map(data: bytes, layout: dict[str, Any]) -> dict[str, int]:
     exp_rva, exp_size = dirs[0]
     if not exp_rva:
         return {}
-    sections = layout["sections"]
+    layout["sections"]
     size_headers = int(layout.get("size_of_headers") or 0)
     data_len = len(data)
     ranges = _normalized_section_ranges(layout, data_len)
@@ -2967,10 +2959,10 @@ class Emulator:
             # ntdll/user32 紧随其后。混淆壳按 64KB 步长向上扫描查找 kernel32、
             # ntdll 等模块时可连续命中，不会因中间未映射间隙提前读崩。
             start = 0x7FF800020000
-            candidates = [start + index * 0x10000 for index in range(0, 4096)]
+            candidates = [start + index * 0x10000 for index in range(4096)]
             limit = 0x00007FFFFFFFFFFF
         else:
-            candidates = [0x77000000 - index * 0x400000 for index in range(0, 96)]
+            candidates = [0x77000000 - index * 0x400000 for index in range(96)]
             limit = 0x7F000000
         for base in candidates:
             if base <= 0 or base + size > limit:
@@ -3721,7 +3713,7 @@ class Emulator:
 
     def _x87_note_call(self, name: str) -> None:
         try:
-            raw = name[len("unmodeled:"):] if name.startswith("unmodeled:") else name
+            raw = name.removeprefix("unmodeled:")
             self._trace.append((raw, (), 0))
             if self._last_api:
                 _tk = (self._last_api, raw)
@@ -3848,7 +3840,7 @@ class Emulator:
             pass
 
     def _try_x87_math_api(self, name: str) -> bool:
-        raw = name[len("unmodeled:"):] if name.startswith("unmodeled:") else name
+        raw = name.removeprefix("unmodeled:")
         short = raw.rsplit("!", 1)[-1].lower()
         op: str | None = None
         mode: str | None = None
@@ -4276,8 +4268,7 @@ class Emulator:
 
         def _try_reserve(start: int) -> int:
             base = (int(start) + 0xFFFF) & ~0xFFFF
-            if base < 0x10000:
-                base = 0x10000
+            base = max(base, 0x10000)
             while base + size <= limit:
                 conflict = self._range_conflict_end(base, size)
                 if not conflict:
@@ -4838,8 +4829,7 @@ class Emulator:
                 names_ptr = _id_arg(2)
                 cnames = int(_id_arg(3)) & 0xFFFFFFFF
                 out_ptr = _id_arg(5)
-                if cnames > 64:
-                    cnames = 64
+                cnames = min(cnames, 64)
                 for k in range(cnames):
                     nm = ""
                     np = self._read_ptr(names_ptr + k * 8) if names_ptr else 0
@@ -4863,7 +4853,7 @@ class Emulator:
                         self._write_u32(out_ptr + k * 4, did)
             elif slot == 6:  # Invoke(...)
                 did = int(_id_arg(1)) & 0xFFFFFFFF
-                wflags = int(_id_arg(4)) & 0xFFFF
+                int(_id_arg(4)) & 0xFFFF
                 pvar = _id_arg(6)
                 if pvar:
                     self._write(pvar, b"\x00" * 24)
@@ -4976,11 +4966,7 @@ class Emulator:
                     self._write(p, bytes.fromhex("61f956880a34d011a96b00c04fd705a2"))
             elif slot == 4:  # IsDirty
                 ret = 1
-            elif slot == 5:  # InitNew
-                ret = 0
-            elif slot == 6:  # Load(pStm)
-                ret = 0
-            elif slot == 7:  # Save(pStm, fClearDirty)
+            elif slot == 5 or slot == 6 or slot == 7:  # InitNew
                 ret = 0
             elif slot == 8:  # GetSizeMax(pcbSize)
                 p = _pi_arg(1)
@@ -6052,7 +6038,7 @@ class Emulator:
             uc.emu_stop()
             return
         ptr = 8 if self.is64 else 4
-        sp_slot = self._sp() - ptr  # 回调 ret 把重入桩地址弹掉了；槽位仍在 orig_sp
+        self._sp() - ptr  # 回调 ret 把重入桩地址弹掉了；槽位仍在 orig_sp
         sp_reg = UC_X86_REG_RSP if self.is64 else UC_X86_REG_ESP
         pc_reg = UC_X86_REG_RIP if self.is64 else UC_X86_REG_EIP
         retval = int(uc.reg_read(UC_X86_REG_RAX if self.is64 else UC_X86_REG_EAX))
@@ -6986,7 +6972,7 @@ class Emulator:
         "in", "out", "ins", "outs", "insb", "insw", "insd", "outsb", "outsw", "outsd",
         "hlt", "cli", "sti", "iret", "iretd", "iretq", "into", "bound", "arpl",
         "lds", "les", "aam", "aad", "daa", "das", "aaa", "aas", "salc", "icebp",
-        "ud2", "int1", "int3", "cli",
+        "ud2", "int1", "int3",
     })
 
     def _estimate_cleanup(self, retaddr: int) -> int:
@@ -8785,13 +8771,11 @@ class Emulator:
                 return 0
             if self._heap_base <= base < self._heap_base + HEAP_ARENA_SIZE:
                 self._heap_conflicts.append((base, base + size))
-                if base + size > self._heap_conflict_max:
-                    self._heap_conflict_max = base + size
+                self._heap_conflict_max = max(self._heap_conflict_max, base + size)
             self._fixed_allocs[base] = size
         else:
             base = self._heap_next
-            if base < self._heap_base:
-                base = self._heap_base
+            base = max(base, self._heap_base)
             base = (base + PAGE - 1) & ~(PAGE - 1)
             limit = 0xFFFF0000 if not self.is64 else 0x00007FFFFFFFFFFF
             last_start, last_end = (0, 0)
@@ -8837,8 +8821,7 @@ class Emulator:
                     continue
                 self._heap_chunks.append((base, map_size))
                 last_start, last_end = base, base + map_size
-                if last_end > self._heap_mapped_end:
-                    self._heap_mapped_end = last_end
+                self._heap_mapped_end = max(self._heap_mapped_end, last_end)
                 self._heap_next = base + size
                 break
         self._alloc_total += size
@@ -9509,8 +9492,8 @@ class Emulator:
         # 编译器会把 GetLength()/IsEmpty() 等内联成直接读 dataLength（data_addr-8），
         # 缺这个头时 GetLength 恒为 0，Left(GetLength()-4) 会传 -4 生成错误路径名。
         try:
-            self._write(data_addr - 12, int(1).to_bytes(4, "little", signed=True)
-                        + int(len(s)).to_bytes(4, "little", signed=True)
+            self._write(data_addr - 12, (1).to_bytes(4, "little", signed=True)
+                        + len(s).to_bytes(4, "little", signed=True)
                         + int(cap).to_bytes(4, "little", signed=True))
             self._write(data_addr, raw)
             self._write(obj, int(data_addr).to_bytes(4, "little"))
@@ -10827,7 +10810,7 @@ class Emulator:
 
     def api_GdiplusStartup(self, a):
         if a[0]:
-            self._write(a[0], int(0x2001).to_bytes(8 if self.is64 else 4, "little"))
+            self._write(a[0], (0x2001).to_bytes(8 if self.is64 else 4, "little"))
         if a[2]:
             try:
                 self._write(a[2], bytes(16 if self.is64 else 8))
@@ -11139,8 +11122,7 @@ class Emulator:
         info = self._file_handles.get(a[0]) or {}
         size = int(info.get("size") or 0)
         buf = info.get("buffer") or b""
-        if len(buf) > size:
-            size = len(buf)
+        size = max(size, len(buf))
         if a[1]:
             self._write_u32(a[1], (size >> 32) & 0xFFFFFFFF)
         return size & 0xFFFFFFFF
@@ -11202,14 +11184,7 @@ class Emulator:
             self._write(a[1], bytes(blob))
         return 1
 
-    def api_CreateDirectoryA(self, a):
-        self._event("file", "CreateDirectoryA", self._read_cstr(a[0]), action="mkdir", path=self._read_cstr(a[0]))
-        return 1
 
-    def api_DeleteFileA(self, a):
-        path = self._read_cstr(a[0])
-        self._event("file", "DeleteFileA", path, action="delete", path=path)
-        return 1
 
     def _copy_file_virtual(self, src: str, dst: str, api: str, move: bool = False) -> int:
         skey = src.replace("/", "\\").lower()
@@ -11284,8 +11259,6 @@ class Emulator:
     def api_GetFileAttributesA(self, a):
         return self._file_attributes_common(self._read_cstr(a[0]), "GetFileAttributesA")
 
-    def api_GetFileAttributesW(self, a):
-        return self._file_attributes_common(self._read_wstr(a[0]), "GetFileAttributesW")
 
     def api_SetFileAttributesA(self, a):
         path = self._read_cstr(a[0])
@@ -11517,7 +11490,7 @@ class Emulator:
         return 1
 
     # ---- 注册表 / 服务 / 持久化 ----
-    _REG_ROOT_NAMES = {
+    _REG_ROOT_NAMES: ClassVar[dict[int, str]] = {
         0x80000000: "HKEY_CLASSES_ROOT",
         0x80000001: "HKEY_CURRENT_USER",
         0x80000002: "HKEY_LOCAL_MACHINE",
@@ -11822,7 +11795,7 @@ class Emulator:
         "schedule", "wuauserv", "winmgmt", "lanmanworkstation", "lanmanserver",
         "themes", "audiosrv", "audioendpointbuilder", "bits", "cryptsvc",
         "dcomlaunch", "gpsvc", "netprofm", "nlasvc", "windefend", "wsearch",
-        "wscsvc", "mpsvc", "termsservice", "termsservice", "seclogon", "samss",
+        "wscsvc", "mpsvc", "termsservice", "seclogon", "samss",
         "browser", "plugplay", "power", "profsvc", "usermanager", "shellhwdetection",
         "systemeventsbroker", "brokerinfrastructure", "coremessagingregistrar",
         "lsm", "staterepository", "tokenbroker", "trkwks", "wpnservice",
@@ -11830,24 +11803,23 @@ class Emulator:
         "pcasvc", "sens", "sharedaccess", "sstpsvc", "storsvc", "sysmain",
         "tabletinputservice", "wersvc", "wlansvc", "wudfsvc", "lmhosts",
         "termservice", "winrm", "wmiacpi", "msiserver", "vss", "swprv",
-        "sppsvc", "wpnuserservice", "csc", "keysvc", "netlogon", "sharedaccess",
-        "appinfo", "appmgmt", "certprop", "clipsrv", "diagtrack", "dmwappushservice",
+        "sppsvc", "wpnuserservice", "csc", "keysvc", "netlogon", "appinfo", "appmgmt", "certprop", "clipsrv", "diagtrack", "dmwappushservice",
         "dot3svc", "eaphost", "gupdate", "gupdatem", "hidserv", "icssvc",
-        "iphlpsvc", "lanmanserver", "localspl", "lmshare", "mapsbroker",
-        "mpsdrv", "msdtc", "netman", "netprofm", "ngcsvc", "p2psvc", "p2pimsvc",
-        "pnrpsvc", "printnotify", "profsvc", "qwavesvc", "rasauto", "rasman",
-        "remoteaccess", "rpclocator", "scardsvr", "seclogon", "sense",
-        "sessionenv", "shellhwdetection", "smphost", "snmp", "snmptrap",
+        "iphlpsvc", "localspl", "lmshare", "mapsbroker",
+        "mpsdrv", "msdtc", "netman", "ngcsvc", "p2psvc", "p2pimsvc",
+        "pnrpsvc", "printnotify", "qwavesvc", "rasauto", "rasman",
+        "remoteaccess", "rpclocator", "scardsvr", "sense",
+        "sessionenv", "smphost", "snmp", "snmptrap",
         "specialadministrationconsole", "sppuinotify", "sshd", "stisvc",
-        "swprv", "syncthing", "termservice", "tiering", "timebroker",
+        "syncthing", "tiering", "timebroker",
         "tpm", "tzautoupdate", "ucmsvc", "umbus", "uns", "upnphost",
         "userdata", "usosvc", "vaultsvc", "vds", "vmcompute", "vmicvss",
         "w32time", "wbiosrvc", "wcncsvc", "wdiagtrack", "wdiservicehost",
         "wdisystemhost", "webclient", "wecsvc", "wercplsupport", "winstore",
-        "wisvc", "wlidsvc", "wmiacpi", "wmiprvse", "workfolderssvc",
-        "wpnservice", "wudfsvc", "wwansvc", "xblauthmanager", "xboxgipsvc",
+        "wisvc", "wlidsvc", "wmiprvse", "workfolderssvc",
+        "wwansvc", "xblauthmanager", "xboxgipsvc",
         "microsoftedgeelevationservice", "edgeupdate", "edgeupdatem",
-        "googleupdateservice", "googleupdate", "gupdate", "gupdatem",
+        "googleupdateservice", "googleupdate",
     })
 
     def _service_store(self) -> dict[str, dict[str, Any]]:
@@ -11955,7 +11927,7 @@ class Emulator:
         if svc is None:
             self._last_error = 1060
             return 0
-        name = (self._read_wstr(a[1]) if wide and a[1] else "")
+        (self._read_wstr(a[1]) if wide and a[1] else "")
         svc["state"] = 4
         self._event(
             "service", api, f"服务 {svc.get('name', '')} → {svc.get('binary', '')}".strip(),
@@ -13184,10 +13156,8 @@ class Emulator:
             initial, maximum = 0, 1
         if maximum <= 0:
             maximum = 1
-        if initial < 0:
-            initial = 0
-        if initial > maximum:
-            initial = maximum
+        initial = max(initial, 0)
+        initial = min(initial, maximum)
         if name:
             existing = self._named_semaphores.get(name)
             if existing is not None:
@@ -14383,8 +14353,6 @@ class Emulator:
     def api_ImageList_GetImageCount(self, a):
         return 1
 
-    def api_ImageList_Add(self, a):
-        return 0
 
     def api_ImageList_AddMasked(self, a):
         return 0
@@ -14660,8 +14628,6 @@ class Emulator:
     def api_CreateWaitableTimerA(self, a):
         return 0x2B01
 
-    def api_CreateWaitableTimerW(self, a):
-        return 0x2B01
 
     def api_IsThemeActive(self, a):
         return 0
@@ -14878,11 +14844,7 @@ class Emulator:
             return len(path)
         return 0
 
-    def api_Process32FirstW(self, a):
-        return 0
 
-    def api_Process32NextW(self, a):
-        return 0
 
     def api_GetSystemFirmwareTable(self, a):
         return 0
@@ -15086,13 +15048,6 @@ class Emulator:
     def api__configure_wide_argv(self, a):
         return 0
 
-    def api_GetProcessAffinityMask(self, a):
-        mask = 0xFF
-        if a[1]:
-            self._write_ptr(a[1], mask)
-        if a[2]:
-            self._write_ptr(a[2], mask)
-        return 1
 
     def api_SetProcessPriorityBoost(self, a):
         return 1
@@ -15252,9 +15207,9 @@ class Emulator:
     def _fill_string_type(self, a, wide: bool, ex: bool) -> int:
         info = int(a[1] or 0)
         if ex:
-            locale, info, src, cch, dst = int(a[0] or 0), int(a[1] or 0), int(a[2] or 0), a[3], int(a[4] or 0)
+            _locale, info, src, cch, dst = int(a[0] or 0), int(a[1] or 0), int(a[2] or 0), a[3], int(a[4] or 0)
         else:
-            locale, src, cch, dst = int(a[0] or 0), int(a[1] or 0), a[2], int(a[3] or 0)
+            _locale, src, cch, dst = int(a[0] or 0), int(a[1] or 0), a[2], int(a[3] or 0)
         if not dst:
             return 0
         if not src:
@@ -15728,9 +15683,7 @@ class Emulator:
             path = self._read_wstr(buf_ptr, max(1, min(512, (length // 2) if length else 512)))
         except Exception:
             return ""
-        if path.startswith("\\??\\"):
-            path = path[4:]
-        elif path.startswith("\\\\?\\"):
+        if path.startswith("\\??\\") or path.startswith("\\\\?\\"):
             path = path[4:]
         if path.startswith("\\Device\\"):
             path = "\\\\.\\" + path[len("\\Device\\"):]
@@ -15977,14 +15930,14 @@ class Emulator:
             self._write(addr, bytes(0x4D0))
             return 0
         blob = bytearray(0x4D0)
-        blob[0x30:0x34] = int(0x0010001F).to_bytes(4, "little")
-        blob[0x34:0x38] = int(0x1F80).to_bytes(4, "little")
-        blob[0x38:0x3A] = int(0x33).to_bytes(2, "little")  # SegCs
-        blob[0x3A:0x3C] = int(0x2B).to_bytes(2, "little")  # SegDs
-        blob[0x3C:0x3E] = int(0x2B).to_bytes(2, "little")  # SegEs
-        blob[0x3E:0x40] = int(0x53).to_bytes(2, "little")  # SegFs
-        blob[0x40:0x42] = int(0x2B).to_bytes(2, "little")  # SegGs
-        blob[0x42:0x44] = int(0x2B).to_bytes(2, "little")  # SegSs
+        blob[0x30:0x34] = (0x0010001F).to_bytes(4, "little")
+        blob[0x34:0x38] = (0x1F80).to_bytes(4, "little")
+        blob[0x38:0x3A] = (0x33).to_bytes(2, "little")  # SegCs
+        blob[0x3A:0x3C] = (0x2B).to_bytes(2, "little")  # SegDs
+        blob[0x3C:0x3E] = (0x2B).to_bytes(2, "little")  # SegEs
+        blob[0x3E:0x40] = (0x53).to_bytes(2, "little")  # SegFs
+        blob[0x40:0x42] = (0x2B).to_bytes(2, "little")  # SegGs
+        blob[0x42:0x44] = (0x2B).to_bytes(2, "little")  # SegSs
         if uc is not None:
             def r(reg: int) -> int:
                 try:
@@ -16246,15 +16199,7 @@ class Emulator:
     def api_GetKeyboardType(self, a):
         return 3  # IBM enhanced 101/102-key
 
-    def api_GetLongPathNameA(self, a):
-        text = self._read_cstr(a[0])
-        self._write_cstr(a[1], text, a[2] or 260)
-        return len(text)
 
-    def api_GetLongPathNameW(self, a):
-        text = self._read_wstr(a[0])
-        self._write_cstr(a[1], text, a[2] or 260, wide=True)
-        return len(text)
 
     def api_GetThreadLocale(self, a):
         return 0x0409
@@ -16372,15 +16317,7 @@ class Emulator:
     def api_SysStringByteLen(self, a):
         return self._read_u32(a[0] - 4) if a[0] else 0
 
-    def api_VariantInit(self, a):
-        if a[0]:
-            self._write(a[0], bytes(16))
-        return 0
 
-    def api_VariantClear(self, a):
-        if a[0]:
-            self._write(a[0], bytes(16))
-        return 0
 
     def api_MessageBoxA(self, a):
         text = self._read_cstr(a[1])
@@ -17600,8 +17537,6 @@ class Emulator:
     def api_GetUserDefaultLangID(self, a):
         return 0x0409
 
-    def api_GetConsoleOutputCP(self, a):
-        return 437
 
     def api_GetVersionExW(self, a):
         if a[0]:
@@ -18421,11 +18356,7 @@ class Emulator:
     def api_RegisterClassExW(self, a):
         return self._register_window_class(int(a[0] or 0), wide=True, is_ex=True)
 
-    def api_RegisterClassA(self, a):
-        return self._register_window_class(int(a[0] or 0), wide=False, is_ex=False)
 
-    def api_RegisterClassW(self, a):
-        return self._register_window_class(int(a[0] or 0), wide=True, is_ex=False)
 
     def api_UnregisterClassA(self, a):
         return 1
@@ -18564,7 +18495,7 @@ class Emulator:
         self._write(buf, raw)
         return buf
 
-    _CSIDL_PATHS = {
+    _CSIDL_PATHS: ClassVar[dict[int, str]] = {
         0x00: "C:\\Users\\Lenovo\\Desktop",
         0x02: "C:\\Users\\Lenovo\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
         0x05: "C:\\Users\\Lenovo\\Documents",
@@ -18593,7 +18524,7 @@ class Emulator:
 
     def api_SHGetSpecialFolderLocation(self, a):
         csidl = int(a[1] or 0)
-        key = csidl & 0xFF if not (csidl & 0x8000) else (csidl & 0xFF) | 0x8000
+        csidl & 0xFF if not (csidl & 0x8000) else (csidl & 0xFF) | 0x8000
         base = csidl & 0xFF
         path = self._CSIDL_PATHS.get(base, "C:\\Users\\Lenovo\\AppData\\Roaming")
         if not hasattr(self, "_pidl_paths"):
@@ -19139,16 +19070,6 @@ class Emulator:
             self._write_u32(a[3] + 4, int(a[2]) & 0xFFFFFFFF)
         return 1
 
-    def api_GetTextMetricsA(self, a):
-        if a[1]:
-            tm = bytearray(56)
-            tm[0:4] = (16).to_bytes(4, "little")    # tmHeight
-            tm[4:8] = (12).to_bytes(4, "little")    # tmAscent
-            tm[8:12] = (4).to_bytes(4, "little")    # tmDescent
-            tm[20:24] = (8).to_bytes(4, "little")   # tmAveCharWidth
-            tm[24:28] = (16).to_bytes(4, "little")  # tmMaxCharWidth
-            self._write(a[1], bytes(tm))
-        return 1
 
     def api_GetSystemPaletteEntries(self, a):
         return 0
@@ -19174,10 +19095,6 @@ class Emulator:
             self._write(a[2], bytes(min(cb, 0x1000)))
         return cb
 
-    def api_GetTextExtentPoint32A(self, a):
-        if a[3]:
-            self._write(a[3], bytes(8))
-        return 1
 
     def api_SetTimer(self, a):
         hwnd = int(a[0] or 0) or int(self._win_active or 0)
@@ -19515,7 +19432,6 @@ class Emulator:
         return int(a[0])
 
     def api_GetTempFileNameA(self, a):
-        import os as _os
         directory = self._read_cstr(a[0]) if a[0] else "C:\\Users\\Public\\AppData\\Local\\Temp"
         prefix = (self._read_cstr(a[1]) if a[1] else "tmp")[:3] or "tmp"
         uniq = int(a[2]) & 0xFFFF
@@ -20671,11 +20587,7 @@ class Emulator:
                 reg_dest = int(self._fast_reg_read(UC_X86_REG_ECX)) & 0xFFFFFFFF
                 reg_src = int(self._fast_reg_read(UC_X86_REG_EDX)) & 0xFFFFFFFF
                 ret_fast = 0
-                if short == "__vbaStrMove":
-                    if reg_dest >= 0x10000:
-                        uc.mem_write(reg_dest, struct.pack("<I", reg_src & 0xFFFFFFFF))
-                    ret_fast = reg_src
-                elif short in ("__vbaStrCopy", "__vbaStrVarMove", "__vbaStrErrVarCopy"):
+                if short == "__vbaStrMove" or short in ("__vbaStrCopy", "__vbaStrVarMove", "__vbaStrErrVarCopy"):
                     if reg_dest >= 0x10000:
                         uc.mem_write(reg_dest, struct.pack("<I", reg_src & 0xFFFFFFFF))
                     ret_fast = reg_src
@@ -21602,8 +21514,6 @@ class Emulator:
     def api_ShowOwnedPopups(self, a):
         return 1
 
-    def api_DestroyWindow(self, a):
-        return 1
 
     def api_EnableWindow(self, a):
         return 1
@@ -21665,7 +21575,7 @@ class Emulator:
         if len(a) > 1 and a[1]:
             ptr = self._alloc(80)
             if ptr:
-                self._write(ptr, ("{%08X-%04X-%04X-%04X-%012X}".format(0, 0, 0, 0, 0)).encode("utf-16-le") + b"\x00\x00")
+                self._write(ptr, ("{%08X-%04X-%04X-%04X-%012X}".format()).encode("utf-16-le") + b"\x00\x00")
                 self._write_ptr(a[1], ptr)
         return 0
 
@@ -21689,11 +21599,6 @@ class Emulator:
             self._write_u32(a[1], 4242)
         return 4243
 
-    def api_GetCursorPos(self, a):
-        if a and a[0]:
-            self._write_u32(a[0], 100)
-            self._write_u32(a[0] + 4, 100)
-        return 1
 
     def api_GetTextExtentPoint32A(self, a):
         if len(a) > 3 and a[3]:
@@ -21795,9 +21700,9 @@ class Emulator:
     def api_DrawTextA(self, a):
         hdc, text_p, count, rect_p, fmt = a[:5]
         if count == -1 or count == 0xFFFFFFFF:
-            text = self._read_cstr(text_p, 4096)
+            self._read_cstr(text_p, 4096)
         else:
-            text = self._read_cstr(text_p, min(int(count or 0), 4096))
+            self._read_cstr(text_p, min(int(count or 0), 4096))
         if rect_p:
             self._write_u32(rect_p + 8, 16)
         return 16
@@ -21805,9 +21710,9 @@ class Emulator:
     def api_DrawTextW(self, a):
         hdc, text_p, count, rect_p, fmt = a[:5]
         if count == -1 or count == 0xFFFFFFFF:
-            text = self._read_wstr(text_p, 4096)
+            self._read_wstr(text_p, 4096)
         else:
-            text = self._read_wstr(text_p, min(int(count or 0), 4096))
+            self._read_wstr(text_p, min(int(count or 0), 4096))
         if rect_p:
             self._write_u32(rect_p + 8, 16)
         return 16
@@ -22072,8 +21977,6 @@ class Emulator:
     def api_SetThreadExecutionState(self, a):
         return 0x80000000 | 0x1
 
-    def api_SetClassLongA(self, a):
-        return 0
 
     def api_SetClassLongW(self, a):
         return 0
@@ -22404,8 +22307,6 @@ class Emulator:
                 self._write_u32(ptr, 4096)
         return 1
 
-    def api_LoadBitmapW(self, a):
-        return 0x1B00
 
     def api_GetScrollRange(self, a):
         for ptr in a[2:4]:
@@ -22648,7 +22549,7 @@ class Emulator:
     def _file_attrs_ex(self, a, wide: bool, api: str) -> int:
         path = self._read_wstr(a[0]) if wide and a[0] else (self._read_cstr(a[0]) if a[0] else "")
         key = path.replace("/", "\\").lower()
-        dir_key = self._norm_path_key(path)
+        self._norm_path_key(path)
         is_dir = self._is_known_dir(path)
         exists = is_dir or key in self._virtual_files or self._is_self_path(path)
         self._event("file", api, path, action="stat", path=path)
@@ -24235,21 +24136,20 @@ class Emulator:
                     regions.append((int(base), int(base) + int(size), 0x04, 0x20000))
         except Exception:
             pass
-        start = end = 0
+        end = 0
         protect = 1
         state = 0x10000  # MEM_FREE
         mem_type = 0
         alloc_base = 0
         for base, region_end, prot, typ in regions:
             if base <= addr < region_end:
-                start, end, protect, state, mem_type, alloc_base = (
+                _start, end, protect, state, mem_type, alloc_base = (
                     base, region_end, prot, 0x1000, typ, base
                 )
                 break
         if state == 0x10000:
             # 未命中已映射区：返回 MEM_FREE 覆盖到下一个已映射区的起点（或大块边界），
             # 让地址扫描按真实语义快速越过空洞。
-            start = addr
             next_starts = sorted(b for b, e, _, _ in regions if b > addr)
             free_end = next_starts[0] if next_starts else limit
             free_end = min(free_end, addr + 0x10000000)
@@ -25028,7 +24928,7 @@ API_SPECS: dict[str, int] = {
     "ReadProcessMemory": 5,
     "CreateRemoteThread": 7,
     "QueueUserAPC": 3,
-    "OpenThread": 4,
+    "OpenThread": 3,
     "SuspendThread": 1,
     "ResumeThread": 1,
     "GetThreadContext": 2,
@@ -25477,8 +25377,6 @@ API_SPECS: dict[str, int] = {
     "GetLocaleInfoW": 4,
     "MultiByteToWideChar": 6,
     "WideCharToMultiByte": 8,
-    "GetEnvironmentStringsW": 0,
-    "FreeEnvironmentStringsW": 1,
     "SetErrorMode": 1,
     "SetHandleCount": 1,
     "GetModuleHandleExA": 3,
@@ -25608,7 +25506,6 @@ API_SPECS: dict[str, int] = {
     "__p___argv": 0,
     "__p___wargv": 0,
     "__p__environ": 0,
-    "__p___winitenv": 0,
     "_get_initial_narrow_environment": 0,
     "_get_initial_wide_environment": 0,
     "_initterm": 2,
@@ -25823,7 +25720,6 @@ API_SPECS: dict[str, int] = {
     "RtlInitializeResource": 1,
     "GetSystemDirectoryW": 2,
     "GetWindowsDirectoryW": 2,
-    "GetEnvironmentVariableW": 3,
     "RegGetValueA": 7,
     "RegGetValueW": 7,
     "RegisterClipboardFormatA": 1,
@@ -25912,7 +25808,6 @@ API_SPECS: dict[str, int] = {
     "printf": 1,
     "puts": 1,
     "vfprintf": 3,
-    "wsprintfW": 2,
     "GetDiskFreeSpaceW": 5,
     "GetSysColorBrush": 1,
     "GetClipboardSequenceNumber": 0,
@@ -25952,8 +25847,6 @@ API_SPECS: dict[str, int] = {
     "GetWindowTextW": 3,
     "GetWindowTextLengthA": 1,
     "GetWindowTextLengthW": 1,
-    "SetWindowTextA": 2,
-    "SetWindowTextW": 2,
     "GetMenu": 1,
     "SetMenu": 2,
     "GetSubMenu": 2,
@@ -25970,36 +25863,26 @@ API_SPECS: dict[str, int] = {
     "InsertMenuW": 5,
     "RemoveMenu": 3,
     "DeleteMenu": 3,
-    "SetTimer": 4,
     "KillTimer": 2,
     "GetCursorPos": 1,
     "SetCursorPos": 2,
     "SetCursor": 1,
     "ShowCursor": 1,
-    "LoadIconA": 2,
-    "LoadIconW": 2,
-    "LoadCursorA": 2,
-    "LoadCursorW": 2,
     "DestroyIcon": 1,
     "DestroyCursor": 1,
     "LoadImageA": 6,
     "LoadImageW": 6,
     "LoadBitmapA": 2,
-    "DeleteObject": 1,
     "CreateCompatibleDC": 1,
     "DeleteDC": 1,
-    "SelectObject": 2,
     "CreateCompatibleBitmap": 3,
     "CreateBitmap": 5,
     "BitBlt": 9,
     "StretchBlt": 11,
     "CreateFontIndirectA": 1,
     "CreateFontIndirectW": 1,
-    "CreateSolidBrush": 1,
     "CreatePen": 3,
-    "GetObjectA": 3,
     "GetObjectW": 3,
-    "GetTextExtentPoint32A": 4,
     "GetTextExtentPoint32W": 4,
     "SetTextColor": 2,
     "SetBkColor": 2,
@@ -26013,23 +25896,18 @@ API_SPECS: dict[str, int] = {
     "SetDIBits": 7,
     "CreateDIBSection": 6,
     "VariantCopy": 2,
-    "VariantClear": 1,
-    "VariantInit": 1,
     "CLSIDFromString": 2,
     "StringFromCLSID": 2,
     "CoTaskMemAlloc": 1,
     "CoCreateInstance": 5,
     "CoInitializeEx": 2,
     "CoUninitialize": 0,
-    "CoCreateGuid": 1,
     "OleInitialize": 1,
     "OleUninitialize": 0,
     "GetClassInfoA": 3,
     "GetClassInfoW": 3,
     "RegisterClassA": 1,
     "RegisterClassW": 1,
-    "RegisterClassExA": 1,
-    "RegisterClassExW": 1,
     "UnregisterClassA": 2,
     "UnregisterClassW": 2,
     "CreateWindowExA": 12,
@@ -26038,10 +25916,6 @@ API_SPECS: dict[str, int] = {
     "DefWindowProcW": 4,
     "CallWindowProcA": 5,
     "CallWindowProcW": 5,
-    "PeekMessageA": 5,
-    "PeekMessageW": 5,
-    "GetMessageA": 4,
-    "GetMessageW": 4,
     "TranslateMessage": 1,
     "DispatchMessageA": 1,
     "DispatchMessageW": 1,
@@ -26072,9 +25946,7 @@ API_SPECS: dict[str, int] = {
     "CharLowerBuffW": 2,
     "CharUpperBuffW": 2,
     "CharPrevA": 2,
-    "CharNextA": 1,
     "CharPrevW": 2,
-    "CharNextW": 1,
     "IsCharAlphaNumericA": 1,
     "IsCharAlphaNumericW": 1,
     "IsCharUpperA": 1,
@@ -26097,7 +25969,6 @@ API_SPECS: dict[str, int] = {
     "SetThreadExecutionState": 1,
     "SetClassLongA": 3,
     "SetClassLongW": 3,
-    "GetTextMetricsA": 2,
     "GetTextMetricsW": 2,
     "GetPriorityClass": 1,
     "GetExitCodeProcess": 2,
@@ -26109,11 +25980,7 @@ API_SPECS: dict[str, int] = {
     "GetMenuCheckMarkDimensions": 0,
     "SetPolyFillMode": 2,
     "ImmGetDefaultIMEWnd": 1,
-    "OleInitialize": 1,
-    "OleUninitialize": 0,
     "CoInitialize": 1,
-    "CoInitializeEx": 2,
-    "CoUninitialize": 0,
     "GetCharABCWidthsI": 5,
     "_ismbblead": 1,
     "_setmbcp": 1,
@@ -26128,20 +25995,14 @@ API_SPECS: dict[str, int] = {
     "timeEndPeriod": 1,
     "SetDefaultDllDirectories": 1,
     "CreateWaitableTimerExW": 4,
-    "CreateWaitableTimerW": 3,
     "SetWaitableTimer": 6,
     "CancelWaitableTimer": 1,
-    "RegisterClassA": 1,
-    "RegisterClassW": 1,
-    "GetClassInfoA": 3,
-    "GetClassInfoW": 3,
     "InitCommonControls": 0,
     "InitCommonControlsEx": 1,
     "LBItemFromPt": 4,
     "SHGetImageList": 3,
     "IsUserAnAdmin": 0,
     "GetKeyboardLayout": 1,
-    "EnumDisplayMonitors": 4,
     "SystemParametersInfoA": 4,
     "SystemParametersInfoW": 4,
     "OemToCharA": 2,
@@ -26153,16 +26014,12 @@ API_SPECS: dict[str, int] = {
     "RtlGetCurrentPeb": 0,
     "lstrcpynW": 3,
     "RtlUnwind": 4,
-    "RtlCaptureContext": 1,
-    "SetUnhandledExceptionFilter": 1,
-    "LCMapStringA": 6,
     "GetFileSecurityW": 5,
     "LockFile": 5,
     "UnlockFile": 5,
     "DisconnectNamedPipe": 1,
     "GetNamedPipeInfo": 5,
     "LoadBitmapW": 2,
-    "UpdateWindow": 1,
     "GetScrollRange": 4,
     "SetCaretBlinkTime": 1,
     "keybd_event": 4,
@@ -26182,19 +26039,10 @@ API_SPECS: dict[str, int] = {
     "GetCurrentDirectoryW": 2,
     "SetCurrentDirectoryA": 1,
     "SetCurrentDirectoryW": 1,
-    "GetWindowsDirectoryA": 2,
-    "GetWindowsDirectoryW": 2,
-    "GetSystemDirectoryA": 2,
-    "GetSystemDirectoryW": 2,
-    "GetTempPathA": 2,
-    "GetTempPathW": 2,
     "GetFullPathNameA": 4,
     "GetFullPathNameW": 4,
     "GetShortPathNameA": 3,
     "GetShortPathNameW": 3,
-    "GetLongPathNameA": 3,
-    "GetLongPathNameW": 3,
-    "GetDriveTypeA": 1,
     "GetDriveTypeW": 1,
     "GetDiskFreeSpaceA": 5,
     "GetDiskFreeSpaceExA": 4,
@@ -26208,72 +26056,18 @@ API_SPECS: dict[str, int] = {
     "GetVolumeInformationW": 8,
     "SetVolumeLabelA": 2,
     "SetVolumeLabelW": 2,
-    "GetFileType": 1,
-    "GetFileTime": 4,
-    "SetFileTime": 4,
-    "SetFilePointer": 4,
     "GetFileAttributesExA": 3,
     "GetFileAttributesExW": 3,
-    "_vsnprintf": 4,
-    "vsnprintf": 4,
-    "sprintf_s": 3,
-    "_snprintf": 3,
-    "snprintf": 3,
-    "vsprintf": 3,
-    "swprintf": 2,
-    "_snwprintf": 3,
-    "vprintf": 2,
-    "GetProcessHeap": 0,
-    "HeapSize": 3,
-    "HeapReAlloc": 4,
     "HeapValidate": 3,
-    "IsBadReadPtr": 2,
-    "IsBadWritePtr": 2,
-    "IsBadCodePtr": 1,
-    "GetCurrentThread": 0,
-    "OpenThread": 3,
-    "SuspendThread": 1,
-    "ResumeThread": 1,
-    "TerminateThread": 2,
     "SetThreadPriority": 2,
     "GetThreadPriority": 1,
-    "GetThreadContext": 2,
-    "SetThreadContext": 2,
     "SwitchToThread": 0,
     "TryEnterCriticalSection": 1,
-    "InitializeSRWLock": 1,
-    "AcquireSRWLockExclusive": 1,
-    "ReleaseSRWLockExclusive": 1,
-    "AcquireSRWLockShared": 1,
-    "ReleaseSRWLockShared": 1,
-    "InitializeConditionVariable": 1,
-    "WakeConditionVariable": 1,
-    "WakeAllConditionVariable": 1,
-    "SleepConditionVariableCS": 3,
-    "SleepConditionVariableSRW": 4,
-    "GetVersionExA": 1,
-    "GetVersionExW": 1,
-    "VerifyVersionInfoA": 3,
-    "VerifyVersionInfoW": 3,
-    "VerSetConditionMask": 3,
-    "IsWow64Process": 2,
     "GetNativeSystemInfo": 1,
-    "GlobalMemoryStatusEx": 1,
-    "GlobalMemoryStatus": 1,
-    "GetSystemInfo": 1,
     "GetSystemTimes": 3,
-    "QueryPerformanceFrequency": 1,
-    "QueryPerformanceCounter": 1,
-    "GetLocalTime": 1,
-    "GetSystemTimeAsFileTime": 1,
-    "FileTimeToSystemTime": 2,
-    "SystemTimeToFileTime": 2,
     "FileTimeToLocalFileTime": 2,
     "LocalFileTimeToFileTime": 2,
     "CompareFileTime": 2,
-    "GetTimeZoneInformation": 1,
-    "GetTickCount64": 0,
-    "GetProcessTimes": 5,
     "GetThreadTimes": 5,
     # r12f: 高频 GUI/控制台/CRT/进程查询批量桩
     "CharLowerBuffA": 2,
@@ -26281,7 +26075,6 @@ API_SPECS: dict[str, int] = {
     "GlobalReAlloc": 3,
     "GetProcessHandleCount": 2,
     "SetProcessAffinityMask": 2,
-    "GetProcessAffinityMask": 3,
     "RegEnumKeyA": 4,
     "RegEnumKeyW": 4,
     "VirtualLock": 2,
@@ -26299,17 +26092,13 @@ API_SPECS: dict[str, int] = {
     "SetCaretPos": 2,
     "GetCaretPos": 1,
     "GetConsoleCP": 0,
-    "GetConsoleOutputCP": 0,
     "GetConsoleMode": 2,
     "SetConsoleMode": 2,
-    "GetMessageTime": 0,
-    "GetMessagePos": 0,
     "GetCursorInfo": 1,
     "GetMenuInfo": 2,
     "GetMenuBarInfo": 4,
     "GetListBoxInfo": 1,
     "GetComboBoxInfo": 2,
-    "GetMenuItemID": 2,
     "GetBitmapBits": 3,
     "NtFlushInstructionCache": 3,
     "FindClose": 1,
@@ -26340,19 +26129,8 @@ API_SPECS: dict[str, int] = {
     "setbuf": 2,
     "ungetc": 2,
     "CommandLineToArgvW": 2,
-    "GetCursorPos": 1,
-    "CreatePopupMenu": 0,
-    "DestroyMenu": 1,
     "MapVirtualKeyW": 2,
-    "MapVirtualKeyA": 2,
     "GetKeyboardLayoutList": 2,
-    "LoadBitmapA": 2,
-    "LoadBitmapW": 2,
-    "CreateFontIndirectA": 1,
-    "CreateFontIndirectW": 1,
-    "ImageList_Add": 2,
-    "DestroyIcon": 1,
-    "DestroyCursor": 1,
     "GetCapture": 0,
     "GetDoubleClickTime": 0,
     "LocalReAlloc": 3,
@@ -26367,7 +26145,6 @@ API_SPECS: dict[str, int] = {
     "memchr": 3,
     "GetSystemTimePreciseAsFileTime": 1,
     "CorBindToRuntimeEx": 6,
-    "CoCreateInstance": 5,
     "SetEnvironmentVariableW": 2,
     "SetEnvironmentVariableA": 2,
     "SetDllDirectoryW": 1,
@@ -26407,9 +26184,6 @@ API_SPECS: dict[str, int] = {
     "_invalid_parameter_noinfo_noreturn": 0,
     "_amsg_exit": 1,
     # r12h 第二批
-    "DeleteDC": 1,
-    "LoadImageA": 6,
-    "LoadImageW": 6,
     "GetIconInfo": 2,
     "GlobalDeleteAtom": 1,
     "strncpy": 3,
@@ -26418,26 +26192,17 @@ API_SPECS: dict[str, int] = {
     "wvnsprintfW": 4,
     "wvnsprintfA": 4,
     "RtlDecompressBuffer": 6,
-    "GetMenu": 1,
-    "GetSystemMenu": 2,
-    "GetMenuItemCount": 1,
     "GetMenuItemInfoA": 4,
     "GetMenuItemInfoW": 4,
     "GetMenuStringA": 5,
     "GetMenuStringW": 5,
     "GetMenuState": 3,
-    "DeleteMenu": 3,
-    "SetClassLongA": 3,
     "DialogBoxParamA": 5,
     "DialogBoxParamW": 5,
-    "CreateWindowExA": 12,
-    "CreateWindowExW": 12,
     "AppPolicyGetProcessTerminationMethod": 2,
     "AppPolicyGetThreadInitializationType": 2,
     "OpenSCManagerW": 3,
-    "OpenServiceW": 3,
     "SHGetMalloc": 1,
-    "GetKeyboardState": 1,
     "GetKeyboardLayoutNameA": 1,
     "GetKeyboardLayoutNameW": 1,
     "GetKeyNameTextA": 3,
@@ -26445,7 +26210,6 @@ API_SPECS: dict[str, int] = {
     "WinHelpA": 4,
     "WinHelpW": 4,
     "FreeConsole": 0,
-    "CreatePen": 3,
     "CryptStringToBinaryA": 7,
     "setsockopt": 5,
     "NtCreateKeyedEvent": 4,
@@ -26533,11 +26297,8 @@ API_SPECS: dict[str, int] = {
     "__CxxFrameHandler": 4,
     # 窗口/对话框消息循环补齐（x86 stdcall 栈清理 / x64 参数个数）
     "DialogBoxIndirectParamA": 5,
-    "DialogBoxIndirectParamW": 5,
-    "CreateDialogParamA": 5,
     "CreateDialogParamW": 5,
     "CreateDialogIndirectParamA": 5,
-    "CreateDialogIndirectParamW": 5,
     "EndDialog": 2,
     "IsDialogMessageA": 2,
     "IsDialogMessageW": 2,
@@ -26769,7 +26530,6 @@ CDECL_APIS = {
     "__p__fmode", "__p__commode", "__p___initenv", "__p___winitenv", "_controlfp",
     "_o__initialize_onexit_table", "_o__register_onexit_function", "_o__execute_onexit_table",
     "__getmainargs", "__wgetmainargs", "__p___argc", "__p___argv", "__p___wargv", "__p__environ",
-    "__p___winitenv",
     "_get_initial_narrow_environment", "_get_initial_wide_environment", "_initterm", "_initterm_e",
     "_assert", "_wassert", "_lock", "_unlock", "_wsetlocale", "_time64",
     "exit", "_exit", "_cexit", "_beginthreadex", "_beginthread", "_endthreadex",

@@ -31,7 +31,8 @@ import shutil
 import socket
 import subprocess
 import threading
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from . import wfp_client as abi
 
@@ -418,7 +419,7 @@ class WfpPolicyBackend:
                 reported = self._subnet_provider()
             except WfpPolicyError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 raise WfpPolicyError(f"无法枚举本机局域网网段：{exc}") from exc
             subnets = _subnet_list(reported)
         rows, entries = build_netctl_rows(plan, local_subnets=subnets)

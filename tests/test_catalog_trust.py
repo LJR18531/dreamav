@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from dreamav.guard import context, trust as trust_mod
+from dreamav.guard import context
+from dreamav.guard import trust as trust_mod
 from dreamav.trust import catalog
-
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows Catalog API only")
 

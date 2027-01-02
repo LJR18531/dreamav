@@ -413,7 +413,7 @@ def test_rust_jsonl_query_matches_python_reference(tmp_path: Path, monkeypatch) 
     import pytest
 
     from dreamav import rust_core
-    import dreamav.report.log_center as log_center
+    from dreamav.report import log_center
 
     if not rust_core.available():
         pytest.skip("Rust 核心未构建")
@@ -592,7 +592,6 @@ def test_log_security_trim_keeps_clean_blocks(tmp_path: Path) -> None:
                               f"evil{i}.exe 触犯规则", "已隔离", {"检测名": "Trojan", "备注": "q" * 80})
               for i in range(1, 400)]
     path.write_text("\n".join(blocks), encoding="utf-8")
-    original = path.stat().st_size
     freed = center._trim_file_tail(path, 12_000, "security")
     assert freed > 0
     text = path.read_text(encoding="utf-8")
@@ -803,7 +802,7 @@ def test_rust_text_log_query_matches_python_reference(tmp_path: Path, monkeypatc
     import pytest
 
     from dreamav import rust_core
-    import dreamav.report.log_center as log_center
+    from dreamav.report import log_center
 
     if not rust_core.available():
         pytest.skip("Rust 核心未构建")
@@ -883,7 +882,7 @@ def test_rust_guard_fields_match_python_labels(tmp_path: Path, monkeypatch) -> N
     import pytest
 
     from dreamav import rust_core
-    import dreamav.report.log_center as log_center
+    from dreamav.report import log_center
     from dreamav.report.log_center import _GUARD_FIELD_LABELS
 
     if not rust_core.available():

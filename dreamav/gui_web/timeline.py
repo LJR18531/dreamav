@@ -12,9 +12,10 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 try:  # psutil is optional; timeline still works without ancestry.
     import psutil
@@ -766,7 +767,7 @@ class TimelineStore:
     @staticmethod
     def _new_session(pid: int, root_name: str, root_path: str, ts: float) -> dict[str, Any]:
         return {
-            "session_id": "S" + hashlib.sha1(f"{pid}|{ts:.3f}".encode("utf-8")).hexdigest()[:12],
+            "session_id": "S" + hashlib.sha1(f"{pid}|{ts:.3f}".encode()).hexdigest()[:12],
             "root_pid": pid,
             "root_name": root_name,
             "root_path": root_path,

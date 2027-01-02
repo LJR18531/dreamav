@@ -40,8 +40,8 @@ JSON 结构（version 1）
 
 from __future__ import annotations
 
-import io
 import gzip
+import io
 import json
 import os
 import re
@@ -51,8 +51,9 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 try:  # 正常从包内导入；脱离包做单文件测试时退回到相对目录。
     from ..config import DATA_DIR as _DATA_DIR
@@ -315,7 +316,7 @@ def _fetch_once(url: str, timeout: float) -> bytes:
             "Accept-Encoding": "gzip",
         },
     )
-    with urllib.request.urlopen(request, timeout=max(5.0, float(timeout))) as response:  # noqa: S310 - 固定 HTTPS 官方源
+    with urllib.request.urlopen(request, timeout=max(5.0, float(timeout))) as response:
         encoding = str(response.headers.get("Content-Encoding") or "").lower()
         chunks: list[bytes] = []
         total = 0

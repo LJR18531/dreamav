@@ -33,6 +33,7 @@ from __future__ import annotations
 
 # Windows 控制台默认 GBK，输出 ✓/✗ 会直接崩；统一转 UTF-8
 import sys as _sys
+
 for _s in (_sys.stdout, _sys.stderr):
     try:
         _s.reconfigure(encoding='utf-8', errors='replace')
@@ -51,15 +52,16 @@ import tempfile
 import threading
 import time
 import tracemalloc
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from dreamav.scan.authstream import DIGEST_CHUNK_BYTES, verify_authenticode_file  # noqa: E402
-from dreamav.scan.modern import parse_pe_layout, verify_authenticode  # noqa: E402
+from dreamav.scan.authstream import DIGEST_CHUNK_BYTES, verify_authenticode_file
+from dreamav.scan.modern import parse_pe_layout, verify_authenticode
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -266,7 +268,7 @@ class RssSampler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def __enter__(self) -> "RssSampler":
+    def __enter__(self) -> RssSampler:
         self.baseline = _rss_mb()
         self.peak = self.baseline
         self._thread = threading.Thread(target=self._run, name="rss-sampler", daemon=True)
@@ -282,10 +284,9 @@ class RssSampler:
                 value = proc.memory_info().rss / 1048576.0
             except Exception:  # pragma: no cover
                 return
-            if value > self.peak:
-                self.peak = value
+            self.peak = max(self.peak, value)
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -506,7 +507,7 @@ def run_consistency(limit: int) -> dict[str, Any]:
 
     check(f"T1 {len(rows)} 个 PE 全部逐字段一致（status/signer/算法/摘要/计数/error）",
           not mismatches, "; ".join(mismatches[:5]))
-    check(f"T1 抽样同时含已签名（ok）与未签名（unsigned）",
+    check("T1 抽样同时含已签名（ok）与未签名（unsigned）",
           status_counts.get("ok", 0) > 0 and status_counts.get("unsigned", 0) > 0,
           f"分布 {status_counts}")
     if limit >= 200:

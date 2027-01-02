@@ -31,15 +31,16 @@ import ntpath
 import os
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 from .. import rust_core as _rust_core
 
 __all__ = [
     "ENCODED_SWITCH_PATTERN",
-    "SmartDecision",
     "HIDDEN_POWERSHELL_PATTERN",
+    "SmartDecision",
     "is_hidden_powershell",
     "judge_hidden_powershell",
     "risk_factor_hits",
@@ -422,33 +423,33 @@ def risk_factor_hits(normalized: str, raw: str, kind: str) -> list[tuple[str, in
     return hits
 
 _SENSITIVE_REG_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\\currentversion\\run(?:once|services)?(?:\\|$)", re.I),
-    re.compile(r"\\currentversion\\policies\\explorer\\run(?:\\|$)", re.I),
-    re.compile(r"\\winlogon(?:\\|$)", re.I),
-    re.compile(r"\\(?:currentcontrolset|controlset\d{3})\\control\\lsa(?:\\|$)", re.I),
-    re.compile(r"\\control\\lsa(?:\\|$)", re.I),
-    re.compile(r"\\securityproviders(?:\\|$)", re.I),
-    re.compile(r"\\microsoft\\windows defender(?:\\|$)", re.I),
-    re.compile(r"\\image file execution options(?:\\|$)", re.I),
-    re.compile(r"\\currentversion\\windows(?:\\|$)", re.I),
-    re.compile(r"\\active setup\\installed components(?:\\|$)", re.I),
-    re.compile(r"\\currentversion\\policies\\system(?:\\|$)", re.I),
-    re.compile(r"\\currentversion\\explorer\\(?:user )?shell folders(?:\\|$)", re.I),
+    re.compile(r"\\currentversion\\run(?:once|services)?(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\currentversion\\policies\\explorer\\run(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\winlogon(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\(?:currentcontrolset|controlset\d{3})\\control\\lsa(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\control\\lsa(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\securityproviders(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\microsoft\\windows defender(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\image file execution options(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\currentversion\\windows(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\active setup\\installed components(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\currentversion\\policies\\system(?:\\|$)", re.IGNORECASE),
+    re.compile(r"\\currentversion\\explorer\\(?:user )?shell folders(?:\\|$)", re.IGNORECASE),
 )
 
 _REG_PATH_RE = re.compile(
     r"(?:registry::)?(?:hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|"
     r"hkey_current_user|hkey_classes_root|hkey_users|hkey_current_config)"
-    r"(?::|\\)[^\s\"'`;|,)]*", re.I)
+    r"(?::|\\)[^\s\"'`;|,)]*", re.IGNORECASE)
 _REG_QUOTED_PATH_RE = re.compile(
     r"([\"'])((?:registry::)?(?:hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|"
     r"hkey_current_user|hkey_classes_root|hkey_users|hkey_current_config)"
-    r"(?::|\\)[^\"']+)\1", re.I)
+    r"(?::|\\)[^\"']+)\1", re.IGNORECASE)
 _REG_WRITE_RE = re.compile(
     r"(?:(?<![\w-])(?:reg(?:\.exe)?\s+(?:add|delete|import|restore|load|unload)\b|"
     r"(?:set|new|remove|rename|clear|copy|move)-item(?:property)?\b)|"
     r"\.(?:setvalue|deletevalue|createvalue|createsubkey|deletesubkey(?:tree)?|delete)\s*\()",
-    re.I)
+    re.IGNORECASE)
 # 相对路径调用当前目录脚本/程序（如 `& .\build.ps1`、`Start-Process .\a.exe`）。
 # 该类调用既可能是正常构建脚本（WorkBuddy 等已签名应用的构建任务），也可能是
 # 攻击者把当前目录切到投放目录后执行相对路径载荷；是否硬告警取决于父进程上下文。
@@ -663,8 +664,8 @@ def _command_body(cmdline: str) -> str:
     first = _next_arg_span(raw, 0)
     if first is None:
         return ""
-    command_switch = re.compile(r"^-(?:c|co|com|comm|comma|comman|command)$", re.I)
-    file_switch = re.compile(r"^-(?:f|fi|fil|file)$", re.I)
+    command_switch = re.compile(r"^-(?:c|co|com|comm|comma|comman|command)$", re.IGNORECASE)
+    file_switch = re.compile(r"^-(?:f|fi|fil|file)$", re.IGNORECASE)
     pos = first[1]
     while True:
         item = _next_arg_span(raw, pos)
@@ -793,7 +794,7 @@ def _registry_targets(command: str) -> list[dict[str, str]]:
         if not raw_paths and last_paths and (
                 operation.startswith(".")
                 or re.match(r"(?:set|new|remove|rename|clear|copy|move)-itemproperty\b",
-                            operation, re.I)):
+                            operation, re.IGNORECASE)):
             raw_paths = list(last_paths)
         for raw in raw_paths:
             if not raw:

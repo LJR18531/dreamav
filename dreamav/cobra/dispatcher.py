@@ -11,8 +11,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .cleaner import clean_copy
 from .dna import DNADatabase, dna_default_path
@@ -20,7 +21,7 @@ from .hvm import hvm_capabilities, hvm_suspicion, summarize_vm_unpack
 from .object_id import identify_object
 from .pe_infection import inspect_pe_infection
 
-__all__ = ["CobraEngine", "COBRA_VERSION"]
+__all__ = ["COBRA_VERSION", "CobraEngine"]
 
 COBRA_VERSION = "1.0"
 
@@ -246,7 +247,8 @@ class CobraEngine:
                              f"脚本检测 score={script_summary.get('score', 0.0):.2f}")
             else:
                 try:
-                    from ..scan.scripts import SCRIPT_EXTENSIONS, analyze as script_analyze
+                    from ..scan.scripts import SCRIPT_EXTENSIONS
+                    from ..scan.scripts import analyze as script_analyze
 
                     suffix = Path(str(name or "")).suffix.lower()
                     if ident.kind == "hta" or suffix in SCRIPT_EXTENSIONS or ident.script:

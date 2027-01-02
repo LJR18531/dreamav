@@ -12,14 +12,13 @@
 """
 from __future__ import annotations
 
-from collections import OrderedDict, deque
-from dataclasses import dataclass
-from pathlib import Path
 import threading
 import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["EventBudget", "BudgetPolicy"]
+__all__ = ["BudgetPolicy", "EventBudget"]
 
 _RING_SIZE = 64
 _MAX_KEYS = 2048
@@ -72,8 +71,8 @@ class EventBudget:
         self.policy = policy or BudgetPolicy()
         self._clock = clock
         self._lock = threading.RLock()
-        self._buckets: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
-        self._ring: "deque[dict[str, Any]]" = deque(maxlen=max(8, self.policy.ring_size))
+        self._buckets: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._ring: deque[dict[str, Any]] = deque(maxlen=max(8, self.policy.ring_size))
         self.observed = 0
         self.kept = 0
         self.suppressed = 0

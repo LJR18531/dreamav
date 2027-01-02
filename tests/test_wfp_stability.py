@@ -3,13 +3,12 @@
 import re
 from pathlib import Path
 
-
 WFP = Path(__file__).resolve().parents[1] / "driver" / "DreamAVWfp"
 SOURCE = (WFP / "Driver.c").read_text(encoding="utf-8")
 
 
 def _body(name: str) -> str:
-    match = re.search(rf"^static [^(;\n]+\b{name}\([^;{{]*\)\s*\{{(.*?)^}}", SOURCE, re.M | re.S)
+    match = re.search(rf"^static [^(;\n]+\b{name}\([^;{{]*\)\s*\{{(.*?)^}}", SOURCE, re.MULTILINE | re.DOTALL)
     assert match, f"missing WFP routine: {name}"
     return match.group(1)
 

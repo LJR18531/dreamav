@@ -2,14 +2,10 @@
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
-
-import pytest
 
 from dreamav.guard.popup_guard import PopupGuard
 from dreamav.scan import uninstall_leftover, windows_update
-
 
 # ------------------------------------------------------------------ 弹窗 × 通知中心
 

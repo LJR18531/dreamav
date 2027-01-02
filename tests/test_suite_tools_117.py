@@ -136,7 +136,7 @@ def test_attack_surface_errors_and_collector(monkeypatch):
 
     failed = attack_surface_audit.scan_attack_surface(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = attack_surface_audit.scan_attack_surface(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = attack_surface_audit.scan_attack_surface(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     p = attack_surface_audit._EFG_POLICY
@@ -218,7 +218,7 @@ def test_winlogon_errors_and_collector(monkeypatch):
 
     failed = winlogon_integrity_audit.scan_winlogon_integrity(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = winlogon_integrity_audit.scan_winlogon_integrity(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = winlogon_integrity_audit.scan_winlogon_integrity(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

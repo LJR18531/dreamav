@@ -93,7 +93,7 @@ class TestQuarantine:
         payload = b"MZ" + bytes(range(256)) * 4
         src.write_bytes(payload)
         q = Quarantine(tmp_path / "q")
-        entry = q.add(src, "d" * 64, "malicious", 0.99, ["测试"])
+        q.add(src, "d" * 64, "malicious", 0.99, ["测试"])
         assert (tmp_path / "q" / ("d" * 64 + ".quar")).exists()
         # 隔离后磁盘上的内容必须是混淆过的，不能是明文
         raw = (tmp_path / "q" / ("d" * 64 + ".quar")).read_bytes()

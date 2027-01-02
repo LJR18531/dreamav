@@ -19,8 +19,9 @@ import shutil
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from ..r0.filter_client import (
     BACKUP_PORT,
@@ -266,7 +267,7 @@ class PreWriteBackupBroker:
                 self.stats["backed_up"] += 1
                 self.stats["allowed"] += 1
             return DECISION_ALLOW
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             with self._lock:
                 self.stats["failed"] += 1
                 if self.block_on_failure:

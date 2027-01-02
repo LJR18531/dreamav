@@ -7,14 +7,10 @@ from __future__ import annotations
 
 import re
 
-
-_OUTPUT = frozenset('write-host write-output write-verbose write-debug write-information out-host echo get-help'.split())
-_PREVIEW = frozenset('clear-disk format-volume remove-partition remove-item remove-ciminstance '
-                     'remove-wmiobject stop-process stop-service set-service set-netfirewallprofile '
-                     'clear-eventlog remove-itemproperty set-itemproperty'.split())
-_SOURCE = frozenset('get-childitem get-item get-process get-ciminstance get-wmiobject get-service '
-                    'get-disk get-volume get-partition gci gi gps gcim gwmi'.split())
-_LITERAL = re.compile(r''' '(?:[^']|'')*' | "[^"`]*" ''', re.X)
+_OUTPUT = frozenset(['write-host', 'write-output', 'write-verbose', 'write-debug', 'write-information', 'out-host', 'echo', 'get-help'])
+_PREVIEW = frozenset(['clear-disk', 'format-volume', 'remove-partition', 'remove-item', 'remove-ciminstance', 'remove-wmiobject', 'stop-process', 'stop-service', 'set-service', 'set-netfirewallprofile', 'clear-eventlog', 'remove-itemproperty', 'set-itemproperty'])
+_SOURCE = frozenset(['get-childitem', 'get-item', 'get-process', 'get-ciminstance', 'get-wmiobject', 'get-service', 'get-disk', 'get-volume', 'get-partition', 'gci', 'gi', 'gps', 'gcim', 'gwmi'])
+_LITERAL = re.compile(r''' '(?:[^']|'')*' | "[^"`]*" ''', re.VERBOSE)
 _WHATIF = re.compile(r'(?i)(?:^|\s)-whatif(?::\$true)?(?=\s|$)')
 _PS_HOST = re.compile(r'''(?ix)^ (?:"(?:[^"\r\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?"|
                                 (?:[^\s"]*[\\/])?(?:pwsh|powershell)(?:\.exe)?)

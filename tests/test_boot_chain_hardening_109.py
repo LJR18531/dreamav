@@ -7,13 +7,13 @@ from typing import Any
 from dreamav.api_guard import normalize_api_call
 from dreamav.guard import api_rulepack as rp
 from dreamav.guard import apiguard_rulepack as kernel_rp
+from dreamav.guard.api_defense import ApiDefenseManager
 from dreamav.guard.rules import (
     COMMAND_RULES,
     SENSITIVE_ACTION_RULES,
     match_command_rule,
     match_sensitive_command_rule,
 )
-from dreamav.guard.api_defense import ApiDefenseManager
 from dreamav.r0 import api_guard_client as ag
 
 PUBLIC_PAYLOAD = r"C:\Users\Public\dropper.exe"

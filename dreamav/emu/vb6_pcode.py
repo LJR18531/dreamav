@@ -12,9 +12,15 @@ import struct
 from typing import Any
 
 from unicorn.x86_const import (
-    UC_X86_REG_EIP, UC_X86_REG_ESP, UC_X86_REG_EAX, UC_X86_REG_EBX,
-    UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_ESI, UC_X86_REG_EDI,
+    UC_X86_REG_EAX,
     UC_X86_REG_EBP,
+    UC_X86_REG_EBX,
+    UC_X86_REG_ECX,
+    UC_X86_REG_EDI,
+    UC_X86_REG_EDX,
+    UC_X86_REG_EIP,
+    UC_X86_REG_ESI,
+    UC_X86_REG_ESP,
 )
 
 from .vb6_pcode_table import PCODE_TABLE
@@ -360,9 +366,9 @@ class PCodeVM:
     # ---------------------------------------------------------------- 寄存器保存/分派
     def _reg_list(self) -> tuple:
         from unicorn.x86_const import (
-            UC_X86_REG_EIP, UC_X86_REG_ESP, UC_X86_REG_EAX, UC_X86_REG_EBX,
-            UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_ESI, UC_X86_REG_EDI,
+            UC_X86_REG_EAX,
             UC_X86_REG_EBP,
+            UC_X86_REG_ESP,
         )
         return (
             UC_X86_REG_EIP, UC_X86_REG_ESP, UC_X86_REG_EAX, UC_X86_REG_EBX,
@@ -379,9 +385,9 @@ class PCodeVM:
 
     def _invoke_helper(self, name: str, args: list[Any]) -> Any:
         from unicorn.x86_const import (
-            UC_X86_REG_EIP, UC_X86_REG_ESP, UC_X86_REG_EAX, UC_X86_REG_EBX,
-            UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_ESI, UC_X86_REG_EDI,
+            UC_X86_REG_EAX,
             UC_X86_REG_EBP,
+            UC_X86_REG_ESP,
         )
         refs = [a for a in args if isinstance(a, _Ref)]
         raw_args = [self._materialize(a) for a in args]
@@ -431,8 +437,7 @@ class PCodeVM:
     def _invoke_api(self, name: str, args: list[Any]) -> Any:
         if not name:
             return 0
-        if name.startswith("unmodeled:"):
-            name = name[len("unmodeled:"):]
+        name = name.removeprefix("unmodeled:")
         refs = [a for a in args if isinstance(a, _Ref)]
         # P-Code 按 stdcall 约定从右向左压入实参，_pop 返回的是反序列表；旧实现
         # 直接按原序写到 [esp+4...]，多参数 API 的实参次序整体颠倒（例如

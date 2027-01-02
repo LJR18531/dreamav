@@ -1,7 +1,6 @@
 """Rust 化与安全工具回归：1.14 批次（UAC 令牌策略 + SMB 协议/签名）+ Office 采集视图修复。"""
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -169,7 +168,7 @@ def test_uac_security_errors_and_collector(monkeypatch):
 
     failed = uac_security_audit.scan_uac_security(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = uac_security_audit.scan_uac_security(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = uac_security_audit.scan_uac_security(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({
@@ -281,7 +280,7 @@ def test_smb_protocol_errors_and_collector(monkeypatch):
 
     failed = smb_protocol_audit.scan_smb_protocol(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = smb_protocol_audit.scan_smb_protocol(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = smb_protocol_audit.scan_smb_protocol(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

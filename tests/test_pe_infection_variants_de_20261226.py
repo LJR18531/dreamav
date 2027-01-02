@@ -74,8 +74,8 @@ def _sec_name(sec) -> bytes:
 def _entropy(data: bytes) -> float:
     if not data:
         return 0.0
-    from collections import Counter
     import math
+    from collections import Counter
 
     counts = Counter(data)
     total = float(len(data))

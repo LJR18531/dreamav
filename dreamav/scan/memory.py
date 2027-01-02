@@ -20,8 +20,9 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass, asdict
-from typing import Any, Iterable
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
+from typing import Any
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -173,8 +174,7 @@ def _longest_sled(head: bytes) -> int:
     best = 0
     for match in _SLED_RE.finditer(head):
         length = match.end() - match.start()
-        if length > best:
-            best = length
+        best = max(best, length)
     return best
 
 

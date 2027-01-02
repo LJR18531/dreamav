@@ -4,9 +4,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import sys
 
-from .access_control import AccessControl, AccessError, METHOD_PASSWORD, METHOD_WINDOWS
+from .access_control import METHOD_PASSWORD, METHOD_WINDOWS, AccessControl, AccessError
 
 
 def register(parser: argparse.ArgumentParser) -> None:

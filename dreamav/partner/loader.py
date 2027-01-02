@@ -23,7 +23,12 @@ from typing import Any
 from ..ipc import protocol as p
 from ..onboarding import PARTNER_COMPONENTS as DRIVER_COMPONENTS
 from .backend import MockBackend, R0Backend
-from .config import DEFAULT_LOG_DIR, DEFAULT_PEERS_PATH, DEFAULT_RULES_DIR, AuthLimiter, PeerRegistry
+from .config import (
+    DEFAULT_PEERS_PATH,
+    DEFAULT_RULES_DIR,
+    AuthLimiter,
+    PeerRegistry,
+)
 from .console import install_ignore_console_control_events
 from .engine import evaluate_rule, validate_event_context, validate_rule_for_loader
 from .pipe_server import WindowsPipeServer

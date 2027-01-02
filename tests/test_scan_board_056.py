@@ -119,7 +119,7 @@ def test_custom_scan_board_tracks_categories_and_boot(
     api: api_mod.WebApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import dreamav.scan.categories as cats
-    import dreamav.scan.boot_guard as boot_guard
+    from dreamav.scan import boot_guard
 
     sample = tmp_path / "persist.exe"
     sample.write_bytes(b"MZ" + b"\x00" * 16)

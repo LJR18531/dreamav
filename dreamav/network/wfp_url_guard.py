@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
-from . import wfp_client as abi
 from ..scan import url_library
+from . import wfp_client as abi
 
 _CATEGORY_PRIORITY = {"ransomware": 0, "malware": 1, "scam": 2, "phishing": 3}
 _DEFAULT_INTERVAL = 15.0

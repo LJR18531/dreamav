@@ -34,16 +34,17 @@ import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
-from typing import Any, Callable
+from typing import Any
 
 __all__ = [
-    "BruteForceConfig",
-    "BruteForceMonitor",
     "DEFAULT_PROTOCOLS",
     "EVENT_ID",
+    "BruteForceConfig",
+    "BruteForceMonitor",
     "SecurityLogSource",
     "is_local_ip",
     "normalize_ip",
@@ -182,7 +183,7 @@ def _parse_system_time(value: Any) -> float:
         moment = datetime(
             int(match.group(1)), int(match.group(2)), int(match.group(3)),
             int(match.group(4)), int(match.group(5)), int(match.group(6)),
-            int(fraction), tzinfo=timezone.utc,
+            int(fraction), tzinfo=UTC,
         )
     except ValueError:
         return 0.0
@@ -439,7 +440,7 @@ class BruteForceConfig:
         default_factory=lambda: dict(DEFAULT_PROTOCOLS))
 
     @classmethod
-    def from_settings(cls, settings: dict[str, Any] | None) -> "BruteForceConfig":
+    def from_settings(cls, settings: dict[str, Any] | None) -> BruteForceConfig:
         cfg = dict(settings or {})
         raw_protocols = cfg.get("protocols")
         protocols: dict[int, str] = {}

@@ -18,7 +18,7 @@ class _FakeMcpHandler(BaseHTTPRequestHandler):
     token = "test-token-0123456789abcdef"
     calls: list[dict] = []
 
-    def log_message(self, fmt, *args):  # noqa: D401 - silence
+    def log_message(self, fmt, *args):
         return
 
     def _send(self, status: int, payload: dict | None = None):
@@ -30,7 +30,7 @@ class _FakeMcpHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         if self.headers.get("Authorization") != f"Bearer {self.token}":
             self._send(401, {"jsonrpc": "2.0", "id": None,
                              "error": {"code": -32000, "message": "unauthorized"}})

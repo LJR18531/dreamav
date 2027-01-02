@@ -262,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         "split_source": split_source,
         "held_out_families": (meta.get("split") or {}).get("held_out_families"),
         "sample_counts": {
-            "test": int(len(test_idx)),
+            "test": len(test_idx),
             "test_malicious": int(y_test.sum()),
             "test_benign": int(len(test_idx) - y_test.sum()),
         },

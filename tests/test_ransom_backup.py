@@ -60,7 +60,7 @@ def test_backup_runs_before_rename_delete_and_truncate(tmp_path):
     assert [record["operation"] for record in records] == ["rename", "delete", "truncate"]
     for record in records:
         with open(record["backup"], "rb") as handle:
-            assert handle.read() == f"original {record['operation']}".encode("utf-8")
+            assert handle.read() == f"original {record['operation']}".encode()
     # Unknown operations must still be ignored without copying.
     bad = tmp_path / "unknown.txt"
     bad.write_text("should not back up", encoding="utf-8")

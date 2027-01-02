@@ -22,9 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from dreamav.models.ecsa_v2 import ECSAv2, ECSAv2Config  # noqa: E402
-from dreamav.models.ecsa_v3 import ECSAv3  # noqa: E402
-from holdout_stack_blind_20261212 import load_ecsa  # noqa: E402
+from holdout_stack_blind_20261212 import load_ecsa
 
 TOKENS = ROOT / "data/cache/v10/ecsa_tokens_trainval.npz"
 OUT = ROOT / "data/models"

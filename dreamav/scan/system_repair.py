@@ -17,8 +17,9 @@ import os
 import re
 import subprocess
 import time
-from datetime import datetime, timezone
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 
 _MAX_OUTPUT_CHARS = 4000
 _PATCH_STALE_DAYS = 120
@@ -69,7 +70,7 @@ def _default_runner(command: list[str], timeout: float) -> dict[str, Any]:
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run(command, **kwargs)  # noqa: S603 - fixed allowlisted commands only
+        proc = subprocess.run(command, **kwargs)
         return {
             "code": int(proc.returncode),
             "stdout": _decode_output(proc.stdout),
@@ -199,7 +200,7 @@ def _parse_installed_on(value: Any) -> tuple[str, float | None]:
         ts = float(value)
         if ts > 1e12:
             ts /= 1000.0
-        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts, tz=UTC)
         return dt.date().isoformat(), ts
     text = str(value).strip()
     if not text:
@@ -207,20 +208,20 @@ def _parse_installed_on(value: Any) -> tuple[str, float | None]:
     m = re.search(r"/Date\((-?\d+)(?:[+-]\d+)?\)/", text)
     if m:
         ts = int(m.group(1)) / 1000.0
-        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts, tz=UTC)
         return dt.date().isoformat(), ts
     # Common localized CIM date formats
     cleaned = text.split("T")[0].strip()
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d/%m/%Y", "%Y%m%d"):
         try:
-            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=UTC)
             return dt.date().isoformat(), dt.timestamp()
         except ValueError:
             continue
     # datetime strings such as 2026-01-01T00:00:00 or 2026-01-01 00:00:00
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
         try:
-            dt = datetime.strptime(text[:19], fmt).replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(text[:19], fmt).replace(tzinfo=UTC)
             return dt.date().isoformat(), dt.timestamp()
         except ValueError:
             continue
@@ -249,7 +250,7 @@ def normalize_hotfixes(records: Any) -> list[dict[str, Any]]:
                 ts = float(row["installed_ts"])
                 if ts > 1e12:
                     ts /= 1000.0
-                installed_on = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+                installed_on = datetime.fromtimestamp(ts, tz=UTC).date().isoformat()
             except (TypeError, ValueError, OSError):
                 pass
         out.append({"hotfix_id": hfid[:64], "installed_on": installed_on, "installed_ts": ts})

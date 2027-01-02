@@ -94,11 +94,11 @@ def parse_msg_bytes(raw: bytes) -> dict[str, Any]:
         raise MsgParseError("邮件文件超过 100 MB 上限")
     try:
         import olefile
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise MsgParseError("缺少 olefile 组件，无法解析 Outlook .msg") from exc
     try:
         ole = olefile.OleFileIO(io.BytesIO(bytes(raw)))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise MsgParseError(f"不是有效的 Outlook .msg 复合文档: {type(exc).__name__}") from exc
     try:
         # 一次读取全部属性流（带大小上限，避免畸形文件放大内存）

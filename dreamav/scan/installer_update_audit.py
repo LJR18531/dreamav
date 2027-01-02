@@ -21,10 +21,11 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import urlparse
 
 from .. import rust_core
-from urllib.parse import urlparse
 
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}
 _SEVERITY_LABEL = {"high": "高关注", "medium": "需关注", "low": "提示", "info": "信息"}

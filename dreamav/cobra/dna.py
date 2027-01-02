@@ -21,8 +21,11 @@ except Exception:  # pragma: no cover - 极端环境无 numpy 时退回纯 Pytho
     _np = None
 
 __all__ = [
-    "DNADatabase", "extract_dna_fragments", "dna_default_path",
-    "BUILTIN_FAMILIES", "MAX_DNA_BYTES",
+    "BUILTIN_FAMILIES",
+    "MAX_DNA_BYTES",
+    "DNADatabase",
+    "dna_default_path",
+    "extract_dna_fragments",
 ]
 
 WINDOW = 12
@@ -433,7 +436,7 @@ class DNADatabase:
             if not any(str(s.get("sha256")) == sha for s in samples):
                 samples.append({
                     "sha256": sha,
-                    "size": int(len(data)),
+                    "size": len(data),
                     "name": str(name or "")[:160],
                     "note": str(note or "")[:240],
                     "source": str(source or "manual")[:32],
@@ -458,7 +461,7 @@ class DNADatabase:
                 "ok": True,
                 "family": fam,
                 "sample_sha256": sha,
-                "sample_size": int(len(data)),
+                "sample_size": len(data),
                 "sample_fragments": len(frags),
                 "added_fragments": int(added),
                 "total_fragments": len(merged),

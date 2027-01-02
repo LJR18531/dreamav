@@ -85,8 +85,8 @@ def test_cnn_onnx_sigmoid_is_stable_for_extreme_logits() -> None:
 
 # ------------------------------------------------------------ 树模型
 def test_tree_model_accepts_noncontiguous_inputs_and_reuses_extractor() -> None:
-    from dreamav.models.tree import TreeModel
     from dreamav.features.pe_features import PEFeatureExtractor
+    from dreamav.models.tree import TreeModel
 
     model_path = Path(PROJECT_ROOT) / "data/models/leakfree_v1_tree.txt"
     meta_path = Path(PROJECT_ROOT) / "data/models/leakfree_v1_tree.meta.json"
@@ -286,7 +286,7 @@ class _FixedBooster:
         self.calls = 0
         self.rows = 0
 
-    def predict(self, X, num_threads=None):  # noqa: N803
+    def predict(self, X, num_threads=None):
         self.calls += 1
         self.rows += len(X)
         return np.full(len(X), self.p, dtype=np.float64)
@@ -340,7 +340,7 @@ def test_stage2_missing_content_marks_error_and_batch_handles_1d() -> None:
         def __init__(self) -> None:
             self.last = None
 
-        def predict(self, X, num_threads=None):  # noqa: N803
+        def predict(self, X, num_threads=None):
             self.last = np.asarray(X)
             return np.full(len(X), 0.25, dtype=np.float64)
 

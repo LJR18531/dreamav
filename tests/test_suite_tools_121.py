@@ -231,11 +231,11 @@ def test_new_tools_errors_collectors_and_non_windows(monkeypatch):
 
     failed = script_host_audit.scan_script_host(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = script_host_audit.scan_script_host(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = script_host_audit.scan_script_host(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
     failed = autorun_policy_audit.scan_autorun_policy(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = autorun_policy_audit.scan_autorun_policy(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = autorun_policy_audit.scan_autorun_policy(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

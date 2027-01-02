@@ -4,8 +4,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import pytest
-
 from dreamav.guard.security_suite import SecuritySuite
 from dreamav.guard.shredder import FileShredder, protected_reason
 

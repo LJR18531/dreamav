@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from dreamav.intel.posture import build_defense_posture
 from dreamav.intel.store import INTEL_DB, IntelStore
-
 
 pytestmark = pytest.mark.skipif(not INTEL_DB.is_file(), reason="尚未生成 DreamAV 情报库")
 
@@ -85,7 +82,11 @@ def test_autorun_profiles_and_startup_enrichment() -> None:
 
 def test_hashes_engine_registered_and_scores() -> None:
     from dreamav.config import load_config
-    from dreamav.engines import DEFAULT_ENGINES, ENGINE_ORDER, normalize_engine_selection
+    from dreamav.engines import (
+        DEFAULT_ENGINES,
+        ENGINE_ORDER,
+        normalize_engine_selection,
+    )
     from dreamav.rules.hashes import HashFilter
     from dreamav.scan.engine import ScanEngine
     from dreamav.scan.verdict import Verdict

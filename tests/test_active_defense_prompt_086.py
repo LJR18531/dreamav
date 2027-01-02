@@ -6,8 +6,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from dreamav.guard.core import Guard
 from dreamav.guard.prompts import PromptManager
 

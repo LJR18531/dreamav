@@ -15,7 +15,8 @@ import ipaddress
 import ntpath
 import os
 import subprocess
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .. import rust_core
 
@@ -126,7 +127,7 @@ def _collect_netstat(timeout: float = 15.0) -> list[dict[str, Any]]:
     kwargs: dict[str, Any] = dict(capture_output=True, timeout=float(timeout), check=False,
                                   stdin=subprocess.DEVNULL)
     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run([_netstat_exe(), "-ano"], **kwargs)  # noqa: S603 - fixed system command
+    proc = subprocess.run([_netstat_exe(), "-ano"], **kwargs)
     stdout = _decode_output(proc.stdout)
     stderr = _decode_output(proc.stderr)
     if int(proc.returncode) != 0:
@@ -168,8 +169,7 @@ def _addr_scope(address: str) -> str:
     text = str(address or "").strip().lower()
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1]
-    if text.startswith("::ffff:"):
-        text = text[7:]
+    text = text.removeprefix("::ffff:")
     if text in ("", "*", "0.0.0.0", "::"):
         return "unknown"
     try:

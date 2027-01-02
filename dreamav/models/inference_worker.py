@@ -18,9 +18,9 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
 DEFAULT_TIMEOUT = 10.0
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -156,6 +156,7 @@ def _describe_session(session: Any, providers: list[str]) -> dict[str, Any]:
 
 def _default_backend(model_path: str, preference: str | None) -> tuple[Any, list[str]]:
     import onnxruntime as ort  # type: ignore
+
     from .acceleration import create_session
     so = ort.SessionOptions()
     try:
@@ -267,7 +268,7 @@ class InferenceWorkerClient:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             self._proc = subprocess.Popen(self.command, **kwargs)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.last_error = f"启动失败: {type(exc).__name__}: {exc}"
             self._proc = None
             raise WorkerError(self.last_error) from exc
@@ -315,10 +316,10 @@ class InferenceWorkerClient:
         with self._lock:
             self._stop_locked()
 
-    def __enter__(self) -> "InferenceWorkerClient":
+    def __enter__(self) -> InferenceWorkerClient:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     def _request_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -334,7 +335,7 @@ class InferenceWorkerClient:
             self._proc.stdin.write(json.dumps(request, ensure_ascii=False,
                                               separators=(",", ":")) + "\n")
             self._proc.stdin.flush()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.last_error = f"写入 worker 失败: {exc}"
             self._stop_locked()
             raise WorkerError(self.last_error) from exc
@@ -415,6 +416,7 @@ class InferenceWorkerClient:
 
 def _create_cpu_fallback_session(model_path: str) -> Any:
     import onnxruntime as ort  # type: ignore
+
     from .acceleration import create_session
     so = ort.SessionOptions()
     try:

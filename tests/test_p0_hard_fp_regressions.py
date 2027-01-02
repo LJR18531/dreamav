@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """P0 硬误报回归：融合高树分保护 / modern 封顶与白名单 / 非 x86 ELF / BrewTotal 临时目录。
 
 全量 leakfree test（fast）暴露的 3 类硬误报：
@@ -121,7 +120,7 @@ def test_brewtotal_temp_dir_is_under_install_dir(tmp_path, monkeypatch) -> None:
     assert (tmp_path / "data" / "tmp").is_dir()
 
     # installer 工作目录：显式 temp_dir 时只在那里创建，不回落 %TEMP%
-    from dreamav.packers.installer import _temp_root, _new_workdir
+    from dreamav.packers.installer import _new_workdir, _temp_root
 
     explicit = tmp_path / "data" / "tmp" / "enzyme"
     assert _temp_root(explicit) == explicit

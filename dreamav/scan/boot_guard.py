@@ -23,8 +23,9 @@ import struct
 import sys
 import time
 import zlib
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from .. import rust_core
 from ..config import DATA_DIR
@@ -453,7 +454,7 @@ def _py_parse_gpt_side(buf: bytes, sector_size: int, disk_size: int | None, role
                 if code == 0:
                     break
                 chars.append(code)
-            name = bytes().join(struct.pack("<H", c) for c in chars).decode("utf-16le", "replace")
+            name = b"".join(struct.pack("<H", c) for c in chars).decode("utf-16le", "replace")
             if first_lba == 0 or last_lba < first_lba:
                 _push_unique(anomalies, _py_anomaly(
                     f"gpt.{role}_partition_invalid_range", "high",

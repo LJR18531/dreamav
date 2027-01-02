@@ -15,7 +15,6 @@ fails to load, the engine keeps the production tree.
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,7 +81,7 @@ class StackFusion:
 
     # ------------------------------------------------------------------ load
     @classmethod
-    def load(cls, config: Any) -> "StackFusion":
+    def load(cls, config: Any) -> StackFusion:
         """Load the stack model referenced by ``stack.model``.
 
         Raises on any inconsistency; the engine converts that into a load note

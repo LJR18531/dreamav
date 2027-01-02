@@ -15,8 +15,8 @@ import numpy as np
 import pefile
 import pytest
 
-import dreamav.features.pe_features as pe_features
 from dreamav import rust_core
+from dreamav.features import pe_features
 from dreamav.features.pe_features import (
     PEFeatureExtractor,
     _pe_info_view_rust,
@@ -126,7 +126,7 @@ def test_rust_pe_info_view_matches_pefile_fields_and_features(monkeypatch):
         # 特征向量与 factors 必须与 pefile 原路径完全一致
         new_result = extractor.extract(data)
         legacy_result = _legacy_extract(extractor, data, monkeypatch)
-        assert new_result.ok == legacy_result.ok is True  # noqa: E712
+        assert new_result.ok == legacy_result.ok is True
         assert new_result.factors == legacy_result.factors, path.name
         assert np.array_equal(new_result.vector, legacy_result.vector), path.name
         tested += 1

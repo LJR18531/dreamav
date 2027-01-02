@@ -6,9 +6,10 @@ import queue
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..config import DATA_DIR, PROJECT_ROOT
 from ..guard.audit import AuditLog
@@ -19,10 +20,10 @@ from .filter_client import (
     DECISION_BLOCK,
     DECISION_ERROR,
     DEFAULT_GATE_TIMEOUT_MS,
-    FilterClient,
-    FilterError,
     MAX_GATE_TIMEOUT_MS,
     MIN_GATE_TIMEOUT_MS,
+    FilterClient,
+    FilterError,
     reset_filter_policy,
 )
 
@@ -93,7 +94,7 @@ class FileScanBroker:
         self._stopping = threading.Event()
         self._stop_lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._event_queue: "queue.Queue[dict[str, Any]] | None" = None
+        self._event_queue: queue.Queue[dict[str, Any]] | None = None
         self._worker: threading.Thread | None = None
         self._lock = threading.RLock()
         self._seen: dict[tuple[str, int, int], float] = {}
@@ -430,9 +431,7 @@ class FileScanBroker:
         verdict = str(entry.get("verdict") or "unknown")
         if verdict == "malicious" or (verdict == "suspicious" and self.suspicious_policy == "block"):
             decision = DECISION_BLOCK
-        elif verdict == "clean" and entry.get("sha256"):
-            decision = DECISION_ALLOW
-        elif verdict == "suspicious":
+        elif verdict == "clean" and entry.get("sha256") or verdict == "suspicious":
             decision = DECISION_ALLOW
         else:
             decision = DECISION_ERROR
@@ -662,7 +661,7 @@ class FileScanBroker:
             "fast_path_limit_hit": raw["fast_path_limit_hit"],
         }
         if recommended == "malicious" and bool(infection.get("detected")):
-            reasons = [f"Rust 实时快扫：PE 感染型快速判据命中（变种 {str(infection.get('variant') or '?')}，未将整文件送入 YARA）"]
+            reasons = [f"Rust 实时快扫：PE 感染型快速判据命中（变种 {infection.get('variant') or '?'!s}，未将整文件送入 YARA）"]
             reason_text = str(infection.get("reason") or "").strip()
             if reason_text:
                 reasons.append(reason_text)

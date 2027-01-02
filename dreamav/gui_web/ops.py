@@ -10,13 +10,10 @@
 """
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import json
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -39,7 +36,7 @@ def _now() -> float:
     return time.time()
 
 
-def _time_text(ts: float | int | None = None) -> str:
+def _time_text(ts: float | None = None) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts or _now())))
 
 
@@ -101,9 +98,8 @@ def audit(data_dir: Path | str, category: str, action: str, detail: str = "",
                     pass
         except OSError:
             pass
-        with _LOCK:
-            with path.open("a", encoding="utf-8", newline="\n") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        with _LOCK, path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
     except Exception:  # noqa: BLE001 - 审计失败不应阻断主流程
         pass
     return record
@@ -1650,7 +1646,7 @@ def _sha256_bytes(data: bytes) -> str:
 def config_backup_export(project_root: Path | str, reports_dir: Path | str,
                          label: str = "") -> dict[str, Any]:
     try:
-        root = Path(project_root)
+        Path(project_root)
         out_dir = _backup_dir(reports_dir)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         name = f"DreamAV-config-backup-{stamp}.zip"

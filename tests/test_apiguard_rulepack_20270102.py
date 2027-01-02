@@ -864,7 +864,7 @@ def test_batch_122_deep_rule_optimization_fusions_and_gap_closure() -> None:
             fr"\Registry\Machine\SOFTWARE\Classes\WOW6432Node\{cls}\Shell\Open\command",
         ):
             assert wc(raw, path), (cls, path)
-        assert not wc(raw, fr"\Registry\Machine\SOFTWARE\Classes\unrelatedclass\Shell\Open\command")
+        assert not wc(raw, r"\Registry\Machine\SOFTWARE\Classes\unrelatedclass\Shell\Open\command")
     # Per-user classes were folded into the fused machine/HKU rules.
     assert not any(t.startswith(r"hku\*\software\classes") for t in norm_targets)
     # Safe per-user association values / UserChoice untouched.
@@ -1204,7 +1204,7 @@ def test_batch_123_controlset_fix_rule_fusion_and_gap_closure() -> None:
     )
     assert any(str(r["target"]).lower() == r"hku\*\software\classes\clsid\*\treatas"
                for r in rules if r["type"] == "registry" and r["action"] == "block")
-    assert wc(rf"\registry\*\*software\*classes\*exefile\shell\*\command",
+    assert wc(r"\registry\*\*software\*classes\*exefile\shell\*\command",
               r"\Registry\User\S-1-5-21-1\Software\Classes\exefile\Shell\Runas\command")
 
     # 4) load_key and Run monitor fusions.

@@ -9,9 +9,14 @@ from dreamav.ipc import protocol as p
 from dreamav.partner import templates
 from dreamav.partner.backend import MockBackend
 from dreamav.partner.config import PeerRegistry
-from dreamav.partner.engine import (VelocityEngine, compile_path_match,
-                                    evaluate_rule, evaluate_rule_detail,
-                                    match_path_extended, validate_rule_for_loader)
+from dreamav.partner.engine import (
+    VelocityEngine,
+    compile_path_match,
+    evaluate_rule,
+    evaluate_rule_detail,
+    match_path_extended,
+    validate_rule_for_loader,
+)
 from dreamav.partner.rules import RuleStore
 from dreamav.partner.service import LoaderService
 
@@ -435,4 +440,4 @@ def test_service_template_velocity_and_priority_integration(tmp_path):
 
     # Deleting a rule clears its velocity state.
     service.handle_request(peer, "rules.delete", {"rule_id": "partner.gamma.burst"})
-    assert service._velocity.stats()["buckets"] == 0  # noqa: SLF001
+    assert service._velocity.stats()["buckets"] == 0

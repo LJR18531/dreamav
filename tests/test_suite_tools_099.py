@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -107,12 +107,12 @@ def test_path_env_empty_control_chars_and_unresolved_does_not_crash():
 
 
 # ------------------------------------------------------------------ 证书信任库体检
-def _utc(dt):  # noqa: ANN001
+def _utc(dt):
     return dt.isoformat()
 
 
 def _cert_rows():
-    base = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    base = datetime(2027, 1, 1, tzinfo=UTC)
 
     def row(subject, thumb, after_days=None, *, before_days=-365, alg="sha256RSA", private=False, raw_after=None):
         item = {
@@ -191,8 +191,8 @@ def test_cert_health_analysis_priorities_and_low_noise():
     expired_md5 = dict(rows[4])
     expired_md5["subject"] = "CN=Old MD5 Root"
     expired_md5["thumbprint"] = "EE22"
-    expired_md5["not_before"] = _utc(datetime(2000, 1, 1, tzinfo=timezone.utc))
-    expired_md5["not_after"] = _utc(datetime(2010, 1, 1, tzinfo=timezone.utc))
+    expired_md5["not_before"] = _utc(datetime(2000, 1, 1, tzinfo=UTC))
+    expired_md5["not_after"] = _utc(datetime(2010, 1, 1, tzinfo=UTC))
     old = cert_health.analyze_certificates([expired_md5], now=now)
     assert old["high_count"] == 0 and old["medium_count"] == 0
     assert old["store_summary"][0]["md5_count"] == 1

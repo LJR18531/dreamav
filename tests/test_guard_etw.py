@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import threading
-from pathlib import Path
 from typing import Any
 
 from dreamav.guard import winapi
@@ -74,7 +73,7 @@ def test_nt_device_path_conversion(monkeypatch: Any) -> None:
 
 
 class _FakeSidecar:
-    instances: list["_FakeSidecar"] = []
+    instances: list[_FakeSidecar] = []
 
     def __init__(self, on_event, **_kwargs: Any) -> None:
         self.on_event = on_event

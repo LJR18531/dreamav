@@ -7,7 +7,7 @@ from __future__ import annotations
 
 
 class _SignalDef:
-    __slots__ = ("weight", "family", "role", "reason")
+    __slots__ = ("family", "reason", "role", "weight")
 
     def __init__(self, weight: float, family: str, role: str, reason: str) -> None:
         self.weight = weight

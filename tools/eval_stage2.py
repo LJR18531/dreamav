@@ -22,28 +22,26 @@ import json
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from dreamav.config import REPORTS_DIR  # noqa: E402
-from dreamav.data.corpus import load_manifest, read_sample  # noqa: E402
-from dreamav.models.metrics import evaluate  # noqa: E402
-from dreamav.models.stage2 import (  # noqa: E402
+from dreamav.config import REPORTS_DIR
+from dreamav.data.corpus import load_manifest, read_sample
+from dreamav.models.metrics import evaluate
+from dreamav.models.stage2 import (
     BASE_FEATURE_NAMES,
-    CONTENT_DIM,
     CONTENT_FEATURE_NAMES,
     PE_SUBSET_NAMES,
     Stage2Corrector,
-    assemble_features,
     base_features,
     content_features,
-    pe_subset,
 )
 
 BASE_THRESHOLD = 0.75
@@ -101,9 +99,7 @@ def top_errors(
     for i in idx:
         positive = bool(y[i] == 1)
         flagged = bool(scores[i] >= threshold)
-        if kind == "fp" and (not positive) and flagged:
-            picked.append(int(i))
-        elif kind == "fn" and positive and not flagged:
+        if kind == "fp" and (not positive) and flagged or kind == "fn" and positive and not flagged:
             picked.append(int(i))
     picked.sort(key=lambda i: scores[i], reverse=(kind == "fp"))
     rows = []
@@ -152,14 +148,14 @@ def main() -> int:
     cached = np.load(features_path, allow_pickle=False)
     if str(cached["fingerprint"]) != meta.data_fingerprint:
         raise RuntimeError(
-            f"特征缓存指纹 {str(cached['fingerprint'])} 与模型 {meta.data_fingerprint} 不一致，"
+            f"特征缓存指纹 {cached['fingerprint']!s} 与模型 {meta.data_fingerprint} 不一致，"
             "拒绝评估（防止用旧特征评新模型）"
         )
     y = np.asarray(cached["y"], dtype=np.int64)
     sha = [str(s) for s in cached["sha"]]
     families = [str(s) for s in cached["family"]]
     locators = [str(s) for s in cached["locator"]]
-    base_matrix = np.asarray(cached["base"], dtype=np.float32)
+    np.asarray(cached["base"], dtype=np.float32)
     pe_subset_matrix = np.asarray(cached["pe_subset"], dtype=np.float32)
     content = np.asarray(cached["content"], dtype=np.float32)
     split = {
@@ -194,7 +190,7 @@ def main() -> int:
     )
     # 逐种子
     seed_probs: dict[str, np.ndarray] = {}
-    feature_names = list(BASE_FEATURE_NAMES) + list(PE_SUBSET_NAMES) + list(CONTENT_FEATURE_NAMES)
+    list(BASE_FEATURE_NAMES) + list(PE_SUBSET_NAMES) + list(CONTENT_FEATURE_NAMES)
     X_all = np.concatenate(
         [np.stack([base_features(scores[s]) for s in sha]), pe_subset_matrix, content], axis=1
     )
@@ -267,7 +263,7 @@ def main() -> int:
                 "fp": summary.fp,
             }
         result_slices[slice_name] = {
-            "n": int(len(idx)),
+            "n": len(idx),
             "positives": int(y[idx].sum()),
             "negatives": int(len(idx) - y[idx].sum()),
             "methods": rows,
@@ -331,7 +327,7 @@ def main() -> int:
         s2_pred = stage2[test_idx] >= float(meta.threshold)
         yy = y[test_idx]
         overlap = {
-            "n": int(len(test_idx)),
+            "n": len(test_idx),
             "positives": int(yy.sum()),
             "base_detected": int(((yy == 1) & base_pred).sum()),
             "stage2_detected": int(((yy == 1) & s2_pred).sum()),
@@ -360,7 +356,7 @@ def main() -> int:
             family_rows.append(
                 {
                     "family": family,
-                    "n": int(len(idx)),
+                    "n": len(idx),
                     "base_hit": base_hit,
                     "stage2_hit": s2_hit,
                     "delta_hit": s2_hit - base_hit,
@@ -475,10 +471,10 @@ def main() -> int:
     repeats = 200
     started = time.perf_counter()
     for _ in range(repeats):
-        score = corrector.predict(one_base, one_content, pe_subset_vector=one_pe)
+        corrector.predict(one_base, one_content, pe_subset_vector=one_pe)
     single_ms = (time.perf_counter() - started) * 1000.0 / repeats
     started = time.perf_counter()
-    assembled = corrector.predict_batch(
+    corrector.predict_batch(
         [scores[s] for s in sha], content, pe_subset_matrix=pe_subset_matrix
     )
     batch_seconds = time.perf_counter() - started
@@ -486,7 +482,6 @@ def main() -> int:
     timing_idx = split["test"][: args.timing_samples] if len(split["test"]) else split["val"][: args.timing_samples]
     extract_times: list[float] = []
     read_times: list[float] = []
-    from dreamav.data.corpus import load_manifest
 
     manifest = {s.sha256: s for s in load_manifest()}
     for i in timing_idx:

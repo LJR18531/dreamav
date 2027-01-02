@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,7 +99,7 @@ def test_diff_lsp_and_system_extras() -> None:
 
 def test_record_snapshot_persists_history_and_recovers_corrupt_file(tmp_path: Path) -> None:
     store = tmp_path / "network_config_history.json"
-    t0 = datetime(2026, 12, 31, 1, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 31, 1, 0, 0, tzinfo=UTC)
     base = _records(_proxy(0, "127.0.0.1:26561"), [_lsp()])
 
     first = ncl.record_network_snapshot(store, records=base, include_system_extras=False,
@@ -151,7 +151,7 @@ def test_record_snapshot_persists_history_and_recovers_corrupt_file(tmp_path: Pa
 
 def test_attribution_from_registry_audit_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = tmp_path / "history.json"
-    t0 = datetime(2026, 12, 31, 2, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 31, 2, 0, 0, tzinfo=UTC)
     ncl.record_network_snapshot(store, records=_records(_proxy(0, "")), include_system_extras=False,
                                  lookup_actor=False, now=t0)
     fake_events = [{
@@ -258,7 +258,7 @@ def test_network_change_api_cli_whitelist_and_ui(tmp_path: Path, monkeypatch: py
     state = {"records": _records(_proxy(0, "127.0.0.1:26561"), [_lsp()])}
     monkeypatch.setattr(ncl, "default_store_path", lambda: store)
     monkeypatch.setattr(ncl, "collect_registry_audit_events", lambda *_: [])
-    monkeypatch.setattr(ncl, "_read_dns_registry", lambda: {})
+    monkeypatch.setattr(ncl, "_read_dns_registry", dict)
     monkeypatch.setattr(ncl, "_read_winhttp_hash", lambda: "")
     monkeypatch.setattr(ncl, "_read_hosts_info", lambda: {"path": "", "exists": False, "sha256": "", "size": 0})
     monkeypatch.setattr(net_config_guard, "enumerate_network_settings", lambda: state["records"])

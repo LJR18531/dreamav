@@ -93,8 +93,8 @@ def test_scan_plans_bridge_and_static_versions() -> None:
         assert symbol in bridge, symbol
     # 0.51 体验层版本保持不变（本版本只在 app.js/index.html/ux.css 增量追加）
     assert "version: '0.51.0'" in _read("ux.js")
-    from dreamav.scan import plans as scan_plans
     from dreamav.gui_web import ops, server
+    from dreamav.scan import plans as scan_plans
     assert scan_plans.MAX_PLANS == 20 and scan_plans.NAME_MAX == 40
     assert "scan_plans_list" in server._ALLOWED and "scan_plans_save" in server._ALLOWED
     assert "data/scan_plans.json" in ops.BACKUP_ALLOWLIST

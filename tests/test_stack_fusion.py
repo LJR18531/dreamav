@@ -16,7 +16,7 @@ class _FixedBooster:
     def __init__(self, p: float) -> None:
         self.p = p
 
-    def predict(self, X):  # noqa: N803 - lightgbm 兼容签名
+    def predict(self, X):
         return np.full(len(X), self.p, dtype=np.float64)
 
 

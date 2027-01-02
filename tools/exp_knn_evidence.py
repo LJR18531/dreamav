@@ -25,10 +25,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from dreamav.data.corpus import load_manifest  # noqa: E402
-from dreamav.pipeline import split_indices_grouped  # noqa: E402
+from dreamav.pipeline import split_indices_grouped
 
 
 def main() -> int:
@@ -149,8 +148,8 @@ def main() -> int:
         "pca": args.pca,
         "explained_variance": ev,
         "query_ms": round(query_ms, 3),
-        "index_size": int(len(train_idx)),
-        "test_size": int(len(test_idx)),
+        "index_size": len(train_idx),
+        "test_size": len(test_idx),
         "held_out_families": len(held),
         "knn_only": {
             "recall_at_ratio_0.8_sim_0.6": float(((knn_ratio >= 0.8) & (knn_sim >= 0.6))[mal].mean()),

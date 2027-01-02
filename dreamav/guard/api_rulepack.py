@@ -17,10 +17,10 @@
 """
 from __future__ import annotations
 
-from collections import Counter
 import re
 import threading
 import time
+from collections import Counter
 from typing import Any
 
 from ..command_context import command_evidence
@@ -63,7 +63,7 @@ def _mask(field: str, bits: int) -> dict[str, Any]:
     return _leaf(field, "bitmask_any", bits)
 
 
-def _gte(field: str, value: int | float) -> dict[str, Any]:
+def _gte(field: str, value: float) -> dict[str, Any]:
     return _leaf(field, "gte", value)
 
 
@@ -4679,8 +4679,8 @@ def rulepack_summary() -> dict[str, Any]:
 
 
 __all__ = [
-    "API_RULEPACK_VERSION",
     "API_RULEPACK_NAMESPACE",
+    "API_RULEPACK_VERSION",
     "BUILTIN_API_RULES",
     "evaluate_builtin_api_rules",
     "rulepack_summary",

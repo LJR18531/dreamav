@@ -56,7 +56,7 @@ class AuditLog:
         self._filtered = 0
         self._pending = 0
         self._persist_mode = persist_mode if persist_mode in PERSIST_MODES else "important"
-        self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=max(64, int(queue_size)))
+        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max(64, int(queue_size)))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_flush = 0.0

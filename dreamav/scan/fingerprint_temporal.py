@@ -30,14 +30,15 @@ from __future__ import annotations
 import csv
 import datetime as _dt
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 try:  # torch 只在训练/评估时需要
     import torch
-    import torch.nn as nn
+    from torch import nn
 except Exception as exc:  # pragma: no cover
     raise RuntimeError("时间对比学习需要 PyTorch（CPU 版即可）") from exc
 
@@ -57,10 +58,10 @@ _TS_HEAD_BYTES = 64 * 1024
 
 
 # --------------------------------------------------------------------- 时间读取
-def utc_year(ts: float | int) -> int:
+def utc_year(ts: float) -> int:
     """UTC 年份（不依赖本地时区，避免复现时漂移）。"""
     return int(
-        _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).year
+        _dt.datetime.fromtimestamp(float(ts), tz=_dt.UTC).year
     )
 
 
@@ -286,7 +287,7 @@ def bucket_summary(
             "buckets": dist,
         }
     return {
-        "n_samples": int(len(buckets)),
+        "n_samples": len(buckets),
         "n_valid": int(np.sum(buckets >= 0)),
         "n_invalid": int(np.sum(buckets < 0)),
         "per_class": per,
@@ -717,7 +718,7 @@ def later_than_gallery_eval(
     for cls in sorted(set(q_class.tolist())):
         rows = np.where(q_class == cls)[0]
         per_class[cls] = {
-            "n_queries": int(len(rows)),
+            "n_queries": len(rows),
             "retrieval@1": float(hit[rows].mean()),
             "cutoff": float(cutoff.get(cls, float("nan"))),
         }
@@ -731,12 +732,12 @@ def later_than_gallery_eval(
             "ci_high": float(auc_info["ci_high"]),
             "tpr_at_fpr": tpr, "actual_fpr": actual_fpr, "target_fpr": float(fpr),
             "threshold": threshold,
-            "calibration_benign_n": int(len(calib)),
+            "calibration_benign_n": len(calib),
         },
         "n_malicious_queries": int(mal_q.sum()),
         "n_benign_queries": int(ben_q.sum()),
-        "n_malicious_gallery": int(len(gallery_mal)),
-        "n_benign_gallery": int(len(gallery_ben)),
+        "n_malicious_gallery": len(gallery_mal),
+        "n_benign_gallery": len(gallery_ben),
         "per_class": per_class,
         "per_query": per_query,
     }
@@ -820,7 +821,7 @@ def auroc_with_ci(
     unknown = unknown[np.isfinite(unknown)]
     if len(known) == 0 or len(unknown) == 0:
         return {"auroc": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"),
-                "n_known": int(len(known)), "n_unknown": int(len(unknown))}
+                "n_known": len(known), "n_unknown": len(unknown)}
     y = np.r_[np.ones(len(unknown)), np.zeros(len(known))]
     s = np.r_[unknown, known]
     auc = float(roc_auc_score(y, s))
@@ -834,8 +835,8 @@ def auroc_with_ci(
         "auroc": auc,
         "ci_low": float(np.quantile(boots, 0.025)),
         "ci_high": float(np.quantile(boots, 0.975)),
-        "n_known": int(len(known)),
-        "n_unknown": int(len(unknown)),
+        "n_known": len(known),
+        "n_unknown": len(unknown),
     }
 
 

@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from tools.ui_smoke import _Page, _WS, _devtools_target, _find_edge  # noqa: E402
+from tools.ui_smoke import _WS, _devtools_target, _find_edge, _Page
 
 
 def main() -> int:

@@ -30,12 +30,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
+from tune_stack_20261212 import (
+    B191,
+    ECSA_TAGS,
+    build_val,
+    logit,
+    sig,
+)
+
 from dreamav.features.mnemonic_vocab import normalize_tokens
 from dreamav.models.ecsa_v2 import ECSAv2, ECSAv2Config
 from dreamav.models.ecsa_v3 import ECSAv3
-from tune_stack_20261212 import (
-    B191, ECSA_TAGS, build_val, logit, sig,
-)
 
 OUT = ROOT / "data/reports/holdout_stack_20261212.json"
 SCORES = ROOT / "data/reports/holdout_stack_20261212_scores.npz"
@@ -55,7 +60,7 @@ def th_at_fpr(neg: np.ndarray, fpr: float) -> float:
 def metrics(y: np.ndarray, p: np.ndarray, th: float) -> dict:
     y = np.asarray(y, dtype=np.int8)
     p = np.asarray(p, dtype=np.float64)
-    out = {"n": int(len(y)), "positives": int((y == 1).sum()),
+    out = {"n": len(y), "positives": int((y == 1).sum()),
            "negatives": int((y == 0).sum()), "threshold": round(float(th), 8)}
     if len(set(y.tolist())) > 1:
         out["auc"] = round(float(roc_auc_score(y, p)), 6)
@@ -86,7 +91,7 @@ def boot_recall_diff(y: np.ndarray, new: np.ndarray, old: np.ndarray,
         take = rng.choice(pos, size=len(pos), replace=True)
         diffs[i] = hn[take].mean() - ho[take].mean()
     return {
-        "n_pos": int(len(pos)),
+        "n_pos": len(pos),
         "delta": round(float(hn[pos].mean() - ho[pos].mean()), 6),
         "ci95": [round(float(np.percentile(diffs, 2.5)), 6),
                  round(float(np.percentile(diffs, 97.5)), 6)],
@@ -258,7 +263,7 @@ def main() -> int:
     out = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "split": {
-            "fit": 150246, "hold": int(len(hold_idx)),
+            "fit": 150246, "hold": len(hold_idx),
             "hold_black": int((yh == 1).sum()), "hold_white": int((yh == 0).sum()),
             "black_source_date": "2024-12-26", "white_bucket": "third_exe",
         },

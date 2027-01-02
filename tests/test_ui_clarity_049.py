@@ -34,11 +34,11 @@ def test_clarity_five_primary_entries_and_pages() -> None:
         if marker == 'id="guard-more"':
             continue  # clarity.js 运行时注入
         assert marker in html, f"缺少界面标记: {marker}"
-    # 工具箱把全部 12 个子工具（高级防护中心已迁入设置页，不再作为工具入口）纳入 data-toolbox-target
+    # 工具箱把全部 13 个子工具（高级防护中心已迁入设置页，不再作为工具入口）纳入 data-toolbox-target
     targets = re.findall(r'data-toolbox-target="([a-z-]+)"', html)
     assert set(targets) == {
         "quarantine", "startup", "network", "trust", "fingerprint",
-        "fileprotect", "suite", "urls",
+        "fileprotect", "suite", "urls", "hardening",
         "trace", "engines", "cobra", "sandbox",
     }, targets
 
@@ -83,8 +83,9 @@ def test_clarity_runtime_script_contract() -> None:
         assert key in js
     # 高级防护卡片分组已迁到 advanced_suite.js（由它注入设置页折叠组）
     adv = _read("advanced_suite.js")
-    for key in ("install", "exec", "zerotrust", "pwdguard", "traffic", "i18n"):
+    for key in ("install", "exec", "zerotrust", "sensitive", "traffic", "i18n"):
         assert key in adv, key
+    assert 'id="access-policy-options"' in _read("index.html")
     assert "'1': 'scan'" in js and "'5': 'settings'" in js
     assert "DreamAVBridge" in js
     css = _read("clarity.css")

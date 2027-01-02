@@ -19,8 +19,9 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..ipc import protocol as p
 from .backend import BackendError
@@ -678,4 +679,4 @@ class ProcessProtectionManager:
             return [dict(entry) for entry in self._entries]
 
 
-__all__ = ["ProcessProtectionManager", "PROTECTION_SCHEMA", "MAX_PROTECTED_PROCESSES"]
+__all__ = ["MAX_PROTECTED_PROCESSES", "PROTECTION_SCHEMA", "ProcessProtectionManager"]

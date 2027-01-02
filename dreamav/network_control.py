@@ -33,21 +33,22 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from .config import DATA_DIR
 from .network.wfp_policy import NETCTL_RULE_PREFIX, WfpPolicyBackend
 
 __all__ = [
+    "MODE_LABELS",
     "NetworkControl",
     "NetworkControlError",
     "WindowsFirewallBackend",
     "build_plan",
     "default_policy",
     "validate_policy",
-    "MODE_LABELS",
 ]
 
 RULE_PREFIX = NETCTL_RULE_PREFIX

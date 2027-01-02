@@ -115,7 +115,7 @@ class PackerCatalog:
             self.families[family.name] = family
         return family
 
-    def build_from_matcher(self, matcher) -> "PackerCatalog":
+    def build_from_matcher(self, matcher) -> PackerCatalog:
         for sig in getattr(matcher, "signatures", []):
             self.add(sig.name)
         return self

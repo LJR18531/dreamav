@@ -28,7 +28,7 @@ import json
 import os
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 KIND_LABELS = {
@@ -169,7 +169,7 @@ def _parse_time(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.replace(tzinfo=UTC)
         return parsed
     except ValueError:
         return None
@@ -274,7 +274,7 @@ def analyze_root_cert(record: dict[str, Any], *, now: datetime | None = None) ->
     elif key_size and key_size < 2048 and not sig_alg:
         add("medium", "root_cert_weak_key",
             f"根证书密钥长度仅 {key_size} 位（<2048），强度不足：{display}")
-    reference = now or datetime.now(timezone.utc)
+    reference = now or datetime.now(UTC)
     not_after = _parse_time(record.get("not_after"))
     not_before = _parse_time(record.get("not_before"))
     if not_after and not_after < reference:

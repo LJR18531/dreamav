@@ -88,8 +88,7 @@ def _norm_domain(value: str) -> str:
             return ""
     text = text.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
     text = text.split("@")[-1]
-    if text.startswith("*."):
-        text = text[2:]
+    text = text.removeprefix("*.")
     if text.count(":") == 1:
         text = text.split(":", 1)[0]
     return text.strip().lower().rstrip(".")
@@ -313,8 +312,7 @@ class IntelStore:
                     wildcard.append(suffix)
             else:
                 # 兼容形如 "*.example.com" / ".example.com" 的条目
-                if raw.startswith("."):
-                    raw = raw[1:]
+                raw = raw.removeprefix(".")
                 if raw:
                     exact.add(raw)
         self._trusted_exact = exact
@@ -418,8 +416,7 @@ class IntelStore:
         if raw in self._soft_names:
             return {"name": raw}
         stem = Path(raw.replace("\\", "/")).name.lower()
-        if stem.endswith(".exe"):
-            stem = stem[:-4]
+        stem = stem.removesuffix(".exe")
         hit = self._soft_app.get(stem)
         return dict(hit) if hit else None
 
@@ -494,9 +491,7 @@ class IntelStore:
             else:
                 target = self._basename(row.get("target", ""))
                 name_low = row.get("name", "").strip().lower()
-                if target and target in basenames:
-                    hit = True
-                elif len(name_low) >= 3 and name_low in hay:
+                if target and target in basenames or len(name_low) >= 3 and name_low in hay:
                     hit = True
             if hit:
                 seen.add(key)
@@ -523,8 +518,6 @@ class IntelStore:
     def _ensure_behavior(self) -> None:
         if self._behavior_loaded:
             return
-        cols = ("name", "category", "subfamily", "threshold", "policy_count",
-                "exception_count", "has_control", "has_timeout")
         rows = self._query(
             "SELECT name, category, subfamily, threshold, policy_count, exception_count, "
             "has_control, has_timeout FROM behavior_rules ORDER BY name"
@@ -549,7 +542,7 @@ class IntelStore:
             if row["name"].lower() == low:
                 return dict(row)
         # 支持家族/子家族前缀查询，例如 ADV:Ransom 或 Ransom/Genalocker
-        probe = low[4:] if low.startswith("adv:") else low
+        probe = low.removeprefix("adv:")
         for row in self._behavior_rows:
             if probe and probe in row["name"].lower():
                 return dict(row)

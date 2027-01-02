@@ -32,18 +32,16 @@ def test_verified_file_rejects_hardlink_and_blocks_writes_while_held(tmp_path: P
     with winapi.verified_file(target) as (handle, info):
         assert handle > 0
         assert info.size == 11
-        with pytest.raises(PermissionError):
-            with open(target, "ab"):
-                pass
+        with pytest.raises(PermissionError), open(target, "ab"):
+            pass
     # After the context closes the file is writable again.
     with open(target, "ab") as stream:
         stream.write(b"!")
 
     link = tmp_path / "hardlink.bin"
     os.link(target, link)
-    with pytest.raises(OSError):
-        with winapi.verified_file(link):
-            pass
+    with pytest.raises(OSError), winapi.verified_file(link):
+        pass
 
 
 def test_guard_scan_file_uses_verified_handle_for_large_file(tmp_path: Path, monkeypatch):

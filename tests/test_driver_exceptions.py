@@ -6,7 +6,6 @@ from pathlib import Path
 
 from tests._driver_c import _compile
 
-
 DRIVER = Path(__file__).resolve().parents[1] / "driver"
 FILTER = (DRIVER / "DreamAVFilter/Filter.c").read_text(encoding="utf-8")
 GUARD = (DRIVER / "DreamAVGuard/GuardFilter.c").read_text(encoding="utf-8")
@@ -19,7 +18,7 @@ def test_only_user_buffer_faults_are_handled(tmp_path):
     for source, name in ((FILTER, "DreamAVMessageExceptionFilter"),
                          (GUARD, "MessageExceptionFilter"),
                          (MEMORY, "DreamAVMemoryExceptionFilter")):
-        match = re.search(rf"^static LONG {name}\([^;{{]*\)\s*\{{.*?^}}", source, re.M | re.S)
+        match = re.search(rf"^static LONG {name}\([^;{{]*\)\s*\{{.*?^}}", source, re.MULTILINE | re.DOTALL)
         assert match, name
         filters.append(match[0])
     program = r"""

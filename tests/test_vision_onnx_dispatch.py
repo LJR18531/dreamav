@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import dreamav.vision as vision
-import dreamav.vision.bitremal as bitremal
-import dreamav.vision.onnx_detector as onnx_detector
+from dreamav import vision
+from dreamav.vision import bitremal, onnx_detector
 
 
 def test_onnx_path_uses_onnx_backend(monkeypatch):

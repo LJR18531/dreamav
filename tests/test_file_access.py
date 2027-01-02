@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from dreamav.access_control import AccessControl, METHOD_PASSWORD
+from dreamav.access_control import METHOD_PASSWORD, AccessControl
 from dreamav.guard import file_access
 from dreamav.guard.file_access import (
     FileAccessError,
@@ -597,7 +597,7 @@ def test_file_protect_api_http_permissions_and_flow(tmp_path, monkeypatch) -> No
 
         # 选择器接口由降权桌面宿主通过 / 原生桥提供，核心进程 HTTP 端点必须拒绝，
         # 避免核心防护进程创建任何窗口或调用原生选择框。
-        import dreamav.gui_web.folder_picker as folder_picker
+        from dreamav.gui_web import folder_picker
 
         def forbidden_picker(*_args, **_kwargs):
             raise AssertionError("核心进程不能调用原生选择框")

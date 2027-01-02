@@ -29,21 +29,22 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 __all__ = [
-    "available",
-    "describe",
-    "selftest",
-    "backend_generation",
-    "cached_literal_matcher",
-    "MaskedMatcher",
-    "ExactMatcher",
-    "LiteralMatcher",
+    "SAMS_AVX2_NAME",
     "SAMS_DLL_ENV",
     "SAMS_DLL_NAME",
-    "SAMS_AVX2_NAME",
+    "ExactMatcher",
+    "LiteralMatcher",
+    "MaskedMatcher",
+    "available",
+    "backend_generation",
+    "cached_literal_matcher",
+    "describe",
+    "selftest",
 ]
 
 SAMS_DLL_ENV = "DREAMAV_SAMS_DLL"
@@ -394,7 +395,7 @@ class _BaseMatcher:
             except Exception:  # noqa: BLE001
                 pass
 
-    def __enter__(self) -> "_BaseMatcher":
+    def __enter__(self) -> _BaseMatcher:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -706,7 +707,6 @@ def describe() -> dict[str, Any]:
 
 if __name__ == "__main__":  # pragma: no cover - 手工诊断入口
     import json
-    import sys
 
     info = describe()
     print(json.dumps(info, ensure_ascii=False, indent=2))

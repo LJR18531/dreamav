@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Callable, Iterator
 
 from .scan.engine import ScanEngine
 from .scan.verdict import ScanResult, Verdict
@@ -72,7 +72,7 @@ def watch_directory(
             seen[path] = sig
             try:
                 result = engine.scan_file(path)
-            except Exception as exc:  # 单个文件失败不影响监控
+            except Exception:  # 单个文件失败不影响监控
                 continue
             if on_result:
                 on_result(result)

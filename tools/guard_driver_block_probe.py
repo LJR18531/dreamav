@@ -16,7 +16,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import winreg
 from datetime import datetime
@@ -115,10 +114,12 @@ def main() -> int:
             return 1
         time.sleep(0.8)
 
-        from dreamav.r0.client import R0Client
         from dreamav.guard.vulnerable_driver import (
-            BUILTIN_BLOCKED_DRIVERS, DEFAULT_ALLOWED_DRIVERS, VulnerableDriverGuard,
+            BUILTIN_BLOCKED_DRIVERS,
+            DEFAULT_ALLOWED_DRIVERS,
+            VulnerableDriverGuard,
         )
+        from dreamav.r0.client import R0Client
 
         client = R0Client().open()
         checks["version"] = client.version()

@@ -1627,10 +1627,7 @@ def _work_on_path(
             report.failed = True
             report.reason = error or "解包完成但目录里没有文件"
         if not report.failed:
-            if files_mode and not report.entry_files:
-                report.failed = True
-                report.reason = report.reason or "解包后没有可读取的文件"
-            elif not files_mode and not report.entries:
+            if files_mode and not report.entry_files or not files_mode and not report.entries:
                 report.failed = True
                 report.reason = report.reason or "解包后没有可读取的文件"
     except Exception as exc:  # 任何意外都要如实失败，不能吞掉

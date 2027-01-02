@@ -12,37 +12,41 @@ from dreamav.r0.client import (
     DRIVER_HASH_LEGACY_MAX,
     IOCTL_ADD_DRIVER_HASHES,
     IOCTL_BEGIN_DRIVER_HASHES,
+    IOCTL_CLEAR_HANDLE_EVENTS,
     IOCTL_COMMIT_DRIVER_HASHES,
     IOCTL_GET_EVENT,
     IOCTL_GET_HANDLE_AUDIT_STATUS,
     IOCTL_GET_HANDLE_EVENT,
-    IOCTL_CLEAR_HANDLE_EVENTS,
-    IOCTL_GET_THREAD_GUARD,
-    IOCTL_SET_THREAD_GUARD,
-    IOCTL_GET_THREAD_EVENT,
-    IOCTL_GET_THREAD_EVENT_V2,
-    MAX_HANDLE_EVENTS,
     IOCTL_GET_KERNEL_SELF_PROTECTION,
     IOCTL_GET_MEMORY_STATUS,
-    IOCTL_GET_PROCESS_PPL,
     IOCTL_GET_PROCESS_EVENT,
+    IOCTL_GET_PROCESS_PPL,
     IOCTL_GET_SELF_PROTECTION,
     IOCTL_GET_STATUS,
+    IOCTL_GET_THREAD_EVENT,
+    IOCTL_GET_THREAD_EVENT_V2,
+    IOCTL_GET_THREAD_GUARD,
+    IOCTL_SCAN_MEMORY,
     IOCTL_SET_DRIVER_HASHES,
     IOCTL_SET_KERNEL_SELF_PROTECTION,
     IOCTL_SET_PROCESS_PPL,
-    IOCTL_SCAN_MEMORY,
+    IOCTL_SET_THREAD_GUARD,
     IOCTL_TERMINATE_PROCESS,
     IOCTL_TERMINATE_THREAD,
+    MAX_HANDLE_EVENTS,
     MEMORY_SIG_MZ,
     MEMORY_SIG_PE,
     R0Client,
     R0Error,
-    _Event,
-    _DriverHashInput,
     _DriverHashBatchInput,
     _DriverHashBeginInput,
+    _DriverHashInput,
     _DriverPolicyStatus,
+    _Event,
+    _event_dict,
+    _filetime_iso,
+    _HandleAuditStatus,
+    _HandleEvent,
     _ImageAuditStatus,
     _ImageEvent,
     _KernelSelfProtectionInput,
@@ -62,17 +66,13 @@ from dreamav.r0.client import (
     _SelfProtectionInput,
     _SelfProtectionOutput,
     _Status,
-    _ThreadTerminateInput,
-    _ThreadTerminateOutput,
     _ThreadEvent,
     _ThreadEventV2,
     _ThreadGuardInput,
     _ThreadGuardStatus,
-    _HandleAuditStatus,
-    _HandleEvent,
+    _ThreadTerminateInput,
+    _ThreadTerminateOutput,
     _Version,
-    _event_dict,
-    _filetime_iso,
     dos_to_native_path,
     memory_confidence_label,
     memory_protection_label,
@@ -152,7 +152,7 @@ def test_set_driver_hashes_packs_sha256() -> None:
     client = R0Client.__new__(R0Client)
     client._require_write = lambda _action: None  # type: ignore[method-assign]
     client._ioctl = fake_ioctl  # type: ignore[method-assign]
-    client.driver_policy = lambda: {}  # type: ignore[method-assign]
+    client.driver_policy = dict  # type: ignore[method-assign]
     digest = bytes(range(32))
     client.set_driver_hashes([digest])
     assert captured["code"] == IOCTL_SET_DRIVER_HASHES
@@ -205,7 +205,7 @@ def test_set_driver_hashes_dedupes_and_has_no_fixed_capacity() -> None:
     client = R0Client.__new__(R0Client)
     client._require_write = lambda _action: None  # type: ignore[method-assign]
     client._ioctl = fake_ioctl  # type: ignore[method-assign]
-    client.driver_policy = lambda: {}  # type: ignore[method-assign]
+    client.driver_policy = dict  # type: ignore[method-assign]
     digest = bytes(range(32))
     client.set_driver_hashes([digest, digest])
     assert calls == [IOCTL_SET_DRIVER_HASHES]

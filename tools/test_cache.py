@@ -27,10 +27,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from dreamav.config import load_config  # noqa: E402
-from dreamav.scan.cache import VerdictCache  # noqa: E402
-from dreamav.scan.engine import ScanEngine  # noqa: E402
-from dreamav.scan.verdict import Verdict  # noqa: E402
+from dreamav.config import load_config
+from dreamav.scan.cache import VerdictCache
+from dreamav.scan.engine import ScanEngine
+from dreamav.scan.verdict import Verdict
 
 PASS: list[str] = []
 FAIL: list[str] = []

@@ -708,7 +708,7 @@ def create_session(ort_module: Any, model_path: str, sess_options: Any, *,
             actual = [_entry_name(e) for e in entries]
         _record_session(actual)
         return session, actual
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if entries == [CPU_PROVIDER]:
             raise
         _record_fallback(f"{type(exc).__name__}: {exc}")

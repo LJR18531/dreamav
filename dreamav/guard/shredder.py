@@ -29,8 +29,9 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 MAX_FILES = 2000
 MAX_TOTAL_BYTES = 256 * 1024 * 1024 * 1024
@@ -422,11 +423,10 @@ class FileShredder:
             return False
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with self._lock:
-                with path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
+            with self._lock, path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
             return True
         except OSError:
             return False

@@ -7,11 +7,11 @@
 """
 from __future__ import annotations
 
+import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
-import threading
-import time
 
 __all__ = ["DecisionLease", "DecisionLeaseCache"]
 
@@ -54,7 +54,7 @@ class DecisionLeaseCache:
         self.max_entries = max(32, min(8192, int(max_entries or MAX_ENTRIES)))
         self._clock = clock
         self._lock = threading.RLock()
-        self._entries: "OrderedDict[tuple[str, str, str], DecisionLease]" = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str, str], DecisionLease] = OrderedDict()
         self.issued = 0
         self.hits = 0
         self.misses = 0

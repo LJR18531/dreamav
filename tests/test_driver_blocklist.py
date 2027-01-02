@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
-import io
 import gzip
+import io
 import json
 import shutil
 import tempfile
@@ -70,7 +70,7 @@ FIXTURE_XML = (
     "    </Signer>\r\n"
     "  </Signers>\r\n"
     "</SiPolicy>\r\n"
-).encode("utf-8")
+).encode()
 
 EXPECTED = [
     {"name": "asio32.sys", "sha256": SHA_A},
@@ -83,7 +83,7 @@ LEGACY_XML = (
     '<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy">'
     f'<Deny FriendlyName="legacy.sys Hash Sha256" Hash="{SHA_E}"/>'
     "</SiPolicy>"
-).encode("utf-8")
+).encode()
 
 
 def _make_zip(xml_bytes: bytes = FIXTURE_XML) -> bytes:
@@ -128,7 +128,7 @@ class _FakeResponse:
         self._offset += len(chunk)
         return chunk
 
-    def __enter__(self) -> "_FakeResponse":
+    def __enter__(self) -> _FakeResponse:
         return self
 
     def __exit__(self, *exc_info: object) -> bool:

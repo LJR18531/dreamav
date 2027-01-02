@@ -25,18 +25,23 @@ from .object_id import find_embedded_pe_offsets, identify_object, pe_layout_info
 from .pe_infection import clean_pe_infection_copy, inspect_pe_infection
 
 __all__ = [
-    "clean_copy", "clean_file", "clean_ooxml_macro_copy", "clean_pe_overlay_copy",
-    "clean_pe_infection_copy", "inspect_pe_infection", "default_clean_dir",
+    "clean_copy",
+    "clean_file",
+    "clean_ooxml_macro_copy",
+    "clean_pe_infection_copy",
+    "clean_pe_overlay_copy",
+    "default_clean_dir",
+    "inspect_pe_infection",
 ]
 
-_VBA_NAME_RE = re.compile(r"(?:^|/)(?:vbaproject\.bin|vbadata\.xml|vbaprojectsignature\.bin)$", re.I)
+_VBA_NAME_RE = re.compile(r"(?:^|/)(?:vbaproject\.bin|vbadata\.xml|vbaprojectsignature\.bin)$", re.IGNORECASE)
 _CT_RE = re.compile(
     rb"<Override\b[^>]*(?:vbaProject\.bin|vbaData\.xml|vbaProjectSignature\.bin)[^>]*/>",
-    re.I,
+    re.IGNORECASE,
 )
 _REL_RE = re.compile(
     rb"<Relationship\b[^>]*(?:vbaProject\.bin|vbaData\.xml|vbaProjectSignature\.bin)[^>]*/>",
-    re.I,
+    re.IGNORECASE,
 )
 
 _OVERLAY_MARKERS: tuple[tuple[str, bytes], ...] = (
@@ -195,7 +200,7 @@ def clean_ooxml_macro_copy(
         "output_sha256": _sha256_file(out_path) if out_path.exists() else "",
         "removed_entries": removed_entries[:32],
         "removed_bytes": int(removed_bytes),
-        "preserved_entries": int(len(kept_payloads)),
+        "preserved_entries": len(kept_payloads),
         "removed_content_type_refs": int(ct_removed),
         "removed_rel_refs": int(rel_removed),
         "verification": verification,

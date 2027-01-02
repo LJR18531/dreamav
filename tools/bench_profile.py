@@ -47,9 +47,10 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REPORTS_DIR = PROJECT_ROOT / "data" / "reports"
@@ -108,7 +109,7 @@ def host_info() -> dict[str, Any]:
         "pid": os.getpid(),
     }
     try:
-        import psutil  # noqa: PLC0415
+        import psutil
 
         info["cpu_count_logical"] = psutil.cpu_count(logical=True)
         info["cpu_count_physical"] = psutil.cpu_count(logical=False)
@@ -150,7 +151,7 @@ class LoadMonitor:
         self._psutil: Any = None
         self.python_procs: int | None = None
         try:
-            import psutil  # noqa: PLC0415
+            import psutil
 
             self._psutil = psutil
         except Exception:
@@ -165,11 +166,11 @@ class LoadMonitor:
         except Exception:
             return None
 
-    def start(self) -> "LoadMonitor":
+    def start(self) -> LoadMonitor:
         self.python_procs = self._count_python_procs()
         if self._psutil is None:
             return self
-        import threading  # noqa: PLC0415
+        import threading
 
         psutil = self._psutil
 
@@ -301,7 +302,7 @@ class StageTimer:
 def install_timer(engine: Any) -> StageTimer:
     """给引擎实例装上分阶段计时。engine.py 内部是 `from x import y` 直接绑定，
     所以引擎模块命名空间里的名字必须改引擎模块自己的属性，不能改源模块。"""
-    import dreamav.scan.engine as eng  # noqa: PLC0415
+    import dreamav.scan.engine as eng
 
     t = StageTimer()
     # 引擎模块级名字（engine.py 里 `from ..models.fusion import fuse` 这类直接绑定）
@@ -318,12 +319,12 @@ def install_timer(engine: Any) -> StageTimer:
     t.wrap_method(type(engine), "_detect_packer", "packer")
     t.wrap_method(type(engine), "_finish", "finish")
     # 特征提取（所有实例共用类）
-    from dreamav.features.pe_features import PEFeatureExtractor  # noqa: PLC0415
+    from dreamav.features.pe_features import PEFeatureExtractor
 
     t.wrap_method(PEFeatureExtractor, "extract", "features")
     # 结构启发式（引擎里 `heuristics_mod.run_all`）
     try:
-        import dreamav.scan.heuristics as heur  # noqa: PLC0415
+        import dreamav.scan.heuristics as heur
 
         t.wrap_module_fn(heur, "run_all", "heuristics")
     except Exception:
@@ -346,26 +347,26 @@ def install_timer(engine: Any) -> StageTimer:
     if getattr(engine, "enzyme", None) is not None:
         t.wrap_method(type(engine.enzyme), "unpack", "enzyme")
     try:
-        import dreamav.packers.vmunpack as vmu  # noqa: PLC0415
+        import dreamav.packers.vmunpack as vmu
 
         t.wrap_module_fn(vmu, "vm_unpack", "enzyme_vm")
         t.wrap_module_fn(vmu, "looks_like_strong_packer", "enzyme_vm")
     except Exception:
         pass
     try:
-        import dreamav.packers.installer as inst  # noqa: PLC0415
+        import dreamav.packers.installer as inst
 
         t.wrap_module_fn(inst, "detect_installer", "enzyme")
     except Exception:
         pass
     try:
-        import dreamav.scan.modern as modern_mod  # noqa: PLC0415
+        import dreamav.scan.modern as modern_mod
 
         t.wrap_module_fn(modern_mod, "analyze", "modern")
     except Exception:
         pass
     try:
-        import dreamav.scan.receptor as receptor_mod  # noqa: PLC0415
+        import dreamav.scan.receptor as receptor_mod
 
         t.wrap_module_fn(receptor_mod, "analyze", "receptor")
     except Exception:
@@ -391,7 +392,7 @@ def _row_to_item(row: dict[str, str]) -> dict[str, Any]:
 
 
 def read_item_bytes(item: dict[str, Any]) -> bytes:
-    from dreamav.data.corpus import Sample, read_sample  # noqa: PLC0415
+    from dreamav.data.corpus import Sample, read_sample
 
     sample = Sample(
         item["sha256"], int(item["label"]), int(item["size"]),
@@ -552,8 +553,8 @@ def build_groups(which: Iterable[str], limits: dict[str, int] | None = None) -> 
 
 # --------------------------------------------------------------------------- 扫描与计时
 def _make_engine(*, no_cache: bool = True, cache_path: Path | None = None) -> Any:
-    from dreamav.config import load_config  # noqa: PLC0415
-    from dreamav.scan.engine import ScanEngine  # noqa: PLC0415
+    from dreamav.config import load_config
+    from dreamav.scan.engine import ScanEngine
 
     cfg = load_config()
     if no_cache:
@@ -738,9 +739,9 @@ def _group_summary(
 
 def profile_group(engine: Any, timer: StageTimer, items: Sequence[dict[str, Any]], limit: int) -> dict[str, Any]:
     """cProfile 抓热点。先把内存缓存清掉，否则会命中上次扫描的缓存。"""
-    import cProfile  # noqa: PLC0415
-    import io  # noqa: PLC0415
-    import pstats  # noqa: PLC0415
+    import cProfile
+    import io
+    import pstats
 
     subset = list(items[:limit])
     # 先把数据读出来（读盘不算热点分析对象）
@@ -876,7 +877,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         if not args.skip_profile:
             prof: dict[str, Any] = {}
             for name in ("a_small_pe", "c_non_pe", "b_large_pe"):
-                if name in groups and groups[name]:
+                if groups.get(name):
                     limit = {"a_small_pe": 40, "c_non_pe": 40, "b_large_pe": 8}[name]
                     print(f"[bench] cProfile {name} ...", flush=True)
                     prof[name] = profile_group(engine, timer, groups[name], limit)
@@ -980,7 +981,7 @@ def measure_parallel(items: Sequence[dict[str, Any]], processes: int = MAX_PROCE
     ``single_records``：本次 bench 里单进程跑同一批文件的逐条结果，直接拿来比，
     不再自己重扫一遍（1000 文件重扫要 3 分钟，纯浪费）。
     """
-    from dreamav.scan.parallel import scan_files_parallel  # noqa: PLC0415
+    from dreamav.scan.parallel import scan_files_parallel
 
     paths = [it["path"] for it in items]
     workers = max(1, min(int(processes), MAX_PROCESSES))
@@ -1155,10 +1156,10 @@ def _load_feature_module(path: str | None) -> Any:
     包解析，因此能直接跑「旧代码」，用来算「优化前」的基准向量。
     """
     if not path:
-        import dreamav.features.pe_features as current  # noqa: PLC0415
+        import dreamav.features.pe_features as current
 
         return current
-    import importlib.util  # noqa: PLC0415
+    import importlib.util
 
     name = "dreamav.features._perf_snap_pe_features"
     spec = importlib.util.spec_from_file_location(name, path)

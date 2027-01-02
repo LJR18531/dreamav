@@ -17,10 +17,11 @@ import stat
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import winapi
 
@@ -658,9 +659,7 @@ def parse_service_image_path(command: str) -> str:
         text = text[4:]
     if text.lower().startswith("\\systemroot\\"):
         text = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), text[len("\\SystemRoot\\"):])
-    elif text.lower().startswith("system32\\"):
-        text = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), text)
-    elif text.lower().startswith("system32/"):
+    elif text.lower().startswith("system32\\") or text.lower().startswith("system32/"):
         text = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), text)
     if text.startswith('"'):
         end = text.find('"', 1)

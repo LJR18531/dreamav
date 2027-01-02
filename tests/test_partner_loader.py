@@ -4,7 +4,6 @@ import json
 import os
 import socket
 import threading
-import time
 import uuid
 
 import pytest
@@ -13,8 +12,12 @@ from dreamav.ipc import protocol as p
 from dreamav.partner.backend import MockBackend, normalize_raw_event
 from dreamav.partner.client import PartnerClient
 from dreamav.partner.config import AuthLimiter, PeerRegistry
-from dreamav.partner.engine import (evaluate_rule, extract_kernel_block_hints,
-                                    validate_event_context, validate_rule_for_loader)
+from dreamav.partner.engine import (
+    evaluate_rule,
+    extract_kernel_block_hints,
+    validate_event_context,
+    validate_rule_for_loader,
+)
 from dreamav.partner.rules import RuleStore
 from dreamav.partner.server import serve_stream
 from dreamav.partner.service import LoaderService

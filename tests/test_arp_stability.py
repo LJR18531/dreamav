@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from tests._driver_c import run_harness
-
 
 ROOT = Path(__file__).resolve().parents[1]
 ARP = ROOT / "driver" / "DreamAVArp"
@@ -37,7 +36,7 @@ def test_actual_callbacks_and_frame_parser_in_user_mode(tmp_path):
 
 
 def test_ndis_owns_oid_requests_and_control_device_pnp():
-    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", SOURCE, flags=re.S)
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", SOURCE, flags=re.DOTALL)
     assert not re.search(r"\bNdisF(?:Cancel)?(?:Direct)?OidRequest(?:Complete)?\b", code)
     assert not re.search(r"characteristics\.\w*Oid\w*Handler\s*=", code)
     assert "NdisZeroMemory(&characteristics, sizeof(characteristics));" in code
@@ -56,7 +55,7 @@ def test_package_checks_precede_side_effects():
               "Assert-DreamAVArpStore -Repository", "$existing = Get-CheckedArpService",
               "Import-Certificate", "& $netcfg -l $inf -c s -i DreamAVArp")]
     assert checks == sorted(checks)
-    assert not re.search(r"\b(?:Start-Service|Restart-Service|sc(?:\.exe)?\s+start)\b", install, re.I)
+    assert not re.search(r"\b(?:Start-Service|Restart-Service|sc(?:\.exe)?\s+start)\b", install, re.IGNORECASE)
     build = (ROOT / "driver/build-arp.ps1").read_text(encoding="utf-8-sig")
     assert "dumpbin /imports" in build and "OidRequest(?:Complete)?" in build
     package = (ROOT / "packaging/build.ps1").read_text(encoding="utf-8-sig")

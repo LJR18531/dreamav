@@ -10,8 +10,9 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..scan import (
     app_control_audit,
@@ -42,9 +43,9 @@ from ..scan import (
     powershell_policy_audit,
     print_security_audit,
     proxy_security_audit,
+    rdp_security_audit,
     recovery_readiness_audit,
     remote_access_audit,
-    rdp_security_audit,
     script_host_audit,
     smartscreen_audit,
     smb_protocol_audit,

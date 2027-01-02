@@ -19,12 +19,13 @@ import stat as stat_module
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from ..config import DATA_DIR, MODELS_DIR
-from ..rules.hashes import load_hashes, save_hashes, _normalize
+from ..rules.hashes import _normalize, load_hashes, save_hashes
 
 
 def sha256_file(path: str | Path, chunk: int = 1024 * 1024) -> str:

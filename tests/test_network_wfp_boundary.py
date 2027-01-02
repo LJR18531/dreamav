@@ -7,7 +7,11 @@ import pytest
 
 from dreamav import network_control
 from dreamav.network import wfp_client as abi
-from dreamav.network.wfp_policy import WfpPolicyBackend, build_netctl_rows, system_local_subnets
+from dreamav.network.wfp_policy import (
+    WfpPolicyBackend,
+    build_netctl_rows,
+    system_local_subnets,
+)
 from dreamav.network_control import NetworkControl, build_plan
 
 APP = r"C:\Program Files\Example\client.exe"

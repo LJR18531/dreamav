@@ -49,8 +49,7 @@ _FILE_SUFFIXES = {
 
 def _valid_domain(value: str) -> bool:
     text = str(value or "").strip().lower().rstrip(".")
-    if text.startswith("*."):
-        text = text[2:]
+    text = text.removeprefix("*.")
     if not text or len(text) > 253:
         return False
     if text in ("localhost",) or text.endswith(_PRIVATE_SUFFIXES):

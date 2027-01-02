@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import sys
 import time
 
@@ -8,7 +7,8 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from dreamav.models import acceleration, inference_worker as iw
+from dreamav.models import acceleration
+from dreamav.models import inference_worker as iw
 
 
 def _fake_server_script() -> str:

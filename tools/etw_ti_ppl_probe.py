@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dreamav.r0.client import R0Client  # noqa: E402
+from dreamav.r0.client import R0Client
 
 PROCESS_ENABLE_READWRITE_VM_LOGGING = 87
 PROCESS_READWRITEVM_LOGGING_ENABLE_READVM = 0x1

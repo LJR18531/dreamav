@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -104,14 +105,14 @@ def prepare_split(
         "val_ratio": val_ratio,
         "limit_per_class": int(limit_per_class),
         "held_out_families": list(held_out),
-        "n_fit": int(len(fit_idx)),
-        "n_val": int(len(val_idx)),
-        "n_test": int(len(test_idx)),
+        "n_fit": len(fit_idx),
+        "n_val": len(val_idx),
+        "n_test": len(test_idx),
         "fit_malicious": int(y[fit_idx].sum()),
         "val_malicious": int(y[val_idx].sum()),
         "test_malicious": int(y[test_idx].sum()),
-        "families_fit": int(len({str(fam[i]) for i in fit_idx if y[i] == 1})),
-        "families_test": int(len({str(fam[i]) for i in test_idx if y[i] == 1})),
+        "families_fit": len({str(fam[i]) for i in fit_idx if y[i] == 1}),
+        "families_test": len({str(fam[i]) for i in test_idx if y[i] == 1}),
     }
     if samples is not None:
         info["test_sha256"] = [samples[i].sha256 for i in test_idx]
@@ -135,7 +136,7 @@ def binary_summary(y_true: np.ndarray, scores: np.ndarray, threshold: float) -> 
     hit = np.where(tpr >= 0.95)[0]
     fpr_at_recall95 = float(fpr[hit[0]]) if len(hit) else 1.0
     out: dict[str, Any] = {
-        "n": int(len(y)),
+        "n": len(y),
         "positives": int(y.sum()),
         "negatives": int(len(y) - y.sum()),
         "auc": auc,

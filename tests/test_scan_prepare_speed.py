@@ -417,7 +417,11 @@ def test_peid_name_filter_parse_and_preload_equivalence(
 
 
 def test_security_log_tail_index_matches_max_across_rotation(tmp_path: Path) -> None:
-    from dreamav.report.security_log import SecurityEvent, SecurityLog, _tail_event_index
+    from dreamav.report.security_log import (
+        SecurityEvent,
+        SecurityLog,
+        _tail_event_index,
+    )
 
     path = tmp_path / "security.log"
     log = SecurityLog(path, max_bytes=1)

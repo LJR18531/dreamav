@@ -16,7 +16,8 @@ from __future__ import annotations
 import ctypes
 import os
 import time
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 TOKEN_QUERY = 0x0008
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -160,11 +161,9 @@ def read_token_snapshot(pid: int | None = None) -> dict[str, Any]:
     try:
         if target_pid == os.getpid():
             process_handle = kernel.GetCurrentProcess()
-            pseudo = True
         else:
             process_handle = kernel.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION, 0, target_pid)
-            pseudo = False
             close_process = bool(process_handle)
             if not process_handle:
                 return {"ok": False, "pid": target_pid,

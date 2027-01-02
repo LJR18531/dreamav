@@ -22,8 +22,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.config import MODELS_DIR  # noqa: E402
-from dreamav.models.cnn import MalConvModel, encode_bytes  # noqa: E402
+from dreamav.config import MODELS_DIR
+from dreamav.models.cnn import MalConvModel, encode_bytes
 
 
 def _adaptive_windows(length: int, out_size: int) -> list[tuple[int, int]]:
@@ -37,8 +37,8 @@ def build_export_wrapper(model, seq_len: int):
     这里把它展开成等价的 Slice + ReduceMax 序列（窗口按 PyTorch 同一公式计算）。
     """
     import torch
-    import torch.nn as nn
     import torch.nn.functional as F
+    from torch import nn
 
     net = model.net
     cfg = model.cfg
@@ -145,8 +145,8 @@ def main() -> int:
         rng.integers(0, 256, size=(1, length)).astype(np.int64),          # 随机字节
     ]
 
-    from dreamav.data.corpus import load_manifest, read_sample
     from dreamav.config import CORPUS_DIR
+    from dreamav.data.corpus import load_manifest, read_sample
 
     samples = load_manifest(CORPUS_DIR / "manifest.csv")
     mal = [s for s in samples if s.label == 1][: args.verify // 2]

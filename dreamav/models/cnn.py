@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -209,7 +210,7 @@ class MalConvModel:
         self.meta = dict(meta or {})
 
     @classmethod
-    def load(cls, path: Path | str, meta_path: Path | str | None = None) -> "MalConvModel":
+    def load(cls, path: Path | str, meta_path: Path | str | None = None) -> MalConvModel:
         torch = _ensure_torch()
         blob = torch.load(str(path), map_location="cpu", weights_only=False)
         cfg = blob.get("cfg") or DEFAULT_CNN_CONFIG
@@ -235,9 +236,7 @@ class MalConvModel:
         self.net.eval()
         with torch.no_grad():
             arr = np.asarray(batch)
-            if arr.dtype == np.uint16:
-                x = torch.from_numpy(arr.astype(np.int64))
-            elif arr.dtype == np.uint8:  # 兼容旧缓存
+            if arr.dtype == np.uint16 or arr.dtype == np.uint8:
                 x = torch.from_numpy(arr.astype(np.int64))
             else:
                 x = torch.from_numpy(arr).long()
@@ -273,7 +272,7 @@ class MalConvOnnx:
         self._output = session.get_outputs()[0].name
 
     @classmethod
-    def load(cls, onnx_path: Path | str, meta_path: Path | str | None = None) -> "MalConvOnnx":
+    def load(cls, onnx_path: Path | str, meta_path: Path | str | None = None) -> MalConvOnnx:
         import onnxruntime as ort  # 只有这里需要它
 
         onnx_path = Path(onnx_path)
@@ -358,7 +357,7 @@ def train_cnn(
     device: str = "cpu",
     verbose: bool = True,
     on_epoch: Callable[[int, dict[str, float]], None] | None = None,
-) -> tuple["MalConvModel", list[dict[str, float]]]:
+) -> tuple[MalConvModel, list[dict[str, float]]]:
     """训练 CNN，返回 (模型, 每轮指标)。"""
     torch = _ensure_torch()
     merged = {**DEFAULT_CNN_CONFIG, **(cfg or {})}

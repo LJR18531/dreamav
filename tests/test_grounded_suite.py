@@ -32,7 +32,8 @@ from dreamav.guard.network_privacy import (
     TrafficContentInspector,
     WebContentGuard,
 )
-from dreamav.guard.windows_toast import find_webhost, notify, send, send_async, status as toast_status
+from dreamav.guard.windows_toast import find_webhost, notify, send, send_async
+from dreamav.guard.windows_toast import status as toast_status
 from dreamav.models.acceleration import AccelerationManager
 from dreamav.network.tls_proxy import TlsInspectionProxy
 from dreamav.scan.engine import ScanEngine
@@ -52,7 +53,7 @@ def _wait(predicate, timeout: float = 10.0, interval: float = 0.1):
 def _self_signed_upstream(tmp_path: Path) -> tuple[Path, Path]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -77,16 +78,16 @@ def _self_signed_upstream(tmp_path: Path) -> tuple[Path, Path]:
 class _UpstreamHandler(http.server.BaseHTTPRequestHandler):
     seen: list[tuple[str, str]] = []
 
-    def log_message(self, fmt, *args):  # noqa: A003 - 静默测试上游日志
+    def log_message(self, fmt, *args):
         return
 
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         self.seen.append(("GET", self.path))
         if self.path == "/safe":
             body = b"safe response"
         elif self.path == "/evil":
-            body = ("powershell.exe -enc SQBFAFgA; card 4111111111111111; "
-                    "password=Sup3rSecret").encode("utf-8")
+            body = (b"powershell.exe -enc SQBFAFgA; card 4111111111111111; "
+                    b"password=Sup3rSecret")
         else:
             body = b"ok"
         self.send_response(200)
@@ -95,7 +96,7 @@ class _UpstreamHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         self.seen.append(("POST", self.path))
         length = int(self.headers.get("Content-Length") or 0)
         if length:
@@ -339,7 +340,7 @@ def test_acceleration_hardware_probe_injection_and_npu_truth(tmp_path: Path) -> 
 
     # 无硬件的机器：明确 available=False，不抛异常。
     empty = AccelerationManager(tmp_path / "accel2.json",
-                                provider_probe=lambda: [],
+                                provider_probe=list,
                                 hardware_probe_fn=lambda: {"available": False, "devices": []})
     st2 = empty.status()
     assert st2["hardware_available"] is False and st2["npu_available"] is False

@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -30,7 +31,6 @@ from ..config import CACHE_DIR
 from ..data.corpus import Sample, load_manifest, read_sample
 from .features import (
     ASM_SEQ,
-    ASM_VOCAB,
     ENTROPY_DIM,
     IMPORT_DIM,
     RAW_BYTES,
@@ -154,7 +154,7 @@ def build_feature_cache(
         "n": int(n),
         "malicious": int(labels.sum()),
         "benign": int(n - labels.sum()),
-        "families": int(len({s.family for s in samples if s.label == 1})),
+        "families": len({s.family for s in samples if s.label == 1}),
         "seconds": round(seconds, 1),
         "failed": len(failed),
         "failed_examples": failed[:20],

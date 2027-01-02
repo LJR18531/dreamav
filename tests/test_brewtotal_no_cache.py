@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """BrewTotal 平台版不用扫描缓存。
 
 BrewTotal 版要求：包内不带 ``data/cache``，运行时也不读、不写任何扫描缓存：

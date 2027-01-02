@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import struct
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -240,7 +239,6 @@ def test_policy_snapshot_compile_diff_rollback() -> None:
 
 def test_event_budget_dedupes_and_keeps_critical() -> None:
     budget = EventBudget(BudgetPolicy(window_s=60.0))
-    t = [100.0]
     event = {"kind": "file", "action": "observed", "verdict": "suspicious",
              "severity": "medium", "path": "C:\\x.exe", "pid": 100, "name": "a.exe"}
     first = budget.observe(event, now=100.0)
@@ -278,7 +276,7 @@ def test_behavior_graph_ingest_and_explain() -> None:
 
 
 def test_evidence_confirmation_confirms_and_weakens(tmp_path: Path) -> None:
-    exe = tmp_path / "C\\Temp\\bad.exe"
+    tmp_path / "C\\Temp\\bad.exe"
     confirm = EvidenceConfirmation(exists_fn=lambda p: True)
     strong = confirm.confirm({
         "kind": "file", "action": "blocked", "verdict": "suspicious",
@@ -391,7 +389,7 @@ def test_containment_ledger_rollback_expire_and_actor_release() -> None:
     def refuse(_item: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "image changed"}
 
-    failing = ledger.record(actor="c", action="suspend", pid=57, ttl_s=10.0,
+    ledger.record(actor="c", action="suspend", pid=57, ttl_s=10.0,
                             reversible=True, rollback=refuse)
     now[0] = 120.0
     expired = ledger.expire()

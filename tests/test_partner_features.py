@@ -11,9 +11,11 @@ from dreamav.partner import builtins as builtin_rules_mod
 from dreamav.partner.backend import MockBackend
 from dreamav.partner.config import PeerRegistry
 from dreamav.partner.engine import validate_rule_for_loader
-from dreamav.partner.features import (FileProtectManager, MockFileProtectAdapter,
-                                      MockNetworkAdapter, NetworkPolicyManager,
-                                      RealNetworkAdapter, load_builtin_policy)
+from dreamav.partner.features import (
+    MockFileProtectAdapter,
+    MockNetworkAdapter,
+    RealNetworkAdapter,
+)
 from dreamav.partner.protect import ProcessProtectionManager
 from dreamav.partner.rules import RuleStore
 from dreamav.partner.service import LoaderService

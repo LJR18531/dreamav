@@ -12,9 +12,9 @@
 """
 from __future__ import annotations
 
-from collections import OrderedDict, deque
 import threading
 import time
+from collections import OrderedDict, deque
 from typing import Any
 
 from .. import rust_core as _rust_core
@@ -88,9 +88,9 @@ class BehaviorGraph:
         self.ttl_s = max(60.0, float(ttl_s))
         self._clock = clock
         self._lock = threading.RLock()
-        self._nodes: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
-        self._edges: "OrderedDict[tuple[str, str, str], dict[str, Any]]" = OrderedDict()
-        self._seeds: "deque[str]" = deque(maxlen=MAX_SEED_EDGES)
+        self._nodes: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._edges: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+        self._seeds: deque[str] = deque(maxlen=MAX_SEED_EDGES)
         self.events = 0
         self.edges_added = 0
         self.nodes_added = 0

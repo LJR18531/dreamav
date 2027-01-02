@@ -16,22 +16,57 @@ from queue import Empty, Full, Queue
 from typing import Any
 
 from ..config import PROJECT_ROOT
-from .defense import NATIVE_BLOCK_RULES, evaluate_event, native_block_rules_for
 from .api import (
-    BOOT_CAPTURE_FIELDS, BOOT_LOAD_DRIVER, CALLBACK, COMPARISON_TYPE_STRING,
-    EVENT_CAPABILITY_BLOCK, EVENT_CAPABILITY_MONITOR, EVENT_TYPES,
-    FILE_SYSTEM_PATH_EVENTS, NOTIFICATION_VERSION, VOLUME_EVENTS,
+    BOOT_CAPTURE_FIELDS,
+    BOOT_LOAD_DRIVER,
+    CALLBACK,
+    COMPARISON_TYPE_STRING,
+    EVENT_CAPABILITY_BLOCK,
+    EVENT_CAPABILITY_MONITOR,
+    EVENT_TYPES,
+    FILE_SYSTEM_PATH_EVENTS,
+    FO_CLEANUP,
+    FO_CREATE,
+    FO_OPEN,
+    FO_READ,
+    FO_WRITE,
+    GUID,
+    NOTIFICATION_VERSION,
+    PROCESS_COMMAND_LINE,
+    PROCESS_CREATE,
+    PROCESS_ID,
+    PROCESS_IMAGE_DOS_PATH,
+    PROCESS_IMAGE_NT_PATH,
+    PROCESS_LOAD_IMAGE,
+    PROCESS_TERMINATE,
+    REG_CREATE_KEY,
+    REG_DELETE_VALUE_KEY,
+    REG_SET_VALUE_KEY,
+    RULE_ACTION_BLOCK,
+    RULE_ACTION_NOTIFY,
+    RULE_LIFETIME_CLIENT_SESSION,
+    RULE_UPDATE_ADD,
+    RULE_UPDATE_REMOVE,
+    VOLUME_EVENTS,
     VOLUME_PATH_FIELDS,
-    EventQueueDescriptor, FO_CLEANUP, FO_CREATE, FO_OPEN, FO_READ, FO_WRITE, GUID,
-    PROCESS_COMMAND_LINE, PROCESS_CREATE, PROCESS_ID,
-    PROCESS_IMAGE_DOS_PATH, PROCESS_IMAGE_NT_PATH, PROCESS_LOAD_IMAGE, PROCESS_TERMINATE,
-    ProcessConfig, ProcessCreateConfig, ProcessLoadImageConfig, PublishedRule,
-    REG_CREATE_KEY, REG_DELETE_VALUE_KEY, REG_SET_VALUE_KEY,
-    RULE_ACTION_BLOCK, RULE_ACTION_NOTIFY, RULE_LIFETIME_CLIENT_SESSION, RULE_UPDATE_ADD,
-    RULE_UPDATE_REMOVE, RuleDescriptor, RuleUpdate, WespApi, WespError,
-    capture_properties, decode_event, monitored_event_config,
-    make_pattern_comparison, ThreadCreateConfig, ObCreateHandleConfig, ObDuplicateHandleConfig,
+    EventQueueDescriptor,
+    ObCreateHandleConfig,
+    ObDuplicateHandleConfig,
+    ProcessConfig,
+    ProcessCreateConfig,
+    ProcessLoadImageConfig,
+    PublishedRule,
+    RuleDescriptor,
+    RuleUpdate,
+    ThreadCreateConfig,
+    WespApi,
+    WespError,
+    capture_properties,
+    decode_event,
+    make_pattern_comparison,
+    monitored_event_config,
 )
+from .defense import NATIVE_BLOCK_RULES, evaluate_event
 
 THREAD_CREATE = 1
 OB_CREATE_HANDLE = 8000
@@ -225,9 +260,7 @@ class ProcessCreateMonitor:
                 return
             if ok:
                 event.update(risk_reason=reason, risk_score=0.7 if "伪装" in reason else 0.55)
-        elif 7000 <= event_type <= 7014 and not _interesting_registry(event.get("path", "")) and not matches:
-            return
-        elif event_type in (PROCESS_LOAD_IMAGE, PROCESS_TERMINATE) and not _interesting_file(event.get("image", "")) and not matches:
+        elif 7000 <= event_type <= 7014 and not _interesting_registry(event.get("path", "")) and not matches or event_type in (PROCESS_LOAD_IMAGE, PROCESS_TERMINATE) and not _interesting_file(event.get("image", "")) and not matches:
             return
         elif event_type in (2, THREAD_CREATE, *range(3000, 3010), 5000, 6000, OB_CREATE_HANDLE, OB_DUPLICATE_HANDLE):
             # 高频对象/文件系统/线程事件仅在命中主动防御规则时上报，避免日志与 IPC 噪声。

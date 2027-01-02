@@ -132,7 +132,7 @@ def test_hidden_powershell_pattern_recognizes_common_abbreviations(command: str)
     assert is_hidden_powershell(command) is True
     import re
 
-    assert re.search(HIDDEN_POWERSHELL_PATTERN, command, re.I) is not None
+    assert re.search(HIDDEN_POWERSHELL_PATTERN, command, re.IGNORECASE) is not None
 
 
 @pytest.mark.parametrize("command", [
@@ -603,7 +603,7 @@ def test_process_callback_does_not_synchronously_call_trust_evaluate(monkeypatch
     from dreamav.guard import Guard
     from dreamav.guard import core as core_mod
 
-    def forbid(_path):  # noqa: ANN001
+    def forbid(_path):
         raise AssertionError("evaluate_caller must not run in process callback")
 
     monkeypatch.setattr(core_mod, "evaluate_caller", forbid)

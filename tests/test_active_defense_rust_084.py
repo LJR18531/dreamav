@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from dreamav import rust_core
-from dreamav.guard import api_defense as api_defense_mod
 from dreamav.guard.api_defense import ApiDefenseManager, build_api_defense_status
 from dreamav.guard.core import Guard, _file_rule_watch_root
 from dreamav.guard.rules import norm_pattern
@@ -28,7 +27,7 @@ def _ev(api: str, **extra):
 
 def _fake_guard(*, rules=(), decoys_enabled=False):
     vault = SimpleNamespace(targets=[])
-    decoys = SimpleNamespace(enabled=decoys_enabled, root=r"C:\Decoy", expected_paths=lambda: [])
+    decoys = SimpleNamespace(enabled=decoys_enabled, root=r"C:\Decoy", expected_paths=list)
     snapshot = (None, SimpleNamespace(rules=list(rules)))
     rules_obj = SimpleNamespace(path=None, snapshot=snapshot)
     fake = SimpleNamespace(

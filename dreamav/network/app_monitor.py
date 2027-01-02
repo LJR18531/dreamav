@@ -12,7 +12,14 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ..policy_reload import MAX_POLICY_RULES, ReloadablePolicy
-from .app_protocol import ApplicationStream, ProtocolError, absolute_http_url, authority, domain, parse_dns
+from .app_protocol import (
+    ApplicationStream,
+    ProtocolError,
+    absolute_http_url,
+    authority,
+    domain,
+    parse_dns,
+)
 from .capture import CaptureError, Packet, decode_frame, read_frames
 
 _MAX_FLOWS = 128

@@ -3,12 +3,18 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
 
-from .driver_client import ALLOW, AUDIT, BLOCK, GuardClient, private_directories, verified_image
+from .driver_client import (
+    ALLOW,
+    AUDIT,
+    BLOCK,
+    GuardClient,
+    private_directories,
+    verified_image,
+)
 from .transactions import leaf, open_journal
 
 MODES = {"allow": ALLOW, "audit": AUDIT, "block": BLOCK}

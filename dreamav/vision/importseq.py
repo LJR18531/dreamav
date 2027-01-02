@@ -9,7 +9,7 @@ V4 旧模型权重可原样加载。输入向量的构造（DLL/函数名哈希 
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 from torch import nn

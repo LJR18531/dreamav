@@ -13,9 +13,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dreamav.cobra.hvm import hvm_suspicion  # noqa: E402
-from dreamav.packers.peid import PACKER_NAME_PATTERN  # noqa: E402
-from dreamav.packers.vmunpack import vm_suspicion  # noqa: E402
+from dreamav.cobra.hvm import hvm_suspicion
+from dreamav.packers.peid import PACKER_NAME_PATTERN
+from dreamav.packers.vmunpack import vm_suspicion
 
 
 def _minimal_pe(section_name: bytes = b".text", payload: bytes | None = None) -> bytes:

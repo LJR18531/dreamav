@@ -1,4 +1,4 @@
-﻿"""WFP-backed host firewall rules for DreamAV.
+"""WFP-backed host firewall rules for DreamAV.
 
 This module uses Windows Firewall cmdlets, which are implemented on top of the
 Windows Filtering Platform (WFP). It is a packet/IP/port filter, not an

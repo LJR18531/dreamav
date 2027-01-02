@@ -15,14 +15,20 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
-from .constants import (BOOT_LOAD_DRIVER, EVENT_TYPE_BY_NAME, FILE_OBJECT_PROPERTY_IDS,
-                        EVENT_TYPES, PROCESS_CREATE, PROCESS_PROPERTY_IDS,
-                        BLOCK_REASON_ACCESS_DENIED, BLOCK_REASON_VIRUS_INFECTED)
-from ..magicdot import (commandline_findings as magicdot_commandline_findings,
-                         has_nt_device_prefix, is_magicdot_path)
+from ..magicdot import commandline_findings as magicdot_commandline_findings
+from ..magicdot import has_nt_device_prefix, is_magicdot_path
+from .constants import (
+    BLOCK_REASON_ACCESS_DENIED,
+    BLOCK_REASON_VIRUS_INFECTED,
+    EVENT_TYPE_BY_NAME,
+    EVENT_TYPES,
+    PROCESS_CREATE,
+    PROCESS_PROPERTY_IDS,
+)
 
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 VERDICT_BY_SEVERITY = {"info": "info", "low": "info", "medium": "suspicious",
@@ -95,41 +101,41 @@ DOUBLE_EXT_RE = re.compile(
 LOLBIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("certutil_download", re.compile(
         r"(?:^|\s)(?:certutil(?:\.exe)?)\b.*(?:-urlcache|-verifyctl|-split)\b.*https?://",
-        re.I)),
+        re.IGNORECASE)),
     ("certutil_decode", re.compile(
-        r"(?:^|\s)certutil(?:\.exe)?\b.*-decode\b", re.I)),
+        r"(?:^|\s)certutil(?:\.exe)?\b.*-decode\b", re.IGNORECASE)),
     ("bitsadmin_transfer", re.compile(
-        r"(?:^|\s)bitsadmin(?:\.exe)?\b.*(?:/transfer|/addfile)\b", re.I)),
+        r"(?:^|\s)bitsadmin(?:\.exe)?\b.*(?:/transfer|/addfile)\b", re.IGNORECASE)),
     ("mshta_remote", re.compile(
-        r"(?:^|\s)mshta(?:\.exe)?\b.*(?:https?://|javascript:|vbscript:)", re.I)),
+        r"(?:^|\s)mshta(?:\.exe)?\b.*(?:https?://|javascript:|vbscript:)", re.IGNORECASE)),
     ("regsvr32_scrobj", re.compile(
-        r"(?:^|\s)regsvr32(?:\.exe)?\b.*(?:scrobj\.dll|/i:https?://)", re.I)),
+        r"(?:^|\s)regsvr32(?:\.exe)?\b.*(?:scrobj\.dll|/i:https?://)", re.IGNORECASE)),
     ("rundll32_script", re.compile(
-        r"(?:^|\s)rundll32(?:\.exe)?\b.*(?:javascript:|vbscript:|url\.dll.*https?://)", re.I)),
+        r"(?:^|\s)rundll32(?:\.exe)?\b.*(?:javascript:|vbscript:|url\.dll.*https?://)", re.IGNORECASE)),
     ("wmic_process_create", re.compile(
-        r"(?:^|\s)wmic(?:\.exe)?\b.*process\b.*call\b.*create\b", re.I)),
+        r"(?:^|\s)wmic(?:\.exe)?\b.*process\b.*call\b.*create\b", re.IGNORECASE)),
     ("wscript_remote", re.compile(
         r"(?:^|\s)(?:wscript|cscript)(?:\.exe)?\b.*(?:\\\\[a-z0-9_.\-]+\\|https?://)",
-        re.I)),
+        re.IGNORECASE)),
     ("msiexec_remote", re.compile(
         r"(?:^|\s)msiexec(?:\.exe)?\b.*(?:https?://|\\\\[a-z0-9_.\-]+\\|"
         r"\s(?:/i|/q|/y|/z)[^\n]*(?:\\temp\\|\\appdata\\|\\users\\public\\|\\downloads\\))",
-        re.I)),
+        re.IGNORECASE)),
     ("forfiles_proxy_exec", re.compile(
         r"(?:^|\s)forfiles(?:\.exe)?\b.*\s/c\b.*(?:cmd|powershell|pwsh|mshta|wscript|cscript)"
-        r"(?:\.exe)?\b", re.I)),
+        r"(?:\.exe)?\b", re.IGNORECASE)),
 )
 ENCODED_PS_RE = re.compile(
     r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:-(?:enc(?:odedcommand)?|ec)\b|"
-    r"-e\s+[A-Za-z0-9+/=]{16,})", re.I)
+    r"-e\s+[A-Za-z0-9+/=]{16,})", re.IGNORECASE)
 POWERSHELL_DOWNLOAD_RE = re.compile(
     r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b.*(?:downloadstring|downloadfile|downloaddata|"
     r"invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|\biex\b|invoke-expression|"
-    r"net\.webclient|start-bitstransfer|frombase64string)", re.I)
+    r"net\.webclient|start-bitstransfer|frombase64string)", re.IGNORECASE)
 POWERSHELL_HIDDEN_BYPASS_RE = re.compile(
     r"(?:^|\s)(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
     r"(?=.*(?:-w(?:indowstyle)?\s+(?:hidden|1)\b))"
-    r"(?=.*(?:-(?:ep|executionpolicy)\s+bypass\b))", re.I)
+    r"(?=.*(?:-(?:ep|executionpolicy)\s+bypass\b))", re.IGNORECASE)
 RECOVERY_TAMPER_RE = re.compile(
     r"(?:vssadmin(?:\.exe)?\b.*delete\b.*shadows|wmic\b.*shadowcopy\b.*delete|"
     r"wbadmin\b.*delete\b.*(?:catalog|backup)|bcdedit\b.*recoveryenabled\b.*no|"
@@ -146,7 +152,7 @@ RECOVERY_TAMPER_RE = re.compile(
     r"ioavprotection|scriptscanning|blockatfirstseen|antispyware)\b[^\n]{0,16}?"
     r"(?:\$true\b|\btrue\b|\b1\b)|"
     r"(?:add|set)-mppreference\b[^\n]*\s-exclusion(?:path|extension|process|ipaddress)\b)",
-    re.I)
+    re.IGNORECASE)
 DISK_WIPE_RE = re.compile(
     r"(?:\bbootsect(?:\.exe)?\b[^\n]*\s/(?:mbr|fixmbr|fixboot|nt60|nt52|ntfs|fat|fat32|"
     r"exfat|ufs|upd|force|device|sys|all)\b|"
@@ -159,11 +165,11 @@ DISK_WIPE_RE = re.compile(
     r"out-file|streamwriter|createfile)\b|"
     r"\bmountvol(?:\.exe)?\b[^\n]*\s/(?:d|r|p)\b|"
     r"\b(?:dismount-volume|remove-mountpoint)\b|"
-    r"\bcipher(?:\.exe)?\b[^\n]*\s/w\b)", re.I)
+    r"\bcipher(?:\.exe)?\b[^\n]*\s/w\b)", re.IGNORECASE)
 BITLOCKER_TAMPER_RE = re.compile(
     r"(?:\bmanage-bde(?:\.exe)?\b[^\n]*(?:\s-off\b|\s-protectors?\b[^\n]*"
     r"\s-(?:delete|deleteall)\b)|\bdisable-bitlocker\b|"
-    r"\bremove-bitlockerkeyprotector\b)", re.I)
+    r"\bremove-bitlockerkeyprotector\b)", re.IGNORECASE)
 ACCOUNT_ADMIN_TAMPER_RE = re.compile(
     r"(?:\bnet(?:\.exe)?\s+user\b[^\n]*\s/add\b|"
     r"\bnet(?:\.exe)?\s+localgroup\s+(?:administrators|administratoren|管理员)\b"
@@ -171,17 +177,17 @@ ACCOUNT_ADMIN_TAMPER_RE = re.compile(
     r"\bnet(?:\.exe)?\s+group\s+(?:administrators|domain admins|enterprise admins)\b"
     r"[^\n]*\s/add\b|\bnew-localuser\b|"
     r"\badd-localgroupmember\b[^\n]*-group\s+(?:administrators|administratoren|管理员)\b)",
-    re.I)
+    re.IGNORECASE)
 PASSWORD_POLICY_TAMPER_RE = re.compile(
     r"(?:\bnet(?:\.exe)?\s+accounts\b[^\n]*/(?:minpwlen[:\s]+0|lockoutthreshold[:\s]+0|"
     r"maxpwage[:\s]+unlimited|uniquepw[:\s]+0)\b|"
-    r"\bnet(?:\.exe)?\s+user\b[^\n]*\s/passwordreq\s*:\s*no\b)", re.I)
+    r"\bnet(?:\.exe)?\s+user\b[^\n]*\s/passwordreq\s*:\s*no\b)", re.IGNORECASE)
 EVENTLOG_TAMPER_RE = re.compile(
     r"(?:\bwevtutil(?:\.exe)?\s+(?:sl|set-log)\b[^\n]*/(?:e|enabled)\s*:\s*false\b|"
     r"\bclear-eventlog\b|"
     r"\b(?:sc(?:\.exe)?\s+(?:stop|config)\b|net(?:\.exe)?\s+stop\b|stop-service\b)"
     r"[^\n]*\beventlog\b|"
-    r"\bset-service\b[^\n]*\beventlog\b[^\n]*-startuptype\s+disabled\b)", re.I)
+    r"\bset-service\b[^\n]*\beventlog\b[^\n]*-startuptype\s+disabled\b)", re.IGNORECASE)
 CREDENTIAL_DUMP_RE = re.compile(
     r"(?:procdump(?:64)?(?:\.exe)?\b[^\n]*\blsass(?:\.exe)?\b|"
     # Signed/whitelisted LOLBins used for LSASS minidumps: Git minidumper,
@@ -193,21 +199,21 @@ CREDENTIAL_DUMP_RE = re.compile(
     r"dbgcore\.dll[^\n]*minidumpwritedump|dbghelp\.dll[^\n]*minidumpwritedump|"
     r"reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b|"
     r"ntdsutil(?:\.exe)?\b[^\n]*(?:ac\s+i\s+ntds|ifm|create\s+full)|"
-    r"esentutl(?:\.exe)?\b[^\n]*\bntds\.dit\b)", re.I)
+    r"esentutl(?:\.exe)?\b[^\n]*\bntds\.dit\b)", re.IGNORECASE)
 SCHEDTASKS_ABUSE_RE = re.compile(
     r"(?:^|\s)schtasks(?:\.exe)?\b[^\n]*\s/create\b[^\n]*"
     r"(?:\\temp\\|\\users\\public\\|\\appdata\\|\\downloads\\|"
     r"powershell(?:\.exe)?\b|pwsh(?:\.exe)?\b|cmd(?:\.exe)?\s+/c\b|"
     r"wscript(?:\.exe)?\b|cscript(?:\.exe)?\b|mshta(?:\.exe)?\b|"
-    r"regsvr32(?:\.exe)?\b|rundll32(?:\.exe)?\b)", re.I)
+    r"regsvr32(?:\.exe)?\b|rundll32(?:\.exe)?\b)", re.IGNORECASE)
 AMSI_BYPASS_RE = re.compile(
     r"(?:amsiinitfailed|amsiutils|(?:^|[\s\\/\"'])amsi\.dll\b|"
     r"system\.management\.automation\.amsi|"
     r"reflection\.assembly[^\n]*gettype[^\n]*amsi|"
-    r"amsi[^\n]*(?:bypass|setfake|patch))", re.I)
+    r"amsi[^\n]*(?:bypass|setfake|patch))", re.IGNORECASE)
 SUSPICIOUS_PIPE_RE = re.compile(
     r"(?:psexec|paexec|csexec|remcom|msagent_|win_svc|lsadump|meterpreter|beacon|"
-    r"sliver|cobalt|dnspy|fiddler|powershell|wmi_|msrpc_)", re.I)
+    r"sliver|cobalt|dnspy|fiddler|powershell|wmi_|msrpc_)", re.IGNORECASE)
 UAC_BYPASS_REG_TOKENS = (
     "\\classes\\ms-settings\\shell\\open\\command",
     "\\classes\\mscfile\\shell\\open\\command",

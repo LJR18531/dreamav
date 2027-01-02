@@ -191,7 +191,7 @@ def _parse_app(text: str) -> tuple[list[dict[str, Any]], int]:
         ts_text, msg = match.group("ts"), match.group("msg")
         tail = "\n".join(raw_lines[1:]).rstrip()
         logger_name = match.group("logger")
-        category = logger_name[len("dreamav."):] if logger_name.startswith("dreamav.") else logger_name
+        category = logger_name.removeprefix("dreamav.")
         records.append(_make_record(
             source="app", raw="\n".join(raw_lines), ts=_ts_from_text(ts_text), time_text=ts_text,
             level=_app_level(match.group("level")), category=category or "运行日志",
@@ -618,7 +618,7 @@ class LogCenter:
                     start = index + 1
                     break
             else:
-                marker = "【".encode("utf-8")
+                marker = "【".encode()
                 for index, line in enumerate(lines):
                     if line.startswith(marker):
                         start = index
@@ -1719,6 +1719,16 @@ class LogCenter:
         candidates.sort(key=lambda item: (-item[0] if item[0] > 0 else float("inf"), item[1]))
         return [item[2] for item in candidates[:wanted]]
 
-__all__ = ["LogCenter", "SOURCE_SPECS", "EXPORT_FORMATS", "MIN_LINES", "MAX_LINES", "LEVEL_LABELS",
-           "LOG_SETTINGS_FILE", "DEFAULT_LOG_LIMIT_MB", "MIN_LOG_LIMIT_MB", "MAX_LOG_LIMIT_MB",
-           "LOG_LIMIT_PRESETS_MB"]
+__all__ = [
+    "DEFAULT_LOG_LIMIT_MB",
+    "EXPORT_FORMATS",
+    "LEVEL_LABELS",
+    "LOG_LIMIT_PRESETS_MB",
+    "LOG_SETTINGS_FILE",
+    "MAX_LINES",
+    "MAX_LOG_LIMIT_MB",
+    "MIN_LINES",
+    "MIN_LOG_LIMIT_MB",
+    "SOURCE_SPECS",
+    "LogCenter",
+]

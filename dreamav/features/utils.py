@@ -9,7 +9,7 @@ import hashlib
 import math
 import re
 from collections import Counter
-from typing import Iterable
+from collections.abc import Iterable
 
 import numpy as np
 
@@ -115,13 +115,11 @@ def _count_strings_regex(data: bytes) -> tuple[int, int, float, int, list[str]]:
     for match in ascii_matches:
         length = len(match)
         total_len += length
-        if length > max_len:
-            max_len = length
+        max_len = max(max_len, length)
     for match in wide_matches:
         length = len(match) // 2
         total_len += length
-        if length > max_len:
-            max_len = length
+        max_len = max(max_len, length)
 
     count = ascii_count + wide_count
     mean_len = total_len / count if count else 0.0
@@ -166,13 +164,11 @@ def count_strings(data: bytes) -> tuple[int, int, float, int, list[str]]:
         if w_lens.size:
             wide_count += int(w_lens.size)
             wide_chars += int(w_lens.sum())
-            if int(w_lens.max()) > wide_max:
-                wide_max = int(w_lens.max())
+            wide_max = max(wide_max, int(w_lens.max()))
 
     total_len = int(a_lens.sum()) + wide_chars
     max_len = int(a_lens.max()) if a_lens.size else 0
-    if wide_max > max_len:
-        max_len = wide_max
+    max_len = max(max_len, wide_max)
 
     count = ascii_count + wide_count
     mean_len = total_len / count if count else 0.0

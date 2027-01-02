@@ -10,15 +10,15 @@ from dreamav.guard.shredder import FileShredder
 from dreamav.r0 import client as client_mod
 from dreamav.r0.client import (
     IOCTL_SHRED_FILE,
-    R0Client,
-    R0Error,
-    SHRED_FLAG_DELETED,
     SHRED_FLAG_DELETE_PENDING,
+    SHRED_FLAG_DELETED,
     SHRED_FLAG_OVERWRITTEN,
     SHRED_FLAG_TRUNCATED,
+    R0Client,
+    R0Error,
+    _ctl_code,
     _ShredInput,
     _ShredOutput,
-    _ctl_code,
 )
 
 

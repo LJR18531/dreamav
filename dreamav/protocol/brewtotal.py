@@ -22,9 +22,9 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from .. import __version__
 from ..config import PROJECT_ROOT, load_config
@@ -138,7 +138,7 @@ _CATEGORY_HINTS = (
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -942,7 +942,7 @@ class BrewTotalEngine:
         return {"result": result, "details": [], "archive_errors": [], "kind": "file"}
 
     # ---- 压缩包 -------------------------------------------------------
-    _SCRIPT_MEMBER_SUFFIXES = {
+    _SCRIPT_MEMBER_SUFFIXES: ClassVar[set[str]] = {
         ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".bat", ".cmd",
         ".lnk", ".hta", ".wsf", ".sh", ".bash", ".py", ".pl", ".pyc", ".pyo",
     }

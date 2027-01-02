@@ -14,11 +14,11 @@ import hashlib
 import json
 import os
 import struct
-import sys
 import time
+from collections.abc import Iterable
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .config import DATA_DIR
 from .magicdot import is_magicdot_path
@@ -75,7 +75,7 @@ def _kernel():
         k.IsWow64Process.restype = wintypes.BOOL
         k.GetCurrentProcess.restype = wintypes.HANDLE
         _kernel32 = k
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _api_error = f"{type(exc).__name__}: {exc}"
         raise OSError(f"加载 kernel32 失败: {_api_error}") from exc
     return _kernel32
@@ -169,10 +169,10 @@ class ProcessMemory:
                 pass
         self._handle = None
 
-    def __enter__(self) -> "ProcessMemory":
+    def __enter__(self) -> ProcessMemory:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
 
@@ -218,8 +218,7 @@ def _read_unicode_string(reader: Any, address: int, is_wow: bool) -> str:
     length = struct.unpack("<H", reader.read(address, 2))[0]
     if length <= 0:
         return ""
-    if length > 0x8000:
-        length = 0x8000
+    length = min(length, 0x8000)
     if is_wow:
         buf_ptr = struct.unpack("<I", reader.read(address + 4, 4))[0]
     else:
@@ -245,7 +244,7 @@ def iter_peb_modules(reader: Any, *, peb_address: int | None = None,
         entry_offs = dict(dll_base=0x30, entry=0x38, size=0x40, full=0x48, base=0x58)
         ptr = "<Q"
         ptr_size = 8
-    unpack_ptr = lambda b: struct.unpack(ptr, b)[0]  # noqa: E731
+    unpack_ptr = lambda b: struct.unpack(ptr, b)[0]
     ldr = unpack_ptr(reader.read(peb_address + ldr_off, ptr_size))
     if not ldr:
         return []
@@ -340,7 +339,7 @@ def analyze_peb_modules(modules: Iterable[dict[str, Any]], *,
             full = str(e.get("full_name") or "")
             if not full:
                 continue
-            low = full.lower().rstrip(" .")
+            full.lower().rstrip(" .")
             base = os.path.basename(full.replace("/", "\\")).lower().rstrip(" .")
             if is_magicdot_path(full):
                 findings.append({
@@ -399,7 +398,6 @@ def iter_memory_regions(reader: Any, *, max_regions: int = 20000) -> list[dict[s
     k = _kernel()
     is_wow = bool(getattr(reader, "wow64", False))
     buf_len = 28 if is_wow else 48
-    ptr_size = 4 if is_wow else 8
     regions: list[dict[str, Any]] = []
     address = 0
     while len(regions) < max_regions:

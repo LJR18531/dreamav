@@ -17,7 +17,8 @@ import secrets
 import socket
 import struct
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from .scl import normalize_token
 
@@ -249,7 +250,7 @@ def discover_agents(token: str, *, timeout_s: float = 6.0,
                         continue
             try:
                 data, sender = sock.recvfrom(MAX_DATAGRAM)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break

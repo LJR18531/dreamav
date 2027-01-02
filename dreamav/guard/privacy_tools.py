@@ -20,11 +20,10 @@ import threading
 import time
 import urllib.request
 import zipfile
-from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
-from xml.etree import ElementTree
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -443,7 +442,7 @@ class IdentityLeakMonitor:
             req = urllib.request.Request(
                 base_url.rstrip("/") + "/" + prefix,
                 headers={"User-Agent": "DreamAV-IdentityLeakMonitor/1.0"})
-            with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 result = resp.read(2_000_000).decode("utf-8", "replace")
         else:
             return []

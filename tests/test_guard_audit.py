@@ -78,6 +78,7 @@ def test_threat_observations_persist_in_important_mode(tmp_path: Path) -> None:
 
 def test_reopen_refuses_while_old_writer_is_alive(tmp_path: Path, monkeypatch) -> None:
     import threading
+
     import pytest
 
     path = tmp_path / "guard.jsonl"

@@ -5,8 +5,8 @@ import os
 
 import pytest
 
-from dreamav.guard.api_defense import ApiDefenseManager
 from dreamav.guard import apiguard_rulepack as rulepack
+from dreamav.guard.api_defense import ApiDefenseManager
 from dreamav.guard.kernel_api_guard import (
     KernelApiGuardService,
     builtin_rule_summaries,

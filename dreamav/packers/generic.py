@@ -46,6 +46,7 @@ from ..emu.core import (
     Budget,
     Dump,
     Emulator,
+    pe_image_size_from_blob,
     rebuild_file_image,
     valid_pe_blob,
 )
@@ -444,7 +445,7 @@ class _GenericEmulator(Emulator):
         self.stop_on_seh_probe = bool(stop_on_seh_probe)
 
     # -- 极简 SEH：0 地址写探测 → 记录 handler，第二段从 handler 重新起跑 ----
-    def _setup_unicorn(self) -> None:  # noqa: D401 - 覆盖基类钩子
+    def _setup_unicorn(self) -> None:
         super()._setup_unicorn()
         uc = self._uc
         if uc is None:
@@ -636,7 +637,7 @@ class _GenericEmulator(Emulator):
                 return
         super()._on_oep_code(uc, address, size, user_data)
 
-    def _collect_dumps(self) -> None:  # noqa: D401 - 覆盖基类钩子
+    def _collect_dumps(self) -> None:
         super()._collect_dumps()
         if self._image_writes < self.min_image_writes:
             return

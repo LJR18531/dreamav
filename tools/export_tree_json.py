@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import lightgbm as lgb
 
 from dreamav.config import MODELS_DIR, load_config
-from dreamav.features.pe_features import FEATURE_DIM, FEATURE_SET_NAME
+from dreamav.features.pe_features import FEATURE_SET_NAME
 
 
 def flatten_tree(node: dict, nodes: list[dict]) -> int:

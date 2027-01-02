@@ -73,7 +73,7 @@ def test_parse_task_xml_and_command_paths() -> None:
   <Principals><Principal id="Author"><UserId>CORP\\alice</UserId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Triggers/>
   <Actions><ComHandler><ClassId>{{11111111-2222-3333-4444-555555555555}}</ClassId></ComHandler></Actions>
-</Task>""".encode("utf-8")
+</Task>""".encode()
     com = task_audit.parse_task_xml(com_xml)
     assert com["parse_error"] == "" and com["triggers"] == []
     assert com["actions"] == [{"type": "com", "class_id": "{11111111-2222-3333-4444-555555555555}"}]

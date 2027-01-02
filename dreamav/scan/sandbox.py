@@ -82,7 +82,7 @@ def _post_json(url: str, payload: dict[str, Any], timeout: float, token: str = "
     request.add_header("Content-Type", "application/json; charset=utf-8")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - 仅本地地址
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8", "replace") or "{}")
 
 
@@ -90,7 +90,7 @@ def _get_json(url: str, timeout: float, token: str = "") -> dict[str, Any]:
     request = urllib.request.Request(url, method="GET")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - 仅本地地址
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8", "replace") or "{}")
 
 

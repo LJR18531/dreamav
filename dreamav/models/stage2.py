@@ -36,14 +36,16 @@ import json
 import math
 import re
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import numpy as np
 
-from ..features.pe_features import PACKER_SECTION_HINTS, feature_names as pe_all_feature_names
 from ..config import MODELS_DIR
+from ..features.pe_features import PACKER_SECTION_HINTS
+from ..features.pe_features import feature_names as pe_all_feature_names
 from ..features.utils import entropy_array, log1p_scaled
 
 # ------------------------------------------------------------------ 版本 / 目录
@@ -877,8 +879,6 @@ def content_features(
     try:
         ascii_count, wide_count, mean_len, max_len, strings = count_strings(head)
     except Exception:  # noqa: BLE001
-        ascii_count = wide_count = 0
-        mean_len = max_len = 0.0
         strings = []
     strings = strings[:MAX_STRINGS]
     # 单条字符串截到 2KB、总文本截到 2MB：超长可打印区（如嵌入资源）会把正则
@@ -1414,7 +1414,7 @@ class Stage2Meta:
         return dict(self.__dict__)
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Stage2Meta":
+    def from_dict(cls, raw: dict[str, Any]) -> Stage2Meta:
         fields = cls.__dataclass_fields__
         return cls(**{k: v for k, v in raw.items() if k in fields})
 
@@ -1431,7 +1431,7 @@ class Stage2Corrector:
 
     # ---------------------------------------------------------- 生命周期
     @classmethod
-    def load(cls, model_dir: Path | str | None = None) -> "Stage2Corrector":
+    def load(cls, model_dir: Path | str | None = None) -> Stage2Corrector:
         from .booster_io import load_booster
 
         directory = Path(model_dir) if model_dir else DEFAULT_DIR

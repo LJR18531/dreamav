@@ -28,12 +28,12 @@ import re
 import shutil
 import sqlite3
 import struct
-import sys
 import tempfile
 import time
 import zlib
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import urlsplit
 
 RSA_MODULUS_HEX = (
@@ -185,8 +185,7 @@ def normalize_domain(value: Any) -> str:
     if not raw:
         return ""
     raw = raw.strip()
-    if raw.startswith("*."):
-        raw = raw[2:]
+    raw = raw.removeprefix("*.")
     if "://" in raw:
         try:
             raw = urlsplit(raw).hostname or ""
@@ -806,7 +805,7 @@ class Collector:
                 rule_name = str(item.get("name") or "").strip()
                 if not rule_name:
                     continue
-                body = rule_name[4:] if rule_name.startswith("ADV:") else rule_name
+                body = rule_name.removeprefix("ADV:")
                 family = body.split("/", 1)[0].strip() or "Other"
                 subfamily = body.split("/", 1)[1].split(".", 1)[0] if "/" in body else family
                 policies = item.get("policies") if isinstance(item.get("policies"), list) else []

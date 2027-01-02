@@ -54,7 +54,7 @@ def _decode_der(value: bytes | bytearray | str) -> bytes:
         return decode_pem(text)
     try:
         return base64.b64decode(text, validate=True)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise PQCryptoError("证书 DER 数据无效") from exc
 
 
@@ -70,7 +70,7 @@ def decode_pem(pem: str | bytes) -> bytes:
              if line.strip() and not line.strip().startswith("-----")]
     try:
         return base64.b64decode("".join(lines), validate=True)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise PQCryptoError("PEM 证书数据无效") from exc
 
 

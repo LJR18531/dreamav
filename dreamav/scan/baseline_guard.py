@@ -219,8 +219,7 @@ def analyze_defender_exclusion(record: dict[str, Any]) -> dict[str, Any]:
         ext = value.lower().strip()
         while ext.startswith("*."):
             ext = ext[2:]
-        if ext.startswith("."):
-            ext = ext[1:]
+        ext = ext.removeprefix(".")
         if ext == "*":
             row.update(_finding(row, "high", "defender_exclusion_blanket_extension",
                                 "Defender 排除了全部扩展名（*），文件扫描被大幅削弱",

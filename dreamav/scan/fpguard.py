@@ -31,12 +31,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 from .trusted_signers import publisher_match
 
-__all__ = ["FpGuardResult", "evaluate", "CAP_VERDICT", "RULE_IDS"]
+__all__ = ["CAP_VERDICT", "RULE_IDS", "FpGuardResult", "evaluate"]
 
 # 降级目标：最高只能到「可疑」
 CAP_VERDICT = "suspicious"

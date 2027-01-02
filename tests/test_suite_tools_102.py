@@ -255,7 +255,7 @@ def test_recovery_readiness_errors_and_warnings():
     boom = recovery_readiness_audit.scan_recovery_readiness(
         collector=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert boom["ok"] is False and "boom" in boom["error"]
-    bad = recovery_readiness_audit.scan_recovery_readiness(collector=lambda: [])
+    bad = recovery_readiness_audit.scan_recovery_readiness(collector=list)
     assert bad["ok"] is False and "格式无效" in bad["error"]
     assert "不调用 vssadmin" in recovery_readiness_audit.scan_recovery_readiness(
         snapshot=_recovery_snapshot())["note"]

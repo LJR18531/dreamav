@@ -23,8 +23,9 @@ import threading
 import time
 import zipfile
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 SEVERITY_LABEL = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危", "info": "信息"}
@@ -940,8 +941,8 @@ def _make_trace(members: list[dict[str, Any]], trace_id: str | None = None) -> d
     edges = _chain_edges(members)
 
     processes = _dedupe_keep_order(
-        (node["process"] for node in members
-         if node.get("process") and not node["process"].endswith("防护") and node["process"] != "DreamAV 扫描"))
+        node["process"] for node in members
+         if node.get("process") and not node["process"].endswith("防护") and node["process"] != "DreamAV 扫描")
     paths = _dedupe_keep_order(
         value for node in members for value in (
             node.get("path") if _looks_like_path(node.get("path") or "") else "",
@@ -1560,7 +1561,7 @@ def export_bundle(traces: Iterable[dict[str, Any]], fmt: str = "zip",
 
 
 def _trace_html(trace: dict[str, Any]) -> str:
-    esc = lambda value: html.escape(str(value if value is not None else ""), quote=True)  # noqa: E731
+    esc = lambda value: html.escape(str(value if value is not None else ""), quote=True)
     nodes = trace.get("nodes") or []
     stats = trace.get("stats") or {}
     ioc_items = trace.get("ioc_items") or []
@@ -1726,7 +1727,7 @@ def _clip(text: Any, limit: int) -> str:
 
 
 def _trace_svg(trace: dict[str, Any]) -> str:
-    esc = lambda value: html.escape(str(value if value is not None else ""), quote=True)  # noqa: E731
+    esc = lambda value: html.escape(str(value if value is not None else ""), quote=True)
     nodes = trace.get("nodes") or []
     ioc_items = (trace.get("ioc_items") or [])[:12]
     conclusions = _conclusion_lines(trace)
@@ -1864,7 +1865,7 @@ def _trace_png(trace: dict[str, Any]) -> bytes:
     height = 40 + header_h + 22 + summary_h + 18 + nodes_h + 18 + ioc_h + 18 + concl_h + 58
     image = Image.new("RGB", (width, height), "#eef1f7")
     draw = ImageDraw.Draw(image)
-    f = lambda size, bold=False: _png_font(size, bold=bold)  # noqa: E731
+    f = lambda size, bold=False: _png_font(size, bold=bold)
 
     def card(x1: int, y1: int, x2: int, y2: int, *, fill: str = "#ffffff") -> None:
         draw.rounded_rectangle([x1, y1, x2, y2], radius=20, fill=fill, outline="#e3e7f0", width=1)

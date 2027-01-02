@@ -36,9 +36,10 @@ from __future__ import annotations
 import ctypes
 import datetime as _dt
 import re
+from collections.abc import Iterable
 from ctypes import wintypes
 from functools import lru_cache
-from typing import Any, Iterable
+from typing import Any
 
 DEFAULT_DEVICE = r"\\.\DreamAVApiGuard"
 ABI_VERSION = 1
@@ -452,8 +453,7 @@ def dos_pattern_to_native(pattern: str) -> str:
     text = str(pattern or "").strip().replace("/", "\\")
     if not text:
         return ""
-    if text.startswith("\\??\\"):
-        text = text[4:]
+    text = text.removeprefix("\\??\\")
     if text.lower().startswith(("\\device\\", "\\registry\\")):
         return text
     match = re.match(r"^([A-Za-z]):(?:\\+(.*))?$", text)
@@ -804,7 +804,7 @@ def _rule_to_dict(rule: _Rule, index: int) -> dict[str, Any]:
 def _filetime_to_iso(timestamp: int) -> str:
     try:
         unix_seconds = timestamp / 10_000_000 - 11644473600
-        dt = _dt.datetime.fromtimestamp(unix_seconds, tz=_dt.timezone.utc)
+        dt = _dt.datetime.fromtimestamp(unix_seconds, tz=_dt.UTC)
         return dt.isoformat().replace("+00:00", "Z")
     except (OverflowError, OSError, ValueError):
         return ""
@@ -909,7 +909,7 @@ class ApiGuardClient:
     def connected(self) -> bool:
         return self._handle is not None
 
-    def open(self, *, read_only: bool = False, fallback_read_only: bool = False) -> "ApiGuardClient":
+    def open(self, *, read_only: bool = False, fallback_read_only: bool = False) -> ApiGuardClient:
         if self._handle is not None:
             if not read_only and self.read_only:
                 raise ApiGuardError("当前 DreamAVApiGuard 句柄为只读；请重新以管理员权限打开")
@@ -937,7 +937,7 @@ class ApiGuardClient:
             self._handle = None
         self.read_only = False
 
-    def __enter__(self) -> "ApiGuardClient":
+    def __enter__(self) -> ApiGuardClient:
         return self.open()
 
     def __exit__(self, exc_type, exc, tb) -> None:

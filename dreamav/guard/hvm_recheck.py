@@ -22,21 +22,22 @@
 """
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
 import os
 import struct
 import threading
 import time
-from typing import Any, Callable
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 from .decision_lease import DecisionLeaseCache
 
 __all__ = [
     "DualViewHvmRechecker",
     "HvmRecheckPolicy",
-    "parse_pe_header",
     "classify_finding",
+    "parse_pe_header",
 ]
 
 TRY_HIGH_CONFIDENCE = ("mz/pe", "mz", "pe header")
@@ -64,7 +65,7 @@ class HvmRecheckPolicy:
     dynamic_hosts: tuple[str, ...] = tuple(sorted(DEFAULT_DYNAMIC_HOSTS))
 
     @classmethod
-    def from_settings(cls, settings: dict[str, Any] | None) -> "HvmRecheckPolicy":
+    def from_settings(cls, settings: dict[str, Any] | None) -> HvmRecheckPolicy:
         cfg = dict(settings or {})
         enabled = cfg.get("memory_hvm_recheck", cfg.get("hvm_recheck", True))
         if isinstance(enabled, str):
@@ -362,7 +363,7 @@ def _default_modules(pid: int, exe: str = "") -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if exe:
         try:
-            st = os.stat(exe)
+            os.stat(exe)
             rows.append({"base": 0, "size": 0, "path": exe, "main": True})
         except OSError:
             pass
@@ -426,9 +427,9 @@ class DualViewHvmRechecker:
         self._clock = clock
         self._lease = lease or DecisionLeaseCache(ttl_s=self.policy.ttl_s, clock=clock)
         self._lock = threading.RLock()
-        self._module_cache: "OrderedDict[int, tuple[float, list[dict[str, Any]]]]" = OrderedDict()
-        self._disk_cache: "OrderedDict[str, tuple[float, dict[str, Any]]]" = OrderedDict()
-        self._process_cache: "OrderedDict[int, tuple[float, dict[str, Any]]]" = OrderedDict()
+        self._module_cache: OrderedDict[int, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+        self._disk_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._process_cache: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
         self.checked = 0
         self.lease_hits = 0
         self.outcomes: dict[str, int] = {}

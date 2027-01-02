@@ -7,7 +7,6 @@ import pytest
 
 from dreamav.ipc import protocol as p
 
-
 SECRET = "demo-secret"
 PEER = "partner.demo"
 NONCE_C = "11111111111111111111111111111111"

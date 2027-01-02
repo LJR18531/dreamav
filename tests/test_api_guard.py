@@ -426,7 +426,7 @@ def test_api_defense_manager_hook_sync_block_and_disable():
 
 
 class _FakeSidecar:
-    instances: list["_FakeSidecar"] = []
+    instances: list[_FakeSidecar] = []
 
     def __init__(self, on_event: Any, **kwargs: Any) -> None:
         self.on_event = on_event

@@ -236,12 +236,12 @@ def _graph_events():
         ({"pid": 1234, "name": "evil.exe", "kind": "service",
           "action": "service_create", "path": "evilSvc", "severity": "high"}, 56.0),
         ({"pid": 1234, "name": "evil.exe", "kind": "task", "action": "task_create",
-          "name": "EvilTask", "verdict": "weird"}, 57.0),
+          "name": "EvilTask", "verdict": "weird"}, 57.0),  # noqa: F601 - 故意覆盖进程名
         ({"pid": 1234, "name": "evil.exe", "kind": "driver", "action": "load",
           "path": r"C:\Windows\System32\evil.sys", "verdict": "malicious",
           "rule": "drv.bad"}, 58.0),
         ({"pid": 1234, "name": "evil.exe", "kind": "weird", "action": "zap",
-          "name": "Thing", "verdict": "suspicious"}, 59.0),
+          "name": "Thing", "verdict": "suspicious"}, 59.0),  # noqa: F601 - 故意覆盖进程名
         ({"pid": 0, "kind": "network", "action": "net_connect",
           "remote": "8.8.8.8:53", "verdict": "info"}, 60.0),
         ({"pid": "99", "name": "x", "kind": "file", "action": "observed",

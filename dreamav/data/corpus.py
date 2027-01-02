@@ -17,9 +17,9 @@ import csv
 import hashlib
 import random
 import zipfile
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
 
 from ..config import CORPUS_DIR
 from ..features.utils import looks_like_pe

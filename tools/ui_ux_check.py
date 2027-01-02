@@ -26,8 +26,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dreamav.gui_web.server import ApiServer  # noqa: E402
-from tools.ui_smoke import _Page, _WS, _devtools_target, _find_edge  # noqa: E402
+from dreamav.gui_web.server import ApiServer
+from tools.ui_smoke import _WS, _devtools_target, _find_edge, _Page
 
 
 def main() -> int:

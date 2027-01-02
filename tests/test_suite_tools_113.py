@@ -145,7 +145,7 @@ def test_credential_security_errors_and_collector(monkeypatch):
 
     failed = credential_security_audit.scan_credential_security(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = credential_security_audit.scan_credential_security(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = credential_security_audit.scan_credential_security(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     # 用假 winreg 验证采集器只保留 DefaultPassword 是否存在，不携带口令值。
@@ -241,7 +241,7 @@ def test_app_control_errors_and_collector(monkeypatch):
 
     failed = app_control_audit.scan_app_control(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = app_control_audit.scan_app_control(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = app_control_audit.scan_app_control(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     with monkeypatch.context() as m:

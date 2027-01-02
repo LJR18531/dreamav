@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from dreamav.protocol import brewtotal as bt
-from dreamav.protocol.brewtotal import BrewTotalEngine, MAX_DETAILS
+from dreamav.protocol.brewtotal import MAX_DETAILS, BrewTotalEngine
 from dreamav.scan.verdict import ScanResult, Verdict
 
 
@@ -715,7 +715,6 @@ def test_concatenated_gzip_members_are_both_decompressed() -> None:
 
 
 def test_protocol_io_keeps_stdout_when_stderr_redirect_fails(tmp_path) -> None:
-    import os
     import subprocess
     import sys
 

@@ -12,8 +12,9 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..config import PROJECT_ROOT
 from ..logging_setup import get_logger

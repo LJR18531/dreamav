@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import ntpath
+import os
 import sys
 from pathlib import Path
 
-from dreamav.scan import injection_guard as ig
 from dreamav.scan import categories as cats
+from dreamav.scan import injection_guard as ig
 
 ROOT = Path(__file__).resolve().parents[1]
 

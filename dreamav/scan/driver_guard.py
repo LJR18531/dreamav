@@ -202,9 +202,7 @@ def normalize_driver_path(raw: str) -> dict[str, Any]:
             args = parts[1].strip() if len(parts) > 1 else ""
     text = os.path.expandvars(text)
     low = text.lower()
-    if low.startswith("\\??\\"):
-        text = text[4:]
-    elif low.startswith("\\\\?\\"):
+    if low.startswith("\\??\\") or low.startswith("\\\\?\\"):
         text = text[4:]
     low = text.lower()
     if low.startswith("\\systemroot\\"):

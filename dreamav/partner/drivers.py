@@ -26,7 +26,6 @@ import os
 import re
 import threading
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -1121,7 +1120,7 @@ def _normalize_guard_policy(params: dict[str, Any]) -> dict[str, Any]:
     image = image.strip()
     sha256 = params.get("sha256")
     signer = params.get("signer")
-    if process_mode := modes["process_mode"]:
+    if modes["process_mode"]:
         if not image:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS,
                                   "image is required when process_mode is audit or block")
@@ -1532,7 +1531,7 @@ class DriverGateway:
             result = fn(*args, **kwargs)
         except p.ProtocolError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("kernel", method, f"DreamAVKernel call failed: {type(exc).__name__}: {exc}",
                        retryable=True) from exc
         if not isinstance(result, dict):
@@ -1776,7 +1775,7 @@ class DriverGateway:
 
     def _guard_disable_protection(self, action: str) -> None:
         if self._service is not None:
-            snapshot = getattr(self._service.protection, "snapshot", lambda: [])()
+            snapshot = getattr(self._service.protection, "snapshot", list)()
             if snapshot:
                 raise p.ProtocolError(
                     p.ERR_CONFLICT,
@@ -1822,7 +1821,7 @@ class DriverGateway:
         try:
             from ..network import arp_client
             status = arp_client.probe()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("arp", "status",
                        f"DreamAVArp query failed: {type(exc).__name__}: {exc}") from exc
         if not isinstance(status, dict) or not status.get("available"):
@@ -1836,9 +1835,7 @@ class DriverGateway:
             return self._arp_status()
         from ..network import arp_client
         spec = _arp_config_spec(params) if action == "set_config" else None
-        if action == "clear":
-            _require_confirm(params)
-        elif action == "clear_events":
+        if action == "clear" or action == "clear_events":
             _require_confirm(params)
         client = arp_client.ArpClient()
         try:
@@ -1858,7 +1855,7 @@ class DriverGateway:
                 client.clear_events()
                 return {"ok": True, "backend": "dreamav-arp",
                         "status": client.status()}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("arp", action,
                        f"DreamAVArp call failed: {type(exc).__name__}: {exc}",
                        retryable=True) from exc
@@ -1870,7 +1867,7 @@ class DriverGateway:
         try:
             from ..r0 import api_guard_client as ag
             status = ag.probe(owner_id=ag.OWNER_PARTNER)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("api_guard", "status",
                        f"DreamAVApiGuard query failed: {type(exc).__name__}: {exc}") from exc
         if not isinstance(status, dict) or not status.get("available"):
@@ -2036,7 +2033,7 @@ class DriverGateway:
                        retryable=True) from exc
         except ValueError as exc:
             raise p.ProtocolError(p.ERR_INVALID_PARAMS, str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("api_guard", action,
                        f"DreamAVApiGuard call failed: {type(exc).__name__}: {exc}",
                        retryable=True) from exc
@@ -2727,7 +2724,7 @@ class RealDriverGateway(DriverGateway):
         try:
             from ..r0.filter_client import STATUS_PORT, filter_status
             status = filter_status()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("filter", "status",
                        f"DreamAVFilter query failed: {type(exc).__name__}: {exc}") from exc
         if not isinstance(status, dict) or not status.get("available"):
@@ -2742,7 +2739,7 @@ class RealDriverGateway(DriverGateway):
         try:
             from ..network import wfp_client
             status = wfp_client.driver_status()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("wfp", "status",
                        f"DreamAVWfp query failed: {type(exc).__name__}: {exc}") from exc
         if not isinstance(status, dict) or not status.get("loaded"):
@@ -2905,7 +2902,7 @@ class RealDriverGateway(DriverGateway):
                 return self._wfp_write_action(client, action, prepared)
         except p.ProtocolError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             winerror = getattr(exc, "winerror", None)
             if winerror in (2, 3):
                 raise _err("wfp", action,
@@ -3032,7 +3029,7 @@ class RealDriverGateway(DriverGateway):
             from ..guard.driver_client import GuardClient
             with GuardClient() as client:
                 raw = client.status()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err("guard", "status",
                        f"DreamAVGuard is not available: {type(exc).__name__}: {exc}") from exc
         if not isinstance(raw, dict):
@@ -3113,8 +3110,13 @@ class RealDriverGateway(DriverGateway):
                             "status": self._guard_status()}
                 had_client = self._guard_client is not None
                 try:
-                    from ..guard.driver_client import ALLOW, private_directories, verified_image
                     from contextlib import ExitStack
+
+                    from ..guard.driver_client import (
+                        ALLOW,
+                        private_directories,
+                        verified_image,
+                    )
                     with ExitStack() as resources:
                         native_root = ""
                         native_image = ""
@@ -3140,6 +3142,6 @@ class RealDriverGateway(DriverGateway):
                     if not had_client:
                         self._close_guard_client_locked()
                     raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise self._map_guard_exception(action, exc) from exc
         raise p.ProtocolError(p.ERR_INVALID_PARAMS, "unknown guard action")

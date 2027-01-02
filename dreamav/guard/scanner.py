@@ -7,12 +7,20 @@ import stat
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..scan.verdict import ScanResult, Verdict
-from .winapi import checked_file, norm_path, pinned_parent, read_open_file, read_verified_handle, safe_file_path
+from .winapi import (
+    checked_file,
+    norm_path,
+    pinned_parent,
+    read_open_file,  # noqa: F401 - 测试通过 monkeypatch 注入该模块属性
+    read_verified_handle,
+    safe_file_path,
+)
 
 PRIORITY = {"process": 0, "autostart": 1, "service": 1, "task": 1,
             "startup": 2, "file": 3, "baseline": 4, "overflow": 5}
@@ -61,7 +69,7 @@ class ScanService:
         self._should_scan = should_scan
         self.max_file_bytes = int(max_file_bytes)
         self.queue_size = max(16, int(queue_size))
-        self._queue: "queue.PriorityQueue[ScanTask]" = queue.PriorityQueue(self.queue_size)
+        self._queue: queue.PriorityQueue[ScanTask] = queue.PriorityQueue(self.queue_size)
         self._pending: set[tuple] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -82,7 +90,7 @@ class ScanService:
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self) -> "ScanService":
+    def start(self) -> ScanService:
         if self.running:
             return self
         self._stop.clear()

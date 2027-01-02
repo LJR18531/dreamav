@@ -6,12 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from dreamav.guard import core as core_mod
+from dreamav.guard.core import Guard
 from dreamav.guard.correlator import (
     SCENARIO_RULES,
     BehaviorCorrelator,
     CorrelationHit,
 )
-from dreamav.guard.core import Guard
 from dreamav.guard.trust import LEVEL_UNTRUSTED, CallerTrust
 
 

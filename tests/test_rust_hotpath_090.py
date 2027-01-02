@@ -16,7 +16,6 @@ import numpy as np
 import pytest
 
 from dreamav import rust_core
-from dreamav.features import pe_features as pf
 from dreamav.features.pe_features import FEATURE_DIM, PEFeatureExtractor
 from dreamav.features.utils import entropy_array
 
@@ -97,7 +96,7 @@ def test_pe_branch_uses_rust_shared_tail_with_exact_parity():
         data = path.read_bytes()
         py_result = extractor._extract_python(data)
         rust_result = extractor.extract(data)
-        assert rust_result.ok == py_result.ok == True  # noqa: E712
+        assert rust_result.ok == py_result.ok == True
         assert rust_result.factors == py_result.factors, path.name
         assert np.array_equal(rust_result.vector, py_result.vector), path.name
         tested += 1

@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import os
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from dreamav.guard import Guard
-from dreamav.guard.context import assess, is_user_writable, motw_zone
+from dreamav.guard.context import assess, motw_zone
 from dreamav.guard.expectations import assess_registry_change
 from dreamav.guard.rules import RuleSet
 from dreamav.scan.verdict import ScanResult, Verdict
@@ -217,8 +216,8 @@ def test_service_context_and_benign_registry(tmp_path: Path) -> None:
 
 
 def test_registry_allow_suppresses_restore(tmp_path: Path) -> None:
-    import winreg
     import uuid
+    import winreg
 
     key_name = f"Software\\DreamAVGuardAllow_{uuid.uuid4().hex[:8]}"
     full = "HKCU\\" + key_name

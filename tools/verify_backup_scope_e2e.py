@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dreamav.r0.filter_client import (  # noqa: E402
+from dreamav.r0.filter_client import (
     ACCESS_PERM_ALL,
     PROTECT_PORT,
     FilterClient,

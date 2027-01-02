@@ -5,8 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import pytest
-
 from dreamav.scan import (
     browser_guard,
     net_config_guard,
@@ -334,11 +332,11 @@ def test_gateway_arp_migration_and_routes_pair(monkeypatch) -> None:
     assert arp == [{"interface_index": "7", "interface_alias": "Ethernet",
                     "gateway": "192.168.1.1", "mac": "AA-BB-CC-DD-EE-01"}]
 
-    monkeypatch.setattr(network_change_log, "_read_dns_registry", lambda: {})
+    monkeypatch.setattr(network_change_log, "_read_dns_registry", dict)
     monkeypatch.setattr(network_change_log, "_read_winhttp_hash", lambda: "")
     monkeypatch.setattr(network_change_log, "_read_hosts_info",
                         lambda: {"path": "", "exists": False, "sha256": "", "size": 0})
-    monkeypatch.setattr(network_change_log, "_read_nrpt_snapshot", lambda: {})
+    monkeypatch.setattr(network_change_log, "_read_nrpt_snapshot", dict)
     monkeypatch.setattr(network_change_log, "_read_route_snapshots", lambda: (routes, arp))
     snap2 = network_change_log.build_network_snapshot([], include_system_extras=True)
     assert snap2["routes"] == routes and snap2["gateway_arp"] == arp

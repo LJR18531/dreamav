@@ -27,8 +27,8 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from dreamav.features.mnemonic_vocab import (
     MASK_ID,
@@ -63,7 +63,7 @@ class ECSAv2Config:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "ECSAv2Config":
+    def from_dict(cls, payload: dict[str, Any]) -> ECSAv2Config:
         known = set(cls.__dataclass_fields__)  # type: ignore[attr-defined]
         return cls(**{k: v for k, v in payload.items() if k in known})
 

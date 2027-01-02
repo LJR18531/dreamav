@@ -16388,6 +16388,34 @@ html[data-theme] #side-panel #access-card #access-note {
   line-height: 1.5 !important;
   color: var(--r-text-3) !important;
 }
+html[data-theme] #side-panel #access-card #access-policy-options {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 6px 10px !important;
+  margin: 2px 0 8px !important;
+}
+html[data-theme] #side-panel #access-card #access-policy-options > .enh-switch {
+  display: flex !important;
+  align-items: center !important;
+  width: 100% !important;
+  min-height: 30px !important;
+  padding: 4px 8px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface-2) !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] #side-panel #access-card #access-policy-options > .enh-switch .enh-switch-text {
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+@media (max-width: 900px) {
+  html[data-theme] #side-panel #access-card #access-policy-options { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+}
+@media (max-width: 620px) {
+  html[data-theme] #side-panel #access-card #access-policy-options { grid-template-columns: 1fr !important; }
+}
 
 /* —— 37.3 病毒防御 · API / AMSI / 内存 / 增强治理 —— */
 html[data-theme] #side-panel #api-defense-card { gap: 7px !important; }

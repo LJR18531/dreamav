@@ -7,7 +7,7 @@ from tests.test_guard_ppl_retired import READY, isolated_r0  # noqa: F401 - auto
 
 
 class FakeR0:
-    instances: list["FakeR0"] = []
+    instances: list[FakeR0] = []
 
     def __init__(self) -> None:
         self.mode = ""
@@ -16,7 +16,7 @@ class FakeR0:
         self.cleared = False
         FakeR0.instances.append(self)
 
-    def open(self) -> "FakeR0":
+    def open(self) -> FakeR0:
         self.opened = True
         return self
 
@@ -34,7 +34,8 @@ class FakeR0:
 
 
 def test_registry_block_syncs_hardening_targets(tmp_path, monkeypatch) -> None:
-    from dreamav.r0 import bridge, client as r0_client
+    from dreamav.r0 import bridge
+    from dreamav.r0 import client as r0_client
 
     FakeR0.instances.clear()
     monkeypatch.setattr(r0_client, "R0Client", FakeR0)

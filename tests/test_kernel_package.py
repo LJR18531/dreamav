@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from dreamav.r0.client import DRIVER_VERSION
-
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "driver"
@@ -20,10 +19,10 @@ VERSION = f"{DRIVER_VERSION >> 16}.{DRIVER_VERSION >> 8 & 255}.{DRIVER_VERSION &
 
 def test_kernel_package_version_matches_protocol_and_client():
     header = (DRIVER / "DreamAVKernel/Protocol.h").read_text(encoding="utf-8")
-    version = re.search(r"^#define DREAMAV_DRIVER_VERSION (0x[0-9A-Fa-f]+)u", header, re.M)
+    version = re.search(r"^#define DREAMAV_DRIVER_VERSION (0x[0-9A-Fa-f]+)u", header, re.MULTILINE)
     assert version and int(version[1], 16) == DRIVER_VERSION
     inf = (DRIVER / "DreamAVKernel/DreamAVKernel.inf").read_text(encoding="utf-8")
-    assert re.findall(r"^DriverVer=[^,]+,([0-9.]+)$", inf, re.M) == [VERSION + ".0"]
+    assert re.findall(r"^DriverVer=[^,]+,([0-9.]+)$", inf, re.MULTILINE) == [VERSION + ".0"]
     assert f'DreamAVPackageId,0x00000000,"DreamAVKernel-{VERSION}"' in inf
     helper = (DRIVER / "kernel-package.ps1").read_text(encoding="utf-8-sig")
     assert f"return '{VERSION}'" in helper

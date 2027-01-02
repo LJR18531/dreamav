@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -36,8 +35,6 @@ from pathlib import Path
 from typing import Any
 
 from ..config import PROJECT_ROOT
-from typing import Any
-
 from .enzyme import EnzymeEngine
 from .generic import (
     diff_ratio,
@@ -544,7 +541,7 @@ class OneClickUnpacker:
                 generic_started = time.perf_counter()
                 try:
                     worth, reasons = generic_suspicion(blob, local_hint)
-                    if look := looks_like_generic_packer(blob, local_hint):
+                    if looks_like_generic_packer(blob, local_hint):
                         worth = True
                     generic_stage["reasons"] = reasons[:6]
                     generic_result = generic_unpack_detailed(

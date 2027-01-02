@@ -33,8 +33,8 @@ def _signature_info(path: str) -> dict[str, Any]:
         return cached[1]
     result: dict[str, Any] = {"status": "unknown", "publisher": "", "trusted": False}
     try:
-        from .authstream import verify_authenticode_file
         from . import trusted_signers
+        from .authstream import verify_authenticode_file
         from .trusted_signers import publisher_match
 
         info = verify_authenticode_file(path)

@@ -8,7 +8,8 @@ import threading
 import time
 from pathlib import Path
 
-from . import wfp_backend, wfp_client as wfp
+from . import wfp_backend
+from . import wfp_client as wfp
 from .wfp_policy import split_owned
 
 

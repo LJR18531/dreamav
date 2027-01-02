@@ -9,7 +9,6 @@ from pathlib import Path
 from dreamav.gui_web.timeline import TimelineStore
 from dreamav.gui_web.trace import (
     ThreatTraceEngine,
-    attach_relations,
     build_traces,
     export_bundle,
     export_trace,

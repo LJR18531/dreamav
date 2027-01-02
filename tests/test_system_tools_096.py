@@ -5,11 +5,8 @@ import json
 import time
 from pathlib import Path
 
-import pytest
-
 from dreamav.guard.popup_guard import PopupGuard, _hide_window
 from dreamav.scan import system_repair
-
 
 # ------------------------------------------------------------------ 系统修复
 

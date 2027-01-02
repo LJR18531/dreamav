@@ -9,7 +9,8 @@ SHAP 直接给出的名字形如 ``imports_libs/173``、``byte_entropy/217``，
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 # 这些前缀是哈希桶，单独拿出来没有解释价值
 _OPAQUE_PREFIXES = ("imports_libs/", "imports_funcs/", "byte_hist/", "byte_entropy/")

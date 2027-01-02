@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-__all__ = ["ObjectIdentity", "identify_object", "pe_layout_info", "find_embedded_pe_offsets"]
+__all__ = ["ObjectIdentity", "find_embedded_pe_offsets", "identify_object", "pe_layout_info"]
 
 _PE_MACHINE = {
     0x014C: "i386",

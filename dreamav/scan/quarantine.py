@@ -30,7 +30,14 @@ from pathlib import Path
 from typing import Any
 
 from ..config import QUARANTINE_DIR
-from ..crypto.pq import HYBRID_SCHEME, PQCryptoError, PQUnavailable, PQVault, open_hybrid, seal_hybrid
+from ..crypto.pq import (
+    HYBRID_SCHEME,
+    PQCryptoError,
+    PQUnavailable,
+    PQVault,
+    open_hybrid,
+    seal_hybrid,
+)
 
 _KEY = b"DreamAV-quarantine"
 _VAULT_NAME = "pq_vault.json"

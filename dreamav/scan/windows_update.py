@@ -23,7 +23,8 @@ import os
 import platform
 import re
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .system_repair import (
     _default_runner,

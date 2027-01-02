@@ -22,14 +22,15 @@ import os
 import queue
 import re
 import stat
-from collections import OrderedDict
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, ClassVar
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -52,29 +53,13 @@ from .audit import AuditLog
 from .behavior import BEHAVIOR_RULES, match_process_behaviors
 from .behavior_graph import BehaviorGraph
 from .containment import ContainmentLedger
+from .context import assess as assess_target
 from .correlator import BehaviorCorrelator, CorrelationHit
+from .decoys import DecoyManager
 from .driver_passport import DriverPassport, PassportPolicy
 from .event_budget import EventBudget
 from .evidence_confirm import EvidenceConfirmation
-from .policy_snapshot import PolicySnapshotStore, compile_policy_snapshot
-from .rule_studio import BehaviorRuleStudio, MAX_SIMULATE_EVENTS
-from .self_attest import SelfProtectionAttestor
-from .threat_intel import ThreatIntelWatcher
-from .trust import (
-    LEVEL_UNTRUSTED,
-    evaluate as evaluate_caller,
-    is_under_windows,
-    peek as peek_caller_trust,
-)
-from .vulnerable_driver import (
-    BUILTIN_BLOCKED_DRIVERS,
-    DEFAULT_ALLOWED_DRIVERS,
-    VulnerableDriverGuard,
-)
-from .context import assess as assess_target
-from .decoys import DecoyManager
 from .expectations import assess_registry_change
-from .memory_protect import ACTIONS, GUARD_MODES, SENSITIVITIES, MemoryPolicy, MemoryProtectionMonitor
 from .kernel_memory import (
     kernel_status,
     kernel_terminate,
@@ -82,28 +67,55 @@ from .kernel_memory import (
     scan_with_fallback,
     set_memory_guard,
 )
+from .memory_protect import (
+    ACTIONS,
+    GUARD_MODES,
+    SENSITIVITIES,
+    MemoryPolicy,
+    MemoryProtectionMonitor,
+)
+from .policy_snapshot import PolicySnapshotStore, compile_policy_snapshot
 from .prompts import PromptManager
 from .protect import (
     FileProtectionManager,
-    FileTarget as ProtectFileTarget,
     parse_autostart_command,
     parse_service_image_path,
     quarantine_file,
     read_task_command,
     repair_infected_file,
 )
-from .rules import RegTarget, Rule, RuleSet, SENSITIVE_ACTION_RULES, match_file_pattern, norm_pattern
+from .protect import FileTarget as ProtectFileTarget
+from .rule_studio import MAX_SIMULATE_EVENTS, BehaviorRuleStudio
+from .rules import (
+    SENSITIVE_ACTION_RULES,
+    RegTarget,
+    Rule,
+    RuleSet,
+    match_file_pattern,
+    norm_pattern,
+)
+from .scanner import ScanService, ScanTask
+from .self_attest import SelfProtectionAttestor
+from .selfprotect import (
+    SelfProtectionMonitor,
+    load_self_protection_config,
+)
 from .smart import (
     HIDDEN_POWERSHELL_PATTERN,
     SmartDecision,
     is_hidden_powershell,
     judge_hidden_powershell,
 )
-from .scanner import ScanService, ScanTask
-from .selfprotect import (
-    SelfProtectionConfig,
-    SelfProtectionMonitor,
-    load_self_protection_config,
+from .threat_intel import ThreatIntelWatcher
+from .trust import evaluate as evaluate_caller
+from .trust import (
+    is_under_windows,
+)
+from .trust import peek as peek_caller_trust
+from .vulnerable_driver import (
+    BUILTIN_BLOCKED_DRIVERS,
+    DEFAULT_ALLOWED_DRIVERS,
+    VulnerableDriverGuard,
 )
 from .watchers import FileWatcherManager, ProcessWatcher, RegistryWatchManager
 
@@ -2064,7 +2076,8 @@ class Guard:
         return {"ok": ok, "status": status, "sync": dict(self._driver_control_sync)}
 
     def _start_driver_block(self) -> None:
-        from .driver_blocklist import hashes as blocklist_hashes, load as load_blocklist
+        from .driver_blocklist import hashes as blocklist_hashes
+        from .driver_blocklist import load as load_blocklist
 
         document = load_blocklist()
         digest_list = blocklist_hashes()
@@ -4639,7 +4652,7 @@ class Guard:
                 self._note_error("文件扫描调度", f"{type(exc).__name__}: {exc}")
 
     # ------------------------------------------------------------ 勒索行为
-    _RANSOM_EXT = {
+    _RANSOM_EXT: ClassVar[set[str]] = {
         ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf", ".txt", ".rtf",
         ".csv", ".md", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff",
         ".psd", ".ai", ".svg", ".zip", ".rar", ".7z", ".mp3", ".mp4", ".mov",

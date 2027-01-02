@@ -33,8 +33,9 @@ import socketserver
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 from cryptography import x509
@@ -48,7 +49,7 @@ _MAX_RESPONSE = 16 * 1024 * 1024
 
 
 def _now_utc() -> _dt.datetime:
-    return _dt.datetime.now(_dt.timezone.utc)
+    return _dt.datetime.now(_dt.UTC)
 
 
 def _b64_sha256(data: bytes) -> str:
@@ -467,7 +468,7 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 return None
             try:
                 chunk = sock.recv(4096)
-            except (socket.timeout, TimeoutError, OSError):
+            except (TimeoutError, OSError):
                 return None
             if not chunk:
                 return None
@@ -556,7 +557,7 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         while len(data) < limit:
             try:
                 chunk = sock.recv(65536)
-            except (socket.timeout, TimeoutError):
+            except TimeoutError:
                 break
             if not chunk:
                 break

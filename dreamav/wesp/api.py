@@ -9,8 +9,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-
-from .constants import *  # noqa: F401,F403 - re-exported for existing callers
+from .constants import *
 
 DLL_NAME = "espclient.dll"
 PublishedRule = tuple[int, tuple[str, ...] | None]
@@ -27,7 +26,7 @@ class GUID(ctypes.Structure):
                 ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
 
     @classmethod
-    def from_uuid(cls, value: uuid.UUID | str) -> "GUID":
+    def from_uuid(cls, value: uuid.UUID | str) -> GUID:
         raw = uuid.UUID(str(value)).bytes_le
         return cls.from_buffer_copy(raw)
 
@@ -706,7 +705,7 @@ class WespApi:
     def query_client_descriptor(self, client_id: uuid.UUID | str) -> dict[str, Any]:
         guid = GUID.from_uuid(client_id)
         pointer = ctypes.POINTER(ClientDescriptor)()
-        fn = self._official("EspQueryClientDescriptor",
+        self._official("EspQueryClientDescriptor",
                             [ctypes.POINTER(GUID),
                              ctypes.POINTER(ctypes.POINTER(ClientDescriptor))])
         self._hresult("EspQueryClientDescriptor", ctypes.byref(guid),
@@ -744,7 +743,7 @@ class WespApi:
         if fn_name is None:
             raise WespError(f"未知的 WESP 属性对象类型: {kind}")
         supported = wintypes.BOOL()
-        fn = self._official(fn_name, [ctypes.c_void_p, ctypes.c_uint32,
+        self._official(fn_name, [ctypes.c_void_p, ctypes.c_uint32,
                                       ctypes.POINTER(wintypes.BOOL)])
         self._hresult(fn_name, client, int(prop), ctypes.byref(supported))
         return bool(supported.value)
@@ -760,7 +759,7 @@ class WespApi:
             return []
         id_array = (ctypes.c_uint32 * len(ids))(*ids)
         pointer = ctypes.POINTER(Property)()
-        fn = self._official(fn_name, [ctypes.c_void_p, ctypes.c_uint32,
+        self._official(fn_name, [ctypes.c_void_p, ctypes.c_uint32,
                                       ctypes.POINTER(ctypes.c_uint32),
                                       ctypes.POINTER(ctypes.POINTER(Property))])
         handle = event_object.value if isinstance(event_object, ctypes.c_void_p) else event_object
@@ -779,7 +778,7 @@ class WespApi:
     # ------------------------------------------------------------------
     def get_rule_id(self, rule: Any) -> str:
         guid = GUID()
-        fn = self._official("EspGetRuleId", [ctypes.c_void_p, ctypes.POINTER(GUID)])
+        self._official("EspGetRuleId", [ctypes.c_void_p, ctypes.POINTER(GUID)])
         self._hresult("EspGetRuleId", rule, ctypes.byref(guid))
         return str(guid)
 
@@ -804,7 +803,7 @@ class WespApi:
     # ------------------------------------------------------------------
     def _filter_handle(self, name: str, argtypes: list[Any], *args: Any) -> ctypes.c_void_p:
         handle = ctypes.c_void_p()
-        fn = self._official(name, [*argtypes, ctypes.POINTER(ctypes.c_void_p)])
+        self._official(name, [*argtypes, ctypes.POINTER(ctypes.c_void_p)])
         self._hresult(name, *args, ctypes.byref(handle))
         if not handle.value:
             raise WespError(f"{name} 返回空筛选器句柄")
@@ -928,7 +927,7 @@ class WespApi:
         left, keep_left = make_string_comparison(text)
         right, keep_right = make_string_comparison(pattern)
         matches = wintypes.BOOL()
-        fn = self._official(
+        self._official(
             "EspStringMatchesPattern",
             [ctypes.POINTER(UnicodeString), ctypes.POINTER(UnicodeString),
              ctypes.POINTER(wintypes.BOOL)])
@@ -944,7 +943,7 @@ class WespApi:
     def create_collection(self, client: ctypes.c_void_p,
                           descriptor: CollectionDescriptor) -> ctypes.c_void_p:
         handle = ctypes.c_void_p()
-        fn = self._official("EspCreateCollection",
+        self._official("EspCreateCollection",
                             [ctypes.c_void_p,
                              ctypes.POINTER(CollectionDescriptor),
                              ctypes.POINTER(ctypes.c_void_p)])
@@ -956,7 +955,7 @@ class WespApi:
                         collection_id: uuid.UUID | str) -> ctypes.c_void_p:
         guid = GUID.from_uuid(collection_id)
         handle = ctypes.c_void_p()
-        fn = self._official("EspOpenCollection",
+        self._official("EspOpenCollection",
                             [ctypes.c_void_p, ctypes.POINTER(GUID),
                              ctypes.POINTER(ctypes.c_void_p)])
         self._hresult("EspOpenCollection", client, ctypes.byref(guid),
@@ -988,7 +987,7 @@ class WespApi:
                           entries: list[CollectionUpdateEntry] | None = None) -> None:
         items = list(entries or [])
         array = (CollectionUpdateEntry * len(items))(*items) if items else None
-        fn = self._official("EspUpdateCollection",
+        self._official("EspUpdateCollection",
                             [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
                              ctypes.POINTER(CollectionUpdateEntry)])
         self._hresult("EspUpdateCollection", collection, int(flags), len(items),
@@ -998,7 +997,7 @@ class WespApi:
                                      ) -> list[Any]:
         count = ctypes.c_uint32(0)
         pointer = ctypes.POINTER(CollectionEntry)()
-        fn = self._official(
+        self._official(
             "EspEnumerateCollectionEntries",
             [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
              ctypes.POINTER(ctypes.POINTER(CollectionEntry))])

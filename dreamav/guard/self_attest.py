@@ -17,7 +17,8 @@ import hashlib
 import json
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 __all__ = ["SelfProtectionAttestor"]
 
@@ -111,7 +112,7 @@ class SelfProtectionAttestor:
             "chain_hash": link,
             "chain_length": self._chain_length,
             "issues": list(issues),
-            "components": sorted(str(k) for k in manifest.keys()),
+            "components": sorted(str(k) for k in manifest),
             "checked_at": round(now, 3),
             "checks": self.checks,
         }

@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import math
 import os
 import random
 import subprocess
@@ -624,7 +623,11 @@ def _ensure_vm_candidates(samples) -> Path:
     import pefile
 
     from dreamav.features.utils import entropy_array
-    from dreamav.packers.peid import PACKER_NAME_PATTERN, PeidMatcher, entry_point_offset
+    from dreamav.packers.peid import (
+        PACKER_NAME_PATTERN,
+        PeidMatcher,
+        entry_point_offset,
+    )
 
     matcher = PeidMatcher(name_filter=PACKER_NAME_PATTERN)
     out: list[dict] = []
@@ -862,7 +865,7 @@ def test_plain(samples) -> dict:
         )
         print(
             f"  {row.get('family', '')[:26]:26s} {row.get('arch') or '?':3s} "
-            f"emulated={str(row.get('emulated')):5s} {str(row.get('stopped_reason'))[:30]:30s} "
+            f"emulated={row.get('emulated')!s:5s} {str(row.get('stopped_reason'))[:30]:30s} "
             f"api={row.get('api_calls')} score={row.get('score')} {row.get('elapsed_ms')}ms"
         )
     score = {

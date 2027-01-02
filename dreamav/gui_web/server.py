@@ -75,7 +75,8 @@ _GUARD_WRITES = {"guard_start", "guard_stop", "guard_memory_configure",
                  "guard_rule_add", "guard_rule_remove", "guard_rule_toggle", "guard_rule_reload",
                  "guard_protected_add", "guard_protected_remove", "backend_set",
                  "wesp_start", "wesp_stop", "wesp_set_file_events", "wesp_set_scan_strength"}
-_ACCESS_WRITES = {"access_configure", "access_verify_password", "access_revoke_tokens"}
+_ACCESS_WRITES = {"access_configure", "access_verify_password", "access_revoke_tokens",
+                  "access_protection_update"}
 _NETWORK_WRITES = {"network_control_apply", "network_control_disable",
                    "network_control_restore"}
 _TRACE_WRITES = {"threat_trace_demo_start", "threat_trace_act",
@@ -204,7 +205,8 @@ _ACCESS_HEADER = "X-DreamAV-Auth"
 _ALLOWED = {
     "get_status", "list_drives", "quick_targets", "pick_folders",
     "access_status", "access_configure", "access_verify_password",
-    "access_revoke_tokens",
+    "access_revoke_tokens", "access_protection_status",
+    "access_protection_update", "access_protection_authorize",
     "network_control_status", "network_control_preview", "network_control_apply",
     "network_control_disable", "network_control_restore", "network_control_pick_program",
     *_FILE_ACCESS_READS, *_FILE_ACCESS_WRITES,
@@ -326,7 +328,7 @@ def _error_page(title: str, detail: str) -> bytes:
         "font:inherit;cursor:pointer}</style><main>"
         f"<h1>{safe_title}</h1><p>{safe_detail}</p>"
         "<button onclick=\"location.reload()\">重新加载</button></main></html>"
-    ).encode("utf-8")
+    ).encode()
 
 
 def _static_missing_page() -> bytes:
@@ -351,7 +353,7 @@ class _Handler(BaseHTTPRequestHandler):
         log.debug("%s - %s", self.address_string(), fmt % args)
 
     # ------------------------------------------------------------ 静态文件
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         if path in ("/", ""):
@@ -380,7 +382,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, content, _MIME.get(target.suffix.lower(), "application/octet-stream"))
         except (BrokenPipeError, ConnectionResetError):
             return
-        except Exception as exc:  # noqa: BLE001 - 静态资源故障也要返回可读页面，不能白屏
+        except Exception as exc:
             log.exception("静态资源读取失败: %s", self.path)
             try:
                 self._send(500, _error_page("界面资源加载失败", f"{type(exc).__name__}: {exc}"), _MIME[".html"])
@@ -388,7 +390,7 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
 
     # ------------------------------------------------------------ API
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         parsed = urlparse(self.path)
         if not parsed.path.startswith("/api/"):
             self._send(404, b"not found", "text/plain")
@@ -461,7 +463,7 @@ class _Handler(BaseHTTPRequestHandler):
                 confirmer = InteractiveConfirmer()
             try:
                 decision = confirmer.confirm(self.api, name, args, confirm_reason)
-            except Exception as exc:  # noqa: BLE001 - 确认器异常按拒绝处理
+            except Exception as exc:
                 log.exception("敏感操作确认器异常: api=%s", name)
                 decision = {"ok": False, "cancelled": False,
                             "error": f"安全确认失败: {type(exc).__name__}: {exc}",
@@ -562,13 +564,13 @@ class _LookupHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def do_OPTIONS(self) -> None:  # noqa: N802
+    def do_OPTIONS(self) -> None:
         self.send_response(204)
         self._cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             self._json(200, {"ok": True, "service": "dreamav-url-lookup"})
@@ -601,7 +603,7 @@ class ApiServer:
         if api is None:
             try:
                 api = WebApi()
-            except Exception as exc:  # noqa: BLE001 - 仍启动 HTTP 服务并给界面明确错误
+            except Exception as exc:
                 log.exception("本地 API 初始化失败")
                 self.init_error = f"本地服务初始化失败：{type(exc).__name__}: {exc}"
         self.api = api

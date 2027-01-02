@@ -26,7 +26,6 @@ import hashlib
 import hmac
 import io
 import logging
-import os
 import re
 import struct
 import time
@@ -65,7 +64,7 @@ _FAST_IL_KIND = {
     "mul": 54, "div": 55, "stelem.i4": 56, "ldc.r8": 57,
     "ldelem.u1": 58, "sub": 59, "conv.r8": 60, "and": 61,
     "ldsfld": 62, "stsfld": 63, "ldlen": 64, "newarr": 65,
-    "ldelem.i4": 66, "stelem.i4": 56, "ldelem": 66, "stelem": 67,
+    "ldelem.i4": 66, "ldelem": 66, "stelem": 67,
     "or": 68, "xor": 69, "shl": 70, "shr": 71, "shr.un": 72,
     "rem": 73, "neg": 74, "not": 75, "conv.i8": 76, "conv.u8": 77,
     "box": 78, "unbox.any": 79, "ldftn": 80, "ldelema": 81,
@@ -129,10 +128,7 @@ def _decode_il_code(code: bytes) -> list[Any] | None:
                 d = struct.unpack_from("<b", code, pc)[0] if pc < n else 0
                 pc += 1
                 operand = pc + d
-            elif oper in ("InlineMethod", "InlineField", "InlineType", "InlineTok", "InlineSig"):
-                operand = struct.unpack_from("<I", code, pc)[0] if pc + 4 <= n else 0
-                pc += 4
-            elif oper == "InlineString":
+            elif oper in ("InlineMethod", "InlineField", "InlineType", "InlineTok", "InlineSig") or oper == "InlineString":
                 operand = struct.unpack_from("<I", code, pc)[0] if pc + 4 <= n else 0
                 pc += 4
             elif oper == "InlineSwitch":
@@ -231,7 +227,7 @@ class _CilThrow(Exception):
 class _Ref:
     """byref（托管指针）最小模型：绑定到 local/arg/field/array 元素。"""
 
-    __slots__ = ("getter", "setter", "arr", "idx")
+    __slots__ = ("arr", "getter", "idx", "setter")
 
     def __init__(self, getter=None, setter=None, *, arr=None, idx: int = 0) -> None:
         self.getter = getter
@@ -253,7 +249,7 @@ class _Ref:
 
 class _Box:
     """装箱/值类型令牌或 ldtoken 结果。"""
-    __slots__ = ("value", "type")
+    __slots__ = ("type", "value")
 
     def __init__(self, value: Any = 0, type_name: str = "") -> None:
         self.value = value
@@ -261,7 +257,7 @@ class _Box:
 
 
 class _Obj:
-    __slots__ = ("type", "fields", "ext")
+    __slots__ = ("ext", "fields", "type")
 
     def __init__(self, type_name: str, ext: Any = None) -> None:
         self.type = type_name
@@ -278,9 +274,9 @@ class _Array:
 
 
 class _Delegate:
-    __slots__ = ("module", "token", "target", "obj")
+    __slots__ = ("module", "obj", "target", "token")
 
-    def __init__(self, module: "CilModule", token: int, target=None, obj=None) -> None:
+    def __init__(self, module: CilModule, token: int, target=None, obj=None) -> None:
         self.module = module
         self.token = token
         self.target = target
@@ -290,7 +286,7 @@ class _Delegate:
 class _FieldToken:
     __slots__ = ("module", "value")
 
-    def __init__(self, module: "CilModule", value: int) -> None:
+    def __init__(self, module: CilModule, value: int) -> None:
         self.module = module
         self.value = value
 
@@ -409,7 +405,7 @@ def _parse_dotnet_resources(raw: bytes) -> dict[str, Any]:
 
 class _CachedRows:
     """按索引惰性解析 dnfile 行并永久缓存，避免初始化时整表解析与大表重复解析。"""
-    __slots__ = ("_src", "_eval", "_n", "_rows", "_loaded")
+    __slots__ = ("_eval", "_loaded", "_n", "_rows", "_src")
 
     def __init__(self, src: Any) -> None:
         self._src = src
@@ -457,9 +453,9 @@ class _CachedRows:
 
 
 class _TypeRefObj:
-    __slots__ = ("name", "module")
+    __slots__ = ("module", "name")
 
-    def __init__(self, name: str, module: "CilModule | None" = None) -> None:
+    def __init__(self, name: str, module: CilModule | None = None) -> None:
         self.name = name
         self.module = module
 
@@ -476,9 +472,9 @@ class _TypeRefObj:
 
 
 class _MethodRefObj:
-    __slots__ = ("module", "token", "name", "owner")
+    __slots__ = ("module", "name", "owner", "token")
 
-    def __init__(self, module: "CilModule", token: int, name: str, owner: str) -> None:
+    def __init__(self, module: CilModule, token: int, name: str, owner: str) -> None:
         self.module = module
         self.token = token
         self.name = name
@@ -489,7 +485,7 @@ class _MethodRefObj:
 # 单个 .NET 程序集（PE/CLI 元数据 + IL）
 # ---------------------------------------------------------------------------
 class CilModule:
-    def __init__(self, data: bytes, host: "DotNetRuntime", name: str = "sample.exe") -> None:
+    def __init__(self, data: bytes, host: DotNetRuntime, name: str = "sample.exe") -> None:
         self.data = data
         self.host = host
         self.name = name
@@ -1004,7 +1000,7 @@ class CilModule:
             _, t = self._resolve_tdor(val)
             return (t, pos)
         if b == 0x15:  # GENERICINST
-            kind = blob[pos]
+            blob[pos]
             pos += 1
             val, pos = self._cu(blob, pos)
             _, base = self._resolve_tdor(val)
@@ -2123,10 +2119,7 @@ class CilModule:
                         d = struct.unpack_from("<b", code, pc)[0] if pc < n_code else 0
                         pc += 1
                         operand = pc + d
-                    elif oper in ("InlineMethod", "InlineField", "InlineType", "InlineTok", "InlineSig"):
-                        operand = struct.unpack_from("<I", code, pc)[0] if pc + 4 <= n_code else 0
-                        pc += 4
-                    elif oper == "InlineString":
+                    elif oper in ("InlineMethod", "InlineField", "InlineType", "InlineTok", "InlineSig") or oper == "InlineString":
                         operand = struct.unpack_from("<I", code, pc)[0] if pc + 4 <= n_code else 0
                         pc += 4
                     elif oper == "InlineSwitch":
@@ -2723,9 +2716,7 @@ class CilModule:
                             stack.append(_MethodRefObj(self, operand, self.method_name(mrid) if mrid else "", self._typename(self.method_owner.get(mrid, 0))))
                         else:
                             stack.append(_MethodRefObj(self, operand, "", ""))
-                    elif tbl == 0x04:
-                        stack.append(_FieldToken(self, operand))
-                    elif tbl == 0x0A:
+                    elif tbl == 0x04 or tbl == 0x0A:
                         stack.append(_FieldToken(self, operand))
                     else:
                         # TypeDef/TypeRef/TypeSpec token
@@ -2773,9 +2764,7 @@ class CilModule:
                     v = stack.pop() if stack else None
                     r = stack.pop() if stack else None
                     if isinstance(r, _Ref):
-                        if name == "stind.ref":
-                            r.set(v)
-                        elif isinstance(v, (int, float)):
+                        if name == "stind.ref" or isinstance(v, (int, float)):
                             r.set(v)
                         else:
                             r.set(v)
@@ -2906,7 +2895,7 @@ class CilModule:
                         pc = int(operand)
                     continue
                 if name in ("beq", "bne.un", "bge", "bgt", "ble", "blt", "bge.un", "bgt.un", "ble.un", "blt.un") or name.endswith(".s") and name[:-2] in ("beq", "bne.un", "bge", "bgt", "ble", "blt", "bge.un", "bgt.un", "ble.un", "blt.un"):
-                    base = name[:-2] if name.endswith(".s") else name
+                    base = name.removesuffix(".s")
                     b = stack.pop() if stack else None
                     a = stack.pop() if stack else None
                     an, bn = _num(a), _num(b)
@@ -5151,8 +5140,8 @@ class DotNetRuntime:
                             s = bytes(items).decode("latin-1")
                         except Exception:
                             try:
-                                from array import array as _array
                                 import sys as _sys
+                                from array import array as _array
                                 try:
                                     buf = _array("H", items)
                                 except Exception:
@@ -5241,8 +5230,8 @@ class DotNetRuntime:
                                 s = bytes(items).decode("latin-1")
                             except Exception:
                                 try:
-                                    from array import array as _array
                                     import sys as _sys
+                                    from array import array as _array
                                     try:
                                         buf = _array("H", items)
                                     except Exception:
@@ -5312,7 +5301,7 @@ class DotNetRuntime:
                 return _Obj(t, {"stream": st, "data": st.ext.get("data"), "pos": int(st.ext.get("pos", 0) or 0),
                                 "reader": "Reader" in t or "BinaryReader" in t, "writer": "Writer" in t or "BinaryWriter" in t})
             path = args[0] if args and isinstance(args[0], str) else ""
-            mode = str(args[1]) if len(args) > 1 and not isinstance(args[1], (int, float)) else "open"
+            str(args[1]) if len(args) > 1 and not isinstance(args[1], (int, float)) else "open"
             data = bytearray(self.vfs.get(path.lower(), b""))
             return _Obj(t, {"path": path, "data": data, "pos": 0, "reader": True, "writer": False, "parsed": None})
         if "System.IO.TextWriter" in t or "System.IO.StringWriter" in t:
@@ -5639,7 +5628,7 @@ class DotNetRuntime:
         cache = getattr(mod, "_custom_dispatch_cache", None)
         if cache is None:
             cache = {}
-            setattr(mod, "_custom_dispatch_cache", cache)
+            mod._custom_dispatch_cache = cache
         table = cache.get(tid)
         if table is None:
             table = {}
@@ -5822,9 +5811,7 @@ class DotNetRuntime:
                         # BlockCopy 是字节流热路径：bytearray 直接切片拷贝（C 级），
                         # 避免逐元素 Python 循环耗尽时间预算。
                         if isinstance(dst.items, bytearray):
-                            if isinstance(src.items, bytearray):
-                                dst.items[doff:doff + n] = src.items[soff:soff + n]
-                            elif isinstance(src.items, (bytes, memoryview)):
+                            if isinstance(src.items, bytearray) or isinstance(src.items, (bytes, memoryview)):
                                 dst.items[doff:doff + n] = src.items[soff:soff + n]
                             else:
                                 dst.items[doff:doff + n] = bytes(
@@ -5905,7 +5892,6 @@ class DotNetRuntime:
                         return raw.decode("utf-8", "replace")
                     except Exception:
                         return raw.decode("latin1", "replace")
-        key_full = f"{base_t}.{m}"
         # 高频纯工具类型前置分派：System.Drawing.* / Convert / Math 在像素扫描、
         # 图标解码、资源解密循环里每像素调用多次，避免逐个走下方数十个类型判断。
         if base_t.startswith("System.Drawing"):
@@ -5967,7 +5953,7 @@ class DotNetRuntime:
                     idx = int(args[0] or 0) if args else 0
                 except Exception:
                     idx = 0
-                while len(arr.items) <= idx and idx < 1_000_000:
+                while len(arr.items) <= idx < 1_000_000:
                     arr.items.append(0)
                 if 0 <= idx < len(arr.items):
                     arr.items[idx] = args[1] if len(args) > 1 else None
@@ -6329,7 +6315,7 @@ class DotNetRuntime:
             return _Obj(t)
         if "System.Net.Dns" in t:
             if m == "GetHostAddresses":
-                ev = self.emit("network", "getaddrinfo", str(args[0]) if args else "", action="dns", host=str(args[0]) if args else "")
+                self.emit("network", "getaddrinfo", str(args[0]) if args else "", action="dns", host=str(args[0]) if args else "")
                 self.api_names["getaddrinfo"] += 1
                 return _Array("System.Net.IPAddress", [_Obj("System.Net.IPAddress", {"ip": "203.0.113.10"})])
             if m == "GetHostName":
@@ -6406,7 +6392,6 @@ class DotNetRuntime:
     # ---- 字符串/集合/IO 等实现（在后续方法区展开） ----
     def _string_method(self, mod: CilModule, m: str, instance: Any, args: list[Any], *, param_types: list[str] | None = None) -> Any:
         s = instance if isinstance(instance, str) else ""
-        pt = param_types or []
 
         def _txt(v: Any) -> str:
             # 对 char/byte/char[]/byte[] 与托管对象做语义转换，避免 str(_Array)
@@ -6625,7 +6610,7 @@ class DotNetRuntime:
                     s += fmt
             else:
                 first = args[0] if args else None
-                typ0 = pt[0] if pt else ""
+                pt[0] if pt else ""
                 if isinstance(first, str) and len(first) == 1 and len(args) > 1 and isinstance(args[1], int):
                     s += first * max(0, min(args[1], 1_000_000))
                 else:
@@ -7005,9 +6990,7 @@ class DotNetRuntime:
                 n = max(0, min(n, len(src.items) - si, len(dst.items) - di))
                 if n > 0:
                     if isinstance(dst.items, bytearray):
-                        if isinstance(src.items, bytearray):
-                            dst.items[di:di + n] = src.items[si:si + n]
-                        elif isinstance(src.items, (bytes, memoryview)):
+                        if isinstance(src.items, bytearray) or isinstance(src.items, (bytes, memoryview)):
                             dst.items[di:di + n] = src.items[si:si + n]
                         else:
                             dst.items[di:di + n] = bytes(
@@ -7124,7 +7107,6 @@ class DotNetRuntime:
         return None
 
     def _wmi_method(self, mod: CilModule, t: str, m: str, instance: Any, args: list[Any]) -> Any:
-        q = ""
         if m in ("get_Query", "get_QueryString"):
             return instance.ext.get("query", "") if isinstance(instance, _Obj) else ""
         if "ManagementObjectSearcher" in t:
@@ -7383,7 +7365,7 @@ class DotNetRuntime:
                 "%COMPUTERNAME%": "DESKTOP-K7Q2M1",
             }
             for k, v in repl.items():
-                s = re.sub(re.escape(k), lambda m, v=v: v, s, flags=re.I)
+                s = re.sub(re.escape(k), lambda m, v=v: v, s, flags=re.IGNORECASE)
             return s
         if m == "GetEnvironmentVariable":
             name = str(args[0] or "").upper()
@@ -7683,7 +7665,7 @@ class DotNetRuntime:
                 return 0
             return 0
         t = eff_t
-        base_t = eff_t.split("<", 1)[0]
+        eff_t.split("<", 1)[0]
         if not isinstance(instance, _Obj):
             # 静态方法如 File.OpenRead 走 File 分发；此处可能是静态 Stream.CopyTo?
             return None
@@ -7886,7 +7868,7 @@ class DotNetRuntime:
 
     def _encoding_method(self, mod: CilModule, m: str, instance: Any, args: list[Any]) -> Any:
         # 编码名称由 tname 或实例决定；统一 UTF-8/ASCII 处理
-        encname = str(instance) if instance else str(args[0] if args and not isinstance(args[0], (str, _Array)) else "utf-8")
+        str(instance) if instance else str(args[0] if args and not isinstance(args[0], (str, _Array)) else "utf-8")
         def codec() -> str:
             e = str(instance or "").lower()
             if "bigendian" in e or "utf-16be" in e or "utf16be" in e:
@@ -7911,10 +7893,7 @@ class DotNetRuntime:
             ln = int(args[2]) if len(args) > 2 and args[2] is not None else None
             if isinstance(buf, _Array):
                 items = buf.items
-                if isinstance(items, bytearray):
-                    seg = items[st:None if ln is None else st + ln]
-                    raw = bytes(seg)
-                elif isinstance(items, (bytes, memoryview)):
+                if isinstance(items, bytearray) or isinstance(items, (bytes, memoryview)):
                     seg = items[st:None if ln is None else st + ln]
                     raw = bytes(seg)
                 else:
@@ -9432,8 +9411,7 @@ class DotNetRuntime:
                     uri = self._arg_str(app.ext.get("startup_uri", ""))
                     if uri:
                         base = uri.rsplit("/", 1)[-1]
-                        if base.endswith(".xaml"):
-                            base = base[:-5]
+                        base = base.removesuffix(".xaml")
                         for nm, r in mod.type_by_name.items():
                             if nm.split(".")[-1] == base:
                                 win_rid = r
@@ -9534,7 +9512,6 @@ class DotNetRuntime:
                                 if isinstance(e, _StopExec):
                                     raise
             # 1a) 模拟用户输入：给空文本框填默认值，驱动 TextChanged/校验逻辑
-            user_triggers = 0
             all_controls: list[Any] = []
             if isinstance(form, _Obj):
                 cstack: list[Any] = [form]
@@ -10203,8 +10180,8 @@ class DotNetRuntime:
         if not key:
             return bytes(b ^ 0x5A for b in raw)
         try:
-            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
             from cryptography.hazmat.primitives import padding as sympad
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
             if "TripleDES" in tn:
                 key = (key * 3)[:24]
                 block = 8
@@ -11366,8 +11343,7 @@ class DotNetRuntime:
             if ext is not None:
                 # 常见 WinForms/控件字段读写映射（C# 自动属性/事件 backing field）
                 key = fname
-                if key.startswith("_"):
-                    key = key[1:]
+                key = key.removeprefix("_")
                 if key in ext:
                     return ext[key]
                 if fname in ("interval", "Interval"):

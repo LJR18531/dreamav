@@ -16,7 +16,7 @@ def _install_shim() -> None:
     if "scipy" in sys.modules:
         return
     try:
-        import scipy  # noqa: F401
+        import scipy
         return
     except Exception:
         pass

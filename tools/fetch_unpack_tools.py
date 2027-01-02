@@ -31,12 +31,11 @@ import hashlib
 import json
 import shutil
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,9 +84,9 @@ def _download_once(url: str, dest: Path, use_direct: bool) -> int:
             handle.write(block)
             received += len(block)
         if expected and received != expected:
-            raise IOError(f"下载不完整：{received}/{expected} 字节")
+            raise OSError(f"下载不完整：{received}/{expected} 字节")
         if received < 1024:
-            raise IOError(f"下载内容过小（{received} 字节）")
+            raise OSError(f"下载内容过小（{received} 字节）")
         return received
 
 
@@ -272,7 +271,7 @@ def load_manifest() -> dict:
 def save_manifest(entries: dict) -> None:
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
-        "updated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "updated_at": datetime.now(UTC).astimezone().isoformat(timespec="seconds"),
         "tools": entries,
     }
     (TOOLS_DIR / "manifest.json").write_text(

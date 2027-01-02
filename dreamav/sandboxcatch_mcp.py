@@ -92,7 +92,7 @@ class SandboxCatchMcp:
         request.add_header("Content-Type", "application/json; charset=utf-8")
         request.add_header("Authorization", f"Bearer {self.config.token}")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:  # noqa: S310
+            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             try:
@@ -100,7 +100,7 @@ class SandboxCatchMcp:
             except Exception:  # pragma: no cover
                 detail = ""
             raise McpError(f"MCP HTTP {exc.code}: {detail[:400]}") from exc
-        except Exception as exc:  # noqa: BLE001 - 连接失败要变成可展示错误
+        except Exception as exc:
             raise McpError(f"MCP 连接失败：{type(exc).__name__}: {exc}") from exc
         if not expect_json or not raw:
             return {}

@@ -23,7 +23,7 @@ def main() -> int:
         from dreamav.protocol.brewtotal import run_server
 
         return int(run_server())
-    except BaseException as exc:  # noqa: BLE001 - 启动期任何异常都不能把 traceback 打到 stderr
+    except BaseException as exc:
         if isinstance(exc, SystemExit):
             raise
         try:

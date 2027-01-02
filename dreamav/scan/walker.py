@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import os
 import stat as stat_mod
-from typing import Iterator, NamedTuple
+from collections.abc import Iterator
+from typing import NamedTuple
 
 # FILE_ATTRIBUTE_REPARSE_POINT; stat_result exposes st_file_attributes on Windows.
 _REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)

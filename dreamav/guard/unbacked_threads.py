@@ -19,8 +19,9 @@ import ctypes
 import os
 import threading
 import time
+from collections.abc import Iterable
 from ctypes import wintypes
-from typing import Any, Iterable
+from typing import Any
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -61,7 +62,7 @@ _PROTECT_LABELS = {
 }
 
 _API_LOCK = threading.Lock()
-_API: "_WinApi | None" = None
+_API: _WinApi | None = None
 _CACHE_LOCK = threading.Lock()
 _THREAD_CACHE: dict[tuple[int, float, int], float] = {}
 _CANDIDATE_CACHE: dict[tuple[int, float], tuple[float, bool]] = {}

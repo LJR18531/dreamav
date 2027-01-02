@@ -10,13 +10,14 @@
 """
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
 import hashlib
 import os
 import threading
 import time
-from typing import Any, Callable
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 from .decision_lease import DecisionLeaseCache
 
@@ -157,7 +158,7 @@ class DriverPassport:
         self.blocked_names = {str(x).lower() for x in (blocked_names or set())}
         self.allowed_names = {str(x).lower() for x in (allowed_names or set())}
         self.blocked_hashes = {str(x).lower() for x in (blocked_hashes or set())}
-        self._cache: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.checks = 0
         self.hits = 0
         self.allow = 0

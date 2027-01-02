@@ -402,7 +402,7 @@ def parse_firewall_rule(raw: Any, name: str = "") -> dict[str, Any]:
         info["malformed"] = "规则内容为空"
         return info
     parts = text.split("|")
-    if parts and re.match(r"^v\d", parts[0].strip(), re.I):
+    if parts and re.match(r"^v\d", parts[0].strip(), re.IGNORECASE):
         info["version"] = parts[0].strip()
         parts = parts[1:]
     kv: dict[str, str] = {}

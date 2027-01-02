@@ -48,23 +48,23 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 __all__ = [
-    "LateralConfig",
-    "LateralEvent",
-    "LateralMonitor",
-    "LateralRule",
-    "SecurityLogSource",
     "RULES",
     "RULE_ADMIN_SHARE_ACCESS",
     "RULE_REMOTE_SERVICE_INSTALL",
     "RULE_REMOTE_TASK_CREATE",
     "RULE_SERVICE_USERDIR",
-    "SHARE_EVENT_IDS",
     "SERVICE_EVENT_IDS",
+    "SHARE_EVENT_IDS",
     "TASK_EVENT_IDS",
+    "LateralConfig",
+    "LateralEvent",
+    "LateralMonitor",
+    "LateralRule",
+    "SecurityLogSource",
     "admin_share_name",
     "is_local_ip",
     "parse_event_time",
@@ -396,7 +396,7 @@ def parse_event_time(value: str) -> float:
         except ValueError:
             return 0.0
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     try:
         return float(parsed.timestamp())
     except (OSError, OverflowError, ValueError):
@@ -647,7 +647,7 @@ class LateralConfig:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | Any | None
-                     ) -> "LateralConfig":
+                     ) -> LateralConfig:
         """从 dict 或同名字段对象构造；未知键忽略，非法值回落到默认。"""
         if isinstance(raw, cls):
             return raw

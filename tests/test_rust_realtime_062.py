@@ -43,9 +43,8 @@ def test_rust_read_handle_bytes_exact_roundtrip_and_size_mismatch(tmp_path: Path
         assert rust_core.read_handle_bytes(handle, len(data) - 1) is None
         assert rust_core.read_handle_bytes(handle, len(data) + 1) is None
         assert rust_core.read_handle_bytes(handle, len(data), max_bytes=len(data)) == data
-        with pytest.raises(PermissionError):
-            with open(target, "ab"):
-                pass
+        with pytest.raises(PermissionError), open(target, "ab"):
+            pass
 
 
 def test_read_verified_handle_prefers_rust_and_falls_back(monkeypatch, tmp_path: Path):
@@ -105,9 +104,8 @@ def test_guard_scan_file_small_uses_rust_verified_handle_not_path_read(tmp_path:
         seen["size"] = int(expected_size)
         # The verified_file context keeps a share-read handle open, so a write
         # attempt from another open must be rejected while reading.
-        with pytest.raises(PermissionError):
-            with open(target, "ab"):
-                pass
+        with pytest.raises(PermissionError), open(target, "ab"):
+            pass
         return data
 
     def forbidden_path_read(self):

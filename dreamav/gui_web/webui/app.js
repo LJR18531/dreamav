@@ -394,7 +394,7 @@
     'guard_decoys_enable', 'guard_decoys_disable', 'guard_decoys_repair', 'guard_rule_add', 'guard_rule_remove',
     'guard_rule_toggle', 'guard_rule_reload', 'guard_protected_add', 'guard_protected_remove', 'backend_set',
     'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength',
-    'access_configure', 'access_verify_password', 'access_revoke_tokens', 'request_exit',
+    'access_configure', 'access_verify_password', 'access_revoke_tokens', 'access_protection_update', 'request_exit',
     'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program',
     'file_protect_enable', 'file_protect_disable', 'file_protect_add', 'file_protect_remove',
     'file_protect_grant', 'file_protect_revoke', 'file_protect_reapply',
@@ -14794,11 +14794,41 @@
     lan_only: 'TCP/UDP 局域网限制', whitelist: 'TCP/UDP 白名单', blocked: '阻止 TCP/UDP 新连接',
   };
   let accessStatusCache = { ok: true, enabled: false, method: 'windows_secure', method_label: '安全桌面验证（DreamAV 密码）' };
+  const ACCESS_POLICY_LABELS = {
+    enabled: '启用密码保护策略', protect_exit: '退出程序需要密码', protect_quarantine_exit: '离开隔离区需要密码',
+    protect_arp_exit: '退出主动防御需要密码', protect_settings: '修改设置需要密码', protect_rule_changes: '修改规则需要密码',
+    protect_trust: '修改信任区需要密码', protect_high_risk_actions: '高风险操作需要密码', gray_update_no_password: '灰度覆盖无需密码',
+    secure_desktop_for_password: '密码输入使用安全桌面', uninstall_requires_password: '卸载必须密码（强制）',
+  };
 
   function accessPasswordPlaceholder(data) {
     return data && data.has_password
       ? '访问密码（至少 6 位；留空沿用已设置的密码）'
       : '访问密码（至少 6 位）';
+  }
+
+  function renderAccessPolicy(data) {
+    const cfg = (data && data.protection) || {};
+    const u = (data && data.uninstall) || {};
+    const enabled = Boolean(data && data.enabled);
+    const badge = $('#access-policy-badge');
+    if (badge) {
+      badge.textContent = cfg.enabled ? '已启用' : '未启用';
+      badge.classList.toggle('is-warn', !cfg.enabled);
+    }
+    const un = $('#access-uninstall');
+    if (un) un.textContent = u.requires_password
+      ? `卸载要求：需要密码（${u.reason || ''}）`
+      : '卸载要求：尚未启用任何密码保护项';
+    const wrap = $('#access-policy-options');
+    if (wrap) wrap.innerHTML = Object.keys(ACCESS_POLICY_LABELS).map((k) =>
+      `<label class="enh-switch"><input type="checkbox" id="ap-${k}" ${cfg[k] ? 'checked' : ''} ${k === 'uninstall_requires_password' ? 'disabled' : ''} /><span class="enh-switch-track"></span><span class="enh-switch-text">${ACCESS_POLICY_LABELS[k]}</span></label>`).join('');
+    const save = $('#access-policy-save');
+    if (save) save.disabled = !enabled;
+    const note = $('#access-policy-note');
+    if (note) note.textContent = enabled
+      ? '修改策略需要验证 DreamAV 访问密码；“卸载必须密码”由代码强制开启，不可关闭。'
+      : '先在上方启用访问保护并设置访问密码，密码保护策略才会生效。';
   }
 
   function renderAccess(data) {
@@ -14812,6 +14842,7 @@
     if (!data || data.ok === false) {
       badge.textContent = '读取失败';
       if (note) note.textContent = (data && data.error) || '无法读取访问保护状态。';
+      renderAccessPolicy(null);
       return;
     }
     accessStatusCache = data;
@@ -14830,6 +14861,7 @@
         ? `当前使用${data.method_label || '访问验证'}。验证时在${data.method === 'app_password' ? '当前页面' : ' DreamAV 独立安全桌面（当前画面模糊暗化背景 + 自绘密码框）'}输入 DreamAV 自己的访问密码（不是 Windows 账户密码），验证一次后 ${Math.round((data.token_ttl_seconds || 300) / 60)} 分钟内不用重复输入；重启后会重新要求验证。`
         : `现在未启用。启用后，停止防护、修改网络、安装驱动、清理隔离/信任项和退出时都会先验证 DreamAV 访问密码${data.has_password ? '（已设置过密码，留空即可沿用）' : ''}。`;
     }
+    renderAccessPolicy(data);
   }
 
   async function loadAccess() {
@@ -14887,6 +14919,33 @@
       toast('访问保护已关闭');
     } catch (error) {
       toast(`关闭访问保护失败：${error.message}`);
+    }
+  }
+
+  async function saveAccessPolicy() {
+    if (!accessStatusCache || !accessStatusCache.enabled) {
+      toast('请先启用访问保护并设置访问密码');
+      return;
+    }
+    const password = $('#access-policy-password')?.value || '';
+    if (!password) {
+      toast('请输入 DreamAV 访问密码以确认修改');
+      return;
+    }
+    const patch = {};
+    Object.keys(ACCESS_POLICY_LABELS).forEach((k) => {
+      const el = document.getElementById(`ap-${k}`);
+      if (el && !el.disabled) patch[k] = el.checked;
+    });
+    try {
+      const res = await callApi('access_protection_update', patch, password);
+      if (!res || res.ok === false) throw new Error((res && res.error) || '保存失败');
+      const pw = $('#access-policy-password');
+      if (pw) pw.value = '';
+      renderAccess(await callApi('access_status'));
+      toast('密码保护策略已保存');
+    } catch (error) {
+      toast(`密码保护策略保存失败：${error.message}`);
     }
   }
 
@@ -15848,6 +15907,7 @@
     $('#access-method')?.addEventListener('change', syncAccessPasswordField);
     $('#access-save')?.addEventListener('click', saveAccess);
     $('#access-disable')?.addEventListener('click', disableAccess);
+    $('#access-policy-save')?.addEventListener('click', saveAccessPolicy);
     $('#access-gate-cancel')?.addEventListener('click', () => closeAccessGate(false));
     $('#access-gate')?.addEventListener('click', (event) => {
       if (event.target === $('#access-gate')) closeAccessGate(false);

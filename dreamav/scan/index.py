@@ -83,7 +83,7 @@ class ScanIndex:
         self.written = 0
 
     # ------------------------------------------------------------ 生命周期
-    def open(self) -> "ScanIndex":
+    def open(self) -> ScanIndex:
         if not self.enabled or self._conn is not None or self._broken:
             return self
         if self._mem is None and self.memory_limit > 0:

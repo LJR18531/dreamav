@@ -14,7 +14,8 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 MAX_LIVE_ATTACHMENT_BYTES = 64 * 1024 * 1024
 MAX_LIVE_ATTACHMENTS = 50
@@ -140,7 +141,7 @@ class OutlookLiveMonitor:
             monitor = self
 
             class _ItemsEvents:
-                def OnItemAdd(self, item: Any) -> None:  # noqa: N802 - COM 事件名
+                def OnItemAdd(self, item: Any) -> None:
                     try:
                         monitor._handle_item(item)
                     except Exception as exc:  # noqa: BLE001 - 事件回调不能抛出

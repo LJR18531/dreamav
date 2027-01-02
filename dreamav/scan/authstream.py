@@ -54,7 +54,7 @@ from .modern import (
     parse_pe_layout,
 )
 
-__all__ = ["verify_authenticode_file", "DIGEST_CHUNK_BYTES", "CERT_RECORD_MAX_BYTES"]
+__all__ = ["CERT_RECORD_MAX_BYTES", "DIGEST_CHUNK_BYTES", "verify_authenticode_file"]
 
 # 摘要分块大小：8MB。真实大安装包实测吞吐 ~1GiB/s，块再大收益很小，反而抬高
 # 峰值内存；8MB 让「文件大小 >> 内存占用」这个性质在任何文件上都成立。

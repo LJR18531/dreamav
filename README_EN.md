@@ -4,7 +4,7 @@
 
 **A local-first endpoint security and malware detection system for Windows**
 
-![Version](https://img.shields.io/badge/version-0.0.0.108-3164dc?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.0.0.121-3164dc?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-555555?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.12-555555?style=flat-square)
 ![Rust Core](https://img.shields.io/badge/rust-core-555555?style=flat-square)
@@ -15,7 +15,7 @@
 
 </div>
 
-DreamAV is a **local-first** endpoint security and malware detection system for Windows (research / engineering prototype), currently at version **0.0.0.108**. It brings together multi-engine scanning, machine-learning static detection, native Rust acceleration, R3/R0 active defense, file and network protection, and read-only security auditing in one locally runnable engine, CLI, and WebUI. Detection runs entirely on the local machine; samples, models, rule libraries, runtime data, and certificates are not committed to the repository.
+DreamAV is a **local-first** endpoint security and malware detection system for Windows (research / engineering prototype), currently at version **0.0.0.121**. It brings together multi-engine scanning, machine-learning static detection, native Rust acceleration, R3/R0 active defense, file and network protection, and read-only security auditing in one locally runnable engine, CLI, and WebUI. Detection runs entirely on the local machine; samples, models, rule libraries, runtime data, and certificates are not committed to the repository.
 
 > **Project status**: This is a fast-moving security research project, not a production-ready commercial antivirus product. Kernel drivers are test-signed and should only be loaded in isolated test machines or environments with test signing enabled. See [Security Boundaries](#security-boundaries).
 >

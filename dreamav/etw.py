@@ -6,7 +6,6 @@ ETW-TI provider is not evidence of permission to subscribe to it.
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import tempfile

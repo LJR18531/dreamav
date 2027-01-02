@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import psutil  # noqa: E402
+import psutil
 
-from dreamav.guard import Guard  # noqa: E402
-from dreamav.scan.verdict import ScanResult, Verdict  # noqa: E402
+from dreamav.guard import Guard
+from dreamav.scan.verdict import ScanResult, Verdict
 
 
 class FakeEngine:

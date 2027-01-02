@@ -13,8 +13,11 @@ import pytest
 from dreamav.ipc import protocol as p
 from dreamav.partner import builtins as b
 from dreamav.partner.backend import normalize_raw_event
-from dreamav.partner.engine import (RESERVED_RULE_PREFIX, evaluate_rule,
-                                    validate_rule_for_loader)
+from dreamav.partner.engine import (
+    RESERVED_RULE_PREFIX,
+    evaluate_rule,
+    validate_rule_for_loader,
+)
 from dreamav.partner.wesp_runtime import wesp_event_context
 
 

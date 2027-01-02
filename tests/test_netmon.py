@@ -43,7 +43,7 @@ def test_user_writable_path_marker(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_export_csv_writes_rows(tmp_path: Path, monkeypatch) -> None:
-    import dreamav.config as config
+    from dreamav import config
 
     monkeypatch.setattr(config, "REPORTS_DIR", tmp_path)
     data = {"ok": True, "total": 1, "connections": [{

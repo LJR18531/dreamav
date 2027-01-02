@@ -160,10 +160,10 @@ def test_memory_guard_status_and_set_use_driver_capability(monkeypatch: Any) -> 
     class FakeClient:
         state = {"mode": "disabled"}
 
-        def __enter__(self) -> "FakeClient":
+        def __enter__(self) -> FakeClient:
             return self
 
-        def __exit__(self, *_exc: Any) -> None:
+        def __exit__(self, *_exc: object) -> None:
             return None
 
         def memory_guard_status(self) -> dict[str, Any]:
@@ -197,10 +197,10 @@ def test_kernel_scan_passes_include_mapped_to_driver(monkeypatch: Any) -> None:
         def __init__(self) -> None:
             self.calls: list[tuple[int, bool, bool]] = []
 
-        def __enter__(self) -> "FakeClient":
+        def __enter__(self) -> FakeClient:
             return self
 
-        def __exit__(self, *_exc: Any) -> None:
+        def __exit__(self, *_exc: object) -> None:
             return None
 
         def scan_process_memory(self, pid: int, *, deep: bool,

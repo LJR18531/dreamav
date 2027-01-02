@@ -42,7 +42,7 @@ class RustBooster:
         self._fallback_booster: Any = None
 
     @classmethod
-    def load(cls, path: Path) -> "RustBooster | None":
+    def load(cls, path: Path) -> RustBooster | None:
         if os.environ.get("DREAMAV_DISABLE_RUST_LGBM", "").strip() in {"1", "true", "yes"}:
             return None
         from .. import rust_core

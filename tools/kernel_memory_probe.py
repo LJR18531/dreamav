@@ -15,14 +15,13 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.guard.kernel_memory import kernel_status, scan_with_fallback  # noqa: E402
-from dreamav.r0.client import R0Client, probe  # noqa: E402
+from dreamav.guard.kernel_memory import kernel_status, scan_with_fallback
+from dreamav.r0.client import R0Client, probe
 
 CHILD_CODE = r"""
 import ctypes, sys, time

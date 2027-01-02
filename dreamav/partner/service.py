@@ -9,24 +9,44 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ..api_guard import ApiEventError, normalize_api_call
 from ..ipc import protocol as p
 from .api_guard import PartnerApiGuard
-from .backend import (BackendError, MockBackend, normalize_api_guard_event,
-                      normalize_arp_event, normalize_boot_guard_event)
+from .backend import (
+    BackendError,
+    MockBackend,
+    normalize_api_guard_event,
+    normalize_arp_event,
+    normalize_boot_guard_event,
+)
 from .config import Peer, PeerRegistry
 from .drivers import MockDriverGateway, RealDriverGateway
-from .engine import (ENFORCEMENT_STRENGTH, RESERVED_RULE_PREFIX, VelocityEngine,
-                     evaluate_rule, evaluate_rule_detail, extract_kernel_block_hints,
-                     rule_enforcement, rule_enabled, rule_priority,
-                     strongest_enforcement, validate_event_context,
-                     validate_rule_for_loader)
-from .features import (FileProtectManager, MockFileProtectAdapter, MockNetworkAdapter,
-                       NetworkPolicyManager, RealFileProtectAdapter, RealNetworkAdapter)
+from .engine import (
+    ENFORCEMENT_STRENGTH,
+    RESERVED_RULE_PREFIX,
+    VelocityEngine,
+    evaluate_rule,
+    evaluate_rule_detail,
+    extract_kernel_block_hints,
+    rule_enabled,
+    rule_enforcement,
+    rule_priority,
+    strongest_enforcement,
+    validate_event_context,
+    validate_rule_for_loader,
+)
+from .features import (
+    FileProtectManager,
+    MockFileProtectAdapter,
+    MockNetworkAdapter,
+    NetworkPolicyManager,
+    RealFileProtectAdapter,
+    RealNetworkAdapter,
+)
 from .protect import MAX_PROTECTED_PROCESSES, ProcessProtectionManager
 from .rules import RuleStore, RuleStoreError
 from .templates import TEMPLATE_SCHEMA, instantiate_template, list_templates
@@ -38,7 +58,7 @@ MAX_EVENT_CATEGORIES = set(p.EVENT_CATEGORIES)
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _severity_rank(value: str) -> int:
@@ -58,9 +78,7 @@ def _sanitize_event_data(raw: Any) -> dict[str, Any]:
     for key, value in list(raw.items())[:32]:
         if not isinstance(key, str) or len(key) > 64 or key in _ALERT_RESERVED_OBJECT_KEYS:
             continue
-        if isinstance(value, bool) or value is None:
-            data[key] = value
-        elif isinstance(value, int):
+        if isinstance(value, bool) or value is None or isinstance(value, int):
             data[key] = value
         elif isinstance(value, float):
             if math.isfinite(value):
@@ -890,7 +908,6 @@ class LoaderService:
 
         now = time.monotonic()
         gateway_mode = self._api_guard.mode
-        peer_results: list[dict[str, Any]] = []
         effective_rows: list[dict[str, Any]] = []
         caller_details: dict[str, Any] | None = None
         alerts_queued = 0
@@ -1075,7 +1092,7 @@ class LoaderService:
             except RuleStoreError as exc:
                 self._audit(peer.peer_id, method, "error", message=str(exc))
                 raise p.ProtocolError(p.ERR_INTERNAL, str(exc)) from exc
-            except Exception as exc:  # noqa: BLE001 - never leak stack traces to peers
+            except Exception as exc:
                 self._audit(peer.peer_id, method, "error", message=f"{type(exc).__name__}: {exc}")
                 raise p.ProtocolError(p.ERR_INTERNAL, f"internal loader error: {type(exc).__name__}") from exc
             if method not in ("system.info", "driver.status", "drivers.status", "events.poll", "alerts.list"):

@@ -31,7 +31,7 @@ class PartnerClient:
 
     @classmethod
     def connect_pipe(cls, pipe_name: str, peer_id: str, secret: bytes | str,
-                     *, timeout: float = 5.0, **kwargs: Any) -> "PartnerClient":
+                     *, timeout: float = 5.0, **kwargs: Any) -> PartnerClient:
         deadline = time.monotonic() + float(timeout)
         last_error: OSError | None = None
         while time.monotonic() < deadline:

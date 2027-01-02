@@ -20,8 +20,9 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 from urllib.parse import urlsplit
 
 from ..config import DATA_DIR
@@ -273,7 +274,7 @@ class NetworkBlocker:
                         if entry and entry.get("rule"):
                             try:
                                 self._unblock_fn(str(entry["rule"]))
-                            except Exception:  # noqa: BLE001
+                            except Exception:
                                 log.debug("回滚网络封禁规则失败: %s", address, exc_info=True)
                     return {"ok": False, "added": [], "skipped": skipped,
                             "invalid": invalid,

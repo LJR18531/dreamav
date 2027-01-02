@@ -31,10 +31,11 @@ import threading
 import time
 import uuid
 from collections import deque
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
-from ..guard.audit import AuditLog
 from ..config import DATA_DIR
+from ..guard.audit import AuditLog
 from ..r0.filter_client import (
     ACCESS_PERM_ALL,
     ACCESS_PERM_DELETE,
@@ -63,7 +64,7 @@ _DRIVE_REMOVABLE = 2
 _DRIVE_FIXED = 3
 _NOTES = [
     "受保护的文件夹覆盖其自身和全部子项；受保护的文件覆盖自身（含备用数据流）。",
-    f"只有被授权且具备对应权限位的程序可以访问；其他所有程序（资源管理器、命令行、脚本、管理员启动的未授权程序等）包括当前用户都会被内核拒绝访问。规则条数与每条规则的授权程序数不设固定上限，驱动按需动态扩容，仅受系统内存限制。",
+    "只有被授权且具备对应权限位的程序可以访问；其他所有程序（资源管理器、命令行、脚本、管理员启动的未授权程序等）包括当前用户都会被内核拒绝访问。规则条数与每条规则的授权程序数不设固定上限，驱动按需动态扩容，仅受系统内存限制。",
     "权限细分为「读取」「修改」「删除」「重命名」四项，可按需任意组合：读取=查看内容/列目录；修改=写入、截断、覆盖/新建、改属性或权限；删除=删除文件或目录项（删除目录时同时校验其下受保护子项）；重命名=改名/移动/创建硬链接。",
     "授权按可执行程序（EXE）的完整路径精确匹配，不按程序名、发布者或子进程继承；删除或重命名受保护文件通常还需要读取权限来定位路径。",
     "DreamAV 自身进程保留管理通道；退出 DreamAV 或断开保护端口时内核策略自动解除，下次启动且保持启用状态时会自动重新下发。",
@@ -1185,7 +1186,7 @@ class FileAccessManager:
             idx = self._find_item_index(item_id)
             if idx < 0:
                 return {"ok": False, "error": "找不到该受保护项", "status": self._build_status_locked()}
-            item = self._data["items"][idx]
+            self._data["items"][idx]
             try:
                 pinfo = validate_process_path(process_path)
                 perms = _normalize_permissions(permissions)

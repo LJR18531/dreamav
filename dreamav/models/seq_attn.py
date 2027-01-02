@@ -26,31 +26,30 @@ B 档约 0.90M、C 档约 4.56M 参数（C 档是实验性，见 docs/PE_SEQ_ATT
 
 from __future__ import annotations
 
-import json
 import math
 import warnings
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 __all__ = [
-    "SeqAttnConfig",
-    "SeqAttnClassifier",
-    "TriGateAttention",
-    "TriGateBlock",
+    "TIERS",
     "DropPath",
     "LayerScale",
+    "SeqAttnClassifier",
+    "SeqAttnConfig",
+    "TriGateAttention",
+    "TriGateBlock",
+    "export_onnx",
+    "load_model",
     "parameter_count",
     "save_model",
-    "load_model",
-    "export_onnx",
     "self_test",
-    "TIERS",
 ]
 
 # 三档规模（参数为实测值，见 docs/PE_SEQ_ATTN.md）
@@ -80,7 +79,7 @@ class SeqAttnConfig:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "SeqAttnConfig":
+    def from_dict(cls, payload: dict[str, Any]) -> SeqAttnConfig:
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         return cls(**{k: v for k, v in payload.items() if k in known})
 

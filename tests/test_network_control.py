@@ -6,9 +6,15 @@ import json
 import pytest
 
 from dreamav import network_control
-from dreamav.network import wfp_backend, wfp_cli, wfp_client as abi
+from dreamav.network import wfp_backend, wfp_cli
+from dreamav.network import wfp_client as abi
 from dreamav.network.wfp_policy import WfpPolicyBackend, build_netctl_rows
-from dreamav.network_control import NetworkControl, NetworkControlError, build_plan, build_restore_script
+from dreamav.network_control import (
+    NetworkControl,
+    NetworkControlError,
+    build_plan,
+    build_restore_script,
+)
 
 APP = r"C:\Program Files\Example\client.exe"
 GUARD = abi.pack_rule(7, remote_address="198.51.100.12")

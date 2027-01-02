@@ -161,7 +161,7 @@ def test_ifeo_security_errors_collector_and_non_windows(monkeypatch):
 
     failed = ifeo_security_audit.scan_ifeo_security(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = ifeo_security_audit.scan_ifeo_security(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = ifeo_security_audit.scan_ifeo_security(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     base64 = ifeo_security_audit._IFEO_KEY
@@ -293,7 +293,7 @@ def test_proxy_security_errors_collector_and_non_windows(monkeypatch):
 
     failed = proxy_security_audit.scan_proxy_security(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = proxy_security_audit.scan_proxy_security(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = proxy_security_audit.scan_proxy_security(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

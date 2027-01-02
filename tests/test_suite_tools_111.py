@@ -1,7 +1,7 @@
 """Rust 化回归：1.11 批次（卸载残留 / 磁盘健康 / 证书信任库体检）。"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from dreamav import rust_core
 from dreamav.scan import cert_health, disk_health, uninstall_leftover
@@ -272,7 +272,7 @@ def test_disk_health_empty_and_scan_paths(monkeypatch):
 
 
 def _cert_cases():
-    base = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    base = datetime(2027, 1, 1, tzinfo=UTC)
 
     def row(store, subject, thumb, after_days, *, before_days=-365, alg="sha256RSA",
             private=False, raw_after=None, raw_before=None):
@@ -349,7 +349,7 @@ def test_cert_health_cases_and_parity(monkeypatch):
 
 
 def test_cert_health_input_forms_and_scan(monkeypatch):
-    base = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    base = datetime(2027, 1, 1, tzinfo=UTC)
     item = {"store": "LocalMachine\\Root", "subject": "CN=One", "thumbprint": "AB",
             "signature_algorithm": "sha256RSA",
             "not_before": (base - timedelta(days=1)).isoformat(),

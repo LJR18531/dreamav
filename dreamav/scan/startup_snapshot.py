@@ -301,4 +301,4 @@ def delete() -> dict[str, Any]:
     return {"ok": True, "deleted": True}
 
 
-__all__ = ["SNAPSHOT_FILE", "status", "save", "restore", "delete"]
+__all__ = ["SNAPSHOT_FILE", "delete", "restore", "save", "status"]

@@ -10,8 +10,7 @@ import pytest
 from dreamav.features import pe_features as pf
 from dreamav.models.ecsa_onnx import ECSAOnnx
 from dreamav.packers import peid
-from dreamav.scan import pyscan
-from dreamav.scan import sams
+from dreamav.scan import pyscan, sams
 
 
 def _require_sams() -> None:

@@ -27,11 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dreamav.cobra.dna import extract_dna_fragments, dna_default_path
+from dreamav.cobra.dna import dna_default_path, extract_dna_fragments
+
 EXCLUDE_RE = re.compile(
     r"(HEUR|UDS|Generic|Unknown|Bazaar|not-a-virus|RiskTool|AdWare|Downloader|"
     r"huorong_quarantine|Packed\.|ConnectWise|NetSupport)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -49,7 +50,7 @@ def normalize_family(label: str) -> str:
     HEUR.Flooder.Win32.CoreWarrior.a / UDS.Flooder.Win32.CoreWarrior.a
     → Flooder.Win32.CoreWarrior.a），只做标签归一化，不改变样本与过滤规则。"""
     text = str(label or "").strip()
-    text = re.sub(r"^(?:HEUR|UDS)\.", "", text, flags=re.I)
+    text = re.sub(r"^(?:HEUR|UDS)\.", "", text, flags=re.IGNORECASE)
     return text.strip()
 
 

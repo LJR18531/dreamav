@@ -7,9 +7,9 @@ from pathlib import Path
 
 from dreamav.guard.advanced_defense import AdvancedDefenseCenter
 from dreamav.guard.memory_tuner import (
-    AdaptiveMemoryOptimizer,
     _GIB,
     _MIB,
+    AdaptiveMemoryOptimizer,
     classify_tier,
     default_process_probe,
     default_system_probe,

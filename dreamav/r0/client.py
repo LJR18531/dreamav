@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from ctypes import wintypes
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import Any
 
@@ -909,7 +909,7 @@ def _filetime_iso(value: int) -> str:
     if not value:
         return ""
     try:
-        return (datetime(1601, 1, 1, tzinfo=timezone.utc)
+        return (datetime(1601, 1, 1, tzinfo=UTC)
                 + timedelta(microseconds=value / 10)).isoformat()
     except (OverflowError, ValueError):
         return ""
@@ -1034,11 +1034,11 @@ class R0Client:
         if self.read_only:
             raise R0Error(f"只读连接不能{action}；请以管理员身份运行")
 
-    def open(self, *, read_only: bool | None = None) -> "R0Client":
+    def open(self, *, read_only: bool | None = None) -> R0Client:
         with self._io_lock:
             return self._open_locked(read_only)
 
-    def _open_locked(self, read_only: bool | None) -> "R0Client":
+    def _open_locked(self, read_only: bool | None) -> R0Client:
         if self._handle is not None:
             if read_only is not None and bool(read_only) != self.read_only:
                 raise R0Error("无法更改已打开句柄的访问权限，请先关闭连接")
@@ -1062,7 +1062,7 @@ class R0Client:
             self._thread_v2 = None
             self._verified_handle = None
 
-    def __enter__(self) -> "R0Client":
+    def __enter__(self) -> R0Client:
         return self.open()
 
     def __exit__(self, exc_type, exc, tb) -> None:

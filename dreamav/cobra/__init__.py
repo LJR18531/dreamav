@@ -11,14 +11,18 @@
 from __future__ import annotations
 
 from .cleaner import (
-    clean_copy, clean_file, clean_ooxml_macro_copy, clean_pe_infection_copy,
-    clean_pe_overlay_copy, inspect_pe_infection,
+    clean_copy,
+    clean_file,
+    clean_ooxml_macro_copy,
+    clean_pe_infection_copy,
+    clean_pe_overlay_copy,
+    inspect_pe_infection,
 )
-from .pe_infection import repair_pe_infection_bytes
 from .dispatcher import COBRA_VERSION, CobraEngine
 from .dna import BUILTIN_FAMILIES, DNADatabase, dna_default_path, extract_dna_fragments
 from .hvm import hvm_capabilities, hvm_suspicion, hvm_unpack, summarize_vm_unpack
 from .object_id import ObjectIdentity, identify_object, pe_layout_info
+from .pe_infection import repair_pe_infection_bytes
 from .stream import (
     StreamScanError,
     StreamScanSession,
@@ -30,31 +34,31 @@ from .stream import (
 )
 
 __all__ = [
+    "BUILTIN_FAMILIES",
     "COBRA_VERSION",
     "CobraEngine",
-    "StreamScanError",
-    "StreamScanSession",
-    "decode_candidates",
-    "list_codecs",
-    "register_codec",
-    "scan_stream",
-    "unregister_codec",
     "DNADatabase",
     "ObjectIdentity",
-    "BUILTIN_FAMILIES",
+    "StreamScanError",
+    "StreamScanSession",
     "clean_copy",
     "clean_file",
     "clean_ooxml_macro_copy",
     "clean_pe_infection_copy",
     "clean_pe_overlay_copy",
-    "inspect_pe_infection",
-    "repair_pe_infection_bytes",
+    "decode_candidates",
     "dna_default_path",
     "extract_dna_fragments",
     "hvm_capabilities",
     "hvm_suspicion",
     "hvm_unpack",
     "identify_object",
+    "inspect_pe_infection",
+    "list_codecs",
     "pe_layout_info",
+    "register_codec",
+    "repair_pe_infection_bytes",
+    "scan_stream",
     "summarize_vm_unpack",
+    "unregister_codec",
 ]

@@ -10,8 +10,9 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -86,7 +87,7 @@ class MemoryPolicy:
     event_driven: bool = True
 
     @classmethod
-    def from_settings(cls, settings: dict[str, Any] | None) -> "MemoryPolicy":
+    def from_settings(cls, settings: dict[str, Any] | None) -> MemoryPolicy:
         cfg = dict(settings or {})
         sensitivity = str(cfg.get("memory_sensitivity") or "medium").lower()
         if sensitivity not in SENSITIVITIES:
@@ -204,7 +205,7 @@ class MemoryProtectionMonitor:
         self._hvm_checked = 0
         self._hvm_errors = 0
 
-    def start(self) -> "MemoryProtectionMonitor":
+    def start(self) -> MemoryProtectionMonitor:
         if not self.policy.enabled or self._thread is not None:
             return self
         self._wake.clear()

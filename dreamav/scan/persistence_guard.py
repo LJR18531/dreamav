@@ -86,9 +86,7 @@ def normalize_dll_path(path: str) -> str:
         return ""
     system_root = os.environ.get("SystemRoot") or r"C:\Windows"
     low = text.lower()
-    if low.startswith("\\systemroot\\") or low.startswith("%systemroot%\\"):
-        text = os.path.join(system_root, text.split("\\", 1)[1])
-    elif low.startswith("%windir%\\"):
+    if low.startswith("\\systemroot\\") or low.startswith("%systemroot%\\") or low.startswith("%windir%\\"):
         text = os.path.join(system_root, text.split("\\", 1)[1])
     elif low.startswith("system32\\"):
         text = os.path.join(system_root, "System32", text.split("\\", 1)[1])

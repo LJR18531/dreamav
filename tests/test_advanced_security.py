@@ -7,9 +7,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-import pytest
-
-from dreamav.access_control import AccessControl, METHOD_PASSWORD
+from dreamav.access_control import METHOD_PASSWORD, AccessControl
 from dreamav.guard.advanced_defense import AdvancedDefenseCenter
 from dreamav.guard.network_privacy import (
     EncryptedTrafficGuard,
@@ -33,7 +31,6 @@ from dreamav.guard.protection_policies import (
     DriverControl,
     ExecutionControl,
     LogIntelligence,
-    PasswordProtectionPolicy,
     SensitiveDataGuard,
     SoftwareInstallGuard,
     ZeroTrustRansomGuard,
@@ -111,7 +108,7 @@ def test_driver_control_exception_version_and_first_load(tmp_path: Path) -> None
     # 首次加载未知驱动记录并可确认
     a = d.evaluate("C:/drv/unknown.sys", version="1.0.0", publisher="", signature_valid=False)
     assert a["first_load"] is True
-    key = a["driver_path"] or "C:/drv/unknown.sys"
+    a["driver_path"] or "C:/drv/unknown.sys"
     st = d.status()
     assert st["first_load_count"] >= 1 and st["unacknowledged"] >= 1
     rec = next(x for x in st["first_loads"] if x.get("driver_path") == "C:/drv/unknown.sys")
@@ -202,18 +199,18 @@ def test_log_intelligence_merge_cancel_and_lifecycle(tmp_path: Path) -> None:
 def test_password_protection_policy_semantics(tmp_path: Path) -> None:
     ac = AccessControl(tmp_path / "access.json")
     ac.configure(method=METHOD_PASSWORD, password="correct-horse")
-    policy = PasswordProtectionPolicy(tmp_path / "pw.json", ac)
-    pv = policy.preview()
+    pv = ac.protection_preview()
     assert pv["ok"] and pv["readonly"] is True
-    assert policy.uninstall_requirement()["requires_password"] is True  # 默认保护项开启，卸载必须密码
-    assert policy.update({"enabled": True}, password="wrong")["ok"] is False
-    assert policy.update({"enabled": True}, password="correct-horse")["ok"] is True
-    assert policy.update({"uninstall_requires_password": False}, password="correct-horse")["config"]["uninstall_requires_password"] is True
-    assert policy.requires_password_for("exit")["requires_password"] is True
-    assert policy.requires_password_for("gray_update")["requires_password"] is False
-    assert policy.authorize("exit", password="wrong")["authorized"] is False
-    assert policy.authorize("exit", password="correct-horse")["authorized"] is True
-    assert policy.authorize("uninstall", password="correct-horse")["required"] is True
+    assert ac.uninstall_requirement()["requires_password"] is True  # 默认保护项开启，卸载必须密码
+    assert ac.protection_update({"enabled": True}, password="wrong")["ok"] is False
+    assert ac.protection_update({"enabled": True}, password="correct-horse")["ok"] is True
+    assert ac.protection_update({"uninstall_requires_password": False},
+                                password="correct-horse")["config"]["uninstall_requires_password"] is True
+    assert ac.requires_password_for("exit")["requires_password"] is True
+    assert ac.requires_password_for("gray_update")["requires_password"] is False
+    assert ac.authorize("exit", password="wrong")["authorized"] is False
+    assert ac.authorize("exit", password="correct-horse")["authorized"] is True
+    assert ac.authorize("uninstall", password="correct-horse")["required"] is True
 
 
 # ---------------------------------------------------------------- 爆破询问
@@ -655,11 +652,14 @@ def test_webui_advanced_suite_static_assets() -> None:
     assert "advanced_status" in js and "advanced_action" in js and "i18n_bundle" in js
     assert ".adv-grid-2" in css
     assert "DreamAVAdvancedSuite.open" in app and "name === 'advanced'" in app
-    # 前端必须覆盖所有卡片域
-    for key in ("install", "driver", "exec", "sensitive", "zerotrust", "logs", "pwdguard", "brute",
+    # 前端必须覆盖所有卡片域（密码保护策略已并入主动防御的访问与密码保护卡片）
+    for key in ("install", "driver", "exec", "sensitive", "zerotrust", "logs", "brute",
                 "traffic", "capture", "encrypted", "web", "heuristic", "zeroday", "accel", "oem",
                 "passwords", "identity", "cleaner", "extensions", "i18n", "memory"):
         assert f"adv-card-{key}" in js or f"adv-body-{key}" in js or f"['{key}'" in js
+    assert "adv-card-pwdguard" not in js and "pwdguard" not in js
+    assert 'id="access-card"' in html and 'id="access-policy-options"' in html
+    assert "access_protection_update" in app and "renderAccessPolicy" in app
 
 
 # ---------------------------------------------------------------- HVM 恶意文件名健壮性

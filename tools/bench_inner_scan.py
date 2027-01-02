@@ -20,8 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dreamav.packers.emu_worker import _run_installer_scan  # noqa: E402
-from tests.test_pyinstaller_installer import build_archive, fake_pe  # noqa: E402
+from dreamav.packers.emu_worker import _run_installer_scan
+from tests.test_pyinstaller_installer import build_archive, fake_pe
 
 
 def main() -> int:

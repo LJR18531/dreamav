@@ -13,20 +13,17 @@
 """
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
-from dreamav.features.mnemonic_vocab import MASK_ID, VOCAB_SIZE
+from dreamav.features.mnemonic_vocab import MASK_ID
 from dreamav.models.ecsa_v2 import (
     AttentionPool,
-    DropPath,
     ECSAv2,
     ECSAv2Config,
-    LayerScale,
     parameter_count,
 )
 

@@ -172,7 +172,7 @@ def evaluate(y: np.ndarray, score: np.ndarray, benign_calib: np.ndarray,
     y = np.asarray(y)
     score = np.asarray(score, dtype=np.float64)
     out: dict = {
-        "n": int(len(y)),
+        "n": len(y),
         "n_pos": int((y == 1).sum()),
         "n_neg": int((y == 0).sum()),
         "auc": roc_auc(y, score),
@@ -538,7 +538,7 @@ def track_a(engine_rows: dict[str, list[dict]], ts_table: dict[str, dict],
             y, score, ts = frame["y"], frame["score"], frame["ts"]
             if len(y) < 200 or y.sum() < 100:
                 entry["engines"][engine] = {
-                    "rows_raw": frame["rows_raw"], "valid_n": int(len(y)),
+                    "rows_raw": frame["rows_raw"], "valid_n": len(y),
                     "valid_malicious": int(y.sum()),
                     "excluded": frame["excluded"], "note": "有效样本不足，跳过"}
                 continue
@@ -548,7 +548,7 @@ def track_a(engine_rows: dict[str, list[dict]], ts_table: dict[str, dict],
             fixed_thr = threshold_at_fpr(train_benign, 0.01)
             info = {
                 "rows_raw": frame["rows_raw"],
-                "valid_n": int(len(y)),
+                "valid_n": len(y),
                 "valid_malicious": int(y.sum()),
                 "valid_benign": int((y == 0).sum()),
                 "malicious_median_year": int(np.median([_year(t) for t in ts[y == 1]])),
@@ -777,7 +777,7 @@ def main() -> int:
     X = arr["X"].astype(np.float32)
     y = arr["y"].astype(np.int8)
     sha = [str(s) for s in arr["sha"]]
-    families = np.asarray([str(f) for f in arr["families"]])
+    np.asarray([str(f) for f in arr["families"]])
     ok = arr["ok"].astype(bool) if "ok" in arr.files else np.ones(len(sha), dtype=bool)
     ts_cache = X[:, 13].astype(np.float64)
     zero_cache = int(((ts_cache == 0) & ok).sum())

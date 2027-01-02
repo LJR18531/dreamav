@@ -689,10 +689,10 @@ def fsg_static_unpack(
 
 
 __all__ = [
+    "DEFAULT_MAX_SECONDS",
+    "MAX_OUTPUT",
     "AplibPayload",
     "StaticPEPayload",
-    "MAX_OUTPUT",
-    "DEFAULT_MAX_SECONDS",
     "decompress",
     "fsg_static_unpack",
     "looks_like_aplib_hint",

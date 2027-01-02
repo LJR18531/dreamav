@@ -146,7 +146,7 @@ def test_name_resolution_errors_collector_and_non_windows(monkeypatch):
 
     failed = name_resolution_audit.scan_name_resolution(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = name_resolution_audit.scan_name_resolution(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = name_resolution_audit.scan_name_resolution(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({
@@ -246,7 +246,7 @@ def test_network_discovery_errors_collector_and_non_windows(monkeypatch):
 
     failed = network_discovery_audit.scan_network_discovery(collector=boom)
     assert failed["ok"] is False and "registry denied" in failed["error"]
-    non_dict = network_discovery_audit.scan_network_discovery(collector=lambda: [])  # type: ignore[return-value]
+    non_dict = network_discovery_audit.scan_network_discovery(collector=list)  # type: ignore[return-value]
     assert non_dict["ok"] is False and "格式无效" in non_dict["error"]
 
     fake = _FakeWinreg({

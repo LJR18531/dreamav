@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dreamav.cobra.dna import WINDOW, extract_dna_fragments, dna_default_path
+from dreamav.cobra.dna import WINDOW, dna_default_path, extract_dna_fragments
 
 _BASE = 131
 _MASK64 = (1 << 64) - 1
@@ -1413,7 +1413,7 @@ def _unescape_yara(s: str) -> bytes:
 
 def _extract_hex_runs(block: str) -> list[bytes]:
     block = re.sub(r"//[^\n\r]*", " ", block)
-    block = re.sub(r"/\*.*?\*/", " ", block, flags=re.S)
+    block = re.sub(r"/\*.*?\*/", " ", block, flags=re.DOTALL)
     runs: list[bytes] = []
     cur = bytearray()
 
@@ -1448,7 +1448,7 @@ def _is_generic_pe_stub(raw: bytes) -> bool:
 
 def _extract_literal_patterns(text: str) -> list[bytes]:
     """从 YARA 规则文本提取可用于精确 12 字节片段匹配的无通配符字面量。"""
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     patterns: list[bytes] = []
     for m in re.finditer(r"(?is)\bstrings\s*:(.*?)\bcondition\s*:", text):
         sec = m.group(1)
@@ -1456,7 +1456,7 @@ def _extract_literal_patterns(text: str) -> list[bytes]:
         for mm in re.finditer(
             r'(\$[A-Za-z0-9_@#]*)\s*=\s*("(?:[^"\\]|\\.)*"|\{[^}]*\})',
             sec,
-            flags=re.S,
+            flags=re.DOTALL,
         ):
             val = mm.group(2)
             tail_end = sec.find("\n", mm.end())
@@ -1559,8 +1559,7 @@ def _orion_family_name(stem: str) -> str | None:
                 name = name[len(prefix):]
                 changed = True
     for prefix in ORION_PLATFORM_PREFIXES:
-        if name.startswith(prefix):
-            name = name[len(prefix):]
+        name = name.removeprefix(prefix)
     name = ORION_MONTH_SUFFIX_RE.sub("", name).strip("_")
     return name or None
 
@@ -1786,7 +1785,7 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
         mal_dir = ab_base / "rules" / "public" / "malware"
         if mal_dir.is_dir():
             for p in _rule_files(mal_dir):
-                core = re.sub(r"^malware_(?:macos|multi|windows)_", "", p.stem, flags=re.I)
+                core = re.sub(r"^malware_(?:macos|multi|windows)_", "", p.stem, flags=re.IGNORECASE)
                 low = core.lower()
                 if "moonlightmaze" in low:
                     key = "moonlightmaze"

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-import dreamav.scan.scripts as scripts
+from dreamav.scan import scripts
 
 
 def _signals(content: str, filename: str) -> set[str]:
@@ -35,7 +35,7 @@ def test_bat_caret_escape_is_visible_to_command_rules() -> None:
 def test_single_long_base64_blob_is_reported() -> None:
     blob = "A" * 1600
     result = scripts.analyze(
-        f"$s = '{blob}'; Write-Output $s".encode("utf-8"), "one.ps1"
+        f"$s = '{blob}'; Write-Output $s".encode(), "one.ps1"
     )
     assert result.applicable
     assert "obf_base64_long" in result.signals
@@ -470,11 +470,11 @@ def test_rust_byte_analyze_matches_legacy_across_encodings_and_gates(
         b"@media x { font-family: a; border-radius: 1; background-color: b; }\n" * 4
     )
     samples = [
-        ("powershell.exe -NoProfile -EncodedCommand SQBFAFgA\r\n".encode("utf-8"), "a.ps1"),
+        (b"powershell.exe -NoProfile -EncodedCommand SQBFAFgA\r\n", "a.ps1"),
         ("Write-Host 'ok'\r\n".encode("utf-16-le"), "u16.ps1"),
         (b"\xff\xfe" + "powershell.exe -NoProfile -EncodedCommand SQBFAFgA\r\n".encode("utf-16-le"), "bom16.ps1"),
-        (b"\xef\xbb\xbf" + "sc.exe create Ev binPath= \"C:\\temp\\ev.exe\"\r\n".encode("utf-8"), "bom8.bat"),
-        ("@echo off\r\nsc create Ev binPath= \"C:\\temp\\ev.exe\"\r\n".encode("utf-8"), "a.bat"),
+        (b"\xef\xbb\xbf" + b"sc.exe create Ev binPath= \"C:\\temp\\ev.exe\"\r\n", "bom8.bat"),
+        (b"@echo off\r\nsc create Ev binPath= \"C:\\temp\\ev.exe\"\r\n", "a.bat"),
         (b"PK\x03\x04stub", "zip.ps1"),
         (pe, "pe.bat"),
         (b"print('hello')\n", "note.txt"),
@@ -837,7 +837,7 @@ def test_powershell_char_cast_build_detected_and_trivial_codes_ignored() -> None
     signals = _signals(script, "char.ps1")
     assert "obf_chr_build" in signals
     assert "obf_dynamic_exec" in signals
-    benign = "".join(f"[char]10 + [char]13 + [char]32 + [char]34; " for _ in range(10)) + "\n"
+    benign = "".join("[char]10 + [char]13 + [char]32 + [char]34; " for _ in range(10)) + "\n"
     assert "obf_chr_build" not in _signals(benign, "chars.ps1")
 
 

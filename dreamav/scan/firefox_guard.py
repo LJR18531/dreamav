@@ -268,7 +268,7 @@ def _classify_pac_url(pac_url: str) -> tuple[str, str, str]:
     if low.startswith("file://") or (not _SCHEME_RE.match(low) and (low.startswith("\\\\") or low.startswith("//") or re.match(r"^[a-z]:[\\/]", low))):
         if low.startswith("file://"):
             path = unquote(urlparse(raw).path or "")
-            if re.match(r"^/[a-z]:/", path, re.I):
+            if re.match(r"^/[a-z]:/", path, re.IGNORECASE):
                 path = path[1:]
             path = path.replace("/", "\\")
         else:

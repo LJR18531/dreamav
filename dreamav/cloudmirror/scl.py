@@ -22,8 +22,9 @@ import secrets
 import socket
 import struct
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -107,11 +108,11 @@ class SclClient:
     # ---------------------------------------------------------------- connection
     @classmethod
     def from_token_file(cls, host: str, port: int, token_file: str | Path,
-                        **kwargs: Any) -> "SclClient":
+                        **kwargs: Any) -> SclClient:
         token = Path(token_file).read_text(encoding="utf-8", errors="replace").strip()
         return cls(host, port, token, **kwargs)
 
-    def __enter__(self) -> "SclClient":
+    def __enter__(self) -> SclClient:
         self.connect()
         return self
 
@@ -220,7 +221,7 @@ class SclClient:
                 if not part:
                     raise SclError("agent 关闭了连接", code="closed", retryable=True)
                 chunks.extend(part)
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             raise SclError(f"等待 agent 超时（{self.timeout_s:.0f}s）",
                            code="timeout", retryable=True) from exc
         except OSError as exc:

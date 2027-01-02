@@ -504,10 +504,10 @@ def test_real_http_transport_loopback(tmp_path: Path) -> None:
     seen = {"auth": "", "chat_body": None}
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):  # noqa: A003
+        def log_message(self, fmt, *args):
             return
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             seen["auth"] = self.headers.get("Authorization", "")
             if self.path == "/v1/models":
                 data = json.dumps({"data": [{"id": "local-model"}]}).encode()
@@ -520,7 +520,7 @@ def test_real_http_transport_loopback(tmp_path: Path) -> None:
             self.send_response(404)
             self.end_headers()
 
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length)
             seen["chat_body"] = json.loads(body.decode("utf-8"))

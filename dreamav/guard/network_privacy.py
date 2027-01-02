@@ -16,10 +16,11 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import quote, unquote, urlparse
+from typing import Any
+from urllib.parse import urlparse
 
 from .protection_policies import DEFAULT_PROTECTED_EXTENSIONS  # noqa: F401  (re-export convenience)
 
@@ -111,8 +112,8 @@ _TRAFFIC_FLAG_TEXT = {
     "web_exploit": "已知漏洞利用请求（自动阻断）",
 }
 _C2_HINT_RE = re.compile(
-    r"(/gate\.php|/panel/connect|/c2/|/beacon|/ping\?id=|/sockjs/|/submit\.php\?)", re.I)
-_CRED_RE = re.compile(r"(password|passwd|pwd|passcode|token|api[_-]?key)\s*=\s*([^&\s]{1,128})", re.I)
+    r"(/gate\.php|/panel/connect|/c2/|/beacon|/ping\?id=|/sockjs/|/submit\.php\?)", re.IGNORECASE)
+_CRED_RE = re.compile(r"(password|passwd|pwd|passcode|token|api[_-]?key)\s*=\s*([^&\s]{1,128})", re.IGNORECASE)
 _CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 
 
@@ -521,7 +522,6 @@ def parse_client_hello(data: bytes | bytearray | str) -> dict[str, Any]:
             pass
         if len(raw) < 9:
             return {"ok": False, "error": "数据太短，不是 TLS ClientHello"}
-        pos = 0
         if raw[0] == 0x16:  # TLS record
             if len(raw) < 5:
                 return {"ok": False, "error": "TLS 记录头不完整"}
@@ -647,9 +647,7 @@ def assess_certificate(data: bytes | bytearray | str) -> dict[str, Any]:
             # 自签证书（含 issuer DN 与 subject DN 不同的自签）用自己的公钥可验签成功；
             # CA 签发证书需要签发方公钥，inspect 拿不到时 verification 留空。
             candidate = pq_cert.verify_certificate(raw)
-            if candidate.get("valid") and candidate.get("signer") == "self":
-                verification = candidate
-            elif info.get("issuer") == info.get("subject"):
+            if candidate.get("valid") and candidate.get("signer") == "self" or info.get("issuer") == info.get("subject"):
                 verification = candidate
             merged = list(algs)
             for alg in (info.get("signature_algorithm"), info.get("subject_public_algorithm")):
@@ -723,8 +721,7 @@ class EncryptedTrafficGuard(_Persistent):
     @staticmethod
     def _domain_clean(domain: str) -> str:
         text = str(domain or "").strip().lower().rstrip(".")
-        if text.startswith("*."):
-            text = text[2:]
+        text = text.removeprefix("*.")
         if not re.fullmatch(r"[a-z0-9._:-]{1,253}", text or ""):
             return ""
         return text
@@ -1031,7 +1028,7 @@ class WebContentGuard(_Persistent):
                 if row.get("kind", "domain") != "domain":
                     kept.append(row)
                     continue
-                bare = pat[2:] if pat.startswith("*.") else pat
+                bare = pat.removeprefix("*.")
                 if bare == raw or bare.endswith("." + raw):
                     replaced.append(row)
                     continue
@@ -1329,12 +1326,12 @@ class HighHeuristicPolicy(_Persistent):
 # ===========================================================================
 
 _STAGE_RULES: list[tuple[str, re.Pattern[str]]] = [
-    ("execution", re.compile(r"(powershell|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|process|exec)", re.I)),
-    ("discovery", re.compile(r"(whoami|systeminfo|net user|arp -a|nltest|recon|enum|scan|存活探测)", re.I)),
-    ("persistence", re.compile(r"(runkey|startup|service|scheduled|schtasks|注册表|启动项|计划任务|服务)", re.I)),
-    ("credential", re.compile(r"(lsass|credential|mimikatz|cookie|密码|凭据|浏览器数据)", re.I)),
-    ("impact", re.compile(r"(ransom|encrypt|加密|删除卷影|vssadmin|bcdedit|protect|wiped|shadow)", re.I)),
-    ("lateral", re.compile(r"(bruteforce|smb|admin\$|ipc\$|横向|爆破|wmi|psexec)", re.I)),
+    ("execution", re.compile(r"(powershell|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|process|exec)", re.IGNORECASE)),
+    ("discovery", re.compile(r"(whoami|systeminfo|net user|arp -a|nltest|recon|enum|scan|存活探测)", re.IGNORECASE)),
+    ("persistence", re.compile(r"(runkey|startup|service|scheduled|schtasks|注册表|启动项|计划任务|服务)", re.IGNORECASE)),
+    ("credential", re.compile(r"(lsass|credential|mimikatz|cookie|密码|凭据|浏览器数据)", re.IGNORECASE)),
+    ("impact", re.compile(r"(ransom|encrypt|加密|删除卷影|vssadmin|bcdedit|protect|wiped|shadow)", re.IGNORECASE)),
+    ("lateral", re.compile(r"(bruteforce|smb|admin\$|ipc\$|横向|爆破|wmi|psexec)", re.IGNORECASE)),
 ]
 
 

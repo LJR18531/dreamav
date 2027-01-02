@@ -17,7 +17,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .. import rust_core
 
@@ -156,7 +157,7 @@ def _collect_accounts(timeout: float = 25.0) -> dict[str, Any]:
     kwargs: dict[str, Any] = dict(capture_output=True, timeout=float(timeout), check=False,
                                   stdin=subprocess.DEVNULL)
     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(cmd, **kwargs)  # noqa: S603 - fixed read-only local query
+    proc = subprocess.run(cmd, **kwargs)
     stdout = _decode_output(proc.stdout).strip()
     stderr = _decode_output(proc.stderr).strip()
     if int(proc.returncode) != 0:
@@ -214,9 +215,7 @@ def _normalize_user(raw: dict[str, Any]) -> dict[str, Any] | None:
     password_changeable = _to_bool(raw.get("password_changeable", raw.get("PasswordChangeable")))
     last_logon_raw = raw.get("last_logon", raw.get("LastLogon"))
     last_logon = ""
-    if isinstance(last_logon_raw, str):
-        last_logon = _clean_text(last_logon_raw, 60)
-    elif last_logon_raw is not None:
+    if isinstance(last_logon_raw, str) or last_logon_raw is not None:
         last_logon = _clean_text(last_logon_raw, 60)
     return {
         "name": name or sid,

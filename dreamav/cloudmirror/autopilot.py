@@ -10,15 +10,15 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import queue
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from ..config import PROJECT_ROOT, QUARANTINE_DIR, load_config
 from .client import CloudMirrorClient, CloudMirrorResult
@@ -216,7 +216,7 @@ class CloudMirrorAutopilot:
         payload.update(extra)
         try:
             self._on_event({"type": "cloudmirror", "payload": payload})
-        except Exception:  # noqa: BLE001 - UI 回调失败不影响后台任务
+        except Exception:
             log.debug("云镜事件回调失败", exc_info=True)
 
     # ------------------------------------------------------------------ queue
@@ -365,7 +365,7 @@ class CloudMirrorAutopilot:
                 continue
             try:
                 self._execute(record, Path(str(record.get("path") or "")))
-            except Exception as exc:  # noqa: BLE001 - 保证工作线程不因单任务退出
+            except Exception as exc:
                 log.exception("云镜任务处理异常")
                 self._store.update(job_id, status="error",
                                    error=f"{type(exc).__name__}: {exc}",
@@ -625,8 +625,12 @@ class CloudMirrorAutopilot:
     def _write_security_event(self, record: dict[str, Any], result: CloudMirrorResult,
                               actions: list[dict[str, Any]]) -> None:
         try:
-            from ..report.security_log import (CAT_VIRUS, FUNC_SCAN, SecurityEvent,
-                                               SecurityLog)
+            from ..report.security_log import (
+                CAT_VIRUS,
+                FUNC_SCAN,
+                SecurityEvent,
+                SecurityLog,
+            )
 
             cfg = self._config()
             log_path = Path(str(cfg.get("logging.security_log",
@@ -668,7 +672,7 @@ class CloudMirrorAutopilot:
             security_log = SecurityLog(log_path).load()
             security_log.append(event)
             security_log.flush()
-        except Exception:  # noqa: BLE001 - 日志失败不影响响应
+        except Exception:
             log.debug("安全日志写入失败", exc_info=True)
 
     # ------------------------------------------------------------------ management

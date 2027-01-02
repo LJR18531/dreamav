@@ -16,8 +16,9 @@ import re
 import stat
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any
 
 from .. import rust_core
 
@@ -192,7 +193,7 @@ try {
     kwargs: dict[str, Any] = dict(capture_output=True, timeout=25.0, check=False,
                                   stdin=subprocess.DEVNULL)
     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(cmd, **kwargs)  # noqa: S603 - fixed read-only system query
+    proc = subprocess.run(cmd, **kwargs)
     stdout = _decode_output(proc.stdout).strip()
     stderr = _decode_output(proc.stderr).strip()
     if int(proc.returncode) != 0:

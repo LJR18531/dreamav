@@ -25,8 +25,9 @@ import os
 import re
 import subprocess
 import time
-from datetime import datetime, timezone
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 
 from .. import rust_core
 
@@ -76,7 +77,7 @@ def _parse_time(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
         try:
             return dt.timestamp()
         except (OSError, OverflowError, ValueError):
@@ -104,13 +105,13 @@ def _parse_time(value: Any) -> float | None:
     try:
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     except (ValueError, OSError, OverflowError):
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
         try:
-            dt = datetime.strptime(text[:19], fmt).replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(text[:19], fmt).replace(tzinfo=UTC)
             return dt.timestamp()
         except (ValueError, OSError, OverflowError):
             continue
@@ -121,7 +122,7 @@ def _iso_utc(ts: float | None) -> str:
     if ts is None:
         return ""
     try:
-        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+        return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")
     except (OSError, OverflowError, ValueError):
         return ""
 
@@ -517,7 +518,7 @@ def _collect_certificates(timeout: float = 30.0) -> dict[str, Any]:
     kwargs: dict[str, Any] = dict(capture_output=True, timeout=float(timeout), check=False,
                                   stdin=subprocess.DEVNULL)
     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(cmd, **kwargs)  # noqa: S603 - fixed read-only system query
+    proc = subprocess.run(cmd, **kwargs)
     stdout = _decode_output(proc.stdout).strip()
     stderr = _decode_output(proc.stderr).strip()
     if int(proc.returncode) != 0:

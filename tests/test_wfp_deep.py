@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import ipaddress
 import struct
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
-from dreamav.network import wfp_client as abi
 from dreamav.network import wfp_backend
+from dreamav.network import wfp_client as abi
 
 
 def _event_row(*, sequence: int = 1, rule_id: int = 0x1234, direction: int = 0,
@@ -88,7 +88,7 @@ def test_decode_event_formats_ipv4_ipv6_appid_and_time() -> None:
     assert event["rule_network_policy"] is True
     expected = (133000000000000000 - abi.FILETIME_EPOCH_DELTA) / 10_000_000
     assert event["time_unix"] == pytest.approx(expected)
-    assert event["time"] == datetime.fromtimestamp(expected, tz=timezone.utc).isoformat()
+    assert event["time"] == datetime.fromtimestamp(expected, tz=UTC).isoformat()
 
     v6 = ipaddress.IPv6Address("2001:db8::1").packed
     v6_remote = ipaddress.IPv6Address("2001:db8::2").packed
