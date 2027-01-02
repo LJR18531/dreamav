@@ -428,6 +428,7 @@ class ScanEngine:
         self._vision_failed = False
         self.stats: dict[str, int] = {"scanned": 0, "malicious": 0, "suspicious": 0, "clean": 0, "errors": 0, "cached": 0}
         self.verdict_cache: Any = None  # 磁盘缓存（内容寻址 + 命名空间 + HMAC 链）
+        self._cache_namespace_base: str | None = None
         self._cache_write = True
         self._security_events = 0
         # 检索增强索引（kNN）只在有效 PE 才会用到，整盘扫描的 worker 不必在启动时
@@ -727,6 +728,61 @@ class ScanEngine:
         return name in self.enabled_engines
 
     # ------------------------------------------------------------ 加载
+    def base_cache_namespace(self) -> str:
+        """规则/模型/阈值决定的缓存命名空间基础串（首次计算后复用）。
+
+        增量索引与 verdict 磁盘缓存必须绑定同一组规则/模型，否则规则或模型
+        更新后旧 clean 结论会被错误复用。这里显式复用 YARA 已扫描出的规则
+        摘要，避免初始化阶段再次遍历规则树；模型文件列表与旧版判定缓存一致。
+        """
+        cached = getattr(self, "_cache_namespace_base", None)
+        if cached:
+            return cached
+        from .cache import namespace_for
+
+        cfg = self.config
+        rules_dirs = list(EXTERNAL_RULE_DIRS) + [PROJECT_ROOT / "data" / "rules"]
+        model_paths = [
+            p for p in (
+                cfg.tree_model_path,
+                cfg.cnn_model_path,
+                cfg.get("vision.model") and (PROJECT_ROOT / "data" / "models" / str(cfg.get("vision.model"))),
+                cfg.tree_aux_model_path,
+            ) if p is not None
+        ]
+        if bool(cfg.get("stack.enabled", False)) and str(cfg.get("stack.model", "") or "").strip():
+            stack_path = cfg.models_dir / str(cfg.get("stack.model"))
+            model_paths.append(stack_path)
+            # 基树权重变了也必须让缓存失效；JSON 只记录文件名，这里补进哈希。
+            try:
+                import json
+
+                data = json.loads(stack_path.read_text(encoding="utf-8"))
+                for rel in (data.get("tree_files") or {}).values():
+                    if rel:
+                        model_paths.append(cfg.models_dir / str(rel))
+                for rel in (data.get("ecsa_models") or {}).values():
+                    if rel:
+                        model_paths.append(cfg.models_dir / str(rel))
+            except Exception:
+                pass
+        rule_entries = None
+        yara_engine = getattr(self, "yara", None)
+        digests = getattr(yara_engine, "rule_digests_by_dir", None) if yara_engine else None
+        if digests:
+            rule_entries = {
+                os.path.normcase(os.path.abspath(os.fspath(root))): entries
+                for root, entries in digests.items()
+            }
+        ns = namespace_for(
+            cfg,
+            models=model_paths,
+            rules_dirs=rules_dirs,
+            rule_entries=rule_entries,
+        )
+        self._cache_namespace_base = ns
+        return ns
+
     def _init_verdict_cache(self) -> None:
         """初始化磁盘缓存。
 
@@ -738,44 +794,13 @@ class ScanEngine:
             self.load_notes.append("磁盘缓存: 已关闭")
             return
         try:
-            from .cache import VerdictCache, namespace_for
+            from .cache import VerdictCache
 
             cfg = self.config
             cache_path = Path(str(cfg.get("cache.path", "verdicts.jsonl")))
             if not cache_path.is_absolute():
                 cache_path = CACHE_DIR / cache_path
-            rules_dirs = list(EXTERNAL_RULE_DIRS) + [PROJECT_ROOT / "data" / "rules"]
-            model_paths = [p for p in (cfg.tree_model_path, cfg.cnn_model_path, cfg.get("vision.model") and (PROJECT_ROOT / "data" / "models" / str(cfg.get("vision.model"))), cfg.tree_aux_model_path) if p is not None]
-            if bool(cfg.get("stack.enabled", False)) and str(cfg.get("stack.model", "") or "").strip():
-                stack_path = cfg.models_dir / str(cfg.get("stack.model"))
-                model_paths.append(stack_path)
-                # 基树权重变了也必须让缓存失效；JSON 只记录文件名，这里补进哈希。
-                try:
-                    import json
-
-                    data = json.loads(stack_path.read_text(encoding="utf-8"))
-                    for rel in (data.get("tree_files") or {}).values():
-                        if rel:
-                            model_paths.append(cfg.models_dir / str(rel))
-                    for rel in (data.get("ecsa_models") or {}).values():
-                        if rel:
-                            model_paths.append(cfg.models_dir / str(rel))
-                except Exception:
-                    pass
-            rule_entries = None
-            yara_engine = getattr(self, "yara", None)
-            digests = getattr(yara_engine, "rule_digests_by_dir", None) if yara_engine else None
-            if digests:
-                rule_entries = {
-                    os.path.normcase(os.path.abspath(os.fspath(root))): entries
-                    for root, entries in digests.items()
-                }
-            ns = namespace_for(
-                cfg,
-                models=model_paths,
-                rules_dirs=rules_dirs,
-                rule_entries=rule_entries,
-            )
+            ns = self.base_cache_namespace()
             # 引擎开关也是一等公民：tree/cnn/enzyme/... 的开关组合必须进命名空间。
             if self.enabled_engines:
                 ns = f"{ns}:engines={','.join(sorted(self.enabled_engines))}"
@@ -1266,7 +1291,10 @@ class ScanEngine:
                         preload=self._peid_preload,
                     )
                 else:
-                    self.peid = PeidMatcher(db_path=db, name_filter=PACKER_NAME_PATTERN)
+                    self.peid = PeidMatcher(
+                        db_path=db, name_filter=PACKER_NAME_PATTERN,
+                        cache_dir=(CACHE_DIR / "peid") if self._cache_enabled else None,
+                    )
                 self.packer_catalog = PackerCatalog().build_from_matcher(self.peid)
                 if self.peid.count:
                     self.load_notes.append(

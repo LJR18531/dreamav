@@ -25,7 +25,9 @@ V8 进一步：``PeidMatcher.scan``（全文件签名）是本机 PE 扫描的�
    「首字节精确桶」后「首字节通配列表」）产出命中、仍在上限 8 条时提前返回；
 3. 锚点候选过多时回退到旧的逐偏移实现（``_scan_legacy``），宁慢不变；
 4. 签名解析 + 桶/自动机构建按 db 文件 (mtime, size) 做进程内缓存，worker
-   启动时不再重复解析 5591 条签名。
+   启动时不再重复解析 5591 条签名；解析后的签名表还会按 db 身份、名称过滤器
+   和结构版本写入定长二进制派生缓存（非 pickle，CRC 校验，损坏自动回退重解析），
+   新进程可跳过 userdb 文本解析与分词。
 5. ``len(data) < 4096`` 直接短路（这么小的文件放不下壳 stub）。
 
 一致性证据见 ``tools/test_peid_parity.py`` 与 ``docs/V8_PEID_PERF.md``：
@@ -34,8 +36,13 @@ V8 进一步：``PeidMatcher.scan``（全文件签名）是本机 PE 扫描的�
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import struct
+import tempfile
 import threading
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -398,22 +405,193 @@ _SIG_CACHE: dict[tuple, tuple[PackerSignature, ...]] = {}
 _INDEX_CACHE: dict[tuple, _PeidIndex] = {}
 _CACHE_LOCK = threading.Lock()
 
+# 解析后的签名表跨进程派生缓存（不是 pickle：只按固定结构解析，损坏即回退重解析）。
+# 旧版每个新进程都要重新读 userdb.txt、分词并过滤 2904 条签名，约 70-120ms。
+_SIG_CACHE_SCHEMA = 1
+_SIG_CACHE_MAGIC = b"DREAMAV_PEIDX\x00\x01\x00"
+_SIG_CACHE_HEADER = struct.Struct("<16sIIQII")
+_SIG_CACHE_RECORD = struct.Struct("<IIIB")
+_SIG_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_SIG_CACHE_MAX_COUNT = 1_000_000
+_SIG_CACHE_MAX_NAME = 4096
+_SIG_CACHE_MAX_PATTERN = 65_536
+# b"\x01" 标记通配位，b"\x00" 标记 0xFF 精确位（给 _build_plan 的 C 级查找用）
+_WILDCARD_FLAG_TABLE = bytes(0 if value == 0xFF else 1 for value in range(256))
+_WILDCARD_FLAG = b"\x01"
+
+
+def _sig_cache_path(
+    cache_dir: Path | str,
+    identity: tuple[str, int, int],
+    filter_key: tuple[str, int] | None,
+) -> Path:
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(f"peid-cache-v{_SIG_CACHE_SCHEMA}\0".encode("ascii"))
+    digest.update(str(identity[0]).encode("utf-8", "surrogatepass"))
+    digest.update(b"\0")
+    digest.update(f"{int(identity[1])}:{int(identity[2])}".encode("ascii"))
+    digest.update(b"\0")
+    if filter_key is None:
+        digest.update(b"filter:none\0")
+    else:
+        digest.update(b"filter:")
+        digest.update(str(filter_key[0]).encode("utf-8", "surrogatepass"))
+        digest.update(b"\0")
+        digest.update(str(int(filter_key[1])).encode("ascii"))
+        digest.update(b"\0")
+    return Path(cache_dir) / f"peid-{digest.hexdigest()}.bin"
+
+
+def _decode_sig_cache(raw: bytes) -> tuple[PackerSignature, ...] | None:
+    header_size = _SIG_CACHE_HEADER.size
+    if len(raw) < header_size:
+        return None
+    try:
+        magic, schema, count, payload_len, crc, reserved = (
+            _SIG_CACHE_HEADER.unpack_from(raw, 0)
+        )
+    except struct.error:
+        return None
+    if (
+        magic != _SIG_CACHE_MAGIC
+        or schema != _SIG_CACHE_SCHEMA
+        or reserved != 0
+        or count > _SIG_CACHE_MAX_COUNT
+        or payload_len != len(raw) - header_size
+    ):
+        return None
+    payload = memoryview(raw)[header_size:]
+    if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+        return None
+    signatures: list[PackerSignature] = []
+    offset = 0
+    total = len(payload)
+    record_size = _SIG_CACHE_RECORD.size
+    try:
+        for _ in range(int(count)):
+            if offset + record_size > total:
+                return None
+            name_len, pattern_len, mask_len, ep_only = _SIG_CACHE_RECORD.unpack_from(
+                payload, offset
+            )
+            offset += record_size
+            if (
+                pattern_len == 0
+                or pattern_len != mask_len
+                or ep_only not in (0, 1)
+                or name_len > _SIG_CACHE_MAX_NAME
+                or pattern_len > _SIG_CACHE_MAX_PATTERN
+                or offset + name_len + pattern_len + mask_len > total
+            ):
+                return None
+            name = bytes(payload[offset : offset + name_len]).decode(
+                "utf-8", "surrogatepass"
+            )
+            offset += name_len
+            pattern = bytes(payload[offset : offset + pattern_len])
+            offset += pattern_len
+            mask = bytes(payload[offset : offset + mask_len])
+            offset += mask_len
+            signatures.append(
+                PackerSignature(name, pattern, mask, bool(ep_only), int(pattern_len))
+            )
+    except (struct.error, UnicodeError, ValueError):
+        return None
+    if offset != total:
+        return None
+    return tuple(signatures)
+
+
+def _encode_sig_cache(signatures: tuple[PackerSignature, ...]) -> bytes | None:
+    payload = bytearray()
+    for sig in signatures:
+        name = sig.name.encode("utf-8", "surrogatepass")
+        pattern = bytes(sig.pattern)
+        mask = bytes(sig.mask)
+        if (
+            not pattern
+            or len(pattern) != len(mask)
+            or len(name) > _SIG_CACHE_MAX_NAME
+            or len(pattern) > _SIG_CACHE_MAX_PATTERN
+        ):
+            return None
+        payload.extend(
+            _SIG_CACHE_RECORD.pack(
+                len(name), len(pattern), len(mask), 1 if sig.ep_only else 0
+            )
+        )
+        payload.extend(name)
+        payload.extend(pattern)
+        payload.extend(mask)
+    header = _SIG_CACHE_HEADER.pack(
+        _SIG_CACHE_MAGIC,
+        _SIG_CACHE_SCHEMA,
+        len(signatures),
+        len(payload),
+        zlib.crc32(payload) & 0xFFFFFFFF,
+        0,
+    )
+    return bytes(header) + payload
+
+
+def _load_sig_disk_cache(
+    cache_path: Path,
+) -> tuple[PackerSignature, ...] | None:
+    try:
+        if cache_path.stat().st_size > _SIG_CACHE_MAX_BYTES:
+            return None
+        raw = cache_path.read_bytes()
+    except OSError:
+        return None
+    return _decode_sig_cache(raw)
+
+
+def _store_sig_disk_cache(
+    cache_path: Path, signatures: tuple[PackerSignature, ...],
+) -> None:
+    data = _encode_sig_cache(signatures)
+    if data is None:
+        return
+    tmp_path = ""
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=cache_path.name + ".", suffix=".tmp",
+            dir=str(cache_path.parent),
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, cache_path)
+        tmp_path = ""
+    except OSError:
+        pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 def _build_plan(sig: PackerSignature) -> _SigPlan:
+    """拆出连续精确段与通配位；用 bytes.find 跳过精确段，减少逐字节 Python 循环。"""
+    mask = sig.mask
+    pattern = sig.pattern
+    flags = mask.translate(_WILDCARD_FLAG_TABLE)
     runs: list[tuple[int, int, bytes]] = []
     wilds: list[tuple[int, int, int]] = []
-    start: int | None = None
-    for i, mk in enumerate(sig.mask):
-        if mk == 0xFF:
-            if start is None:
-                start = i
-            continue
-        if start is not None:
-            runs.append((start, i, sig.pattern[start:i]))
-            start = None
-        wilds.append((i, mk, sig.pattern[i]))
-    if start is not None:
-        runs.append((start, sig.length, sig.pattern[start:]))
+    pos = 0
+    mask_len = len(mask)
+    while pos < mask_len:
+        wild = flags.find(_WILDCARD_FLAG, pos)
+        if wild < 0:
+            if pos < sig.length:
+                runs.append((pos, sig.length, pattern[pos:]))
+            break
+        if wild > pos:
+            runs.append((pos, wild, pattern[pos:wild]))
+        wilds.append((wild, mask[wild], pattern[wild]))
+        pos = wild + 1
     return _SigPlan(sig.length, tuple(runs), tuple(wilds))
 
 
@@ -506,8 +684,17 @@ def _sams_backend_generation() -> int:
         return 0
 
 
-def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _PeidIndex:
-    """db 文件 (mtime, size) + SAMS 后端代数的进程内缓存：切换 DLL 后缓存失效。"""
+def _cached_index(
+    db_path: Path | str,
+    name_filter: re.Pattern[str] | None,
+    *,
+    cache_dir: Path | str | None = None,
+) -> _PeidIndex:
+    """db 文件 (mtime, size) + SAMS 后端代数的进程内缓存：切换 DLL 后缓存失效。
+
+    传入 ``cache_dir`` 时，解析后的签名表还会按 db 身份/过滤器/结构版本写入
+    紧凑二进制派生缓存；跨进程命中可跳过 userdb 文本解析与分词。
+    """
     path = Path(db_path)
     identity = _db_identity(path)
     filter_key = (
@@ -528,8 +715,18 @@ def _cached_index(db_path: Path | str, name_filter: re.Pattern[str] | None) -> _
     with _CACHE_LOCK:
         selected = _SIG_CACHE.get(sig_key)
     if selected is None:
-        parsed = tuple(load_signatures(path, name_filter=name_filter))
-        selected = parsed
+        disk_path = (
+            _sig_cache_path(cache_dir, identity, filter_key)
+            if cache_dir is not None else None
+        )
+        loaded = _load_sig_disk_cache(disk_path) if disk_path is not None else None
+        if loaded is not None:
+            selected = loaded
+        else:
+            parsed = tuple(load_signatures(path, name_filter=name_filter))
+            selected = parsed
+            if disk_path is not None:
+                _store_sig_disk_cache(disk_path, selected)
         with _CACHE_LOCK:
             if len(_SIG_CACHE) >= _INDEX_CACHE_MAX and sig_key not in _SIG_CACHE:
                 _SIG_CACHE.pop(next(iter(_SIG_CACHE)), None)
@@ -565,6 +762,7 @@ class PeidMatcher:
         name_filter: re.Pattern[str] | None = None,
         *,
         preload: Sequence[tuple[str, bytes, bytes, bool]] | None = None,
+        cache_dir: Path | str | None = None,
     ) -> None:
         if signatures is None and preload is not None:
             # 父进程已经解析过 userdb；worker 直接重建不可变索引，省掉
@@ -577,7 +775,7 @@ class PeidMatcher:
             index = _build_index(loaded)
         elif signatures is None:
             # 绝大多数场景（engine / vmunpack / 测试）都从 db 构造：走进程内缓存
-            index = _cached_index(db_path, name_filter)
+            index = _cached_index(db_path, name_filter, cache_dir=cache_dir)
         else:
             # 自定义签名列表不进缓存（调用方可能持有可变对象）
             selected = (

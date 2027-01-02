@@ -1,5 +1,14 @@
 # 升级日志
 
+## 2027-01-02（扫描准备再提速：规则树并行遍历、PEiD 解析缓存与索引键复用）
+
+- `dreamav/rules/tree_scan.py`：规则树遍历改为有界线程队列（最多 16 个 worker，`queue.join` 等待子目录发现完成），保持重解析点跳过、manifest/摘要排序语义不变；本机完整规则树（202 目录 / 631 个规则文件）单次扫描约 0.16–0.20s→0.05s。
+- `dreamav/packers/peid.py` / `dreamav/scan/engine.py`：解析后的 PEiD 签名表按 db 身份（路径/mtime_ns/size）、名称过滤器和结构版本写入定长二进制派生缓存（非 pickle，表头魔数/长度/CRC 校验、限制条数与字段长度，损坏/截断/尾随自动回退重解析并原子重写）；缓存开启时引擎传入 `data/cache/peid`，关闭缓存时不落盘；同时用 `bytes.find` 跳过精确段优化 `_build_plan`。新进程冷读 userdb 约 0.13s→0.05s（2904 条签名，含重建索引），完整初始化仍受磁盘负载影响。
+- `dreamav/scan/engine.py` / `dreamav/gui_web/api.py`：修复增量索引命名空间未绑定规则与模型的问题——引擎首次计算并缓存完整规则/模型/阈值基础命名空间（复用 YARA 已扫描的规则摘要），API 的 `_scan_index_namespace()` 复用它再追加引擎选择与深度；规则/模型更新后旧 clean 索引不再被错误复用，同时避免每次扫描重复读取代码摘要。
+- `dreamav/scan/index.py` / `dreamav/gui_web/api.py`：`lookup_batch(..., keys=...)` 支持传入已归一化路径键，缓存命中扫描在 feed 阶段归一化一次并在 record 复用，避免同一路径重复 `abspath/normcase`；20k 合成路径归一化约 28ms，属热路径小优化。
+- 新增 `tests/test_scan_rules_namespace_key.py`（6 项）与 `tests/test_peid_disk_cache.py`（3 项）：规则树并行结果与串行逐项一致、索引键参数与异常、命名空间复用/回退/规则摘要传递、PEiD 磁盘缓存跨进程命中/损坏自愈/过滤器与 db 变化失效、缓存扫描每文件仅归一化一次。
+验证：相关回归 104 passed（`test_scan*`、`test_peid_disk_cache.py`、`test_hvm_packer_fingerprints.py`、`test_desktop_unicode_assets.py`）；规则树本机基准约 0.16–0.20s→0.05s；PEiD 2904 条签名冷启动约 0.13s→0.05s；未运行恶意样本、驱动、动态沙箱或完整 GUI。
+
 ## 2027-01-02（扫描热路径：缓存命中免 Path 往返、明细日志批量缓冲写入）
 
 - `_cached_result` 接受 `str | Path`，增量索引命中时直接把 walker 的 `entry.path` 传入，不再为每个缓存命中构造 `Path` 再 `str()` 转回；热扫描时仍完整保留日志与结果对象。

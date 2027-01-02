@@ -223,6 +223,27 @@ def _cached_result(path: str | Path, size: int, hit: dict[str, Any]) -> ScanResu
     )
 
 
+def _scan_index_namespace(engine: Any, selection: str, depth: int) -> str:
+    """增量索引命名空间：优先复用引擎已算好的规则/模型基础串。
+
+    旧实现只调用 ``namespace_for(config)``，没有传规则目录与模型列表，导致
+    规则或模型更新后增量索引里的旧 clean 结论仍可能被复用。引擎已按完整
+    模型/规则摘要算好基础命名空间，这里直接复用并补充引擎选择与深度。
+    """
+    from ..scan.cache import namespace_for
+
+    base = ""
+    getter = getattr(engine, "base_cache_namespace", None)
+    if callable(getter):
+        try:
+            base = str(getter() or "")
+        except Exception:  # noqa: BLE001 - 退回到旧算法，不阻断扫描
+            base = ""
+    if not base:
+        base = str(namespace_for(getattr(engine, "config", None)))
+    return f"{base}|engines={selection}|depth={int(depth)}"
+
+
 MAX_SAFE_RESULTS = 4000
 
 
@@ -803,21 +824,21 @@ class WebApi:
             if self._scan_use_index:
                 try:
                     from ..config import CACHE_DIR
-                    from ..scan.cache import namespace_for
                     from ..scan.index import ScanIndex
 
                     # 引擎选择/深度也进命名空间：只用哈希名单扫过的 clean 结论，
                     # 不能被「后续开了 YARA 的快速扫描」直接复用。
                     selection = ",".join(sorted(self._scan_engines or []))
-                    namespace = (f"{namespace_for(self.engine.config)}"
-                                 f"|engines={selection}|depth={self._scan_depth}")
+                    namespace = _scan_index_namespace(
+                        self.engine, selection, self._scan_depth,
+                    )
                     index = ScanIndex(CACHE_DIR / "scan_index.sqlite", namespace).open()
                 except Exception as exc:  # noqa: BLE001 - 索引坏了就全量扫
                     log.warning("增量索引不可用: %s", exc)
                     index = None
 
             seen: set[str] = set()
-            cached_pending: deque[ScanResult] = deque()
+            cached_pending: deque[tuple[ScanResult, str | None]] = deque()
             discovered = 0
             walk_stats: dict[str, int] = {
                 "reparse_skipped": 0, "reparse_dirs": 0, "reparse_files": 0,
@@ -843,10 +864,14 @@ class WebApi:
                     self._progress.update(counts)
                 self._emit({"type": "progress", **counts})
 
-            def record(result: ScanResult, *, cached: bool = False) -> None:
-                path_text = os.fspath(result.path)
-                key = os.path.normcase(path_text if os.path.isabs(path_text)
-                                        else os.path.abspath(path_text))
+            def record(result: ScanResult, *, cached: bool = False,
+                       norm_path: str | None = None) -> None:
+                if norm_path is None:
+                    path_text = os.fspath(result.path)
+                    key = os.path.normcase(path_text if os.path.isabs(path_text)
+                                            else os.path.abspath(path_text))
+                else:
+                    key = norm_path
                 if key in seen:
                     return
                 seen.add(key)
@@ -892,7 +917,8 @@ class WebApi:
 
             def drain_cached() -> None:
                 while cached_pending:
-                    record(cached_pending.popleft(), cached=True)
+                    pending_result, pending_key = cached_pending.popleft()
+                    record(pending_result, cached=True, norm_path=pending_key)
                 emit_progress()
 
             def feed() -> Iterator[str]:
@@ -914,18 +940,25 @@ class WebApi:
                         break
                     if self._stop.is_set():
                         return
+                    batch_keys: list[str] | None = None
                     if use_index:
-                        hits = index.lookup_batch([
-                            (entry.path, entry.size, entry.mtime_ns) for entry in batch
-                        ])
+                        batch_keys = [index.key(entry.path) for entry in batch]
+                        hits = index.lookup_batch(
+                            [(entry.path, entry.size, entry.mtime_ns) for entry in batch],
+                            keys=batch_keys,
+                        )
                     else:
                         hits = [None] * len(batch)
-                    for entry, hit in zip(batch, hits):
+                    for i, (entry, hit) in enumerate(zip(batch, hits)):
                         if self._stop.is_set():
                             return
                         discovered += 1
                         if hit is not None:
-                            cached_pending.append(_cached_result(entry.path, entry.size, hit))
+                            cached_key = batch_keys[i] if batch_keys is not None else None
+                            cached_pending.append((
+                                _cached_result(entry.path, entry.size, hit),
+                                cached_key,
+                            ))
                             if len(cached_pending) >= 64:
                                 drain_cached()
                             continue

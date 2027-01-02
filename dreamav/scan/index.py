@@ -412,14 +412,24 @@ class ScanIndex:
         return {"verdict": str(row[0]), "score": float(row[1] or 0.0), "sha256": str(row[2] or "")}
 
     def lookup_batch(
-        self, entries: list[tuple[str | Path, int, int]],
+        self,
+        entries: list[tuple[str | Path, int, int]],
+        *,
+        keys: list[str] | None = None,
     ) -> list[dict[str, Any] | None]:
-        """批量查询增量索引，减少全盘缓存命中时的逐条 SQL 往返。"""
+        """批量查询增量索引，减少全盘缓存命中时的逐条 SQL 往返。
+
+        ``keys`` 可传入调用方已归一化的路径键（``ScanIndex.key()``），避免
+        同一批文件在调用方与索引之间重复调用 ``abspath/normcase``。
+        """
         if not entries:
             return []
         if not self.available:
             return [None] * len(entries)
-        keys = [self.key(path) for path, _, _ in entries]
+        if keys is None:
+            keys = [self.key(path) for path, _, _ in entries]
+        elif len(keys) != len(entries):
+            raise ValueError("keys must match entries length")
         if self._mem is not None:
             mem = self._mem
             digest = self._path_digest
