@@ -229,6 +229,34 @@ def test_sshd_config_file_errors(tmp_path) -> None:
     assert row["severity"] == "critical" and "staging_sshd_config" in row["issues"]
 
 
+def test_sshd_config_tunnel_and_user_environment_rules() -> None:
+    enabled = g.analyze_sshd_config({
+        "kind": "sshd_config",
+        "text": "PasswordAuthentication no\nPermitTunnel yes\nPermitUserEnvironment yes\n",
+    })
+    assert enabled["severity"] == "high"
+    assert {"sshd_permit_tunnel", "sshd_permit_user_environment"} <= set(enabled["issues"])
+
+    p2p = g.analyze_sshd_config({
+        "kind": "sshd_config",
+        "text": "PasswordAuthentication no\nPermitTunnel point-to-point\n",
+    })
+    assert p2p["severity"] == "medium" and "sshd_permit_tunnel" in p2p["issues"]
+
+    disabled = g.analyze_sshd_config({
+        "kind": "sshd_config",
+        "text": "PasswordAuthentication no\nPermitTunnel no\nPermitUserEnvironment no\n",
+    })
+    assert disabled["severity"] == "none" and disabled["risky"] is False
+
+    match = g.analyze_sshd_config({
+        "kind": "sshd_config",
+        "text": "PasswordAuthentication no\nMatch User backup\n"
+                "  PermitTunnel yes\n  PermitUserEnvironment yes\n",
+    })
+    assert match["severity"] == "high" and "Match User backup" in match["risk_reason"]
+
+
 # ------------------------------------------------------------------ authorized keys
 def test_authorized_keys_parsing_and_rules() -> None:
     ed_line = _key_line("ssh-ed25519", ED_BLOB, options='command="echo hi",from="*.example.com"', comment="me")

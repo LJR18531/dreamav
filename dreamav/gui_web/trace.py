@@ -1283,13 +1283,20 @@ def attach_relations(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------- 导出
+def _csv_safe_cell(value: Any) -> Any:
+    """防止攻击链 CSV 被表格软件当作公式执行（仅处理字符串单元格）。"""
+    if isinstance(value, str) and value and value[0] in "=+-@\t\r":
+        return "'" + value
+    return value
+
+
 def _trace_csv(trace: dict[str, Any]) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["序号", "时间", "时间戳", "操作类型", "进程", "进程路径", "PID", "操作目标",
                      "最终裁决", "严重度", "规则", "ATT&CK", "命令行", "说明", "来源"])
     for position, node in enumerate(trace.get("nodes") or [], start=1):
-        writer.writerow([
+        writer.writerow([_csv_safe_cell(value) for value in (
             position, node.get("time") or node.get("time_hms") or "",
             node.get("ts") or "", node.get("action_type") or "",
             node.get("process") or "", node.get("process_path") or "",
@@ -1299,7 +1306,7 @@ def _trace_csv(trace: dict[str, Any]) -> str:
             node.get("rule_id") or "", node.get("technique") or "",
             node.get("command") or "", node.get("detail") or "",
             node.get("source_label") or node.get("source") or "",
-        ])
+        )])
     return buffer.getvalue()
 
 
@@ -1958,45 +1965,59 @@ def export_trace(trace: dict[str, Any], fmt: str = "json",
     base = Path(out_dir) if out_dir else Path("data") / "reports" / "traces"
     if fmt == "zip":
         return export_bundle([trace], "zip", out_dir=base, include_commands=include_commands)
-    base.mkdir(parents=True, exist_ok=True)
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "error": f"创建导出目录失败：{type(exc).__name__}: {exc}"}
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe_id = "".join(ch for ch in str(trace.get("id") or "trace") if ch.isalnum() or ch in "-_")[:24]
-    name = f"DreamAV-trace-{safe_id}-{stamp}.{fmt}"
-    path = base / name
+    path = _unique_path(base, f"DreamAV-trace-{safe_id}-{stamp}.{fmt}")
     prepared = _redact_trace(trace, include_commands)
-    binary: bytes | None = None
+    integrity = _trace_integrity(prepared)
+    data: bytes | None = None
     if fmt == "json":
-        payload = _export_payload(trace, include_commands)
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-        encoding = "utf-8"
+        payload = {
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "generator": "DreamAV ThreatTrace",
+            "options": {"include_commands": bool(include_commands)},
+            "integrity": integrity,
+            "trace": prepared,
+        }
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     elif fmt == "csv":
-        text = _trace_csv(prepared)
-        encoding = "utf-8-sig"
+        data = _trace_csv(prepared).encode("utf-8-sig")
     elif fmt == "html":
-        text = _trace_html(prepared)
-        encoding = "utf-8"
+        data = _trace_html(prepared).encode("utf-8")
     elif fmt == "svg":
-        text = _trace_svg(prepared)
-        encoding = "utf-8"
+        data = _trace_svg(prepared).encode("utf-8")
     else:
         try:
-            binary = _trace_png(prepared)
+            data = _trace_png(prepared)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"生成 PNG 失败：{type(exc).__name__}: {exc}"}
-        text = ""
-        encoding = "utf-8"
+    temp_path: Path | None = None
     try:
-        if binary is not None:
-            path.write_bytes(binary)
-        else:
-            with open(path, "w", encoding=encoding, newline="") as handle:
-                handle.write(text)
+        # 同目录临时文件 + 原子替换，避免并发导出或写入中断留下半截报告。
+        fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(base))
+        os.close(fd)
+        temp_path = Path(temp_name)
+        temp_path.write_bytes(data)
+        os.replace(temp_path, path)
+        temp_path = None
     except OSError as exc:
         return {"ok": False, "error": f"写入导出文件失败：{type(exc).__name__}: {exc}"}
+    finally:
+        if temp_path is not None:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
     label = {"json": "JSON 数据", "csv": "CSV 时间线", "html": "HTML 报告",
              "svg": "SVG 攻击链长图", "png": "PNG 攻击链长图"}[fmt]
-    return {"ok": True, "path": str(path), "filename": name, "format": fmt, "label": label,
-            "size": path.stat().st_size}
+    return {"ok": True, "path": str(path), "filename": path.name, "format": fmt, "label": label,
+            "size": len(data), "bytes": len(data), "sha256": _sha256_bytes(data),
+            "integrity": integrity}
 
 
 def _range_cutoff(range_key: str, now: float | None = None) -> float:

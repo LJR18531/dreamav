@@ -1,5 +1,10 @@
 # 升级日志
 
+## 2027-01-02（威胁溯源导出加固、时间线元数据修复与 SSH 隧道防护）
+
+威胁溯源 CSV 导出增加公式注入防护，单案件导出改为唯一文件名与原子替换并返回校验值；时间线 meta 超限时保持合法 JSON，保留关联键并截短最长字段；远程访问巡检新增 sshd PermitTunnel 与 PermitUserEnvironment 风险规则，覆盖全局和 Match 块。
+验证：pytest tests/test_timeline.py tests/test_threat_trace.py tests/test_remote_access_guard_081.py 30 passed。
+
 ## 2027-01-02（日志中心全来源 Rust 化与安全日志加固）
 
 日志中心 app/security 文本日志改由 Rust 原生解析、筛选，六类日志统一走原生快路径；补齐守卫字段标签、分类映射与 persist 过滤，并修复运行日志分类多出前导点的问题。全局日志搜索覆盖全部六类来源并按时间倒序；安全日志导出对 0/负数/非数字条数安全处理，容忍损坏字节。

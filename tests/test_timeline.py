@@ -56,3 +56,28 @@ def test_timeline_process_tree_uses_ancestry(tmp_path: Path) -> None:
     assert nodes[20]["ppid"] == 10
     assert nodes[10]["ppid"] == 4
     assert 20 in nodes[10]["children"]
+
+
+def test_timeline_meta_overflow_keeps_valid_json(tmp_path: Path) -> None:
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    assert store.add({
+        "ts": 100.0, "kind": "process", "action": "blocked", "process": "evil.exe",
+        "pid": 42, "correlation": "C" * 7000, "technique": "T1055",
+        "detection": "内存注入", "reasons": ["x" * 7000],
+    })
+    rows = store.query(limit=1)
+    assert len(rows) == 1
+    meta = rows[0]["meta"]
+    assert meta["technique"] == "T1055" and meta["detection"] == "内存注入"
+    assert isinstance(meta["correlation"], str) and meta["correlation"].endswith("…")
+    assert len(meta["correlation"]) < 6000
+    assert rows[0]["technique"] == "T1055"
+    assert "reasons" not in meta
+
+    # 仅含超大非标量字段时安全降级为空 meta，不写入截断的非法 JSON。
+    assert store.add({
+        "ts": 101.0, "kind": "process", "action": "observed", "process": "other.exe",
+        "pid": 43, "reasons": ["y" * 7000],
+    })
+    other = next(row for row in store.query(limit=10) if row["process"] == "other.exe")
+    assert other["meta"] == {}

@@ -21,6 +21,7 @@
   RemoteRegistry 自动启动 medium、手动 low；Telnet 未禁用 high；
 - sshd 显式 ``PermitRootLogin yes`` high、密码认证有效开启（默认开启）medium、
   空密码 high、GatewayPorts yes high / clientspecified medium、StrictModes no medium、
+  PermitTunnel yes/ethernet high / point-to-point medium、PermitUserEnvironment yes high、
   AuthorizedKeysFile 指向 UNC/暂存目录 high 或含 ``..`` medium；sshd_config 位于用户可写/
   暂存目录 high/critical；
 - 授权公钥：RSA < 2048 位 medium、ssh-dss medium、强制命令含 PowerShell/下载/编码 high、
@@ -587,6 +588,22 @@ def analyze_sshd_config(record: dict[str, Any]) -> dict[str, Any]:
         if strict is not None and strict.lower() == "no":
             add("medium", "sshd_strict_modes_disabled",
                 f"sshd_config 关闭 StrictModes（StrictModes no）{suffix}，弱权限的公钥/配置文件仍会被接受")
+        tunnel = _first_ssh_value(mapping, "permittunnel")
+        if tunnel is not None and tunnel.lower() not in ("no", ""):
+            tunnel_low = tunnel.lower()
+            if tunnel_low in ("yes", "ethernet"):
+                add("high", "sshd_permit_tunnel",
+                    f"sshd_config 允许建立 SSH 隧道（PermitTunnel {tunnel}）{suffix}，"
+                    "可绕过网络边界转发流量，建议保持默认 PermitTunnel no")
+            else:
+                add("medium", "sshd_permit_tunnel",
+                    f"sshd_config 允许点对点 SSH 隧道（PermitTunnel {tunnel}）{suffix}，"
+                    "请确认是否确需 VPN 式端到端转发")
+        user_env = _first_ssh_value(mapping, "permituserenvironment")
+        if user_env is not None and user_env.lower() == "yes":
+            add("high", "sshd_permit_user_environment",
+                f"sshd_config 启用用户环境文件（PermitUserEnvironment yes）{suffix}，"
+                "用户可覆盖登录环境变量，可能绕过受限命令或会话隔离")
         authorized = _first_ssh_value(mapping, "authorizedkeysfile")
         if authorized:
             for token in authorized.split():

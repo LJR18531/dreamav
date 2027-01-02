@@ -88,12 +88,34 @@ def _extract_meta(event: dict[str, Any]) -> str:
         text = json.dumps(meta, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         return ""
-    if len(text) > _META_LIMIT:
-        # 超大字段优先丢弃体积大的说明性字段，保留关联键。
-        compact = {key: value for key, value in meta.items()
-                   if isinstance(value, (str, int, float, bool))}
-        text = json.dumps(compact, ensure_ascii=False, default=str)[:_META_LIMIT]
-    return text
+    if len(text) <= _META_LIMIT:
+        return text
+    # 超大字段优先丢弃体积大的说明性字段，保留关联键；仍超限时截短最长字符串，
+    # 并确保最终写入 SQLite 的 meta 始终是合法 JSON（不能按字符硬切）。
+    compact = {key: value for key, value in meta.items()
+               if isinstance(value, (str, int, float, bool))}
+    if not compact:
+        return ""
+    while compact:
+        text = json.dumps(compact, ensure_ascii=False, default=str)
+        if len(text) <= _META_LIMIT:
+            return text
+        longest_key = ""
+        longest_len = 0
+        for key, value in compact.items():
+            if isinstance(value, str) and len(value) > longest_len:
+                longest_key = key
+                longest_len = len(value)
+        if longest_key and longest_len > 16:
+            overflow = len(text) - _META_LIMIT
+            keep = longest_len - overflow - 1
+            if keep < 16:
+                keep = max(8, longest_len // 2)
+            compact[longest_key] = compact[longest_key][:keep] + "…"
+            continue
+        # 标量字符串都已很短仍超限：移除末尾（最低优先级）字段，保留合法 JSON。
+        compact.popitem()
+    return ""
 
 
 def _derive_severity(severity: Any, verdict: Any) -> str:

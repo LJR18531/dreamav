@@ -703,3 +703,35 @@ def test_trace_batch_ignore_unignore_clear_and_export_bundle(tmp_path: Path) -> 
     assert payload["integrity"]["trace_sha256"] in html_text
     bad_zip = export_trace(trace, "zip", out_dir=out)
     assert bad_zip["ok"] is True and bad_zip["format"] == "zip"
+
+
+def test_export_trace_atomic_unique_csv_safe_and_metadata(tmp_path: Path) -> None:
+    import csv
+    import io
+
+    trace = json.loads(json.dumps(build_traces(_chain_events())[0], ensure_ascii=False))
+    trace["nodes"][1]["command"] = "=cmd|' /C calc'!A0"
+    trace["nodes"][1]["detail"] = "+SUM(1,1)"
+    out = tmp_path / "out"
+    first = export_trace(trace, "csv", out_dir=out)
+    second = export_trace(trace, "csv", out_dir=out)
+    assert first["ok"] is True and second["ok"] is True
+    assert first["path"] != second["path"]
+    first_bytes = Path(first["path"]).read_bytes()
+    assert first["bytes"] == first["size"] == len(first_bytes)
+    assert first["sha256"] == hashlib.sha256(first_bytes).hexdigest()
+    assert len(first["integrity"]["trace_sha256"]) == 64
+    rows = list(csv.reader(io.StringIO(first_bytes.decode("utf-8-sig"))))
+    assert len(rows) == 7
+    assert rows[2][12] == "'=cmd|' /C calc'!A0"
+    assert rows[2][13] == "'+SUM(1,1)"
+
+    json_res = export_trace(trace, "json", out_dir=out)
+    assert json_res["ok"] is True
+    payload = json.loads(Path(json_res["path"]).read_text(encoding="utf-8"))
+    assert json_res["integrity"]["trace_sha256"] == payload["integrity"]["trace_sha256"]
+
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    failed = export_trace(trace, "json", out_dir=blocked)
+    assert failed["ok"] is False and "创建导出目录失败" in failed["error"]
