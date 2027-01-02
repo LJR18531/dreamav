@@ -317,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             import os
             import threading
             from ..guard.ransom_backup import PreWriteBackupBroker
-            from .filter_client import BACKUP_PORT, FilterClient
+            from .filter_client import BACKUP_PORT
             backup_dir = args.backup_dir or os.path.join(
                 os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
                 "DreamAV", "RansomBackups")

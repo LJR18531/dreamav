@@ -423,7 +423,7 @@ def test_performance_prefilter_cache_and_hash_fields(tmp_path: Path) -> None:
             "id": f"rs_file_{index}", "name": f"文件哈希 {index}", "template": "custom",
             "expression": {"all": [
                 {"field": "event.kind", "op": "eq", "value": "file"},
-                {"field": "process.sha256", "op": "eq", "value": f"{index:064x}"},
+                {"field": "file.sha256", "op": "eq", "value": f"{index:064x}"},
             ]},
             "actions": ["observe"],
         })["ok"]
@@ -453,7 +453,7 @@ def test_performance_prefilter_cache_and_hash_fields(tmp_path: Path) -> None:
         "id": "rs_disabled", "name": "停用文件规则", "template": "custom", "enabled": False,
         "expression": {"all": [
             {"field": "event.kind", "op": "eq", "value": "file"},
-            {"field": "process.sha256", "op": "eq", "value": "f" * 64},
+            {"field": "file.sha256", "op": "eq", "value": "f" * 64},
         ]},
         "actions": ["observe"],
     })["ok"]

@@ -210,7 +210,7 @@ def resolve_field(event: dict[str, Any], field_name: str) -> Any:
     path = _text(event.get("path") or event.get("target") or event.get("target_path"))
     if name == "process.path":
         kind = _text(resolve_field(event, "event.kind")).casefold()
-        return _text(event.get("path")) if kind in ("", "process", "execution") else ""
+        return _text(event.get("path")) if kind in ("", "process", "execution", "network", "memory", "driver") else ""
     if name == "process.name":
         raw = event.get("process_name") or event.get("name") or event.get("proc")
         return _text(raw) if raw else _basename(resolve_field(event, "process.path"))

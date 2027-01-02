@@ -25,7 +25,7 @@ def test_kernel_package_version_matches_protocol_and_client():
     inf = (DRIVER / "DreamAVKernel/DreamAVKernel.inf").read_text(encoding="utf-8")
     assert re.findall(r"^DriverVer=[^,]+,([0-9.]+)$", inf, re.M) == [VERSION + ".0"]
     assert f'DreamAVPackageId,0x00000000,"DreamAVKernel-{VERSION}"' in inf
-    helper = (DRIVER / "kernel-package.ps1").read_text(encoding="ascii")
+    helper = (DRIVER / "kernel-package.ps1").read_text(encoding="utf-8-sig")
     assert f"return '{VERSION}'" in helper
     build = (DRIVER / "build.ps1").read_text(encoding="utf-8-sig")
     assert "driver_version = (Get-DreamAVKernelVersion)" in build
@@ -110,7 +110,7 @@ function Expect-Rejection($dir, $reason) {
 }
 $identity = Check-Fixture 'current'
 if ($identity.PackageId -ne ('DreamAVKernel-' + (Get-DreamAVKernelVersion)) -or
-    $identity.Sha256 -ne (Get-FileHash -LiteralPath 'current/DreamAVKernel.sys' -Algorithm SHA256).Hash) {
+    $identity.Sha256 -ne (Get-DreamAVFileSha256 -Path 'current/DreamAVKernel.sys')) {
     throw 'Wrong package identity'
 }
 foreach ($case in 'legacy','wrongconfig','wrongarch') { Expect-Rejection $case 'incompatible' }

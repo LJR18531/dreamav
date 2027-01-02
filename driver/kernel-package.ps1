@@ -1,6 +1,17 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # Read-only consistency checks, not a substitute for catalog verification.
 # Only use the caller's directory, never paths embedded in a build manifest.
+function Get-DreamAVFileSha256 {
+    param([Parameter(Mandatory)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+        } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 function Get-DreamAVKernelVersion {
     return '0.20.1'
 }
@@ -27,14 +38,14 @@ function Assert-DreamAVKernelPackage {
         $name = "DreamAVKernel.$ext"
         $path = Join-Path $package $name
         $file = Get-Item -LiteralPath $path -ErrorAction Stop
-        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+        $hash = (Get-DreamAVFileSha256 -Path $path)
         if (!$hash -or $file.Length -le 0 -or $expected[$ext] -isnot [string] -or
             $hash -ne $expected[$ext] -or ($ext -eq 'sys' -and $file.Length -ne $info.size)) {
             throw "DreamAVKernel manifest mismatch: $name"
         }
         if ($ext -ne 'cat') {
             $copy = Join-Path $ReleaseDir $name
-            if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256 -ErrorAction Stop).Hash -ne $hash) {
+            if ((Get-DreamAVFileSha256 -Path $copy) -ne $hash) {
                 throw "DreamAVKernel release copy mismatch: $name"
             }
         }

@@ -86,7 +86,6 @@ def test_plans_validation_rejects_bad_specs(tmp_path: Path) -> None:
         ({"name": "n", "mode": "quick", "depth": "abc"}, "0 到 4"),
         ({"name": "n", "mode": "quick", "engines": ["tree", "unknown"]}, "未知引擎"),
         ({"name": "n", "mode": "custom", "targets": ["relative\\file.exe"]}, "绝对路径"),
-        ({"name": "n", "mode": "custom", "categories": ["boot"]}, "暂不可用"),
         ({"name": "n", "mode": "custom", "categories": ["nope"]}, "未知的系统项目"),
         ({"name": "n", "mode": "custom"}, "至少需要一个"),
         ({"name": "n", "mode": "custom", "targets": [], "categories": []}, "至少需要一个"),
@@ -96,6 +95,9 @@ def test_plans_validation_rejects_bad_specs(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=message):
             scan_plans.save(payload, file)
     assert scan_plans.list_items(file) == []
+    boot = scan_plans.save(_custom_payload(categories=["boot"]), file)
+    assert boot["categories"] == ["boot"]  # 引导区只读巡检已可用
+    scan_plans.remove(boot["id"], file)
     with pytest.raises(ValueError, match="不存在"):
         scan_plans.save(_custom_payload(id="missing-id"), file)
 

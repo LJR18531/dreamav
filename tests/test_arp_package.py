@@ -18,7 +18,7 @@ def test_arp_package_identity_and_contents(tmp_path):
     if not shells:
         pytest.skip("No PowerShell")
     helper = DRIVER / "arp-package.ps1"
-    helper.read_text(encoding="ascii")  # Compatible with Windows PowerShell 5.1 without a BOM.
+    helper.read_text(encoding="utf-8-sig")  # Windows PowerShell 5.1 needs UTF-8 BOM.
     shutil.copyfile(helper, tmp_path / "check.ps1")
     source = (DRIVER / "DreamAVArp/DreamAVArp.inf").read_bytes()
     rejected = []
@@ -104,7 +104,7 @@ function Get-AuthenticodeSignature {
 foreach ($name in 'current','debug') {
     $config = if ($name -eq 'debug') { 'Debug' } else { 'Release' }
     $actual = Assert-DreamAVArpPackage -Package $name -Configuration $config
-    $expected = (Get-FileHash -LiteralPath "$name/DreamAVArp.sys" -Algorithm SHA256).Hash
+    $expected = Get-DreamAVFileSha256 -Path "$name/DreamAVArp.sys"
     if ($actual -isnot [string] -or $actual -ne $expected) { throw "Wrong identity: $name" }
 }
 $cases = Get-Content -Raw -LiteralPath 'cases.json' | ConvertFrom-Json

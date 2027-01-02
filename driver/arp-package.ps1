@@ -1,6 +1,17 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # Read-only checks shared by packaging and the test installer. A manifest is
 # a consistency check, not a replacement for Windows catalog verification.
+function Get-DreamAVFileSha256 {
+    param([Parameter(Mandatory)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+        } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 function Assert-DreamAVArpInf {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -85,7 +96,7 @@ function Assert-DreamAVArpPackage {
         if ($file.PSIsContainer -or $file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "DreamAVArp package hash mismatch or invalid file: $name"
         }
-        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+        $hash = (Get-DreamAVFileSha256 -Path $path)
         if (!$hash -or $hash -ne $expected[$name]) {
             throw "DreamAVArp package hash mismatch or missing entry: $name"
         }
@@ -111,7 +122,7 @@ function Assert-DreamAVArpStore {
     # check, and never remove or replace a cached driver automatically.
     foreach ($dir in Get-ChildItem -LiteralPath $Repository -Directory -Filter 'dreamavarp.inf_*' -ErrorAction Stop) {
         $path = Join-Path $dir.FullName 'DreamAVArp.sys'
-        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $ExpectedHash) {
+        if ((Get-DreamAVFileSha256 -Path $path) -ne $ExpectedHash) {
             throw "Different DreamAVArp binary in Driver Store; installation refused: $path"
         }
     }
