@@ -1,5 +1,12 @@
 # 升级日志
 
+## 2027-01-02（扫描索引：借鉴本机火绒紧凑扫描缓存，定长二进制快照加速热索引）
+
+- 本机火绒 6.0.13.5 的 `scancc5.dat` 采用 16 字节头 + 16,687 条×32 字节定长记录（534,000 字节，无完整路径字符串）；只借鉴其「紧凑定长、整块加载」思路，未复制任何代码、规则或数据。DreamAV 的 `ScanIndex` 在 SQLite 旁生成派生快照 `scan_index.sqlite.bin`：64 字节头（魔数/版本/条数/generation/命名空间摘要/CRC32）+ 每条 100 字节（16 字节 BLAKE2b 路径摘要 + 大小 + mtime + 分数 + SHA256），不保存完整路径。
+- 热扫描 `open()` 直接校验并整块载入有效快照，不再打开 SQLite；命中查询走内存字典，无需再次执行逐条 SQL 查询。新增 clean 结果时才延迟打开 SQLite，flush 递增 generation 并在关闭时原子重写快照；快照损坏、截断、generation/命名空间不匹配或超过 120,000 条内存上限时自动回退 SQLite 查询，写失败不影响扫描。`describe()` 增加 `memory_index` / `memory_entries` / `snapshot_valid` 诊断字段。
+- 新增 `tests/test_scan_index_snapshot.py` 回归：有效快照不触碰 SQLite、损坏/截断回退并自愈、延迟打开 SQLite 与 generation 更新、命名空间切换失效、内存上限回退。
+验证：`tests/test_scan_index_snapshot.py` 5 passed；`test_scan_prepare_speed.py` / `test_scan_streaming.py` 31 passed；本机 20,001 条合成索引 `open+lookup_batch` 中位耗时由 0.127s 降至 0.068s（约 -47%），快照 2.0MB 对比 SQLite 6.3MB；索引查询外开销另计，未复制火绒代码或规则。
+
 ## 2027-01-02（扫描准备：借鉴火绒按需/分层初始化思路，削减引擎启动隐性开销）
 
 - 情报库启动改为只读构建清单的轻量计数 `IntelStore.scan_counts()`：扫描引擎不再在初始化时调用两次 `status()`（其中一次只是抄 counts，另一次在注册「烛鉴」引擎时重复调用）；`status(include_summary=False)` 可跳过风险软件/行为/启动画像/HIPS 摘要；启动项画像的通配正则改到首次 `lookup_autorun()` 才编译（原 `status()` 仅统计行数也会顺带编译 2600+ 条正则，本机实测单次约 0.36s，已在状态摘要和引擎启动两处白白付出）。
