@@ -152,14 +152,27 @@ def encode_bytes(data: bytes, max_input_bytes: int = 131072, stride: int = 32) -
     """
     if max_input_bytes <= 0:
         raise ValueError("max_input_bytes 必须为正")
-    if len(data) > max_input_bytes:
+    stride = max(1, int(stride))
+    out = np.full(max_input_bytes // stride, PAD_INDEX, dtype=np.uint16)
+    if not data:
+        return out
+    arr = np.frombuffer(data, dtype=np.uint8)
+    if len(arr) > max_input_bytes:
         half = max_input_bytes // 2
+        # 常见配置（131072/32）下首尾半区都对齐 stride：直接从原 bytes 取样，
+        # 省掉一次 128KB 首尾拼接拷贝和两次切片拷贝。
+        if max_input_bytes % stride == 0 and half % stride == 0:
+            head = arr[:half:stride]
+            tail = arr[-half::stride]
+            out[: len(head)] = head
+            end = min(len(out), len(head) + len(tail))
+            out[len(head) : end] = tail[: end - len(head)]
+            return out
         data = data[:half] + data[-half:]
-    if stride > 1 and len(data) > 0:
-        data = data[::stride]
-    out = np.full(max_input_bytes // max(1, stride), PAD_INDEX, dtype=np.uint16)
-    n = min(len(out), len(data))
-    out[:n] = np.frombuffer(data[:n], dtype=np.uint8)
+        arr = np.frombuffer(data, dtype=np.uint8)
+    vals = arr[::stride]
+    n = min(len(out), vals.size)
+    out[:n] = vals[:n]
     return out
 
 
@@ -255,6 +268,7 @@ class MalConvOnnx:
         self.cfg = dict(cfg)
         self.meta = dict(meta or {})
         self.path = str(path or "")
+        self.providers: list[str] = []
         self._input = session.get_inputs()[0].name
         self._output = session.get_outputs()[0].name
 
@@ -278,8 +292,8 @@ class MalConvOnnx:
         from .acceleration import create_session
 
         session, _providers = create_session(ort, str(onnx_path), opts)
-        out = cls(session, cfg, payload)
-        out.providers = _providers
+        out = cls(session, cfg, payload, onnx_path)
+        out.providers = [str(p) for p in _providers]
         return out
 
     def predict_encoded(self, batch: np.ndarray) -> np.ndarray:
@@ -288,7 +302,13 @@ class MalConvOnnx:
             arr = arr.astype(np.int64)
         logits = self.session.run([self._output], {self._input: arr})[0]
         logits = np.asarray(logits, dtype=np.float64).ravel()
-        return (1.0 / (1.0 + np.exp(-logits))).astype(np.float64)
+        # 数值稳定的 sigmoid：极端 logit 不触发 exp 溢出警告，结果与朴素公式一致。
+        out = np.empty_like(logits)
+        pos = logits >= 0
+        out[pos] = 1.0 / (1.0 + np.exp(-logits[pos]))
+        ex = np.exp(logits[~pos])
+        out[~pos] = ex / (1.0 + ex)
+        return out
 
     def predict_bytes(self, data: bytes) -> float:
         encoded = encode_bytes(
@@ -309,7 +329,7 @@ def load_cnn(path: Path | str, meta_path: Path | str | None = None) -> Any:
     onnx_error: Exception | None = None
     if onnx_path.exists():
         try:
-            return MalConvOnnx.load(onnx_path)
+            return MalConvOnnx.load(onnx_path, meta_path)
         except Exception as exc:  # ONNX 坏了才回退，不静默退化
             onnx_error = exc
     try:

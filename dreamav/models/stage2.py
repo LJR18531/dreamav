@@ -276,6 +276,7 @@ def _build_content_names() -> list[str]:
 
 CONTENT_FEATURE_NAMES = _build_content_names()
 CONTENT_DIM = len(CONTENT_FEATURE_NAMES)
+_CONTENT_ERROR_IDX = CONTENT_FEATURE_NAMES.index("content/error")
 STAGE2_DIM = len(BASE_FEATURE_NAMES) + len(PE_SUBSET_NAMES) + CONTENT_DIM
 
 
@@ -1363,7 +1364,8 @@ def assemble_features(
     """按固定顺序拼出 497 维 Stage-2 特征。
 
     优先进主引擎已有的 1653 维向量（``full_pe_vector``），否则接受已截好的
-    ``pe_subset_vector``（325 维）；两者都缺时用零向量并置 ``content/error``。
+    ``pe_subset_vector``（325 维）；两者都缺时用零向量。内容特征缺失由调用方
+    置 ``content/error``（见 :meth:`Stage2Corrector.predict`）。
     """
     if full_pe_vector is not None:
         pe_part = pe_subset(full_pe_vector)
@@ -1430,7 +1432,7 @@ class Stage2Corrector:
     # ---------------------------------------------------------- 生命周期
     @classmethod
     def load(cls, model_dir: Path | str | None = None) -> "Stage2Corrector":
-        import lightgbm as lgb
+        from .booster_io import load_booster
 
         directory = Path(model_dir) if model_dir else DEFAULT_DIR
         meta_path = directory / "meta.json"
@@ -1440,7 +1442,7 @@ class Stage2Corrector:
         model_files = sorted(directory.glob("stage2_seed*.txt"))
         if not model_files:
             raise FileNotFoundError(f"Stage-2 模型文件不存在: {directory}/stage2_seed*.txt")
-        boosters = [lgb.Booster(model_file=str(path)) for path in model_files]
+        boosters = [load_booster(path) for path in model_files]
         for booster in boosters:
             if booster.num_feature() != meta.feature_dim:
                 raise ValueError(
@@ -1475,7 +1477,12 @@ class Stage2Corrector:
         elif raw_bytes is not None:
             content = content_features(raw_bytes, truncated=truncated, full_size=full_size)
         if content is None:
+            # 内容特征与原始字节都缺失时标记 content/error，避免模型把“没拿到数据”
+            # 误当成“干净样本特征全零”（训练集中解析失败样本该位为 1）。
             content = np.zeros(CONTENT_DIM, dtype=np.float32)
+            content[_CONTENT_ERROR_IDX] = 1.0
+            if full_pe_vector is None and pe_subset_vector is None:
+                return None
         try:
             x = assemble_features(base_scores, content, full_pe_vector, pe_subset_vector)[None, :]
         except ValueError:
@@ -1492,20 +1499,37 @@ class Stage2Corrector:
     ) -> np.ndarray:
         """批量推理（评测用）。返回 3-seed 平均概率。"""
         content = np.asarray(content, dtype=np.float32)
+        if content.ndim == 1:
+            content = content[None, :]
         n = content.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
         base = np.stack([base_features(scores) for scores in base_scores])
+        if base.shape[0] != n:
+            raise ValueError(f"base_scores 数量 {base.shape[0]} 与内容特征行数 {n} 不一致")
         if full_pe is not None:
             pe_part = np.stack([pe_subset(row) for row in np.asarray(full_pe, dtype=np.float32)])
         elif pe_subset_matrix is not None:
             pe_part = np.asarray(pe_subset_matrix, dtype=np.float32)
+            if pe_part.ndim == 1:
+                pe_part = pe_part[None, :]
         else:
             pe_part = np.zeros((n, len(PE_SUBSET_NAMES)), dtype=np.float32)
+        if pe_part.shape[0] != n:
+            raise ValueError(f"PE 特征行数 {pe_part.shape[0]} 与内容特征行数 {n} 不一致")
         x = np.concatenate([base, pe_part, content], axis=1)
         if x.shape[1] != self.meta.feature_dim:
             raise ValueError(f"特征维度 {x.shape[1]} 与模型 {self.meta.feature_dim} 不一致")
         probs = np.zeros(n, dtype=np.float64)
         for booster in self.boosters:
-            probs += np.asarray(booster.predict(x), dtype=np.float64).ravel()
+            try:
+                # 实测本机 LightGBM：小/中批量（<=512 行）单线程比 OpenMP 多线程
+                # 快 3~10 倍，2048 行两者持平；与单条 predict 保持一致用 1 线程，
+                # 避免每次批量推理都付出线程池唤醒和同步开销。
+                pred = booster.predict(x, num_threads=1)
+            except TypeError:
+                pred = booster.predict(x)
+            probs += np.asarray(pred, dtype=np.float64).ravel()
         return probs / len(self.boosters)
 
     # ---------------------------------------------------------- 解释
@@ -1550,4 +1574,3 @@ def feature_groups() -> dict[str, Any]:
             "byte_entropy": 256,
         },
     }
-

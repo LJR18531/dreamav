@@ -10,6 +10,7 @@ from its validation medians (never crashes the scan).
 """
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,13 @@ class ECSAOnnx:
         self._tp_lock = threading.Lock()
         self._tok_lock = threading.Lock()
         self.providers: list[str] = ["CPUExecutionProvider"]
+        # ORT 的 get_inputs() 每次会构造 Python 包装对象；ECSA 每样本跑 3 个会话，
+        # 缓存输入名避免重复查询。
+        self._input_names: dict[str, str] = {
+            str(name): str(sess.get_inputs()[0].name)
+            for name, sess in self.sessions.items()
+            if hasattr(sess, "get_inputs")
+        }
 
     @classmethod
     def load(cls, models_dir: Path, mapping: dict[str, str]) -> "ECSAOnnx":
@@ -44,6 +52,8 @@ class ECSAOnnx:
         sessions: dict[str, Any] = {}
         models: dict[str, str] = {}
         used_providers: list[str] = []
+        raw_pref = os.environ.get("DREAMAV_ECSA_PROVIDER", "cpu").strip().lower()
+        preference = raw_pref if raw_pref in ("cpu", "npu", "auto") else "cpu"
         for feature, rel in mapping.items():
             path = models_dir / str(rel)
             if not path.is_file():
@@ -62,7 +72,13 @@ class ECSAOnnx:
             so.add_session_config_entry("session.inter_op.allow_spinning", "0")
             from .acceleration import create_session
 
-            sessions[feature], _providers = create_session(ort, str(path), so)
+            # 实测本机（NPU/OpenVINO vs CPU，256-token，预热后）：
+            # v2 2.06 vs 4.14ms、4x64 3.65 vs 5.70ms、v3 4.60 vs 6.81ms；
+            # 三个小模型在 CPU 上合计快约 38%，因此 ECSA 默认 cpu，可用
+            # DREAMAV_ECSA_PROVIDER=npu/auto 显式覆盖。
+            sessions[feature], _providers = create_session(
+                ort, str(path), so, preference=preference,
+            )
             models[feature] = str(rel)
             if _providers and not used_providers:
                 used_providers = list(_providers)
@@ -88,14 +104,98 @@ class ECSAOnnx:
         return np.asarray(tokens, dtype=np.int64).reshape(1, -1)
 
     # ---------------------------------------------------------------- predict
-    def predict(self, data: bytes) -> dict[str, float]:
-        tokens = self._tokenize(data)
+    def _input_name(self, feature: str, sess: Any) -> str:
+        name = self._input_names.get(feature)
+        if name is None:
+            name = str(sess.get_inputs()[0].name)
+            self._input_names[feature] = name
+        return name
+
+    def _prefer_batched_onnx(self) -> bool:
+        """CPU 上原生 batch 反而更慢（实测 16 条 0.61×），只有加速 provider 才合并。"""
+        return any("CPUExecutionProvider" not in str(p) for p in self.providers)
+
+    def predict_tokens_batch(self, tokens: np.ndarray) -> list[dict[str, float]]:
+        """批量 token 推理：三个会话各只 run 一次（ONNX batch 维为动态）。"""
+        arr = np.asarray(tokens, dtype=np.int64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2:
+            raise ValueError(f"tokens 需要二维 [batch, seq]，收到 shape={arr.shape}")
+        n = int(arr.shape[0])
+        if n == 0:
+            return []
+        if n > 1 and not self._prefer_batched_onnx():
+            # CPU 小模型逐条推理更快且数值完全一致（实测 16 条 113ms vs 185ms）；
+            # 仍保持批量接口语义，供 GPU/NPU 等加速 provider 启用真正合并。
+            out: list[dict[str, float]] = []
+            for row in arr:
+                out.append(self.predict_tokens(row))
+            return out
+        out = [{} for _ in range(n)]
+        for feature, sess in self.sessions.items():
+            name = self._input_name(feature, sess)
+            value = sess.run(None, {name: arr})[0]
+            vals = np.asarray(value, dtype=np.float64).reshape(-1)
+            if vals.size != n:
+                raise RuntimeError(
+                    f"ECSA 会话 {feature} 返回 {vals.size} 个结果，期望 batch={n}"
+                )
+            for i, v in enumerate(vals):
+                out[i][feature] = float(v)
+        return out
+
+    def predict_tokens(self, tokens: np.ndarray) -> dict[str, float]:
+        arr = np.asarray(tokens, dtype=np.int64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
         out: dict[str, float] = {}
         for feature, sess in self.sessions.items():
-            name = sess.get_inputs()[0].name
-            value = sess.run(None, {name: tokens})[0]
+            name = self._input_name(feature, sess)
+            value = sess.run(None, {name: arr})[0]
             out[feature] = float(np.asarray(value, dtype=np.float64).reshape(-1)[0])
         return out
+
+    def predict(self, data: bytes) -> dict[str, float]:
+        return self.predict_tokens(self._tokenize(data))
+
+    def predict_batch(self, data_list: list[bytes]) -> list[dict[str, float] | None]:
+        """批量原始字节：逐文件分词后按 batch 跑 ONNX 会话。
+
+        分词失败/空数据的条目返回 None；CPU 上由 ``predict_tokens_batch`` 自动
+        逐条执行（实测比原生 batch 快），GPU/NPU 才真正合并 batch，结果与逐条
+        调用 ``predict`` 完全一致。
+        """
+        result: list[dict[str, float] | None] = [None] * len(data_list)
+        tokens: list[np.ndarray] = []
+        positions: list[int] = []
+        for idx, data in enumerate(data_list):
+            if not data:
+                continue
+            try:
+                toks = self._tokenize(data)
+            except Exception:  # noqa: BLE001 - 单条失败按缺失处理
+                continue
+            if toks.size == 0:
+                continue
+            tokens.append(toks[0])
+            positions.append(idx)
+        if not tokens:
+            return result
+        arr = np.stack(tokens, axis=0)
+        try:
+            preds = self.predict_tokens_batch(arr)
+        except Exception:  # noqa: BLE001 - 批量失败逐条回退
+            preds = []
+            for row in arr:
+                try:
+                    preds.append(self.predict_tokens(row[None, :]))
+                except Exception:  # noqa: BLE001
+                    preds.append(None)
+        for idx, pred in zip(positions, preds):
+            if pred:
+                result[idx] = pred
+        return result
 
     def describe(self) -> dict[str, Any]:
         return {"models": dict(self.models),

@@ -4,7 +4,7 @@
  *   - 左侧只保留 5 个一级入口；
  *   - 工具箱按常用 / 防护与隐私 / 深度分析分组，可搜索；
  *   - 主动防御概览：关键状态 + 策略 + 组件 + 事件，低频状态收进折叠区；
- *   - 高级防护按 4 个页内标签归类，默认只显示常用防护；
+ *   - 高级防护中心已整体迁入设置页：卡片按用途注入「设置 → 高级设置」的折叠分组；
  *   - 标准模式 / 专家模式切换，模式与页内标签记忆到 localStorage。
  */
 (() => {
@@ -14,7 +14,6 @@
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
   const MODE_KEY = 'dreamav.uiMode.v1';
   const SUITE_KEY = 'dreamav.suiteTab.v1';
-  const ADV_KEY = 'dreamav.advTab.v1';
 
   const readStore = (key, fallback = '') => {
     try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
@@ -25,7 +24,6 @@
 
   let uiMode = document.documentElement.dataset.uiMode === 'expert' ? 'expert' : 'standard';
   let applySuiteTab = () => {};
-  let applyAdvTab = () => {};
   let applyToolboxFilter = () => {};
   let syncSettingsUI = () => {};
   let syncAdvOverview = () => {};
@@ -133,7 +131,7 @@
     const view = $('.panel-view[data-view="suite"]');
     if (!view) return;
     const groups = {
-      efficiency: ['suite-scenario-card', 'suite-unlocker-card', 'suite-netdoctor-card', 'suite-sysrepair-card', 'suite-popup-card', 'suite-notification-card', 'suite-rightclick-card'],
+      efficiency: ['suite-scenario-card', 'suite-unlocker-card', 'suite-netdoctor-card', 'suite-sysrepair-card', 'suite-popup-card', 'suite-leftover-card', 'suite-ports-card', 'suite-crash-card', 'suite-junk-card', 'suite-pathenv-card', 'suite-cert-card', 'suite-disk-card', 'suite-firewall-card', 'suite-clock-card', 'suite-platform-card', 'suite-usb-card', 'suite-accounts-card', 'suite-conns-card', 'suite-eventlog-card', 'suite-tls-card', 'suite-print-card', 'suite-recovery-card', 'suite-wifi-card', 'suite-installer-card', 'suite-mitigation-card', 'suite-defender-card', 'suite-rdp-card', 'suite-officemacro-card', 'suite-credential-card', 'suite-appcontrol-card', 'suite-uac-card', 'suite-smb-card', 'suite-firewallprofile-card', 'suite-remoteaccess-card', 'suite-netlogonldap-card', 'suite-powershellpolicy-card', 'suite-attacksurface-card', 'suite-winlogonintegrity-card', 'suite-smartscreen-card', 'suite-notification-card', 'suite-rightclick-card'],
       privacy: ['suite-vault-card', 'suite-mail-card', 'suite-url-card', 'suite-privacy-card', 'suite-shred-card'],
     };
     Object.entries(groups).forEach(([group, ids]) => {
@@ -159,77 +157,34 @@
     applySuiteTab(saved);
   }
 
-  /* ------------------------------------------------------------ 高级防护中心：四个二级标签 */
+  /* ------------------------------------------------------------ 高级防护：能力自检明细展开/收起
+   * 高级防护中心的 22 张配置卡已迁入「设置 → 高级设置」的折叠分组，
+   * 卡片分组与注入由 advanced_suite.js 负责；这里只保留能力自检明细的折叠交互。 */
   function setupAdvancedClarity() {
-    const view = $('.panel-view[data-view="advanced"]');
-    if (!view) return;
-    const groups = {
-      common: ['install', 'exec', 'zerotrust'],
-      system: ['driver', 'sensitive', 'logs', 'pwdguard', 'brute', 'heuristic', 'zeroday', 'accel', 'memory', 'oem'],
-      network: ['traffic', 'capture', 'encrypted', 'web', 'passwords', 'identity', 'cleaner', 'extensions'],
-      ui: ['i18n'],
-    };
-    const root = $('#adv-cards');
-    let current = 'common';
-
-    // 总览卡片里的“21 项能力自检”默认收起，只保留一行状态摘要；专家模式自动展开。
     const overviewCard = $('#adv-overview-card');
     const checklist = $('#adv-checklist');
-    if (overviewCard && checklist && !$('#adv-overview-toggle', overviewCard)) {
-      const toggle = document.createElement('button');
-      toggle.type = 'button';
-      toggle.className = 'clarity-reveal';
-      toggle.id = 'adv-overview-toggle';
-      toggle.setAttribute('aria-expanded', 'false');
-      toggle.innerHTML = '<span class="clarity-reveal-main">展开能力自检明细</span><span class="clarity-reveal-sub">逐项查看高级防护能力是否就绪</span>';
-      checklist.before(toggle);
-      toggle.addEventListener('click', () => {
-        const open = overviewCard.classList.toggle('is-open');
-        toggle.setAttribute('aria-expanded', String(open));
-        const label = toggle.querySelector('.clarity-reveal-main');
-        if (label) label.textContent = open ? '收起能力自检明细' : '展开能力自检明细';
-      });
-      syncAdvOverview = () => {
-        const expert = uiMode === 'expert';
-        toggle.hidden = expert;
-        overviewCard.classList.toggle('is-open', expert);
-        toggle.setAttribute('aria-expanded', String(expert));
-        const label = toggle.querySelector('.clarity-reveal-main');
-        if (label) label.textContent = expert ? '收起能力自检明细' : '展开能力自检明细';
-      };
-    }
-
-    const syncCards = () => {
-      if (!root) return;
-      const allowed = new Set(groups[current] || []);
-      $$('.adv-card', root).forEach((card) => {
-        card.hidden = !allowed.has(card.dataset.domain || '');
-      });
-    };
-
-    applyAdvTab = (tab) => {
-      current = groups[tab] ? tab : 'common';
-      view.dataset.activeTab = current;
-      writeStore(ADV_KEY, current);
-      $$('#adv-tabs [data-adv-tab]').forEach((button) => {
-        const on = button.dataset.advTab === current;
-        button.classList.toggle('is-active', on);
-        button.setAttribute('aria-selected', String(on));
-      });
-      const overview = $('#adv-overview-card');
-      if (overview) overview.hidden = current !== 'common';
-      if (root) root.dataset.advGroup = current;
-      syncCards();
-    };
-
-    $$('#adv-tabs [data-adv-tab]').forEach((button) => {
-      button.addEventListener('click', () => applyAdvTab(button.dataset.advTab));
+    if (!overviewCard || !checklist || $('#adv-overview-toggle', overviewCard)) return;
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'clarity-reveal';
+    toggle.id = 'adv-overview-toggle';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.innerHTML = '<span class="clarity-reveal-main">展开能力自检明细</span><span class="clarity-reveal-sub">逐项查看高级防护能力是否就绪</span>';
+    checklist.before(toggle);
+    toggle.addEventListener('click', () => {
+      const open = overviewCard.classList.toggle('is-open');
+      toggle.setAttribute('aria-expanded', String(open));
+      const label = toggle.querySelector('.clarity-reveal-main');
+      if (label) label.textContent = open ? '收起能力自检明细' : '展开能力自检明细';
     });
-    if (root) {
-      const observer = new MutationObserver(() => syncCards());
-      observer.observe(root, { childList: true });
-    }
-    applyAdvTab(readStore(ADV_KEY, 'common'));
+    syncAdvOverview = () => {
+      const expert = uiMode === 'expert';
+      toggle.hidden = expert;
+      overviewCard.classList.toggle('is-open', expert);
+      toggle.setAttribute('aria-expanded', String(expert));
+      const label = toggle.querySelector('.clarity-reveal-main');
+      if (label) label.textContent = expert ? '收起能力自检明细' : '展开能力自检明细';
+    };
   }
 
   /* ------------------------------------------------------------ 工具箱：搜索、最近使用与折叠分组 */
@@ -467,7 +422,6 @@
     setMode: (mode) => setUiMode(mode),
     onPanelShown(name) {
       if (name === 'settings') syncSettingsUI();
-      if (name === 'advanced') applyAdvTab(readStore(ADV_KEY, 'common'));
       if (name === 'suite') applySuiteTab(readStore(SUITE_KEY, 'efficiency'));
       if (name === 'toolbox') applyToolboxFilter();
       if (name === 'settings') applySettingsGuardTab();

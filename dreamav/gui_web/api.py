@@ -21,17 +21,66 @@ from typing import Any, Iterable, Iterator
 from ..config import DATA_DIR, PROJECT_ROOT, REPORTS_DIR, load_config
 from ..access_control import AccessControl, AccessError, METHOD_WINDOWS, METHOD_PASSWORD
 from ..elevation import elevation_status
-from ..logging_setup import LOG_FILE, get_logger, tail
+from .. import logging_setup
+from ..logging_setup import get_logger, tail
 from ..scan import history as scan_history
 from ..scan import plans as scan_plans
 from ..scan import schedule as scan_schedule
-from ..scan.engine import ScanEngine
-from ..scan.quarantine import Quarantine
 from ..scan.verdict import ScanResult, Verdict
-from ..sandboxcatch_mcp import McpError, SandboxCatchMcp, load_mcp_config, save_mcp_config
-from ..network_control import NetworkControl, NetworkControlError, default_policy as default_network_policy
 
 log = get_logger("webui")
+
+
+# Heavy native dependencies (numpy/lightgbm/yara/onnxruntime, PQ vault, WFP/network
+# helpers, MCP client) are imported on first use, never while importing the UI
+# server. A missing/broken optional library must degrade the affected feature,
+# not prevent the local web server and desktop window from starting.
+def _new_scan_engine(*args: Any, **kwargs: Any) -> Any:
+    from ..scan.engine import ScanEngine as _Engine
+
+    return _Engine(*args, **kwargs)
+
+
+class _LazyQuarantine:
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        from ..scan.quarantine import Quarantine as _Quarantine
+
+        return _Quarantine(*args, **kwargs)
+
+
+Quarantine = _LazyQuarantine
+
+
+def load_mcp_config(*args: Any, **kwargs: Any) -> Any:
+    from ..sandboxcatch_mcp import load_mcp_config as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def save_mcp_config(*args: Any, **kwargs: Any) -> Any:
+    from ..sandboxcatch_mcp import save_mcp_config as _fn
+
+    return _fn(*args, **kwargs)
+
+
+class _LazySandboxCatchMcp:
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        from ..sandboxcatch_mcp import SandboxCatchMcp as _Client
+
+        return _Client(*args, **kwargs)
+
+
+SandboxCatchMcp = _LazySandboxCatchMcp
+
+
+class _LazyMcpError:
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        from ..sandboxcatch_mcp import McpError as _Error
+
+        return _Error(*args, **kwargs)
+
+
+McpError = _LazyMcpError
 
 # open_path 只允许交给默认程序打开的纯文档扩展名；exe/lnk/脚本一律只在资源管理器定位。
 _OPEN_DOC_SUFFIXES = {
@@ -128,7 +177,7 @@ def _dedupe_targets(targets: Iterable[Path]) -> list[Path]:
 
 
 def _iter_target_files(
-    engine: ScanEngine,
+    engine: Any,
     targets: Iterable[Path],
     *,
     quick_shallow: bool = False,
@@ -165,10 +214,21 @@ class WebApi:
 
     def __init__(self, project_root: str | Path | None = None) -> None:
         self.root = Path(project_root) if project_root else PROJECT_ROOT
+        # The portable GUI starts as the signed-in user. Never make a missing
+        # kernel package, WESP or a privileged probe a prerequisite for scanning.
+        self.user_desktop = bool(getattr(sys, "frozen", False) and not elevation_status()["elevated"])
+        self._engine_init_lock = threading.Lock()
         self.window: Any = None
-        self.engine: ScanEngine | None = None
+        self.engine: Any = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._paused_total = 0.0
+        self._paused_since = 0.0
+        self._scan_current = ""
+        self._resume_seen: set[str] = set()
+        self._resume_payloads: list[dict[str, Any]] = []
+        self._resume_stats: dict[str, Any] | None = None
         self._events: deque[dict[str, Any]] = deque(maxlen=50000)
         self._lock = threading.Lock()
         self._results: list[ScanResult] = []
@@ -227,7 +287,7 @@ class WebApi:
         self._guard_ruleset: Any = None
         self._ai_standalone: Any = None
         self._access = AccessControl()
-        self._network_control = NetworkControl()
+        self._network_control: Any = None
         # 高级文件保护（按进程 EXE 授权的内核路径访问控制）
         self._file_access: Any = None
         self._file_access_lock = threading.RLock()
@@ -267,20 +327,27 @@ class WebApi:
         try:
             config = load_config()
             # 首次进入界面时就把引擎建好，引擎页才能显示真实的加载状态
-            if self.engine is None:
-                self.engine = ScanEngine(config, use_cnn=True, use_yara=True, use_enzyme=True)
-            info = self.engine.describe()
+            with self._engine_init_lock:
+                if self.engine is None:
+                    self.engine = _new_scan_engine(config, use_cnn=True, use_yara=True, use_enzyme=True)
+                engine = self.engine
+            info = engine.describe()
             return {
                 "ok": True,
                 "version": __import__("dreamav").__version__,
+                "user_desktop": self.user_desktop,
                 "root": str(self.root),
                 "thresholds": {
                     "malicious": config.malicious_threshold,
                     "suspicious": config.suspicious_threshold,
                 },
                 "models": {
-                    "tree": config.tree_model_path.exists(),
-                    "cnn": config.cnn_model_path.exists(),
+                    # The portable inference model is ONNX, not the training .pt file.
+                    # Presence is distinct from successfully creating a runtime session.
+                    "tree": config.tree_model_path.is_file(),
+                    "cnn": bool(info.get("cnn")),
+                    "tree_loaded": bool(info.get("tree")),
+                    "cnn_loaded": bool(info.get("cnn_loaded")),
                 },
                 "admin": elevation_status(),
                 "engines": info.get("engines", []),
@@ -290,14 +357,82 @@ class WebApi:
                 "engine_selection": info.get("engine_selection", {}),
                 "signature_trust": info.get("signature_trust", {}),
                 "packers": info.get("packers"),
-                "notes": self.engine.load_notes,
-                "log_file": str(LOG_FILE),
+                "notes": engine.load_notes,
+                "log_file": str(logging_setup.LOG_FILE or ""),
                 "last_scan_log": self._last_scan_log,
                 "scan_profiles": {key: value["label"] for key, value in SCAN_PROFILES.items()},
                 "reports_dir": str(REPORTS_DIR),
+                "isolation": __import__("dreamav.win_isolation", fromlist=["last_isolation"]).last_isolation(),
             }
         except Exception as exc:
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            log.exception("扫描引擎初始化/状态查询失败")
+            detail = f"{type(exc).__name__}: {exc}"
+            return {"ok": False, "error": f"扫描引擎加载失败：{detail}", "engine_error": detail}
+
+    # ------------------------------------------------------------ 开机自启 / 权限隔离 / 更新检查
+    def autostart_status(self) -> dict[str, Any]:
+        from . import ops
+
+        return ops.autostart_status(self._enh_data_dir())
+
+    def autostart_set(self, enabled: bool = False) -> dict[str, Any]:
+        from . import ops
+
+        return ops.autostart_set(self._enh_data_dir(), bool(enabled))
+
+    def isolation_status(self) -> dict[str, Any]:
+        from ..win_isolation import last_isolation
+
+        info = last_isolation()
+        return {"ok": True, **info}
+
+    def app_update_check(self) -> dict[str, Any]:
+        """只读检查 GitHub 最新发布版本；不下载、不自动安装。"""
+        import urllib.error
+        import urllib.request
+
+        current = str(__import__("dreamav").__version__)
+        url = "https://api.github.com/repos/LJR18531/dreamav/releases/latest"
+        base: dict[str, Any] = {"ok": True, "current": current, "latest": current,
+                                "has_update": False, "url": "", "notes": "",
+                                "published_at": ""}
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"DreamAV/{current}",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                raw = response.read(512 * 1024)
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return {**base, "ok": False,
+                        "error": "仓库尚未发布 Release（或发布页不可用），当前已是最新开发版本"}
+            return {**base, "ok": False, "error": f"检查更新失败：HTTP {exc.code}"}
+        except Exception as exc:  # noqa: BLE001
+            return {**base, "ok": False, "error": f"检查更新失败：{type(exc).__name__}: {exc}"}
+
+        def _parse_ver(text: str) -> tuple[int, ...]:
+            parts = [int(piece) for piece in str(text or "").lstrip("vV").split(".") if piece.isdigit()]
+            return tuple(parts) if parts else (0,)
+
+        latest = str(data.get("tag_name") or data.get("name") or "").lstrip("vV")
+        has_update = bool(latest) and _parse_ver(latest) > _parse_ver(current)
+        body = str(data.get("body") or "")
+        return {
+            "ok": True,
+            "current": current,
+            "latest": latest or current,
+            "has_update": has_update,
+            "url": str(data.get("html_url") or ""),
+            "notes": body[:1200],
+            "published_at": str(data.get("published_at") or ""),
+            "message": (f"发现新版本 {latest}（当前 {current}）" if has_update
+                        else f"当前已是最新版本（{current}）"),
+        }
 
     def list_drives(self) -> list[str]:
         """枚举盘符（不依赖 PyQt5，WebView2 界面保持零 Qt 依赖）。"""
@@ -486,6 +621,127 @@ class WebApi:
         return self._pick_folder_win32()
 
     # ------------------------------------------------------------ 扫描
+    # ------------------------------------------------------------ 扫描断点 / 暂停恢复
+    def _scan_checkpoint_path(self) -> Path:
+        return Path(DATA_DIR) / "scan_checkpoint.json"
+
+    def _load_scan_checkpoint(self) -> dict[str, Any] | None:
+        path = self._scan_checkpoint_path()
+        try:
+            if not path.is_file():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _save_scan_checkpoint(self, seen: Iterable[str], stats: dict[str, int]) -> None:
+        """保存中断断点：只保留威胁/错误结果 + 已扫描路径，供下次续扫跳过。"""
+        try:
+            spec = getattr(self, "_scan_spec_payload", None) or {}
+            payloads: list[dict[str, Any]] = []
+            for result in self._results:
+                try:
+                    payloads.append(_result_payload(result))
+                except Exception:  # noqa: BLE001
+                    continue
+                if len(payloads) >= 2000:
+                    break
+            seen_list = list(seen)
+            if len(seen_list) > 200000:
+                seen_list = seen_list[:200000]
+            data = {
+                "version": 1,
+                "saved_at": time.time(),
+                "saved_at_text": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "spec": spec,
+                "stats": dict(stats),
+                "scanned": int(stats.get("scanned") or 0),
+                "threats": int(stats.get("malicious") or 0) + int(stats.get("suspicious") or 0),
+                "seen": seen_list,
+                "results": payloads,
+            }
+            path = self._scan_checkpoint_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001 - 断点保存失败不影响扫描结束
+            log.warning("扫描断点保存失败: %s", exc)
+
+    def _discard_scan_checkpoint(self) -> None:
+        try:
+            self._scan_checkpoint_path().unlink()
+        except OSError:
+            pass
+
+    def scan_checkpoint(self) -> dict[str, Any]:
+        """查询是否有可继续的扫描断点。"""
+        data = self._load_scan_checkpoint()
+        if not data:
+            return {"ok": True, "available": False}
+        spec = data.get("spec") if isinstance(data.get("spec"), dict) else {}
+        options = spec.get("options") if isinstance(spec.get("options"), dict) else {}
+        return {
+            "ok": True,
+            "available": True,
+            "saved_at": data.get("saved_at", 0),
+            "saved_at_text": str(data.get("saved_at_text") or ""),
+            "scanned": int(data.get("scanned") or 0),
+            "threats": int(data.get("threats") or 0),
+            "mode": str(spec.get("mode") or ""),
+            "profile": str(options.get("profile") or ""),
+            "targets": [str(x) for x in (spec.get("targets") or [])][:20],
+            "categories": [str(x) for x in (spec.get("categories") or [])][:20],
+            "note": "上次扫描被中断；继续后已扫描过的文件不会重复扫描，结果会接着列出。",
+        }
+
+    def scan_checkpoint_clear(self) -> dict[str, Any]:
+        self._discard_scan_checkpoint()
+        return {"ok": True}
+
+    def _elapsed_scan(self) -> float:
+        now = time.time()
+        paused = self._paused_total
+        if self._pause.is_set() and self._paused_since:
+            paused += max(0.0, now - self._paused_since)
+        return max(0.0, now - float(self._started_at or now) - paused)
+
+    def _wait_if_paused(self) -> None:
+        """扫描线程在暂停时停在这里等待；停止请求会打断等待。"""
+        if not self._pause.is_set():
+            return
+        while self._pause.is_set() and not self._stop.is_set():
+            time.sleep(0.05)
+
+    def pause_scan(self) -> dict[str, Any]:
+        with self._lock:
+            running = bool(self._progress.get("running"))
+        if not running:
+            return {"ok": False, "error": "当前没有正在进行的扫描"}
+        if self._pause.is_set():
+            return {"ok": True, "paused": True}
+        self._paused_since = time.time()
+        self._pause.set()
+        with self._lock:
+            self._progress["paused"] = True
+            self._progress["phase"] = "已暂停（点「继续」恢复扫描）"
+        self._emit({"type": "phase", "phase": "已暂停（点「继续」恢复扫描）"})
+        return {"ok": True, "paused": True}
+
+    def resume_scan(self) -> dict[str, Any]:
+        if not self._pause.is_set():
+            return {"ok": True, "paused": False}
+        if self._paused_since:
+            self._paused_total += max(0.0, time.time() - self._paused_since)
+            self._paused_since = 0.0
+        self._pause.clear()
+        with self._lock:
+            self._progress["paused"] = False
+            self._progress["phase"] = "正在继续扫描…"
+        self._emit({"type": "phase", "phase": "正在继续扫描…"})
+        return {"ok": True, "paused": False}
+
     def start_scan(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._progress.get("running"):
             return {"ok": False, "error": "已有扫描在进行中"}
@@ -493,6 +749,15 @@ class WebApi:
         # 此时不能再启动，否则旧线程的收尾会覆盖新扫描的日志和结果状态。
         if getattr(self, "_thread", None) is not None and self._thread.is_alive():
             return {"ok": False, "error": "上一轮扫描正在收尾，请稍后再试"}
+        resume_state: dict[str, Any] | None = None
+        if payload.get("resume"):
+            resume_state = self._load_scan_checkpoint()
+            if resume_state is None:
+                return {"ok": False, "error": "没有可继续的扫描记录（可能已完成或被清除）"}
+            spec = resume_state.get("spec")
+            if not isinstance(spec, dict) or not spec:
+                return {"ok": False, "error": "扫描断点数据损坏，无法继续"}
+            payload = {**spec, "resume": True}
         targets = [Path(p) for p in (payload.get("targets") or []) if Path(p).exists()]
 
         # 系统项目在扫描线程里解析：进程/服务列表会变，也避免启动接口阻塞两秒。
@@ -536,12 +801,32 @@ class WebApi:
                 # 极深扫描不再按大小跳过文件（默认会跳过 >512MB 的文件）。
                 config.set("scan.skip_over_bytes", None)
             self._stop.clear()
+            self._pause.clear()
+            self._paused_total = 0.0
+            self._paused_since = 0.0
+            self._scan_current = ""
+            if resume_state is not None:
+                self._resume_seen = {str(item) for item in (resume_state.get("seen") or [])}
+                self._resume_payloads = [item for item in (resume_state.get("results") or [])
+                                         if isinstance(item, dict)]
+                restored_stats = resume_state.get("stats")
+                self._resume_stats = restored_stats if isinstance(restored_stats, dict) else None
+            else:
+                self._resume_seen = set()
+                self._resume_payloads = []
+                self._resume_stats = None
+                self._discard_scan_checkpoint()
             self._results = []
             self._clean_results = []
             self._seen_paths = set()
             self._events.clear()
-            self._progress = {"done": 0, "total": 0, "phase": "正在加载引擎…", "running": True,
-                              "threats": 0, "clean": 0, "cached": 0}
+            cp_stats = (resume_state or {}).get("stats") if isinstance((resume_state or {}).get("stats"), dict) else {}
+            self._progress = {"done": int(cp_stats.get("scanned") or 0), "total": 0,
+                              "phase": "正在加载引擎…", "running": True,
+                              "threats": int(cp_stats.get("malicious") or 0) + int(cp_stats.get("suspicious") or 0),
+                              "clean": int(cp_stats.get("clean") or 0),
+                              "cached": int(cp_stats.get("cached") or 0),
+                              "paused": False, "speed": 0.0, "current": ""}
             self._started_at = time.time()
             self._scan_started_at = self._started_at
             self._scan_target_count = len(targets) + len(category_ids)
@@ -562,13 +847,24 @@ class WebApi:
             self._scan_depth = depth
             self._scan_mode = mode
             self._scan_show_all = bool(options.get("show_all"))
+            self._scan_spec_payload = {
+                "mode": mode,
+                "targets": list(self._scan_requested_targets),
+                "categories": list(self._scan_requested_categories),
+                "options": {
+                    "engines": list(engines),
+                    "depth": int(depth),
+                    "profile": profile_name,
+                    "show_all": bool(self._scan_show_all),
+                },
+            }
             self._scan_categories = []
             self._pending_categories = list(category_ids)
             self._scan_use_index = bool(profile["use_index"]) and bool(
                 config.get("scan.use_index", True)) and not heuristic_source
             self._scan_log, self._scan_log_path = self._open_scan_log()
             self._last_scan_log = str(self._scan_log_path or "")
-            self.engine = ScanEngine(
+            self.engine = _new_scan_engine(
                 config,
                 engines=engines,
                 use_cnn="cnn" in engines,
@@ -653,14 +949,71 @@ class WebApi:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _apply_resume_results(self) -> None:
+        """续扫时把上次中断前已发现的威胁回放到结果列表（并补进 _results 供历史记录）。"""
+        payloads, self._resume_payloads = list(self._resume_payloads), []
+        for payload in payloads:
+            try:
+                item = dict(payload)
+                verdict_raw = str(item.get("verdict") or "clean").lower()
+                verdict = (Verdict(verdict_raw)
+                           if verdict_raw in ("clean", "suspicious", "malicious", "error")
+                           else Verdict.ERROR)
+                result = ScanResult(
+                    path=str(item.get("path") or ""),
+                    sha256=str(item.get("sha256") or ""),
+                    size=int(item.get("size") or 0),
+                    verdict=verdict,
+                    score=float(item.get("score") or 0.0),
+                    reasons=list(item.get("reasons") or []),
+                    detection=str(item.get("detection") or ""),
+                )
+                with self._lock:
+                    self._results.append(result)
+                self._emit({"type": "result", "payload": item})
+            except Exception:  # noqa: BLE001 - 单条断点结果损坏跳过
+                continue
+
+    def _notify_scan_threats(self, stats: dict[str, int], history_item: dict[str, Any] | None) -> None:
+        """后台（定时/可移动盘）扫描发现威胁时写入通知中心并弹系统通知。"""
+        try:
+            total = int(stats.get("malicious") or 0) + int(stats.get("suspicious") or 0)
+            if total <= 0:
+                return
+            malicious = int(stats.get("malicious") or 0)
+            source_label = "可移动盘扫描" if self._scan_source == "removable" else "定时扫描"
+            self.notification_center_push(
+                f"{source_label}发现 {total} 个威胁",
+                f"已扫描 {int(stats.get('scanned') or 0)} 个文件，其中恶意 {malicious} 个、"
+                f"可疑 {total - malicious} 个；打开 DreamAV 查看详情并处置。",
+                severity="high" if malicious else "medium",
+                app="扫描",
+                category="scan",
+                group_key="scan:" + str((history_item or {}).get("id") or self._scan_started_at),
+                critical=bool(malicious),
+            )
+        except Exception as exc:  # noqa: BLE001 - 通知失败不影响扫描结论
+            log.warning("扫描威胁通知失败: %s", exc)
+
     def _run_scan(self, targets: list[Path]) -> None:
         assert self.engine is not None
         index = None
         stats = {"scanned": 0, "clean": 0, "malicious": 0, "suspicious": 0,
                  "errors": 0, "cached": 0}
+        if isinstance(self._resume_stats, dict):
+            for key in list(stats):
+                try:
+                    stats[key] = int(self._resume_stats.get(key) or stats[key])
+                except (TypeError, ValueError):
+                    pass
+        seen: set[str] = set(self._resume_seen or ())
+        completed = False
         profile = SCAN_PROFILES.get(self._scan_profile, SCAN_PROFILES["fast"])
         last_emit = 0.0
         try:
+            if self._resume_payloads:
+                self._apply_resume_results()
+            self._wait_if_paused()
             pending_categories = list(self._pending_categories)
             boot_requested = False
             if pending_categories:
@@ -719,9 +1072,9 @@ class WebApi:
                     log.warning("增量索引不可用: %s", exc)
                     index = None
 
-            seen: set[str] = set()
             cached_pending: deque[ScanResult] = deque()
             discovered = 0
+            skip_keys = set(self._resume_seen or ())
             phase = f"正在扫描（{profile['label']}）…"
             with self._lock:
                 self._progress.update({"phase": phase, "total": 0, "done": 0,
@@ -734,10 +1087,15 @@ class WebApi:
                 if not force and now - last_emit < 0.25:
                     return
                 last_emit = now
+                elapsed = self._elapsed_scan()
+                speed = round(stats["scanned"] / elapsed, 1) if elapsed > 0.2 else 0.0
                 counts = {
                     "done": stats["scanned"], "total": 0,
                     "threats": stats["malicious"] + stats["suspicious"],
                     "clean": stats["clean"], "cached": stats["cached"],
+                    "paused": bool(self._pause.is_set()),
+                    "speed": speed,
+                    "current": self._scan_current,
                 }
                 with self._lock:
                     self._progress.update(counts)
@@ -748,6 +1106,7 @@ class WebApi:
                 if key in seen:
                     return
                 seen.add(key)
+                self._scan_current = os.path.basename(str(result.path))
                 verdict = getattr(getattr(result, "verdict", None), "value", "error")
                 stats["scanned"] += 1
                 if verdict == "malicious":
@@ -798,9 +1157,14 @@ class WebApi:
                                                quick_shallow=quick_shallow):
                     if self._stop.is_set():
                         return
+                    self._wait_if_paused()
+                    if self._stop.is_set():
+                        return
                     try:
                         stat = path.stat()
                     except OSError:
+                        continue
+                    if skip_keys and os.path.normcase(os.path.abspath(str(path))) in skip_keys:
                         continue
                     discovered += 1
                     hit = (index.lookup(path, stat.st_size, stat.st_mtime_ns)
@@ -824,6 +1188,9 @@ class WebApi:
             if exhausted:
                 # 小批量：复用已建好的引擎，避免进程池启动成本。
                 for path in prefetch:
+                    if self._stop.is_set():
+                        break
+                    self._wait_if_paused()
                     if self._stop.is_set():
                         break
                     try:
@@ -939,10 +1306,14 @@ class WebApi:
                 "index": index.describe() if index is not None else {"enabled": False},
                 "log": str(self._scan_log_path or ""),
                 "history_id": (history_item or {}).get("id", ""),
+                "stopped": bool(self._stop.is_set()),
             })
             log.info("Web 扫描结束: %d 个文件（%s），威胁 %d 个，日志 %s",
                      stats["scanned"], profile["label"],
                      stats["malicious"] + stats["suspicious"], self._scan_log_path or "-")
+            completed = not self._stop.is_set()
+            if completed:
+                self._notify_scan_threats(stats, history_item)
         except Exception as exc:
             self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
             log.exception("Web 扫描失败")
@@ -955,8 +1326,17 @@ class WebApi:
             self._close_scan_log()
             with self._lock:
                 self._progress["running"] = False
+                self._progress["paused"] = False
                 self._progress["phase"] = "完成"
             self._last_scan_log = str(self._scan_log_path or "")
+            if completed:
+                self._discard_scan_checkpoint()
+            elif self._stop.is_set() and stats["scanned"] > 0:
+                # 用户中途停止：保存断点供「继续上次扫描」跳过已扫文件。
+                self._save_scan_checkpoint(seen, stats)
+            self._resume_seen = set()
+            self._resume_payloads = []
+            self._resume_stats = None
             try:
                 self._start_pending_removable()
             except Exception:
@@ -1047,6 +1427,11 @@ class WebApi:
 
     def stop_scan(self) -> dict[str, Any]:
         self._stop.set()
+        if self._pause.is_set():
+            if self._paused_since:
+                self._paused_total += max(0.0, time.time() - self._paused_since)
+                self._paused_since = 0.0
+            self._pause.clear()
         return {"ok": True}
 
     def poll_events(self) -> dict[str, Any]:
@@ -1072,7 +1457,7 @@ class WebApi:
                         payload["false_positive_note"] = mark.get("note", "")
         except Exception:
             pass
-        return {"events": events, "progress": progress, "elapsed": round(time.time() - self._started_at, 1)}
+        return {"events": events, "progress": progress, "elapsed": round(self._elapsed_scan(), 1)}
 
     def _emit(self, event: dict[str, Any]) -> None:
         with self._lock:
@@ -1605,13 +1990,23 @@ class WebApi:
         info["available"] = bool(info["ready"] and info["admin"])
         return info
 
+    @staticmethod
+    def _r0_ready(info: dict[str, Any]) -> bool:
+        return (info.get("available") is True and info.get("ready") is True
+                and info.get("read_only") is False and not info.get("error"))
+
+    @staticmethod
+    def _guard_uses_r0(guard: Any) -> bool:
+        ready = getattr(guard, "r0_client_ready", None)
+        return bool(callable(ready) and ready() is True)
+
     def _defense_backend_public(self, backend: str, preset: str,
                                 wesp: dict[str, Any], r0: dict[str, Any],
                                 running: bool) -> dict[str, Any]:
         """把配置与实时探测整理成前端可直接渲染的后端描述。"""
         from ..guard.presets import public_presets
 
-        r0_available = bool(r0.get("available"))
+        r0_available = self._r0_ready(r0)
         wesp_available = bool(wesp.get("available"))
         if r0_available:
             recommended = "r0"
@@ -1623,7 +2018,7 @@ class WebApi:
         if running:
             if backend == "wesp" and wesp.get("running"):
                 effective = "wesp"
-            elif backend == "r0" and r0_available:
+            elif backend == "r0" and r0_available and self._guard_uses_r0(self._guard):
                 effective = "r0"
         options = [
             {
@@ -1657,14 +2052,14 @@ class WebApi:
                 "summary": "由 DreamAV 自研内核驱动联动 R3 主动防御：规则命中后可直接阻断进程与注册表写入，并保护关键进程句柄。",
                 "points": [
                     "进程阻止名单、注册表写前阻断、漏洞驱动拦截（BYOVD）",
-                    "关键进程句柄保护与 self-PPL 近似自保护",
+                    "关键进程与守护进程的句柄保护（非 PPL）",
                     "R3 规则中心（命令行 / 注册表 / 文件）与行为链规则直接落地",
                 ],
                 "available": r0_available,
                 "installed": bool(r0.get("available") or r0.get("driver_version")),
                 "loadable": r0_available,
-                "running": bool(running and backend == "r0" and r0_available),
-                "state": "running" if (running and backend == "r0" and r0_available) else "stopped",
+                "running": effective == "r0",
+                "state": "running" if effective == "r0" else "stopped",
                 "driver_version": str(r0.get("driver_version_text") or ""),
                 "read_only": bool(r0.get("read_only")),
                 "error": str(r0.get("error") or r0.get("admin_error") or ""),
@@ -1979,7 +2374,7 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    # ------------------------------------------------------------ 扫描排除项
+    # ------------------------------------------------------------ 目录 / 文件路径豁免（信任区）
     def exclusions_status(self) -> dict[str, Any]:
         try:
             from ..scan import exclusions
@@ -2568,26 +2963,12 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def r0_self_protection_status(self) -> dict[str, Any]:
-        """Read this process' experimental PPL-like protection bytes."""
-        try:
-            from ..r0.client import R0Client
-
-            with R0Client(read_only=True) as client:
-                return {"ok": True, **client.self_protection_status()}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
-                    "applied": False}
+        """Compatibility response only. Never query legacy private structures."""
+        return {"ok": False, "supported": False, "applied": False,
+                "error": "旧版 self-PPL 已停用。句柄保护是独立功能，不代表 PPL。"}
 
     def r0_self_protection_set(self, enabled: bool = False) -> dict[str, Any]:
-        """Enable/disable experimental self-only PPL-like protection."""
-        try:
-            from ..r0.client import R0Client
-
-            with R0Client() as client:
-                return client.set_self_protection(bool(enabled), confirmed=True)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
-                    "applied": False}
+        return self.r0_self_protection_status()
 
     def memory_scan(self, deep: bool = False, max_processes: int = 0,
                     include_system: bool = False, model: bool = True) -> dict[str, Any]:
@@ -2997,21 +3378,24 @@ class WebApi:
                     "risky_count": 0, "present_count": 0}
 
     # ------------------------------------------------------------ SandboxCatch MCP
-    def _mcp_client(self) -> SandboxCatchMcp:
+    def _mcp_client(self) -> Any:
         cfg = load_mcp_config()
         if not cfg.configured:
             raise McpError("尚未配置 SandboxCatch MCP token；请先在 SandboxCatch 的 MCP 设置中生成并填入。")
         return SandboxCatchMcp(cfg, timeout_s=15.0)
 
     def mcp_config(self) -> dict[str, Any]:
-        cfg = load_mcp_config()
-        return {
-            "ok": True,
-            "endpoint": cfg.endpoint,
-            "token_configured": bool(cfg.token),
-            "allow_control": cfg.allow_control,
-            "host": cfg.endpoint_host,
-        }
+        try:
+            cfg = load_mcp_config()
+            return {
+                "ok": True,
+                "endpoint": cfg.endpoint,
+                "token_configured": bool(cfg.token),
+                "allow_control": cfg.allow_control,
+                "host": cfg.endpoint_host,
+            }
+        except Exception as exc:  # noqa: BLE001 - 可选模块缺失时不要把界面拖死
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def mcp_save_config(self, endpoint: str, token: str, allow_control: bool) -> dict[str, Any]:
         try:
@@ -3021,7 +3405,10 @@ class WebApi:
             return {"ok": False, "error": str(exc)}
 
     def mcp_status(self) -> dict[str, Any]:
-        cfg = load_mcp_config()
+        try:
+            cfg = load_mcp_config()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "configured": False, "error": f"{type(exc).__name__}: {exc}"}
         base = {
             "ok": False,
             "configured": cfg.configured,
@@ -3067,19 +3454,19 @@ class WebApi:
             return {"ok": False, "error": str(exc)}
 
     def mcp_start(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
-        cfg = load_mcp_config()
-        if not cfg.allow_control:
-            return {"ok": False, "error": "DreamAV 侧未开启“允许控制沙箱”"}
         try:
+            cfg = load_mcp_config()
+            if not cfg.allow_control:
+                return {"ok": False, "error": "DreamAV 侧未开启“允许控制沙箱”"}
             return self._mcp_checked(self._mcp_client().start(**(options or {})))
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
     def mcp_stop(self) -> dict[str, Any]:
-        cfg = load_mcp_config()
-        if not cfg.allow_control:
-            return {"ok": False, "error": "DreamAV 侧未开启“允许控制沙箱”"}
         try:
+            cfg = load_mcp_config()
+            if not cfg.allow_control:
+                return {"ok": False, "error": "DreamAV 侧未开启“允许控制沙箱”"}
             return self._mcp_checked(self._mcp_client().stop())
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
@@ -3186,17 +3573,29 @@ class WebApi:
             return False
 
     # ------------------------------------------------------------ 网络控制
+    def _get_network_control(self) -> Any:
+        if self._network_control is None:
+            from ..network_control import NetworkControl
+
+            self._network_control = NetworkControl()
+        return self._network_control
+
     def network_control_status(self) -> dict[str, Any]:
         try:
-            return self._network_control.status()
+            return self._get_network_control().status()
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def network_control_preview(self, policy: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
-            target = policy if isinstance(policy, dict) else default_network_policy()
-            return self._network_control.preview(target)
-        except (NetworkControlError, ValueError) as exc:
+            if isinstance(policy, dict):
+                target = policy
+            else:
+                from ..network_control import default_policy as default_network_policy
+
+                target = default_network_policy()
+            return self._get_network_control().preview(target)
+        except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -3205,21 +3604,21 @@ class WebApi:
         if not isinstance(policy, dict):
             return {"ok": False, "error": "需要网络策略对象"}
         try:
-            return self._network_control.apply(policy)
-        except (NetworkControlError, ValueError) as exc:
+            return self._get_network_control().apply(policy)
+        except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def network_control_disable(self) -> dict[str, Any]:
         try:
-            return self._network_control.disable(reason="在界面关闭网络控制")
+            return self._get_network_control().disable(reason="在界面关闭网络控制")
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def network_control_restore(self) -> dict[str, Any]:
         try:
-            return self._network_control.disable(reason="在界面恢复网络", force=True)
+            return self._get_network_control().disable(reason="在界面恢复网络", force=True)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -3368,7 +3767,7 @@ class WebApi:
                     saved_preset = preset_hint or str(
                         cfg.get("guard.preset", "balanced") or "balanced").lower()
                     r0_info = self._r0_status()
-                    r0_available = bool(r0_info.get("available"))
+                    r0_available = self._r0_ready(r0_info)
                     if preset_hint or not raw_options:
                         # 只有显式指定档位或完全未给策略时才套用档位默认值；
                         # 旧式部分参数调用保持 Guard 自身默认，避免静默改变行为。
@@ -3434,6 +3833,13 @@ class WebApi:
     def onboarding_status(self) -> dict[str, Any]:
         """首次运行引导：只读探测三个驱动与标记。"""
         try:
+            if self.user_desktop:
+                from ..onboarding import load_marker
+
+                marker = load_marker()
+                return {"ok": True, "user_desktop": True, "needs_prompt": False, "needs_guide": False,
+                        "guide_completed": bool(marker.get("guide_completed_at") or marker.get("guide_skipped_at")),
+                        "status": {"ready": False, "admin": False, "probed": False, "components": {}}}
             from ..onboarding import first_run_state
 
             return {"ok": True, **first_run_state()}
@@ -3442,6 +3848,9 @@ class WebApi:
 
     def onboarding_apply(self) -> dict[str, Any]:
         """安装并加载驱动；非管理员时请求 UAC 打开提权安装进程。"""
+        if getattr(self, "user_desktop", False):
+            return {"ok": False, "elevation_requested": False,
+                    "error": "普通用户模式不安装或加载驱动，可直接使用本地扫描。"}
         try:
             from ..elevation import is_admin, request_elevation
             from ..onboarding import (
@@ -3502,7 +3911,7 @@ class WebApi:
     def _guard_engine(self) -> Any:
         # 复用界面已加载的引擎；没有就用默认配置建一个（守护线程里只建一次）
         if self.engine is None:
-            self.engine = ScanEngine(load_config(), use_cnn=True, use_yara=True, use_enzyme=True)
+            self.engine = _new_scan_engine(load_config(), use_cnn=True, use_yara=True, use_enzyme=True)
         return self.engine
 
     def guard_memory_configure(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4272,12 +4681,13 @@ class WebApi:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "windows": [], "matched": []}
 
     def popup_guard_add_rule(self, process: str = "", title: str = "",
-                             class_name: str = "", note: str = "") -> dict[str, Any]:
+                             class_name: str = "", note: str = "",
+                             notify: bool = True) -> dict[str, Any]:
         try:
             return self._enh_security_suite().popup_add_rule({
                 "process": str(process or ""), "title": str(title or ""),
                 "class_name": str(class_name or ""), "note": str(note or ""),
-                "enabled": True,
+                "enabled": True, "notify": notify is not False,
             })
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -4321,6 +4731,311 @@ class WebApi:
                 str(action or ""), confirm=confirm is True)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def system_update_scan(self) -> dict[str, Any]:
+        """匹配当前系统版本并查询 Windows Update 官方更新（只读，不下载）。"""
+        try:
+            return self._enh_security_suite().system_update_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "updates": [], "error": f"{type(exc).__name__}: {exc}"}
+
+    def system_update_install(self, update_ids: Any = None, confirm: bool = False) -> dict[str, Any]:
+        """从 Windows Update 官方服务下载并安装所选更新；confirm 必须是严格布尔 true。"""
+        try:
+            ids: Any = update_ids if isinstance(update_ids, (list, tuple)) else update_ids
+            return self._enh_security_suite().system_update_install(
+                ids, confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}",
+                    "results": []}
+
+    # ---- 软件卸载残留清理（只清理残留注册表登记，先备份、不删除磁盘文件）
+    def uninstall_leftover_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().uninstall_leftover_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "stale": [], "stale_count": 0}
+
+    def uninstall_leftover_clean(self, keys: Any = None, confirm: bool = False) -> dict[str, Any]:
+        try:
+            selected = keys if isinstance(keys, (list, tuple)) else []
+            return self._enh_security_suite().uninstall_leftover_clean(
+                list(selected), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ---- 本机监听端口与暴露面体检（只读）
+    def port_exposure_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().port_exposure_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "listeners": [], "findings": [], "listener_count": 0}
+
+    # ---- 蓝屏与崩溃诊断（只读）
+    def crash_doctor_scan(self, days: Any = 30, limit: Any = 200) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().crash_doctor_scan(days=days, limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "dumps": [], "events": [], "bugcheck_codes": []}
+
+    # ---- 垃圾与临时文件清理（只删除白名单临时目录文件，先写清单备份，confirm 必须严格为 true）
+    def junk_cleaner_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().junk_cleaner_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "items": [], "total_count": 0}
+
+    def junk_cleaner_clean(self, paths: Any = None, confirm: bool = False) -> dict[str, Any]:
+        try:
+            selected = paths if isinstance(paths, (list, tuple)) else []
+            return self._enh_security_suite().junk_cleaner_clean(
+                list(selected), confirm=confirm is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "executed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ---- PATH 环境变量安全体检（只读）
+    def path_env_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().path_env_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "entries": [], "entry_count": 0}
+
+    # ---- 系统证书信任库体检（只读）
+    def cert_health_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().cert_health_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "findings": [], "store_summary": []}
+
+    # ---- 磁盘健康与空间体检（只读）
+    def disk_health_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().disk_health_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "disks": [], "volumes": [], "findings": []}
+
+    # ---- Windows 防火墙入站规则与端口转发只读巡检
+    def firewall_audit(self, include_clean: bool = False) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().firewall_audit(include_clean=include_clean is True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "items": [], "total": 0, "risky_count": 0}
+
+    # ---- 系统时钟与时间同步体检（只读）
+    def clock_sync_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().clock_sync_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "ntp_servers": []}
+
+    # ---- 固件与启动安全体检（只读）
+    def platform_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().platform_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "platform": {}}
+
+    # ---- USB 存储设备与写保护策略体检（只读）
+    def usb_storage_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().usb_storage_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "devices": []}
+
+    # ---- 本地账户与管理员组体检（只读）
+    def local_account_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().local_account_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "users": [], "admin_members": []}
+
+    # ---- 活动网络连接与进程外联体检（只读）
+    def connection_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().connection_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "processes": [], "connections": []}
+
+    # ---- 系统日志服务与审计可见性体检（只读）
+    def eventlog_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().eventlog_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "logs": [], "cleared_events": []}
+
+    # ---- TLS 与 .NET 强加密配置体检（只读）
+    def tls_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().tls_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "protocols": [], "dotnet": []}
+
+    # ---- 打印服务与 Point-and-Print 策略体检（只读）
+    def print_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().print_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "policies": {}}
+
+    # ---- 系统还原与卷影副本恢复能力体检（只读）
+    def recovery_readiness_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().recovery_readiness_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": []}
+
+    # ---- Wi-Fi 与 WLAN 配置安全体检（只读，不读取密钥）
+    def wifi_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().wifi_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "profiles": []}
+
+    # ---- Windows Installer 提权与更新源策略体检（只读）
+    def installer_update_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().installer_update_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": []}
+
+    # ---- 系统漏洞利用缓解配置体检（只读）
+    def exploit_mitigation_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().exploit_mitigation_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "protections": []}
+
+    # ---- Microsoft Defender 防护配置与排除项体检（只读）
+    def defender_audit_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().defender_audit_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "exclusions": {"paths": [], "extensions": [], "processes": []},
+                    "warnings": []}
+
+    # ---- 远程桌面（RDP）安全配置体检（只读）
+    def rdp_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().rdp_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- Microsoft Office 宏安全与受信任位置体检（只读）
+    def office_macro_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().office_macro_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "trusted_locations": [], "settings": [], "warnings": []}
+
+    # ---- Windows 凭据保护配置体检（只读，不返回任何密码/凭据值）
+    def credential_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().credential_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- AppLocker / WDAC 与漏洞驱动阻止列表体检（只读）
+    def app_control_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().app_control_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "applocker_types": [], "warnings": []}
+
+    # ---- UAC 与管理员令牌策略体检（只读）
+    def uac_security_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().uac_security_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- SMB 协议、签名与空会话安全体检（只读）
+    def smb_protocol_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().smb_protocol_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "null_session_pipes": [], "null_session_shares": [],
+                    "warnings": []}
+
+    # ---- Windows 防火墙配置文件开关体检（只读）
+    def firewall_profile_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().firewall_profile_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "profiles": [], "findings": [], "warnings": []}
+
+    # ---- 远程访问服务与 WinRM 安全配置体检（只读）
+    def remote_access_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().remote_access_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- Netlogon 安全通道与域控 LDAP 体检（只读）
+    def netlogon_ldap_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().netlogon_ldap_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- PowerShell 日志策略与执行策略体检（只读）
+    def powershell_policy_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().powershell_policy_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- Defender 攻击面缩减体检（只读）
+    def attack_surface_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().attack_surface_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- Winlogon 登录链完整性体检（只读）
+    def winlogon_integrity_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().winlogon_integrity_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
+
+    # ---- SmartScreen 与 Web 内容信誉防护体检（只读）
+    def smartscreen_scan(self) -> dict[str, Any]:
+        try:
+            return self._enh_security_suite().smartscreen_scan()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "findings": [], "warnings": []}
 
     # ---- 网络体检（断网修复）与 DHCP 检测
     def network_doctor_report(self, limit: Any = 20) -> dict[str, Any]:
@@ -4639,28 +5354,27 @@ class WebApi:
         return monitor
 
     def record_app_start(self, reason: str = "图形界面启动", **extra: Any) -> dict[str, Any]:
-        """把 DreamAV 本体启动及版本/原因写入安全日志（guard.jsonl，主动防御来源）。"""
+        """把 DreamAV 本体启动及版本/原因写入运行日志（dreamav.log → 日志中心“运行日志”）。"""
         try:
             from ..guard.lifecycle_monitor import record_app_start
             from .. import __version__
 
             extra.setdefault("version", __version__)
             extra.setdefault("process", str(sys.executable or "DreamAV"))
-            return record_app_start(self._system_event_log_path(), reason, **extra)
+            return record_app_start(reason, **extra)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def record_app_exit(self, reason: str = "正常退出", abnormal: bool = False,
                         **extra: Any) -> dict[str, Any]:
-        """把 DreamAV 本体退出原因（含异常退出）写入安全日志。"""
+        """把 DreamAV 本体退出原因（含异常退出）写入运行日志。"""
         try:
             from ..guard.lifecycle_monitor import record_app_exit
             from .. import __version__
 
             extra.setdefault("version", __version__)
             extra.setdefault("process", str(sys.executable or "DreamAV"))
-            return record_app_exit(self._system_event_log_path(), reason,
-                                   abnormal=bool(abnormal), **extra)
+            return record_app_exit(reason, abnormal=bool(abnormal), **extra)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -4711,22 +5425,29 @@ class WebApi:
                     self._guard_lock.release()
 
     def _r0_status(self) -> dict[str, Any]:
+        if self.user_desktop:
+            return {"available": False, "ready": False, "probed": False,
+                    "error": "普通用户模式未探测内核组件，不影响本地扫描。"}
         now = time.monotonic()
         cached_at, cached = self._r0_cache
         if cached and now - cached_at < 3.0:
             return dict(cached)
         try:
-            from ..r0.client import open_control, probe
+            from ..r0.client import open_control, _probe_connection, readiness_error
 
-            info = probe()
-            if info.get("available"):
-                try:
-                    with open_control() as client:
-                        info.update(client.status())
-                        info["read_only"] = client.read_only
-                except Exception as exc:  # noqa: BLE001
-                    info["error"] = f"{type(exc).__name__}: {exc}"
-            result = info
+            # Probe on the same handle as the mode readback. Do not combine a
+            # cached version with the status of a potentially different driver.
+            with open_control() as client:
+                result = {**_probe_connection(client), "available": True}
+                if result.get("callbacks"):
+                    try:
+                        snapshot = client.status()
+                        error = readiness_error({**snapshot, "read_only": False})
+                        if error:
+                            raise ValueError(error)
+                        result.update(snapshot)
+                    except Exception as exc:  # noqa: BLE001
+                        result.update(ready=False, error=f"{type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001
             result = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
         self._r0_cache = (now, dict(result))
@@ -4741,6 +5462,125 @@ class WebApi:
             rows = list(self._clean_results)
         return {"ok": True, "enabled": True, "count": len(rows),
                 "results": [_result_payload(item) for item in rows]}
+
+    # ------------------------------------------------------------ 默认引擎设置
+    def _engine_settings_payload(self, config: Any, explicit: bool, enabled: list[str],
+                                 default_keys: list[str], items: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "items": items,
+            "enabled": enabled,
+            "default": default_keys,
+            "explicit": explicit,
+            "config_file": str(config.source) if getattr(config, "source", None) else "",
+        }
+
+    def engine_settings(self) -> dict[str, Any]:
+        """读取默认引擎开关（config.json 的 engines.enabled，未写入时给出当前生效集合）。"""
+        try:
+            from ..config import load_config
+            from ..engines import (
+                AVAILABLE_ENGINES,
+                available_engine_keys,
+                default_engine_keys,
+                normalize_engine_selection,
+            )
+
+            config = load_config()
+            raw = config.get("engines.enabled")
+            default_keys = default_engine_keys()
+            explicit = False
+            source = getattr(config, "source", None)
+            if source is not None:
+                try:
+                    import json as _json
+                    from pathlib import Path as _Path
+
+                    file_data = _json.loads(_Path(source).read_text(encoding="utf-8-sig"))
+                    engines_data = file_data.get("engines") if isinstance(file_data, dict) else None
+                    explicit = isinstance(engines_data, dict) and "enabled" in engines_data
+                except Exception:  # noqa: BLE001 - 配置文件探测失败按未显式配置处理
+                    explicit = False
+            try:
+                enabled = normalize_engine_selection(raw)
+            except ValueError:
+                enabled = list(default_keys)
+            if not explicit and self.engine is not None:
+                live = sorted(getattr(self.engine, "enabled_engines", set()) or set())
+                keys = available_engine_keys()
+                live_enabled = [k for k in keys if k in live]
+                if live_enabled:
+                    enabled = live_enabled
+            enabled_set = set(enabled)
+            items = [
+                {
+                    "key": str(meta.get("key")),
+                    "display": str(meta.get("display") or meta.get("key")),
+                    "note": str(meta.get("note") or ""),
+                    "default": bool(meta.get("default")),
+                    "enabled": str(meta.get("key")) in enabled_set,
+                }
+                for meta in AVAILABLE_ENGINES
+            ]
+            return self._engine_settings_payload(config, explicit, enabled, default_keys, items)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def engine_settings_save(self, enabled: Any = None) -> dict[str, Any]:
+        """保存默认引擎开关到 config.json（engines.enabled），并重建扫描引擎实例。"""
+        try:
+            from ..config import load_config
+            from ..engines import normalize_engine_selection
+
+            if isinstance(enabled, str):
+                tokens = [item.strip() for item in enabled.replace(";", ",").split(",") if item.strip()]
+            else:
+                tokens = [str(item).strip() for item in (enabled or []) if str(item).strip()]
+            if not tokens:
+                return {"ok": False, "error": "至少保留一个默认引擎"}
+            picked: list[str] = []
+            for token in tokens:
+                try:
+                    for key in normalize_engine_selection([token]):
+                        if key not in picked:
+                            picked.append(key)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+            if not picked:
+                return {"ok": False, "error": "至少保留一个默认引擎"}
+            selection = normalize_engine_selection(picked)
+            config = load_config()
+            config.set("engines.enabled", list(selection))
+            config.save()
+            with self._lock:
+                scanning = bool(self._progress.get("running"))
+            rebuilt = False
+            note = "默认引擎已保存并生效"
+            if scanning:
+                note = "默认引擎已保存；当前扫描结束后重建引擎实例时生效"
+            else:
+                try:
+                    with self._engine_init_lock:
+                        self.engine = _new_scan_engine(
+                            config,
+                            use_cnn="cnn" in selection,
+                            use_yara="yara" in selection,
+                            use_enzyme="enzyme" in selection,
+                        )
+                    rebuilt = True
+                except Exception as exc:  # noqa: BLE001
+                    note = f"配置已保存，但引擎重载失败（{type(exc).__name__}: {exc}），下次启动生效"
+            result = self.engine_settings()
+            if result.get("ok"):
+                result.update({
+                    "enabled": list(selection),
+                    "saved": True,
+                    "rebuilt": rebuilt,
+                    "note": note,
+                })
+            return result
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def guard_status(self) -> dict[str, Any]:
         admin = elevation_status()
@@ -4771,7 +5611,8 @@ class WebApi:
         if defense_backend == "wesp":
             backend_effective = "wesp" if (guard_running and wesp_running) else "none"
         else:
-            backend_effective = "r0" if (guard_running and bool(r0.get("available"))) else "none"
+            backend_effective = ("r0" if guard_running and self._r0_ready(r0)
+                                 and self._guard_uses_r0(guard) else "none")
         web_state = {"ok": True, "starting": starting, "retry_stop": retry_stop,
                      "wesp_stop_error": wesp_stop_error, "admin": admin, "r0": r0,
                      "defense_backend": defense_backend, "defense_preset": defense_preset,
@@ -5815,6 +6656,54 @@ class WebApi:
         return {"ok": True, "sha256": entry.sha256, "path": chosen,
                 "entry": entry.to_dict(), "meta": meta[0] if meta else {}}
 
+    def trust_add_path(self, path: str = "", ttl_hours: Any = 0, note: str = "") -> dict[str, Any]:
+        """信任单个文件（按内容 SHA256）或整个目录（路径豁免，跳过手动/定时扫描）。"""
+        raw = str(path or "").strip().strip('"').strip("'")
+        if not raw:
+            return {"ok": False, "error": "请填写或选择要信任的文件 / 目录路径"}
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            return {"ok": False, "error": "请传入完整的绝对路径"}
+        try:
+            chosen = candidate.resolve(strict=True)
+        except OSError:
+            return {"ok": False, "error": "路径不存在"}
+        if chosen.is_dir():
+            from ..scan import exclusions
+
+            try:
+                item = exclusions.add(str(chosen))
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "kind": "dir", "path": item.get("path", str(chosen)),
+                    "item": item, "count": len(exclusions.list_items())}
+        if chosen.is_file():
+            result = self.trust_add_file(str(chosen), ttl_hours=ttl_hours, note=note)
+            if isinstance(result, dict):
+                result["kind"] = "file"
+                result["path"] = result.get("path") or str(chosen)
+            return result
+        return {"ok": False, "error": "仅支持单个文件或目录"}
+
+    def trust_remove_paths(self, ids: list[str]) -> dict[str, Any]:
+        """移除信任区里的目录 / 文件路径豁免条目。"""
+        from ..scan import exclusions
+
+        removed = 0
+        errors: list[str] = []
+        for item_id in ids or []:
+            key = str(item_id or "").strip()
+            if not key:
+                continue
+            try:
+                if exclusions.remove(key):
+                    removed += 1
+                else:
+                    errors.append(f"{key}: 条目不存在")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{key}: {exc}")
+        return {"ok": not errors, "removed": removed, "errors": errors}
+
     # ------------------------------------------------------------ 日志 / 报告
     def _timeline(self) -> Any:
         with self._guard_lock:
@@ -6566,11 +7455,13 @@ class WebApi:
 
     def log_export(self, source: str = "security", lines: int = 500, query: str = "",
                    level: str = "", category: str = "", since: float = 0.0, before: float = 0.0,
-                   scan_file: str = "", fmt: str = "txt", directory: str = "") -> dict[str, Any]:
+                   scan_file: str = "", fmt: str = "txt", directory: str = "",
+                   record_id: str = "", record_ids: Any = None) -> dict[str, Any]:
         try:
             return self._log_center_obj().export(
                 source=source, lines=lines, query=query, level=level, category=category,
-                since=since, before=before, scan_file=scan_file, fmt=fmt, directory=directory)
+                since=since, before=before, scan_file=scan_file, fmt=fmt, directory=directory,
+                record_id=record_id, record_ids=record_ids)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"导出日志失败：{type(exc).__name__}: {exc}"}
 
@@ -6670,17 +7561,27 @@ class WebApi:
 
     def export_trust_csv(self) -> dict[str, Any]:
         try:
+            from ..scan import exclusions
             from ..trust.store import TrustStore
 
             store = TrustStore()
             store.import_legacy()
             entries = store.list_entries(100000)
+            rows = [[str(item.get(key, "")) for key in
+                     ("sha256", "path", "size", "source", "note", "created")]
+                    for item in entries]
+            # 目录 / 文件路径豁免（信任区里按路径生效的条目）也一起导出。
+            try:
+                for item in exclusions.list_items():
+                    kind_label = "目录豁免" if item.get("kind") == "dir" else "文件豁免"
+                    rows.append(["", str(item.get("path") or ""), "0", "trust",
+                                 kind_label, str(item.get("created_at") or "")])
+            except Exception:  # noqa: BLE001
+                pass
             return self._write_csv_report(
                 "trust",
                 ["sha256", "path", "size", "source", "note", "created"],
-                [[str(item.get(key, "")) for key in
-                  ("sha256", "path", "size", "source", "note", "created")]
-                 for item in entries],
+                rows,
             )
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -7334,7 +8235,7 @@ class WebApi:
             "time": run_time, "weekday": weekday,
         })
 
-    def report_schedule_run_now(self) -> dict[str, Any]:
+    def report_schedule_run_now(self, notify: bool = False) -> dict[str, Any]:
         from . import ops
 
         data_dir = self._enh_data_dir()
@@ -7353,6 +8254,16 @@ class WebApi:
                                     "grade": report.get("grade", "")})
         schedule = ops.report_schedule_mark_run(
             data_dir, report_path=str(report.get("markdown") or ""), snapshot=snapshot)
+        if notify:
+            try:
+                self.notification_center_push(
+                    "定时安全报告已生成",
+                    "已按计划生成新的安全报告，可在「报告」页查看。",
+                    severity="info", app="报告", category="report",
+                    group_key="report:" + str(report.get("markdown") or ""),
+                )
+            except Exception:  # noqa: BLE001 - 通知失败不影响报告
+                pass
         return {"ok": True, "report": report, "snapshot": snapshot,
                 "comparison": comparison, "schedule": schedule,
                 "elapsed_ms": round((time.time() - started) * 1000, 1)}
@@ -7384,7 +8295,7 @@ class WebApi:
                 last_try = float(getattr(self, "_report_scheduler_last_try", 0.0) or 0.0)
                 if now - last_try >= 60:
                     self._report_scheduler_last_try = now
-                    self.report_schedule_run_now()
+                    self.report_schedule_run_now(notify=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("定时安全报告检查失败: %s", exc)
 
@@ -7431,6 +8342,49 @@ class WebApi:
         from . import ops
 
         return ops.scan_fp_mark(self._enh_data_dir(), hashes, marked=bool(marked), note=note)
+
+    def scan_fp_feedback_export(self, items: Any = None) -> dict[str, Any]:
+        """把选中的误报结果整理成 JSON 反馈包写入报告目录，便于发给维护者复核。"""
+        from .. import __version__
+
+        records: list[dict[str, Any]] = []
+        if isinstance(items, list):
+            for raw in items[:500]:
+                if not isinstance(raw, dict):
+                    continue
+                path = str(raw.get("path") or "")[:500]
+                try:
+                    score = float(raw.get("score") or 0.0)
+                except (TypeError, ValueError):
+                    score = 0.0
+                records.append({
+                    "path": path,
+                    "file_name": str(raw.get("file_name") or Path(path).name or "")[:200],
+                    "sha256": str(raw.get("sha256") or "")[:64].lower(),
+                    "verdict": str(raw.get("verdict") or ""),
+                    "score": round(score, 4),
+                    "detection": str(raw.get("detection") or "")[:200],
+                    "reasons": [str(x)[:300] for x in (raw.get("reasons") or [])[:6]],
+                })
+        if not records:
+            return {"ok": False, "error": "请先勾选要反馈的结果"}
+        try:
+            folder = Path(REPORTS_DIR) / "fp_feedback"
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            target = folder / f"fp_feedback_{stamp}.json"
+            payload = {
+                "kind": "dreamav.false_positive_feedback",
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "app_version": str(__version__),
+                "count": len(records),
+                "items": records,
+                "note": "仅包含文件路径、哈希与判定摘要，不包含文件内容；可手动删除后重新生成。",
+            }
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"写入反馈包失败：{type(exc).__name__}: {exc}"}
+        return {"ok": True, "path": str(target), "count": len(records)}
 
     # ------------------------------------------------------------ 一键应急处置剧本
     def _playbook_protected_path(self, path: str) -> bool:
@@ -7865,7 +8819,7 @@ class WebApi:
     def _cobra_runtime(self) -> Any:
         """返回与 ScanEngine 共享的烛龙实例；若扫描器未加载烛龙，则按配置路径新建面板实例。"""
         if self.engine is None:
-            self.engine = ScanEngine(load_config(), use_cnn=True, use_yara=True, use_enzyme=True)
+            self.engine = _new_scan_engine(load_config(), use_cnn=True, use_yara=True, use_enzyme=True)
         runtime = getattr(self.engine, "cobra", None)
         if runtime is not None:
             return runtime

@@ -297,14 +297,16 @@ class KernelTelemetryBridge:
         verdict = "high" if decision == "block" else (
             "medium" if decision in ("ask", "notify") else "info")
         action_name = {
-            "block": "driver_load_blocked",
+            "block": "driver_load_policy_match",
             "ask": "driver_load_ask",
             "notify": "driver_load_notify",
             "audit": "driver_first_load",
         }.get(decision, "driver_load_event")
         self._publish(
             "driver", action_name, path, verdict,
-            str(result.get("detail") or result.get("reason") or "内核映像加载回调"),
+            ("已加载的映像命中阻断策略；此回调仅审计，不代表已拦截。" if decision == "block"
+             else str(result.get("detail") or result.get("reason") or "内核映像加载回调")),
+            enforced=False, phase="post_load",
             decision=decision, reason=str(result.get("reason") or ""),
             first_load=bool(result.get("first_load")),
             version=str(result.get("version") or version),

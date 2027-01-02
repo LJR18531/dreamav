@@ -12,7 +12,7 @@ DreamAV 内核能力上。
 
 - 文档：`docs/DREAMAV_PARTNER_ZERO_BUILTIN_AND_BOOT_ARP.md`、`docs/DREAMAV_PARTNER_LOADER.md`
 - 协议：`docs/DREAMAV_INTERNAL_PROTOCOL.md`（v1.1 修订）
-- 许可证：**MIT + NO CLAUDE（MITNC-1.1，正式名 MIT + No Capture License，SPDX：`LicenseRef-MITNC-1.1`，源码可用、非 OSI 开源）**，见 `LICENSE`，仅覆盖本目录的合作加载器代码及其协议/接入文档、示例和规则模板；`driver/` 为闭源专有，不在 MITNC 范围内。再分发源码或二进制时须完整附带 `LICENSE`（含第 1 节声明与第 2 节 NO CAPTURE 排除条款），不得移除版权、许可或权利管理标识。
+- 许可证：**DreamAV Partner Loader Source-Available Proprietary License 1.1（DreamAV 合作加载器源码可见私有许可协议 1.1，SPDX：`LicenseRef-DreamAV-Partner-Proprietary-1.1`，非开源、非 OSI 许可）**，见 `LICENSE`，仅覆盖本目录的合作加载器代码及其协议/接入文档、示例和规则模板；`driver/` 闭源专有，适用 `driver/LICENSE`。本目录与根目录统一采用 DreamAV 私有许可：公开分发、发布修改版（源码或二进制）、商业使用、SaaS/托管、销售或捆绑均须事先获得书面许可；**仅 Anthropic Claude 及其关联、代理服务被排除，其他 AI 系统与提供方（OpenAI、Gemini、DeepSeek、通义千问、豆包、Kimi、Grok、Llama、Mistral 等）允许按本许可使用本作品。** 分发时须完整附带 `LICENSE`，不得移除版权、许可或权利管理标识。
 
 ## 快速启动
 

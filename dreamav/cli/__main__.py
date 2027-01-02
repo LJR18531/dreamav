@@ -614,7 +614,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
         elif interactive:
             missing_labels = "、".join(state["status"]["missing"])
             _log(f"[首次运行] 主动防御驱动未全部就绪：{missing_labels}")
-            _log("将安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并启用 self-PPL、"
+            _log("将安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并尝试启用"
                  "关键进程句柄保护、漏洞驱动拦截、R0 高置信阻止与网络/暴破告警。")
             try:
                 answer = input("是否以管理员身份继续首次安装？[Y/n] ").strip().lower()
@@ -1116,13 +1116,15 @@ def _acquire_gui_mutex() -> object | None:
 
 
 def cmd_gui(args: argparse.Namespace) -> int:
-    mutex = _acquire_gui_mutex()
-    if mutex is None:
-        return 0
     if getattr(args, "backend", "webview") == "qt":
+        mutex = _acquire_gui_mutex()
+        if mutex is None:
+            return 0
         from ..gui.app import run
-    else:
-        from ..gui_web.app import run
+
+        return run(args.path)
+    # WebView 后端自带单实例与唤醒（gui_web.instance.single_desktop），这里不再重复加锁。
+    from ..gui_web.app import run
 
     return run(args.path)
 

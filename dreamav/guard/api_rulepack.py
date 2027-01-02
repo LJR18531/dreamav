@@ -24,7 +24,7 @@ from typing import Any
 
 from ..partner.engine import match_condition
 
-API_RULEPACK_VERSION = "1.4.0"
+API_RULEPACK_VERSION = "1.5.0"
 API_RULEPACK_NAMESPACE = "dreamav.api"
 
 _SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -838,6 +838,20 @@ _add("service_config_security_service", "修改安全服务配置", "critical", 
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方修改安全服务（如 Defender/防火墙/安全中心）的配置。", 95.0,
      operation="service")
+_add("service_config_trustedinstaller", "修改 TrustedInstaller 服务配置", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "config"),
+          _leaf(_SERVICE_NAME, "iequals", "trustedinstaller"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 TrustedInstaller 服务配置，疑似借 Windows Modules Installer 高权限执行载荷或恢复被停用服务。", 96.0,
+     operation="service")
+_add("service_start_trustedinstaller_suspicious", "可疑目录进程启动 TrustedInstaller 服务", "high", "block",
+     "privilege_escalation", ["T1134.002", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "start"),
+          _leaf(_SERVICE_NAME, "iequals", "trustedinstaller"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程启动 TrustedInstaller 服务，疑似借其高权限身份执行父进程伪造或载荷。", 93.0,
+     operation="service")
 _add("service_config_dreamav", "修改 DreamAV 服务配置", "critical", "block",
      "defense_tamper", ["T1562.001"],
      _all(_eq(_SERVICE_ACTION, "config"), _contains(_SERVICE_NAME, "dreamav"),
@@ -1144,6 +1158,43 @@ for _svc in _SECURITY_SERVICE_NAMES:
               _NOT_KERNEL_OWNED_CALLER),
          f"非受信目录调用方写入安全服务 {_svc} 的注册表配置，疑似禁用或劫持安全防护。", 95.0,
          operation="registry_set")
+_add("reg_trustedinstaller_service_tamper", "修改 TrustedInstaller 服务注册表配置", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, r"\services\trustedinstaller"),
+          _any(_leaf(_REG_VAL, "iequals", "Start"), _leaf(_REG_VAL, "iequals", "ImagePath")),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 TrustedInstaller 服务的 Start/ImagePath，疑似借其高权限身份执行载荷。", 96.0,
+     operation="registry_set")
+_add("reg_trustedinstaller_service_delete", "删除 TrustedInstaller 服务注册表配置", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq("api.operation", "registry_delete"),
+          _contains(_REG, r"\services\trustedinstaller"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方删除 TrustedInstaller 服务注册表项或值，疑似破坏或重配服务配置。", 95.0,
+     operation="registry_delete")
+_FIRMWARE_VAR = "object.value_name"
+_FIRMWARE_SENSITIVE_RE = (
+    r"(?i)^(secureboot|pk|kek|db|dbx|bootorder|bootnext|bootcurrent|"
+    r"boot[0-9a-f]{4}|setupmode|custommode|auditmode|deployedmode|osindications)$"
+)
+_add("firmware_secure_boot_tamper", "可疑进程篡改 UEFI 安全启动/启动变量", "critical", "block",
+     "defense_tamper", ["T1542.001", "T1562.001"],
+     _all(_eq("api.operation", "firmware_set"),
+          _regex(_FIRMWARE_VAR, _FIRMWARE_SENSITIVE_RE),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 UEFI 安全启动信任链（PK/KEK/db/dbx/SecureBoot）或启动顺序/启动项固件变量。", 96.0,
+     operation="firmware_set")
+_add("firmware_env_write_suspicious", "可疑目录进程写入 UEFI 固件变量", "high", "block",
+     "defense_tamper", ["T1542.001"],
+     _all(_eq("api.operation", "firmware_set"), _SENSITIVE_CALLER),
+     "可疑目录进程调用 SetFirmwareEnvironmentVariable 修改 UEFI 固件变量，可能劫持持久化启动或篡改固件配置。", 92.0,
+     operation="firmware_set")
+_add("firmware_env_write", "进程修改 UEFI 固件变量", "medium", "alert",
+     "defense_tamper", ["T1542.001"],
+     _eq("api.operation", "firmware_set"),
+     "进程调用固件环境变量 API 写入 UEFI 变量；正常固件/系统更新也会使用，作为引导链篡改观测。", 72.0,
+     operation="firmware_set")
 _add("reg_dreamav_set", "修改 DreamAV 注册表", "critical", "block",
      "defense_tamper", ["T1562.001", "T1112"],
      _all(_eq("api.operation", "registry_set"),
@@ -1435,15 +1486,66 @@ _add("device_volume_read_suspicious", "可疑目录进程读取原始卷设备",
      "discovery", ["T1006"],
      _all(_eq("api.operation", "device_open"), _path(_FILE, r"*\Volume*"), _SENSITIVE_CALLER),
      "可疑目录进程打开原始卷设备读取扇区。", 86.0, operation="device_open")
+_RAW_VOLUME_DRIVE_REGEX = r"(?i)^(\\\\\.\\|\\\\\?\\|\\\?\?\\|\\device\\)[a-z]:$"
+_add("device_rawvolume_drive_write", "以写权限打开盘符原始卷设备", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_open"), _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX),
+          _mask("object.desired_access", _HIGH_DEVICE_ACCESS), _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程以写权限打开 \\\\.\\C: 这类盘符原始卷设备，疑似绕过文件系统直接破坏卷数据。",
+     97.0, operation="device_open")
+_add("device_rawvolume_drive_read_suspicious", "可疑目录进程读取盘符原始卷", "high", "alert",
+     "discovery", ["T1006"],
+     _all(_eq("api.operation", "device_open"), _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX),
+          _SENSITIVE_CALLER),
+     "可疑目录进程打开 \\\\.\\C: 这类盘符原始卷设备读取磁盘布局。", 86.0, operation="device_open")
+_add("device_rawvolume_drive_write_data", "直接向盘符原始卷设备写入数据", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_write"), _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程通过 WriteFile/NtWriteFile 向 \\\\.\\C: 这类盘符原始卷设备直接写入数据，疑似覆盖卷引导扇区或破坏文件系统。",
+     98.0, operation="device_write")
+_add("device_rawdisk_write_data", "直接向原始磁盘设备写入数据", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_write"), _any_path(_FILE, _RAW_DISK_PATTERNS),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程通过 WriteFile/NtWriteFile 向 PhysicalDrive/Harddisk 设备直接写入数据，疑似覆盖 MBR/GPT 或擦除磁盘。",
+     98.0, operation="device_write")
+_add("device_volume_write_data", "直接向原始卷设备写入数据", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_write"), _path(_FILE, r"*\Volume*"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程通过 WriteFile/NtWriteFile 向 Volume 设备直接写入数据，疑似绕过文件系统破坏卷内容。",
+     96.0, operation="device_write")
+_add("device_vss_write_data", "向卷影副本设备直接写入数据", "critical", "block",
+     "impact", ["T1490"],
+     _all(_eq("api.operation", "device_write"), _any_path(_FILE, _VSS_PATTERNS)),
+     "进程通过 WriteFile/NtWriteFile 向 VolumeShadowCopy 设备直接写入数据，疑似破坏卷影副本。",
+     96.0, operation="device_write")
+_add("section_rawdisk_write", "为原始磁盘/卷设备创建可写内存映射", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "section"), _eq("api.protection_writable", True),
+          _any(_any_path(_FILE, _RAW_DISK_PATTERNS),
+               _path(_FILE, r"*\Volume*"),
+               _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX)),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程为原始磁盘、卷或盘符设备创建可写内存映射，疑似绕过 WriteFile 直接改写分区表、引导扇区或卷数据。",
+     98.0, operation="section")
 
 _DESTRUCTIVE_IOCTLS = {
-    "disk_write_data": 0x00070004,
-    "set_partition_info": 0x00070048,
-    "set_drive_layout": 0x00070054,
+    # Values must match Windows SDK ntdddisk.h CTL_CODE definitions:
+    # CTL_CODE(IOCTL_DISK_BASE=7, function, METHOD_BUFFERED=0, FILE_READ_ACCESS|FILE_WRITE_ACCESS=3)
+    "set_partition_info": 0x0007C008,
+    "set_drive_layout": 0x0007C010,
     "format_tracks": 0x0007C018,
     "format_tracks_ex": 0x0007C02C,
+    "set_partition_info_ex": 0x0007C04C,
+    "set_drive_layout_ex": 0x0007C054,
     "create_disk": 0x0007C058,
-    "delete_drive_layout": 0x0007C080,
+    "delete_drive_layout": 0x0007C100,
+    "format_drive": 0x0007C3CC,
+    # winioctl.h FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME (FILE_DEVICE_FILE_SYSTEM=9)
+    "lock_volume": 0x00090018,
+    "dismount_volume": 0x00090020,
 }
 for _name, _code in _DESTRUCTIVE_IOCTLS.items():
     _add(f"ioctl_{_name}_untrusted", f"非受信进程发送破坏性磁盘控制码（{_name}）", "critical", "block",
@@ -2571,9 +2673,26 @@ _add("module_load_browser_office_suspicious", "浏览器/办公进程从可疑�
      operation="module_load")
 
 # ---- 10.9 文件/启动配置补充 ------------------------------------------------
-_BCD_STORE_PATTERNS = (r"*\Boot\BCD", r"*\EFI\Microsoft\Boot\BCD")
-_EFI_LOADER_PATTERNS = (r"*\EFI\Microsoft\Boot\bootmgfw.efi", r"*\EFI\Microsoft\Boot\bootmgr.efi")
-_WINRE_PATTERNS = (r"*\Recovery\WindowsRE\WinRE.wim", r"*\Windows\System32\Recovery\WinRE.wim")
+_BCD_STORE_FILES = {
+    "bios": r"*\Boot\BCD",
+    "efi": r"*\EFI\Microsoft\Boot\BCD",
+}
+_BCD_STORE_PATTERNS = tuple(_BCD_STORE_FILES.values())
+_EFI_LOADER_FILES = {
+    "bootmgfw": r"*\EFI\Microsoft\Boot\bootmgfw.efi",
+    "bootmgr_efi": r"*\EFI\Microsoft\Boot\bootmgr.efi",
+    "bootx64": r"*\EFI\Boot\bootx64.efi",
+    "bootia32": r"*\EFI\Boot\bootia32.efi",
+    "bootaa64": r"*\EFI\Boot\bootaa64.efi",
+    "bootarm64": r"*\EFI\Boot\bootarm64.efi",
+    "bootriscv64": r"*\EFI\Boot\bootriscv64.efi",
+}
+_EFI_LOADER_PATTERNS = tuple(_EFI_LOADER_FILES.values())
+_WINRE_FILES = {
+    "recovery": r"*\Recovery\WindowsRE\WinRE.wim",
+    "system32": r"*\Windows\System32\Recovery\WinRE.wim",
+}
+_WINRE_PATTERNS = tuple(_WINRE_FILES.values())
 _add("delete_bcd_store", "删除启动配置数据存储 BCD", "critical", "block",
      "impact", ["T1490", "T1562.001"],
      _all(_eq("api.operation", "file_delete"), _any_path(_FILE, _BCD_STORE_PATTERNS)),
@@ -2597,6 +2716,34 @@ _add("move_system32_to_public", "将 System32 文件移动到可疑目录", "hig
           _any_path(_FILE_TARGET, _SUSPICIOUS_TARGET_PATTERNS), _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方将 System32 文件移动到临时/公共/下载/回收站目录。", 89.0,
      operation="file_move")
+
+# ---- 10.10 启动链路写入覆盖（UEFI 引导器 / BCD / 内核 / WinRE） ---------------
+_file_rules("write_boot_kernel", "覆盖启动/内核文件", "file_write", _BOOT_KERNEL_FILES,
+            "impact", ["T1485", "T1562.001"],
+            "非受信目录调用方以写权限打开 Windows 启动管理器、内核或启动加载文件，覆盖后可能导致系统无法启动。", 98.0)
+_file_rules("write_efi_bootloader", "覆盖 UEFI 启动加载器", "file_write", _EFI_LOADER_FILES,
+            "impact", ["T1485", "T1542"],
+            "非受信目录调用方写入 UEFI 启动分区 bootmgfw.efi/bootx64.efi 等启动加载器，疑似引导破坏。", 98.0)
+_file_rules("write_bcd_store", "覆盖启动配置数据库 BCD", "file_write", _BCD_STORE_FILES,
+            "impact", ["T1485", "T1490"],
+            "非受信目录调用方写入 BIOS/UEFI 启动配置数据库 BCD，可能导致系统无法引导。", 96.0)
+_file_rules("write_winre_image", "覆盖 Windows 恢复环境映像", "file_write", _WINRE_FILES,
+            "impact", ["T1490"],
+            "非受信目录调用方写入 WinRE.wim 恢复环境映像，可能破坏系统恢复能力。", 94.0)
+for _name, _pattern in _EFI_LOADER_FILES.items():
+    _add(f"move_to_efi_bootloader_{_name}", f"移动文件覆盖 UEFI 启动加载器（{_name}）",
+         "critical", "block", "impact", ["T1485", "T1542"],
+         _all(_eq("api.operation", "file_move"), _path(_FILE_TARGET, _pattern),
+              _NOT_KERNEL_OWNED_CALLER),
+         f"非受信目录调用方将文件移动到 UEFI 启动加载器位置 {_name}.efi，疑似覆盖引导文件。",
+         97.0, operation="file_move")
+for _name, _pattern in _BCD_STORE_FILES.items():
+    _add(f"move_to_bcd_store_{_name}", f"移动文件覆盖启动配置数据库 BCD（{_name}）",
+         "critical", "block", "impact", ["T1485", "T1490"],
+         _all(_eq("api.operation", "file_move"), _path(_FILE_TARGET, _pattern),
+              _NOT_KERNEL_OWNED_CALLER),
+         f"非受信目录调用方将文件移动到 BCD 存储位置（{_name}），疑似覆盖启动配置。",
+         96.0, operation="file_move")
 _add("move_driver_out_of_system32", "将驱动文件移出 drivers 目录", "high", "alert",
      "impact", ["T1036", "T1562.001"],
      _all(_eq("api.operation", "file_move"), _path(_FILE, r"*\Windows\System32\drivers\*.sys"),
@@ -2858,6 +3005,53 @@ _add("cmd_diskpart_script_suspicious", "diskpart 执行可疑目录脚本", "hig
      _all(_regex(_COMMAND_LINE, r"(?i)diskpart(\.exe)?\b[^\r\n]*/s\s+"),
           _regex(_COMMAND_LINE, r"(?i)(\\users\\public\\|\\downloads\\|\$recycle\.bin\\|\\\\|\\temp\\|\\appdata\\)")),
      "diskpart 通过 /s 执行来自公共/下载/临时/AppData/回收站或 UNC 路径的脚本。", 90.0,
+     operation="process_create")
+_DISKPART_INLINE_WIPE = (
+    r"(?i)(?:\bdiskpart(?:\.exe)?\b[^\r\n]*(?:\bclean\b|delete\s+partition|create\s+partition"
+    r"|\bformat\b|convert\s+(?:mbr|gpt))|\bclean\b[^\r\n]*\|\s*diskpart(?:\.exe)?\b)"
+)
+_add("cmd_diskpart_inline_wipe_suspicious", "可疑目录进程内联执行 diskpart 清盘", "critical", "block",
+     "impact", ["T1561.002"],
+     _all(_regex(_COMMAND_LINE, _DISKPART_INLINE_WIPE), _SENSITIVE_CALLER),
+     "可疑目录进程在命令行中以内联方式调用 diskpart clean/delete/format/convert，疑似破坏分区表或引导。", 95.0,
+     operation="process_create")
+_add("cmd_diskpart_inline_wipe", "命令行内联 diskpart 清盘/删分区", "high", "alert",
+     "impact", ["T1561.002"],
+     _regex(_COMMAND_LINE, _DISKPART_INLINE_WIPE),
+     "命令行以内联方式调用 diskpart clean/delete/format/convert，正常维护少见，作为磁盘破坏观测。", 80.0,
+     operation="process_create")
+_add("cmd_bootrec_repair_suspicious", "可疑目录进程调用 bootrec 修复/重写引导", "critical", "block",
+     "impact", ["T1542.001", "T1562.001"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\bbootrec(?:\.exe)?\b[^\r\n]*\s/(?:fixmbr|fixboot|scanos|rebuildbcd)\b"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程调用 bootrec /fixmbr /fixboot /scanos /rebuildbcd，疑似篡改 MBR、引导扇区或 BCD。", 94.0,
+     operation="process_create")
+_add("cmd_bootrec_repair", "调用 bootrec 修复/重写引导", "medium", "alert",
+     "impact", ["T1542.001"],
+     _regex(_COMMAND_LINE, r"(?i)\bbootrec(?:\.exe)?\b[^\r\n]*\s/(?:fixmbr|fixboot|scanos|rebuildbcd)\b"),
+     "调用 bootrec 修复/重写 MBR、引导扇区或 BCD，正常恢复环境排障也会使用。", 76.0,
+     operation="process_create")
+_add("cmd_bcdboot_rewrite_suspicious", "可疑目录进程调用 bcdboot 重写引导文件", "critical", "block",
+     "impact", ["T1542.001"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\bbcdboot(?:\.exe)?\b[^\r\n]*(?:[a-z]:\\|\s/[sfldp]\b)"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程调用 bcdboot 重写 BCD/EFI 引导文件，疑似破坏或替换启动配置。", 94.0,
+     operation="process_create")
+_add("cmd_bcdboot_rewrite", "调用 bcdboot 重写引导文件", "medium", "alert",
+     "impact", ["T1542.001"],
+     _regex(_COMMAND_LINE, r"(?i)\bbcdboot(?:\.exe)?\b[^\r\n]*(?:[a-z]:\\|\s/[sfldp]\b)"),
+     "调用 bcdboot 重写启动配置与引导文件，正常系统安装/修复也会使用。", 74.0,
+     operation="process_create")
+_add("cmd_mountvol_mount_efi_suspicious", "可疑目录进程挂载 EFI 系统分区", "critical", "block",
+     "impact", ["T1562.001", "T1542"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\bmountvol(?:\.exe)?\b[^\r\n]*\s/s\b"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程调用 mountvol /S 挂载 EFI 系统分区，常见于覆盖 UEFI 启动加载器或破坏分区表。", 95.0,
+     operation="process_create")
+_add("cmd_mountvol_mount_efi", "挂载 EFI 系统分区", "medium", "alert",
+     "discovery", ["T1562.001"],
+     _regex(_COMMAND_LINE, r"(?i)\bmountvol(?:\.exe)?\b[^\r\n]*\s/s\b"),
+     "调用 mountvol /S 挂载 EFI 系统分区，正常磁盘维护较少使用，作为引导区篡改观测。", 72.0,
      operation="process_create")
 _add("cmd_net_user_add_high_risk", "高风险目录进程创建本地用户", "medium", "alert",
      "persistence", ["T1136.001"],

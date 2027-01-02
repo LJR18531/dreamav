@@ -18,6 +18,7 @@ import html
 import io
 import json
 import os
+import tempfile
 import threading
 import time
 import zipfile
@@ -1439,8 +1440,16 @@ def export_bundle(traces: Iterable[dict[str, Any]], fmt: str = "zip",
     manifest_cases: list[dict[str, Any]] = []
     total_files = 0
     errors: list[str] = []
+    temp_path: Path | None = None
+    manifest_sha256 = ""
     try:
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        # 先写同目录临时文件再原子替换；导出中途失败/磁盘满不会留下损坏的
+        # 同名 ZIP 或覆盖已有证据包。
+        fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                         dir=str(base))
+        os.close(fd)
+        temp_path = Path(temp_name)
+        with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as archive:
             used_names: set[str] = set()
             for trace in cases:
                 trace_id = str(trace.get("id") or "trace")
@@ -1510,9 +1519,21 @@ def export_bundle(traces: Iterable[dict[str, Any]], fmt: str = "zip",
                 "cases": manifest_cases,
                 "errors": errors,
             }
-            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
-    except OSError as exc:
+            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            manifest_sha256 = _sha256_bytes(manifest_bytes)
+            archive.writestr("manifest.json", manifest_bytes)
+            archive.writestr("manifest.sha256", f"{manifest_sha256}  manifest.json\n".encode("ascii"))
+        os.replace(temp_path, path)
+        temp_path = None
+    except Exception as exc:  # noqa: BLE001 - 导出失败返回可读错误
         return {"ok": False, "error": f"写入证据包失败：{type(exc).__name__}: {exc}"}
+    finally:
+        if temp_path is not None:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
     return {
         "ok": True,
         "path": str(path),
@@ -1524,6 +1545,7 @@ def export_bundle(traces: Iterable[dict[str, Any]], fmt: str = "zip",
         "file_count": total_files,
         "case_ids": [item["id"] for item in manifest_cases],
         "errors": errors,
+        "manifest_sha256": manifest_sha256,
         "integrity": [
             {"id": item["id"], "trace_sha256": item["trace_sha256"]} for item in manifest_cases
         ],

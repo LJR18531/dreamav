@@ -368,7 +368,7 @@ html[data-theme] #suite-privacy-card .enh-toolbar .enh-input {
 }
 
 /* ---------------------------------------------------------------- 高级防护中心 */
-html[data-theme] #adv-cards {
+html[data-theme] .settings-adv-group {
   display: flex;
   flex-direction: column;
 }
@@ -4041,13 +4041,13 @@ html[data-theme] .trace-view .trace-list { align-items: start; }
 html[data-theme] .trace-view .trace-card { min-height: 0; }
 
 /* —— 高级防护中心概览清单：改成自适应紧凑网格，19 行状态一眼扫完 —— */
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist {
+html[data-theme] .settings-adv-wrap #adv-checklist {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
   gap: 6px;
   margin-top: 10px;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-item {
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-item {
   gap: 6px;
   margin: 0;
   padding: 7px 10px;
@@ -4056,9 +4056,9 @@ html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-item {
   background: var(--r-surface-2);
   flex-wrap: nowrap;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-item:hover { border-color: var(--r-line-strong); }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-item-main { flex: 1 1 auto; min-width: 0; }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-item-title {
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-item:hover { border-color: var(--r-line-strong); }
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-item-main { flex: 1 1 auto; min-width: 0; }
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-item-title {
   font-size: 12px;
   font-weight: 560;
   color: var(--r-text-2);
@@ -4066,7 +4066,7 @@ html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-item-titl
   overflow: hidden;
   text-overflow: ellipsis;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-badge {
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-badge {
   flex: 0 0 auto;
   margin-left: 0;
   padding: 1px 7px;
@@ -4076,10 +4076,10 @@ html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-badge {
   font-size: 10.5px;
   font-weight: 600;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-badge[data-tone="ok"] { background: var(--r-ok-soft); color: var(--r-ok); }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-badge[data-tone="warn"] { background: var(--r-warn-soft); color: var(--r-warn); }
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-badge[data-tone="high"],
-html[data-theme] .panel-view[data-view="advanced"] #adv-checklist .adv-badge[data-tone="bad"] { background: var(--r-danger-soft); color: var(--r-danger); }
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-badge[data-tone="ok"] { background: var(--r-ok-soft); color: var(--r-ok); }
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-badge[data-tone="warn"] { background: var(--r-warn-soft); color: var(--r-warn); }
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-badge[data-tone="high"],
+html[data-theme] .settings-adv-wrap #adv-checklist .adv-badge[data-tone="bad"] { background: var(--r-danger-soft); color: var(--r-danger); }
 
 /* —— 高级文件保护：5 个统计磁贴并排，空态图标从高饱和渐变降为柔和品牌浅底 —— */
 html[data-theme] .panel-view[data-view="fileprotect"] .fp-stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }

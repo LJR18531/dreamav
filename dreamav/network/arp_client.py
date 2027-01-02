@@ -14,7 +14,8 @@ from typing import Any, Iterable
 
 DEFAULT_DEVICE = r"\\.\DreamAVArp"
 ABI_VERSION = 1
-DRIVER_VERSION = 0x00010000
+DRIVER_VERSION = 0x00010100
+VERSION_ERROR = "DreamAVArp 版本不兼容，需使用 1.1.0（ABI 1）；已拒绝启用监视或阻断。"
 
 FILE_DEVICE_UNKNOWN = 0x22
 METHOD_BUFFERED = 0
@@ -127,7 +128,7 @@ class _Status(ctypes.Structure):
         ("observed", wintypes.ULONG),
         ("blocked", wintypes.ULONG),
         ("last_error", wintypes.ULONG),
-        ("reserved", wintypes.ULONG),
+        ("driver_version", wintypes.ULONG),  # ABI 1: formerly reserved, zero on old builds
         ("gateway_ip", ctypes.c_ubyte * 4),
         ("gateway_mac", ctypes.c_ubyte * 6),
         ("effective_gateway_mac", ctypes.c_ubyte * 6),
@@ -292,6 +293,12 @@ def mac_is_multicast(mac: bytes) -> bool:
     return len(mac) == 6 and (mac[0] & 0x01) != 0
 
 
+def compatible_status(status: dict[str, Any]) -> bool:
+    """Opening an old device is not evidence that it is safe to configure."""
+    return bool(status.get("available") and status.get("version") == ABI_VERSION
+                and status.get("driver_version") == DRIVER_VERSION)
+
+
 class ArpClient:
     """Synchronous client for ``\\\\.\\DreamAVArp``."""
 
@@ -355,9 +362,10 @@ class ArpClient:
 
     @staticmethod
     def _status_dict(value: _Status) -> dict[str, Any]:
-        return {
+        status = {
             "available": True,
             "version": int(value.version),
+            "driver_version": int(value.driver_version),
             "mode": MODE_NAMES.get(int(value.mode), f"unknown:{int(value.mode)}"),
             "active": bool(value.active),
             "flags": int(value.flags),
@@ -376,6 +384,10 @@ class ArpClient:
             "gateway_mac": _mac_text(value.gateway_mac),
             "effective_gateway_mac": _mac_text(value.effective_gateway_mac),
         }
+        status["ready"] = compatible_status(status)
+        if not status["ready"]:
+            status["error"] = VERSION_ERROR
+        return status
 
     def status(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_GET_STATUS, output_size=ctypes.sizeof(_Status))
@@ -433,6 +445,10 @@ class ArpClient:
             data.bindings[index].mac[:] = mac
             data.bindings[index].flags = bind_flags
             data.bindings[index].reserved = 0
+        # Check this open handle after local validation, not a separate probe.
+        # Diagnostics, OFF and CLEAR must still work on legacy ABI 1 builds.
+        if data.mode != MODE_OFF and not compatible_status(self.status()):
+            raise ArpError(VERSION_ERROR, 1306)  # ERROR_REVISION_MISMATCH
         raw = self._ioctl(IOCTL_SET_CONFIG, data, output_size=ctypes.sizeof(_Status))
         return self._status_dict(self._decode(raw, _Status, "set_config"))
 

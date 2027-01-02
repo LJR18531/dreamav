@@ -60,13 +60,63 @@ _KILL_CHAIN_MAX_EVENTS = 64
 _KILL_CHAIN_ALERT_MAX_ENTRIES = 4096
 _KILL_CHAIN_IGNORED_DETECTORS = frozenset({"actor_fuse", "kill_chain_correlation"})
 _RULE_COOLDOWN_MAX_ENTRIES = 8192
+# 这些规则属于不可逆的磁盘/启动链破坏行为：即使 API 主动防御处于默认 monitor
+# 模式，同步钩子（调用前回调）命中时也必须返回 block，避免“只告警后系统已不可启动”。
+# 规则仍须自身 enforcement 为 block/terminate 才会触发硬阻断；异步事件保持告警语义。
+_HARD_BLOCK_RULE_PREFIXES = (
+    "dreamav.api.impact.device_rawdisk_write",
+    "dreamav.api.impact.device_rawvolume_drive_write",
+    "dreamav.api.impact.device_volume_write",
+    "dreamav.api.impact.device_harddiskvolume_write",
+    "dreamav.api.impact.device_vss_write",
+    "dreamav.api.impact.section_rawdisk_write",
+    "dreamav.api.impact.ioctl_",
+    "dreamav.api.impact.write_efi_bootloader_",
+    "dreamav.api.impact.write_bcd_store_",
+    "dreamav.api.impact.write_boot_kernel_",
+    "dreamav.api.impact.write_winre_image_",
+    "dreamav.api.impact.move_to_efi_bootloader_",
+    "dreamav.api.impact.move_to_bcd_store_",
+    "dreamav.api.impact.move_efi_bootloaders",
+    "dreamav.api.impact.move_winre_image",
+    "dreamav.api.impact.move_boot_kernel_",
+    "dreamav.api.impact.move_bcd_store_away",
+    "dreamav.api.impact.delete_efi_bootloaders",
+    "dreamav.api.impact.delete_bcd_store",
+    "dreamav.api.impact.delete_winre_image",
+    "dreamav.api.impact.delete_boot_kernel_",
+    "dreamav.api.impact.delete_hive_bcd",
+    "dreamav.api.impact.cmd_diskpart_",
+    "dreamav.api.impact.cmd_diskshadow_script_suspicious",
+    "dreamav.api.impact.cmd_bootrec_repair_suspicious",
+    "dreamav.api.impact.cmd_bcdboot_rewrite_suspicious",
+    "dreamav.api.impact.cmd_mountvol_mount_efi_suspicious",
+    "dreamav.api.impact.cmd_bcdedit_disable_recovery",
+    "dreamav.api.impact.cmd_bcdedit_delete",
+    "dreamav.api.impact.driver_unload_core_boot_driver",
+    "dreamav.api.defense_tamper.service_config_trustedinstaller",
+    "dreamav.api.privilege_escalation.service_start_trustedinstaller_suspicious",
+    "dreamav.api.defense_tamper.reg_trustedinstaller_service_tamper",
+    "dreamav.api.defense_tamper.reg_trustedinstaller_service_delete",
+    "dreamav.api.defense_tamper.firmware_secure_boot_tamper",
+    "dreamav.api.defense_tamper.firmware_env_write_suspicious",
+)
+
+
+def _is_hard_block_rule(row: Mapping[str, Any]) -> bool:
+    if str(row.get("enforcement") or "") not in ("block", "terminate"):
+        return False
+    rule_id = str(row.get("rule_id") or row.get("detector") or "")
+    return any(rule_id == prefix or rule_id.startswith(prefix)
+               for prefix in _HARD_BLOCK_RULE_PREFIXES)
 _RULE_EVALUABLE_OPERATIONS = frozenset({
     "hook", "process_create", "registry_set", "service", "token_use",
     "pipe_open", "pipe_create", "registry_delete", "driver_load",
     "file_delete", "file_move", "file_write", "device_open", "device_control",
+    "device_write",
     "network_download", "network_connect", "module_load",
     "defense_evasion", "driver_unload", "dpapi_decrypt", "section", "lsa_query",
-    "credential_query", "debug_attach", "clipboard_read",
+    "credential_query", "debug_attach", "clipboard_read", "firmware_set",
 })
 
 DEFAULT_API_DEFENSE_POLICY: dict[str, Any] = {
@@ -802,6 +852,9 @@ class ApiDefenseManager:
         except (TypeError, ValueError):
             actor_pid, create_time, target_pid = 0, 0, 0
         cooldown = float(policy.get("cooldown_s") or 0.0)
+        # 同步调用前拦截必须每次都返回规则命中，不能被告警冷却吞掉，否则
+        # 攻击者在冷却窗口内重复调用同一破坏 API 会从 block 变成放行。
+        synchronous = bool(obj.get("synchronous"))
         findings: list[dict[str, Any]] = []
         for match in matches:
             rule_id = str(match.get("rule_id") or "")
@@ -810,13 +863,15 @@ class ApiDefenseManager:
             key = (actor_pid, create_time, target_pid, rule_id)
             with self._lock:
                 last = self._rule_last_alert.get(key)
-                if last is not None and cooldown > 0 and current - last < cooldown:
+                if (not synchronous and last is not None and cooldown > 0
+                        and current - last < cooldown):
                     self._stats["rule_suppressed_cooldown"] += 1
                     continue
-                self._rule_last_alert[key] = current
-                self._rule_last_alert.move_to_end(key)
-                while len(self._rule_last_alert) > _RULE_COOLDOWN_MAX_ENTRIES:
-                    self._rule_last_alert.popitem(last=False)
+                if not synchronous:
+                    self._rule_last_alert[key] = current
+                    self._rule_last_alert.move_to_end(key)
+                    while len(self._rule_last_alert) > _RULE_COOLDOWN_MAX_ENTRIES:
+                        self._rule_last_alert.popitem(last=False)
             title = str(match.get("title") or rule_id)
             description = str(match.get("description") or "")
             findings.append({
@@ -857,6 +912,12 @@ class ApiDefenseManager:
                 if critical_blockable:
                     action = "terminate"
                     acting = critical_blockable[0]
+        elif synchronous:
+            hard_blockable = [row for row in rule_findings
+                              if _is_hard_block_rule(row)]
+            if hard_blockable:
+                action = "block"
+                acting = hard_blockable[0]
         return {
             "action": action,
             "detector": str(acting.get("detector") or ""),
@@ -864,7 +925,7 @@ class ApiDefenseManager:
             "reason": str(acting.get("reason") or ""),
             "block": action == "block",
             "terminate": action == "terminate",
-            "enforce": mode == "protect",
+            "enforce": mode == "protect" or action == "block",
             "matched": True,
             "rule_id": str(acting.get("rule_id") or ""),
             "rule_enforcement": str(acting.get("enforcement") or "alert"),
@@ -921,8 +982,9 @@ class ApiDefenseManager:
         # 行为链命中与内置规则同时评估：同一事件（如远程写 lsass）可能既触发
         # credential_access 又命中高置信规则；不能因行为链已有 findings 就跳过
         # 规则评估，否则规则 ID、规则统计与仅靠规则配置的阻断会丢失。
-        if (builtin_rules and not assessment.get("deduplicated")
-                and isinstance(context, dict)):
+        # 即使行为守卫对重复命中做了去重（deduplicated），也必须继续评估内置规则：
+        # 同一进程的第二次同步磁盘/启动破坏调用若被跳过规则层，就会失去规则 ID 与阻断。
+        if (builtin_rules and isinstance(context, dict)):
             if self._rule_in_scope(context, policy):
                 rule_matches: list[dict[str, Any]] | None = None
                 if combined is not None and combined.get("rules_ready"):

@@ -8,19 +8,18 @@ from __future__ import annotations
 
 import base64
 import binascii
-import math
 import re
-from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
 
 from .scripts import (
+    ScriptResult,
     _EXT_KIND,
     _MAX_BASE64_BLOBS,
     _MAX_BASE64_DECODE_BYTES,
-    _MAX_TEXT_CHARS,
-    _SIGNALS,
+    _intent_for_text,
     _looks_like_binary_magic,
-    _looks_like_pe,
+    _merge_script_intent,
     _script_result_from_evidence,
     _signal,
 )
@@ -1997,7 +1996,7 @@ def _looks_like_script_text(text: str) -> bool:
     return any(marker in head for marker in markers)
 
 
-def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> ScriptResult:
+def _analyze_python_text(text: str, kind: str, *, truncated: bool = False, filename: str = "") -> ScriptResult:
     """Python 规则实现（Rust 核心不可用时自动回退）。"""
     low = text.lower()
     # 浏览器 JS 只跑浏览器恶作剧规则：不必扫描几 MB 的 bundle 找 Base64，
@@ -2049,4 +2048,6 @@ def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> Sc
             except Exception:
                 continue
 
-    return _script_result_from_evidence(evidence, kind, truncated=truncated)
+    result = _script_result_from_evidence(evidence, kind, truncated=truncated)
+    intent = _intent_for_text(text, kind, filename)
+    return _merge_script_intent(result, intent) if intent is not None else result

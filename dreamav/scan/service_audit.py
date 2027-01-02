@@ -14,6 +14,8 @@ import os
 import re
 from typing import Any
 
+from .. import rust_core
+
 try:
     import winreg
 except ImportError:  # pragma: no cover - 非 Windows
@@ -28,8 +30,8 @@ START_LABELS = {
     0: "boot", 1: "system", 2: "automatic", 3: "manual", 4: "disabled",
 }
 _DRIVER_TYPES = {1, 2, 11, 12}
-_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "invalid": 1, "none": 0}
-_SCORES = {"critical": 92, "high": 78, "medium": 55, "invalid": 0, "none": 0}
+_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "invalid": 1, "none": 0}
+_SCORES = {"critical": 92, "high": 78, "medium": 55, "low": 25, "invalid": 0, "none": 0}
 _SUSPICIOUS_COMMAND_TOKENS = (
     "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
     "certutil", "bitsadmin", "cmd.exe", "cmd /c", "cmd /k", "http://", "https://",
@@ -229,6 +231,12 @@ def analyze_service(record: dict[str, Any]) -> dict[str, Any]:
         severity = "invalid"
     else:
         severity = "none"
+    disabled_downgraded = False
+    if start_type == 4 and severity in ("critical", "high"):
+        # 已禁用服务不会随系统启动；保留风险线索但降低告警等级，减少噪声。
+        severity = "medium" if severity == "critical" else "low"
+        disabled_downgraded = True
+        reasons.append("服务启动类型为已禁用（disabled），不会自动启动，已降低告警等级")
     score = min(100, _SCORES.get(severity, 0) + (
         5 if severity in ("critical", "high", "medium") and start_type in (0, 1, 2) else 0))
     return {
@@ -241,6 +249,8 @@ def analyze_service(record: dict[str, Any]) -> dict[str, Any]:
         "unquoted": parsed["unquoted"],
         "start_type": start_type,
         "start_label": START_LABELS.get(start_type, "unknown") if start_type is not None else "unknown",
+        "start_disabled": bool(start_type == 4),
+        "disabled_downgraded": bool(disabled_downgraded),
         "service_type": requested_type,
         "kind": kind,
         "account": account or "LocalSystem",
@@ -323,6 +333,52 @@ def audit_services(records: list[dict[str, Any]] | None = None, *,
         limit = max(1, min(1000, int(limit)))
     except (TypeError, ValueError):
         limit = 200
+    try:
+        snapshots: list[dict[str, Any]] = []
+        for record in records or []:
+            if not isinstance(record, dict):
+                continue
+            try:
+                name = str(record.get("name") or record.get("service_name") or "").strip()
+                display_name = str(record.get("display_name") or record.get("DisplayName") or name).strip()
+                raw = str(record.get("image_path") or record.get("ImagePath") or "").strip()
+                account = str(record.get("account") or record.get("ObjectName") or "").strip()
+                requested_type = _int_value(record.get("service_type", record.get("Type", 16)), 16) or 16
+                start_type = _int_value(record.get("start_type", record.get("Start", 2)), 2)
+                if start_type is None or start_type not in START_LABELS:
+                    start_type = 2
+                parsed = parse_image_path(raw)
+                display_target = parsed["expanded"] or parsed["target"]
+                user_writable_override = record.get("user_writable")
+                if isinstance(user_writable_override, bool):
+                    user_writable = user_writable_override
+                else:
+                    user_writable = bool(display_target and not parsed["remote_path"]
+                                         and _is_user_writable_path(display_target))
+                exists_override = record.get("exists")
+                if isinstance(exists_override, bool):
+                    exists = exists_override
+                elif display_target and not parsed["remote_path"]:
+                    try:
+                        exists = bool(os.path.isfile(display_target))
+                    except OSError:
+                        exists = False
+                else:
+                    exists = False
+                snapshots.append({
+                    "name": name, "display_name": display_name, "raw": raw, "account": account,
+                    "requested_type": requested_type, "start_type": start_type,
+                    "parsed": parsed, "user_writable": user_writable, "exists": exists,
+                })
+            except Exception:  # noqa: BLE001 - 单条记录异常不影响整体巡检
+                continue
+        rust_result = rust_core.tool_analyze("service_audit", {
+            "records": snapshots, "limit": limit, "include_clean": include_clean,
+        })
+        if isinstance(rust_result, dict):
+            return rust_result
+    except Exception:  # noqa: BLE001 - 快照/原生引擎异常时回退 Python 同语义实现
+        rust_result = None
     analyzed: list[dict[str, Any]] = []
     for record in records or []:
         if not isinstance(record, dict):

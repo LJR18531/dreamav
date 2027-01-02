@@ -3,12 +3,8 @@
 定位：补齐「文件解除占用」之前的用户主动清理能力，面向需要彻底删除的单个文件或
 目录；不是自动处置通道，绝不因扫描/告警自动调用，也不会结束占用进程或绕过权限。
 
-引擎：
-- 默认优先通过 DreamAVKernel 0.20.0+ 的 ``DREAMAV_IOCTL_SHRED_FILE``（0x835）在
-  R0 完成逐遍随机覆写、刷新、截断为 0 与删除（POSIX 删除优先，旧系统回退经典删除）；
-  驱动未加载/版本过旧/无写权限时，明确回退到 R3 用户态覆写并如实记录所用引擎；
-- R0 仍以管理员令牌做文件访问检查，不绕过 ACL；单文件 >16 GiB 由 R0 返回
-  ``STATUS_FILE_TOO_LARGE``，不会静默当作成功。
+当前版本只提供用户态引擎。旧版内核 IOCTL 已停用，不为此功能自动打开驱动；
+显式注入的旧接口仅供兼容测试，不用于判断本机驱动能力。
 
 安全边界：
 - 只接受绝对路径；先做计划（dry-run），列出文件数/字节数/跳过项；
@@ -216,53 +212,24 @@ class FileShredder:
         self._lock = threading.RLock()
         self._prefer_r0 = bool(prefer_r0)
         self._r0_client = r0_client
-        self._r0_checked = r0_client is not None
-        self._r0_reason = ""
+        self._r0_reason = "旧版 R0 文件粉碎已停用" if r0_client is None else ""
 
     # ------------------------------------------------------------ R0 引擎
     def _get_r0_client(self) -> tuple[Any | None, bool]:
-        """返回 (client, auto_created)；未注入且不可用时缓存原因，避免反复打开设备。"""
+        """只保留外部注入的兼容接口；不打开设备，也不接管其生命周期。"""
         if not self._prefer_r0 or os.name != "nt":
             return None, False
-        if self._r0_checked:
-            return self._r0_client, False
-        self._r0_checked = True
-        try:
-            from ..r0.client import R0Client
-
-            client = R0Client()
-            client.open()
-            self._r0_client = client
-            self._r0_reason = ""
-            return client, True
-        except Exception as exc:  # noqa: BLE001 - 设备缺失/无权限/只读均回退 R3
-            self._r0_client = None
-            self._r0_reason = f"{type(exc).__name__}: {exc}"
-            return None, False
+        return self._r0_client, False
 
     def r0_status(self) -> dict[str, Any]:
         """只读探测 R0 粉碎可用性（不会加载驱动，不修改任何状态）。"""
-        if os.name != "nt":
-            return {"available": False, "connected": False, "driver_version": "",
-                    "reason": "仅 Windows 支持 R0 安全删除"}
-        if not self._prefer_r0 and self._r0_client is None:
+        if not self._prefer_r0:
             return {"available": False, "connected": False, "driver_version": "",
                     "reason": "已配置为仅使用 R3 用户态引擎"}
         client = self._r0_client
-        close_after = False
-        if client is None:
-            if self._r0_checked:
-                return {"available": False, "connected": False, "driver_version": "",
-                        "reason": self._r0_reason or "R0 控制设备不可用"}
-            try:
-                from ..r0.client import R0Client
-
-                client = R0Client()
-                client.open()
-                close_after = True
-            except Exception as exc:  # noqa: BLE001
-                return {"available": False, "connected": False, "driver_version": "",
-                        "reason": f"{type(exc).__name__}: {exc}"}
+        if client is None or os.name != "nt":
+            return {"available": False, "connected": False, "driver_version": "",
+                    "reason": self._r0_reason or "R0 控制设备不可用"}
         try:
             version_fn = getattr(client, "version", None)
             if callable(version_fn):
@@ -272,7 +239,7 @@ class FileShredder:
                     "available": secure,
                     "connected": True,
                     "driver_version": str(info.get("driver_version_text") or ""),
-                    "reason": "" if secure else "驱动版本低于 0.20.0，不支持 R0 安全删除 IOCTL",
+                    "reason": "" if secure else "旧版 R0 文件粉碎已停用",
                 }
             # 测试注入的最小客户端：只要提供 shred_file 即视为可用
             return {
@@ -284,12 +251,6 @@ class FileShredder:
         except Exception as exc:  # noqa: BLE001
             return {"available": False, "connected": True, "driver_version": "",
                     "reason": f"{type(exc).__name__}: {exc}"}
-        finally:
-            if close_after:
-                try:
-                    client.close()
-                except Exception:  # noqa: BLE001
-                    pass
 
     # ------------------------------------------------------------ 计划
     def plan(self, path: str | os.PathLike[str], *, recursive: bool = False,
@@ -627,14 +588,13 @@ class FileShredder:
                     skipped_during_run.append({"path": fpath, "reason": "执行前变为符号链接/重解析点"})
                     continue
 
-                # 优先 R0：随机覆写 + 刷新 + 截断 + 删除均在驱动内完成。
+                # 兼容旧接口的注入测试；正常运行不打开驱动。
                 if r0_client is not None:
                     try:
                         r0_res = r0_client.shred_file(fpath, passes=passes_n)
                     except Exception as exc:  # noqa: BLE001
                         if _r0_unavailable_error(exc):
                             # 驱动未加载/版本过旧/无写权限：标记不可用，当前文件回退 R3。
-                            self._r0_checked = True
                             self._r0_client = None
                             self._r0_reason = f"{type(exc).__name__}: {exc}"
                             r0_client = None

@@ -21,7 +21,6 @@ import os
 import shutil
 import subprocess
 import threading
-import time
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone

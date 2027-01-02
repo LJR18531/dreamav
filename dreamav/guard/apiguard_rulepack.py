@@ -13,12 +13,18 @@ process_create 按完整 UNICODE_STRING 长度匹配命令行，不再受 260 �
 1.7.3 起通配匹配中规则的反斜杠 `\\` 同时匹配正斜杠 `/`（单向），防止
 `C:/Users/Public/...` 这类正斜杠写法绕过反斜杠路径规则，同时保持 `*/clear*` 等
 正斜杠开关模式不误匹配路径反斜杠；1.8.1 驱动将租户规则压缩的重叠拷贝改为
-overlap-safe 的 RtlMoveMemory，wire layout 不变。1.8.0 将驱动共享规则池扩展到
-512 条（单租户上限 480，至少为另一租户保留 32 槽），1.8.1 规则包共 319 条
-（233 block / 86 monitor），后续新增 AMSI/ETW 绕过与 LSASS 转储 LOLBin 等高置信阻断规则后当前为
-335 条（249 block / 86 monitor），系统常驻时仍为合作租户留出 177 个可用槽位
-（且至少 32 槽有硬性保留）。系统规则与共享规则池的关系由 ``kernel_api_guard``
-与测试校验。
+overlap-safe 的 RtlMoveMemory，wire layout 不变。当前规则包共 478 条
+（384 block / 94 monitor），其中包含进程句柄侧防 APC/令牌注入、浏览器与
+Office 父子进程链（含 cmd/任意 PowerShell）、IFEO VerifierDlls / Winlogon Notify /
+Winlogon GinaDLL / KnownDLLs / BootExecute / 用户登录脚本注册表入口、
+RunAsPPL 删除阻断、WSH UNC 执行、netsh portproxy、漏洞驱动阻止列表关闭阻断、
+AppIDSvc 禁用/删除/停止阻断、EventLog/BFE/SecurityHealthService 服务停用与
+Start 注册表阻断及降级手动启动阻断、UAC 远程令牌过滤策略阻断、安全服务 Start 注册表
+篡改阻断、LogonUI/Consent 进程访问保护、comsvcs MiniDump 阻断、Security/System/
+Application 事件日志清空阻断、netsh 防火墙关闭/重置阻断与 sc sdset 安全服务 ACL 篡改阻断等 2027-01-02 增补。
+共享规则池 512 槽（单租户上限 480，至少为另一租户保留 32 槽），系统规则常驻时
+仍有 34 个可用槽位（距单租户上限还有 2 槽）。
+系统规则与共享规则池的关系由 ``kernel_api_guard`` 与测试校验。
 """
 from __future__ import annotations
 
@@ -99,6 +105,11 @@ _PROCESS_CORE_BLOCK = (
     _pa("block", "wininit.exe"),
     _pa("block", "csrss.exe"),
     _pa("block", "smss.exe"),
+    # Logon UI and UAC consent UI never need terminate / inject / duplicate /
+    # read-memory access from normal software; protecting them blocks
+    # credential-prompt spoofing and logon-screen injection chains.
+    _pa("block", "logonui.exe"),
+    _pa("block", "consent.exe"),
     # Defender's own processes are frequent tamper targets (terminate, inject,
     # duplicate handle, read memory).  Normal callers only query limited info,
     # which is intentionally outside PROCESS_STRIP_MASK.
@@ -141,7 +152,7 @@ _INJECTION_CALLER_PATHS_WRITE = (
 _INJECTION_CALLERS_WRITE = (
     # Basename wildcard fusion: msedge*.exe covers msedge.exe and embedded
     # WebView2 (msedgewebview2.exe) with the same write-injection mask 0x2A.
-    "msedge*.exe", "chrome.exe",
+    "msedge*.exe", "chrome.exe", "firefox.exe",
     # Basename wildcard fusion: covers python.exe, pythonw.exe and versioned
     # python3*.exe launchers with the same write-injection mask 0x2A.
     "python*.exe", "node.exe", "w3wp.exe",
@@ -171,6 +182,9 @@ _INJECTION_TARGETS = (
     # 0x6A leaves terminate and memory read alone.
     "LogonUI.exe", "userinit.exe", "Consent.exe",
     "smartscreen.exe", "LockApp.exe",
+    # Font host runs in every interactive session and parses untrusted font
+    # data; no normal software needs to inject into it.
+    "fontdrvhost.exe",
 )
 _INJECTION_TARGET_BLOCK = tuple(
     _pa("block", target, INJECTION_TARGET_MASK) for target in _INJECTION_TARGETS
@@ -197,6 +211,12 @@ _REGISTRY_BLOCK = (
     _reg("block",
          r"HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
          "Debugger", ["set_value"]),
+    # App Verifier DLL injection through IFEO: VerifierDlls is loaded into the
+    # target process; normal applications never register verifier DLLs at
+    # runtime (developer AppVerifier setups are rare and admin-explicit).
+    _reg("block",
+         r"HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*",
+         "VerifierDlls", ["set_value"]),
     _reg("block",
          r"HKLM\SOFTWARE\*Microsoft\Windows NT\CurrentVersion\Image File Execution Options\*\SilentProcessExit",
          "MonitorProcess", ["set_value"]),
@@ -216,11 +236,18 @@ _REGISTRY_BLOCK = (
     _reg("block", r"HKLM\SOFTWARE\Classes\Folder\Shell\Open\Command"),
     # Security-baseline downgrades: UAC off (EnableLUA=0) and LSA protection
     # off (RunAsPPL/RunAsPPLBoot); only set_value is blocked so reads/cleanup
-    # remain visible.  The whole Policies\System and Lsa subtrees stay monitored.
+    # remain visible.  Deleting RunAsPPL/RunAsPPLBoot also disables registry-
+    # configured LSA protection, so delete_value is blocked for Lsa as well.
+    # The whole Policies\System and Lsa subtrees stay monitored.
     _reg("block", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
          "EnableLUA", ["set_value"]),
+    # LocalAccountTokenFilterPolicy=1 keeps a full administrator token for
+    # remote logons of local admin-group accounts (lateral movement helper);
+    # normal desktop software never toggles this value.
+    _reg("block", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+         "LocalAccountTokenFilterPolicy", ["set_value"]),
     _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
-         "RunAsPPL*", ["set_value"]),
+         "RunAsPPL*", ["set_value", "delete_value"]),
     # WDigest UseLogonCredential=1 forces cleartext credentials into LSASS
     # memory; it is the classic credential-dumping prerequisite and normal
     # applications/updates never toggle it.
@@ -240,6 +267,12 @@ _REGISTRY_BLOCK = (
     # primitive; normal installers/apps do not rewrite Winlogon\Shell.
     _reg("block", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
          "Shell", ["set_value"]),
+    # Legacy Winlogon\Notify DLL loading is pure logon-time code execution;
+    # modern Windows software never creates entries here.
+    _reg("block", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Notify*"),
+    # Per-user logon script persistence via UserInitMprLogonScript; normal
+    # applications do not set this value (enterprise logon scripts use GPO).
+    _reg("block", r"HKU\*\Environment", "UserInitMprLogonScript", ["set_value"]),
     # AppCertDlls forces a DLL into every CreateProcess child; upgraded from
     # monitor to block (write/lifecycle mask) to cut DLL-injection persistence.
     _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls"),
@@ -250,6 +283,53 @@ _REGISTRY_BLOCK = (
     # Per-user COM TreatAs hijack (no admin required); machine-level TreatAs
     # writes are rarer and left out to avoid blocking legacy app compatibility.
     _reg("block", r"HKU\*\Software\Classes\CLSID\*\TreatAs"),
+    # Windows Modules Installer (TrustedInstaller): high-privilege service used
+    # by boot-chain wipers to spawn a privileged child under its token/parent.
+    # Legitimate servicing starts/stops the service but never rewrites its
+    # ImagePath or Start type; block both values against non-servicing tamper.
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller",
+         "ImagePath", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller",
+         "Start", ["set_value", "delete_value"]),
+    # KnownDLLs entries redirect well-known DLL loads for every new process;
+    # normal applications/installers never edit this machine-wide loader list.
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs",
+         operations=["set_value", "delete_value"]),
+    # BootExecute native programs run before Win32/user-mode; only servicing or
+    # disk-check tools manage it and they do not rewrite it from normal apps.
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager",
+         "BootExecute", ["set_value", "delete_value"]),
+    # GinaDLL loads a custom logon UI DLL into winlogon; legacy credential
+    # hijack surface that modern Windows never uses.
+    _reg("block", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+         "GinaDLL", ["set_value", "delete_value"]),
+    # Turning off the Microsoft vulnerable driver blocklist re-enables BYOVD
+    # driver loading (e.g. signed vulnerable drivers abused to kill security
+    # processes); normal software never flips this CI policy value.
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Control\CI\Config",
+         "VulnerableDriverBlocklistEnable", ["set_value", "delete_value"]),
+    # Security service Start values are a direct registry bypass around the
+    # sc.exe / PowerShell service-tamper rules: setting Start=4 (or 3) or
+    # deleting the value disables/demotes Defender, firewall, Security Center,
+    # Sense and AppLocker.  Normal updates/service repairs do not rewrite Start.
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\WdNisSvc",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\Sense",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\mpssvc",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\wscsvc",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\AppIDSvc",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\EventLog",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\BFE",
+         "Start", ["set_value", "delete_value"]),
+    _reg("block", r"HKLM\SYSTEM\CurrentControlSet\Services\SecurityHealthService",
+         "Start", ["set_value", "delete_value"]),
 )
 
 
@@ -275,11 +355,9 @@ _REGISTRY_HIVE_BLOCK = (
 
 # ---------------------------------------------------------------------------
 # registry：观测级启动项 / 登录 / 服务 / 安全策略 / COM / 关联键
-# 2026-12-26 rebalance (still 224 total): per-user entries use HKU\* so every
-# loaded user hive is covered; Folder / ms-msdt / search-ms command handlers
-# moved to block; legacy SilentProcessExit, Policies\Explorer, Drivers32,
-# LogonUI, RDP-Tcp and EventLog monitors were dropped to fund the IFEO
-# SilentProcessExit block and KnownDLLs monitor.
+# 2026-12-26 rebalance: per-user entries use HKU\* so every loaded user hive is
+# covered; Folder / ms-msdt / search-ms command handlers moved to block.  The
+# pool grew to 512 slots in 1.8.0; monitor coverage stays additive below.
 # ---------------------------------------------------------------------------
 _REGISTRY_MONITOR: tuple[dict[str, Any], ...] = (
 
@@ -293,7 +371,16 @@ _REGISTRY_MONITOR: tuple[dict[str, Any], ...] = (
     # Trailing * covers the Winlogon key itself (Shell/Userinit values) plus
     # subkeys such as Notify; the previous exact target missed subkey writes.
     _reg("monitor", 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon*'),
-    _reg("monitor", 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Authentication\\Credential Providers*'),
+    # Credential Provider* covers both credential providers and sibling
+    # credential provider filters (authentication UI persistence surface).
+    _reg("monitor", 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Authentication\\Credential Provider*'),
+    # AppInit/LoadAppInit_DLLs writes beyond the block rule above, plus other
+    # CurrentVersion\Windows injection-adjacent values.
+    _reg("monitor", 'HKLM\\SOFTWARE\\*Microsoft\\Windows NT\\CurrentVersion\\Windows*'),
+    # Active Setup Installed Components is a classic logon persistence point.
+    _reg("monitor", 'HKLM\\SOFTWARE\\*Microsoft\\Active Setup\\Installed Components*'),
+    # Winsock2 catalog / namespace providers (LSP-style network persistence).
+    _reg("monitor", 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\WinSock2*'),
     # Whole IFEO write monitor behind the narrower Debugger / SilentProcessExit
     # block rules; replaces two value-specific monitors.
     _reg("monitor", 'HKLM\\SOFTWARE\\*Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\*'),
@@ -337,6 +424,14 @@ _REGISTRY_MONITOR: tuple[dict[str, Any], ...] = (
     _reg("monitor", r'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts*'),
     # Print driver / environment writes used for printer-driver persistence.
     _reg("monitor", r'HKLM\SYSTEM\CurrentControlSet\Control\Print\Environments*'),
+    # Legacy per-user Winlogon Load/Run autostart values (separate from the
+    # CurrentVersion\Run keys already covered above); monitor only to avoid
+    # breaking very old per-user startup apps while keeping behavior telemetry.
+    _reg("monitor", r'HKU\*\Software\Microsoft\Windows NT\CurrentVersion\Windows',
+         operations=["set_value", "delete_value"]),
+    # Network provider order/entries can redirect credential or network paths;
+    # monitor the whole subtree behind the high-confidence block rules above.
+    _reg("monitor", r'HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider*'),
     # 1.7.0 metadata operations are fused into the SAM/SECURITY/SYSTEM hive
     # block rules above; Browser ExtensionInstallForcelist was dropped (policy
     # deployment noise) to fund higher-confidence service tamper blocks.
@@ -378,6 +473,9 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "regsvr32.exe", "*?i:*://*"),
     # Remote UNC/WebDAV DLL registration (regsvr32 \\server\share\x.dll).
     _pc("block", "regsvr32.exe", r"*\\*"),
+    # Windows Script Host executing a script directly from UNC/WebDAV; normal
+    # local .vbs/.js invocations use single backslashes.
+    _pc("block", "*script.exe", r"*\\*"),
     _pc("block", "regsvr32.exe", r"*\downloads\*"),
     # Public is a shared user-writable staging directory; registering a COM
     # DLL from there is a high-confidence persistence/execution pattern.
@@ -390,13 +488,15 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "rundll32.exe", r"*\\*"),
     # certutil accepts both -urlcache and /urlcache; match either prefix.
     _pc("block", "certutil.exe", "*urlcache*://*"),
+    # Also cover UNC/WebDAV URL cache staging (\\server\share\payload.exe).
+    _pc("block", "certutil.exe", r"*urlcache*\\*"),
     _pc("block", "schtasks.exe", r"*\users\public\*"),
     _pc("block", "schtasks.exe", r"*\downloads\*"),
     _pc("block", "schtasks.exe", r"*\windows\temp\*"),
     # Tampering with Defender's built-in scheduled maintenance tasks (disable
     # scan/update/cache cleanup or delete them) weakens protection; normal apps
     # never modify this task folder.
-    _pc("block", "schtasks.exe", "*change*windows defender*disable*"),
+    _pc("block", "schtasks.exe", "*change*windows defender*"),
     _pc("block", "schtasks.exe", "*disable*windows defender*"),
     _pc("block", "schtasks.exe", "*delete*windows defender*"),
     _pc("block", "sc.exe", "*stop*windefend*"),
@@ -425,6 +525,15 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     # Delete paths previously only covered stop/disable for these two services.
     _pc("block", "sc.exe", "*delete*wscsvc*"),
     _pc("block", "sc.exe", "*delete*sense*"),
+    # 2027-01-02 第八轮：通过 sc sdset 改写安全/审计/网络底座服务的 DACL 可让
+    # 低权限进程获得停止/删除/改配置权限，是绕过服务停用规则的高级篡改路径；
+    # 正常运维不会重写这些核心服务的服务描述符。
+    _pc("block", "sc.exe", "*sdset*windefend*"),
+    _pc("block", "sc.exe", "*sdset*wscsvc*"),
+    _pc("block", "sc.exe", "*sdset*mpssvc*"),
+    _pc("block", "sc.exe", "*sdset*securityhealthservice*"),
+    _pc("block", "sc.exe", "*sdset*eventlog*"),
+    _pc("block", "sc.exe", "*sdset*bfe*"),
     # Service persistence whose binary lives in a user-writable staging folder.
     _pc("block", "sc.exe", r"*binpath*\users\public\*"),
     _pc("block", "sc.exe", r"*binpath*\windows\temp\*"),
@@ -523,6 +632,11 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "*sqldumper*.exe", "*lsass*"),
     _pc("block", "*procdump*.exe", "*lsass*"),
     _pc("block", "*rundll32*.exe", "*comsvcs*lsass*"),
+    # comsvcs.dll MiniDump (including ordinal #24) accepts a numeric PID, so
+    # the command line need not contain "lsass"; block the dump primitive
+    # itself rather than relying on the target name appearing in the arguments.
+    _pc("block", "rundll32.exe", "*comsvcs*minidump*"),
+    _pc("block", "rundll32.exe", "*comsvcs*#24*"),
     # WMIC process creation launching an encoded PowerShell command or a
     # high-risk script/DLL host (WMIC is a common fileless execution trampoline).
     _pc("block", "wmic.exe", "*process*call*create*p*w*sh* -enc*"),
@@ -571,13 +685,9 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "mshta.exe", "*", caller="svchost.exe"),
     _pc("block", "regsvr32.exe", "*", caller="svchost.exe"),
     _pc("block", "rundll32.exe", "*", caller="svchost.exe"),
-    # Office and browser processes spawning an encoded PowerShell command is a
-    # classic macro/exploit chain.  Encoded PowerShell elsewhere stays monitor-only.
-    _pc("block", "p*w*sh*.exe", "* -enc*", caller="winword.exe"),
-    _pc("block", "p*w*sh*.exe", "* -enc*", caller="excel.exe"),
-    _pc("block", "p*w*sh*.exe", "* -enc*", caller="outlook.exe"),
-    _pc("block", "p*w*sh*.exe", "* -enc*", caller="msedge*.exe"),
-    _pc("block", "p*w*sh*.exe", "* -enc*", caller="chrome.exe"),
+    # Office and browser processes spawning a shell or any PowerShell command
+    # is a classic macro/exploit chain; the broad parent-child blocks below
+    # subsume the former encoded-only rules and close non-encoded bypasses.
     # Office documents/macros spawning HTML/WSH hosts is a classic exploit
     # chain; Office itself never needs mshta or wscript child processes.
     _pc("block", "mshta.exe", "*", caller="winword.exe"),
@@ -595,15 +705,153 @@ _PROCESS_CREATE_BLOCK: tuple[dict[str, Any], ...] = (
     _pc("block", "rundll32.exe", r"*\downloads\*"),
     _pc("block", "*script.exe", r"*\users\public\*"),
     _pc("block", "*script.exe", r"*\downloads\*"),
+    # Boot-chain / partition-table wipers: diskpart /s scripts staged in
+    # user-writable directories and mountvol /S invoked by untrusted callers
+    # are classic partition/bootloader destruction primitives.  Caller path
+    # patterns contain a path separator, so the driver matches the full caller
+    # image path (trusted Program Files/Windows callers remain unaffected).
+    _pc("block", "diskpart.exe", r"* /s *\temp\*"),
+    _pc("block", "diskpart.exe", r"* /s *\downloads\*"),
+    _pc("block", "diskpart.exe", r"* /s *\users\public\*"),
+    _pc("block", "diskpart.exe", r"* /s *\appdata\*"),
+    _pc("block", "mountvol.exe", r"* /s*", caller=r"*\downloads\*"),
+    _pc("block", "mountvol.exe", r"* /s*", caller=r"*\temp\*"),
+    _pc("block", "mountvol.exe", r"* /s*", caller=r"*\users\public\*"),
+    _pc("block", "mountvol.exe", r"* /s*", caller=r"*\appdata\*"),
+    # bootrec / bcdboot rewrite MBR, boot sectors, BCD and EFI boot files.
+    # Recovery/install media run them from X:\Windows\System32 (never a
+    # user-writable directory), so untrusted caller paths can be blocked.
+    _pc("block", "bootrec.exe", "*", caller=r"*\downloads\*"),
+    _pc("block", "bootrec.exe", "*", caller=r"*\temp\*"),
+    _pc("block", "bootrec.exe", "*", caller=r"*\users\public\*"),
+    _pc("block", "bootrec.exe", "*", caller=r"*\appdata\*"),
+    _pc("block", "bcdboot.exe", "*", caller=r"*\downloads\*"),
+    _pc("block", "bcdboot.exe", "*", caller=r"*\temp\*"),
+    _pc("block", "bcdboot.exe", "*", caller=r"*\users\public\*"),
+    _pc("block", "bcdboot.exe", "*", caller=r"*\appdata\*"),
+    # 2027-01-02: 引导配置项/启动备份删除与启动扇区工具补强。bcdedit 删除
+    # 启动项通常只由系统部署/恢复介质执行，攻击者常用它让系统无法引导或抹掉
+    # 恢复项；wbadmin 删除备份是勒索软件常见的恢复链破坏步骤。
+    # 不再匹配宽泛的 /deletevalue：recoveryenabled/bootstatuspolicy 已有专门
+    # 规则，保留 /deletevalue testsigning 等开发运维操作不被误伤。
+    _pc("block", "bcdedit.exe", "* /delete *"),
+    _pc("block", "wbadmin.exe", "*delete backup*"),
+    # diskpart /s 脚本路径不必位于用户目录也可能由用户目录中的调用方执行；
+    # 只要调用方映像不在系统/Program Files 可信目录，即阻断其脚本化磁盘修改。
+    _pc("block", "diskpart.exe", "* /s *", caller=r"*\downloads\*"),
+    _pc("block", "diskpart.exe", "* /s *", caller=r"*\temp\*"),
+    _pc("block", "diskpart.exe", "* /s *", caller=r"*\users\public\*"),
+    _pc("block", "diskpart.exe", "* /s *", caller=r"*\appdata\*"),
+    # bootsect 直接重写 MBR/卷引导扇区；正常安装/修复从 Windows/安装介质运行，
+    # 用户可写目录调用者不应具备该能力。
+    _pc("block", "bootsect.exe", "*", caller=r"*\downloads\*"),
+    _pc("block", "bootsect.exe", "*", caller=r"*\temp\*"),
+    _pc("block", "bootsect.exe", "*", caller=r"*\users\public\*"),
+    _pc("block", "bootsect.exe", "*", caller=r"*\appdata\*"),
+    # netsh portproxy add is a fileless network pivot/persistence primitive;
+    # callers staged in user-writable directories have no normal use for it.
+    _pc("block", "netsh.exe", "*interface*portproxy*add*", caller=r"*\downloads\*"),
+    _pc("block", "netsh.exe", "*interface*portproxy*add*", caller=r"*\temp\*"),
+    _pc("block", "netsh.exe", "*interface*portproxy*add*", caller=r"*\users\public\*"),
+    _pc("block", "netsh.exe", "*interface*portproxy*add*", caller=r"*\appdata\*"),
+    # 2027-01-02 第八轮：显式关闭/重置 Windows 防火墙属于高危防御规避行为，
+    # 正常软件与系统更新不会通过 netsh 关闭全部配置文件防火墙或重置策略；
+    # 由 monitor 升级为 block，直接阻止关闭与清空规则。
+    _pc("block", "netsh.exe", "*advfirewall*state*off*"),
+    _pc("block", "netsh.exe", "*advfirewall*reset*"),
+    _pc("block", "netsh.exe", "*firewall*opmode*disable*"),
+    # Disabling/removing AppIDSvc silently turns off AppLocker enforcement;
+    # normal software installation does not delete or disable this service.
+    _pc("block", "sc.exe", "*config*appidsvc*start*=*disabled*"),
+    _pc("block", "sc.exe", "*delete*appidsvc*"),
+    _pc("block", "sc.exe", "*stop*appidsvc*"),
+    _pc("block", "net.exe", "*stop*appidsvc*"),
+    _pc("block", "net1.exe", "*stop*appidsvc*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*appidsvc*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*appidsvc*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*appidsvc*"),
+    # 2027-01-02: EventLog（事件日志）与 BFE（基础筛选引擎）是审计取证与
+    # 防火墙/网络隔离的底座；通过命令行停用、删除或降级均无正常业务用途，
+    # 常被攻击者用于清除痕迹或使后续网络防护失效。仅阻断显式停用/禁用/
+    # 删除与 Start 注册表改写，正常读取、重启服务或系统自维护不受影响。
+    _pc("block", "sc.exe", "*stop*eventlog*"),
+    _pc("block", "sc.exe", "*config*eventlog*start*=*disabled*"),
+    _pc("block", "net*.exe", "*stop*eventlog*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*eventlog*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*eventlog*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*eventlog*"),
+    _pc("block", "sc.exe", "*stop*bfe*"),
+    _pc("block", "sc.exe", "*delete*bfe*"),
+    _pc("block", "sc.exe", "*config*bfe*start*=*disabled*"),
+    _pc("block", "net*.exe", "*stop*bfe*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*bfe*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*bfe*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*bfe*"),
+    # 2027-01-02 第六轮：把 EventLog/BFE 降级为手动启动（start= demand /
+    # StartupType Manual）与安全中心服务的 PowerShell 停用路径补齐，避免
+    # 攻击者绕过 sc stop/disable 规则以“手动启动”悄悄拆掉审计与网络边界。
+    _pc("block", "sc.exe", "*config*eventlog*start*=*demand*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*eventlog*manual*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*manual*eventlog*"),
+    _pc("block", "sc.exe", "*config*bfe*start*=*demand*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*bfe*manual*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*manual*bfe*"),
+    _pc("block", "p*w*sh*.exe", "*stop-service*securityhealthservice*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*securityhealthservice*disabled*"),
+    _pc("block", "p*w*sh*.exe", "*set-service*disabled*securityhealthservice*"),
+    # 2027-01-02 第七轮：安全/系统/应用三大核心事件日志的清空操作具有极强的
+    # 反取证特征，正常软件安装与运维不会在静默命令中清空它们；在既有的
+    # wevtutil 观测规则之前先按日志名精确阻断 wevtutil cl/clear-log 与
+    # PowerShell Clear-EventLog，保留查询（qe/gl）、导出（epl）与配置读取。
+    _pc("block", "wevtutil.exe", "*cl*security*"),
+    _pc("block", "wevtutil.exe", "*cl*system*"),
+    _pc("block", "wevtutil.exe", "*cl*application*"),
+    _pc("block", "p*w*sh*.exe", "*clear-eventlog*security*"),
+    _pc("block", "p*w*sh*.exe", "*clear-eventlog*system*"),
+    _pc("block", "p*w*sh*.exe", "*clear-eventlog*application*"),
+)
+
+
+# ---------------------------------------------------------------------------
+# process_create：父子进程链高置信阻断（浏览器/Office/Wininit 派生）
+# Browsers and Office never spawn command/script/DLL hosts in normal use;
+# browser exploit chains and malicious Office macros commonly do.  Wininit is
+# the session-0 parent of services/lsass and never launches interactive hosts.
+# Generated rather than hand-expanded so each caller/target pair stays auditable.
+# ---------------------------------------------------------------------------
+_BROWSER_CHILD_BLOCK: tuple[dict[str, Any], ...] = tuple(
+    _pc("block", target, "*", caller)
+    for caller in ("msedge*.exe", "chrome.exe", "firefox.exe")
+    for target in ("cmd.exe", "p*w*sh*.exe", "mshta.exe", "*script.exe",
+                   "rundll32.exe", "regsvr32.exe")
+)
+_OFFICE_DLL_HOST_BLOCK: tuple[dict[str, Any], ...] = tuple(
+    _pc("block", target, "*", caller)
+    for caller in ("winword.exe", "excel.exe", "outlook.exe")
+    for target in ("rundll32.exe", "regsvr32.exe")
+)
+# Office macros/add-ins spawning cmd or PowerShell (encoded or plain) are a
+# top exploit chain; Word/Excel/Outlook/PowerPoint never need these children
+# during normal document editing.
+_OFFICE_CHILD_BLOCK: tuple[dict[str, Any], ...] = tuple(
+    _pc("block", target, "*", caller)
+    for caller in ("winword.exe", "excel.exe", "outlook.exe", "powerpnt.exe")
+    for target in ("cmd.exe", "p*w*sh*.exe")
+)
+_WININIT_CHILD_BLOCK: tuple[dict[str, Any], ...] = tuple(
+    _pc("block", target, "*", "wininit.exe")
+    for target in ("cmd.exe", "p*w*sh*.exe", "*script.exe", "mshta.exe",
+                   "rundll32.exe", "regsvr32.exe")
+)
+_PROCESS_CHAIN_BLOCK: tuple[dict[str, Any], ...] = (
+    _BROWSER_CHILD_BLOCK + _OFFICE_DLL_HOST_BLOCK + _OFFICE_CHILD_BLOCK + _WININIT_CHILD_BLOCK
 )
 
 
 # ---------------------------------------------------------------------------
 # process_create：观测级 LOLBin / 编码 / 下载 / 防御规避 / 异常进程链
-# 2026-12-26 rebalance: redundant/subsumed monitors (duplicate -nop*-w hidden,
-# duplicate mshta Public, broad curl/bitsadmin-http/certutil-decode) were
-# removed and wscript.exe Public was promoted to block to keep exactly 224
-# entries while adding the high-confidence blocks above.
+# 2026-12-26 rebalance removed redundant/subsumed monitors and promoted WSH
+# Public staging to block; later expansions added /change scheduling telemetry.
 # ---------------------------------------------------------------------------
 _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
 
@@ -625,11 +873,9 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     # name; matches Desktop PowerShell, pwsh and ISE via p*w*sh*.exe.
     _pc("monitor", 'p*w*sh*.exe', '*netfirewallprofile*enabled*false*'),
     _pc("monitor", 'mshta.exe', '*'),
-    _pc("monitor", 'netsh.exe', '*advfirewall*state*off*'),
-    # Firewall reset drops all configured rules; legacy opmode disable syntax
-    # bypassed the advfirewall state off monitor.
-    _pc("monitor", 'netsh.exe', '*advfirewall*reset*'),
-    _pc("monitor", 'netsh.exe', '*firewall*opmode*disable*'),
+    # Any portproxy add/delete/set is low-volume but high-value network pivot
+    # telemetry; user-directory callers of "add" are blocked above.
+    _pc("monitor", 'netsh.exe', '*interface*portproxy*'),
     # Match both "wevtutil clear-log" and the "wevtutil cl" abbreviation.
     _pc("monitor", 'wevtutil.exe', '* cl*'),
     _pc("monitor", 'fsutil.exe', '*usn*deletejournal*'),
@@ -637,6 +883,10 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     # manipulation); low-frequency admin tools and monitor-only, frees a slot
     # while also covering diskpart commands beyond "clean".
     _pc("monitor", 'disk*.exe', '*'),
+    # Mounting an EFI system partition (mountvol /S) from arbitrary callers is
+    # rare outside disk tools; record it for boot-integrity correlation while
+    # high-risk caller variants above are blocked.
+    _pc("monitor", 'mountvol.exe', '*'),
     _pc("monitor", 'p*w*sh*.exe', '*\\users\\public\\*'),
     _pc("monitor", 'p*w*sh*.exe', '*\\windows\\temp\\*'),
     _pc("monitor", 'p*w*sh*.exe', '*\\downloads\\*'),
@@ -646,6 +896,7 @@ _PROCESS_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     # stay blocked.
     _pc("monitor", 'wmic.exe', '*process*call*create*'),
     _pc("monitor", 'schtasks.exe', '* /create*'),
+    _pc("monitor", 'schtasks.exe', '* /change*'),
     _pc("monitor", 'certutil.exe', '*://*'),
     _pc("monitor", 'bitsadmin.exe', '*transfer*'),
     # Fusion: monitor every child process of IIS worker processes; covers
@@ -662,10 +913,11 @@ _KERNEL_IMAGE_MONITOR: tuple[dict[str, Any], ...] = (
     _ki("monitor", r"*\Temp\*", "kernel"),
     # Fused kind coverage (round 16): value "" matches both kernel drivers and
     # user-mode DLLs, merging the former Public/Downloads kernel+user pairs so
-    # two slots are freed for regsvr32/rundll32 UNC blocks.  AppData stays
-    # kernel-only and Windows\Temp user-only to keep event volume low.
+    # two slots are freed for regsvr32/rundll32 UNC blocks.  AppData is fully
+    # covered by the broader *\Users\* kernel rule below, so the former
+    # dedicated AppData entry was redundant; Windows\Temp user-only stays to
+    # keep event volume low.
     _ki("monitor", r"*\Users\Public\*", ""),
-    _ki("monitor", r"*\AppData\*", "kernel"),
     _ki("monitor", r"*\Downloads\*", ""),
     _ki("monitor", r"*\Windows\Temp\*", "user"),
     # Kernel drivers loaded from shared ProgramData staging; user DLLs are left
@@ -705,6 +957,12 @@ _THREAD_CREATE_MONITOR: tuple[dict[str, Any], ...] = (
     _tc("monitor", r"*wmiprvse.exe", "*"),
     _tc("monitor", r"*SearchIndexer.exe", "*"),
     _tc("monitor", r"*SgrmBroker.exe", "*"),
+    # Session/user shell helpers that parse untrusted content or host UI:
+    # cross-process remote threads into them are never normal.
+    _tc("monitor", r"*fontdrvhost.exe", "*"),
+    _tc("monitor", r"*taskhostw.exe", "*"),
+    _tc("monitor", r"*runtimebroker.exe", "*"),
+    _tc("monitor", r"*sihost.exe", "*"),
 )
 
 
@@ -743,6 +1001,7 @@ BUILTIN_SYSTEM_RULES: tuple[dict[str, Any], ...] = (
     + _REGISTRY_HIVE_BLOCK
     + _REGISTRY_MONITOR
     + _PROCESS_CREATE_BLOCK
+    + _PROCESS_CHAIN_BLOCK
     + _PROCESS_CREATE_MONITOR
     + _KERNEL_IMAGE_MONITOR
     + _THREAD_CREATE_MONITOR

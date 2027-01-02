@@ -493,6 +493,18 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"\bdiskpart(?:\.exe)?\b[^\n]*\/s\b",
                 severity="high",
                 note="diskpart /s 执行脚本（可能包含 clean/create/format）；脚本内容需另行检查，命令行只能看到脚本路径。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.diskpart_inline_wipe", "命令行内联 diskpart 清盘/删分区",
+                r"(?:\bdiskpart(?:\.exe)?\b[^\n]*(?:\bclean\b|delete\s+partition|create\s+partition|\bformat\b|convert\s+(?:mbr|gpt))|\bclean\b[^\n]*\|\s*diskpart(?:\.exe)?\b)",
+                severity="critical",
+                note="命令行中以内联方式向 diskpart 传入 clean/delete/format/convert（例如 echo clean | diskpart），可能清空分区表/引导；正常维护少见。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.bootrec_repair", "bootrec 重写 MBR/引导/BCD",
+                r"\bbootrec(?:\.exe)?\b[^\n]*\s\/(?:fixmbr|fixboot|scanos|rebuildbcd)\b",
+                severity="critical",
+                note="bootrec /fixmbr /fixboot /rebuildbcd 改写 MBR、引导扇区或 BCD；WinRE 恢复排障也会使用。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.bcdboot_rewrite", "bcdboot 重写启动配置与引导文件",
+                r"\bbcdboot(?:\.exe)?\b[^\n]*(?:[a-z]:\\|\s\/[sfldp]\b)",
+                severity="high",
+                note="bcdboot 重写 BCD/EFI 引导文件；系统安装或修复也会使用，恶意程序可能借此覆盖启动配置。只告警，显式开启敏感动作阻断后才终止调用进程。"),
     CommandRule("cmd.disk_wipe_powershell", "PowerShell 清盘/格式化/删除分区",
                 r"\b(?:clear-disk|clear-volume|format-volume|initialize-disk|remove-partition)\b",
                 severity="critical",
@@ -505,6 +517,10 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"\\\\\.\\physicaldrive\d+[^\n]*\b(?:write|writeallbytes|writealltext|set-content|out-file|streamwriter|createfile)\b",
                 severity="high",
                 note="命令行以写模式打开 \\\\.\\PhysicalDriveN；可能是磁盘工具/取证，也可能是引导区破坏。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.mountvol_mount_efi", "挂载 EFI 系统分区",
+                r"\bmountvol(?:\.exe)?\b[^\n]*\s\/s\b",
+                severity="critical",
+                note="mountvol /S 挂载 EFI 系统分区，常被用于覆盖 bootmgfw.efi/bootx64.efi 等引导文件。只告警，显式开启敏感动作阻断后才终止调用进程。"),
     CommandRule("cmd.mountvol_delete", "删除卷挂载点",
                 r"\bmountvol(?:\.exe)?\b[^\n]*\s\/(?:d|r)\b",
                 severity="high",
@@ -611,8 +627,9 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
 # sensitive_action=block 才终止调用进程；默认仍是只告警。
 SENSITIVE_ACTION_RULES: frozenset[str] = frozenset({
     "cmd.bootsect_write", "cmd.format_drive", "cmd.diskpart_script",
+    "cmd.diskpart_inline_wipe", "cmd.bootrec_repair", "cmd.bcdboot_rewrite",
     "cmd.disk_wipe_powershell", "cmd.raw_disk_write", "cmd.physicaldrive_open",
-    "cmd.mountvol_delete", "cmd.volume_dismount", "cmd.net_user_password",
+    "cmd.mountvol_mount_efi", "cmd.mountvol_delete", "cmd.volume_dismount", "cmd.net_user_password",
     "cmd.net_accounts_policy", "cmd.bypass_password_change", "cmd.reagentc_disable",
     "cmd.computerrestore_disable", "cmd.vssadmin_shadow_delete",
     "cmd.wbadmin_delete", "cmd.wbadmin_delete_backup", "cmd.wmic_shadowcopy_delete",
@@ -625,7 +642,7 @@ SENSITIVE_ACTION_RULES: frozenset[str] = frozenset({
     "cmd.fsutil_setzerodata", "cmd.eventlog_disable",
 })
 # Python 回退正则延迟编译：Rust 引擎可用时只编译 3 条含前瞻/后顾的
-# 不兼容规则，不再在 import 时常驻 135 个 Python 正则对象。
+# 不兼容规则，不再在 import 时常驻 136 个 Python 正则对象。
 _PY_COMMAND_RE: tuple[tuple[CommandRule, re.Pattern[str]], ...] | None = None
 _PY_SENSITIVE_RE: tuple[tuple[CommandRule, re.Pattern[str]], ...] | None = None
 
@@ -736,7 +753,19 @@ def _guardcmd_run(
     """调用 Rust 引擎；返回 [(index, rule)]；Rust 不可用/失败时返回 None 触发回退。"""
     if not _guardcmd_ensure():
         return None
+    # 优先走直通 C ABI：不构造 JSON 请求/响应，也不解析规则对象，降低每次
+    # 进程创建命令行匹配的分配与延迟；旧版核心无此符号或直通调用异常时
+    # 自动回退原有 JSON 路径。
     try:
+        direct = getattr(_rust_core, "guardcmd_match_direct", None)
+        if direct is not None:
+            indices = direct(text, mode, disabled)
+            if indices is not None:
+                return [
+                    (index, COMMAND_RULES[index])
+                    for index in indices
+                    if 0 <= index < len(COMMAND_RULES)
+                ]
         result = _rust_core.call(
             "guardcmd.match", command=text, disabled=list(disabled), mode=mode
         )

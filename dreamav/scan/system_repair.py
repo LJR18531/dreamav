@@ -145,6 +145,11 @@ def read_os_info() -> dict[str, Any]:
         info["build_full"] = f"{info['build']}.{info['ubr']}" if info.get("ubr") not in (None, "") else str(info["build"])
     else:
         info["build_full"] = ""
+    raw_arch = (os.environ.get("PROCESSOR_ARCHITEW6432")
+                or os.environ.get("PROCESSOR_ARCHITECTURE") or "").strip().upper()
+    if raw_arch:
+        info["architecture"] = {"AMD64": "x64", "X86": "x86", "ARM64": "ARM64",
+                                "IA64": "IA64"}.get(raw_arch, raw_arch)
     return info
 
 
@@ -327,9 +332,11 @@ def system_health_report(
     if build:
         product = str(info.get("product_name") or "Windows").strip()
         disp = str(info.get("display_version") or info.get("release_id") or "").strip()
+        arch = str(info.get("architecture") or "").strip()
+        version_text = f"{product} {disp}（Build {build}{' · ' + arch if arch else ''}）"
         checks.append(_check("os_build", "系统版本", "info",
-                             f"{product} {disp}（Build {build}）".replace("  ", " ").strip(),
-                             "仅展示当前版本；不根据版本号推断缺少某个具体补丁。"))
+                             " ".join(version_text.split()),
+                             "仅展示当前版本与架构；不根据版本号推断缺少某个具体补丁。"))
     else:
         checks.append(_check("os_build", "系统版本", "warn", "无法读取当前系统版本信息"))
 

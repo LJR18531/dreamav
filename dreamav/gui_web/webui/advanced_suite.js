@@ -148,6 +148,18 @@
   let lastIdentity = null;
 
   /* ============================================================ 卡片骨架 */
+  /* 卡片按用途分配到「设置 → 高级设置」下对应的折叠组容器（id 见 index.html）；
+     界面语言卡在「设置 → 软件设置」里。 */
+  const CARD_GROUPS = [
+    ['adv-group-programs', ['install', 'exec', 'driver', 'zerotrust']],
+    ['adv-group-account', ['sensitive', 'pwdguard', 'brute', 'passwords', 'identity']],
+    ['adv-group-network', ['traffic', 'capture', 'encrypted', 'web']],
+    ['adv-group-guard', ['zeroday']],
+    ['adv-group-engine', ['accel', 'memory']],
+    ['adv-group-engines', ['heuristic', 'oem']],
+    ['adv-group-privacy', ['cleaner', 'extensions', 'logs']],
+    ['adv-group-software', ['i18n']],
+  ];
   const CARDS = [
     ['install', 'adv.card.install', '软件安装拦截', '安装包/UAC 继承/安装白名单/拒绝后删除安装包/捆绑拓扑'],
     ['driver', 'adv.card.driver', '驱动控制', '驱动版本匹配、例外、首次加载未知签名驱动审计与确认'],
@@ -182,8 +194,6 @@
 
   function buildCards() {
     if (built) return;
-    const root = $('#adv-cards');
-    if (!root) return;
     const bodies = {
       install: `
         <div class="adv-checks">
@@ -391,11 +401,23 @@
         <div class="adv-row"><label class="enh-inline-field"><span>界面语言</span><select class="select enh-mini-select" id="i18n-locale"></select></label><button class="btn btn-sm btn-primary" type="button" id="i18n-apply">切换语言</button></div>
         <div class="adv-muted" id="i18n-meta">—</div>`,
     };
-    root.innerHTML = CARDS.map(([key, titleKey, title, sub]) => {
+    const shells = {};
+    CARDS.forEach(([key, titleKey, title, sub]) => {
       const shell = cardShell(key, titleKey, title, sub);
-      return shell.replace('<div id="adv-body-' + key + '"></div>',
+      shells[key] = shell.replace('<div id="adv-body-' + key + '"></div>',
         '<div id="adv-body-' + key + '">' + (bodies[key] || '') + '</div>');
-    }).join('');
+    });
+    let mounted = 0;
+    for (const [containerId, keys] of CARD_GROUPS) {
+      const box = document.getElementById(containerId);
+      if (!box) continue;
+      box.innerHTML = keys.map((key) => shells[key] || '').join('');
+      mounted += keys.length;
+    }
+    if (!mounted) {
+      console.error('[DreamAV] 设置页缺少高级防护折叠组容器，高级防护卡片未渲染');
+      return;
+    }
     built = true;
     bindAll();
   }
@@ -1591,7 +1613,7 @@
   }
 
   /* ============================================================ 21. 多语言 */
-  const PANEL_TITLES = { '': '安全扫描', suite: '安全体验中心', advanced: '高级防护中心', guard: '主动防御', trace: '威胁溯源', fileprotect: '高级文件保护', network: '网络控制', quarantine: '隔离区', trust: '信任区', urls: '恶意网址库', log: '日志', timeline: '安全时间线', reports: '报告', engines: '引擎详情', cobra: '烛龙引擎', sandbox: 'SandboxCatch', about: '关于' };
+  const PANEL_TITLES = { '': '安全扫描', suite: '安全体验中心', guard: '主动防御', trace: '威胁溯源', fileprotect: '高级文件保护', network: '网络控制', quarantine: '隔离区', trust: '信任区', urls: '恶意网址库', log: '日志', timeline: '安全时间线', reports: '报告', engines: '引擎详情', cobra: '烛龙引擎', sandbox: 'SandboxCatch', about: '关于' };
   function applyBundle(bundle) {
     if (!bundle || !bundle.ok) return;
     localeBundle = bundle;
@@ -1603,16 +1625,10 @@
       const label = toolSuite.querySelector('.tool-link-copy b'); if (label) label.textContent = t['nav.suite'];
       toolSuite.setAttribute('aria-label', t['nav.suite']);
     }
-    const toolAdv = $('.tool-link[data-toolbox-target="advanced"]');
-    if (toolAdv && t['nav.advanced']) {
-      const label = toolAdv.querySelector('.tool-link-copy b'); if (label) label.textContent = t['nav.advanced'];
-      toolAdv.setAttribute('aria-label', t['nav.advanced']);
-    }
     const moreSuite = $('[data-rail-panel="suite"]'); if (moreSuite && t['nav.suite']) moreSuite.textContent = t['nav.suite'];
-    const moreAdv = $('[data-rail-panel="advanced"]'); if (moreAdv && t['nav.advanced']) moreAdv.textContent = t['nav.advanced'];
     const active = (document.body.dataset.panel || '');
     if (active && PANEL_TITLES[active]) {
-      const curTitle = (t['nav.advanced'] && active === 'advanced') ? t['nav.advanced'] : (t['nav.suite'] && active === 'suite' ? t['nav.suite'] : PANEL_TITLES[active]);
+      const curTitle = (t['nav.suite'] && active === 'suite') ? t['nav.suite'] : PANEL_TITLES[active];
       const titleEl = $('#panel-title'); if (titleEl) titleEl.textContent = curTitle;
       const topEl = $('#topbar-section'); if (topEl) topEl.textContent = curTitle;
     }
@@ -1622,7 +1638,10 @@
       sel.innerHTML = (bundle.supported || []).map((x) => `<option value="${esc(x.code)}"${x.code === bundle.locale ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
     }
     const meta = $('#i18n-meta');
-    if (meta) meta.textContent = `当前：${bundle.name || bundle.locale}（${bundle.locale}） · 已翻译 ${(bundle.keys || []).length} 个界面键 · ${bundle.note || ''}`;
+    if (meta) {
+      const tagged = $$('[data-i18n]').length;
+      meta.textContent = `当前：${bundle.name || bundle.locale}（${bundle.locale}） · 已翻译 ${(bundle.keys || []).length} 个界面键 · 当前页 ${tagged} 个元素已接入多语言 · 主界面固定文案仍为简体中文 · ${bundle.note || ''}`;
+    }
   }
   async function loadI18n(apply = true) {
     const st = await query('i18n', 'status');
@@ -1654,7 +1673,7 @@
     const pillEl = $('#adv-overview-pill');
     if (!st || st.ok === false) {
       if (pillEl) { pillEl.textContent = '异常'; pillEl.dataset.tone = 'bad'; }
-      const meta = $('#adv-overview-meta'); if (meta) meta.textContent = (st && st.error) || '高级防护中心不可用';
+      const meta = $('#adv-overview-meta'); if (meta) meta.textContent = (st && st.error) || '高级防护能力自检不可用';
       const checklist = $('#adv-checklist'); if (checklist) checklist.innerHTML = emptyBox((st && st.error) || '读取失败');
       return;
     }
@@ -1692,5 +1711,5 @@
     await refreshAll();
   }
 
-  window.DreamAVAdvancedSuite = { open, refresh: refreshAll, query, action };
+  window.DreamAVAdvancedSuite = { open, refresh: refreshAll, query, action, build: buildCards };
 })();

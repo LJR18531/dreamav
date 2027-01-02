@@ -20,6 +20,16 @@ from unicorn.x86_const import (
 from .vb6_pcode_table import PCODE_TABLE
 from .vb6_runtime import normalize_vb_name
 
+# 高频 P-Code 指令快路径：跳过 _exec 的整条长分支判断。VB6 真实代码里大量
+# 出现数组初始化/循环体（LitI4/LitI2/FMemLdR4/Ary1StI2），单样本可达数百万条，
+# 在 Python 解释器里每条的 _exec 分支扫描成本远高于指令本身。
+_HOT_KINDS = {
+    "LitI4": 1,
+    "LitI2": 2,
+    "FMemLdR4": 3,
+    "Ary1StI2": 4,
+}
+
 
 class _Ref:
     __slots__ = ("off",)
@@ -37,7 +47,7 @@ class PCodeVM:
     MAX_STACK = 128
     MAX_DEPTH = 6
     METHOD_OP_LIMIT = 160_000
-    MAX_BACK_EDGES = 48
+    MAX_BACK_EDGES = 512
 
     def __init__(self, emu: Any, method_map: dict[int, tuple[int, int]], obj_info_va: int,
                  const_pool_va: int, max_const: int, start: int, end: int,
@@ -71,6 +81,71 @@ class PCodeVM:
         self.steps_at_limit = False
         self._back_edges = 0
         self._last_pending: tuple[Any, int] | None = None  # (value, instruction seq) for call return
+        # P-Code 方法体是不可变的字节码：一次性读入 Python bytes，避免每条指令都
+        # 跨 Unicorn C 边界 mem_read（热点 VB6 样本单样本近 200 万条指令，逐条读
+        # 12 字节约占其总耗时的三分之一以上）。_write 命中该范围时同步刷新缓存。
+        try:
+            span = max(0, min(int(end) - int(start), 4 * 1024 * 1024))
+            self._code_base = int(start)
+            self._code = bytes(self.uc.mem_read(self._code_base, span)) if span > 0 else b""
+        except Exception:
+            self._code_base = 0
+            self._code = b""
+        # 算术/比较处理器只构建一次：旧实现把 40+ 个 lambda 的字典放在每条指令
+        # 执行的末尾路径里，热点样本会被构造百万次。
+        self._binary_ops = {
+            "AddI2": lambda a, b: (int(a) + int(b)) & 0xFFFF,
+            "AddI4": lambda a, b: int(a) + int(b),
+            "AddR4": lambda a, b: float(a) + float(b),
+            "AddR8": lambda a, b: float(a) + float(b),
+            "AddCy": lambda a, b: a + b,
+            "SubI2": lambda a, b: (int(a) - int(b)) & 0xFFFF,
+            "SubI4": lambda a, b: int(a) - int(b),
+            "SubR4": lambda a, b: float(a) - float(b),
+            "SubR8": lambda a, b: float(a) - float(b),
+            "SubCy": lambda a, b: a - b,
+            "MulI2": lambda a, b: (int(a) * int(b)) & 0xFFFF,
+            "MulI4": lambda a, b: int(a) * int(b),
+            "MulR8": lambda a, b: float(a) * float(b),
+            "MulR4": lambda a, b: float(a) * float(b),
+            "MulCy": lambda a, b: a * b,
+            "DivR8": lambda a, b: (float(a) / float(b)) if float(b) else 0.0,
+            "DivR4": lambda a, b: (float(a) / float(b)) if float(b) else 0.0,
+            "IDvI2": lambda a, b: int(a) // int(b) if int(b) else 0,
+            "IDvI4": lambda a, b: int(a) // int(b) if int(b) else 0,
+            "ModI2": lambda a, b: int(a) % int(b) if int(b) else 0,
+            "ModI4": lambda a, b: int(a) % int(b) if int(b) else 0,
+            "AndI4": lambda a, b: int(a) & int(b),
+            "OrI4": lambda a, b: int(a) | int(b),
+            "XorI4": lambda a, b: int(a) ^ int(b),
+            "EqI2": lambda a, b: -1 if int(a) == int(b) else 0,
+            "EqI4": lambda a, b: -1 if int(a) == int(b) else 0,
+            "EqR4": lambda a, b: -1 if float(a) == float(b) else 0,
+            "EqR8": lambda a, b: -1 if float(a) == float(b) else 0,
+            "NeI2": lambda a, b: -1 if int(a) != int(b) else 0,
+            "NeI4": lambda a, b: -1 if int(a) != int(b) else 0,
+            "NeR8": lambda a, b: -1 if float(a) != float(b) else 0,
+            "LtI2": lambda a, b: -1 if int(a) < int(b) else 0,
+            "LtI4": lambda a, b: -1 if int(a) < int(b) else 0,
+            "LtR8": lambda a, b: -1 if float(a) < float(b) else 0,
+            "LeI2": lambda a, b: -1 if int(a) <= int(b) else 0,
+            "LeI4": lambda a, b: -1 if int(a) <= int(b) else 0,
+            "LeR8": lambda a, b: -1 if float(a) <= float(b) else 0,
+            "GtI2": lambda a, b: -1 if int(a) > int(b) else 0,
+            "GtI4": lambda a, b: -1 if int(a) > int(b) else 0,
+            "GtR4": lambda a, b: -1 if float(a) > float(b) else 0,
+            "GtR8": lambda a, b: -1 if float(a) > float(b) else 0,
+            "GeI2": lambda a, b: -1 if int(a) >= int(b) else 0,
+            "GeI4": lambda a, b: -1 if int(a) >= int(b) else 0,
+            "GeR8": lambda a, b: -1 if float(a) >= float(b) else 0,
+            "EqStr": lambda a, b: -1 if self._text(a) == self._text(b) else 0,
+            "NeStr": lambda a, b: -1 if self._text(a) != self._text(b) else 0,
+            "LtStr": lambda a, b: -1 if self._text(a) < self._text(b) else 0,
+            "LeStr": lambda a, b: -1 if self._text(a) <= self._text(b) else 0,
+            "GtStr": lambda a, b: -1 if self._text(a) > self._text(b) else 0,
+            "GeStr": lambda a, b: -1 if self._text(a) >= self._text(b) else 0,
+            "ConcatVar": lambda a, b: self._text(a) + self._text(b),
+        }
 
     # ---------------------------------------------------------------- 基础读写
     def _map(self, va: int) -> int:
@@ -100,6 +175,11 @@ class PCodeVM:
     def _write(self, va: int, data: bytes) -> None:
         try:
             self.uc.mem_write(va, data)
+            code = self._code
+            if code:
+                off = va - self._code_base
+                if 0 <= off < len(code):
+                    self._code = code[:off] + bytes(data) + code[off + len(data):]
         except Exception:
             pass
 
@@ -354,7 +434,29 @@ class PCodeVM:
         if name.startswith("unmodeled:"):
             name = name[len("unmodeled:"):]
         refs = [a for a in args if isinstance(a, _Ref)]
-        raw_args = [self._materialize(a) for a in args]
+        # P-Code 按 stdcall 约定从右向左压入实参，_pop 返回的是反序列表；旧实现
+        # 直接按原序写到 [esp+4...]，多参数 API 的实参次序整体颠倒（例如
+        # ShellExecuteA 的 lpFile/lpParameters 互换、CreateFileA 的路径落到错误槽）。
+        # 这里恢复源码顺序，并对 A 版 ANSI API 把 P-Code BSTR 字符串转成 ANSI C 串
+        # （BSTR 是 UTF-16，ANSI API 逐字节读只能看到首字符）。
+        src_args = list(reversed(args))
+        leaf = name.rsplit("!", 1)[-1]
+        ansi_api = leaf.endswith("A") and not leaf.endswith("WA") and len(leaf) > 1
+        raw_args: list[int] = []
+        for a in src_args:
+            if ansi_api and isinstance(a, str):
+                try:
+                    enc = a.encode("gbk", "replace")[:2048] + b"\x00"
+                    ptr = self.emu._alloc(len(enc) + 4)
+                    if ptr:
+                        self._write(ptr, enc)
+                        raw_args.append(ptr & 0xFFFFFFFF)
+                    else:
+                        raw_args.append(0)
+                except Exception:
+                    raw_args.append(0)
+            else:
+                raw_args.append(self._materialize(a))
         ret = 0
         saved = []
         try:
@@ -573,6 +675,10 @@ class PCodeVM:
         ops = 0
         limit = self.METHOD_OP_LIMIT
         emu = self.emu
+        code = self._code
+        code_base = self._code_base
+        code_len = len(code)
+        use_code = code_len > 0 and code_base <= pos and end <= code_base + code_len
         while pos < end:
             if ops >= limit:
                 self.steps_at_limit = True
@@ -582,58 +688,133 @@ class PCodeVM:
                     emu._vb_pcode_ops = int(getattr(emu, "_vb_pcode_ops", 0)) + 256
                     if emu._stop_requested:
                         break
+                    if emu._vb_pcode_ops >= getattr(emu, "_vb_pcode_max_ops", 1 << 60):
+                        emu._stop_requested = True
+                        emu._stop_reason = "vb6_methods_done"
+                        break
                     if emu._time_budget_exhausted():
                         emu._stop_requested = True
                         emu._stop_reason = "max_seconds"
                         break
                 except Exception:
                     pass
-            raw = self._read(pos, 12)
-            if not raw:
-                break
-            op = raw[0]
-            ln = 1
-            lead = False
-            if op >= 0xFB:
-                if len(raw) < 2:
+            if use_code:
+                off = pos - code_base
+                op = code[off]
+                ln = 1
+                lead = False
+                if op >= 0xFB:
+                    if off + 1 >= code_len:
+                        break
+                    op = (op << 8) | code[off + 1]
+                    ln = 2
+                    lead = True
+                if op == 0x5E:
+                    if off + 3 > code_len:
+                        break
+                    total = 3 + int.from_bytes(code[off + 1:off + 3], "little")
+                    if total < 3 or pos + total > end:
+                        break
+                    pos += total
+                    ops += 1
+                    continue
+                ent = PCODE_TABLE.get(op)
+                if not ent:
+                    pos += ln
+                    ops += 1
+                    continue
+                total, mn = ent
+                if total < 0:
+                    if off + ln + 2 > code_len:
+                        break
+                    total = ln + 2 + int.from_bytes(code[off + ln:off + ln + 2], "little")
+                elif lead:
+                    total += 1
+                if total < ln or total > 64:
+                    pos += ln
+                    ops += 1
+                    continue
+                if pos + total > end:
                     break
-                op = (op << 8) | raw[1]
-                ln = 2
-                lead = True
-            if op == 0x5E:
-                if len(raw) < 3:
+                oper = code[off + ln:off + total]
+            else:
+                raw = self._read(pos, 12)
+                if not raw:
                     break
-                total = 3 + int.from_bytes(raw[1:3], "little")
-                if total < 3 or pos + total > end:
+                op = raw[0]
+                ln = 1
+                lead = False
+                if op >= 0xFB:
+                    if len(raw) < 2:
+                        break
+                    op = (op << 8) | raw[1]
+                    ln = 2
+                    lead = True
+                if op == 0x5E:
+                    if len(raw) < 3:
+                        break
+                    total = 3 + int.from_bytes(raw[1:3], "little")
+                    if total < 3 or pos + total > end:
+                        break
+                    pos += total
+                    ops += 1
+                    continue
+                ent = PCODE_TABLE.get(op)
+                if not ent:
+                    # 未知字节：按单字节/双字节跳过，尽量保持后续可执行
+                    pos += ln
+                    ops += 1
+                    continue
+                total, mn = ent
+                if total < 0:
+                    if len(raw) < ln + 2:
+                        break
+                    total = ln + 2 + int.from_bytes(raw[ln:ln + 2], "little")
+                elif lead:
+                    total += 1
+                if total < ln or total > 64:
+                    pos += ln
+                    ops += 1
+                    continue
+                if pos + total > end:
                     break
-                pos += total
-                ops += 1
-                continue
-            ent = PCODE_TABLE.get(op)
-            if not ent:
-                # 未知字节：按单字节/双字节跳过，尽量保持后续可执行
-                pos += ln
-                ops += 1
-                continue
-            total, mn = ent
-            if total < 0:
-                if len(raw) < ln + 2:
-                    break
-                total = ln + 2 + int.from_bytes(raw[ln:ln + 2], "little")
-            elif lead:
-                total += 1
-            if total < ln or total > 64:
-                pos += ln
-                ops += 1
-                continue
-            if pos + total > end:
-                break
-            oper = raw[ln:total]
+                oper = raw[ln:total]
             next_pos = pos + total
-            try:
-                nxt = self._exec(mn, oper, pos, next_pos)
-            except Exception:
-                nxt = None
+            hk = _HOT_KINDS.get(mn)
+            if hk is not None:
+                try:
+                    self.last_was_call = False
+                    stack = self.stack
+                    if hk == 1:
+                        stack.append(int.from_bytes(oper[:4], "little", signed=True) if len(oper) >= 4 else 0)
+                    elif hk == 2:
+                        stack.append(int.from_bytes(oper[:2], "little") if len(oper) >= 2 else 0)
+                    elif hk == 3:
+                        off = int.from_bytes(oper[:4], "little", signed=True) if len(oper) >= 4 else (
+                            int.from_bytes(oper[:2], "little", signed=True) if len(oper) >= 2 else 0
+                        )
+                        base = stack.pop() if stack else 0
+                        val = self._field_get(base, off, want_str=False)
+                        try:
+                            val = int(val or 0)
+                        except Exception:
+                            val = 0
+                        stack.append(val)
+                    else:
+                        if len(stack) >= 3:
+                            del stack[-3:]
+                        else:
+                            stack.clear()
+                    if len(stack) > self.MAX_STACK:
+                        del stack[: len(stack) - self.MAX_STACK]
+                    nxt = None
+                except Exception:
+                    nxt = None
+            else:
+                try:
+                    nxt = self._exec(mn, oper, pos, next_pos)
+                except Exception:
+                    nxt = None
             if nxt is not None:
                 if nxt == -1:
                     break
@@ -1021,7 +1202,9 @@ class PCodeVM:
                 if tgt <= pos:
                     self._back_edges += 1
                     if self._back_edges > self.MAX_BACK_EDGES:
-                        return -1
+                        # 超过回边上限：跳出循环继续执行循环之后的语句，
+                        # 而不是中止整个方法（否则 50 次反模拟空转循环会截断后续真实载荷）。
+                        return None
                 return tgt
             return None
         if mn in ("BranchF", "BranchT"):
@@ -1033,7 +1216,7 @@ class PCodeVM:
                     if tgt <= pos:
                         self._back_edges += 1
                         if self._back_edges > self.MAX_BACK_EDGES:
-                            return -1
+                            return None
                     return tgt
             return None
         if mn in ("BranchFVar", "BranchTVar", "BranchFVarFree", "BranchTVarFree"):
@@ -1045,7 +1228,7 @@ class PCodeVM:
                 if tgt <= pos:
                     self._back_edges += 1
                     if self._back_edges > self.MAX_BACK_EDGES:
-                        return -1
+                        return None
                 return tgt
             return None
         if mn.startswith("ExitProc") or mn in ("End", "Return", "Exit"):
@@ -1130,59 +1313,7 @@ class PCodeVM:
             return None
 
         # 比较与算术：二元 pop2 push1；一元 pop1 push1
-        binary_ops = {
-            "AddI2": lambda a, b: (int(a) + int(b)) & 0xFFFF,
-            "AddI4": lambda a, b: int(a) + int(b),
-            "AddR4": lambda a, b: float(a) + float(b),
-            "AddR8": lambda a, b: float(a) + float(b),
-            "AddCy": lambda a, b: a + b,
-            "SubI2": lambda a, b: (int(a) - int(b)) & 0xFFFF,
-            "SubI4": lambda a, b: int(a) - int(b),
-            "SubR4": lambda a, b: float(a) - float(b),
-            "SubR8": lambda a, b: float(a) - float(b),
-            "SubCy": lambda a, b: a - b,
-            "MulI2": lambda a, b: (int(a) * int(b)) & 0xFFFF,
-            "MulI4": lambda a, b: int(a) * int(b),
-            "MulR8": lambda a, b: float(a) * float(b),
-            "MulR4": lambda a, b: float(a) * float(b),
-            "MulCy": lambda a, b: a * b,
-            "DivR8": lambda a, b: (float(a) / float(b)) if float(b) else 0.0,
-            "DivR4": lambda a, b: (float(a) / float(b)) if float(b) else 0.0,
-            "IDvI2": lambda a, b: int(a) // int(b) if int(b) else 0,
-            "IDvI4": lambda a, b: int(a) // int(b) if int(b) else 0,
-            "ModI2": lambda a, b: int(a) % int(b) if int(b) else 0,
-            "ModI4": lambda a, b: int(a) % int(b) if int(b) else 0,
-            "AndI4": lambda a, b: int(a) & int(b),
-            "OrI4": lambda a, b: int(a) | int(b),
-            "XorI4": lambda a, b: int(a) ^ int(b),
-            "EqI2": lambda a, b: -1 if int(a) == int(b) else 0,
-            "EqI4": lambda a, b: -1 if int(a) == int(b) else 0,
-            "EqR4": lambda a, b: -1 if float(a) == float(b) else 0,
-            "EqR8": lambda a, b: -1 if float(a) == float(b) else 0,
-            "NeI2": lambda a, b: -1 if int(a) != int(b) else 0,
-            "NeI4": lambda a, b: -1 if int(a) != int(b) else 0,
-            "NeR8": lambda a, b: -1 if float(a) != float(b) else 0,
-            "LtI2": lambda a, b: -1 if int(a) < int(b) else 0,
-            "LtI4": lambda a, b: -1 if int(a) < int(b) else 0,
-            "LtR8": lambda a, b: -1 if float(a) < float(b) else 0,
-            "LeI2": lambda a, b: -1 if int(a) <= int(b) else 0,
-            "LeI4": lambda a, b: -1 if int(a) <= int(b) else 0,
-            "LeR8": lambda a, b: -1 if float(a) <= float(b) else 0,
-            "GtI2": lambda a, b: -1 if int(a) > int(b) else 0,
-            "GtI4": lambda a, b: -1 if int(a) > int(b) else 0,
-            "GtR4": lambda a, b: -1 if float(a) > float(b) else 0,
-            "GtR8": lambda a, b: -1 if float(a) > float(b) else 0,
-            "GeI2": lambda a, b: -1 if int(a) >= int(b) else 0,
-            "GeI4": lambda a, b: -1 if int(a) >= int(b) else 0,
-            "GeR8": lambda a, b: -1 if float(a) >= float(b) else 0,
-            "EqStr": lambda a, b: -1 if self._text(a) == self._text(b) else 0,
-            "NeStr": lambda a, b: -1 if self._text(a) != self._text(b) else 0,
-            "LtStr": lambda a, b: -1 if self._text(a) < self._text(b) else 0,
-            "LeStr": lambda a, b: -1 if self._text(a) <= self._text(b) else 0,
-            "GtStr": lambda a, b: -1 if self._text(a) > self._text(b) else 0,
-            "GeStr": lambda a, b: -1 if self._text(a) >= self._text(b) else 0,
-            "ConcatVar": lambda a, b: self._text(a) + self._text(b),
-        }
+        binary_ops = self._binary_ops
         if mn in binary_ops:
             vals = self._pop(2)
             a, b = vals[0], vals[1]

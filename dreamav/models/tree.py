@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ import numpy as np
 
 from ..config import MODELS_DIR
 from ..features.pe_features import FEATURE_DIM, FEATURE_SET_NAME, PEFeatureExtractor, feature_names
+from .booster_io import load_booster
 
 # LightGBM 禁止特征名里出现 JSON 特殊字符。我们的特征名含
 # "keyword/SOFTWARE\Microsoft\..." 这类反斜杠，必须转义后再交给它，
@@ -82,6 +84,7 @@ class TreeModel:
         self.booster = booster
         self.meta = meta
         self.names = list(names) if names else feature_names()
+        self._extractor_local = threading.local()
 
     # ------------------------------------------------------------ 生命周期
     @classmethod
@@ -90,7 +93,7 @@ class TreeModel:
         meta_path = Path(meta_path) if meta_path else MODELS_DIR / "tree_lgbm.meta.json"
         if not model_path.exists():
             raise FileNotFoundError(f"树模型不存在: {model_path}（先训练）")
-        booster = lgb.Booster(model_file=str(model_path))
+        booster = load_booster(model_path)
         meta = TreeMeta()
         if meta_path.exists():
             raw = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -112,27 +115,47 @@ class TreeModel:
         return model_path, meta_path
 
     # ------------------------------------------------------------ 推理
+    def _extractor(self) -> PEFeatureExtractor:
+        """每线程复用一个特征提取器，避免每次 score_bytes 重建解析器配置。"""
+        extractor = getattr(self._extractor_local, "extractor", None)
+        if extractor is None:
+            extractor = PEFeatureExtractor()
+            self._extractor_local.extractor = extractor
+        return extractor
+
     def predict_proba(self, X: np.ndarray, num_threads: int | None = None) -> np.ndarray:
-        X = np.atleast_2d(np.asarray(X, dtype=np.float32))
-        if X.shape[1] != self.meta.dim:
-            raise ValueError(f"特征维度 {X.shape[1]} 与模型 {self.meta.dim} 不一致")
+        # 推理热路径：输入已是连续 float32 二维矩阵时不复制（引擎单样本传 1653 维）。
+        if (isinstance(X, np.ndarray) and X.dtype == np.float32
+                and X.ndim == 2 and X.flags.c_contiguous):
+            arr = X
+        else:
+            X = np.asarray(X)
+            if X.ndim == 1:
+                X = X[None, :]
+            if X.ndim != 2:
+                raise ValueError(f"特征矩阵必须是 1D/2D，收到 shape={X.shape}")
+            arr = X if (X.dtype == np.float32 and X.flags.c_contiguous) else np.ascontiguousarray(
+                X, dtype=np.float32
+            )
+        if arr.shape[1] != self.meta.dim:
+            raise ValueError(f"特征维度 {arr.shape[1]} 与模型 {self.meta.dim} 不一致")
         # 单行推理不要开 8 个 OpenMP 线程：线程唤醒/同步成本远大于
         # 300~400 棵树的实际计算。批量推理仍交给 LightGBM 默认线程池。
         if num_threads is None:
-            num_threads = 1 if X.shape[0] <= 2 else 0
+            num_threads = 1 if arr.shape[0] <= 2 else 0
         if num_threads:
-            return np.asarray(self.booster.predict(X, num_threads=num_threads), dtype=np.float64).ravel()
-        return np.asarray(self.booster.predict(X), dtype=np.float64).ravel()
+            return np.asarray(self.booster.predict(arr, num_threads=num_threads), dtype=np.float64).ravel()
+        return np.asarray(self.booster.predict(arr), dtype=np.float64).ravel()
 
     def score_bytes(self, data: bytes) -> tuple[float, dict]:
         """从原始字节直接打分，返回 (恶意概率, 证据因子)。"""
-        result = PEFeatureExtractor().extract(data)
-        prob = float(self.predict_proba(result.vector[None, :])[0])
+        result = self._extractor().extract(data)
+        prob = float(self.predict_proba(result.vector)[0])
         return prob, result.factors
 
     def score_file(self, path: str | Path) -> tuple[float, dict]:
-        result = PEFeatureExtractor().extract_file(path)
-        prob = float(self.predict_proba(result.vector[None, :])[0])
+        result = self._extractor().extract_file(path)
+        prob = float(self.predict_proba(result.vector)[0])
         return prob, result.factors
 
     # ------------------------------------------------------------ 解释

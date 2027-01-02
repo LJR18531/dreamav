@@ -126,6 +126,9 @@ def _entropy(data: bytes) -> float:
     return round(value, 4)
 
 
+_ESP_TYPE_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+
+
 def _gpt_guid(raw: bytes) -> str:
     if len(raw) < 16:
         return ""
@@ -490,7 +493,8 @@ def _py_analyze_gpt(primary: bytes | None, backup: bytes | None, sector_size: in
         "backup_matches": None, "signature_ok": False, "header_crc_ok": False,
         "entries_crc_ok": None, "entries_checked": False, "disk_guid": "",
         "first_usable_lba": 0, "last_usable_lba": 0, "entry_count": 0,
-        "entry_size": 0, "partitions": [], "anomalies": [],
+        "entry_size": 0, "partitions": [], "esp_present": False,
+        "esp_partitions": [], "anomalies": [],
     }
     primary = primary or b""
     backup = backup or b""
@@ -551,6 +555,11 @@ def _py_analyze_gpt(primary: bytes | None, backup: bytes | None, sector_size: in
                 entry_size=h.get("entry_size", 0),
                 partitions=list(chosen["entries"]),
             )
+            report["esp_partitions"] = [
+                p["index"] for p in report["partitions"]
+                if str(p.get("type_guid") or "").upper() == _ESP_TYPE_GUID
+            ]
+            report["esp_present"] = bool(report["esp_partitions"])
     if p_side and b_side:
         report["valid"] = bool(p_side["valid"] and b_side["valid"]
                                and report["backup_matches"] is not False)
@@ -1347,14 +1356,17 @@ def _disk_rows(disk_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "mbr", f"PhysicalDrive{index} MBR", path,
                 f"boot://disk/{index}/mbr", mbr.get("anomalies") or []))
         if gpt.get("present"):
+            esp_partitions = list(gpt.get("esp_partitions") or [])
             summary = (
                 f"valid={bool(gpt.get('valid'))}，分区数={len(gpt.get('partitions') or [])}，"
-                f"主备一致={gpt.get('backup_matches')}"
+                f"主备一致={gpt.get('backup_matches')}，ESP={len(esp_partitions)}"
             )
             row = _row("gpt", f"PhysicalDrive{index} GPT", path, summary,
                        f"boot://disk/{index}/gpt/summary")
             row["disk_guid"] = gpt.get("disk_guid", "")
             row["partitions"] = len(gpt.get("partitions") or [])
+            row["esp_present"] = bool(gpt.get("esp_present"))
+            row["esp_partitions"] = esp_partitions
             _mark(row, "none", "", f"GPT 结构摘要：{summary}")
             rows.append(row)
             rows.extend(_anomaly_rows(
@@ -1474,6 +1486,8 @@ def build_snapshot(fw: dict[str, Any], boot_files: list[dict[str, Any]],
             "gpt_valid": bool(gpt.get("valid")),
             "gpt_disk_guid": str(gpt.get("disk_guid") or ""),
             "gpt_partitions_sha256": _partitions_digest(gpt) if gpt.get("present") else "",
+            "gpt_esp_present": bool(gpt.get("esp_present")),
+            "gpt_esp_partitions": list(gpt.get("esp_partitions") or []),
             "anomaly_codes": sorted({str(a.get("code") or "") for a in (analysis.get("anomalies") or [])}),
         }
     return snapshot
@@ -1573,6 +1587,15 @@ def compare_snapshots(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str
                     {k: old_info.get(k) for k in ("gpt_disk_guid", "gpt_partitions_sha256", "gpt_valid")},
                     {k: new_info.get(k) for k in ("gpt_disk_guid", "gpt_partitions_sha256", "gpt_valid")},
                     f"boot://baseline/disk/{index}/gpt")
+            old_esp = old_info.get("gpt_esp_present")
+            new_esp = new_info.get("gpt_esp_present")
+            if old_esp is True and not new_esp:
+                add(f"disk:{index}:esp", "disk", "critical", "gpt_esp_missing",
+                    f"PhysicalDrive{index} 基线中存在 EFI 系统分区（ESP），当前 GPT 中已消失；"
+                    "即使分区表 CRC 与主备校验均合法，也说明 ESP 分区项被删除或替换。",
+                    {"present": True, "partitions": old_info.get("gpt_esp_partitions") or []},
+                    {"present": False, "partitions": new_info.get("gpt_esp_partitions") or []},
+                    f"boot://baseline/disk/{index}/esp")
     old_vols = old.get("volumes") if isinstance(old.get("volumes"), dict) else {}
     new_vols = new.get("volumes") if isinstance(new.get("volumes"), dict) else {}
     for name, info in new_vols.items():

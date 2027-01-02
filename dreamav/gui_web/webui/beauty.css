@@ -1202,7 +1202,7 @@ html[data-theme] .panel-view[data-view="network"] #net-plan-details .net-plan-ac
 
 /* ---------------------------------------------------------------- 安全体验中心 / 高级防护 */
 html[data-theme] .panel-view[data-view="suite"] .panel-card,
-html[data-theme] .panel-view[data-view="advanced"] .panel-card { gap: 12px !important; }
+html[data-theme] .settings-adv-wrap .panel-card { gap: 12px !important; }
 html[data-theme] .panel-view[data-view="suite"] .enh-scene-box,
 html[data-theme] .panel-view[data-view="suite"] .scenario-box,
 html[data-theme] .panel-view[data-view="suite"] .suite-scenario-body,
@@ -1212,8 +1212,8 @@ html[data-theme] .panel-view[data-view="suite"] #scene-box {
   padding: 14px 16px !important;
 }
 html[data-theme] .panel-view[data-view="suite"] .panel-card > .panel-note,
-html[data-theme] .panel-view[data-view="advanced"] .panel-card > .panel-note { margin-top: 4px !important; }
-html[data-theme] .panel-view[data-view="advanced"] .adv-checks {
+html[data-theme] .settings-adv-wrap .panel-card > .panel-note { margin-top: 4px !important; }
+html[data-theme] .settings-adv-wrap .adv-checks {
   padding: 2px 0 4px !important; border: 0 !important; background: transparent !important;
   gap: 8px 14px !important;
 }
@@ -6841,7 +6841,7 @@ html[data-theme] #setup-wizard .wizard-box:has(.wizard-summary) {
    中性灰白 + 单一品牌蓝：去蓝底图标块、去彩色整卡状态底、去多层灰盒，
    统一 16px 圆角白卡与 34px 软控件；保留全部字段、ID 与事件。
    ================================================================ */
-html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"], [data-view="advanced"]) .panel-card {
+html[data-theme] #side-panel :is(.panel-view[data-view="fileprotect"], .panel-view[data-view="network"], .settings-adv-wrap) .panel-card {
   margin-bottom: 12px !important;
   padding: 18px 20px !important;
   border: 1px solid var(--r-line) !important;
@@ -6851,13 +6851,13 @@ html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-vie
   box-shadow: none !important;
 }
 html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"]) .panel-desc,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .panel-desc {
+html[data-theme] #side-panel .settings-adv-wrap .panel-desc {
   margin: 0 0 12px !important;
   font-size: 10.9px !important;
   line-height: 1.6 !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"], [data-view="advanced"]) .card-title {
+html[data-theme] #side-panel :is(.panel-view[data-view="fileprotect"], .panel-view[data-view="network"], .settings-adv-wrap) .card-title {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
@@ -6875,7 +6875,7 @@ html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-vie
   font-size: inherit !important;
   font-weight: inherit !important;
 }
-html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"], [data-view="advanced"]) .startup-badge {
+html[data-theme] #side-panel :is(.panel-view[data-view="fileprotect"], .panel-view[data-view="network"], .settings-adv-wrap) .startup-badge {
   display: inline-flex !important;
   align-items: center !important;
   height: 22px !important;
@@ -6890,13 +6890,13 @@ html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-vie
   line-height: 1.45 !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"], [data-view="advanced"]) .panel-note {
+html[data-theme] #side-panel :is(.panel-view[data-view="fileprotect"], .panel-view[data-view="network"], .settings-adv-wrap) .panel-note {
   font-size: 10.4px !important;
   line-height: 1.55 !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"], [data-view="advanced"]) .panel-note:empty { display: none !important; }
-html[data-theme] #side-panel .panel-view:is([data-view="fileprotect"], [data-view="network"], [data-view="advanced"]) .btn {
+html[data-theme] #side-panel :is(.panel-view[data-view="fileprotect"], .panel-view[data-view="network"], .settings-adv-wrap) .panel-note:empty { display: none !important; }
+html[data-theme] #side-panel :is(.panel-view[data-view="fileprotect"], .panel-view[data-view="network"], .settings-adv-wrap) .btn {
   box-shadow: none !important;
   background-image: none !important;
 }
@@ -7621,7 +7621,7 @@ html[data-theme] #side-panel .panel-view[data-view="network"] code {
 }
 
 /* ---------- 高级防护中心 ---------- */
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-tabs {
+html[data-theme] #side-panel .settings-adv-wrap .clarity-tabs {
   display: inline-flex !important;
   align-items: center !important;
   gap: 2px !important;
@@ -7634,7 +7634,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-tabs {
   background-image: none !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-tab {
+html[data-theme] #side-panel .settings-adv-wrap .clarity-tab {
   height: 32px !important;
   padding: 0 14px !important;
   border: 1px solid transparent !important;
@@ -7646,24 +7646,24 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-tab {
   font-weight: 600 !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-tab:hover { color: var(--r-text-2) !important; background: rgba(16, 24, 40, 0.03) !important; }
-html[data-theme="dark"] #side-panel .panel-view[data-view="advanced"] .clarity-tab:hover { background: rgba(255, 255, 255, 0.05) !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-tab.is-active {
+html[data-theme] #side-panel .settings-adv-wrap .clarity-tab:hover { color: var(--r-text-2) !important; background: rgba(16, 24, 40, 0.03) !important; }
+html[data-theme="dark"] #side-panel .settings-adv-wrap .clarity-tab:hover { background: rgba(255, 255, 255, 0.05) !important; }
+html[data-theme] #side-panel .settings-adv-wrap .clarity-tab.is-active {
   border-color: var(--r-line) !important;
   background: var(--r-surface) !important;
   background-image: none !important;
   color: var(--r-text) !important;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
 }
-html[data-theme="dark"] #side-panel .panel-view[data-view="advanced"] .clarity-tab.is-active { background: var(--r-surface-3) !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-card-head {
+html[data-theme="dark"] #side-panel .settings-adv-wrap .clarity-tab.is-active { background: var(--r-surface-3) !important; }
+html[data-theme] #side-panel .settings-adv-wrap .enh-card-head {
   display: flex !important;
   align-items: flex-start !important;
   justify-content: space-between !important;
   gap: 12px !important;
   margin: 0 0 10px !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-card-title {
+html[data-theme] #side-panel .settings-adv-wrap .enh-card-title {
   margin: 0 !important;
   font-size: 14px !important;
   font-weight: 680 !important;
@@ -7671,14 +7671,14 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-card-title {
   letter-spacing: -0.01em !important;
   color: var(--r-text) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-card-sub {
+html[data-theme] #side-panel .settings-adv-wrap .enh-card-sub {
   margin-top: 2px !important;
   font-size: 10.8px !important;
   line-height: 1.5 !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-badge {
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill,
+html[data-theme] #side-panel .settings-adv-wrap .adv-badge {
   display: inline-flex !important;
   align-items: center !important;
   gap: 4px !important;
@@ -7694,23 +7694,23 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-badge {
   line-height: 1.45 !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill.is-ok,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill.is-warn,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-badge.is-ok,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-badge.is-warn {
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill.is-ok,
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill.is-warn,
+html[data-theme] #side-panel .settings-adv-wrap .adv-badge.is-ok,
+html[data-theme] #side-panel .settings-adv-wrap .adv-badge.is-warn {
   border-color: var(--r-line) !important;
   background: var(--r-surface-2) !important;
   color: var(--r-text-2) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill.is-ok::before,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill.is-warn::before {
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill.is-ok::before,
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill.is-warn::before {
   content: "";
   width: 5px; height: 5px; flex: 0 0 5px; border-radius: 50%;
   background: var(--r-text-3);
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill.is-ok::before { background: var(--r-ok); }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-pill.is-warn::before { background: var(--r-warn); }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-overview-card .enh-toolbar {
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill.is-ok::before { background: var(--r-ok); }
+html[data-theme] #side-panel .settings-adv-wrap .enh-pill.is-warn::before { background: var(--r-warn); }
+html[data-theme] #side-panel .settings-adv-wrap #adv-overview-card .enh-toolbar {
   display: flex !important;
   align-items: center !important;
   gap: 10px !important;
@@ -7723,7 +7723,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-overview-car
   box-shadow: none !important;
   min-height: 0 !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-overview-card .enh-toolbar .btn {
+html[data-theme] #side-panel .settings-adv-wrap #adv-overview-card .enh-toolbar .btn {
   height: 32px !important;
   padding: 0 12px !important;
   border: 1px solid var(--r-line-strong) !important;
@@ -7735,13 +7735,13 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-overview-car
   font-weight: 600 !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-overview-card .enh-toolbar .btn:hover {
+html[data-theme] #side-panel .settings-adv-wrap #adv-overview-card .enh-toolbar .btn:hover {
   border-color: var(--r-accent-border) !important;
   background: var(--r-accent-soft) !important;
   color: var(--r-accent-strong) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .enh-muted { font-size: 10.4px !important; color: var(--r-text-3) !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-reveal {
+html[data-theme] #side-panel .settings-adv-wrap .enh-muted { font-size: 10.4px !important; color: var(--r-text-3) !important; }
+html[data-theme] #side-panel .settings-adv-wrap .clarity-reveal {
   display: grid !important;
   grid-template-columns: minmax(0, 1fr) auto !important;
   align-items: center !important;
@@ -7757,27 +7757,27 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-reveal {
   box-shadow: none !important;
   text-align: left !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-reveal-main {
+html[data-theme] #side-panel .settings-adv-wrap .clarity-reveal-main {
   font-size: 11.5px !important;
   font-weight: 650 !important;
   line-height: 1.35 !important;
   color: var(--r-text) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .clarity-reveal-sub {
+html[data-theme] #side-panel .settings-adv-wrap .clarity-reveal-sub {
   font-size: 10.2px !important;
   line-height: 1.35 !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-cards {
+html[data-theme] #side-panel .settings-adv-wrap .settings-adv-group {
   display: flex !important;
   flex-direction: column !important;
   gap: 12px !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] #adv-cards .adv-card { margin-bottom: 0 !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-card-head { margin-bottom: 10px !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-card-title { font-size: 13.5px !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-card-sub { font-size: 10.5px !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-checks {
+html[data-theme] #side-panel .settings-adv-wrap .settings-adv-group .adv-card { margin-bottom: 0 !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-card-head { margin-bottom: 10px !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-card-title { font-size: 13.5px !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-card-sub { font-size: 10.5px !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-checks {
   display: flex !important;
   flex-wrap: wrap !important;
   align-items: center !important;
@@ -7790,7 +7790,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-checks {
   background-image: none !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-switch {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-switch {
   display: inline-flex !important;
   align-items: center !important;
   gap: 8px !important;
@@ -7807,14 +7807,14 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-sw
   color: var(--r-text-2) !important;
   white-space: normal !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-switch-text {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-switch-text {
   font-size: 11.3px !important;
   font-weight: 550 !important;
   line-height: 1.35 !important;
   color: var(--r-text-2) !important;
   white-space: normal !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-switch-track {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-switch-track {
   position: relative !important;
   width: 34px !important;
   height: 18px !important;
@@ -7826,7 +7826,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-sw
   box-shadow: none !important;
   transition: background-color 0.14s ease, border-color 0.14s ease !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-switch-track::after {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-switch-track::after {
   content: "" !important;
   position: absolute !important;
   left: 1px !important;
@@ -7838,17 +7838,17 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-sw
   box-shadow: none !important;
   transition: transform 0.14s ease, background-color 0.14s ease !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-switch input:checked + .enh-switch-track {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-switch input:checked + .enh-switch-track {
   border-color: var(--r-accent) !important;
   background: var(--r-accent) !important;
   background-image: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-switch input:checked + .enh-switch-track::after {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-switch input:checked + .enh-switch-track::after {
   background: #fff !important;
   transform: translateX(16px) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-checks > .btn { margin-left: auto !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-inline-field {
+html[data-theme] #side-panel .settings-adv-wrap .adv-checks > .btn { margin-left: auto !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-inline-field {
   display: inline-flex !important;
   align-items: center !important;
   gap: 7px !important;
@@ -7857,9 +7857,9 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-in
   font-weight: 550 !important;
   color: var(--r-text-2) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-input,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-mini-select,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card select {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-input,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-mini-select,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card select {
   height: 34px !important;
   padding: 0 10px !important;
   border: 1px solid var(--r-line-strong) !important;
@@ -7870,19 +7870,19 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card select 
   font-size: 11.5px !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card select {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card select {
   padding-right: 26px !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-input:focus,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card select:focus,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-textarea:focus {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-input:focus,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card select:focus,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-textarea:focus {
   border-color: var(--r-accent) !important;
   box-shadow: var(--r-ring) !important;
   outline: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-input::placeholder,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-textarea::placeholder { color: var(--r-text-3) !important; opacity: 0.72 !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-textarea {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-input::placeholder,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-textarea::placeholder { color: var(--r-text-3) !important; opacity: 0.72 !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-textarea {
   min-height: 64px !important;
   height: auto !important;
   padding: 8px 10px !important;
@@ -7894,7 +7894,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-te
   line-height: 1.55 !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-row {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-row {
   display: flex !important;
   flex-wrap: wrap !important;
   align-items: center !important;
@@ -7905,59 +7905,59 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-ro
   background: transparent !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-row > .enh-input { flex: 1 1 170px !important; min-width: 0 !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-row > .enh-mini-select,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-row > .select { flex: 0 1 auto !important; min-width: 0 !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-row > .btn { flex: 0 0 auto !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .btn-sm {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-row > .enh-input { flex: 1 1 170px !important; min-width: 0 !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-row > .enh-mini-select,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-row > .select { flex: 0 1 auto !important; min-width: 0 !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-row > .btn { flex: 0 0 auto !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .btn-sm {
   height: 34px !important;
   padding: 0 12px !important;
   border-radius: 9px !important;
   font-size: 11.4px !important;
   font-weight: 600 !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .btn-primary {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .btn-primary {
   border: 1px solid var(--r-accent) !important;
   background: var(--r-accent) !important;
   background-image: none !important;
   color: #fff !important;
 }
-html[data-theme="dark"] #side-panel .panel-view[data-view="advanced"] .adv-card .btn-primary { color: #0b1220 !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .btn-secondary {
+html[data-theme="dark"] #side-panel .settings-adv-wrap .adv-card .btn-primary { color: #0b1220 !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .btn-secondary {
   border: 1px solid var(--r-line-strong) !important;
   background: var(--r-surface) !important;
   background-image: none !important;
   color: var(--r-text-2) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .btn-ghost {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .btn-ghost {
   border: 1px solid transparent !important;
   background: transparent !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .btn-ghost:hover:not(:disabled) {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .btn-ghost:hover:not(:disabled) {
   border-color: var(--r-line) !important;
   background: var(--r-surface-2) !important;
   color: var(--r-text) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item-main,
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-muted {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item-main,
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-muted {
   font-size: 10.2px !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item-main {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item-main {
   margin: 12px 0 6px !important;
   font-size: 11.2px !important;
   font-weight: 650 !important;
   line-height: 1.4 !important;
   color: var(--r-text-2) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-list.enh-compact {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-list.enh-compact {
   display: flex !important;
   flex-direction: column !important;
   gap: 6px !important;
   margin: 0 !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-empty {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .enh-empty {
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -7973,7 +7973,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .enh-em
   text-align: center !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
@@ -7985,20 +7985,20 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-it
   background-image: none !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item-title {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item-title {
   font-size: 11.6px !important;
   font-weight: 650 !important;
   color: var(--r-text) !important;
   line-height: 1.4 !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item-sub {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item-sub {
   margin-top: 1px !important;
   font-size: 10.4px !important;
   line-height: 1.45 !important;
   color: var(--r-text-3) !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item-actions { display: flex !important; align-items: center !important; gap: 6px !important; flex: 0 0 auto !important; }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-item-actions .btn {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item-actions { display: flex !important; align-items: center !important; gap: 6px !important; flex: 0 0 auto !important; }
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-item-actions .btn {
   height: 30px !important;
   padding: 0 9px !important;
   border: 1px solid var(--r-line) !important;
@@ -8007,7 +8007,7 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-it
   color: var(--r-text-2) !important;
   font-size: 10.8px !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-pre {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-pre {
   margin: 8px 0 0 !important;
   padding: 10px 12px !important;
   border: 1px solid var(--r-line) !important;
@@ -8021,12 +8021,12 @@ html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-pr
   overflow: auto !important;
   max-height: 200px !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-rule-table {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-rule-table {
   border: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
 }
-html[data-theme] #side-panel .panel-view[data-view="advanced"] .adv-card .adv-checks > .enh-inline-field .enh-mini-select {
+html[data-theme] #side-panel .settings-adv-wrap .adv-card .adv-checks > .enh-inline-field .enh-mini-select {
   height: 32px !important;
   padding: 0 24px 0 9px !important;
   font-size: 10.9px !important;
@@ -15102,3 +15102,4040 @@ html[data-theme] #side-panel .panel-view[data-view="timeline"] .tl-empty-text {
     padding: 26px 14px 24px !important;
   }
 }
+
+/* ============================================================================
+   扫描首页改版（承接新版本 Aesthetic 10.0 · 第三十九轮 39.1–39.7，仅扫描页）
+   来源：新版本 beauty.css 的 39.1–39.5 与 39.7 扫描页部分，按本地保留功能
+   （暂停/续扫/当前文件）补齐控件样式；工具箱 39.6 不在此处引入。
+   ============================================================================ */
+/* —— 39.1 首页 · 概览：一条状态卡，用细分隔线分组 —— */
+html[data-theme] #view-scan .overview {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)) !important;
+  gap: 0 !important;
+  margin: 0 0 14px !important;
+  padding: 0 !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+}
+html[data-theme] #view-scan .overview-item {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  min-height: 70px !important;
+  padding: 12px 16px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  text-align: left !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .overview-item + .overview-item {
+  border-left: 1px solid var(--a-line-soft) !important;
+}
+html[data-theme] #view-scan .overview-item:hover {
+  border-color: var(--a-line-soft) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .overview-icon,
+html[data-theme] #view-scan .overview-item[data-tone] .overview-icon {
+  display: grid !important;
+  place-items: center !important;
+  flex: 0 0 28px !important;
+  width: 28px !important;
+  height: 28px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .overview-icon .icon { width: 17px !important; height: 17px !important; }
+html[data-theme] #view-scan .overview-item[data-tone="ok"] .overview-icon { color: var(--r-ok) !important; }
+html[data-theme] #view-scan .overview-item[data-tone="accent"] .overview-icon { color: var(--r-accent) !important; }
+html[data-theme] #view-scan .overview-item[data-tone="warn"] .overview-icon { color: var(--r-warn) !important; }
+html[data-theme] #view-scan .overview-item[data-tone="danger"] .overview-icon { color: var(--r-danger) !important; }
+html[data-theme] #view-scan .overview-body { display: flex !important; flex-direction: column !important; gap: 1px !important; min-width: 0; }
+html[data-theme] #view-scan .overview-kicker {
+  font-size: 10.8px !important;
+  font-weight: 580 !important;
+  letter-spacing: 0.01em !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .overview-item b,
+html[data-theme] #view-scan .overview-item[data-tone] b {
+  margin: 0 !important;
+  font-size: 18px !important;
+  font-weight: 680 !important;
+  line-height: 1.3 !important;
+  color: var(--r-text) !important;
+  letter-spacing: -0.01em !important;
+}
+html[data-theme] #view-scan .overview-sub {
+  margin-top: 0 !important;
+  font-size: 10.8px !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 39.2 首页 · 扫描标题与模式卡 —— */
+html[data-theme] #view-scan .scan-head {
+  align-items: center !important;
+  margin: 0 0 10px !important;
+  padding: 0 2px !important;
+}
+html[data-theme] #view-scan #scan-title {
+  margin: 0 !important;
+  font-size: 20px !important;
+  font-weight: 680 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.015em !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .scan-head-copy p {
+  margin: 3px 0 0 !important;
+  font-size: 11.5px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan #backend-status {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  height: auto !important;
+  padding: 0 2px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.8px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #backend-status .status-dot {
+  width: 6px !important;
+  height: 6px !important;
+  margin: 0 !important;
+  background: var(--r-ok) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #backend-status.is-busy .status-dot { background: var(--r-warn) !important; }
+html[data-theme] #view-scan #backend-status.is-error .status-dot { background: var(--r-danger) !important; }
+html[data-theme] #view-scan .modes {
+  gap: 10px !important;
+  margin: 0 0 10px !important;
+}
+html[data-theme] #view-scan .mode {
+  gap: 10px !important;
+  min-height: 66px !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .mode:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .mode.is-active,
+html[data-theme] #view-scan .mode.is-active:hover {
+  border-color: var(--r-accent) !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .mode-icon {
+  display: grid !important;
+  place-items: center !important;
+  flex: 0 0 32px !important;
+  width: 32px !important;
+  height: 32px !important;
+  border: 0 !important;
+  border-radius: 9px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .mode-icon .icon { width: 16px !important; height: 16px !important; }
+html[data-theme] #view-scan .mode.is-active .mode-icon {
+  border: 0 !important;
+  background: var(--r-accent-soft) !important;
+  color: var(--r-accent) !important;
+}
+html[data-theme] #view-scan .mode-copy { gap: 2px !important; }
+html[data-theme] #view-scan .mode-title {
+  gap: 5px !important;
+  font-size: 13px !important;
+  font-weight: 650 !important;
+  line-height: 1.35 !important;
+}
+html[data-theme] #view-scan .mode-desc {
+  margin: 0 !important;
+  font-size: 10.8px !important;
+  line-height: 1.45 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .mode-badge,
+html[data-theme] #view-scan .mode.is-active .mode-badge {
+  height: 18px !important;
+  padding: 0 6px !important;
+  border: 0 !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  font-size: 9.5px !important;
+  font-weight: 600 !important;
+}
+html[data-theme] #view-scan .mode-pick {
+  flex: 0 0 18px !important;
+  width: 18px !important;
+  height: 18px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  background: transparent !important;
+  color: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .mode.is-active .mode-pick {
+  border-color: var(--r-accent) !important;
+  background: var(--r-accent) !important;
+  color: #fff !important;
+}
+html[data-theme] #view-scan .mode-pick .icon { width: 10px !important; height: 10px !important; }
+
+/* —— 39.3 首页 · 目标条与展开的引擎/深度 —— */
+html[data-theme] #view-scan .target-bar {
+  gap: 10px !important;
+  padding: 10px 12px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-info {
+  flex: 1 1 320px !important;
+  gap: 10px !important;
+}
+html[data-theme] #view-scan .target-glyph {
+  display: grid !important;
+  place-items: center !important;
+  flex: 0 0 32px !important;
+  width: 32px !important;
+  height: 32px !important;
+  border: 0 !important;
+  border-radius: 9px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-glyph .icon { width: 15px !important; height: 15px !important; }
+html[data-theme] #view-scan .target-title {
+  font-size: 12.5px !important;
+  font-weight: 640 !important;
+  line-height: 1.4 !important;
+}
+html[data-theme] #view-scan .target-sub {
+  margin-top: 1px !important;
+  font-size: 10.8px !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .target-actions {
+  gap: 6px !important;
+}
+html[data-theme] #view-scan .safe-toggle {
+  gap: 5px !important;
+  font-size: 10.8px !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #view-scan .safe-toggle input { width: 14px !important; height: 14px !important; }
+html[data-theme] #view-scan #toggle-options {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  height: 32px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 9px !important;
+  background: transparent !important;
+  color: var(--r-text-2) !important;
+  font-size: 11px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #toggle-options:hover,
+html[data-theme] #view-scan #toggle-options[aria-expanded="true"] {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan #toggle-options .icon { width: 13px !important; height: 13px !important; }
+html[data-theme] #view-scan #start-scan {
+  height: 34px !important;
+  padding: 0 15px !important;
+  border: 1px solid var(--r-accent) !important;
+  border-radius: 9px !important;
+  background: var(--r-accent) !important;
+  color: #fff !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #start-scan .icon { width: 13px !important; height: 13px !important; }
+html[data-theme="dark"] #view-scan #start-scan { color: #0b1220 !important; }
+html[data-theme] #view-scan #start-scan:disabled {
+  opacity: 1 !important;
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #stop-scan {
+  height: 34px !important;
+  padding: 0 13px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-danger) !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .options {
+  position: static !important;
+  inset: auto !important;
+  right: auto !important;
+  top: auto !important;
+  z-index: auto !important;
+  flex: 1 0 100% !important;
+  width: auto !important;
+  max-width: none !important;
+  max-height: none !important;
+  gap: 10px !important;
+  margin: 2px 0 0 !important;
+  padding: 12px 0 0 !important;
+  border: 0 !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+html[data-theme] #view-scan .intensity-row { gap: 8px !important; }
+html[data-theme] #view-scan .intensity-label { font-size: 11px !important; font-weight: 600 !important; color: var(--r-text-2) !important; }
+html[data-theme] #view-scan .seg {
+  flex: 0 0 auto !important;
+  width: 240px !important;
+  height: 34px !important;
+  padding: 3px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .seg-btn {
+  height: 26px !important;
+  padding: 0 11px !important;
+  border: 0 !important;
+  border-radius: 7px !important;
+  background: transparent !important;
+  color: var(--r-text-2) !important;
+  font-size: 10.8px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .seg-btn.is-active {
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08) !important;
+}
+html[data-theme="dark"] #view-scan .seg-btn.is-active {
+  background: var(--r-surface-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .intensity-hint { font-size: 10.6px !important; line-height: 1.5 !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .options-title { gap: 8px !important; align-items: baseline !important; }
+html[data-theme] #view-scan .options-title-main { font-size: 11.8px !important; font-weight: 650 !important; }
+html[data-theme] #view-scan .options-title-sub { font-size: 10.6px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .options-actions { gap: 2px !important; }
+html[data-theme] #view-scan .options-actions .btn {
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 8px !important;
+  border: 0 !important;
+  border-radius: 7px !important;
+  background: transparent !important;
+  color: var(--r-text-2) !important;
+  font-size: 10.6px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .options-actions .btn:hover {
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .engine-grid {
+  gap: 2px 12px !important;
+  padding: 2px 0 0 !important;
+}
+html[data-theme] #view-scan .engine-grid .check {
+  display: flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  min-height: 26px !important;
+  padding: 2px 6px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  font-size: 11.1px !important;
+  font-weight: 500 !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #view-scan .engine-grid .check:hover {
+  border-color: transparent !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .engine-grid .check:has(input:checked) {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .engine-grid .check:hover:has(input:checked) {
+  background: var(--r-surface-2) !important;
+}
+html[data-theme] #view-scan .engine-grid .check span {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+html[data-theme] #view-scan .engine-grid .check input { width: 14px !important; height: 14px !important; margin: 0 !important; }
+html[data-theme] #view-scan .options-footer {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 16px !important;
+  margin-top: 2px !important;
+  padding-top: 10px !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+}
+html[data-theme] #view-scan .depth-row {
+  flex: 0 1 auto !important;
+  gap: 7px !important;
+  height: 28px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-size: 10.8px !important;
+}
+html[data-theme] #view-scan #opt-depth {
+  flex: 0 0 160px !important;
+  width: 160px !important;
+  min-width: 0 !important;
+  height: 18px !important;
+  margin: 0 !important;
+  accent-color: var(--r-accent) !important;
+}
+html[data-theme] #view-scan .depth-value { min-width: 14px; font-size: 10.8px !important; font-weight: 600 !important; }
+html[data-theme] #view-scan .debug-check { margin-left: auto !important; font-size: 10.8px !important; color: var(--r-text-3) !important; }
+
+/* —— 39.4 首页 · 位置标签、扫描方案与拖放条 —— */
+html[data-theme] #view-scan .target-chips {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  max-height: none !important;
+  margin: 8px 2px 2px !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  mask-image: none !important;
+  -webkit-mask-image: none !important;
+}
+html[data-theme] #view-scan .target-chips:empty { display: none !important; }
+html[data-theme] #view-scan .target-chips .chip {
+  gap: 6px !important;
+  height: 28px !important;
+  max-width: 320px;
+  padding: 0 6px 0 8px !important;
+  border: 1px solid transparent !important;
+  border-radius: 8px !important;
+  background: var(--r-surface-2) !important;
+  background-image: none !important;
+  color: var(--r-text-2) !important;
+  font-size: 10.8px !important;
+  font-weight: 500 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-chips .chip:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .target-chips .chip .icon { width: 12px !important; height: 12px !important; opacity: .75 !important; }
+html[data-theme] #view-scan .target-chips .chip-path { max-width: 240px !important; }
+html[data-theme] #view-scan .target-chips .chip-remove {
+  width: 16px !important;
+  height: 16px !important;
+  border-radius: 50% !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .target-chips .chip-remove:hover {
+  background: var(--r-surface-3) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .chips-empty {
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 22px !important;
+  padding: 0 2px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-size: 10.8px !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .ux-plan-bar {
+  gap: 7px !important;
+  min-height: 28px !important;
+  margin: 10px 2px 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .ux-plan-label {
+  gap: 5px !important;
+  padding-right: 0 !important;
+  font-size: 10.8px !important;
+  font-weight: 550 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .ux-plan-label .icon { width: 12px !important; height: 12px !important; }
+html[data-theme] #view-scan .ux-plan-empty { font-size: 10.8px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .ux-plan-item {
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .ux-plan-item:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .ux-plan-chip { gap: 5px !important; height: 28px !important; padding: 0 7px 0 9px !important; }
+html[data-theme] #view-scan .ux-plan-name { font-size: 11.2px !important; font-weight: 600 !important; }
+html[data-theme] #view-scan .ux-plan-meta { font-size: 10.2px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .ux-plan-del {
+  flex: 0 0 24px !important;
+  width: 24px !important;
+  height: 28px !important;
+  border-left: 1px solid var(--a-line-soft) !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .ux-plan-del:hover:not(:disabled) {
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+html[data-theme] #view-scan .ux-plan-actions { gap: 6px !important; }
+html[data-theme] #view-scan #scan-plan-save {
+  height: 28px !important;
+  padding: 0 9px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 10.6px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #scan-plan-save:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .ux-plan-form {
+  gap: 6px !important;
+  margin-top: 2px !important;
+  padding: 8px 10px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface) !important;
+}
+html[data-theme] #view-scan #scan-plan-form input {
+  height: 30px !important;
+  padding: 0 9px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+  font-size: 11.3px !important;
+}
+html[data-theme] #view-scan .ux-recent-paths {
+  gap: 6px !important;
+  margin: 8px 2px 0 !important;
+}
+html[data-theme] #view-scan .ux-recent-path {
+  height: 28px !important;
+  padding: 0 8px !important;
+  border: 1px solid transparent !important;
+  border-radius: 8px !important;
+  background: var(--r-surface-2) !important;
+  font-size: 10.8px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .ux-recent-path:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface) !important;
+}
+html[data-theme] #view-scan .path-add {
+  gap: 6px !important;
+  margin-top: 10px !important;
+  padding: 8px 10px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .path-add .icon { width: 14px !important; height: 14px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .path-add .path-input {
+  height: 32px !important;
+  padding: 0 4px !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.3px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .path-add .btn {
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 9px !important;
+  border-radius: 8px !important;
+  font-size: 10.8px !important;
+}
+html[data-theme] #view-scan .dropzone {
+  gap: 10px !important;
+  margin-top: 10px !important;
+  padding: 11px 14px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .dropzone:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .dropzone.is-over {
+  border-color: var(--r-accent) !important;
+  background: var(--r-accent-soft) !important;
+}
+html[data-theme] #view-scan .dz-icon {
+  flex: 0 0 32px !important;
+  width: 32px !important;
+  height: 32px !important;
+  border: 0 !important;
+  border-radius: 9px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .dz-icon .icon { width: 15px !important; height: 15px !important; }
+html[data-theme] #view-scan .dz-title { font-size: 12.3px !important; font-weight: 640 !important; }
+html[data-theme] #view-scan .dz-hint { font-size: 10.8px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .dz-arrow { width: 14px !important; height: 14px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .drop-note {
+  margin: 8px 2px 0 !important;
+  font-size: 10.8px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 39.5 首页 · 结果区：紧凑空态、工具栏与实际结果表 —— */
+html[data-theme] #view-scan .results { margin-top: 16px !important; }
+html[data-theme] #view-scan .results .section-head {
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px 12px !important;
+  margin-bottom: 10px !important;
+}
+html[data-theme] #view-scan .results .section-heading {
+  flex: 1 1 auto !important;
+  flex-wrap: nowrap !important;
+  gap: 8px !important;
+  min-width: 0 !important;
+}
+html[data-theme] #view-scan #results-title {
+  margin: 0 !important;
+  font-size: 14px !important;
+  font-weight: 680 !important;
+  letter-spacing: -0.01em !important;
+  white-space: nowrap;
+}
+html[data-theme] #view-scan #result-meta { font-size: 11px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .section-actions {
+  flex: 1 1 100% !important;
+  flex-wrap: wrap !important;
+  justify-content: flex-start !important;
+  gap: 6px !important;
+  margin-left: 0 !important;
+}
+html[data-theme] #view-scan .result-filter {
+  gap: 5px !important;
+  height: 30px !important;
+  padding: 0 8px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .result-filter .icon { width: 13px !important; height: 13px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .result-filter input {
+  height: 28px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #enh-result-sort {
+  height: 30px !important;
+  padding: 0 24px 0 9px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 8px !important;
+  background-color: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .section-actions .btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 4px !important;
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 9px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .section-actions .btn:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .section-actions .btn-danger-ghost {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-danger) !important;
+}
+html[data-theme] #view-scan .section-actions .btn-danger-ghost:hover {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+html[data-theme] #view-scan .section-actions .btn:disabled {
+  opacity: 1 !important;
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .section-actions .btn .icon { width: 13px !important; height: 13px !important; }
+html[data-theme] #view-scan .verdict-counts { gap: 4px !important; }
+html[data-theme] #view-scan .mini-count {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  height: 24px !important;
+  padding: 0 8px !important;
+  border: 1px solid transparent !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-2) !important;
+  font-size: 10.6px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .mini-count i { width: 6px !important; height: 6px !important; border-radius: 50% !important; }
+html[data-theme] #view-scan .mini-count.malicious i { background: var(--r-danger) !important; }
+html[data-theme] #view-scan .mini-count.suspicious i { background: var(--r-warn) !important; }
+html[data-theme] #view-scan .mini-count.clean i { background: var(--r-ok) !important; }
+html[data-theme] #view-scan .mini-count b { font-weight: 650 !important; color: var(--r-text) !important; font-variant-numeric: tabular-nums; }
+html[data-theme] #view-scan .mini-count[aria-pressed="true"] {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .progress-block {
+  gap: 8px !important;
+  margin: 12px 0 0 !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .progress-phase { font-size: 11.8px !important; font-weight: 600 !important; color: var(--r-text) !important; }
+html[data-theme] #view-scan .progress-stats { font-size: 10.8px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .progress-track {
+  height: 6px !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-3) !important;
+  overflow: hidden !important;
+}
+html[data-theme] #view-scan .progress-bar {
+  border-radius: 999px !important;
+  background: var(--r-accent) !important;
+  background-image: none !important;
+}
+html[data-theme] #view-scan .table-card {
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .table-card .empty {
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 26px 20px 28px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+}
+html[data-theme] #view-scan .empty {
+  gap: 6px !important;
+  padding: 28px 20px 30px !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .empty-icon {
+  display: grid !important;
+  place-items: center !important;
+  width: 36px !important;
+  height: 36px !important;
+  margin-bottom: 2px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .empty-icon .icon { width: 16px !important; height: 16px !important; }
+html[data-theme] #view-scan .empty h3 {
+  margin: 0 !important;
+  font-size: 12.8px !important;
+  font-weight: 650 !important;
+}
+html[data-theme] #view-scan .empty p {
+  margin: 0 !important;
+  font-size: 11.2px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .empty .btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 10px !important;
+  border-radius: 8px !important;
+  font-size: 10.8px !important;
+}
+html[data-theme] #view-scan #result-table { font-size: 11.4px !important; }
+html[data-theme] #view-scan #result-table thead th {
+  height: 36px !important;
+  padding: 0 10px !important;
+  border-bottom: 1px solid var(--a-line-soft) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.6px !important;
+  font-weight: 600 !important;
+}
+html[data-theme] #view-scan #result-table tbody td {
+  padding: 9px 10px !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #view-scan #result-table tbody tr:first-child td { border-top: 0 !important; }
+html[data-theme] #view-scan #result-table tbody tr:hover { background: var(--r-surface-2) !important; }
+html[data-theme] #view-scan .table-foot {
+  min-height: 36px !important;
+  padding: 0 12px !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.8px !important;
+}
+html[data-theme] #view-scan .page-foot {
+  margin-top: 12px !important;
+  padding-top: 10px !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+}
+
+/* —— 39.7 响应式与 hidden 兜底（仅扫描页部分） —— */
+@media (max-width: 900px) {
+  html[data-theme] #view-scan .overview { grid-template-columns: 1fr !important; }
+  html[data-theme] #view-scan .overview-item + .overview-item {
+    border-left: 0 !important;
+    border-top: 1px solid var(--a-line-soft) !important;
+  }
+  html[data-theme] #view-scan .modes { grid-template-columns: 1fr !important; }
+  html[data-theme] #view-scan .target-actions { width: 100% !important; margin-left: 0 !important; }
+  html[data-theme] #view-scan .debug-check { margin-left: 0 !important; }
+  html[data-theme] #view-scan .scan-head { align-items: flex-start !important; flex-direction: column !important; gap: 4px !important; }
+}
+@media (max-width: 620px) {
+  html[data-theme] #view-scan .engine-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  html[data-theme] #view-scan .options-footer { align-items: flex-start !important; flex-direction: column !important; }
+  html[data-theme] #view-scan .section-actions { width: 100% !important; }
+  html[data-theme] #view-scan .results .section-heading { flex-wrap: wrap !important; }
+}
+html[data-theme] #view-scan *[hidden] {
+  display: none !important;
+}
+
+/* —— 本地保留功能补齐：扫描中「暂停/继续」按钮、断点续扫条、当前文件行 —— */
+html[data-theme] #view-scan #pause-scan {
+  height: 34px !important;
+  padding: 0 13px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #pause-scan:hover {
+  border-color: var(--r-line) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .scan-resume-bar {
+  margin: 0 0 10px !important;
+  padding: 10px 14px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+  font-size: 11.5px !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #view-scan .progress-current {
+  margin-top: 5px !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.8px !important;
+}
+
+/* ============================================================================
+   扫描页改版（承接新版本 Aesthetic 10.6 · 第四十五轮 45.1–45.10 / 45.12）
+   来源：新版本 beauty.css；45.11 属主动防御页未引入。与上一段 39.x 共同构成
+   新版本的扫描工作台（概览状态基线 + 单卡细线分行 + 紧凑结果区）。
+   ============================================================================ */
+/* ============================================================================
+   DreamAV · Aesthetic 10.6（第四十五轮 · 主界面重做）
+   方向：主界面去卡片堆叠：概览改无外框状态基线；扫描方式、目标、位置、方案
+   合并为一张连续的扫描工作台卡片，用 1px 细线分行；去掉图标色块、胶囊与
+   推荐徽标底色；结果空态收紧。中性灰白 + 单一品牌蓝，无渐变、毛玻璃、投影。
+   保留全部控件 ID、事件、文案与既有功能。
+   ============================================================================ */
+
+/* —— 45.1 概览：无外框状态基线，细线分栏 —— */
+html[data-theme] #view-scan .overview {
+  gap: 0 !important;
+  margin: 0 0 18px !important;
+  padding: 0 0 14px !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--a-line-soft) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+html[data-theme] #view-scan .overview-item {
+  align-items: center !important;
+  gap: 10px !important;
+  min-height: 50px !important;
+  padding: 4px 18px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .overview-item:first-child { padding-left: 0 !important; }
+html[data-theme] #view-scan .overview-item + .overview-item {
+  border-left: 1px solid var(--a-line-soft) !important;
+}
+html[data-theme] #view-scan .overview-item:hover {
+  border-color: var(--a-line-soft) !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .overview-item:hover .overview-kicker { color: var(--r-text-2) !important; }
+html[data-theme] #view-scan .overview-icon,
+html[data-theme] #view-scan .overview-item[data-tone] .overview-icon {
+  flex: 0 0 20px !important;
+  width: 20px !important;
+  height: 20px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .overview-icon .icon { width: 17px !important; height: 17px !important; }
+html[data-theme] #view-scan .overview-body { gap: 1px !important; }
+html[data-theme] #view-scan .overview-kicker {
+  font-size: 10.6px !important;
+  font-weight: 560 !important;
+  letter-spacing: 0.01em !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .overview-item b,
+html[data-theme] #view-scan .overview-item[data-tone] b {
+  font-size: 18px !important;
+  font-weight: 680 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.015em !important;
+  font-variant-numeric: tabular-nums;
+}
+html[data-theme] #view-scan .overview-sub {
+  font-size: 10.6px !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 45.2 标题：收紧层级 —— */
+html[data-theme] #view-scan .scan-head {
+  align-items: center !important;
+  gap: 12px !important;
+  margin: 0 0 12px !important;
+  padding: 0 !important;
+}
+html[data-theme] #view-scan #scan-title {
+  margin: 0 !important;
+  font-size: 19px !important;
+  font-weight: 680 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.015em !important;
+}
+html[data-theme] #view-scan .scan-head-copy p {
+  margin: 3px 0 0 !important;
+  font-size: 11.4px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan #backend-status {
+  padding: 0 !important;
+  font-size: 10.7px !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 45.3 扫描工作台（一）：方式行 —— */
+html[data-theme] #view-scan .modes {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-bottom: 0 !important;
+  border-radius: 14px 14px 0 0 !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+}
+html[data-theme] #view-scan .mode {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  min-height: 62px !important;
+  padding: 12px 16px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .mode + .mode {
+  border-left: 1px solid var(--a-line-soft) !important;
+}
+html[data-theme] #view-scan .mode:hover {
+  border-color: transparent !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .mode.is-active,
+html[data-theme] #view-scan .mode.is-active:hover {
+  border-color: transparent !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .mode.is-active::before {
+  content: "" !important;
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  height: 2px !important;
+  background: var(--r-accent) !important;
+  z-index: 2 !important;
+}
+html[data-theme] #view-scan .mode-icon,
+html[data-theme] #view-scan .mode.is-active .mode-icon {
+  display: grid !important;
+  place-items: center !important;
+  flex: 0 0 20px !important;
+  width: 20px !important;
+  height: 20px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .mode.is-active .mode-icon { color: var(--r-accent) !important; }
+html[data-theme] #view-scan .mode-icon .icon { width: 17px !important; height: 17px !important; }
+html[data-theme] #view-scan .mode-copy { gap: 3px !important; flex: 1 1 auto !important; min-width: 0 !important; }
+html[data-theme] #view-scan .mode-title {
+  gap: 5px !important;
+  font-size: 13px !important;
+  font-weight: 650 !important;
+  line-height: 1.35 !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .mode.is-active .mode-title { color: var(--r-accent) !important; }
+html[data-theme] #view-scan .mode-desc {
+  margin: 0 !important;
+  font-size: 10.8px !important;
+  line-height: 1.45 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .mode-badge,
+html[data-theme] #view-scan .mode.is-active .mode-badge {
+  display: inline !important;
+  height: auto !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-accent) !important;
+  font-size: 10px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+}
+html[data-theme] #view-scan .mode-pick,
+html[data-theme] #view-scan .mode.is-active .mode-pick {
+  flex: 0 0 16px !important;
+  width: 16px !important;
+  height: 16px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .mode.is-active .mode-pick { color: var(--r-accent) !important; }
+html[data-theme] #view-scan .mode-pick .icon { width: 14px !important; height: 14px !important; }
+
+/* —— 45.4 扫描工作台（二）：目标行与展开选项 —— */
+html[data-theme] #view-scan .target-bar {
+  align-items: center !important;
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 11px 16px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-bottom: 0 !important;
+  border-radius: 0 !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-info {
+  flex: 1 1 300px !important;
+  align-items: center !important;
+  gap: 9px !important;
+  min-width: 0 !important;
+}
+html[data-theme] #view-scan .target-glyph {
+  display: grid !important;
+  place-items: center !important;
+  flex: 0 0 20px !important;
+  width: 20px !important;
+  height: 20px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-glyph .icon { width: 16px !important; height: 16px !important; }
+html[data-theme] #view-scan .target-copy { flex: 1 1 auto; min-width: 0; }
+html[data-theme] #view-scan .target-title {
+  font-size: 12.5px !important;
+  font-weight: 640 !important;
+  line-height: 1.4 !important;
+}
+html[data-theme] #view-scan .target-sub {
+  margin-top: 1px !important;
+  font-size: 10.7px !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .target-actions {
+  align-items: center !important;
+  gap: 8px !important;
+  margin-left: auto !important;
+}
+html[data-theme] #view-scan .safe-toggle {
+  gap: 5px !important;
+  font-size: 10.8px !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #view-scan #toggle-options {
+  height: 32px !important;
+  padding: 0 9px !important;
+  border: 1px solid transparent !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  color: var(--r-text-2) !important;
+  font-size: 11px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #toggle-options:hover,
+html[data-theme] #view-scan #toggle-options[aria-expanded="true"] {
+  border-color: var(--a-line-soft) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan #start-scan {
+  height: 34px !important;
+  padding: 0 15px !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #stop-scan {
+  height: 34px !important;
+  padding: 0 13px !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .options {
+  margin: 1px 0 0 !important;
+  padding: 12px 0 1px !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  background: transparent !important;
+}
+html[data-theme] #view-scan .seg-btn.is-active {
+  box-shadow: none !important;
+  border: 1px solid var(--a-line-soft) !important;
+  background: var(--r-surface) !important;
+}
+
+/* —— 45.5 扫描工作台（三）：位置行 —— */
+html[data-theme] #view-scan .target-chips {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 2px 4px !important;
+  margin: 0 !important;
+  padding: 8px 16px 6px !important;
+  border: 0 !important;
+  border-left: 1px solid var(--a-line-soft) !important;
+  border-right: 1px solid var(--a-line-soft) !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  border-radius: 0 !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-chips:empty { display: none !important; }
+html[data-theme] #view-scan .target-chips::before {
+  content: "扫描位置";
+  flex: 0 0 auto;
+  margin-right: 5px;
+  font-size: 10.6px;
+  font-weight: 560;
+  color: var(--r-text-3);
+}
+html[data-theme] #view-scan .target-chips .chip {
+  gap: 5px !important;
+  height: 24px !important;
+  max-width: 320px !important;
+  padding: 0 3px 0 3px !important;
+  border: 1px solid transparent !important;
+  border-radius: 5px !important;
+  background: transparent !important;
+  background-image: none !important;
+  color: var(--r-text-2) !important;
+  font-size: 10.7px !important;
+  font-weight: 500 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .target-chips .chip:hover {
+  border-color: var(--a-line-soft) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #view-scan .target-chips .chip .icon { width: 12px !important; height: 12px !important; color: var(--r-text-3) !important; opacity: 1 !important; }
+html[data-theme] #view-scan .target-chips .chip-path { max-width: 236px !important; }
+html[data-theme] #view-scan .target-chips .chip-remove {
+  width: 16px !important;
+  height: 16px !important;
+  border-radius: 4px !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .target-chips .chip-remove:hover {
+  background: var(--r-surface-3) !important;
+  color: var(--r-text) !important;
+}
+
+/* —— 45.6 扫描工作台（四）：方案行收口 —— */
+html[data-theme] #view-scan .ux-plan-bar {
+  align-items: center !important;
+  gap: 6px !important;
+  min-height: 38px !important;
+  margin: 0 !important;
+  padding: 7px 16px 9px !important;
+  border: 0 !important;
+  border-left: 1px solid var(--a-line-soft) !important;
+  border-right: 1px solid var(--a-line-soft) !important;
+  border-bottom: 1px solid var(--a-line-soft) !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  border-radius: 0 0 14px 14px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .ux-plan-label {
+  gap: 5px !important;
+  padding: 0 !important;
+  font-size: 10.6px !important;
+  font-weight: 560 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .ux-plan-label .icon { width: 12px !important; height: 12px !important; }
+html[data-theme] #view-scan .ux-plan-empty { font-size: 10.6px !important; color: var(--r-text-3) !important; }
+html[data-theme] #view-scan .ux-plan-actions { margin-left: auto !important; gap: 4px !important; }
+html[data-theme] #view-scan #scan-plan-save {
+  height: 26px !important;
+  padding: 0 8px !important;
+  border: 1px solid transparent !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--r-accent) !important;
+  font-size: 10.6px !important;
+  font-weight: 580 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan #scan-plan-save:hover {
+  border-color: var(--a-line-soft) !important;
+  background: var(--r-accent-soft) !important;
+  color: var(--r-accent) !important;
+}
+html[data-theme] #view-scan .ux-plan-item {
+  border-color: var(--a-line-soft) !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .ux-plan-item:hover { background: var(--r-surface-2) !important; }
+html[data-theme] #view-scan .ux-plan-chip { height: 26px !important; }
+html[data-theme] #view-scan .ux-plan-del { height: 26px !important; }
+html[data-theme] #view-scan .ux-plan-form {
+  margin-top: 4px !important;
+  padding: 8px 0 2px !important;
+  border: 0 !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+}
+html[data-theme] #view-scan #scan-plan-form input {
+  border-radius: 7px !important;
+  background: var(--r-surface-2) !important;
+}
+
+/* 自定义模式下的路径输入/拖放条：与工作台卡片保持同一圆角与细线 */
+html[data-theme] #view-scan .path-add,
+html[data-theme] #view-scan .dropzone {
+  margin-top: 10px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .dropzone:hover { background: var(--r-surface-2) !important; }
+html[data-theme] #view-scan .dz-icon {
+  flex: 0 0 20px !important;
+  width: 20px !important;
+  height: 20px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .dz-icon .icon { width: 16px !important; height: 16px !important; }
+
+/* —— 45.7 结果区：紧凑空态 —— */
+html[data-theme] #view-scan .results { margin-top: 16px !important; }
+html[data-theme] #view-scan .results .section-head { margin-bottom: 8px !important; }
+html[data-theme] #view-scan #results-title { font-size: 13.5px !important; font-weight: 670 !important; }
+html[data-theme] #view-scan #result-meta { font-size: 10.8px !important; }
+html[data-theme] #view-scan .table-card {
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .table-card .empty {
+  gap: 3px !important;
+  min-height: 0 !important;
+  padding: 20px 16px 22px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+}
+html[data-theme] #view-scan .empty-icon {
+  width: 24px !important;
+  height: 24px !important;
+  margin: 0 0 3px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #view-scan .empty-icon .icon { width: 20px !important; height: 20px !important; }
+html[data-theme] #view-scan .empty h3 { font-size: 12.6px !important; font-weight: 640 !important; }
+html[data-theme] #view-scan .empty p { font-size: 11px !important; line-height: 1.5 !important; }
+
+/* —— 45.8 响应式 —— */
+@media (max-width: 900px) {
+  html[data-theme] #view-scan .overview { padding-bottom: 10px !important; margin-bottom: 14px !important; }
+  html[data-theme] #view-scan .overview-item {
+    min-height: 44px !important;
+    padding: 2px 12px !important;
+  }
+  html[data-theme] #view-scan .overview-item:first-child { padding-left: 0 !important; }
+  html[data-theme] #view-scan .overview-item + .overview-item { border-left: 0 !important; border-top: 0 !important; }
+  html[data-theme] #view-scan .modes { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+  html[data-theme] #view-scan .mode { min-height: 58px !important; padding: 10px 12px !important; gap: 8px !important; }
+  html[data-theme] #view-scan .mode-title { font-size: 12.2px !important; }
+  html[data-theme] #view-scan .mode-desc { font-size: 10.2px !important; }
+  html[data-theme] #view-scan .target-bar { padding: 10px 14px !important; gap: 8px !important; }
+  html[data-theme] #view-scan .target-chips { padding: 7px 14px 5px !important; }
+  html[data-theme] #view-scan .ux-plan-bar { padding: 6px 14px 8px !important; }
+  html[data-theme] #view-scan .target-actions { width: auto !important; margin-left: auto !important; }
+}
+@media (max-width: 620px) {
+  html[data-theme] #view-scan .overview { grid-template-columns: 1fr !important; }
+  html[data-theme] #view-scan .overview-item { padding: 8px 0 !important; min-height: 0 !important; }
+  html[data-theme] #view-scan .overview-item + .overview-item { border-left: 0 !important; border-top: 1px solid var(--a-line-soft) !important; }
+  html[data-theme] #view-scan .modes { grid-template-columns: 1fr !important; }
+  html[data-theme] #view-scan .mode { min-height: 52px !important; padding: 10px 12px !important; }
+  html[data-theme] #view-scan .mode + .mode { border-left: 0 !important; border-top: 1px solid var(--a-line-soft) !important; }
+  html[data-theme] #view-scan .mode.is-active::before { left: 0 !important; top: 0 !important; bottom: 0 !important; right: auto !important; width: 2px !important; height: auto !important; }
+  html[data-theme] #view-scan .target-bar { padding: 10px 12px !important; }
+  html[data-theme] #view-scan .target-info { flex: 1 1 100% !important; }
+  html[data-theme] #view-scan .target-actions { width: 100% !important; margin-left: 0 !important; flex-wrap: wrap !important; }
+  html[data-theme] #view-scan .target-chips { padding: 7px 12px 4px !important; }
+  html[data-theme] #view-scan .ux-plan-bar { padding: 6px 12px 8px !important; }
+}
+html[data-theme] #view-scan [hidden] { display: none !important; }
+
+/* —— 45.9 对齐修正：概览、扫描区、结果区与页脚统一为 1240px 居中 —— */
+html[data-theme] #view-scan .overview {
+  width: 100% !important;
+  max-width: 1240px !important;
+  margin: 0 auto 18px !important;
+}
+html[data-theme] #view-scan .scan,
+html[data-theme] #view-scan .results,
+html[data-theme] #view-scan .page-foot {
+  width: 100% !important;
+  max-width: 1240px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+}
+html[data-theme] #view-scan .scan { margin-bottom: 0 !important; }
+html[data-theme] #view-scan .results { margin-top: 16px !important; margin-bottom: 0 !important; }
+html[data-theme] #view-scan .page-foot { margin-top: 12px !important; margin-bottom: 0 !important; }
+@media (max-width: 900px) {
+  html[data-theme] #view-scan .overview { margin-bottom: 14px !important; }
+}
+
+/* —— 45.10 修正：位置标签内部去掉旧胶囊描边；窄窗概览三列、标题左对齐 —— */
+html[data-theme] #view-scan .target-chips {
+  gap: 4px 14px !important;
+  padding: 9px 16px 7px !important;
+}
+html[data-theme] #view-scan .target-chips .chip .chip-path {
+  display: inline !important;
+  height: auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  color: inherit !important;
+  font-size: inherit !important;
+  line-height: 1.4 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+html[data-theme] #view-scan .target-chips .chip > .icon { flex: 0 0 12px !important; }
+
+@media (max-width: 900px) {
+  html[data-theme] #view-scan .overview {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    padding-bottom: 10px !important;
+    margin-bottom: 14px !important;
+  }
+  html[data-theme] #view-scan .overview-item {
+    align-items: center !important;
+    gap: 8px !important;
+    min-height: 42px !important;
+    padding: 4px 12px !important;
+  }
+  html[data-theme] #view-scan .overview-item:first-child { padding-left: 0 !important; }
+  html[data-theme] #view-scan .overview-item + .overview-item {
+    border-left: 1px solid var(--a-line-soft) !important;
+    border-top: 0 !important;
+  }
+  html[data-theme] #view-scan .overview-icon,
+  html[data-theme] #view-scan .overview-item[data-tone] .overview-icon {
+    flex: 0 0 18px !important;
+    width: 18px !important;
+    height: 18px !important;
+  }
+  html[data-theme] #view-scan .overview-icon .icon { width: 15px !important; height: 15px !important; }
+  html[data-theme] #view-scan .overview-kicker,
+  html[data-theme] #view-scan .overview-sub { font-size: 9.8px !important; }
+  html[data-theme] #view-scan .overview-item b,
+  html[data-theme] #view-scan .overview-item[data-tone] b { font-size: 15px !important; }
+  html[data-theme] #view-scan .scan-head {
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    gap: 4px 12px !important;
+    text-align: left !important;
+  }
+  html[data-theme] #view-scan .scan-head-copy { text-align: left !important; min-width: 0 !important; flex: 1 1 auto !important; }
+  html[data-theme] #view-scan .scan-head-side { margin-left: auto !important; flex: 0 0 auto !important; }
+  html[data-theme] #view-scan .target-chips .chip { max-width: 100% !important; }
+  html[data-theme] #view-scan .target-chips .chip .chip-path { max-width: 170px !important; }
+}
+@media (max-width: 620px) {
+  html[data-theme] #view-scan .overview { padding-bottom: 8px !important; margin-bottom: 14px !important; }
+  html[data-theme] #view-scan .overview-item {
+    align-items: flex-start !important;
+    gap: 0 !important;
+    min-height: 38px !important;
+    padding: 4px 8px !important;
+  }
+  html[data-theme] #view-scan .overview-item:first-child { padding-left: 0 !important; }
+  html[data-theme] #view-scan .overview-item + .overview-item {
+    border-left: 1px solid var(--a-line-soft) !important;
+    border-top: 0 !important;
+  }
+  html[data-theme] #view-scan .overview-icon { display: none !important; }
+  html[data-theme] #view-scan .overview-item b,
+  html[data-theme] #view-scan .overview-item[data-tone] b { font-size: 13px !important; line-height: 1.35 !important; }
+  html[data-theme] #view-scan .overview-kicker { font-size: 9.5px !important; }
+  html[data-theme] #view-scan .overview-sub { font-size: 9.3px !important; line-height: 1.35 !important; }
+  html[data-theme] #view-scan .scan-head {
+    flex-wrap: nowrap !important;
+    align-items: flex-start !important;
+    gap: 8px !important;
+    margin-bottom: 10px !important;
+  }
+  html[data-theme] #view-scan #scan-title { font-size: 17.5px !important; }
+  html[data-theme] #view-scan .scan-head-copy p { font-size: 10.6px !important; }
+  html[data-theme] #view-scan .scan-head-side { align-self: center !important; }
+  html[data-theme] #view-scan #backend-status { font-size: 9.8px !important; gap: 4px !important; }
+  html[data-theme] #view-scan .target-actions { justify-content: flex-start !important; }
+  html[data-theme] #view-scan .target-chips { gap: 3px 10px !important; padding: 8px 12px 5px !important; }
+  html[data-theme] #view-scan .target-chips .chip .chip-path { max-width: 130px !important; }
+  html[data-theme] #view-scan .target-chips::before { margin-right: 1px; }
+}
+
+/* —— 45.12 引擎/深度展开区：去掉强度分段灰底胶囊与按钮灰底，统一为下划线选项 —— */
+html[data-theme] #view-scan #toggle-options:hover,
+html[data-theme] #view-scan #toggle-options[aria-expanded="true"] {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--r-accent) !important;
+}
+html[data-theme] #view-scan .options .intensity-row .seg {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 16px !important;
+  height: 28px !important;
+  margin: 0 0 0 4px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .options .intensity-row .seg .seg-btn {
+  position: relative !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 28px !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 1px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+  font-size: 11.4px !important;
+  font-weight: 560 !important;
+  line-height: 1.2 !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #view-scan .options .intensity-row .seg .seg-btn:hover {
+  color: var(--r-text) !important;
+  background: transparent !important;
+}
+html[data-theme] #view-scan .options .intensity-row .seg .seg-btn.is-active,
+html[data-theme] #view-scan .options .intensity-row .seg .seg-btn[aria-pressed="true"] {
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--r-accent) !important;
+  font-weight: 660 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #view-scan .options .intensity-row .seg .seg-btn.is-active::after,
+html[data-theme] #view-scan .options .intensity-row .seg .seg-btn[aria-pressed="true"]::after {
+  content: "" !important;
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  height: 2px !important;
+  border-radius: 0 !important;
+  background: var(--r-accent) !important;
+}
+
+/* ============================================================================
+   Aesthetic · 定时扫描（新建计划 / 我的计划）迁入 设置 → 查杀设置
+   来源：beauty.css / polish.css 中原本限定 #side-panel .panel-view[data-view="schedule"]
+   的规则，一并转换为 .panel-view[data-view="settings"] .settings-schedule-scope 作用域，
+   使两张卡片在设置页内保持与计划与历史页完全一致的外观（卡片、表单四列布局、计划项）。
+   ============================================================================ */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope {
+  display: flex !important;
+  flex-direction: column !important;
+  min-width: 0;
+}
+
+/* [beauty.css] */
+/* —— 计划与历史：收紧卡片留白，未检测/未巡检提示改为软底状态条 —— */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope { gap: 14px !important; }
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stats { gap: 10px !important; }
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat {
+  padding: 14px 16px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat b {
+  font-size: 22px !important;
+  font-weight: 700 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat span {
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card {
+  gap: 10px !important;
+  padding: 18px 20px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title {
+  margin: 0 !important;
+  font-size: 14px !important;
+  font-weight: 680 !important;
+  letter-spacing: -0.01em !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title > span {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .btn {
+  height: 28px !important; min-height: 28px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.3px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .btn:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .startup-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.6px !important;
+  font-weight: 600 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .panel-note {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.3px !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > label.check {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: fit-content;
+  min-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 12.2px !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #removable-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0 !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #removable-autorun-list:empty,
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #service-audit-list:empty,
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #hosts-audit-list:empty { display: none !important; }
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #removable-list > .panel-note,
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #service-audit-list:has(> .panel-note:only-child) > .panel-note {
+  margin: 0 !important;
+  padding: 10px 12px !important;
+  border: 0 !important;
+  border-radius: 11px !important;
+  background: var(--r-surface-2) !important;
+  font-size: 11.3px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #service-audit-list:has(> .panel-note:only-child) {
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit {
+  margin-top: 0 !important;
+  padding: 10px 12px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > summary {
+  font-size: 11.3px !important;
+  font-weight: 550 !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .removable-row,
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .guard-events > .panel-note {
+  margin: 0 !important;
+  font-size: 11.2px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+/* ============================================================
+   Aesthetic 9.3（第三十二轮 · 日志与报告 / 计划与历史精简统一）
+   ============================================================ */
+
+/* —— 计划与历史：统计卡与卡片标题归位 —— */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope { gap: 12px !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stats {
+  gap: 12px !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat {
+  padding: 15px 16px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat b {
+  margin: 0 !important;
+  font-size: 21px !important;
+  font-weight: 660 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--r-text) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat span {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card {
+  gap: 12px !important;
+  padding: 18px 20px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  width: 100% !important;
+  min-height: 28px;
+  margin: 0 !important;
+  font-size: 14px !important;
+  font-weight: 680 !important;
+  line-height: 1.35 !important;
+  letter-spacing: -0.01em !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title > span {
+  margin-left: auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title > .btn { margin-left: auto !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.3px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .btn:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .startup-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 22px !important;
+  padding: 0 8px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.6px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .startup-badge.is-warn {
+  border-color: var(--r-warn-border) !important;
+  background: var(--r-warn-soft) !important;
+  color: var(--r-warn) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .card-title .startup-badge.is-ok {
+  border-color: var(--r-ok-border) !important;
+  background: var(--r-ok-soft) !important;
+  color: var(--r-ok) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > .panel-note {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.4px !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope > .panel-card > label.check {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: fit-content !important;
+  min-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 12.2px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-2) !important;
+  cursor: pointer;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope label.check input[type="checkbox"] {
+  width: 15px !important;
+  height: 15px !important;
+  margin: 0 !important;
+  accent-color: var(--r-accent);
+}
+
+/* [beauty.css] */
+/* —— 可移动盘与巡检：轻量占位条，可用空间优先 —— */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #removable-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #removable-autorun-list:empty,
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #service-audit-list:empty,
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hosts-audit-list:empty { display: none !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #removable-list > .panel-note,
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope :is(#service-audit-list, #hosts-audit-list):has(> .panel-note:only-child) > .panel-note {
+  display: block !important;
+  margin: 0 !important;
+  padding: 10px 12px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  text-align: center !important;
+  font-size: 11.3px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope :is(#service-audit-list, #hosts-audit-list):has(> .panel-note:only-child) {
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .removable-item {
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .removable-title {
+  font-size: 12.4px !important;
+  font-weight: 640 !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .removable-meta {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+/* —— 更多只读巡检：默认两行折叠，展开后按小节分组 —— */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  overflow: hidden;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > summary {
+  position: relative !important;
+  display: block !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 11px 14px 11px 34px !important;
+  border: 0 !important;
+  font-size: 11.4px !important;
+  font-weight: 550 !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-2) !important;
+  white-space: nowrap !important;
+  text-overflow: ellipsis !important;
+  list-style: none !important;
+  cursor: pointer !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > summary::-webkit-details-marker { display: none !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > summary::before {
+  content: "" !important;
+  position: absolute !important;
+  left: 15px !important;
+  top: 15px !important;
+  display: block !important;
+  width: 6px !important;
+  height: 6px !important;
+  border-right: 1.6px solid var(--r-text-3) !important;
+  border-bottom: 1.6px solid var(--r-text-3) !important;
+  transform: rotate(-45deg) !important;
+  transition: transform 0.14s ease !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit[open] > summary::before {
+  top: 13px !important;
+  transform: rotate(45deg) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > summary:hover { color: var(--r-text) !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit[open] > summary {
+  border-bottom: 1px solid var(--r-line) !important;
+  margin-bottom: 0 !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .card-title {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin: 14px 14px 0 !important;
+  padding-top: 12px !important;
+  border-top: 1px solid var(--r-line) !important;
+  font-size: 12.6px !important;
+  font-weight: 650 !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > summary + .card-title {
+  margin-top: 12px !important;
+  padding-top: 0 !important;
+  border-top: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .card-title > span {
+  margin-left: auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .card-title .startup-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 21px !important;
+  padding: 0 8px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 999px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.4px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .card-title .btn {
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 9px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .card-title .btn:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .panel-note {
+  margin: 4px 14px 8px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.2px !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .guard-events {
+  margin: 0 14px 14px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .guard-events:empty { display: none !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #hardening-more-audit > .guard-events > .panel-note:only-child {
+  display: block !important;
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  text-align: center !important;
+  font-size: 11px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+/* —— 新建计划：去掉灰底表单框，字段按内容比例排布 —— */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) 124px 132px 156px !important;
+  align-items: end !important;
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form .tc-sched-field {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 6px !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form .tc-sched-field > span {
+  padding-left: 2px !important;
+  font-size: 11.4px !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form .tc-sched-field > .path-input {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 11px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  font-size: 12.4px !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form .tc-sched-field > .select {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 32px 0 11px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  border-radius: 10px !important;
+  background-color: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  font-size: 12.4px !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form .tc-sched-field > .path-input:focus,
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form .tc-sched-field > .select:focus {
+  border-color: var(--r-accent) !important;
+  box-shadow: var(--r-ring) !important;
+  outline: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-plan-hint:not([hidden]) {
+  display: block !important;
+  margin: 0 !important;
+  padding: 0 2px !important;
+  font-size: 11.3px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-targets:not([hidden]) {
+  display: block !important;
+  width: 100% !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-weekdays:not([hidden]) {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-weekdays .check {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  width: auto !important;
+  min-width: 44px !important;
+  height: 34px !important;
+  margin: 0 !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  font-size: 12px !important;
+  color: var(--r-text-2) !important;
+  cursor: pointer !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-weekdays .check:hover { border-color: var(--r-line-strong) !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-weekdays .check input[type="checkbox"] {
+  width: 14px !important;
+  height: 14px !important;
+  margin: 0 !important;
+  accent-color: var(--r-accent);
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .panel-card > .sandbox-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .panel-card > .sandbox-actions .btn {
+  height: 34px !important;
+  min-height: 34px !important;
+  padding: 0 13px !important;
+  border-radius: 10px !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-add { padding: 0 16px !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-refresh {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-refresh:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .panel-card > .sandbox-actions > #schedule-note {
+  flex: 1 1 240px !important;
+  margin: 0 0 0 auto !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  text-align: right !important;
+  font-size: 11.3px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+/* —— 我的计划 / 扫描排除 / 最近扫描 —— */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-list,
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #exclusion-list {
+  gap: 8px !important;
+  margin: 0 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope :is(#schedule-list, #exclusion-list, #history-list) > .panel-note {
+  display: block !important;
+  width: 100% !important;
+  margin: 0 !important;
+  padding: 16px 14px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  text-align: center !important;
+  font-size: 11.5px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-list > .schedule-item {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-list > .schedule-item:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-list > .schedule-item.is-off { opacity: 0.68 !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-title {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  font-size: 12.4px !important;
+  font-weight: 640 !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-meta {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-actions { gap: 6px !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-actions .btn {
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 11px !important;
+  border-radius: 9px !important;
+  font-size: 11.4px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-actions .btn:is(.btn-secondary, .btn-ghost) {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-actions .btn-danger-ghost {
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-actions .btn-danger-ghost:hover {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .url-search-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #exclusion-input {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  margin: 0 !important;
+  padding: 0 12px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  font-size: 12.4px !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #exclusion-input:focus {
+  border-color: var(--r-accent) !important;
+  box-shadow: var(--r-ring) !important;
+  outline: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #exclusion-add {
+  flex: 0 0 auto !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 15px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #exclusion-add:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #exclusion-list > .entry {
+  padding: 10px 12px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+/* [beauty.css] */
+/* —— 最近扫描：记录卡片化并限高滚动，页面不再被 30 条历史拉长 —— */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #history-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  max-height: 452px !important;
+  margin: 0 !important;
+  padding: 2px 4px 2px 0 !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #history-list > .history-item {
+  display: block !important;
+  flex: 0 0 auto !important;
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #history-list > .history-item:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  font-size: 12px !important;
+  font-weight: 620 !important;
+  line-height: 1.45 !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-head > span:first-child {
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-head .mono {
+  flex: 0 0 auto !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-stats {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 6px 14px !important;
+  margin-top: 5px !important;
+  font-size: 11px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-stats b {
+  color: var(--r-text-2) !important;
+  font-weight: 650 !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-item:not(:has(.history-threats)) .history-bar { display: none !important; }
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-bar {
+  height: 2px !important;
+  margin-top: 7px !important;
+  border-radius: 999px !important;
+  background: var(--r-line) !important;
+  overflow: hidden !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-bar i {
+  display: block !important;
+  height: 100% !important;
+  border-radius: inherit !important;
+  background: var(--r-danger) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-threats {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  margin-top: 7px !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-threat {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  max-width: 100% !important;
+  padding: 2px 8px !important;
+  border: 1px solid var(--r-danger-border) !important;
+  border-radius: 999px !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+  font-size: 10.8px !important;
+  font-weight: 600 !important;
+  line-height: 1.5 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-threat.is-suspicious {
+  border-color: var(--r-warn-border) !important;
+  background: var(--r-warn-soft) !important;
+  color: var(--r-warn) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-threat b {
+  font-weight: 650 !important;
+  opacity: 1 !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-threat-more {
+  font-size: 10.8px !important;
+  color: var(--r-text-3) !important;
+  white-space: nowrap !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  margin-top: 8px !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 11px !important;
+  border-radius: 9px !important;
+  font-size: 11.2px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn-secondary {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn-secondary:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn-ghost {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn-ghost:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn[data-history-remove] {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn[data-history-remove]:hover {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+
+/* [beauty.css] */
+html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .history-actions .btn:disabled {
+  opacity: 0.55 !important;
+  cursor: not-allowed !important;
+}
+
+/* [beauty.css] */
+@media (max-width: 1040px) {
+  html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form {
+      grid-template-columns: minmax(0, 1fr) 108px 118px 140px !important;
+      gap: 10px !important;
+    }
+}
+
+/* [beauty.css] */
+@media (max-width: 760px) {
+  html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stats { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .panel-card > .sandbox-actions > #schedule-note {
+      flex-basis: 100% !important;
+      margin-left: 0 !important;
+      text-align: left !important;
+    }
+  html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope #schedule-list > .schedule-item {
+      flex-direction: column !important;
+      align-items: stretch !important;
+    }
+  html[data-theme] #side-panel .panel-view[data-view="settings"] .settings-schedule-scope .schedule-actions { justify-content: flex-start !important; }
+}
+
+/* [polish.css] */
+/* —— 计划扫描：统计磁贴更克制、表单收进浅底容器 —— */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 4px 0 2px;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat {
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+/* [polish.css] */
+html[data-theme="dark"] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat { background: var(--r-surface-2) !important; }
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat b {
+  font-size: 19px;
+  font-weight: 680;
+  letter-spacing: -0.02em;
+  color: var(--r-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stat span { margin-top: 3px; font-size: 11px; color: var(--r-text-3); }
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form {
+  grid-template-columns: minmax(0, 1.5fr) 92px 112px 128px;
+  gap: 8px;
+  margin: 10px 0 12px !important;
+  padding: 10px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .path-input,
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .select {
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 11px;
+  border: 1px solid var(--r-line-strong);
+  border-radius: 10px;
+  background-color: var(--r-surface);
+  color: var(--r-text);
+  font-size: 12.5px;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .path-input:focus,
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .select:focus {
+  border-color: var(--r-accent);
+  box-shadow: var(--r-ring);
+  outline: none;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .panel-card > .card-title > .btn {
+  margin-left: auto;
+  height: 28px !important;
+  min-height: 0 !important;
+  padding: 0 9px !important;
+  border: 1px solid transparent !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+  font-size: 11.5px !important;
+  font-weight: 550 !important;
+  box-shadow: none !important;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .panel-card > .card-title > .btn:hover {
+  background: var(--r-surface-3) !important;
+  color: var(--r-text) !important;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .sandbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .sandbox-actions .btn {
+  height: 34px !important;
+  min-height: 0 !important;
+  padding: 0 13px !important;
+  border-radius: 9px !important;
+  font-size: 12px !important;
+}
+
+/* [polish.css] */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .sandbox-actions .panel-note { margin: 0 !important; }
+
+/* [polish.css] */
+@media (max-width: 980px) {
+  html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope .schedule-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ===== [合并] 定时查杀：新建计划 + 我的计划 合为一张卡片 ===== */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card > .schedule-block-title {
+  margin: 8px 0 0 !important;
+  padding: 14px 0 0 !important;
+  border-top: 1px solid var(--a-line-soft) !important;
+  font-size: 12.2px !important;
+  font-weight: 640 !important;
+  letter-spacing: 0.01em;
+  color: var(--r-text-2) !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card > #schedule-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  margin: 0 !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card > #schedule-list > .panel-note {
+  display: block !important;
+  width: 100% !important;
+  margin: 0 !important;
+  padding: 14px 14px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  text-align: center !important;
+  font-size: 11.5px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card > #schedule-list > .schedule-item {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: none !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card > #schedule-list > .schedule-item:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card > #schedule-list > .schedule-item.is-off { opacity: 0.68 !important; }
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-title {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  font-size: 12.4px !important;
+  font-weight: 640 !important;
+  color: var(--r-text) !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-meta {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-actions { gap: 6px !important; }
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-actions .btn {
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 11px !important;
+  border-radius: 9px !important;
+  font-size: 11.4px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-actions .btn:is(.btn-secondary, .btn-ghost) {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-actions .btn-danger-ghost {
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope #settings-schedule-card .schedule-actions .btn-danger-ghost:hover {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+
+
+/* ===== [迁移] 原计划与历史页的加固巡检卡片已迁入 工具箱 · 安全加固（data-view="hardening"）；
+   以下为原 data-view="schedule" 样式规则的选择器镜像，保证卡片外观与原来一致。 ===== */
+/* —— 计划与历史：收紧卡片留白，未检测/未巡检提示改为软底状态条 —— */
+html[data-theme] .panel-view[data-view="hardening"] { gap: 14px !important; }
+html[data-theme] .panel-view[data-view="hardening"] .schedule-stats { gap: 10px !important; }
+html[data-theme] .panel-view[data-view="hardening"] .schedule-stat {
+  padding: 14px 16px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 14px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] .schedule-stat b {
+  font-size: 22px !important;
+  font-weight: 700 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] .schedule-stat span {
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card {
+  gap: 10px !important;
+  padding: 18px 20px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > .card-title {
+  margin: 0 !important;
+  font-size: 14px !important;
+  font-weight: 680 !important;
+  letter-spacing: -0.01em !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > .card-title > span {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > .card-title .btn {
+  height: 28px !important; min-height: 28px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.3px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > .card-title .btn:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > .card-title .startup-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.6px !important;
+  font-weight: 600 !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > .panel-note {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.3px !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] > .panel-card > label.check {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: fit-content;
+  min-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 12.2px !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] #removable-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0 !important;
+  margin: 0 !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] #removable-autorun-list:empty,
+html[data-theme] .panel-view[data-view="hardening"] #service-audit-list:empty,
+html[data-theme] .panel-view[data-view="hardening"] #hosts-audit-list:empty { display: none !important; }
+html[data-theme] .panel-view[data-view="hardening"] #removable-list > .panel-note,
+html[data-theme] .panel-view[data-view="hardening"] #service-audit-list:has(> .panel-note:only-child) > .panel-note {
+  margin: 0 !important;
+  padding: 10px 12px !important;
+  border: 0 !important;
+  border-radius: 11px !important;
+  background: var(--r-surface-2) !important;
+  font-size: 11.3px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] #service-audit-list:has(> .panel-note:only-child) {
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] #hardening-more-audit {
+  margin-top: 0 !important;
+  padding: 10px 12px !important;
+  border: 1px solid var(--a-line-soft) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] #hardening-more-audit > summary {
+  font-size: 11.3px !important;
+  font-weight: 550 !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] .panel-view[data-view="hardening"] .removable-row,
+html[data-theme] .panel-view[data-view="hardening"] .guard-events > .panel-note {
+  margin: 0 !important;
+  font-size: 11.2px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* ============================================================
+   Aesthetic 9.3（第三十二轮 · 日志与报告 / 计划与历史精简统一）
+   ============================================================ */
+
+/* —— 计划与历史：统计卡与卡片标题归位 —— */
+html[data-theme] #side-panel .panel-view[data-view="hardening"] { gap: 12px !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-stats {
+  gap: 12px !important;
+  margin: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-stat {
+  padding: 15px 16px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-stat b {
+  margin: 0 !important;
+  font-size: 21px !important;
+  font-weight: 660 !important;
+  line-height: 1.3 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--r-text) !important;
+  font-variant-numeric: tabular-nums;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-stat span {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card {
+  gap: 12px !important;
+  padding: 18px 20px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  width: 100% !important;
+  min-height: 28px;
+  margin: 0 !important;
+  font-size: 14px !important;
+  font-weight: 680 !important;
+  line-height: 1.35 !important;
+  letter-spacing: -0.01em !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title > span {
+  margin-left: auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title > .btn { margin-left: auto !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title .btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.3px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title .btn:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title .startup-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 22px !important;
+  padding: 0 8px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 999px !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.6px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title .startup-badge.is-warn {
+  border-color: var(--r-warn-border) !important;
+  background: var(--r-warn-soft) !important;
+  color: var(--r-warn) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .card-title .startup-badge.is-ok {
+  border-color: var(--r-ok-border) !important;
+  background: var(--r-ok-soft) !important;
+  color: var(--r-ok) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > .panel-note {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.4px !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] > .panel-card > label.check {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: fit-content !important;
+  min-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 12.2px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-2) !important;
+  cursor: pointer;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] label.check input[type="checkbox"] {
+  width: 15px !important;
+  height: 15px !important;
+  margin: 0 !important;
+  accent-color: var(--r-accent);
+}
+
+/* —— 可移动盘与巡检：轻量占位条，可用空间优先 —— */
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #removable-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  margin: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #removable-autorun-list:empty,
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #service-audit-list:empty,
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hosts-audit-list:empty { display: none !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #removable-list > .panel-note,
+html[data-theme] #side-panel .panel-view[data-view="hardening"] :is(#service-audit-list, #hosts-audit-list):has(> .panel-note:only-child) > .panel-note {
+  display: block !important;
+  margin: 0 !important;
+  padding: 10px 12px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  text-align: center !important;
+  font-size: 11.3px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] :is(#service-audit-list, #hosts-audit-list):has(> .panel-note:only-child) {
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .removable-item {
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .removable-title {
+  font-size: 12.4px !important;
+  font-weight: 640 !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .removable-meta {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 更多只读巡检：默认两行折叠，展开后按小节分组 —— */
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  overflow: hidden;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > summary {
+  position: relative !important;
+  display: block !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 11px 14px 11px 34px !important;
+  border: 0 !important;
+  font-size: 11.4px !important;
+  font-weight: 550 !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-2) !important;
+  white-space: nowrap !important;
+  text-overflow: ellipsis !important;
+  list-style: none !important;
+  cursor: pointer !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > summary::-webkit-details-marker { display: none !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > summary::before {
+  content: "" !important;
+  position: absolute !important;
+  left: 15px !important;
+  top: 15px !important;
+  display: block !important;
+  width: 6px !important;
+  height: 6px !important;
+  border-right: 1.6px solid var(--r-text-3) !important;
+  border-bottom: 1.6px solid var(--r-text-3) !important;
+  transform: rotate(-45deg) !important;
+  transition: transform 0.14s ease !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit[open] > summary::before {
+  top: 13px !important;
+  transform: rotate(45deg) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > summary:hover { color: var(--r-text) !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit[open] > summary {
+  border-bottom: 1px solid var(--r-line) !important;
+  margin-bottom: 0 !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .card-title {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin: 14px 14px 0 !important;
+  padding-top: 12px !important;
+  border-top: 1px solid var(--r-line) !important;
+  font-size: 12.6px !important;
+  font-weight: 650 !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > summary + .card-title {
+  margin-top: 12px !important;
+  padding-top: 0 !important;
+  border-top: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .card-title > span {
+  margin-left: auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .card-title .startup-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 21px !important;
+  padding: 0 8px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 999px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-3) !important;
+  font-size: 10.4px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .card-title .btn {
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 9px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 8px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .card-title .btn:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .panel-note {
+  margin: 4px 14px 8px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 11.2px !important;
+  line-height: 1.65 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .guard-events {
+  margin: 0 14px 14px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .guard-events:empty { display: none !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #hardening-more-audit > .guard-events > .panel-note:only-child {
+  display: block !important;
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 9px !important;
+  background: var(--r-surface) !important;
+  text-align: center !important;
+  font-size: 11px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 新建计划：去掉灰底表单框，字段按内容比例排布 —— */
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) 124px 132px 156px !important;
+  align-items: end !important;
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form .tc-sched-field {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 6px !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form .tc-sched-field > span {
+  padding-left: 2px !important;
+  font-size: 11.4px !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form .tc-sched-field > .path-input {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 11px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  font-size: 12.4px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form .tc-sched-field > .select {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 32px 0 11px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  border-radius: 10px !important;
+  background-color: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  font-size: 12.4px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form .tc-sched-field > .path-input:focus,
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form .tc-sched-field > .select:focus {
+  border-color: var(--r-accent) !important;
+  box-shadow: var(--r-ring) !important;
+  outline: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-plan-hint:not([hidden]) {
+  display: block !important;
+  margin: 0 !important;
+  padding: 0 2px !important;
+  font-size: 11.3px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-targets:not([hidden]) {
+  display: block !important;
+  width: 100% !important;
+  margin: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-weekdays:not([hidden]) {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-weekdays .check {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  width: auto !important;
+  min-width: 44px !important;
+  height: 34px !important;
+  margin: 0 !important;
+  padding: 0 10px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  font-size: 12px !important;
+  color: var(--r-text-2) !important;
+  cursor: pointer !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-weekdays .check:hover { border-color: var(--r-line-strong) !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-weekdays .check input[type="checkbox"] {
+  width: 14px !important;
+  height: 14px !important;
+  margin: 0 !important;
+  accent-color: var(--r-accent);
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .panel-card > .sandbox-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .panel-card > .sandbox-actions .btn {
+  height: 34px !important;
+  min-height: 34px !important;
+  padding: 0 13px !important;
+  border-radius: 10px !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-add { padding: 0 16px !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-refresh {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-refresh:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .panel-card > .sandbox-actions > #schedule-note {
+  flex: 1 1 240px !important;
+  margin: 0 0 0 auto !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  text-align: right !important;
+  font-size: 11.3px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+
+/* —— 我的计划 / 扫描排除 / 最近扫描 —— */
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-list,
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #exclusion-list {
+  gap: 8px !important;
+  margin: 0 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] :is(#schedule-list, #exclusion-list, #history-list) > .panel-note {
+  display: block !important;
+  width: 100% !important;
+  margin: 0 !important;
+  padding: 16px 14px !important;
+  border: 1px dashed var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  text-align: center !important;
+  font-size: 11.5px !important;
+  line-height: 1.6 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-list > .schedule-item {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-list > .schedule-item:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-list > .schedule-item.is-off { opacity: 0.68 !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-title {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  font-size: 12.4px !important;
+  font-weight: 640 !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-meta {
+  margin-top: 4px !important;
+  font-size: 11.2px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-actions { gap: 6px !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-actions .btn {
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 11px !important;
+  border-radius: 9px !important;
+  font-size: 11.4px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-actions .btn:is(.btn-secondary, .btn-ghost) {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-actions .btn-danger-ghost {
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-actions .btn-danger-ghost:hover {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .url-search-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #exclusion-input {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  margin: 0 !important;
+  padding: 0 12px !important;
+  border: 1px solid var(--r-line-strong) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text) !important;
+  font-size: 12.4px !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #exclusion-input:focus {
+  border-color: var(--r-accent) !important;
+  box-shadow: var(--r-ring) !important;
+  outline: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #exclusion-add {
+  flex: 0 0 auto !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 15px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+  font-size: 11.8px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #exclusion-add:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #exclusion-list > .entry {
+  padding: 10px 12px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 10px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+/* —— 最近扫描：记录卡片化并限高滚动，页面不再被 30 条历史拉长 —— */
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #history-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  max-height: 452px !important;
+  margin: 0 !important;
+  padding: 2px 4px 2px 0 !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #history-list > .history-item {
+  display: block !important;
+  flex: 0 0 auto !important;
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  border: 1px solid var(--r-line) !important;
+  border-radius: 12px !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  transition: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] #history-list > .history-item:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  font-size: 12px !important;
+  font-weight: 620 !important;
+  line-height: 1.45 !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-head > span:first-child {
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-head .mono {
+  flex: 0 0 auto !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-stats {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 6px 14px !important;
+  margin-top: 5px !important;
+  font-size: 11px !important;
+  line-height: 1.5 !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-stats b {
+  color: var(--r-text-2) !important;
+  font-weight: 650 !important;
+  font-variant-numeric: tabular-nums;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-item:not(:has(.history-threats)) .history-bar { display: none !important; }
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-bar {
+  height: 2px !important;
+  margin-top: 7px !important;
+  border-radius: 999px !important;
+  background: var(--r-line) !important;
+  overflow: hidden !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-bar i {
+  display: block !important;
+  height: 100% !important;
+  border-radius: inherit !important;
+  background: var(--r-danger) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-threats {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  margin-top: 7px !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-threat {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  max-width: 100% !important;
+  padding: 2px 8px !important;
+  border: 1px solid var(--r-danger-border) !important;
+  border-radius: 999px !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+  font-size: 10.8px !important;
+  font-weight: 600 !important;
+  line-height: 1.5 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-threat.is-suspicious {
+  border-color: var(--r-warn-border) !important;
+  background: var(--r-warn-soft) !important;
+  color: var(--r-warn) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-threat b {
+  font-weight: 650 !important;
+  opacity: 1 !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-threat-more {
+  font-size: 10.8px !important;
+  color: var(--r-text-3) !important;
+  white-space: nowrap !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  margin-top: 8px !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 11px !important;
+  border-radius: 9px !important;
+  font-size: 11.2px !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn-secondary {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn-secondary:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn-ghost {
+  border: 1px solid var(--r-line) !important;
+  background: var(--r-surface) !important;
+  color: var(--r-text-2) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn-ghost:hover {
+  border-color: var(--r-line-strong) !important;
+  background: var(--r-surface-2) !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn[data-history-remove] {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--r-text-3) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn[data-history-remove]:hover {
+  border-color: var(--r-danger-border) !important;
+  background: var(--r-danger-soft) !important;
+  color: var(--r-danger) !important;
+}
+html[data-theme] #side-panel .panel-view[data-view="hardening"] .history-actions .btn:disabled {
+  opacity: 0.55 !important;
+  cursor: not-allowed !important;
+}
+
+@media (max-width: 1040px) {
+  html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form {
+    grid-template-columns: minmax(0, 1fr) 108px 118px 140px !important;
+    gap: 10px !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] #enh-report-schedule-card .enh-form-grid > .enh-inline-field {
+    flex: 1 1 150px !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] #enh-report-schedule-card .enh-form-actions {
+    flex: 0 0 auto !important;
+    margin-left: 0 !important;
+  }
+}
+@media (max-width: 760px) {
+  html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-stats { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-form { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  html[data-theme] #side-panel .panel-view[data-view="hardening"] .panel-card > .sandbox-actions > #schedule-note {
+    flex-basis: 100% !important;
+    margin-left: 0 !important;
+    text-align: left !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="hardening"] #schedule-list > .schedule-item {
+    flex-direction: column !important;
+    align-items: stretch !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="hardening"] .schedule-actions { justify-content: flex-start !important; }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] .report-action-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] #enh-report-schedule-card .enh-form-grid > .enh-inline-field {
+    flex: 1 1 132px !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] #enh-report-schedule-card .enh-form-actions {
+    flex: 1 1 100% !important;
+    justify-content: flex-start !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] .enh-audit-row {
+    grid-template-columns: 110px auto auto !important;
+  }
+  html[data-theme] #side-panel .panel-view[data-view="reports"] .enh-audit-detail { grid-column: 1 / -1 !important; }
+}
+
+/* ============================================================================
+   Aesthetic · 定时扫描（新建计划 / 我的计划）迁入 设置 → 查杀设置
+   来源：beauty.css / polish.css 中原本限定 #side-panel .panel-view[data-view="hardening"]
+   的规则，一并转换为 .panel-view[data-view="settings"] .settings-schedule-scope 作用域，
+   使两张卡片在设置页内保持与计划与历史页完全一致的外观（卡片、表单四列布局、计划项）。
+   ============================================================================ */
+html[data-theme] .panel-view[data-view="settings"] .settings-schedule-scope {
+  display: flex !important;
+  flex-direction: column !important;
+  min-width: 0;
+}
+
+
+/* ===== 设置 → 高级设置 → 引擎设置：默认引擎卡片下方容纳原「引擎与性能」迁入的高启发/外部引擎卡片 ===== */
+html[data-theme] #side-panel .settings-adv-wrap #settings-adv-engines > .settings-adv-group { margin-top: 12px !important; }

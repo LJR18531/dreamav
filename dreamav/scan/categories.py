@@ -5,9 +5,9 @@
 展开成文件/目录列表，交给 ``WebApi.start_scan``。边界必须说清楚：
 
 * **系统进程**展开成进程映像（exe）+ 已加载模块（DLL）的文件路径，
-  **不读取进程内存**——内存扫描尚未实现；
-* **引导区**没有经过验证的 bootkit 判定逻辑，明确标记为不可用，不拿 512 字节
-  乱猜一个判决；
+  **本范围不读取进程内存**——内存扫描由主动防御「病毒防御 → 内存防护」单独提供；
+* **引导区**没有经过验证的 bootkit 判定逻辑，以只读 BootGuard 巡检方式呈现
+  （MBR/GPT/VBR 与 BIOS/UEFI 启动链），不拿 512 字节乱猜一个判决；
 * 启动项尽量覆盖 Run/RunOnce、启动文件夹、计划任务、Winlogon、AppInit_DLLs、
   IFEO Debugger、AeDebug 崩溃调试器与 BootExecute，但 VMI/浏览器扩展等持久化点没有覆盖；
 * 服务/驱动只扫 ImagePath 与 ServiceDll 指向的映像，不判断注册表配置语义。
@@ -35,12 +35,13 @@ _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 CATEGORIES: tuple[dict[str, Any], ...] = (
     {
         "id": "boot", "label": "引导区",
-        "desc": "MBR / GPT / VBR 引导扇区 + BIOS/UEFI 启动链（只读）",
+        "desc": "MBR / GPT / VBR 引导扇区 + BIOS/UEFI 启动链（只读 BootGuard 巡检）",
         "available": True, "audit_only": True,
     },
     {
         "id": "processes", "label": "系统进程",
-        "desc": "进程映像 + 已加载模块（磁盘文件，不是内存转储）", "available": True,
+        "desc": "进程映像 + 已加载模块（磁盘文件）；内存扫描在「主动防御 → 病毒防御 → 内存防护」",
+        "available": True,
     },
     {
         "id": "autostart", "label": "启动项",
@@ -732,7 +733,8 @@ def _resolve_uncached(category_id: str) -> dict[str, Any]:
 
     if category_id == "processes":
         raw = _process_image_paths() + _process_module_paths()
-        note = ("进程映像与已加载模块（DLL）；不读取进程内存（内存扫描未实现）；"
+        note = ("进程映像与已加载模块（DLL），扫描的是磁盘文件，不读取进程内存；"
+                "内存扫描在「主动防御 → 病毒防御 → 内存防护」里单独执行；"
                 "用户目录/无公司信息的模块优先")
     elif category_id == "autostart":
         raw = (_run_registry_paths() + _startup_folder_paths() + _scheduled_task_paths()

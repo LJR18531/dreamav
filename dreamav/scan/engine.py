@@ -1708,10 +1708,14 @@ class ScanEngine:
             reasons.append(outcome.note)
 
         verdict = decide(score, self.config.malicious_threshold, self.config.suspicious_threshold)
+        # 记录融合模型自身的判定，供后续「检测命名」区分真正由 tree/CNN/vision
+        # 驱动的告警与仅由结构启发式 / kNN / 低精度 YARA 抬起的告警。
+        model_verdict = verdict
 
         # ---- 6.4 检索增强证据（kNN）：最像的 K 个已知样本 ----
         # 只在「结构模型判清白」时提分，方向单调（只能抬到可疑，不能把可疑降成安全），
         # 所以恶意软件没法把它当白名单用。实测留出家族检出 93.46% → 94.55%，误报不增。
+        knn_lifted = False
         knn_evidence: dict[str, Any] | None = None
         if self._layer_enabled("knn") and self.knn is not None and factors.get("valid_pe") \
                 and not truncated and _pe_has_executable_section(factors):
@@ -1722,13 +1726,20 @@ class ScanEngine:
                 min_ratio = float(self.config.get("knn.min_ratio", 0.8))
                 min_sim = float(self.config.get("knn.min_similarity", 0.6))
                 if verdict is Verdict.CLEAN and ev.mal_ratio >= min_ratio and ev.top_similarity >= min_sim:
-                    score = max(score, self.config.suspicious_threshold)
-                    verdict = Verdict.SUSPICIOUS
                     fams = "、".join(list(dict.fromkeys(ev.neighbor_families))[:3])[:60]
-                    reasons.append(
-                        f"检索证据：最像的 {ev.k} 个已知样本中 {ev.mal_ratio:.0%} 为恶意"
-                        f"（最相似 {ev.top_similarity:.2f}；{fams}），抬到可疑"
-                    )
+                    if bool(self.config.get("knn.lift_verdict", True)):
+                        score = max(score, self.config.suspicious_threshold)
+                        verdict = Verdict.SUSPICIOUS
+                        knn_lifted = True
+                        reasons.append(
+                            f"检索证据：最像的 {ev.k} 个已知样本中 {ev.mal_ratio:.0%} 为恶意"
+                            f"（最相似 {ev.top_similarity:.2f}；{fams}），抬到可疑"
+                        )
+                    else:
+                        reasons.append(
+                            f"检索证据（仅记录，不改变判定）：最像的 {ev.k} 个已知样本中 "
+                            f"{ev.mal_ratio:.0%} 为恶意（最相似 {ev.top_similarity:.2f}；{fams}）"
+                        )
             except Exception as exc:
                 reasons.append(f"检索证据推理失败（已跳过）: {exc}")
 
@@ -2116,22 +2127,36 @@ class ScanEngine:
                     )
                 else:
                     prev_verdict, prev_score = verdict.value, float(score)
-                    verdict = Verdict.SUSPICIOUS
-                    score = max(score, self.config.suspicious_threshold)
                     engines["yara"] = None
-                    yara_downgraded = True
-                    reasons.append(
-                        f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
-                        f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
-                        "降级为可疑待复核"
-                    )
-                    counter_evidence.append({
-                        "stage": "yara", "action": "downgrade", "reason": "低 precision 规则且无模型共识",
-                        "rule": yara_hits[0].get("rule"), "from_verdict": prev_verdict,
-                        "from_score": round(prev_score, 6), "to_verdict": "suspicious",
-                        "to_score": round(float(score), 6), "tree": tree_s, "cnn": cnn_s,
-                        "vision": vision_s, "rule_precision": "low",
-                    })
+                    if bool(self.config.get("yara.low_precision_lift", True)):
+                        verdict = Verdict.SUSPICIOUS
+                        score = max(score, self.config.suspicious_threshold)
+                        yara_downgraded = True
+                        reasons.append(
+                            f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
+                            f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
+                            "降级为可疑待复核"
+                        )
+                        counter_evidence.append({
+                            "stage": "yara", "action": "downgrade", "reason": "低 precision 规则且无模型共识",
+                            "rule": yara_hits[0].get("rule"), "from_verdict": prev_verdict,
+                            "from_score": round(prev_score, 6), "to_verdict": "suspicious",
+                            "to_score": round(float(score), 6), "tree": tree_s, "cnn": cnn_s,
+                            "vision": vision_s, "rule_precision": "low",
+                        })
+                    else:
+                        reasons.append(
+                            f"规则命中但无模型共识（tree={tree_s:.3f} cnn={cnn_s:.3f} "
+                            f"vision={vision_s:.3f}，规则 {yara_hits[0].get('rule')}），"
+                            "仅记录为证据，不改变判定"
+                        )
+                        counter_evidence.append({
+                            "stage": "yara", "action": "record_only", "reason": "低 precision 规则且无模型共识，仅记录",
+                            "rule": yara_hits[0].get("rule"), "from_verdict": prev_verdict,
+                            "from_score": round(prev_score, 6), "to_verdict": prev_verdict,
+                            "to_score": round(prev_score, 6), "tree": tree_s, "cnn": cnn_s,
+                            "vision": vision_s, "rule_precision": "low",
+                        })
 
         # ---- 6.6 Enzyme：识别到壳 / 安装包就尝试拆出来再扫一遍 ----
         enzyme_overrode = False
@@ -2939,13 +2964,22 @@ class ScanEngine:
         # Go 工具链自带工具（\Go\pkg\tool\*、\Go\bin\*，含 Go buildinf）被误认成 tElock 壳。
         # 仅在结构确认 + 无任何确定性证据 + 非可疑路径时豁免；Go 恶意样本 tree 可达 0.99+
         # （600 恶意中 8 个 Go 二进制全部仍按恶意处理），故 Go 豁免严格限定工具链路径。
+        _is_ripgrep_runtime = (
+            str(factors.get("pdb_path") or "").split("\x00", 1)[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            == "ripgrep.pdb"
+            and any(
+                str(sec.get("name") or "").lower() == ".buildid"
+                for sec in (factors.get("sections") or [])
+                if isinstance(sec, dict)
+            )
+        )
         if (
             verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS)
             and factors.get("valid_pe")
             and not engines.get("yara")
             and not (engines.get("hash") is not None and float(engines.get("hash") or 0.0) >= 0.9)
             and not self._modern_deterministic_evidence(modern_info)
-            and not self._is_suspicious_path(label)
+            and (not self._is_suspicious_path(label) or _is_ripgrep_runtime)
         ):
             _lbl_low = str(label).replace("/", "\\").lower()
             _dlls_low = [str(d).lower() for d in (factors.get("dll_names") or [])]
@@ -2962,6 +2996,7 @@ class ScanEngine:
                 ("\\go\\pkg\\tool\\" in _lbl_low or "\\go\\bin\\" in _lbl_low)
                 and (b"Go buildinf:" in data or b"Go build ID:" in data)
             )
+            _ripgrep_tool = _is_ripgrep_runtime
             _high_yara = any(
                 str(((h or {}).get("meta") or {}).get("severity") or "").lower() in ("high", "critical")
                 for h in (yara_hits or [])
@@ -2973,6 +3008,13 @@ class ScanEngine:
             elif _go_tool and not _high_yara:
                 _why = "Go 工具链自带工具（Go buildinf + 工具链目录）"
                 _stage_e = "go_toolchain_tool"
+            elif _ripgrep_tool and not _high_yara and (
+                engines.get("tree") is None or float(engines.get("tree")) < 0.6
+            ) and (
+                engines.get("cnn") is None or float(engines.get("cnn")) < 0.3
+            ):
+                _why = "Rust 构建的 ripgrep 运行时（ripgrep.pdb + .buildid 节）"
+                _stage_e = "ripgrep_runtime"
             if _why:
                 _prev_v, _prev_s = verdict.value, float(score)
                 reasons.append(f"{_why}，且无确定性证据 → 不按模型分定罪，按安全处理")
@@ -2992,26 +3034,61 @@ class ScanEngine:
         # 不单独改变判定；两条独立弱线索才允许抬到可疑。这样减少“一条结构特征
         # 就报可疑”的高启发误报，同时保留组合证据的召回。
         if heuristic_hits and verdict is Verdict.CLEAN:
-            if _heuristic_lift_allowed(heuristic_hits):
-                verdict = Verdict.SUSPICIOUS
-                score = max(score, self.config.suspicious_threshold)
-            else:
-                reasons.append(
-                    "结构线索仅作参考：单条弱线索不足以抬到可疑（未改变判定）"
+            if bool(self.config.get("heuristics.lift_verdict", True)):
+                # 受信任签名（含 Windows catalog 签名，如 ks.sys/lrtp.sys/msvcp140.dll）
+                # 本身已经是完整性/发布者证据；单纯导出名熵高、入口点不在节区等结构
+                # 线索在系统组件上很常见，不能把已签名组件抬成可疑。
+                _sig_h = (modern_info or {}).get("signature") or {}
+                _trusted_h = False
+                try:
+                    _horiz_ok = str(_sig_h.get("status") or "").lower() == "ok"
+                    if _horiz_ok and signature_trusted(
+                        label, str(_sig_h.get("signer_subject") or ""),
+                        self._extra_trusted_publishers,
+                    ):
+                        _trusted_h = True
+                    elif signature_trusted(label, "", self._extra_trusted_publishers):
+                        _trusted_h = True
+                except Exception:
+                    _trusted_h = False
+                _ripgrep_heur_ok = (
+                    _is_ripgrep_runtime
+                    and (
+                        engines.get("tree") is None or float(engines.get("tree")) < 0.6
+                    )
+                    and (
+                        engines.get("cnn") is None or float(engines.get("cnn")) < 0.3
+                    )
+                    and not any(
+                        str(((h or {}).get("meta") or {}).get("severity") or "").lower()
+                        in ("high", "critical")
+                        for h in (yara_hits or [])
+                    )
                 )
+                if _ripgrep_heur_ok:
+                    reasons.append(
+                        "Rust 构建的 ripgrep 运行时（ripgrep.pdb + .buildid 节）：结构线索仅作参考，不抬到可疑"
+                    )
+                elif _trusted_h and not yara_hits:
+                    reasons.append(
+                        "文件签名可信（受信任发布者或 Windows 目录签名）：结构线索仅作参考，不抬到可疑"
+                    )
+                elif _heuristic_lift_allowed(heuristic_hits):
+                    verdict = Verdict.SUSPICIOUS
+                    score = max(score, self.config.suspicious_threshold)
+                else:
+                    reasons.append(
+                        "结构线索仅作参考：单条弱线索不足以抬到可疑（未改变判定）"
+                    )
+            else:
+                reasons.append("结构线索仅作参考：当前扫描配置不单独改变判定")
 
         # ---- 6.9 脚本检测链（非 PE 的 bat/cmd/ps1/vbs/js/wsf/hta）----
         # 树模型对非 PE 完全不可用，字节 CNN 又是拿 PE 训练的，所以脚本类此前
         # 100% 漏检（实测 40 条 BAT 服务看门狗 0/40）。这一层用证据组合规则补位，
         # 分数上限 0.74：**只能把安全抬到可疑，绝不判恶意**。
         script_info: dict[str, Any] | None = None
-        # 其他引擎（哈希/树/YARA/启发式等）已有检出时，整段脚本链（6.9/6.9a）跳过
-        _other_engines_detected = bool(engines) or verdict is not Verdict.CLEAN
-        if (
-            not _other_engines_detected
-            and not factors.get("valid_pe")
-            and self._layer_enabled("scripts", "scripts.enabled")
-        ):
+        if not factors.get("valid_pe") and self._layer_enabled("scripts", "scripts.enabled"):
             try:
                 from .scripts import SCRIPT_EXTENSIONS as _SCRIPT_EXTENSIONS
                 from .scripts import SUSPICIOUS_THRESHOLD as _SCRIPT_SUSPICIOUS
@@ -3032,7 +3109,38 @@ class ScanEngine:
                         "signals": list(sres.signals[:8]),
                         "kind": sres.kind,
                     }
-                    if float(sres.score) >= float(_SCRIPT_SUSPICIOUS):
+                    _intent_info = getattr(sres, "intent", None)
+                    if isinstance(_intent_info, dict) and _intent_info:
+                        script_info["intent"] = {
+                            "verdict": str(_intent_info.get("verdict") or "clean"),
+                            "score": round(float(_intent_info.get("score") or 0.0), 4),
+                            "families": list(_intent_info.get("families") or []),
+                            "findings": list(_intent_info.get("findings") or [])[:8],
+                        }
+                    _intent_malicious = (
+                        isinstance(_intent_info, dict)
+                        and str(_intent_info.get("verdict") or "") == "malicious"
+                    )
+                    if _intent_malicious:
+                        _intent_score = float(_intent_info.get("score") or 0.0)
+                        if verdict is not Verdict.MALICIOUS:
+                            verdict = Verdict.MALICIOUS
+                            score = max(score, min(0.95, max(_intent_score, 0.9)))
+                        _intent_reasons = [
+                            str(item.get("reason") or "")
+                            for item in (_intent_info.get("findings") or [])
+                            if isinstance(item, dict)
+                            and str(item.get("role") or "") == "primary"
+                            and item.get("reason")
+                        ]
+                        _intent_detail = "；".join(_intent_reasons[:2]) or "脚本破坏行为组合"
+                        reasons.append(
+                            f"脚本破坏行为分析: {_intent_detail}"
+                            f"（意图分 {_intent_score:.2f}）→ 判定恶意"
+                        )
+                        for extra in _intent_reasons[:4]:
+                            reasons.append(f"脚本意图: {extra}")
+                    elif float(sres.score) >= float(_SCRIPT_SUSPICIOUS):
                         detail = "、".join(sres.signals[:4]) or "证据组合"
                         if verdict is Verdict.CLEAN:
                             score = max(score, min(float(sres.score), 0.74))
@@ -3044,68 +3152,11 @@ class ScanEngine:
                             reasons.append(f"脚本检测链补充证据: {detail}（评分 {sres.score:.2f}）")
                         for extra in sres.reasons[:2]:
                             reasons.append(f"脚本证据: {extra}")
+                    elif float(sres.score) >= 0.0 and sres.signals:
+                        # 有低权重线索但未达阈值：保持 clean，不输出误导性升级理由
+                        pass
             except Exception as exc:
                 reasons.append(f"脚本检测链失败（已跳过）: {exc}")
-
-        # ---- 6.9a 脚本意图链（语义解析：破坏性意图定性，可判恶意）----
-        # 与平面信号链（6.9）不同：内容优先、**不按后缀闸门，扫描全部文件**
-        # （.txt/.infected/无后缀照样解析；PE/二进制由魔数识别直接放行）。
-        # 其他引擎已有检出（_other_engines_detected）时不再调用脚本链。
-        # 组合判定：≥2 类相互独立的严重破坏原语（或两类严重破坏 + 后门/下载
-        # 执行主证据）→ malicious；单个不可逆破坏原语 → 可疑。
-        intent_info: dict[str, Any] | None = None
-        # 意图链检测名（品牌 token Intent@muyuer，格式对齐 Zhulong:Trojan.Generic）
-        intent_detection = ""
-        if not _other_engines_detected and self._layer_enabled("scripts", "scripts.enabled"):
-            try:
-                from .script_intent import analyze_bytes as _intent_analyze
-
-                ires = _intent_analyze(data, str(label))
-                if ires is not None and ires.verdict != "clean" and ires.findings:
-                    intent_info = {
-                        "verdict": ires.verdict,
-                        "score": round(float(ires.score), 4),
-                        "families": list(ires.families[:6]),
-                        "findings": [
-                            {
-                                "family": f.family,
-                                "category": f.category,
-                                "weight": round(float(f.weight), 3),
-                                "reason": f.reason,
-                            }
-                            for f in ires.findings[:6]
-                        ],
-                    }
-                    if script_info is None:
-                        script_info = {
-                            "score": intent_info["score"],
-                            "signals": [],
-                            "kind": ires.kind,
-                            "intent": intent_info,
-                        }
-                    else:
-                        script_info["intent"] = intent_info
-                    detail = "；".join(f.reason for f in ires.findings[:3])
-                    _fams = [f for f in ires.families[:3] if f] or ["Generic"]
-                    intent_detection = "Intent@muyuer:Trojan." + ".".join(_fams)
-                    if ires.verdict == "malicious":
-                        # 与宏链同级：意图链只在多类独立严重破坏同时成立时判恶意
-                        verdict = Verdict.MALICIOUS
-                        score = max(score, 0.9)
-                        reasons.append(
-                            f"脚本意图链: {detail}（组合评分 {ires.score:.2f}，家族 "
-                            + "/".join(ires.families[:4]) + "）→ 判定恶意"
-                        )
-                    elif verdict is Verdict.CLEAN:
-                        score = max(score, min(float(ires.score), 0.74))
-                        verdict = Verdict.SUSPICIOUS
-                        reasons.append(
-                            f"脚本意图链: {detail}（组合评分 {ires.score:.2f}）→ 抬到可疑"
-                        )
-                    else:
-                        reasons.append(f"脚本意图链补充证据: {detail}（评分 {ires.score:.2f}）")
-            except Exception as exc:  # noqa: BLE001
-                reasons.append(f"脚本意图链失败（已跳过）: {exc}")
 
         # ---- 6.9b 宏病毒检测链（OLE/OOXML/RTF 宏，静态解码 VBA，不运行 Office）----
         macro_info: dict[str, Any] | None = None
@@ -3355,6 +3406,106 @@ class ScanEngine:
                 cobra_info = None
                 reasons.append(f"烛龙引擎失败（已跳过）: {type(exc).__name__}: {exc}")
 
+        # ---- 6.11 已签名系统组件 / 本地信任链内核驱动的模型误报豁免 ----
+        # 全盘/快速扫描会扫到 System32 下微软/硬件厂商签名的驱动与运行库，以及本机
+        # 启用测试签名后安装的驱动：它们的导出名熵高、带调试目录、字符串含内核 API，
+        # 树模型常给 0.4~0.9。签名链/可信发布者是可验证证据，在没有 YARA 硬阻断、
+        # 现代层确定性恶意证据与烛龙自有恶意证据时，不应仅凭模型分报可疑/恶意。
+        if (
+            verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS)
+            and factors.get("valid_pe")
+            and not detached
+            and not truncated
+            and engines.get("yara") != 1.0
+            and not (engines.get("hash") is not None and float(engines.get("hash") or 0.0) >= 0.9)
+            and not self._modern_deterministic_evidence(modern_info)
+            and not self._is_suspicious_path(label)
+            and not (
+                bool(self.config.get("receptor.raise_verdict", False))
+                and float(engines.get("receptor") or 0.0) >= 0.6
+            )
+            and not (
+                isinstance(cobra_info, dict)
+                and str(cobra_info.get("native_verdict") or "clean").lower()
+                in ("suspicious", "malicious")
+            )
+        ):
+            _sig_e = (modern_info or {}).get("signature") or {}
+            _sig_e_status = str(_sig_e.get("status") or "").lower()
+            _sig_e_subject = str(_sig_e.get("signer_subject") or "")
+            _sig_e_org = str(_sig_e.get("signer_org") or "")
+            _trusted_e = False
+            try:
+                if _sig_e_status == "ok" and signature_trusted(
+                    label, _sig_e_subject, self._extra_trusted_publishers
+                ):
+                    _trusted_e = True
+                elif signature_trusted(label, "", self._extra_trusted_publishers):
+                    _trusted_e = True
+            except Exception:
+                _trusted_e = False
+            _in_windows_e = False
+            try:
+                _abs_e = os.path.normcase(os.path.abspath(str(label)))
+                _windir_e = os.path.normcase(
+                    os.path.abspath(os.environ.get("SystemRoot", r"C:\Windows"))
+                )
+                _in_windows_e = _abs_e.startswith(_windir_e + os.sep)
+            except Exception:
+                _in_windows_e = False
+            if _trusted_e and _in_windows_e:
+                _who_e = _sig_e_subject or _sig_e_org or "Windows 目录签名"
+                _prev_v_e, _prev_s_e = verdict.value, float(score)
+                verdict = Verdict.CLEAN
+                score = 0.0
+                reasons.append(
+                    "Windows 系统目录内文件且签名可信（"
+                    f"{_who_e[:90]}）：无确定性恶意证据 → 按安全处理（系统组件误报豁免）"
+                )
+                counter_evidence.append({
+                    "stage": "trusted_system_component", "action": "downgrade_clean",
+                    "reason": "Windows 系统目录 + 可信签名/目录签名 + 无确定性证据",
+                    "from_verdict": _prev_v_e, "from_score": round(_prev_s_e, 6),
+                    "to_verdict": "clean", "to_score": 0.0,
+                    "signer": _who_e[:120],
+                })
+            elif (
+                (str(label).lower().endswith(".sys") or bool(factors.get("is_driver")))
+                and _sig_e_status == "ok"
+                and not _trusted_e
+            ):
+                # 仅对内核驱动放开到「本地 WinVerifyTrust 链有效」：本机启用了测试签名时，
+                # 自建/测试签名驱动会通过链校验但发布者不在公开厂商名单。仍要求模型置信
+                # 未达极端（tree<0.95、cnn<0.8），避免给高分可疑样本放行。
+                _chain_e = False
+                try:
+                    from .trusted_signers import embedded_chain_valid
+
+                    _chain_e = bool(embedded_chain_valid(str(label)))
+                except Exception:
+                    _chain_e = False
+                _tree_e = engines.get("tree")
+                _cnn_e = engines.get("cnn")
+                if (
+                    _chain_e
+                    and (_tree_e is None or float(_tree_e) < 0.95)
+                    and (_cnn_e is None or float(_cnn_e) < 0.8)
+                ):
+                    _prev_v_e, _prev_s_e = verdict.value, float(score)
+                    verdict = Verdict.CLEAN
+                    score = 0.0
+                    reasons.append(
+                        "内核驱动的嵌入式签名证书链校验通过（"
+                        f"{_sig_e_subject[:90]}），且模型置信未达极端、无确定性恶意证据 → 按安全处理"
+                    )
+                    counter_evidence.append({
+                        "stage": "chain_valid_kernel_driver", "action": "downgrade_clean",
+                        "reason": "内核驱动 + WinVerifyTrust 链有效 + tree<0.95 + cnn<0.8 + 无确定性证据",
+                        "from_verdict": _prev_v_e, "from_score": round(_prev_s_e, 6),
+                        "to_verdict": "clean", "to_score": 0.0,
+                        "signer": _sig_e_subject[:120],
+                    })
+
         # 截断分析（文件 > scan.max_file_bytes，只看了前 N 字节）：
         # 前缀里的证据不足以支撑「恶意」这种不可逆结论——尤其大体积已签名安装包
         # （实测 283MB WeChatSetup 被截断后树模型给 0.947，误判恶意）。降为可疑，
@@ -3483,20 +3634,73 @@ class ScanEngine:
                     "去壳后" in reason for reason in reasons
                 )
                 yara_blocked = engines.get("yara") == 1.0
+                # 只有 tree/CNN/vision 融合模型自身在附加证据之前就已给出
+                # suspicious/malicious，才把告警归到 Neuron；如果模型原本判 clean，
+                # 是结构启发式 / kNN / 低精度 YARA / 脚本链等把它抬起来的，
+                # 检测名必须显示真正触发的那一层（Motif / Zhulong / Genome），
+                # 否则所有 PE 告警都会一律显示成 Neuron，掩盖误报来源。
+                model_drove = (
+                    model_verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS)
+                    and (engines.get("tree") is not None or engines.get("cnn") is not None)
+                    # 非 PE 的字节 CNN 属于分布外输入，引擎只允许它抬到可疑、不判恶意；
+                    # 只有 PE 结构模型或模型自身给出恶意时才算 Neuron 主导，否则会把
+                    # LNK/脚本/EICAR 等 Motif/Zhulong 证据全部盖成 Neuron。
+                    and (bool(factors.get("valid_pe")) or model_verdict is Verdict.MALICIOUS)
+                )
+                _motif_chain = False
+                if isinstance(format_info, dict) and str(format_info.get("verdict") or "") in (
+                    "suspicious", "malicious"
+                ):
+                    _motif_chain = True
+                if isinstance(macro_info, dict) and str(macro_info.get("verdict") or "") in (
+                    "suspicious", "malicious"
+                ):
+                    _motif_chain = True
+                if isinstance(script_info, dict):
+                    try:
+                        from .scripts import SUSPICIOUS_THRESHOLD as _SCRIPT_SUSP_TH
+
+                        _script_susp_th = float(_SCRIPT_SUSP_TH)
+                    except Exception:
+                        _script_susp_th = 0.45
+                    if float(script_info.get("score") or 0.0) >= _script_susp_th:
+                        _motif_chain = True
+                # 烛龙仅在自有核心（DNA/HVM 内存候选/PE overlay/感染修复，或独立
+                # 运行且主导判定的核心）驱动时署名；仅复用主扫描器的宏/脚本/格式
+                # 结论时，检测名必须归回 Motif，不能把所有格式告警都显示成 Zhulong。
+                cobra_native = False
+                if isinstance(cobra_info, dict):
+                    if "native_verdict" in cobra_info:
+                        cobra_native = str(cobra_info.get("native_verdict") or "").lower() in (
+                            "suspicious", "malicious"
+                        )
+                    else:
+                        cobra_native = bool(engines.get("cobra", 0) > 0)
                 if yara_blocked:
                     primary = "motif"
-                elif engines.get("tree") is not None or engines.get("cnn") is not None:
+                elif model_drove:
                     primary = "neuron"
-                elif engines.get("cobra") is not None and engines.get("cobra", 0) > 0:
+                elif cobra_native and engines.get("cobra") is not None and engines.get("cobra", 0) > 0:
                     primary = "cobra"
-                elif heuristic_hits:
+                elif _motif_chain or heuristic_hits or yara_hits or knn_lifted or script_info \
+                        or format_info or macro_info:
                     primary = "motif"
                 else:
                     primary = "genome"
                 texts = [str(h.get("rule", "")) for h in yara_hits]
                 texts += [str(x) for x in (factors.get("keywords") or [])]
                 texts += [str(h.get("kind", "")) for h in heuristic_hits]
-                if isinstance(cobra_info, dict):
+                if isinstance(macro_info, dict):
+                    texts += [str(x) for x in (macro_info.get("reasons") or [])[:3]]
+                if isinstance(format_info, dict):
+                    texts += [str(format_info.get("kind") or "")]
+                    texts += [str(x) for x in (format_info.get("reasons") or [])[:2]]
+                if isinstance(script_info, dict):
+                    texts += [str(x) for x in (script_info.get("signals") or [])[:3]]
+                    _si_intent = script_info.get("intent")
+                    if isinstance(_si_intent, dict):
+                        texts += [str(x) for x in (_si_intent.get("families") or [])[:3]]
+                if isinstance(cobra_info, dict) and primary == "cobra":
                     texts += [str(r) for r in (cobra_info.get("reasons") or [])[:4]]
                 detection = build_detection_name(
                     primary,
@@ -3508,9 +3712,19 @@ class ScanEngine:
                 # 让报告能看出「这一条是行为链证据判的」而不是静态模型判的。
                 if hvm_detection:
                     detection = hvm_detection
-                # 意图链判定：用 Intent@muyuer 品牌检测名，标注「语义行为链证据判的」
-                if intent_detection:
-                    detection = intent_detection
+                # 意图链判定：用 Intent@muyuer 品牌检测名，标注「语义行为链证据判的」。
+                # 只在脚本链本身主导判定（primary == motif）时署名，避免覆盖
+                # YARA/模型/行为沙盒的既有检测名。
+                _intent_si = script_info.get("intent") if isinstance(script_info, dict) else None
+                if (
+                    primary == "motif"
+                    and isinstance(_intent_si, dict)
+                    and str(_intent_si.get("verdict") or "clean") != "clean"
+                ):
+                    _intent_fams = [
+                        str(f) for f in (_intent_si.get("families") or [])[:3] if f
+                    ] or ["Generic"]
+                    detection = "Intent@muyuer:Trojan." + ".".join(_intent_fams)
             except Exception:
                 detection = ""
 

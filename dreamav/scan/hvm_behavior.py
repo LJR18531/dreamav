@@ -82,6 +82,13 @@ _REG_DEFENDER_MARKERS = (
     "\\windows defender", "disableantispyware", "disablerealtimemonitoring",
 )
 _REG_IFEO_MARKERS = ("image file execution options",)
+_REG_SERVICE_MARKERS = ("\\system\\currentcontrolset\\services\\", "\\controlset\\services\\")
+_REG_BROWSER_MARKERS = (
+    "\\browser helper objects\\", "\\shell\\open\\command",
+    "\\currentversion\\explorer\\shell folders\\startup",
+)
+_REG_WINLOGON_MARKERS = ("\\currentversion\\winlogon\\",)
+_REG_PERSIST_MARKERS = _REG_RUN_MARKERS + _REG_SERVICE_MARKERS + _REG_BROWSER_MARKERS + _REG_WINLOGON_MARKERS
 
 # 行为结论阈值：HVM 规则 confidence ≥ 此值且 severity=malicious 才判「恶意」。
 MALICIOUS_CONFIDENCE = 0.85
@@ -286,6 +293,90 @@ HVM_RULES: tuple[HvmRule, ...] = (
         ),
         skeleton=("service.create",),
     ),
+    # 进程镂空（映射视图解除 + 写入目标进程 + 远程执行）
+    HvmRule(
+        rule_id="hvm_process_hollow",
+        detection="HVM:Trojan/Injector.gen!Hollow",
+        family="Injector",
+        severity="malicious",
+        confidence=0.95,
+        summary="解除目标进程映射、写入载荷后再从目标进程执行（进程镂空/注入）",
+        stages=(
+            Stage(("inject.unmap",), "解除目标进程节映射"),
+            Stage(("inject.write",), "写入目标进程内存"),
+            Stage(("inject.execute",), "在目标进程触发执行"),
+        ),
+        skeleton=("inject.unmap", "inject.write", "inject.execute"),
+    ),
+    # 窗口消息沙盒探测（公开资料提到的 Edit/EM_GETLINECOUNT/WM_PARENTNOTIFY 组合）
+    HvmRule(
+        rule_id="hvm_ui_sandbox_probe",
+        detection="HVM:Trojan/AntiSandbox.gen!UI",
+        family="AntiSandbox",
+        severity="suspicious",
+        confidence=0.74,
+        summary="向标准控件发送 EM_GETLINECOUNT/WM_SETTEXT/WM_PARENTNOTIFY 组合探测窗口消息环境",
+        stages=(
+            Stage(("ui.edit.probe",), "探测 Edit 控件行数/文本"),
+            Stage(("ui.parent_notify", "ui.edit.settext"), "发送父窗口通知/文本更新"),
+        ),
+        skeleton=("ui.window.create", "ui.edit.probe", "ui.parent_notify"),
+    ),
+    HvmRule(
+        rule_id="hvm_ui_probe_payload",
+        detection="HVM:Trojan/AntiSandbox.gen!UIG",
+        family="AntiSandbox",
+        severity="malicious",
+        confidence=0.87,
+        summary="完成窗口消息环境探测后继续落地/执行/联网载荷",
+        stages=(
+            Stage(("ui.edit.probe",), "窗口消息反沙盒探测"),
+            Stage(("file.write.exec", "file.write.pe", "proc.exec", "net.url"), "后续恶意载荷动作"),
+        ),
+        skeleton=("ui.edit.probe", "file.write.exec", "proc.exec"),
+    ),
+    # 服务创建 + 可执行载荷落地/执行
+    HvmRule(
+        rule_id="hvm_service_persist_exec",
+        detection="HVM:Trojan/MalBehav.gen!SV",
+        family="MalBehav",
+        severity="suspicious",
+        confidence=0.74,
+        summary="运行期创建服务，并伴随可执行文件落地或子进程执行",
+        stages=(
+            Stage(("service.create",), "创建服务"),
+            Stage(("file.write.exec", "file.write.pe", "proc.exec"), "载荷落地或执行"),
+        ),
+        skeleton=("service.create", "file.write.exec", "proc.exec"),
+    ),
+    # IFEO 劫持后执行程序
+    HvmRule(
+        rule_id="hvm_ifeo_exec",
+        detection="HVM:Trojan/DefenseEvasion.gen!IFEORun",
+        family="DefenseEvasion",
+        severity="suspicious",
+        confidence=0.76,
+        summary="写入 IFEO 劫持项后启动相关程序",
+        stages=(
+            Stage(("reg.ifeo",), "写入 IFEO"),
+            Stage(("proc.exec",), "启动被劫持目标程序"),
+        ),
+        skeleton=("reg.ifeo", "proc.exec"),
+    ),
+    # 浏览器注册表劫持 + 执行/联网
+    HvmRule(
+        rule_id="hvm_browser_hijack_exec",
+        detection="HVM:Trojan/BrowserHijack.gen",
+        family="BrowserHijack",
+        severity="suspicious",
+        confidence=0.76,
+        summary="写入浏览器启动/搜索劫持项后伴随程序执行或远程访问",
+        stages=(
+            Stage(("reg.browser",), "写入浏览器劫持项"),
+            Stage(("proc.exec", "net.url"), "执行程序或访问 URL"),
+        ),
+        skeleton=("reg.browser", "proc.exec"),
+    ),
 )
 
 _RULES_BY_ID = {rule.rule_id: rule for rule in HVM_RULES}
@@ -305,6 +396,61 @@ def _is_system_dir(path_low: str) -> bool:
 
 def _has_exec_ext(path_low: str) -> bool:
     return path_low.endswith(EXEC_EXTS)
+
+
+def _is_temp_path(path_low: str) -> bool:
+    p = path_low.replace("/", "\\")
+    return (
+        "\\temp\\" in p
+        or "\\tmp\\" in p
+        or p.startswith("temp\\")
+        or p.startswith("tmp\\")
+        or "\\windows\\temp\\" in p
+        or "\\appdata\\local\\temp\\" in p
+        or p.endswith("\\temp")
+        or p.endswith("\\tmp")
+    )
+
+
+def _cleaned_temp_dirs(events: list[dict[str, Any]]) -> set[str]:
+    """识别写入 PE 后被完整删除并 RemoveDirectory 的临时解包目录。
+
+    这类目录是便携启动器/自解压器的正常自清理行为，不应把其中的
+    write.pe/exec 与 proc.exec 组合当成恶意外投释放。与 Receptor 的
+    同名判定口径一致，但本模块独立实现，保持可单独调用。
+    """
+    deleted: set[str] = set()
+    rmdirs: set[str] = set()
+    written: dict[str, dict[str, Any]] = {}
+    for e in events:
+        if e.get("type") != "file":
+            continue
+        act = str(e.get("action") or "")
+        raw = str(e.get("path") or "").replace("/", "\\").strip().lower()
+        if not raw:
+            continue
+        if act == "delete":
+            deleted.add(raw)
+        elif act == "rmdir":
+            rmdirs.add(raw)
+        elif act == "write":
+            written[raw] = e
+    cleaned: set[str] = set()
+    for d in rmdirs:
+        if not _is_temp_path(d):
+            continue
+        prefix = d + "\\"
+        files = [p for p in written if p.startswith(prefix)]
+        if not files or not all(p in deleted for p in files):
+            continue
+        if not any(written[p].get("starts_pe") or written[p].get("starts_mz") for p in files):
+            continue
+        cleaned.add(d)
+    return cleaned
+
+
+def _in_dirs(path_low: str, dirs: set[str]) -> bool:
+    return any(path_low.startswith(d + "\\") for d in dirs)
 
 
 def _truthy(value: Any) -> bool:
@@ -378,16 +524,22 @@ def _process_tokens(text_low: str) -> list[str]:
 
 def tokenize(events: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """把有序行为事件归一化成 token 序列（保留原始事件序号 ``seq`` 便于溯源）。"""
+    evs = list(_iter_events(events))
+    cleaned_dirs = _cleaned_temp_dirs(evs)
     out: list[dict[str, Any]] = []
-    for seq, event in enumerate(_iter_events(events)):
+    for seq, event in enumerate(evs):
         kind = str(event.get("type") or "")
         api = str(event.get("api") or "")
         action = str(event.get("action") or "")
         detail = str(event.get("detail") or "")
 
         if kind == "file":
-            path = str(event.get("path") or "")
+            path = str(event.get("path") or "").replace("/", "\\")
             path_low = path.lower()
+            if path_low and _in_dirs(path_low, cleaned_dirs):
+                # 临时解包目录在样本运行期间被完整删除：属启动器/安装器自清理，
+                # 不将其中载荷写入/执行当作外投释放恶意行为。
+                continue
             if action == "write":
                 if _truthy(event.get("starts_pe")) or _truthy(event.get("starts_mz")):
                     _emit(out, seq, "file.write.pe", api, detail or path)
@@ -395,18 +547,18 @@ def tokenize(events: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
                     _emit(out, seq, "file.write.exec", api, path_low)
                     if _is_system_dir(path_low):
                         _emit(out, seq, "file.write.system_exec", api, path_low)
-                elif _is_system_dir(path_low):
-                    # 写进系统目录但不是可执行扩展名（如释放依赖 DLL 之外的配置）不单列
-                    pass
             elif action == "copy":
-                target = detail.split("->")[-1] if "->" in detail else (path or detail)
-                target_low = target.strip().strip('"').lower()
+                target = detail.split("->")[-1] if "->" in detail else (event.get("dst") or path or detail)
+                target_low = str(target).strip().strip('"').replace("/", "\\").lower()
+                if target_low and _in_dirs(target_low, cleaned_dirs):
+                    continue
                 if _has_exec_ext(target_low):
                     _emit(out, seq, "file.copy.exec", api, target_low)
                     if _is_system_dir(target_low):
                         _emit(out, seq, "file.copy.system_exec", api, target_low)
-            elif action in ("delete", "move"):
-                _emit(out, seq, "file.delete", api, path_low or detail)
+            elif action in ("delete", "move", "rename"):
+                _emit(out, seq, "file.delete" if action != "rename" else "file.rename",
+                      api, path_low or detail.lower())
 
         elif kind in ("process", "string") and action in ("create", "create_process", "shell_execute", "winexec"):
             # 命令行可能藏在 cmdline 或 detail（壳/CRT 层的 ShellExecute 记录参数在 detail）；
@@ -419,8 +571,15 @@ def tokenize(events: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
             text_low = text.lower()
             if not text_low:
                 continue
+            if cleaned_dirs and any(d + "\\" in text_low for d in cleaned_dirs):
+                continue
             for token in _process_tokens(text_low):
                 _emit(out, seq, token, api, text_low)
+
+        elif kind == "memory":
+            prot = int(event.get("prot") or 0)
+            if event.get("exec_dynamic") or (prot & 0xF0) or action in ("exec", "protect_exec"):
+                _emit(out, seq, "mem.exec", api, detail)
 
         elif kind == "registry" and action == "set":
             key_low = str(event.get("key") or detail or "").lower()
@@ -430,16 +589,25 @@ def tokenize(events: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
                 _emit(out, seq, "defense.defender_disable", api, key_low)
             if any(marker in key_low for marker in _REG_IFEO_MARKERS):
                 _emit(out, seq, "reg.ifeo", api, key_low)
+            if any(marker in key_low for marker in _REG_SERVICE_MARKERS):
+                _emit(out, seq, "reg.service", api, key_low)
+            if any(marker in key_low for marker in _REG_BROWSER_MARKERS):
+                _emit(out, seq, "reg.browser", api, key_low)
+            if any(marker in key_low for marker in _REG_PERSIST_MARKERS):
+                _emit(out, seq, "reg.persist.any", api, key_low)
 
         elif kind == "network":
             if action in ("http_request", "open_url") or event.get("url"):
                 _emit(out, seq, "net.url", api, str(event.get("url") or detail).lower())
 
         elif kind == "injection":
-            if api in ("WriteProcessMemory", "NtWriteVirtualMemory"):
+            if api in ("NtUnmapViewOfSection", "ZwUnmapViewOfSection") or action == "unmap":
+                _emit(out, seq, "inject.unmap", api, detail)
+            elif api in ("WriteProcessMemory", "NtWriteVirtualMemory", "WriteVirtualMemory",
+                         "RtlWriteProcessMemory"):
                 _emit(out, seq, "inject.write", api, detail)
             elif api in ("CreateRemoteThread", "CreateRemoteThreadEx", "NtCreateThreadEx",
-                         "QueueUserAPC", "SetThreadContext", "RtlCreateUserThread"):
+                         "QueueUserAPC", "NtQueueApcThread", "SetThreadContext", "RtlCreateUserThread"):
                 _emit(out, seq, "inject.execute", api, detail)
 
         elif kind == "clipboard" and action == "set":
@@ -449,6 +617,21 @@ def tokenize(events: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
 
         elif kind == "service" and action == "create":
             _emit(out, seq, "service.create", api, detail)
+
+        elif kind == "ui":
+            if action == "register_class":
+                _emit(out, seq, "ui.class.register", api, str(event.get("class_name") or detail).lower())
+            elif action == "create_window":
+                _emit(out, seq, "ui.window.create", api, str(event.get("class_name") or detail).lower())
+            elif action == "send_message":
+                msg = int(event.get("msg") or 0) & 0xFFFFFFFF
+                cls = str(event.get("class_name") or "").lower()
+                if msg == 0x00BA and cls in ("edit", ""):
+                    _emit(out, seq, "ui.edit.probe", api, f"EM_GETLINECOUNT {cls}")
+                if msg == 0x0210:
+                    _emit(out, seq, "ui.parent_notify", api, f"WM_PARENTNOTIFY {cls}")
+                if msg == 0x000C and cls in ("edit", "combobox"):
+                    _emit(out, seq, "ui.edit.settext", api, f"WM_SETTEXT {cls}")
 
     return out
 

@@ -58,12 +58,14 @@ class ECSAv3(ECSAv2):
         cats = self.cat_table[ids.clamp(0, self.cfg.vocab_size - 1)]
         m = mask.to(torch.float32)
         denom = m.sum(dim=1, keepdim=True).clamp(min=1.0)
-        cols = []
-        for c in range(self.cfg.n_categories):
-            cols.append((((cats == c) & mask).to(torch.float32).sum(1, keepdim=True) / denom))
+        # 一次 one-hot 统计 12 类计数，替代逐类 (cats==c)&mask 扫描。
+        n_cats = self.cfg.n_categories
+        selected = torch.where(mask, cats, torch.full_like(cats, n_cats))
+        counts = F.one_hot(selected, num_classes=n_cats + 1)[..., :n_cats].to(torch.float32)
+        counts = counts.sum(dim=1)
         length = denom / float(self.cfg.seq_len)
         invalid = (((ids == MASK_ID) & mask).to(torch.float32).sum(1, keepdim=True) / denom)
-        return self.stats_proj(torch.cat(cols + [length, invalid], dim=-1))
+        return self.stats_proj(torch.cat([counts / denom, length, invalid], dim=-1))
 
     def forward(self, ids: torch.Tensor, return_attention: bool = False):
         if ids.ndim != 2 or ids.shape[1] != self.cfg.seq_len:
@@ -71,7 +73,7 @@ class ECSAv3(ECSAv2):
         ids = ids.long()
         mask = ids.ne(self.cfg.pad_id)
         cat = self.cat_table[ids.clamp(0, self.cfg.vocab_size - 1)]
-        pos = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)
+        pos = self.pos_ids[: ids.shape[1]].unsqueeze(0)
         x = self.token_emb(ids) + self.cat_emb(cat) + self.pos_emb(pos)
         x = self.in_norm(x)
         x = self.stem(x, mask)

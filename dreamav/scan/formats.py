@@ -296,7 +296,6 @@ def looks_like_rtf(data: bytes) -> bool:
 
 def _rtf_embedded_pe(data: bytes) -> bool:
     """检查 RTF 的 \\objdata 十六进制块里是否藏着 PE。"""
-    low = data.lower()
     for match in _HEX_BLOB_RE.finditer(data):
         blob = match.group(1)
         if len(blob) > 4 * 1024 * 1024:
@@ -391,6 +390,133 @@ def _decode_html_obfuscation(text: str, depth: int = 0) -> str:
     return out
 
 
+_HTML_SCRIPT_BLOCK_RE = re.compile(r"<script([^>]*)>(.*?)</script>", re.I | re.S)
+_HTML_EVENT_ATTR_RE = re.compile(
+    r"""(?is)\bon[a-z]{3,20}\s*=\s*(?:"([^"]{12,})"|'([^']{12,})'|([^\s>]{15,}))"""
+)
+_HTML_URL_SCHEME_RE = re.compile(
+    r"""(?is)\b(?:href|src|action|formaction|xlink:href)\s*=\s*"""
+    r"""(?:"\s*(javascript|vbscript):([^"]+)"|'\s*(javascript|vbscript):([^']+)'|"""
+    r"""(javascript|vbscript):([^\s>]+))"""
+)
+
+
+def _html_embedded_script_candidates(text: str) -> list[tuple[str, str, str]]:
+    """提取 HTML/HTA 中的可执行脚本片段（script 块、事件属性、javascript:/vbscript: 链接）。"""
+    import html as _html_lib
+
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for match in list(_HTML_SCRIPT_BLOCK_RE.finditer(text))[:8]:
+        attrs = (match.group(1) or "").lower()
+        body = match.group(2) or ""
+        if len(body.strip()) < 20:
+            continue
+        if re.search(r"\bsrc\s*=", attrs):
+            continue
+        if re.search(
+            r"type\s*=\s*[\"']?(?:application/(?:ld\+)?json|text/template|text/x-template)",
+            attrs,
+        ):
+            continue
+        is_vbs = "vbscript" in attrs or (
+            "language=\"vbs" in attrs or "language='vbs" in attrs
+        )
+        key = body.strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(("vbs" if is_vbs else "js", body, "script"))
+    event_count = 0
+    for match in _HTML_EVENT_ATTR_RE.finditer(text):
+        raw = next((g for g in match.groups() if g), "")
+        code = _html_lib.unescape(raw or "").strip()
+        if len(code) < 12 or code in seen:
+            continue
+        if re.match(r"(?i)^(?:return\s+(?:false|true)|void\s*\(?\s*0\s*\)?)\s*;?$", code):
+            continue
+        seen.add(code)
+        candidates.append(("js", code, "event"))
+        event_count += 1
+        if event_count >= 8:
+            break
+    url_count = 0
+    for match in _HTML_URL_SCHEME_RE.finditer(text):
+        if match.group(1):
+            scheme, raw = match.group(1), match.group(2)
+        elif match.group(3):
+            scheme, raw = match.group(3), match.group(4)
+        else:
+            scheme, raw = match.group(5), match.group(6)
+        code = _html_lib.unescape(raw or "").strip()
+        if scheme.lower() == "javascript":
+            try:
+                from urllib.parse import unquote
+
+                if re.search(r"(?i)%[0-9a-f]{2}", code):
+                    code = unquote(code)
+            except Exception:
+                pass
+        if len(code) < 8 or code in seen:
+            continue
+        seen.add(code)
+        candidates.append(
+            ("vbs" if scheme.lower() == "vbscript" else "js", code, "url")
+        )
+        url_count += 1
+        if url_count >= 4:
+            break
+    return candidates
+
+
+def _scan_html_embedded_script(text: str) -> FormatFinding | None:
+    """把 HTML/HTA 内嵌 JS/VBScript 交给脚本意图引擎做去混淆与行为判定。"""
+    try:
+        from .script_intent import analyze_text as _script_intent_analyze
+    except Exception:
+        return None
+    try:
+        candidates = _html_embedded_script_candidates(text)
+    except Exception:
+        return None
+    for kind, body, origin in candidates:
+        try:
+            result = _script_intent_analyze(
+                body, filename=f"embedded.{kind}", kind=kind
+            )
+        except Exception:
+            continue
+        if result.verdict not in ("suspicious", "malicious"):
+            continue
+        score = float(getattr(result, "score", 0.0) or 0.0)
+        if score < 0.35:
+            continue
+        verdict = "malicious" if result.verdict == "malicious" else "suspicious"
+        mapped = 0.86 if verdict == "malicious" else max(0.45, min(0.8, score))
+        reasons = list(getattr(result, "reasons", []) or [])
+        detail = reasons[0] if reasons else "内嵌脚本行为链可疑"
+        signals = ["html_embedded_script_intent"]
+        if origin == "event":
+            signals.append("html_inline_event_intent")
+        elif origin == "url":
+            signals.append("html_inline_url_intent")
+        signals.extend(
+            s for s in list(getattr(result, "signals", []) or [])[:4]
+            if s not in signals
+        )
+        prefix = (
+            "HTML/HTA 事件属性/脚本链接"
+            if origin in ("event", "url")
+            else "HTML/HTA 内嵌脚本"
+        )
+        return FormatFinding(
+            "html", verdict, round(mapped, 4),
+            [f"{prefix}命中脚本意图检测：{detail}"],
+            signals,
+        )
+    return None
+
+
 def _scan_html(data: bytes, label: str) -> FormatFinding | None:
     if not looks_like_html(data):
         return None
@@ -463,6 +589,10 @@ def _scan_html(data: bytes, label: str) -> FormatFinding | None:
             ["HTML 脚本 eval + ActiveX/Shell + 远程 URL（动态加载执行）"],
             ["html_eval_activex"],
         )
+    # 兜底：常规规则未命中时，把内联 JS/VBScript 交给脚本意图引擎做重度混淆还原
+    embedded = _scan_html_embedded_script(decoded)
+    if embedded is not None:
+        return embedded
     return None
 
 
@@ -503,6 +633,11 @@ def _scan_ole_structure(data: bytes, label: str) -> FormatFinding | None:
         entries = list(ole.listdir())
         names = ["/".join(entry) for entry in entries]
         low_names = [name.lower() for name in names]
+        # 只有 Root Entry、没有任何流的空 CFB 是合法占位容器：Office/Delphi 等
+        # 程序会在 Temp 生成 1.5KB/16KB 的 ~DF*.TMP（仅 512B 头 + 空目录）。
+        # 这类文件没有任何可执行内容，不能因为“没有 SummaryInformation”报可疑。
+        if not entries:
+            return None
         # Windows Installer (MSI/MSP) 也是 CFB：`!_StringData`/`!_Tables` 等
         # 是安装数据库，里面出现 MZ 流是正常的嵌入载荷。不能按“漏洞文档”处理。
         msi_markers = {"_stringdata", "_tables", "_columns", "_stringpool", "_streams"}
@@ -909,6 +1044,41 @@ _ELF_STRONG = (
     b"wanpppconnection", b"snquery: 127.0.0.1:aaaaaa:xsvr",
 )
 _ELF_LOADER = (b"/bin/busybox", b"busybox", b"watchdog", b"wget ", b"chmod ", b"telnet")
+_ELF_MARKERS = _ELF_STRONG + _ELF_LOADER
+_ELF_SAMS_CAPACITY = 512
+_ELF_SAMS_RETRY_CAP = 65536
+
+
+def _elf_marker_hits(low: bytes) -> tuple[list[bytes], int] | None:
+    """Anvil-SAMS 一次扫完强特征与 loader 特征；返回 (strong_hits, loader_count)。
+
+    None 表示后端不可用/被容量截断，调用方回退旧的逐条 ``in``。与旧实现相比
+    只改变匹配方式，命中列表顺序仍按 ``_ELF_STRONG`` 原顺序。
+    """
+    try:
+        from . import sams as sams_mod
+
+        matcher = sams_mod.cached_literal_matcher(_ELF_MARKERS)
+        if matcher is None:
+            return None
+        matches, total = matcher.search(low, capacity=_ELF_SAMS_CAPACITY)
+        if total > len(matches):
+            if total > _ELF_SAMS_RETRY_CAP:
+                return None
+            matches, total = matcher.search(low, capacity=total)
+            if total > len(matches):
+                return None
+        hit_ids: set[int] = set()
+        for pid, _pos in matches:
+            if not 0 <= pid < len(_ELF_MARKERS):
+                return None
+            hit_ids.add(pid)
+        strong = [marker for idx, marker in enumerate(_ELF_STRONG) if idx in hit_ids]
+        offset = len(_ELF_STRONG)
+        loader = sum(1 for idx in range(len(_ELF_LOADER)) if offset + idx in hit_ids)
+        return strong, loader
+    except Exception:  # noqa: BLE001 - 原生后端异常回退旧路径
+        return None
 
 
 def _elf_header(data: bytes) -> tuple[int, int, int, int, int] | None:
@@ -1022,9 +1192,14 @@ def _scan_elf(data: bytes, label: str) -> FormatFinding | None:
         return None
     arch = _ELF_MACHINES.get(machine, f"machine-{machine}")
     low = data[: 4 * 1024 * 1024].lower()
-    markers = [m.decode() for m in _ELF_STRONG if m in low]
+    marker_hits = _elf_marker_hits(low)
+    if marker_hits is None:
+        markers = [m.decode() for m in _ELF_STRONG if m in low]
+        loader = sum(1 for m in _ELF_LOADER if m in low)
+    else:
+        raw_markers, loader = marker_hits
+        markers = [m.decode() for m in raw_markers]
     stripped = int(e_shoff) == 0 or int(e_shnum) == 0
-    loader = sum(1 for m in _ELF_LOADER if m in low)
     combo_markers: list[str] = []
     if b"/tmp/encoder" in low and b"/proc/%d/exe" in low and b"/proc/%d/stat" in low:
         combo_markers.append("mirai_proc_encoder")

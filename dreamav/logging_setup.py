@@ -8,16 +8,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import logging.handlers
+import os
 import sys
 from pathlib import Path
 
-from .config import DATA_DIR
+from .config import DATA_DIR, PROJECT_ROOT
 
 LOGGER_NAME = "dreamav"
 LOG_DIR = DATA_DIR / "logs"
-LOG_FILE = LOG_DIR / "dreamav.log"
+LOG_FILE: Path | None = LOG_DIR / "dreamav.log"
 
 _FORMAT = "%(asctime)s %(levelname)-5s [%(name)s] %(message)s"
 _DATEFMT = "%Y-%m-%d %H:%M:%S"
@@ -31,27 +33,44 @@ def setup_logging(
     console: bool = True,
     max_bytes: int = 8 * 1024 * 1024,
     backups: int = 3,
-) -> Path:
-    """配置根日志器，返回实际使用的日志文件路径。重复调用无副作用。"""
-    global _configured
-    target = Path(file_path) if file_path else LOG_FILE
-    target.parent.mkdir(parents=True, exist_ok=True)
-
+) -> Path | None:
+    """返回实际日志路径；冻结包默认日志无法落盘时保留控制台，返回 None。"""
+    global _configured, LOG_FILE, LOG_DIR
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(level)
 
-    if _configured:
-        return target
+    if _configured or LOG_FILE is None:
+        return LOG_FILE
 
     formatter = logging.Formatter(_FORMAT, datefmt=_DATEFMT)
+    targets = [Path(file_path) if file_path else LOG_FILE]
+    allow_fallback = not file_path and getattr(sys, "frozen", False)
+    if allow_fallback:
+        # 仅回退应用日志；按安装目录隔离，绝不改动规则、访问控制或隔离历史。
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        if local.is_absolute():
+            key = hashlib.sha256(os.fsencode(os.path.normcase(PROJECT_ROOT))).hexdigest()[:16]
+            targets.append(local / "DreamAV" / key / "logs" / LOG_FILE.name)
 
-    file_handler = logging.handlers.RotatingFileHandler(
-        target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
-    )
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
+    for target in targets:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.handlers.RotatingFileHandler(
+                target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
+            )
+        except OSError:
+            if not allow_fallback:
+                raise
+            continue
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+        LOG_FILE, LOG_DIR = target, target.parent
+        break
+    else:
+        LOG_FILE = None
+        logger.addHandler(logging.NullHandler())
 
-    if console:
+    if console and sys.stderr is not None:
         stream = logging.StreamHandler(sys.stderr)
         stream.setFormatter(formatter)
         stream.setLevel(logging.WARNING)  # 控制台只显示警告以上，避免刷屏
@@ -59,8 +78,11 @@ def setup_logging(
 
     logger.propagate = False
     _configured = True
-    logger.info("日志系统就绪 -> %s", target)
-    return target
+    if LOG_FILE is None:
+        logger.warning("应用日志不可写，本次运行不记录文件日志")
+    else:
+        logger.info("日志系统就绪 -> %s", LOG_FILE)
+    return LOG_FILE
 
 
 def get_logger(name: str = "core") -> logging.Logger:
@@ -78,6 +100,8 @@ def tail(path: Path | str | None = None, lines: int = 400) -> list[str]:
     except (TypeError, ValueError):
         wanted = 400
     target = Path(path) if path else LOG_FILE
+    if target is None:
+        return []
     try:
         if not target.is_file():
             return []
@@ -120,6 +144,8 @@ def clear_log_file(path: Path | str | None = None, backups: bool = True) -> int:
     - 同时清理数字轮转备份（.1/.2/.3），不触碰非数字后缀文件。
     """
     target = Path(path) if path else LOG_FILE
+    if target is None:
+        return 0
     freed = 0
     cleared_by_handler = False
     logger = logging.getLogger(LOGGER_NAME)

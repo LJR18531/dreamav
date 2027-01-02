@@ -28,7 +28,56 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+
+
+def _sanitize_score(score: float | None) -> float | None:
+    """模型输出必须是 [0,1] 有限概率；NaN/Inf 视为该引擎未产出分数。
+
+    NaN 直接进入加权平均会让最终 score 变成 NaN，随后与阈值比较全为 False
+    而被误判成 CLEAN；对安全产品来说宁可退化为单引擎结果，也不能静默放行。
+    """
+    if score is None:
+        return None
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return float(min(max(value, 0.0), 1.0))
+
+
+def calibrate_probability(probability: float, temperature: float = 1.0,
+                          bias: float = 0.0) -> float:
+    """Logit 空间的温度缩放 + 偏置校准（保序，不改 AUC，只改阈值工作点）。
+
+    ``temperature > 1`` 压缩极端置信度，常用于纠正过自信的 CNN；``bias < 0``
+    在同等排序下压低误报倾向。默认 1.0/0.0 为恒等变换。
+    """
+    p = _sanitize_score(probability)
+    if p is None:
+        return 0.0
+    p = min(max(p, 1e-6), 1.0 - 1e-6)
+    logit = math.log(p / (1.0 - p))
+    try:
+        scale = float(temperature)
+    except (TypeError, ValueError):
+        scale = 1.0
+    if not math.isfinite(scale) or scale <= 0:
+        scale = 1.0
+    try:
+        shift = float(bias)
+    except (TypeError, ValueError):
+        shift = 0.0
+    if not math.isfinite(shift):
+        shift = 0.0
+    z = logit / scale + shift
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
 
 
 @dataclass
@@ -54,6 +103,8 @@ def fuse(
     disagreement_lift: bool = True,
     tree_protect_threshold: float = 0.0,
     tree_protect_margin: float = 0.0,
+    cnn_temperature: float = 1.0,
+    cnn_bias: float = 0.0,
 ) -> FusionOutcome:
     """融合各引擎的 0-1 分数，返回最终分数与说明。
 
@@ -61,12 +112,17 @@ def fuse(
     0.99 以上，短路必然制造误报。需要时可通过配置显式打开。
     """
     scores: dict[str, float] = {}
-    if tree_score is not None:
-        scores["tree"] = float(tree_score)
-    if cnn_score is not None:
-        scores["cnn"] = float(cnn_score)
-    if vision_score is not None:
-        scores["vision"] = float(vision_score)
+    tree_clean = _sanitize_score(tree_score)
+    cnn_clean = _sanitize_score(cnn_score)
+    if cnn_clean is not None and (cnn_temperature != 1.0 or cnn_bias != 0.0):
+        cnn_clean = calibrate_probability(cnn_clean, cnn_temperature, cnn_bias)
+    if tree_clean is not None:
+        scores["tree"] = tree_clean
+    if cnn_clean is not None:
+        scores["cnn"] = cnn_clean
+    vision_clean = _sanitize_score(vision_score)
+    if vision_clean is not None:
+        scores["vision"] = vision_clean
 
     if not scores:
         return FusionOutcome(0.0, {}, note="无可用引擎")
@@ -118,9 +174,10 @@ def fuse(
                 f"（tree={scores.get('tree')}, cnn={scores.get('cnn')}），分歧抬分已关闭，按加权处理，建议人工复核"
             )
         elif top >= 0.9:
+            tree_txt = f"{tree_value:.3f}" if tree_value is not None else "缺失"
             note = (
                 f"引擎分歧 {disagreement:.2f}（tree={scores.get('tree')}, cnn={scores.get('cnn')}），"
-                f"但结构模型明确判清白（{tree_value:.3f}），按结构模型为准"
+                f"但结构模型明确判清白（{tree_txt}），按结构模型为准"
             )
         else:
             note = (

@@ -194,7 +194,7 @@ def analyze_default_route(record: dict[str, Any],
         if not on_link:
             candidates.append("medium")
             row["issues"].append("gateway_off_subnet")
-            detail = f"（该接口未解析到本地地址）" if not same_iface else ""
+            detail = "（该接口未解析到本地地址）" if not same_iface else ""
             row["reasons"].append(
                 f"默认路由下一跳 {hop_obj} 不在接口 {iface} 的任何本地子网内{detail}，"
                 "可能被添加了异常路由，或为 VPN/点对点链路，请确认来源")

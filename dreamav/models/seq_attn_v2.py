@@ -282,6 +282,17 @@ class SeqAttnV2Classifier(nn.Module):
             return logits, {"seg_gate": gates.squeeze(-1), "seg_cls": cls_out, "valid": valid}
         return logits
 
+    def predict_proba(self, tokens: torch.Tensor) -> torch.Tensor:
+        """推理便捷接口：eval + inference_mode + sigmoid。"""
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.inference_mode():
+                return torch.sigmoid(self.forward(tokens))
+        finally:
+            if was_training:
+                self.train()
+
     @property
     def num_parameters(self) -> int:
         return parameter_count(self)

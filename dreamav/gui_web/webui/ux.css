@@ -958,3 +958,29 @@ html[data-theme] .enh-report-actions button[disabled] { opacity: 0.5; cursor: de
   .ux-global-progress > span { animation: none !important; transform: none; width: 100%; opacity: 0.8; }
   .ux-conn-dot { animation: none !important; }
 }
+/* ------------------------------------------------------------ 扫描断点续扫 / 当前文件 / 暂停 */
+.scan-resume-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 10px 0 2px;
+  padding: 10px 14px;
+  border: 1px solid var(--c-accent-line, var(--c-line, #d0d5dd));
+  border-radius: 12px;
+  background: var(--c-surface, #fff);
+  color: var(--c-text, #101828);
+  font-size: 12.5px;
+}
+.scan-resume-bar[hidden] { display: none; }
+.scan-resume-text { line-height: 1.5; min-width: 0; }
+.scan-resume-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.progress-current {
+  margin-top: 6px;
+  color: var(--c-muted, #667085);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.progress-current[hidden] { display: none; }

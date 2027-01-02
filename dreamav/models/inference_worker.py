@@ -38,10 +38,24 @@ def _numpy():
         return None
 
 
+_B64_ARRAY_PREFIX = "ndarray_b64:"
+_B64_ARRAY_MIN_SIZE = 32
+
+
 def _encode_value(value: Any) -> dict[str, Any]:
     np = _numpy()
     if np is not None and isinstance(value, np.ndarray):
-        return {"dtype": str(value.dtype), "shape": [int(x) for x in value.shape],
+        shape = [int(x) for x in value.shape]
+        # 大数组走紧凑的二进制 base64：JSON 列表编码 1653 维 float32 约 30KB，
+        # 且 worker 侧 json.loads 的逐项转 float 很慢；base64 体积约 1/3、解码近零成本。
+        if (value.size >= _B64_ARRAY_MIN_SIZE and not value.dtype.hasobject
+                and value.dtype.kind in "biufc"):
+            contiguous = np.ascontiguousarray(value)
+            raw = contiguous.tobytes()
+            return {"dtype": _B64_ARRAY_PREFIX + str(contiguous.dtype),
+                    "shape": shape,
+                    "data": base64.b64encode(raw).decode("ascii")}
+        return {"dtype": str(value.dtype), "shape": shape,
                 "data": value.tolist()}
     if isinstance(value, (list, tuple)):
         return {"dtype": "", "shape": [], "data": _jsonable(value)}
@@ -80,6 +94,21 @@ def _decode_value(payload: Any) -> Any:
     if dtype == "str":
         return str(data)
     np = _numpy()
+    if dtype.startswith(_B64_ARRAY_PREFIX):
+        if np is None or not isinstance(data, str):
+            return data
+        try:
+            arr_dtype = np.dtype(dtype[len(_B64_ARRAY_PREFIX):])
+            raw = base64.b64decode(data.encode("ascii"), validate=True)
+            arr = np.frombuffer(raw, dtype=arr_dtype).copy()
+            expected_shape = [int(x) for x in shape]
+            if expected_shape and int(np.prod(expected_shape)) != arr.size:
+                return data
+            if expected_shape:
+                arr = arr.reshape(expected_shape)
+            return arr
+        except Exception:  # noqa: BLE001
+            return data
     if np is None or not dtype or not isinstance(data, list):
         return data
     try:
@@ -218,6 +247,8 @@ class InferenceWorkerClient:
         self.requests = 0
         self.errors = 0
         self.last_error = ""
+        # 已确认加载到当前 worker 的 (model_path, preference)；worker 重启必须清空。
+        self._loaded_key: tuple[str, str | None] | None = None
 
     @property
     def pid(self) -> int | None:
@@ -256,6 +287,7 @@ class InferenceWorkerClient:
         self._reader.start()
 
     def _stop_locked(self) -> None:
+        self._loaded_key = None
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -355,19 +387,29 @@ class InferenceWorkerClient:
                     raise
 
     def describe(self, model_path: str, *, preference: str | None = None) -> dict[str, Any]:
-        response = self.request({"cmd": "load", "model_path": str(model_path),
-                                 "preference": preference})
+        key = (str(model_path), preference)
+        with self._lock:
+            response = self.request({"cmd": "load", "model_path": key[0],
+                                     "preference": preference})
+            self._loaded_key = key
         return {"inputs": _metadata_rows(response.get("inputs")),
                 "outputs": _metadata_rows(response.get("outputs")),
                 "providers": [str(p) for p in response.get("providers") or []]}
 
     def run(self, model_path: str, outputs: list[str] | None, feed: dict[str, Any],
             *, preference: str | None = None) -> list[Any]:
-        # load is idempotent and ensures the worker has the right model loaded.
-        self.describe(model_path, preference=preference)
-        response = self.request({
-            "cmd": "run", "outputs": outputs, "feed": encode_feed(feed),
-        })
+        key = (str(model_path), preference)
+        payload = {"cmd": "run", "outputs": outputs, "feed": encode_feed(feed)}
+        # 同一模型连续推理不再每次重发 load/describe；worker 重启后自动重新加载一次。
+        with self._lock:
+            if self._loaded_key != key or self._proc is None or self._proc.poll() is not None:
+                self.describe(key[0], preference=preference)
+            try:
+                response = self.request(payload, retry=False)
+            except WorkerError:
+                self._loaded_key = None
+                self.describe(key[0], preference=preference)
+                response = self.request(payload, retry=True)
         return [_decode_value(item) for item in (response.get("outputs") or [])]
 
 

@@ -279,8 +279,6 @@ def analyze_task(record: dict[str, Any]) -> dict[str, Any]:
         issues.append("parse_error")
         reasons.append(f"任务定义损坏：{parse_error}")
 
-    exec_actions = [a for a in actions if isinstance(a, dict) and a.get("type", "exec") == "exec"]
-    com_actions = [a for a in actions if isinstance(a, dict) and a.get("type") == "com"]
     primary_command = ""
     primary_arguments = ""
     primary_dir = ""

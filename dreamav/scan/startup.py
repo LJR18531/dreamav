@@ -123,7 +123,6 @@ def _resolve_lnk(path: str) -> tuple[str, str]:
             if offset + 8 > len(data):
                 return "", ""
             info_size = int.from_bytes(data[offset:offset + 4], "little")
-            header_size = int.from_bytes(data[offset + 4:offset + 8], "little")
             info_flags = int.from_bytes(data[offset + 8:offset + 12], "little")
             local_offset = int.from_bytes(data[offset + 16:offset + 20], "little")
             suffix_offset = int.from_bytes(data[offset + 24:offset + 28], "little")

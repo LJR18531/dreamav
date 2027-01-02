@@ -64,6 +64,8 @@
     scanFiles: [],
     byId: new Map(),
     expanded: new Set(),
+    selecting: false,
+    selected: new Set(),
     seq: 0,
     loading: false,
     exporting: false,
@@ -627,6 +629,7 @@
     applyWrap();
     updateLiveIndicator();
     updateSettingsLabel();
+    syncSelectUi();
   }
 
   function updateLiveIndicator() {
@@ -870,7 +873,9 @@
     return (rows.length ? `<div class="log-detail-grid">${rows.join('')}</div>` : '')
       + '<div class="log-raw-head"><span>原始日志</span><span class="log-raw-actions">'
       + `<button class="mini-btn" type="button" data-log-copy-fields="${htmlEscape(rec.id)}">复制全部字段</button>`
-      + `<button class="mini-btn" type="button" data-log-copy-raw="${htmlEscape(rec.id)}">复制原文</button></span></div>`
+      + `<button class="mini-btn" type="button" data-log-copy-raw="${htmlEscape(rec.id)}">复制原文</button>`
+      + `<button class="mini-btn log-one-export-btn" type="button" data-log-export-one="${htmlEscape(rec.id)}" aria-haspopup="menu" aria-expanded="false" title="导出这条日志（CSV / TXT / HTML / JSON）">导出本条 ▾</button>`
+      + '</span></div>'
       + rawBlock + blockActions;
   }
 
@@ -905,7 +910,8 @@
     const categoryHtml = rec.category
       ? `<span class="log-item-category" title="分类：${htmlEscape(rec.category)}">${highlight(rec.category, tokens)}</span>`
       : '<span class="log-item-category"></span>';
-    return `<article class="log-item" data-id="${htmlEscape(id)}" data-level="${lv}" tabindex="0" role="button" aria-expanded="false">`
+    return `<article class="log-item${state.selected.has(id) ? ' is-picked' : ''}" data-id="${htmlEscape(id)}" data-level="${lv}" tabindex="0" role="button" aria-expanded="false">`
+      + `<label class="log-item-pick" title="勾选这条日志"><input type="checkbox" data-log-pick="${htmlEscape(id)}"${state.selected.has(id) ? ' checked' : ''} aria-label="选择这条日志" /></label>`
       + '<span class="log-item-rail" aria-hidden="true"></span>'
       + '<div class="log-item-main">'
       + '<div class="log-item-head">'
@@ -995,9 +1001,11 @@
   function renderRecords(payload, opts) {
     const list = byId('log-list');
     if (!list) return;
+    closeExportOneMenu();
     const records = state.records || [];
     if (!records.length) {
       renderEmpty(payload);
+      syncSelectUi();
       return;
     }
     let anchor = null;
@@ -1033,6 +1041,7 @@
       }
     }
     updateJumpButton();
+    syncSelectUi();
   }
 
   function findItemEl(list, id) {
@@ -1083,6 +1092,9 @@
     state.byId = new Map(state.records.map((rec) => [String(rec.id || ''), rec]));
     for (const id of Array.from(state.expanded)) {
       if (!state.byId.has(id)) state.expanded.delete(id);
+    }
+    if (state.selected.size) {
+      state.selected = new Set([...state.selected].filter((id) => state.byId.has(id)));
     }
     applySourceMeta(payload);
     updateCategories();
@@ -1172,7 +1184,7 @@
     clearTimer();
     if (!state.started || !state.live) return;
     state.timer = setInterval(() => {
-      if (!state.started || !state.live || document.hidden || state.loading) return;
+      if (!state.started || !state.live || document.hidden || state.loading || state.selecting) return;
       refresh({ silent: true });
     }, POLL_MS);
   }
@@ -1245,6 +1257,7 @@
     state.scanFile = '';
     state.rev = '';
     state.expanded.clear();
+    state.selected.clear();
     state.fallbackTried = true;
     if (opts.user !== false) state.sourceTouched = true;
     if (state.queryTimer) { clearTimeout(state.queryTimer); state.queryTimer = null; }
@@ -1277,6 +1290,69 @@
       item.setAttribute('aria-expanded', 'true');
       if (toggle) toggle.setAttribute('aria-label', '收起日志详情');
     }
+  }
+
+  /* ---------------- 日志批量导出：选择模式 ---------------- */
+  /* 导出按钮文案随选择模式变化：选择模式下导出所选，否则导出当前筛选全部 */
+  function exportButtonLabel() {
+    if (!state.selecting) return '导出';
+    const count = state.selected.size;
+    return count > 0 ? `导出所选（${count}）` : '导出所选';
+  }
+
+  function syncSelectUi() {
+    const center = byId('log-center');
+    if (center) center.classList.toggle('is-select-mode', Boolean(state.selecting));
+    const bar = byId('log-select-bar');
+    if (bar) bar.hidden = !state.selecting;
+    const btn = byId('btn-log-select');
+    if (btn) {
+      const active = Boolean(state.selecting);
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      const label = btn.querySelector('span');
+      if (label) label.textContent = active ? '选择中' : '选择';
+    }
+    const total = (state.records || []).length;
+    const info = byId('log-select-info');
+    if (info) info.textContent = `已选 ${state.selected.size} 条 / 当前 ${total} 条`;
+    // 导出按钮在选择模式下切换为「导出所选（N）」，不另设第二个导出入口
+    const expBtn = byId('btn-log-export');
+    if (expBtn && !expBtn.classList.contains('is-loading')) {
+      const expLabel = expBtn.querySelector('span');
+      if (expLabel) expLabel.textContent = exportButtonLabel();
+      expBtn.title = state.selecting
+        ? (state.selected.size > 0
+          ? `把已选的 ${state.selected.size} 条日志导出为文件`
+          : '请先勾选要导出的日志，再点这里导出所选')
+        : '导出当前筛选结果到所选目录';
+    }
+    const list = byId('log-list');
+    if (list) {
+      list.querySelectorAll('.log-item').forEach((item) => {
+        const id = String(item.dataset.id || '');
+        const picked = state.selected.has(id);
+        item.classList.toggle('is-picked', picked);
+        const box = item.querySelector('[data-log-pick]');
+        if (box) box.checked = picked;
+      });
+    }
+  }
+
+  function setSelecting(on) {
+    const next = Boolean(on);
+    if (!next) state.selected.clear();
+    state.selecting = next;
+    syncSelectUi();
+    if (next && !(state.records || []).length) notify('当前没有可勾选的日志', 'warn');
+  }
+
+  function toggleRecordSelected(id, checked) {
+    const key = String(id || '');
+    if (!key) return;
+    const next = checked === undefined ? !state.selected.has(key) : Boolean(checked);
+    if (next) state.selected.add(key); else state.selected.delete(key);
+    syncSelectUi();
   }
 
   function recordRawText(rec) {
@@ -1331,9 +1407,90 @@
     return copyString(text, `已复制 ${ordered.length} 条日志`);
   }
 
-  async function exportCurrent(fmt = 'txt') {
+  const EXPORT_FORMATS = [
+    ['csv', '表格 · Excel 可直接打开'],
+    ['txt', '纯文本清单'],
+    ['html', '自包含可视化报告'],
+    ['json', '结构化原始数据'],
+  ];
+
+  let exportOneMenu = null;
+  let exportOneAnchor = null;
+  let exportOneDocHandler = null;
+
+  function closeExportOneMenu() {
+    if (exportOneAnchor) exportOneAnchor.setAttribute('aria-expanded', 'false');
+    if (exportOneMenu) exportOneMenu.remove();
+    if (exportOneDocHandler) {
+      document.removeEventListener('click', exportOneDocHandler, true);
+      exportOneDocHandler = null;
+    }
+    exportOneMenu = null;
+    exportOneAnchor = null;
+  }
+
+  function openExportOneMenu(anchor, recordId) {
+    if (!anchor || !recordId) return;
+    const same = exportOneAnchor === anchor && exportOneMenu;
+    closeExportOneMenu();
+    if (same) return;
+    const menu = document.createElement('div');
+    menu.className = 'trace-export-menu log-one-export-menu';
+    menu.setAttribute('role', 'menu');
+    menu.dataset.recordId = recordId;
+    menu.innerHTML = EXPORT_FORMATS
+      .map(([fmt, desc]) => `<button type="button" role="menuitem" data-export-one-fmt="${fmt}"><b>${fmt.toUpperCase()}</b><span>${desc}</span></button>`)
+      .join('');
+    menu.style.position = 'fixed';
+    menu.style.zIndex = '3000';
+    menu.style.right = 'auto';
+    menu.style.top = '0';
+    menu.style.left = '0';
+    menu.style.visibility = 'hidden';
+    menu.hidden = false;
+    document.body.appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    const mw = menu.offsetWidth || 236;
+    const mh = menu.offsetHeight || 180;
+    let left = rect.right - mw;
+    if (left + mw > window.innerWidth - 8) left = Math.max(8, window.innerWidth - mw - 8);
+    if (left < 8) left = 8;
+    let top = rect.bottom + 6;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, rect.top - mh - 6);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.visibility = '';
+    exportOneMenu = menu;
+    exportOneAnchor = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    menu.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-export-one-fmt]');
+      if (!item) return;
+      const fmt = String(item.dataset.exportOneFmt || 'txt');
+      const id = menu.dataset.recordId || '';
+      closeExportOneMenu();
+      exportLogs(fmt, { recordId: id });
+    });
+    exportOneDocHandler = (event) => {
+      if (!exportOneMenu) return;
+      if (exportOneMenu.contains(event.target)) return;
+      if (exportOneAnchor && exportOneAnchor.contains(event.target)) return; // 交给按钮自己切换
+      closeExportOneMenu();
+    };
+    document.addEventListener('click', exportOneDocHandler, true);
+  }
+
+  /* 统一导出入口（全部 / 所选 / 单条共用一套目录选择、调用与提示）：
+     opts.recordId 有值 → 导出该单条；否则选择模式 → 导出所选；否则 → 导出当前筛选全部 */
+  async function exportLogs(fmt = 'txt', opts = {}) {
     if (state.exporting) return;
-    if (!state.records || !state.records.length) {
+    const recordId = String(opts.recordId || '').trim();
+    const mode = recordId ? 'one' : (state.selecting ? 'selected' : 'all');
+    const picked = mode === 'selected'
+      ? (state.records || []).slice().reverse().filter((rec) => state.selected.has(String(rec.id || '')))
+      : [];
+    if (mode === 'selected' && !picked.length) { notify('请先勾选要导出的日志', 'warn'); return; }
+    if (mode === 'all' && !(state.records || []).length) {
       notify('当前筛选条件下没有可导出的日志', 'warn');
       return;
     }
@@ -1347,32 +1504,39 @@
       const hasHost = Boolean(window.chrome && window.chrome.webview);
       if (hasHost) {
         // 桌面宿主有目录选择框：用户取消（返回空）就直接中止
-        let picked = [];
+        let pickedDirs = [];
         try {
-          picked = await invokeApi('pick_folders');
-        } catch { picked = []; }
-        if (!Array.isArray(picked) || !picked.length) return;
-        directory = picked[0];
+          pickedDirs = await invokeApi('pick_folders');
+        } catch { pickedDirs = []; }
+        if (!Array.isArray(pickedDirs) || !pickedDirs.length) return;
+        directory = pickedDirs[0];
       }
       const timeFilter = currentTimeFilter();
       const scanArg = state.source === 'scan' ? state.scanFile : '';
-      const args = directory
-        ? [state.source, state.lines, state.query, state.level, state.category,
-           timeFilter.since, timeFilter.before, scanArg, fmt, directory]
-        : [state.source, state.lines, state.query, state.level, state.category,
-           timeFilter.since, timeFilter.before, scanArg, fmt];
-      const result = await invokeApi('log_export', ...args);
+      const ids = mode === 'selected'
+        ? picked.map((rec) => String(rec.id || '')).filter(Boolean)
+        : [];
+      const result = await invokeApi('log_export', state.source, state.lines, state.query,
+        state.level, state.category, timeFilter.since, timeFilter.before, scanArg, fmt,
+        directory, recordId, ids);
       if (!result || result.ok === false) throw new Error((result && result.error) || '导出失败');
       showExportResult(true, result);
-      notify(`日志已导出（${String(fmt).toUpperCase()}，${Number(result.count) || 0} 条）`);
+      const upper = String(fmt).toUpperCase();
+      notify(mode === 'one'
+        ? `已导出单条日志（${upper}）`
+        : (mode === 'selected'
+          ? `已导出所选 ${Number(result.count) || picked.length} 条日志（${upper}）`
+          : `日志已导出（${upper}，${Number(result.count) || 0} 条）`));
     } catch (error) {
       const message = (error && error.message) || String(error) || '导出失败';
       showExportResult(false, null, message);
-      notify(`导出失败：${message}`, 'warn');
+      notify(mode === 'one'
+        ? `导出单条日志失败：${message}`
+        : (mode === 'selected' ? `导出所选日志失败：${message}` : `导出失败：${message}`), 'warn');
     } finally {
       state.exporting = false;
       if (btn) { btn.disabled = false; btn.classList.remove('is-loading'); }
-      if (label) label.textContent = '导出';
+      if (label) label.textContent = exportButtonLabel();
     }
   }
 
@@ -1837,7 +2001,7 @@
       const btn = byId('btn-log-export');
       if (menu) menu.hidden = true;
       if (btn) btn.setAttribute('aria-expanded', 'false');
-      exportCurrent(item.dataset.exportLog);
+      exportLogs(item.dataset.exportLog);
     });
     document.addEventListener('click', (event) => {
       if (!event.target.closest('#log-export-dropdown')) {
@@ -1846,6 +2010,25 @@
         if (menu && !menu.hidden) menu.hidden = true;
         if (btn) btn.setAttribute('aria-expanded', 'false');
       }
+    });
+    byId('btn-log-select')?.addEventListener('click', () => { setSelecting(!state.selecting); });
+    byId('btn-log-select-exit')?.addEventListener('click', () => { setSelecting(false); });
+    byId('btn-log-select-all')?.addEventListener('click', () => {
+      (state.records || []).forEach((rec) => state.selected.add(String(rec.id || '')));
+      syncSelectUi();
+    });
+    byId('btn-log-select-invert')?.addEventListener('click', () => {
+      const next = new Set();
+      (state.records || []).forEach((rec) => {
+        const id = String(rec.id || '');
+        if (id && !state.selected.has(id)) next.add(id);
+      });
+      state.selected = next;
+      syncSelectUi();
+    });
+    byId('btn-log-select-clear')?.addEventListener('click', () => {
+      state.selected.clear();
+      syncSelectUi();
     });
     byId('btn-log-clear')?.addEventListener('click', () => { clearCurrent(); });
 
@@ -1946,6 +2129,8 @@
         if (reset) { resetFilters(); return; }
         const switcher = event.target.closest('[data-log-switch-source]');
         if (switcher) { switchSource(switcher.dataset.logSwitchSource, { user: true }); return; }
+        const exportOne = event.target.closest('[data-log-export-one]');
+        if (exportOne) { openExportOneMenu(exportOne, exportOne.dataset.logExportOne); return; }
         const copyRaw = event.target.closest('[data-log-copy-raw]');
         if (copyRaw) { copyRecordRaw(copyRaw.dataset.logCopyRaw); return; }
         const cancelBlock = event.target.closest('[data-log-cancel-block]');
@@ -1966,9 +2151,19 @@
           copyString(value, `已复制「${copyField.dataset.logCopyLabel || '字段'}」`);
           return;
         }
+        if (state.selecting && !event.target.closest('.log-item-pick')
+          && !event.target.closest('.log-item-extra') && !event.target.closest('.log-item-toggle')) {
+          const pickedItem = event.target.closest('.log-item');
+          if (pickedItem) { toggleRecordSelected(pickedItem.dataset.id); return; }
+        }
         if (event.target.closest('.log-item-extra')) return;
         const item = event.target.closest('.log-item');
         if (item) toggleExpanded(item);
+      });
+      list.addEventListener('change', (event) => {
+        const pick = event.target.closest('[data-log-pick]');
+        if (!pick) return;
+        toggleRecordSelected(pick.dataset.logPick, pick.checked);
       });
       list.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -1997,6 +2192,12 @@
     // 捕获阶段拦截 Esc：只关闭日志存储弹窗，避免触发全局“关闭侧边面板”的快捷键。
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
+      if (exportOneMenu) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeExportOneMenu();
+        return;
+      }
       const modal = byId('log-settings-modal');
       if (modal && !modal.hidden) {
         event.preventDefault();

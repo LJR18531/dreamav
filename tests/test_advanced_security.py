@@ -643,13 +643,18 @@ def test_webui_advanced_suite_static_assets() -> None:
     js = (web / "advanced_suite.js").read_text(encoding="utf-8")
     css = (web / "advanced_suite.css").read_text(encoding="utf-8")
     app = (web / "app.js").read_text(encoding="utf-8")
-    assert 'data-view="advanced"' in html and 'data-toolbox-target="advanced"' in html
+    assert 'data-view="advanced"' not in html and 'data-toolbox-target="advanced"' not in html
+    # 原高级防护中心 22 张卡已迁入「设置 → 高级设置」折叠分组（界面语言在「软件设置」）
+    for group in ("programs", "account", "network", "engine", "privacy", "overview"):
+        assert f'id="settings-adv-{group}"' in html, group
+    for group in ("programs", "account", "network", "engine", "privacy", "software"):
+        assert f'id="adv-group-{group}"' in html, group
     assert "clarity.css" in html and "clarity.js" in html
     assert "advanced_suite.js" in html and "advanced_suite.css" in html
     assert "DreamAVAdvancedSuite" in js and "window.DreamAVAdvancedSuite" in js
     assert "advanced_status" in js and "advanced_action" in js and "i18n_bundle" in js
     assert ".adv-grid-2" in css
-    assert "'advanced'" in app and "DreamAVAdvancedSuite.open" in app
+    assert "DreamAVAdvancedSuite.open" in app and "name === 'advanced'" in app
     # 前端必须覆盖所有卡片域
     for key in ("install", "driver", "exec", "sensitive", "zerotrust", "logs", "pwdguard", "brute",
                 "traffic", "capture", "encrypted", "web", "heuristic", "zeroday", "accel", "oem",

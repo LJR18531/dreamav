@@ -763,6 +763,9 @@ VB_HELPER_STACK_ARGS = {
     "__vbaVarForInit": 6,
     "__vbaVarForNext": 3,
     "rtcR8ValFromBstr": 1,
+    # rtcVarBstrFromAnsi 是 VB6 高频 Chr()/字符转换辅助（2 个栈参）。原生编译样本
+    # 常在数千个不同调用点重复调用它；不查表会为每个调用点反汇编估算栈清理。
+    "rtcVarBstrFromAnsi": 2,
     "__vbaForEachCollObj": 4,
     "__vbaFreeObj": 0,
     "__vbaFreeObjList": 0,

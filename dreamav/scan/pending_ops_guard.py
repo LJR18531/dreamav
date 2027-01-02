@@ -233,7 +233,6 @@ def _is_system_core_directory(directory: str) -> bool:
     target = _norm_path(directory)
     if not target:
         return False
-    root = _norm_path(_system_root())
     sys32 = _norm_path(os.path.join(_system_root(), "System32"))
     syswow = _norm_path(os.path.join(_system_root(), "SysWOW64"))
     if target in (sys32, syswow):

@@ -88,7 +88,7 @@ class StackFusion:
         Raises on any inconsistency; the engine converts that into a load note
         and falls back to the production tree (never blocks scanning).
         """
-        import lightgbm as lgb
+        from .booster_io import load_booster
 
         models_dir: Path = config.models_dir
         rel = str(config.get("stack.model", "") or "").strip()
@@ -127,7 +127,7 @@ class StackFusion:
 
         boosters: dict[str, Any] = {}
         for name in ("gbdt", "extra", "deep", "dart", "full191"):
-            boosters[name] = lgb.Booster(model_file=str(models_dir / needed[name]))
+            boosters[name] = load_booster(models_dir / needed[name])
         ecsa = None
         ecsa_models = data.get("ecsa_models") or {}
         if ecsa_models:
@@ -143,6 +143,38 @@ class StackFusion:
         )
 
     # --------------------------------------------------------------- predict
+    def _postprocess(self, base: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized meta-model scoring. ``base`` is (n, len(features)) in [0, 1]."""
+        base = np.asarray(base, dtype=np.float64)
+        if base.ndim == 1:
+            base = base[None, :]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = _logit(base)
+        miss = np.isnan(z)
+        if self.missing_count:
+            med = self.feature_median.reshape(1, -1)
+            if med.shape[1] != z.shape[1]:
+                med = np.zeros((1, z.shape[1]), dtype=np.float64)
+            z = np.where(miss, med, z)
+            z = np.concatenate([z, miss.sum(axis=1, keepdims=True)], axis=1)
+        else:
+            med = self.feature_median.reshape(1, -1)
+            if med.shape[1] != z.shape[1]:
+                med = np.zeros((1, z.shape[1]), dtype=np.float64)
+            z = np.where(np.isnan(z), med, z)
+        if self.full191_missing:
+            idx = self.features.index("full191") if "full191" in self.features else -1
+            flag = miss[:, idx] if 0 <= idx < miss.shape[1] else np.zeros(z.shape[0], dtype=bool)
+            z = np.concatenate([z, flag.astype(np.float64)[:, None]], axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            denom = np.where(np.abs(self.scale) < 1e-12, 1.0, self.scale)
+            z = (z - self.mean.reshape(1, -1)) / denom.reshape(1, -1)
+        stack = _sigmoid(z @ self.coef + self.intercept)
+        w = min(max(self.blend_weight, 0.0), 1.0)
+        prod = base[:, self.features.index("prod")] if "prod" in self.features else base[:, 0]
+        blended = _sigmoid(w * _logit(stack) + (1.0 - w) * _logit(prod))
+        return np.asarray(stack, dtype=np.float64), np.asarray(blended, dtype=np.float64)
+
     def predict(self, feature_vec: np.ndarray, prod_score: float,
                 data: bytes | None = None) -> StackOutcome:
         """Compute stack + blended score for one PE feature vector."""
@@ -167,26 +199,81 @@ class StackFusion:
                 # ECSA 缺失按 NaN 走中位数+missing 指示，不影响树分数与主判定
                 pass
 
-        z = np.asarray([_logit(base[n]) for n in self.features], dtype=np.float64)
-        miss = np.isnan(z)
-        if self.missing_count:
-            med = self.feature_median
-            if med.shape[0] != z.shape[0]:
-                med = np.zeros_like(z)
-            z = np.where(miss, med, z)
-            z = np.concatenate([z, [float(miss.sum())]])
-        else:
-            z = np.where(np.isnan(z), self.feature_median, z)
-        if self.full191_missing:
-            idx = self.features.index("full191") if "full191" in self.features else -1
-            flag = float(miss[idx]) if 0 <= idx < len(miss) else 0.0
-            z = np.concatenate([z, [flag]])
-        with np.errstate(divide="ignore", invalid="ignore"):
-            z = (z - self.mean) / np.where(np.abs(self.scale) < 1e-12, 1.0, self.scale)
-        stack = float(_sigmoid(float(z @ self.coef + self.intercept)))
-        w = min(max(self.blend_weight, 0.0), 1.0)
-        blended = float(_sigmoid(w * float(_logit(stack)) + (1.0 - w) * float(_logit(base["prod"]))))
-        return StackOutcome(stack=stack, blended=blended, base=base)
+        row = np.asarray([base[n] for n in self.features], dtype=np.float64)[None, :]
+        stack_arr, blended_arr = self._postprocess(row)
+        return StackOutcome(stack=float(stack_arr[0]), blended=float(blended_arr[0]), base=base)
+
+    def predict_batch(self, feature_vecs: np.ndarray, prod_scores: np.ndarray | list[float],
+                      data_list: list[bytes] | None = None) -> list[StackOutcome]:
+        """Batch version of :meth:`predict`.
+
+        LightGBM is called once per booster for the whole batch instead of once per
+        row, which removes most Python/C++ call overhead in offline scoring.  When
+        raw bytes are supplied the ECSA ONNX models likewise run once for the whole
+        batch (dynamic batch axis); results are identical to looped :meth:`predict`.
+        """
+        X = np.asarray(feature_vecs, dtype=np.float32)
+        if X.ndim == 1:
+            X = X[None, :]
+        n = int(X.shape[0])
+        prods = np.asarray(prod_scores, dtype=np.float64).reshape(-1)
+        if prods.size == 1 and n > 1:
+            prods = np.repeat(prods, n)
+        if prods.size != n:
+            raise ValueError(f"prod_scores 长度 {prods.size} 与特征行数 {n} 不一致")
+        if data_list is not None and len(data_list) != n:
+            raise ValueError(f"data_list 长度 {len(data_list)} 与特征行数 {n} 不一致")
+
+        base_matrix = np.full((n, len(self.features)), np.nan, dtype=np.float64)
+        pos = {name: i for i, name in enumerate(self.features)}
+        if "prod" in pos:
+            base_matrix[:, pos["prod"]] = prods
+        for name, booster in self.boosters.items():
+            if name not in pos:
+                continue
+            try:
+                pred = booster.predict(X, num_threads=1)
+            except TypeError:
+                pred = booster.predict(X)
+            base_matrix[:, pos[name]] = np.asarray(pred, dtype=np.float64).reshape(-1)
+
+        if self.ecsa is not None and data_list is not None:
+            preds: list[dict[str, float] | None] | None = None
+            batch_fn = getattr(self.ecsa, "predict_batch", None)
+            if callable(batch_fn):
+                try:
+                    preds = batch_fn(list(data_list))
+                    if preds is None or len(preds) != n:
+                        preds = None
+                except Exception:  # noqa: BLE001 - 批量路径失败回退逐条
+                    preds = None
+            if preds is None:
+                preds = []
+                for data in data_list:
+                    if not data:
+                        preds.append(None)
+                        continue
+                    try:
+                        preds.append(self.ecsa.predict(data))
+                    except Exception:
+                        preds.append(None)
+            for i, pred in enumerate(preds):
+                if not pred:
+                    continue
+                for key, value in pred.items():
+                    j = pos.get(str(key))
+                    if j is not None:
+                        base_matrix[i, j] = float(value)
+
+        stack_arr, blended_arr = self._postprocess(base_matrix)
+        out: list[StackOutcome] = []
+        for i in range(n):
+            base = {name: float(base_matrix[i, j]) for j, name in enumerate(self.features)}
+            if "prod" not in pos:
+                base["prod"] = float(prods[i])
+            out.append(StackOutcome(stack=float(stack_arr[i]),
+                                    blended=float(blended_arr[i]), base=base))
+        return out
 
     # ---------------------------------------------------------------- status
     def describe(self) -> dict[str, Any]:

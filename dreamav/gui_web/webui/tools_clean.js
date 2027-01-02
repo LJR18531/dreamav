@@ -320,12 +320,16 @@
 
   function collapseToolSubtitles() {
     const views = [
-      'quarantine', 'trust', 'suite', 'advanced', 'reports', 'engines', 'sandbox',
+      'quarantine', 'trust', 'suite', 'reports', 'engines', 'sandbox',
       'urls', 'schedule', 'startup', 'fileprotect', 'network', 'cobra', 'about', 'settings-ai',
     ];
-    views.forEach((name) => {
-      const view = $(`.panel-view[data-view="${name}"]`);
-      if (!view) return;
+    const roots = views.map((name) => $(`.panel-view[data-view="${name}"]`)).filter(Boolean);
+    // 高级防护中心已迁入设置页：卡片在「高级设置」折叠组容器里（界面语言卡在软件设置里）
+    ['settings-adv-wrap', 'adv-group-software'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) roots.push(el);
+    });
+    roots.forEach((view) => {
       collapseSubtitlesIn(view);
       if (view.dataset.tcSubObs === '1') return;
       view.dataset.tcSubObs = '1';
@@ -543,7 +547,7 @@
 
   /* ------------------------------------------------------------ 高级防护：隐藏占位横杠、长默认目录收进悬停 */
   function setupAdvancedExtras() {
-    const view = $('.panel-view[data-view="advanced"]');
+    const view = document.getElementById('settings-adv-wrap');
     if (!view) return;
     const clipDefault = () => {
       const el = $('#cl-default');

@@ -576,7 +576,6 @@ def resolve_netsh_helper_path(raw: str, view: str = "64") -> dict[str, Any]:
     remote = bool(info["remote_path"])
     resolved_relative = False
     if text and not remote:
-        low = text.lower()
         drive = bool(_DRIVE_RE.match(text))
         rooted = text.startswith("\\")
         if not drive and not rooted:

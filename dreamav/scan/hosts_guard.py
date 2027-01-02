@@ -102,7 +102,7 @@ def _read_database_path() -> str:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
-            0, winreg.KEY_READ,
+            0, winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0),
         ) as key:
             value, _kind = winreg.QueryValueEx(key, "DataBasePath")
             return str(value or "").strip()

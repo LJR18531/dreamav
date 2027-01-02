@@ -34,6 +34,7 @@ Base64 的 374KB JS 也在几毫秒内（Base64 解码有数量/长度上限）�
 from __future__ import annotations
 
 import os
+from typing import Any, Sequence
 
 # 与 dreamav/config.py 的 verdict 阈值保持一致。脚本链只负责把 clean 抬到
 # suspicious，因此最终分数被硬性截断在恶意阈值之下（留 0.01 余量）。
@@ -100,7 +101,7 @@ class ScriptResult:
                  报告使用；与 signals 一一对应。
     """
 
-    __slots__ = ("score", "signals", "reasons", "kind", "applicable", "evidence")
+    __slots__ = ("score", "signals", "reasons", "kind", "applicable", "evidence", "intent")
 
     def __init__(
         self,
@@ -110,6 +111,7 @@ class ScriptResult:
         kind: str,
         applicable: bool,
         evidence: list[dict[str, Any]] | None = None,
+        intent: dict[str, Any] | None = None,
     ) -> None:
         self.score = score
         self.signals = signals
@@ -117,12 +119,14 @@ class ScriptResult:
         self.kind = kind
         self.applicable = applicable
         self.evidence = [] if evidence is None else evidence
+        self.intent = intent
 
     def __repr__(self) -> str:
         return (
             f"ScriptResult(score={self.score!r}, signals={self.signals!r}, "
             f"reasons={self.reasons!r}, kind={self.kind!r}, "
-            f"applicable={self.applicable!r}, evidence={self.evidence!r})"
+            f"applicable={self.applicable!r}, evidence={self.evidence!r}, "
+            f"intent={self.intent!r})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -130,10 +134,10 @@ class ScriptResult:
             return NotImplemented
         return (
             self.score, self.signals, self.reasons,
-            self.kind, self.applicable, self.evidence,
+            self.kind, self.applicable, self.evidence, self.intent,
         ) == (
             other.score, other.signals, other.reasons,
-            other.kind, other.applicable, other.evidence,
+            other.kind, other.applicable, other.evidence, other.intent,
         )
 
 
@@ -301,10 +305,10 @@ def _rust_signal_evidence(raw: Any) -> list[dict[str, Any]] | None:
     evidence: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
-            continue
+            return None  # 不把部分损坏的原生结果误报为零命中
         sid = item.get("id")
         if not isinstance(sid, str) or sid not in table:
-            continue
+            return None
         detail = str(item.get("detail") or "")
         ev = _signal(sid, detail)
         if item.get("decoded"):
@@ -330,6 +334,84 @@ def _analyze_with_rust(text: str, kind: str, *, truncated: bool = False) -> Scri
     return _script_result_from_evidence(evidence, kind, truncated=truncated)
 
 
+# ---------------------------------------------------------------------------
+# 自研脚本意图图谱叠加层（与 Rust/Python 基础规则对称，保持双后端同分）
+# ---------------------------------------------------------------------------
+
+def _intent_summary(intent: Any, findings: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "verdict": str(getattr(intent, "verdict", "clean") or "clean"),
+        "score": round(float(getattr(intent, "score", 0.0) or 0.0), 4),
+        "families": list(getattr(intent, "families", []) or []),
+        "findings": findings[:12],
+        "commands_analyzed": int(getattr(intent, "commands_analyzed", 0) or 0),
+    }
+
+
+def _merge_script_intent(result: ScriptResult, intent: Any) -> ScriptResult:
+    """把破坏行为意图引擎的证据并入 ScriptResult（分数仍封顶 0.74）。"""
+    try:
+        verdict = str(getattr(intent, "verdict", "clean") or "clean")
+        score = float(getattr(intent, "score", 0.0))
+        if (not result.applicable or verdict not in {"suspicious", "malicious"}
+                or not SUSPICIOUS_THRESHOLD <= score <= 1.0):
+            return result
+        unique: dict[str, dict[str, Any]] = {}
+        for finding in intent.findings:
+            row = finding.to_dict()
+            fid = row.get("id")
+            if (not fid or row.get("role") not in {"primary", "support"}
+                    or not 0 < float(row["weight"]) <= 1.0):
+                return result
+            if fid not in unique or row["weight"] > unique[fid]["weight"]:
+                unique[fid] = row
+        if not any(row["role"] == "primary" for row in unique.values()):
+            return result
+        evidence = list(result.evidence)
+        seen = {str(item.get("id")) for item in evidence}
+        reasons = set(result.reasons)
+        for fid, row in unique.items():
+            reason = str(row.get("reason") or "")
+            if fid in seen or reason in reasons:
+                continue
+            reasons.add(reason)
+            if row.get("decoded") and "解码" not in reason:
+                reason += "（来自解码后的内嵌载荷）"
+            evidence.append({
+                "id": fid,
+                "weight": float(row["weight"]),
+                "family": str(row.get("family") or "Trojan"),
+                "role": row["role"],
+                "reason": reason,
+                "decoded": bool(row.get("decoded")),
+            })
+        # 两个检测器可能描述同一动作；不可跨通道激活辅助证据或重复累加。
+        evidence.sort(key=lambda item: (-item["weight"], item["id"]))
+        messages = [item["reason"] for item in evidence]
+        messages.extend(reason for reason in result.reasons if reason not in messages)
+        return ScriptResult(max(result.score, min(SCORE_CAP, score)),
+                            [item["id"] for item in evidence], messages, result.kind, True,
+                            evidence, _intent_summary(intent, list(unique.values())))
+    except Exception:  # 意图层异常不能破坏既有脚本链结论
+        return result
+
+
+def _intent_for_bytes(data: bytes, filename: str, kind: str) -> Any | None:
+    try:
+        from .script_intent import analyze_bytes as _intent_analyze_bytes
+        return _intent_analyze_bytes(data, filename=filename, kind=kind if kind in _EXT_KIND.values() else None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _intent_for_text(text: str, kind: str, filename: str = "") -> Any | None:
+    try:
+        from .script_intent import analyze_text as _intent_analyze_text
+        return _intent_analyze_text(text, filename=filename, kind=kind if kind in _EXT_KIND.values() else None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _analyze_bytes_with_rust(data: bytes, suffix: str) -> ScriptResult | None:
     """Rust 字节级直通分析：解码/闸门/截断/规则扫描都在核心内完成。
 
@@ -344,7 +426,8 @@ def _analyze_bytes_with_rust(data: bytes, suffix: str) -> ScriptResult | None:
         raw = rust_core.script_analyze(data, suffix)
     except Exception:  # noqa: BLE001
         return None
-    if not isinstance(raw, dict) or not raw.get("handled"):
+    if (not isinstance(raw, dict) or raw.get("handled") is not True
+            or not isinstance(raw.get("applicable"), bool)):
         return None
     if not raw.get("applicable"):
         return _not_applicable(
@@ -386,6 +469,10 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
             return _not_applicable("空文件，脚本链不适用", "other")
         rust_result = _analyze_bytes_with_rust(data, suffix)
         if rust_result is not None:
+            if rust_result.applicable:
+                intent = _intent_for_bytes(data, str(filename), rust_result.kind)
+                if intent is not None:
+                    rust_result = _merge_script_intent(rust_result, intent)
             return rust_result
         fb = _load_fallback()
         magic = _looks_like_binary_magic(data)
@@ -414,8 +501,11 @@ def analyze(data: bytes, filename: str = "") -> ScriptResult:
         kind = fb.guess_kind(text, suffix)
         rust_result = _analyze_with_rust(text, kind, truncated=truncated)
         if rust_result is not None:
+            intent = _intent_for_text(text, kind, str(filename))
+            if intent is not None:
+                rust_result = _merge_script_intent(rust_result, intent)
             return rust_result
-        return fb._analyze_python_text(text, kind, truncated=truncated)
+        return fb._analyze_python_text(text, kind, truncated=truncated, filename=str(filename))
     except Exception as exc:  # pragma: no cover - 防御性兜底
         return _not_applicable(
             f"脚本分析异常（{type(exc).__name__}: {exc}），交由其他分支处理", "error"

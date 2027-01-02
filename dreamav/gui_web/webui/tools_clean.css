@@ -545,11 +545,11 @@ html[data-theme] .panel-view[data-view="trust"] .enh-list > .enh-empty {
 
 /* ------------------------------------------------------------ 安全体验 / 高级防护 / 隔离区：副标题收进悬停 */
 html[data-theme] .panel-view[data-view="suite"] .panel-card,
-html[data-theme] .panel-view[data-view="advanced"] .panel-card { gap: 10px !important; }
+html[data-theme] .settings-adv-wrap .panel-card { gap: 10px !important; }
 html[data-theme] .panel-view[data-view="suite"] .enh-card-head,
-html[data-theme] .panel-view[data-view="advanced"] .enh-card-head { align-items: center !important; }
+html[data-theme] .settings-adv-wrap .enh-card-head { align-items: center !important; }
 html[data-theme] .panel-view[data-view="suite"] .enh-card-title,
-html[data-theme] .panel-view[data-view="advanced"] .enh-card-title { cursor: help; }
+html[data-theme] .settings-adv-wrap .enh-card-title { cursor: help; }
 html[data-theme] .panel-view[data-view="quarantine"] .enh-card-title { cursor: help; }
 html[data-theme] .panel-view[data-view="quarantine"] .panel-card { gap: 10px !important; }
 html[data-theme] .panel-view[data-view="quarantine"] .enh-stat { padding: 9px 12px !important; border-radius: 11px !important; }
@@ -565,7 +565,7 @@ html[data-theme] .panel-view[data-view="quarantine"] .enh-list > .enh-empty {
 html[data-theme] .panel-view[data-view="suite"] .enh-switch-row,
 html[data-theme] .panel-view[data-view="suite"] .suite-switch-row { gap: 8px !important; }
 html[data-theme] .panel-view[data-view="suite"] .enh-empty,
-html[data-theme] .panel-view[data-view="advanced"] .enh-empty {
+html[data-theme] .settings-adv-wrap .enh-empty {
   min-height: 84px !important;
   padding: 14px 12px !important;
   font-size: 11.3px !important;
@@ -1029,7 +1029,7 @@ html[data-theme] .panel-view[data-view="guard"] .guard-modules .check {
 html[data-theme] .panel-view[data-view="guard"] .guard-modules .check:hover { background: var(--surface-2) !important; }
 
 /* 高级防护中心：开关组改成软胶囊条，操作按钮靠右，不与开关挤成一片 */
-html[data-theme] .panel-view[data-view="advanced"] .adv-checks {
+html[data-theme] .settings-adv-wrap .adv-checks {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1040,7 +1040,7 @@ html[data-theme] .panel-view[data-view="advanced"] .adv-checks {
   border-radius: 12px;
   background: var(--bg-subtle, var(--surface-2));
 }
-html[data-theme] .panel-view[data-view="advanced"] .adv-checks > .enh-switch {
+html[data-theme] .settings-adv-wrap .adv-checks > .enh-switch {
   display: inline-flex;
   align-items: center;
   min-height: 32px;
@@ -1050,8 +1050,8 @@ html[data-theme] .panel-view[data-view="advanced"] .adv-checks > .enh-switch {
   background: var(--surface);
   font-size: 11.5px;
 }
-html[data-theme] .panel-view[data-view="advanced"] .adv-checks > .btn-primary { margin-left: auto; height: 32px; }
-html[data-theme] .panel-view[data-view="advanced"] .adv-checks > .enh-inline-field { font-size: 11.5px; gap: 6px; }
+html[data-theme] .settings-adv-wrap .adv-checks > .btn-primary { margin-left: auto; height: 32px; }
+html[data-theme] .settings-adv-wrap .adv-checks > .enh-inline-field { font-size: 11.5px; gap: 6px; }
 
 /* 沙箱 / 云镜：复选框统一为软胶囊，便于逐项阅读 */
 html[data-theme] .panel-view[data-view="sandbox"] .panel-card .check {
@@ -1173,24 +1173,24 @@ html[data-theme] .enh-net-row .enh-row-actions .btn {
 }
 
 /* 高级防护·内存自适应优化：3 个开关一行、2 个参数一行，圆角软卡片分组 */
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks {
   display: grid !important;
   grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
   align-items: center;
   gap: 8px !important;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-switch {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-switch {
   grid-column: span 2 !important;
   min-width: 0;
   justify-content: flex-start;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-switch .enh-switch-text {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-switch .enh-switch-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-inline-field {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-inline-field {
   grid-column: span 3 !important;
   display: flex;
   align-items: center;
@@ -1203,27 +1203,27 @@ html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks 
   border-radius: 9px;
   background: var(--surface);
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-inline-field > span {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-inline-field > span {
   white-space: nowrap;
   font-size: 11.5px;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-inline-field > .select {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-inline-field > .select {
   flex: 1 1 auto;
   width: auto;
   min-width: 0;
 }
-html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-inline-field > .enh-input {
+html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-inline-field > .enh-input {
   flex: 0 0 92px;
   width: 92px;
 }
 
 /* 高级防护：空态更轻、默认候选目录单行省略并悬停查看全文 */
-html[data-theme] .panel-view[data-view="advanced"] #adv-cards .enh-empty {
+html[data-theme] .settings-adv-wrap .settings-adv-group .enh-empty {
   min-height: 0 !important;
   padding: 14px 12px !important;
   border-radius: 10px;
 }
-html[data-theme] .panel-view[data-view="advanced"] #cl-default {
+html[data-theme] .settings-adv-wrap #cl-default {
   display: block;
   white-space: nowrap;
   overflow: hidden;
@@ -1236,11 +1236,11 @@ html[data-theme] .panel-view[data-view="guard"] #r0-file-error.tc-help {
 }
 
 @media (max-width: 720px) {
-  html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks {
+  html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks {
     grid-template-columns: 1fr !important;
   }
-  html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-switch,
-  html[data-theme] .panel-view[data-view="advanced"] #adv-body-memory .adv-checks > .enh-inline-field {
+  html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-switch,
+  html[data-theme] .settings-adv-wrap #adv-body-memory .adv-checks > .enh-inline-field {
     grid-column: 1 / -1 !important;
   }
 }
@@ -1433,7 +1433,7 @@ html[data-theme="light"] .panel-view[data-view="network"] .net-textarea {
 }
 
 /* 高级防护：去掉开关组外层的灰底条，自检入口收成一行 */
-html[data-theme="light"] .panel-view[data-view="advanced"] .adv-checks {
+html[data-theme="light"] .settings-adv-wrap .adv-checks {
   padding: 0 0 2px !important;
   border-color: transparent !important;
   background: transparent !important;

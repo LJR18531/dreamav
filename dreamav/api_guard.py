@@ -54,9 +54,10 @@ API_OPERATIONS = (
     "section", "registry_set", "service", "pipe_open", "pipe_create",
     "process_terminate", "registry_delete", "registry_query", "driver_load",
     "file_delete", "file_move", "file_write", "device_open", "device_control",
+    "device_write",
     "network_download", "network_connect", "module_load", "defense_evasion",
     "driver_unload", "dpapi_decrypt", "lsa_query",
-    "credential_query", "debug_attach", "clipboard_read",
+    "credential_query", "debug_attach", "clipboard_read", "firmware_set",
 )
 DETECTORS = (
     "remote_injection",
@@ -132,6 +133,8 @@ _MULTI_OPERATION_APIS: dict[str, frozenset[str]] = {
     "NtOpenFile": frozenset({"pipe_open", "device_open", "file_write"}),
     "SetFileInformationByHandle": frozenset({"file_delete", "file_move"}),
     "NtSetInformationFile": frozenset({"file_delete", "file_move"}),
+    "WriteFile": frozenset({"device_write"}),
+    "NtWriteFile": frozenset({"device_write"}),
 }
 # 子进程行为上下文传播：有界 TTL/条目数、按跳衰减、限制继承深度。
 CONTEXT_TTL_S = 600.0
@@ -200,12 +203,28 @@ _PIPE_CALLER_SUSPICIOUS_PARTS = (
     "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\", "\\recycler\\",
 )
 _SUSPICIOUS_CALLER_PARTS = _PIPE_CALLER_SUSPICIOUS_PARTS
-_RAW_DEVICE_PREFIXES = ("\\\\.\\physicaldrive", "\\\\.\\harddisk", "\\\\.\\volume")
+_RAW_DEVICE_PREFIXES = (
+    "\\\\?\\globalroot\\device\\",
+    "\\\\.\\globalroot\\device\\",
+    "\\??\\globalroot\\device\\",
+    "\\dosdevices\\device\\",
+    "\\device\\",
+    "\\dosdevices\\",
+    "\\\\.\\",
+    "\\\\?\\",
+    "\\??\\",
+)
 _CRITICAL_FILE_PARTS = (
     "\\windows\\system32\\config\\", "\\windows\\system32\\drivers\\",
     "\\windows\\defender\\", "\\programdata\\microsoft\\windows defender\\",
     "\\program files\\windows defender\\", "\\boot\\", "\\efi\\microsoft\\boot\\",
     "\\recovery\\", "\\system volume information\\",
+)
+_BOOT_CHAIN_WRITE_PARTS = (
+    "\\efi\\microsoft\\boot\\", "\\efi\\boot\\", "\\boot\\bcd", "\\bootmgr",
+    "\\recovery\\windowsre\\", "\\windows\\system32\\recovery\\",
+    "\\windows\\system32\\winload.", "\\windows\\system32\\winresume.",
+    "\\windows\\system32\\boot\\winload.", "\\windows\\system32\\boot\\winresume.",
 )
 _SYSTEM_FILE_PARTS = (
     "\\windows\\system32\\", "\\windows\\syswow64\\", "\\windows\\winsxs\\",
@@ -231,7 +250,12 @@ _DOWNLOAD_LOLBINS = frozenset({
     "curl.exe", "wget.exe", "installutil.exe", "msiexec.exe",
 })
 _DESTRUCTIVE_DISK_IOCTLS = frozenset({
-    0x00070004, 0x00070048, 0x00070054, 0x0007C018, 0x0007C02C, 0x0007C058, 0x0007C080,
+    # Windows SDK ntdddisk.h CTL_CODE values (IOCTL_DISK_BASE=7, METHOD_BUFFERED,
+    # FILE_READ_ACCESS|FILE_WRITE_ACCESS): partition/layout writes, format, and
+    # delete-drive-layout. Keep in sync with rust/dreamav-core/src/apiguard.rs.
+    0x0007C008, 0x0007C010, 0x0007C018, 0x0007C02C, 0x0007C04C,
+    0x0007C054, 0x0007C058, 0x0007C100, 0x0007C3CC,
+    0x00090018, 0x00090020,
 })
 _SECURITY_DRIVER_SERVICES = frozenset({
     "wdnissvc", "wdfilter", "wdnisdrv", "mpsdrv", "mssecflt", "wdf01000",
@@ -550,6 +574,7 @@ _FAMILY_CATEGORY = {
     "network": "network",
     "module": "system",
     "credential": "credential",
+    "firmware": "system",
 }
 
 # canonical name, operation, family
@@ -618,6 +643,8 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "mapviewoffileex": ("MapViewOfFileEx", "mapview", "memory"),
     "ntcreatesection": ("NtCreateSection", "section", "memory"),
     "zwcreatesection": ("NtCreateSection", "section", "memory"),
+    "ntcreatesectionex": ("NtCreateSectionEx", "section", "memory"),
+    "zwcreatesectionex": ("NtCreateSectionEx", "section", "memory"),
     "openthreadtoken": ("OpenThreadToken", "token", "token"),
     "openthreadtokenex": ("OpenThreadTokenEx", "token", "token"),
     "ntopenthreadtoken": ("NtOpenThreadToken", "token", "token"),
@@ -666,6 +693,8 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "changeserviceconfigw": ("ChangeServiceConfigW", "service", "service"),
     "startservicea": ("StartServiceA", "service", "service"),
     "startservicew": ("StartServiceW", "service", "service"),
+    "setfirmwareenvironmentvariablea": ("SetFirmwareEnvironmentVariableA", "firmware_set", "firmware"),
+    "setfirmwareenvironmentvariablew": ("SetFirmwareEnvironmentVariableW", "firmware_set", "firmware"),
     "openscmanagera": ("OpenSCManagerA", "service", "service"),
     "openscmanagerw": ("OpenSCManagerW", "service", "service"),
     "createfilea": ("CreateFileA", "pipe_open", "pipe"),
@@ -1101,6 +1130,26 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
     api = context["api"]
     obj = context["object"]
     operation = str(api.get("operation") or "")
+    api_name = str(api.get("name") or "")
+    if operation == "firmware_set" or api_name in (
+            "SetFirmwareEnvironmentVariableW", "SetFirmwareEnvironmentVariableA"):
+        var = str(obj.get("value_name") or "").strip().strip('"').lower()
+        guid = str(obj.get("registry_path") or "").strip()
+        caller = _normalize_path_text(context["subject"].get("image"))
+        if not _is_windows_owned_path(caller):
+            boot_slot = (len(var) == 8 and var.startswith("boot")
+                         and all(ch in "0123456789abcdef" for ch in var[4:]))
+            sensitive = var in {
+                "secureboot", "pk", "kek", "db", "dbx", "bootorder", "bootnext",
+                "bootcurrent", "setupmode", "custommode", "auditmode", "deployedmode",
+                "osindications",
+            } or boot_slot
+            severity = "critical" if sensitive else "high"
+            title = "UEFI 安全启动/启动变量被篡改" if sensitive else "UEFI 固件变量被修改"
+            return (severity, title,
+                    f"进程 {caller or '(未知映像)'} 通过 {api_name} 修改 UEFI 固件变量 "
+                    f"{obj.get('value_name') or '(未知变量)'}（GUID={guid or '未知'}），"
+                    "疑似篡改安全启动信任链、启动顺序或注入 UEFI 持久化载荷。")
     if operation == "registry_set":
         path = _normalize_path_text(obj.get("registry_path"))
         value = str(obj.get("value_name") or "").strip().strip("\"").lower()
@@ -1127,6 +1176,13 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
                 if f"\\services\\{service}" in path:
                     return ("critical", "安全服务配置篡改",
                             f"修改安全服务注册表配置：{obj.get('registry_path')}")
+            if "\\services\\trustedinstaller" in path \
+                    and value in ("start", "imagepath"):
+                caller = _normalize_path_text(context["subject"].get("image"))
+                if not _is_windows_owned_path(caller):
+                    return ("critical", "TrustedInstaller 服务配置被篡改",
+                            f"进程 {caller or '(未知映像)'} 修改 TrustedInstaller 服务的 "
+                            f"{value} 配置，疑似借其高权限执行载荷。")
         if ("\\policies\\microsoft\\windowsfirewall" in path
                 or "\\currentcontrolset\\services\\sharedaccess\\parameters\\firewallpolicy" in path):
             if value.startswith("disable") or (value == "enablefirewall" and data in ("0", "false")):
@@ -1165,6 +1221,12 @@ def _defense_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | N
         name = str(obj.get("service_name") or "").strip().strip("\"").lower()
         action = str(obj.get("service_action") or "create").strip().lower() or "create"
         control = int(obj.get("service_control") or 0)
+        caller = _normalize_path_text(context["subject"].get("image"))
+        if name == "trustedinstaller" and action in ("config", "delete", "start") \
+                and not _is_windows_owned_path(caller):
+            return ("critical", "TrustedInstaller 服务被操控",
+                    f"进程 {caller or '(未知映像)'} 通过 {api.get('name')} 对 TrustedInstaller "
+                    f"服务执行 {action} 操作，疑似借其高权限身份执行载荷。")
         if name in _SECURITY_SERVICES:
             if action in ("create", "config", "delete"):
                 return ("critical", "安全服务被创建/重配/删除",
@@ -1461,15 +1523,34 @@ def _is_windows_owned_path(path: str) -> bool:
 def _is_raw_device_path(path: str) -> bool:
     if not path:
         return False
+    normalized = _normalize_path_text(path)
+    rest = ""
     for prefix in _RAW_DEVICE_PREFIXES:
-        if path.startswith(prefix):
-            rest = path[len(prefix):]
-            if prefix.endswith("volume") and rest and rest[0] not in "{0123456789":
-                continue
-            return True
-    if path.startswith("\\device\\physicaldrive") or path.startswith("\\device\\harddisk"):
+        if normalized.startswith(prefix):
+            rest = normalized[len(prefix):].rstrip("\\")
+            break
+    if not rest:
+        return False
+    # Drive-letter raw volume: \\.\C:, \\?\C:, \??\C: ...
+    if len(rest) == 2 and rest[1] == ":" and "a" <= rest[0] <= "z":
         return True
-    return False
+    # Nested path (e.g. \Device\HarddiskVolume3\Windows\file.dll) is a normal
+    # file namespace path, not a raw volume handle; only HarddiskN\DRn is raw.
+    head, separator, tail = rest.partition("\\")
+    if separator:
+        return (
+            head.startswith("harddisk")
+            and head[8:].isdigit()
+            and (
+                (tail.startswith("dr") and tail[2:].isdigit())
+                or (tail.startswith("partition") and tail[9:].isdigit())
+            )
+        )
+    return (
+        head.startswith("physicaldrive")
+        or head.startswith("harddisk")
+        or head.startswith("volume")
+    )
 
 
 def _is_security_registry_path(path: str) -> bool:
@@ -1528,6 +1609,17 @@ def _file_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
                 f"移动到可疑路径 {target}。",
             )
         return None
+    if operation == "file_write":
+        path = _normalize_path_text(obj.get("file_path") or obj.get("file_target"))
+        if path and any(part in path for part in _BOOT_CHAIN_WRITE_PARTS):
+            if _is_windows_owned_path(caller) and not suspicious_caller:
+                return None
+            return (
+                "critical", "引导文件/启动配置被覆盖",
+                f"进程 {caller or '(未知映像)'} 通过 {api_name} 以写权限打开引导敏感文件 {path}，"
+                "疑似篡改 UEFI 启动加载器、BCD、Windows 加载器或恢复环境。",
+            )
+        return None
     if operation == "device_open":
         path = _normalize_path_text(obj.get("file_path"))
         if not _is_raw_device_path(path):
@@ -1542,6 +1634,33 @@ def _file_tamper_finding(context: dict[str, Any]) -> tuple[str, str, str] | None
             severity, "原始磁盘设备直接访问",
             f"进程 {caller or '(未知映像)'} 通过 {api_name} 打开原始磁盘/卷设备 {path}"
             f"（desired_access=0x{desired_access:X}），可能尝试绕过文件系统读写磁盘扇区。",
+        )
+    if operation == "device_write":
+        path = _normalize_path_text(obj.get("file_path"))
+        if not _is_raw_device_path(path):
+            return None
+        if _is_under_windows_dir(caller) and not suspicious_caller:
+            return None
+        size = int(obj.get("size") or 0)
+        return (
+            "critical", "原始磁盘设备直接写入",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 直接向原始磁盘/卷设备 {path} 写入"
+            f"{('（' + str(size) + ' 字节）') if size else ''}，疑似覆盖引导扇区、GPT 或擦除磁盘数据。",
+        )
+    if operation == "section":
+        path = _normalize_path_text(obj.get("file_path"))
+        if not path or not _is_raw_device_path(path):
+            return None
+        if not bool(context.get("api", {}).get("protection_writable")):
+            return None
+        if _is_under_windows_dir(caller) and not suspicious_caller:
+            return None
+        protection = int(obj.get("protection") or 0)
+        return (
+            "critical", "原始磁盘设备内存映射写入",
+            f"进程 {caller or '(未知映像)'} 通过 {api_name} 为原始磁盘/卷设备 {path} "
+            f"创建可写内存映射（protection=0x{protection:X}），疑似绕过 WriteFile "
+            "直接改写分区表、引导扇区或卷数据。",
         )
     if operation == "device_control":
         ioctl_code = int(obj.get("ioctl_code") or 0)
@@ -4445,11 +4564,12 @@ class _PythonApiBehaviorGuard:
                                           "driver_load",
                                           "file_delete", "file_move", "file_write",
                                           "clipboard_read", "device_open",
-                                          "device_control", "network_download",
+                                          "device_control", "device_write",
+                                          "network_download",
                                           "network_connect", "module_load",
                                           "defense_evasion", "driver_unload",
                                           "dpapi_decrypt", "section", "lsa_query",
-                                          "credential_query", "debug_attach")):
+                                          "credential_query", "debug_attach", "firmware_set")):
                 return self._result(context, [], decision_allow, current, deduplicated=False,
                                     sequence=[])
             if self._allowlisted(context):

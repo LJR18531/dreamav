@@ -44,6 +44,9 @@ from typing import Any
 
 import pefile
 
+# 只读系统 DLL 镜像缓存（键为真实系统文件路径，进程内共享，避免重复磁盘读取）
+_HOST_SYSTEM_DLL_CACHE: dict[str, bytes] = {}
+
 from .vb6_runtime import (
     VB_ORDINAL_NAMES as _VB_ORDINAL_NAMES,
     VB_HELPER_STACK_ARGS as _VB_HELPER_STACK_ARGS,
@@ -95,6 +98,8 @@ from unicorn.x86_const import (
     UC_X86_INS_CPUID,
     UC_X86_INS_RDTSC,
     UC_X86_INS_RDTSCP,
+    UC_X86_REG_CS,
+    UC_X86_REG_DS,
     UC_X86_REG_EAX,
     UC_X86_REG_EBP,
     UC_X86_REG_EBX,
@@ -105,6 +110,11 @@ from unicorn.x86_const import (
     UC_X86_REG_EIP,
     UC_X86_REG_ESI,
     UC_X86_REG_ESP,
+    UC_X86_REG_ES,
+    UC_X86_REG_FS,
+    UC_X86_REG_GDTR,
+    UC_X86_REG_GS,
+    UC_X86_REG_SS,
     UC_X86_REG_GS_BASE,
     UC_X86_REG_R10,
     UC_X86_REG_R11,
@@ -128,7 +138,7 @@ from unicorn.x86_const import (
 PAGE = 0x1000
 STACK_BASE = 0x00200000
 STACK_SIZE = 0x00100000
-HOOK_SIZE = 0x00010000
+HOOK_SIZE = 0x00100000
 HOOK_STRIDE = 0x10
 HOOK_SENTINEL_OFFSET = HOOK_SIZE - 0x10
 HEAP_BASE = 0x20000000
@@ -161,13 +171,13 @@ EVENT_KIND_CAPS = {
     "process": 140, "file": 450, "registry": 350, "service": 64,
     "string": 120, "crypto": 80, "network": 120, "injection": 64,
     "privilege": 32, "lateral": 24, "download": 32, "resource": 32,
-    "dialog": 32, "device": 24, "hook": 24, "clipboard": 24,
+    "dialog": 32, "device": 24, "hook": 24, "clipboard": 24, "ui": 96,
 }
 EVENT_DEDUPE_CAPS = {
     "file": 12, "registry": 6, "process": 6, "network": 6, "string": 4,
     "service": 4, "memory": 4, "resolve": 4, "module": 4, "environment": 4,
     "privilege": 4, "lateral": 4, "download": 4, "resource": 4, "dialog": 4,
-    "device": 4, "hook": 4, "clipboard": 4,
+    "device": 4, "hook": 4, "clipboard": 4, "ui": 8,
 }
 REENTRY_MAX_STEPS = 512
 MACHINE_X86 = 0x014C
@@ -473,7 +483,36 @@ _SYSTEM_EXPORT_CACHE: dict[str, list[str]] = {}
 # 已分配桩数）。缓存构造好的镜像字节，避免每个样本重复拼几万字节导出表——
 # 全量评测里这部分占每样本约 20ms 的固定开销。
 _FAKE_KERNEL32_IMAGE_CACHE: dict[tuple, tuple[bytes, dict[str, int], int]] = {}
-_FAKE_MODULE_IMAGE_CACHE: dict[tuple, tuple[bytes, list[tuple[int, str]]]] = {}
+_FAKE_MODULE_IMAGE_CACHE: dict[tuple, tuple] = {}
+_FAKE_MODULE_META_CACHE: dict[tuple, tuple[list[str], frozenset[str], int]] = {}
+_API_NAMES_SORTED_CACHE: list[str] | None = None
+_K32_ALLOWED_CACHE: dict[bool, tuple[frozenset[str], frozenset[str]]] = {}
+
+
+def _api_names_sorted() -> list[str]:
+    """API_SPECS 排序名表跨样本复用，避免每次模拟都重新排序 1400+ 项。"""
+    global _API_NAMES_SORTED_CACHE
+    names = _API_NAMES_SORTED_CACHE
+    if names is None:
+        names = sorted(name for name in API_SPECS if name != "__reentry_return__")
+        _API_NAMES_SORTED_CACHE = names
+    return names
+
+
+def _fake_module_meta(is64: bool, dll_name: str, size_fn) -> tuple[list[str], frozenset[str], int]:
+    key = (is64, dll_name)
+    cached = _FAKE_MODULE_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    export_names = _system_export_names(dll_name, is64)
+    if not export_names:
+        return ([], frozenset(), 0)
+    allowed = frozenset(export_names) | frozenset(API_SPECS)
+    size = size_fn(export_names)
+    meta = (export_names, allowed, size)
+    if len(_FAKE_MODULE_META_CACHE) < 32:
+        _FAKE_MODULE_META_CACHE[key] = meta
+    return meta
 _FAKE_IMAGE_CACHE_LIMIT = 24
 
 
@@ -639,14 +678,24 @@ _SYSTEM_ORDINAL_ALIASES = {
     ("comctl32.dll", 14): "LBItemFromPt",
     ("shell32.dll", 727): "SHGetImageList",
     ("shell32.dll", 680): "IsUserAnAdmin",
+    ("shell32.dll", 437): "SHELL32_IsSystemUpgradeInProgress",
+    ("shlwapi.dll", 437): "IsOS",
+    ("oleaut32.dll", 4): "SysAllocStringLen",
 }
+_IMPORT_ORDINAL_CACHE: dict[tuple[str, int], str] = {}
 
 
 def _import_ordinal_name(dll: str, ordinal: int) -> str:
     """与 pefile 一致的 ordinal 导入命名：已知系统 DLL 查内置表，否则 fallback。"""
-    alias = _SYSTEM_ORDINAL_ALIASES.get((dll.lower(), int(ordinal)))
+    cache_key = (dll.lower(), int(ordinal))
+    cached = _IMPORT_ORDINAL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    alias = _SYSTEM_ORDINAL_ALIASES.get(cache_key)
     if alias:
+        _IMPORT_ORDINAL_CACHE[cache_key] = alias
         return alias
+    result = ""
     try:
         resolved = pefile.ordlookup.ordLookup(dll.lower().encode("ascii", "ignore"), int(ordinal), False)
         if isinstance(resolved, bytes):
@@ -656,10 +705,14 @@ def _import_ordinal_name(dll: str, ordinal: int) -> str:
         else:
             name = ""
         if name:
-            return name
+            result = name
     except Exception:
         pass
-    return f"{dll}!ordinal_{ordinal}"
+    if not result:
+        result = f"{dll}!ordinal_{ordinal}"
+    if len(_IMPORT_ORDINAL_CACHE) < 16384:
+        _IMPORT_ORDINAL_CACHE[cache_key] = result
+    return result
 
 
 def _parse_pe_imports_fast(data: bytes, layout: dict[str, Any]) -> list[tuple[str, int, str]]:
@@ -982,6 +1035,22 @@ class _LazySeq:
         return bool(self._get())
 
 
+_X87_ST0_UNARY = frozenset({
+    "acos", "asin", "atan", "cos", "cosh", "exp", "log", "log2", "log10",
+    "sin", "sinh", "sqrt", "tan", "tanh",
+})
+_X87_DOUBLE_UNARY = frozenset({
+    "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "log", "log2", "log10",
+    "exp", "floor", "ceil", "fabs", "sinh", "cosh", "tanh",
+})
+_X87_FLOAT_UNARY = frozenset({
+    "sqrtf", "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "logf",
+    "log2f", "log10f", "expf", "floorf", "ceilf", "fabsf", "sinhf", "coshf", "tanhf",
+})
+_X87_DOUBLE_BINARY = frozenset({"pow", "atan2", "fmod", "copysign"})
+_X87_FLOAT_BINARY = frozenset({"powf", "atan2f", "fmodf", "copysignf"})
+
+
 class Emulator:
     """最小 PE 指令级模拟器。一次实例只跑一个样本（构造 → run）。"""
 
@@ -1005,6 +1074,7 @@ class Emulator:
         name: str = "sample.exe",
         stall_extend_insns: int = 0,
         stall_extend_max_api: int = 10,
+        deterministic_time: bool = False,
         entry_va: int | None = None,
         entry_fake_this: bool = False,
     ) -> None:
@@ -1060,10 +1130,19 @@ class Emulator:
         self._vb_pcode_arena_used = 0
         self._vb_pcode_runs = 0
         self._vb_pcode_ops = 0
+        # P-Code 解释器在 Unicorn 之外同步运行，必须也有硬工作量上限；否则 72 个
+        # 事件过程 × 160k 字节码会绕过确定性指令/时间预算，单个样本耗时十几秒。
+        # 该上限只约束解释字节码总步数（常规载荷 1~2 万步，混淆/刷屏壳才会触顶）。
+        self._vb_pcode_max_ops = max(
+            160_000, min(350_000, int(self.budget.max_insns or 0) // 120)
+        )
         # 低 API 数的长循环/解密循环：达到软指令上限后允许一次性延长到该硬上限，
         # 避免纯计算型壳在 2M 条处被提前截断；高 API 数或接近时间预算的样本不延长。
         self.stall_extend_insns = max(0, int(stall_extend_insns or 0))
         self.stall_extend_max_api = max(0, int(stall_extend_max_api))
+        # 确定性预算：指令/API 上限由固定工作量（指令条数、API 次数）决定，
+        # 不再因主机负载、CPU 频率或并行核数变化而截断在不同位置。
+        self.deterministic_time = bool(deterministic_time)
 
         self.result = EmulationResult()
         self._started = time.monotonic()
@@ -1149,6 +1228,7 @@ class Emulator:
         self._page_write_bytes: dict[int, int] = {}
         self._dirty_allocs: set[int] = set()
         self._allocs: dict[int, int] = {}
+        self._fixed_allocs: dict[int, int] = {}
         self._alloc_prot: dict[int, int] = {}
         # 大块虚拟保留区（如 Go 运行时一次性 VirtualAlloc(MEM_RESERVE, 512MB)）：
         # 只登记地址范围，不立即映射宿主内存；首次触达页时按页懒映射。
@@ -1241,6 +1321,7 @@ class Emulator:
         self._unmodeled: dict[str, int] = {}
         self._env_pages: list[tuple[int, int]] = []
         self._teb_base = 0
+        self._fs_uses_teb_base = False
         self._kuser_mapped = False
         self._peb_base = 0
         self._ldr_base = 0
@@ -1265,6 +1346,21 @@ class Emulator:
         self._cleanup_cache: dict[int, int] = {}
         self._seh_last_fault: tuple[int, int] | None = None
         self._seh_repeat = 0
+        self._seh_last_fault_insns = 0
+        self._seh_last_fault_api = 0
+        # x86 调试寄存器（DR0-DR3/DR6/DR7）：SEH 处理器可通过 CONTEXT 设置硬件执行断点，
+        # 之后取指命中对应地址时触发 STATUS_SINGLE_STEP。unicorn 不实现 DR 断点，这里用
+        # 逐地址代码钩子补上（仅当样本主动启用 DR 断点时才会挂钩子）。
+        self._dr_regs: list[int] = [0, 0, 0, 0]
+        self._dr6 = 0xFFFF0FF0
+        self._dr7 = 0x400
+        self._hw_bp_active: dict[int, int] = {}
+        self._hw_bp_hooks: list[Any] = []
+        self._hw_bp_pending: int | None = None
+        self._x87_page = 0
+        self._x87_pending: tuple[Any, ...] | None = None
+        self._x87_patched: set[int] = set()
+        self._x87_native_next = 0
         self._fake_heap = 0x500000
         self._module_bases: set[int] = set()
         self._insns_lower_bound = False
@@ -2145,6 +2241,10 @@ class Emulator:
             if item.get("kind") == "pcode":
                 if self._stop_requested:
                     return 0
+                if self._vb_pcode_ops >= self._vb_pcode_max_ops:
+                    self._stop_requested = True
+                    self._stop_reason = "vb6_methods_done"
+                    return 0
                 try:
                     from .vb6_pcode import PCodeVM
                     self._vb_pcode_arena_used = 0
@@ -2193,7 +2293,10 @@ class Emulator:
                 uc.mem_write(top - clear_bytes, b"\x00" * clear_bytes)
                 self._seh_frames.clear()
                 if self._seh_initial_record:
-                    uc.mem_write(0, (self._seh_initial_record & 0xFFFFFFFF).to_bytes(4, "little"))
+                    _seh_head = (self._seh_initial_record & 0xFFFFFFFF).to_bytes(4, "little")
+                    uc.mem_write(0, _seh_head)
+                    if self._fs_uses_teb_base and self._teb_base:
+                        uc.mem_write(self._teb_base, _seh_head)
                 sp = top - 4 * 5
                 uc.mem_write(
                     sp,
@@ -2306,10 +2409,15 @@ class Emulator:
             # 否则 Go runtime 等直接读共享页取时间/调试标志的代码永远只读到 0。
             (0x7FFE0000, 0x7FFE0000 + PAGE),
         ]
-        env_base = self._pick_base(0x7FFD0000, 0x20000, avoid)
+        # 从 0x7FFC0000 起取 0x20000：正好避开 0x7FFE0000 的 KUSER_SHARED_DATA。
+        # 旧值 0x7FFD0000 与之冲突后会 +0x01000000 落到 0x80FD0000（符号位=1），
+        # 样本里 `mov eax, fs:[0x30]; test eax,eax; js ...` 这类写法会把 PEB
+        # 指针当作负数，跳进空指针分支后崩溃（4+ 个黑样本因此漏检）。
+        env_base = self._pick_base(0x7FFC0000, 0x20000, avoid)
         try:
-            for index in range(32):
-                uc.mem_map(env_base + index * PAGE, PAGE, UC_PROT_ALL)
+            # 整个 fake 环境区一次性映射：逐页 32 次 mem_map 在每样本热路径上
+            # 要花数毫秒（Unicorn Python 包装层每次都有固定开销），合并后语义不变。
+            uc.mem_map(env_base, 32 * PAGE, UC_PROT_ALL)
         except UcError:
             return
         peb = env_base
@@ -2366,6 +2474,13 @@ class Emulator:
             teb[0x00:0x04] = seh_rec.to_bytes(4, "little")
         uc.mem_write(0, bytes(teb))
         uc.mem_write(teb_base, bytes(teb))
+        if not self.is64:
+            # x86 下 Unicorn 的 FS_BASE 寄存器是 no-op；但仍可通过 GDT 描述符
+            # 设置 FS 段基址。把 FS 指向真实 TEB 页（Selector=0x3B，与 32 位
+            # Windows 一致）后，fs:[0]/fs:[0x30] 不再落到 0 页，既避免每次 FS
+            # 访问都触发零页内存钩子（SEH 密集样本的回调可从数十万次降到 0），
+            # 也让非 fs: 前缀的零页访问重新成为真正的访问违例。
+            self._fs_uses_teb_base = self._install_x86_fs_gdt(uc, env_base, teb_base)
 
         # TLS 数组：ThreadLocalStoragePointer 指向它，按 _tls_index 取块指针。
         # 之前整页为 0 → [tls + idx*4] == 0 → CRT 读 `[0 + 4]` 直接空引用崩溃。
@@ -2381,7 +2496,11 @@ class Emulator:
         self._setup_kuser_shared_data(uc)
         self._notes.append(
             "已布置最小 TEB/PEB/Ldr/TLS（假环境；x64 经 GS_BASE 指向真实 TEB 页，"
-            "x86 的 Self 指针指向镜像 TEB 页）"
+            + (
+                "x86 经 GDT FS 描述符指向 TEB 页）"
+                if self._fs_uses_teb_base
+                else "x86 的 Self 指针指向镜像 TEB 页）"
+            )
         )
 
         peb_data = bytearray(PAGE)
@@ -2444,6 +2563,45 @@ class Emulator:
                 loader[offset : offset + 4] = address.to_bytes(4, "little")
                 loader[offset + 4 : offset + 8] = address.to_bytes(4, "little")
         uc.mem_write(ldr, bytes(loader))
+
+    def _install_x86_fs_gdt(self, uc: Uc, env_base: int, teb_base: int) -> bool:
+        """x86：用 GDT 描述符把 FS 基址指向 fake TEB 页（Selector=0x3B）。"""
+        gdt_base = env_base + 5 * PAGE + 0x500
+
+        def _desc(base: int, limit: int, access: int, flags: int) -> bytes:
+            lim = limit & 0xFFFFF
+            value = (
+                (lim & 0xFFFF)
+                | ((base & 0xFFFFFF) << 16)
+                | ((access & 0xFF) << 40)
+                | (((lim >> 16) & 0xF) << 48)
+                | ((flags & 0xF) << 52)
+                | (((base >> 24) & 0xFF) << 56)
+            )
+            return value.to_bytes(8, "little")
+
+        gdt = bytearray(8 * 8)
+        gdt[0:8] = _desc(0, 0, 0, 0)
+        gdt[8:16] = _desc(0, 0xFFFFF, 0x9A, 0xC)          # 0x08 ring0 code
+        gdt[16:24] = _desc(0, 0xFFFFF, 0x92, 0xC)         # 0x10 ring0 data
+        gdt[24:32] = _desc(0, 0xFFFFF, 0xFA, 0xC)         # 0x1B ring3 flat code
+        gdt[32:40] = _desc(0, 0xFFFFF, 0xF2, 0xC)         # 0x23 ring3 flat data
+        gdt[56:64] = _desc(teb_base, 0xFFFFF, 0xF2, 0x4)  # 0x3B ring3 FS -> TEB
+        try:
+            # Unicorn 的 x86 FS_BASE 寄存器不参与地址计算，但 GDT 描述符基址有效。
+            uc.mem_write(gdt_base, bytes(gdt))
+            uc.reg_write(UC_X86_REG_GDTR, (0, gdt_base, len(gdt) - 1, 0))
+            # 换了 GDTR 后必须把栈/数据/代码/FS 选择子重新加载到 32 位 flat 描述符；
+            # 否则 Unicorn 会按默认 null 选择子把 CS/SS 当成 16 位段（ret 只弹 SP）。
+            uc.reg_write(UC_X86_REG_CS, 0x08)
+            uc.reg_write(UC_X86_REG_SS, 0x10)
+            uc.reg_write(UC_X86_REG_DS, 0x23)
+            uc.reg_write(UC_X86_REG_ES, 0x23)
+            uc.reg_write(UC_X86_REG_GS, 0x23)
+            uc.reg_write(UC_X86_REG_FS, 0x3B)
+            return True
+        except Exception:
+            return False
 
     def _setup_kuser_shared_data(self, uc: Uc) -> None:
         """映射 KUSER_SHARED_DATA（0x7FFE0000）：真实 Windows 每个进程都可只读访问。
@@ -2546,6 +2704,18 @@ class Emulator:
         跳板/桩地址按 4KB 向下翻页扫 MZ 都能扫到 0x1000 处的 MZ。
         """
         size = 0x20000
+        if self.is64:
+            # x64 上系统 DLL 位于高地址区。部分 VM/混淆壳会从 0x7FF800000000
+            # 起按 64KB 扫描 PE 导出目录，按导出 DLL 名查找 kernel32；把假
+            # kernel32 放在扫描起点即可一次命中，避免读取未映射页触发异常。
+            for candidate in (
+                0x7FF800000000,
+                0x7FF7F0000000,
+                0x7FF900000000,
+            ):
+                if candidate + size <= 0x7FFFFFFFFFFF and not self._range_overlaps(candidate, size):
+                    return candidate
+            return 0
         limit = min(self.image_base, 0x1000000)
         candidates = [0x100000]
         candidates += [addr for addr in range(0x10000, 0x100000, 0x10000)]
@@ -2584,21 +2754,23 @@ class Emulator:
         except UcError:
             self._notes.append(f"假 kernel32 映射失败 @0x{base:x}")
             return
-        names = sorted(name for name in API_SPECS if name != "__reentry_return__")
+        names = _api_names_sorted()
         if not self._stubs and len(names) < MAX_STUBS:
             # 全新模拟器下桩地址按排序名顺序分配；直接批量填充，省去逐名函数调用。
-            stubs = []
-            for index, name in enumerate(names):
-                addr = self._hook_base + index * HOOK_STRIDE
-                self._stubs[addr] = name
-                self._stub_by_name[name] = addr
-                stubs.append(addr)
+            stubs = [self._hook_base + index * HOOK_STRIDE for index in range(len(names))]
+            self._stubs = dict(zip(stubs, names))
+            self._stub_by_name = dict(zip(names, stubs))
         else:
             stubs = [self._stub_for(name) for name in names]
         self._fake_kernel32_base = base
         self._fake_kernel32_size = image_size
         self._fake_kernel32_thunks = {}
-        self._fake_kernel32_thunk_next = 0x1000 + 0x12000 + 8 * len(names)
+        # x64 模块位于 0x7FF8... 高地址，距 API 桩页超过 ±2GB，不能用 E9 rel32；
+        # 改用 16 字节槽的 FF 25 绝对间接跳转（与假 ntdll/user32 跳板一致）。
+        self._fake_kernel32_thunk_stride = 16 if self.is64 else 8
+        self._fake_kernel32_thunk_next = (
+            0x1000 + 0x12000 + self._fake_kernel32_thunk_stride * len(names)
+        )
         self._write_fake_kernel32_pe(uc, base, image_size, names, stubs)
         if self._seh_initial_record and not self.is64:
             # 初始 SEH 记录的 handler 指向“系统 DLL 内的地址”（壳常拿它向下对齐
@@ -2608,13 +2780,18 @@ class Emulator:
             except UcError:
                 pass
         self._fake_module_ranges = [(base, image_size)]
-        k32_allowed = set(names)
-        k32_real: set[str] = set()
-        try:
-            k32_real = set(_system_export_names("kernel32.dll", self.is64))
-            k32_allowed |= k32_real
-        except Exception:
-            pass
+        k32_cached = _K32_ALLOWED_CACHE.get(self.is64)
+        if k32_cached is None:
+            real_set: set[str] = set()
+            try:
+                real_set = set(_system_export_names("kernel32.dll", self.is64))
+            except Exception:
+                pass
+            k32_real = frozenset(real_set)
+            k32_allowed = frozenset(names) | k32_real
+            _K32_ALLOWED_CACHE[self.is64] = (k32_allowed, k32_real)
+        else:
+            k32_allowed, k32_real = k32_cached
         # 只记录真实 kernel32 导出名：GetProcAddress 用它拒绝 Win9x/不存在的
         # 幽灵导出（如 RegisterServiceProcess 在 NT kernel32 中并不存在），
         # 避免样本走不到的分支在模拟里被假桩“成功执行”而产生幻影行为。
@@ -2632,17 +2809,18 @@ class Emulator:
         # 到具体桩，未实现的统一到一个 generic 桩。这样 LoaderGetProcAddress 按
         # 名字/哈希解析时能找到目标，同时不会把 hook 页用爆。
         for dll_name in ("ntdll.dll", "user32.dll"):
-            export_names = _system_export_names(dll_name, self.is64)
+            export_names, module_allowed, module_size = _fake_module_meta(
+                self.is64, dll_name, self._fake_module_image_size
+            )
             if not export_names:
                 continue
-            module_size = self._fake_module_image_size(export_names)
             module_base = self._pick_fake_module_base(module_size)
             if not module_base:
                 continue
             if not self._build_fake_module(uc, module_base, module_size, dll_name, export_names):
                 continue
             self._fake_module_ranges.append((module_base, module_size))
-            self._module_exports[module_base] = set(export_names) | set(API_SPECS)
+            self._module_exports[module_base] = module_allowed
             self._stub_by_name[f"__mod__{dll_name.lower()}"] = module_base
             modules.append((module_base, module_size, dll_name))
         if modules and modules[0][2].lower() == "ntdll.dll":
@@ -2655,19 +2833,40 @@ class Emulator:
             # 64KB 边界都映射成可读零页，才能让它扫到假 kernel32。
             top = min(self.image_base, 0x1000000)
             mapped = 0
-            for addr in range(base, top, 0x10000):
-                if addr == base:
-                    continue
-                if self._range_overlaps(addr, 0x10000):
-                    continue
+            run_start = 0
+            run_len = 0
+
+            def _flush_zero_run() -> None:
+                nonlocal mapped, run_start, run_len
+                if not run_start or not run_len:
+                    return
+                start, length = run_start, run_len
+                run_start = run_len = 0
                 try:
-                    # 这些 64KB 零页只用于满足壳对地址空间的只读 MZ 扫描；不映射
-                    # 可执行权限。否则畸形/未支持的导出解析跳到零页后，会把
-                    # `00 00`（add [eax],al）线性执行几十万条，白耗数秒预算。
-                    uc.mem_map(addr, 0x10000, UC_PROT_READ)
-                    mapped += 1
+                    uc.mem_map(start, length, UC_PROT_READ)
+                    mapped += length // 0x10000
+                    return
                 except UcError:
+                    pass
+                # 大块合并映射失败（例如中间有未登记映射）时逐页补洞，保持原语义。
+                for addr in range(start, start + length, 0x10000):
+                    try:
+                        uc.mem_map(addr, 0x10000, UC_PROT_READ)
+                        mapped += 1
+                    except UcError:
+                        continue
+
+            for addr in range(base + 0x10000, top, 0x10000):
+                if self._range_overlaps(addr, 0x10000):
+                    _flush_zero_run()
                     continue
+                if run_start and addr == run_start + run_len:
+                    run_len += 0x10000
+                else:
+                    _flush_zero_run()
+                    run_start = addr
+                    run_len = 0x10000
+            _flush_zero_run()
             self._notes.append(f"映射 64KB 扫描边界页 {mapped} 个（假 kernel32 @0x{base:x}）")
         self._ldr_modules = list(modules)
         self._rebuild_ldr_entries(modules)
@@ -2732,9 +2931,20 @@ class Emulator:
         return size
 
     def _pick_fake_module_base(self, size: int) -> int:
-        candidates = [0x800000 + index * 0x100000 for index in range(0, 96)]
+        # 真实系统 DLL 位于高地址：x86 常见 0x76xx/0x77xx xxxx，x64 为 0x7FFx...
+        # 低地址 0x800000/0x900000 会与样本自己 VirtualAlloc 固定基址冲突。
+        if self.is64:
+            # 紧凑排布在 0x7FF800000000 起的系统模块区：假 kernel32 占起始 128KB，
+            # ntdll/user32 紧随其后。混淆壳按 64KB 步长向上扫描查找 kernel32、
+            # ntdll 等模块时可连续命中，不会因中间未映射间隙提前读崩。
+            start = 0x7FF800020000
+            candidates = [start + index * 0x10000 for index in range(0, 4096)]
+            limit = 0x00007FFFFFFFFFFF
+        else:
+            candidates = [0x77000000 - index * 0x400000 for index in range(0, 96)]
+            limit = 0x7F000000
         for base in candidates:
-            if base + size > 0x7F000000:
+            if base <= 0 or base + size > limit:
                 break
             if self._range_overlaps(base, size):
                 continue
@@ -2841,8 +3051,15 @@ class Emulator:
             edata[offset : offset + len(encoded)] = encoded
             stub = self._stub_for(name) if (name in API_SPECS or dll_name == "ntdll.dll") else generic_stub
             entry_rva = thunk_rva + index * thunk_entry_size
-            rel32 = (stub - (base + entry_rva + 5)) & 0xFFFFFFFF
-            thunk_blob[index * thunk_entry_size : index * thunk_entry_size + 5] = b"\xE9" + rel32.to_bytes(4, "little")
+            if self.is64:
+                # 高地址假模块与低地址桩页相距超过 rel32 ±2GB 范围：改用绝对间接跳转
+                # FF 25 00000000 + imm64（14 字节，仍在 16 字节跳板槽内）。
+                thunk_blob[index * thunk_entry_size : index * thunk_entry_size + 14] = (
+                    b"\xFF\x25\x00\x00\x00\x00" + int(stub).to_bytes(8, "little")
+                )
+            else:
+                rel32 = (stub - (base + entry_rva + 5)) & 0xFFFFFFFF
+                thunk_blob[index * thunk_entry_size : index * thunk_entry_size + 5] = b"\xE9" + rel32.to_bytes(4, "little")
             edata[functions_offset + index * 4 : functions_offset + index * 4 + 4] = entry_rva.to_bytes(4, "little")
             edata[names_offset + index * 4 : names_offset + index * 4 + 4] = (0x1000 + offset).to_bytes(4, "little")
             edata[ordinals_offset + index * 2 : ordinals_offset + index * 2 + 2] = index.to_bytes(2, "little")
@@ -3023,12 +3240,22 @@ class Emulator:
         module_name = b"kernel32.dll\x00"
         edata[0x50 : 0x50 + len(module_name)] = module_name
         thunk_blob = bytearray(thunk_size)
+        thunk_stride = 16 if self.is64 else 8
         for index, stub in enumerate(stubs):
-            entry_rva = thunk_rva + index * 8
-            if entry_rva + 8 > image_size:
+            entry_rva = thunk_rva + index * thunk_stride
+            if entry_rva + thunk_stride > image_size:
                 raise _EmuError("fake_kernel32_thunk_overflow")
-            rel = (stub - (base + entry_rva + 5)) & 0xFFFFFFFF
-            thunk_blob[index * 8 : index * 8 + 8] = b"\xE9" + rel.to_bytes(4, "little") + b"\x90\x90\x90"
+            if self.is64:
+                # FF 25 00000000 + imm64：绝对间接跳转，避免高地址模块 E9 rel32 溢出。
+                thunk_blob[index * thunk_stride : index * thunk_stride + 14] = (
+                    b"\xFF\x25\x00\x00\x00\x00" + int(stub).to_bytes(8, "little")
+                )
+                thunk_blob[index * thunk_stride + 14 : index * thunk_stride + 16] = b"\x90\x90"
+            else:
+                rel = (stub - (base + entry_rva + 5)) & 0xFFFFFFFF
+                thunk_blob[index * thunk_stride : index * thunk_stride + 8] = (
+                    b"\xE9" + rel.to_bytes(4, "little") + b"\x90\x90\x90"
+                )
             self._fake_kernel32_thunks[names[index]] = base + entry_rva
             edata[functions_offset + index * 4 : functions_offset + index * 4 + 4] = (
                 entry_rva.to_bytes(4, "little")
@@ -3068,17 +3295,22 @@ class Emulator:
         if not base or not self._fake_kernel32_size:
             return 0
         rva = self._fake_kernel32_thunk_next
-        if rva + 8 > self._fake_kernel32_size:
+        stride = int(getattr(self, "_fake_kernel32_thunk_stride", 8) or 8)
+        if rva + stride > self._fake_kernel32_size:
             return 0
-        self._fake_kernel32_thunk_next = rva + 8
+        self._fake_kernel32_thunk_next = rva + stride
         stub = self._stub_for(name)
         target = base + rva
-        rel = (stub - (target + 5)) & 0xFFFFFFFF
+        if self.is64:
+            code = b"\xFF\x25\x00\x00\x00\x00" + int(stub).to_bytes(8, "little") + b"\x90\x90"
+        else:
+            rel = (stub - (target + 5)) & 0xFFFFFFFF
+            code = b"\xE9" + rel.to_bytes(4, "little") + b"\x90\x90\x90"
         try:
             uc = self._uc
             if uc is None:
                 return 0
-            uc.mem_write(target, b"\xE9" + rel.to_bytes(4, "little") + b"\x90\x90\x90")
+            uc.mem_write(target, code)
         except UcError:
             return 0
         self._fake_kernel32_thunks[name] = target
@@ -3132,6 +3364,22 @@ class Emulator:
             return
         ptr = 8 if self.is64 else 4
         patched = 0
+        uc = self._uc
+        pending_addr = 0
+        pending_buf = bytearray()
+
+        def _flush_pending() -> None:
+            nonlocal patched, pending_addr, pending_buf
+            if not pending_addr:
+                return
+            try:
+                uc.mem_write(pending_addr, bytes(pending_buf))
+                patched += len(pending_buf) // ptr
+            except UcError:
+                pass
+            pending_addr = 0
+            pending_buf = bytearray()
+
         for _dll, slot_rva, name in self._imports:
             slot = self.image_base + int(slot_rva)
             if not (self.image_base <= slot < self.image_base + self.image_size):
@@ -3139,29 +3387,30 @@ class Emulator:
             if name in DATA_IMPORT_SYMBOLS:
                 # 导出变量（_acmdln/__argv/...）：IAT 槽指向模拟数据单元，而不是函数桩
                 cell = self._data_import_value(name)
-                if cell:
-                    try:
-                        self._uc.mem_write(slot, cell.to_bytes(ptr, "little"))
-                        patched += 1
-                    except UcError:
-                        pass
-                continue
-            stub_name = name
-            # msvbvm60 导出的 _CI*/_adj_*/_all*/_ftol/_aul* 与 MSVC 运行库同名；
-            # 导入自 msvcrt/ucrtbase/msvcr*.dll 时必须按普通 CRT 导入处理，
-            # 不能误送进 VB6 运行时辅助（否则 _CIacos 这类 CRT 数学函数会绕过
-            # API 预算被反复调用几十万次，单个样本白耗数秒）。
-            low_dll = str(_dll or "").lower()
-            if "msvbvm" not in low_dll and name.startswith(
-                ("_CI", "_adj_", "_all", "_ftol", "_aul", "EVENT_SINK_")
-            ):
-                stub_name = f"{_dll}!{name}"
-            stub = self._stub_for(stub_name)
-            try:
-                self._uc.mem_write(slot, stub.to_bytes(ptr, "little"))
-                patched += 1
-            except UcError:
-                continue
+                if not cell:
+                    continue
+                value_bytes = cell.to_bytes(ptr, "little")
+            else:
+                stub_name = name
+                # msvbvm60 导出的 _CI*/_adj_*/_all*/_ftol/_aul* 与 MSVC 运行库同名；
+                # 导入自 msvcrt/ucrtbase/msvcr*.dll 时必须按普通 CRT 导入处理，
+                # 不能误送进 VB6 运行时辅助（否则 _CIacos 这类 CRT 数学函数会绕过
+                # API 预算被反复调用几十万次，单个样本白耗数秒）。
+                low_dll = str(_dll or "").lower()
+                if "msvbvm" not in low_dll and name.startswith(
+                    ("_CI", "_adj_", "_all", "_ftol", "_aul", "EVENT_SINK_")
+                ):
+                    stub_name = f"{_dll}!{name}"
+                stub = self._stub_for(stub_name)
+                value_bytes = stub.to_bytes(ptr, "little")
+            # 连续 IAT 槽合并为一次 mem_write：大 DLL 可把上千次 UC 调用降到几十次。
+            if pending_addr and slot == pending_addr + len(pending_buf):
+                pending_buf.extend(value_bytes)
+            else:
+                _flush_pending()
+                pending_addr = slot
+                pending_buf = bytearray(value_bytes)
+        _flush_pending()
         if patched:
             self._notes.append(f"IAT 钩子: {patched} 个导入被替换为模拟桩")
         if not self.is64:
@@ -3338,7 +3587,7 @@ class Emulator:
 
     def _stub_for(self, name: str) -> int:
         """按 API 名分配（或复用）hook 页桩地址。"""
-        key = name if name in API_SPECS or name in ("__vb_object_method__", "__vb_method_return__", "__tls_return__") else f"unmodeled:{name}"
+        key = name if name in API_SPECS or name in ("__vb_object_method__", "__vb_method_return__", "__tls_return__", "__x87_ret__") or name.startswith("__com_") else f"unmodeled:{name}"
         existing = self._stub_by_name.get(key)
         if existing is not None:
             return existing
@@ -3349,6 +3598,285 @@ class Emulator:
         self._stubs[addr] = key
         self._stub_by_name[key] = addr
         return addr
+
+    def _x87_math_page(self) -> int:
+        page = self._x87_page
+        if page:
+            return page
+        page = self._scratch_ptr("x87_math", 0x100)
+        if not page:
+            return 0
+        inbuf = page + 0x60
+        outbuf = page + 0x70
+        target_slot = page + 0x80
+        stage2_slot = page + 0x84
+        stage2_stub = self._stub_for("__x87_ret__")
+        # 0x00: fstp qword ptr [inbuf]; jmp dword ptr [stage2_slot]
+        self._write(page, b"\xdd\x1d" + struct.pack("<I", inbuf)
+                    + b"\xff\x25" + struct.pack("<I", stage2_slot))
+        # 0x20: fld qword ptr [outbuf]; jmp dword ptr [target_slot]
+        self._write(page + 0x20, b"\xdd\x05" + struct.pack("<I", outbuf)
+                    + b"\xff\x25" + struct.pack("<I", target_slot))
+        self._write(stage2_slot, struct.pack("<I", stage2_stub))
+        self._x87_page = page
+        return page
+
+    def _x87_eval(self, op: str, vals: tuple[float, ...]) -> float:
+        x = vals[0]
+        try:
+            if op == "sqrt":
+                return math.sqrt(x) if x >= 0.0 else float("nan")
+            if op == "log":
+                if x > 0.0:
+                    return math.log(x)
+                return float("-inf") if x == 0.0 else float("nan")
+            if op == "log10":
+                if x > 0.0:
+                    return math.log10(x)
+                return float("-inf") if x == 0.0 else float("nan")
+            if op == "log2":
+                if x > 0.0:
+                    return math.log2(x)
+                return float("-inf") if x == 0.0 else float("nan")
+            if op == "exp":
+                try:
+                    return math.exp(x)
+                except OverflowError:
+                    return float("inf")
+            if op == "acos":
+                return math.acos(x) if -1.0 <= x <= 1.0 else float("nan")
+            if op == "asin":
+                return math.asin(x) if -1.0 <= x <= 1.0 else float("nan")
+            if op == "atan":
+                return math.atan(x)
+            if op == "sin":
+                return math.sin(x)
+            if op == "cos":
+                return math.cos(x)
+            if op == "tan":
+                return math.tan(x)
+            if op == "sinh":
+                try:
+                    return math.sinh(x)
+                except OverflowError:
+                    return float("inf") if x > 0 else float("-inf")
+            if op == "cosh":
+                try:
+                    return math.cosh(x)
+                except OverflowError:
+                    return float("inf")
+            if op == "tanh":
+                return math.tanh(x)
+            if op == "floor":
+                return float(math.floor(x)) if math.isfinite(x) else x
+            if op == "ceil":
+                return float(math.ceil(x)) if math.isfinite(x) else x
+            if op == "fabs":
+                return abs(x)
+            if op == "copysign":
+                return math.copysign(x, vals[1])
+            if op == "pow":
+                try:
+                    return math.pow(x, vals[1])
+                except OverflowError:
+                    return float("inf")
+                except ValueError:
+                    return float("nan")
+            if op == "atan2":
+                return math.atan2(x, vals[1])
+            if op == "fmod":
+                return math.fmod(x, vals[1]) if vals[1] != 0.0 else float("nan")
+        except (ValueError, OverflowError):
+            return float("nan")
+        return x
+
+    def _x87_note_call(self, name: str) -> None:
+        try:
+            raw = name[len("unmodeled:"):] if name.startswith("unmodeled:") else name
+            self._trace.append((raw, (), 0))
+            if self._last_api:
+                _tk = (self._last_api, raw)
+                self._api_transitions[_tk] = self._api_transitions.get(_tk, 0) + 1
+            self._last_api = raw
+        except Exception:
+            pass
+
+    def _x87_schedule_value(self, op: str, vals: tuple[float, ...], retaddr: int, sp: int, cleanup: int) -> None:
+        page = self._x87_math_page()
+        if not page:
+            self._write_return(0)
+            self._simulate_ret(cleanup)
+            return
+        value = self._x87_eval(op, vals)
+        self._write(page + 0x70, struct.pack("<d", float(value)))
+        self._write(page + 0x80, struct.pack("<I", retaddr))
+        self._write_return(0)
+        if op == "acos":
+            self._fast_reg_write(UC_X86_REG_EDX, 0x27F)
+        self._fast_reg_write(UC_X86_REG_ESP, sp + 4 + cleanup)
+        self._fast_reg_write(UC_X86_REG_EIP, page + 0x20)
+
+    def _x87_schedule_st0(self, op: str, retaddr: int, sp: int, cleanup: int) -> None:
+        page = self._x87_math_page()
+        if not page:
+            self._write_return(0)
+            self._simulate_ret(cleanup)
+            return
+        self._x87_pending = (op, retaddr, sp, cleanup)
+        self._fast_reg_write(UC_X86_REG_EIP, page)
+
+    def _finish_x87_math(self) -> None:
+        pending = self._x87_pending
+        self._x87_pending = None
+        page = self._x87_page
+        if not pending or not page:
+            return
+        op, retaddr, sp, cleanup = pending
+        raw = self._read(page + 0x60, 8)
+        if raw is None or len(raw) < 8:
+            x = float("nan")
+        else:
+            x = struct.unpack("<d", raw)[0]
+        value = self._x87_eval(op, (x,))
+        self._write(page + 0x70, struct.pack("<d", float(value)))
+        self._write(page + 0x80, struct.pack("<I", retaddr))
+        self._write_return(0)
+        if op == "acos":
+            self._fast_reg_write(UC_X86_REG_EDX, 0x27F)
+        self._fast_reg_write(UC_X86_REG_ESP, sp + 4 + cleanup)
+        self._fast_reg_write(UC_X86_REG_EIP, page + 0x20)
+
+    def _x87_native_ops(self) -> dict[str, bytes]:
+        pow2 = "d9c0d9fcd8e1d9c9d9f0d9e8dec1d9fdddd9"
+        return {
+            "log": bytes.fromhex("d9edd9c9d9f1"),
+            "log2": bytes.fromhex("d9e8d9c9d9f1"),
+            "log10": bytes.fromhex("d9ecd9c9d9f1"),
+            "exp": bytes.fromhex("d9eadec9" + pow2),
+            "sqrt": bytes.fromhex("d9fa"),
+            "sin": bytes.fromhex("d9fe"),
+            "cos": bytes.fromhex("d9ff"),
+            "tan": bytes.fromhex("d9f2ddd8"),
+            "atan": bytes.fromhex("d9e8d9f3"),
+            "acos": bytes.fromhex("d9c0d8c8d9e8dee1d9fad9c9d9f3"),
+            "asin": bytes.fromhex("d9c0d8c8d9e8dee1d9fad9f3"),
+            "fabs": bytes.fromhex("d9e1"),
+        }
+
+    def _x87_native_stub(self, mode: str, op: str) -> bytes | None:
+        ops = self._x87_native_ops()
+        side = b"\xba\x7f\x02\x00\x00" if op == "acos" else b""
+        if mode == "st0":
+            body = ops.get(op)
+            return body + side + b"\xc3" if body else None
+        if mode in ("d1", "f1"):
+            body = ops.get(op)
+            if not body:
+                return None
+            load = bytes.fromhex("dd442404" if mode == "d1" else "d9442404")
+            return load + body + side + b"\xc3"
+        if mode in ("d2", "f2"):
+            if op == "atan2":
+                if mode == "d2":
+                    return bytes.fromhex("dd442404dd44240cd9f3c3")
+                return bytes.fromhex("d9442404d9442408d9f3c3")
+            if op == "pow":
+                pow2 = "d9c0d9fcd8e1d9c9d9f0d9e8dec1d9fdddd9"
+                if mode == "d2":
+                    return bytes.fromhex("dd44240cdd442404d9f1" + pow2 + "c3")
+                return bytes.fromhex("d9442408d9442404d9f1" + pow2 + "c3")
+        return None
+
+    def _patch_x87_stub(self, code: bytes) -> None:
+        try:
+            stub = self._pc()
+            if stub in self._x87_patched:
+                return
+            if not (self._hook_base <= stub < self._hook_base + HOOK_SIZE):
+                return
+            uc = self._uc
+            if uc is None:
+                return
+            page = self._scratch_ptr("x87_native", 0x1000)
+            if not page:
+                return
+            off = self._x87_native_next
+            size = len(code)
+            if off + size > 0x1000:
+                return
+            target = page + off
+            if not self._write(target, code):
+                return
+            self._x87_native_next = (off + size + 15) & ~15
+            rel = target - (stub + 5)
+            if not (-0x80000000 <= rel <= 0x7FFFFFFF):
+                return
+            uc.mem_write(stub, b"\xe9" + struct.pack("<i", rel)
+                         + b"\x90" * (HOOK_STRIDE - 5))
+            uc.ctl_remove_cache(stub, stub + HOOK_STRIDE)
+            self._x87_patched.add(stub)
+        except Exception:
+            pass
+
+    def _try_x87_math_api(self, name: str) -> bool:
+        raw = name[len("unmodeled:"):] if name.startswith("unmodeled:") else name
+        short = raw.rsplit("!", 1)[-1].lower()
+        op: str | None = None
+        mode: str | None = None
+        if short.startswith("_ci"):
+            key = short[3:]
+            if key in _X87_ST0_UNARY:
+                op = key
+                mode = "st0"
+        elif short in _X87_DOUBLE_UNARY:
+            op = short
+            mode = "d1"
+        elif short in _X87_FLOAT_UNARY:
+            op = short[:-1]
+            mode = "f1"
+        elif short in _X87_DOUBLE_BINARY:
+            op = short
+            mode = "d2"
+        elif short in _X87_FLOAT_BINARY:
+            op = short[:-1]
+            mode = "f2"
+        if not op or not mode:
+            return False
+        native = self._x87_native_stub(mode, op)
+        if native is not None:
+            self._patch_x87_stub(native)
+        sp = self._sp()
+        retaddr = self._read_ptr(sp)
+        cleanup = self._estimate_cleanup(retaddr)
+        self._x87_note_call(name)
+        if mode == "st0":
+            self._x87_schedule_st0(op, retaddr, sp, cleanup)
+            return True
+        if mode in ("d1", "f1"):
+            size = 8 if mode == "d1" else 4
+            raw_arg = self._read(sp + 4, size)
+            if raw_arg is None or len(raw_arg) < size:
+                vals = (float("nan"),)
+            elif mode == "d1":
+                vals = (struct.unpack("<d", raw_arg)[0],)
+            else:
+                vals = (float(struct.unpack("<f", raw_arg)[0]),)
+            self._x87_schedule_value(op, vals, retaddr, sp, cleanup)
+            return True
+        size = 8 if mode == "d2" else 4
+        raw1 = self._read(sp + 4, size)
+        raw2 = self._read(sp + 4 + size, size)
+        try:
+            if mode == "d2":
+                v1 = struct.unpack("<d", raw1)[0] if raw1 and len(raw1) >= size else float("nan")
+                v2 = struct.unpack("<d", raw2)[0] if raw2 and len(raw2) >= size else float("nan")
+            else:
+                v1 = float(struct.unpack("<f", raw1)[0]) if raw1 and len(raw1) >= size else float("nan")
+                v2 = float(struct.unpack("<f", raw2)[0]) if raw2 and len(raw2) >= size else float("nan")
+        except Exception:
+            v1 = v2 = float("nan")
+        self._x87_schedule_value(op, (v1, v2), retaddr, sp, cleanup)
+        return True
 
     def _install_hooks(self) -> None:
         uc = self._uc
@@ -3461,36 +3989,75 @@ class Emulator:
             hook_addrs: set[int] = set()
             max_hooks = 4
             pair_window = 32
-            ranges: list[tuple[int, int]] = []
+            section_align = int(getattr(self.pe.OPTIONAL_HEADER, "SectionAlignment", 0) or 0)
+            ranges: list[tuple[int, int, int, int]] = []
             for section in self._sections:
                 if int(section.get("chars", 0)) & 0x20000000:
                     va = int(section["va"])
                     size = int(section.get("vsize") or 0) or int(section.get("raw_size") or 0)
                     size = min(size, self.image_size - va)
                     if size > 0:
-                        ranges.append((va, size))
+                        ranges.append((
+                            va,
+                            size,
+                            int(section.get("raw_ptr") or 0),
+                            int(section.get("raw_size") or 0),
+                        ))
             if not ranges:
-                ranges = [(0, self.image_size)]
-            for va, size in ranges:
-                try:
-                    blob = bytes(uc.mem_read(self.image_base + va, size))
-                except Exception:
-                    continue
+                ranges = [(0, self.image_size, 0, 0)]
+            for va, size, raw_ptr, raw_size in ranges:
                 local: list[tuple[int, int]] = []
-                start = 0
-                while True:
-                    idx = blob.find(b"\x0f\x31", start)
-                    if idx < 0:
-                        break
-                    local.append((self.image_base + va + idx, 2))
-                    start = idx + 2
-                start = 0
-                while True:
-                    idx = blob.find(b"\x0f\x01\xf9", start)
-                    if idx < 0:
-                        break
-                    local.append((self.image_base + va + idx, 3))
-                    start = idx + 3
+                # 大节区直接扫原始文件 bytes，省掉 uc.mem_read 复制整节（几十 MB
+                # 的系统 DLL 每样本可省 5~12ms）；小/畸形节区仍从 Unicorn 内存扫，
+                # 保持与打桩后内容逐字节一致。
+                used_file_scan = False
+                if raw_size > 0 and size >= 0x80000 and raw_ptr < len(self.data):
+                    if section_align and section_align < PAGE:
+                        va_adj = va
+                        raw_adj = raw_ptr if raw_ptr == va else raw_ptr & ~0x1FF
+                    else:
+                        va_adj = va & ~(PAGE - 1)
+                        raw_adj = raw_ptr & ~0x1FF
+                    src = raw_adj + (va - va_adj)
+                    if 0 <= src < len(self.data):
+                        scan_start = src
+                        scan_end = min(len(self.data), src + raw_size, src + size)
+                        base_off = self.image_base + va - src
+                        if scan_end > scan_start:
+                            used_file_scan = True
+                            start = scan_start
+                            while True:
+                                idx = self.data.find(b"\x0f\x31", start, scan_end)
+                                if idx < 0:
+                                    break
+                                local.append((base_off + idx, 2))
+                                start = idx + 2
+                            start = scan_start
+                            while True:
+                                idx = self.data.find(b"\x0f\x01\xf9", start, scan_end)
+                                if idx < 0:
+                                    break
+                                local.append((base_off + idx, 3))
+                                start = idx + 3
+                if not used_file_scan:
+                    try:
+                        blob = bytes(uc.mem_read(self.image_base + va, size))
+                    except Exception:
+                        continue
+                    start = 0
+                    while True:
+                        idx = blob.find(b"\x0f\x31", start)
+                        if idx < 0:
+                            break
+                        local.append((self.image_base + va + idx, 2))
+                        start = idx + 2
+                    start = 0
+                    while True:
+                        idx = blob.find(b"\x0f\x01\xf9", start)
+                        if idx < 0:
+                            break
+                        local.append((self.image_base + va + idx, 3))
+                        start = idx + 3
                 if len(local) < 2:
                     continue
                 local.sort()
@@ -3667,25 +4234,39 @@ class Emulator:
             return 0
         if self.is64:
             base = (self._reserved_next + 0xFFFF) & ~0xFFFF
-            while any(base < b + s and base + size > b for b, s in self._reserved.items()):
-                base += (size + 0xFFFF) & ~0xFFFF
+            step = (size + 0xFFFF) & ~0xFFFF
+            while self._range_overlaps(base, size):
+                base += step
             self._reserved[base] = size
             self._reserved_next = base + size + 0x100000
             return base
-        # x86（如 Go 386 运行时）：在 0x40000000..0x70000000 内保留虚拟地址区间，
-        # 不与模拟堆/镜像/栈冲突；实际页访问由 _on_reserved_unmapped 按需映射。
-        base = (self._reserved_next_low + 0xFFFF) & ~0xFFFF
-        step = (size + 0xFFFF) & ~0xFFFF
-        while True:
-            if base + size > FAKE_HANDLE_BASE:
-                return 0
-            if not self._range_overlaps(base, size) and not any(
-                base < b + s and base + size > b for b, s in self._reserved.items()
-            ):
-                break
-            base += step
+        # x86（如 Go 386 运行时、自管堆的加壳样本）：在 32 位用户地址空间内保留
+        # 虚拟区间，不与模拟堆/镜像/栈/假模块冲突；实际页访问由缺页钩子按需映射。
+        limit = 0x7FFE0000
+        step = max(size, 0x10000)
+
+        def _try_reserve(start: int) -> int:
+            base = (int(start) + 0xFFFF) & ~0xFFFF
+            if base < 0x10000:
+                base = 0x10000
+            while base + size <= limit:
+                conflict = self._range_conflict_end(base, size)
+                if not conflict:
+                    return base
+                base = (conflict + 0xFFFF) & ~0xFFFF
+            return 0
+
+        base = _try_reserve(self._reserved_next_low)
+        if not base:
+            # 高水位放不下时，从镜像末尾之后重新寻找低地址空隙（真实系统 bottom-up 分配）。
+            low_start = max(0x10000, self.image_base + self.image_size)
+            base = _try_reserve(low_start)
+            if not base:
+                base = _try_reserve(self._reserved_next_low + step) if step else 0
+        if not base:
+            return 0
         self._reserved[base] = size
-        self._reserved_next_low = base + size + 0x100000
+        self._reserved_next_low = max(self._reserved_next_low, base + size + 0x100000)
         return base
 
     def _reserved_base(self, address: int) -> int:
@@ -3822,13 +4403,31 @@ class Emulator:
         # 远超 wall-clock 预算。这里每 32 次 API 抽样检查真实 CPU 时钟硬截断，
         # 既限制超时漂移（<1ms），又避免每次 API 都调用 process_time 的开销。
         if (self._api_calls & 31) == 0 and self._time_budget_exhausted():
-            self._stop_requested = True
-            self._stop_reason = "max_seconds"
-            try:
-                uc.emu_stop()
-            except UcError:
-                pass
-            return
+            _overrun_limit = max(int(self.budget.max_insns or 0), int(self.stall_extend_insns or 0))
+            if (
+                not getattr(self, "_pure_compute_overrun", False)
+                and (
+                    (self._insns >= 20_000_000 and self._api_calls <= 256)
+                    or int(getattr(self, "_first_api_insns", 0) or 0) >= 20_000_000
+                )
+            ):
+                # 超长纯计算（壳解密/自解压）后首批 API 才在单次 chunk 内出现，
+                # 时间线可能已在进入本 hook 前越过而循环边界尚未来得及打标：
+                # 首个 API 发生在超过2000万条指令之后时补打标，放行到指令上限。
+                self._pure_compute_overrun = True
+            _overrun_ok = (
+                getattr(self, "_pure_compute_overrun", False)
+                and _overrun_limit > 0
+                and self._insns < _overrun_limit
+            )
+            if not _overrun_ok:
+                self._stop_requested = True
+                self._stop_reason = "max_seconds"
+                try:
+                    uc.emu_stop()
+                except UcError:
+                    pass
+                return
         name = self._stubs.get(address)
         if self._thread_depth > 0 and self._reentry_stack and name:
             # Go runtime（windows/amd64）的 stop-the-world/GC 会通过
@@ -3887,6 +4486,9 @@ class Emulator:
         if name == "__tls_return__":
             self._on_tls_return(uc)
             return
+        if name == "__x87_ret__":
+            self._finish_x87_math()
+            return
         if name == "__vb_object_method__":
             # 假 VB6 对象的 COM 方法（AddRef/属性 getter 等）：安全返回 0 并清理调用参数。
             # 若参数里有栈上的输出槽且当前为 0，按「属性 getter 返回对象」写入假对象，
@@ -3905,6 +4507,660 @@ class Emulator:
             cleanup = 0 if self.is64 else self._estimate_cleanup(retaddr)
             self._write_return(0)
             self._simulate_ret(cleanup)
+            return
+        if name.startswith("__com_stream_"):
+            # 假 IStream（CreateStreamOnHGlobal）vtable 方法。
+            try:
+                parts = name.split("__com_stream_", 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            stream = getattr(self, "_fake_stream_obj", 0) or self._fake_istream()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _st_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:
+                ppv = _st_arg(2)
+                if ppv:
+                    self._write_ptr(ppv, stream)
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 3:  # Read(pv, cb, pcbRead)
+                pv, cb, pcb = _st_arg(1), int(_st_arg(2)), _st_arg(3)
+                buf = getattr(self, "_fake_stream_buf", 0)
+                pos = int(getattr(self, "_fake_stream_pos", 0))
+                slen = int(getattr(self, "_fake_stream_len", 0))
+                n = max(0, min(cb, slen - pos)) if buf else 0
+                if pv and cb > 0:
+                    data = self._read(buf + pos, n) if n else b""
+                    if data:
+                        self._write(pv, data)
+                    if cb > n and cb <= 0x100000:
+                        self._write(pv + n, b"\x00" * (cb - n))
+                if n:
+                    self._fake_stream_pos = pos + n
+                if pcb:
+                    self._write_u32(pcb, n)
+            elif slot == 4:  # Write(pv, cb, pcbWritten)
+                pv, cb, pcb = _st_arg(1), min(int(_st_arg(2)), 0x100000), _st_arg(3)
+                buf = getattr(self, "_fake_stream_buf", 0)
+                pos = int(getattr(self, "_fake_stream_pos", 0))
+                data = self._read(pv, cb) if pv and cb > 0 else b""
+                n = len(data or b"")
+                if buf and n and pos + n <= 0x10000:
+                    self._write(buf + pos, data)
+                    self._fake_stream_pos = pos + n
+                    self._fake_stream_len = max(int(getattr(self, "_fake_stream_len", 0)), pos + n)
+                if pcb:
+                    self._write_u32(pcb, n)
+            elif slot == 5:  # Seek(dlibMove, dwOrigin, plibNewPosition)
+                move = int(_st_arg(1)) & 0xFFFFFFFF
+                if move & 0x80000000:
+                    move -= 0x100000000
+                origin = int(_st_arg(2)) & 0xFFFFFFFF
+                pnew = _st_arg(3)
+                slen = int(getattr(self, "_fake_stream_len", 0))
+                if origin == 1:
+                    newpos = int(getattr(self, "_fake_stream_pos", 0)) + move
+                elif origin == 2:
+                    newpos = slen + move
+                else:
+                    newpos = move
+                newpos = max(0, newpos)
+                self._fake_stream_pos = newpos
+                if pnew:
+                    self._write_ptr(pnew, newpos)
+            elif slot == 6:  # SetSize(libNewSize)
+                newsize = int(_st_arg(1)) & 0xFFFFFFFFFFFFFFFF
+                self._fake_stream_len = max(0, min(newsize, 0x10000))
+                self._fake_stream_pos = min(int(getattr(self, "_fake_stream_pos", 0)), self._fake_stream_len)
+            elif slot == 12:  # Stat(pStatstg, grfStatFlag)
+                pstat = _st_arg(1)
+                if pstat:
+                    self._write(pstat, b"\x00" * 96)
+            self._trace.append((name, tuple(_st_arg(i) for i in range(min(nargs, 4))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_webbrowser_"):
+            # 假 IWebBrowser2：VCL 在 WebBrowser 控件初始化时 QI 它并调用属性/方法。
+            try:
+                parts = name.split("__com_webbrowser_", 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            wb_obj = self._fake_com_webbrowser()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _wb_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:
+                riid = _wb_arg(1)
+                ppv = _wb_arg(2)
+                raw = self._read(riid, 16) if riid else None
+                if raw in (
+                    bytes.fromhex("0000000000000000c000000000000046"),
+                    bytes.fromhex("0004020000000000c000000000000046"),
+                    bytes.fromhex("61160cd3afcdd0118a3e00c04fc9e26e"),  # IWebBrowser2
+                    bytes.fromhex("05df020000000000c000000000000046"),  # IWebBrowserApp
+                ):
+                    if ppv:
+                        self._write_ptr(ppv, wb_obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 3:  # GetTypeInfoCount
+                p = _wb_arg(1)
+                if p:
+                    self._write_u32(p, 0)
+            elif slot == 4:
+                p = _wb_arg(3)
+                if p:
+                    self._write_ptr(p, 0)
+                ret = 0x80004002
+            elif slot == 5:  # GetIDsOfNames
+                names_ptr = _wb_arg(2)
+                cnames = min(int(_wb_arg(3)) & 0xFFFFFFFF, 64)
+                out_ptr = _wb_arg(5)
+                for k in range(cnames):
+                    np_ = self._read_ptr(names_ptr + k * 8) if names_ptr else 0
+                    nm = ""
+                    if np_:
+                        try:
+                            raw_n = self._read(np_, 128) or b""
+                            nm = bytes(raw_n).decode("utf-16le", "ignore").split("\x00", 1)[0]
+                        except Exception:
+                            nm = ""
+                    did = 3000 + k
+                    if nm:
+                        cache = getattr(self, "_fake_wb_dispatch_ids", None)
+                        if cache is None:
+                            cache = {}
+                            self._fake_wb_dispatch_ids = cache
+                        if nm not in cache:
+                            cache[nm] = 4000 + len(cache)
+                        did = cache[nm]
+                    if out_ptr:
+                        self._write_u32(out_ptr + k * 4, did)
+            elif slot == 6:  # Invoke
+                pvar = _wb_arg(6)
+                if pvar:
+                    self._write(pvar, b"\x00" * 24)
+            self._trace.append((name, tuple(_wb_arg(i) for i in range(min(max(nargs, 1), 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_inplaceobj_") or name.startswith("__com_inplaceact_"):
+            # 假 IOleInPlaceObject / IOleInPlaceActiveObject：VCL 在 DoVerb 之后
+            # QI 它们并保存到控件字段，随后调用 GetWindow 等。
+            is_act = name.startswith("__com_inplaceact_")
+            tag = "__com_inplaceact_" if is_act else "__com_inplaceobj_"
+            try:
+                parts = name.split(tag, 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            ip_obj = self._fake_com_inplace(is_act)
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _ip_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:
+                riid = _ip_arg(1)
+                ppv = _ip_arg(2)
+                raw = self._read(riid, 16) if riid else None
+                own_iid = (
+                    "1701000000000000c000000000000046" if is_act else "1301000000000000c000000000000046"
+                )
+                if raw in (
+                    bytes.fromhex("0000000000000000c000000000000046"),
+                    bytes.fromhex("1401000000000000c000000000000046"),  # IOleWindow
+                    bytes.fromhex(own_iid),
+                ):
+                    if ppv:
+                        self._write_ptr(ppv, ip_obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 3:  # IOleWindow::GetWindow(this, phwnd)
+                p = _ip_arg(1)
+                if p:
+                    self._write_ptr(p, 0x7005)
+            self._trace.append((name, tuple(_ip_arg(i) for i in range(min(nargs, 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_idispatch_"):
+            # 假 IDispatch：记录 VCL 对 WebBrowser 控件的属性/方法调用并返回安全值。
+            try:
+                parts = name.split("__com_idispatch_", 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            d_obj = self._fake_com_idispatch()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _id_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:
+                riid = _id_arg(1)
+                ppv = _id_arg(2)
+                raw = self._read(riid, 16) if riid else None
+                if raw == bytes.fromhex("61160cd3afcdd0118a3e00c04fc9e26e"):  # IWebBrowser2
+                    if ppv:
+                        self._write_ptr(ppv, self._fake_com_webbrowser())
+                elif raw in (
+                    bytes.fromhex("0000000000000000c000000000000046"),
+                    bytes.fromhex("0004020000000000c000000000000046"),
+                ):
+                    if ppv:
+                        self._write_ptr(ppv, d_obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 3:  # GetTypeInfoCount(this, pctinfo)
+                p = _id_arg(1)
+                if p:
+                    self._write_u32(p, 0)
+            elif slot == 4:  # GetTypeInfo
+                p = _id_arg(3)
+                if p:
+                    self._write_ptr(p, 0)
+                ret = 0x80004002
+            elif slot == 5:  # GetIDsOfNames(this, riid, rgszNames, cNames, lcid, rgDispId)
+                names_ptr = _id_arg(2)
+                cnames = int(_id_arg(3)) & 0xFFFFFFFF
+                out_ptr = _id_arg(5)
+                if cnames > 64:
+                    cnames = 64
+                for k in range(cnames):
+                    nm = ""
+                    np = self._read_ptr(names_ptr + k * 8) if names_ptr else 0
+                    if np:
+                        try:
+                            raw = self._read(np, 128) or b""
+                            s = bytes(raw).decode("utf-16le", "ignore").split("\x00", 1)[0]
+                            nm = s
+                        except Exception:
+                            nm = ""
+                    did = 1000 + k
+                    if nm:
+                        cache = getattr(self, "_fake_dispatch_ids", None)
+                        if cache is None:
+                            cache = {}
+                            self._fake_dispatch_ids = cache
+                        if nm not in cache:
+                            cache[nm] = 2000 + len(cache)
+                        did = cache[nm]
+                    if out_ptr:
+                        self._write_u32(out_ptr + k * 4, did)
+            elif slot == 6:  # Invoke(...)
+                did = int(_id_arg(1)) & 0xFFFFFFFF
+                wflags = int(_id_arg(4)) & 0xFFFF
+                pvar = _id_arg(6)
+                if pvar:
+                    self._write(pvar, b"\x00" * 24)
+            self._trace.append((name, tuple(_id_arg(i) for i in range(min(nargs, 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_olecontrol_"):
+            # 假 IOleControl：VCL 初始化 ActiveX 时调用 FreezeEvents / OnAmbientPropertyChange。
+            try:
+                parts = name.split("__com_olecontrol_", 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            oc_obj = self._fake_com_olecontrol()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _oc_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:
+                riid = _oc_arg(1)
+                ppv = _oc_arg(2)
+                raw = self._read(riid, 16) if riid else None
+                if raw in (
+                    bytes.fromhex("0000000000000000c000000000000046"),
+                    bytes.fromhex("88b296b1b4ba1a10b69c00aa00341d07"),
+                ):
+                    if ppv:
+                        self._write_ptr(ppv, oc_obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 3:  # GetControlInfo(this, pCI)
+                p = _oc_arg(1)
+                if p:
+                    self._write(p, b"\x00" * 24)
+            self._trace.append((name, tuple(_oc_arg(i) for i in range(min(nargs, 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_persist_"):
+            # 假 IPersistStreamInit：VCL 流式加载/保存 ActiveX 控件状态时使用。
+            try:
+                parts = name.split("__com_persist_", 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            p_obj = self._fake_com_persist()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _pi_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:
+                riid = _pi_arg(1)
+                ppv = _pi_arg(2)
+                raw = self._read(riid, 16) if riid else None
+                if raw in (
+                    bytes.fromhex("0000000000000000c000000000000046"),
+                    bytes.fromhex("8023d57f074e1b10ae2d08002b2ec713"),
+                    bytes.fromhex("0c01000000000000c000000000000046"),  # IPersist
+                ):
+                    if ppv:
+                        self._write_ptr(ppv, p_obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 3:  # GetClassID(this, pclsid)
+                p = _pi_arg(1)
+                if p:
+                    self._write(p, bytes.fromhex("61f956880a34d011a96b00c04fd705a2"))
+            elif slot == 4:  # IsDirty
+                ret = 1
+            elif slot == 5:  # InitNew
+                ret = 0
+            elif slot == 6:  # Load(pStm)
+                ret = 0
+            elif slot == 7:  # Save(pStm, fClearDirty)
+                ret = 0
+            elif slot == 8:  # GetSizeMax(pcbSize)
+                p = _pi_arg(1)
+                if p:
+                    self._write_ptr(p, 0)
+            self._trace.append((name, tuple(_pi_arg(i) for i in range(min(nargs, 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_cpc_") or name.startswith("__com_cpt_"):
+            # 假 IConnectionPointContainer / IConnectionPoint：供 Delphi VCL 事件绑定
+            # （QueryInterface -> FindConnectionPoint -> Advise）通过。
+            is_cpc = name.startswith("__com_cpc_")
+            tag = "__com_cpc_" if is_cpc else "__com_cpt_"
+            try:
+                parts = name.split(tag, 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            cpc_obj, cp_obj = self._fake_com_conn_objs()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _cc_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            this_obj = cpc_obj if is_cpc else cp_obj
+            if slot == 0:
+                riid = _cc_arg(1)
+                ppv = _cc_arg(2)
+                raw = self._read(riid, 16) if riid else None
+                if is_cpc:
+                    ok_iid = raw in (
+                        bytes.fromhex("0000000000000000c000000000000046"),
+                        bytes.fromhex("84b296b1b4ba1a10b69c00aa00341d07"),
+                    )
+                else:
+                    ok_iid = raw in (
+                        bytes.fromhex("0000000000000000c000000000000046"),
+                        bytes.fromhex("86b296b1b4ba1a10b69c00aa00341d07"),  # IConnectionPoint
+                    )
+                if ok_iid:
+                    if ppv:
+                        self._write_ptr(ppv, this_obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif is_cpc and slot == 4:  # FindConnectionPoint(this, riid, ppCP)
+                ppcp = _cc_arg(2)
+                if ppcp:
+                    self._write_ptr(ppcp, cp_obj)
+            elif (not is_cpc) and slot == 3:  # GetConnectionInterface(this, piid)
+                piid = _cc_arg(1)
+                if piid:
+                    self._write(piid, bytes.fromhex("86b296b1b4ba1a10b69c00aa00341d07"))
+            elif (not is_cpc) and slot == 4:  # GetConnectionPointContainer(this, ppCPC)
+                ppc = _cc_arg(1)
+                if ppc:
+                    self._write_ptr(ppc, cpc_obj)
+            elif (not is_cpc) and slot == 5:  # Advise(this, pUnkSink, pdwCookie)
+                pcookie = _cc_arg(2)
+                if pcookie:
+                    self._write_u32(pcookie, 1)
+            self._trace.append((name, tuple(_cc_arg(i) for i in range(min(nargs, 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
+            return
+        if name.startswith("__com_"):
+            # 通用假 COM 对象 vtable 方法：按槽位提供最小 IUnknown/IOleObject 语义。
+            try:
+                parts = name.split("__com_", 1)[1].split("_")
+                slot = int(parts[0])
+                nargs = int(parts[1])
+            except Exception:
+                slot, nargs = 2, 1
+            obj = getattr(self, "_fake_com_obj", 0) or self._fake_com_object()
+            is64 = self.is64
+            uc = self._uc
+            sp0 = self._sp()
+
+            def _com_arg(i: int) -> int:
+                if is64:
+                    if i == 0:
+                        return int(uc.reg_read(UC_X86_REG_RCX))
+                    if i == 1:
+                        return int(uc.reg_read(UC_X86_REG_RDX))
+                    if i == 2:
+                        return int(uc.reg_read(UC_X86_REG_R8))
+                    if i == 3:
+                        return int(uc.reg_read(UC_X86_REG_R9))
+                    return self._read_ptr(sp0 + 0x28 + (i - 4) * 8) or 0
+                return self._read_u32(sp0 + 4 * (i + 1)) or 0
+
+            ret = 0
+            if slot == 0:  # QueryInterface(this, riid, ppv)
+                riid = _com_arg(1)
+                ppv = _com_arg(2)
+                riid_raw = self._read(riid, 16) if riid else None
+                if riid_raw == bytes.fromhex("84b296b1b4ba1a10b69c00aa00341d07"):  # IConnectionPointContainer
+                    cpc_obj, _cp_obj = self._fake_com_conn_objs()
+                    if ppv:
+                        self._write_ptr(ppv, cpc_obj)
+                elif riid_raw == bytes.fromhex("8023d57f074e1b10ae2d08002b2ec713"):  # IPersistStreamInit
+                    p_obj = self._fake_com_persist()
+                    if ppv:
+                        self._write_ptr(ppv, p_obj)
+                elif riid_raw == bytes.fromhex("88b296b1b4ba1a10b69c00aa00341d07"):  # IOleControl
+                    oc_obj = self._fake_com_olecontrol()
+                    if ppv:
+                        self._write_ptr(ppv, oc_obj)
+                elif riid_raw == bytes.fromhex("0004020000000000c000000000000046"):  # IDispatch
+                    d_obj = self._fake_com_idispatch()
+                    if ppv:
+                        self._write_ptr(ppv, d_obj)
+                elif riid_raw == bytes.fromhex("1301000000000000c000000000000046"):  # IOleInPlaceObject
+                    io_obj = self._fake_com_inplace(False)
+                    if ppv:
+                        self._write_ptr(ppv, io_obj)
+                elif riid_raw == bytes.fromhex("1701000000000000c000000000000046"):  # IOleInPlaceActiveObject
+                    ia_obj = self._fake_com_inplace(True)
+                    if ppv:
+                        self._write_ptr(ppv, ia_obj)
+                elif riid_raw == bytes.fromhex("61160cd3afcdd0118a3e00c04fc9e26e"):  # IWebBrowser2
+                    wb_obj = self._fake_com_webbrowser()
+                    if ppv:
+                        self._write_ptr(ppv, wb_obj)
+                elif riid_raw in (
+                    bytes.fromhex("0000000000000000c000000000000046"),  # IUnknown
+                    bytes.fromhex("1201000000000000c000000000000046"),  # IOleObject
+                ):
+                    if ppv:
+                        self._write_ptr(ppv, obj)
+                else:
+                    if ppv:
+                        self._write_ptr(ppv, 0)
+                    ret = 0x80004002  # E_NOINTERFACE
+            elif slot == 1:
+                ret = 2
+            elif slot == 2:
+                ret = 1
+            elif slot == 4:  # IOleObject::GetClientSite(this, ppv)
+                ppv = _com_arg(1)
+                if ppv:
+                    self._write_ptr(ppv, obj)
+            elif slot == 11:  # IOleObject::DoVerb(this, iVerb, lpmsg, pActiveSite, ...)
+                # 在真实系统里 ActiveX 控件就地激活时会回调站点
+                # IOleInPlaceSite::OnInPlaceActivate；VCL 依赖站点激活状态，
+                # 否则即使 DoVerb 返回 S_OK 也会抛 "OLE control activation failed"。
+                site = _com_arg(3)
+                if site:
+                    try:
+                        # Delphi VCL 的 TOleControl 把 IOleInPlaceObject/IOleInPlaceActiveObject
+                        # 缓存在控件字段 +0x4f0/+0x4f8（站点子对象在 +0x588）；控件在
+                        # DoVerb 后检查它们非空，否则抛 "OLE control activation failed"。
+                        # 真实控件会在激活时 QI 这两个接口，这里补建对应假接口对象。
+                        ctrl = site - 0x588
+                        if self._read_ptr(ctrl + 0x4f0) == 0:
+                            self._write_ptr(ctrl + 0x4f0, self._fake_com_inplace(False))
+                        if self._read_ptr(ctrl + 0x4f8) == 0:
+                            self._write_ptr(ctrl + 0x4f8, self._fake_com_inplace(True))
+                    except Exception:
+                        pass
+                    try:
+                        site_vt = self._read_ptr(site)
+                        if site_vt:
+                            ptr_sz = 8 if self.is64 else 4
+                            fn = self._read_ptr(site_vt + 6 * ptr_sz)  # OnInPlaceActivate
+                            if fn and self._begin_reentry([(fn, [site])], cleanup=0, result=0, kind="win"):
+                                self._reentry_started = False
+                                return
+                    except Exception:
+                        pass
+            elif slot == 15:  # GetUserClassID(this, pclsid)
+                p = _com_arg(1)
+                if p:
+                    self._write(p, b"\x00" * 16)
+            elif slot == 16:  # GetUserType(this, form, pszUserType)
+                p = _com_arg(2)
+                if p:
+                    self._write_ptr(p, 0)
+            elif slot in (17, 18):  # SetExtent / GetExtent(this, aspect, psizel)
+                p = _com_arg(2)
+                if p:
+                    self._write(p, (1024).to_bytes(4, "little") + (768).to_bytes(4, "little"))
+            elif slot == 8:  # GetMoniker(this, assign, which, ppmk)
+                p = _com_arg(3)
+                if p:
+                    self._write_ptr(p, 0)
+            self._trace.append((name, tuple(_com_arg(i) for i in range(min(nargs, 5))), ret))
+            self._write_return(ret)
+            self._simulate_ret(0 if is64 else nargs * 4)
             return
         if name == "__vb_method_return__":
             # 当前 VB6 原生事件过程返回：继续下一个方法；全部结束则停止。
@@ -3947,7 +5203,24 @@ class Emulator:
         if kind == 2:
             self._handle_vb_runtime_helper(name)
             return
+        if self._api_calls == 0 and not hasattr(self, "_first_api_insns"):
+            self._first_api_insns = self._insns
         self._api_calls += 1
+        if self.deterministic_time:
+            # 确定性模拟没有墙钟兜底：计费/免责 API（字符轮询、键盘状态、字符串比较、
+            # 控制台输出等）虽然不占行为预算，但某些样本/壳会在单一循环里调用数百万次，
+            # 每次回调都穿越 Python 边界，单样本可拖到数分钟并吞噬全部评测时间。
+            # 这里给「全部 API 调用（含免责/噪声）」一个远高于正常业务需要的确定性
+            # 硬上限；上限取轨迹上限与预算倍数的较大值，保证完整调用轨迹仍被保留。
+            _total_cap = getattr(self, "_hard_total_api_cap", 0)
+            if not _total_cap:
+                _total_cap = max(65_536, int(self.budget.max_api_calls) * 32)
+                self._hard_total_api_cap = _total_cap
+            if self._api_calls > _total_cap:
+                self._stop_requested = True
+                self._stop_reason = "max_api_calls"
+                uc.emu_stop()
+                return
         self._api_name_calls[name] = self._api_name_calls.get(name, 0) + 1
         if name not in API_BUDGET_FREE:
             self._budget_calls += 1
@@ -3957,7 +5230,13 @@ class Emulator:
                 # CRT/线程/时钟簿记类 API 不计入行为预算：否则正常 CRT 启动或忙等
                 # 时间查询会把 400 次预算全部吃掉，样本还没走到真实载荷就停。
                 effective = self._budget_calls - self._budget_noise_calls
-                noise_cap = max(self._api_limit, self.budget.max_api_calls * 16)
+                # 噪声 API 硬上限：原为 16×（默认 24000 次）。全量黑样本中约 400 条
+                # 样本停在 24001 次 CRT/线程/时钟簿记调用上，合计耗时近 500s CPU，
+                # 其中绝大多数是 GetLastError/TlsGetValue/HeapAlloc/rand 等空转；
+                # 行为预算（1500 次有效调用）不变，仅压缩纯噪声配额到 6×（9000 次），
+                # 行为预算（1500 次有效调用）不变，仅压缩纯噪声配额到 12×（18000 次），
+                # 仍覆盖需要约 1.7 万次调用才进入下一阶段行为的样本。
+                noise_cap = max(self._api_limit, self.budget.max_api_calls * 12)
                 if effective > self.budget.max_api_calls or self._budget_calls > noise_cap:
                     self._stop_requested = True
                     self._stop_reason = "max_api_calls"
@@ -3971,9 +5250,21 @@ class Emulator:
                         f"（噪声 {self._budget_noise_calls}/{self._budget_calls}），"
                         f"仅对非噪声行为 API 计数，硬上限 {noise_cap}"
                     )
+        if not self.is64 and self._try_x87_math_api(name):
+            return
         entry = API_SPECS.get(name)
         if entry is not None and not self.fake_system and name in FAKE_SYSTEM_ONLY_APIS:
             entry = None
+        cpp_kind = None
+        if entry is None and name.startswith("unmodeled:"):
+            cpp_kind = _parse_cpp_crt(name[len("unmodeled:"):])
+            if cpp_kind is not None:
+                entry = cpp_kind[1]
+        if name is not None and (
+            name.startswith("@Borlndmm@") or name.startswith("unmodeled:@Borlndmm@")
+        ):
+            if self._handle_borlndmm_api(name):
+                return
         if entry is None:
             # 未建模 API：记一笔，返回 0，并按调用点估计 stdcall 清理字节
             self._unmodeled[name] = self._unmodeled.get(name, 0) + 1
@@ -3998,7 +5289,26 @@ class Emulator:
             except Exception:
                 pass
             cleanup = 0 if self.is64 else self._estimate_cleanup(retaddr)
+            if not self.is64:
+                # __stdcall 修饰名 `_Name@N` 的 @N 即参数总字节数；比从调用点
+                # 反推 push 可靠，避免尾跳 thunk/多参数未建模 API 清栈错误。
+                _m = re.search(r"@(\d+)$", name)
+                if _m:
+                    try:
+                        _n = int(_m.group(1))
+                        if 0 <= _n <= 128 and (_n & 3) == 0:
+                            cleanup = _n
+                    except Exception:
+                        pass
             trace_name = name
+            if not self.is64 and self._seh_stub and retaddr == self._seh_stub:
+                # 未建模导入桩作为 SEH 处理器（如 _except_handler3 的跳转 thunk）
+                # 被调用时默认返回 ExceptionContinueSearch(1)，避免返回 0 触发
+                # ContinueExecution 把同一异常原样重放数万次。
+                self._trace.append((trace_name, (), 1))
+                self._write_return(1)
+                self._simulate_ret(0)
+                return
             self._trace.append((trace_name, (), 0))
             self._write_return(0)
             self._simulate_ret(cleanup)
@@ -4073,7 +5383,11 @@ class Emulator:
                     self._api_sig_counts.pop(name, None)
             except Exception:
                 pass
-        if name.startswith("MFC42.DLL!ordinal_") or name.startswith("MFC42u.DLL!ordinal_") or name.startswith("MFC42.VT!"):
+        if cpp_kind is not None:
+            handler = None
+            is_cdecl = bool(cpp_kind[2])
+            cleanup_bytes = 0 if self.is64 or is_cdecl else 4 * (nargs + len(wide))
+        elif name.startswith("MFC42.DLL!ordinal_") or name.startswith("MFC42u.DLL!ordinal_") or name.startswith("MFC42.VT!"):
             handler = None
             is_cdecl = name in CDECL_APIS
             cleanup_bytes = 0 if self.is64 or is_cdecl else 4 * (nargs + len(wide))
@@ -4093,6 +5407,8 @@ class Emulator:
                 ret = self._handle_mfc42_ordinal(name, args)
             elif name.startswith("MFC42.VT!"):
                 ret = self._handle_mfc42_vmethod(name.split("!", 1)[1], args)
+            elif cpp_kind is not None:
+                ret = self._handle_cpp_crt(cpp_kind[0], args)
             elif handler is None:
                 # 仅登记了参数个数（用于 x86 stdcall 栈平衡）但尚无专门语义：
                 # 按未建模 API 计数并返回 0，不产生 stub_error 噪声事件。
@@ -4609,7 +5925,16 @@ class Emulator:
             ctx["result"] = retval
             ctx["queue"].clear()
         ctx["steps"] += 1
-        if not ctx["queue"] and ctx.get("kind") == "dialog" and not ctx.get("followup_done") and not ctx.get("dialog_ended"):
+        if (
+            not ctx["queue"]
+            and ctx.get("kind") == "dialog"
+            and ctx.get("dialog_modal")
+            and not ctx.get("followup_done")
+            and not ctx.get("dialog_ended")
+        ):
+            # 仅模态 DialogBox* 需要模拟「用户在对话框内点击并结束」；CreateDialog*
+            # 是非模态，调用方在返回后还会继续配置控件/子类化窗口过程，提前注入点击
+            # 会抢在初始化前执行，导致后续按钮全部被标记已点而消息循环立即退出。
             ctx["followup_done"] = True
             ctx["queue"].extend(self._dialog_followup_msgs(ctx))
         if ctx["queue"] and ctx["steps"] <= REENTRY_MAX_STEPS:
@@ -4868,6 +6193,10 @@ class Emulator:
             return
         blob = bytearray(0x2CC)
         blob[0:4] = self._seh_u32(0x0001001F)  # CONTEXT_i386|CONTROL|INTEGER|SEGMENTS|FLOATING|DEBUG
+        for i in range(4):
+            blob[4 + 4 * i : 8 + 4 * i] = self._seh_u32(self._dr_regs[i])
+        blob[0x14:0x18] = self._seh_u32(self._dr6)
+        blob[0x18:0x1C] = self._seh_u32(self._dr7)
         mapping = (
             (0x8C, 0),        # SegGs
             (0x90, 0x3B),     # SegFs
@@ -4911,7 +6240,50 @@ class Emulator:
         uc.reg_write(UC_X86_REG_EFLAGS, d(0xC0))
         uc.reg_write(UC_X86_REG_ESP, d(0xC4))
         uc.reg_write(UC_X86_REG_EIP, d(0xB8))
+        self._configure_hw_breakpoints(
+            [d(4), d(8), d(0xC), d(0x10)], d(0x14), d(0x18)
+        )
         return True
+
+    def _configure_hw_breakpoints(self, regs: list[int], dr6: int, dr7: int) -> None:
+        """根据 CONTEXT 中的 DR0-DR3/DR7 启用/撤销 x86 硬件执行断点钩子。"""
+        self._dr_regs = [int(x) & 0xFFFFFFFF for x in regs[:4]]
+        self._dr6 = int(dr6) & 0xFFFFFFFF
+        self._dr7 = int(dr7) & 0xFFFFFFFF
+        active: dict[int, int] = {}
+        for i, addr in enumerate(self._dr_regs):
+            local = self._dr7 & (1 << (2 * i))
+            glob = self._dr7 & (1 << (2 * i + 1))
+            rw = (self._dr7 >> (16 + 4 * i)) & 3
+            if addr and (local or glob) and rw == 0:
+                active[addr] = i
+        if active == self._hw_bp_active and all(h is not None for h in self._hw_bp_hooks):
+            return
+        uc = self._uc
+        if uc is not None:
+            for h in self._hw_bp_hooks:
+                try:
+                    uc.hook_del(h)
+                except Exception:
+                    pass
+        self._hw_bp_hooks = []
+        self._hw_bp_active = active
+        if uc is None or not active:
+            return
+        for addr in active:
+            def _on_hw_bp(uc_, address_, size_, user_data_):
+                if self._hw_bp_pending is not None:
+                    return
+                self._hw_bp_pending = int(address_) & 0xFFFFFFFF
+                try:
+                    uc_.emu_stop()
+                except Exception:
+                    pass
+            try:
+                h = uc.hook_add(UC_HOOK_CODE, _on_hw_bp, None, addr, addr)
+                self._hw_bp_hooks.append(h)
+            except Exception:
+                pass
 
     def _begin_seh(
         self,
@@ -4924,19 +6296,35 @@ class Emulator:
         """按 TEB fs:[0] 的 SEH 链分发异常；返回处理器入口地址，0 表示无人处理/不支持。"""
         if self.is64 or self._uc is None:
             return 0
+        # 真实 CPU 在进入异常处理路径时清除 EFLAGS.TF；unicorn 不会自动清，
+        # 若单步异常（popfd 置 TF）后带着 TF 进入 SEH 处理器，会在每条指令上
+        # 反复触发单步异常，导致处理器根本执行不完。这里在保存 CONTEXT 前清掉 TF。
+        try:
+            eflags = int(self._uc.reg_read(UC_X86_REG_EFLAGS))
+            if eflags & 0x100:
+                self._uc.reg_write(UC_X86_REG_EFLAGS, eflags & ~0x100)
+        except Exception:
+            pass
         key = (int(code) & 0xFFFFFFFF, int(fault_pc) & 0xFFFFFFFF)
-        if key == self._seh_last_fault:
+        progressed = (
+            self._api_calls != self._seh_last_fault_api
+            or abs(self._insns - self._seh_last_fault_insns) > 512
+        )
+        if key == self._seh_last_fault and not progressed:
             self._seh_repeat += 1
         else:
             self._seh_last_fault = key
             self._seh_repeat = 1
+        self._seh_last_fault_insns = self._insns
+        self._seh_last_fault_api = self._api_calls
         if self._seh_repeat >= 3:
             # 同一个异常被 SEH 处理器原样放回（返回 ContinueExecution 后再次触发）：
             # 真实 Windows 会无限重试，这里视为未处理直接收尾，避免空转烧预算。
             return 0
         if len(self._seh_frames) >= 24:
             self._seh_frames.clear()  # 处理器跳走没返回留下的陈旧帧
-        record = self._read_ptr(0) & 0xFFFFFFFF
+        _seh_slot = self._teb_base if self._fs_uses_teb_base else 0
+        record = self._read_ptr(_seh_slot) & 0xFFFFFFFF
         return self._seh_walk(record, code, fault_pc, access, fault_addr, list(params or []), None)
 
     def _seh_walk(
@@ -4990,6 +6378,11 @@ class Emulator:
                     "fault_addr": fault_addr,
                     "params": params,
                 }
+                if code == 0x80000003 and (self._read(fault_pc, 1) or b"") == b"\xcc":
+                    # 记录断点异常前的 CONTEXT，处理器返回后若只把 EIP 推进 1 字节
+                    # （典型 int3 异常跳过处理器），可把该字节换成 NOP 复用原生执行：
+                    # 语义等价但不必为每次 int3 往返 Python SEH 分发。
+                    frame["ctx_before_cc"] = self._read(ctx_addr, 0xCC)
                 self._seh_frames.append(frame)
             else:
                 frame["record"] = record
@@ -5008,14 +6401,115 @@ class Emulator:
             return handler
         return 0
 
+    def _seh_call_funclet(self, frame: dict[str, Any], target: int, ebp: int, phase: str) -> bool:
+        """在原始 EBP 栈帧上调用 MSVC SEH 过滤器/__except funclet。
+
+        __except_handler3 编译产物以 EBP 访问原函数局部变量（包括
+        [EBP-0x14] 的 EXCEPTION_POINTERS 指针），因此不能像普通 API 那样
+        在调用点栈顶调用，而是切换到一个安全的临时栈并保留 EBP。
+        """
+        uc = self._uc
+        if uc is None or not target:
+            return False
+        slot = int(frame.get("slot", 0)) % 8
+        base = self._scratch_ptr(f"seh_funclet_stack_{slot}", 0x2000)
+        if not base:
+            return False
+        sp = ((base + 0xE00) & ~0xF) - 4
+        stub = self._seh_stub_addr()
+        if not stub:
+            return False
+        self._write_u32(sp, stub)
+        frame["phase"] = phase
+        uc.reg_write(UC_X86_REG_ESP, sp & 0xFFFFFFFF)
+        uc.reg_write(UC_X86_REG_EBP, ebp & 0xFFFFFFFF)
+        uc.reg_write(UC_X86_REG_EIP, target & 0xFFFFFFFF)
+        return True
+
+    def _seh_next_or_unhandled(self, frame: dict[str, Any]) -> None:
+        frame.pop("phase", None)
+        blob = self._read(frame["record"], 8)
+        next_record = int.from_bytes(blob[0:4], "little") if blob and len(blob) >= 8 else 0
+        handler = self._seh_walk(
+            next_record,
+            frame["code"],
+            frame["fault_pc"],
+            frame["access"],
+            frame["fault_addr"],
+            frame["params"],
+            frame,
+        )
+        if handler:
+            return
+        self._seh_frames.pop()
+        reason = f"exception:seh_unhandled:{frame['code']:08x}@0x{frame['fault_pc']:x}"
+        if self._abort_callback(reason, frame["fault_pc"]):
+            return
+        if self._abort_thread(reason, frame["fault_pc"]):
+            return
+        if self._vb_method_active:
+            target = self._advance_past_vb_method_error(reason)
+            if target:
+                return
+            self._stop("vb6_methods_done" if self._vb_methods_total else reason)
+            return
+        self._stop(reason)
+
     def _on_seh_return(self, uc: Uc) -> None:
         if not self._seh_frames:
             self._stop("seh_underflow")
             return
         frame = self._seh_frames[-1]
+        phase = frame.get("phase")
+        if phase == "filter":
+            raw = int(uc.reg_read(UC_X86_REG_EAX)) & 0xFFFFFFFF
+            res = raw - 0x100000000 if raw >= 0x80000000 else raw
+            if res == -1:
+                self._seh_frames.pop()
+                self._restore_context(frame["ctx"])
+                return
+            if res == 1:
+                record = frame["record"]
+                oldscope = int(frame.get("seh_oldscope", -1))
+                self._write_u32(record + 12, oldscope & 0xFFFFFFFF)
+                ebp = (record + 0x10) & 0xFFFFFFFF
+                handler = int(frame.get("seh_handler", 0))
+                if handler and self._seh_call_funclet(frame, handler, ebp, "handler"):
+                    uc.reg_write(UC_X86_REG_EAX, handler & 0xFFFFFFFF)
+                    return
+                self._seh_next_or_unhandled(frame)
+                return
+            # EXCEPTION_CONTINUE_SEARCH(0) 或其他非处理值：交给外层 SEH 帧
+            self._seh_next_or_unhandled(frame)
+            return
+        if phase == "handler":
+            # __except funclet 若按函数式路径返回，说明异常处理块已执行完毕；
+            # 该分支通常直接跳回原函数 continue，走到这里则视为处理结束。
+            self._seh_frames.pop()
+            self._restore_context(frame["ctx"])
+            return
         disposition = int(uc.reg_read(UC_X86_REG_EAX)) & 0xFFFFFFFF
         if disposition == 0:  # ExceptionContinueExecution
             self._seh_frames.pop()
+            before = frame.get("ctx_before_cc")
+            if before is not None:
+                after = self._read(frame["ctx"], 0xCC)
+                if after is not None and len(after) >= 0xCC and len(before) == len(after):
+                    # 仅当处理器对 CONTEXT 的唯一净修改是把 EIP 从 INT3 推进到下一字节
+                    # 时，才把该 INT3 原地改成 NOP；处理器若还改了寄存器/DR/段寄存器，
+                    # 保留真实异常路径，避免丢掉副作用。
+                    diff = [i for i in range(0xCC) if after[i] != before[i]]
+                    if (
+                        diff
+                        and all(0xB8 <= i < 0xBC for i in diff)
+                        and int.from_bytes(after[0xB8:0xBC], "little")
+                        == ((frame["fault_pc"] + 1) & 0xFFFFFFFF)
+                    ):
+                        try:
+                            uc.mem_write(frame["fault_pc"], b"\x90")
+                            uc.ctl_remove_cache(frame["fault_pc"], frame["fault_pc"] + 1)
+                        except Exception:
+                            pass
             self._restore_context(frame["ctx"])
             return
         if disposition == 1:  # ExceptionContinueSearch
@@ -5088,6 +6582,7 @@ class Emulator:
         raw = self._read(pc, 8) or b""
         access = 8
         fault_addr = 0
+        seh_pc = pc
         if errno == UC_ERR_INSN_INVALID:
             if raw[:1] == b"\xf1":
                 code = 0x80000004  # STATUS_SINGLE_STEP（ICEBP/int1）
@@ -5096,14 +6591,44 @@ class Emulator:
             else:
                 code = 0xC000001D  # STATUS_ILLEGAL_INSTRUCTION
         elif errno == UC_ERR_EXCEPTION:
-            if raw[:1] == b"\xcc":
+            prev1 = self._read(pc - 1, 1) or b""
+            prev2 = self._read(pc - 2, 2) or b""
+            if prev1 == b"\xcc":
+                code = 0x80000003  # STATUS_BREAKPOINT；unicorn 的 EIP 已指向 int3 之后
+                seh_pc = pc - 1
+            elif prev2[:1] == b"\xcd" and prev2[1:2] == b"\x03":
+                code = 0x80000003
+                seh_pc = pc - 2
+            elif prev2[:1] == b"\xcd" and prev2[1:2] == b"\x2d":
+                code = 0x80000003  # int 2d 调试中断
+                seh_pc = pc - 2
+            elif prev2[:1] == b"\xcd" and prev2[1:2] == b"\x00":
+                code = 0xC0000094
+                seh_pc = pc - 2
+            elif prev2[:1] == b"\xcd" and prev2[1:2] == b"\x04":
+                code = 0xC0000095  # STATUS_INTEGER_OVERFLOW
+                seh_pc = pc - 2
+            elif raw[:1] == b"\xcc":
                 code = 0x80000003
             elif raw[:1] == b"\xf1":
                 code = 0x80000004
-            elif raw[:1] == b"\xcd" and len(raw) > 1 and raw[1] == 3:
-                code = 0x80000003
+            elif raw[:1] == b"\xce":
+                code = 0xC0000095  # INTO
+            elif raw[:1] in (b"\xf6", b"\xf7"):
+                modrm = raw[1] if len(raw) > 1 else 0
+                code = 0xC0000094 if ((modrm >> 3) & 7) in (6, 7) else 0x80000004
+            elif raw[:1] == b"\x62":
+                code = 0xC000008C  # STATUS_ARRAY_BOUNDS_EXCEEDED（BOUND）
             elif raw[:2] == b"\x0f\x0b":
                 code = 0xC000001D
+            elif (
+                raw[:1] in (b"\xfa", b"\xfb", b"\xf4", b"\xe4", b"\xe5", b"\xe6", b"\xe7",
+                             b"\xec", b"\xed", b"\xee", b"\xef", b"\x6c", b"\x6d", b"\x6e", b"\x6f")
+                or raw[:2] in (b"\x0f\x06", b"\x0f\x07", b"\x0f\x08", b"\x0f\x09",
+                               b"\x0f\x20", b"\x0f\x21", b"\x0f\x22", b"\x0f\x23",
+                               b"\x0f\x30", b"\x0f\x32", b"\x0f\x33", b"\x0f\x34", b"\x0f\x35")
+            ):
+                code = 0xC0000096  # STATUS_PRIVILEGED_INSTRUCTION
             else:
                 code = 0x80000004
         elif errno == UC_ERR_FETCH_UNMAPPED:
@@ -5117,7 +6642,7 @@ class Emulator:
             access = 0
         else:
             return 0
-        return self._begin_seh(code, pc, access, fault_addr, [])
+        return self._begin_seh(code, seh_pc, access, fault_addr, [])
 
     def _pc(self) -> int:
         return self._fast_reg_read(UC_X86_REG_RIP if self.is64 else UC_X86_REG_EIP)
@@ -5440,33 +6965,46 @@ class Emulator:
                 if rc != 0:
                     return None
             return bytes(self._mem_mv[:size])
-        try:
-            return bytes(uc.mem_read(address, min(size, 64 * 1024 * 1024)))
-        except UcError:
-            if self._ensure_reserved_mapped(address, size):
-                try:
-                    return bytes(uc.mem_read(address, min(size, 64 * 1024 * 1024)))
-                except UcError:
-                    return None
-            return None
+        limit = min(size, 64 * 1024 * 1024)
+        data = self._read_chunked(address, limit)
+        if data is not None and len(data) == limit:
+            return data
+        # 跨进未映射边界/预留区：按原语义尝试补映射后再读一次，仍不完整则返回 None
+        #（绝不把半截数据当完整读取返回，调用方会再走 _read_chunked 取已读前缀）。
+        if self._ensure_reserved_mapped(address, size):
+            data = self._read_chunked(address, limit)
+            if data is not None and len(data) == limit:
+                return data
+        return None
 
     def _read_chunked(self, address: int, size: int) -> bytes | None:
         """按页边界分块读取，避免跨页/靠近页尾时整段 mem_read 失败。"""
         uc = self._uc
         if uc is None or size <= 0 or address <= 0:
             return None
+        # 直接逐页走 4KB 可复用缓冲区：不分配大块 ctypes buffer（调用方可能传入
+        # 1MB 但源指针在页边界附近，先 mem_read(1MB) 失败会白分配 1MB/次），
+        # 同时保持“读到未映射页前缀就返回已读部分”的原有语义。
         out = bytearray()
         addr = address
-        remaining = size
+        remaining = min(size, 64 * 1024 * 1024)
+        raw_read = self._mem_read_raw
+        handle = self._uc_handle
+        buf = self._mem_buf
+        mv = self._mem_mv
         while remaining > 0:
             chunk = min(remaining, 0x1000 - (addr & 0xFFF))
             if chunk <= 0:
-                chunk = remaining
-            try:
-                raw = bytes(uc.mem_read(addr, chunk))
-            except UcError:
-                return bytes(out) if out else None
-            out.extend(raw)
+                chunk = min(remaining, 0x1000)
+            if chunk <= 0x1000:
+                if raw_read(handle, addr, buf, chunk) != 0:
+                    return bytes(out) if out else None
+                out.extend(mv[:chunk])
+            else:
+                try:
+                    out.extend(uc.mem_read(addr, chunk))
+                except UcError:
+                    return bytes(out) if out else None
             addr += chunk
             remaining -= chunk
         return bytes(out)
@@ -5478,8 +7016,6 @@ class Emulator:
     @_last_error.setter
     def _last_error(self, value: int) -> None:
         val = int(value or 0) & 0xFFFFFFFF
-        if val == getattr(self, "_last_error_value", None) and val == getattr(self, "_last_error_synced", None):
-            return
         self._last_error_value = val
         # 同步到 TEB.LastErrorValue：部分壳/反调试代码不调用 GetLastError，而是
         # 直接读 fs:[0x18] → [TEB+0x34]（x86）或 gs:[0x68]（x64）检查错误码。
@@ -5535,6 +7071,14 @@ class Emulator:
             return False
 
     def _read_u32(self, address: int) -> int:
+        # 热路径：VB 运行时辅助/变体解析会按参数槽高频读取 4 字节整数；
+        # 直接复用 raw 缓冲区分发，避免 _read 的 bytes 切片与二次封装开销。
+        if (
+            self._uc is not None
+            and 0 <= address <= 0xFFFFFFFFFFFFFFFF
+            and self._mem_read_raw(self._uc_handle, address, self._mem_buf, 4) == 0
+        ):
+            return struct.unpack_from("<I", self._mem_mv, 0)[0]
         raw = self._read(address, 4)
         return int.from_bytes(raw, "little") if raw else 0
 
@@ -5828,7 +7372,9 @@ class Emulator:
     # ------------------------------------------------------------ 执行循环
 
     def _time_budget_exhausted(self) -> bool:
-        """检查 CPU 时间预算；对低进度样本给一次外部停顿宽限，避免调度抖动翻转结果。"""
+        """检查 CPU 时间预算；确定性模式下由指令/API 上限收敛，不按墙钟/CPU 时间截断。"""
+        if getattr(self, "deterministic_time", False):
+            return False
         deadline = getattr(self, "_deadline", 0.0)
         if not deadline or time.process_time() < deadline:
             return False
@@ -5880,20 +7426,32 @@ class Emulator:
                     return
             if self._time_budget_exhausted():
                 # 纯计算循环（尚未发生任何 API）继续跑到指令上限再判定：
-                # 同一低 API 壳解包样本在主机频率波动时可能于 45M~49M 指令间
+                # 同一低 API 壳解包样本在主机频率波动时可能于 40M~49M 指令间
                 # 越过 CPU 时间线，若在 48M 左右中断会拿不到随后才发生的
                 # 资源/界面初始化行为。让 api==0 的循环由 max_insns 收敛，
-                # 结果与主机负载无关；一旦出现 API 仍按时间预算立即收敛。
-                if not (self._api_calls == 0 and self._insns < insn_limit):
-                    # 纯计算期越过时间线后才出现 API（壳解包收尾/资源初始化）：
-                    # 一次性放行到指令上限，让随后发生的模块解析与资源事件完整
-                    # 采集，避免恰好在首个 API 后按过期时间线截断。
-                    if self._api_calls > 0 and self._insns < insn_limit and not getattr(self, "_late_api_grace_used", False):
-                        self._late_api_grace_used = True
-                        self._deadline = time.process_time() + max(0.35, self.budget.max_seconds * 0.3)
-                    else:
-                        self._stop_reason = "max_seconds"
-                        return
+                # 结果与主机负载无关；一旦越过时间线后出现首批 API（首个 API
+                # 出现在超长纯计算之后），也放行到指令上限把本次解包收尾/模块
+                # 解析完整跑完，不能靠短暂的 CPU 宽限在初始化中途再次截断。
+                _late_pure_api = (
+                    self._api_calls > 0
+                    and int(getattr(self, "_first_api_insns", 0) or 0) >= 20_000_000
+                )
+                if self._insns < insn_limit and (
+                    self._api_calls == 0
+                    or getattr(self, "_pure_compute_overrun", False)
+                    or _late_pure_api
+                ):
+                    self._pure_compute_overrun = True
+                elif (
+                    self._api_calls > 0
+                    and self._insns < insn_limit
+                    and not getattr(self, "_late_api_grace_used", False)
+                ):
+                    self._late_api_grace_used = True
+                    self._deadline = time.process_time() + max(0.35, self.budget.max_seconds * 0.3)
+                else:
+                    self._stop_reason = "max_seconds"
+                    return
             if self._dll_export_active:
                 used_export = self._insns - self._dll_export_start_insns
                 api_export = self._api_calls - self._dll_export_start_api
@@ -5958,6 +7516,31 @@ class Emulator:
                         uc.hook_del(hook_handle)
                     except UcError:
                         pass
+            if self._hw_bp_pending is not None:
+                bp_pc = self._hw_bp_pending
+                self._hw_bp_pending = None
+                self._insns += counted
+                self._insns_lower_bound = not first_chunk
+                try:
+                    self._fast_reg_write(UC_X86_REG_EIP, bp_pc)
+                except Exception:
+                    pass
+                handled = 0
+                try:
+                    handled = self._begin_seh(0x80000004, bp_pc, 8, 0, [])
+                except Exception:
+                    handled = 0
+                if handled:
+                    current = handled
+                    self.result.last_eip = handled
+                    first_chunk = False
+                    continue
+                # 没有可用的 SEH 处理器：撤销断点并继续执行原指令，避免同一地址反复停住。
+                self._configure_hw_breakpoints([0, 0, 0, 0], self._dr6, self._dr7 & ~0xF)
+                current = bp_pc
+                self.result.last_eip = bp_pc
+                first_chunk = False
+                continue
             if self._lo_fault is not None:
                 # 零页非 fs: 访问 → 访问违例：先回滚被写坏的字节，再按 SEH 处理
                 lf = self._lo_fault
@@ -6191,10 +7774,19 @@ class Emulator:
                 self._insns_lower_bound = not first_chunk
                 return
             if self._time_budget_exhausted():
-                # 与循环顶部一致的“迟发 API 一次性宽限”：chunk 末尾才发现
-                # 预算已过期时，若本次 chunk 内刚出现首批 API 且仍未到指令上限，
-                # 给一次短暂 CPU 宽限把解包收尾/初始化事件跑完再收敛。
-                if (
+                # 与循环顶部一致的纯计算收敛策略：api==0 或已进入纯计算
+                # 越线后的解包收尾阶段时，由指令上限而非 CPU 时间截断。
+                _late_pure_api = (
+                    self._api_calls > 0
+                    and int(getattr(self, "_first_api_insns", 0) or 0) >= 20_000_000
+                )
+                if self._insns < insn_limit and (
+                    self._api_calls == 0
+                    or getattr(self, "_pure_compute_overrun", False)
+                    or _late_pure_api
+                ):
+                    self._pure_compute_overrun = True
+                elif (
                     self._api_calls > 0
                     and self._insns < insn_limit
                     and not getattr(self, "_late_api_grace_used", False)
@@ -6346,7 +7938,7 @@ class Emulator:
         ):
             _noise_types = {
                 "memory", "resolve", "module", "thread", "sleep", "sync",
-                "environment", "resource", "wait", "poll",
+                "environment", "resource", "wait", "poll", "ui",
             }
             _console_event_count = sum(
                 1 for e in self._events if str(e.get("type") or "") == "console"
@@ -6863,7 +8455,7 @@ class Emulator:
             dc = self._event_detail_counts.get(dkey, 0) + 1
             self._event_detail_counts[dkey] = dc
             if dc > dcap:
-                if kind not in ("thread", "resolve", "sync", "sleep"):
+                if kind not in ("thread", "resolve", "sync", "sleep", "ui"):
                     self._business_events += 1
                     if self._reentry_stack and self._reentry_stack[-1].get("kind") == "thread":
                         top = self._reentry_stack[-1]
@@ -6872,7 +8464,7 @@ class Emulator:
         event = {"type": kind, "api": api, "detail": detail}
         event.update(extra)
         self._events.append(event)
-        if kind not in ("thread", "resolve", "sync", "sleep", "wait", "poll"):
+        if kind not in ("thread", "resolve", "sync", "sleep", "wait", "poll", "ui"):
             self._business_events += 1
             if self._reentry_stack and self._reentry_stack[-1].get("kind") == "thread":
                 top = self._reentry_stack[-1]
@@ -6910,51 +8502,60 @@ class Emulator:
                 self._heap_conflicts.append((base, base + size))
                 if base + size > self._heap_conflict_max:
                     self._heap_conflict_max = base + size
+            self._fixed_allocs[base] = size
         else:
             base = self._heap_next
             if base < self._heap_base:
                 base = self._heap_base
             base = (base + PAGE - 1) & ~(PAGE - 1)
-            arena_end = self._heap_base + HEAP_ARENA_SIZE
+            limit = 0xFFFF0000 if not self.is64 else 0x00007FFFFFFFFFFF
+            last_start, last_end = (0, 0)
+            if self._heap_chunks:
+                last_start, last_size = self._heap_chunks[-1]
+                last_end = last_start + last_size
             while True:
-                if base + size > arena_end:
+                if base + size > limit:
                     return 0
-                if self._heap_conflict_max > base:
-                    moved = False
-                    for cbase, cend in self._heap_conflicts:
-                        if base < cend and base + size > cbase:
-                            base = (cend + PAGE - 1) & ~(PAGE - 1)
-                            moved = True
-                            break
-                    if moved:
+                # 快速路径：仍在最近一次映射的堆块内，无需重复查冲突/映射。
+                if last_start <= base and base + size <= last_end:
+                    self._heap_next = base + size
+                    break
+                # 越过上一堆块尾部时直接从块尾继续，避免回扫大量历史小分配。
+                if last_end and base < last_end and base + size > last_end:
+                    base = last_end
+                    if base + size > limit:
+                        return 0
+                # 自动堆分配按单调高水位增长，只需避开固定冲突（保留区/显式分配/
+                # 镜像/栈/假模块等），不能每次遍历数万条历史自动分配，否则 O(N^2)。
+                cend = self._range_conflict_end(base, size, fixed_only=True)
+                if cend:
+                    base = (cend + PAGE - 1) & ~(PAGE - 1)
+                    continue
+                map_size = max(HEAP_CHUNK_SIZE, size)
+                map_size = (map_size + PAGE - 1) & ~(PAGE - 1)
+                if base + map_size > limit:
+                    map_size = (size + PAGE - 1) & ~(PAGE - 1)
+                cend = self._range_conflict_end(base, map_size, fixed_only=True)
+                if cend:
+                    # 大块余量撞到相邻固定映射时，仅映射本次需要的页。
+                    map_size = (size + PAGE - 1) & ~(PAGE - 1)
+                    if self._range_conflict_end(base, map_size, fixed_only=True):
+                        base = (cend + PAGE - 1) & ~(PAGE - 1)
                         continue
-                need_end = base + size
-                if need_end > self._heap_mapped_end:
-                    map_start = self._heap_mapped_end if base < self._heap_mapped_end else base
-                    chunk = max(HEAP_CHUNK_SIZE, need_end - map_start)
-                    chunk = (chunk + PAGE - 1) & ~(PAGE - 1)
-                    if self._range_overlaps(map_start, chunk):
-                        # 极少见：块范围撞到外部固定区或显式分配，退回单块映射/换地址
-                        if map_start == base and not self._range_overlaps(base, size):
-                            try:
-                                uc.mem_map(base, size, UC_PROT_ALL)
-                            except UcError:
-                                base += PAGE
-                                continue
-                            self._heap_chunks.append((base, size))
-                            self._heap_mapped_end = base + size
-                        else:
-                            base += PAGE
-                            continue
-                    else:
-                        try:
-                            uc.mem_map(map_start, chunk, UC_PROT_ALL)
-                        except UcError:
-                            return 0
-                        self._heap_chunks.append((map_start, chunk))
-                        self._heap_mapped_end = map_start + chunk
+                try:
+                    uc.mem_map(base, map_size, UC_PROT_ALL)
+                except UcError:
+                    # 未登记的映射（如壳的零页边界）占用了该地址：跳过一页再找。
+                    base = (base + PAGE) & ~(PAGE - 1)
+                    if base >= limit or base - self._heap_base > 0x60000000:
+                        return 0
+                    continue
+                self._heap_chunks.append((base, map_size))
+                last_start, last_end = base, base + map_size
+                if last_end > self._heap_mapped_end:
+                    self._heap_mapped_end = last_end
+                self._heap_next = base + size
                 break
-            self._heap_next = base + size
         self._alloc_total += size
         self._allocs[base] = size
         self._alloc_prot[base] = prot
@@ -6962,32 +8563,47 @@ class Emulator:
             self._page_owner[page] = base
         return base
 
-    def _range_overlaps(self, base: int, size: int) -> bool:
+    def _range_conflict_end(self, base: int, size: int, fixed_only: bool = False) -> int:
+        """返回与 [base, base+size) 冲突的已登记区域的最远结束地址，无冲突返回 0。
+
+        fixed_only=True 供自动堆分配使用：自动堆块单调向上增长，不重复扫描历史
+        自动分配项，只与保留区/显式固定分配/镜像/栈/环境页/假模块等障碍比较。
+        """
+        if size <= 0:
+            return 0
         end = base + size
-        for mapped_base, mapped_size in self._allocs.items():
-            if base < mapped_base + mapped_size and end > mapped_base:
-                return True
-        for mapped_base, mapped_size in self._heap_chunks:
-            if base < mapped_base + mapped_size and end > mapped_base:
-                return True
+        conflict_end = 0
+
+        def _hit(other_base: int, other_size: int) -> None:
+            nonlocal conflict_end
+            if other_size <= 0:
+                return
+            other_end = other_base + other_size
+            if other_base < end and other_end > base and other_end > conflict_end:
+                conflict_end = other_end
+
+        for mapped_base, mapped_size in (self._fixed_allocs if fixed_only else self._allocs).items():
+            _hit(mapped_base, mapped_size)
+        if not fixed_only:
+            for mapped_base, mapped_size in self._heap_chunks:
+                _hit(mapped_base, mapped_size)
+        for mapped_base, mapped_size in self._reserved.items():
+            _hit(mapped_base, mapped_size)
         image_end = self.image_base + self.image_size
         if base < image_end and end > self.image_base:
-            return True
-        if base < self._stack_base + STACK_SIZE and end > self._stack_base:
-            return True
-        if base < self._hook_base + HOOK_SIZE and end > self._hook_base:
-            return True
+            _hit(self.image_base, self.image_size)
+        _hit(self._stack_base, STACK_SIZE)
+        _hit(self._hook_base, HOOK_SIZE)
         for env_base, env_size in self._env_pages:
-            if base < env_base + env_size and end > env_base:
-                return True
+            _hit(env_base, env_size)
         if self._fake_kernel32_base:
-            fake_k32_size = self._fake_kernel32_size or 0x10000
-            if base < self._fake_kernel32_base + fake_k32_size and end > self._fake_kernel32_base:
-                return True
+            _hit(self._fake_kernel32_base, self._fake_kernel32_size or 0x10000)
         for fake_base, fake_size in self._fake_module_ranges:
-            if base < fake_base + fake_size and end > fake_base:
-                return True
-        return False
+            _hit(fake_base, fake_size)
+        return conflict_end
+
+    def _range_overlaps(self, base: int, size: int) -> bool:
+        return self._range_conflict_end(base, size) != 0
 
     def _module_handle(self, name: str, from_load: bool = False) -> int:
         key = (name or "").strip().lower()
@@ -7168,6 +8784,397 @@ class Emulator:
     # 样本大量静态导入 MFC42.DLL 的纯序号导出（MFC 4.2 按 __thiscall 约定）。
     # 只建模与行为观察相关的 CString / CFileFind 基础方法，让 MFC 程序能越过
     # 启动阶段进入真实文件/注册表/进程行为；不改变任何打分逻辑。
+    def _cpp_std_string_get(self, obj: int) -> str:
+        if not obj or obj < 0x1000:
+            return ""
+        # MSVC 7.1/8.0 std::basic_string 布局（x86）：
+        # +0x00 分配器占位，+0x04 内联缓冲/堆指针，+0x14 _Mysize，+0x18 _Myres。
+        size = self._read_u32(obj + 0x14)
+        if size <= 0 or size > (1 << 20):
+            return ""
+        res = self._read_u32(obj + 0x18)
+        if res >= 0x10:
+            ptr = self._read_u32(obj + 4)
+            if ptr < 0x1000:
+                return ""
+        else:
+            ptr = obj + 4
+        raw = self._read(ptr, size)
+        if not raw:
+            return ""
+        return raw.decode("utf-8", "replace")
+
+    def _cpp_std_string_reset(self, obj: int) -> None:
+        if not obj or obj < 0x1000:
+            return
+        self._write(obj, bytes(28))
+        self._write_u32(obj + 0x18, 15)
+
+    def _cpp_std_string_set(self, obj: int, text: str) -> int:
+        if not obj or obj < 0x1000:
+            return obj
+        if not isinstance(text, str):
+            text = str(text)
+        data = text.encode("utf-8", "replace")
+        n = len(data)
+        if n <= 15:
+            self._write(obj, bytes(28))
+            self._write(obj + 4, data + b"\x00")
+            self._write_u32(obj + 0x14, n)
+            self._write_u32(obj + 0x18, 15)
+            return obj
+        old_res = self._read_u32(obj + 0x18)
+        old_ptr = self._read_u32(obj + 4)
+        if old_res >= n + 1 and old_res >= 16 and old_ptr >= 0x1000:
+            buf = old_ptr
+            cap = old_res
+        else:
+            cap = (n + 1 + 15) & ~15
+            buf = self._alloc(cap)
+            if not buf:
+                return obj
+        self._write(buf, data + b"\x00")
+        self._write_u32(obj + 4, buf)
+        self._write_u32(obj + 0x14, n)
+        self._write_u32(obj + 0x18, cap)
+        return obj
+
+    def _cpp_find_impl(self, op: str, text: str, suffix: str, args: list) -> int:
+        n = len(text)
+        if suffix == "str3":
+            p = int(args[0]) if args else 0
+            pos = int(args[1]) if len(args) > 1 else 0
+            cnt = int(args[2]) if len(args) > 2 else 0xFFFFFFFF
+            if cnt == 0xFFFFFFFF:
+                needle = self._read_cstr(p, 1 << 20)
+            else:
+                raw = self._read(p, min(cnt, 1 << 20)) if p else None
+                needle = raw.decode("utf-8", "replace") if raw else ""
+        elif suffix in ("str2", "str1"):
+            p = int(args[0]) if args else 0
+            pos = int(args[1]) if suffix == "str2" and len(args) > 1 else 0
+            needle = self._read_cstr(p, 1 << 20)
+        elif suffix in ("ss2", "ss1"):
+            needle = self._cpp_std_string_get(int(args[0]) if args else 0)
+            pos = int(args[1]) if suffix == "ss2" and len(args) > 1 else 0
+        elif suffix in ("chr2", "chr1"):
+            ch = int(args[0]) & 0xFF if args else 0
+            needle = bytes([ch]).decode("latin-1")
+            pos = int(args[1]) if suffix == "chr2" and len(args) > 1 else 0
+        else:
+            return 0xFFFFFFFF
+        if not needle:
+            if op in ("find", "find_first_of", "find_first_not_of"):
+                return pos if pos <= n else 0xFFFFFFFF
+            return 0xFFFFFFFF
+        if op == "find":
+            if pos > n:
+                return 0xFFFFFFFF
+            idx = text.find(needle, pos)
+        elif op == "rfind":
+            if pos >= n:
+                idx = text.rfind(needle)
+            else:
+                idx = text.rfind(needle, 0, pos + len(needle))
+        elif op in ("find_first_of", "find_first_not_of"):
+            if pos >= n:
+                return 0xFFFFFFFF
+            chars = set(needle)
+            idx = -1
+            for i in range(max(pos, 0), n):
+                hit = text[i] in chars
+                if (op == "find_first_of" and hit) or (op == "find_first_not_of" and not hit):
+                    idx = i
+                    break
+        else:
+            if pos >= n:
+                pos = n - 1
+            chars = set(needle)
+            idx = -1
+            for i in range(int(pos), -1, -1):
+                hit = text[i] in chars
+                if (op == "find_last_of" and hit) or (op == "find_last_not_of" and not hit):
+                    idx = i
+                    break
+        return idx if idx >= 0 else 0xFFFFFFFF
+
+    def _cpp_stream_vtable(self) -> int:
+        ptr = getattr(self, "_cpp_stream_vtbl_ptr", 0)
+        if ptr:
+            return ptr
+        ptr = self._alloc(0x40)
+        if ptr:
+            self._write(ptr, bytes(0x40))
+            self._cpp_stream_vtbl_ptr = ptr
+        return ptr
+
+    def _handle_cpp_crt(self, kind: str, a) -> int:
+        """MSVC std::string（MSVCP71/80 等）最小语义：对象 24 字节，inline 16B。"""
+        is_free = kind.startswith(("ss_eq_", "ss_ne_", "ss_lt_", "ss_op_add")) or kind in (
+            "cpp_ostream_out_cstr", "cpp_uncaught",
+        )
+        if self.is64:
+            if is_free:
+                this = 0
+                args = list(a)
+            else:
+                this = int(a[0]) if a else 0
+                args = list(a[1:])
+        else:
+            this = 0 if is_free else self._mfc_this()
+            args = list(a)
+
+        def arg(i, default=0):
+            return int(args[i]) if len(args) > i else default
+
+        def cstr_arg(i, default=""):
+            p = arg(i)
+            return self._read_cstr(p, 1 << 20) if p else default
+
+        def exact_arg(i, count):
+            p = arg(i)
+            if not p or count <= 0:
+                return ""
+            raw = self._read(p, min(count, 1 << 20))
+            return raw.decode("utf-8", "replace") if raw else ""
+
+        if kind == "cpp_stream_ctor":
+            if this:
+                self._write(this, bytes(0x98))
+                vt = self._cpp_stream_vtable()
+                if vt:
+                    self._write_u32(this, vt)
+            return this
+        if kind == "cpp_istream_ipfx":
+            return 0
+        if kind == "cpp_stream_dtor":
+            return 0
+        if kind == "cpp_stream_open" or kind == "cpp_stream_close":
+            return 0
+        if kind == "cpp_stream_is_open":
+            return 1
+        if kind == "cpp_ostream_out":
+            return this
+        if kind == "cpp_ostream_out_cstr":
+            return arg(0)
+        if kind == "cpp_stream_flush":
+            return this
+        if kind == "cpp_ios_clear":
+            if this:
+                self._write_u32(this + 8, a[0] & 0xFFFFFFFF if a else 0)
+            return 0
+        if kind == "cpp_ios_setf":
+            if this:
+                old = self._read_u32(this + 8)
+                self._write_u32(this + 8, old | (a[0] & 0xFFFFFFFF if a else 0))
+                return old
+            return 0
+        if kind == "cpp_uncaught":
+            return 0
+        if kind == "cpp_stringstream_str":
+            sret = arg(0)
+            self._cpp_std_string_set(sret, "")
+            return sret
+        if kind == "ss_ctor_empty":
+            self._write(this, bytes(28))
+            self._write_u32(this + 0x18, 15)
+            return this
+        if kind == "ss_ctor_cstr":
+            self._cpp_std_string_reset(this)
+            self._cpp_std_string_set(this, cstr_arg(0))
+            return this
+        if kind == "ss_ctor_cstr_len":
+            cnt = arg(1)
+            txt = cstr_arg(0) if cnt == 0xFFFFFFFF else exact_arg(0, cnt)
+            self._cpp_std_string_reset(this)
+            self._cpp_std_string_set(this, txt)
+            return this
+        if kind == "ss_ctor_copy":
+            self._cpp_std_string_reset(this)
+            self._cpp_std_string_set(this, self._cpp_std_string_get(arg(0)))
+            return this
+        if kind == "ss_ctor_count":
+            cnt = arg(0)
+            ch = arg(1) & 0xFF
+            self._cpp_std_string_reset(this)
+            self._cpp_std_string_set(this, bytes([ch]).decode("latin-1") * min(max(cnt, 0), 1 << 20))
+            return this
+        if kind == "ss_dtor":
+            return 0
+        if kind == "ss_clear":
+            self._cpp_std_string_set(this, "")
+            return 0
+        if kind == "ss_c_str":
+            if not this:
+                return 0
+            res = self._read_u32(this + 0x18)
+            if res >= 0x10:
+                ptr = self._read_u32(this + 4)
+                return ptr if ptr >= 0x1000 else this + 4
+            return this + 4
+        if kind == "ss_size":
+            if not this:
+                return 0
+            n = self._read_u32(this + 0x14)
+            return n if n <= (1 << 20) else 0
+        if kind == "ss_capacity":
+            return self._read_u32(this + 0x18) if this else 0
+        if kind == "ss_max_size":
+            return 0x7FFFFFFE
+        if kind == "ss_empty":
+            return 1 if self._read_u32(this + 0x14) == 0 else 0
+        if kind.startswith("ss_assign"):
+            if kind == "ss_assign_copy":
+                txt = self._cpp_std_string_get(arg(0))
+            elif kind == "ss_assign_cstr_len":
+                cnt = arg(1)
+                txt = cstr_arg(0) if cnt == 0xFFFFFFFF else exact_arg(0, cnt)
+            elif kind == "ss_assign_cstr":
+                txt = cstr_arg(0)
+            elif kind == "ss_assign_count":
+                cnt = arg(0)
+                ch = arg(1) & 0xFF
+                txt = bytes([ch]).decode("latin-1") * min(max(cnt, 0), 1 << 20)
+            elif kind == "ss_assign_char":
+                txt = bytes([arg(0) & 0xFF]).decode("latin-1")
+            else:
+                txt = ""
+            self._cpp_std_string_set(this, txt)
+            return this
+        if kind.startswith("ss_append"):
+            cur = self._cpp_std_string_get(this)
+            if kind == "ss_append_copy":
+                txt = cur + self._cpp_std_string_get(arg(0))
+            elif kind == "ss_append_cstr_len":
+                cnt = arg(1)
+                add = cstr_arg(0) if cnt == 0xFFFFFFFF else exact_arg(0, cnt)
+                txt = cur + add
+            elif kind == "ss_append_cstr":
+                txt = cur + cstr_arg(0)
+            elif kind == "ss_append_count":
+                cnt = arg(0)
+                ch = arg(1) & 0xFF
+                txt = cur + bytes([ch]).decode("latin-1") * min(max(cnt, 0), 1 << 20)
+            elif kind == "ss_append_char":
+                txt = cur + bytes([arg(0) & 0xFF]).decode("latin-1")
+            else:
+                txt = cur
+            self._cpp_std_string_set(this, txt)
+            return this
+        for op in ("find_first_not_of", "find_first_of", "find_last_not_of", "find_last_of", "find", "rfind"):
+            for suffix in ("str3", "str2", "str1", "ss2", "ss1", "chr2", "chr1"):
+                if kind == "ss_" + op + "_" + suffix:
+                    text = self._cpp_std_string_get(this)
+                    return self._cpp_find_impl(op, text, suffix, args)
+        if kind.startswith("ss_compare"):
+            text = self._cpp_std_string_get(this)
+            if kind == "ss_compare_1":
+                other = cstr_arg(0)
+                return (text > other) - (text < other)
+            if kind == "ss_compare_2":
+                other = exact_arg(0, arg(1))
+                return (text > other) - (text < other)
+            if kind == "ss_compare_3":
+                pos = arg(0)
+                cnt = arg(1)
+                sub = text[pos:pos + cnt] if cnt != 0xFFFFFFFF else text[pos:]
+                other = cstr_arg(2)
+                return (sub > other) - (sub < other)
+            if kind == "ss_compare_4":
+                pos = arg(0)
+                cnt = arg(1)
+                sub = text[pos:pos + cnt] if cnt != 0xFFFFFFFF else text[pos:]
+                other = exact_arg(2, arg(3))
+                return (sub > other) - (sub < other)
+            if kind == "ss_compare_ss1":
+                other = self._cpp_std_string_get(arg(0))
+                return (text > other) - (text < other)
+            if kind == "ss_compare_ss2":
+                pos = arg(0)
+                other = self._cpp_std_string_get(arg(1))
+                return (text[pos:] > other) - (text[pos:] < other)
+            if kind == "ss_compare_ss3":
+                pos = arg(0)
+                cnt = arg(1)
+                sub = text[pos:pos + cnt]
+                other = self._cpp_std_string_get(arg(2))
+                return (sub > other) - (sub < other)
+        if kind.startswith("ss_substr"):
+            text = self._cpp_std_string_get(this)
+            sret = arg(0)
+            pos = arg(1)
+            cnt = arg(2) if kind == "ss_substr_2" else len(text) - pos
+            if cnt == 0xFFFFFFFF:
+                cnt = len(text) - pos
+            sub = text[pos:pos + max(cnt, 0)] if pos <= len(text) else ""
+            self._cpp_std_string_set(sret, sub)
+            return sret
+        if kind.startswith("ss_replace"):
+            text = self._cpp_std_string_get(this)
+            pos = max(arg(0), 0)
+            cnt = arg(1)
+            if cnt == 0xFFFFFFFF:
+                cnt = len(text) - pos
+            if kind == "ss_replace_cstr":
+                rep = cstr_arg(2)
+            elif kind == "ss_replace_cstr_len":
+                rep = exact_arg(2, arg(3))
+            elif kind == "ss_replace_ss":
+                rep = self._cpp_std_string_get(arg(2))
+            else:
+                rep = bytes([arg(2) & 0xFF]).decode("latin-1")
+            new = text[:pos] + rep + text[pos + max(cnt, 0):]
+            self._cpp_std_string_set(this, new)
+            return this
+        if kind.startswith("ss_erase"):
+            text = self._cpp_std_string_get(this)
+            pos = max(arg(0), 0)
+            cnt = arg(1) if kind == "ss_erase_2" else len(text)
+            if cnt == 0xFFFFFFFF:
+                cnt = len(text)
+            new = text[:pos] + text[pos + max(cnt, 0):]
+            self._cpp_std_string_set(this, new)
+            return this
+        if kind.startswith("ss_insert"):
+            text = self._cpp_std_string_get(this)
+            pos = max(arg(0), 0)
+            if kind == "ss_insert_cstr":
+                ins = cstr_arg(1)
+            elif kind == "ss_insert_cstr_len":
+                ins = exact_arg(1, arg(2))
+            else:
+                ins = bytes([arg(2) & 0xFF]).decode("latin-1") * min(max(arg(1), 0), 1 << 20)
+            self._cpp_std_string_set(this, text[:pos] + ins + text[pos:])
+            return this
+        # 自由运算符（cdecl：args 直接就是两个对象指针/字符串）
+        if kind == "ss_eq_ss":
+            return 1 if self._cpp_std_string_get(int(args[0])) == self._cpp_std_string_get(int(args[1])) else 0
+        if kind == "ss_ne_ss":
+            return 0 if self._cpp_std_string_get(int(args[0])) == self._cpp_std_string_get(int(args[1])) else 1
+        if kind == "ss_lt_ss":
+            return 1 if self._cpp_std_string_get(int(args[0])) < self._cpp_std_string_get(int(args[1])) else 0
+        if kind == "ss_eq_cstr":
+            return 1 if self._cpp_std_string_get(int(args[0])) == self._read_cstr(int(args[1])) else 0
+        if kind == "ss_ne_cstr":
+            return 0 if self._cpp_std_string_get(int(args[0])) == self._read_cstr(int(args[1])) else 1
+        if kind == "ss_lt_cstr":
+            return 1 if self._cpp_std_string_get(int(args[0])) < self._read_cstr(int(args[1])) else 0
+        if kind == "ss_op_add":
+            sret = arg(0)
+            if "PBD@Z" in str(kind):
+                pass
+            # 目前仅两类：两个 string 或 string + cstr；按对象内容尝试读取，失败退化为字符串
+            left = self._cpp_std_string_get(arg(1))
+            right_obj = arg(2)
+            right = self._read_cstr(right_obj) if right_obj and right_obj < 0x1000 else ""
+            if not right and right_obj >= 0x1000:
+                right = self._cpp_std_string_get(right_obj)
+                if not right:
+                    right = self._read_cstr(right_obj)
+            self._cpp_std_string_set(sret, left + right)
+            return sret
+        return 0
+
     def _mfc_this(self) -> int:
         try:
             return int(self._uc.reg_read(UC_X86_REG_ECX)) if self._uc is not None else 0
@@ -7323,6 +9330,39 @@ class Emulator:
             return 0
         return 0
 
+    def _mfc42_afx_win_main(self) -> int:
+        """AfxWinMain：取 CWinApp 对象并调用其虚表 slot22（InitInstance）。
+
+        真实的 MFC EXE 会在 CWinApp 构造函数中保存 this，随后静态初始化把
+        派生类 vtable 写回对象；AfxWinMain 再通过 vtable 分派 InitInstance。
+        这里直接经重入帧调用该覆盖实现，让样本自己的启动逻辑继续跑。
+        """
+        app = int(getattr(self, "_mfc_current_app", 0) or 0)
+        if app <= 0x1000:
+            return 0
+        try:
+            vt = int(self._read_u32(app))
+        except Exception:
+            return 0
+        if not vt or vt < 0x10000:
+            return 0
+        try:
+            target = int(self._read_u32(vt + 22 * 4))
+        except Exception:
+            return 0
+        if not target or not self._is_exec_target(target):
+            return 0
+        try:
+            started = self._begin_reentry([(target, [])], kind="mfc_init")
+            if not started:
+                return 0
+            uc = self._uc
+            if uc is not None:
+                uc.reg_write(UC_X86_REG_ECX, app & 0xFFFFFFFF)
+            return 0
+        except Exception:
+            return 0
+
     def _handle_mfc42_ordinal(self, name: str, args: tuple[int, ...]) -> int:
         try:
             ordinal = int(name.rsplit("_", 1)[1])
@@ -7331,7 +9371,8 @@ class Emulator:
         this = self._mfc_this()
         if "MFC42u" in name:
             # Unicode 版 MFC42u 的序号表与 ANSI MFC42 不同，不能把相同序号按 ANSI
-            # 方法解释；当前仅建模已确认的 AfxGetModuleState (@1165)。
+            # 方法解释；当前仅建模已确认的 AfxGetModuleState (@1165)、
+            # CWinApp 构造 (@561) 与 AfxWinMain (@1569)。
             if ordinal == 1165:
                 states = getattr(self, "_mfc_afx_states", None)
                 if states is None:
@@ -7345,7 +9386,17 @@ class Emulator:
                         self._write(addr, bytes(0x400))
                         states[key] = addr
                 return addr or 0
+            if ordinal == 561:      # CWinApp::CWinApp(LPCWSTR)
+                self._mfc_current_app = this
+                return this
+            if ordinal == 1569:     # AfxWinMain
+                return self._mfc42_afx_win_main()
             return 0
+        if ordinal == 561:      # CWinApp::CWinApp(LPCSTR)
+            self._mfc_current_app = this
+            return this
+        if ordinal == 1576:     # AfxWinMain
+            return self._mfc42_afx_win_main()
         if ordinal == 540:      # CString::CString()
             self._mfc_cstr_set(this, "")
             return this
@@ -7497,14 +9548,20 @@ class Emulator:
 
     def api_VirtualAlloc(self, a):
         addr, size, flags, prot = int(a[0] or 0), int(a[1] or 0), int(a[2] or 0), int(a[3] or 0)
+        size_pg = (max(size, PAGE) + PAGE - 1) & ~(PAGE - 1)
         # 纯 MEM_RESERVE：只登记虚拟地址范围，不立即占用宿主内存。
         # Go 运行时（x64 及 x86）会先保留 512MB/64MB 等大块地址，再按需 MEM_COMMIT 子区间。
         if (flags & 0x2000) and not (flags & 0x1000):
-            size_pg = (max(size, PAGE) + PAGE - 1) & ~(PAGE - 1)
             if addr:
                 base = addr & ~(PAGE - 1)
-                if not any(base < b + s and base + size_pg > b for b, s in self._reserved.items()):
+                # 指定地址保留在真实系统必须避开已映射模块/堆/保留区，不能覆盖
+                # 假系统模块或已分配区；冲突时返回失败由调用方改选地址。
+                if base >= 0x10000 and not self._range_overlaps(base, size_pg):
                     self._reserved[base] = size_pg
+                    if self.is64:
+                        self._reserved_next = max(self._reserved_next, base + size_pg + 0x100000)
+                    else:
+                        self._reserved_next_low = max(self._reserved_next_low, base + size_pg + 0x100000)
                 else:
                     base = 0
             else:
@@ -7514,22 +9571,31 @@ class Emulator:
                     self._track_dyn_exec(base, size)
                 self._event("memory", "VirtualAlloc", f"size=0x{size:x} prot=0x{prot:x}", addr=base, size=size, prot=prot)
                 return base
+            self._event("memory", "VirtualAlloc", f"失败 size=0x{size:x} addr=0x{addr:x}", addr=0, size=size, prot=prot)
+            return 0
         if addr:
             # 请求地址落在已保留/已分配区间内（MEM_COMMIT 或重复提交），
             # 必须返回原地址而不是重新分配一块新内存；否则 Go 栈/堆会错位。
             aligned = addr & ~(PAGE - 1)
-            if self._reserved_base(aligned):
-                if prot & 0xF0:
-                    self._track_dyn_exec(aligned, size)
-                self._event("memory", "VirtualAlloc", f"size=0x{size:x} prot=0x{prot:x}", addr=aligned, size=size, prot=prot)
-                return aligned
-            span = (max(size, 1) + PAGE - 1) & ~(PAGE - 1)
+            span = size_pg
+            owner = self._reserved_base(aligned)
+            if owner:
+                rsize = self._reserved.get(owner, 0)
+                if aligned + span <= owner + rsize:
+                    self._ensure_reserved_mapped(aligned, span)
+                    if prot & 0xF0:
+                        self._track_dyn_exec(aligned, size)
+                    self._event("memory", "VirtualAlloc", f"size=0x{size:x} prot=0x{prot:x}", addr=aligned, size=size, prot=prot)
+                    return aligned
             for ab, asz in self._allocs.items():
                 if ab <= aligned and aligned + span <= ab + asz:
                     if prot & 0xF0:
                         self._track_dyn_exec(aligned, size)
                     self._event("memory", "VirtualAlloc", f"size=0x{size:x} prot=0x{prot:x}", addr=aligned, size=size, prot=prot)
                     return aligned
+            if aligned < 0x10000 or self._range_overlaps(aligned, span):
+                self._event("memory", "VirtualAlloc", f"失败 size=0x{size:x} addr=0x{addr:x}", addr=0, size=size, prot=prot)
+                return 0
         base = self._alloc(size, prot, addr)
         if base and prot & 0xF0:
             self._track_dyn_exec(base, size)
@@ -8440,14 +10506,17 @@ class Emulator:
         cached = getattr(self, attr, None)
         if cached:
             return cached
-        base = self._alloc(0x1000)
+        # 留一页前置可读垫区：CRT/壳解析命令行时常会读取字符串起始位置之前
+        # 的 1~2 个字节判断引号/分隔符（如 cmp word [eax-2], '"'）。
+        base = self._alloc(0x2000)
         if not base:
             return 0
+        ptr = base + 0x1000
         text = f'"C:\\dreamav\\{self.name}"'
-        self._write_cstr(base, text, 512, wide=wide)
-        setattr(self, attr, base)
+        self._write_cstr(ptr, text, 512, wide=wide)
+        setattr(self, attr, ptr)
         self._string_pages.append(base)
-        return base
+        return ptr
 
     def api_lstrlenA(self, a):
         return len(self._read_cstr(a[0]))
@@ -8500,16 +10569,68 @@ class Emulator:
             return True
         return False
 
+    def _host_system_dll(self, path: str) -> bytes:
+        """按 Windows/WOW64 目录语义，为只读打开的系统 DLL 提供本机镜像字节。
+
+        真实 Windows 中 System32/SysWOW64 下的 ntdll/kernel32 等 DLL 始终存在，
+        样本常通过读取磁盘 ntdll 做导出/系统调用解析；此前的 empty VFS 句柄会让
+        这类样本读到 0 字节并提前退出。仅在虚拟文件系统未命中且只读打开时使用，
+        不会写入或修改任何真实系统文件。
+        """
+        p = path.replace("/", "\\").lower()
+        parts = p.split("\\")
+        if len(parts) != 4 or parts[0] != "c:" or parts[1] != "windows":
+            return b""
+        if parts[2] not in ("system32", "syswow64") or not parts[3].endswith(".dll"):
+            return b""
+        base = parts[3]
+        if not base or ".." in base or ":" in base:
+            return b""
+        host_sub = "System32" if (parts[2] == "system32" and self.is64) else "SysWOW64"
+        root = os.environ.get("SystemRoot") or r"C:\Windows"
+        if parts[2] == "syswow64":
+            host_sub = "SysWOW64"
+        cand = os.path.join(root, host_sub, base)
+        if not os.path.isfile(cand) and host_sub == "SysWOW64":
+            cand = os.path.join(root, "System32", base)
+        if not os.path.isfile(cand):
+            return b""
+        key = os.path.normcase(cand)
+        cached = _HOST_SYSTEM_DLL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            if os.path.getsize(cand) > 8 * 1024 * 1024:
+                return b""
+            with open(cand, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return b""
+        if len(_HOST_SYSTEM_DLL_CACHE) < 32:
+            _HOST_SYSTEM_DLL_CACHE[key] = data
+        return data
+
+    def _virtual_file_exists(self, path: str) -> bool:
+        key = path.replace("/", "\\").lower()
+        if key in self._virtual_files:
+            return True
+        if key.rsplit("\\", 1)[-1] == (self.name or "").lower():
+            return True
+        if self._is_known_dir(path):
+            return True
+        return bool(self._host_system_dll(path))
+
     def _create_file(self, path: str, api: str, disposition: int = 0) -> int:
+        invalid = 0xFFFFFFFF if not self.is64 else 0xFFFFFFFFFFFFFFFF
         if not path:
-            return 0xFFFFFFFF if not self.is64 else 0xFFFFFFFFFFFFFFFF
+            return invalid
         # Windows 设备命名空间：未知的 \\.\ 设备（调试器/虚拟化驱动探针等）在真实
         # 系统上不存在，CreateFile 必须失败；旧实现统一返回有效句柄会让样本误判
         # “调试器/监控驱动存在”而提前退出，或误判环境异常。
         if not self._dos_device_path_exists(path):
             self._last_error = 2  # ERROR_FILE_NOT_FOUND
             self._event("file", api, f"打开设备 {path}（设备不存在）", action="open", path=path)
-            return 0xFFFFFFFF if not self.is64 else 0xFFFFFFFFFFFFFFFF
+            return invalid
         base = path.replace("/", "\\").rsplit("\\", 1)[-1].lower()
         initial = b""
         vkey = path.replace("/", "\\").lower()
@@ -8518,8 +10639,17 @@ class Emulator:
             initial = stored
         # 样本打开自身（GetModuleFileNameA → CreateFileA）时提供真实镜像字节，
         # 这样自复制/自解密/读取自身配置的 ReadFile/GetFileSize 才有意义。
-        if not initial and base and base == (self.name or "").lower() and disposition in (0, 3, 4):
+        self_is_target = bool(base and base == (self.name or "").lower())
+        if not initial and self_is_target and disposition in (0, 3, 4):
             initial = self.data
+        if not initial and disposition in (0, 3, 4):
+            initial = self._host_system_dll(path)
+        # 非设备路径：保留“打开虚拟空文件”的旧语义。大量加壳/投放样本会先探测
+        # 自身配置/运行目录文件（desktop.ini、*.scf 等）再继续解密与执行；干净
+        # 系统里未必存在同名文件，但对空内容的读取行为本身是样本载荷链路的一部分，
+        # 不能因宿主路径不存在就提前截断后续 API/内存行为。
+        if disposition in (1, 2, 4):
+            self._virtual_files.setdefault(vkey, b"")
         handle = self._file_handle(path, initial)
         self._event("file", api, f"打开 {path}", action="open", path=path)
         return handle
@@ -8868,7 +10998,121 @@ class Emulator:
         low = (full or "").lower().replace("/", "\\")
         return any(marker in low for marker in cls._REG_VM_MARKERS)
 
+    _REG_KNOWN_KEYS = frozenset({
+        "hkey_classes_root", "hkey_classes_root\\clsid", "hkey_classes_root\\typelib",
+        "hkey_classes_root\\interface", "hkey_classes_root\\applications",
+        "hkey_classes_root\\directory", "hkey_classes_root\\drive",
+        "hkey_classes_root\\folder", "hkey_classes_root\\*", "hkey_classes_root\\*\\shell",
+        "hkey_classes_root\\*\\shellex", "hkey_classes_root\\exefile",
+        "hkey_classes_root\\exefile\\shell", "hkey_classes_root\\exefile\\shell\\open",
+        "hkey_classes_root\\exefile\\shell\\open\\command", "hkey_classes_root\\txtfile",
+        "hkey_classes_root\\batfile", "hkey_classes_root\\dllfile", "hkey_classes_root\\http",
+        "hkey_classes_root\\https", "hkey_classes_root\\shell", "hkey_classes_root\\.exe",
+        "hkey_classes_root\\.dll", "hkey_classes_root\\.txt", "hkey_classes_root\\.bat",
+        "hkey_classes_root\\.cmd", "hkey_classes_root\\.lnk", "hkey_classes_root\\.scr",
+        "hkey_local_machine", "hkey_local_machine\\software",
+        "hkey_local_machine\\software\\microsoft",
+        "hkey_local_machine\\software\\microsoft\\windows",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\run",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\runonce",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\explorer",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\uninstall",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\shell folders",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\internet settings",
+        "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\policies",
+        "hkey_local_machine\\software\\microsoft\\windows nt",
+        "hkey_local_machine\\software\\microsoft\\windows nt\\currentversion",
+        "hkey_local_machine\\software\\microsoft\\windows nt\\currentversion\\winlogon",
+        "hkey_local_machine\\software\\microsoft\\windows nt\\currentversion\\profilelist",
+        "hkey_local_machine\\software\\microsoft\\windows nt\\currentversion\\image file execution options",
+        "hkey_local_machine\\software\\microsoft\\windows defender",
+        "hkey_local_machine\\software\\microsoft\\security center",
+        "hkey_local_machine\\software\\microsoft\\cryptography",
+        "hkey_local_machine\\software\\microsoft\\policies",
+        "hkey_local_machine\\software\\microsoft\\policies\\microsoft",
+        "hkey_local_machine\\software\\microsoft\\policies\\microsoft\\windows defender",
+        "hkey_local_machine\\software\\wow6432node",
+        "hkey_local_machine\\software\\wow6432node\\microsoft",
+        "hkey_local_machine\\software\\wow6432node\\microsoft\\windows",
+        "hkey_local_machine\\software\\wow6432node\\microsoft\\windows\\currentversion",
+        "hkey_local_machine\\software\\wow6432node\\microsoft\\windows\\currentversion\\run",
+        "hkey_local_machine\\software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall",
+        "hkey_local_machine\\system", "hkey_local_machine\\system\\currentcontrolset",
+        "hkey_local_machine\\system\\currentcontrolset\\services",
+        "hkey_local_machine\\system\\currentcontrolset\\control",
+        "hkey_local_machine\\system\\currentcontrolset\\control\\session manager",
+        "hkey_local_machine\\system\\currentcontrolset\\control\\session manager\\environment",
+        "hkey_local_machine\\system\\currentcontrolset\\services\\winlogon",
+        "hkey_local_machine\\system\\currentcontrolset\\services\\windefend",
+        "hkey_local_machine\\system\\currentcontrolset\\enum",
+        "hkey_local_machine\\hardware", "hkey_local_machine\\sam",
+        "hkey_local_machine\\security", "hkey_local_machine\\bcd00000000",
+        "hkey_current_user", "hkey_current_user\\software",
+        "hkey_current_user\\software\\microsoft",
+        "hkey_current_user\\software\\microsoft\\windows",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\run",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\runonce",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\explorer",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\explorer\\shell folders",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\explorer\\user shell folders",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\internet settings",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\policies",
+        "hkey_current_user\\software\\microsoft\\windows\\currentversion\\policies\\explorer",
+        "hkey_current_user\\environment", "hkey_current_user\\control panel",
+        "hkey_current_user\\console", "hkey_current_user\\keyboard layout",
+        "hkey_current_user\\software\\policies",
+        "hkey_users", "hkey_users\\.default",
+        "hkey_users\\s-1-5-18", "hkey_users\\s-1-5-19", "hkey_users\\s-1-5-20",
+        "hkey_current_config", "hkey_current_config\\software",
+        "hkey_current_config\\system",
+    })
+
+    _REG_GUID_RE = re.compile(r"^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$")
+
+    def _reg_key_exists(self, full: str) -> bool:
+        low = (full or "").replace("/", "\\").strip("\\").lower()
+        if not low:
+            return False
+        created = getattr(self, "_reg_created_keys", None) or set()
+        if low in created:
+            return True
+        for ck in created:
+            if ck and low.startswith(ck + "\\"):
+                return True
+        if low in self._REG_KNOWN_KEYS:
+            return True
+        parts = low.split("\\")
+        if len(parts) >= 3 and parts[0] == "hkey_classes_root" and parts[1] == "clsid":
+            if not self._REG_GUID_RE.match(parts[2]):
+                return False
+            if len(parts) == 3:
+                return True
+            if len(parts) == 4 and parts[3] in {
+                "implemented categories", "inprocserver32", "localserver32", "progid",
+                "versionindependentprogid", "defaulticon", "shell", "shellex",
+                "instancing", "typelib",
+            }:
+                return True
+            if len(parts) == 5 and parts[3] == "implemented categories":
+                return bool(self._REG_GUID_RE.match(parts[4]))
+            if len(parts) == 5 and parts[3] == "shell" and parts[4] in ("open", "run", "openas"):
+                return True
+            if len(parts) == 6 and parts[3] == "shell" and parts[4] == "open" and parts[5] == "command":
+                return True
+            return False
+        return False
+
     def _reg_open(self, hkey: int, subkey: str, api: str, out_handle: int) -> int:
+        root_handle = int(hkey or 0) & 0xFFFFFFFF
+        # 已打开句柄再用空子键打开自身在真实注册表语义下无效（只有预定义根键
+        # 可以为空）；否则样本按空字符串哨兵遍历路径表时会无限链式打开。
+        if not (subkey or "").strip("\\ ") and root_handle not in self._REG_ROOT_NAMES:
+            if out_handle:
+                self._write_ptr(out_handle, 0)
+            self._event("registry", api, self._reg_full_key(hkey, ""), action="open_miss", key=self._reg_full_key(hkey, ""))
+            return 87  # ERROR_INVALID_PARAMETER
         full = self._reg_full_key(hkey, subkey)
         created = getattr(self, "_reg_created_keys", None)
         if created is None:
@@ -8879,6 +11123,14 @@ class Emulator:
                 self._write_ptr(out_handle, 0)
             self._event("registry", api, full, action="open_miss", key=full)
             return 2  # ERROR_FILE_NOT_FOUND：真实物理桌面不存在虚拟机标记键
+        # 从已打开句柄继续打开子键必须符合虚拟注册表树/本次创建结果；
+        # 任意不存在的子键（例如 COM 类别下的随机探测名）返回失败，避免死循环。
+        if root_handle not in self._REG_ROOT_NAMES and not self._reg_key_exists(full):
+            if out_handle:
+                self._write_ptr(out_handle, 0)
+            self._last_error = 2
+            self._event("registry", api, full, action="open_miss", key=full)
+            return 2
         handle = self._reg_next
         self._reg_next += 4
         self._reg_handles[handle] = full
@@ -8894,16 +11146,6 @@ class Emulator:
             created = set()
             self._reg_created_keys = created
         created.add(full.lower())
-        handle = self._reg_next
-        self._reg_next += 4
-        self._reg_handles[handle] = full
-        if out_handle:
-            self._write_ptr(out_handle, handle)
-        self._event("registry", api, full, action="open", key=full)
-        return 0
-
-    def _reg_create(self, hkey: int, subkey: str, out_handle: int, disposition_ptr: int, api: str) -> int:
-        full = self._reg_full_key(hkey, subkey)
         handle = self._reg_next
         self._reg_next += 4
         self._reg_handles[handle] = full
@@ -9297,7 +11539,7 @@ class Emulator:
                         break
         return (bytes(data) if data is not None else None), path
 
-    def _maybe_run_child_process(self, app: str, cmd: str, api: str) -> None:
+    def _maybe_run_child_process(self, app: str, cmd: str, api: str, elevated: bool = False) -> None:
         """对 CreateProcess 指向的已落盘/复制 PE 做一次真实子进程指令级模拟。
 
         NSIS/自解压释放器常把自身复制到 Temp 后 CreateProcess 子进程完成真正的
@@ -9340,8 +11582,10 @@ class Emulator:
                 fake_system=True,
                 name=os.path.basename(path) or "child.exe",
                 stall_extend_insns=0,
+                deterministic_time=getattr(self, "deterministic_time", False),
             )
             child._child_depth = int(getattr(self, "_child_depth", 0))
+            child._elevated = bool(elevated or getattr(self, "_elevated", False))
             cr = child.run()
             merged = 0
             for ev in child._events:
@@ -9405,6 +11649,41 @@ class Emulator:
         params = self._read_wstr(a[3])
         self._record_strings("ShellExecuteW", f"{file} {params}".strip(), action="shell_execute", file=file, params=params)
         return 33
+
+    def _shell_execute_ex(self, info: int, wide: bool) -> int:
+        if not info:
+            return 0
+        read = self._read_wstr if wide else self._read_cstr
+        ptr = 8 if self.is64 else 4
+        # SHELLEXECUTEINFO 头部：cbSize/fMask，随后 hwnd/lpVerb/lpFile/lpParameters/lpDirectory/nShow/hInstApp...
+        verb_p = self._read_ptr(info + (16 if self.is64 else 12))
+        file_p = self._read_ptr(info + (24 if self.is64 else 16))
+        params_p = self._read_ptr(info + (32 if self.is64 else 20))
+        dir_p = self._read_ptr(info + (40 if self.is64 else 24))
+        nshow = self._read_u32(info + (48 if self.is64 else 28))
+        file = read(file_p) if file_p else ""
+        params = read(params_p) if params_p else ""
+        verb = read(verb_p) if verb_p else ""
+        directory = read(dir_p) if dir_p else ""
+        api = "ShellExecuteExW" if wide else "ShellExecuteExA"
+        self._record_strings(api, f"{file} {params}".strip(), action="shell_execute",
+                             file=file, params=params, verb=verb, directory=directory, nshow=nshow)
+        # hInstApp 位于 nShow 之后；成功时按 Win32 语义返回 >32 的实例值。
+        inst_off = 56 if self.is64 else 32
+        self._write_ptr(info + inst_off, 33)
+        mask = self._read_u32(info + 4)
+        proc_off = 104 if self.is64 else 56
+        if mask & 0x00000040 and self._read_ptr(info + proc_off) == 0:
+            self._write_ptr(info + proc_off, 0x800)
+        if file:
+            self._maybe_run_child_process(file, params, api, elevated="runas" in verb.lower())
+        return 1
+
+    def api_ShellExecuteExA(self, a):
+        return self._shell_execute_ex(int(a[0] or 0), wide=False)
+
+    def api_ShellExecuteExW(self, a):
+        return self._shell_execute_ex(int(a[0] or 0), wide=True)
 
     def api_WinExec(self, a):
         cmd = self._read_cstr(a[0])
@@ -9494,6 +11773,74 @@ class Emulator:
             self._write_u32(a[4], len(data))
         return 1
 
+    def _record_remote_write(self, api: str, addr: int, buf_ptr: int, size: int) -> None:
+        size = max(0, min(int(size or 0), 256 * 1024))
+        data = self._read(int(buf_ptr or 0), size) or b""
+        self._event(
+            "injection", api, f"写入 {len(data)} 字节到 0x{int(addr or 0):x}",
+            addr=int(addr or 0), size=len(data),
+            sha256=hashlib.sha256(data).hexdigest()[:16] if data else "",
+            starts_mz=(len(data) >= 2 and data[:2] == b"MZ"),
+        )
+
+    def api_NtWriteVirtualMemory(self, a):
+        self._record_remote_write("NtWriteVirtualMemory", int(a[1] or 0), int(a[2] or 0), int(a[3] or 0))
+        if len(a) > 4 and a[4]:
+            try:
+                self._write_ptr(int(a[4]), min(int(a[3] or 0), 256 * 1024))
+            except Exception:
+                pass
+        return 0
+
+    def api_ZwWriteVirtualMemory(self, a):
+        return self.api_NtWriteVirtualMemory(a)
+
+    def api_NtUnmapViewOfSection(self, a):
+        self._event(
+            "injection", "NtUnmapViewOfSection",
+            f"解除进程 0x{int(a[0] or 0):x} 在 0x{int(a[1] or 0):x} 的映射",
+            action="unmap", process=int(a[0] or 0), base=int(a[1] or 0),
+        )
+        return 0
+
+    def api_ZwUnmapViewOfSection(self, a):
+        return self.api_NtUnmapViewOfSection(a)
+
+    def api_NtCreateThreadEx(self, a):
+        start = int(a[4] or 0) if len(a) > 4 else 0
+        param = int(a[5] or 0) if len(a) > 5 else 0
+        self._event(
+            "injection", "NtCreateThreadEx", f"远端线程入口 0x{start:x} 参数 0x{param:x}",
+            start=start, parameter=param,
+        )
+        handle = int(self._proc_next or 0x3000)
+        self._proc_next += 4
+        if len(a) > 0 and a[0]:
+            try:
+                self._write_ptr(int(a[0]), handle)
+            except Exception:
+                pass
+        return 0
+
+    def api_ZwCreateThreadEx(self, a):
+        return self.api_NtCreateThreadEx(a)
+
+    def api_RtlCreateUserThread(self, a):
+        start = int(a[6] or 0) if len(a) > 6 else 0
+        param = int(a[7] or 0) if len(a) > 7 else 0
+        self._event(
+            "injection", "RtlCreateUserThread", f"远端线程入口 0x{start:x} 参数 0x{param:x}",
+            start=start, parameter=param,
+        )
+        handle = int(self._proc_next or 0x3000)
+        self._proc_next += 4
+        if len(a) > 8 and a[8]:
+            try:
+                self._write_ptr(int(a[8]), handle)
+            except Exception:
+                pass
+        return 0
+
     def api_ReadProcessMemory(self, a):
         if a[4]:
             self._write_u32(a[4], 0)
@@ -9567,7 +11914,10 @@ class Emulator:
         return 0
 
     def api_ResumeThread(self, a):
-        return 0
+        # 返回“之前的挂起计数”：CREATE_SUSPENDED 创建的线程为 1。Delphi
+        # TThread.Start 检查 ResumeThread 返回值，返回 0 会误判线程状态并抛
+        # "Cannot call Start on a running or suspended thread" 中止启动。
+        return 1
 
     def api_GetThreadContext(self, a):
         handle = int(a[0] or 0)
@@ -10129,15 +12479,167 @@ class Emulator:
 
     def api_WSASocketA(self, a):
         self._event("network", "WSASocketA", f"af={a[0]} type={a[1]} proto={a[2]}", action="socket")
-        return 0x920
+        return self._new_kernel_handle()
 
     def api_WSASocketW(self, a):
         self._event("network", "WSASocketW", f"af={a[0]} type={a[1]} proto={a[2]}", action="socket")
-        return 0x920
+        return self._new_kernel_handle()
 
     def api_socket(self, a):
         self._event("network", "socket", f"af={a[0]} type={a[1]} proto={a[2]}", action="socket")
-        return 0x920
+        return self._new_kernel_handle()
+
+    def api_bind(self, a):
+        # 本地 bind 只登记已绑定端口，不产生外联类行为事件（大量正常程序也会绑定）。
+        return 0
+
+    def _read_wsabufs(self, a, sample_bytes: int = 0):
+        """读取 WSABUF 数组并返回待发送/接收的总字节数（及首段样本字节）。"""
+        total = 0
+        head = b""
+        try:
+            count = min(int(a[2] or 0), 64)
+            base = int(a[1] or 0)
+            stride = 16 if self.is64 else 8
+            for i in range(count):
+                raw = self._read(base + i * stride, stride)
+                if not raw or len(raw) < stride:
+                    break
+                length = int.from_bytes(raw[0:4], "little")
+                total += max(0, length)
+                if sample_bytes and not head and length > 0:
+                    ptr = int.from_bytes(raw[8:16] if self.is64 else raw[4:8], "little")
+                    if ptr:
+                        head = bytes(self._read(ptr, min(length, sample_bytes)) or b"")
+        except Exception:
+            pass
+        if sample_bytes:
+            return total, head
+        return total
+
+    def api_WSASend(self, a):
+        total, head = self._read_wsabufs(a, 16)
+        if len(head) >= 3 and head[0] == 0x16 and head[1] == 0x03:
+            peer = getattr(self, "_socket_peers", {}).get(int(a[0] or 0), "")
+            if peer:
+                reported = getattr(self, "_tls_reported", None)
+                if reported is None:
+                    reported = set()
+                    self._tls_reported = reported
+                if peer not in reported:
+                    reported.add(peer)
+                    self._event(
+                        "network", "WSASend", f"TLS 握手数据 -> {peer}",
+                        action="tls_handshake", address=peer,
+                    )
+        if len(a) > 3 and a[3]:
+            try:
+                self._write_u32(int(a[3]), total)
+            except Exception:
+                pass
+        if len(a) > 5 and a[5]:
+            try:
+                self._write(int(a[5]), (0).to_bytes(8, "little"))
+            except Exception:
+                pass
+        return 0
+
+    def api_WSARecv(self, a):
+        if len(a) > 3 and a[3]:
+            try:
+                self._write_u32(int(a[3]), 0)
+            except Exception:
+                pass
+        if len(a) > 4 and a[4]:
+            try:
+                self._write_u32(int(a[4]), 0)
+            except Exception:
+                pass
+        if len(a) > 5 and a[5]:
+            try:
+                self._write(int(a[5]), (0).to_bytes(8, "little"))
+            except Exception:
+                pass
+        return 0
+
+    def _fill_sockaddr_out(self, addr_ptr, len_ptr, peer: int = 0):
+        if not addr_ptr or not len_ptr:
+            return 0
+        try:
+            cap = self._read_u32(int(len_ptr)) or 16
+            if cap >= 16:
+                # AF_INET + 127.0.0.1:0（本地/对端地址查询只需结构合法）
+                sa = (2).to_bytes(2, "little") + (0).to_bytes(2, "big") + bytes([127, 0, 0, 1]) + b"\x00" * 8
+                self._write(int(addr_ptr), sa[: min(cap, 16)])
+            self._write_u32(int(len_ptr), 16)
+        except Exception:
+            pass
+        return 0
+
+    def api_getsockname(self, a):
+        return self._fill_sockaddr_out(a[1] if len(a) > 1 else 0, a[2] if len(a) > 2 else 0)
+
+    def api_getpeername(self, a):
+        return self._fill_sockaddr_out(a[1] if len(a) > 1 else 0, a[2] if len(a) > 2 else 0, peer=1)
+
+    def api_WSAIoctl(self, a):
+        if len(a) >= 7:
+            code = int(a[1] or 0) & 0xFFFFFFFF
+            if code == 0x48000022:  # SIO_BASE_HANDLE
+                if a[4] and int(a[5] or 0) >= 4:
+                    self._write_u32(int(a[4]), int(a[0] or 0) & 0xFFFFFFFF)
+                if a[6]:
+                    self._write_u32(int(a[6]), 4)
+                return 0
+            if code == 0xC8000006:  # SIO_GET_EXTENSION_FUNCTION_POINTER
+                guid = bytes(self._read(int(a[2] or 0), 16) or b"") if a[2] and int(a[3] or 0) >= 16 else b""
+                ext = {
+                    bytes.fromhex("b907a225f3dd60468ee976e58c74063e"): "ConnectEx",
+                    bytes.fromhex("f17d36b5accbcf1195ca00805f48a192"): "AcceptEx",
+                    bytes.fromhex("f27d36b5accbcf1195ca00805f48a192"): "GetAcceptExSockaddrs",
+                    bytes.fromhex("f07d36b5accbcf1195ca00805f48a192"): "TransmitFile",
+                }.get(guid)
+                if ext and a[4] and int(a[5] or 0) >= 8:
+                    self._write_ptr(int(a[4]), self._stub_for(ext))
+                    if a[6]:
+                        self._write_u32(int(a[6]), 8)
+                    return 0
+                self._last_error = 10045  # WSAEOPNOTSUPP：未知扩展不能当成功返回空函数指针
+                return 0xFFFFFFFF
+            if code in (0x8004667E, 0x8004667F):  # FIONBIO / FIONREAD
+                if a[6]:
+                    self._write_u32(int(a[6]), 4 if code == 0x8004667E else 0)
+                return 0
+        return 0
+
+    def api_ConnectEx(self, a):
+        # ConnectEx(SOCKET, const sockaddr*, int, PVOID, DWORD, LPDWORD, LPOVERLAPPED)
+        raw = self._read(int(a[1] or 0), 16) or b"" if len(a) > 1 and a[1] else b""
+        address = ""
+        if len(raw) >= 8:
+            family = int.from_bytes(raw[0:2], "little")
+            port = int.from_bytes(raw[2:4], "big")
+            if family == 2:
+                address = f"{raw[4]}.{raw[5]}.{raw[6]}.{raw[7]}:{port}"
+        self._event("network", "ConnectEx", address or "sockaddr", action="connect", address=address)
+        if address:
+            peers = getattr(self, "_socket_peers", None)
+            if peers is None:
+                peers = {}
+                self._socket_peers = peers
+            peers[int(a[0] or 0)] = address
+        if len(a) > 5 and a[5]:
+            self._write_u32(int(a[5]), 0)
+        if len(a) > 6 and a[6]:
+            # 同步成功：OVERLAPPED.Internal 写 STATUS_SUCCESS，避免被误读为挂起。
+            try:
+                self._write(int(a[6]), (0).to_bytes(8, "little"))
+            except Exception:
+                pass
+        return 1
+
+    def api_SetFileCompletionNotificationModes(self, a):
+        return 1
 
     def api__access(self, a):
         path = self._read_cstr(a[0])
@@ -10156,6 +12658,12 @@ class Emulator:
             if family == 2 and len(raw) >= 8:
                 address = f"{raw[4]}.{raw[5]}.{raw[6]}.{raw[7]}:{port}"
         self._event("network", "connect", address or "sockaddr", action="connect", address=address)
+        if address:
+            peers = getattr(self, "_socket_peers", None)
+            if peers is None:
+                peers = {}
+                self._socket_peers = peers
+            peers[int(a[0] or 0)] = address
         return 0
 
     def api_send(self, a):
@@ -10175,7 +12683,17 @@ class Emulator:
         return 0
 
     def api_inet_addr(self, a):
-        return 0x0100007F
+        # inet_addr 返回 32 位网络序地址：内存中字节序按 a.b.c.d 存放，
+        # 作为小端整数读出的值即 a | b<<8 | c<<16 | d<<24。
+        text = (self._read_cstr(a[0]) or "").strip()
+        if text:
+            try:
+                parts = [int(p, 10) for p in text.split(".")]
+                if len(parts) == 4 and all(0 <= p <= 255 for p in parts):
+                    return (parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24)) & 0xFFFFFFFF
+            except Exception:
+                pass
+        return 0xFFFFFFFF
 
     # ---- 加密 ----
     def api_CryptAcquireContextA(self, a):
@@ -10371,21 +12889,68 @@ class Emulator:
 
     # ---- 补充：系统信息/安全描述符/版本资源/GUI 小桩（保持 stdcall 栈平衡）----
     def api_GetTokenInformation(self, a):
+        info_class = int(a[1] or 0) if len(a) > 1 else 0
+        buf = int(a[2] or 0) if len(a) > 2 else 0
+        cb = int(a[3] or 0) if len(a) > 3 else 0
         if len(a) > 4 and a[4]:
             try:
-                self._write_u32(a[4], 0x40)
+                self._write_u32(a[4], 4 if info_class in (18, 20) else 0x40)
             except Exception:
                 pass
-        if len(a) > 2 and a[2] and len(a) > 3 and a[3] >= 0x40:
+        elevated = bool(getattr(self, "_elevated", False))
+        if info_class == 20:  # TokenElevation: TOKEN_ELEVATION.TokenIsElevated (DWORD)
+            if buf and cb >= 4:
+                self._write_u32(buf, 1 if elevated else 0)
+                return 1
+            self._last_error = 122
+            return 0
+        if info_class == 18:  # TokenElevationType: TokenElevationTypeDefault/Full/Limited
+            if buf and cb >= 4:
+                self._write_u32(buf, 2 if elevated else 3)
+                return 1
+            self._last_error = 122
+            return 0
+        if buf and cb >= 0x40:
             try:
-                self._write(a[2], b"\x00" * 0x40)
-                self._write_u32(a[2], 1)
+                self._write(buf, b"\x00" * 0x40)
+                self._write_u32(buf, 1)
             except Exception:
                 pass
         return 1
 
+    def _fake_com_clsid_supported(self, clsid_ptr: int) -> bool:
+        """已知可最小模拟的 COM 组件 CLSID 判断。
+
+        只对窗体常用的 WebBrowser(Shell.Explorer) 控件返回最小假对象；
+        其余 CLSID（WMI、Shell.Application 等）仍如实返回 CLASSNOTREG，让
+        程序走自己的失败回退分支，避免返回空壳接口触发空指针崩溃。
+        """
+        if not clsid_ptr:
+            return False
+        raw = self._read(int(clsid_ptr), 16)
+        if not raw or len(raw) < 16:
+            return False
+        return raw == bytes.fromhex("61f956880a34d011a96b00c04fd705a2")
+
     def api_CoCreateInstanceEx(self, a):
-        return 0x80040154
+        # (rclsid, pUnkOuter, dwClsContext, pServerInfo, cmq, pResults)
+        if not self._fake_com_clsid_supported(int(a[0] or 0)):
+            return 0x80040154
+        obj = self._fake_com_object()
+        cmq = int(a[4] or 0) if len(a) > 4 else 0
+        results = int(a[5] or 0) if len(a) > 5 else 0
+        if results and obj:
+            ptr = 8 if self.is64 else 4
+            stride = 24 if self.is64 else 12
+            for i in range(min(cmq, 8)):
+                base = results + i * stride
+                if ptr == 8:
+                    self._write_ptr(base + 8, obj)
+                    self._write_u32(base + 16, 0)
+                else:
+                    self._write_u32(base + 4, obj)
+                    self._write_u32(base + 8, 0)
+        return 0 if obj else 0x80040154
 
     def api_GetFileVersionInfoSizeA(self, a):
         self._last_error = 1814
@@ -10594,6 +13159,67 @@ class Emulator:
 
     def api_ImageList_Create(self, a):
         return 0x2901
+
+    def api_ImageList_Read(self, a):
+        # Delphi VCL 窗体流从 DFM 反序列化 TImageList 时调用；返回 0 会抛
+        # "Failed to read ImageList data from stream" 并中止整个窗体创建。
+        return 0x2901
+
+    def api_ImageList_Destroy(self, a):
+        return 1
+
+    def api_ImageList_GetImageCount(self, a):
+        return 1
+
+    def api_ImageList_Add(self, a):
+        return 0
+
+    def api_ImageList_AddMasked(self, a):
+        return 0
+
+    def api_ImageList_ReplaceIcon(self, a):
+        return 0
+
+    def api_ImageList_GetIconSize(self, a):
+        if len(a) > 1 and a[1]:
+            self._write_u32(a[1], 16)
+        if len(a) > 2 and a[2]:
+            self._write_u32(a[2], 16)
+        return 1
+
+    def api_ImageList_SetIconSize(self, a):
+        return 1
+
+    def api_ImageList_SetBkColor(self, a):
+        return 0xFFFFFF
+
+    def api_ImageList_Draw(self, a):
+        return 1
+
+    def api_ImageList_DrawEx(self, a):
+        return 1
+
+    def api_CreateBrushIndirect(self, a):
+        return 0x1501
+
+    def api_UnrealizeObject(self, a):
+        return 1
+
+    def api_CreateStreamOnHGlobal(self, a):
+        stream = self._fake_istream()
+        ppstm = int(a[2] or 0) if len(a) > 2 else 0
+        if stream and ppstm:
+            self._write_ptr(ppstm, stream)
+            return 0
+        if ppstm:
+            self._write_ptr(ppstm, 0)
+        return 0x80004005
+
+    def api_GetHGlobalFromStream(self, a):
+        phglobal = int(a[1] or 0) if len(a) > 1 else 0
+        if phglobal:
+            self._write_ptr(phglobal, 0x6001)
+        return 0
 
     def api_SHGetDesktopFolder(self, a):
         if a and a[0]:
@@ -10839,9 +13465,62 @@ class Emulator:
                 self._write_u32(a[1], 0)
             except Exception:
                 pass
+        if len(a) > 3:
+            try:
+                wait_ms = int(a[3] or 0) & 0xFFFFFFFF
+                if 0 < wait_ms <= 60_000:
+                    self._virtual_ms += wait_ms
+                    self._sync_kuser_clock()
+            except Exception:
+                pass
+        try:
+            self._last_error = 258
+        except Exception:
+            pass
         return 0
 
     def api_GetQueuedCompletionStatusEx(self, a):
+        # 无完成包可取出时等待 dwMilliseconds 后超时返回 FALSE + WAIT_TIMEOUT（258），
+        # 而不是未设置 LastError 的失败返回（errno=0）。Go 运行时会因 errno=0 判定
+        # IOCP 异常直接 fatal 并输出整段 runtime stack，既偏离真实行为也会造成误报。
+        # 等待完成包：若有关联的等待定时器已到期，按 OVERLAPPED_ENTRY 投递一条
+        # 完成记录（KeyContext=注册的 key，Overlapped=NULL）。Go 运行时据此识别
+        # 定时器唤醒并重新调度；否则只按超时返回会陷入 SetWaitableTimer 重试空转。
+        assoc = getattr(self, "_wait_completion_assoc", None)
+        if assoc:
+            try:
+                wh = next(iter(assoc))
+                key, deadline = assoc.pop(wh)
+                now = int(getattr(self, "_virtual_ms", 0))
+                if deadline > now:
+                    self._virtual_ms = deadline
+                    self._sync_kuser_clock()
+                if len(a) > 1 and a[1]:
+                    entry = int(key & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little") + b"\x00" * 24
+                    self._write(int(a[1]), entry)
+                if len(a) > 3 and a[3]:
+                    self._write_u32(int(a[3]), 1)
+                self._last_error = 0
+                return 1
+            except Exception:
+                pass
+        if len(a) > 3 and a[3]:
+            try:
+                self._write_u32(a[3], 0)
+            except Exception:
+                pass
+        if len(a) > 4:
+            try:
+                wait_ms = int(a[4] or 0) & 0xFFFFFFFF
+                if 0 < wait_ms <= 60_000:
+                    self._virtual_ms += wait_ms
+                    self._sync_kuser_clock()
+            except Exception:
+                pass
+        try:
+            self._last_error = 258
+        except Exception:
+            pass
         return 0
 
     def api_WritePrivateProfileStringA(self, a):
@@ -11038,8 +13717,9 @@ class Emulator:
             return ptr
         self._charnext_nul_ptr = -1
         self._charnext_nul_count = 0
-        if len(raw) > 1 and 0x81 <= raw[0] <= 0xFE and 0x40 <= raw[1] <= 0xFE:
-            return (ptr + 2) & ((1 << (64 if self.is64 else 32)) - 1)
+        # 假系统代码页为 1252（单字节）；DBCS 前导字节只会在 932/936/949/950
+        # 等双字节代码页下成对前进。此前无条件按 DBCS 跳过两字节会让 UTF-8/CP1252
+        # 文本解析越过真实结束符，既造成空指针崩溃也可能漏掉后续字符串。
         return (ptr + 1) & ((1 << (64 if self.is64 else 32)) - 1)
 
     def api_CharNextW(self, a):
@@ -11167,9 +13847,36 @@ class Emulator:
         return 0
 
     def api_NtAssociateWaitCompletionPacket(self, a):
+        # 记录 WaitCompletionPacket 与目标对象（等待定时器）的关联。定时器到期后
+        # 下一次 GetQueuedCompletionStatus(Ex) 应取到该完成包；Go 1.23+ 调度器
+        # 用这条链路唤醒 netpoll，若不投递完成包会在超时重试中空转。
+        if len(a) >= 4:
+            try:
+                due = getattr(self, "_waitable_timers", {}).get(int(a[2] or 0), 0)
+                due_ms = 0
+                if due < 0:
+                    due_ms = max(0, (-int(due) + 9999) // 10000)
+                elif due > 0:
+                    # 绝对 FILETIME（100ns 自 1601）通常不会被 Go 运行时使用。
+                    due_ms = 0
+                assoc = getattr(self, "_wait_completion_assoc", None)
+                if assoc is None:
+                    assoc = {}
+                    self._wait_completion_assoc = assoc
+                assoc[int(a[0] or 0)] = (int(a[3] or 0), int(getattr(self, "_virtual_ms", 0)) + due_ms)
+                if len(a) > 7 and a[7]:
+                    self._write(int(a[7]), b"\x00")
+            except Exception:
+                pass
         return 0
 
     def api_NtCancelWaitCompletionPacket(self, a):
+        try:
+            assoc = getattr(self, "_wait_completion_assoc", None)
+            if assoc is not None and a:
+                assoc.pop(int(a[0] or 0), None)
+        except Exception:
+            pass
         return 0
 
     def api___p__fmode(self, a):
@@ -11294,9 +14001,18 @@ class Emulator:
             need = len(text) + 1
         else:
             want = min(int(src_len), 1 << 20)
-            raw = self._read(src, want)
+            if want > 4096:
+                # 大块源串优先走可复用缓冲区分块读，避免为可能跨页失败的读取
+                # 每次分配 1MB ctypes buffer；越界时沿用部分前缀回退语义。
+                raw = self._read_chunked(src, want)
+                if raw is None:
+                    raw = self._read(src, want)
+            else:
+                raw = self._read(src, want)
+                if raw is None:
+                    raw = self._read_chunked(src, want)
             if raw is None:
-                raw = self._read_chunked(src, want) or b""
+                raw = b""
             text = raw[:want].decode("utf-8" if codepage == 65001 else "latin-1", "replace")
             need = len(text)
         if dst:
@@ -11498,7 +14214,23 @@ class Emulator:
         base_ptr, size_ptr = a[1], a[3]
         requested = self._read_ptr(base_ptr) if base_ptr else 0
         size = self._read_ptr(size_ptr) if size_ptr else 0
-        allocated = self._alloc(size or 0x1000, a[5], requested)
+        span = (max(int(size or 0), PAGE) + PAGE - 1) & ~(PAGE - 1)
+        allocated = 0
+        if requested:
+            aligned = int(requested) & ~(PAGE - 1)
+            owner = self._reserved_base(aligned)
+            if owner:
+                rsize = self._reserved.get(owner, 0)
+                if aligned + span <= owner + rsize:
+                    self._ensure_reserved_mapped(aligned, span)
+                    allocated = aligned
+            if not allocated:
+                for ab, asz in self._allocs.items():
+                    if ab <= aligned and aligned + span <= ab + asz:
+                        allocated = aligned
+                        break
+        if not allocated:
+            allocated = self._alloc(size or 0x1000, a[5], requested)
         if not allocated:
             return 0xC0000017  # STATUS_NO_MEMORY
         if base_ptr:
@@ -11525,9 +14257,168 @@ class Emulator:
         return 0
 
     def api_NtQueryVirtualMemory(self, a):
-        if a[5]:
-            self._write_u32(a[5], 0)
+        base = int(a[1] or 0)
+        info_class = int(a[2] or 0)
+        buf = int(a[3] or 0)
+        length = int(a[4] or 0)
+        retlen = int(a[5] or 0)
+        if info_class == 0:  # MemoryBasicInformation
+            # 旧实现只返回 STATUS_SUCCESS 而不写 MEMORY_BASIC_INFORMATION，样本得到全零
+            # 的 State/RegionSize 后会误判地址未提交并触发异常或死循环。复用 VirtualQueryEx
+            # 的地址空间布局语义，保证 Unpacker / 反调试探测查询拿到自洽的内存区域信息。
+            n = self.api_VirtualQueryEx([0, base, buf, length])
+            if retlen:
+                try:
+                    self._write_ptr(retlen, n)
+                except Exception:
+                    pass
+            if n:
+                self._event("memory", "NtQueryVirtualMemory", f"base=0x{base:x} class=0x{info_class:x}")
+                return 0
+            return 0xC000000D  # STATUS_INVALID_PARAMETER
+        if info_class == 2:  # MemoryMappedFilenameInformation
+            # 一个自洽的映射文件名（UNICODE_STRING + 宽字符缓冲），供读取自身路径的样本使用。
+            path = "\\??\\C:\\dreamav\\" + (self.name or "sample.bin")
+            raw = path.encode("utf-16le")
+            us_size = 16 if self.is64 else 8
+            need = us_size + len(raw) + 2
+            if retlen:
+                try:
+                    self._write_ptr(retlen, need)
+                except Exception:
+                    pass
+            if buf and length >= need:
+                self._write(buf, bytes(need))
+                self._write(buf, (len(raw)).to_bytes(2, "little") + (len(raw) + 2).to_bytes(2, "little"))
+                self._write_ptr(buf + (8 if self.is64 else 4), buf + us_size)
+                self._write(buf + us_size, raw + b"\x00\x00")
+                self._event("memory", "NtQueryVirtualMemory", f"base=0x{base:x} class=0x{info_class:x}")
+                return 0
+            return 0x80000005  # STATUS_BUFFER_OVERFLOW
+        if retlen:
+            try:
+                self._write_ptr(retlen, 0)
+            except Exception:
+                pass
         return 0
+
+    def _nt_object_name(self, obj_attr_ptr: int) -> str:
+        if not obj_attr_ptr:
+            return ""
+        try:
+            if self.is64:
+                us_ptr = self._read_ptr(obj_attr_ptr + 16)
+            else:
+                us_ptr = self._read_ptr(obj_attr_ptr + 8)
+            if not us_ptr:
+                return ""
+            path = self._read_wstr(us_ptr)
+        except Exception:
+            return ""
+        if path.startswith("\\??\\"):
+            path = path[4:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        if path.startswith("\\Device\\"):
+            path = "\\\\.\\" + path[len("\\Device\\"):]
+        return path
+
+    def api_NtOpenFile(self, a):
+        path = self._nt_object_name(int(a[2] or 0))
+        handle = self._create_file(path, "NtOpenFile", 3) if path else 0
+        if handle in (0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            if a[0]:
+                try:
+                    self._write_ptr(a[0], 0)
+                except Exception:
+                    pass
+            return 0xC0000034  # STATUS_OBJECT_NAME_NOT_FOUND
+        if a[0]:
+            self._write_ptr(a[0], handle)
+        if a[3]:
+            try:
+                self._write(a[3], (0).to_bytes(8 if self.is64 else 4, "little") + (1).to_bytes(8 if self.is64 else 4, "little"))
+            except Exception:
+                pass
+        return 0
+
+    def api_NtCreateSection(self, a):
+        file_handle = int(a[6] or 0)
+        section = self._new_kernel_handle()
+        sections = getattr(self, "_nt_sections", None)
+        if sections is None:
+            sections = {}
+            self._nt_sections = sections
+        info = self._file_handles.get(file_handle)
+        sections[section] = {"file": file_handle, "buffer": bytes((info or {}).get("buffer") or b"")}
+        if a[0]:
+            self._write_ptr(a[0], section)
+        self._event("memory", "NtCreateSection", f"section=0x{section:x} file=0x{file_handle:x}")
+        return 0
+
+    def api_NtMapViewOfSection(self, a):
+        section = int(a[0] or 0)
+        sections = getattr(self, "_nt_sections", None) or {}
+        info = sections.get(section)
+        data = bytes((info or {}).get("buffer") or b"")
+        view_size = 0
+        if a[6]:
+            try:
+                view_size = int(self._read_ptr(a[6]) or 0)
+            except Exception:
+                view_size = 0
+        if view_size <= 0:
+            view_size = max(len(data), 0x1000)
+        size = max(view_size, 0x1000)
+        base_addr = self._alloc(size, int(a[9] or 0) or 0x04)
+        if not base_addr:
+            return 0xC0000017
+        if data and a[6] and a[5]:
+            try:
+                off = int(self._read_ptr(a[5]) or 0)
+            except Exception:
+                off = 0
+            chunk = data[off : off + min(len(data), max(view_size, 0))]
+            if chunk:
+                self._write(base_addr, chunk)
+        if a[2]:
+            self._write_ptr(a[2], base_addr)
+        if a[6]:
+            self._write_ptr(a[6], view_size)
+        if int(a[9] or 0) & 0xF0:
+            self._track_dyn_exec(base_addr, size)
+        self._event("memory", "NtMapViewOfSection", f"section=0x{section:x} size=0x{size:x}", addr=base_addr, size=size)
+        return 0
+
+    def api_ZwQueryInformationProcess(self, a):
+        return self.api_NtQueryInformationProcess(a)
+
+    def api_ZwQuerySystemInformation(self, a):
+        return self.api_NtQuerySystemInformation(a)
+
+    def api_ZwSetInformationThread(self, a):
+        return self.api_NtSetInformationThread(a)
+
+    def api_ZwQueryVirtualMemory(self, a):
+        return self.api_NtQueryVirtualMemory(a)
+
+    def api_ZwProtectVirtualMemory(self, a):
+        return self.api_NtProtectVirtualMemory(a)
+
+    def api_ZwAllocateVirtualMemory(self, a):
+        return self.api_NtAllocateVirtualMemory(a)
+
+    def api_ZwFreeVirtualMemory(self, a):
+        return self.api_NtFreeVirtualMemory(a)
+
+    def api_ZwOpenFile(self, a):
+        return self.api_NtOpenFile(a)
+
+    def api_ZwCreateSection(self, a):
+        return self.api_NtCreateSection(a)
+
+    def api_ZwMapViewOfSection(self, a):
+        return self.api_NtMapViewOfSection(a)
 
     def api_RtlInitUnicodeString(self, a):
         if not a[0]:
@@ -11676,6 +14567,49 @@ class Emulator:
         text = "DESKTOP-9F3K2A9"
         self._write_cstr(a[0], text, a[1] or 260, wide=True)
         return 1
+
+    def api_NetWkstaGetInfo(self, a):
+        # NetWkstaGetInfo(servername, level, LPBYTE* bufptr)：Delphi VCL 常用它取机器名。
+        # 旧实现未建模返回 0 且不写 bufptr，VCL 读取 *bufptr->字段 时在 0x18 崩溃。
+        level = int(a[1] or 100)
+        out_ptr = int(a[2] or 0)
+        if not out_ptr:
+            return 87
+        name_ptr = self._scratch_ptr("netwksta_name", 0x100)
+        group_ptr = self._scratch_ptr("netwksta_group", 0x100)
+        if not name_ptr or not group_ptr:
+            return 8
+        self._write_cstr(name_ptr, "DESKTOP-9F3K2A9", 120, wide=True)
+        self._write_cstr(group_ptr, "WORKGROUP", 120, wide=True)
+        if level == 100:
+            size = 32 if self.is64 else 20
+            buf = self._scratch_ptr(f"netwksta_100_{level}", size)
+            if not buf:
+                return 8
+            self._write(buf, bytes(size))
+            self._write_u32(buf, 500)  # platform_id
+            self._write_ptr(buf + (8 if self.is64 else 4), name_ptr)
+            self._write_ptr(buf + (16 if self.is64 else 8), group_ptr)
+            self._write_u32(buf + (24 if self.is64 else 12), 10)
+            self._write_u32(buf + (28 if self.is64 else 16), 0)
+            self._write_ptr(out_ptr, buf)
+            return 0
+        if level == 101:
+            size = 40 if self.is64 else 24
+            buf = self._scratch_ptr(f"netwksta_101_{level}", size)
+            if not buf:
+                return 8
+            self._write(buf, bytes(size))
+            self._write_u32(buf, 500)
+            self._write_ptr(buf + (8 if self.is64 else 4), name_ptr)
+            self._write_ptr(buf + (16 if self.is64 else 8), group_ptr)
+            self._write_u32(buf + (24 if self.is64 else 12), 10)
+            self._write_u32(buf + (28 if self.is64 else 16), 0)
+            self._write_u32(buf + (32 if self.is64 else 20), 0x000001FF)
+            self._write_ptr(out_ptr, buf)
+            return 0
+        self._write_ptr(out_ptr, 0)
+        return 124  # ERROR_INVALID_LEVEL
 
     def api_GetComputerNameExW(self, a):
         # GetComputerNameExW(NameType, lpBuffer, lpnSize)
@@ -11929,10 +14863,12 @@ class Emulator:
         return 1
 
     def api_malloc(self, a):
-        return self._alloc(a[0])
+        n = max(0, int(a[0]) & 0xFFFFFFFF)
+        return self._alloc(n if n else 16)
 
     def api__malloc_crt(self, a):
-        return self._alloc(int(a[0]) & 0xFFFFFFFF)
+        n = max(0, int(a[0]) & 0xFFFFFFFF)
+        return self._alloc(n if n else 16)
 
     def api__free_crt(self, a):
         return 0
@@ -11942,17 +14878,43 @@ class Emulator:
         return self._alloc(total) if total else self._alloc(16)
 
     def api__realloc_crt(self, a):
-        return self._alloc(int(a[1]) & 0xFFFFFFFF)
+        n = max(0, int(a[1]) & 0xFFFFFFFF)
+        return self._alloc(n if n else 16)
 
     def api__except_handler4_common(self, a):
         # EXCEPTION_CONTINUE_SEARCH：让模拟器的 SEH 分发逻辑决定下一步
         return 1
+
+    def api__seh_filter_exe(self, a):
+        # MSVC C++ EH 过滤器助手（cdecl，由 __CxxFrameHandler3/__except_handler4 调用）。
+        # 不做完整 C++ 异常类型匹配，按 EXCEPTION_CONTINUE_SEARCH(0) 交回 SEH 分发。
+        return 0
+
+    def api__seh_filter_dll(self, a):
+        # 同上：DLL 版本的 C 运行时异常过滤器。
+        return 0
 
     def api___security_error_handler(self, a):
         return 0
 
     def api__vscprintf(self, a):
         return 0
+
+    def api__mbsnbcpy(self, a):
+        dst = int(a[0]) & 0xFFFFFFFF
+        src = int(a[1]) & 0xFFFFFFFF
+        count = int(a[2]) & 0xFFFFFFFF
+        if not dst or not src or count <= 0:
+            return dst
+        raw = self._read(src, min(count, 1 << 20)) or b""
+        end = raw.find(b"\x00")
+        if end >= 0:
+            raw = raw[:end + 1]
+        elif len(raw) < count:
+            raw = raw + b"\x00"
+        if raw:
+            self._write(dst, raw)
+        return dst
 
     def api__strdup(self, a):
         text = self._read_cstr(int(a[0]) & 0xFFFFFFFF)
@@ -12020,6 +14982,38 @@ class Emulator:
 
     def api_GetProcessWindowStation(self, a):
         return 0xABC
+
+    def api_SetProcessWindowStation(self, a):
+        self._last_error = 0
+        return 1
+
+    def api_BeginPath(self, a):
+        paths = getattr(self, "_gdi_active_paths", None)
+        if paths is None:
+            paths = set()
+            self._gdi_active_paths = paths
+        paths.add(int(a[0] or 0) & 0xFFFFFFFF)
+        return 1
+
+    def api_EndPath(self, a):
+        return 1
+
+    def api_AbortPath(self, a):
+        paths = getattr(self, "_gdi_active_paths", None)
+        if paths:
+            paths.discard(int(a[0] or 0) & 0xFFFFFFFF)
+        return 1
+
+    def api_FillPath(self, a):
+        # FillPath 只能填充已 BeginPath 建立的当前路径；对空/无效 DC 返回失败，
+        # 避免把无效句柄上的 FillPath 循环误判为持续成功。
+        paths = getattr(self, "_gdi_active_paths", None)
+        hdc = int(a[0] or 0) & 0xFFFFFFFF
+        if not paths or hdc not in paths:
+            self._last_error = 6  # ERROR_INVALID_HANDLE
+            return 0
+        paths.discard(hdc)
+        return 1
 
     def api_GetUserObjectInformationW(self, a):
         return self._user_object_information(a, wide=True)
@@ -12411,6 +15405,127 @@ class Emulator:
             if len(self._pending_threads) < 64:
                 self._pending_threads.append((start, param & (0xFFFFFFFFFFFFFFFF if self.is64 else 0xFFFFFFFF)))
         return 0x880
+
+    def _borlndmm_alloc(self, size: int) -> int:
+        size = max(int(size or 0), 1)
+        aligned = (size + 15) & ~15
+        pool = getattr(self, "_borlndmm_pool", None)
+        if pool is None or pool[2] + aligned > pool[1]:
+            chunk = max(0x100000, aligned + 0x1000)
+            base = self._alloc(chunk, 0x04)
+            if not base:
+                return 0
+            pool = [base, chunk, 0]
+            self._borlndmm_pool = pool
+        ptr = pool[0] + pool[2]
+        pool[2] += aligned
+        sizes = getattr(self, "_borlndmm_sizes", None)
+        if sizes is None:
+            sizes = {}
+            self._borlndmm_sizes = sizes
+        sizes[ptr] = size
+        return ptr
+
+    def _handle_borlndmm_api(self, name: str) -> bool:
+        """Borlndmm.dll 的 Delphi 内存管理器导出（register 调用约定）。
+
+        Delphi 使用运行时包的 x86/x64 程序常直接调用 GetProcAddress("borlndmm.dll",
+        "@Borlndmm@SysGetMem$qqri")；旧实现按未建模返回 0，导致 Delphi 启动时抛
+        "Runtime error 203"（内存不足）立即退出。这里按真实 register/Win64 ABI 读取
+        参数并返回可读写内存，全部由模拟器堆分配（不执行真实系统代码）。
+        """
+        short = name.rsplit("@", 1)[-1].split("$", 1)[0]
+        if short not in {
+            "SysGetMem", "SysFreeMem", "SysReallocMem", "SysAllocMem",
+            "SysRegisterExpectedMemoryLeak", "SysUnregisterExpectedMemoryLeak",
+            "HeapAddRef", "HeapRelease", "GetNewMemMgr",
+        }:
+            return False
+        if self.is64:
+            regs = (UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9)
+        else:
+            regs = (UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_ECX)
+        vals = [int(self._uc.reg_read(r)) for r in regs]
+        ret = 0
+        if short in ("SysGetMem", "SysAllocMem"):
+            ret = self._borlndmm_alloc(vals[0])
+        elif short == "SysFreeMem":
+            ret = 0
+        elif short == "SysReallocMem":
+            old_ptr = int(vals[0] or 0)
+            new_size = int(vals[1] or 0)
+            if not old_ptr:
+                ret = self._borlndmm_alloc(new_size)
+            elif not new_size:
+                ret = 0
+            else:
+                ret = self._borlndmm_alloc(new_size)
+                if ret:
+                    old_size = int((getattr(self, "_borlndmm_sizes", {}) or {}).get(old_ptr, new_size))
+                    n = min(old_size, new_size)
+                    if n > 0:
+                        try:
+                            self._write(ret, self._read(old_ptr, n))
+                        except Exception:
+                            pass
+        elif short == "GetNewMemMgr":
+            ret = self._scratch_ptr("borlndmm_memmgr", 0x200)
+        elif short in ("HeapAddRef", "HeapRelease"):
+            ret = 1
+        else:
+            ret = 0
+        self._trace.append((name, tuple(vals[:2]), ret))
+        self._write_return(ret)
+        self._simulate_ret(0)
+        return True
+
+    def api__beginthreadex(self, a):
+        # _beginthreadex(security, stack_size, start, arglist, initflag, thrdaddr)
+        # 与 CreateThread 同样的指令级同步线程语义；CRT 内部只负责创建线程，
+        # 这里直接返回有效句柄并排队入口，避免未建模返回 0 导致载荷线程永不运行。
+        start = int(a[2] or 0)
+        param = int(a[3] or 0)
+        if len(a) > 5 and a[5]:
+            try:
+                self._write_u32(int(a[5]), 0x880)
+            except Exception:
+                pass
+        self._event("thread", "_beginthreadex", f"start=0x{start:x}", start=start, parameter=param)
+        if (
+            start
+            and self._thread_depth < 2
+            and self._is_exec_target(start)
+            and not self._vb_method_active
+        ):
+            if len(self._pending_threads) < 64:
+                self._pending_threads.append((start, param & (0xFFFFFFFFFFFFFFFF if self.is64 else 0xFFFFFFFF)))
+        return 0x880
+
+    def api__beginthread(self, a):
+        # _beginthread(start_address, stack_size, arglist) -> uintptr_t
+        start = int(a[0] or 0)
+        param = int(a[2] or 0)
+        self._event("thread", "_beginthread", f"start=0x{start:x}", start=start, parameter=param)
+        if (
+            start
+            and self._thread_depth < 2
+            and self._is_exec_target(start)
+            and not self._vb_method_active
+        ):
+            if len(self._pending_threads) < 64:
+                self._pending_threads.append((start, param & (0xFFFFFFFFFFFFFFFF if self.is64 else 0xFFFFFFFF)))
+        return 0x884
+
+    def api__endthreadex(self, a):
+        return self._stop_if_current_thread(0) if hasattr(self, "_stop_if_current_thread") else 0
+
+    def api_IsOS(self, a):
+        # shlwapi!IsOS 老 API：查询当前系统是否满足经典 OS 标志（NT/2000+ 等）。
+        # 模拟 Windows 10，所有现代版本查询都返回 TRUE。
+        return 1
+
+    def api_SHELL32_IsSystemUpgradeInProgress(self, a):
+        return 0
 
     # ============================================================ 云镜 v2：CRT 启动链 / 高频桩
     # 说明：按语料诊断（artifacts/云镜升级评估，docs/RECEPTOR_UPGRADE_20261219.md）补齐
@@ -13018,15 +16133,19 @@ class Emulator:
 
     def api_GetPrivateProfileStringA(self, a):
         default = self._read_cstr(a[2]) if a[2] else ""
-        if a[3]:
-            self._write_cstr(a[3], default, a[4] or 260)
-        return len(default)
+        size = int(a[4] or 0)
+        if not a[3] or size <= 0:
+            return 0
+        self._write_cstr(a[3], default, size)
+        return min(len(default), size - 1)
 
     def api_GetPrivateProfileStringW(self, a):
         default = self._read_wstr(a[2]) if a[2] else ""
-        if a[3]:
-            self._write_cstr(a[3], default, a[4] or 260, wide=True)
-        return len(default)
+        size = int(a[4] or 0)
+        if not a[3] or size <= 0:
+            return 0
+        self._write_cstr(a[3], default, size, wide=True)
+        return min(len(default), size - 1)
 
     # ---- 窗口消息（ATL/向导/GUI 壳/对话框样本启动后会进入消息循环）----
     def _win_proc_for(self, hwnd: int) -> int:
@@ -13082,8 +16201,10 @@ class Emulator:
             pass
 
     def _win_generate_auto(self) -> None:
-        if self._win_auto_filled:
+        rounds = int(getattr(self, "_win_auto_rounds", 0))
+        if rounds >= 4:
             return
+        self._win_auto_rounds = rounds + 1
         self._win_auto_filled = True
         msgs: list[tuple[int, int, int, int]] = []
         # 1) 定时器消息：恶意/远控 GUI 常把定时器当主循环触发器。
@@ -13092,16 +16213,47 @@ class Emulator:
                 msgs.append((hwnd, 0x0113, int(tid), 0))  # WM_TIMER
         # 2) 控件点击通知：把子控件（按钮等）的 BN_CLICKED 发给父窗口。
         for hwnd, w in list(self._windows.items()):
-            parent_proc = int(w.get("proc") or 0)
-            if not parent_proc:
+            proc = int(w.get("proc") or 0)
+            if not proc:
                 continue
-            for ch in (w.get("children") or [])[:6]:
+            for ch in (w.get("children") or [])[:32]:
                 cid = int(ch.get("id") or 0)
                 cls = str(ch.get("class") or "").lower()
-                if cid and cls not in ("static", "edit", "combobox", "listbox", "msctls_progress32", "systabcontrol32"):
-                    msgs.append((hwnd, 0x0111, cid & 0xFFFF, int(ch.get("hwnd") or 0)))  # WM_COMMAND BN_CLICKED
+                if cls in ("static", "edit", "combobox", "listbox", "msctls_progress32", "systabcontrol32"):
+                    continue
+                if not cid:
+                    # Win32 CreateWindowEx 允许子控件 ID(hMenu)=0，很多简洁 GUI/恶意
+                    # 工具只创建一个 Ok/确定 按钮并用 lParam 区分控件。此时不能因为
+                    # ID 为 0 就放弃模拟用户点击，否则表单初始化后消息循环立即退出。
+                    text = str(ch.get("text") or "").strip().lower()
+                    if cls not in ("button", "tbutton", "bitbtn", "tbitbtn"):
+                        continue
+                    if not text or any(k in text for k in ("cancel", "exit", "close", "quit", "取消", "退出", "关闭")):
+                        continue
+                    if not any(k in text for k in ("ok", "确定", "确认", "yes", "是", "start", "开始", "run", "install", "next", "下一步")):
+                        continue
+                child_w = self._windows.get(int(ch.get("hwnd") or 0)) or {}
+                btn_type = int(child_w.get("style") or 0) & 0xF
+                if cls in ("button", "tbutton", "bitbtn", "tbitbtn") and btn_type in (2, 3, 4, 5, 6, 7, 9):
+                    continue
+                key = (int(hwnd), cid)
+                clicked = getattr(self, "_win_clicked_controls", None)
+                if clicked is None:
+                    clicked = set()
+                    self._win_clicked_controls = clicked
+                if key in clicked:
+                    continue
+                # 一次只补一个用户交互，避免同一轮把所有按钮/退出键都点一遍。
+                clicked.add(key)
+                msgs.append((int(hwnd), 0x0111, cid & 0xFFFF, int(ch.get("hwnd") or 0)))
+                break
         # 3) 没有控件/定时器的纯消息循环：补一条 WM_PAINT，触发 OnPaint/自绘壳逻辑。
-        if not msgs and self._win_active and self._win_proc_for(self._win_active):
+        painted = getattr(self, "_win_auto_painted", None)
+        if painted is None:
+            painted = set()
+            self._win_auto_painted = painted
+        if not msgs and self._win_active and self._win_proc_for(self._win_active) and self._win_active not in painted:
+            painted.add(self._win_active)
             msgs.append((self._win_active, 0x000F, 0, 0))
         if msgs:
             self._win_queue = msgs[:12] + self._win_queue
@@ -13129,19 +16281,28 @@ class Emulator:
             if not cid or cls in skip_cls:
                 continue
             text = str(ch.get("text") or "").strip().lower()
-            style = int(ch.get("style") or 0)
+            ch_hwnd = int(ch.get("hwnd") or 0)
+            child_w = self._windows.get(ch_hwnd) or {}
+            style = int(child_w.get("style") or ch.get("style") or 0)
             if cid == 2 or any(k in text for k in neg_words):
                 continue
-            is_btn = cls in ("button", "tbutton", "bitbtn", "tbitbtn") or bool(style & 0xF)
-            if not is_btn:
+            button_type = style & 0xF
+            is_btn = cls in ("button", "tbutton", "bitbtn", "tbitbtn") or button_type != 0
+            if not is_btn or button_type in (2, 3, 4, 5, 6, 7, 9):  # 跳过复选/单选/分组
                 continue
             rank = 0 if (style & 0x1) else (1 if cid == 1 else 2)
-            item = (rank, cid, int(ch.get("hwnd") or 0))
+            item = (rank, cid, ch_hwnd)
             if rank <= 1:
                 picks.append(item)
             else:
                 fallback.append(item)
         chosen = sorted(picks + fallback, key=lambda t: t[0])[:2]
+        clicked = getattr(self, "_win_clicked_controls", None)
+        if clicked is None:
+            clicked = set()
+            self._win_clicked_controls = clicked
+        for _rank, cid, chwnd in chosen:
+            clicked.add((hwnd, cid))
         out: list[Any] = [
             (proc, [hwnd, 0x0111, cid & 0xFFFF, chwnd]) for _rank, cid, chwnd in chosen
         ]
@@ -13169,6 +16330,12 @@ class Emulator:
         atom = self._win_atom_next
         self._win_atom_next += 1
         self._win_atoms[atom] = name.lower()
+        if name:
+            api_name = ("RegisterClassEx" if is_ex else "RegisterClass") + ("W" if wide else "A")
+            self._event(
+                "ui", api_name, f"class={name[:80]} proc=0x{int(proc or 0):x}",
+                action="register_class", class_name=name[:80], proc=int(proc or 0), atom=atom,
+            )
         return atom
 
     def _win_read_title(self, ptr: int, wide: bool) -> str:
@@ -13203,6 +16370,12 @@ class Emulator:
             "children": [], "attrs": {}, "exstyle": exstyle,
         }
         self._windows[hwnd] = w
+        api_name = "CreateWindowEx" + ("W" if wide else "A")
+        self._event(
+            "ui", api_name, f"hwnd=0x{hwnd:x} class={cname[:64]} style=0x{style & 0xFFFFFFFF:x}",
+            action="create_window", hwnd=int(hwnd), class_name=cname[:64],
+            style=int(style) & 0xFFFFFFFF, parent=int(parent),
+        )
         if parent:
             self._windows[parent].setdefault("children", []).append(
                 {"hwnd": hwnd, "id": w["id"], "class": cname,
@@ -13216,15 +16389,30 @@ class Emulator:
                 return hwnd
         return hwnd
 
-    def _win_handle_send_message(self, hwnd: int, msg: int, wp: int, lp: int, wide: bool) -> int:
+    def _win_handle_send_message(
+        self, hwnd: int, msg: int, wp: int, lp: int, wide: bool, api_name: str = ""
+    ) -> int:
         msg &= 0xFFFFFFFF
         if not hwnd:
             return 0
+        w = self._windows.get(hwnd)
+        wcls = str(w.get("class") or "").lower() if w is not None else ""
+        proc = self._win_proc_for(hwnd)
+        # 仅记录 HVM 行为链实际消费的窗口消息语义，避免普通控件消息冲刷事件配额。
+        if msg in (0x000C, 0x00BA, 0x0210):
+            self._event(
+                "ui", api_name or ("SendMessageW" if wide else "SendMessageA"),
+                f"hwnd=0x{int(hwnd):x} msg=0x{msg:04x} class={wcls[:32]}",
+                action="send_message", msg=int(msg), hwnd=int(hwnd),
+                class_name=wcls[:64], wp=int(wp) & 0xFFFFFFFF, lp=int(lp) & 0xFFFFFFFF,
+            )
         if msg == 0x000C:  # WM_SETTEXT
             text = self._win_read_title(lp, wide)
             self._win_set_text(hwnd, text)
+            if w is not None and wcls in ("edit", "combobox"):
+                w["sel"] = (len(text), len(text))
             if text:
-                self._record_strings("SetWindowTextW" if wide else "SetWindowTextA", text)
+                self._record_strings(api_name or ("SetWindowTextW" if wide else "SetWindowTextA"), text)
             return 1
         if msg == 0x000D:  # WM_GETTEXT
             text = self._win_title_for(hwnd)
@@ -13238,27 +16426,183 @@ class Emulator:
         if msg == 0x000E:  # WM_GETTEXTLENGTH
             return len(self._win_title_for(hwnd))
         if msg == 0x00F5:  # BM_CLICK
-            w = self._windows.get(hwnd) or {}
-            parent = int(w.get("parent") or 0)
+            w0 = w or {}
+            parent = int(w0.get("parent") or 0)
             if parent:
-                self._win_dispatch(parent, 0x0111, int(w.get("id") or 0) & 0xFFFF, hwnd, result=0, kind="win")
+                self._win_dispatch(parent, 0x0111, int(w0.get("id") or 0) & 0xFFFF, hwnd, result=0, kind="win")
             return 0
-        if msg in (0x0180, 0x0143):  # LB_ADDSTRING / CB_ADDSTRING
-            w = self._windows.get(hwnd)
-            if w is not None:
-                text = self._win_read_title(lp, wide)
+        # 标准控件消息语义：Edit/ListBox/ComboBox/Button/Static 的真实窗口过程
+        # 不在样本镜像内，若这里全部回 0，GUI 样本会认为控件创建失败或沙盒环境
+        # 异常（例如 Upatre 式 EM_GETLINECOUNT / WM_PARENTNOTIFY 探测）。
+        if proc == 0 and w is not None:
+            text = str(w.get("text") or "")
+            if msg == 0x0087:  # WM_GETDLGCODE
+                if wcls == "edit":
+                    return 0x0081  # DLGC_WANTCHARS | DLGC_WANTARROWS
+                if wcls in ("listbox", "combobox", "button"):
+                    return 0x0001
+                return 0
+            if msg == 0x0031:  # WM_GETFONT
+                return 0x6002
+            if msg == 0x0030:  # WM_SETFONT
+                return 0
+            if msg == 0x00BA:  # EM_GETLINECOUNT
+                return max(1, text.count("\n") + 1)
+            if msg == 0x00C4:  # EM_GETLINE
+                lines = text.splitlines() or [""]
+                idx = max(0, int(wp or 0))
+                line = lines[idx] if idx < len(lines) else ""
+                cap = 256
+                if lp:
+                    raw_cap = self._read(lp, 2)
+                    cap = int.from_bytes(raw_cap, "little") if raw_cap and len(raw_cap) >= 2 else 256
+                    cap = max(0, min(cap, len(line), 4096))
+                    self._write_cstr(lp, line[:cap], max(1, cap + 1), wide=wide)
+                return min(len(line), cap)
+            if msg in (0x00B0,):  # EM_GETSEL
+                sel = w.get("sel") or (0, len(text))
+                start, end = int(sel[0]), int(sel[1])
+                if wp:
+                    self._write_u32(wp, start & 0xFFFFFFFF)
+                if lp:
+                    self._write_u32(lp, end & 0xFFFFFFFF)
+                return ((end & 0xFFFF) << 16) | (start & 0xFFFF)
+            if msg == 0x00B1:  # EM_SETSEL
+                w["sel"] = (max(0, int(wp)), max(0, int(lp)))
+                return 1
+            if msg == 0x00C2:  # EM_REPLACESEL
+                insert = self._win_read_title(lp, wide)
+                sel = w.get("sel") or (len(text), len(text))
+                start, end = int(sel[0]), int(sel[1])
+                if start > end:
+                    start, end = end, start
+                start = max(0, min(start, len(text)))
+                end = max(start, min(end, len(text)))
+                w["text"] = text[:start] + insert + text[end:]
+                w["sel"] = (start + len(insert), start + len(insert))
+                if w["text"]:
+                    self._record_strings(api_name or ("SetWindowTextW" if wide else "SetWindowTextA"), w["text"][:512])
+                return 1
+            if msg == 0x00C9:  # EM_LINEFROMCHAR
+                pos = max(0, min(int(wp or 0), len(text)))
+                return text[:pos].count("\n")
+            if msg == 0x00BB:  # EM_LINEINDEX
+                idx = max(0, int(wp or 0))
+                if idx == 0:
+                    return 0
+                count = 0
+                for i, ch in enumerate(text):
+                    if ch == "\n":
+                        count += 1
+                        if count == idx:
+                            return i + 1
+                return -1
+            if msg == 0x00D5:  # EM_GETLIMITTEXT
+                return int(w.get("limit", 0x7FFFFFFE))
+            if msg == 0x00C5:  # EM_SETLIMITTEXT
+                w["limit"] = max(0, int(wp or 0))
+                return 0
+            if msg == 0x0302:  # WM_PASTE
+                try:
+                    clip = self._clipboard_data.decode("utf-16le" if self._clipboard_fmt == 13 else "latin1", "ignore")
+                except Exception:
+                    clip = ""
+                if clip:
+                    sel = w.get("sel") or (len(text), len(text))
+                    start, end = sorted((max(0, int(sel[0])), max(0, int(sel[1]))))
+                    start = min(start, len(text)); end = min(max(start, end), len(text))
+                    w["text"] = text[:start] + clip + text[end:]
+                return 1
+            if msg in (0x0180, 0x0143):  # LB_ADDSTRING / CB_ADDSTRING
+                item = self._win_read_title(lp, wide)
                 items = w.setdefault("items", [])
                 if len(items) < 256:
-                    items.append(text)
+                    items.append(item)
                 return max(0, len(items) - 1)
-            return 0
-        if msg in (0x018B, 0x0146):  # LB_GETCOUNT / CB_GETCOUNT
-            w = self._windows.get(hwnd)
-            return len(w.get("items", [])) if w is not None else 0
+            if msg in (0x018B, 0x0146):  # LB_GETCOUNT / CB_GETCOUNT
+                return len(w.get("items", []))
+            if msg in (0x0184, 0x014B):  # LB_RESETCONTENT / CB_RESETCONTENT
+                w["items"] = []
+                w["cur_sel"] = -1
+                return 0
+            if msg in (0x0182, 0x0144):  # LB_DELETESTRING / CB_DELETESTRING
+                items = w.get("items", [])
+                idx = int(wp or 0)
+                if 0 <= idx < len(items):
+                    items.pop(idx)
+                    return max(0, len(items) - 1)
+                return 0xFFFFFFFF & 0xFFFFFFFF
+            if msg in (0x0188, 0x0147):  # LB_GETCURSEL / CB_GETCURSEL
+                return int(w.get("cur_sel", -1))
+            if msg in (0x0186, 0x014E):  # LB_SETCURSEL / CB_SETCURSEL
+                items = w.get("items", [])
+                idx = int(wp or 0) & 0xFFFFFFFF
+                if items and idx >= 0x80000000:
+                    idx -= 0x100000000
+                if 0 <= idx < len(items):
+                    w["cur_sel"] = idx
+                    return idx
+                w["cur_sel"] = -1
+                return 0xFFFFFFFF & 0xFFFFFFFF
+            if msg in (0x0189, 0x0148):  # LB_GETTEXT / CB_GETLBTEXT
+                items = w.get("items", [])
+                idx = int(wp or 0)
+                item = items[idx] if 0 <= idx < len(items) else ""
+                if lp:
+                    self._write_cstr(lp, item[:4096], max(16, len(item) + 1), wide=wide)
+                return len(item)
+            if msg in (0x018A, 0x0149):  # LB_GETTEXTLEN / CB_GETLBTEXTLEN
+                items = w.get("items", [])
+                idx = int(wp or 0)
+                return len(items[idx]) if 0 <= idx < len(items) else 0
+            if msg in (0x00F0, 0x00F1, 0x00F2, 0x00F3):
+                if msg == 0x00F0:  # BM_GETCHECK
+                    return int(w.get("checked", 0)) & 0xF
+                if msg == 0x00F1:  # BM_SETCHECK
+                    w["checked"] = int(wp or 0) & 0xF
+                    return 0
+                if msg == 0x00F2:  # BM_GETSTATE
+                    return int(w.get("btn_state", 0)) & 0xF
+                w["btn_state"] = int(wp or 0) & 0xF
+                return 0
+            if msg in (0x00F6, 0x00F7):  # BM_GETIMAGE / BM_SETIMAGE
+                old = int(w.get("image", 0) or 0)
+                if msg == 0x00F7:
+                    w["image"] = int(lp or 0)
+                return old
+            if msg in (0x0172, 0x0173):  # STM_SETIMAGE / STM_GETIMAGE
+                old = int(w.get("image", 0) or 0)
+                if msg == 0x0172:
+                    w["image"] = int(lp or 0)
+                return old
+            if msg == 0x007F:  # WM_GETICON
+                return int(w.get("icon", 0) or 0)
+            if msg == 0x0080:  # WM_SETICON
+                old = int(w.get("icon", 0) or 0)
+                w["icon"] = int(lp or 0)
+                return old
+            if msg == 0x000A:  # WM_ENABLE
+                w["enabled"] = bool(wp)
+                return 0
+            if msg == 0x0018:  # WM_SHOWWINDOW
+                w["visible"] = bool(wp)
+                return 0
+            if msg == 0x000B:  # WM_SETREDRAW
+                return 0
+            if msg == 0x0014 or msg == 0x000F:  # WM_ERASEBKGND / WM_PAINT
+                return 1 if msg == 0x0014 else 0
+            if 0x0132 <= msg <= 0x0138:  # WM_CTLCOLOR*
+                return 0x1900 + (msg & 0xF)
+            if msg == 0x0210:  # WM_PARENTNOTIFY
+                return 1
+            if msg == 0x004E:  # WM_NOTIFY
+                return 0
+            if msg == 0x0002:  # WM_DESTROY
+                return 0
         if msg == 0x0010:  # WM_CLOSE
             self._win_dispatch(hwnd, msg, wp, lp, result=0, kind="win")
             return 0
-        if self._win_proc_for(hwnd):
+        if proc:
             if self._win_dispatch(hwnd, msg, wp, lp, result=0, kind="win", capture_result=True):
                 return 0
         return 0
@@ -13335,6 +16679,72 @@ class Emulator:
         self._win_quit = True
         return 0
 
+    # ---- 绘图/窗口查询补全：GUI 壳与 VCL/Win32 控件初始化常用 ----
+    def api_BeginPaint(self, a):
+        hwnd = int(a[0] or 0)
+        lp = int(a[1] or 0)
+        hdc = 0x70001 + (hwnd & 0xFF)
+        if lp:
+            try:
+                total = 72 if self.is64 else 64
+                self._write(lp, bytes(total))
+                self._write_ptr(lp, hdc)
+                if self.is64:
+                    self._write_u32(lp + 24, 800)
+                    self._write_u32(lp + 28, 600)
+                else:
+                    self._write_u32(lp + 16, 800)
+                    self._write_u32(lp + 20, 600)
+            except Exception:
+                pass
+        w = self._windows.get(hwnd)
+        if w is not None:
+            w["paint_hdc"] = hdc
+        return hdc
+
+    def api_EndPaint(self, a):
+        hwnd = int(a[0] or 0)
+        w = self._windows.get(hwnd)
+        if w is not None:
+            w.pop("paint_hdc", None)
+        return 1
+
+    def api_GetUpdateRect(self, a):
+        if len(a) > 3 and a[3]:
+            try:
+                self._write(a[3], bytes(16))
+            except Exception:
+                pass
+        return 0
+
+    def api_GetDlgCtrlID(self, a):
+        w = self._windows.get(int(a[0] or 0))
+        return int(w.get("id") or 0) if w is not None else 0
+
+    def api_GetParent(self, a):
+        w = self._windows.get(int(a[0] or 0))
+        return int(w.get("parent") or 0) if w is not None else 0
+
+    def api_SetFocus(self, a):
+        hwnd = int(a[0] or 0)
+        old = int(self._win_active or 0)
+        if hwnd:
+            self._win_active = hwnd
+        return old
+
+    def api_GetFocus(self, a):
+        return int(self._win_active or 0)
+
+    def api_MoveWindow(self, a):
+        hwnd = int(a[0] or 0)
+        w = self._windows.get(hwnd)
+        if w is not None:
+            try:
+                w["rect"] = (int(a[1] or 0), int(a[2] or 0), int(a[3] or 0), int(a[4] or 0))
+            except Exception:
+                pass
+        return 1
+
     def api_PostThreadMessageA(self, a):
         return 1
 
@@ -13347,11 +16757,86 @@ class Emulator:
     def api_RegisterWindowMessageW(self, a):
         return 0xC001
 
+    def _class_info_impl(self, ptr: int, wide: bool, is_ex: bool, class_arg: int = 0) -> int:
+        """填充 WNDCLASS/WNDCLASSEX，返回是否找到已注册窗口类。
+
+        仅记录类名映射不够：Delphi/VCL 与部分自绘控件在 CreateWindow 前会先
+        GetClassInfo(Ex) 取 lpfnWndProc/样式，若这里返回 0 或留空结构，窗口过程
+        会被当成空指针，消息循环启动或构造 TApplication 时直接异常退出。
+        """
+        if not ptr or not self._win_classes:
+            return 0
+        try:
+            if 0 < class_arg <= 0xFFFF:
+                cname = self._win_atoms.get(class_arg, "")
+            else:
+                cname = self._read_wstr(class_arg, 128) if wide else self._read_cstr(class_arg, 128)
+        except Exception:
+            cname = ""
+        proc = self._win_classes.get(cname.lower(), 0) if cname else 0
+        if not proc:
+            return 0
+        wp_off = (8 if is_ex else 4) if not self.is64 else 8
+        total = (48 if not self.is64 else 80) if is_ex else (40 if not self.is64 else 72)
+        try:
+            self._write(ptr, bytes(total))
+            if is_ex:
+                self._write_u32(ptr, total)
+                style_off = 4
+            else:
+                style_off = 0
+            self._write_u32(ptr + style_off, 0)
+            self._write_ptr(ptr + wp_off, int(proc))
+            if not self.is64:
+                if is_ex:
+                    off_hinst, off_icon, off_cursor, off_brush, off_menu, off_cls, off_small = (
+                        20, 24, 28, 32, 36, 40, 44
+                    )
+                else:
+                    off_hinst, off_icon, off_cursor, off_brush, off_menu, off_cls, off_small = (
+                        16, 20, 24, 28, 32, 36, -1
+                    )
+            else:
+                off_hinst, off_icon, off_cursor, off_brush, off_menu, off_cls, off_small = (
+                    24, 32, 40, 48, 56, 64, 72 if is_ex else -1
+                )
+            self._write_ptr(ptr + off_hinst, 0x400000)   # hInstance
+            self._write_ptr(ptr + off_icon, 0x6001)      # hIcon
+            self._write_ptr(ptr + off_cursor, 0x6002)    # hCursor
+            self._write_ptr(ptr + off_brush, 0x1900)     # hbrBackground
+            self._write_ptr(ptr + off_menu, 0)           # lpszMenuName
+            self._write_ptr(ptr + off_cls, self._class_name_ptr(cname, wide))
+            if off_small >= 0:
+                self._write_ptr(ptr + off_small, 0x6001)  # hIconSm
+            return 1
+        except Exception:
+            return 0
+
+    def _class_name_ptr(self, cname: str, wide: bool) -> int:
+        cache = getattr(self, "_class_name_ptrs", None)
+        if cache is None:
+            cache = {}
+            self._class_name_ptrs = cache
+        key = (cname.lower(), bool(wide))
+        ptr = cache.get(key)
+        if ptr:
+            return ptr
+        raw_len = (len(cname) + 1) * (2 if wide else 1)
+        try:
+            ptr = self._alloc(max(32, raw_len + 8))
+            if ptr:
+                self._write_cstr(ptr, cname, max(32, raw_len + 8), wide=wide)
+                cache[key] = ptr
+                return ptr
+        except Exception:
+            pass
+        return 0
+
     def api_GetClassInfoExA(self, a):
-        return 1 if self._win_classes else 0
+        return self._class_info_impl(int(a[2] or 0), wide=False, is_ex=True, class_arg=int(a[1] or 0))
 
     def api_GetClassInfoExW(self, a):
-        return 1 if self._win_classes else 0
+        return self._class_info_impl(int(a[2] or 0), wide=True, is_ex=True, class_arg=int(a[1] or 0))
 
     def api_RegisterClassExA(self, a):
         return self._register_window_class(int(a[0] or 0), wide=False, is_ex=True)
@@ -13772,11 +17257,46 @@ class Emulator:
     def api_SetLocalTime(self, a):
         return 1
 
-    def api_EnumResourceNamesA(self, a):
+    def _enum_resources(self, a, wide: bool) -> int:
+        """枚举指定类型下的资源名并同步调用回调（安装器/释放器常靠它遍历内嵌载荷）。"""
+        self._parse_resources()
+        hmod = int(a[0] or 0)
+        type_arg = int(a[1] or 0)
+        cb = int(a[2] or 0)
+        lparam = int(a[3] or 0)
+        if not cb or not self._is_exec_target(cb):
+            return 1
+        if type_arg <= 0xFFFF:
+            type_key = type_arg
+        else:
+            raw = self._read_wstr(type_arg) if wide else self._read_cstr(type_arg)
+            type_key = self._norm_resource_key(raw)
+        names = [name for (rtype, name) in self._resources if rtype == type_key]
+        targets: list[Any] = []
+        for name in names[:256]:
+            if isinstance(name, int):
+                name_val = int(name) & 0xFFFF
+            else:
+                text = str(name)
+                try:
+                    buf = self._scratch_ptr(f"enumres:{text}", 520)
+                    if wide:
+                        self._write(buf, (text + "\0").encode("utf-16le", "ignore"))
+                    else:
+                        self._write(buf, text.encode("ascii", "replace") + b"\0")
+                    name_val = buf
+                except Exception:
+                    continue
+            targets.append((cb, [hmod, type_arg, name_val, lparam]))
+        if targets and self._begin_reentry(targets, result=1, kind="win"):
+            return 1
         return 1
 
+    def api_EnumResourceNamesA(self, a):
+        return self._enum_resources(a, wide=False)
+
     def api_EnumResourceNamesW(self, a):
-        return 1
+        return self._enum_resources(a, wide=True)
 
     def api_GetProcessTimes(self, a):
         for ptr in a[1:5]:
@@ -13827,13 +17347,34 @@ class Emulator:
         return 0
 
     def _cxx_op_new(self, a):
-        return self._alloc(int(a[0]) & 0xFFFFFFFF)
+        n = max(0, int(a[0]) & 0xFFFFFFFF)
+        return self._alloc(n if n else 16)
 
     def _cxx_op_delete(self, a):
         return 0
 
     def api__CxxThrowException(self, a):
-        self._event("exception", "_CxxThrowException", f"object=0x{int(a[0]):x}", thrown=True)
+        obj = int(a[0]) & 0xFFFFFFFF
+        info = int(a[1]) & 0xFFFFFFFF if len(a) > 1 else 0
+        self._event(
+            "exception", "_CxxThrowException",
+            f"object=0x{obj:x} info=0x{info:x}", thrown=True,
+        )
+        sp = self._sp()
+        retaddr = self._read_ptr(sp)
+        uc = self._uc
+        if not self.is64 and uc is not None:
+            # 真实 _CxxThrowException 通过 RaiseException(0xE06D7363) 进入 SEH 链：
+            # 让栈上的 MSVC 帧处理器（__CxxFrameHandler/_except_handler3）按作用域
+            # 表分派到 catch/__except，而不是直接终止模拟。
+            uc.reg_write(UC_X86_REG_ESP, (sp + 4) & 0xFFFFFFFF)
+            handled = self._begin_seh(
+                0xE06D7363, retaddr, 0, 0,
+                [0x19930520, obj, info, 0],
+            )
+            if handled:
+                self._reentry_started = True
+                return 0
         if self._reentry_stack and self._reentry_stack[-1].get("kind") == "thread":
             if self._abort_thread("cxx_exception", self._pc()):
                 self._reentry_started = True
@@ -14081,6 +17622,33 @@ class Emulator:
         return 1
 
     def api_EnumWindows(self, a):
+        return 1
+
+    def api_EnumChildWindows(self, a):
+        """同步调用 EnumChildWindows 回调，枚举指定父窗口的子控件。"""
+        parent = int(a[0] or 0)
+        cb = int(a[1] or 0)
+        lparam = int(a[2] or 0)
+        if not parent:
+            return 1
+        if not cb or not self._is_exec_target(cb):
+            return 1
+        targets: list[Any] = []
+        seen: set[int] = set()
+        stack = [parent]
+        while stack and len(targets) < 64:
+            cur = stack.pop()
+            w = self._windows.get(cur) or {}
+            for ch in (w.get("children") or [])[:64]:
+                chwnd = int(ch.get("hwnd") or 0)
+                if not chwnd or chwnd in seen:
+                    continue
+                seen.add(chwnd)
+                targets.append((cb, [chwnd, lparam]))
+                if len(self._windows.get(chwnd, {}).get("children") or []):
+                    stack.append(chwnd)
+        if targets and self._begin_reentry(targets, result=1, kind="win"):
+            return 1
         return 1
 
     def api_CopyFileExA(self, a):
@@ -14861,16 +18429,15 @@ class Emulator:
         """尝试把地址当 BSTR 读取（长度前缀合理且内容可读）；失败返回 None。"""
         if not addr:
             return None
-        raw_len = self._read(addr - 4, 4)
-        if not raw_len:
-            return None
-        nbytes = int.from_bytes(raw_len, "little")
+        nbytes = self._read_u32(addr - 4)
         if nbytes > maxchars * 2 or nbytes < 0:
             return None
-        # 常见短串走一次 mem_read 连长度前缀一起读，避免 _read_chunked 的页循环和重复调用
-        one_shot = self._read(addr - 4, 4 + nbytes)
-        if one_shot is not None and len(one_shot) == 4 + nbytes:
-            data = one_shot[4:]
+        if nbytes == 0:
+            return ""
+        # 常见短串一次读取正文，避免重复读取长度前缀与页循环
+        one_shot = self._read(addr, nbytes)
+        if one_shot is not None and len(one_shot) == nbytes:
+            data = one_shot
         else:
             data = self._read_chunked(addr, nbytes)
             if data is None or len(data) < nbytes:
@@ -14891,6 +18458,185 @@ class Emulator:
     def _vb_fake_object(self) -> int:
         """返回一个带假 vtable 的 COM 对象指针，供 VB New/对象辅助函数使用。"""
         obj = self._fake_heap + 0x80
+        return obj
+
+    def _fake_com_object(self) -> int:
+        """构造通用假 COM 对象（CoCreateInstance 返回值）。
+
+        很多 Delphi/BCB/VB 程序在窗体上嵌入 ActiveX/WebBrowser 等组件；真实
+        Windows 上 CoCreateInstance 成功返回对象，随后 VCL 通过 vtable 调用
+        IOleObject/IDispatch 方法（SetClientSite/DoVerb 等）完成窗体创建。
+        旧实现直接返回 REGDB_E_CLASSNOTREG，VCL 抛 EOleSysError 中止启动，
+        表单事件/定时器里的行为永远执行不到。这里在模拟内存里铺一张按
+        IUnknown + IOleObject 槽位排列的 vtable，方法桩按 ABI 返回 S_OK
+        并为 QueryInterface/GetClientSite/GetExtent 等输出参数填安全值。
+        """
+        obj = getattr(self, "_fake_com_obj", 0)
+        if obj:
+            return obj
+        obj = self._scratch_ptr("fake_com_obj", 0x40)
+        vtable = self._scratch_ptr("fake_com_vtable", 0x1000)
+        if not obj or not vtable:
+            return 0
+        # COM stdcall 参数总数（含 this）；未知槽位按 1 参数处理，避免 x86 栈失衡。
+        nargs_by_slot = {
+            0: 3, 1: 1, 2: 1,
+            3: 2, 4: 2, 5: 3, 6: 2, 7: 3, 8: 4, 9: 4, 10: 3, 11: 7,
+            12: 2, 13: 1, 14: 1, 15: 2, 16: 3, 17: 3, 18: 3, 19: 2,
+            20: 1, 21: 4, 22: 4, 23: 1, 24: 1, 25: 1, 26: 3, 27: 5,
+            28: 5, 29: 1, 30: 3, 31: 4,
+        }
+        ptr_size = 8 if self.is64 else 4
+        for slot in range(96):
+            nargs = nargs_by_slot.get(slot, 1)
+            stub = self._stub_for(f"__com_{slot}_{nargs}__")
+            self._write_ptr(vtable + slot * ptr_size, stub)
+        self._write_ptr(obj, vtable)
+        self._fake_com_obj = obj
+        self._fake_com_vtable = vtable
+        return obj
+
+    def _fake_com_conn_objs(self) -> tuple:
+        """构造假 IConnectionPointContainer 与 IConnectionPoint 对象（独立 vtable）。"""
+        cached = getattr(self, "_fake_com_conn_cache", None)
+        if cached:
+            return cached
+        cpc_obj = self._scratch_ptr("fake_com_cpc_obj", 0x40)
+        cpt_obj = self._scratch_ptr("fake_com_cpt_obj", 0x40)
+        cpc_vt = self._scratch_ptr("fake_com_cpc_vt", 0x400)
+        cpt_vt = self._scratch_ptr("fake_com_cpt_vt", 0x400)
+        if not cpc_obj or not cpt_obj or not cpc_vt or not cpt_vt:
+            return (0, 0)
+        ptr_size = 8 if self.is64 else 4
+        cpc_nargs = {0: 3, 1: 1, 2: 1, 3: 2, 4: 3}
+        cpt_nargs = {0: 3, 1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 2, 7: 2}
+        for slot in range(32):
+            self._write_ptr(cpc_vt + slot * ptr_size, self._stub_for(f"__com_cpc_{slot}_{cpc_nargs.get(slot, 1)}__"))
+            self._write_ptr(cpt_vt + slot * ptr_size, self._stub_for(f"__com_cpt_{slot}_{cpt_nargs.get(slot, 1)}__"))
+        self._write_ptr(cpc_obj, cpc_vt)
+        self._write_ptr(cpt_obj, cpt_vt)
+        self._fake_com_conn_cache = (cpc_obj, cpt_obj)
+        return self._fake_com_conn_cache
+
+    def _fake_com_persist(self) -> int:
+        """构造假 IPersistStreamInit 对象（独立 vtable）。"""
+        cached = getattr(self, "_fake_com_persist_obj", 0)
+        if cached:
+            return cached
+        p_obj = self._scratch_ptr("fake_com_persist_obj", 0x40)
+        p_vt = self._scratch_ptr("fake_com_persist_vt", 0x400)
+        if not p_obj or not p_vt:
+            return 0
+        ptr_size = 8 if self.is64 else 4
+        nargs_map = {0: 3, 1: 1, 2: 1, 3: 2, 4: 1, 5: 1, 6: 2, 7: 3, 8: 2}
+        for slot in range(32):
+            self._write_ptr(p_vt + slot * ptr_size, self._stub_for(f"__com_persist_{slot}_{nargs_map.get(slot, 1)}__"))
+        self._write_ptr(p_obj, p_vt)
+        self._fake_com_persist_obj = p_obj
+        return p_obj
+
+    def _fake_com_olecontrol(self) -> int:
+        """构造假 IOleControl 对象（独立 vtable）。"""
+        cached = getattr(self, "_fake_com_oc_obj", 0)
+        if cached:
+            return cached
+        oc_obj = self._scratch_ptr("fake_com_oc_obj", 0x40)
+        oc_vt = self._scratch_ptr("fake_com_oc_vt", 0x400)
+        if not oc_obj or not oc_vt:
+            return 0
+        ptr_size = 8 if self.is64 else 4
+        nargs_map = {0: 3, 1: 1, 2: 1, 3: 2, 4: 2, 5: 2, 6: 2}
+        for slot in range(16):
+            self._write_ptr(oc_vt + slot * ptr_size, self._stub_for(f"__com_olecontrol_{slot}_{nargs_map.get(slot, 1)}__"))
+        self._write_ptr(oc_obj, oc_vt)
+        self._fake_com_oc_obj = oc_obj
+        return oc_obj
+
+    def _fake_com_idispatch(self) -> int:
+        """构造假 IDispatch 对象（独立 vtable）。"""
+        cached = getattr(self, "_fake_com_disp_obj", 0)
+        if cached:
+            return cached
+        d_obj = self._scratch_ptr("fake_com_disp_obj", 0x40)
+        d_vt = self._scratch_ptr("fake_com_disp_vt", 0x400)
+        if not d_obj or not d_vt:
+            return 0
+        ptr_size = 8 if self.is64 else 4
+        nargs_map = {0: 3, 1: 1, 2: 1, 3: 2, 4: 4, 5: 6, 6: 9}
+        for slot in range(16):
+            self._write_ptr(d_vt + slot * ptr_size, self._stub_for(f"__com_idispatch_{slot}_{nargs_map.get(slot, 1)}__"))
+        self._write_ptr(d_obj, d_vt)
+        self._fake_com_disp_obj = d_obj
+        return d_obj
+
+    def _fake_com_inplace(self, active: bool) -> int:
+        """构造假 IOleInPlaceObject / IOleInPlaceActiveObject（独立 vtable）。"""
+        attr = "_fake_com_inplace_act_obj" if active else "_fake_com_inplace_obj"
+        cached = getattr(self, attr, 0)
+        if cached:
+            return cached
+        tag = "__com_inplaceact_" if active else "__com_inplaceobj_"
+        obj = self._scratch_ptr(f"fake_com_{'act' if active else 'inpl'}_obj", 0x40)
+        vt = self._scratch_ptr(f"fake_com_{'act' if active else 'inpl'}_vt", 0x400)
+        if not obj or not vt:
+            return 0
+        ptr_size = 8 if self.is64 else 4
+        if active:
+            nargs_map = {0: 3, 1: 1, 2: 1, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 6, 9: 2}
+        else:
+            nargs_map = {0: 3, 1: 1, 2: 1, 3: 2, 4: 2, 5: 1, 6: 1, 7: 3, 8: 1}
+        for slot in range(24):
+            self._write_ptr(vt + slot * ptr_size, self._stub_for(f"{tag}{slot}_{nargs_map.get(slot, 1)}__"))
+        self._write_ptr(obj, vt)
+        setattr(self, attr, obj)
+        return obj
+
+    def _fake_com_webbrowser(self) -> int:
+        """构造假 IWebBrowser2 对象（独立 vtable）。"""
+        cached = getattr(self, "_fake_com_wb_obj", 0)
+        if cached:
+            return cached
+        wb_obj = self._scratch_ptr("fake_com_wb_obj", 0x40)
+        wb_vt = self._scratch_ptr("fake_com_wb_vt", 0x600)
+        if not wb_obj or not wb_vt:
+            return 0
+        ptr_size = 8 if self.is64 else 4
+        nargs_map = {0: 3, 1: 1, 2: 1, 3: 2, 4: 4, 5: 6, 6: 9}
+        for slot in range(96):
+            self._write_ptr(wb_vt + slot * ptr_size, self._stub_for(f"__com_webbrowser_{slot}_{nargs_map.get(slot, 1)}__"))
+        self._write_ptr(wb_obj, wb_vt)
+        self._fake_com_wb_obj = wb_obj
+        return wb_obj
+
+    def _fake_istream(self) -> int:
+        """构造带内存缓冲的假 IStream 对象（CreateStreamOnHGlobal 返回值）。
+
+        VCL 的 TOleControl/WebBrowser 初始化时创建 HGLOBAL 流并调用 IStream
+        的 Write/Seek/Read/Stat；旧实现返回 0，后续解引用空流指针崩溃。
+        """
+        obj = getattr(self, "_fake_stream_obj", 0)
+        if obj:
+            return obj
+        obj = self._scratch_ptr("fake_stream_obj", 0x40)
+        vtable = self._scratch_ptr("fake_stream_vtable", 0x400)
+        buf = self._alloc(0x10000, 0x04)
+        if not obj or not vtable:
+            return 0
+        nargs_by_slot = {
+            0: 3, 1: 1, 2: 1, 3: 4, 4: 4, 5: 4, 6: 2, 7: 4,
+            8: 1, 9: 1, 10: 3, 11: 3, 12: 3, 13: 2,
+        }
+        ptr_size = 8 if self.is64 else 4
+        for slot in range(32):
+            nargs = nargs_by_slot.get(slot, 1)
+            stub = self._stub_for(f"__com_stream_{slot}_{nargs}__")
+            self._write_ptr(vtable + slot * ptr_size, stub)
+        self._write_ptr(obj, vtable)
+        self._fake_stream_obj = obj
+        self._fake_stream_vtable = vtable
+        self._fake_stream_buf = buf
+        self._fake_stream_pos = 0
+        self._fake_stream_len = 0
         return obj
 
     def _vb_resolve_object_arg(self, value: int) -> int:
@@ -14966,7 +18712,7 @@ class Emulator:
         s = self._vb_safe_text(addr)
         if s and not any(ord(c) < 32 and c not in "\r\n\t" for c in s):
             return s
-        loose = self._vb_loose_text(addr)
+        loose = self._vb_loose_text(addr, safe_first=False)
         return loose or s
 
     def _vb_variant_str_only(self, addr: int, depth: int = 0) -> str:
@@ -15007,7 +18753,7 @@ class Emulator:
             return self._vb_variant_str_only(payload, depth + 1)
         return ""
 
-    def _vb_loose_text(self, addr: int) -> str:
+    def _vb_loose_text(self, addr: int, *, safe_first: bool = True) -> str:
         """宽松解析 VB 字符串参数：BSTR / VARIANT / 字符串变量槽 / UTF-16 C 串。
 
         仅用于行为参数提取（文件路径、Shell 命令、注册表值等），过滤控制字符，
@@ -15027,7 +18773,8 @@ class Emulator:
             if s not in cands:
                 cands.append(s)
 
-        _push(self._vb_safe_text(addr))
+        if safe_first:
+            _push(self._vb_safe_text(addr))
         _push(self._vb_variant_str_only(addr))
         # 字符串变量槽：槽里存的是 BSTR 指针；或指向 VARIANT
         try:
@@ -16153,7 +19900,7 @@ class Emulator:
 
     def api_realloc(self, a):
         size = max(0, int(a[1]))
-        return self._alloc(size) if size else 0
+        return self._alloc(size if size else 16)
 
     def api_GetDiskFreeSpaceW(self, a):
         if a[1]:
@@ -16388,7 +20135,7 @@ class Emulator:
         return self.api_GetMonitorInfoA(a)
 
     def api_MonitorFromWindow(self, a):
-        return 1
+        return 0x70001
 
     def api_GetWindowPlacement(self, a):
         if len(a) > 1 and a[1]:
@@ -16403,6 +20150,13 @@ class Emulator:
 
     def api_CreateCompatibleBitmap(self, a):
         return 0x1402
+
+    def api_CreateBitmap(self, a):
+        # CreateBitmap(nWidth, nHeight, nPlanes, nBitCount, lpBits)：VCL 绘制双缓冲位图
+        return 0x1410
+
+    def api_GetObjectW(self, a):
+        return self.api_GetObjectA(a)
 
     def api_CreateDIBitmap(self, a):
         return 0x1403
@@ -16447,6 +20201,26 @@ class Emulator:
     def api_GetWindowTextLengthW(self, a):
         return len(self._win_title_for(int(a[0] or 0)))
 
+    def api_DrawTextA(self, a):
+        hdc, text_p, count, rect_p, fmt = a[:5]
+        if count == -1 or count == 0xFFFFFFFF:
+            text = self._read_cstr(text_p, 4096)
+        else:
+            text = self._read_cstr(text_p, min(int(count or 0), 4096))
+        if rect_p:
+            self._write_u32(rect_p + 8, 16)
+        return 16
+
+    def api_DrawTextW(self, a):
+        hdc, text_p, count, rect_p, fmt = a[:5]
+        if count == -1 or count == 0xFFFFFFFF:
+            text = self._read_wstr(text_p, 4096)
+        else:
+            text = self._read_wstr(text_p, min(int(count or 0), 4096))
+        if rect_p:
+            self._write_u32(rect_p + 8, 16)
+        return 16
+
     def api_UpdateWindow(self, a):
         return 1
 
@@ -16464,6 +20238,9 @@ class Emulator:
         return self.api_GetWindowLongA(a)
 
     def _win_get_long(self, hwnd: int, idx: int) -> int:
+        idx = int(idx or 0) & 0xFFFFFFFF
+        if idx >= 0x80000000:
+            idx -= 0x100000000
         w = self._windows.get(hwnd)
         if idx == -16:
             return int(w.get("style") or 0) if w else 0x10000000
@@ -16490,12 +20267,15 @@ class Emulator:
         return self.api_SetWindowLongA(a)
 
     def _win_set_long(self, hwnd: int, idx: int, val: int) -> int:
+        idx = int(idx or 0) & 0xFFFFFFFF
+        if idx >= 0x80000000:
+            idx -= 0x100000000
         w = self._windows.get(hwnd)
         old = self._win_get_long(hwnd, idx)
         if not w:
             return 0
         w.setdefault("attrs", {})
-        if idx == -4:
+        if idx == -4 or idx == 4:  # GWLP_WNDPROC / DWL_DLGPROC
             if val and self._is_exec_target(val):
                 w["proc"] = val
         elif idx == -21:
@@ -16888,16 +20668,16 @@ class Emulator:
         return 1
 
     def api_RegisterClassA(self, a):
-        return 0xC100
+        return self._register_window_class(int(a[0] or 0), wide=False, is_ex=False)
 
     def api_RegisterClassW(self, a):
-        return 0xC101
+        return self._register_window_class(int(a[0] or 0), wide=True, is_ex=False)
 
     def api_GetClassInfoA(self, a):
-        return 0
+        return self._class_info_impl(int(a[2] or 0), wide=False, is_ex=False, class_arg=int(a[1] or 0))
 
     def api_GetClassInfoW(self, a):
-        return 0
+        return self._class_info_impl(int(a[2] or 0), wide=True, is_ex=False, class_arg=int(a[1] or 0))
 
     def api_InitCommonControls(self, a):
         return 0
@@ -16914,13 +20694,38 @@ class Emulator:
         return 0x80004005
 
     def api_IsUserAnAdmin(self, a):
-        return 0
+        return 1 if getattr(self, "_elevated", False) else 0
 
     def api_GetKeyboardLayout(self, a):
         return 0x04090409
 
     def api_EnumDisplayMonitors(self, a):
+        """枚举一个主显示器并同步回调 MonitorEnumProc。
+
+        旧实现只返回 TRUE 不调用回调，Delphi VCL 初始化 TScreen.Monitors 时
+        列表为空，但 GetSystemMetrics(SM_CMONITORS) 又报告 1 个显示器，随后访问
+        Monitors[0] 抛 EListError 导致窗体创建失败、整个样本提前退出。
+        """
+        cb = int(a[2] or 0) if len(a) > 2 else 0
+        lparam = int(a[3] or 0) if len(a) > 3 else 0
+        if cb and self._is_exec_target(cb):
+            hmon = 0x70001
+            rect = self._scratch_ptr("enum_monitor_rect", 16)
+            if rect:
+                self._write(
+                    rect,
+                    (0).to_bytes(4, "little") + (0).to_bytes(4, "little")
+                    + (1024).to_bytes(4, "little") + (768).to_bytes(4, "little"),
+                )
+            if self._begin_reentry([(cb, [hmon, 0, rect, lparam])], result=1, kind="win"):
+                return 1
         return 1
+
+    def api_MonitorFromPoint(self, a):
+        return 0x70001
+
+    def api_MonitorFromRect(self, a):
+        return 0x70001
 
     def api_SystemParametersInfoA(self, a):
         if int(a[0]) == 48 and a[2]:  # SPI_GETWORKAREA
@@ -17456,17 +21261,74 @@ class Emulator:
             self._write(a[4], bytes(n * 2))
         return 1
 
+    def _prop_key(self, v: int) -> str:
+        return f"#{v}" if 0 < v <= 0xFFFF else f"s{v}"
+
     def api_SetPropW(self, a):
-        return 1
+        hwnd, name, val = int(a[0] or 0), int(a[1] or 0), int(a[2] or 0)
+        w = self._windows.get(hwnd)
+        if not w:
+            return 0
+        props = w.setdefault("props", {})
+        key = self._prop_key(name)
+        if key.startswith("s"):
+            key = "s:" + (self._read_wstr(name) if name > 0xFFFF else "")
+        old = props.get(key, 0)
+        props[key] = val
+        return old
 
     def api_SetPropA(self, a):
-        return 1
+        hwnd, name, val = int(a[0] or 0), int(a[1] or 0), int(a[2] or 0)
+        w = self._windows.get(hwnd)
+        if not w:
+            return 0
+        props = w.setdefault("props", {})
+        key = self._prop_key(name)
+        if key.startswith("s"):
+            key = "s:" + (self._read_cstr(name) if name > 0xFFFF else "")
+        old = props.get(key, 0)
+        props[key] = val
+        return old
+
+    def api_GetPropW(self, a):
+        hwnd, name = int(a[0] or 0), int(a[1] or 0)
+        w = self._windows.get(hwnd)
+        if not w:
+            return 0
+        key = self._prop_key(name)
+        if key.startswith("s"):
+            key = "s:" + (self._read_wstr(name) if name > 0xFFFF else "")
+        return int((w.get("props") or {}).get(key, 0))
+
+    def api_GetPropA(self, a):
+        hwnd, name = int(a[0] or 0), int(a[1] or 0)
+        w = self._windows.get(hwnd)
+        if not w:
+            return 0
+        key = self._prop_key(name)
+        if key.startswith("s"):
+            key = "s:" + (self._read_cstr(name) if name > 0xFFFF else "")
+        return int((w.get("props") or {}).get(key, 0))
 
     def api_RemovePropW(self, a):
-        return 0
+        hwnd, name = int(a[0] or 0), int(a[1] or 0)
+        w = self._windows.get(hwnd)
+        if not w:
+            return 0
+        key = self._prop_key(name)
+        if key.startswith("s"):
+            key = "s:" + (self._read_wstr(name) if name > 0xFFFF else "")
+        return int((w.get("props") or {}).pop(key, 0))
 
     def api_RemovePropA(self, a):
-        return 0
+        hwnd, name = int(a[0] or 0), int(a[1] or 0)
+        w = self._windows.get(hwnd)
+        if not w:
+            return 0
+        key = self._prop_key(name)
+        if key.startswith("s"):
+            key = "s:" + (self._read_cstr(name) if name > 0xFFFF else "")
+        return int((w.get("props") or {}).pop(key, 0))
 
     def api_SetCaretPos(self, a):
         return 1
@@ -17715,13 +21577,14 @@ class Emulator:
         return len(path)
 
     def api_WriteConsoleW(self, a):
-        text = self._read_wstr(int(a[1] or 0), min(int(a[2] or 0), 120)) if a[1] else ""
+        nchars = int(a[2] or 0)
+        text = self._read_wstr(int(a[1] or 0), min(nchars, 120)) if a[1] else ""
         count = getattr(self, "_console_output_events", 0)
         if count < 4:
             self._console_output_events = count + 1
             self._event("console", "WriteConsoleW", text[:160], text=text[:160])
         if a[3]:
-            self._write_u32(a[3], 0)
+            self._write_u32(a[3], nchars & 0xFFFFFFFF)
         return 1
 
     def api_CommandLineToArgvW(self, a):
@@ -17828,6 +21691,11 @@ class Emulator:
         return 0x80004005
 
     def api_CoCreateInstance(self, a):
+        if self._fake_com_clsid_supported(int(a[0] or 0)):
+            obj = self._fake_com_object()
+            if obj and len(a) > 4 and a[4]:
+                self._write_ptr(a[4], obj)
+                return 0
         if len(a) > 4 and a[4]:
             self._write_ptr(a[4], 0)
         return 0x80040154  # REGDB_E_CLASSNOTREG
@@ -18369,7 +22237,7 @@ class Emulator:
             return {"title": "", "items": [], "style": 0}
         return self._parse_dialog_template(raw)
 
-    def _dialog_box_impl(self, a: list[Any], wide: bool, indirect: bool = False) -> int:
+    def _dialog_box_impl(self, a: list[Any], wide: bool, indirect: bool = False, modal: bool = False) -> int:
         proc = int(a[3] or 0) if len(a) > 3 else 0
         parent = int(a[2] or 0) if len(a) > 2 else 0
         lp = int(a[4] or 0) if len(a) > 4 else 0
@@ -18400,38 +22268,39 @@ class Emulator:
                 })
         if proc and self._is_exec_target(proc) and self._win_dispatch_count < 96:
             self._win_dispatch_count += 1
-            if self._begin_reentry([(proc, [hwnd, 0x0110, 0, lp])], result=1, kind="dialog"):
+            # CreateDialog* 必须返回 HWND（先前 result=1 覆盖了返回值，样本拿到
+            # 句柄 1，随后 GetDlgItem/SetWindowText 全部落空并误判窗口创建失败）；
+            # DialogBox* 为模态调用，返回 EndDialog 的结果（未结束前为 0）。
+            api_result = 0 if modal else hwnd
+            if self._begin_reentry([(proc, [hwnd, 0x0110, 0, lp])], result=api_result, kind="dialog"):
                 if self._reentry_stack:
                     self._reentry_stack[-1]["win_hwnd"] = hwnd
+                    self._reentry_stack[-1]["dialog_modal"] = bool(modal)
         return hwnd
 
     def api_DialogBoxParamA(self, a):
-        self._dialog_box_impl(a, wide=False)
-        return 1
+        return self._dialog_box_impl(a, wide=False, modal=True)
 
     def api_DialogBoxParamW(self, a):
-        self._dialog_box_impl(a, wide=True)
-        return 1
+        return self._dialog_box_impl(a, wide=True, modal=True)
 
     def api_DialogBoxIndirectParamA(self, a):
-        self._dialog_box_impl(a, wide=False, indirect=True)
-        return 1
+        return self._dialog_box_impl(a, wide=False, indirect=True, modal=True)
 
     def api_DialogBoxIndirectParamW(self, a):
-        self._dialog_box_impl(a, wide=True, indirect=True)
-        return 1
+        return self._dialog_box_impl(a, wide=True, indirect=True, modal=True)
 
     def api_CreateDialogParamA(self, a):
-        return self._dialog_box_impl(a, wide=False)
+        return self._dialog_box_impl(a, wide=False, modal=False)
 
     def api_CreateDialogParamW(self, a):
-        return self._dialog_box_impl(a, wide=True)
+        return self._dialog_box_impl(a, wide=True, modal=False)
 
     def api_CreateDialogIndirectParamA(self, a):
-        return self._dialog_box_impl(a, wide=False, indirect=True)
+        return self._dialog_box_impl(a, wide=False, indirect=True, modal=False)
 
     def api_CreateDialogIndirectParamW(self, a):
-        return self._dialog_box_impl(a, wide=True, indirect=True)
+        return self._dialog_box_impl(a, wide=True, indirect=True, modal=False)
 
     def api_EndDialog(self, a):
         res = int(a[1] or 0) if len(a) > 1 else 0
@@ -18917,8 +22786,117 @@ class Emulator:
                 return 34
         return 0
 
+    def api__except_handler3(self, a):
+        if self.is64 or self._uc is None or not self._seh_frames:
+            return 1
+        try:
+            frame = self._seh_frames[-1]
+            record = int(a[1] or 0) & 0xFFFFFFFF
+            ctx = int(a[2] or 0) & 0xFFFFFFFF
+            if not record or not ctx:
+                return 1
+            scope_table = self._read_u32(record + 8) or 0
+            trylevel_raw = self._read_u32(record + 12) or 0
+            trylevel = trylevel_raw - 0x100000000 if trylevel_raw >= 0x80000000 else trylevel_raw
+            if not scope_table or trylevel < 0:
+                return 1
+            ep_ptr = self._scratch_ptr(f"seh_exc_ptrs_{frame.get('slot', 0) % 8}", 16)
+            if ep_ptr:
+                self._write_u32(ep_ptr, frame["rec"])
+                self._write_u32(ep_ptr + 4, ctx)
+                # MSVC 约定：EXCEPTION_POINTERS 指针放在 [EstablisherFrame-4]，
+                # 即 [EBP-0x14]，供 GetExceptionCode/GetExceptionInformation 读取。
+                self._write_u32(record - 4, ep_ptr)
+            level = trylevel
+            for _ in range(64):
+                if level < 0:
+                    return 1
+                entry = scope_table + level * 12
+                oldscope_raw = self._read_u32(entry) or 0
+                oldscope = oldscope_raw - 0x100000000 if oldscope_raw >= 0x80000000 else oldscope_raw
+                filt = self._read_u32(entry + 4) or 0
+                handler = self._read_u32(entry + 8) or 0
+                if not filt:
+                    # __finally：第一遍异常分派跳过，继续向外层 __try 查找
+                    level = oldscope
+                    continue
+                if not handler:
+                    return 1
+                frame["seh_filter"] = filt
+                frame["seh_handler"] = handler
+                frame["seh_oldscope"] = oldscope
+                frame["seh_trylevel"] = level
+                # 过滤器在注册帧所属的外层函数里执行，EBP = EstablisherFrame+0x10，
+                # 并非触发异常的内层函数 EBP（CONTEXT 中的 EBP）。
+                ebp = (record + 0x10) & 0xFFFFFFFF
+                if self._seh_call_funclet(frame, filt, ebp, "filter"):
+                    # 由过滤函数返回值继续驱动异常分派，跳过普通 API 返回路径
+                    self._reentry_started = True
+                    return 0
+                level = oldscope
+            return 1
+        except Exception:
+            return 1
+
+    def api___except_handler3(self, a):
+        return self.api__except_handler3(a)
+
     def api___CxxFrameHandler(self, a):
-        return 0
+        if self.is64 or self._uc is None:
+            return 1
+        try:
+            # x86 MSVC C++ EH 包装函数以 EAX 传入 FuncInfo（0x19930520 等魔数），
+            # 标准参数为 (ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext)。
+            finfo = int(self._uc.reg_read(UC_X86_REG_EAX)) & 0xFFFFFFFF
+            record = int(a[1] or 0) & 0xFFFFFFFF
+            ctx = int(a[2] or 0) & 0xFFFFFFFF
+            if not finfo or not record or not ctx:
+                return 1
+            magic = self._read_u32(finfo)
+            if not magic or (magic & 0xFFFFF000) != 0x19930000:
+                return 1
+            n_try = self._read_u32(finfo + 12) or 0
+            p_try = self._read_u32(finfo + 16) or 0
+            if not n_try or not p_try or n_try > 64:
+                return 1
+            trylevel = self._read_u32(record + 8) or 0
+            for idx in range(min(n_try, 32)):
+                base = p_try + idx * 20
+                low = self._read_u32(base) or 0
+                high = self._read_u32(base + 4) or 0
+                catch_high = self._read_u32(base + 8) or 0
+                n_catches = self._read_u32(base + 12) or 0
+                p_handlers = self._read_u32(base + 16) or 0
+                if not p_handlers or trylevel < low or trylevel > high:
+                    continue
+                for ci in range(min(n_catches, 16)):
+                    h = p_handlers + ci * 16
+                    adj = self._read_u32(h) or 0
+                    if adj != 0:
+                        continue  # 只处理 catch(...) 通配处理器，类型匹配留待后续
+                    addr = self._read_u32(h + 12) or 0
+                    if not addr:
+                        continue
+                    target = addr
+                    code = self._read(addr, 8) or b""
+                    if len(code) >= 6 and code[0] == 0xB8 and code[5] == 0xC3:
+                        target = int.from_bytes(code[1:5], "little")
+                    ebp = self._read_u32(ctx + 0xB4) or 0
+                    saved_sp = (self._read_u32(ebp - 0x10) or 0) if ebp else 0
+                    if self._stack_base <= saved_sp < self._stack_base + STACK_SIZE:
+                        self._write_u32(ctx + 0xC4, saved_sp)
+                    self._write_u32(ctx + 0xB8, target)
+                    if catch_high > 0:
+                        self._write_u32(record + 8, max(0, catch_high - 1))
+                    self._event(
+                        "exception", "__CxxFrameHandler",
+                        f"C++ catch(...) 命中：trylevel={trylevel} 跳转到 0x{target:x}",
+                        handled=True, target=target,
+                    )
+                    return 0
+            return 1
+        except Exception:
+            return 1
 
     def api_setlocale(self, a):
         return 0
@@ -19390,6 +23368,7 @@ API_SPECS: dict[str, int] = {
     "LookupPrivilegeValueA": 3,
     "NetUserAdd": 3,
     "NetLocalGroupAddMembers": 4,
+    "NetWkstaGetInfo": 3,
     "IsWow64Process": 2,
     "GetStartupInfoA": 1,
     "GetStartupInfoW": 1,
@@ -19453,10 +23432,18 @@ API_SPECS: dict[str, int] = {
     "WSASocketW": 6,
     "_access": 2,
     "socket": 3,
+    "bind": 3,
     "connect": 3,
     "send": 4,
     "recv": 4,
+    "WSASend": 7,
+    "WSARecv": 7,
     "closesocket": 1,
+    "WSAIoctl": 9,
+    "ConnectEx": 7,
+    "SetFileCompletionNotificationModes": 2,
+    "getsockname": 3,
+    "getpeername": 3,
     "gethostbyname": 1,
     "inet_addr": 1,
     "CryptAcquireContextA": 5,
@@ -19501,6 +23488,21 @@ API_SPECS: dict[str, int] = {
     "PathCompactPathA": 3,
     "SetRect": 5,
     "ImageList_Create": 5,
+    "ImageList_Read": 1,
+    "ImageList_Destroy": 1,
+    "ImageList_GetImageCount": 1,
+    "ImageList_Add": 3,
+    "ImageList_AddMasked": 3,
+    "ImageList_ReplaceIcon": 3,
+    "ImageList_GetIconSize": 3,
+    "ImageList_SetIconSize": 3,
+    "ImageList_SetBkColor": 2,
+    "ImageList_Draw": 6,
+    "ImageList_DrawEx": 10,
+    "CreateBrushIndirect": 1,
+    "UnrealizeObject": 1,
+    "CreateStreamOnHGlobal": 3,
+    "GetHGlobalFromStream": 2,
     "SHGetDesktopFolder": 1,
     "GetSidLengthRequired": 1,
     "FormatMessageW": 7,
@@ -19581,6 +23583,7 @@ API_SPECS: dict[str, int] = {
     "CreateBitmapIndirect": 1,
     "CreatePatternBrush": 1,
     "BeginPath": 1,
+    "EndPath": 1,
     "LocalSize": 1,
     "AbortPath": 1,
     "GlobalFix": 1,
@@ -19795,6 +23798,7 @@ API_SPECS: dict[str, int] = {
     "free": 1,
     "GetStringTypeA": 5,
     "GetProcessWindowStation": 0,
+    "SetProcessWindowStation": 1,
     "GetUserObjectInformationW": 5,
     "GetUserObjectInformationA": 5,
     "GetThreadDesktop": 1,
@@ -19810,6 +23814,19 @@ API_SPECS: dict[str, int] = {
     "NtFreeVirtualMemory": 4,
     "NtProtectVirtualMemory": 5,
     "NtQueryVirtualMemory": 6,
+    "ZwQueryInformationProcess": 5,
+    "ZwQuerySystemInformation": 4,
+    "ZwSetInformationThread": 4,
+    "ZwQueryVirtualMemory": 6,
+    "ZwProtectVirtualMemory": 5,
+    "ZwAllocateVirtualMemory": 6,
+    "ZwFreeVirtualMemory": 4,
+    "NtOpenFile": 6,
+    "ZwOpenFile": 6,
+    "NtCreateSection": 7,
+    "ZwCreateSection": 7,
+    "NtMapViewOfSection": 10,
+    "ZwMapViewOfSection": 10,
     "RtlInitUnicodeString": 2,
     "RtlZeroMemory": 2,
     "RtlGetVersion": 1,
@@ -19844,6 +23861,11 @@ API_SPECS: dict[str, int] = {
     "DeviceIoControl": 8,
     "CloseServiceHandle": 1,
     "CreateThread": 6,
+    "_beginthreadex": 6,
+    "_beginthread": 3,
+    "_endthreadex": 1,
+    "IsOS": 1,
+    "SHELL32_IsSystemUpgradeInProgress": 0,
     # ---- 云镜 v2：CRT 启动链 / 高频桩 ----
     "__reentry_return__": 0,
     "__getmainargs": 5,
@@ -19891,6 +23913,7 @@ API_SPECS: dict[str, int] = {
     "_wcsicmp": 2,
     "memcmp": 3,
     "memmove": 3,
+    "_mbsnbcpy": 3,
     "atoi": 1,
     "_atoi64": 1,
     "strtol": 3,
@@ -20090,6 +24113,7 @@ API_SPECS: dict[str, int] = {
     "GetTextExtentPoint32A": 4,
     "SetTimer": 4,
     "EnumWindows": 2,
+    "EnumChildWindows": 3,
     "CopyFileExA": 6,
     "SetEndOfFile": 1,
     "GetLastActivePopup": 1,
@@ -20232,6 +24256,7 @@ API_SPECS: dict[str, int] = {
     "DeleteDC": 1,
     "SelectObject": 2,
     "CreateCompatibleBitmap": 3,
+    "CreateBitmap": 5,
     "BitBlt": 9,
     "StretchBlt": 11,
     "CreateFontIndirectA": 1,
@@ -20738,6 +24763,8 @@ API_SPECS: dict[str, int] = {
     "MFC42.DLL!ordinal_1176": 0,
     "MFC42.DLL!ordinal_1243": 1,
     "MFC42u.DLL!ordinal_1165": 0,
+    "MFC42u.DLL!ordinal_561": 1,
+    "MFC42u.DLL!ordinal_1569": 4,
     "MFC42.VT!GetRuntimeClass": 0,
     "MFC42.VT!GetFileName": 1,
     "MFC42.VT!GetFileTitle": 1,
@@ -20750,7 +24777,14 @@ API_SPECS: dict[str, int] = {
     "_free_crt": 1,
     "_calloc_crt": 2,
     "_realloc_crt": 2,
+    "_except_handler3": 4,
+    "__except_handler3": 4,
     "_except_handler4_common": 6,
+    # UCRT 顶层异常过滤器（__scrt_common_main_seh 的 __except 过滤表达式调用）：
+    # int __cdecl _seh_filter_exe(unsigned long, EXCEPTION_POINTERS*)。调用方按
+    # cdecl 自己 pop 参数，若按 stdcall 估计清栈会错位返回地址。
+    "_seh_filter_exe": 2,
+    "_seh_filter_dll": 2,
     "__security_error_handler": 2,
     "_vscprintf": 2,
     "_strdup": 1,
@@ -20786,6 +24820,29 @@ API_SPECS: dict[str, int] = {
     "GetNextDlgTabItem": 3,
     "FindWindowExA": 4,
     "FindWindowExW": 4,
+    # 已实现处理函数但此前漏登记 API_SPECS，导致调用落入 unmodeled 分支的接口
+    "ShellExecuteExA": 1,
+    "ShellExecuteExW": 1,
+    "DrawTextA": 5,
+    "DrawTextW": 5,
+    "GetPropA": 2,
+    "GetPropW": 2,
+    "BeginPaint": 2,
+    "EndPaint": 2,
+    "GetUpdateRect": 3,
+    "GetDlgCtrlID": 1,
+    "SetFocus": 1,
+    "NtWriteVirtualMemory": 5,
+    "ZwWriteVirtualMemory": 5,
+    "NtUnmapViewOfSection": 2,
+    "ZwUnmapViewOfSection": 2,
+    "NtCreateThreadEx": 11,
+    "ZwCreateThreadEx": 11,
+    "RtlCreateUserThread": 10,
+    "Module32First": 2,
+    "Module32FirstW": 2,
+    "Module32Next": 2,
+    "Module32NextW": 2,
 }
 
 # 常见 WinAPI 的参数个数补齐后，仍需可调用的桩函数（否则 API_SPECS 测试失败，
@@ -20977,10 +25034,11 @@ CDECL_APIS = {
     "__p___winitenv",
     "_get_initial_narrow_environment", "_get_initial_wide_environment", "_initterm", "_initterm_e",
     "_assert", "_wassert", "_lock", "_unlock", "_wsetlocale", "_time64",
-    "exit", "_exit", "_cexit",
+    "exit", "_exit", "_cexit", "_beginthreadex", "_beginthread", "_endthreadex",
     "strlen", "wcslen", "strcmp", "strncmp", "strcpy", "strcpy_s", "strcat", "strchr",
     "strstr", "strrchr", "_strcmpi", "tolower", "toupper", "setbuf", "ungetc", "_errno",
     "wcscmp", "wcscpy", "wcscpy_s", "wcsrchr", "_wcsicmp", "memcmp", "memmove",
+    "_mbsnbcpy",
     "atoi", "_atoi64", "strtol", "getenv", "_putenv", "_wgetenv",
     # 云镜 v3：UCRT/C++ 分配链与退出表等均为 cdecl
     "_o_malloc", "_o_calloc", "_o_realloc", "_o_free", "_o__callnewh", "_o__msize",
@@ -21017,7 +25075,8 @@ CDECL_APIS = {
     # 常见 CRT cdecl
     "setlocale", "isalnum", "log", "localtime", "strftime", "getaddrinfo", "getenv_s",
     "_malloc_crt", "_free_crt", "_calloc_crt", "_realloc_crt",
-    "_except_handler4_common", "__security_error_handler", "_vscprintf", "_strdup",
+    "_except_handler3", "__except_handler3", "_except_handler4_common", "__security_error_handler", "_vscprintf", "_strdup",
+    "_seh_filter_exe", "_seh_filter_dll",
     "__CxxFrameHandler",
 }
 
@@ -21045,6 +25104,212 @@ X86_WIDE_ARGS: dict[str, tuple[int, ...]] = {
     "VerifyVersionInfoA": (2,),   # (POSVERSIONINFO, DWORD, DWORDLONG)
     "VerifyVersionInfoW": (2,),
 }
+
+
+def _parse_cpp_crt(name: str):
+    """解析 MSVC C++ 标准库装饰名（std::string / iostream 常用成员/运算符）为语义标签。"""
+    if name.startswith("??0?$basic_ofstream@"):
+        if name.endswith("QAE@XZ"):
+            # VC7.1 的 iostream 构造带 1 个隐藏栈参数（vbase 标记）
+            return ("cpp_stream_ctor", 1, False)
+        if name.endswith("PBDHH@Z"):
+            return ("cpp_stream_ctor", 4, False)
+        if name.endswith("PBDH@Z"):
+            return ("cpp_stream_ctor", 3, False)
+        if name.endswith("PBD@Z"):
+            return ("cpp_stream_ctor", 2, False)
+        return None
+    if name.startswith(("??0?$basic_ifstream@", "??0?$basic_fstream@")):
+        if name.endswith("QAE@XZ"):
+            return ("cpp_stream_ctor", 1, False)
+        if name.endswith("PBDHH@Z"):
+            return ("cpp_stream_ctor", 4, False)
+        if name.endswith("PBDH@Z"):
+            return ("cpp_stream_ctor", 3, False)
+        if name.endswith("PBD@Z"):
+            return ("cpp_stream_ctor", 2, False)
+        return None
+    if name.startswith("??0?$basic_stringstream@"):
+        if name.endswith("QAE@XZ"):
+            return ("cpp_stream_ctor", 1, False)
+        if name.endswith("QAE@H@Z"):
+            return ("cpp_stream_ctor", 2, False)
+        if name.endswith("QAE@HH@Z"):
+            return ("cpp_stream_ctor", 3, False)
+        return None
+    if name.startswith(("??1?$basic_ofstream@", "??1?$basic_ifstream@", "??1?$basic_fstream@",
+                        "??_D?$basic_ofstream@", "??_D?$basic_ifstream@", "??_D?$basic_fstream@",
+                        "??1?$basic_stringstream@", "??_D?$basic_stringstream@")):
+        return ("cpp_stream_dtor", 0, False)
+    if name.startswith("?open@?$basic_ofstream@") or name.startswith("?open@?$basic_ifstream@"):
+        if name.endswith("PBDHH@Z"):
+            return ("cpp_stream_open", 3, False)
+        if name.endswith("PBDH@Z"):
+            return ("cpp_stream_open", 2, False)
+        if name.endswith("PBD@Z"):
+            return ("cpp_stream_open", 1, False)
+        return None
+    if name.startswith("?close@?$basic_ofstream@") or name.startswith("?close@?$basic_ifstream@") or name.startswith("?close@?$basic_fstream@"):
+        return ("cpp_stream_close", 0, False)
+    if name.startswith("?is_open@?$basic_"):
+        return ("cpp_stream_is_open", 0, False)
+    if name.startswith("??6?$basic_ostream@"):
+        return ("cpp_ostream_out", 1, False)
+    if name.startswith("??$?6U?$char_traits@D@"):
+        return ("cpp_ostream_out_cstr", 2, True)
+    if name.startswith("?flush@?$basic_ostream@") or name.startswith("?_Osfx@?$basic_ostream@"):
+        return ("cpp_stream_flush", 0, False)
+    if name.startswith("?setf@ios_base@"):
+        return ("cpp_ios_setf", 2, False)
+    if name.startswith("?clear@ios_base@"):
+        return ("cpp_ios_clear", 2, False)
+    if name.startswith("?uncaught_exception@std@@"):
+        return ("cpp_uncaught", 0, True)
+    if name.startswith("?str@?$basic_stringstream@"):
+        return ("cpp_stringstream_str", 1, False)
+    if name.startswith("?_Ipfx@?$basic_istream@"):
+        return ("cpp_istream_ipfx", 1, False)
+    if "?$basic_string@" not in name:
+        return None
+    if name.startswith("??$?H"):
+        return ("ss_op_add", 3, True)
+    if name.startswith("??$?8"):
+        return ("ss_eq_cstr" if "PBD@Z" in name else "ss_eq_ss", 2, True)
+    if name.startswith("??$?9"):
+        return ("ss_ne_cstr" if "PBD@Z" in name else "ss_ne_ss", 2, True)
+    if name.startswith("??$?M"):
+        return ("ss_lt_cstr" if "PBD@Z" in name else "ss_lt_ss", 2, True)
+    if name.startswith("??0?$basic_string@"):
+        if name.endswith("QAE@XZ"):
+            return ("ss_ctor_empty", 0, False)
+        if name.endswith("QAE@PBD@Z"):
+            return ("ss_ctor_cstr", 1, False)
+        if name.endswith("QAE@PBDI@Z"):
+            return ("ss_ctor_cstr_len", 2, False)
+        if name.endswith("QAE@ABV01@@Z"):
+            return ("ss_ctor_copy", 1, False)
+        if name.endswith("QAE@ID@Z"):
+            return ("ss_ctor_count", 2, False)
+        if name.endswith("QAE@ABV01@II@Z"):
+            return ("ss_ctor_sub", 3, False)
+        return None
+    if name.startswith("??1?$basic_string@"):
+        return ("ss_dtor", 0, False)
+    if name.startswith("??4?$basic_string@"):
+        if "@ABV01@@Z" in name:
+            return ("ss_assign_copy", 1, False)
+        if "@PBDI@Z" in name:
+            return ("ss_assign_cstr_len", 2, False)
+        if "@PBD@Z" in name:
+            return ("ss_assign_cstr", 1, False)
+        if "@D@Z" in name:
+            return ("ss_assign_char", 1, False)
+        return None
+    if name.startswith("??Y?$basic_string@"):
+        if "@ABV01@@Z" in name:
+            return ("ss_append_copy", 1, False)
+        if "@PBDI@Z" in name:
+            return ("ss_append_cstr_len", 2, False)
+        if "@PBD@Z" in name:
+            return ("ss_append_cstr", 1, False)
+        if "@D@Z" in name:
+            return ("ss_append_char", 1, False)
+        return None
+    for prefix, action in (("?append@?$basic_string@", "ss_append"),
+                           ("?assign@?$basic_string@", "ss_assign")):
+        if name.startswith(prefix):
+            if "@ABV12@@Z" in name or "@ABV12@I@Z" in name:
+                return (action + "_copy", 1, False)
+            if "@PBDI@Z" in name:
+                return (action + "_cstr_len", 2, False)
+            if "@PBD@Z" in name:
+                return (action + "_cstr", 1, False)
+            if "@ID@Z" in name:
+                return (action + "_count", 2, False)
+            if "@D@Z" in name:
+                return (action + "_char", 1, False)
+            return None
+    if name.startswith("?clear@?$basic_string@"):
+        return ("ss_clear", 0, False)
+    if name.startswith("?c_str@?$basic_string@") or name.startswith("?data@?$basic_string@"):
+        return ("ss_c_str", 0, False)
+    if name.startswith("?size@?$basic_string@") or name.startswith("?length@?$basic_string@"):
+        return ("ss_size", 0, False)
+    if name.startswith("?capacity@?$basic_string@"):
+        return ("ss_capacity", 0, False)
+    if name.startswith("?max_size@?$basic_string@"):
+        return ("ss_max_size", 0, False)
+    if name.startswith("?empty@?$basic_string@"):
+        return ("ss_empty", 0, False)
+    for prefix, op in (("?find@?$basic_string@", "find"),
+                       ("?rfind@?$basic_string@", "rfind"),
+                       ("?find_first_of@?$basic_string@", "find_first_of"),
+                       ("?find_last_of@?$basic_string@", "find_last_of"),
+                       ("?find_first_not_of@?$basic_string@", "find_first_not_of"),
+                       ("?find_last_not_of@?$basic_string@", "find_last_not_of")):
+        if name.startswith(prefix):
+            if name.endswith("PBDII@Z"):
+                return ("ss_" + op + "_str3", 3, False)
+            if name.endswith("PBDI@Z"):
+                return ("ss_" + op + "_str2", 2, False)
+            if name.endswith("PBD@Z"):
+                return ("ss_" + op + "_str1", 1, False)
+            if name.endswith("ABV12@I@Z"):
+                return ("ss_" + op + "_ss2", 2, False)
+            if name.endswith("ABV12@@Z"):
+                return ("ss_" + op + "_ss1", 1, False)
+            if name.endswith("IDI@Z"):
+                return ("ss_" + op + "_chr2", 2, False)
+            if name.endswith("ID@Z"):
+                return ("ss_" + op + "_chr1", 1, False)
+            return None
+    if name.startswith("?compare@?$basic_string@"):
+        if name.endswith("IIPBD@Z"):
+            return ("ss_compare_3", 3, False)
+        if name.endswith("IIPBDI@Z"):
+            return ("ss_compare_4", 4, False)
+        if name.endswith("PBDI@Z"):
+            return ("ss_compare_2", 2, False)
+        if name.endswith("PBD@Z"):
+            return ("ss_compare_1", 1, False)
+        if name.endswith("ABV12@II@Z"):
+            return ("ss_compare_ss3", 3, False)
+        if name.endswith("ABV12@I@Z"):
+            return ("ss_compare_ss2", 2, False)
+        if name.endswith("ABV12@@Z"):
+            return ("ss_compare_ss1", 1, False)
+        return None
+    if name.startswith("?substr@?$basic_string@"):
+        if name.endswith("II@Z"):
+            return ("ss_substr_2", 3, False)
+        if name.endswith("I@Z"):
+            return ("ss_substr_1", 2, False)
+        return None
+    if name.startswith("?replace@?$basic_string@"):
+        if name.endswith("IIPBDI@Z"):
+            return ("ss_replace_cstr_len", 4, False)
+        if name.endswith("IIPBD@Z"):
+            return ("ss_replace_cstr", 3, False)
+        if name.endswith("IIABV12@@Z") or name.endswith("IIABV12@I@Z"):
+            return ("ss_replace_ss", 3, False)
+        if name.endswith("IID@Z"):
+            return ("ss_replace_char", 3, False)
+        return None
+    if name.startswith("?erase@?$basic_string@"):
+        if name.endswith("II@Z"):
+            return ("ss_erase_2", 2, False)
+        if name.endswith("I@Z"):
+            return ("ss_erase_1", 1, False)
+        return None
+    if name.startswith("?insert@?$basic_string@"):
+        if name.endswith("IPBDI@Z"):
+            return ("ss_insert_cstr_len", 3, False)
+        if name.endswith("IPBD@Z"):
+            return ("ss_insert_cstr", 2, False)
+        if name.endswith("ID@Z") or name.endswith("IID@Z"):
+            return ("ss_insert_count", 3, False)
+        return None
+    return None
 
 
 class _EmuError(RuntimeError):

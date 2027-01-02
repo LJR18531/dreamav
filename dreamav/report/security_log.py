@@ -42,6 +42,21 @@ from typing import Any, Iterable
 
 SEPARATOR = ">" * 80
 
+
+def _single_line(value: Any) -> str:
+    """把外部可控字段压成单行，防止文件名/证据里的换行伪造日志条目或破坏导出分隔。"""
+    text = str("" if value is None else value)
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "\r\n\t":
+            out.append(" ")
+        elif code < 32 or code == 127:
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
 # 与火绒一致的类别/功能命名
 CAT_SYSTEM = "系统防护"
 CAT_VIRUS = "病毒防护"
@@ -72,15 +87,18 @@ class SecurityEvent:
 
     def to_text(self, index: int) -> str:
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.timestamp))
-        head = f"【{index}】{ts},{self.category},{self.function},{self.subject}{self.action}，{self.result}"
+        head = (
+            f"【{index}】{ts},{_single_line(self.category)},{_single_line(self.function)},"
+            f"{_single_line(self.subject)}{_single_line(self.action)}，{_single_line(self.result)}"
+        )
         lines: list[str] = [head, ""]
         for key, value in self.details.items():
-            lines.append(f"{key}：{value}")
+            lines.append(f"{_single_line(key)}：{_single_line(value)}")
         if self.details:
             lines.append("")
-        lines.append(f"进程ID：{self.pid}")
+        lines.append(f"进程ID：{int(self.pid)}")
         if self.process:
-            lines.append(f"操作进程：{self.process}")
+            lines.append(f"操作进程：{_single_line(self.process)}")
         lines.append(SEPARATOR)
         return "\n".join(lines)
 
@@ -189,26 +207,32 @@ class SecurityLog:
         self.last_error = ""
 
     # ---------------------------------------------------------- 加载/保存
+    def _backup_path(self) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".1")
+
     def load(self) -> "SecurityLog":
         if self._loaded:
             return self
         self._loaded = True
-        if not self.path.exists():
-            return self
-        try:
-            text = self.path.read_text(encoding="utf-8")
-        except OSError:
-            return self
-        # 只取序号最大值，事件本身按原文本保留（避免解析器脆弱）
-        for line in text.splitlines():
-            if line.startswith("【"):
-                close = line.find("】")
-                if close > 1:
-                    try:
-                        self._index = max(self._index, int(line[1:close]))
-                    except ValueError:
-                        pass
-        self._existing_text = text
+        # 当前文件可能刚轮转过而为空/不存在，序号必须同时参考 .1 备份，
+        # 否则重启后会从 1 重新编号，导致导出和审计序号重复。
+        for candidate in (self.path, self._backup_path()):
+            if not candidate.exists():
+                continue
+            try:
+                text = candidate.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if candidate == self.path:
+                self._existing_text = text
+            for line in text.splitlines():
+                if line.startswith("【"):
+                    close = line.find("】")
+                    if close > 1:
+                        try:
+                            self._index = max(self._index, int(line[1:close]))
+                        except ValueError:
+                            pass
         return self
 
     def append(self, event: SecurityEvent) -> int:
@@ -234,7 +258,7 @@ class SecurityLog:
                 if self.max_bytes > 0 and self.path.exists():
                     current = self.path.stat().st_size
                     if current + len(text.encode("utf-8", "replace")) + 1 > self.max_bytes:
-                        backup = self.path.with_suffix(self.path.suffix + ".1")
+                        backup = self._backup_path()
                         try:
                             if backup.exists():
                                 backup.unlink()
@@ -268,10 +292,11 @@ class SecurityLog:
             self._existing_text = ""
             self._index = 0
             self._loaded = True
+            self.last_error = ""
             freed = 0
             candidates = [self.path]
             if remove_backup:
-                candidates.append(self.path.with_suffix(self.path.suffix + ".1"))
+                candidates.append(self._backup_path())
             for candidate in candidates:
                 try:
                     if candidate.is_file():

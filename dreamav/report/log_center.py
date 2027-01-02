@@ -189,7 +189,7 @@ def _parse_app(text: str) -> tuple[list[dict[str, Any]], int]:
         ts_text, msg = match.group("ts"), match.group("msg")
         tail = "\n".join(raw_lines[1:]).rstrip()
         logger_name = match.group("logger")
-        category = logger_name[7:] if logger_name.startswith("dreamav.") else logger_name
+        category = logger_name[len("dreamav."):] if logger_name.startswith("dreamav.") else logger_name
         records.append(_make_record(
             source="app", raw="\n".join(raw_lines), ts=_ts_from_text(ts_text), time_text=ts_text,
             level=_app_level(match.group("level")), category=category or "运行日志",
@@ -249,6 +249,11 @@ def _parse_guard(text: str) -> tuple[list[dict[str, Any]], int]:
         except (ValueError, TypeError): errors += 1; continue
         if not isinstance(item, dict): errors += 1; continue
         action, verdict = str(item.get("action") or "").strip(), str(item.get("verdict") or "").strip()
+        # 旧版会把程序本体启动/退出（source=lifecycle）写进 guard.jsonl；这类属于运行日志，
+        # 主动防御来源直接忽略，避免历史条目继续混在主动防御日志里。
+        if str(item.get("source") or "").strip().lower() == "lifecycle" and action in (
+                "app_start", "app_exit", "app_exit_abnormal"):
+            continue
         kind = str(item.get("kind") or "system").strip()
         ts = _to_float(item.get("ts"))
         time_text = str(item.get("time") or "").strip() or _fmt_ts(ts)
@@ -1042,9 +1047,30 @@ class LogCenter:
         text = _field_value(value)
         return "'" + text if text and text[0] in "=+-@\t\r" else text
 
+    @staticmethod
+    def _normalize_record_ids(value: Any) -> list[str]:
+        """把 record_ids（列表或逗号分隔字符串）整理成去重后的记录 ID 列表。"""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            parts: list[Any] = value.replace("\n", ",").split(",")
+        elif isinstance(value, (list, tuple, set)):
+            parts = list(value)
+        else:
+            return []
+        out: list[str] = []
+        for part in parts:
+            key = str(part or "").strip()[:160]
+            if key and key not in out:
+                out.append(key)
+            if len(out) >= 5000:
+                break
+        return out
+
     def export(self, source: str = "security", lines: int = 500, query: str = "", level: str = "",
                category: str = "", since: float = 0.0, before: float = 0.0, scan_file: str = "",
-               fmt: str = "txt", directory: str = "") -> dict[str, Any]:
+               fmt: str = "txt", directory: str = "", record_id: str = "",
+               record_ids: Any = None) -> dict[str, Any]:
         key = self.validate_source(source)
         if not key: return {"ok": False, "error": "未知的日志来源"}
         fmt_value = str(fmt or "txt").strip().lower()
@@ -1054,6 +1080,16 @@ class LogCenter:
                              since=since, before=before, scan_file=scan_file, rev="")
         if not payload.get("ok"): return payload
         records = payload.get("records") or []
+        record_key = str(record_id or "").strip()[:160]
+        wanted = self._normalize_record_ids(record_ids)
+        if record_key and record_key not in wanted:
+            wanted.insert(0, record_key)
+        if wanted:
+            wanted_set = set(wanted)
+            records = [rec for rec in records if str(rec.get("id") or "") in wanted_set]
+            if not records:
+                return {"ok": False, "error": "未找到指定的日志记录（可能已被轮转或清空），请刷新列表后重试"}
+        single = len(wanted) == 1
         label = str(payload.get("label") or key)
         selected = str(payload.get("scan_file") or "")
         stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1) * 1000):03d}"
@@ -1064,18 +1100,29 @@ class LogCenter:
         else:
             folder = self.reports_dir / "log_exports"
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"log_{key}_{stamp}.{fmt_value}"
+        if single:
+            target = folder / f"log_{key}_one_{stamp}.{fmt_value}"
+        elif wanted:
+            target = folder / f"log_{key}_selected_{stamp}.{fmt_value}"
+        else:
+            target = folder / f"log_{key}_{stamp}.{fmt_value}"
         counter = 1
         while target.exists():
-            target = folder / f"log_{key}_{stamp}_{counter}.{fmt_value}"
+            target = target.with_name(f"{target.stem}_{counter}{target.suffix}")
             counter += 1
         since_f, before_f = max(0.0, _to_float(since)), max(0.0, _to_float(before))
         level_f = str(level or "").strip().lower()
-        summary = self._filter_summary(limit, query, level_f, category, since_f, before_f, selected)
+        if single:
+            summary = f"单条记录 id={wanted[0]}"
+        elif wanted:
+            summary = f"所选 {len(records)} 条（批量导出）"
+        else:
+            summary = self._filter_summary(limit, query, level_f, category, since_f, before_f, selected)
         generated = _fmt_ts(time.time())
         filter_info = {"lines": limit, "query": str(query or "")[:MAX_QUERY_CHARS], "level": level_f,
                        "category": str(category or ""), "since": since_f, "before": before_f,
-                       "scan_file": selected}
+                       "scan_file": selected, "record_id": record_key if single else "",
+                       "record_ids": wanted}
         if fmt_value == "txt":
             lines_out = ["DreamAV 日志导出", f"来源：{label}（{key}）",
                          f"文件：{payload.get('path') or '（无）'}", f"导出时间：{generated}",

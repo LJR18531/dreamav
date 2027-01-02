@@ -45,16 +45,43 @@ from typing import Any
 
 from .object_id import pe_layout_info
 
-try:  # pefile / capstone 都是项目 requirements 中的依赖；缺失时优雅降级
-    import pefile  # type: ignore
-except Exception:  # pragma: no cover - 运行环境缺依赖
-    pefile = None  # type: ignore
+# pefile / capstone 仅在需要完整 Python 复检/修复时才加载；普通干净 PE
+# 走 Rust 预检热路径时不导入这两个重依赖，降低启动耗时与常驻内存。
+pefile = None  # type: ignore
+Cs = None  # type: ignore
+CS_ARCH_X86 = CS_MODE_32 = CS_MODE_64 = 0  # type: ignore
+_PY_DEPS_STATE: bool | None = None
+_FORCE_PYTHON = os.environ.get("DREAMAV_PE_INFECTION_PYTHON", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 
-try:
-    from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs  # type: ignore
-except Exception:  # pragma: no cover
-    Cs = None  # type: ignore
-    CS_ARCH_X86 = CS_MODE_32 = CS_MODE_64 = 0  # type: ignore
+
+def _ensure_python_deps() -> bool:
+    """延迟加载 pefile/capstone；缺失时返回 False 并保持原有降级语义。"""
+    global pefile, Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64, _PY_DEPS_STATE
+    if _PY_DEPS_STATE is not None:
+        return _PY_DEPS_STATE
+    try:
+        import pefile as _pefile  # type: ignore
+    except Exception:  # pragma: no cover - 运行环境缺依赖
+        _pefile = None
+    try:
+        from capstone import (  # type: ignore
+            CS_ARCH_X86 as _cs_arch_x86,
+            CS_MODE_32 as _cs_mode_32,
+            CS_MODE_64 as _cs_mode_64,
+            Cs as _Cs,
+        )
+    except Exception:  # pragma: no cover
+        _Cs = None
+        _cs_arch_x86 = _cs_mode_32 = _cs_mode_64 = 0
+    pefile = _pefile
+    Cs = _Cs
+    CS_ARCH_X86 = _cs_arch_x86
+    CS_MODE_32 = _cs_mode_32
+    CS_MODE_64 = _cs_mode_64
+    _PY_DEPS_STATE = bool(pefile is not None and Cs is not None)
+    return _PY_DEPS_STATE
 
 __all__ = [
     "inspect_pe_infection",
@@ -178,6 +205,7 @@ class _PE:
     """轻量 PE 视图：字节读写按 RVA 映射，优先使用 pefile 解析节/目录。"""
 
     def __init__(self, data: bytes) -> None:
+        _ensure_python_deps()
         if pefile is None or Cs is None:
             raise ValueError("缺少 pefile/capstone 依赖")
         self.data = data
@@ -1301,9 +1329,8 @@ def _detect_hook(pe: _PE) -> dict[str, Any] | None:
     }
 
 
-def inspect_pe_infection(data: bytes) -> dict[str, Any]:
-    """静态识别 PE 感染型代码劫持并给出可修复性（不写文件、不执行样本）。"""
-    out: dict[str, Any] = {
+def _empty_infection_result() -> dict[str, Any]:
+    return {
         "detected": False,
         "cleanable": False,
         "family": "PE 感染型病毒（代码劫持/节扩展）",
@@ -1317,7 +1344,45 @@ def inspect_pe_infection(data: bytes) -> dict[str, Any]:
         "section_repair": None,
         "reasons": [],
     }
-    if not data or pefile is None or Cs is None:
+
+
+def _rust_fast_infection_check(data: bytes) -> str | None:
+    """返回 Rust 预检 action；不可用/异常时返回 None 由 Python 完整检查。"""
+    try:
+        from ..rust_core import pe_infection_check
+    except Exception:  # noqa: BLE001 - 旧环境或导入异常全部回退
+        return None
+    try:
+        result = pe_infection_check(data)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(result, dict):
+        return None
+    action = result.get("action")
+    return action if isinstance(action, str) else None
+
+
+def inspect_pe_infection(data: bytes) -> dict[str, Any]:
+    """静态识别 PE 感染型代码劫持并给出可修复性（不写文件、不执行样本）。
+
+    热路径：先调用 Rust ``dreamav_pe_infection_check`` 做保守静态预检，只有
+    明确返回 ``clean`` 才直接结束，无需导入 pefile/Capstone；任何结构变种
+    （A/B/C/D/E）、旧式入口/导入/TLS 劫持前置条件或解析不确定都交给下面的
+    Python 完整检查，保证详细结果、修复计划与历史实现完全一致。
+    """
+    if not data:
+        out = _empty_infection_result()
+        out["reasons"] = ["缺少 PE/Capstone 解析环境"]
+        return out
+    if not _FORCE_PYTHON and _rust_fast_infection_check(data) == "clean":
+        return _empty_infection_result()
+    return _inspect_pe_infection_python(data)
+
+
+def _inspect_pe_infection_python(data: bytes) -> dict[str, Any]:
+    """Python 完整检查/修复计划回退路径（语义与历史实现保持一致）。"""
+    out = _empty_infection_result()
+    if not data or not _ensure_python_deps():
         out["reasons"] = ["缺少 PE/Capstone 解析环境"]
         return out
     layout = pe_layout_info(data)

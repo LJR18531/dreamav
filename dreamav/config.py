@@ -11,19 +11,19 @@ from __future__ import annotations
 import copy
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 # ---------------------------------------------------------------- 项目根目录
-# 本文件位于 <root>/dreamav/config.py。
-# 打包成单文件 exe 后 __file__ 指向 PyInstaller 的临时/内部目录，所以发布包用
-# 启动器设置 DREAMAV_ROOT=exe 所在目录，让 data/（模型、规则、日志、隔离区）
-# 落在用户看得见、可写的地方。
-_ROOT_OVERRIDE = os.environ.get("DREAMAV_ROOT")
-PROJECT_ROOT: Path = (
-    Path(_ROOT_OVERRIDE).resolve() if _ROOT_OVERRIDE else Path(__file__).resolve().parent.parent
-)
+# 冻结包的 __file__ 位于 PyInstaller 内部目录；继承的 DREAMAV_ROOT 也可能指向另一副本。
+_FROZEN = bool(getattr(sys, "frozen", False))
+if _FROZEN:
+    PROJECT_ROOT: Path = Path(sys.executable).resolve().parent
+else:
+    _ROOT_OVERRIDE = os.environ.get("DREAMAV_ROOT")
+    PROJECT_ROOT = Path(_ROOT_OVERRIDE).resolve() if _ROOT_OVERRIDE else Path(__file__).resolve().parent.parent
 
 DATA_DIR: Path = PROJECT_ROOT / "data"
 RAW_DIR: Path = DATA_DIR / "raw"
@@ -36,10 +36,9 @@ QUARANTINE_DIR: Path = DATA_DIR / "quarantine"
 
 # 本工程默认读取的外部 YARA 规则（用户已有规则库，只读引用，不复制）。
 # 发布包会把规则随包带上，放在 <root>/data/rules_external；开发机上仍读 E:\le\rules。
-EXTERNAL_RULE_DIRS: list[Path] = [
-    PROJECT_ROOT / "data" / "rules_external",
-    Path(r"E:\le\rules"),
-]
+EXTERNAL_RULE_DIRS: list[Path] = [DATA_DIR / "rules_external"]
+if not _FROZEN:
+    EXTERNAL_RULE_DIRS.append(Path(r"E:\le\rules"))
 
 DEFAULT_CONFIG_NAME = "config.json"
 
@@ -604,7 +603,8 @@ def load_config(path: Path | str | None = None) -> Config:
         candidates.append(Path(path))
     else:
         candidates.append(PROJECT_ROOT / DEFAULT_CONFIG_NAME)
-        candidates.append(Path.cwd() / DEFAULT_CONFIG_NAME)
+        if not _FROZEN:
+            candidates.append(Path.cwd() / DEFAULT_CONFIG_NAME)
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             try:

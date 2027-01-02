@@ -180,6 +180,10 @@ class CobraEngine:
         reasons: list[str] = []
         verdict = "clean"
         score = 0.0
+        # 烛龙自有证据（DNA/HVM 内存候选/PE overlay/感染修复/独立运行的核心）单独记账。
+        # 仅复用主扫描器已有的宏/脚本/格式结论时，不能把检测名抢成 Zhulong。
+        native_verdict = "clean"
+        native_score = 0.0
 
         def add_dispatch(core: str, status: str, detail: str = "", **extra: Any) -> None:
             row = {"core": core, "status": status, "detail": detail[:240]}
@@ -187,12 +191,16 @@ class CobraEngine:
                 row.update(extra)
             dispatch.append(row)
 
-        def lift(new_verdict: str, new_score: float, reason: str) -> None:
-            nonlocal verdict, score
+        def lift(new_verdict: str, new_score: float, reason: str, *, native: bool = False) -> None:
+            nonlocal verdict, score, native_verdict, native_score
             order = {"clean": 0, "suspicious": 1, "malicious": 2}
             if order.get(new_verdict, 0) > order.get(verdict, 0):
                 verdict = new_verdict
             score = max(score, float(new_score))
+            if native:
+                if order.get(new_verdict, 0) > order.get(native_verdict, 0):
+                    native_verdict = new_verdict
+                native_score = max(native_score, float(new_score))
             if reason:
                 reasons.append(reason)
 
@@ -220,10 +228,12 @@ class CobraEngine:
             if macro_summary.get("verdict") == "malicious":
                 lift("malicious", 0.9,
                      "烛龙宏核心: 自动执行入口 + 高危宏 API（"
-                     + ", ".join(macro_summary.get("autoexec", [])[:3]) + "）")
+                     + ", ".join(macro_summary.get("autoexec", [])[:3]) + "）",
+                     native=(status == "ran"))
             elif macro_summary.get("verdict") == "suspicious":
                 lift("suspicious", max(0.5, float(macro_summary.get("score") or 0.5)),
-                     "烛龙宏核心: " + ("；".join(macro_summary.get("reasons", [])[:2]) or "存在宏/内嵌对象"))
+                     "烛龙宏核心: " + ("；".join(macro_summary.get("reasons", [])[:2]) or "存在宏/内嵌对象"),
+                     native=(status == "ran"))
         else:
             add_dispatch("macro", "skipped", "对象不是宏容器")
 
@@ -267,7 +277,8 @@ class CobraEngine:
                 if float(script_summary.get("score") or 0.0) >= threshold:
                     detail = "、".join(script_summary.get("signals", [])[:4]) or "证据组合"
                     lift("suspicious", min(0.74, float(script_summary.get("score") or 0.5)),
-                         f"烛龙脚本核心: {detail}（评分 {script_summary.get('score', 0):.2f}）")
+                         f"烛龙脚本核心: {detail}（评分 {script_summary.get('score', 0):.2f}）",
+                         native=(script_info is None))
         else:
             add_dispatch("script", "skipped", "对象不是脚本")
 
@@ -297,11 +308,13 @@ class CobraEngine:
                 if format_summary.get("verdict") == "malicious":
                     lift("malicious", 0.9,
                          f"烛龙格式核心[{format_summary.get('kind', '')}]: "
-                         + ("；".join(format_summary.get("reasons", [])[:2]) or "强执行证据"))
+                         + ("；".join(format_summary.get("reasons", [])[:2]) or "强执行证据"),
+                         native=(format_info is None))
                 elif format_summary.get("verdict") == "suspicious":
                     lift("suspicious", min(0.74, float(format_summary.get("score") or 0.5)),
                          f"烛龙格式核心[{format_summary.get('kind', '')}]: "
-                         + ("；".join(format_summary.get("reasons", [])[:2]) or "可疑结构化证据"))
+                         + ("；".join(format_summary.get("reasons", [])[:2]) or "可疑结构化证据"),
+                         native=(format_info is None))
         else:
             add_dispatch("format", "skipped", "非结构化格式核心适用对象")
 
@@ -387,16 +400,17 @@ class CobraEngine:
                 fam = (dna_res.get("families") or [{}])[0]
                 lift("suspicious", float(dna_res.get("score") or 0.5),
                      f"烛龙 DNA 核心: 命中家族 {fam.get('family', '未知')}（{fam.get('hits', 0)} 片段，"
-                     f"置信度 {fam.get('confidence', 0):.2f}）")
+                     f"置信度 {fam.get('confidence', 0):.2f}）", native=True)
             elif dna_res.get("candidate_matches"):
                 top_c = dna_res["candidate_matches"][0]
                 lift("suspicious", min(0.74, max(0.5, float(top_c.get("score") or 0.5))),
-                     f"烛龙 DNA 核心: HVM 内存候选命中家族 {top_c['families'][0].get('family', '未知')}")
+                     f"烛龙 DNA 核心: HVM 内存候选命中家族 {top_c['families'][0].get('family', '未知')}",
+                     native=True)
             if dna_res.get("candidate_infections"):
                 ci0 = dna_res["candidate_infections"][0]
                 lift("malicious", 0.93,
                      f"烛龙 HVM 核心: 内存候选 #{ci0.get('candidate', 0)} 发现 PE 感染型代码劫持"
-                     f"（{ci0.get('hook_label', '感染型')}）")
+                     f"（{ci0.get('hook_label', '感染型')}）", native=True)
         except Exception as exc:  # noqa: BLE001
             cores["dna"] = {"matched": False, "error": f"{type(exc).__name__}: {exc}"}
             add_dispatch("dna", "error", f"DNA 匹配失败: {type(exc).__name__}")
@@ -411,7 +425,7 @@ class CobraEngine:
                 else:
                     overlay_ev = "PE 附加数据含脚本/宏特征（" + " / ".join(overlay_marks[:4]) + "）"
                 lift("suspicious", 0.62,
-                     f"烛龙对象识别: {overlay_ev}，疑似感染型或捆绑载荷（可生成剥离副本）")
+                     f"烛龙对象识别: {overlay_ev}，疑似感染型或捆绑载荷（可生成剥离副本）", native=True)
 
         # ---- 感染型病毒静态修复证据（PE 代码劫持 + 末节扩展）----
         infection_info: dict[str, Any] = {}
@@ -484,7 +498,8 @@ class CobraEngine:
                 }
                 lift("malicious", 0.93,
                      f"烛龙感染修复: {hook_label}（{mode_text}，{effect_text}；"
-                     f"{'可生成' + clean_target + '的副本' if cleanable else '可检出但暂无法安全自动修复'}）")
+                     f"{'可生成' + clean_target + '的副本' if cleanable else '可检出但暂无法安全自动修复'}）",
+                     native=True)
             else:
                 cores["infection"] = {"detected": False}
                 add_dispatch("infection", "not_needed", "未发现 PE 感染型代码劫持")
@@ -567,6 +582,8 @@ class CobraEngine:
             "repair": {k: v for k, v in repair.items() if k != "reasons"} | {"reasons": repair.get("reasons", [])},
             "verdict": verdict,
             "score": round(float(score), 4),
+            "native_verdict": native_verdict,
+            "native_score": round(float(native_score), 4),
             "reasons": list(dict.fromkeys(reasons))[:8],
             "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
         }

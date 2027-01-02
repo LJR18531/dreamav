@@ -27,9 +27,9 @@ KERNEL_GUARD_OWNER_ID = ag.OWNER_SYSTEM
 POLL_BATCH_ROUNDS = 4
 
 # DreamAV 主程序内置的内核 API 拦截规则（仅上传到系统租户 owner 0）。
-# 规则包位于 apiguard_rulepack.py：329 条原创规则（243 条高置信 block + 86 条
-# monitor），系统租户占用共享 512 规则池中的 329 槽；单租户上限 480 条并至少为
-# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 183 个槽位。
+# 规则包位于 apiguard_rulepack.py：365 条原创规则（278 条高置信 block + 87 条
+# monitor），系统租户占用共享 512 规则池中的 354 槽；单租户上限 480 条并至少为
+# 另一租户保留 32 槽，系统常驻时合作租户仍可使用最多 158 个槽位。
 # 驱动本身不内置任何规则，由主程序启动时上传到 owner 0；set_rules 池满时
 # 驱动返回资源不足且不会驱逐对方规则。
 _BUILTIN_SYSTEM_RULES = _BUILTIN_SYSTEM_RULES_SOURCE
@@ -73,7 +73,7 @@ _BUILTIN_RULE_SUMMARY_TEMPLATE = tuple(
 
 
 def builtin_rule_count() -> int:
-    """O(1) built-in rule count without copying the 329-rule pack."""
+    """O(1) built-in rule count without copying the 354-rule pack."""
     return _BUILTIN_RULE_COUNT
 
 
@@ -353,6 +353,9 @@ class KernelApiGuardService:
         self._max_rules = 0
         self._max_owners = 0
         self._events_per_owner = 0
+        self._version: dict[str, Any] = {}
+        self._expected_anchor = 0
+        self._claimed_anchor = False
         self._driver_status: dict[str, Any] = {}
         self._stats: dict[str, Any] = {
             "polls": 0, "events": 0, "dropped": 0, "errors": 0,
@@ -365,19 +368,38 @@ class KernelApiGuardService:
             return builtin_system_rules()
         return copy.deepcopy(self._rules)
 
+    def _check_tenant(self, status: dict[str, Any], *, check_anchor: bool = True) -> None:
+        error = ag.readiness_error(self._version, status) if isinstance(status, dict) else "missing status"
+        if error:
+            # Never present a previous healthy mask or somebody else's rules
+            # as the current tenant after the live snapshot failed validation.
+            self._driver_status = {}
+            self._compatible = False
+            self._conflict = "driver_not_ready"
+            raise ag.ApiGuardError(error)
+        anchor = status.get("anchor_pid")
+        owner = status.get("owner_id")
+        if (status.get("scope") != "tenant" or type(owner) is not int
+                or owner != KERNEL_GUARD_OWNER_ID or type(anchor) is not int
+                or not 0 <= anchor <= 0xFFFFFFFF
+                or (check_anchor and anchor != self._expected_anchor)):
+            self._driver_status = {}
+            raise ag.ApiGuardError("unexpected system tenant or anchor", ag.ERROR_ACCESS_DENIED)
+
     def _sync_from_driver_status(self, status: dict[str, Any]) -> None:
-        if not isinstance(status, dict):
-            return
+        self._check_tenant(status)
         self._driver_status = dict(status)
-        mode = str(status.get("mode") or "")
-        if mode in ("monitor", "block"):
-            self._desired_mode = mode
+        expected = builtin_rule_count() if self._use_builtin else len(self._rules)
+        if status["mode"] != self._desired_mode or status["rule_count"] != expected:
+            self._conflict = "driver_policy_mismatch"
+            raise ag.ApiGuardError("system tenant mode or rule count differs from requested policy")
         self._available = True
 
     def _close_locked(self) -> None:
         client = self._client
         self._client = None
         self._owned = False
+        self._claimed_anchor = False
         if client is not None:
             try:
                 client.close()
@@ -390,24 +412,27 @@ class KernelApiGuardService:
         if conflict:
             self._conflict = conflict
 
-    def _rollback_own_tenant_locked(self, client: Any) -> None:
-        """Best-effort rollback of only tenant 0; never touches partner tenant."""
+    def _rollback_own_tenant_locked(self, client: Any, *, rules_written: bool) -> None:
+        """Do not clear a pre-existing policy on a failed open, claim or upload."""
+        if not rules_written and not self._claimed_anchor:
+            return
         try:
-            client.set_mode("monitor")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            client.clear_rules()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            client.clear_events()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            client.set_anchor(0)
-        except Exception:  # noqa: BLE001
-            pass
+            current = client.status()
+            self._check_tenant(current)
+            if rules_written:
+                # Without an anchor, the generation is the only indication that
+                # another writer might have replaced the snapshot since upload.
+                if not self._expected_anchor and (
+                        type(current.get("rule_generation")) is not int
+                        or current["rule_generation"] != self._driver_status.get("rule_generation")):
+                    raise ag.ApiGuardError("unanchored policy generation changed; cleanup skipped")
+                client.set_mode("monitor")
+                client.clear_rules()
+                client.clear_events()
+            if self._claimed_anchor:
+                client.set_anchor(0)
+        except Exception as exc:  # noqa: BLE001 - never clear unverified ownership
+            self._record_error_locked(f"tenant cleanup: {type(exc).__name__}: {exc}")
 
     # ------------------------------------------------------------ lifecycle
     def start(self, *, mode: str = "monitor", anchor: bool = True,
@@ -436,6 +461,11 @@ class KernelApiGuardService:
             self._owned = False
             self._conflict = ""
             self._last_error = ""
+            self._version = {}
+            self._driver_version = ""
+            self._max_rules = self._max_owners = self._events_per_owner = 0
+            self._expected_anchor = 0
+            self._claimed_anchor = False
             self._driver_status = {}
             self._desired_mode = desired
             self._anchor_enabled = bool(anchor)
@@ -464,8 +494,11 @@ class KernelApiGuardService:
                 if winerror == ag.ERROR_ACCESS_DENIED:
                     self._conflict = "driver_not_available_or_not_admin"
                 return self.status()
+            rules_written = False
             try:
+                self._available = True
                 version = client.version()
+                self._version = dict(version)
                 self._driver_version = str(version.get("driver_version") or "")
                 self._max_rules = int(version.get("max_rules") or 0)
                 self._max_owners = int(version.get("max_owners") or 0)
@@ -490,9 +523,14 @@ class KernelApiGuardService:
                         f"{ag.DRIVER_VERSION_TEXT}+ required")
                     client.close()
                     return self.status()
-                self._compatible = True
+                error = ag.readiness_error(version)
+                if error:
+                    self._conflict = "driver_not_ready"
+                    raise ag.ApiGuardError(error)
                 tenant_status = client.status()
-                anchor_pid = int(tenant_status.get("anchor_pid") or 0)
+                self._check_tenant(tenant_status, check_anchor=False)
+                self._compatible = True
+                anchor_pid = tenant_status["anchor_pid"]
                 if anchor_pid not in (0, self._pid):
                     self._available = True
                     self._conflict = f"system_tenant_anchored_by_other_pid:{anchor_pid}"
@@ -503,25 +541,33 @@ class KernelApiGuardService:
                     client.close()
                     return self.status()
                 # Claim anchor first (only tenant 0), then upload own rules and mode.
+                self._expected_anchor = self._pid if self._anchor_enabled else anchor_pid
                 if self._anchor_enabled and anchor_pid != self._pid:
                     tenant_status = client.set_anchor(self._pid)
+                    self._check_tenant(tenant_status)
+                    self._claimed_anchor = True
                 tenant_status = client.set_rules(self._rules_for_upload())
+                rules_written = True
+                self._check_tenant(tenant_status)
+                self._driver_status = dict(tenant_status)
                 tenant_status = client.set_mode(desired)
+                self._sync_from_driver_status(tenant_status)
                 # Drain stale events from a previous crash of this tenant only.
                 client.clear_events()
                 tenant_status = client.status()
+                self._sync_from_driver_status(tenant_status)
                 self._client = client
                 self._owned = True
-                self._available = True
                 self._conflict = ""
-                self._sync_from_driver_status(tenant_status)
                 if start_thread:
                     self._thread = threading.Thread(
                         target=self._poll_loop, name="guard-kernel-api-guard", daemon=True)
                     self._thread.start()
                 return self.status()
             except Exception as exc:  # noqa: BLE001
-                self._rollback_own_tenant_locked(client)
+                self._rollback_own_tenant_locked(client, rules_written=rules_written)
+                self._claimed_anchor = self._owned = False
+                self._client = self._thread = None
                 try:
                     client.close()
                 except Exception:  # noqa: BLE001
@@ -553,31 +599,9 @@ class KernelApiGuardService:
             thread.join(timeout=timeout)
         with self._lock:
             client = self._client
-            owned = self._owned
-            self._client = None
-            self._owned = False
-            if client is not None:
-                if owned:
-                    try:
-                        client.set_mode("monitor")
-                    except Exception:  # noqa: BLE001
-                        pass
-                    try:
-                        client.clear_rules()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    try:
-                        client.clear_events()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    try:
-                        client.set_anchor(0)
-                    except Exception as exc:  # noqa: BLE001
-                        self._last_error = f"stop cleanup: {type(exc).__name__}: {exc}"
-                try:
-                    client.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            if client is not None and self._owned:
+                self._rollback_own_tenant_locked(client, rules_written=True)
+            self._close_locked()
             self._driver_status = {}
             return self.status()
 
@@ -607,6 +631,9 @@ class KernelApiGuardService:
             client = self._client
             events: list[dict[str, Any]] = []
             try:
+                # GET_EVENTS consumes entries. Do not drain after an ownership
+                # change or when only a subset of the callbacks is present.
+                self._sync_from_driver_status(client.status())
                 for _ in range(POLL_BATCH_ROUNDS):
                     batch = client.get_events(ag.EVENT_BATCH)
                     rows = list(batch.get("events") or [])
@@ -647,11 +674,15 @@ class KernelApiGuardService:
             if not self._owned or self._client is None:
                 return self.status()
             try:
+                self._check_tenant(self._client.status())
                 status = self._client.set_mode(desired)
                 self._sync_from_driver_status(status)
+                self._last_error = self._conflict = ""
             except Exception as exc:  # noqa: BLE001
                 self._record_error_locked(
                     f"DreamAVApiGuard set_mode failed: {type(exc).__name__}: {exc}")
+                if not self._compatible or getattr(exc, "winerror", None) == ag.ERROR_ACCESS_DENIED:
+                    self._close_locked()
             return self.status()
 
     def refresh_rules(self, rules: list[dict[str, Any]] | None = None, *,
@@ -669,15 +700,18 @@ class KernelApiGuardService:
             if not self._owned or self._client is None:
                 return self.status()
             try:
+                self._check_tenant(self._client.status())
                 status = self._client.set_rules(self._rules_for_upload())
                 self._sync_from_driver_status(status)
-                self._conflict = ""
+                self._last_error = self._conflict = ""
             except Exception as exc:  # noqa: BLE001
                 self._use_builtin = old_use_builtin
                 self._rules = old_rules
                 winerror = getattr(exc, "winerror", None)
                 if winerror in (1450, 8, 14):
                     self._conflict = "shared_rule_capacity_exhausted"
+                if not self._compatible or winerror == ag.ERROR_ACCESS_DENIED:
+                    self._close_locked()
                 self._record_error_locked(
                     f"DreamAVApiGuard set_rules failed: {type(exc).__name__}: {exc}")
             return self.status()
@@ -691,8 +725,10 @@ class KernelApiGuardService:
     def status(self, *, include_rules: bool = True) -> dict[str, Any]:
         with self._lock:
             thread = self._thread
-            running = bool(thread is not None and thread.is_alive())
+            running = bool(self._owned and thread is not None and thread.is_alive())
             driver = dict(self._driver_status)
+            ready = bool(self._available and self._compatible and self._owned
+                         and not self._conflict and not self._last_error)
             blocked_total = (
                 int(driver.get("process_access_blocked") or 0)
                 + int(driver.get("registry_blocked") or 0)
@@ -708,6 +744,10 @@ class KernelApiGuardService:
                 "owner_id": KERNEL_GUARD_OWNER_ID,
                 "available": bool(self._available),
                 "compatible": bool(self._compatible),
+                "ready": ready,
+                "active": bool(ready and driver.get("rule_count")),
+                "degraded": bool(self._conflict or self._last_error or driver.get("last_error")),
+                "driver_last_error": int(driver.get("last_error") or 0),
                 "owned": bool(self._owned),
                 "running": running,
                 "driver_version": self._driver_version,
@@ -732,8 +772,8 @@ class KernelApiGuardService:
                 "blocked_total": blocked_total,
                 "checks_total": checks_total,
                 "block_owner_mask": int(driver.get("block_owner_mask") or 0),
-                "callback_mask": int(driver.get("callback_mask") or 0),
-                "callback_names": list(driver.get("callback_names") or []),
+                "callback_mask": int(driver.get("callback_mask") or 0) if ready else 0,
+                "callback_names": list(driver.get("callback_names") or []) if ready else [],
                 "poll_interval": self._poll_interval,
                 "rules": ((builtin_rule_summaries() if self._use_builtin
                            else copy.deepcopy(self._rules)) if include_rules else []),

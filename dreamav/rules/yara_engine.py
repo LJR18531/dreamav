@@ -244,10 +244,14 @@ class YaraEngine:
             ):
                 self.cache_status = "invalid"
                 return False
-            rules = yara.load(str(full_path))
+            # Use Python streams: yara-python's filename overload uses narrow
+            # paths on Windows and cannot open some valid user directories.
+            with full_path.open("rb") as stream:
+                rules = yara.load(file=stream)
             state = data.get("non_mz")
             if state == "rules":
-                rules_non_mz: Any = yara.load(str(nonmz_path))
+                with nonmz_path.open("rb") as stream:
+                    rules_non_mz: Any = yara.load(file=stream)
             elif state == "empty":
                 rules_non_mz = False
             elif state == "none":
@@ -287,12 +291,14 @@ class YaraEngine:
             self.cache_dir.mkdir(parents=True, exist_ok=True)  # type: ignore[union-attr]
             full_tmp = full_path.with_name(f"{full_path.name}.{os.getpid()}.tmp")
             tmp_paths.append(full_tmp)
-            self.rules.save(str(full_tmp))
+            with full_tmp.open("wb") as stream:
+                self.rules.save(file=stream)
             os.replace(full_tmp, full_path)
             if state == "rules":
                 nonmz_tmp = nonmz_path.with_name(f"{nonmz_path.name}.{os.getpid()}.tmp")
                 tmp_paths.append(nonmz_tmp)
-                self.rules_non_mz.save(str(nonmz_tmp))
+                with nonmz_tmp.open("wb") as stream:
+                    self.rules_non_mz.save(file=stream)
                 os.replace(nonmz_tmp, nonmz_path)
             meta = {
                 "schema": _COMPILE_CACHE_SCHEMA,

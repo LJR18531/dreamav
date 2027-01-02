@@ -13,7 +13,44 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from ..scan import system_repair
+from ..scan import (
+    app_control_audit,
+    attack_surface_audit,
+    cert_health,
+    clock_sync_audit,
+    connection_audit,
+    crash_doctor,
+    credential_security_audit,
+    defender_audit,
+    disk_health,
+    eventlog_audit,
+    exploit_mitigation_audit,
+    firewall_guard,
+    firewall_profile_audit,
+    installer_update_audit,
+    junk_cleaner,
+    local_account_audit,
+    netlogon_ldap_audit,
+    office_macro_audit,
+    path_env_audit,
+    platform_security_audit,
+    port_exposure,
+    powershell_policy_audit,
+    print_security_audit,
+    recovery_readiness_audit,
+    remote_access_audit,
+    rdp_security_audit,
+    smartscreen_audit,
+    smb_protocol_audit,
+    system_repair,
+    tls_security_audit,
+    uac_security_audit,
+    uninstall_leftover,
+    usb_storage_audit,
+    wifi_security_audit,
+    windows_update,
+    winlogon_integrity_audit,
+)
 from .experience import ExperienceCenter
 from .popup_guard import PopupGuard
 from .shredder import FileShredder
@@ -35,6 +72,7 @@ class SecuritySuite:
                                      r0_client=r0_shred_client)
         self.experience = ExperienceCenter(self.root / "experience.json", clock=clock)
         self.popup_guard = PopupGuard(self.root / "popup_guard.json")
+        self.popup_guard.set_notification_sink(self._on_popup_event)
         self._scanner = scanner
         self._tick_lock = threading.Lock()
         self._last_tick = 0.0
@@ -87,6 +125,40 @@ class SecuritySuite:
                 {"id": "popup_guard", "label": "弹窗窗口管控", "ready": True,
                  "rules": self.popup_guard.status()["enabled_rule_count"]},
                 {"id": "system_repair", "label": "系统修复与补丁巡检", "ready": True},
+                {"id": "uninstall_leftover", "label": "软件卸载残留清理", "ready": True},
+                {"id": "port_exposure", "label": "本机监听端口与暴露面体检", "ready": os.name == "nt"},
+                {"id": "crash_doctor", "label": "蓝屏与崩溃诊断", "ready": os.name == "nt"},
+                {"id": "junk_cleaner", "label": "垃圾与临时文件清理", "ready": True},
+                {"id": "path_env", "label": "PATH 环境变量安全体检", "ready": os.name == "nt"},
+                {"id": "cert_health", "label": "系统证书信任库体检", "ready": os.name == "nt"},
+                {"id": "disk_health", "label": "磁盘健康与空间体检", "ready": os.name == "nt"},
+                {"id": "firewall_audit", "label": "防火墙入站规则与端口转发体检", "ready": os.name == "nt"},
+                {"id": "clock_sync", "label": "系统时钟与时间同步体检", "ready": os.name == "nt"},
+                {"id": "platform_security", "label": "固件与启动安全体检", "ready": os.name == "nt"},
+                {"id": "usb_storage", "label": "USB 存储设备与写保护策略体检", "ready": os.name == "nt"},
+                {"id": "local_account", "label": "本地账户与管理员组体检", "ready": os.name == "nt"},
+                {"id": "connection_audit", "label": "活动网络连接与进程外联体检", "ready": os.name == "nt"},
+                {"id": "eventlog_audit", "label": "系统日志服务与审计可见性体检", "ready": os.name == "nt"},
+                {"id": "tls_security", "label": "TLS 与 .NET 强加密配置体检", "ready": os.name == "nt"},
+                {"id": "print_security", "label": "打印服务与 Point-and-Print 策略体检", "ready": os.name == "nt"},
+                {"id": "recovery_readiness", "label": "系统还原与卷影副本恢复能力体检", "ready": os.name == "nt"},
+                {"id": "wifi_security", "label": "Wi-Fi 与 WLAN 配置安全体检", "ready": os.name == "nt"},
+                {"id": "installer_update", "label": "Windows Installer 提权与更新源策略体检", "ready": os.name == "nt"},
+                {"id": "exploit_mitigation", "label": "系统漏洞利用缓解配置体检", "ready": os.name == "nt"},
+                {"id": "defender_audit", "label": "Microsoft Defender 防护配置与排除项体检", "ready": os.name == "nt"},
+                {"id": "rdp_security", "label": "远程桌面（RDP）安全配置体检", "ready": os.name == "nt"},
+                {"id": "office_macro", "label": "Microsoft Office 宏安全与受信任位置体检", "ready": os.name == "nt"},
+                {"id": "credential_security", "label": "Windows 凭据保护与登录凭据配置体检", "ready": os.name == "nt"},
+                {"id": "app_control", "label": "AppLocker / WDAC 与漏洞驱动阻止列表体检", "ready": os.name == "nt"},
+                {"id": "uac_security", "label": "UAC 与管理员令牌策略体检", "ready": os.name == "nt"},
+                {"id": "smb_protocol", "label": "SMB 协议、签名与空会话安全体检", "ready": os.name == "nt"},
+                {"id": "firewall_profile", "label": "Windows 防火墙配置文件开关体检", "ready": os.name == "nt"},
+                {"id": "remote_access", "label": "WinRM / RemoteRegistry / Telnet / OpenSSH 远程访问体检", "ready": os.name == "nt"},
+                {"id": "netlogon_ldap", "label": "Netlogon 安全通道与域控 LDAP 签名/通道绑定体检", "ready": os.name == "nt"},
+                {"id": "powershell_policy", "label": "PowerShell 日志策略与执行策略体检", "ready": os.name == "nt"},
+                {"id": "attack_surface", "label": "Defender 受控文件夹访问 / 网络保护 / ASR 体检", "ready": os.name == "nt"},
+                {"id": "winlogon_integrity", "label": "Winlogon 登录链完整性体检", "ready": os.name == "nt"},
+                {"id": "smartscreen", "label": "SmartScreen 与 Web 内容信誉防护体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -214,7 +286,26 @@ class SecuritySuite:
         return self.popup_guard.clear_rules()
 
     def popup_apply(self, *, confirm: bool = False) -> dict[str, Any]:
-        return self.popup_guard.apply_once(confirm=confirm is True)
+        res = self.popup_guard.apply_once(confirm=confirm is True)
+        if isinstance(res, dict):
+            res["notification_center"] = {
+                "category": "popup_guard",
+                "delivered": int(res.get("notification_count") or 0),
+            }
+        return res
+
+    def _on_popup_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """弹窗管控事件写入现有通知中心（遵循静音应用/静默分类/免打扰/桌面通知）。"""
+        if not isinstance(event, dict):
+            return {"ok": False, "error": "无效的弹窗事件"}
+        return self.experience.push_notification(
+            str(event.get("title") or "弹窗已隐藏"),
+            str(event.get("body") or ""),
+            severity=str(event.get("severity") or "info"),
+            app=str(event.get("app") or ""),
+            category="popup_guard",
+            group_key=str(event.get("group_key") or ""),
+        )
 
     # ------------------------------------------------------------ 系统修复与补丁巡检
     def system_repair_report(self, *, include_integrity: bool = True) -> dict[str, Any]:
@@ -222,6 +313,157 @@ class SecuritySuite:
 
     def system_repair_execute(self, action: str, *, confirm: bool = False) -> dict[str, Any]:
         return system_repair.repair_system(str(action or ""), confirm=confirm is True)
+
+    def system_update_scan(self) -> dict[str, Any]:
+        """匹配当前系统版本并查询 Windows Update 官方更新（只读，不下载）。"""
+        return windows_update.scan_official_updates()
+
+    def system_update_install(self, update_ids: Any = None, *, confirm: bool = False) -> dict[str, Any]:
+        return windows_update.install_official_updates(update_ids, confirm=confirm is True)
+
+    # ------------------------------------------------------------ 软件卸载残留清理
+    def uninstall_leftover_scan(self) -> dict[str, Any]:
+        return uninstall_leftover.scan_uninstall_leftovers()
+
+    def uninstall_leftover_clean(self, keys: Any = None, *, confirm: bool = False) -> dict[str, Any]:
+        return uninstall_leftover.clean_uninstall_leftovers(
+            keys, confirm=confirm is True, backup_dir=self.root / "uninstall_leftover")
+
+    # ------------------------------------------------------------ 监听端口暴露面体检
+    def port_exposure_scan(self) -> dict[str, Any]:
+        return port_exposure.scan_port_exposure()
+
+    # ------------------------------------------------------------ 蓝屏与崩溃诊断
+    def crash_doctor_scan(self, *, days: int = 30, limit: int = 200) -> dict[str, Any]:
+        return crash_doctor.scan_crash_diagnostics(days=days, limit=limit)
+
+    # ------------------------------------------------------------ 垃圾与临时文件清理
+    def junk_cleaner_scan(self) -> dict[str, Any]:
+        return junk_cleaner.scan_junk()
+
+    def junk_cleaner_clean(self, paths: Any = None, *, confirm: bool = False) -> dict[str, Any]:
+        return junk_cleaner.clean_junk(
+            paths, confirm=confirm is True, backup_dir=self.root / "junk_cleaner")
+
+    # ------------------------------------------------------------ PATH 环境变量安全体检
+    def path_env_scan(self) -> dict[str, Any]:
+        return path_env_audit.audit_path_environment()
+
+    # ------------------------------------------------------------ 系统证书信任库体检
+    def cert_health_scan(self) -> dict[str, Any]:
+        return cert_health.scan_cert_health()
+
+    # ------------------------------------------------------------ 磁盘健康与空间体检
+    def disk_health_scan(self) -> dict[str, Any]:
+        return disk_health.scan_disk_health()
+
+    # ------------------------------------------------------------ 防火墙入站规则与端口转发体检
+    def firewall_audit(self, *, include_clean: bool = False) -> dict[str, Any]:
+        return firewall_guard.audit_firewall_settings(include_clean=include_clean is True)
+
+    # ------------------------------------------------------------ 系统时钟与时间同步体检
+    def clock_sync_scan(self) -> dict[str, Any]:
+        return clock_sync_audit.scan_clock_sync()
+
+    # ------------------------------------------------------------ 固件与启动安全体检
+    def platform_security_scan(self) -> dict[str, Any]:
+        return platform_security_audit.scan_platform_security()
+
+    # ------------------------------------------------------------ USB 存储设备与写保护策略体检
+    def usb_storage_scan(self) -> dict[str, Any]:
+        return usb_storage_audit.scan_usb_storage()
+
+    # ------------------------------------------------------------ 本地账户与管理员组体检
+    def local_account_scan(self) -> dict[str, Any]:
+        return local_account_audit.scan_local_accounts()
+
+    # ------------------------------------------------------------ 活动网络连接与进程外联体检
+    def connection_scan(self) -> dict[str, Any]:
+        return connection_audit.scan_connections()
+
+    # ------------------------------------------------------------ 系统日志服务与审计可见性体检
+    def eventlog_scan(self) -> dict[str, Any]:
+        return eventlog_audit.scan_eventlog_audit()
+
+    # ------------------------------------------------------------ TLS 与 .NET 强加密配置体检
+    def tls_security_scan(self) -> dict[str, Any]:
+        return tls_security_audit.scan_tls_security()
+
+    # ------------------------------------------------------------ 打印服务与 Point-and-Print 策略体检
+    def print_security_scan(self) -> dict[str, Any]:
+        return print_security_audit.scan_print_security()
+
+    # ------------------------------------------------------------ 系统还原与卷影副本恢复能力体检
+    def recovery_readiness_scan(self) -> dict[str, Any]:
+        return recovery_readiness_audit.scan_recovery_readiness()
+
+    # ------------------------------------------------------------ Wi-Fi 与 WLAN 配置安全体检
+    def wifi_security_scan(self) -> dict[str, Any]:
+        return wifi_security_audit.scan_wifi_security()
+
+    # ------------------------------------------------------------ Windows Installer 提权与更新源策略体检
+    def installer_update_scan(self) -> dict[str, Any]:
+        return installer_update_audit.scan_installer_update()
+
+    # ------------------------------------------------------------ 系统漏洞利用缓解配置体检
+    def exploit_mitigation_scan(self) -> dict[str, Any]:
+        return exploit_mitigation_audit.scan_exploit_mitigations()
+
+    # ------------------------------------------------------------ Microsoft Defender 防护配置与排除项体检
+    def defender_audit_scan(self) -> dict[str, Any]:
+        return defender_audit.scan_defender_audit()
+
+    # ------------------------------------------------------------ 远程桌面（RDP）安全配置体检
+    def rdp_security_scan(self) -> dict[str, Any]:
+        return rdp_security_audit.scan_rdp_security()
+
+    # ------------------------------------------------------------ Microsoft Office 宏安全与受信任位置体检
+    def office_macro_scan(self) -> dict[str, Any]:
+        return office_macro_audit.scan_office_macro_audit()
+
+    # ------------------------------------------------------------ Windows 凭据保护配置体检
+    def credential_security_scan(self) -> dict[str, Any]:
+        return credential_security_audit.scan_credential_security()
+
+    # ------------------------------------------------------------ 应用程序控制与漏洞驱动阻止列表体检
+    def app_control_scan(self) -> dict[str, Any]:
+        return app_control_audit.scan_app_control()
+
+    # ------------------------------------------------------------ UAC 与管理员令牌策略体检
+    def uac_security_scan(self) -> dict[str, Any]:
+        return uac_security_audit.scan_uac_security()
+
+    # ------------------------------------------------------------ SMB 协议、签名与空会话安全体检
+    def smb_protocol_scan(self) -> dict[str, Any]:
+        return smb_protocol_audit.scan_smb_protocol()
+
+    # ------------------------------------------------------------ Windows 防火墙配置文件开关体检
+    def firewall_profile_scan(self) -> dict[str, Any]:
+        return firewall_profile_audit.scan_firewall_profile()
+
+    # ------------------------------------------------------------ 远程访问服务与 WinRM 安全配置体检
+    def remote_access_scan(self) -> dict[str, Any]:
+        return remote_access_audit.scan_remote_access()
+
+    # ------------------------------------------------------------ Netlogon 安全通道与域控 LDAP 体检
+    def netlogon_ldap_scan(self) -> dict[str, Any]:
+        return netlogon_ldap_audit.scan_netlogon_ldap()
+
+    # ------------------------------------------------------------ PowerShell 日志与执行策略体检
+    def powershell_policy_scan(self) -> dict[str, Any]:
+        return powershell_policy_audit.scan_powershell_policy()
+
+    # ------------------------------------------------------------ Defender 攻击面缩减体检
+    def attack_surface_scan(self) -> dict[str, Any]:
+        return attack_surface_audit.scan_attack_surface()
+
+    # ------------------------------------------------------------ Winlogon 登录链完整性体检
+    def winlogon_integrity_scan(self) -> dict[str, Any]:
+        return winlogon_integrity_audit.scan_winlogon_integrity()
+
+    # ------------------------------------------------------------ SmartScreen 信誉防护体检
+    def smartscreen_scan(self) -> dict[str, Any]:
+        return smartscreen_audit.scan_smartscreen()
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

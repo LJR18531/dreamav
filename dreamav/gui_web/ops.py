@@ -29,7 +29,7 @@ _LOCK = threading.RLock()
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 AUTO_CLEAN_DEFAULT_DAYS = 30
 AUTO_CLEAN_MIN_DAYS = 1
-AUTO_CLEAN_MAX_DAYS = 3650
+AUTO_CLEAN_MAX_DAYS = 365
 AUTO_CLEAN_CHECK_INTERVAL = 3600  # 每小时最多检查一次自动清理策略
 REPORT_TICK_INTERVAL = 30
 
@@ -863,6 +863,9 @@ def _derive_trust_items(store, meta: dict[str, dict[str, Any]], now: float,
                 reason = "路径无法读取"
         ttl_hours = float(m.get("ttl_hours") or 0.0)
         items.append({
+            "key": sha,
+            "is_path": False,
+            "exclusion_id": "",
             "sha256": sha,
             "path": path,
             "size": int(entry.size or 0),
@@ -883,6 +886,75 @@ def _derive_trust_items(store, meta: dict[str, dict[str, Any]], now: float,
                 "changed": "内容变化", "expired": "已过期",
             }.get(status, status),
             "reason": reason,
+        })
+    return items
+
+
+def _parse_stamp(value: Any) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return time.mktime(time.strptime(text[:19], fmt))
+        except (ValueError, OverflowError):
+            continue
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _path_trust_items(now: float, check_paths: bool = True) -> list[dict[str, Any]]:
+    """原「扫描排除」的目录/文件路径豁免，合并展示在信任区列表里。
+
+    单个文件走内容哈希信任（_derive_trust_items）；只有按路径直接跳过的目录
+    （以及历史遗留的文件排除项）从这里进入信任区列表，统一在信任区里查看、
+    选择与移除。
+    """
+    try:
+        from ..scan import exclusions
+
+        rows = exclusions.list_items()
+    except Exception:  # noqa: BLE001
+        rows = []
+    items: list[dict[str, Any]] = []
+    for row in rows or []:
+        path = str(row.get("path") or "")
+        if not path:
+            continue
+        kind = "dir" if str(row.get("kind") or "").lower() == "dir" else "file"
+        exists = True
+        if check_paths:
+            try:
+                exists = Path(path).exists()
+            except OSError:
+                exists = False
+        stamp = _parse_stamp(row.get("created_at")) or 0.0
+        item_id = str(row.get("id") or "")
+        items.append({
+            "key": f"path:{item_id}",
+            "is_path": True,
+            "exclusion_id": item_id,
+            "sha256": "",
+            "path": path,
+            "size": 0,
+            "source": "trust",
+            "note": "",
+            "created": stamp,
+            "last_seen": stamp,
+            "kind": kind,
+            "kind_label": "目录" if kind == "dir" else "文件",
+            "ttl_hours": 0.0,
+            "temporary": False,
+            "expires_at": 0.0,
+            "expires_at_text": "",
+            "expired": False,
+            "status": "valid" if exists else "missing",
+            "status_label": "有效" if exists else "路径失效",
+            "reason": ("整个目录不参与手动/定时扫描；R3 主动防御不受影响。" if kind == "dir"
+                       else "该文件不参与手动/定时扫描；R3 主动防御不受影响。")
+                      if exists else "路径不存在（该路径豁免已失效）",
         })
     return items
 
@@ -932,7 +1004,7 @@ def trust_enhanced(data_dir: Path | str | None = None, *, query: str = "", kind:
                   f"临时信任到期自动移除 {removed} 条", ok=not errors,
                   extra={"removed": removed, "errors": errors})
             meta = trust_meta_load(data_dir)
-        all_items = _derive_trust_items(store, meta, now)
+        all_items = _derive_trust_items(store, meta, now) + _path_trust_items(now)
         qtext = str(query or "").strip().lower()
         kind = str(kind or "all").lower()
         status = str(status or "all").lower()
@@ -940,7 +1012,7 @@ def trust_enhanced(data_dir: Path | str | None = None, *, query: str = "", kind:
         for item in all_items:
             if kind == "temporary" and not item["temporary"]:
                 continue
-            if kind in ("file", "hash", "process") and item["kind"] != kind:
+            if kind in ("file", "hash", "process", "dir") and item["kind"] != kind:
                 continue
             if status == "invalid" and item["status"] not in ("missing", "changed"):
                 continue
@@ -957,16 +1029,18 @@ def trust_enhanced(data_dir: Path | str | None = None, *, query: str = "", kind:
                     continue
             filtered.append(item)
         key = str(sort or "newest").lower()
+        def _row_key(row: dict[str, Any]) -> str:
+            return str(row.get("key") or row.get("sha256") or "")
         if key == "oldest":
-            filtered.sort(key=lambda x: (x["created"], x["sha256"]))
+            filtered.sort(key=lambda x: (x["created"], _row_key(x)))
         elif key == "name":
-            filtered.sort(key=lambda x: (Path(x["path"]).name.lower() if x["path"] else x["sha256"], x["path"]))
+            filtered.sort(key=lambda x: (Path(x["path"]).name.lower() if x["path"] else _row_key(x), x["path"]))
         elif key == "expires":
-            filtered.sort(key=lambda x: (x["expires_at"] or 10**15, x["sha256"]))
+            filtered.sort(key=lambda x: (x["expires_at"] or 10**15, _row_key(x)))
         elif key == "size":
-            filtered.sort(key=lambda x: (-x["size"], x["sha256"]))
+            filtered.sort(key=lambda x: (-x["size"], _row_key(x)))
         else:
-            filtered.sort(key=lambda x: (-x["last_seen"], x["sha256"]))
+            filtered.sort(key=lambda x: (-x["last_seen"], _row_key(x)))
         try:
             limit_n = max(1, min(int(limit), 2000))
         except (TypeError, ValueError):
@@ -976,6 +1050,8 @@ def trust_enhanced(data_dir: Path | str | None = None, *, query: str = "", kind:
             "shown": len(filtered),
             "file": sum(1 for x in all_items if x["kind"] == "file"),
             "hash": sum(1 for x in all_items if x["kind"] == "hash"),
+            "dir": sum(1 for x in all_items if x["kind"] == "dir"),
+            "path": sum(1 for x in all_items if x.get("is_path")),
             "temporary": sum(1 for x in all_items if x["temporary"]),
             "invalid": sum(1 for x in all_items if x["status"] in ("missing", "changed")),
             "expired": sum(1 for x in all_items if x["status"] == "expired"),
@@ -998,7 +1074,7 @@ def trust_cleanup(data_dir: Path | str | None = None, *, scope: str = "invalid",
         store.import_legacy()
         meta = trust_meta_load(data_dir)
         now = _now()
-        items = _derive_trust_items(store, meta, now)
+        items = _derive_trust_items(store, meta, now) + _path_trust_items(now)
         scope = str(scope or "invalid").lower()
         if scope not in ("invalid", "expired", "all"):
             scope = "invalid"
@@ -1017,9 +1093,10 @@ def trust_cleanup(data_dir: Path | str | None = None, *, scope: str = "invalid",
         seen = set()
         unique = []
         for item in candidates:
-            if item["sha256"] in seen:
+            row_key = str(item.get("key") or item.get("sha256") or "")
+            if not row_key or row_key in seen:
                 continue
-            seen.add(item["sha256"])
+            seen.add(row_key)
             unique.append(item)
         candidates = unique[:5000]
         if dry_run:
@@ -1028,14 +1105,35 @@ def trust_cleanup(data_dir: Path | str | None = None, *, scope: str = "invalid",
                     "note": "仅预览，未移除任何信任条目"}
         if not confirm:
             return {"ok": False, "error": "清理信任条目需要明确确认（confirm=true）"}
-        digests = [x["sha256"] for x in candidates]
-        removed, errors = _trust_remove_hashes(store, data_dir, digests)
+        path_items = [x for x in candidates if x.get("is_path")]
+        digests = [x["sha256"] for x in candidates if not x.get("is_path")]
+        removed = 0
+        errors: list[str] = []
+        if digests:
+            removed, hash_errors = _trust_remove_hashes(store, data_dir, digests)
+            errors.extend(hash_errors)
+        remaining_paths = 0
+        try:
+            from ..scan import exclusions
+
+            for item in path_items:
+                try:
+                    if exclusions.remove(str(item.get("exclusion_id") or "")):
+                        removed += 1
+                    else:
+                        errors.append(f"{item.get('path') or item.get('key')}: 条目不存在")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{item.get('path') or item.get('key')}: {exc}")
+            remaining_paths = len(exclusions.list_items())
+        except Exception as exc:  # noqa: BLE001
+            if path_items:
+                errors.append(f"路径信任存储不可用：{exc}")
         audit(data_dir, "trust", "cleanup",
               f"清理 {scope} 信任条目 {removed} 条，失败 {len(errors)} 条",
               ok=not errors, extra={"scope": scope, "removed": removed, "errors": errors[:20]})
         return {"ok": not errors, "dry_run": False, "scope": scope, "removed": removed,
                 "count": removed, "errors": errors[:20],
-                "remaining": len(store.hashes)}
+                "remaining": len(store.hashes) + remaining_paths}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1518,7 +1616,7 @@ _BACKUP_LABELS = {
     "data/guard/rules.json": "规则中心规则",
     "data/trust/trust.json": "信任库",
     "data/models/hash_whitelist.txt": "引擎哈希白名单",
-    "data/exclusions.json": "扫描排除项",
+    "data/exclusions.json": "目录 / 文件路径豁免（信任区）",
     "data/schedules.json": "扫描计划",
     "data/scan_plans.json": "扫描方案",
     "data/rules/url_blacklist.json": "恶意网址库",
@@ -2151,3 +2249,99 @@ def audit_tail(data_dir: Path | str, limit: int = 80) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
     return out
+
+# ================================================================== 12. 开机自启（HKCU Run）
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "DreamAV"
+_AUTOSTART_LAUNCHER = "dreamav_autostart.pyw"
+
+
+def autostart_supported() -> bool:
+    return os.name == "nt"
+
+
+def _autostart_launcher(data_dir: Path | str) -> Path:
+    return _ops_dir(data_dir) / _AUTOSTART_LAUNCHER
+
+
+def _write_autostart_launcher(data_dir: Path | str) -> Path:
+    """写一个 pythonw 启动脚本：不依赖当前工作目录，双击/开机自启都能找到工程。"""
+    from ..config import PROJECT_ROOT
+
+    launcher = _autostart_launcher(data_dir)
+    text = (
+        "# DreamAV 开机自启启动脚本（由设置页自动生成，可删除）\n"
+        "import sys\n"
+        f"sys.path.insert(0, {str(PROJECT_ROOT)!r})\n"
+        "from dreamav.gui_web.app import run\n"
+        "raise SystemExit(run())\n"
+    )
+    launcher.write_text(text, encoding="utf-8")
+    return launcher
+
+
+def autostart_command(data_dir: Path | str) -> str:
+    import sys
+
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    if not pythonw.is_file():
+        pythonw = exe
+    launcher = _write_autostart_launcher(data_dir)
+    return f'"{pythonw}" "{launcher}"'
+
+
+def autostart_status(data_dir: Path | str) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "ok": True, "supported": autostart_supported(), "enabled": False,
+        "command": "", "expected_command": "", "launcher": str(_autostart_launcher(data_dir)),
+        "note": "开机登录后自动启动 DreamAV 图形界面，关闭窗口会驻留托盘继续防护与定时任务。",
+    }
+    if not autostart_supported():
+        base["note"] = "仅 Windows 支持开机自启。"
+        return base
+    try:
+        import winreg
+
+        base["expected_command"] = autostart_command(data_dir)
+    except Exception as exc:  # noqa: BLE001
+        base["expected_command"] = ""
+        base["error"] = f"生成启动命令失败：{exc}"
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            value, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            command = str(value or "")
+        base["command"] = command
+        base["enabled"] = bool(command.strip())
+    except FileNotFoundError:
+        base["enabled"] = False
+    except OSError as exc:
+        base["ok"] = False
+        base["error"] = f"读取开机自启注册表失败：{exc}"
+    return base
+
+
+def autostart_set(data_dir: Path | str, enabled: Any = False) -> dict[str, Any]:
+    if not autostart_supported():
+        return {"ok": False, "error": "仅 Windows 支持开机自启", "supported": False}
+    enabled = bool(enabled)
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                command = autostart_command(data_dir)
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"写入开机自启注册表失败：{exc}", "supported": True}
+    audit(data_dir, "settings", "autostart", "开启开机自启" if enabled else "关闭开机自启", ok=True)
+    return autostart_status(data_dir)

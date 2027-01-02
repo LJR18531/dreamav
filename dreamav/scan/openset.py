@@ -40,7 +40,6 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -303,7 +302,6 @@ class OpenSetGate:
         gray_low = float(kwargs.get("gray_low", 0.05))
         gray_high = float(kwargs.get("gray_high", 0.75))
         suspicious_floor = float(kwargs.get("suspicious_floor", 0.35))
-        malicious_threshold = float(kwargs.get("malicious_threshold", 0.75))
         for ts, ev in zip(ts_arr, evs):
             ts = float(ts)
             in_gray = bool(gray_low <= ts < gray_high)
