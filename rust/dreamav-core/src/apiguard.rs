@@ -1249,6 +1249,7 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "setdlldirectorya" => ("SetDllDirectoryA", "module_load", "module"),
         "setdlldirectoryw" => ("SetDllDirectoryW", "module_load", "module"),
         "adddlldirectory" => ("AddDllDirectory", "module_load", "module"),
+        "setdefaultdlldirectories" => ("SetDefaultDllDirectories", "module_load", "module"),
         "cryptunprotectdata" => ("CryptUnprotectData", "dpapi_decrypt", "credential"),
         "ntsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
         "zwnsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
@@ -1470,6 +1471,7 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "SetDllDirectoryA",
         "SetDllDirectoryW",
         "AddDllDirectory",
+        "SetDefaultDllDirectories",
         "CryptUnprotectData",
         "NtSetInformationThread",
         "NtSetInformationProcess",
@@ -4344,6 +4346,21 @@ fn dll_side_load_finding(context: &Normalized) -> Option<(&'static str, &'static
     if context.operation != "module_load" {
         return None;
     }
+    let caller = normalize_path_text(&context.caller_image);
+    let trusted = !caller.is_empty() && is_windows_owned_path(&caller);
+    if context.api_name == "SetDefaultDllDirectories" {
+        if context.desired_access != 0 || trusted {
+            return None;
+        }
+        return Some((
+            "high",
+            "DLL 安全搜索顺序被降级",
+            format!(
+                "进程 {} 通过 SetDefaultDllDirectories(0) 清除安全 DLL 搜索顺序，后续加载可能优先命中当前目录或 PATH 中的同名模块。",
+                if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+            ),
+        ));
+    }
     let mut module = normalize_path_text(&context.module);
     if module.is_empty() {
         return None;
@@ -4357,8 +4374,6 @@ fn dll_side_load_finding(context: &Normalized) -> Option<(&'static str, &'static
     if module.is_empty() {
         return None;
     }
-    let caller = normalize_path_text(&context.caller_image);
-    let trusted = !caller.is_empty() && is_windows_owned_path(&caller);
     if matches!(
         context.api_name.as_str(),
         "SetDllDirectoryA" | "SetDllDirectoryW" | "AddDllDirectory"

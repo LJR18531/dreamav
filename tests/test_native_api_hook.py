@@ -1124,13 +1124,16 @@ def test_native_dll_search_path_and_relative_module_blocked(tmp_path):
         peer = registry.get(PEER_A)
         _create_api_block_rule(service, peer, {
             "operations": ["module_load"],
-            "apis": ["SetDllDirectoryW", "AddDllDirectory", "LdrLoadDll"],
+            "apis": ["SetDllDirectoryW", "AddDllDirectory", "SetDefaultDllDirectories", "LdrLoadDll"],
             "remote_only": False,
         }, "partner.alpha.native_dll_search_block")
         cases = [
             ("setdlldir", "SetDllDirectoryW"),
             ("adddlldir", "AddDllDirectory"),
+            ("setdefaultdlldirs", "SetDefaultDllDirectories"),
             ("ldrloadrel", "LdrLoadDll"),
+            ("ldrloadcwd", "LdrLoadDll"),
+            ("ldrloadpath", "LdrLoadDll"),
         ]
         for operation, api_name in cases:
             payload = _run_probe(pipe_name, operation=operation)
@@ -1140,7 +1143,13 @@ def test_native_dll_search_path_and_relative_module_blocked(tmp_path):
             assert payload["blocked"] == 1, (operation, payload)
             assert payload["ok"] == 0, (operation, payload)
             assert payload["last_error"] == 5, (operation, payload)
-            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            recent_list = service.handle_request(peer, "api_guard.status", {})["recent"]
+            matches = [
+                row for row in recent_list
+                if row.get("api") == api_name and row.get("operation") == "module_load"
+            ]
+            assert matches, (operation, api_name, recent_list[-3:])
+            recent = matches[-1]
             assert recent["api"] == api_name, (operation, recent)
             assert recent["operation"] == "module_load", (operation, recent)
             assert recent["block"] is True, (operation, recent)
@@ -1148,9 +1157,22 @@ def test_native_dll_search_path_and_relative_module_blocked(tmp_path):
         by_api = _alerts_by_api(alerts)
         assert by_api["SetDllDirectoryW"]["module"].lower().endswith("dreamavdllprobe")
         assert by_api["AddDllDirectory"]["module"].lower().endswith("dreamavdllprobe")
+        assert by_api["SetDefaultDllDirectories"]["desired_access"] == 0
         # 相对路径加载必须被解析为绝对路径后上报，而不是像旧版一样直接放过。
         assert by_api["LdrLoadDll"]["module"].lower().endswith("dreamavprobefake.dll")
         assert ":\\" in by_api["LdrLoadDll"]["module"]
+        # 当前目录/PATH 中的裸模块名候选文件必须解析为完整路径并上报，防止搜索路径劫持。
+        cwd_objects = [
+            alert["event"]["object"] for alert in alerts
+            if "api:LdrLoadDll" in alert["event"].get("labels", [])
+            and str(alert["event"]["object"].get("module", "")).lower()
+            .endswith("dreamavcwdprobe.dll")
+        ]
+        assert len(cwd_objects) >= 2, cwd_objects
+        for obj in cwd_objects:
+            module = str(obj["module"]).lower()
+            assert ":\\" in module, module
+            assert "\\temp\\" in module, module
         assert not by_api["LdrLoadDll"]["module"].startswith(".\\")
     finally:
         _stop_loader(server, thread)

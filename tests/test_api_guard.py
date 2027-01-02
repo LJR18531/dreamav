@@ -1831,6 +1831,35 @@ def test_dll_sideload_detector_covers_hijack_relative_unc_and_recycle_paths():
 
 
 @pytest.mark.parametrize("backend", _guard_backends())
+def test_set_default_dll_directories_zero_blocked_only_for_untrusted_caller(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        res = guard.ingest(_api(
+            "SetDefaultDllDirectories", pid=3003, target=3003,
+            image=r"C:\Users\Public\dropper.exe", desired_access=0,
+            synchronous=True), now=100.0)
+    finally:
+        guard.close()
+    assert [row["detector"] for row in res["findings"]] == ["dll_side_load_abuse"], res
+    assert res["findings"][0]["severity"] == "high"
+    assert res["findings"][0]["title"] == "DLL 安全搜索顺序被降级"
+    assert res["decision"]["action"] == "block"
+    benign = [
+        ("trusted_caller", r"C:\Windows\System32\regsvr32.exe", 0),
+        ("safe_flags", r"C:\Users\Public\dropper.exe", 0x1000),
+    ]
+    for name, caller, flags in benign:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                "SetDefaultDllDirectories", pid=3004, target=3004,
+                image=caller, desired_access=flags, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (name, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
 def test_low_risk_hook_id_with_suspicious_module_is_blocked(backend):
     guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
     try:

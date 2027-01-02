@@ -838,6 +838,7 @@ _API_TABLE: dict[str, tuple[str, str, str]] = {
     "setdlldirectorya": ("SetDllDirectoryA", "module_load", "module"),
     "setdlldirectoryw": ("SetDllDirectoryW", "module_load", "module"),
     "adddlldirectory": ("AddDllDirectory", "module_load", "module"),
+    "setdefaultdlldirectories": ("SetDefaultDllDirectories", "module_load", "module"),
     "cryptunprotectdata": ("CryptUnprotectData", "dpapi_decrypt", "credential"),
     "ntsetinformationthread": ("NtSetInformationThread", "defense_evasion", "other"),
     "zwnsetinformationthread": ("NtSetInformationThread", "defense_evasion", "other"),
@@ -1809,6 +1810,19 @@ def _dll_side_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | No
     obj = context["object"]
     if str(api.get("operation") or "") != "module_load":
         return None
+    api_name = str(api.get("name") or "")
+    caller = _normalize_path_text(context["subject"].get("image"))
+    trusted = bool(caller) and _is_windows_owned_path(caller)
+    if api_name == "SetDefaultDllDirectories":
+        # flags=0 清除安全 DLL 搜索顺序，恢复 exe 目录/CWD/PATH 优先，易被白加黑侧加载利用。
+        if int(obj.get("desired_access") or 0) != 0 or trusted:
+            return None
+        return (
+            "high",
+            "DLL 安全搜索顺序被降级",
+            f"进程 {caller or '(未知映像)'} 通过 SetDefaultDllDirectories(0) 清除安全 DLL "
+            "搜索顺序，后续加载可能优先命中当前目录或 PATH 中的同名模块。",
+        )
     module = _normalize_path_text(obj.get("module"))
     if not module:
         return None
@@ -1817,9 +1831,6 @@ def _dll_side_load_finding(context: dict[str, Any]) -> tuple[str, str, str] | No
             module = module[len(prefix):]
     if not module:
         return None
-    api_name = str(api.get("name") or "")
-    caller = _normalize_path_text(context["subject"].get("image"))
-    trusted = bool(caller) and _is_windows_owned_path(caller)
     if api_name in _DLL_SEARCH_PATH_APIS:
         # DLL 搜索路径劫持：SetDllDirectory/AddDllDirectory 指向临时/公共/下载/回收站、
         # UNC、相对/上级遍历或盘符相对路径；SetDllDirectoryW(NULL) 恢复默认不在此列。

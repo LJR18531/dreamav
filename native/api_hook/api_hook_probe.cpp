@@ -66,7 +66,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (peer_id.empty() || secret_hex.empty()) {
         std::fwprintf(stderr, L"usage: api_hook_probe --pipe <name> --peer <id> "
-                              L"--secret-hex <hex> [--operation write|alloc|heapgrow|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe|terminate|ntterminate|regdelete|regdeletekey|ntregdelete|ntregdeletekey|driverload|deletefile|movefile|fileinfo|ntfileinfo|devopen|rawdriveopen|rawntopen|rawntpart|deviceio|ntdeviceio|ntfslock|ntfsdismount|devicewrite|ntdevicewrite|ntwritegather|devmapwrite|ntsectionex|dupdevicewrite|reldevicewrite|driverunload|ldrload|ldrloadrel|setdlldir|adddlldir|ntcreateprocessex|hardlink|symlink|allocvmex|mapviewex|unmapviewex|ntcreatethread|apcex|apcex2|queuedapc2|wow64setctx|wow64suspend|ntalertresume|ntsuspendproc|ntresumeproc|rtlreflection|ntcreateprocess|threadhide|section|regcreate|regsetkey]\n");
+                              L"--secret-hex <hex> [--operation write|alloc|heapgrow|regset|process|token|tokenpriv|tokeninfo|ntwrite|ntregset|pipeopen|pipecreate|ntpipe|terminate|ntterminate|regdelete|regdeletekey|ntregdelete|ntregdeletekey|driverload|deletefile|movefile|fileinfo|ntfileinfo|devopen|rawdriveopen|rawntopen|rawntpart|deviceio|ntdeviceio|ntfslock|ntfsdismount|devicewrite|ntdevicewrite|ntwritegather|devmapwrite|ntsectionex|dupdevicewrite|reldevicewrite|driverunload|ldrload|ldrloadrel|ldrloadcwd|ldrloadpath|setdlldir|adddlldir|setdefaultdlldirs|ntcreateprocessex|hardlink|symlink|allocvmex|mapviewex|unmapviewex|ntcreatethread|apcex|apcex2|queuedapc2|wow64setctx|wow64suspend|ntalertresume|ntsuspendproc|ntresumeproc|rtlreflection|ntcreateprocess|threadhide|section|regcreate|regsetkey]\n");
         return 2;
     }
 
@@ -1156,6 +1156,21 @@ int wmain(int argc, wchar_t** argv) {
                     last_error = ok ? 0 : GetLastError();
                 }
             }
+        } else if (operation == L"setdefaultdlldirs") {
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            if (k32 == nullptr) {
+                last_error = ERROR_MOD_NOT_FOUND;
+            } else {
+                using Fn = BOOL(WINAPI*)(DWORD);
+                auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+                    GetProcAddress(k32, "SetDefaultDllDirectories")));
+                if (fn == nullptr) {
+                    last_error = ERROR_PROC_NOT_FOUND;
+                } else {
+                    ok = fn(0) != FALSE;
+                    last_error = ok ? 0 : GetLastError();
+                }
+            }
         } else if (operation == L"ldrloadrel") {
             using LdrLoadDllFn = NTSTATUS(NTAPI*)(PWSTR, PULONG, PUNICODE_STRING, PVOID*);
             HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -1179,6 +1194,76 @@ int wmain(int argc, wchar_t** argv) {
                 last_error = status == static_cast<NTSTATUS>(0xC0000022u)
                     ? ERROR_ACCESS_DENIED
                     : (ok ? 0 : static_cast<DWORD>(status));
+            }
+        } else if (operation == L"ldrloadcwd" || operation == L"ldrloadpath") {
+            using LdrLoadDllFn = NTSTATUS(NTAPI*)(PWSTR, PULONG, PUNICODE_STRING, PVOID*);
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            auto ldr_load_dll = ntdll != nullptr
+                ? reinterpret_cast<LdrLoadDllFn>(reinterpret_cast<void*>(
+                      GetProcAddress(ntdll, "LdrLoadDll")))
+                : nullptr;
+            wchar_t temp[MAX_PATH] = {0};
+            if (ldr_load_dll == nullptr) {
+                last_error = ERROR_PROC_NOT_FOUND;
+            } else if (GetTempPathW(MAX_PATH, temp) == 0) {
+                last_error = ERROR_PATH_NOT_FOUND;
+            } else {
+                std::wstring temp_dir(temp);
+                while (!temp_dir.empty() && temp_dir.back() == L'\\') {
+                    temp_dir.pop_back();
+                }
+                const std::wstring probe_file = temp_dir + L"\\DreamAVCwdProbe.dll";
+                HANDLE file_handle = CreateFileW(
+                    probe_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file_handle == INVALID_HANDLE_VALUE) {
+                    last_error = GetLastError();
+                } else {
+                    CloseHandle(file_handle);
+                    wchar_t saved_cwd[600] = {0};
+                    const DWORD saved_cwd_len = GetCurrentDirectoryW(600, saved_cwd);
+                    std::wstring old_path;
+                    const DWORD path_needed = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+                    if (path_needed > 0) {
+                        old_path.resize(path_needed);
+                        const DWORD path_got = GetEnvironmentVariableW(
+                            L"PATH", old_path.data(), path_needed);
+                        if (path_got > 0 && path_got < path_needed) {
+                            old_path.resize(path_got);
+                        } else {
+                            old_path.clear();
+                        }
+                    }
+                    if (operation == L"ldrloadcwd") {
+                        SetCurrentDirectoryW(temp_dir.c_str());
+                    } else {
+                        const std::wstring new_path = old_path.empty()
+                            ? temp_dir : temp_dir + L";" + old_path;
+                        SetEnvironmentVariableW(L"PATH", new_path.c_str());
+                    }
+                    std::wstring module_path = L"DreamAVCwdProbe.dll";
+                    UNICODE_STRING module_name{};
+                    module_name.Buffer = module_path.data();
+                    module_name.Length =
+                        static_cast<USHORT>(module_path.size() * sizeof(wchar_t));
+                    module_name.MaximumLength =
+                        static_cast<USHORT>(module_name.Length + sizeof(wchar_t));
+                    PVOID base = nullptr;
+                    const NTSTATUS status =
+                        ldr_load_dll(nullptr, nullptr, &module_name, &base);
+                    if (operation == L"ldrloadcwd") {
+                        if (saved_cwd_len > 0 && saved_cwd_len < 600) {
+                            SetCurrentDirectoryW(saved_cwd);
+                        }
+                    } else if (!old_path.empty()) {
+                        SetEnvironmentVariableW(L"PATH", old_path.c_str());
+                    }
+                    DeleteFileW(probe_file.c_str());
+                    ok = status >= 0;
+                    last_error = status == static_cast<NTSTATUS>(0xC0000022u)
+                        ? ERROR_ACCESS_DENIED
+                        : (ok ? 0 : static_cast<DWORD>(status));
+                }
             }
         } else if (operation == L"ntcreateprocessex") {
             using NtCreateProcessExFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,

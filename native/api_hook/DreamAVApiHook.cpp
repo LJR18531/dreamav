@@ -1833,6 +1833,7 @@ using FnInternetOpenUrlA = HINTERNET(WINAPI*)(HINTERNET, LPCSTR, LPCSTR, DWORD, 
 using FnWinHttpConnect = HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
 using FnLdrLoadDll = NTSTATUS(NTAPI*)(PWSTR, PULONG, PUNICODE_STRING, PVOID*);
 using FnSetDllDirectoryW = BOOL(WINAPI*)(LPCWSTR);
+using FnSetDefaultDllDirectories = BOOL(WINAPI*)(DWORD);
 using FnSetDllDirectoryA = BOOL(WINAPI*)(LPCSTR);
 using FnAddDllDirectory = DLL_DIRECTORY_COOKIE(WINAPI*)(PCWSTR);
 using FnCryptUnprotectData = BOOL(WINAPI*)(DATA_BLOB*, LPWSTR*, DATA_BLOB*, LPVOID,
@@ -1977,6 +1978,7 @@ FnInternetOpenUrlA p_InternetOpenUrlA = nullptr;
 FnWinHttpConnect p_WinHttpConnect = nullptr;
 FnLdrLoadDll p_LdrLoadDll = nullptr;
 FnSetDllDirectoryW p_SetDllDirectoryW = nullptr;
+FnSetDefaultDllDirectories p_SetDefaultDllDirectories = nullptr;
 FnSetDllDirectoryA p_SetDllDirectoryA = nullptr;
 FnAddDllDirectory p_AddDllDirectory = nullptr;
 FnCryptUnprotectData p_CryptUnprotectData = nullptr;
@@ -4744,6 +4746,30 @@ bool IsSuspiciousDllSearchPathWide(const std::wstring& path) {
 }
 
 // 返回需要上报的模块路径；空字符串表示可信系统/程序目录路径，无需上报。
+bool TryExistingBareModuleCandidate(const std::wstring& dir, const std::wstring& name,
+                                    std::wstring* out) {
+    if (dir.empty() || name.empty() || out == nullptr) {
+        return false;
+    }
+    std::wstring base = dir;
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    if (base.empty()) {
+        return false;
+    }
+    const std::wstring candidate = base + L"\\" + name;
+    const DWORD attrs = GetFileAttributesW(candidate.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    if (!IsAbsoluteNonSystemModulePath(candidate)) {
+        return false;
+    }
+    *out = candidate;
+    return true;
+}
+
 std::wstring ResolveModuleLoadReportPath(const std::wstring& path) {
     if (path.empty() || path.size() > 1024) {
         return L"";
@@ -4779,24 +4805,80 @@ std::wstring ResolveModuleLoadReportPath(const std::wstring& path) {
         std::wstring resolved(full, n);
         return IsAbsoluteNonSystemModulePath(resolved) ? resolved : L"";
     }
-    // 裸模块名：加载器优先搜索可执行文件所在目录；仅在候选文件真实存在且
-    // 位于系统/Program Files 之外时上报，避免对系统 DLL 的大规模噪声。
+    // 裸模块名：按加载器顺序检查可执行文件目录、系统目录、当前目录与 PATH。
+    // 只有在候选文件真实存在且位于系统/Program Files 之外时上报，避免对系统 DLL 的
+    // 大规模噪声；同时防止攻击者通过 SetCurrentDirectory/PATH 劫持裸模块名加载。
     wchar_t exe_path[600]{};
     const DWORD len = GetModuleFileNameW(nullptr, exe_path, 600);
-    if (len == 0 || len >= 600) {
-        return L"";
+    std::wstring found;
+    if (len > 0 && len < 600) {
+        std::wstring exe(exe_path, len);
+        const size_t slash = exe.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            if (TryExistingBareModuleCandidate(exe.substr(0, slash + 1), path, &found)) {
+                return found;
+            }
+        }
     }
-    std::wstring exe(exe_path, len);
-    const size_t slash = exe.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) {
-        return L"";
+    // 系统目录和 Windows 目录优先于当前目录/PATH，若系统侧存在同名模块则不会走
+    // 后续搜索路径，不应把 CWD/PATH 中的同名文件误报为劫持。
+    wchar_t windows_dir[600]{};
+    const UINT win_len = GetWindowsDirectoryW(windows_dir, 600);
+    if (win_len > 0 && win_len < 600) {
+        const std::wstring win_base(windows_dir, win_len);
+        for (const wchar_t* subdir : {L"\\System32\\", L"\\SysWOW64\\", L"\\System\\"}) {
+            const std::wstring system_candidate = win_base + subdir + path;
+            const DWORD attrs = GetFileAttributesW(system_candidate.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES
+                && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                return L"";
+            }
+        }
     }
-    std::wstring candidate = exe.substr(0, slash + 1) + path;
-    const DWORD attrs = GetFileAttributesW(candidate.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return L"";
+    wchar_t cwd_buf[600]{};
+    const DWORD cwd_len = GetCurrentDirectoryW(600, cwd_buf);
+    if (cwd_len > 0 && cwd_len < 600) {
+        if (TryExistingBareModuleCandidate(std::wstring(cwd_buf, cwd_len), path, &found)) {
+            return found;
+        }
     }
-    return IsAbsoluteNonSystemModulePath(candidate) ? candidate : L"";
+    const DWORD path_len = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (path_len > 0 && path_len < 32768) {
+        std::wstring env_path(path_len, L'\0');
+        const DWORD got = GetEnvironmentVariableW(L"PATH", env_path.data(), path_len);
+        if (got > 0 && got < path_len) {
+            env_path.resize(got);
+        } else {
+            env_path.clear();
+        }
+        size_t start = 0;
+        while (start <= env_path.size()) {
+            const size_t sep = env_path.find(L';', start);
+            std::wstring entry = env_path.substr(
+                start, sep == std::wstring::npos ? std::wstring::npos : sep - start);
+            size_t first = entry.find_first_not_of(L" \t\"");
+            size_t last = entry.find_last_not_of(L" \t\"");
+            if (first != std::wstring::npos && last != std::wstring::npos && last >= first) {
+                entry = entry.substr(first, last - first + 1);
+                wchar_t expanded[1024]{};
+                const DWORD exp_len = ExpandEnvironmentStringsW(entry.c_str(), expanded, 1024);
+                std::wstring dir = entry;
+                if (exp_len > 0 && exp_len <= 1024) {
+                    dir.assign(expanded, exp_len > 0 ? exp_len - 1 : 0);
+                }
+                const bool absolute_dir = (dir.size() >= 3 && dir[1] == L':' && dir[2] == L'\\')
+                    || dir.rfind(L"\\\\", 0) == 0;
+                if (absolute_dir && TryExistingBareModuleCandidate(dir, path, &found)) {
+                    return found;
+                }
+            }
+            if (sep == std::wstring::npos) {
+                break;
+            }
+            start = sep + 1;
+        }
+    }
+    return L"";
 }
 
 // ---------------------------------------------------------------- process execution detours
@@ -6381,6 +6463,23 @@ BOOL WINAPI Detour_SetDllDirectoryA(LPCSTR lpPathName) {
     return p_SetDllDirectoryA(lpPathName);
 }
 
+BOOL WINAPI Detour_SetDefaultDllDirectories(DWORD DirectoryFlags) {
+    if (t_in_hook > 0 || p_SetDefaultDllDirectories == nullptr) {
+        return p_SetDefaultDllDirectories != nullptr
+            ? p_SetDefaultDllDirectories(DirectoryFlags) : FALSE;
+    }
+    HookGuard guard;
+    std::string event = BuildEvent("SetDefaultDllDirectories");
+    event += ",\"operation\":\"module_load\"";
+    AppendU64Field(event, "desired_access", DirectoryFlags);
+    event += "}";
+    if (EvaluateEvent(event, "module_load", false)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return p_SetDefaultDllDirectories(DirectoryFlags);
+}
+
 DLL_DIRECTORY_COOKIE WINAPI Detour_AddDllDirectory(PCWSTR PathName) {
     if (t_in_hook > 0 || p_AddDllDirectory == nullptr) {
         return p_AddDllDirectory != nullptr ? p_AddDllDirectory(PathName) : nullptr;
@@ -6948,6 +7047,9 @@ void InstallAllHooks() {
     InstallOptional("AddDllDirectory", L"kernel32.dll", "AddDllDirectory",
                     reinterpret_cast<void*>(&Detour_AddDllDirectory),
                     reinterpret_cast<void**>(&p_AddDllDirectory));
+    InstallOptional("SetDefaultDllDirectories", L"kernel32.dll", "SetDefaultDllDirectories",
+                    reinterpret_cast<void*>(&Detour_SetDefaultDllDirectories),
+                    reinterpret_cast<void**>(&p_SetDefaultDllDirectories));
     InstallOptional("CryptUnprotectData", L"crypt32.dll", "CryptUnprotectData",
                     reinterpret_cast<void*>(&Detour_CryptUnprotectData),
                     reinterpret_cast<void**>(&p_CryptUnprotectData));
@@ -7120,6 +7222,7 @@ void ClearFunctionPointers() {
     p_WinHttpConnect = nullptr;
     p_LdrLoadDll = nullptr;
     p_SetDllDirectoryW = nullptr;
+    p_SetDefaultDllDirectories = nullptr;
     p_SetDllDirectoryA = nullptr;
     p_AddDllDirectory = nullptr;
     p_CryptUnprotectData = nullptr;
