@@ -62,6 +62,7 @@
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.1-5M19 4.8V9h-4.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.8 7.2h14.4M6.7 7.2l.7 10.5a1.8 1.8 0 0 0 1.8 1.7h5.6a1.8 1.8 0 0 0 1.8-1.7l.7-10.5M9.6 7.2V5.6c0-.9.7-1.6 1.6-1.6h1.6c.9 0 1.6.7 1.6 1.6v1.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4.6v10.2m0 0 3.6-3.5M12 14.8l-3.6-3.5M4.8 16.2v1.6a2 2 0 0 0 2 2h10.4a2 2 0 0 0 2-2v-1.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4.4 7.4c0-1.1.9-2 2-2h11.2c1.1 0 2 .9 2 2v10.2c0 1.1-.9 2-2 2H6.4c-1.1 0-2-.9-2-2V7.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M4.8 8.2h14.4M9.8 5.6v2.6M14.2 5.6v2.6M12 11.2v5.2m0 0 2.3-2.3M12 16.4l-2.3-2.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M13.6 4.8h5.6v5.6M19.2 4.8l-7.4 7.4M18 14v4.2a2 2 0 0 1-2 2H6.6a2 2 0 0 1-2-2V8.8a2 2 0 0 1 2-2H11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.4" y="8.4" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M15.6 8.4V6.6a2 2 0 0 0-2-2H6.6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h1.8" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 20 18.4H4L12 4.2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M12 9.2v4M12 16.2v.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
@@ -702,9 +703,21 @@
                 </label>
                 <label class="log-switch" title="每 2 秒自动刷新"><input type="checkbox" id="log-live" checked /><span>实时</span></label>
                 <label class="log-switch" title="长文本自动换行"><input type="checkbox" id="log-wrap" checked /><span>换行</span></label>
+                <label class="log-inline-select log-order-label" title="日志显示顺序（不影响导出内容的时间顺序）"><span>排序</span>
+                  <select id="log-order" class="select" aria-label="日志显示顺序">
+                    <option value="desc">最新在前</option>
+                    <option value="asc">最早在前</option>
+                  </select>
+                </label>
                 <span class="log-action-divider" aria-hidden="true"></span>
-                <button class="log-action-btn" type="button" id="btn-log-copy" title="复制当前筛选出的日志文本"><svg class="icon"><use href="#i-copy"/></svg><span>复制</span></button>
-                <button class="log-action-btn" type="button" id="btn-log-export" title="导出当前筛选结果为 TXT 文件"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                <button class="log-action-btn" type="button" id="btn-log-copy" title="按当前排序复制筛选出的日志文本"><svg class="icon"><use href="#i-copy"/></svg><span>复制</span></button>
+                <select id="log-export-format" class="select log-format-select" aria-label="单条导出格式" title="单条导出的文件格式">
+                  <option value="txt">TXT</option>
+                  <option value="json">JSON</option>
+                  <option value="csv">CSV</option>
+                </select>
+                <button class="log-action-btn" type="button" id="btn-log-export" title="按所选格式导出当前筛选结果"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                <button class="log-action-btn" type="button" id="btn-log-export-batch" title="选择多个日志来源批量导出为 ZIP 压缩包或合并为单个文件"><svg class="icon"><use href="#i-archive"/></svg><span>批量导出</span></button>
                 <button class="log-action-btn" type="button" id="btn-log-settings" title="设置日志大小上限、查看占用与清空全部日志"><svg class="icon"><use href="#i-sliders"/></svg><span id="btn-log-settings-label">日志大小</span></button>
                 <button class="log-action-btn log-action-danger" type="button" id="btn-log-clear" title="清空当前来源的日志"><svg class="icon"><use href="#i-trash"/></svg><span>清空</span></button>
               </div>
@@ -750,6 +763,54 @@
                     <span class="log-modal-footer-spacer"></span>
                     <button class="btn btn-sm btn-ghost" type="button" id="btn-log-settings-cancel">取消</button>
                     <button class="btn btn-sm btn-primary" type="button" id="btn-log-size-save">保存设置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="log-modal-backdrop" id="log-batch-modal" hidden>
+              <div class="log-modal log-modal-wide" role="dialog" aria-modal="true" aria-labelledby="log-batch-title">
+                <div class="log-modal-head">
+                  <span class="log-modal-icon" aria-hidden="true"><svg class="icon"><use href="#i-archive"/></svg></span>
+                  <div class="log-modal-head-text">
+                    <h3 id="log-batch-title">批量导出日志</h3>
+                    <p>一次导出多个日志来源；默认打成 ZIP（每个来源独立文件并附 manifest.json），也可合并为单个文件。</p>
+                  </div>
+                  <button class="log-modal-close" type="button" id="btn-log-batch-close" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
+                </div>
+                <div class="log-modal-body">
+                  <div class="log-batch-section">
+                    <div class="log-batch-head">
+                      <span class="log-batch-label">导出范围 <span class="log-batch-count" id="log-batch-count"></span></span>
+                      <span class="log-batch-tools">
+                        <button class="log-batch-link" type="button" id="btn-log-batch-all">全选可用</button>
+                        <button class="log-batch-link" type="button" id="btn-log-batch-none">清空</button>
+                      </span>
+                    </div>
+                    <div class="log-batch-sources" id="log-batch-sources" role="group" aria-label="选择要导出的日志来源"></div>
+                    <p class="log-modal-hint" id="log-batch-filter-hint"></p>
+                  </div>
+                  <div class="log-batch-options">
+                    <label class="log-batch-field" for="log-batch-format"><span>导出格式</span>
+                      <select id="log-batch-format" class="select">
+                        <option value="txt">TXT 文本</option>
+                        <option value="json">JSON 结构化</option>
+                        <option value="csv">CSV 表格</option>
+                      </select>
+                    </label>
+                    <label class="log-batch-check"><input type="checkbox" id="log-batch-merged" /><span>合并为单个文件（不勾选则打包为 ZIP 压缩包）</span></label>
+                  </div>
+                  <div class="log-batch-error" id="log-batch-error" role="alert" hidden></div>
+                  <div class="log-batch-history-wrap">
+                    <div class="log-batch-head">
+                      <span class="log-batch-label">最近导出</span>
+                      <span class="log-batch-hint">保存在本机，显示最近 12 条</span>
+                    </div>
+                    <div class="log-batch-history" id="log-batch-history"><div class="log-batch-empty">暂无导出记录</div></div>
+                  </div>
+                  <div class="log-modal-footer">
+                    <span class="log-modal-footer-spacer"></span>
+                    <button class="btn btn-sm btn-ghost" type="button" id="btn-log-batch-cancel">取消</button>
+                    <button class="btn btn-sm btn-primary" type="button" id="btn-log-batch-confirm"><svg class="icon"><use href="#i-archive"/></svg><span>开始批量导出</span></button>
                   </div>
                 </div>
               </div>

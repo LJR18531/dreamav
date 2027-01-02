@@ -656,3 +656,143 @@ def test_clear_log_ignores_live_handles_from_other_root(tmp_path: Path) -> None:
     assert center.query("guard")["records"] == []
     assert other_security.read_text(encoding="utf-8") == security_before
     assert other_guard.read_text(encoding="utf-8") == guard_before
+
+
+def test_log_center_batch_export_zip_manifest_and_merged(tmp_path: Path) -> None:
+    """批量导出：ZIP 内每源独立文件 + manifest，支持合并单文件与筛选条件。"""
+    import csv as csv_mod
+    import hashlib
+    import zipfile
+
+    _seed_logs(tmp_path)
+    center = LogCenter(tmp_path / "data")
+    export_dir = tmp_path / "data" / "reports" / "log_exports"
+
+    for fmt in ("txt", "json", "csv"):
+        res = center.export_batch(["security", "guard", "ops"], 50, fmt=fmt)
+        assert res["ok"] is True, res
+        assert res["mode"] == "zip" and res["merged"] is False and res["format"] == fmt
+        assert res["count"] == 6 and res["source"] == "batch"
+        target = Path(res["path"])
+        assert target.suffix == ".zip" and target.is_file()
+        assert res["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+        assert res["bytes"] == target.stat().st_size
+        with zipfile.ZipFile(target) as archive:
+            assert archive.namelist() == [
+                f"01_security.{fmt}", f"02_guard.{fmt}", f"03_ops.{fmt}", "manifest.json"]
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            assert manifest["format"] == fmt and manifest["merged"] is False
+            assert manifest["totals"]["sources"] == 3 and manifest["totals"]["records"] == 6
+            assert len(manifest["entries"]) == 3
+            for entry in manifest["entries"]:
+                raw = archive.read(entry["file"])
+                assert hashlib.sha256(raw).hexdigest() == entry["sha256"]
+                assert len(raw) == entry["bytes"] and entry["count"] > 0
+            sec_raw = archive.read(f"01_security.{fmt}")
+            if fmt in ("txt", "csv"):
+                assert sec_raw.startswith(b"\xef\xbb\xbf")
+            if fmt == "json":
+                doc = json.loads(sec_raw.decode("utf-8"))
+                assert doc["source"] == "security" and len(doc["records"]) == 2
+            elif fmt == "csv":
+                sec_text = sec_raw.decode("utf-8-sig")
+                assert sec_text.startswith("time,level,category,title,detail") and "evil.exe" in sec_text
+            else:
+                assert "evil.exe" in sec_raw.decode("utf-8-sig")
+
+    # 字符串来源列表、关键词筛选和扫描批次
+    by_query = center.export_batch("security, scan", 50, query="evil", fmt="json")
+    assert by_query["ok"] is True, by_query
+    assert [item["key"] for item in by_query["sources"]] == ["security", "scan"]
+    assert [item["count"] for item in by_query["sources"]] == [1, 1]
+    assert by_query["count"] == 2
+
+    merged_csv = center.export_batch(["security", "scan"], 50, query="evil", fmt="csv", merged=True)
+    assert merged_csv["ok"] and merged_csv["mode"] == "merged" and merged_csv["count"] == 2
+    csv_text = Path(merged_csv["path"]).read_text(encoding="utf-8-sig")
+    assert csv_text.startswith("source,source_label,time,level,category,title,detail")
+    rows = list(csv_mod.DictReader(csv_text.splitlines()))
+    assert [row["source"] for row in rows] == ["security", "scan"]
+    assert all(row["source_label"] for row in rows)
+
+    merged_json = center.export_batch(["security", "scan"], 50, query="evil", fmt="json", merged="true")
+    assert merged_json["ok"] and merged_json["merged"] is True and merged_json["mode"] == "merged"
+    doc = json.loads(Path(merged_json["path"]).read_text(encoding="utf-8"))
+    assert doc["batch"] is True and doc["merged"] is True and doc["totals"]["records"] == 2
+    assert [item["source"] for item in doc["sources"]] == ["security", "scan"]
+    assert all("source_label" in rec for item in doc["sources"] for rec in item["records"])
+
+    merged_txt = center.export_batch(["security", "guard"], 50, fmt="txt", merged=True)
+    assert merged_txt["ok"] and merged_txt["mode"] == "merged"
+    txt = Path(merged_txt["path"]).read_text(encoding="utf-8-sig")
+    assert "DreamAV 日志批量导出" in txt
+    assert "######## 安全日志（security）" in txt and "######## 主动防御（guard）" in txt
+
+    files_before = sorted(export_dir.glob("*"))
+    assert center.export_batch([], 50)["ok"] is False
+    assert center.export_batch(["security", "unknown"], 50)["ok"] is False
+    assert center.export_batch(["security"], 50, fmt="pdf")["ok"] is False
+    assert center.export_batch(["security"], 50, query="no-such-term-xyz")["ok"] is False
+    assert sorted(export_dir.glob("*")) == files_before
+    assert not list(export_dir.glob("*.tmp"))
+
+
+def test_log_export_history_checksum_and_webapi_routes(tmp_path: Path) -> None:
+    """单条/批量导出记录、SHA-256 校验与 WebApi 白名单。"""
+    import hashlib
+
+    from dreamav.gui_web import server as web_server
+
+    _seed_logs(tmp_path)
+    center = LogCenter(tmp_path / "data")
+    single = center.export("ops", 50, fmt="json")
+    assert single["ok"] and len(single["sha256"]) == 64
+    assert single["sha256"] == hashlib.sha256(Path(single["path"]).read_bytes()).hexdigest()
+    batch = center.export_batch(["security", "guard"], 50, fmt="txt")
+    assert batch["ok"] and batch["count"] == 4
+
+    history = center.export_history(10)
+    assert history["ok"] is True and len(history["items"]) == 2
+    newest, older = history["items"]
+    assert newest["kind"] == "batch" and newest["count"] == 4 and newest["exists"] is True
+    assert newest["path"] == batch["path"] and newest["sha256"] == batch["sha256"]
+    assert [item["key"] for item in newest["sources"]] == ["security", "guard"]
+    assert older["kind"] == "single" and older["source"] == "ops"
+    assert older["sha256"] == single["sha256"] and older["format"] == "json"
+    assert len(center.export_history(1)["items"]) == 1
+
+    history_path = tmp_path / "data" / "reports" / "log_exports" / "export_history.json"
+    history_path.write_text("{broken", encoding="utf-8")
+    assert center.export_history() == {"ok": True, "items": [],
+                                       "folder": str(tmp_path / "data" / "reports" / "log_exports")}
+    outside = tmp_path / "outside_log_export.txt"
+    outside.write_text("do not expose", encoding="utf-8")
+    history_path.write_text(json.dumps({"version": 1, "items": [
+        {"kind": "single", "path": str(outside), "label": "outside"}]}), encoding="utf-8")
+    assert center.export_history()["items"] == []
+
+    api = WebApi(project_root=tmp_path)
+    api_batch = api.log_export_batch(["security", "network"], 50, "", "", "", 0, 0, "", "json", False)
+    assert api_batch["ok"] is True and api_batch["count"] == 4, api_batch
+    api_history = api.log_export_history(5)
+    assert api_history["ok"] is True and api_history["items"]
+    assert api_history["items"][0]["kind"] == "batch" and api_history["items"][0]["count"] == 4
+    assert "log_export_batch" in web_server._ALLOWED
+    assert "log_export_history" in web_server._ALLOWED
+
+
+def test_log_center_batch_export_webui_wiring() -> None:
+    """日志批量导出与扩展控件在静态页面、脚本和样式中均已接线。"""
+    root = Path(__file__).resolve().parents[1]
+    web = root / "dreamav" / "gui_web" / "webui"
+    html = (web / "index.html").read_text(encoding="utf-8")
+    js = (web / "log_center.js").read_text(encoding="utf-8")
+    css = (web / "log_center.css").read_text(encoding="utf-8")
+    for token in ("btn-log-export-batch", "log-batch-modal", "log-batch-sources",
+                  "log-batch-history", "log-order", "log-export-format",
+                  "log-batch-format", "log-batch-merged", "btn-log-batch-confirm"):
+        assert f'id="{token}"' in html, token
+    for token in ("log_export_batch", "log_export_history", "data-log-copy-hash",
+                  "orderedRecords", "submitBatchExport", "loadExportHistory"):
+        assert token in js, token
+    assert ".log-batch-sources" in css and ".log-export-hash" in css

@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import logging
 import logging.handlers
 import os
 import re
 import time
+import zipfile
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -1036,6 +1038,215 @@ class LogCenter:
         text = _field_value(value)
         return "'" + text if text and text[0] in "=+-@\t\r" else text
 
+    @staticmethod
+    def _export_stamp() -> str:
+        return time.strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1) * 1000):03d}"
+
+    @staticmethod
+    def _unique_export_path(folder: Path, stem: str, suffix: str) -> Path:
+        target = folder / f"{stem}.{suffix}"
+        counter = 1
+        while target.exists():
+            target = folder / f"{stem}_{counter}.{suffix}"
+            counter += 1
+        return target
+
+    @staticmethod
+    def _atomic_write_bytes(target: Path, data: bytes) -> None:
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _csv_header() -> list[str]:
+        return ["time", "level", "category", "title", "detail", "process", "pid",
+                "path", "rule", "action", "verdict", "fields", "raw"]
+
+    def _csv_row(self, rec: dict[str, Any]) -> list[Any]:
+        return [self._csv_safe(rec.get("time")), self._csv_safe(rec.get("level")),
+                self._csv_safe(rec.get("category")), self._csv_safe(rec.get("title")),
+                self._csv_safe(rec.get("detail")), self._csv_safe(rec.get("process")),
+                rec.get("pid") or 0, self._csv_safe(rec.get("path")),
+                self._csv_safe(rec.get("rule")), self._csv_safe(rec.get("action")),
+                self._csv_safe(rec.get("verdict")),
+                self._csv_safe(json.dumps(rec.get("fields") or {}, ensure_ascii=False)),
+                self._csv_safe(rec.get("raw"))]
+
+    def _render_csv(self, records: list[dict[str, Any]], *,
+                    include_source: bool = False) -> bytes:
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
+        header = self._csv_header()
+        writer.writerow((["source", "source_label"] if include_source else []) + header)
+        for rec in records:
+            row = self._csv_row(rec)
+            if include_source:
+                row = [self._csv_safe(rec.get("source")), self._csv_safe(rec.get("source_label"))] + row
+            writer.writerow(row)
+        return buffer.getvalue().encode("utf-8-sig")
+
+    def _render_txt(self, *, title: str, key: str, label: str, path: str,
+                    generated: str, summary: str, records: list[dict[str, Any]]) -> bytes:
+        lines_out = [title, f"来源：{label}（{key}）", f"文件：{path or '（无）'}",
+                     f"导出时间：{generated}", f"筛选：{summary}", f"条数：{len(records)}",
+                     "=" * 72, ""]
+        for rec in records:
+            lines_out.append(rec.get("raw") or f"[{rec.get('time')}] [{rec.get('level')}] {rec.get('title')}")
+            lines_out.append("")
+        return "\n".join(lines_out).encode("utf-8-sig")
+
+    def _single_doc(self, *, key: str, label: str, path: str, generated: str,
+                    filter_info: dict[str, Any], stats: dict[str, Any],
+                    records: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"generated_at": generated, "source": key, "label": label,
+                "path": path or "", "filter": filter_info,
+                "stats": stats or {}, "records": records}
+
+    @staticmethod
+    def _level_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+        counts = {name: 0 for name in LEVELS}
+        for rec in records:
+            level = str(rec.get("level") or "info")
+            counts[level] = counts.get(level, 0) + 1
+        return counts
+
+    @staticmethod
+    def _parse_batch_sources(sources: Any) -> tuple[list[str], str]:
+        if sources is None:
+            return [], ""
+        if isinstance(sources, str):
+            raw_items: list[Any] = re.split(r"[,，;\s]+", sources.strip())
+        elif isinstance(sources, (list, tuple, set)):
+            raw_items = list(sources)
+        else:
+            return [], "日志来源参数格式不正确"
+        ordered: list[str] = []
+        for raw in raw_items:
+            key = str(raw or "").strip().lower()
+            if key and key not in ordered:
+                ordered.append(key)
+        return ordered, ""
+
+    @staticmethod
+    def _coerce_bool(value: Any, default: bool = False) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return default
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on", "merge", "merged"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        return default
+
+    def _export_history_path(self) -> Path:
+        return self.reports_dir / "log_exports" / "export_history.json"
+
+    def _append_export_history(self, entry: dict[str, Any]) -> None:
+        try:
+            path = self._export_history_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            items: list[dict[str, Any]] = []
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+                    items = [item for item in raw["items"] if isinstance(item, dict)]
+                elif isinstance(raw, list):
+                    items = [item for item in raw if isinstance(item, dict)]
+            except (OSError, ValueError, TypeError):
+                items = []
+            items.insert(0, entry)
+            kept: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in items:
+                target = str(item.get("path") or "")
+                if not target or target in seen:
+                    continue
+                seen.add(target)
+                kept.append(item)
+                if len(kept) >= 30:
+                    break
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            try:
+                tmp.write_text(json.dumps({"version": 1, "items": kept}, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+                os.replace(tmp, path)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001 - 导出记录属于辅助信息，失败不能影响导出文件本身
+            pass
+
+    def export_history(self, limit: Any = 12) -> dict[str, Any]:
+        """返回最近的单条/批量导出记录，仅暴露仍位于导出目录内的文件。"""
+        folder = self.reports_dir / "log_exports"
+        limit_value = _clamp_int(limit, 1, 30, 12)
+        items: list[dict[str, Any]] = []
+        try:
+            raw = json.loads(self._export_history_path().read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+                source_items = raw["items"]
+            elif isinstance(raw, list):
+                source_items = raw
+            else:
+                source_items = []
+        except (OSError, ValueError, TypeError):
+            source_items = []
+        try:
+            folder_resolved = folder.resolve()
+        except OSError:
+            folder_resolved = folder
+        for item in source_items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                raw_path = Path(str(item.get("path") or ""))
+                resolved = raw_path.resolve()
+                resolved.relative_to(folder_resolved)
+            except (OSError, ValueError):
+                continue
+            sources: list[dict[str, Any]] = []
+            for source in item.get("sources") if isinstance(item.get("sources"), list) else []:
+                if not isinstance(source, dict):
+                    continue
+                sources.append({"key": str(source.get("key") or ""),
+                                "label": str(source.get("label") or ""),
+                                "count": _clamp_int(source.get("count"), 0, MAX_LINES * 10, 0)})
+            try:
+                bytes_value = max(0, int(item.get("bytes") or 0))
+            except (TypeError, ValueError):
+                bytes_value = 0
+            items.append({
+                "kind": str(item.get("kind") or "single"),
+                "source": str(item.get("source") or ""),
+                "label": str(item.get("label") or ""),
+                "format": str(item.get("format") or ""),
+                "mode": str(item.get("mode") or ""),
+                "count": _clamp_int(item.get("count"), 0, MAX_LINES * 10, 0),
+                "bytes": bytes_value,
+                "sha256": str(item.get("sha256") or ""),
+                "generated_at": str(item.get("generated_at") or ""),
+                "filter": str(item.get("filter") or ""),
+                "path": str(raw_path),
+                "name": resolved.name,
+                "exists": bool(resolved.is_file()),
+                "sources": sources,
+            })
+            if len(items) >= limit_value:
+                break
+        return {"ok": True, "items": items, "folder": str(folder)}
+
     def export(self, source: str = "security", lines: int = 500, query: str = "", level: str = "",
                category: str = "", since: float = 0.0, before: float = 0.0, scan_file: str = "",
                fmt: str = "txt") -> dict[str, Any]:
@@ -1050,14 +1261,10 @@ class LogCenter:
         records = payload.get("records") or []
         label = str(payload.get("label") or key)
         selected = str(payload.get("scan_file") or "")
-        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1) * 1000):03d}"
+        stamp = self._export_stamp()
         folder = self.reports_dir / "log_exports"
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"log_{key}_{stamp}.{fmt_value}"
-        counter = 1
-        while target.exists():
-            target = folder / f"log_{key}_{stamp}_{counter}.{fmt_value}"
-            counter += 1
+        target = self._unique_export_path(folder, f"log_{key}_{stamp}", fmt_value)
         since_f, before_f = max(0.0, _to_float(since)), max(0.0, _to_float(before))
         level_f = str(level or "").strip().lower()
         summary = self._filter_summary(limit, query, level_f, category, since_f, before_f, selected)
@@ -1066,35 +1273,211 @@ class LogCenter:
                        "category": str(category or ""), "since": since_f, "before": before_f,
                        "scan_file": selected}
         if fmt_value == "txt":
-            lines_out = ["DreamAV 日志导出", f"来源：{label}（{key}）",
-                         f"文件：{payload.get('path') or '（无）'}", f"导出时间：{generated}",
-                         f"筛选：{summary}", f"条数：{len(records)}", "=" * 72, ""]
-            for rec in records:
-                lines_out.append(rec.get("raw") or f"[{rec.get('time')}] [{rec.get('level')}] {rec.get('title')}")
-                lines_out.append("")
-            target.write_text("\n".join(lines_out), encoding="utf-8-sig")
+            data = self._render_txt(title="DreamAV 日志导出", key=key, label=label,
+                                    path=str(payload.get("path") or ""), generated=generated,
+                                    summary=summary, records=records)
         elif fmt_value == "json":
-            doc = {"generated_at": generated, "source": key, "label": label,
-                   "path": payload.get("path") or "", "filter": filter_info,
-                   "stats": payload.get("stats") or {}, "records": records}
-            target.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            doc = self._single_doc(key=key, label=label, path=str(payload.get("path") or ""),
+                                   generated=generated, filter_info=filter_info,
+                                   stats=payload.get("stats") or {}, records=records)
+            data = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
         else:
-            with target.open("w", encoding="utf-8-sig", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["time", "level", "category", "title", "detail", "process", "pid",
-                                 "path", "rule", "action", "verdict", "fields", "raw"])
-                for rec in records:
-                    writer.writerow([self._csv_safe(rec.get("time")), self._csv_safe(rec.get("level")),
-                                     self._csv_safe(rec.get("category")), self._csv_safe(rec.get("title")),
-                                     self._csv_safe(rec.get("detail")), self._csv_safe(rec.get("process")),
-                                     rec.get("pid") or 0, self._csv_safe(rec.get("path")),
-                                     self._csv_safe(rec.get("rule")), self._csv_safe(rec.get("action")),
-                                     self._csv_safe(rec.get("verdict")),
-                                     self._csv_safe(json.dumps(rec.get("fields") or {}, ensure_ascii=False)),
-                                     self._csv_safe(rec.get("raw"))])
-        return {"ok": True, "path": str(target), "count": len(records), "format": fmt_value,
-                "source": key, "label": label, "bytes": int(target.stat().st_size),
-                "filter": summary}
+            data = self._render_csv(records)
+        self._atomic_write_bytes(target, data)
+        digest = hashlib.sha256(data).hexdigest()
+        result = {"ok": True, "path": str(target), "count": len(records), "format": fmt_value,
+                  "source": key, "label": label, "bytes": len(data), "sha256": digest,
+                  "generated_at": generated, "filter": summary}
+        self._append_export_history({
+            "kind": "single", "source": key, "label": label, "format": fmt_value, "mode": "single",
+            "count": len(records), "bytes": len(data), "sha256": digest,
+            "generated_at": generated, "filter": summary, "path": str(target),
+            "sources": [{"key": key, "label": label, "count": len(records)}],
+        })
+        return result
+
+    def export_batch(self, sources: Any = None, lines: int = 500, query: str = "",
+                     level: str = "", category: str = "", since: float = 0.0, before: float = 0.0,
+                     scan_file: str = "", fmt: str = "txt", merged: Any = False) -> dict[str, Any]:
+        """按来源批量导出日志：默认打成 ZIP（每个来源独立文件 + manifest），也可合并为单文件。"""
+        keys, parse_error = self._parse_batch_sources(sources)
+        if parse_error: return {"ok": False, "error": parse_error}
+        if not keys: return {"ok": False, "error": "请至少选择一个日志来源"}
+        unknown = [key for key in keys if key not in _SOURCE_BY_KEY]
+        if unknown:
+            return {"ok": False, "error": f"包含未知的日志来源：{'、'.join(unknown)}"}
+        fmt_value = str(fmt or "txt").strip().lower()
+        if fmt_value not in EXPORT_FORMATS: return {"ok": False, "error": "不支持的导出格式"}
+        merge_value = self._coerce_bool(merged, False)
+        limit = _clamp_int(lines, MIN_LINES, MAX_LINES, 500)
+        since_f, before_f = max(0.0, _to_float(since)), max(0.0, _to_float(before))
+        level_f = str(level or "").strip().lower()
+        if level_f and level_f not in LEVELS: level_f = ""
+
+        entries: list[dict[str, Any]] = []
+        total = 0
+        for key in keys:
+            _, label, _, _, _ = _SOURCE_BY_KEY[key]
+            payload = self.query(key, lines=limit, query=query, level=level_f, category=category,
+                                 since=since, before=before,
+                                 scan_file=(scan_file if key == "scan" else ""), rev="")
+            if not payload.get("ok"):
+                return {"ok": False, "error": f"读取{label}失败：{payload.get('error') or '未知错误'}"}
+            records = payload.get("records") or []
+            total += len(records)
+            entry_scan = str(payload.get("scan_file") or "")
+            entries.append({
+                "key": key, "label": label, "payload": payload, "records": records,
+                "count": len(records), "scan_file": entry_scan,
+                "summary": self._filter_summary(limit, query, level_f, category,
+                                                since_f, before_f, entry_scan),
+            })
+        if total <= 0:
+            return {"ok": False, "error": "所选来源在当前筛选条件下没有可导出的日志"}
+
+        scan_selected = next((entry["scan_file"] for entry in entries if entry["key"] == "scan"), "")
+        summary = self._filter_summary(limit, query, level_f, category, since_f, before_f, scan_selected)
+        filter_info = {"lines": limit, "query": str(query or "")[:MAX_QUERY_CHARS], "level": level_f,
+                       "category": str(category or ""), "since": since_f, "before": before_f,
+                       "scan_file": scan_selected}
+        generated = _fmt_ts(time.time())
+        stamp = self._export_stamp()
+        folder = self.reports_dir / "log_exports"
+        folder.mkdir(parents=True, exist_ok=True)
+        source_infos: list[dict[str, Any]] = []
+        if merge_value:
+            target = self._unique_export_path(folder, f"log_batch_{stamp}", fmt_value)
+            merged_records: list[dict[str, Any]] = []
+            for entry in entries:
+                for rec in entry["records"]:
+                    tagged = dict(rec)
+                    tagged["source"] = entry["key"]
+                    tagged["source_label"] = entry["label"]
+                    merged_records.append(tagged)
+            if fmt_value == "txt":
+                lines_out = ["DreamAV 日志批量导出", f"导出时间：{generated}",
+                             f"筛选：{summary}", f"来源数：{len(entries)}",
+                             f"总条数：{total}", "=" * 72, ""]
+                for entry in entries:
+                    lines_out.append(f"######## {entry['label']}（{entry['key']}） · {entry['count']} 条 ########")
+                    lines_out.append("")
+                    for rec in entry["records"]:
+                        lines_out.append(rec.get("raw") or f"[{rec.get('time')}] [{rec.get('level')}] {rec.get('title')}")
+                        lines_out.append("")
+                data = "\n".join(lines_out).encode("utf-8-sig")
+                for entry in entries:
+                    raw = self._render_txt(title="DreamAV 日志导出", key=entry["key"], label=entry["label"],
+                                           path=str(entry["payload"].get("path") or ""),
+                                           generated=generated, summary=entry["summary"],
+                                           records=entry["records"])
+                    source_infos.append({"key": entry["key"], "label": entry["label"],
+                                         "count": entry["count"], "bytes": len(raw),
+                                         "sha256": hashlib.sha256(raw).hexdigest(), "file": ""})
+            elif fmt_value == "json":
+                doc = {
+                    "generated_at": generated, "batch": True, "merged": True,
+                    "filter": filter_info, "filter_summary": summary,
+                    "totals": {"sources": len(entries), "records": total,
+                               "by_level": self._level_counts(merged_records),
+                               "by_source": [{"key": entry["key"], "label": entry["label"],
+                                              "count": entry["count"]} for entry in entries]},
+                    "sources": [{
+                        "source": entry["key"], "label": entry["label"],
+                        "path": entry["payload"].get("path") or "",
+                        "scan_file": entry["scan_file"], "count": entry["count"],
+                        "stats": entry["payload"].get("stats") or {},
+                        "records": [dict(rec, source=entry["key"], source_label=entry["label"])
+                                    for rec in entry["records"]],
+                    } for entry in entries],
+                }
+                data = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+                for entry in entries:
+                    raw = json.dumps(self._single_doc(
+                        key=entry["key"], label=entry["label"],
+                        path=str(entry["payload"].get("path") or ""), generated=generated,
+                        filter_info=filter_info, stats=entry["payload"].get("stats") or {},
+                        records=entry["records"]), ensure_ascii=False, indent=2).encode("utf-8")
+                    source_infos.append({"key": entry["key"], "label": entry["label"],
+                                         "count": entry["count"], "bytes": len(raw),
+                                         "sha256": hashlib.sha256(raw).hexdigest(), "file": ""})
+            else:
+                data = self._render_csv(merged_records, include_source=True)
+                for entry in entries:
+                    raw = self._render_csv(entry["records"])
+                    source_infos.append({"key": entry["key"], "label": entry["label"],
+                                         "count": entry["count"], "bytes": len(raw),
+                                         "sha256": hashlib.sha256(raw).hexdigest(), "file": ""})
+            self._atomic_write_bytes(target, data)
+            mode = "merged"
+        else:
+            target = self._unique_export_path(folder, f"log_batch_{stamp}", "zip")
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            members: list[dict[str, Any]] = []
+            try:
+                with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                    for index, entry in enumerate(entries, 1):
+                        file_name = f"{index:02d}_{entry['key']}.{fmt_value}"
+                        if fmt_value == "txt":
+                            raw = self._render_txt(title="DreamAV 日志导出", key=entry["key"],
+                                                   label=entry["label"],
+                                                   path=str(entry["payload"].get("path") or ""),
+                                                   generated=generated, summary=entry["summary"],
+                                                   records=entry["records"])
+                        elif fmt_value == "json":
+                            raw = json.dumps(self._single_doc(
+                                key=entry["key"], label=entry["label"],
+                                path=str(entry["payload"].get("path") or ""), generated=generated,
+                                filter_info={"lines": limit, "query": str(query or "")[:MAX_QUERY_CHARS],
+                                             "level": level_f, "category": str(category or ""),
+                                             "since": since_f, "before": before_f,
+                                             "scan_file": entry["scan_file"]},
+                                stats=entry["payload"].get("stats") or {},
+                                records=entry["records"]), ensure_ascii=False, indent=2).encode("utf-8")
+                        else:
+                            raw = self._render_csv(entry["records"])
+                        archive.writestr(file_name, raw)
+                        digest = hashlib.sha256(raw).hexdigest()
+                        member = {"key": entry["key"], "label": entry["label"], "file": file_name,
+                                  "count": entry["count"], "bytes": len(raw), "sha256": digest,
+                                  "scan_file": entry["scan_file"],
+                                  "stats": entry["payload"].get("stats") or {}}
+                        members.append(member)
+                        source_infos.append({"key": entry["key"], "label": entry["label"],
+                                             "count": entry["count"], "bytes": len(raw),
+                                             "sha256": digest, "file": file_name})
+                    manifest = {
+                        "generated_at": generated, "format": fmt_value, "merged": False,
+                        "filter": filter_info, "filter_summary": summary,
+                        "totals": {"sources": len(entries), "records": total,
+                                   "bytes": sum(item["bytes"] for item in members),
+                                   "by_level": self._level_counts(
+                                       [rec for entry in entries for rec in entry["records"]])},
+                        "entries": members,
+                    }
+                    archive.writestr("manifest.json",
+                                     json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+                os.replace(tmp, target)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            mode = "zip"
+        raw_bytes = target.read_bytes()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        label = f"批量导出（{len(entries)} 个来源）"
+        result = {"ok": True, "path": str(target), "count": total, "format": fmt_value,
+                  "mode": mode, "merged": merge_value, "sources": source_infos,
+                  "source": "batch", "label": label, "bytes": len(raw_bytes),
+                  "sha256": digest, "generated_at": generated, "filter": summary}
+        self._append_export_history({
+            "kind": "batch", "source": "batch", "label": label, "format": fmt_value, "mode": mode,
+            "count": total, "bytes": len(raw_bytes), "sha256": digest,
+            "generated_at": generated, "filter": summary, "path": str(target),
+            "sources": [{"key": item["key"], "label": item["label"], "count": item["count"]}
+                        for item in source_infos],
+        })
+        return result
 
     @staticmethod
     def _truncate_with_backups(path: Path, suffixes: tuple[str, ...]) -> int:

@@ -36,6 +36,9 @@
   const PRESET_KEY = 'dreamav.log.presets.v1';
   const MAX_PRESETS = 8;
   const PRESET_NAME_MAX = 24;
+  const EXPORT_FORMATS = ['txt', 'json', 'csv'];
+  const ORDER_VALUES = ['desc', 'asc'];
+  const EXPORT_FORMAT_LABELS = { txt: 'TXT', json: 'JSON', csv: 'CSV' };
 
   const state = {
     bound: false,
@@ -53,6 +56,8 @@
     query: '',
     live: true,
     wrap: true,
+    order: 'desc',
+    exportFormat: 'txt',
     settings: null,
     settingsBusy: false,
     rev: '',
@@ -67,6 +72,8 @@
     seq: 0,
     loading: false,
     exporting: false,
+    batchBusy: false,
+    batchSources: new Set(),
     lastRefreshAt: 0,
     sourceTouched: false,
     fallbackTried: false,
@@ -358,6 +365,8 @@
     if (state.range === 'custom' && !state.customStart && !state.customEnd) state.range = '';
     if (typeof saved.live === 'boolean') state.live = saved.live;
     if (typeof saved.wrap === 'boolean') state.wrap = saved.wrap;
+    if (ORDER_VALUES.includes(String(saved.order || ''))) state.order = String(saved.order);
+    if (EXPORT_FORMATS.includes(String(saved.exportFormat || ''))) state.exportFormat = String(saved.exportFormat);
   }
 
   function savePrefs() {
@@ -371,6 +380,8 @@
         customEnd: state.customEnd,
         live: state.live,
         wrap: state.wrap,
+        order: state.order,
+        exportFormat: state.exportFormat,
       }));
     } catch { /* 本地存储不可用时静默降级 */ }
   }
@@ -591,6 +602,20 @@
     if (center) center.classList.toggle('is-no-wrap', !state.wrap);
   }
 
+  function exportFormatLabel(value) {
+    return EXPORT_FORMAT_LABELS[value] || 'TXT';
+  }
+
+  function updateExportButtonTitle() {
+    const btn = byId('btn-log-export');
+    if (btn) btn.title = `按 ${exportFormatLabel(state.exportFormat)} 格式导出当前筛选结果`;
+  }
+
+  function orderedRecords(records) {
+    const list = (Array.isArray(records) ? records : (state.records || [])).slice();
+    return state.order === 'asc' ? list : list.reverse();
+  }
+
   function syncControls() {
     const tabs = byId('log-source-tabs');
     if (tabs) {
@@ -620,6 +645,11 @@
     if (live) live.checked = Boolean(state.live);
     const wrap = byId('log-wrap');
     if (wrap) wrap.checked = Boolean(state.wrap);
+    const order = byId('log-order');
+    if (order) order.value = ORDER_VALUES.includes(state.order) ? state.order : 'desc';
+    const exportFormat = byId('log-export-format');
+    if (exportFormat) exportFormat.value = EXPORT_FORMATS.includes(state.exportFormat) ? state.exportFormat : 'txt';
+    updateExportButtonTitle();
     const search = byId('log-search');
     if (search && search.value !== state.query) search.value = state.query;
     const clear = byId('log-search-clear');
@@ -1013,7 +1043,7 @@
         }
       }
     }
-    const ordered = records.slice().reverse();
+    const ordered = orderedRecords(records);
     list.innerHTML = ordered.map(recordCard).join('');
     if (state.expanded.size) {
       for (const id of Array.from(state.expanded)) {
@@ -1068,9 +1098,22 @@
     const path = String((payload && payload.path) || '');
     const count = Number((payload && payload.count) || 0);
     const label = (payload && payload.label) || sourceLabel(state.source);
-    el.innerHTML = `<span>已导出 ${count} 条${htmlEscape(label)} →</span>`
-      + `<span class="log-export-path">${htmlEscape(path)}</span>`
-      + `<button class="mini-btn" type="button" data-log-copy-path="${htmlEscape(path)}">复制路径</button>`;
+    const isBatch = Boolean(payload && payload.source === 'batch');
+    const format = String((payload && payload.format) || '').toUpperCase();
+    const mode = payload && payload.mode === 'zip' ? 'ZIP 包'
+      : (payload && payload.mode === 'merged' ? '合并文件' : '');
+    const bytes = Number((payload && payload.bytes) || 0);
+    const sha = String((payload && payload.sha256) || '');
+    const summary = `已导出 ${count} 条${isBatch ? ` · ${htmlEscape(label)}` : htmlEscape(label)}`
+      + `${format ? ` · ${htmlEscape(format)}` : ''}${mode ? ` · ${htmlEscape(mode)}` : ''}`
+      + `${bytes > 0 ? ` · ${htmlEscape(formatBytes(bytes))}` : ''}`;
+    el.innerHTML = `<span>${summary} →</span>`
+      + `<span class="log-export-path" title="${htmlEscape(path)}">${htmlEscape(path)}</span>`
+      + `<button class="mini-btn" type="button" data-log-copy-path="${htmlEscape(path)}">复制路径</button>`
+      + (sha
+        ? `<span class="log-export-hash" title="SHA-256：${htmlEscape(sha)}">SHA-256 ${htmlEscape(sha.slice(0, 12))}…</span>`
+          + `<button class="mini-btn" type="button" data-log-copy-hash="${htmlEscape(sha)}" title="复制完整 SHA-256 校验值">复制校验值</button>`
+        : '');
   }
 
   function applyPayload(payload, opts) {
@@ -1321,12 +1364,13 @@
   }
 
   function copyVisible() {
-    const ordered = (state.records || []).slice().reverse();
+    const ordered = orderedRecords(state.records);
     if (!ordered.length) {
       notify('当前没有可复制的日志', 'warn');
       return Promise.resolve(false);
     }
-    const header = `# DreamAV 日志 · ${sourceLabel(state.source)}（${ordered.length} 条，最新在前）`;
+    const orderText = state.order === 'asc' ? '最早在前' : '最新在前';
+    const header = `# DreamAV 日志 · ${sourceLabel(state.source)}（${ordered.length} 条，${orderText}）`;
     const text = [header].concat(ordered.map(recordRawText)).join('\n\n');
     return copyString(text, `已复制 ${ordered.length} 条日志`);
   }
@@ -1345,11 +1389,12 @@
     try {
       const timeFilter = currentTimeFilter();
       const scanArg = state.source === 'scan' ? state.scanFile : '';
+      const format = EXPORT_FORMATS.includes(state.exportFormat) ? state.exportFormat : 'txt';
       const result = await invokeApi('log_export', state.source, state.lines, state.query,
-        state.level, state.category, timeFilter.since, timeFilter.before, scanArg, 'txt');
+        state.level, state.category, timeFilter.since, timeFilter.before, scanArg, format);
       if (!result || result.ok === false) throw new Error((result && result.error) || '导出失败');
       showExportResult(true, result);
-      notify(`日志已导出（${Number(result.count) || 0} 条）`);
+      notify(`日志已导出（${Number(result.count) || 0} 条 · ${exportFormatLabel(format)}）`);
     } catch (error) {
       const message = (error && error.message) || String(error) || '导出失败';
       showExportResult(false, null, message);
@@ -1358,6 +1403,163 @@
       state.exporting = false;
       if (btn) { btn.disabled = false; btn.classList.remove('is-loading'); }
       if (label) label.textContent = '导出';
+    }
+  }
+
+  function batchFilterHint() {
+    const parts = [`每源最多 ${state.lines} 条`];
+    if (state.query) parts.push(`关键词「${String(state.query).slice(0, 48)}」`);
+    if (state.level) parts.push(`级别：${levelLabel(state.level)}${state.level === 'error' ? '（含严重）' : ''}`);
+    if (state.category) parts.push(`分类：${state.category}`);
+    if (hasActiveTimeFilter()) parts.push(`时间：${describeTimeFilter()}`);
+    if (state.source === 'scan' || state.scanFile) parts.push(`扫描批次：${state.scanFile || '最新批次'}`);
+    return `沿用当前筛选条件：${parts.join(' · ')}`;
+  }
+
+  function renderBatchSources() {
+    const box = byId('log-batch-sources');
+    if (!box) return;
+    const sources = (state.sourcesMeta || []).length
+      ? state.sourcesMeta
+      : SOURCE_META_DEFAULT.map((item) => ({ ...item, available: true, size: 0 }));
+    const selectable = new Set(sources.filter((item) => item.available !== false).map((item) => item.key));
+    Array.from(state.batchSources).forEach((key) => { if (!selectable.has(key)) state.batchSources.delete(key); });
+    box.innerHTML = sources.map((item) => {
+      const available = item.available !== false;
+      const checked = available && state.batchSources.has(item.key);
+      const sizeText = item.size > 0 ? formatBytes(item.size)
+        : (item.exists === false ? '暂无日志' : (item.exists === true ? '已清空' : '大小未知'));
+      const desc = item.description || item.label || item.key;
+      return `<label class="log-batch-source${available ? '' : ' is-disabled'}" title="${htmlEscape(desc)}">`
+        + `<input type="checkbox" data-log-batch-source="${htmlEscape(item.key)}" value="${htmlEscape(item.key)}"${checked ? ' checked' : ''}${available ? '' : ' disabled'} />`
+        + `<span class="log-batch-source-main"><span class="log-batch-source-name">${htmlEscape(item.label || item.key)}</span>`
+        + `<span class="log-batch-source-meta">${htmlEscape(sizeText)}</span></span></label>`;
+    }).join('');
+    updateBatchConfirmState();
+  }
+
+  function updateBatchConfirmState() {
+    const box = byId('log-batch-sources');
+    const total = box ? box.querySelectorAll('[data-log-batch-source]:not(:disabled)').length : 0;
+    const selected = state.batchSources.size;
+    const countEl = byId('log-batch-count');
+    if (countEl) countEl.textContent = selected ? `已选 ${selected} / 可选 ${total} 个来源` : `未选择来源（可选 ${total} 个）`;
+    const confirm = byId('btn-log-batch-confirm');
+    if (confirm) {
+      confirm.disabled = state.batchBusy || selected === 0;
+      const span = confirm.querySelector('span');
+      if (span) span.textContent = state.batchBusy ? '批量导出中…' : '开始批量导出';
+    }
+  }
+
+  async function loadExportHistory() {
+    const box = byId('log-batch-history');
+    if (!box) return;
+    box.innerHTML = '<div class="log-batch-empty">正在读取导出记录…</div>';
+    try {
+      const result = await invokeApi('log_export_history', 12);
+      if (!result || result.ok === false) throw new Error((result && result.error) || '读取失败');
+      const modal = byId('log-batch-modal');
+      if (!modal || modal.hidden) return;
+      const items = Array.isArray(result.items) ? result.items : [];
+      if (!items.length) {
+        box.innerHTML = '<div class="log-batch-empty">暂无导出记录</div>';
+        return;
+      }
+      box.innerHTML = items.map((item) => {
+        const isBatch = item.kind === 'batch';
+        const modeText = item.mode === 'zip' ? 'ZIP' : (item.mode === 'merged' ? '合并' : '');
+        const kindText = isBatch ? `批量${modeText ? ` · ${modeText}` : ''}` : '单条';
+        const title = isBatch
+          ? `${(item.sources || []).length} 个来源`
+          : (item.label || item.source || '日志');
+        const meta = `${kindText} · ${String(item.format || '').toUpperCase()} · ${Number(item.count) || 0} 条`
+          + `${item.bytes ? ` · ${formatBytes(item.bytes)}` : ''}${item.exists === false ? ' · 文件已不存在' : ''}`;
+        const timeText = item.generated_at ? ` · ${item.generated_at}` : '';
+        const path = String(item.path || '');
+        return `<div class="log-batch-history-row${item.exists === false ? ' is-missing' : ''}">`
+          + `<div class="log-batch-history-main"><span class="log-batch-history-name" title="${htmlEscape(path)}">${htmlEscape(title)}</span>`
+          + `<span class="log-batch-history-meta">${htmlEscape(meta + timeText)}</span>`
+          + `<span class="log-batch-history-path" title="${htmlEscape(path)}">${htmlEscape(path)}</span></div>`
+          + `<button class="mini-btn" type="button" data-log-copy-path="${htmlEscape(path)}" title="复制导出路径">复制路径</button>`
+          + '</div>';
+      }).join('');
+    } catch {
+      const modal = byId('log-batch-modal');
+      if (modal && !modal.hidden) box.innerHTML = '<div class="log-batch-empty">读取导出记录失败</div>';
+    }
+  }
+
+  function openBatchModal() {
+    if (state.batchBusy) return;
+    const modal = byId('log-batch-modal');
+    if (!modal) return;
+    const sources = (state.sourcesMeta || []).length
+      ? state.sourcesMeta
+      : SOURCE_META_DEFAULT.map((item) => ({ ...item, available: true, size: 0 }));
+    const availableKeys = sources.filter((item) => item.available !== false).map((item) => item.key);
+    state.batchSources = new Set(availableKeys.length ? availableKeys : [state.source]);
+    const formatSelect = byId('log-batch-format');
+    if (formatSelect) formatSelect.value = EXPORT_FORMATS.includes(state.exportFormat) ? state.exportFormat : 'txt';
+    const merged = byId('log-batch-merged');
+    if (merged) merged.checked = false;
+    const hint = byId('log-batch-filter-hint');
+    if (hint) hint.textContent = batchFilterHint();
+    const error = byId('log-batch-error');
+    if (error) { error.hidden = true; error.textContent = ''; }
+    renderBatchSources();
+    modal.hidden = false;
+    loadExportHistory();
+    const confirm = byId('btn-log-batch-confirm');
+    if (confirm && !confirm.disabled) { try { confirm.focus(); } catch { /* 忽略 */ } }
+  }
+
+  function closeBatchModal() {
+    if (state.batchBusy) return;
+    const modal = byId('log-batch-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  async function submitBatchExport() {
+    if (state.batchBusy) return;
+    const box = byId('log-batch-sources');
+    const selected = [];
+    box?.querySelectorAll('[data-log-batch-source]').forEach((input) => {
+      if (input.checked && !input.disabled) selected.push(String(input.dataset.logBatchSource || ''));
+    });
+    const error = byId('log-batch-error');
+    const showError = (message) => {
+      if (!error) return;
+      error.hidden = !message;
+      error.textContent = message || '';
+    };
+    if (!selected.length) {
+      showError('请至少选择一个有日志的来源');
+      return;
+    }
+    const formatValue = String((byId('log-batch-format') || {}).value || 'txt');
+    const format = EXPORT_FORMATS.includes(formatValue) ? formatValue : 'txt';
+    const merged = Boolean((byId('log-batch-merged') || {}).checked);
+    state.batchBusy = true;
+    updateBatchConfirmState();
+    showError('');
+    try {
+      const timeFilter = currentTimeFilter();
+      const result = await invokeApi('log_export_batch', selected, state.lines, state.query,
+        state.level, state.category, timeFilter.since, timeFilter.before, state.scanFile || '', format, merged);
+      if (!result || result.ok === false) throw new Error((result && result.error) || '批量导出失败');
+      state.batchBusy = false;
+      updateBatchConfirmState();
+      closeBatchModal();
+      showExportResult(true, result);
+      notify(`批量导出完成（${Number(result.count) || 0} 条 · ${selected.length} 个来源）`);
+    } catch (err) {
+      const message = (err && err.message) || String(err) || '批量导出失败';
+      showError(message);
+      notify(`批量导出失败：${message}`, 'warn');
+    } finally {
+      state.batchBusy = false;
+      updateBatchConfirmState();
     }
   }
 
@@ -1801,12 +2003,31 @@
       savePrefs();
       applyWrap();
     });
+    const order = byId('log-order');
+    order?.addEventListener('change', () => {
+      const value = String(order.value || '');
+      state.order = ORDER_VALUES.includes(value) ? value : 'desc';
+      savePrefs();
+      if (!state.records || !state.records.length) return;
+      renderRecords(state.lastPayload || {}, {});
+      const list = byId('log-list');
+      if (list) list.scrollTop = 0;
+      updateJumpButton();
+    });
+    const exportFormat = byId('log-export-format');
+    exportFormat?.addEventListener('change', () => {
+      const value = String(exportFormat.value || 'txt');
+      state.exportFormat = EXPORT_FORMATS.includes(value) ? value : 'txt';
+      savePrefs();
+      updateExportButtonTitle();
+    });
 
     byId('btn-log-refresh')?.addEventListener('click', () => {
       refresh({ force: true, manual: true, resetScroll: false, preserveScroll: true });
     });
     byId('btn-log-copy')?.addEventListener('click', () => { copyVisible(); });
     byId('btn-log-export')?.addEventListener('click', () => { exportCurrent(); });
+    byId('btn-log-export-batch')?.addEventListener('click', () => { openBatchModal(); });
     byId('btn-log-clear')?.addEventListener('click', () => { clearCurrent(); });
 
     const timePanel = byId('log-time-panel');
@@ -1949,14 +2170,61 @@
 
     const exportBox = byId('log-export-result');
     exportBox?.addEventListener('click', (event) => {
+      const hashBtn = event.target.closest('[data-log-copy-hash]');
+      if (hashBtn) {
+        copyString(String(hashBtn.dataset.logCopyHash || ''), 'SHA-256 校验值已复制');
+        return;
+      }
       const btn = event.target.closest('[data-log-copy-path]');
       if (!btn) return;
       copyString(String(btn.dataset.logCopyPath || ''), '导出路径已复制');
     });
 
-    // 捕获阶段拦截 Esc：只关闭日志存储弹窗，避免触发全局“关闭侧边面板”的快捷键。
+    byId('btn-log-batch-close')?.addEventListener('click', () => { closeBatchModal(); });
+    byId('btn-log-batch-cancel')?.addEventListener('click', () => { closeBatchModal(); });
+    byId('btn-log-batch-confirm')?.addEventListener('click', () => { submitBatchExport(); });
+    const batchModal = byId('log-batch-modal');
+    batchModal?.addEventListener('click', (event) => {
+      if (event.target === batchModal) { closeBatchModal(); return; }
+      const btn = event.target.closest('[data-log-copy-path]');
+      if (!btn) return;
+      copyString(String(btn.dataset.logCopyPath || ''), '导出路径已复制');
+    });
+    const batchSources = byId('log-batch-sources');
+    batchSources?.addEventListener('change', (event) => {
+      const input = event.target.closest('[data-log-batch-source]');
+      if (!input) return;
+      const key = String(input.dataset.logBatchSource || '');
+      if (!SOURCE_META_DEFAULT.some((item) => item.key === key)) return;
+      if (input.checked) state.batchSources.add(key);
+      else state.batchSources.delete(key);
+      updateBatchConfirmState();
+    });
+    const selectAllBatchSources = (checked) => {
+      const box = byId('log-batch-sources');
+      if (!box) return;
+      state.batchSources = new Set();
+      if (checked) {
+        box.querySelectorAll('[data-log-batch-source]:not(:disabled)').forEach((input) => {
+          state.batchSources.add(String(input.dataset.logBatchSource || ''));
+        });
+      }
+      renderBatchSources();
+    };
+    byId('btn-log-batch-all')?.addEventListener('click', () => { selectAllBatchSources(true); });
+    byId('btn-log-batch-none')?.addEventListener('click', () => { selectAllBatchSources(false); });
+
+    // 捕获阶段拦截 Esc：只关闭日志弹窗，避免触发全局“关闭侧边面板”的快捷键。
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
+      const batchModalEl = byId('log-batch-modal');
+      if (batchModalEl && !batchModalEl.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closeBatchModal();
+        return;
+      }
       const modal = byId('log-settings-modal');
       if (modal && !modal.hidden) {
         event.preventDefault();

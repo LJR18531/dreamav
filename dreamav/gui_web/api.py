@@ -6588,6 +6588,22 @@ class WebApi:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"导出日志失败：{type(exc).__name__}: {exc}"}
 
+    def log_export_batch(self, sources: Any = None, lines: int = 500, query: str = "",
+                         level: str = "", category: str = "", since: float = 0.0, before: float = 0.0,
+                         scan_file: str = "", fmt: str = "txt", merged: Any = False) -> dict[str, Any]:
+        try:
+            return self._log_center_obj().export_batch(
+                sources=sources, lines=lines, query=query, level=level, category=category,
+                since=since, before=before, scan_file=scan_file, fmt=fmt, merged=merged)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"批量导出日志失败：{type(exc).__name__}: {exc}"}
+
+    def log_export_history(self, limit: int = 12) -> dict[str, Any]:
+        try:
+            return self._log_center_obj().export_history(limit)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"读取导出记录失败：{type(exc).__name__}: {exc}"}
+
     @staticmethod
     def _log_handle_matches(handle: Any, expected: Path) -> bool:
         """仅当活动日志句柄指向当前日志中心的数据目录时才允许联动操作。"""

@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（日志批量导出与日志中心实用扩展）
+
+- `dreamav/report/log_center.py`：新增 `export_batch()`，可一次选择多个日志来源，沿用关键词/级别/分类/时间/扫描批次筛选；默认生成 ZIP（每源独立 TXT/JSON/CSV 文件 + `manifest.json` 记录条数、字节数与各文件 SHA-256），也可合并为单文件（CSV/JSON 带来源列，TXT 按来源分节）；写入采用临时文件原子替换，空结果/未知来源直接拒绝。
+- 导出校验与记录：单条与批量导出结果均新增 `sha256`、`bytes`、`generated_at`；导出目录维护最近 30 条 `export_history.json`，`export_history()` 仅返回仍位于导出目录内的文件记录，损坏或被外部篡改时安全降级为空。
+- `dreamav/gui_web/api.py`、`dreamav/gui_web/server.py`：新增 `log_export_batch` 与 `log_export_history` 接口并加入白名单。
+- 日志中心 WebUI：新增“批量导出”弹窗（多选来源、全选/清空、TXT/JSON/CSV、ZIP 或合并单文件、最近导出列表与路径复制）；单条导出新增 TXT/JSON/CSV 格式选择和 SHA-256 校验值展示/复制；新增日志显示顺序切换（最新在前/最早在前，复制同步当前顺序，导出保持时间升序）。
+验证：`tests/test_log_center.py` 新增批量 ZIP/manifest/合并导出、导出记录与校验值、WebUI 接线用例；`pytest tests/test_log_center.py tests/test_system_events_lifecycle.py -q` 28 passed；`node --check log_center.js` 通过；`packaging/bundle_webui.py` 构建验证通过。
+
 ## 2027-01-02（烛龙 DNA 家族库 第 25 轮）
 
 - `tools/import_online_yara_dna.py`：新增 5 个许可兼容来源并扩展至 AI 渗透/攻击代理工具家族：ThreatDefence（MIT，ThreatDefence/agentic-attack-detections，frameworks/ 下 61 个 AI 攻击代理框架聚合为 ThreatDefence.<Framework>，跳过 prompt-packs 与 agent-zero/autopt/hacksynth/shannon/virga 等通用 prompt 集合，统一剔除跨家族通用 prompt/JSON/CLI/浏览器 UA 片段）；Cyberpascal1101（YARA 规则 CC0-1.0，cyberpascal1101/linux-malware-research，仅 MAL_ 具名规则，跨 clang-musl 两架构合并 ClangMuslDDoSBot，另收录 EasyShell/GoVisionBot/GuardianMilkC2）；GitBilelx（CC-BY-4.0，GitBilelx/katyusha-v32-writeup，KatyushaV32，剔除 Sandboxie/360 合法软件字符串与通用计划任务 XML/bind 报错）；Lingxueji（Apache-2.0，lingxueji587-bot/silverfox，SilverFox/ValleyRAT 加载链，剔除通用 URL 格式串与 IE 清理命令）；Malgamy（DRL 1.1，malgamy/yara_rules，仅 Nokoyawa 4 片段达标家族）。不纳入 RedTeamRaccoon（与 ThreatDefence 重叠且专有度较低）、kit-shell/4nomaly/Malice/emersonelectric/tylabs（通用行为或文件类型规则）、hvs-consulting（CC BY-NC 非商业）、nccgroup（AGPLv3）、mthcht（DRUL 自定义关键词狩猎非具名家族）、kevthehermit/alienvaultlabs（无明确许可）等来源。

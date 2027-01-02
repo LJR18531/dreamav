@@ -378,6 +378,20 @@ html[data-theme="dark"] .log-time-field input[type="datetime-local"] { color-sch
 .log-action-btn:disabled { opacity: 0.55; cursor: default; }
 .log-action-btn.log-action-danger { color: var(--red); }
 .log-action-btn.log-action-danger:hover { background: var(--red-bg); border-color: var(--red-line); }
+.log-format-select {
+  height: 27px;
+  width: 68px;
+  padding: 0 20px 0 7px;
+  border-radius: 7px;
+  font-size: 11.5px;
+}
+.log-order-label .select { width: 88px; }
+.log-export-hash {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
 
 /* ── 日志列表：扁平表格化行，展开后显示详情 ─────────────────── */
 .log-list-wrap {
@@ -834,6 +848,121 @@ html[data-theme="dark"] .log-time-field input[type="datetime-local"] { color-sch
 .log-modal-footer-spacer { flex: 1 1 auto; }
 .log-modal-footer .btn .icon { width: 13px; height: 13px; }
 
+/* ── 日志批量导出弹窗 ─────────────────────────────────────────── */
+#log-batch-modal .log-modal { width: min(640px, 100%); }
+.log-batch-section { margin-top: 2px; }
+.log-batch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 7px;
+}
+.log-batch-label { color: var(--ink); font-size: 12.5px; font-weight: 600; }
+.log-batch-count { margin-left: 6px; color: var(--ink-3); font-size: 11px; font-weight: 500; }
+.log-batch-hint { color: var(--ink-3); font-size: 11px; }
+.log-batch-tools { display: inline-flex; align-items: center; gap: 4px; }
+.log-batch-link {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.log-batch-link:hover { background: var(--accent-soft); }
+.log-batch-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.log-batch-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.log-batch-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.log-batch-source:hover { border-color: var(--line-strong); }
+.log-batch-source:has(input:checked) { border-color: var(--accent-line); background: var(--accent-soft); }
+.log-batch-source.is-disabled { opacity: 0.55; cursor: default; background: var(--bg-subtle); }
+.log-batch-source input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.log-batch-source-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.log-batch-source-name { color: var(--ink); font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-batch-source-meta { color: var(--ink-3); font-size: 11px; }
+.log-batch-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+.log-batch-field { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-2); font-size: 12px; font-weight: 600; }
+.log-batch-field .select { height: 30px; min-width: 132px; font-size: 12px; font-weight: 500; }
+.log-batch-check { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12px; line-height: 1.5; cursor: pointer; }
+.log-batch-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+.log-batch-error {
+  margin-top: 9px;
+  padding: 7px 10px;
+  border: 1px solid var(--red-line);
+  border-radius: 8px;
+  background: var(--red-bg);
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+.log-batch-error[hidden] { display: none !important; }
+.log-batch-history-wrap { margin-top: 14px; }
+.log-batch-history {
+  max-height: 176px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.log-batch-empty { padding: 11px 12px; color: var(--ink-3); font-size: 12px; }
+.log-batch-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.log-batch-history-row:last-child { border-bottom: 0; }
+.log-batch-history-row.is-missing { opacity: 0.62; }
+.log-batch-history-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.log-batch-history-name { color: var(--ink); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-batch-history-meta { color: var(--ink-3); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-batch-history-path {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-batch-history-row .mini-btn { flex: 0 0 auto; }
+
 /* ── 滚动条与暗色主题 ─────────────────────────────────────────── */
 .log-list::-webkit-scrollbar, .log-raw::-webkit-scrollbar, .log-source-tabs::-webkit-scrollbar,
 .log-modal::-webkit-scrollbar {
@@ -895,6 +1024,8 @@ html[data-theme="dark"] .log-modal-backdrop { background: rgba(0, 0, 0, 0.58); }
 @media (max-width: 620px) {
   .log-item-head { grid-template-columns: 52px minmax(0, 1fr); }
   .log-item-time { display: none; }
+  .log-batch-sources { grid-template-columns: 1fr; }
+  .log-batch-options { align-items: flex-start; flex-direction: column; }
   .log-summary-actions { width: 100%; justify-content: flex-start; }
   .log-action-divider { display: none; }
   .log-time-field input[type="datetime-local"] { min-width: 160px; }
