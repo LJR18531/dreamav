@@ -796,3 +796,171 @@ def test_log_center_batch_export_webui_wiring() -> None:
                   "orderedRecords", "submitBatchExport", "loadExportHistory"):
         assert token in js, token
     assert ".log-batch-sources" in css and ".log-export-hash" in css
+
+
+def test_rust_text_log_query_matches_python_reference(tmp_path: Path, monkeypatch) -> None:
+    """app/security 文本日志的 Rust 原生解析与 Python 参考实现逐字段一致。"""
+    import pytest
+
+    from dreamav import rust_core
+    import dreamav.report.log_center as log_center
+
+    if not rust_core.available():
+        pytest.skip("Rust 核心未构建")
+    _seed_logs(tmp_path)
+    center = LogCenter(tmp_path / "data")
+    cases = [
+        ("app", {"lines": 50}),
+        ("app", {"lines": 50, "query": "BOOM"}),
+        ("app", {"lines": 50, "query": "界面 扫描"}),
+        ("app", {"lines": 50, "level": "warn"}),
+        ("app", {"lines": 50, "category": "scan"}),
+        ("app", {"lines": 50, "query": "RuntimeError"}),
+        ("app", {"lines": 50, "since": _ts("2026-12-26 09:00:30"),
+                 "before": _ts("2026-12-26 09:02:00")}),
+        ("security", {"lines": 50}),
+        ("security", {"lines": 50, "query": "EVIL trojan"}),
+        ("security", {"lines": 50, "query": "进程ID 4321"}),
+        ("security", {"lines": 50, "level": "error"}),
+        ("security", {"lines": 50, "category": "系统防护 / 服务防护"}),
+        ("security", {"lines": 50, "since": _ts("2026-12-26 09:03:00"),
+                      "before": _ts("2026-12-26 09:06:00")}),
+    ]
+    for source, kwargs in cases:
+        native = center.query(source, **kwargs)
+        assert native["engine"] == "rust", (source, kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(log_center, "_rust_query_jsonl", lambda *a, **k: None)
+            reference = center.query(source, **kwargs)
+        assert reference["engine"] == "python"
+        assert native["tokens"] == reference["tokens"], (source, kwargs)
+        assert native["categories"] == reference["categories"], (source, kwargs)
+        assert native["records"] == reference["records"], (source, kwargs)
+        native_stats = dict(native["stats"])
+        reference_stats = dict(reference["stats"])
+        assert abs(native_stats.pop("mtime") - reference_stats.pop("mtime")) < 1e-3
+        assert native_stats == reference_stats, (source, kwargs)
+
+    # 畸形首块未截断时计入 parse_errors；截断后的半块不误报。
+    security_path = tmp_path / "data" / "logs" / "security.log"
+    security_path.write_text(
+        "broken-header\n" + ">" * 80 + "\n" + _security_block(
+            1, "2026-12-26 09:00:00", "病毒防护", "文件监控",
+            "a.exe 触犯规则", "已记录", {"检测名": "T"}),
+        encoding="utf-8")
+    native = center.query("security", 50)
+    with monkeypatch.context() as patch:
+        patch.setattr(log_center, "_rust_query_jsonl", lambda *a, **k: None)
+        reference = center.query("security", 50)
+    assert native["engine"] == "rust" and native["stats"]["parse_errors"] == 1
+    assert native["stats"]["parse_errors"] == reference["stats"]["parse_errors"]
+    assert native["stats"]["matched"] == 1
+    assert native["records"] == reference["records"]
+
+    blocks = [
+        _security_block(i, "2026-12-26 09:00:00", "病毒防护", "文件监控",
+                        f"file{i}.exe 触犯规则", "已记录",
+                        {"检测名": f"T{i}", "填充": "z" * 240})
+        for i in range(1, 900)
+    ]
+    security_path.write_text("\n".join(blocks), encoding="utf-8")
+    assert security_path.stat().st_size > 256 * 1024
+    native = center.query("security", 20)
+    with monkeypatch.context() as patch:
+        patch.setattr(log_center, "_rust_query_jsonl", lambda *a, **k: None)
+        reference = center.query("security", 20)
+    assert native["engine"] == "rust" and native["stats"]["truncated"] is True
+    assert reference["stats"]["truncated"] is True
+    native_stats = dict(native["stats"])
+    reference_stats = dict(reference["stats"])
+    assert abs(native_stats.pop("mtime") - reference_stats.pop("mtime")) < 1e-3
+    assert native_stats == reference_stats
+    assert native["records"] == reference["records"]
+
+
+def test_rust_guard_fields_match_python_labels(tmp_path: Path, monkeypatch) -> None:
+    """Rust 守卫日志解析覆盖全部字段标签、类别映射，并忽略 persist 元字段。"""
+    import pytest
+
+    from dreamav import rust_core
+    import dreamav.report.log_center as log_center
+    from dreamav.report.log_center import _GUARD_FIELD_LABELS
+
+    if not rust_core.available():
+        pytest.skip("Rust 核心未构建")
+    _seed_logs(tmp_path)
+    rows: list[dict[str, object]] = []
+    chunks = [_GUARD_FIELD_LABELS[i:i + 15] for i in range(0, len(_GUARD_FIELD_LABELS), 15)]
+    base_ts = _ts("2026-12-26 10:00:00")
+    for idx, chunk in enumerate(chunks):
+        row: dict[str, object] = {key: f"{key}_{idx}" for key, _ in chunk}
+        row.update({
+            "kind": "install" if idx == 0 else "firewall",
+            "action": "blocked" if idx == 1 else "allow",
+            "verdict": "malicious" if idx == 1 else "info",
+            "detail": f"完整字段事件{idx}",
+            "ts": base_ts + idx,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base_ts + idx)),
+        })
+        if idx == 0:
+            row["persist"] = True
+            row["extra_custom"] = "custom_v"
+        rows.append(row)
+    guard_path = tmp_path / "data" / "logs" / "guard.jsonl"
+    guard_path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8")
+    center = LogCenter(tmp_path / "data")
+    native = center.query("guard", 50)
+    assert native["engine"] == "rust" and native["stats"]["matched"] == len(rows)
+    with monkeypatch.context() as patch:
+        patch.setattr(log_center, "_rust_query_jsonl", lambda *a, **k: None)
+        reference = center.query("guard", 50)
+    assert native["records"] == reference["records"]
+    seen_labels: set[str] = set()
+    for idx, (record, chunk) in enumerate(zip(native["records"], chunks)):
+        fields = record["fields"]
+        for key, label in chunk:
+            seen_labels.add(label)
+            assert label in fields, (key, label)
+            if key not in ("kind", "action", "verdict", "detail"):
+                assert fields[label] == f"{key}_{idx}", (key, label)
+    assert seen_labels == {label for _, label in _GUARD_FIELD_LABELS}
+    assert "persist" not in native["records"][0]["fields"]
+    assert native["records"][0]["fields"]["extra_custom"] == "custom_v"
+    assert native["records"][0]["category"] == "软件安装"
+    assert native["records"][1]["category"] == "防火墙"
+    assert native["records"][1]["level"] == "error"
+
+
+def test_security_log_export_limit_edge_cases(tmp_path: Path) -> None:
+    """安全日志导出对 0/负数/非数字条数保持安全，并容忍损坏字节。"""
+    path = tmp_path / "security.log"
+    log = SecurityLog(path, max_bytes=64 * 1024)
+    for index in range(3):
+        log.append(SecurityEvent(subject=f"file{index}.exe", action="触犯规则", result="已记录"))
+    log.flush()
+    assert log.export(0) == ""
+    assert log.export(-5) == ""
+    assert log.export(1).count("【") == 1
+    assert "file2.exe" in log.export(1)
+    assert log.export("bad").count("【") == 3
+    with path.open("ab") as handle:
+        handle.write(b"\xff\xfe")
+    text = log.export(10)
+    assert "file0.exe" in text and "file2.exe" in text
+
+
+def test_log_center_global_search_covers_all_sources(tmp_path: Path) -> None:
+    """全局日志搜索覆盖全部六类来源，并按时间倒序返回。"""
+    _seed_logs(tmp_path)
+    center = LogCenter(tmp_path / "data")
+    evil = center.search("evil", limit=5)
+    assert evil and evil[0]["payload"]["source"] == "scan"
+    assert {"security", "guard", "scan"} <= {item["payload"]["source"] for item in evil}
+    ops_hits = center.search("恢复配置", limit=5)
+    assert any(item["payload"]["source"] == "ops" for item in ops_hits)
+    network_hits = center.search("恢复网络", limit=5)
+    assert network_hits and network_hits[0]["payload"]["source"] == "network"
+    assert center.search("   ", limit=5) == []
+    assert len(center.search("evil", limit=1)) == 1

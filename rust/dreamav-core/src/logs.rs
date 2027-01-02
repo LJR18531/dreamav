@@ -1,12 +1,15 @@
-//! Native structured log query engine for JSONL logs (`guard`, `scan`,
-//! `ops`, `network`). Mirrors `dreamav/report/log_center.py` semantics so the
-//! Python layer can use it as the fast path and fall back transparently.
+//! Native log query engine for DreamAV log sources (`app`, `security`,
+//! `guard`, `scan`, `ops`, `network`). Mirrors `dreamav/report/log_center.py`
+//! semantics so the Python layer can use it as the fast path and fall back
+//! transparently.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 pub const MAX_READ_BYTES: u64 = 6 * 1024 * 1024;
@@ -21,7 +24,7 @@ const MAX_DETAIL_CHARS: usize = 4000;
 const MAX_RAW_CHARS: usize = 12000;
 const LEVELS: [&str; 4] = ["critical", "error", "warn", "info"];
 
-const GUARD_FIELD_LABELS: [(&str, &str); 18] = [
+const GUARD_FIELD_LABELS: [(&str, &str); 51] = [
     ("kind", "类型"),
     ("action", "动作"),
     ("verdict", "判定"),
@@ -40,6 +43,39 @@ const GUARD_FIELD_LABELS: [(&str, &str); 18] = [
     ("severity", "严重度"),
     ("reason", "原因"),
     ("command_line", "命令行"),
+    ("version", "版本"),
+    ("parent_pid", "父进程ID"),
+    ("process_name", "进程名"),
+    ("service_name", "服务名"),
+    ("display_name", "显示名称"),
+    ("driver_path", "驱动路径"),
+    ("profiles", "配置文件"),
+    ("rules_added", "新增规则"),
+    ("rules_removed", "删除规则"),
+    ("rules_modified", "修改规则"),
+    ("added_rules", "新增规则名称"),
+    ("removed_rules", "删除规则名称"),
+    ("modified_rules", "修改规则名称"),
+    ("action_scope", "记录级别"),
+    ("installer_kind", "安装类型"),
+    ("installer_name", "安装程序"),
+    ("installer_event_id", "安装事件ID"),
+    ("silent_install", "静默安装"),
+    ("silent_args", "静默参数"),
+    ("user_rule", "用户规则"),
+    ("uac_inherited", "UAC 继承"),
+    ("install_decision", "安装裁决"),
+    ("initiator", "发起程序"),
+    ("first_load", "首次加载"),
+    ("driver_decision", "驱动裁决"),
+    ("signature_type", "签名类型"),
+    ("enforcement", "执行方式"),
+    ("service_state", "服务状态"),
+    ("signature", "签名"),
+    ("publisher", "发布者"),
+    ("terminated", "已终止"),
+    ("error", "错误"),
+    ("prompt_id", "询问ID"),
 ];
 
 fn guard_kind_label(kind: &str) -> String {
@@ -60,6 +96,8 @@ fn guard_kind_label(kind: &str) -> String {
         "self" => "自身防护".into(),
         "driver" => "驱动".into(),
         "event" => "事件".into(),
+        "firewall" => "防火墙".into(),
+        "install" => "软件安装".into(),
         _ => {
             if kind.is_empty() {
                 "主动防御".into()
@@ -715,7 +753,7 @@ fn parse_guard(text: &str, tz_offset: i64) -> (Vec<Record>, usize) {
     let known_keys: Vec<&str> = GUARD_FIELD_LABELS
         .iter()
         .map(|(k, _)| *k)
-        .chain(["ts", "time", "raw"])
+        .chain(["ts", "time", "raw", "persist"])
         .collect();
     for line in text.lines() {
         let raw = line.trim();
@@ -796,6 +834,318 @@ fn parse_guard(text: &str, tz_offset: i64) -> (Vec<Record>, usize) {
                 rule: &rule,
                 action: &action,
                 verdict: &verdict,
+            },
+            tz_offset,
+        ));
+    }
+    (records, errors)
+}
+
+fn app_regex() -> &'static Regex {
+    static APP_RE: OnceLock<Regex> = OnceLock::new();
+    APP_RE.get_or_init(|| {
+        Regex::new(
+            r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+([A-Z]+)\s+\[([^\]]+)\]\s?(.*)$",
+        )
+        .expect("valid app log regex")
+    })
+}
+
+fn security_separator_regex() -> &'static Regex {
+    static SEC_SEP_RE: OnceLock<Regex> = OnceLock::new();
+    SEC_SEP_RE.get_or_init(|| Regex::new(r"^\s*>{10,}\s*$").expect("valid security log regex"))
+}
+
+fn app_level(level: &str) -> &'static str {
+    match level.to_ascii_uppercase().as_str() {
+        "CRITICAL" => "critical",
+        "ERROR" | "FATAL" => "error",
+        "WARNING" | "WARN" => "warn",
+        _ => "info",
+    }
+}
+
+fn security_level(subject_action: &str, result: &str) -> &'static str {
+    let combined = format!("{subject_action} {result}");
+    for word in [
+        "已隔离", "已清除", "已删除", "已阻止", "已拦截", "已拒绝", "已阻断", "处置成功",
+    ] {
+        if combined.contains(word) {
+            return "error";
+        }
+    }
+    for word in [
+        "已发现", "待处置", "已记录", "待复核", "可疑", "风险", "警告", "失败",
+    ] {
+        if combined.contains(word) {
+            return "warn";
+        }
+    }
+    "info"
+}
+
+fn parse_app(text: &str, tz_offset: i64) -> (Vec<Record>, usize) {
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if app_regex().is_match(line) {
+            if let Some(group) = current.take() {
+                groups.push(group);
+            }
+            current = Some(vec![line]);
+        } else if let Some(group) = current.as_mut() {
+            group.push(line);
+        } else if !line.trim().is_empty() {
+            current = Some(vec![line]);
+        }
+    }
+    if let Some(group) = current {
+        groups.push(group);
+    }
+    let mut records = Vec::new();
+    for mut raw_lines in groups {
+        while raw_lines
+            .last()
+            .map(|line| line.trim().is_empty())
+            .unwrap_or(false)
+        {
+            raw_lines.pop();
+        }
+        if raw_lines.is_empty() {
+            continue;
+        }
+        let raw = raw_lines.join("\n");
+        let Some(caps) = app_regex().captures(raw_lines[0]) else {
+            let msg = raw_lines[0].trim().to_string();
+            records.push(make_record(
+                MakeRecord {
+                    source: "app",
+                    raw: &raw,
+                    ts: 0.0,
+                    time_text: "-",
+                    level: "info",
+                    category: "其他",
+                    title: &msg,
+                    detail: &raw,
+                    fields: Vec::new(),
+                    process: "",
+                    pid: 0,
+                    path: "",
+                    rule: "",
+                    action: "",
+                    verdict: "",
+                },
+                tz_offset,
+            ));
+            continue;
+        };
+        let ts_text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let level_text = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let logger_name = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+        let msg = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+        let tail = raw_lines[1..].join("\n").trim_end().to_string();
+        let category = if let Some(rest) = logger_name.strip_prefix("dreamav.") {
+            if rest.is_empty() {
+                "运行日志".to_string()
+            } else {
+                rest.to_string()
+            }
+        } else if logger_name.is_empty() {
+            "运行日志".to_string()
+        } else {
+            logger_name.to_string()
+        };
+        let title = if msg.is_empty() {
+            "(空日志)".to_string()
+        } else {
+            msg.to_string()
+        };
+        let detail = if tail.is_empty() {
+            msg.to_string()
+        } else {
+            format!("{msg}\n{tail}")
+        };
+        let fields = if logger_name.is_empty() {
+            Vec::new()
+        } else {
+            vec![("模块".to_string(), logger_name.to_string())]
+        };
+        let action = level_text.to_lowercase();
+        let level = app_level(level_text);
+        records.push(make_record(
+            MakeRecord {
+                source: "app",
+                raw: &raw,
+                ts: ts_from_text(ts_text, tz_offset),
+                time_text: ts_text,
+                level,
+                category: &category,
+                title: &title,
+                detail: &detail,
+                fields,
+                process: "",
+                pid: 0,
+                path: "",
+                rule: "",
+                action: &action,
+                verdict: "",
+            },
+            tz_offset,
+        ));
+    }
+    (records, 0)
+}
+
+fn security_detail<'a>(details: &'a [(String, String)], key: &str) -> &'a str {
+    details
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("")
+}
+
+fn parse_security(text: &str, tz_offset: i64, ignore_first_bad: bool) -> (Vec<Record>, usize) {
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if security_separator_regex().is_match(line) {
+            if cur.iter().any(|part| !part.trim().is_empty()) {
+                blocks.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if cur.iter().any(|part| !part.trim().is_empty()) {
+        blocks.push(cur);
+    }
+
+    let mut records = Vec::new();
+    let mut errors = 0usize;
+    for (index, raw_block) in blocks.iter().enumerate() {
+        let mut start = 0usize;
+        let mut end = raw_block.len();
+        while start < end && raw_block[start].trim().is_empty() {
+            start += 1;
+        }
+        while end > start && raw_block[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        if start >= end {
+            continue;
+        }
+        let block = &raw_block[start..end];
+        let header_line = block[0].trim();
+        let parsed_header = header_line
+            .strip_prefix('【')
+            .and_then(|rest| rest.split_once('】'))
+            .filter(|(inside, _)| !inside.is_empty())
+            .map(|(_, after)| after)
+            .and_then(|after| {
+                let parts: Vec<&str> = after.splitn(4, ',').collect();
+                if parts.len() >= 3 { Some(parts) } else { None }
+            });
+        let Some(parts) = parsed_header else {
+            if !(ignore_first_bad && index == 0) {
+                errors += 1;
+            }
+            continue;
+        };
+        let ts_text = parts[0].trim();
+        let category = parts[1].trim();
+        let function = parts[2].trim();
+        let rest = parts.get(3).map(|part| part.trim()).unwrap_or("");
+
+        let mut details: Vec<(String, String)> = Vec::new();
+        for line in &block[1..] {
+            let stripped = line.trim();
+            if stripped.is_empty() {
+                continue;
+            }
+            let mut pos = stripped.find('：');
+            if pos == Some(0) || pos.is_none() {
+                pos = stripped.find(':');
+            }
+            let Some(pos) = pos else { continue };
+            if pos == 0 {
+                continue;
+            }
+            let sep_len = stripped[pos..]
+                .chars()
+                .next()
+                .map(|ch| ch.len_utf8())
+                .unwrap_or(1);
+            let key = stripped[..pos].trim();
+            let value = stripped[pos + sep_len..].trim();
+            if !key.is_empty() && !details.iter().any(|(existing, _)| existing == key) {
+                details.push((key.to_string(), value.to_string()));
+            }
+        }
+
+        let (subject_action, result) = if let Some((left, right)) = rest.rsplit_once('，') {
+            (left, right)
+        } else {
+            (rest, "")
+        };
+        let mut cat_parts: Vec<&str> = Vec::new();
+        if !category.is_empty() {
+            cat_parts.push(category);
+        }
+        if !function.is_empty() {
+            cat_parts.push(function);
+        }
+        let category_label = if cat_parts.is_empty() {
+            "安全日志".to_string()
+        } else {
+            cat_parts.join(" / ")
+        };
+        let title = if !result.is_empty() {
+            format!("{subject_action}，{result}")
+        } else if !rest.is_empty() {
+            rest.to_string()
+        } else {
+            "安全事件".to_string()
+        };
+        let mut pairs: Vec<(String, Value)> = Vec::new();
+        if !result.is_empty() {
+            pairs.push(("结果".to_string(), Value::String(result.to_string())));
+        }
+        for (key, value) in &details {
+            pairs.push((key.clone(), Value::String(value.clone())));
+        }
+        let fields = fields_from_pairs(pairs);
+        let raw = block.join("\n");
+        let process = security_detail(&details, "操作进程").to_string();
+        let mut path = security_detail(&details, "文件路径").to_string();
+        if path.is_empty() {
+            path = security_detail(&details, "文件").to_string();
+        }
+        let pid_text = security_detail(&details, "进程ID");
+        let pid = if pid_text.is_empty() {
+            0
+        } else {
+            parse_pid(Some(&Value::String(pid_text.to_string())))
+        };
+        let level = security_level(subject_action, result);
+        records.push(make_record(
+            MakeRecord {
+                source: "security",
+                raw: &raw,
+                ts: ts_from_text(ts_text, tz_offset),
+                time_text: ts_text,
+                level,
+                category: &category_label,
+                title: &title,
+                detail: &raw,
+                fields,
+                process: &process,
+                pid,
+                path: &path,
+                rule: "",
+                action: "",
+                verdict: result,
             },
             tz_offset,
         ));
@@ -1151,7 +1501,9 @@ pub fn query_jsonl(
         "jsonl_scan" => parse_scan(&tail.text, tz_offset),
         "jsonl_ops" => parse_ops(&tail.text, tz_offset),
         "jsonl_network" => parse_network(&tail.text, tz_offset),
-        other => return Err(format!("未知 JSONL 日志格式：{other}")),
+        "app" => parse_app(&tail.text, tz_offset),
+        "security" => parse_security(&tail.text, tz_offset, tail.truncated),
+        other => return Err(format!("未知日志格式：{other}")),
     };
     let mut truncated = tail.truncated;
     if parsed.len() > limit {
@@ -1398,5 +1750,98 @@ mod tests {
         assert_eq!(result["stats"]["matched"], 1);
         assert_eq!(result["records"][0]["fields"]["WFP规则数"], "3");
         let _ = std::fs::remove_file(network);
+    }
+
+    #[test]
+    fn parses_app_and_security_text_logs() {
+        let offset = 8 * 3600;
+        let app = unique_temp("app");
+        std::fs::write(
+            &app,
+            "2026-12-26 09:00:00 INFO [dreamav.webui] 界面已就绪\n2026-12-26 09:02:00 ERROR [dreamav.webui] 读取配置失败\nTraceback: boom\n",
+        )
+        .unwrap();
+        let result = query_jsonl(
+            app.to_str().unwrap(),
+            "app",
+            Some(&json!(50)),
+            Some(&json!(700)),
+            "BOOM",
+            "error",
+            "",
+            None,
+            None,
+            offset,
+        )
+        .unwrap();
+        assert_eq!(result["stats"]["matched"], 1);
+        assert_eq!(result["records"][0]["category"], "webui");
+        assert_eq!(result["records"][0]["level"], "error");
+        assert_eq!(result["records"][0]["fields"]["模块"], "dreamav.webui");
+        assert!(
+            result["records"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Traceback: boom")
+        );
+        let _ = std::fs::remove_file(app);
+
+        let sep = ">".repeat(80);
+        let block = format!(
+            "【1】2026-12-26 09:00:00,病毒防护,文件监控,evil.exe 触犯恶意文件防护规则，已隔离\n\n检测名：Trojan\n进程ID：4321\n操作进程：C:\\Temp\\evil.exe\n文件路径：C:\\Temp\\evil.exe\n\n{sep}\n"
+        );
+        let security_text = format!("broken-header\n{sep}\n{block}");
+        let (records, errors) = parse_security(&security_text, offset, false);
+        assert_eq!(errors, 1);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.level, "error");
+        assert_eq!(record.category, "病毒防护 / 文件监控");
+        assert_eq!(record.title, "evil.exe 触犯恶意文件防护规则，已隔离");
+        assert_eq!(record.pid, 4321);
+        assert_eq!(record.process, "C:\\Temp\\evil.exe");
+        assert_eq!(record.path, "C:\\Temp\\evil.exe");
+        assert_eq!(record.verdict, "已隔离");
+        assert!(
+            record
+                .fields
+                .iter()
+                .any(|(key, value)| key == "检测名" && value == "Trojan")
+        );
+        assert!(
+            record
+                .fields
+                .iter()
+                .any(|(key, value)| key == "结果" && value == "已隔离")
+        );
+        let (records, errors) = parse_security(&security_text, offset, true);
+        assert_eq!(errors, 0);
+        assert_eq!(records.len(), 1);
+
+        let security = unique_temp("security");
+        std::fs::write(&security, &security_text).unwrap();
+        let result = query_jsonl(
+            security.to_str().unwrap(),
+            "security",
+            Some(&json!(50)),
+            Some(&json!(1600)),
+            "evil",
+            "",
+            "",
+            None,
+            None,
+            offset,
+        )
+        .unwrap();
+        assert_eq!(result["stats"]["matched"], 1);
+        assert_eq!(result["stats"]["parse_errors"], 1);
+        assert_eq!(result["records"][0]["pid"], 4321);
+        let _ = std::fs::remove_file(security);
+
+        let (records, errors) = parse_app("2026-12-26 09:00:00 INFO [dreamav.webui] 界面已就绪\n", offset);
+        assert_eq!(errors, 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].category, "webui");
+        assert_eq!(records[0].fields[0], ("模块".to_string(), "dreamav.webui".to_string()));
     }
 }

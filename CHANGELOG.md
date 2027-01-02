@@ -1,5 +1,10 @@
 # 升级日志
 
+## 2027-01-02（日志中心全来源 Rust 化与安全日志加固）
+
+日志中心 app/security 文本日志改由 Rust 原生解析、筛选，六类日志统一走原生快路径；补齐守卫字段标签、分类映射与 persist 过滤，并修复运行日志分类多出前导点的问题。全局日志搜索覆盖全部六类来源并按时间倒序；安全日志导出对 0/负数/非数字条数安全处理，容忍损坏字节。
+验证：cargo test logs:: 4 passed；pytest tests/test_log_center.py 21 passed；安全日志关联回归 54 passed。
+
 ## 2027-01-02（日志批量导出与日志中心实用扩展）
 
 - `dreamav/report/log_center.py`：新增 `export_batch()`，可一次选择多个日志来源，沿用关键词/级别/分类/时间/扫描批次筛选；默认生成 ZIP（每源独立 TXT/JSON/CSV 文件 + `manifest.json` 记录条数、字节数与各文件 SHA-256），也可合并为单文件（CSV/JSON 带来源列，TXT 按来源分节）；写入采用临时文件原子替换，空结果/未知来源直接拒绝。

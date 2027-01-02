@@ -185,7 +185,7 @@ def _parse_app(text: str) -> tuple[list[dict[str, Any]], int]:
         ts_text, msg = match.group("ts"), match.group("msg")
         tail = "\n".join(raw_lines[1:]).rstrip()
         logger_name = match.group("logger")
-        category = logger_name[7:] if logger_name.startswith("dreamav.") else logger_name
+        category = logger_name[len("dreamav."):] if logger_name.startswith("dreamav.") else logger_name
         records.append(_make_record(
             source="app", raw="\n".join(raw_lines), ts=_ts_from_text(ts_text), time_text=ts_text,
             level=_app_level(match.group("level")), category=category or "运行日志",
@@ -434,13 +434,15 @@ def _local_utc_offset() -> int:
         return 0
 
 
-RUST_JSONL_FORMATS = {"jsonl_guard", "jsonl_scan", "jsonl_ops", "jsonl_network"}
+RUST_JSONL_FORMATS = {
+    "jsonl_guard", "jsonl_scan", "jsonl_ops", "jsonl_network", "app", "security",
+}
 
 
 def _rust_query_jsonl(path: Path | None, fmt: str, lines: int, bytes_per_line: int,
                       query: str, level: str, category: str,
                       since: float, before: float) -> dict[str, Any] | None:
-    """JSONL 日志优先走 Rust 原生查询；核心缺失/异常时返回 None 回退 Python。"""
+    """全部日志来源优先走 Rust 原生解析/查询；核心缺失或异常时回退 Python。"""
     if path is None or fmt not in RUST_JSONL_FORMATS:
         return None
     try:
@@ -1560,24 +1562,30 @@ class LogCenter:
         if not tokens: return []
         wanted = _clamp_int(limit, 1, 20, 6)
         text = str(query or "").strip()[:MAX_QUERY_CHARS]
-        results: list[dict[str, Any]] = []
-        for key in ("security", "guard", "app", "scan"):
+        candidates: list[tuple[float, int, dict[str, Any]]] = []
+        order = 0
+        for key, _label, _desc, _fmt, _budget in SOURCE_SPECS:
             payload = self.query(key, lines=160, query=text, level="", category="", since=0.0,
                                  before=0.0, scan_file="", rev="")
             if not payload.get("ok"): continue
             label = str(payload.get("label") or key)
+            taken = 0
             for rec in reversed(payload.get("records") or []):
-                if len(results) >= wanted: break
-                results.append({
+                if taken >= wanted: break
+                ts = _to_float(rec.get("ts"))
+                candidates.append((ts, order, {
                     "type": "log", "group": "日志", "id": str(rec.get("id") or ""),
                     "title": f"{label} · {rec.get('title') or '日志事件'}",
                     "subtitle": f"{rec.get('time') or '-'} · {LEVEL_LABELS.get(str(rec.get('level')), rec.get('level'))} · {rec.get('category') or ''}",
                     "action": "log",
                     "payload": {"source": key, "query": text, "record_id": str(rec.get("id") or ""),
                                 "time": str(rec.get("time") or "")},
-                })
-            if len(results) >= wanted: break
-        return results
+                }))
+                taken += 1
+                order += 1
+        # 跨来源按时间倒序排列，同一时间保持来源/记录原有顺序。
+        candidates.sort(key=lambda item: (-item[0] if item[0] > 0 else float("inf"), item[1]))
+        return [item[2] for item in candidates[:wanted]]
 
 __all__ = ["LogCenter", "SOURCE_SPECS", "EXPORT_FORMATS", "MIN_LINES", "MAX_LINES", "LEVEL_LABELS",
            "LOG_SETTINGS_FILE", "DEFAULT_LOG_LIMIT_MB", "MIN_LOG_LIMIT_MB", "MAX_LOG_LIMIT_MB",

@@ -175,7 +175,7 @@ DreamAV 的 Rust 进程内核心库：真实后量子密码（ML-KEM-768 / ML-DS
 
 ### 结构化日志
 
-- `src/logs.rs` 提供 `log.query_jsonl`：按 `guard/scan/ops/network` 格式读取 JSONL，支持文本、级别、类别与时间范围过滤，供主程序日志中心查询。
+- `src/logs.rs` 提供 `log.query_jsonl`：按 `app/security/guard/scan/ops/network` 六类日志格式读取并解析，支持文本、级别、类别与时间范围过滤，供主程序日志中心查询。
 
 ## 构建
 
@@ -219,7 +219,7 @@ dreamav-core-cli self-sign <subject> [days] [--no-mlkem]
 | `pq.cert_issue` / `pq.cert_self_sign` / `pq.cert_parse` / `pq.cert_verify` | 后量子证书 |
 | `scan.features` / `scan.batch_features` / `scan.hash` | 文件特征 / 并行批处理 / 哈希 |
 | `script.scan` | 脚本/AMSI 规则扫描（Rust 规则引擎，返回信号 ID 列表） |
-| `log.query_jsonl` | 结构化 JSONL 日志查询（guard/scan/ops/network） |
+| `log.query_jsonl` | 全来源日志查询（app/security/guard/scan/ops/network） |
 | `apiguard.*` | API 级主动防御：`info/normalize/create/configure/ingest/status/reset/destroy` |
 
 `dreamav_read_file_capped` 返回写入字节数，错误码：`-1` 打开失败、`-2` 读失败、

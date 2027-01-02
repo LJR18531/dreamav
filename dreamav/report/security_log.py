@@ -203,6 +203,7 @@ class SecurityLog:
         self._lock = threading.Lock()
         self._buffer: list[SecurityEvent] = []
         self._loaded = False
+        self._existing_text = ""
         self._index = 0
         self.last_error = ""
 
@@ -310,14 +311,20 @@ class SecurityLog:
     def export(self, limit: int = 200) -> str:
         """返回最近 N 条事件的火绒格式文本（从磁盘重新编号，便于直接复制）。"""
         self.flush()
+        try:
+            limit_value = int(limit)
+        except (TypeError, ValueError):
+            limit_value = 200
+        if limit_value <= 0:
+            return ""
         if not self.path.exists():
             return ""
         try:
-            text = self.path.read_text(encoding="utf-8")
+            text = self.path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
         blocks = [b for b in text.split(SEPARATOR) if b.strip()]
-        blocks = blocks[-limit:]
+        blocks = blocks[-limit_value:]
         out: list[str] = []
         for i, block in enumerate(blocks, 1):
             body = block.strip("\n")
