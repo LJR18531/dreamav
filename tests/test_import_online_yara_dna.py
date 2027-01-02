@@ -1057,6 +1057,169 @@ def test_collect_round25_yara_sources_maps_families(tmp_path: Path) -> None:
         assert meta["license"] and meta["author"]
 
 
+def test_collect_round26_yara_sources_maps_families(tmp_path: Path) -> None:
+    tool = _load_tool()
+
+    def unique_literals(prefix: str, count: int = 5) -> list[str]:
+        out: list[str] = []
+        i = 0
+        while len(out) < count:
+            cand = (
+                hashlib.sha256(f"{prefix}:{i}:a".encode("ascii")).hexdigest()
+                + hashlib.sha256(f"{prefix}:{i}:b".encode("ascii")).hexdigest()
+            )
+            if tool._hash_windows(cand.encode("ascii")):
+                out.append(cand)
+            i += 1
+        return out
+
+    def make_rule(
+        name: str, prefix: str, extra: list[str] | None = None, count: int = 5,
+    ) -> str:
+        literals = unique_literals(prefix, count)
+        lines = [f'    $s{idx} = "{lit}"' for idx, lit in enumerate(literals)]
+        for idx, lit in enumerate(extra or []):
+            esc = lit.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'    $x{idx} = "{esc}"')
+        return (
+            f"rule {name} {{\n  strings:\n" + "\n".join(lines) +
+            "\n  condition:\n    any of them\n}\n"
+        )
+
+    def write_rule(rel_path: str, rule_text: str) -> None:
+        path = tmp_path / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rule_text, encoding="utf-8")
+
+    # NightAsylum：Mimikatz 剔除通用报错/base64 PE 头，Rubeus 全量保留；SafetyKatz 跳过。
+    write_rule(
+        "nightasylum_hacktools/repo/Rules/HackTools/Detect_Mimikats.yar",
+        make_rule(
+            "Detect_Mimikatz", "na_mimi",
+            [
+                "dump credentials without",
+                '$PEBytes32 = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAEAAA4fug4AtAnNIbgBTM0hVGhpcyBwc',
+                '$PEBytes64 = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAEAAA4fug4AtAnNIbgBTM0hVGhpcyBwc',
+            ],
+        ),
+    )
+    write_rule(
+        "nightasylum_hacktools/repo/Rules/HackTools/Detect_Rubeus.yar",
+        make_rule("Detect_Rubeus", "na_rubeus", count=4),
+    )
+    write_rule(
+        "nightasylum_hacktools/repo/Rules/HackTools/Detect_SafetyKatz.yar",
+        make_rule("Detect_SafetyKatz", "na_skip_safetykatz"),
+    )
+    # NotAlexei：Poseidon 剔除通用 systemd/cron 模板；Akuma 保留；其他样本规则跳过。
+    write_rule(
+        "notalexei_samples/repo/samples/poseidon-daemon/poseidon_daemon.yar",
+        make_rule(
+            "Poseidon", "na_poseidon",
+            [
+                "Description=System Network Update Service",
+                "@reboot %s >/dev/null 2>&1",
+            ],
+        ),
+    )
+    write_rule(
+        "notalexei_samples/repo/samples/akuma-stealer/akuma_stealer.yar",
+        make_rule("Akuma", "na_akuma", count=4),
+    )
+    write_rule(
+        "notalexei_samples/repo/samples/media-player-loader/media_player_loader.yar",
+        make_rule("media_skip", "na_skip_media"),
+    )
+    # israeledeaghe：仅取 Akira 与 WannaCry 两个具名家族文件。
+    write_rule(
+        "israeledeaghe_lab/repo/yara-rules/AkiraRansomware_2025.yar",
+        make_rule("Akira", "isr_akira"),
+    )
+    write_rule(
+        "israeledeaghe_lab/repo/yara-rules/WannaCry_Original_Dropper.yar",
+        make_rule("WannaCry", "isr_wcry"),
+    )
+    write_rule(
+        "israeledeaghe_lab/repo/yara-rules/AsyncRAT_057B.yar",
+        make_rule("AsyncSkip", "isr_skip_async"),
+    )
+    # bxzong：仅取 atom_stealer.yar。
+    write_rule(
+        "bxzong_detection_rules/repo/yara/atom_stealer.yar",
+        make_rule("Atom", "bx_atom"),
+    )
+    write_rule(
+        "bxzong_detection_rules/repo/yara/njrat.yar",
+        make_rule("NjSkip", "bx_skip_njrat"),
+    )
+    # h4dh3s：XLoader 发票活动规则文件整体聚合。
+    write_rule(
+        "h4dh3s_xloader/repo/detections/yara/detection_rules.yar",
+        make_rule("XLoader", "h4_xloader", count=4),
+    )
+
+    for repo in (
+        "nightasylum_hacktools/repo",
+        "notalexei_samples/repo",
+        "israeledeaghe_lab/repo",
+        "bxzong_detection_rules/repo",
+        "h4dh3s_xloader/repo",
+    ):
+        (tmp_path / repo / ".git").mkdir()
+
+    groups = tool.collect_rule_groups(tmp_path)
+
+    def tokens_of(texts: list[str]) -> set[str]:
+        out: set[str] = set()
+        for text in texts:
+            hs = tool._hash_windows(text.encode("ascii"))
+            if hs:
+                out.add(min(hs))
+        return out
+
+    mimi = groups["NightAsylum.Mimikatz"]
+    assert mimi["origin"] == "NightAsylum"
+    assert len(mimi["tokens"]) == 5
+    assert not (mimi["tokens"] & tokens_of([
+        "dump credentials without",
+        '$PEBytes32 = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAEAAA4fug4AtAnNIbgBTM0hVGhpcyBwc',
+        '$PEBytes64 = "TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAEAAA4fug4AtAnNIbgBTM0hVGhpcyBwc',
+    ]))
+    rubeus = groups["NightAsylum.Rubeus"]
+    assert rubeus["origin"] == "NightAsylum"
+    assert len(rubeus["tokens"]) == 4
+    assert not any("SafetyKatz" in name for name in groups)
+
+    poseidon = groups["NotAlexei.PoseidonDaemon"]
+    assert poseidon["origin"] == "NotAlexei"
+    assert len(poseidon["tokens"]) == 5
+    assert not (poseidon["tokens"] & tokens_of([
+        "Description=System Network Update Service",
+        "@reboot %s >/dev/null 2>&1",
+    ]))
+    assert groups["NotAlexei.AkumaStealer"]["origin"] == "NotAlexei"
+    assert len(groups["NotAlexei.AkumaStealer"]["tokens"]) == 4
+    assert not any("media" in name.lower() for name in groups)
+
+    assert groups["Israeledeaghe.Akira"]["origin"] == "Israeledeaghe"
+    assert groups["Israeledeaghe.WannaCry"]["origin"] == "Israeledeaghe"
+    assert len(groups["Israeledeaghe.Akira"]["tokens"]) == 5
+    assert len(groups["Israeledeaghe.WannaCry"]["tokens"]) == 5
+    assert not any("Async" in name for name in groups)
+
+    assert groups["Bxzong.AtomStealer"]["origin"] == "Bxzong"
+    assert len(groups["Bxzong.AtomStealer"]["tokens"]) == 5
+    assert not any("Nj" in name for name in groups)
+
+    assert groups["H4dh3s.XLoader"]["origin"] == "H4dh3s"
+    assert len(groups["H4dh3s.XLoader"]["tokens"]) == 4
+
+    for origin in ("NightAsylum", "NotAlexei", "Israeledeaghe", "Bxzong", "H4dh3s"):
+        meta = tool.SOURCE_META[origin]
+        assert meta["url"].startswith("https://github.com/")
+        assert meta["license"] and meta["author"]
+
+
 def test_merge_seeds_preserves_other_origins(tmp_path: Path) -> None:
     tool = _load_tool()
     _write_unique_rule(tool, tmp_path / "rules/deadbits_rules/repo/rules/APT32_KerrDown.yara", "merge_deadbits")

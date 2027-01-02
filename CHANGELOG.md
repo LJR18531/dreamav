@@ -1,5 +1,13 @@
 # 升级日志
 
+## 2027-01-02（烛龙 DNA 家族库 第 26 轮）
+
+- `tools/import_online_yara_dna.py`：新增 5 个近期 MIT 许可来源并仅收录逐规则审计后达 4 片段门槛的具名工具/恶意家族：NightAsylum（NightAsylum/Malware-Analysis-Workbench，Mimikatz 剔除通用报错文案、通用异常句与 .NET 常见 base64 PE 头，Rubeus 保留 4 片段）；NotAlexei（NotAlexei/malware-analysis，PoseidonDaemon 剔除通用 systemd 描述与 cron 重启模板，AkumaStealer 保留 4 片段）；Israeledeaghe（israeledeaghe/malware-analysis-lab，仅 Akira 与 WannaCry 两家族）；Bxzong（bxzong789-dot/detection-rules，仅 AtomStealer）；H4dh3s（h4dh3s/case-xloader-invoice-campaign，XLoader 发票活动）；同时排除 pratik0x/yara-rules（与已收录 k3rnelcallz/yara-rules 的 TokyoCore/PhantomStealer 规则重复）、IronWort/signatures 与 COR-ET/Smart-Yar-Center（社区规则聚合且原始许可/署名混叠）、javier-at-torq/yara-rules（与 signature-base 重复）、通用脚本/文档/行为类与不足 4 片段来源。
+- 本地 `data/cobra/dna.json`：从 1049 家族 / 162,089 片段扩至 **1057 家族 / 162,134 片段**；新增 8 个种子家族 / 45 片段（NightAsylum 2 家族 / 15 片段、NotAlexei 2 家族 / 9 片段、Israeledeaghe 2 家族 / 12 片段、Bxzong 1 家族 / 5 片段、H4dh3s 1 家族 / 4 片段）；本地 DNA 文件 3,854,620 bytes，SHA-256 `D5EDE17F31303DF478BAAC0EBC66648B96F7026F324458371AD3B9704AD1631D`。
+- 许可与来源：`data/cobra/licenses/` 新增 5 份 MIT 许可全文（MIT-NightAsylum、MIT-NotAlexei、MIT-Israeledeaghe、MIT-Bxzong、MIT-H4dh3s），`data/cobra/THIRD_PARTY_NOTICES.md` 追加 5 个来源的署名、筛选范围、修改声明与家族清单（data/ 按仓库规则不入库）。
+- `tests/test_import_online_yara_dna.py`：新增第 26 轮来源映射测试，覆盖 5 个来源规则选取与跳过规则、Mimikatz 通用报错/base64 PE 头剔除、Poseidon 通用 systemd/cron 模板剔除、未列入文件不产生误收及来源元数据完整性。
+验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 34 passed；`DNADatabase` 加载 1058 个家族（含内置 EICAR）/ 162,140 片段；`data/dataset/test/white` 全量 14,907 个白样本（55.6s）与 `data/dataset/val/white` 全量 15,250 个白样本（28.8s）DNA 扫描合计 30,157 个白样本 0 命中、0 错误。
+
 ## 2027-01-02（威胁溯源导出加固、时间线元数据修复与 SSH 隧道防护）
 
 威胁溯源 CSV 导出增加公式注入防护，单案件导出改为唯一文件名与原子替换并返回校验值；时间线 meta 超限时保持合法 JSON，保留关联键并截短最长字段；远程访问巡检新增 sshd PermitTunnel 与 PermitUserEnvironment 风险规则，覆盖全局和 Match 块。

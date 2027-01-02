@@ -619,6 +619,36 @@ SOURCE_META = {
         "license_url": "https://github.com/malgamy/yara_rules/blob/main/LICENSE.md",
         "author": "Malgamy",
     },
+    "NightAsylum": {
+        "url": "https://github.com/NightAsylum/Malware-Analysis-Workbench",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "NightAsylum",
+    },
+    "NotAlexei": {
+        "url": "https://github.com/NotAlexei/malware-analysis",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "NotAlexei",
+    },
+    "Israeledeaghe": {
+        "url": "https://github.com/israeledeaghe/malware-analysis-lab",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "israeledeaghe",
+    },
+    "Bxzong": {
+        "url": "https://github.com/bxzong789-dot/detection-rules",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "bxzong789-dot",
+    },
+    "H4dh3s": {
+        "url": "https://github.com/h4dh3s/case-xloader-invoice-campaign",
+        "license": "MIT",
+        "license_url": "https://opensource.org/licenses/MIT",
+        "author": "pepbritisnasetiawan (h4dh3s)",
+    },
 }
 
 # Android YARA 家族目录映射（仅纳入背景过滤后可独立成家的具名家族）。
@@ -868,6 +898,48 @@ SILVERFOX_SKIP_LITERALS = frozenset({
     b"http://%s/ip.txt",
     b"InetCpl.cpl,ClearMyTracksByProcess 255",
 })
+
+# 第 26 轮近期 MIT 许可来源：逐文件审计后仅收录达 4 片段门槛且具名专有度
+# 足够的家族规则；其余通用脚本/文档/单片段规则不纳入。
+# 注：pratik0x/yara-rules 与已收录的 k3rnelcallz/yara-rules 规则内容相同（TokyoCore、
+# PhantomStealer 已有种子），不重复计入，避免同一作者规则换名后重复扩容。
+
+NIGHTASYLUM_RULE_FILES = {
+    "Rules/HackTools/Detect_Mimikats.yar": "NightAsylum.Mimikatz",
+    "Rules/HackTools/Detect_Rubeus.yar": "NightAsylum.Rubeus",
+}
+# Mimikatz 规则中 .NET 程序常见 base64 头（TVqQ...）与通用报错语句不代表家族特征。
+NIGHTASYLUM_MIMIKATZ_SKIP_LITERALS = frozenset({
+    b"dump credentials without",
+    b'Throw "Unable to write shellcode to remote process memory."',
+})
+NIGHTASYLUM_MIMIKATZ_SKIP_PREFIXES = (
+    b'$PEBytes32 = "TVqQAAMAAAAEAAAA',
+    b'$PEBytes64 = "TVqQAAMAAAAEAAAA',
+)
+
+NOTALEXEI_RULE_FILES = {
+    "samples/poseidon-daemon/poseidon_daemon.yar": "NotAlexei.PoseidonDaemon",
+    "samples/akuma-stealer/akuma_stealer.yar": "NotAlexei.AkumaStealer",
+}
+# Poseidon 守护进程规则中的通用 systemd 描述与 cron 重启模板剔除，保留路径/端口/Go 符号。
+NOTALEXEI_POSEIDON_SKIP_LITERALS = frozenset({
+    b"Description=System Network Update Service",
+    b"@reboot %s >/dev/null 2>&1",
+})
+
+ISRAELEDEAGHE_RULE_FILES = {
+    "yara-rules/AkiraRansomware_2025.yar": "Israeledeaghe.Akira",
+    "yara-rules/WannaCry_Original_Dropper.yar": "Israeledeaghe.WannaCry",
+}
+
+BXZONG_RULE_FILES = {
+    "yara/atom_stealer.yar": "Bxzong.AtomStealer",
+}
+
+H4DH3S_RULE_FILES = {
+    "detections/yara/detection_rules.yar": "H4dh3s.XLoader",
+}
 
 # AlbertZ malware/ 中只收录具名恶意家族规则；以下文件主动跳过：
 # - botnet_gafgyt / botnet_mirai：HTTP/通用协议字符串 + ELF 门控，DNA 字面量过于泛化；
@@ -2939,6 +3011,67 @@ def collect_rule_groups(rules_root: Path) -> dict[str, dict]:
             _add_rule(
                 groups, "Malgamy.Nokoyawa", "Malgamy", noko, "Nokoyawa.yara",
             )
+    # 第 26 轮近期 MIT 许可来源：仅取逐文件审计通过的具名家族规则，
+    # 对通用系统模板/报错/base64 PE 头与通用方法名做精确剔除。
+    nightasylum_parent = rules_root / "nightasylum_hacktools"
+    nightasylum_base = _repo_base(nightasylum_parent)
+    if nightasylum_base is not None:
+        for rel_name, fam in NIGHTASYLUM_RULE_FILES.items():
+            rule_file = nightasylum_base / rel_name
+            if not rule_file.is_file():
+                continue
+            skip_literals = None
+            skip_prefixes = None
+            if fam == "NightAsylum.Mimikatz":
+                skip_literals = NIGHTASYLUM_MIMIKATZ_SKIP_LITERALS
+                skip_prefixes = NIGHTASYLUM_MIMIKATZ_SKIP_PREFIXES
+            _add_rule(
+                groups, fam, "NightAsylum", rule_file, rel_name,
+                skip_literals=skip_literals, skip_prefixes=skip_prefixes,
+            )
+    notalexei_parent = rules_root / "notalexei_samples"
+    notalexei_base = _repo_base(notalexei_parent)
+    if notalexei_base is not None:
+        for rel_name, fam in NOTALEXEI_RULE_FILES.items():
+            rule_file = notalexei_base / rel_name
+            if not rule_file.is_file():
+                continue
+            skip_literals = (
+                NOTALEXEI_POSEIDON_SKIP_LITERALS
+                if fam == "NotAlexei.PoseidonDaemon"
+                else None
+            )
+            _add_rule(
+                groups, fam, "NotAlexei", rule_file, rel_name,
+                skip_literals=skip_literals,
+            )
+    israel_parent = rules_root / "israeledeaghe_lab"
+    israel_base = _repo_base(israel_parent)
+    if israel_base is not None:
+        for rel_name, fam in ISRAELEDEAGHE_RULE_FILES.items():
+            rule_file = israel_base / rel_name
+            if rule_file.is_file():
+                _add_rule(
+                    groups, fam, "Israeledeaghe", rule_file, rel_name,
+                )
+    bxzong_parent = rules_root / "bxzong_detection_rules"
+    bxzong_base = _repo_base(bxzong_parent)
+    if bxzong_base is not None:
+        for rel_name, fam in BXZONG_RULE_FILES.items():
+            rule_file = bxzong_base / rel_name
+            if rule_file.is_file():
+                _add_rule(
+                    groups, fam, "Bxzong", rule_file, rel_name,
+                )
+    h4dh3s_parent = rules_root / "h4dh3s_xloader"
+    h4dh3s_base = _repo_base(h4dh3s_parent)
+    if h4dh3s_base is not None:
+        for rel_name, fam in H4DH3S_RULE_FILES.items():
+            rule_file = h4dh3s_base / rel_name
+            if rule_file.is_file():
+                _add_rule(
+                    groups, fam, "H4dh3s", rule_file, rel_name,
+                )
     return groups
 
 
